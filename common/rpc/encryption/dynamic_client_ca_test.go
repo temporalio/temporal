@@ -280,11 +280,11 @@ func TestLocalStoreCertProviderReloadsAppendedCABundle(t *testing.T) {
 	await.RequireTrue(t, func() bool {
 		pool, err := provider.FetchServerRootCAsForClient(false)
 		return err == nil && poolTrusts(pool, leaf1) && poolTrusts(pool, leaf2)
-	}, 3*time.Second, 20*time.Millisecond)
+	}, await.Timeout(3*time.Second), await.PollFixed(20*time.Millisecond))
 
 	writeCABundle(t, path, ca2.cert)
 	await.RequireTrue(t, func() bool {
 		pool, err := provider.FetchServerRootCAsForClient(false)
 		return err == nil && poolTrusts(pool, leaf2) && !poolTrusts(pool, leaf1)
-	}, 3*time.Second, 20*time.Millisecond)
+	}, await.Timeout(3*time.Second), await.PollFixed(20*time.Millisecond))
 }
