@@ -59,6 +59,8 @@ var opaqueBytes = []protoreflect.FullName{
 	// Serialized mutable state, handed back and forth between import calls.
 	"temporal.server.api.adminservice.v1.ImportWorkflowExecutionRequest.token",
 	"temporal.server.api.adminservice.v1.ImportWorkflowExecutionResponse.token",
+	// Dynamic config diagnostics encode arbitrary configured values.
+	"temporal.server.api.adminservice.v1.DumpDynamicConfigValuesResponse.values",
 	// Visibility page tokens. The Elasticsearch store pages with the sort values of the last
 	// hit, and the query can ORDER BY a custom search attribute.
 	"temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token",

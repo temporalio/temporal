@@ -3,6 +3,7 @@ package frontend
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/convert"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -95,6 +97,7 @@ type (
 		eventLogger                otellog.Logger
 		numberOfHistoryShards      int32
 		config                     *Config
+		dynamicConfig              *dynamicconfig.Collection
 		namespaceDLQHandler        nsreplication.DLQMessageHandler
 		namespaceMutationExecutor  nsreplication.MutationTaskExecutor
 		deliveryPolicy             nsreplication.DeliveryPolicy
@@ -159,6 +162,7 @@ type (
 		RepairPolicy                        nsreplication.RepairPolicy
 		SchedulerClient                     schedulerpb.SchedulerServiceClient
 		MetricsHandler                      metrics.Handler
+		DynamicConfig                       *dynamicconfig.Collection
 
 		// DEPRECATED: only history service on server side is supposed to
 		// use the following components.
@@ -197,6 +201,7 @@ func NewAdminHandler(
 		numberOfHistoryShards:      args.PersistenceConfig.NumHistoryShards,
 		namespaceHandler:           namespaceHandler,
 		config:                     args.Config,
+		dynamicConfig:              args.DynamicConfig,
 		namespaceDLQHandler:        namespaceDLQHandler,
 		namespaceMutationExecutor:  namespaceMutationExecutor,
 		deliveryPolicy:             args.DeliveryPolicy,
@@ -2619,6 +2624,30 @@ func convertFailoverHistoryToReplicationProto(
 	}
 
 	return replicationProto
+}
+
+func (adh *AdminHandler) DumpDynamicConfigValues(
+	_ context.Context,
+	request *adminservice.DumpDynamicConfigValuesRequest,
+) (_ *adminservice.DumpDynamicConfigValuesResponse, retErr error) {
+	defer log.CapturePanic(adh.logger, &retErr)
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+
+	values, err := adh.dynamicConfig.DumpConfiguredValues()
+	if err != nil {
+		return nil, serviceerror.NewUnimplemented(err.Error())
+	}
+	valuesByKey := make(map[string][]dynamicconfig.ConstrainedValue, len(values))
+	for key, constrainedValues := range values {
+		valuesByKey[key.String()] = constrainedValues
+	}
+	encodedValues, err := json.Marshal(valuesByKey)
+	if err != nil {
+		return nil, serviceerror.NewInternalf("unable to encode dynamic config values: %v", err)
+	}
+	return &adminservice.DumpDynamicConfigValuesResponse{Values: encodedValues}, nil
 }
 
 func (adh *AdminHandler) MigrateSchedule(ctx context.Context, request *adminservice.MigrateScheduleRequest) (_ *adminservice.MigrateScheduleResponse, retErr error) {

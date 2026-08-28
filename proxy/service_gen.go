@@ -224,6 +224,10 @@ func (s *adminServiceProxyServer) GetTaskQueueUserData(ctx context.Context, in0 
 	return s.client.GetTaskQueueUserData(s.reqCtx(ctx), in0)
 }
 
+func (s *adminServiceProxyServer) DumpDynamicConfigValues(ctx context.Context, in0 *adminservice.DumpDynamicConfigValuesRequest) (*adminservice.DumpDynamicConfigValuesResponse, error) {
+	return s.client.DumpDynamicConfigValues(s.reqCtx(ctx), in0)
+}
+
 func (s *adminServiceProxyServer) MigrateSchedule(ctx context.Context, in0 *adminservice.MigrateScheduleRequest) (*adminservice.MigrateScheduleResponse, error) {
 	return s.client.MigrateSchedule(s.reqCtx(ctx), in0)
 }

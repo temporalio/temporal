@@ -94,6 +94,8 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.DescribeMutableStateResponse]():                         {},
 	reflect.TypeFor[*adminservice.DescribeTaskQueuePartitionRequest]():                    {},
 	reflect.TypeFor[*adminservice.DescribeTaskQueuePartitionResponse]():                   {},
+	reflect.TypeFor[*adminservice.DumpDynamicConfigValuesRequest]():                       {},
+	reflect.TypeFor[*adminservice.DumpDynamicConfigValuesResponse]():                      {},
 	reflect.TypeFor[*adminservice.ForceUnloadTaskQueuePartitionRequest]():                 {},
 	reflect.TypeFor[*adminservice.ForceUnloadTaskQueuePartitionResponse]():                {},
 	reflect.TypeFor[*adminservice.GenerateLastHistoryReplicationTasksRequest]():           {},
@@ -380,6 +382,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				if err := w.visit(ctx, p.field("DatabaseMutableState", "temporal.server.api.adminservice.v1.DescribeMutableStateResponse.database_mutable_state"), v); err != nil {
 					return err
 				}
+			}
+		case *adminservice.DumpDynamicConfigValuesResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Values", "temporal.server.api.adminservice.v1.DumpDynamicConfigValuesResponse.values"), o.GetValues()); err != nil {
+				return err
 			}
 		case *adminservice.GetDLQMessagesResponse:
 			if o == nil {
@@ -1763,6 +1776,7 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.DescribeMutableStateRequest,
 			*adminservice.DescribeTaskQueuePartitionRequest,
 			*adminservice.DescribeTaskQueuePartitionResponse,
+			*adminservice.DumpDynamicConfigValuesRequest,
 			*adminservice.ForceUnloadTaskQueuePartitionRequest,
 			*adminservice.ForceUnloadTaskQueuePartitionResponse,
 			*adminservice.GenerateLastHistoryReplicationTasksRequest,
