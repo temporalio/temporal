@@ -228,6 +228,10 @@ func (s *adminServiceProxyServer) GetDynamicConfigValue(ctx context.Context, in0
 	return s.client.GetDynamicConfigValue(s.reqCtx(ctx), in0)
 }
 
+func (s *adminServiceProxyServer) DescribeDynamicConfigSetting(ctx context.Context, in0 *adminservice.DescribeDynamicConfigSettingRequest) (*adminservice.DescribeDynamicConfigSettingResponse, error) {
+	return s.client.DescribeDynamicConfigSetting(s.reqCtx(ctx), in0)
+}
+
 func (s *adminServiceProxyServer) DumpDynamicConfigValues(ctx context.Context, in0 *adminservice.DumpDynamicConfigValuesRequest) (*adminservice.DumpDynamicConfigValuesResponse, error) {
 	return s.client.DumpDynamicConfigValues(s.reqCtx(ctx), in0)
 }
