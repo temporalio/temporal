@@ -3,6 +3,7 @@
 package dynamicconfig
 
 import (
+	"reflect"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -60,6 +61,70 @@ var constraintCombinations = [...][]constraintFields{
 		0,
 	},
 }
+
+func (p Precedence) ConstraintDescription() string {
+	switch p {
+	case PrecedenceGlobal:
+		return "[]Constraints{{}}"
+	case PrecedenceNamespace:
+		return "[]Constraints{{Namespace: namespace}, {}}"
+	case PrecedenceNamespaceID:
+		return "[]Constraints{{NamespaceID: namespaceID.String()}, {}}"
+	case PrecedenceTaskQueue:
+		return "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, TaskQueueType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}"
+	case PrecedenceShardID:
+		return "[]Constraints{{ShardID: shardID}, {}}"
+	case PrecedenceTaskType:
+		return "[]Constraints{{TaskType: taskType}, {}}"
+	case PrecedenceDestination:
+		return "[]Constraints{{Namespace: namespace, Destination: destination}, {Destination: destination}, {Namespace: namespace}, {}}"
+	case PrecedenceChasmTaskType:
+		return "[]Constraints{{ChasmTaskType: chasmTaskType}, {}}"
+	default:
+		return ""
+	}
+}
+
+func (p Precedence) buildPropertyFnArgs(constraints Constraints) ([]reflect.Value, bool) {
+	switch p {
+	case PrecedenceGlobal:
+		return nil, true
+	case PrecedenceNamespace:
+		return []reflect.Value{
+			reflect.ValueOf(constraints.Namespace),
+		}, true
+	case PrecedenceNamespaceID:
+		return []reflect.Value{
+			reflect.ValueOf(namespace.ID(constraints.NamespaceID)),
+		}, true
+	case PrecedenceTaskQueue:
+		return []reflect.Value{
+			reflect.ValueOf(constraints.Namespace),
+			reflect.ValueOf(constraints.TaskQueueName),
+			reflect.ValueOf(constraints.TaskQueueType),
+		}, true
+	case PrecedenceShardID:
+		return []reflect.Value{
+			reflect.ValueOf(constraints.ShardID),
+		}, true
+	case PrecedenceTaskType:
+		return []reflect.Value{
+			reflect.ValueOf(constraints.TaskType),
+		}, true
+	case PrecedenceDestination:
+		return []reflect.Value{
+			reflect.ValueOf(constraints.Namespace),
+			reflect.ValueOf(constraints.Destination),
+		}, true
+	case PrecedenceChasmTaskType:
+		return []reflect.Value{
+			reflect.ValueOf(constraints.ChasmTaskType),
+		}, true
+	default:
+		return nil, false
+	}
+}
+
 
 type GlobalBoolSetting = GlobalTypedSetting[bool]
 type GlobalBoolConstrainedDefaultSetting = GlobalTypedConstrainedDefaultSetting[bool]

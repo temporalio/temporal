@@ -61,6 +61,8 @@ var opaqueBytes = []protoreflect.FullName{
 	"temporal.server.api.adminservice.v1.ImportWorkflowExecutionResponse.token",
 	// Dynamic config diagnostics encode arbitrary configured values.
 	"temporal.server.api.adminservice.v1.DumpDynamicConfigValuesResponse.values",
+	"temporal.server.api.adminservice.v1.GetDynamicConfigValueResponse.value",
+	"temporal.server.api.adminservice.v1.GetDynamicConfigValueResponse.constrained_values",
 	// Visibility page tokens. The Elasticsearch store pages with the sort values of the last
 	// hit, and the query can ORDER BY a custom search attribute.
 	"temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token",

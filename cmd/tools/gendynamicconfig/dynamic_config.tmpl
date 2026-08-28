@@ -4,6 +4,7 @@
 package dynamicconfig
 
 import (
+	"reflect"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -39,6 +40,37 @@ var constraintCombinations = [...][]constraintFields{
 		}
 	{{- end}}
 {{- end}}
+
+func (p Precedence) ConstraintDescription() string {
+	switch p {
+{{- range $P := .Precedences}}
+	case Precedence{{$P.Name}}:
+		return "[]Constraints{ {{- range $i, $combination := $P.ConstraintCombinations}}{{if $i}}, {{end}}{{template "constraintLiteral" $combination}}{{end}}}"
+{{- end}}
+	default:
+		return ""
+	}
+}
+
+func (p Precedence) buildPropertyFnArgs(constraints Constraints) ([]reflect.Value, bool) {
+	switch p {
+{{- range $P := .Precedences}}
+	case Precedence{{$P.Name}}:
+{{- if $P.PropertyFnArgs}}
+		return []reflect.Value{
+{{- range $Arg := $P.PropertyFnArgs}}
+			reflect.ValueOf({{$Arg}}),
+{{- end}}
+		}, true
+{{- else}}
+		return nil, true
+{{- end}}
+{{- end}}
+	default:
+		return nil, false
+	}
+}
+
 {{$Precedences := .Precedences }}
 {{- range $T :=.Types}}
 {{- range $P := $Precedences}}
