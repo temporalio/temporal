@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
@@ -18,7 +19,16 @@ var tdbgDCSettings = []dynamicconfig.GenericSetting{
 	dynamicconfig.NewTaskTypeIntSetting("test.tdbg.history-task-type", 0, ""),
 }
 
-func TestTDBGDynamicConfigGetVerboseTaskTypePrecedences(t *testing.T) {
+type TDBGDynamicConfigSuite struct {
+	parallelsuite.Suite[*TDBGDynamicConfigSuite]
+}
+
+func TestTDBGDynamicConfigSuite(t *testing.T) {
+	parallelsuite.Run(t, &TDBGDynamicConfigSuite{})
+}
+
+func (s *TDBGDynamicConfigSuite) TestGetVerboseTaskTypePrecedences() {
+	t := s.T()
 	contents, err := os.ReadFile("testdata/tdbg_dc_test.yaml")
 	require.NoError(t, err)
 	config := dynamicconfig.LoadYamlFile(contents)
@@ -43,56 +53,57 @@ func TestTDBGDynamicConfigGetVerboseTaskTypePrecedences(t *testing.T) {
 		{
 			name:                  "task queue namespace name and type",
 			key:                   "test.tdbg.task-queue",
-			constraints:           "{namespace: namespace-a, taskQueueName: task-queue-a, taskType: Workflow}",
+			constraints:           `{"namespace":"namespace-a","taskQueueName":"task-queue-a","taskType":"Workflow"}`,
 			constraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, taskType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}",
 			effectiveValue:        405,
 		},
 		{
 			name:                  "task queue namespace and name",
 			key:                   "test.tdbg.task-queue",
-			constraints:           "{namespace: namespace-a, taskQueueName: task-queue-a, taskType: Activity}",
+			constraints:           `{"namespace":"namespace-a","taskQueueName":"task-queue-a","taskType":"Activity"}`,
 			constraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, taskType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}",
 			effectiveValue:        404,
 		},
 		{
 			name:                  "task queue name",
 			key:                   "test.tdbg.task-queue",
-			constraints:           "{namespace: namespace-b, taskQueueName: task-queue-a, taskType: Activity}",
+			constraints:           `{"namespace":"namespace-b","taskQueueName":"task-queue-a","taskType":"Activity"}`,
 			constraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, taskType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}",
 			effectiveValue:        403,
 		},
 		{
 			name:                  "task queue namespace",
 			key:                   "test.tdbg.task-queue",
-			constraints:           "{namespace: namespace-a, taskQueueName: task-queue-b, taskType: Activity}",
+			constraints:           `{"namespace":"namespace-a","taskQueueName":"task-queue-b","taskType":"Activity"}`,
 			constraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, taskType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}",
 			effectiveValue:        402,
 		},
 		{
 			name:                  "task queue global fallback",
 			key:                   "test.tdbg.task-queue",
-			constraints:           "{namespace: namespace-b, taskQueueName: task-queue-b, taskType: Activity}",
+			constraints:           `{"namespace":"namespace-b","taskQueueName":"task-queue-b","taskType":"Activity"}`,
 			constraintDescription: "[]Constraints{{Namespace: namespace, TaskQueueName: taskQueue, taskType: taskQueueType}, {Namespace: namespace, TaskQueueName: taskQueue}, {TaskQueueName: taskQueue}, {Namespace: namespace}, {}}",
 			effectiveValue:        401,
 		},
 		{
 			name:                  "history task type exact",
 			key:                   "test.tdbg.history-task-type",
-			constraints:           "{historyTaskType: TransferWorkflowTask}",
+			constraints:           `{"historyTaskType":"TransferWorkflowTask"}`,
 			constraintDescription: "[]Constraints{{historyTaskType: taskType}, {}}",
 			effectiveValue:        601,
 		},
 		{
 			name:                  "history task type global fallback",
 			key:                   "test.tdbg.history-task-type",
-			constraints:           "{historyTaskType: ActivityRetryTimer}",
+			constraints:           `{"historyTaskType":"ActivityRetryTimer"}`,
 			constraintDescription: "[]Constraints{{historyTaskType: taskType}, {}}",
 			effectiveValue:        600,
 		},
 	}
 
 	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
+		s.Run(testCase.name, func(s *TDBGDynamicConfigSuite) {
+			t := s.T()
 			var stdout bytes.Buffer
 			var stderr bytes.Buffer
 			app := tdbgtest.NewCliApp(func(params *tdbg.Params) {
@@ -100,7 +111,7 @@ func TestTDBGDynamicConfigGetVerboseTaskTypePrecedences(t *testing.T) {
 				params.Writer = &stdout
 				params.ErrWriter = &stderr
 			})
-			err := app.RunContext(t.Context(), []string{
+			err := app.RunContext(s.Context(), []string{
 				"tdbg",
 				"--color", "never",
 				"dc", "get",
@@ -111,6 +122,7 @@ func TestTDBGDynamicConfigGetVerboseTaskTypePrecedences(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, `
 Note: Constraint aliases: "taskType" -> runtime "TaskQueueType"; "historyTaskType" -> runtime "TaskType".
+Note: The value is resolved by the contacted frontend using the registered setting default; it may differ from the effective value at other runtime call sites.
 Note: Constraints not used by this setting are ignored. Use --verbose to inspect the constraint description and configured constrained values.
 
 `, stderr.String())

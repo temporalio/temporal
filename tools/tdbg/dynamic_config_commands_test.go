@@ -98,14 +98,14 @@ func TestGetDynamicConfigValue(t *testing.T) {
 		"tdbg",
 		"dc", "get",
 		"--key", "frontend.WorkflowTimeSkippingEnabled",
-		"--constraints", `{namespace: A}`,
+		"--constraints", `{"namespace":"A"}`,
 	})
 	require.NoError(t, err)
 	require.Equal(t, "frontend.WorkflowTimeSkippingEnabled", adminClient.request.GetKey())
-	require.Equal(t, `{namespace: A}`, adminClient.request.GetConstraints())
+	require.JSONEq(t, `{"namespace":"A"}`, adminClient.request.GetConstraints())
 	require.False(t, adminClient.request.GetIncludeConstrainedValues())
 	require.Equal(t, "true\n", output.String())
-	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigGetNote), stderr.String())
+	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigResolutionNote, dynamicConfigGetNote), stderr.String())
 }
 
 func TestGetDynamicConfigValuePersistenceDynamicRateLimitingParams(t *testing.T) {
@@ -116,9 +116,11 @@ func TestGetDynamicConfigValuePersistenceDynamicRateLimitingParams(t *testing.T)
 		getResponse: &adminservice.GetDynamicConfigValueResponse{Value: value},
 	}
 	var output bytes.Buffer
+	var stderr bytes.Buffer
 	app := NewCliApp(func(params *Params) {
 		params.ClientFactory = dynamicConfigClientFactory{adminClient: adminClient}
 		params.Writer = &output
+		params.ErrWriter = &stderr
 	})
 
 	err = app.Run([]string{
@@ -128,6 +130,7 @@ func TestGetDynamicConfigValuePersistenceDynamicRateLimitingParams(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Equal(t, "frontend.persistenceDynamicRateLimitingParams", adminClient.request.GetKey())
+	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigResolutionNote), stderr.String())
 	requireYAMLEq(t, `
 		enabled: false
 		refreshinterval: 10s
@@ -185,12 +188,12 @@ func TestGetDynamicConfigValueVerbose(t *testing.T) {
 		"tdbg",
 		"dc", "get",
 		"-k", "frontend.WorkflowTimeSkippingEnabled",
-		"-c", `{namespace: A}`,
+		"-c", `{"namespace":"A"}`,
 		"-v",
 	})
 	require.NoError(t, err)
 	require.True(t, adminClient.request.GetIncludeConstrainedValues())
-	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigConstraintAliasNote, dynamicConfigGetNote), stderr.String())
+	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigConstraintAliasNote, dynamicConfigResolutionNote, dynamicConfigGetNote), stderr.String())
 	requireYAMLEq(t, `
 		key: frontend.WorkflowTimeSkippingEnabled
 		queryConstraints:
@@ -232,31 +235,38 @@ func TestGetDynamicConfigValueVerboseWithoutConstraints(t *testing.T) {
 		"-v",
 	})
 	require.NoError(t, err)
-	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigConstraintAliasNote), stderr.String())
+	require.Equal(t, dynamicConfigNotesOutput(dynamicConfigConstraintAliasNote, dynamicConfigResolutionNote), stderr.String())
 	require.Contains(t, output.String(), "effectiveValue: true")
 }
 
 func TestFormatVerboseDynamicConfigValue(t *testing.T) {
+	effectiveValue, err := yaml.Marshal("line\n\n")
+	require.NoError(t, err)
 	output := formatVerboseDynamicConfigValue(
-		"frontend.persistenceDynamicRateLimitingParams",
+		"test.string",
 		"namespace: namespace-a\ntaskQueueName: queue-a",
 		&adminservice.GetDynamicConfigValueResponse{
-			Value:                 []byte("enabled: false\nrefreshinterval: 10s\n"),
+			Value:                 effectiveValue,
 			ConstraintDescription: "[]Constraints{{Namespace: namespace}, {}}",
 			ConstrainedValues:     []byte("[]\n"),
 		},
 	)
 
-	require.Equal(t, `key: frontend.persistenceDynamicRateLimitingParams
+	require.Equal(t, `key: test.string
 queryConstraints:
   namespace: namespace-a
   taskQueueName: queue-a
 constraintDescription: '[]Constraints{{Namespace: namespace}, {}}'
 effectiveValue:
-  enabled: false
-  refreshinterval: 10s
-constrainedValues: []
+  |+
+      line
+`+"  \n"+`constrainedValues: []
 `, output)
+	var decoded struct {
+		EffectiveValue string `yaml:"effectiveValue"`
+	}
+	require.NoError(t, yaml.Unmarshal([]byte(output), &decoded))
+	require.Equal(t, "line\n\n", decoded.EffectiveValue)
 }
 
 func TestDescribeDynamicConfigSetting(t *testing.T) {
@@ -356,7 +366,7 @@ func TestDumpDynamicConfigValues(t *testing.T) {
 	require.Equal(t, dynamicConfigDumpMaxReceiveSize, maxReceiveSize.MaxRecvMsgSize)
 	require.Equal(t, dynamicConfigDumpNote+"\n", stderr.String())
 	filename := strings.TrimSpace(output.String())
-	require.Regexp(t, `^tmp_dc_cvs_\d{8}T\d{6}Z\.yaml$`, filename)
+	require.Regexp(t, `^tmp_dc_cvs_[0-9a-f-]{36}\.yaml$`, filename)
 	contents, err := os.ReadFile(filepath.Clean(filename))
 	require.NoError(t, err)
 	loadedValues := dynamicconfig.LoadYamlFile(contents)
