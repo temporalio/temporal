@@ -194,28 +194,41 @@ func (h *handler) UpdateWorkerControllerInstance(ctx context.Context, req *wcipb
 		return nil, err
 	}
 
+	// apply re-merges against the current spec so a concurrent update is not overwritten wholesale.
+	apply := func(w *WorkerControllerInstance, mctx chasm.MutableContext) (*wcipb.UpdateWorkerControllerInstanceResponse, error) {
+		final, err := iface.BuildUpdatedSpec(w.spec(), merge)
+		if err != nil {
+			return nil, serviceerror.NewInvalidArgument(err.Error())
+		}
+		if err := final.Validate(); err != nil {
+			return nil, err
+		}
+		w.applySpec(mctx, specsToCHASM(final), registrations)
+		w.LastModifierIdentity = req.GetIdentity()
+		w.ConflictToken = req.GetConflictToken()
+		return &wcipb.UpdateWorkerControllerInstanceResponse{ScalingGroupSpecs: w.ScalingGroupSpecs, ConflictToken: w.ConflictToken}, nil
+	}
+
+	var created *WorkerControllerInstance
+	var createdResp *wcipb.UpdateWorkerControllerInstanceResponse
 	result, err := chasm.UpdateWithStartExecution(
 		ctx,
 		chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetInstanceId()},
 		func(mctx chasm.MutableContext, _ any) (*WorkerControllerInstance, error) {
-			return NewWorkerControllerInstance(mctx, req.GetDeploymentName(), req.GetBuildId(), nil), nil
+			// Short-term workaround: the engine drops children added by updateFn on create (see plan.md, 5c).
+			created = NewWorkerControllerInstance(mctx, req.GetDeploymentName(), req.GetBuildId(), nil)
+			resp, err := apply(created, mctx)
+			createdResp = resp
+			return created, err
 		},
 		func(w *WorkerControllerInstance, mctx chasm.MutableContext, _ any) (*wcipb.UpdateWorkerControllerInstanceResponse, error) {
+			if w == created {
+				return createdResp, nil
+			}
 			if err := w.CheckMutable(); err != nil {
 				return nil, err
 			}
-			// Re-merge against the current spec so a concurrent update is not overwritten wholesale.
-			final, err := iface.BuildUpdatedSpec(w.spec(), merge)
-			if err != nil {
-				return nil, serviceerror.NewInvalidArgument(err.Error())
-			}
-			if err := final.Validate(); err != nil {
-				return nil, err
-			}
-			w.applySpec(mctx, specsToCHASM(final), registrations)
-			w.LastModifierIdentity = req.GetIdentity()
-			w.ConflictToken = req.GetConflictToken()
-			return &wcipb.UpdateWorkerControllerInstanceResponse{ScalingGroupSpecs: w.ScalingGroupSpecs, ConflictToken: w.ConflictToken}, nil
+			return apply(w, mctx)
 		},
 		nil,
 	)
@@ -336,8 +349,23 @@ func (h *handler) CreateFromMigrationState(ctx context.Context, req *wcipb.Creat
 	return &wcipb.CreateFromMigrationStateResponse{}, nil
 }
 
-func (h *handler) MigrateToWorkflow(context.Context, *wcipb.MigrateToWorkflowRequest) (*wcipb.MigrateToWorkflowResponse, error) {
-	return nil, serviceerror.NewUnimplemented("MigrateToWorkflow lands in step 5b")
+// MigrateToWorkflow hands the WCI back to the workflow backend; repeating it while migrating is a no-op.
+func (h *handler) MigrateToWorkflow(ctx context.Context, req *wcipb.MigrateToWorkflowRequest) (resp *wcipb.MigrateToWorkflowResponse, err error) {
+	defer log.CapturePanic(h.logger, &err)
+
+	_, _, err = chasm.UpdateComponent(ctx, refFor(req.GetNamespaceId(), req.GetInstanceId()), func(w *WorkerControllerInstance, mctx chasm.MutableContext, _ any) (struct{}, error) {
+		if w.Status == wcipb.WCI_STATUS_MIGRATING_TO_WORKFLOW {
+			return struct{}{}, nil
+		}
+		if err := w.CheckMutable(); err != nil {
+			return struct{}{}, err
+		}
+		return struct{}{}, TransitionMigrateToWorkflow.Apply(w, mctx, EventMigrateToWorkflow{})
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &wcipb.MigrateToWorkflowResponse{}, nil
 }
 
 // applySpec sets the spec, reconciles the group children and records a successful validation.
