@@ -821,6 +821,48 @@ func (s *activityParityTestSuite) TestLastStartedTimeClearedOnRetryableFailure()
 		handle.driveEvent(t, model.FailRetryably)
 		require.Nil(t, handle.describe(t).GetInfo().GetLastStartedTime())
 	})
+	s.Run("FailRetryablyWhenPausePending", func(s *activityParityTestSuite) {
+		s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			handle := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause})
+			require.NotNil(t, handle.pendingActivityInfo(t).GetLastStartedTime())
+
+			handle.driveEvent(t, model.FailRetryably)
+			require.Nil(t, handle.pendingActivityInfo(t).GetLastStartedTime())
+		})
+		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			handle := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Pause})
+			require.NotNil(t, handle.describe(t).GetInfo().GetLastStartedTime())
+
+			handle.driveEvent(t, model.FailRetryably)
+			require.Nil(t, handle.describe(t).GetInfo().GetLastStartedTime())
+		})
+	})
+	s.Run("FailRetryablyWithResetRequested", func(s *activityParityTestSuite) {
+		s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			handle := newWFADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Reset})
+			require.NotNil(t, handle.pendingActivityInfo(t).GetLastStartedTime())
+
+			// Deferred reset attempt-count parity is tracked by ACT-1203.
+			require.NoError(t, handle.rpc(t, model.FailRetryably))
+			info := handle.pendingActivityInfo(t)
+			require.NotNil(t, info)
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, info.GetState())
+			require.Nil(t, info.GetLastStartedTime())
+		})
+		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			handle := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll, model.Reset})
+			require.NotNil(t, handle.describe(t).GetInfo().GetLastStartedTime())
+
+			require.NoError(t, handle.rpc(t, model.FailRetryably))
+			info := handle.describe(t).GetInfo()
+			require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, info.GetRunState())
+			require.Nil(t, info.GetLastStartedTime())
+		})
+	})
 }
 
 // Reset rewinds the attempt counter but carries the heartbeat checkpoint into the new attempt, so a
