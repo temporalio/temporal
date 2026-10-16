@@ -17,6 +17,7 @@ import (
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
+	chasmwci "go.temporal.io/server/chasm/lib/wci"
 	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -168,6 +169,7 @@ var Module = fx.Options(
 	fx.Provide(namespacereplicationpb.NewNamespaceReplicationServiceLayeredClient),
 	chasmnexus.FrontendModule,
 	chasmscheduler.Module,
+	chasmwci.ComponentModule,
 	chasmworkflow.Module,
 	chasmcallback.Module,
 	namespacereplication.Module,
