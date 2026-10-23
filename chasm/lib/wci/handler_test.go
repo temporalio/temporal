@@ -47,6 +47,8 @@ type fakeCompute struct {
 	callErr    error
 	// Provider types the WCI process serves, on top of the in-process defaults.
 	remote []string
+	// onValidate runs inside ValidateSpec, i.e. while an update holds no lock.
+	onValidate func()
 }
 
 func (f *fakeCompute) Supports(namespaceName, providerType string) bool {
@@ -62,6 +64,9 @@ func (f *fakeCompute) record(call string) error {
 }
 
 func (f *fakeCompute) ValidateSpec(context.Context, compute.RequestContext, *iface.WorkerControllerInstanceSpec) error {
+	if f.onValidate != nil {
+		f.onValidate()
+	}
 	return f.record("validate")
 }
 
@@ -396,6 +401,46 @@ func TestE2E_DeleteThenTaskAddIsClosed(t *testing.T) {
 	require.ErrorIs(t, err, ErrClosed)
 }
 
+func TestE2E_UpdateAfterDeleteRecreates(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	first, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	_, err = e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
+	require.NoError(t, err)
+
+	_, err = e.updateWithToken(first.GetConflictToken(), groupUpsert("test-invoke"))
+	require.ErrorIs(t, err, errConflictTokenMismatch, "a token from the deleted instance never matches")
+
+	second, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	require.NotEqual(t, first.GetConflictToken(), second.GetConflictToken())
+	w, _ := e.live(t)
+	require.Equal(t, wcipb.WCI_STATUS_RUNNING, w.Status)
+	require.Contains(t, w.ScalingGroupSpecs, "g")
+}
+
+func TestE2E_UpdateRacingCloseIsRetryable(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+
+	// The instance closes between the update's read and its apply.
+	e.compute.onValidate = func() {
+		e.compute.onValidate = nil
+		_, err := e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
+		require.NoError(t, err)
+	}
+	_, err = e.update(groupUpsert("test-invoke"))
+	require.ErrorIs(t, err, errClosedDuringUpdate)
+	var unavailable *serviceerror.Unavailable
+	require.ErrorAs(t, err, &unavailable, "retryable, so the router re-probes")
+	_, err = e.describe()
+	require.ErrorIs(t, err, ErrClosed, "no new execution replaced the closed one")
+
+	_, err = e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err, "the retry re-creates")
+}
+
 func TestE2E_TaskAddOnMissingIsNotFound(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	var notFound *serviceerror.NotFound
@@ -563,6 +608,58 @@ func TestE2E_AbortAndExpiryCloseThePendingTarget(t *testing.T) {
 	require.ErrorIs(t, e.activate("run-2", 0), ErrMigrationNotPending)
 }
 
+// The first activation commits but its response is lost; the retry must not read as an abort,
+// or the source workflow unfreezes and revives a WCI that has moved on.
+func TestE2E_RetriedActivationAfterTargetMovesOn(t *testing.T) {
+	tests := []struct {
+		name   string
+		moveOn func(*testing.T, *e2e)
+		status wcipb.WciStatus
+	}{
+		{name: "deleted", status: wcipb.WCI_STATUS_DELETED, moveOn: func(t *testing.T, e *e2e) {
+			_, err := e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
+			require.NoError(t, err)
+		}},
+		{name: "implicitly_deleted", status: wcipb.WCI_STATUS_DELETED, moveOn: func(t *testing.T, e *e2e) {
+			_, err := e.update(nil, "g")
+			require.NoError(t, err)
+		}},
+		{name: "migrating_back", status: wcipb.WCI_STATUS_MIGRATING_TO_WORKFLOW, moveOn: func(t *testing.T, e *e2e) {
+			require.NoError(t, e.migrateToWorkflow())
+		}},
+		{name: "migrated_back", status: wcipb.WCI_STATUS_MIGRATED, moveOn: func(t *testing.T, e *e2e) {
+			require.NoError(t, e.migrateToWorkflow())
+			e.runMigrateTask(t)
+		}},
+		// An earlier run's timed-out prepare lands after the delete and replaces the deleted execution.
+		{name: "deleted_then_late_prepare", status: wcipb.WCI_STATUS_PENDING_ACTIVATION, moveOn: func(t *testing.T, e *e2e) {
+			_, err := e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
+			require.NoError(t, err)
+			require.NoError(t, e.prepare("run-0", time.Minute))
+		}},
+		{name: "deleted_then_recreated", status: wcipb.WCI_STATUS_RUNNING, moveOn: func(t *testing.T, e *e2e) {
+			_, err := e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
+			require.NoError(t, err)
+			_, err = e.update(groupUpsert("test-invoke"))
+			require.NoError(t, err)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newE2E(t, fakeAlgo{})
+			require.NoError(t, e.prepare(testToken, time.Minute))
+			require.NoError(t, e.activate(testToken, 1))
+			tc.moveOn(t, e)
+			w, _ := e.live(t)
+			require.Equal(t, tc.status, w.Status)
+
+			require.NoError(t, e.activate(testToken, 1))
+			require.Equal(t, 1, fake.taskAddCalls, "the retry replays nothing")
+			require.ErrorIs(t, e.activate("run-2", 0), ErrMigrationNotPending)
+		})
+	}
+}
+
 func groupUpsertSpecs(provider string) map[string]*wcipb.ScalingGroupSpec {
 	return map[string]*wcipb.ScalingGroupSpec{"g": groupUpsert(provider)["g"].GetSpec()}
 }
@@ -624,6 +721,7 @@ func TestE2E_MigrateToWorkflowAborts(t *testing.T) {
 	}{
 		{name: "another_run_owns_the_id", setup: func(h *fakeHistory) {
 			h.startErr = serviceerror.NewWorkflowExecutionAlreadyStarted("started", "req", "run")
+			h.rejectActivation = &failurepb.Failure{Message: "unknown update"}
 		}},
 		{name: "activation_rejected", setup: func(h *fakeHistory) { h.rejectActivation = &failurepb.Failure{Message: "token mismatch"} }},
 		{name: "workflow_expired", setup: func(h *fakeHistory) { h.updateErr = serviceerror.NewNotFound("workflow execution already completed") }},
@@ -644,6 +742,23 @@ func TestE2E_MigrateToWorkflowAborts(t *testing.T) {
 			require.NoError(t, e.recordTaskAdd(), "scaling resumes")
 		})
 	}
+}
+
+// The activate response was lost and the activated run continued as new before the task retried:
+// the retried start finds another run, which still accepts the activation.
+func TestE2E_MigrateToWorkflowActivatedRunContinuedAsNew(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	e.history.startErr = serviceerror.NewWorkflowExecutionAlreadyStarted("started", "req", "run")
+
+	require.NoError(t, e.migrateToWorkflow())
+	e.runMigrateTask(t)
+
+	w, _ := e.live(t)
+	require.Equal(t, wcipb.WCI_STATUS_MIGRATED, w.Status, "CHASM must not resume next to the workflow")
+	require.Len(t, e.history.updates, 1)
+	require.Equal(t, iface.UpdateActivateMigration, e.history.updates[0].GetInput().GetName())
 }
 
 func TestE2E_MigrateToWorkflowRetriesAmbiguousActivation(t *testing.T) {
