@@ -152,8 +152,12 @@ type ConcurrencyServiceBatchRequest struct {
 	ConfigUpdate *v1.ConcurrencyLimit `protobuf:"bytes,7,opt,name=config_update,json=configUpdate,proto3" json:"config_update,omitempty"`
 	// Version of config_update; only newer versions take effect.
 	ConfigUpdateVersion int64 `protobuf:"varint,8,opt,name=config_update_version,json=configUpdateVersion,proto3" json:"config_update_version,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Run id of the limiter execution, if known (from a previous response). Addressing the
+	// execution by run id avoids a current-run lookup on every call. If the run is gone or
+	// closed, the server falls back to the current run (or creates one, for reserves).
+	RunId         string `protobuf:"bytes,12,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConcurrencyServiceBatchRequest) Reset() {
@@ -242,6 +246,13 @@ func (x *ConcurrencyServiceBatchRequest) GetConfigUpdateVersion() int64 {
 	return 0
 }
 
+func (x *ConcurrencyServiceBatchRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 type ConcurrencyServiceBatchResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Generation of limiter state.
@@ -258,6 +269,8 @@ type ConcurrencyServiceBatchResponse struct {
 	// Note: we don't need a cancel_reservation_success, it's always considered successful.
 	// Corresponds 1:1 with ConcurrencyServiceBatchRequest.commit_slots.
 	CommitSuccess []bool `protobuf:"varint,4,rep,packed,name=commit_success,json=commitSuccess,proto3" json:"commit_success,omitempty"` // Note: we don't need a release_success, it's always considered successful.
+	// Run id of the limiter execution that processed this batch.
+	RunId         string `protobuf:"bytes,6,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -320,6 +333,13 @@ func (x *ConcurrencyServiceBatchResponse) GetCommitSuccess() []bool {
 	return nil
 }
 
+func (x *ConcurrencyServiceBatchResponse) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 type ConcurrencyServiceWaitRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Namespace that the limiter exists in.
@@ -338,8 +358,10 @@ type ConcurrencyServiceWaitRequest struct {
 	// How many queues are known to be waiting for this limiter. The server may take this into
 	// account when staging wakes. If this is missing, 1 is assumed.
 	RequestedWakeTokens int32 `protobuf:"varint,5,opt,name=requested_wake_tokens,json=requestedWakeTokens,proto3" json:"requested_wake_tokens,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// See ConcurrencyServiceBatchRequest.run_id.
+	RunId         string `protobuf:"bytes,8,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConcurrencyServiceWaitRequest) Reset() {
@@ -407,6 +429,13 @@ func (x *ConcurrencyServiceWaitRequest) GetRequestedWakeTokens() int32 {
 	return 0
 }
 
+func (x *ConcurrencyServiceWaitRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
 type ConcurrencyServiceWaitResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Generation of limiter state.
@@ -415,7 +444,9 @@ type ConcurrencyServiceWaitResponse struct {
 	// timed out without slots available. It may be less than requested_tokens if there aren't
 	// enough available. It may also be less than the number of slots available, if the limiter
 	// wants to divide available slots among multiple waiters.
-	WakeTokens    int32 `protobuf:"varint,2,opt,name=wake_tokens,json=wakeTokens,proto3" json:"wake_tokens,omitempty"`
+	WakeTokens int32 `protobuf:"varint,2,opt,name=wake_tokens,json=wakeTokens,proto3" json:"wake_tokens,omitempty"`
+	// Run id of the limiter execution, if the response came from one.
+	RunId         string `protobuf:"bytes,4,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -462,6 +493,13 @@ func (x *ConcurrencyServiceWaitResponse) GetWakeTokens() int32 {
 		return x.WakeTokens
 	}
 	return 0
+}
+
+func (x *ConcurrencyServiceWaitResponse) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
 }
 
 type ConcurrencyState_Slot struct {
@@ -548,7 +586,7 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"\x04Slot\x12\x17\n" +
 	"\aslot_id\x18\x01 \x01(\tR\x06slotId\x12\x1c\n" +
 	"\tcommitted\x18\x02 \x01(\bR\tcommitted\x124\n" +
-	"\aexpires\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aexpires\"\x82\x03\n" +
+	"\aexpires\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aexpires\"\x99\x03\n" +
 	"\x1eConcurrencyServiceBatchRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12#\n" +
@@ -557,14 +595,16 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"\fcommit_slots\x18\x05 \x03(\tR\vcommitSlots\x12#\n" +
 	"\rrelease_slots\x18\x06 \x03(\tR\freleaseSlots\x12P\n" +
 	"\rconfig_update\x18\a \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\fconfigUpdate\x122\n" +
-	"\x15config_update_version\x18\b \x01(\x03R\x13configUpdateVersion\"\xc3\x01\n" +
+	"\x15config_update_version\x18\b \x01(\x03R\x13configUpdateVersion\x12\x15\n" +
+	"\x06run_id\x18\f \x01(\tR\x05runId\"\xda\x01\n" +
 	"\x1fConcurrencyServiceBatchResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +
 	"generation\x120\n" +
 	"\x14available_slots_hint\x18\x02 \x01(\x05R\x12availableSlotsHint\x12'\n" +
 	"\x0freserve_success\x18\x03 \x03(\bR\x0ereserveSuccess\x12%\n" +
-	"\x0ecommit_success\x18\x04 \x03(\bR\rcommitSuccess\"\xcd\x01\n" +
+	"\x0ecommit_success\x18\x04 \x03(\bR\rcommitSuccess\x12\x15\n" +
+	"\x06run_id\x18\x06 \x01(\tR\x05runId\"\xe4\x01\n" +
 	"\x1dConcurrencyServiceWaitRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12\x1e\n" +
@@ -572,13 +612,15 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"generation\x18\x03 \x01(\x03R\n" +
 	"generation\x12#\n" +
 	"\rwake_priority\x18\x04 \x01(\x03R\fwakePriority\x122\n" +
-	"\x15requested_wake_tokens\x18\x05 \x01(\x05R\x13requestedWakeTokens\"a\n" +
+	"\x15requested_wake_tokens\x18\x05 \x01(\x05R\x13requestedWakeTokens\x12\x15\n" +
+	"\x06run_id\x18\b \x01(\tR\x05runId\"x\n" +
 	"\x1eConcurrencyServiceWaitResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +
 	"generation\x12\x1f\n" +
 	"\vwake_tokens\x18\x02 \x01(\x05R\n" +
-	"wakeTokens2\x89\x03\n" +
+	"wakeTokens\x12\x15\n" +
+	"\x06run_id\x18\x04 \x01(\tR\x05runId2\x89\x03\n" +
 	"\x12ConcurrencyService\x12\xb9\x01\n" +
 	"\x05Batch\x12N.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest\x1aO.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse\"\x0f\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\x05\x1a\x03key\x12\xb6\x01\n" +
 	"\x04Wait\x12M.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest\x1aN.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse\"\x0f\x8a\xb5\x18\x02\b\x02\xd2\xc3\x18\x05\x1a\x03keyB;Z9go.temporal.io/server/chasm/lib/flowcontrol/gen/fcpb;fcpbb\x06proto3"

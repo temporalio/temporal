@@ -66,6 +66,11 @@ message ConcurrencyServiceBatchRequest {
   temporal.api.taskqueue.v1.ConcurrencyLimit config_update = 7;
   // Version of config_update; only newer versions take effect.
   int64 config_update_version = 8;
+
+  // Run id of the limiter execution, if known (from a previous response). Addressing the
+  // execution by run id avoids a current-run lookup on every call. If the run is gone or
+  // closed, the server falls back to the current run (or creates one, for reserves).
+  string run_id = 12;
 }
 
 message ConcurrencyServiceBatchResponse {
@@ -86,6 +91,9 @@ message ConcurrencyServiceBatchResponse {
   // Corresponds 1:1 with ConcurrencyServiceBatchRequest.commit_slots.
   repeated bool commit_success = 4;
   // Note: we don't need a release_success, it's always considered successful.
+
+  // Run id of the limiter execution that processed this batch.
+  string run_id = 6;
 }
 
 message ConcurrencyServiceWaitRequest {
@@ -106,6 +114,9 @@ message ConcurrencyServiceWaitRequest {
   // How many queues are known to be waiting for this limiter. The server may take this into
   // account when staging wakes. If this is missing, 1 is assumed.
   int32 requested_wake_tokens = 5;
+
+  // See ConcurrencyServiceBatchRequest.run_id.
+  string run_id = 8;
 }
 
 message ConcurrencyServiceWaitResponse {
@@ -116,6 +127,9 @@ message ConcurrencyServiceWaitResponse {
   // enough available. It may also be less than the number of slots available, if the limiter
   // wants to divide available slots among multiple waiters.
   int32 wake_tokens = 2;
+
+  // Run id of the limiter execution, if the response came from one.
+  string run_id = 4;
 }
 
 service ConcurrencyService {

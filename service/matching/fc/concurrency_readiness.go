@@ -32,6 +32,9 @@ type concurrencyState struct {
 	// a token in check, we record the sequence number, so that in cancelCheck, we can avoid
 	// returning a token if tokens has been superseded since check.
 	tokensSeq int64
+	// runID is the run id of the limiter execution, learned from responses. We pass it on
+	// requests so the server can address the execution directly.
+	runID string
 	// invariant: {len(waiters) > 0} == {Wait goroutine is running} == {goroCancel != nil}
 	// (for now, until we add suspension)
 	goroCancel         context.CancelFunc
@@ -114,6 +117,7 @@ func (cs *concurrencyState) reserve(
 	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:         cs.namespaceID().String(),
 		Key:                 cs.limiterKey(),
+		RunId:               cs.getRunID(),
 		ReserveSlots:        []string{slotID},
 		ConfigUpdate:        configUpdate,
 		ConfigUpdateVersion: configUpdateVersion,
@@ -134,6 +138,7 @@ func (cs *concurrencyState) commit(ctx context.Context, slotID string) error {
 	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId: cs.namespaceID().String(),
 		Key:         cs.limiterKey(),
+		RunId:       cs.getRunID(),
 		CommitSlots: []string{slotID},
 	})
 	if err != nil {
@@ -161,27 +166,53 @@ func (cs *concurrencyState) cancelReserve(ctx context.Context, slotID string) {
 		_, _ = cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 			NamespaceId:            cs.namespaceID().String(),
 			Key:                    cs.limiterKey(),
+			RunId:                  cs.getRunID(),
 			CancelReservationSlots: []string{slotID},
 		})
 	}()
 }
 
+// getRunID returns the cached limiter run id, or "" if unknown.
+func (cs *concurrencyState) getRunID() string {
+	cs.rs.lock.Lock()
+	defer cs.rs.lock.Unlock()
+	return cs.runID
+}
+
+// noteRunIDLocked records the limiter run id from a response. If the run changed (the limiter
+// execution was recreated), generations of the old and new runs aren't comparable, so we
+// forget our generation and accept the new run's state.
+func (cs *concurrencyState) noteRunIDLocked(runID string) {
+	if runID == "" || runID == cs.runID {
+		return
+	}
+	if cs.runID != "" {
+		cs.generation = -1
+	}
+	cs.runID = runID
+}
+
 // reportConcurrencySlotsHint is the BatchingClient's HintHandler. Callers of Batch hold pins on
 // the limiter, so we don't need to create it if it's missing.
-func (r *Readiness) reportConcurrencySlotsHint(namespaceID, key string, gen int64, slots int32) {
+func (r *Readiness) reportConcurrencySlotsHint(namespaceID, key string, gen int64, slots int32, runID string) {
 	rs := r.getShard(namespace.ID(namespaceID))
 	rs.lock.Lock()
 	cs := rs.concurrencyLimiters[namespaceID+key]
 	rs.lock.Unlock()
 	if cs != nil {
-		cs.reportSlotsHint(gen, slots, notifyAsync)
+		cs.reportSlotsHintForRun(gen, slots, runID, notifyAsync)
 	}
 }
 
 // reportSlotsHint updates cached state from available slots reported by the concurrency
 // service, either directly or passed on by another partition.
 func (cs *concurrencyState) reportSlotsHint(gen int64, slots int32, mode notifyMode) {
+	cs.reportSlotsHintForRun(gen, slots, "", mode)
+}
+
+func (cs *concurrencyState) reportSlotsHintForRun(gen int64, slots int32, runID string, mode notifyMode) {
 	_ = cs.rs.update(cs, mode, func() error {
+		cs.noteRunIDLocked(runID)
 		if cs.updateTokensLocked(gen, slots) {
 			cs.slotsHintGeneration = gen
 			cs.slotsHint = slots
@@ -193,8 +224,9 @@ func (cs *concurrencyState) reportSlotsHint(gen int64, slots int32, mode notifyM
 
 // reportWaitResponse updates cached state from a Wait response. Wake tokens are a signal to
 // this node only, so they don't update the slots hint that we pass on to other partitions.
-func (cs *concurrencyState) reportWaitResponse(gen int64, wakeTokens int32, mode notifyMode) {
+func (cs *concurrencyState) reportWaitResponse(gen int64, wakeTokens int32, runID string, mode notifyMode) {
 	_ = cs.rs.update(cs, mode, func() error {
+		cs.noteRunIDLocked(runID)
 		cs.updateTokensLocked(gen, wakeTokens)
 		return nil
 	})
@@ -275,6 +307,7 @@ func (cs *concurrencyState) makeWaitRequest() *fcpb.ConcurrencyServiceWaitReques
 	return &fcpb.ConcurrencyServiceWaitRequest{
 		NamespaceId:         cs.namespaceID().String(),
 		Key:                 cs.limiterKey(),
+		RunId:               cs.runID,
 		Generation:          cs.generation,
 		WakePriority:        int64(cs.waiterWakePriority),
 		RequestedWakeTokens: int32(len(waiters)),
@@ -311,7 +344,7 @@ func (cs *concurrencyState) callWait(ctx context.Context) {
 		}
 		retrier.Reset()
 
-		cs.reportWaitResponse(res.Generation, res.WakeTokens, notifySync)
+		cs.reportWaitResponse(res.GetGeneration(), res.GetWakeTokens(), res.GetRunId(), notifySync)
 		// note: If we have satisfied all our waiters, then ctx
 		// will be canceled before we continue this loop.
 	}
