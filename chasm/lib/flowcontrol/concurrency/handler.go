@@ -38,6 +38,11 @@ type chasmReq struct {
 	getWakeLevel   func(wantTokens int32) (wakeUpTo int64, wakeAll bool)
 }
 
+// errStaleRun is returned (internally) when a limiter execution is closed. CHASM still lets us
+// update or poll a closed execution, but a closed limiter shouldn't be used, so we treat it as
+// missing and fall back to the current run or create a new one.
+var errStaleRun = serviceerror.NewNotFound("limiter run is closed")
+
 type batchRes struct {
 	res *fcpb.ConcurrencyServiceBatchResponse
 	err error
@@ -119,6 +124,9 @@ func initFn(_ chasm.MutableContext, creq chasmReq) (*Component, error) {
 }
 
 func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.ConcurrencyServiceBatchResponse, error) {
+	if !cctx.ExecutionInfo().CloseTime.IsZero() {
+		return nil, errStaleRun
+	}
 	now := cctx.Now(c)
 
 	// allocate new protos for responses
@@ -197,6 +205,7 @@ func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.C
 		ress[i].Generation = c.Generation
 		// TODO(fc): per-client hints instead of giving everyone the same one
 		ress[i].AvailableSlotsHint = availableSlots
+		ress[i].RunId = cctx.ExecutionKey().RunID
 	}
 
 	return ress, nil
@@ -214,20 +223,23 @@ func (h *Handler) applyBatch(
 		}
 	}()
 
-	needStart := false
+	runID := ""
+	hasReserve := false
 	canSpeculate := true
-
 	for _, it := range items {
-		// only Reserve needs UpdateWithStart, other calls can assume it exists
-		needStart = needStart || len(it.req.GetReserveSlots()) > 0
-
+		// Callers that know the run id pass it. They should all agree; if not, we use the
+		// first one and fall back to the current run if it's stale.
+		if runID == "" {
+			runID = it.req.GetRunId()
+		}
+		hasReserve = hasReserve || len(it.req.GetReserveSlots()) > 0
 		// Commit and Release must be durable, Reserve and cancel may be speculative
 		canSpeculate = canSpeculate && len(it.req.GetCommitSlots()) == 0 && len(it.req.GetReleaseSlots()) == 0
 	}
 
-	opts := make([]chasm.TransitionOption, 0, 2)
+	opts := make([]chasm.TransitionOption, 0, 3)
 	if canSpeculate {
-		opts = append(opts, chasm.WithSpeculative()) // note: not implemented yet
+		opts = append(opts, chasm.WithSpeculative())
 	}
 
 	creq := chasmReq{
@@ -246,36 +258,52 @@ func (h *Handler) applyBatch(
 	})
 	defer cancel()
 
-	if needStart {
-		opts = append(opts, chasm.WithBusinessIDPolicy(
-			chasm.BusinessIDReusePolicyAllowDuplicate,
-			chasm.BusinessIDConflictPolicyUseExisting,
-		))
-		updateRes, err := chasm.UpdateWithStartExecution(
-			batchCtx,
-			chasm.ExecutionKey{
-				NamespaceID: key.namespaceID,
-				BusinessID:  key.key,
-			},
-			initFn,
-			updateFn,
-			creq,
-			opts...,
+	executionKey := chasm.ExecutionKey{NamespaceID: key.namespaceID, BusinessID: key.key}
+
+	if runID != "" {
+		// We know the run id, so address that run directly: this avoids looking up the current
+		// run (a persistence read under the current-execution lock). UpdateWithStartExecution
+		// can't take a run id.
+		ref := executionKey
+		ref.RunID = runID
+		ress, _, err := chasm.UpdateComponent(batchCtx, chasm.NewComponentRef[*Component](ref), updateFn, creq, opts...)
+		if !common.IsNotFoundError(err) {
+			return makeBatchResults(len(items), ress, err)
+		}
+		// the run is gone or closed: fall back to the current run
+	}
+
+	if hasReserve {
+		// Update the current run, or start a new one if there is none or it's closed.
+		opts = append(opts,
+			chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyAllowDuplicate, chasm.BusinessIDConflictPolicyUseExisting),
 		)
+		updateRes, err := chasm.UpdateWithStartExecution(batchCtx, executionKey, initFn, updateFn, creq, opts...)
 		return makeBatchResults(len(items), updateRes.UpdateOutput, err)
 	}
 
-	ress, _, err := chasm.UpdateComponent(
-		batchCtx,
-		chasm.NewComponentRef[*Component](chasm.ExecutionKey{
-			NamespaceID: key.namespaceID,
-			BusinessID:  key.key,
-		}),
-		updateFn,
-		creq,
-		opts...,
-	)
+	// Only a reserve creates the limiter.
+	ress, _, err := chasm.UpdateComponent(batchCtx, chasm.NewComponentRef[*Component](executionKey), updateFn, creq, opts...)
+	if common.IsNotFoundError(err) {
+		// Batch never returns NotFound: callers can then treat any error as retryable. (For
+		// example, history's release task joins errors from several limiters, and NotFound
+		// anywhere in the joined error would make it drop the whole task.)
+		return makeBatchResults(len(items), missingLimiterResponses(items), nil)
+	}
 	return makeBatchResults(len(items), ress, err)
+}
+
+// missingLimiterResponses returns responses for a batch without reserves on a limiter that
+// doesn't exist: commits fail, and releases and cancels are no-ops. The empty run id tells
+// clients that the responses carry no limiter state.
+func missingLimiterResponses(items []batchReq) []*fcpb.ConcurrencyServiceBatchResponse {
+	ress := make([]*fcpb.ConcurrencyServiceBatchResponse, len(items))
+	for i, it := range items {
+		ress[i] = &fcpb.ConcurrencyServiceBatchResponse{
+			CommitSuccess: make([]bool, len(it.req.GetCommitSlots())),
+		}
+	}
+	return ress
 }
 
 func makeBatchResults(
@@ -334,27 +362,50 @@ func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequ
 	h.registerWaiter(k, req.WakePriority, req.RequestedWakeTokens)
 	defer h.unregisterWaiter(k, req.WakePriority, req.RequestedWakeTokens)
 
+	// knownRunID is the limiter run the caller (or a previous iteration) knows about. If the
+	// limiter execution was recreated, generations of the old and new runs aren't comparable,
+	// so we return the new run's generation and retry with it.
+	knownRunID := req.RunId
+
 	// loop to do internal retries with increased generation
 	for {
 		// CHASM requires that PollComponent be monotonic: if it returns true at some state,
 		// then it should return true at future states. Our predicate is "is state.wake_up_to
-		// >= req.start_time" (or state.wake_all means wake_up_to = forever in the future). But
+		// >= req.start_time" (or state.wake_all means wake_upto = forever in the future). But
 		// when we go from having slots to not having slots, we need to reset wake_up_to to
 		// some time in the past, so that everyone is blocked again. So we need to add a
 		// "generation" on top of the timestamps. Essentially, the state moves the pair
 		// <generation, wake_up_to> monotonically.
+		//
+		// If we know the run id, we address the execution directly, which avoids looking up
+		// the current run each time the predicate is checked.
 		res, _, err := chasm.PollComponent(
 			ctx,
 			chasm.NewComponentRef[*Component](chasm.ExecutionKey{
 				NamespaceID: req.NamespaceId,
 				BusinessID:  req.Key,
+				RunID:       req.RunId,
 			}),
 			func(c *Component, cctx chasm.Context, req *fcpb.ConcurrencyServiceWaitRequest) (*fcpb.ConcurrencyServiceWaitResponse, bool, error) {
+				if !cctx.ExecutionInfo().CloseTime.IsZero() {
+					// A closed current run is reported as NotFound, like a missing limiter: the
+					// caller then lets a task through to Reserve, which starts a new run.
+					return nil, false, errStaleRun
+				}
+				runID := cctx.ExecutionKey().RunID
+				if knownRunID != "" && runID != knownRunID {
+					// limiter was recreated: return its generation so we retry with it
+					return &fcpb.ConcurrencyServiceWaitResponse{Generation: c.Generation, RunId: runID}, true, nil
+				}
 				generation, tokens, ready := c.poll(cctx.Now(c), req.Generation, req.WakePriority, req.RequestedWakeTokens)
 				if !ready {
 					return nil, false, nil
 				}
-				return &fcpb.ConcurrencyServiceWaitResponse{Generation: generation, WakeTokens: tokens}, true, nil
+				return &fcpb.ConcurrencyServiceWaitResponse{
+					Generation: generation,
+					WakeTokens: tokens,
+					RunId:      runID,
+				}, true, nil
 			},
 			req,
 		)
@@ -363,13 +414,19 @@ func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequ
 			err = context.DeadlineExceeded
 		}
 		if err != nil {
-			if common.IsContextDeadlineExceededErr(err) {
+			if req.RunId != "" && common.IsNotFoundError(err) {
+				// run is gone or closed: try again with the current run
+				req.RunId = ""
+				continue
+			} else if common.IsContextDeadlineExceededErr(err) {
 				// timed out without becoming ready
-				return &fcpb.ConcurrencyServiceWaitResponse{Generation: req.Generation}, nil
+				return &fcpb.ConcurrencyServiceWaitResponse{Generation: req.Generation, RunId: knownRunID}, nil
 			}
 			return nil, err
-		} else if res.Generation != req.Generation {
-			// try again on server with new generation
+		} else if (knownRunID != "" && res.RunId != knownRunID) || res.Generation != req.Generation {
+			// try again on server with new run and/or generation
+			knownRunID = res.RunId
+			req.RunId = res.RunId
 			req.Generation = res.Generation
 			continue
 		}

@@ -142,7 +142,7 @@ func TestConcurrencyWaitNotFoundAllowsReserve(t *testing.T) {
 				return nil, serviceerror.NewNotFound("limiter not found")
 			},
 			batch: func(context.Context, *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-				return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, ReserveSuccess: []bool{true}}, nil
+				return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 7, ReserveSuccess: []bool{true}}, nil
 			},
 		}
 		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())

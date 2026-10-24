@@ -334,6 +334,7 @@ func concurrencyHint(gen int64, slots int32) *taskqueuespb.LimiterHint {
 		Key:                testConKey,
 		Generation:         gen,
 		AvailableSlotsHint: slots,
+		RunId:              "run-1",
 	}
 }
 
@@ -351,9 +352,9 @@ func newHintTestReadiness(t *testing.T, client fcpb.ConcurrencyServiceClient) *R
 func TestHints_FromReserveAndCommit(t *testing.T) {
 	r := newHintTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
 		if len(req.ReserveSlots) > 0 {
-			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
+			return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
 		}
-		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}
+		return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 7, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}
 	}))
 
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
@@ -369,7 +370,7 @@ func TestHints_FromReserveAndCommit(t *testing.T) {
 
 func TestHints_FromBlockedReserve(t *testing.T) {
 	r := newHintTestReadiness(t, newHintTestClient(func(*fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
-		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{false}}
+		return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{false}}
 	}))
 
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
@@ -385,7 +386,7 @@ func TestHints_SharedByBatchedCallers(t *testing.T) {
 	var calls atomic.Int32
 	client := newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
 		calls.Add(1)
-		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{true, false}}
+		return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 4, AvailableSlotsHint: 0, ReserveSuccess: []bool{true, false}}
 	})
 	cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
 	cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
@@ -418,9 +419,9 @@ func TestHints_SharedByBatchedCallers(t *testing.T) {
 func TestHints_OnlyForForwardedTasks(t *testing.T) {
 	r := newHintTestReadiness(t, newHintTestClient(func(req *fcpb.ConcurrencyServiceBatchRequest) *fcpb.ConcurrencyServiceBatchResponse {
 		if len(req.ReserveSlots) > 0 {
-			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
+			return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 7, AvailableSlotsHint: 3, ReserveSuccess: []bool{true}}
 		}
-		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}
+		return &fcpb.ConcurrencyServiceBatchResponse{RunId: "run-1", Generation: 7, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}
 	}))
 
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
@@ -470,6 +471,46 @@ func TestApplyHints_PassedOnByMiddleHop(t *testing.T) {
 	tx.Rollback(context.Background())
 
 	require.Equal(t, []*taskqueuespb.LimiterHint{concurrencyHint(2, 0)}, tx.Hints())
+}
+
+func TestApplyHints_OtherRunIgnored(t *testing.T) {
+	r, _ := newTestReadiness(t, nil)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	// The limiter was recreated: the new run's generation is lower than the old one's.
+	lim.reportSlotsHint(5, 0, "run-0", notifySync)
+	lim.reportSlotsHint(0, 2, "run-1", notifySync)
+	require.Equal(t, int32(2), getTokens(r))
+
+	// Another partition still has the old run's state, or doesn't say which run it's from.
+	oldRunHint := concurrencyHint(5, 0)
+	oldRunHint.RunId = "run-0"
+	noRunHint := concurrencyHint(5, 0)
+	noRunHint.RunId = ""
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), &testCallback{})
+	require.NoError(t, tx.SkipCheck())
+	tx.ApplyHints([]*taskqueuespb.LimiterHint{oldRunHint, noRunHint})
+	require.Equal(t, int32(2), getTokens(r))
+	tx.Close()
+
+	// so later state from the new run is still accepted
+	lim.reportSlotsHint(1, 1, "run-1", notifySync)
+	require.Equal(t, int32(1), getTokens(r))
+}
+
+func TestHints_DroppedWhenRunChanges(t *testing.T) {
+	r, _ := newTestReadiness(t, nil)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	lim.reportSlotsHint(5, 1, "run-0", notifySync)
+	require.Equal(t, "run-0", lim.getSlotsHint().GetRunId())
+
+	// A Wait response tells us the limiter was recreated, but has no slots hint to pass on.
+	lim.reportWaitResponse(0, 1, "run-1", notifySync)
+	require.Nil(t, lim.getSlotsHint())
+
+	lim.reportSlotsHint(0, 2, "run-1", notifySync)
+	require.Equal(t, concurrencyHint(0, 2), lim.getSlotsHint())
 }
 
 func TestApplyHints_StaleGenerationIgnored(t *testing.T) {

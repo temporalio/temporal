@@ -8,8 +8,11 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
@@ -48,6 +51,7 @@ func newTestMutableContext(now time.Time) *chasm.MockMutableContext {
 
 type testHandlerContext struct {
 	ctx        context.Context
+	engine     *chasmtest.Engine
 	handler    *Handler
 	key        batchKey
 	timeSource *clock.EventTimeSource
@@ -63,6 +67,7 @@ func newTestHandlerContext(t *testing.T) *testHandlerContext {
 	engine := chasmtest.NewEngine(t, registry, chasmtest.WithTimeSource(timeSource))
 	return &testHandlerContext{
 		ctx:        chasm.NewEngineContext(context.Background(), engine),
+		engine:     engine,
 		handler:    NewHandler(log.NewTestLogger(), dynamicconfig.NewNoopCollection()),
 		key:        batchKey{namespaceID: "namespace", key: "limiter"},
 		timeSource: timeSource,
@@ -172,12 +177,12 @@ func TestHandlerBatchSeparatesNamespacesAndLimiterKeys(t *testing.T) {
 		}
 		h := newBatchTestHandler(t, len(keys))
 		calls := make(chan chasm.ExecutionKey, len(keys))
-		notFound := serviceerror.NewNotFound("limiter not found")
+		updateErr := serviceerror.NewUnavailable("update failed")
 		engine := chasm.NewMockEngine(gomock.NewController(t))
 		engine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, ref chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
 				calls <- ref.ExecutionKey
-				return nil, notFound
+				return nil, updateErr
 			},
 		).AnyTimes()
 		ctx := chasm.NewEngineContext(t.Context(), engine)
@@ -193,7 +198,7 @@ func TestHandlerBatchSeparatesNamespacesAndLimiterKeys(t *testing.T) {
 
 		for _, result := range results {
 			res := await.Rcv(t, result)
-			require.ErrorIs(t, res.err, notFound)
+			require.ErrorIs(t, res.err, updateErr)
 			require.Nil(t, res.res)
 		}
 		require.Len(t, calls, len(keys))
@@ -255,13 +260,13 @@ func TestHandlerBatchCanceledFirstCaller(t *testing.T) {
 			deadline time.Time
 		}
 		calls := make(chan updateCall, 1)
-		notFound := serviceerror.NewNotFound("limiter not found")
+		updateErr := serviceerror.NewUnavailable("update failed")
 		engine := chasm.NewMockEngine(gomock.NewController(t))
 		engine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, _ chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
 				deadline, _ := ctx.Deadline()
 				calls <- updateCall{err: ctx.Err(), deadline: deadline}
-				return nil, notFound
+				return nil, updateErr
 			},
 		)
 		engineCtx := chasm.NewEngineContext(t.Context(), engine)
@@ -284,7 +289,7 @@ func TestHandlerBatchCanceledFirstCaller(t *testing.T) {
 
 		// The batch runs with the latest deadline and is not canceled by the first caller.
 		require.Equal(t, updateCall{deadline: lateDeadline}, await.Rcv(t, calls))
-		require.ErrorIs(t, await.Rcv(t, second).err, notFound)
+		require.ErrorIs(t, await.Rcv(t, second).err, updateErr)
 	})
 }
 
@@ -493,6 +498,117 @@ func TestHandlerApplyBatchSlotLifecycle(t *testing.T) {
 	require.Equal(t, int64(3), ress[0].res.Generation)
 }
 
+func TestHandlerApplyBatchByRunID(t *testing.T) {
+	tc := newTestHandlerContext(t)
+	// The test engine doesn't generate run ids, so start with an explicit one.
+	const runID = "test-run"
+	_, err := chasm.StartExecution(
+		tc.ctx,
+		chasm.ExecutionKey{NamespaceID: tc.key.namespaceID, BusinessID: tc.key.key, RunID: runID},
+		initFn,
+		chasmReq{items: []batchReq{{ctx: tc.ctx, req: &fcpb.ConcurrencyServiceBatchRequest{
+			ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 3},
+			ConfigUpdateVersion: 1,
+		}}}},
+	)
+	require.NoError(t, err)
+
+	// without a run id, the response tells us the run id
+	ress := tc.apply(&fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"first"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, runID, ress[0].res.RunId)
+
+	// addressed by run id
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{RunId: runID, ReserveSlots: []string{"second"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, []bool{true}, ress[0].res.ReserveSuccess)
+	require.Equal(t, runID, ress[0].res.RunId)
+
+	// unknown run id: reserve falls back to the current run
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{RunId: "unknown-run", ReserveSlots: []string{"third"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, []bool{true}, ress[0].res.ReserveSuccess)
+	require.Equal(t, runID, ress[0].res.RunId)
+
+	// unknown run id: commit (no start) also falls back to the current run
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{RunId: "unknown-run", CommitSlots: []string{"first"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, []bool{true}, ress[0].res.CommitSuccess)
+	require.Equal(t, runID, ress[0].res.RunId)
+
+	// release frees a slot, then Wait works by run id or with a stale one
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{RunId: runID, ReleaseSlots: []string{"first"}})
+	require.NoError(t, ress[0].err)
+	for _, reqRunID := range []string{runID, "unknown-run"} {
+		waitRes, err := tc.handler.Wait(tc.ctx, &fcpb.ConcurrencyServiceWaitRequest{
+			NamespaceId: tc.key.namespaceID,
+			Key:         tc.key.key,
+			Generation:  ress[0].res.Generation,
+			RunId:       reqRunID,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int32(1), waitRes.WakeTokens)
+		require.Equal(t, runID, waitRes.RunId)
+	}
+}
+
+func TestHandlerApplyBatchClosedRun(t *testing.T) {
+	tc := newTestHandlerContext(t)
+	// The test engine doesn't generate run ids, so start with an explicit one.
+	const closedRunID = "closed-run"
+	closedKey := chasm.ExecutionKey{NamespaceID: tc.key.namespaceID, BusinessID: tc.key.key, RunID: closedRunID}
+	_, err := chasm.StartExecution(tc.ctx, closedKey, initFn, chasmReq{items: []batchReq{{ctx: tc.ctx, req: &fcpb.ConcurrencyServiceBatchRequest{
+		ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 1},
+		ConfigUpdateVersion: 1,
+	}}}})
+	require.NoError(t, err)
+	ress := tc.apply(&fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"old"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, []bool{true}, ress[0].res.ReserveSuccess)
+
+	// Close the run. Limiters don't close themselves, but they can be terminated.
+	backend, err := tc.engine.BackendForRef(chasm.NewComponentRef[*Component](closedKey))
+	require.NoError(t, err)
+	backend.HandleGetExecutionState = func() *persistencespb.WorkflowExecutionState {
+		return &persistencespb.WorkflowExecutionState{
+			State:  enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+			Status: enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED,
+		}
+	}
+	backend.HandleGetExecutionInfo = func() *persistencespb.WorkflowExecutionInfo {
+		return &persistencespb.WorkflowExecutionInfo{CloseTime: timestamppb.New(tc.timeSource.Now())}
+	}
+
+	// Without a reserve, a closed run is treated as missing, by run id or as the current run.
+	for _, runID := range []string{closedRunID, ""} {
+		ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{RunId: runID, CommitSlots: []string{"old"}, ReleaseSlots: []string{"old"}})
+		require.NoError(t, ress[0].err)
+		require.Equal(t, []bool{false}, ress[0].res.CommitSuccess)
+		require.Empty(t, ress[0].res.RunId)
+	}
+
+	// Wait reports a closed run as NotFound, by run id or as the current run, rather than
+	// polling it until timeout.
+	for _, runID := range []string{closedRunID, ""} {
+		_, err = tc.handler.Wait(tc.ctx, &fcpb.ConcurrencyServiceWaitRequest{
+			NamespaceId: tc.key.namespaceID,
+			Key:         tc.key.key,
+			Generation:  ress[0].res.GetGeneration(),
+			RunId:       runID,
+		})
+		require.ErrorAs(t, err, new(*serviceerror.NotFound))
+	}
+
+	// A reserve starts a new run, which doesn't have the closed run's slots.
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{RunId: closedRunID, ReserveSlots: []string{"new"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, []bool{true}, ress[0].res.ReserveSuccess)
+	require.NotEqual(t, closedRunID, ress[0].res.RunId)
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{CommitSlots: []string{"new", "old"}})
+	require.NoError(t, ress[0].err)
+	require.Equal(t, []bool{true, false}, ress[0].res.CommitSuccess)
+}
+
 func TestHandlerApplyBatchCommitAfterReservationExpiry(t *testing.T) {
 	tc := newTestHandlerContext(t)
 
@@ -539,18 +655,24 @@ func TestHandlerApplyBatchUsesReserveTimeoutConfig(t *testing.T) {
 	require.Equal(t, []bool{false}, ress[0].res.CommitSuccess)
 }
 
-func TestHandlerApplyBatchWithoutReserveRequiresExistingComponent(t *testing.T) {
+func TestHandlerApplyBatchWithoutReserveOnMissingLimiterIsNoop(t *testing.T) {
 	tc := newTestHandlerContext(t)
 
-	ress := tc.apply(
-		&fcpb.ConcurrencyServiceBatchRequest{CommitSlots: []string{"missing"}},
-		&fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{"missing"}},
-	)
-	require.Len(t, ress, 2)
-	require.ErrorAs(t, ress[0].err, new(*serviceerror.NotFound))
-	require.ErrorIs(t, ress[1].err, ress[0].err)
-	require.Nil(t, ress[0].res)
-	require.Nil(t, ress[1].res)
+	for _, runID := range []string{"", "unknown-run"} {
+		ress := tc.apply(
+			&fcpb.ConcurrencyServiceBatchRequest{RunId: runID, CommitSlots: []string{"missing", "missing2"}},
+			&fcpb.ConcurrencyServiceBatchRequest{RunId: runID, ReleaseSlots: []string{"missing"}},
+			&fcpb.ConcurrencyServiceBatchRequest{RunId: runID, CancelReservationSlots: []string{"missing"}},
+		)
+		require.Len(t, ress, 3)
+		for _, res := range ress {
+			require.NoError(t, res.err)
+			require.Empty(t, res.res.GetRunId(), "no limiter state")
+		}
+		require.Equal(t, []bool{false, false}, ress[0].res.GetCommitSuccess())
+		require.Empty(t, ress[1].res.GetCommitSuccess())
+		require.Empty(t, ress[2].res.GetCommitSuccess())
+	}
 }
 
 func TestInitFn(t *testing.T) {
