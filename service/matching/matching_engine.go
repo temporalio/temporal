@@ -36,6 +36,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	"go.temporal.io/server/client/matching"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
@@ -4237,6 +4238,18 @@ func (e *matchingEngineImpl) createPollActivityTaskQueueResponse(
 		componentRef,
 		activityAttemptStamp,
 	)
+	// Same refs that were passed to history in RecordActivityTaskStarted, so frontend can release
+	// them when the worker responds.
+	if refs := task.fcTx.LimiterRefs(); len(refs) > 0 {
+		mode := e.config.PreRelease(task.namespace.String()).Mode
+		if mode == concurrency.PreReleaseModeAsync || mode == concurrency.PreReleaseModeSync {
+			for _, ref := range refs {
+				if taskqueue.NeedsRelease(ref) {
+					taskToken.Limiters = append(taskToken.Limiters, ref)
+				}
+			}
+		}
+	}
 	serializedToken, _ := e.tokenSerializer.Serialize(taskToken)
 
 	// This is here to ensure that this field is never nil as expected by the TS SDK.
