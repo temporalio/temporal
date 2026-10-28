@@ -117,6 +117,24 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 	s.AwaitTruef(onCHASM, 30*time.Second, 200*time.Millisecond, "WCI created on CHASM")
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_UNSPECIFIED, workflowStatus(), "no workflow-backed WCI")
 
+	// The running-only list query (tdbg worker-controller list), scoped to this version through its search attribute.
+	listedRunning := func() bool {
+		resp, err := env.GetTestCluster().AdminClient().ListWorkerControllerInstances(ctx, &adminservice.ListWorkerControllerInstancesRequest{
+			Namespace: ns,
+			Query:     wci.RunningListQuery + " AND WorkerDeploymentVersion = '" + deploymentName + ":" + buildID + "'",
+		})
+		s.NoError(err)
+		if len(resp.GetInstances()) != 1 {
+			return false
+		}
+		got := resp.GetInstances()[0]
+		s.Equal(instanceID, got.GetInstanceId())
+		s.Equal("Running", got.GetStatus())
+		s.Equal(deploymentName, got.GetDeploymentName())
+		return true
+	}
+	s.AwaitTruef(listedRunning, testcore.WaitForESToSettle, 200*time.Millisecond, "listed as running")
+
 	// Register the task queue against the version, then drop the poller so a backlog can form.
 	w := worker.New(sdk, taskQueue, worker.Options{DeploymentOptions: worker.DeploymentOptions{
 		UseVersioning:             true,
@@ -170,6 +188,7 @@ func (s *WCIChasmMigrationSuite) TestRoundTripUnderLoad() {
 	s.NoError(migrate(adminservice.MigrateWorkerControllerInstanceRequest_TARGET_UNSPECIFIED))
 	s.AwaitTruef(func() bool { return workflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING }, 30*time.Second, 200*time.Millisecond, "workflow started")
 	s.AwaitTruef(func() bool { return !onCHASM() }, 30*time.Second, 200*time.Millisecond, "CHASM closed after the hand-off")
+	s.AwaitTruef(func() bool { return !listedRunning() }, testcore.WaitForESToSettle, 200*time.Millisecond, "migrated CHASM run no longer listed")
 	_, err = chasmClient.RecordTaskAdd(ctx, &wcipb.RecordTaskAddRequest{
 		NamespaceId: env.NamespaceID().String(), InstanceId: instanceID,
 		Event: &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
