@@ -3,6 +3,7 @@ package wci
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -50,6 +51,8 @@ type fakeCompute struct {
 	remote []string
 	// onValidate runs inside ValidateSpec, i.e. while an update holds no lock.
 	onValidate func()
+	// Group IDs the last ValidateSpec saw.
+	validated []string
 }
 
 func (f *fakeCompute) Supports(namespaceName, providerType string) bool {
@@ -64,7 +67,10 @@ func (f *fakeCompute) record(call string) error {
 	return f.callErr
 }
 
-func (f *fakeCompute) ValidateSpec(context.Context, compute.RequestContext, *iface.WorkerControllerInstanceSpec) error {
+func (f *fakeCompute) ValidateSpec(_ context.Context, _ compute.RequestContext, spec *iface.WorkerControllerInstanceSpec) error {
+	f.mu.Lock()
+	f.validated = slices.Sorted(maps.Keys(spec.ScalingGroupSpecs))
+	f.mu.Unlock()
 	if f.onValidate != nil {
 		f.onValidate()
 	}
@@ -259,6 +265,48 @@ func TestE2E_UnsupportedProviderStaysWorkflow(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	_, err := e.update(groupUpsert("aws-lambda"))
 	require.ErrorIs(t, err, ErrProviderNotSupportedOnCHASM)
+}
+
+func TestE2E_RegionScopedSpecsStayWorkflows(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	regional := groupUpsert("test-invoke")
+	regional["g"].Spec.RegionIds = []string{"us-east-1"}
+
+	_, err := e.update(regional)
+	require.ErrorIs(t, err, ErrRegionsNotSupportedOnCHASM)
+	require.Empty(t, e.compute.calls, "rejected before any provider call")
+	require.ErrorIs(t, e.prepareSpecs(testToken, time.Minute, map[string]*wcipb.ScalingGroupSpec{"g": regional["g"].GetSpec()}), ErrRegionsNotSupportedOnCHASM, "the handover is declined")
+
+	var notFound *serviceerror.NotFound
+	_, err = e.describe()
+	require.ErrorAs(t, err, &notFound, "nothing was created")
+}
+
+func TestE2E_CreateFromMigrationStateValidatesSpec(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	specs := groupUpsertSpecs("test-invoke")
+	specs["h"] = specs["g"]
+	var invalid *serviceerror.InvalidArgument
+	require.ErrorAs(t, e.prepareSpecs(testToken, time.Minute, specs), &invalid, "two groups claim the same task type")
+}
+
+func TestE2E_UpdateValidatesOnlyChangedCompute(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	require.Equal(t, []string{"g"}, e.compute.validated)
+
+	added := map[string]*wcipb.ScalingGroupSpecUpdate{"h": {Spec: &wcipb.ScalingGroupSpec{
+		TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		Compute:   &wcipb.ComputeProviderSpec{ProviderType: "test-invoke"},
+	}}}
+	_, err = e.update(added)
+	require.NoError(t, err)
+	require.Equal(t, []string{"h"}, e.compute.validated, "g's compute is unchanged")
+
+	_, err = e.handler.ValidateWorkerControllerInstanceSpec(e.ctx, &wcipb.ValidateWorkerControllerInstanceSpecRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
+	require.NoError(t, err)
+	require.Equal(t, []string{"g", "h"}, e.compute.validated, "a request without changes validates every group")
 }
 
 func TestE2E_RemoteProviderRunsOnCHASM(t *testing.T) {
@@ -555,11 +603,15 @@ func TestCheckConflictToken(t *testing.T) {
 const testToken = "run-1"
 
 func (e *e2e) prepare(token string, expireIn time.Duration) error {
+	return e.prepareSpecs(token, expireIn, groupUpsertSpecs("test-invoke"))
+}
+
+func (e *e2e) prepareSpecs(token string, expireIn time.Duration, specs map[string]*wcipb.ScalingGroupSpec) error {
 	_, err := e.handler.CreateFromMigrationState(e.ctx, &wcipb.CreateFromMigrationStateRequest{
 		NamespaceId: testNamespaceID, InstanceId: testInstanceID,
 		State: &wcipb.WorkerControllerInstanceState{
 			DeploymentName: "dep", BuildId: "build",
-			ScalingGroupSpecs: groupUpsertSpecs("test-invoke"),
+			ScalingGroupSpecs: specs,
 		},
 		ScalingGroups:   map[string]*wcipb.ScalingGroupState{"g": NewScalingGroup("g").ScalingGroupState},
 		PendingTaskAdds: []*wcipb.TaskAddEvent{{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}},
