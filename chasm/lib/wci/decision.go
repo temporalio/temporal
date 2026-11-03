@@ -177,6 +177,7 @@ func (w *WorkerControllerInstance) ProcessMetricsPoll(
 			}
 		}
 	}
+	w.InFlightPollTime = nil
 	w.armPollTimer(ctx, ctx.Now(w).Add(nextPoll))
 	return nil
 }
@@ -280,6 +281,16 @@ func withoutDeferred(ctx chasm.Context, actions []scalingalgorithm.ScalingAction
 func (w *WorkerControllerInstance) armPollTimer(ctx chasm.MutableContext, at time.Time) {
 	w.NextPollTime = timestamppb.New(at)
 	ctx.AddTask(w, chasm.TaskAttributes{ScheduledTime: at}, &wcipb.MetricsPollTimerTask{PollTime: common.CloneProto(w.NextPollTime)})
+}
+
+// healPollTimer re-arms an overdue poll: a standby discards a pure timer it can't run, and a failover doesn't re-queue it.
+func (w *WorkerControllerInstance) healPollTimer(ctx chasm.MutableContext) {
+	if w.Status != wcipb.WCI_STATUS_RUNNING || w.NextPollTime == nil {
+		return
+	}
+	if now := ctx.Now(w); now.Sub(w.NextPollTime.AsTime()) > maxPollInterval {
+		w.armPollTimer(ctx, now)
+	}
 }
 
 func (w *WorkerControllerInstance) armValidationTimer(ctx chasm.MutableContext, at time.Time) {

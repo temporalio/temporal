@@ -94,9 +94,14 @@ func (f *fakeCompute) UpdateWorkerSetSize(_ context.Context, _ compute.RequestCo
 type fakeFrontend struct {
 	workflowservice.WorkflowServiceClient
 	resp *workflowservice.DescribeWorkerDeploymentVersionResponse
+	// onDescribe runs while the fetch is outside the lock, before its write-back.
+	onDescribe func()
 }
 
 func (f *fakeFrontend) DescribeWorkerDeploymentVersion(context.Context, *workflowservice.DescribeWorkerDeploymentVersionRequest, ...grpc.CallOption) (*workflowservice.DescribeWorkerDeploymentVersionResponse, error) {
+	if f.onDescribe != nil {
+		f.onDescribe()
+	}
 	if f.resp == nil {
 		return &workflowservice.DescribeWorkerDeploymentVersionResponse{}, nil
 	}
@@ -428,15 +433,73 @@ func TestE2E_FetchSnapshotRunsPoll(t *testing.T) {
 		},
 	}
 
-	w, _ := e.live(t)
-	before := w.NextPollTime.AsTime()
-	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.FetchSnapshotTask](e.lib.FetchSnapshotTaskHandler), chasm.TaskAttributes{}, &wcipb.FetchSnapshotTask{PollTime: w.NextPollTime})
-	require.NoError(t, err)
-	require.False(t, dropped)
+	require.False(t, e.fetchSnapshot(t, e.firePollTimer(t)))
 
 	require.EqualValues(t, 5, fake.seen.Workflow.LastBacklogCount)
+	w, _ := e.live(t)
+	require.Equal(t, e.clock.Now().Add(next), w.NextPollTime.AsTime(), "the poll re-armed the timer")
+}
+
+func (e *e2e) firePollTimer(t *testing.T) *timestamppb.Timestamp {
+	t.Helper()
+	w, _ := e.live(t)
+	pollTime := w.NextPollTime
+	// The queue fires a timer at or after its scheduled time.
+	e.clock.Update(pollTime.AsTime())
+	dropped, err := chasmtest.ExecutePureTask(e.ctx, e.engine, w, chasm.PureTaskHandler[*WorkerControllerInstance, *wcipb.MetricsPollTimerTask](&MetricsPollTimerTaskHandler{}), chasm.TaskAttributes{ScheduledTime: pollTime.AsTime()}, &wcipb.MetricsPollTimerTask{PollTime: pollTime})
+	require.NoError(t, err, "the poll timer invalidates itself")
+	require.False(t, dropped)
+	return pollTime
+}
+
+func (e *e2e) fetchSnapshot(t *testing.T, pollTime *timestamppb.Timestamp) bool {
+	t.Helper()
+	w, _ := e.live(t)
+	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.FetchSnapshotTask](e.lib.FetchSnapshotTaskHandler), chasm.TaskAttributes{}, &wcipb.FetchSnapshotTask{PollTime: pollTime})
+	require.NoError(t, err)
+	return dropped
+}
+
+func TestE2E_PollTimerArmsFallbackUntilFetchWritesBack(t *testing.T) {
+	next := 2 * minPollInterval
+	e := newE2E(t, fakeAlgo{nextPoll: &next})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+
+	pollTime := e.firePollTimer(t)
+	w, _ := e.live(t)
+	require.Equal(t, pollTime.AsTime(), w.InFlightPollTime.AsTime())
+	require.Equal(t, e.clock.Now().Add(maxPollInterval), w.NextPollTime.AsTime(), "a fallback poll covers a lost fetch")
+
+	require.False(t, e.fetchSnapshot(t, pollTime))
 	w, _ = e.live(t)
-	require.NotEqual(t, before, w.NextPollTime.AsTime(), "the poll re-armed the timer")
+	require.Nil(t, w.InFlightPollTime)
+	require.Equal(t, e.clock.Now().Add(next), w.NextPollTime.AsTime(), "the fetch re-arms at the algorithm's interval")
+}
+
+func TestE2E_SupersededFetchDoesNotApply(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+
+	t.Run("at_validation", func(t *testing.T) {
+		first := e.firePollTimer(t)
+		second := e.firePollTimer(t)
+		require.True(t, e.fetchSnapshot(t, first), "the fallback's poll replaced it")
+		require.False(t, e.fetchSnapshot(t, second))
+	})
+	t.Run("at_write_back", func(t *testing.T) {
+		first := e.firePollTimer(t)
+		var second *timestamppb.Timestamp
+		e.frontend.onDescribe = func() {
+			e.frontend.onDescribe = nil
+			second = e.firePollTimer(t)
+		}
+		require.False(t, e.fetchSnapshot(t, first))
+		w, _ := e.live(t)
+		require.Equal(t, second.AsTime(), w.InFlightPollTime.AsTime(), "the stale write-back left the newer poll in flight")
+		require.Equal(t, e.clock.Now().Add(maxPollInterval), w.NextPollTime.AsTime())
+	})
 }
 
 func TestE2E_DescribeReturnsTaskQueueObservations(t *testing.T) {
@@ -448,9 +511,7 @@ func TestE2E_DescribeReturnsTaskQueueObservations(t *testing.T) {
 			{Name: "orders", Type: enumspb.TASK_QUEUE_TYPE_WORKFLOW, Stats: &taskqueuepb.TaskQueueStats{ApproximateBacklogCount: 5}},
 		},
 	}
-	w, _ := e.live(t)
-	_, err = chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.FetchSnapshotTask](e.lib.FetchSnapshotTaskHandler), chasm.TaskAttributes{}, &wcipb.FetchSnapshotTask{PollTime: w.NextPollTime})
-	require.NoError(t, err)
+	require.False(t, e.fetchSnapshot(t, e.firePollTimer(t)))
 	require.NoError(t, e.recordTaskAdd())
 
 	resp, err := e.describe()
@@ -577,6 +638,36 @@ func TestE2E_ConflictTokenRotates(t *testing.T) {
 	require.ErrorIs(t, err, errConflictTokenMismatch)
 }
 
+// A poll overdue past the margin (its timer discarded on a standby before failover) is re-armed by the next task-add or update.
+func TestE2E_OverduePollReArmed(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(*e2e) error
+	}{
+		{name: "task_add", call: func(e *e2e) error { return e.recordTaskAdd() }},
+		{name: "update", call: func(e *e2e) error { _, err := e.update(groupUpsert("test-invoke")); return err }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newE2E(t, fakeAlgo{})
+			_, err := e.update(groupUpsert("test-invoke"))
+			require.NoError(t, err)
+			w, _ := e.live(t)
+			nextPoll := w.NextPollTime.AsTime()
+
+			e.clock.Update(nextPoll.Add(maxPollInterval))
+			require.NoError(t, tc.call(e))
+			w, _ = e.live(t)
+			require.Equal(t, nextPoll, w.NextPollTime.AsTime(), "within the margin the timer may just be late")
+
+			e.clock.Advance(time.Second)
+			require.NoError(t, tc.call(e))
+			w, _ = e.live(t)
+			require.Equal(t, e.clock.Now(), w.NextPollTime.AsTime())
+		})
+	}
+}
+
 // Spec changes stamp LastUpdateTime (state and memo); other transactions don't.
 func TestE2E_LastUpdateTime(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
@@ -688,7 +779,7 @@ func TestE2E_ActivateCommitsAndReplaysOnce(t *testing.T) {
 	require.Equal(t, 2, fake.taskAddCalls, "queued task-adds replay in the activating transaction")
 	w, _ := e.live(t)
 	require.Equal(t, wcipb.WCI_STATUS_RUNNING, w.Status)
-	require.NotNil(t, w.NextPollTime, "the cadence starts at activation")
+	require.Equal(t, e.clock.Now(), w.NextPollTime.AsTime(), "polls at once to catch task-adds lost while frozen")
 
 	require.NoError(t, e.activate(testToken, 2), "a retried activation is a no-op")
 	require.Equal(t, 2, fake.taskAddCalls)
@@ -785,8 +876,6 @@ func TestE2E_MigrateToWorkflow(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	_, err := e.update(groupUpsert("test-invoke"))
 	require.NoError(t, err)
-	w, _ := e.live(t)
-	nextPoll := w.NextPollTime.AsTime()
 
 	require.NoError(t, e.migrateToWorkflow())
 	require.NoError(t, e.migrateToWorkflow(), "repeating while migrating is a no-op")
@@ -804,14 +893,14 @@ func TestE2E_MigrateToWorkflow(t *testing.T) {
 	require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(start.GetInput(), &args))
 	require.Equal(t, "dep", args.DeploymentName)
 	require.Contains(t, args.State.Spec.ScalingGroupSpecs, "g")
-	require.Equal(t, nextPoll, args.State.NextPollTime.AsTime(), "the poll cadence carries over")
+	require.Equal(t, e.clock.Now(), args.State.NextPollTime.AsTime(), "the workflow polls at once after activation")
 
 	require.NotNil(t, args.PendingMigration, "the workflow starts pending")
 	require.Equal(t, args.PendingMigration.Token, start.GetRequestId(), "the token de-duplicates a retried start")
 	require.Len(t, e.history.updates, 1)
 	require.Equal(t, iface.UpdateActivateMigration, e.history.updates[0].GetInput().GetName())
 
-	w, _ = e.live(t)
+	w, _ := e.live(t)
 	require.Equal(t, wcipb.WCI_STATUS_MIGRATED, w.Status)
 	require.ErrorIs(t, e.recordTaskAdd(), ErrClosed, "the router falls back to the workflow")
 	_, err = e.describe()
@@ -843,6 +932,7 @@ func TestE2E_MigrateToWorkflowAborts(t *testing.T) {
 			w, _ := e.live(t)
 			require.Equal(t, wcipb.WCI_STATUS_RUNNING, w.Status, "CHASM keeps the WCI")
 			require.Empty(t, w.MigrationToken)
+			require.Equal(t, e.clock.Now(), w.NextPollTime.AsTime(), "polls at once to catch task-adds rejected while migrating")
 			require.NoError(t, e.recordTaskAdd(), "scaling resumes")
 		})
 	}
