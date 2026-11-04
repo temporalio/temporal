@@ -1,12 +1,12 @@
 package wci
 
 import (
-	"strings"
 	"context"
 	"errors"
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +18,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	wciconfig "go.temporal.io/auto-scaled-workers/wci/client"
 	"go.temporal.io/auto-scaled-workers/wci/compute"
 	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
@@ -25,7 +26,6 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
-	historytasks "go.temporal.io/server/service/history/tasks"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -33,6 +33,7 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/sdk"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -162,7 +163,14 @@ type e2e struct {
 
 func newE2E(t *testing.T, script fakeAlgo) *e2e {
 	t.Helper()
+	return newE2EInRegion(t, script, "")
+}
+
+// newE2EInRegion wires the handlers with the history's host region.
+func newE2EInRegion(t *testing.T, script fakeAlgo, region string) *e2e {
+	t.Helper()
 	*fake = script
+	staticConfig := &wciconfig.StaticConfig{RegionID: region}
 
 	registry := namespace.NewMockRegistry(gomock.NewController(t))
 	registry.EXPECT().GetNamespaceName(gomock.Any()).Return(namespace.Name("ns"), nil).AnyTimes()
@@ -174,16 +182,17 @@ func newE2E(t *testing.T, script fakeAlgo) *e2e {
 		FrontendClient:    frontend,
 		NamespaceRegistry: registry,
 		Logger:            log.NewNoopLogger(),
+		StaticConfig:      staticConfig,
 	})
 	metricsHandler := metricstest.NewCaptureHandler()
-	snapshotOpts := SnapshotTaskHandlerOptions{FrontendClient: frontend, Logger: log.NewNoopLogger(), MetricsHandler: metricsHandler}
+	snapshotOpts := SnapshotTaskHandlerOptions{FrontendClient: frontend, Logger: log.NewNoopLogger(), MetricsHandler: metricsHandler, StaticConfig: staticConfig}
 	history := &fakeHistory{}
-	computeOpts := ComputeTaskHandlerOptions{ComputeClient: computeClient, HistoryClient: history, Logger: log.NewNoopLogger()}
+	computeOpts := ComputeTaskHandlerOptions{ComputeClient: computeClient, HistoryClient: history, Logger: log.NewNoopLogger(), StaticConfig: staticConfig}
 	lib := NewLibrary(h,
 		NewFetchSnapshotTaskHandler(snapshotOpts), NewDeferredDecisionTaskHandler(snapshotOpts),
 		NewResizeTaskHandler(computeOpts), NewInvokeTaskHandler(computeOpts),
 		NewValidateSpecTaskHandler(computeOpts), NewSignalVersionWorkflowTaskHandler(computeOpts),
-		NewMigrateToWorkflowTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history, DynamicConfig: dynamicconfig.NewNoopCollection(), MetricsHandler: metricsHandler}),
+		NewMigrateToWorkflowTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history, DynamicConfig: dynamicconfig.NewNoopCollection(), MetricsHandler: metricsHandler, StaticConfig: staticConfig}),
 		NewForwardTaskAddsTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history}))
 
 	chasmRegistry := chasm.NewRegistry(log.NewTestLogger())
@@ -281,7 +290,8 @@ func TestE2E_UnsupportedProviderStaysWorkflow(t *testing.T) {
 	require.ErrorIs(t, err, ErrProviderNotSupportedOnCHASM)
 }
 
-func TestE2E_RegionScopedSpecsStayWorkflows(t *testing.T) {
+// Without a host region, region IDs could never match here, so the WCI stays a workflow.
+func TestE2E_RegionScopedSpecsStayWorkflowsWithoutHostRegion(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	regional := groupUpsert("test-invoke")
 	regional["g"].Spec.RegionIds = []string{"us-east-1"}
@@ -294,6 +304,46 @@ func TestE2E_RegionScopedSpecsStayWorkflows(t *testing.T) {
 	var notFound *serviceerror.NotFound
 	_, err = e.describe()
 	require.ErrorAs(t, err, &notFound, "nothing was created")
+}
+
+func regionalUpserts(east, west string) map[string]*wcipb.ScalingGroupSpecUpdate {
+	out := map[string]*wcipb.ScalingGroupSpecUpdate{}
+	for id, region := range map[string]string{"east": east, "west": west} {
+		out[id] = &wcipb.ScalingGroupSpecUpdate{Spec: &wcipb.ScalingGroupSpec{
+			TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+			RegionIds: []string{region},
+			Compute:   &wcipb.ComputeProviderSpec{ProviderType: "test-invoke"},
+		}}
+	}
+	return out
+}
+
+func TestE2E_RegionScopedSpecsOnCHASM(t *testing.T) {
+	const east, west = "aws-us-east-1", "aws-us-west-2"
+	t.Run("create", func(t *testing.T) {
+		e := newE2EInRegion(t, fakeAlgo{}, east)
+		_, err := e.update(regionalUpserts(east, west))
+		require.NoError(t, err)
+		resp, err := e.describe()
+		require.NoError(t, err)
+		require.Equal(t, []string{east}, resp.GetScalingGroupSpecs()["east"].GetRegionIds())
+
+		fake.actions = []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeUpdateWorkerSetSize, Count: count(3)}}
+		require.NoError(t, e.recordTaskAdd())
+		require.Equal(t, []string{"test-invoke/" + east}, e.destinations(t, "resize"), "only the host region's group scales")
+	})
+	t.Run("migrate", func(t *testing.T) {
+		e := newE2EInRegion(t, fakeAlgo{}, east)
+		specs := map[string]*wcipb.ScalingGroupSpec{}
+		for id, u := range regionalUpserts(east, west) {
+			specs[id] = u.GetSpec()
+		}
+		require.NoError(t, e.prepareSpecs(testToken, time.Minute, specs))
+		require.NoError(t, e.activate(testToken, 0))
+		resp, err := e.describe()
+		require.NoError(t, err)
+		require.Equal(t, []string{west}, resp.GetScalingGroupSpecs()["west"].GetRegionIds(), "region IDs survive the handover")
+	})
 }
 
 func TestE2E_CreateFromMigrationStateValidatesSpec(t *testing.T) {
@@ -378,6 +428,145 @@ func TestE2E_TaskAddThenResizeEndToEnd(t *testing.T) {
 	require.Equal(t, wcipb.SCALING_GROUP_STATUS_IDLE, g.Status)
 	require.EqualValues(t, 4, g.AppliedSize)
 	require.Equal(t, []int32{4}, e.compute.sizes)
+}
+
+// A regional group's retried invokes and resizes keep their region's breaker key.
+func TestE2E_RegionalDestinationsSurviveRetries(t *testing.T) {
+	const east = "aws-us-east-1"
+	want := "test-invoke/" + east
+	transient := compute.NewProviderError(compute.FailureUnavailable, errors.New("down"))
+	setup := func(t *testing.T, action scalingalgorithm.ScalingAction) (*e2e, *ScalingGroup) {
+		e := newE2EInRegion(t, fakeAlgo{}, east)
+		_, err := e.update(groupUpsert("test-invoke"))
+		require.NoError(t, err)
+		// The handler rejects regional specs until 8d.2f; scope the group directly.
+		_, _, err = chasm.UpdateComponent(e.ctx, refFor(testNamespaceID, testInstanceID), func(w *WorkerControllerInstance, _ chasm.MutableContext, _ any) (struct{}, error) {
+			w.ScalingGroupSpecs["g"].RegionIds = []string{east}
+			return struct{}{}, nil
+		}, nil)
+		require.NoError(t, err)
+		fake.actions = []scalingalgorithm.ScalingAction{action}
+		require.NoError(t, e.recordTaskAdd())
+		e.compute.callErr = transient
+		_, g := e.live(t)
+		return e, g
+	}
+
+	t.Run("invoke", func(t *testing.T) {
+		e, g := setup(t, scalingalgorithm.ScalingAction{Action: scalingalgorithm.ActionTypeInvokeWorker})
+		_, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.InvokeTask](e.lib.InvokeTaskHandler), chasm.TaskAttributes{}, &wcipb.InvokeTask{RequestId: g.InflightInvokeId, Attempt: g.InflightInvokeAttempt})
+		require.NoError(t, err)
+		require.Equal(t, []string{want, want}, e.destinations(t, "invoke"), "first attempt and its retry")
+	})
+	t.Run("resize_after_backoff", func(t *testing.T) {
+		e, g := setup(t, scalingalgorithm.ScalingAction{Action: scalingalgorithm.ActionTypeUpdateWorkerSetSize, Count: count(4)})
+		_, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ResizeTask](e.lib.ResizeTaskHandler), chasm.TaskAttributes{}, &wcipb.ResizeTask{Attempt: g.Attempt})
+		require.NoError(t, err)
+		_, g = e.live(t)
+		require.Equal(t, wcipb.SCALING_GROUP_STATUS_BACKING_OFF, g.Status)
+		_, err = chasmtest.ExecutePureTask(e.ctx, e.engine, g, chasm.PureTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](&ScalingGroupBackoffTaskHandler{}), chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}, &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt})
+		require.NoError(t, err)
+		require.Equal(t, []string{want, want}, e.destinations(t, "resize"), "first attempt and the one after backoff")
+	})
+}
+
+// A resize for a group that serves nothing in the host region gets the workflow's two attempts, e.g. one
+// carried over a failover whose old region is down; a group serving here keeps retrying.
+func TestE2E_ResizeOutsideHostRegionGivesUp(t *testing.T) {
+	const east, west = "aws-us-east-1", "aws-us-west-2"
+	for _, tc := range []struct {
+		name     string
+		failover bool
+		want     wcipb.ScalingGroupStatus
+	}{
+		{name: "carried_over", failover: true, want: wcipb.SCALING_GROUP_STATUS_IDLE},
+		{name: "serves_here", want: wcipb.SCALING_GROUP_STATUS_BACKING_OFF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newE2EInRegion(t, fakeAlgo{}, east)
+			_, err := e.update(groupUpsert("test-invoke"))
+			require.NoError(t, err)
+			_, _, err = chasm.UpdateComponent(e.ctx, refFor(testNamespaceID, testInstanceID), func(w *WorkerControllerInstance, _ chasm.MutableContext, _ any) (struct{}, error) {
+				w.ScalingGroupSpecs["g"].RegionIds = []string{east}
+				return struct{}{}, nil
+			}, nil)
+			require.NoError(t, err)
+			fake.actions = []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeUpdateWorkerSetSize, Count: count(4)}}
+			require.NoError(t, e.recordTaskAdd())
+			if tc.failover {
+				e.moveTo(west)
+			}
+			e.compute.callErr = compute.NewProviderError(compute.FailureUnavailable, errors.New("down"))
+
+			runResize := func() {
+				_, g := e.live(t)
+				_, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ResizeTask](e.lib.ResizeTaskHandler), chasm.TaskAttributes{}, &wcipb.ResizeTask{Attempt: g.Attempt})
+				require.NoError(t, err)
+			}
+			runResize()
+			_, g := e.live(t)
+			require.Equal(t, wcipb.SCALING_GROUP_STATUS_BACKING_OFF, g.Status, "the first failure backs off either way")
+			_, err = chasmtest.ExecutePureTask(e.ctx, e.engine, g, chasm.PureTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](&ScalingGroupBackoffTaskHandler{}), chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}, &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt})
+			require.NoError(t, err)
+			runResize()
+
+			w, g := e.live(t)
+			require.Equal(t, tc.want, g.Status)
+			require.NotEqual(t, wcipb.VALIDATION_RESULT_FAILED, w.GetValidationStatus().GetResult(), "a region that may be down isn't the customer's error")
+			require.Len(t, e.compute.sizes, 2)
+		})
+	}
+}
+
+// After a failover the first poll hands scaling to the new region's group, and the old region's group is
+// scaled down and starts fresh, as the workflow's PullStats does; failing back mirrors it.
+func TestE2E_FailoverSwapsTheActiveRegionsGroup(t *testing.T) {
+	const east, west = "aws-us-east-1", "aws-us-west-2"
+	e := newE2EInRegion(t, fakeAlgo{}, east)
+	_, err := e.update(map[string]*wcipb.ScalingGroupSpecUpdate{
+		"east": {Spec: &wcipb.ScalingGroupSpec{TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}, Compute: &wcipb.ComputeProviderSpec{ProviderType: "test-invoke"}}},
+		"west": {Spec: &wcipb.ScalingGroupSpec{TaskTypes: []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_ACTIVITY}, Compute: &wcipb.ComputeProviderSpec{ProviderType: "test-invoke"}}},
+	})
+	require.NoError(t, err)
+	// The handler rejects regional specs until 8d.2f; scope both groups to WORKFLOW in their own region directly.
+	_, _, err = chasm.UpdateComponent(e.ctx, refFor(testNamespaceID, testInstanceID), func(w *WorkerControllerInstance, _ chasm.MutableContext, _ any) (struct{}, error) {
+		for id, region := range map[string]string{"east": east, "west": west} {
+			w.ScalingGroupSpecs[id].RegionIds = []string{region}
+			w.ScalingGroupSpecs[id].TaskTypes = []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW}
+		}
+		return struct{}{}, nil
+	}, nil)
+	require.NoError(t, err)
+	fake.status = iface.ScalingAlgorithmStatus{"active": true}
+	fake.inactive = &scalingalgorithm.MetricsPollResponse{Actions: []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeUpdateWorkerSetSize, Count: count(0)}}}
+
+	groups := func() map[string]*ScalingGroup {
+		out := map[string]*ScalingGroup{}
+		for _, id := range []string{"east", "west"} {
+			g, err := chasm.ReadComponent(e.ctx, refFor(testNamespaceID, testInstanceID), func(w *WorkerControllerInstance, cctx chasm.Context, _ any) (*ScalingGroup, error) {
+				g, _ := w.ScalingGroups[id].TryGet(cctx)
+				return g, nil
+			}, nil)
+			require.NoError(t, err)
+			out[id] = g
+		}
+		return out
+	}
+	poll := func(active, inactive string) {
+		t.Helper()
+		require.False(t, e.fetchSnapshot(t, e.firePollTimer(t)))
+		g := groups()
+		require.NotNil(t, g[active].AlgorithmStatus, "%s scales here", active)
+		require.Nil(t, g[inactive].AlgorithmStatus, "%s starts fresh", inactive)
+		require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, g[inactive].Status, "%s is scaled down", inactive)
+		require.EqualValues(t, 0, g[inactive].DesiredSize)
+	}
+
+	poll("east", "west")
+	e.moveTo(west)
+	poll("west", "east")
+	e.moveTo(east)
+	poll("east", "west")
 }
 
 func TestE2E_EmitsWorkflowMetricsTaggedCHASM(t *testing.T) {
@@ -509,6 +698,70 @@ func TestE2E_SupersededFetchDoesNotApply(t *testing.T) {
 		require.Equal(t, second.AsTime(), w.InFlightPollTime.AsTime(), "the stale write-back left the newer poll in flight")
 		require.Equal(t, e.clock.Now().Add(maxPollInterval), w.NextPollTime.AsTime())
 	})
+}
+
+// moveTo points every handler at a new host region, as after a failover.
+func (e *e2e) moveTo(region string) {
+	at := func() string { return region }
+	e.handler.hostRegion = at
+	e.lib.FetchSnapshotTaskHandler.hostRegion = at
+	e.lib.DeferredDecisionTaskHandler.hostRegion = at
+	e.lib.MigrateToWorkflowTaskHandler.hostRegion = at
+	e.lib.ResizeTaskHandler.hostRegion = at
+}
+
+func TestE2E_RecordsHostRegion(t *testing.T) {
+	const east, west = "aws-us-east-1", "aws-us-west-2"
+	tests := []struct {
+		name string
+		call func(*testing.T, *e2e)
+	}{
+		{name: "update", call: func(t *testing.T, e *e2e) {
+			_, err := e.update(groupUpsert("test-invoke"))
+			require.NoError(t, err)
+		}},
+		{name: "task_add", call: func(t *testing.T, e *e2e) { require.NoError(t, e.recordTaskAdd()) }},
+		{name: "poll", call: func(t *testing.T, e *e2e) { require.False(t, e.fetchSnapshot(t, e.firePollTimer(t))) }},
+		{name: "deferred_decision", call: func(t *testing.T, e *e2e) {
+			w, _ := e.live(t)
+			task := &wcipb.DeferredDecisionTask{ScalingGroupId: "g", TaskAdd: &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}}
+			dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.DeferredDecisionTask](e.lib.DeferredDecisionTaskHandler), chasm.TaskAttributes{}, task)
+			require.NoError(t, err)
+			require.False(t, dropped)
+		}},
+		{name: "move_back_aborted", call: func(t *testing.T, e *e2e) {
+			require.NoError(t, e.migrateToWorkflow())
+			e.history.rejectActivation = &failurepb.Failure{Message: "token mismatch"}
+			e.runMigrateTask(t)
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newE2EInRegion(t, fakeAlgo{}, east)
+			_, err := e.update(groupUpsert("test-invoke"))
+			require.NoError(t, err)
+			w, _ := e.live(t)
+			require.Equal(t, east, w.HostRegion, "recorded at create")
+
+			e.moveTo(west)
+			tc.call(t, e)
+			w, _ = e.live(t)
+			require.Equal(t, west, w.HostRegion)
+		})
+	}
+}
+
+func TestE2E_ActivationRecordsHostRegion(t *testing.T) {
+	e := newE2EInRegion(t, fakeAlgo{}, "aws-us-west-2")
+	require.NoError(t, e.prepare(testToken, time.Minute))
+	require.NoError(t, e.activate(testToken, 0))
+	w, _ := e.live(t)
+	require.Equal(t, "aws-us-west-2", w.HostRegion)
+
+	e.moveTo("aws-us-east-1")
+	require.NoError(t, e.activateSeq(testToken, 1, 1), "a forward after activation")
+	w, _ = e.live(t)
+	require.Equal(t, "aws-us-east-1", w.HostRegion)
 }
 
 func TestE2E_DescribeReturnsTaskQueueObservations(t *testing.T) {
@@ -988,6 +1241,24 @@ func (e *e2e) scheduled(t *testing.T, name string) int {
 		}
 	}
 	return n
+}
+
+// destinations lists the outbound destinations of the named task type generated so far, in order.
+func (e *e2e) destinations(t *testing.T, name string) []string {
+	t.Helper()
+	byCategory, err := e.engine.Tasks(refFor(testNamespaceID, testInstanceID))
+	require.NoError(t, err)
+	var out []string
+	for _, list := range byCategory {
+		for _, task := range list {
+			if ct, ok := task.(*historytasks.ChasmTask); ok {
+				if fqn, ok := e.registry.TaskFqnByID(ct.Info.GetTypeId()); ok && strings.HasSuffix(fqn, "."+name) {
+					out = append(out, ct.Destination)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (e *e2e) runForwardTask(t *testing.T) bool {

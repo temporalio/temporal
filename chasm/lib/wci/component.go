@@ -9,10 +9,12 @@ import (
 	"github.com/google/uuid"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	"go.temporal.io/api/serviceerror"
+	wciconfig "go.temporal.io/auto-scaled-workers/wci/client"
 	wcimetrics "go.temporal.io/auto-scaled-workers/wci/metrics"
 	"go.temporal.io/auto-scaled-workers/wci/workflow/iface"
 	"go.temporal.io/server/chasm"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/worker_versioning"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -229,6 +231,25 @@ func (w *WorkerControllerInstance) CheckMutable() error {
 		return errPendingInvisible
 	default:
 		return ErrClosed
+	}
+}
+
+// hostRegionFn is the region this history serves: the StaticConfig's when supplied, else HostRegion.
+func hostRegionFn(sc *wciconfig.StaticConfig, dc *dynamicconfig.Collection) dynamicconfig.StringPropertyFn {
+	if sc != nil {
+		region := sc.RegionID
+		return func() string { return region }
+	}
+	if dc == nil {
+		return func() string { return "" }
+	}
+	return HostRegion.Get(dc)
+}
+
+// recordHostRegion notes the region of the history running this transaction.
+func (w *WorkerControllerInstance) recordHostRegion(region string) {
+	if w.HostRegion != region {
+		w.HostRegion = region
 	}
 }
 
