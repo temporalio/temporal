@@ -1,6 +1,7 @@
 package wci
 
 import (
+	"strings"
 	"context"
 	"errors"
 	"maps"
@@ -24,6 +25,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	wcipb "go.temporal.io/server/chasm/lib/wci/gen/wcipb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -117,10 +119,15 @@ type fakeHistory struct {
 	rejectActivation *failurepb.Failure
 	updateErr        error
 	updates          []*updatepb.Request
+	// onUpdate runs while the migrate task waits on the update, outside the lock.
+	onUpdate func()
 }
 
 func (f *fakeHistory) UpdateWorkflowExecution(_ context.Context, req *historyservice.UpdateWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.UpdateWorkflowExecutionResponse, error) {
 	f.updates = append(f.updates, req.GetRequest().GetRequest())
+	if f.onUpdate != nil {
+		f.onUpdate()
+	}
 	if f.updateErr != nil {
 		return nil, f.updateErr
 	}
@@ -150,6 +157,7 @@ type e2e struct {
 	history  *fakeHistory
 	metrics  *metricstest.CaptureHandler
 	clock    *clock.EventTimeSource
+	registry *chasm.Registry
 }
 
 func newE2E(t *testing.T, script fakeAlgo) *e2e {
@@ -175,7 +183,8 @@ func newE2E(t *testing.T, script fakeAlgo) *e2e {
 		NewFetchSnapshotTaskHandler(snapshotOpts), NewDeferredDecisionTaskHandler(snapshotOpts),
 		NewResizeTaskHandler(computeOpts), NewInvokeTaskHandler(computeOpts),
 		NewValidateSpecTaskHandler(computeOpts), NewSignalVersionWorkflowTaskHandler(computeOpts),
-		NewMigrateToWorkflowTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history, DynamicConfig: dynamicconfig.NewNoopCollection(), MetricsHandler: metricsHandler}))
+		NewMigrateToWorkflowTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history, DynamicConfig: dynamicconfig.NewNoopCollection(), MetricsHandler: metricsHandler}),
+		NewForwardTaskAddsTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history}))
 
 	chasmRegistry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, chasmRegistry.Register(&chasm.CoreLibrary{}))
@@ -183,7 +192,7 @@ func newE2E(t *testing.T, script fakeAlgo) *e2e {
 	ts := clock.NewEventTimeSource()
 	ts.Update(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 	engine := chasmtest.NewEngine(t, chasmRegistry, chasmtest.WithMetricsHandler(metricsHandler), chasmtest.WithTimeSource(ts))
-	return &e2e{ctx: chasm.NewEngineContext(context.Background(), engine), engine: engine, handler: h, compute: computeClient, frontend: frontend, lib: lib, history: history, metrics: metricsHandler, clock: ts}
+	return &e2e{ctx: chasm.NewEngineContext(context.Background(), engine), engine: engine, handler: h, compute: computeClient, frontend: frontend, lib: lib, history: history, metrics: metricsHandler, clock: ts, registry: chasmRegistry}
 }
 
 func groupUpsert(provider string) map[string]*wcipb.ScalingGroupSpecUpdate {
@@ -738,12 +747,18 @@ func (e *e2e) prepareSpecs(token string, expireIn time.Duration, specs map[strin
 }
 
 func (e *e2e) activate(token string, taskAdds int) error {
+	return e.activateSeq(token, 0, taskAdds)
+}
+
+// activateSeq sends taskAdds queued task-adds numbered from first; 0 leaves them unnumbered.
+func (e *e2e) activateSeq(token string, first int64, taskAdds int) error {
 	events := make([]*wcipb.TaskAddEvent, taskAdds)
 	for i := range events {
 		events[i] = &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}
 	}
 	_, err := e.handler.ActivateMigration(e.ctx, &wcipb.ActivateMigrationRequest{
 		NamespaceId: testNamespaceID, InstanceId: testInstanceID, MigrationToken: token, PendingTaskAdds: events,
+		FirstTaskAddSeq: first,
 	})
 	return err
 }
@@ -786,6 +801,41 @@ func TestE2E_ActivateCommitsAndReplaysOnce(t *testing.T) {
 	require.ErrorIs(t, e.abort(testToken), ErrMigrationNotPending, "an activated target cannot be aborted")
 }
 
+func TestE2E_ActivationAppliesEachTaskAddOnce(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	require.NoError(t, e.prepare(testToken, time.Minute))
+
+	require.NoError(t, e.activateSeq(testToken, 1, 2))
+	require.Equal(t, 2, fake.taskAddCalls)
+	require.NoError(t, e.activateSeq(testToken, 1, 3), "a retry carries the grown queue")
+	require.Equal(t, 3, fake.taskAddCalls, "only the new entry applies")
+	require.NoError(t, e.activateSeq(testToken, 1, 3))
+	require.Equal(t, 3, fake.taskAddCalls, "a repeated retry applies nothing")
+	require.NoError(t, e.activateSeq(testToken, 3, 2), "a forward after activation")
+	require.Equal(t, 4, fake.taskAddCalls)
+
+	w, _ := e.live(t)
+	require.EqualValues(t, 4, w.AppliedTaskAddSeq)
+}
+
+// The workflow's forward can land after CHASM started migrating back; its new entries join the queue for the workflow.
+func TestE2E_ForwardWhileMigratingBackIsQueued(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	require.NoError(t, e.prepare(testToken, time.Minute))
+	require.NoError(t, e.activateSeq(testToken, 1, 1))
+	require.NoError(t, e.migrateToWorkflow())
+
+	require.NoError(t, e.activateSeq(testToken, 1, 3))
+	require.NoError(t, e.activateSeq(testToken, 1, 3), "a repeated forward queues nothing more")
+	require.Equal(t, 1, fake.taskAddCalls, "nothing applies on CHASM while it hands over")
+	w, _ := e.live(t)
+	require.Len(t, w.MigrationTaskAdds, 2)
+	require.EqualValues(t, 3, w.AppliedTaskAddSeq)
+
+	e.runMigrateTask(t)
+	require.Len(t, migrationTokenRequest(t, e.history.updates[0]).TaskAdds, 2, "sent to the workflow with the activation")
+}
+
 func TestE2E_AbortAndExpiryCloseThePendingTarget(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	require.NoError(t, e.prepare(testToken, time.Minute))
@@ -810,6 +860,8 @@ func TestE2E_RetriedActivationAfterTargetMovesOn(t *testing.T) {
 		name   string
 		moveOn func(*testing.T, *e2e)
 		status wcipb.WciStatus
+		// Task-adds applied on CHASM after the numbered retry; the first activation applied 1.
+		applied int
 	}{
 		{name: "deleted", status: wcipb.WCI_STATUS_DELETED, moveOn: func(t *testing.T, e *e2e) {
 			_, err := e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
@@ -832,7 +884,13 @@ func TestE2E_RetriedActivationAfterTargetMovesOn(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, e.prepare("run-0", time.Minute))
 		}},
-		{name: "deleted_then_recreated", status: wcipb.WCI_STATUS_RUNNING, moveOn: func(t *testing.T, e *e2e) {
+		{name: "migration_back_aborted", status: wcipb.WCI_STATUS_RUNNING, applied: 2, moveOn: func(t *testing.T, e *e2e) {
+			require.NoError(t, e.migrateToWorkflow())
+			e.history.rejectActivation = &failurepb.Failure{Message: "token mismatch"}
+			e.runMigrateTask(t)
+		}},
+		// The applied mark is carried with the token, so only the new entry applies.
+		{name: "deleted_then_recreated", status: wcipb.WCI_STATUS_RUNNING, applied: 2, moveOn: func(t *testing.T, e *e2e) {
 			_, err := e.handler.DeleteWorkerControllerInstance(e.ctx, &wcipb.DeleteWorkerControllerInstanceRequest{NamespaceId: testNamespaceID, InstanceId: testInstanceID})
 			require.NoError(t, err)
 			_, err = e.update(groupUpsert("test-invoke"))
@@ -843,13 +901,14 @@ func TestE2E_RetriedActivationAfterTargetMovesOn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newE2E(t, fakeAlgo{})
 			require.NoError(t, e.prepare(testToken, time.Minute))
-			require.NoError(t, e.activate(testToken, 1))
+			require.NoError(t, e.activateSeq(testToken, 1, 1))
 			tc.moveOn(t, e)
 			w, _ := e.live(t)
 			require.Equal(t, tc.status, w.Status)
 
 			require.NoError(t, e.activate(testToken, 1))
-			require.Equal(t, 1, fake.taskAddCalls, "the retry replays nothing")
+			require.NoError(t, e.activateSeq(testToken, 1, 2))
+			require.Equal(t, max(1, tc.applied), fake.taskAddCalls, "a running instance takes only the new entry; one that moved on takes none")
 			require.ErrorIs(t, e.activate("run-2", 0), ErrMigrationNotPending)
 		})
 	}
@@ -879,8 +938,6 @@ func TestE2E_MigrateToWorkflow(t *testing.T) {
 
 	require.NoError(t, e.migrateToWorkflow())
 	require.NoError(t, e.migrateToWorkflow(), "repeating while migrating is a no-op")
-	require.ErrorIs(t, e.recordTaskAdd(), ErrMigrationPending, "mutations wait for the hand-off")
-
 	e.runMigrateTask(t)
 
 	require.Len(t, e.history.starts, 1)
@@ -902,9 +959,108 @@ func TestE2E_MigrateToWorkflow(t *testing.T) {
 
 	w, _ := e.live(t)
 	require.Equal(t, wcipb.WCI_STATUS_MIGRATED, w.Status)
+	require.Zero(t, e.scheduled(t, "forwardTaskAdds"), "nothing queued after the activation's read")
 	require.ErrorIs(t, e.recordTaskAdd(), ErrClosed, "the router falls back to the workflow")
 	_, err = e.describe()
 	require.ErrorIs(t, err, ErrClosed)
+}
+
+func migrationTokenRequest(t *testing.T, u *updatepb.Request) *iface.MigrationTokenRequest {
+	t.Helper()
+	var req iface.MigrationTokenRequest
+	require.NoError(t, sdk.PreferProtoDataConverter.FromPayloads(u.GetInput().GetArgs(), &req))
+	return &req
+}
+
+// scheduled counts the physical side-effect tasks of the named type generated so far.
+func (e *e2e) scheduled(t *testing.T, name string) int {
+	t.Helper()
+	byCategory, err := e.engine.Tasks(refFor(testNamespaceID, testInstanceID))
+	require.NoError(t, err)
+	n := 0
+	for _, list := range byCategory {
+		for _, task := range list {
+			if ct, ok := task.(*historytasks.ChasmTask); ok {
+				if fqn, ok := e.registry.TaskFqnByID(ct.Info.GetTypeId()); ok && strings.HasSuffix(fqn, "."+name) {
+					n++
+				}
+			}
+		}
+	}
+	return n
+}
+
+func (e *e2e) runForwardTask(t *testing.T) bool {
+	t.Helper()
+	w, _ := e.live(t)
+	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.ForwardTaskAddsTask](e.lib.ForwardTaskAddsTaskHandler), chasm.TaskAttributes{}, &wcipb.ForwardTaskAddsTask{})
+	require.NoError(t, err)
+	return dropped
+}
+
+// Task-adds reaching CHASM while it migrates are queued, sent with the activation, and the tail after it forwarded.
+func TestE2E_MigrateToWorkflowQueuesTaskAdds(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	require.NoError(t, e.migrateToWorkflow())
+	frozen, _ := e.live(t)
+	token := frozen.MigrationToken
+	require.NoError(t, e.recordTaskAdd(), "queued, not rejected")
+	require.NoError(t, e.recordTaskAdd())
+	e.history.onUpdate = func() {
+		e.history.onUpdate = nil
+		require.NoError(t, e.recordTaskAdd(), "arrives while the activation is in flight")
+	}
+
+	e.runMigrateTask(t)
+	require.Zero(t, fake.taskAddCalls, "the workflow applies them, not CHASM")
+	require.Len(t, e.history.updates, 1)
+	activate := e.history.updates[0]
+	require.Equal(t, iface.UpdateActivateMigration+":"+token+":2", activate.GetMeta().GetUpdateId())
+	req := migrationTokenRequest(t, activate)
+	require.Len(t, req.TaskAdds, 2)
+	require.EqualValues(t, 1, req.FirstTaskAddSeq)
+
+	w, _ := e.live(t)
+	require.Equal(t, wcipb.WCI_STATUS_MIGRATED, w.Status)
+	require.ErrorIs(t, e.recordTaskAdd(), ErrClosed, "once closed, task-adds fall through to the workflow")
+	require.Equal(t, 1, e.scheduled(t, "forwardTaskAdds"), "the tail queued during activation is forwarded")
+
+	require.False(t, e.runForwardTask(t))
+	require.Len(t, e.history.updates, 2)
+	forward := migrationTokenRequest(t, e.history.updates[1])
+	require.Len(t, forward.TaskAdds, 3, "the whole queue; the workflow skips what it has")
+	require.EqualValues(t, 1, forward.FirstTaskAddSeq)
+	require.Equal(t, iface.UpdateActivateMigration+":"+token+":3", e.history.updates[1].GetMeta().GetUpdateId())
+}
+
+func TestE2E_MigrateToWorkflowSendsQueueWithActivation(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	require.NoError(t, e.migrateToWorkflow())
+	require.NoError(t, e.recordTaskAdd())
+
+	e.runMigrateTask(t)
+	require.Len(t, migrationTokenRequest(t, e.history.updates[0]).TaskAdds, 1)
+	require.Zero(t, e.scheduled(t, "forwardTaskAdds"), "the activation carried the whole queue")
+}
+
+func TestE2E_MigrateToWorkflowAbortReplaysQueuedTaskAdds(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	require.NoError(t, e.migrateToWorkflow())
+	require.NoError(t, e.recordTaskAdd())
+	require.NoError(t, e.recordTaskAdd())
+	e.history.rejectActivation = &failurepb.Failure{Message: "token mismatch"}
+
+	e.runMigrateTask(t)
+	w, _ := e.live(t)
+	require.Equal(t, wcipb.WCI_STATUS_RUNNING, w.Status)
+	require.Equal(t, 2, fake.taskAddCalls, "CHASM processes what it queued")
+	require.Empty(t, w.MigrationTaskAdds)
 }
 
 func TestE2E_MigrateToWorkflowAborts(t *testing.T) {

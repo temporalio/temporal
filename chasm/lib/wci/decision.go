@@ -283,6 +283,40 @@ func (w *WorkerControllerInstance) armPollTimer(ctx chasm.MutableContext, at tim
 	ctx.AddTask(w, chasm.TaskAttributes{ScheduledTime: at}, &wcipb.MetricsPollTimerTask{PollTime: common.CloneProto(w.NextPollTime)})
 }
 
+// applyQueuedTaskAdds replays the source's queued task-adds numbered from first, skipping those already applied;
+// while migrating to the workflow they join the queue for it instead.
+func (w *WorkerControllerInstance) applyQueuedTaskAdds(ctx chasm.MutableContext, first int64, events []*wcipb.TaskAddEvent) error {
+	for i, event := range events {
+		if first > 0 {
+			seq := first + int64(i)
+			if seq <= w.AppliedTaskAddSeq {
+				continue
+			}
+			w.AppliedTaskAddSeq = seq
+		}
+		if w.Status == wcipb.WCI_STATUS_MIGRATING_TO_WORKFLOW {
+			w.queueMigrationTaskAdd(ctx, event)
+			continue
+		}
+		if err := w.ProcessTaskAdd(ctx, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// maxMigrationTaskAdds caps the queue as the workflow caps its own.
+const maxMigrationTaskAdds = 4000
+
+// queueMigrationTaskAdd holds a task-add for the workflow while migrating to it.
+func (w *WorkerControllerInstance) queueMigrationTaskAdd(ctx chasm.MutableContext, event *wcipb.TaskAddEvent) {
+	if len(w.MigrationTaskAdds) >= maxMigrationTaskAdds {
+		recordTaskAddSignal(metricsFor(ctx, w, ""), wcimetrics.SkippedReasonQueueFull)
+		return
+	}
+	w.MigrationTaskAdds = append(w.MigrationTaskAdds, event)
+}
+
 // healPollTimer re-arms an overdue poll: a standby discards a pure timer it can't run, and a failover doesn't re-queue it.
 func (w *WorkerControllerInstance) healPollTimer(ctx chasm.MutableContext) {
 	if w.Status != wcipb.WCI_STATUS_RUNNING || w.NextPollTime == nil {
