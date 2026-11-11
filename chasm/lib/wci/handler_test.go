@@ -189,7 +189,7 @@ func newE2EInRegion(t *testing.T, script fakeAlgo, region string) *e2e {
 	history := &fakeHistory{}
 	computeOpts := ComputeTaskHandlerOptions{ComputeClient: computeClient, HistoryClient: history, Logger: log.NewNoopLogger(), StaticConfig: staticConfig}
 	lib := NewLibrary(h,
-		NewFetchSnapshotTaskHandler(snapshotOpts), NewDeferredDecisionTaskHandler(snapshotOpts),
+		NewMetricsPollTimerTaskHandler(snapshotOpts), NewDeferredDecisionTaskHandler(snapshotOpts),
 		NewResizeTaskHandler(computeOpts), NewInvokeTaskHandler(computeOpts),
 		NewValidateSpecTaskHandler(computeOpts), NewSignalVersionWorkflowTaskHandler(computeOpts),
 		NewMigrateToWorkflowTaskHandler(MigrateToWorkflowTaskHandlerOptions{HistoryClient: history, DynamicConfig: dynamicconfig.NewNoopCollection(), MetricsHandler: metricsHandler, StaticConfig: staticConfig}),
@@ -464,7 +464,7 @@ func TestE2E_RegionalDestinationsSurviveRetries(t *testing.T) {
 		require.NoError(t, err)
 		_, g = e.live(t)
 		require.Equal(t, wcipb.SCALING_GROUP_STATUS_BACKING_OFF, g.Status)
-		_, err = chasmtest.ExecutePureTask(e.ctx, e.engine, g, chasm.PureTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](&ScalingGroupBackoffTaskHandler{}), chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}, &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt})
+		_, err = chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](&ScalingGroupBackoffTaskHandler{}), chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}, &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt})
 		require.NoError(t, err)
 		require.Equal(t, []string{want, want}, e.destinations(t, "resize"), "first attempt and the one after backoff")
 	})
@@ -506,7 +506,7 @@ func TestE2E_ResizeOutsideHostRegionGivesUp(t *testing.T) {
 			runResize()
 			_, g := e.live(t)
 			require.Equal(t, wcipb.SCALING_GROUP_STATUS_BACKING_OFF, g.Status, "the first failure backs off either way")
-			_, err = chasmtest.ExecutePureTask(e.ctx, e.engine, g, chasm.PureTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](&ScalingGroupBackoffTaskHandler{}), chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}, &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt})
+			_, err = chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](&ScalingGroupBackoffTaskHandler{}), chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}, &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt})
 			require.NoError(t, err)
 			runResize()
 
@@ -554,7 +554,7 @@ func TestE2E_FailoverSwapsTheActiveRegionsGroup(t *testing.T) {
 	}
 	poll := func(active, inactive string) {
 		t.Helper()
-		require.False(t, e.fetchSnapshot(t, e.firePollTimer(t)))
+		require.False(t, e.poll(t))
 		g := groups()
 		require.NotNil(t, g[active].AlgorithmStatus, "%s scales here", active)
 		require.Nil(t, g[inactive].AlgorithmStatus, "%s starts fresh", inactive)
@@ -620,7 +620,7 @@ func TestE2E_InvokeTaskPassesItsRequestID(t *testing.T) {
 	require.Equal(t, []string{strconv.FormatInt(requestID, 10)}, e.compute.requestIDs, "the provider can de-duplicate retries on it")
 }
 
-func TestE2E_FetchSnapshotRunsPoll(t *testing.T) {
+func TestE2E_PollTimerRunsPoll(t *testing.T) {
 	next := 2 * minPollInterval
 	e := newE2E(t, fakeAlgo{nextPoll: &next})
 	_, err := e.update(groupUpsert("test-invoke"))
@@ -631,72 +631,136 @@ func TestE2E_FetchSnapshotRunsPoll(t *testing.T) {
 		},
 	}
 
-	require.False(t, e.fetchSnapshot(t, e.firePollTimer(t)))
+	require.False(t, e.poll(t))
 
 	require.EqualValues(t, 5, fake.seen.Workflow.LastBacklogCount)
 	w, _ := e.live(t)
 	require.Equal(t, e.clock.Now().Add(next), w.NextPollTime.AsTime(), "the poll re-armed the timer")
 }
 
-func (e *e2e) firePollTimer(t *testing.T) *timestamppb.Timestamp {
+// poll fires the poll timer at next_poll_time.
+func (e *e2e) poll(t *testing.T) bool {
 	t.Helper()
 	w, _ := e.live(t)
-	pollTime := w.NextPollTime
 	// The queue fires a timer at or after its scheduled time.
-	e.clock.Update(pollTime.AsTime())
-	dropped, err := chasmtest.ExecutePureTask(e.ctx, e.engine, w, chasm.PureTaskHandler[*WorkerControllerInstance, *wcipb.MetricsPollTimerTask](&MetricsPollTimerTaskHandler{}), chasm.TaskAttributes{ScheduledTime: pollTime.AsTime()}, &wcipb.MetricsPollTimerTask{PollTime: pollTime})
-	require.NoError(t, err, "the poll timer invalidates itself")
-	require.False(t, dropped)
-	return pollTime
+	e.clock.Update(w.NextPollTime.AsTime())
+	return e.pollAt(t, w.NextPollTime)
 }
 
-func (e *e2e) fetchSnapshot(t *testing.T, pollTime *timestamppb.Timestamp) bool {
+// pollAt runs a poll timer armed for pollTime and reports whether it was dropped as stale.
+func (e *e2e) pollAt(t *testing.T, pollTime *timestamppb.Timestamp) bool {
 	t.Helper()
 	w, _ := e.live(t)
-	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.FetchSnapshotTask](e.lib.FetchSnapshotTaskHandler), chasm.TaskAttributes{}, &wcipb.FetchSnapshotTask{PollTime: pollTime})
+	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.MetricsPollTimerTask](e.lib.MetricsPollTimerTaskHandler), chasm.TaskAttributes{ScheduledTime: pollTime.AsTime()}, &wcipb.MetricsPollTimerTask{PollTime: pollTime})
 	require.NoError(t, err)
 	return dropped
 }
 
-func TestE2E_PollTimerArmsFallbackUntilFetchWritesBack(t *testing.T) {
-	next := 2 * minPollInterval
-	e := newE2E(t, fakeAlgo{nextPoll: &next})
-	_, err := e.update(groupUpsert("test-invoke"))
-	require.NoError(t, err)
-
-	pollTime := e.firePollTimer(t)
-	w, _ := e.live(t)
-	require.Equal(t, pollTime.AsTime(), w.InFlightPollTime.AsTime())
-	require.Equal(t, e.clock.Now().Add(maxPollInterval), w.NextPollTime.AsTime(), "a fallback poll covers a lost fetch")
-
-	require.False(t, e.fetchSnapshot(t, pollTime))
-	w, _ = e.live(t)
-	require.Nil(t, w.InFlightPollTime)
-	require.Equal(t, e.clock.Now().Add(next), w.NextPollTime.AsTime(), "the fetch re-arms at the algorithm's interval")
-}
-
-func TestE2E_SupersededFetchDoesNotApply(t *testing.T) {
+func TestE2E_SupersededPollDoesNotApply(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	_, err := e.update(groupUpsert("test-invoke"))
 	require.NoError(t, err)
 
 	t.Run("at_validation", func(t *testing.T) {
-		first := e.firePollTimer(t)
-		second := e.firePollTimer(t)
-		require.True(t, e.fetchSnapshot(t, first), "the fallback's poll replaced it")
-		require.False(t, e.fetchSnapshot(t, second))
+		w, _ := e.live(t)
+		stale := w.NextPollTime
+		require.False(t, e.poll(t))
+		require.True(t, e.pollAt(t, stale), "the poll re-armed, so the old timer is stale")
 	})
 	t.Run("at_write_back", func(t *testing.T) {
-		first := e.firePollTimer(t)
-		var second *timestamppb.Timestamp
+		w, _ := e.live(t)
+		first := w.NextPollTime
+		e.clock.Update(first.AsTime())
+		var rearmed *timestamppb.Timestamp
 		e.frontend.onDescribe = func() {
 			e.frontend.onDescribe = nil
-			second = e.firePollTimer(t)
+			// While this poll fetches, it falls overdue and an update re-arms it (healPollTimer).
+			e.clock.Update(first.AsTime().Add(maxPollInterval + time.Second))
+			_, err := e.update(groupUpsert("test-invoke"))
+			require.NoError(t, err)
+			w, _ := e.live(t)
+			rearmed = w.NextPollTime
 		}
-		require.False(t, e.fetchSnapshot(t, first))
+		require.False(t, e.pollAt(t, first))
+		require.NotNil(t, rearmed)
+		require.NotEqual(t, first.AsTime(), rearmed.AsTime(), "the update re-armed the poll")
+		w, _ = e.live(t)
+		require.Equal(t, rearmed.AsTime(), w.NextPollTime.AsTime(), "the stale write-back left the newer timer")
+	})
+}
+
+// validate fires the periodic validation at next_validation_time.
+func (e *e2e) validate(t *testing.T) bool {
+	t.Helper()
+	w, _ := e.live(t)
+	e.clock.Update(w.NextValidationTime.AsTime())
+	return e.validateAt(t, w.NextValidationTime)
+}
+
+// validateAt runs a validation armed for validationTime and reports whether it was dropped as stale.
+func (e *e2e) validateAt(t *testing.T, validationTime *timestamppb.Timestamp) bool {
+	t.Helper()
+	w, _ := e.live(t)
+	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, w, chasm.SideEffectTaskHandler[*WorkerControllerInstance, *wcipb.ValidateSpecTask](e.lib.ValidateSpecTaskHandler), chasm.TaskAttributes{ScheduledTime: validationTime.AsTime()}, &wcipb.ValidateSpecTask{ValidationTime: validationTime})
+	require.NoError(t, err)
+	return dropped
+}
+
+func TestE2E_PeriodicValidationRecordsAndRearms(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+
+	e.compute.callErr = errors.New("provider rejected the config")
+	require.False(t, e.validate(t))
+	w, _ := e.live(t)
+	require.Equal(t, wcipb.VALIDATION_RESULT_FAILED, w.ValidationStatus.GetResult())
+	require.Equal(t, e.clock.Now(), w.ValidationStatus.GetLastValidationTime().AsTime())
+	require.Equal(t, e.clock.Now().Add(validationInterval), w.NextValidationTime.AsTime())
+}
+
+func TestE2E_TransientValidationFailureKeepsStatusAndRearms(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	w, _ := e.live(t)
+	before := w.ValidationStatus
+
+	e.compute.callErr = context.DeadlineExceeded
+	require.False(t, e.validate(t))
+	w, _ = e.live(t)
+	require.Equal(t, before.GetLastValidationTime().AsTime(), w.ValidationStatus.GetLastValidationTime().AsTime(), "a transient failure isn't recorded")
+	require.Equal(t, e.clock.Now().Add(validationInterval), w.NextValidationTime.AsTime(), "the cadence continues")
+}
+
+func TestE2E_SupersededValidationDoesNotApply(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+
+	t.Run("at_validation", func(t *testing.T) {
 		w, _ := e.live(t)
-		require.Equal(t, second.AsTime(), w.InFlightPollTime.AsTime(), "the stale write-back left the newer poll in flight")
-		require.Equal(t, e.clock.Now().Add(maxPollInterval), w.NextPollTime.AsTime())
+		stale := w.NextValidationTime
+		require.False(t, e.validate(t))
+		require.True(t, e.validateAt(t, stale), "the validation re-armed, so the old timer is stale")
+	})
+	t.Run("at_write_back", func(t *testing.T) {
+		w, _ := e.live(t)
+		first := w.NextValidationTime
+		e.clock.Update(first.AsTime())
+		providerErr := errors.New("provider rejected the config")
+		e.compute.callErr = providerErr
+		e.compute.onValidate = func() {
+			e.compute.onValidate = nil
+			// A duplicate of this validation succeeds and re-arms while this one validates; this one then fails.
+			e.compute.callErr = nil
+			require.False(t, e.validateAt(t, first))
+			e.compute.callErr = providerErr
+		}
+		require.False(t, e.validateAt(t, first))
+		w, _ = e.live(t)
+		require.Equal(t, wcipb.VALIDATION_RESULT_SUCCESS, w.ValidationStatus.GetResult(), "the stale write-back recorded nothing")
+		require.Equal(t, first.AsTime().Add(validationInterval), w.NextValidationTime.AsTime())
 	})
 }
 
@@ -704,7 +768,7 @@ func TestE2E_SupersededFetchDoesNotApply(t *testing.T) {
 func (e *e2e) moveTo(region string) {
 	at := func() string { return region }
 	e.handler.hostRegion = at
-	e.lib.FetchSnapshotTaskHandler.hostRegion = at
+	e.lib.MetricsPollTimerTaskHandler.hostRegion = at
 	e.lib.DeferredDecisionTaskHandler.hostRegion = at
 	e.lib.MigrateToWorkflowTaskHandler.hostRegion = at
 	e.lib.ResizeTaskHandler.hostRegion = at
@@ -721,7 +785,7 @@ func TestE2E_RecordsHostRegion(t *testing.T) {
 			require.NoError(t, err)
 		}},
 		{name: "task_add", call: func(t *testing.T, e *e2e) { require.NoError(t, e.recordTaskAdd()) }},
-		{name: "poll", call: func(t *testing.T, e *e2e) { require.False(t, e.fetchSnapshot(t, e.firePollTimer(t))) }},
+		{name: "poll", call: func(t *testing.T, e *e2e) { require.False(t, e.poll(t)) }},
 		{name: "deferred_decision", call: func(t *testing.T, e *e2e) {
 			w, _ := e.live(t)
 			task := &wcipb.DeferredDecisionTask{ScalingGroupId: "g", TaskAdd: &wcipb.TaskAddEvent{TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW}}
@@ -773,7 +837,7 @@ func TestE2E_DescribeReturnsTaskQueueObservations(t *testing.T) {
 			{Name: "orders", Type: enumspb.TASK_QUEUE_TYPE_WORKFLOW, Stats: &taskqueuepb.TaskQueueStats{ApproximateBacklogCount: 5}},
 		},
 	}
-	require.False(t, e.fetchSnapshot(t, e.firePollTimer(t)))
+	require.False(t, e.poll(t))
 	require.NoError(t, e.recordTaskAdd())
 
 	resp, err := e.describe()
@@ -1089,7 +1153,7 @@ func TestE2E_ForwardWhileMigratingBackIsQueued(t *testing.T) {
 	require.Len(t, migrationTokenRequest(t, e.history.updates[0]).TaskAdds, 2, "sent to the workflow with the activation")
 }
 
-func TestE2E_AbortAndExpiryCloseThePendingTarget(t *testing.T) {
+func TestE2E_AbortAndActivationDeadlineCloseThePendingTarget(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	require.NoError(t, e.prepare(testToken, time.Minute))
 	require.NoError(t, e.abort(testToken))
@@ -1098,11 +1162,11 @@ func TestE2E_AbortAndExpiryCloseThePendingTarget(t *testing.T) {
 	require.NoError(t, e.prepare("run-2", time.Minute), "an aborted target does not block the next migration")
 
 	w, _ := e.live(t)
-	dropped, err := chasmtest.ExecutePureTask(e.ctx, e.engine, w, &PendingExpiryTaskHandler{}, chasm.TaskAttributes{}, &wcipb.PendingExpiryTask{ExpireTime: w.PendingExpireTime})
+	dropped, err := chasmtest.ExecutePureTask(e.ctx, e.engine, w, &ActivationDeadlineTaskHandler{}, chasm.TaskAttributes{}, &wcipb.ActivationDeadlineTask{Deadline: w.ActivationDeadline})
 	require.NoError(t, err)
 	require.False(t, dropped)
 	w, _ = e.live(t)
-	require.Equal(t, wcipb.WCI_STATUS_MIGRATION_ABORTED, w.Status, "an unactivated target expires")
+	require.Equal(t, wcipb.WCI_STATUS_MIGRATION_ABORTED, w.Status, "an unactivated target aborts at its deadline")
 	require.ErrorIs(t, e.activate("run-2", 0), ErrMigrationNotPending)
 }
 
@@ -1406,4 +1470,49 @@ func TestE2E_MigrateToWorkflowOnMissing(t *testing.T) {
 	e := newE2E(t, fakeAlgo{})
 	var notFound *serviceerror.NotFound
 	require.ErrorAs(t, e.migrateToWorkflow(), &notFound)
+}
+
+// A backoff timer for an attempt the group has moved past is a no-op, whether caught at validation or,
+// as for a duplicate delivery racing the first, at write-back.
+func TestE2E_SupersededBackoffDoesNotApply(t *testing.T) {
+	e := newE2E(t, fakeAlgo{})
+	_, err := e.update(groupUpsert("test-invoke"))
+	require.NoError(t, err)
+	fake.actions = []scalingalgorithm.ScalingAction{{Action: scalingalgorithm.ActionTypeUpdateWorkerSetSize, Count: count(4)}}
+	require.NoError(t, e.recordTaskAdd())
+	e.compute.callErr = compute.NewProviderError(compute.FailureUnavailable, errors.New("down"))
+	_, g := e.live(t)
+	_, err = chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ResizeTask](e.lib.ResizeTaskHandler), chasm.TaskAttributes{}, &wcipb.ResizeTask{Attempt: g.Attempt})
+	require.NoError(t, err)
+	_, g = e.live(t)
+	require.Equal(t, wcipb.SCALING_GROUP_STATUS_BACKING_OFF, g.Status)
+	spent := &wcipb.ScalingGroupBackoffTask{Attempt: g.Attempt}
+	attrs := chasm.TaskAttributes{ScheduledTime: g.NextAttemptTime.AsTime()}
+	backoff := &ScalingGroupBackoffTaskHandler{}
+	dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](backoff), attrs, spent)
+	require.NoError(t, err)
+	require.False(t, dropped)
+	_, g = e.live(t)
+	require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, g.Status, "the elapsed backoff restarts the resize")
+
+	t.Run("at_validation", func(t *testing.T) {
+		dropped, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](backoff), attrs, spent)
+		require.NoError(t, err)
+		require.True(t, dropped)
+	})
+	t.Run("at_write_back", func(t *testing.T) {
+		_, err := chasmtest.ExecuteSideEffectTask(e.ctx, e.engine, g, chasm.SideEffectTaskHandler[*ScalingGroup, *wcipb.ScalingGroupBackoffTask](validAtRead{backoff}), attrs, spent)
+		require.NoError(t, err)
+		_, g := e.live(t)
+		require.Equal(t, wcipb.SCALING_GROUP_STATUS_SCALING, g.Status)
+	})
+}
+
+// validAtRead passes validation, as a task does when the state moves on between its validation and its write-back.
+type validAtRead struct {
+	*ScalingGroupBackoffTaskHandler
+}
+
+func (validAtRead) Validate(chasm.Context, *ScalingGroup, chasm.TaskInvocation, *wcipb.ScalingGroupBackoffTask) (bool, error) {
+	return true, nil
 }

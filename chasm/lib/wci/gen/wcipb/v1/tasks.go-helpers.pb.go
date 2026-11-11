@@ -42,109 +42,35 @@ func (this *MetricsPollTimerTask) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type PendingExpiryTask to the protobuf v3 wire format
-func (val *PendingExpiryTask) Marshal() ([]byte, error) {
+// Marshal an object of type ActivationDeadlineTask to the protobuf v3 wire format
+func (val *ActivationDeadlineTask) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type PendingExpiryTask from the protobuf v3 wire format
-func (val *PendingExpiryTask) Unmarshal(buf []byte) error {
+// Unmarshal an object of type ActivationDeadlineTask from the protobuf v3 wire format
+func (val *ActivationDeadlineTask) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *PendingExpiryTask) Size() int {
+func (val *ActivationDeadlineTask) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two PendingExpiryTask values are equivalent by recursively
+// Equal returns whether two ActivationDeadlineTask values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *PendingExpiryTask) Equal(that interface{}) bool {
+func (this *ActivationDeadlineTask) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *PendingExpiryTask
+	var that1 *ActivationDeadlineTask
 	switch t := that.(type) {
-	case *PendingExpiryTask:
+	case *ActivationDeadlineTask:
 		that1 = t
-	case PendingExpiryTask:
-		that1 = &t
-	default:
-		return false
-	}
-
-	return proto.Equal(this, that1)
-}
-
-// Marshal an object of type PeriodicValidationTimerTask to the protobuf v3 wire format
-func (val *PeriodicValidationTimerTask) Marshal() ([]byte, error) {
-	return proto.Marshal(val)
-}
-
-// Unmarshal an object of type PeriodicValidationTimerTask from the protobuf v3 wire format
-func (val *PeriodicValidationTimerTask) Unmarshal(buf []byte) error {
-	return proto.Unmarshal(buf, val)
-}
-
-// Size returns the size of the object, in bytes, once serialized
-func (val *PeriodicValidationTimerTask) Size() int {
-	return proto.Size(val)
-}
-
-// Equal returns whether two PeriodicValidationTimerTask values are equivalent by recursively
-// comparing the message's fields.
-// For more information see the documentation for
-// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *PeriodicValidationTimerTask) Equal(that interface{}) bool {
-	if that == nil {
-		return this == nil
-	}
-
-	var that1 *PeriodicValidationTimerTask
-	switch t := that.(type) {
-	case *PeriodicValidationTimerTask:
-		that1 = t
-	case PeriodicValidationTimerTask:
-		that1 = &t
-	default:
-		return false
-	}
-
-	return proto.Equal(this, that1)
-}
-
-// Marshal an object of type FetchSnapshotTask to the protobuf v3 wire format
-func (val *FetchSnapshotTask) Marshal() ([]byte, error) {
-	return proto.Marshal(val)
-}
-
-// Unmarshal an object of type FetchSnapshotTask from the protobuf v3 wire format
-func (val *FetchSnapshotTask) Unmarshal(buf []byte) error {
-	return proto.Unmarshal(buf, val)
-}
-
-// Size returns the size of the object, in bytes, once serialized
-func (val *FetchSnapshotTask) Size() int {
-	return proto.Size(val)
-}
-
-// Equal returns whether two FetchSnapshotTask values are equivalent by recursively
-// comparing the message's fields.
-// For more information see the documentation for
-// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *FetchSnapshotTask) Equal(that interface{}) bool {
-	if that == nil {
-		return this == nil
-	}
-
-	var that1 *FetchSnapshotTask
-	switch t := that.(type) {
-	case *FetchSnapshotTask:
-		that1 = t
-	case FetchSnapshotTask:
+	case ActivationDeadlineTask:
 		that1 = &t
 	default:
 		return false
