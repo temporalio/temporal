@@ -243,7 +243,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
 	stopTasks := scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
-	capture := env.StartNamespaceMetricCapture()
+	capture := s.StartNamespaceMetricCapture()
 
 	t.Log("start background polls")
 	stopPolls := scalerBackgroundPolls(env, 3)

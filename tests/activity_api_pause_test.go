@@ -112,9 +112,9 @@ func TestActivityAPIPauseSuite(t *testing.T) {
 	parallelsuite.Run(t, &ActivityAPIPauseSuite{})
 }
 
-func (s *ActivityAPIPauseSuite) TestClient() {
 	for _, api := range pauseAPIs() {
-		s.Run(api.name, func(s *ActivityAPIPauseSuite) {
+		t.Run(api.name, func(t *testing.T) {
+			t.Parallel()
 
 			s.Run("AfterWorkflowCompleted", func(s *ActivityAPIPauseSuite) {
 				env := testcore.NewEnv(s.T())
@@ -122,17 +122,17 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				defer cancel()
 
 				workflowFn := func(workflow.Context) error { return nil }
-				env.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}, workflowFn)
-				s.NoError(err)
-				s.NoError(workflowRun.Get(ctx, nil))
+				require.NoError(t, err)
+				require.NoError(t, workflowRun.Get(ctx, nil))
 
-				err = api.pause(ctx, env, workflowRun.GetID(), "activity-id", "test-identity", "test-reason", "test-request-id")
-				s.ErrorContains(err, "workflow execution already completed")
+				err = api.pause(ctx, s, workflowRun.GetID(), "activity-id", "test-identity", "test-reason", "test-request-id")
+				require.ErrorContains(t, err, "workflow execution already completed")
 			})
 
 			s.Run("WhileRunning", func(s *ActivityAPIPauseSuite) {
@@ -177,16 +177,16 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				workflowFn := makeWorkflowFunc(activityFunction)
 
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				s.NoError(err)
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				require.NoError(t, err)
 
 				// wait for activity to start
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -200,7 +200,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				testIdentity := "test-identity"
 				testReason := "test-reason"
 				requestID := "test-request-id"
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", testIdentity, testReason, requestID))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", testIdentity, testReason, requestID))
 
 				// make sure activity is paused on server while running on worker
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -230,7 +230,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				// wait long enough for activity to retry if pause is not working
 				// Note: because activity is retried we expect the attempts to be incremented
 				err = util.InterruptibleSleep(ctx, 2*time.Second)
-				s.NoError(err)
+				require.NoError(t, err)
 
 				// make sure activity is not completed, and was not retried
 				description, err = env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -246,12 +246,12 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				s.Equal(testReason, description.PendingActivities[0].PauseInfo.GetManual().Reason)
 
 				// unpause the activity
-				s.NoError(api.unpause(ctx, env, workflowRun.GetID(), "activity-id", ""))
+				require.NoError(t, api.unpause(ctx, s, workflowRun.GetID(), "activity-id", ""))
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 
 			s.Run("IncreaseAttemptsOnFailure", func(s *ActivityAPIPauseSuite) {
@@ -262,7 +262,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				 * 4. Validate activity failed
 				 * 5. Validate number of activity attempts increased
 				 */
-				env := testcore.NewEnv(s.T())
+				s := testcore.NewEnv(t)
 
 				initialRetryInterval := 1 * time.Second
 				scheduleToCloseTimeout := 30 * time.Minute
@@ -307,16 +307,16 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				workflowFn := makeWorkflowFunc(activityFunction)
 
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				s.NoError(err)
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				require.NoError(t, err)
 
 				// wait for activity to start
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -330,7 +330,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				testIdentity := "test-identity"
 				testReason := "test-reason"
 				testRequestID := "test-request-id"
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID))
 
 				// make sure activity is paused on server while running on worker
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -364,7 +364,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				shouldSucceed.Store(true)
 
 				// unpause the activity
-				s.NoError(api.unpause(ctx, env, workflowRun.GetID(), "activity-id", ""))
+				require.NoError(t, api.unpause(ctx, s, workflowRun.GetID(), "activity-id", ""))
 
 				// wait for activity to complete
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -374,14 +374,14 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 
 			s.Run("WhileWaiting", func(s *ActivityAPIPauseSuite) {
 				// In this case, pause happens when activity is in retry state.
 				// Make sure that activity is paused and then unpaused.
 				// Also check that activity will not be retried while unpaused.
-				env := testcore.NewEnv(s.T())
+				s := testcore.NewEnv(t)
 
 				initialRetryInterval := 1 * time.Second
 				scheduleToCloseTimeout := 30 * time.Minute
@@ -420,16 +420,16 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				workflowFn := makeWorkflowFunc(activityFunction)
 
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				s.NoError(err)
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				require.NoError(t, err)
 
 				// wait for activity to start
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -443,10 +443,10 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				testIdentity := "test-identity"
 				testReason := "test-reason"
 				testRequestID := "test-request-id"
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID))
 
 				// wait long enough for activity to retry if pause is not working
-				s.NoError(util.InterruptibleSleep(ctx, 2*time.Second))
+				require.NoError(t, util.InterruptibleSleep(ctx, 2*time.Second))
 
 				// make sure activity is not completed, and was not retried
 				description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -460,7 +460,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				s.Equal(testReason, description.PendingActivities[0].PauseInfo.GetManual().Reason)
 
 				// unpause the activity
-				s.NoError(api.unpause(ctx, env, workflowRun.GetID(), "activity-id", ""))
+				require.NoError(t, api.unpause(ctx, s, workflowRun.GetID(), "activity-id", ""))
 
 				// wait for activity to complete
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -470,14 +470,14 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 
 			s.Run("WhileRetryNoWait", func(s *ActivityAPIPauseSuite) {
 				// In this case, pause can happen when activity is in retry state.
 				// Make sure that activity is paused and then unpaused.
 				// Also tests noWait flag.
-				env := testcore.NewEnv(s.T())
+				s := testcore.NewEnv(t)
 
 				initialRetryInterval := 30 * time.Second
 				scheduleToCloseTimeout := 30 * time.Minute
@@ -516,16 +516,16 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				workflowFn := makeWorkflowFunc(activityFunction)
 
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				s.NoError(err)
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				require.NoError(t, err)
 
 				// wait for activity to start
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -537,10 +537,10 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				// pause activity
 				testRequestID := "test-request-id"
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", "", "", testRequestID))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", "", "", testRequestID))
 
 				// unpause the activity
-				s.NoError(api.unpause(ctx, env, workflowRun.GetID(), "activity-id", ""))
+				require.NoError(t, api.unpause(ctx, s, workflowRun.GetID(), "activity-id", ""))
 
 				// wait for activity to complete. It should happen immediately since noWait is set
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -550,15 +550,15 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 
 			s.Run("WithReset", func(s *ActivityAPIPauseSuite) {
 				// pause/unpause the activity with reset option and noWait flag
 				if api.unpauseResettingAttempts == nil {
-					s.T().Skip("this API has no reset_attempts flag on unpause; Reset is the operation that restarts attempts")
+					t.Skip("this API has no reset_attempts flag on unpause; Reset is the operation that restarts attempts")
 				}
-				env := testcore.NewEnv(s.T())
+				s := testcore.NewEnv(t)
 
 				initialRetryInterval := 1 * time.Second
 				scheduleToCloseTimeout := 30 * time.Minute
@@ -601,16 +601,16 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				workflowFn := makeWorkflowFunc(activityFunction)
 
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				s.NoError(err)
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				require.NoError(t, err)
 
 				// wait for activity to start/fail few times
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -622,7 +622,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				// pause activity
 				testRequestID := "test-request-id"
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", "", "", testRequestID))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", "", "", testRequestID))
 
 				// wait for activity to be in paused state and waiting for retry
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -637,7 +637,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				activityWasReset = true
 
 				// unpause the activity with reset
-				s.NoError(api.unpauseResettingAttempts(ctx, env, workflowRun.GetID(), "activity-id", ""))
+				require.NoError(t, api.unpauseResettingAttempts(ctx, s, workflowRun.GetID(), "activity-id", ""))
 
 				// wait for activity to be running
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -656,7 +656,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 
 			s.Run("WhilePaused", func(s *ActivityAPIPauseSuite) {
@@ -701,16 +701,16 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				workflowFn := makeWorkflowFunc(activityFunction)
 
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				s.NoError(err)
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				require.NoError(t, err)
 
 				// wait for activity to start
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -724,7 +724,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				testIdentity := "test-identity"
 				testReason := "test-reason"
 				testRequestID := "test-request-id"
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID))
 
 				// make sure activity is paused on server while running on worker
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -738,7 +738,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				// A second pause with a different request ID must return FailedPrecondition.
 				// The first pause was issued without a request ID (stored as ""), so any
 				// non-empty request ID here is guaranteed to differ.
-				err = api.pause(ctx, env, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID+"-2")
+				err = api.pause(ctx, s, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID+"-2")
 				var failedPreconditionErr *serviceerror.FailedPrecondition
 				s.ErrorAs(err, &failedPreconditionErr)
 
@@ -761,7 +761,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				// wait long enough for activity to retry if pause is not working
 				// Note: because activity is retried we expect the attempts to be incremented
 				err = util.InterruptibleSleep(ctx, 2*time.Second)
-				s.NoError(err)
+				require.NoError(t, err)
 
 				// make sure activity is not completed, and was not retried
 				description, err = env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -777,17 +777,17 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				s.Equal(testReason, description.PendingActivities[0].PauseInfo.GetManual().Reason)
 
 				// unpause the activity
-				s.NoError(api.unpause(ctx, env, workflowRun.GetID(), "activity-id", ""))
+				require.NoError(t, api.unpause(ctx, s, workflowRun.GetID(), "activity-id", ""))
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 
 			s.Run("SameRequestID_IsIdempotent", func(s *ActivityAPIPauseSuite) {
 				// Pausing an already-paused activity with the same request ID must succeed (no-op).
-				env := testcore.NewEnv(s.T())
+				s := testcore.NewEnv(t)
 
 				scheduleToCloseTimeout := 30 * time.Minute
 				startToCloseTimeout := 15 * time.Minute
@@ -816,14 +816,14 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					return "", errors.New("fail-to-trigger-retry")
 				})
 				workflowFn := makeWorkflowFunc(activityFunction)
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
-					ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-					TaskQueue: env.WorkerTaskQueue(),
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+					ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+					TaskQueue: s.WorkerTaskQueue(),
 				}, workflowFn)
-				s.NoError(err)
+				require.NoError(t, err)
 
 				// Wait for the first attempt to fail and the activity to enter retry backoff (attempt 2).
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -834,7 +834,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, 5*time.Second, 100*time.Millisecond)
 
 				// First pause with an explicit request ID.
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", "identity", "reason", "my-pause-request-id"))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", "identity", "reason", "my-pause-request-id"))
 
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -844,14 +844,14 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, 5*time.Second, 100*time.Millisecond)
 
 				// Second pause with the same request ID — must succeed (idempotent no-op).
-				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", "identity", "reason", "my-pause-request-id"))
+				require.NoError(t, api.pause(ctx, s, workflowRun.GetID(), "activity-id", "identity", "reason", "my-pause-request-id"))
 			})
 
 			s.Run("UpdateOptionsResetUnpause", func(s *ActivityAPIPauseSuite) {
 				// End-to-end test: pause → update-options → reset → unpause all work together.
 				// Verifies that the updated options persist through a reset and that the activity
 				// completes at attempt 1 with the new options after unpause.
-				env := testcore.NewEnv(s.T())
+				s := testcore.NewEnv(t)
 
 				initialRetryInterval := 1 * time.Minute
 				origScheduleToClose := 30 * time.Minute
@@ -889,15 +889,15 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}
 
 				workflowFn := makeWorkflowFunc(activityFunction)
-				env.SdkWorker().RegisterWorkflow(workflowFn)
-				env.SdkWorker().RegisterActivity(activityFunction)
+				s.SdkWorker().RegisterWorkflow(workflowFn)
+				s.SdkWorker().RegisterActivity(activityFunction)
 
-				wfID := testcore.RandomizeStr("wf_id-" + s.T().Name())
-				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+				wfID := testcore.RandomizeStr("wf_id-" + t.Name())
+				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
 					ID:        wfID,
-					TaskQueue: env.WorkerTaskQueue(),
+					TaskQueue: s.WorkerTaskQueue(),
 				}, workflowFn)
-				s.NoError(err)
+				require.NoError(t, err)
 
 				// wait for activity to fail and enter retry backoff
 				s.Await(func(s *ActivityAPIPauseSuite) {
@@ -909,7 +909,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, 5*time.Second, 200*time.Millisecond)
 
 				// step 1: pause
-				s.NoError(api.pause(ctx, env, wfID, "activity-id", "", "", ""))
+				require.NoError(t, api.pause(ctx, s, wfID, "activity-id", "", "", ""))
 
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					desc, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -919,8 +919,8 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, 5*time.Second, 100*time.Millisecond)
 
 				// step 2: update-options (reduce schedule-to-close timeout while paused)
-				_, err = env.FrontendClient().UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
-					Namespace: env.Namespace().String(),
+				_, err = s.FrontendClient().UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
+					Namespace: s.Namespace().String(),
 					Execution: &commonpb.WorkflowExecution{WorkflowId: wfID},
 					Activity:  &workflowservice.UpdateActivityOptionsRequest_Id{Id: "activity-id"},
 					ActivityOptions: &activitypb.ActivityOptions{
@@ -928,7 +928,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					},
 					UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"schedule_to_close_timeout"}},
 				})
-				s.NoError(err)
+				require.NoError(t, err)
 
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					desc, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -938,13 +938,13 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				}, 5*time.Second, 100*time.Millisecond)
 
 				// step 3: reset while paused — stays PAUSED (keepPaused=true), attempt resets to 1
-				_, err = env.FrontendClient().ResetActivity(ctx, &workflowservice.ResetActivityRequest{
-					Namespace:  env.Namespace().String(),
+				_, err = s.FrontendClient().ResetActivity(ctx, &workflowservice.ResetActivityRequest{
+					Namespace:  s.Namespace().String(),
 					Execution:  &commonpb.WorkflowExecution{WorkflowId: wfID},
 					Activity:   &workflowservice.ResetActivityRequest_Id{Id: "activity-id"},
 					KeepPaused: true,
 				})
-				s.NoError(err)
+				require.NoError(t, err)
 
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					desc, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -958,7 +958,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				// step 4: unpause
 				activityWasReset.Store(true)
-				s.NoError(api.unpause(ctx, env, wfID, "activity-id", ""))
+				require.NoError(t, api.unpause(ctx, s, wfID, "activity-id", ""))
 
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					desc, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -972,17 +972,19 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
-				s.NoError(err)
+				require.NoError(t, err)
 			})
 		})
 	}
 }
 
-// TestAttributesToActivityInContextMetadata verifies end to end that PauseActivity
+// TestActivityApiPause_AttributesToActivityInContextMetadata verifies end to end that PauseActivity
 // marks the targeted activity so that the activity's type and task queue — not just the workflow's —
 // are resolved from mutable state and propagated to the caller in the "contextmetadata-bin" gRPC
 // trailer, the same way RecordActivityTaskHeartbeat does.
-func (s *ActivityAPIPauseSuite) TestAttributesToActivityInContextMetadata() {
+func TestActivityApiPause_AttributesToActivityInContextMetadata(t *testing.T) {
+	t.Parallel()
+
 	const (
 		activityID   = "activity-id"
 		activityType = "PauseAttributionActivity"
@@ -990,7 +992,7 @@ func (s *ActivityAPIPauseSuite) TestAttributesToActivityInContextMetadata() {
 
 	// The frontend only emits context metadata trailers when this is enabled, and it is read when
 	// the frontend interceptor is constructed, so it must be set at cluster startup.
-	env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.FrontendContextMetadataSetTrailer, true))
+	s := testcore.NewEnv(t, testcore.WithDynamicConfig(dynamicconfig.FrontendContextMetadataSetTrailer, true))
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1019,57 +1021,57 @@ func (s *ActivityAPIPauseSuite) TestAttributesToActivityInContextMetadata() {
 		}), activityType).Get(wfCtx, &ret)
 	}
 
-	env.SdkWorker().RegisterWorkflow(workflowFn)
-	env.SdkWorker().RegisterActivityWithOptions(activityFunction, sdkactivity.RegisterOptions{Name: activityType})
+	s.SdkWorker().RegisterWorkflow(workflowFn)
+	s.SdkWorker().RegisterActivityWithOptions(activityFunction, sdkactivity.RegisterOptions{Name: activityType})
 
-	workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
-		ID:        testcore.RandomizeStr("wf_id-" + s.T().Name()),
-		TaskQueue: env.WorkerTaskQueue(),
+	workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+		ID:        testcore.RandomizeStr("wf_id-" + t.Name()),
+		TaskQueue: s.WorkerTaskQueue(),
 	}, workflowFn)
-	s.NoError(err)
+	require.NoError(t, err)
 
 	s.Rcv(activityStartedCn)
 
 	var trailer metadata.MD
-	_, err = env.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
-		Namespace: env.Namespace().String(),
+	_, err = s.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
+		Namespace: s.Namespace().String(),
 		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowRun.GetID()},
 		Activity:  &workflowservice.PauseActivityRequest_Id{Id: activityID},
 		Identity:  "test-identity",
 		Reason:    "test-reason",
 	}, grpc.Trailer(&trailer))
-	s.NoError(err)
+	require.NoError(t, err)
 
-	entries := contextMetadataFromTrailer(s.T(), trailer)
+	entries := contextMetadataFromTrailer(t, trailer)
 	// Attribution is keyed by scheduled event ID, which the caller doesn't know, so look up the
 	// single activity entry the way consumers do.
 	var gotActivityType, gotActivityTaskQueue string
 	for key, value := range entries {
 		switch {
 		case strings.HasPrefix(key, "activity-type-"):
-			s.Empty(gotActivityType, "expected metadata for exactly one activity, got %v", entries)
+			require.Empty(t, gotActivityType, "expected metadata for exactly one activity, got %v", entries)
 			gotActivityType = value
 		case strings.HasPrefix(key, "activity-task-queue-"):
-			s.Empty(gotActivityTaskQueue, "expected metadata for exactly one activity, got %v", entries)
+			require.Empty(t, gotActivityTaskQueue, "expected metadata for exactly one activity, got %v", entries)
 			gotActivityTaskQueue = value
 		default:
 			// Not activity-scoped (e.g. the workflow's own type and task queue).
 		}
 	}
-	s.Equal(activityType, gotActivityType, "trailer entries: %v", entries)
-	s.Equal(env.WorkerTaskQueue(), gotActivityTaskQueue, "trailer entries: %v", entries)
+	require.Equal(t, activityType, gotActivityType, "trailer entries: %v", entries)
+	require.Equal(t, s.WorkerTaskQueue(), gotActivityTaskQueue, "trailer entries: %v", entries)
 	// Workflow attribution is still emitted alongside the activity's.
-	s.NotEmpty(entries[contextutil.MetadataKeyWorkflowType], "trailer entries: %v", entries)
+	require.NotEmpty(t, entries[contextutil.MetadataKeyWorkflowType], "trailer entries: %v", entries)
 
-	_, err = env.FrontendClient().UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
-		Namespace: env.Namespace().String(),
+	_, err = s.FrontendClient().UnpauseActivity(ctx, &workflowservice.UnpauseActivityRequest{
+		Namespace: s.Namespace().String(),
 		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowRun.GetID()},
 		Activity:  &workflowservice.UnpauseActivityRequest_Id{Id: activityID},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	close(releaseActivityCn)
-	s.NoError(workflowRun.Get(ctx, nil))
+	require.NoError(t, workflowRun.Get(ctx, nil))
 }
 
 // contextMetadataFromTrailer decodes the ContextMetadata proto that ContextMetadataInterceptor

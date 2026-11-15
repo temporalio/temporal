@@ -27,20 +27,14 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-type WorkflowHeartbeatNotificationMetricsSuite struct {
-	parallelsuite.Suite[*WorkflowHeartbeatNotificationMetricsSuite]
-}
-
-func TestWorkflowHeartbeatNotificationMetricsSuite(t *testing.T) {
-	parallelsuite.Run(t, &WorkflowHeartbeatNotificationMetricsSuite{})
-}
-
-func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotificationMetricsWithoutStartedTask() {
+func TestWorkflowHeartbeatNotificationMetricsWithoutStartedTask(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"signal", "update", "timer"} {
-		s.Run(input, func(s *WorkflowHeartbeatNotificationMetricsSuite) {
-			env := testcore.NewEnv(s.T())
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+			env := testcore.NewEnv(t)
 			tv := env.Tv()
-			start, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+			start, err := env.FrontendClient().StartWorkflowExecution(t.Context(), &workflowservice.StartWorkflowExecutionRequest{
 				RequestId:                tv.RequestID(),
 				Namespace:                env.Namespace().String(),
 				WorkflowId:               tv.WorkflowID(),
@@ -50,7 +44,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				WorkflowExecutionTimeout: durationpb.New(time.Minute),
 				WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
 			})
-			s.NoError(err)
+			require.NoError(t, err)
 			tv = tv.WithRunID(start.GetRunId())
 			capture := env.StartNamespaceMetricCapture()
 			_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
@@ -69,17 +63,17 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 					}
 					return response, nil
 				})
-			s.NoError(err)
+			require.NoError(t, err)
 
 			switch input {
 			case "signal":
-				_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+				_, err = env.FrontendClient().SignalWorkflowExecution(t.Context(), &workflowservice.SignalWorkflowExecutionRequest{
 					Namespace:         env.Namespace().String(),
 					WorkflowExecution: tv.WorkflowExecution(),
 					SignalName:        "test-signal",
 					RequestId:         uuid.NewString(),
 				})
-				s.NoError(err)
+				require.NoError(t, err)
 			case "update":
 				request := &workflowservice.UpdateWorkflowExecutionRequest{
 					Namespace:         env.Namespace().String(),
@@ -92,12 +86,12 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				}
 				result := make(chan error, 1)
 				go func() {
-					_, updateErr := env.FrontendClient().UpdateWorkflowExecution(s.Context(), request)
+					_, updateErr := env.FrontendClient().UpdateWorkflowExecution(t.Context(), request)
 					result <- updateErr
 				}()
 				_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
 					func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-						s.Len(task.GetMessages(), 1)
+						require.Len(t, task.GetMessages(), 1)
 						return &workflowservice.RespondWorkflowTaskCompletedRequest{
 							Messages: env.UpdateAcceptCompleteMessages(tv, task.GetMessages()[0]),
 						}, nil
@@ -111,31 +105,33 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 						for _, event := range task.GetHistory().GetEvents() {
 							found = found || event.GetEventType() == enumspb.EVENT_TYPE_TIMER_FIRED
 						}
-						s.True(found)
+						require.True(t, found)
 						return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
 					},
 					taskpoller.WithTimeout(5*time.Second),
 				)
-				s.NoError(err)
+				require.NoError(t, err)
 			default:
-				s.FailNowf("unexpected input type", "%q", input)
+				t.Fatalf("unexpected input type %q", input)
 			}
-			s.Empty(capture.Metric(metrics.WorkflowHeartbeatNotificationBufferedInput.Name()))
-			s.Empty(capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name()))
+			require.Empty(t, capture.Metric(metrics.WorkflowHeartbeatNotificationBufferedInput.Name()))
+			require.Empty(t, capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name()))
 		})
 	}
 }
 
-func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotificationMetricsUpdateDuringStartedTask() {
+func TestWorkflowHeartbeatNotificationMetricsUpdateDuringStartedTask(t *testing.T) {
+	t.Parallel()
 	for _, withStart := range []bool{false, true} {
 		name := "update"
 		if withStart {
 			name = "update-with-start"
 		}
-		s.Run(name, func(s *WorkflowHeartbeatNotificationMetricsSuite) {
-			env := testcore.NewEnv(s.T())
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			env := testcore.NewEnv(t)
 			tv := env.Tv()
-			start, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+			start, err := env.FrontendClient().StartWorkflowExecution(t.Context(), &workflowservice.StartWorkflowExecutionRequest{
 				RequestId:                tv.RequestID(),
 				Namespace:                env.Namespace().String(),
 				WorkflowId:               tv.WorkflowID(),
@@ -145,18 +141,18 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				WorkflowExecutionTimeout: durationpb.New(time.Minute),
 				WorkflowTaskTimeout:      durationpb.New(30 * time.Second),
 			})
-			s.NoError(err)
+			require.NoError(t, err)
 			tv = tv.WithRunID(start.GetRunId())
 
-			pollCtx, cancel := context.WithTimeout(s.Context(), 5*time.Second)
+			pollCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			currentTask, err := env.FrontendClient().PollWorkflowTaskQueue(pollCtx, &workflowservice.PollWorkflowTaskQueueRequest{
 				Namespace: env.Namespace().String(),
 				TaskQueue: tv.TaskQueue(),
 				Identity:  tv.WorkerIdentity(),
 			})
-			s.NoError(err)
-			s.NotEmpty(currentTask.GetTaskToken())
+			require.NoError(t, err)
+			require.NotEmpty(t, currentTask.GetTaskToken())
 
 			capture := env.StartNamespaceMetricCapture()
 			updateRequest := &workflowservice.UpdateWorkflowExecutionRequest{
@@ -174,14 +170,14 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 			updateResult := make(chan error, 1)
 			go func() {
 				if !withStart {
-					response, callErr := env.FrontendClient().UpdateWorkflowExecution(s.Context(), updateRequest)
+					response, callErr := env.FrontendClient().UpdateWorkflowExecution(t.Context(), updateRequest)
 					if callErr == nil && response.GetStage() < enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED {
 						callErr = errors.New("Update was not accepted")
 					}
 					updateResult <- callErr
 					return
 				}
-				response, callErr := env.FrontendClient().ExecuteMultiOperation(s.Context(), &workflowservice.ExecuteMultiOperationRequest{
+				response, callErr := env.FrontendClient().ExecuteMultiOperation(t.Context(), &workflowservice.ExecuteMultiOperationRequest{
 					Namespace: env.Namespace().String(),
 					Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
 						{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{
@@ -222,7 +218,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				}
 			}, 10*time.Second, 100*time.Millisecond)
 
-			_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+			_, err = env.FrontendClient().SignalWorkflowExecution(t.Context(), &workflowservice.SignalWorkflowExecutionRequest{
 				Namespace:         env.Namespace().String(),
 				WorkflowExecution: tv.WorkflowExecution(),
 				SignalName:        "test-signal",
@@ -248,10 +244,10 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
 				})
-			s.NoError(err)
+			require.NoError(t, err)
 			_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv,
 				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-					s.Len(task.GetMessages(), 1)
+					require.Len(t, task.GetMessages(), 1)
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{
 						Messages: env.UpdateAcceptCompleteMessages(tv, task.GetMessages()[0]),
 					}, nil
@@ -262,10 +258,11 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 	}
 }
 
-func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotificationMetricsTimerFiredDuringStartedTask() {
-	env := testcore.NewEnv(s.T())
+func TestWorkflowHeartbeatNotificationMetricsTimerFiredDuringStartedTask(t *testing.T) {
+	t.Parallel()
+	env := testcore.NewEnv(t)
 	tv := env.Tv()
-	start, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+	start, err := env.FrontendClient().StartWorkflowExecution(t.Context(), &workflowservice.StartWorkflowExecutionRequest{
 		RequestId:                tv.RequestID(),
 		Namespace:                env.Namespace().String(),
 		WorkflowId:               tv.WorkflowID(),
@@ -275,7 +272,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 		WorkflowExecutionTimeout: durationpb.New(time.Minute),
 		WorkflowTaskTimeout:      durationpb.New(30 * time.Second),
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 	tv = tv.WithRunID(start.GetRunId())
 	capture := env.StartNamespaceMetricCapture()
 
@@ -295,8 +292,8 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				ReturnNewWorkflowTask:      true,
 			}, nil
 		})
-	s.NoError(err)
-	s.NotNil(resp.GetWorkflowTask())
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetWorkflowTask())
 
 	s.Await(func(s *WorkflowHeartbeatNotificationMetricsSuite) {
 		buffered := capture.Metric(metrics.WorkflowHeartbeatNotificationBufferedInput.Name())
@@ -311,7 +308,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 		func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
 		})
-	s.NoError(err)
+	require.NoError(t, err)
 }
 
 func (s *NexusWorkflowTestSuite) TestBufferedInputMetricsWithLocalActivity(chasmEnabled bool) {
