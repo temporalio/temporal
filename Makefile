@@ -201,6 +201,8 @@ YAMLFMT = $(call mise-tool,yamlfmt,go:github.com/google/yamlfmt/cmd/yamlfmt)
 GOIMPORTS = $(call mise-tool,goimports,go:golang.org/x/tools/cmd/goimports)
 GOMAJOR = $(call mise-tool,gomajor,go:github.com/icholy/gomajor)
 ERRORTYPE = $(call mise-tool,errortype,go:fillmore-labs.com/errortype)
+PARALLELSUITELINT := $(ROOT)/.bin/parallelsuitelint
+REVGREP = $(call mise-tool,revgrep,go:github.com/golangci/revgrep/cmd/revgrep)
 MOCKGEN = $(call mise-tool,mockgen,go:go.uber.org/mock/mockgen)
 PROTOC = $(call mise-tool,protoc,protoc)
 PROTOC_GEN_GO = $(call mise-tool,protoc-gen-go,go:google.golang.org/protobuf/cmd/protoc-gen-go)
@@ -348,6 +350,7 @@ $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
 	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
+
 .PHONY: lint-parallelsuite
 lint-parallelsuite:
 	@printf $(COLOR) "Linting parallel suites in tests/..."
@@ -357,6 +360,13 @@ lint-parallelsuite:
 		-allow-standard-tests "$(MODULE_ROOT)/tests/leakcheck/...,$(MODULE_ROOT)/tests/xdc/...,$(MODULE_ROOT)/tests/passivepath/...,$(MODULE_ROOT)/tests/ndc/...,$(MODULE_ROOT)/tests/testcore/...,$(MODULE_ROOT)/tests/testutils/..." \
 		-runner-packages "$(MODULE_ROOT)/common/testing/parallelsuite" ./tests/...
 
+
+
+	@GOWORK=off GOFLAGS="$(GOFLAGS) -tags=$(ALL_TEST_TAGS)" \
+		$(if $(PARALLELSUITELINT_BASE_REV),bash .github/scripts/lint-parallelsuite-new.sh "$(REVGREP)" "$(PARALLELSUITELINT_BASE_REV)") \
+		"$(PARALLELSUITELINT)" \
+		-allow-standard-tests "$(MODULE_ROOT)/tests/leakcheck/...,$(MODULE_ROOT)/tests/xdc/...,$(MODULE_ROOT)/tests/passivepath/...,$(MODULE_ROOT)/tests/ndc/...,$(MODULE_ROOT)/tests/testcore/...,$(MODULE_ROOT)/tests/testutils/..." \
+		-runner-packages "$(MODULE_ROOT)/common/testing/parallelsuite" ./tests/...
 
 lint-yaml:
 	@printf $(COLOR) "Checking YAML formatting..."
