@@ -201,7 +201,6 @@ YAMLFMT = $(call mise-tool,yamlfmt,go:github.com/google/yamlfmt/cmd/yamlfmt)
 GOIMPORTS = $(call mise-tool,goimports,go:golang.org/x/tools/cmd/goimports)
 GOMAJOR = $(call mise-tool,gomajor,go:github.com/icholy/gomajor)
 ERRORTYPE = $(call mise-tool,errortype,go:fillmore-labs.com/errortype)
-PARALLELSUITE_GOLANGCI_LINT := $(ROOT)/.bin/golangci-lint-parallelsuite
 MOCKGEN = $(call mise-tool,mockgen,go:go.uber.org/mock/mockgen)
 PROTOC = $(call mise-tool,protoc,protoc)
 PROTOC_GEN_GO = $(call mise-tool,protoc-gen-go,go:google.golang.org/protobuf/cmd/protoc-gen-go)
@@ -351,7 +350,7 @@ $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 
 
 .PHONY: lint-parallelsuite
-lint-parallelsuite: $(PARALLELSUITE_GOLANGCI_LINT)
+lint-parallelsuite: $(GOLANGCI_LINT)
 	@printf $(COLOR) "Linting parallel suites in tests/..."
 	@mkdir -p "$(dir $(PARALLELSUITELINT))"
 	@GOWORK=off go -C common/testx/parallelsuitelint build -o "$(PARALLELSUITELINT)" ./cmd/parallelsuitelint
@@ -369,12 +368,15 @@ lint-parallelsuite: $(PARALLELSUITE_GOLANGCI_LINT)
 
 	@GOWORK=off "$(PARALLELSUITE_GOLANGCI_LINT)" run \
 		--config=.github/.golangci-parallelsuite.yml --build-tags "$(ALL_TEST_TAGS)" \
+
+	@GOWORK=off "$(GOLANGCI_LINT)" run --enable-only=parallelsuitelint \
+		--config=.github/.golangci.yml --build-tags "$(ALL_TEST_TAGS)" \
 		$(if $(PARALLELSUITELINT_BASE_REV),--new-from-rev="$(PARALLELSUITELINT_BASE_REV)") ./tests/...
 
-$(PARALLELSUITE_GOLANGCI_LINT): .custom-gcl.yml \
+$(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		$(filter-out %_test.go,$(wildcard common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go)) \
 		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
-	@GOWORK=off $(GOLANGCI_LINT) custom
+	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
 lint-yaml:
 	@printf $(COLOR) "Checking YAML formatting..."
