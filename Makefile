@@ -348,6 +348,15 @@ $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
 	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
+.PHONY: lint-parallelsuite
+lint-parallelsuite:
+	@printf $(COLOR) "Linting parallel suites in tests/..."
+	@mkdir -p "$(dir $(PARALLELSUITELINT))"
+	@GOWORK=off go -C common/testx/parallelsuitelint build -o "$(PARALLELSUITELINT)" ./cmd/parallelsuitelint
+	@GOWORK=off "$(PARALLELSUITELINT)" -tags "$(ALL_TEST_TAGS)" \
+		-allow-standard-tests "$(MODULE_ROOT)/tests/leakcheck/...,$(MODULE_ROOT)/tests/xdc/...,$(MODULE_ROOT)/tests/passivepath/...,$(MODULE_ROOT)/tests/ndc/...,$(MODULE_ROOT)/tests/testcore/...,$(MODULE_ROOT)/tests/testutils/..." \
+		-runner-packages "$(MODULE_ROOT)/common/testing/parallelsuite" ./tests/...
+
 lint-yaml:
 	@printf $(COLOR) "Checking YAML formatting..."
 	@$(YAMLFMT) -conf .github/.yamlfmt -lint .
