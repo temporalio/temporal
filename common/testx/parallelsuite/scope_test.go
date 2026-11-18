@@ -1,11 +1,11 @@
 package parallelsuite_test
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
-	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -78,13 +78,15 @@ func (s *scopeAssertionsSuite) TestAwaitHelpersRetryFailedAssertions() {
 	}
 	for name, check := range checks {
 		s.Run(name, func(s *scopeAssertionsSuite) {
+			type contextKey struct{}
+			ctx := context.WithValue(s.Context(), contextKey{}, name)
+			scope := parallelsuite.WithContext(ctx, s)
 			attempts := 0
 			completed := 0
-			await.Require(s.Context(), s.T(), func(t *await.T) {
+			parallelsuite.Await(scope, func(s parallelsuite.Scope) {
 				attempts++
-				scope := parallelsuite.WithContext(t.Context(), t)
 				if attempts == 1 {
-					check(scope)
+					check(s)
 				}
 				checkScopeAssertions(s)
 				s.Equal(name, s.Context().Value(contextKey{}))
