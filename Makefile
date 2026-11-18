@@ -372,6 +372,7 @@ lint-parallelsuite: $(GOLANGCI_LINT)
 		--config=.github/.golangci.yml --build-tags "$(ALL_TEST_TAGS)" \
 		$(if $(PARALLELSUITELINT_BASE_REV),--new-from-rev="$(PARALLELSUITELINT_BASE_REV)") ./tests/...
 
+
 $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
 		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
