@@ -59,16 +59,6 @@ import (
 // contextFactory wraps a base context for CHASM vs V1 differences.
 type contextFactory func(context.Context) context.Context
 
-// scheduleHistoryScope binds a context to a test's assertion handle.
-type scheduleHistoryScope struct {
-	ctx context.Context
-	t   *testing.T
-}
-
-func (s scheduleHistoryScope) Context() context.Context { return s.ctx }
-
-func (s scheduleHistoryScope) AssertionT() require.TestingT { return s.t }
-
 var (
 	chasmContextFactory contextFactory = func(ctx context.Context) context.Context {
 		return metadata.NewOutgoingContext(ctx, metadata.Pairs(
