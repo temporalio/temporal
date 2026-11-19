@@ -740,7 +740,7 @@ func TestActivityAPIPauseSuite(t *testing.T) {
 				// non-empty request ID here is guaranteed to differ.
 				err = api.pause(ctx, s, workflowRun.GetID(), "activity-id", testIdentity, testReason, testRequestID+"-2")
 				var failedPreconditionErr *serviceerror.FailedPrecondition
-				s.ErrorAs(err, &failedPreconditionErr)
+				require.ErrorAs(t, err, &failedPreconditionErr)
 
 				// unblock the activity
 				activityPausedCn <- struct{}{}

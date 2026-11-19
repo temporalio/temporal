@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -28,8 +29,10 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
+	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
@@ -1134,7 +1137,7 @@ func testTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, ex
 			PriorityKey: 2,
 		},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	s.NoError(s.Rcv(workflowTaskErr))
 	s.NoError(s.Rcv(activityTaskErr))
@@ -1143,7 +1146,7 @@ func testTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, ex
 	recordings := capture.CollectMetric("task_dispatch_latency", func(rec *metricstest.CapturedRecording) bool {
 		return rec.Tags["taskqueue"] == tqName
 	})
-	s.NotEmpty(recordings, "expected task_dispatch_latency metric to be recorded")
+	require.NotEmpty(t, recordings, "expected task_dispatch_latency metric to be recorded")
 
 	// Verify no redundant emissions: expect exactly one recording per task type
 	// (1 workflow task + 1 activity task). The metric is emitted only at the partition
@@ -1152,37 +1155,37 @@ func testTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, ex
 	var workflowCount, activityCount int
 	for _, rec := range recordings {
 		latency, ok := rec.Value.(time.Duration)
-		s.True(ok, "expected metric value to be time.Duration")
-		s.Greater(latency, time.Duration(0), "expected positive dispatch latency")
+		require.True(t, ok, "expected metric value to be time.Duration")
+		require.Greater(t, latency, time.Duration(0), "expected positive dispatch latency")
 		if minLatency > 0 {
-			s.GreaterOrEqual(latency, minLatency, "expected dispatch latency to include forwarding delay")
+			require.GreaterOrEqual(t, latency, minLatency, "expected dispatch latency to include forwarding delay")
 		}
 
 		// Validate source tag.
 		source := rec.Tags["source"]
-		s.True(
+		require.True(t,
 			source == "History" || source == "DbBacklog",
 			"unexpected source tag value: %s", source,
 		)
 		if expectedSource != "" {
-			s.Equal(expectedSource, source, "unexpected source tag")
+			require.Equal(t, expectedSource, source, "unexpected source tag")
 		}
 
 		// Validate forwarded tag.
-		s.Equal(expectedForwarded, rec.Tags["forwarded"], "unexpected forwarded tag")
+		require.Equal(t, expectedForwarded, rec.Tags["forwarded"], "unexpected forwarded tag")
 
 		// Validate taskqueue tag (breakdown enabled by default).
-		s.Equal(tqName, rec.Tags["taskqueue"], "unexpected taskqueue tag")
+		require.Equal(t, tqName, rec.Tags["taskqueue"], "unexpected taskqueue tag")
 
 		// Validate partition tag: poll is always served at root partition 0.
-		s.Equal(expectedPartitionID, rec.Tags["partition"], "unexpected partition tag")
+		require.Equal(t, expectedPartitionID, rec.Tags["partition"], "unexpected partition tag")
 
 		// Validate worker_version tag matches the deployment options passed to the poll.
 		// With BreakdownMetricsByBuildID enabled (default), the tag is "deploymentName:buildId".
-		s.Equal("__unversioned__", rec.Tags["worker_version"], "unexpected worker_version tag")
+		require.Equal(t, "__unversioned__", rec.Tags["worker_version"], "unexpected worker_version tag")
 
 		// Validate task_priority tag is present (empty string for default priority).
-		s.Equal("2", rec.Tags["task_priority"], "unexpected task_priority tag")
+		require.Equal(t, "2", rec.Tags["task_priority"], "unexpected task_priority tag")
 
 		switch rec.Tags["task_type"] {
 		case "Workflow":
@@ -1190,12 +1193,12 @@ func testTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, ex
 		case "Activity":
 			activityCount++
 		default:
-			s.Failf("unexpected task_type", "got %s", rec.Tags["task_type"])
+			require.Failf(t, "unexpected task_type", "got %s", rec.Tags["task_type"])
 		}
 	}
 
-	s.Equal(1, workflowCount, "expected exactly 1 task_dispatch_latency recording for workflow task")
-	s.Equal(1, activityCount, "expected exactly 1 task_dispatch_latency recording for activity task")
+	require.Equal(t, 1, workflowCount, "expected exactly 1 task_dispatch_latency recording for workflow task")
+	require.Equal(t, 1, activityCount, "expected exactly 1 task_dispatch_latency recording for activity task")
 }
 
 func testNexusTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, expectedForwarded, _, expectedPartitionID string, minLatency time.Duration) {
@@ -1215,7 +1218,7 @@ func testNexusTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 			},
 		},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	capture := env.StartNamespaceMetricCapture()
 
@@ -1281,38 +1284,38 @@ func testNexusTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 			},
 		},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	s.NoError(s.Rcv(nexusDone))
 	// Filter recordings for our specific task queue.
 	recordings := capture.CollectMetric("task_dispatch_latency", func(rec *metricstest.CapturedRecording) bool {
 		return rec.Tags["taskqueue"] == tqName
 	})
-	s.NotEmpty(recordings, "expected task_dispatch_latency metric for nexus task")
+	require.NotEmpty(t, recordings, "expected task_dispatch_latency metric for nexus task")
 
 	var nexusCount int
 	for _, rec := range recordings {
 		latency, ok := rec.Value.(time.Duration)
-		s.True(ok, "expected metric value to be time.Duration")
-		s.Greater(latency, time.Duration(0), "expected positive dispatch latency")
+		require.True(t, ok, "expected metric value to be time.Duration")
+		require.Greater(t, latency, time.Duration(0), "expected positive dispatch latency")
 		if minLatency > 0 {
-			s.GreaterOrEqual(latency, minLatency, "expected dispatch latency to include forwarding delay")
+			require.GreaterOrEqual(t, latency, minLatency, "expected dispatch latency to include forwarding delay")
 		}
 
-		s.Equal("Nexus", rec.Tags["task_type"], "expected Nexus task_type")
+		require.Equal(t, "Nexus", rec.Tags["task_type"], "expected Nexus task_type")
 
 		// Nexus tasks are always sync-matched (source is History).
-		s.Equal("History", rec.Tags["source"], "unexpected source tag for nexus")
+		require.Equal(t, "History", rec.Tags["source"], "unexpected source tag for nexus")
 
-		s.Equal(expectedForwarded, rec.Tags["forwarded"], "unexpected forwarded tag")
-		s.Equal(tqName, rec.Tags["taskqueue"], "unexpected taskqueue tag")
-		s.Equal(expectedPartitionID, rec.Tags["partition"], "unexpected partition tag")
-		s.Equal("__unversioned__", rec.Tags["worker_version"], "unexpected worker_version tag")
-		s.Empty(rec.Tags["task_priority"], "expected empty task_priority for nexus (no priority support)")
+		require.Equal(t, expectedForwarded, rec.Tags["forwarded"], "unexpected forwarded tag")
+		require.Equal(t, tqName, rec.Tags["taskqueue"], "unexpected taskqueue tag")
+		require.Equal(t, expectedPartitionID, rec.Tags["partition"], "unexpected partition tag")
+		require.Equal(t, "__unversioned__", rec.Tags["worker_version"], "unexpected worker_version tag")
+		require.Empty(t, rec.Tags["task_priority"], "expected empty task_priority for nexus (no priority support)")
 		nexusCount++
 	}
 
-	s.Equal(1, nexusCount, "expected exactly 1 task_dispatch_latency recording for nexus task")
+	require.Equal(t, 1, nexusCount, "expected exactly 1 task_dispatch_latency recording for nexus task")
 }
 
 func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEnv, expectedForwarded, _, expectedPartitionID string, minLatency time.Duration) {
@@ -1413,7 +1416,7 @@ func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 		Execution: &commonpb.WorkflowExecution{WorkflowId: env.Tv().WorkflowID()},
 		Query:     &querypb.WorkflowQuery{QueryType: "test-query"},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	s.NoError(s.Rcv(queryDone))
 	// Filter recordings for our specific task queue.
@@ -1421,32 +1424,32 @@ func testQueryTaskDispatchLatencyEmitted(s *TaskQueueSuite, env *testcore.TestEn
 	recordings := capture.CollectMetric("task_dispatch_latency", func(rec *metricstest.CapturedRecording) bool {
 		return rec.Tags["taskqueue"] == tqName
 	})
-	s.NotEmpty(recordings, "expected task_dispatch_latency metric for query task")
+	require.NotEmpty(t, recordings, "expected task_dispatch_latency metric for query task")
 
 	var queryCount int
 	for _, rec := range recordings {
 		latency, ok := rec.Value.(time.Duration)
-		s.True(ok, "expected metric value to be time.Duration")
-		s.Greater(latency, time.Duration(0), "expected positive dispatch latency")
+		require.True(t, ok, "expected metric value to be time.Duration")
+		require.Greater(t, latency, time.Duration(0), "expected positive dispatch latency")
 		if minLatency > 0 {
-			s.GreaterOrEqual(latency, minLatency, "expected dispatch latency to include forwarding delay")
+			require.GreaterOrEqual(t, latency, minLatency, "expected dispatch latency to include forwarding delay")
 		}
 
 		// Query tasks are dispatched through the workflow task queue.
-		s.Equal("Workflow", rec.Tags["task_type"], "expected Workflow task_type for query")
+		require.Equal(t, "Workflow", rec.Tags["task_type"], "expected Workflow task_type for query")
 
 		// Queries are always sync-matched (source is History).
-		s.Equal("History", rec.Tags["source"], "unexpected source tag for query")
+		require.Equal(t, "History", rec.Tags["source"], "unexpected source tag for query")
 
-		s.Equal(expectedForwarded, rec.Tags["forwarded"], "unexpected forwarded tag")
-		s.Equal(tqName, rec.Tags["taskqueue"], "unexpected taskqueue tag")
-		s.Equal(expectedPartitionID, rec.Tags["partition"], "unexpected partition tag")
-		s.Equal("__unversioned__", rec.Tags["worker_version"], "unexpected worker_version tag")
-		s.Equal("2", rec.Tags["task_priority"], "expected empty task_priority for query (default priority)")
+		require.Equal(t, expectedForwarded, rec.Tags["forwarded"], "unexpected forwarded tag")
+		require.Equal(t, tqName, rec.Tags["taskqueue"], "unexpected taskqueue tag")
+		require.Equal(t, expectedPartitionID, rec.Tags["partition"], "unexpected partition tag")
+		require.Equal(t, "__unversioned__", rec.Tags["worker_version"], "unexpected worker_version tag")
+		require.Equal(t, "2", rec.Tags["task_priority"], "expected empty task_priority for query (default priority)")
 		queryCount++
 	}
 
-	s.Equal(1, queryCount, "expected exactly 1 task_dispatch_latency recording for query task")
+	require.Equal(t, 1, queryCount, "expected exactly 1 task_dispatch_latency recording for query task")
 }
 
 func (s *TaskQueueSuite) TestShutdownWorkerCancelsOutstandingPolls() {

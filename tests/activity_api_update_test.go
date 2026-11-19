@@ -252,13 +252,13 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 				var activityError *temporal.ActivityError
-				s.ErrorAs(err, &activityError)
+				require.ErrorAs(t, err, &activityError)
 				// SCHEDULE_TO_CLOSE timeout now returns RETRY_STATE_TIMEOUT instead of RETRY_STATE_NON_RETRYABLE_FAILURE
-				s.Equal(enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
+				require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
 				var timeoutError *temporal.TimeoutError
-				s.ErrorAs(activityError, &timeoutError)
-				s.Equal(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
-				s.Equal(int32(1), startedActivityCount.Load())
+				require.ErrorAs(t, activityError, &timeoutError)
+				require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
+				require.Equal(t, int32(1), startedActivityCount.Load())
 			})
 
 			s.Run("ChangeScheduleToCloseAndRetry", func(s *ActivityAPIUpdateSuite) {
@@ -320,9 +320,9 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				)
 				require.NoError(t, err)
 				// check that the update was successful
-				s.Equal(int64(newScheduleToCloseTimeout.Seconds()), respOpts.ScheduleToCloseTimeout.GetSeconds())
+				require.Equal(t, int64(newScheduleToCloseTimeout.Seconds()), respOpts.ScheduleToCloseTimeout.GetSeconds())
 				// check that field we didn't update is the same
-				s.Equal(int64(scheduleToCloseTimeout.Seconds()), respOpts.StartToCloseTimeout.GetSeconds())
+				require.Equal(t, int64(scheduleToCloseTimeout.Seconds()), respOpts.StartToCloseTimeout.GetSeconds())
 
 				// now activity should succeed
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -588,12 +588,12 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		var out string
 		err = workflowRun.Get(ctx, &out)
 		var activityError *temporal.ActivityError
-		s.ErrorAs(err, &activityError)
-		s.Equal(enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
+		require.ErrorAs(t, err, &activityError)
+		require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
 		var timeoutError *temporal.TimeoutError
-		s.ErrorAs(activityError, &timeoutError)
-		s.Equal(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
-		s.Equal(int32(1), startedActivityCount.Load())
+		require.ErrorAs(t, activityError, &timeoutError)
+		require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
+		require.Equal(t, int32(1), startedActivityCount.Load())
 	})
 
 	s.Run("ChangeScheduleToCloseAndRetry", func(s *ActivityAPIUpdateSuite) {

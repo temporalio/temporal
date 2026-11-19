@@ -147,7 +147,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
 	// if we don't poll all 6. So we have to look at metrics.
 	pollsByPartition := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts", pollsByPartition)
-	s.Len(pollsByPartition, 6)
+	require.Len(t, pollsByPartition, 6)
 
 	// Note that this test does not test the read count eventually drops!
 	// (i.e. polls will continue to go to 4,5 after they are drained)
@@ -225,7 +225,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	// if we don't poll all 6. So we have to look at metrics.
 	pollsByPartition := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts", pollsByPartition)
-	s.Len(pollsByPartition, 6)
+	require.Len(t, pollsByPartition, 6)
 }
 
 func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
@@ -362,8 +362,8 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToFewerPartitions()
 	t.Log("check that polls went to partition 0 only")
 	pollsByPartition := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts", pollsByPartition)
-	s.Len(pollsByPartition, 1)
-	s.Contains(pollsByPartition, 0)
+	require.Len(t, pollsByPartition, 1)
+	require.Contains(t, pollsByPartition, 0)
 }
 
 // TestPartitionScaling_Disable_ToMorePartitions is the inverse of FewerPartitions: the scaler
@@ -411,7 +411,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() 
 	// polls reached 1,2,3 directly. Check metrics for that.
 	pollsByPartition := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts", pollsByPartition)
-	s.Len(pollsByPartition, 4)
+	require.Len(t, pollsByPartition, 4)
 }
 
 func scalerBackgroundTasks(env *testcore.TestEnv, rate float32) func() {

@@ -286,6 +286,7 @@ func (s *TransientTaskSuite) TestTransientWorkflowTaskHistorySize() {
 	env.Logger.Info("PollAndProcessWorkflowTask (drop)", tag.Error(err))
 	s.NoError(err)
 
+	sdkClient := env.SdkClient()
 	// Wait for the workflow task timeout to actually fire before polling for stage 5
 	// With 10s timeout, poll for up to 15s to ensure timeout has occurred
 	s.Await(func(s *TransientTaskSuite) {

@@ -1340,7 +1340,7 @@ func (env *taskQueueStatsContext) pollActivities(s parallelsuite.Scope, count in
 		resp, err := env.FrontendClient().PollActivityTaskQueue(
 			s.Context(), pollReq,
 		)
-		s.NoError(err)
+		require.NoError(s.tb, err)
 		if resp == nil || resp.GetAttempt() < 1 {
 			continue // poll again on empty responses
 		}
@@ -1434,7 +1434,7 @@ func (env *taskQueueStatsContext) validateDescribeTaskQueueWithDefaultMode(
 	s.NotNil(resp)
 	s.Nil(resp.Stats, "stats should not be reported by default")
 	//nolint:staticcheck // SA1019 deprecated
-	s.Nil(resp.TaskQueueStatus, "status should not be reported by default")
+	require.Nil(s.tb, resp.TaskQueueStatus, "status should not be reported by default")
 
 	parallelsuite.Await(s, func(s parallelsuite.Scope) {
 		label := "DescribeTaskQueue_DefaultMode[" + tqType.String() + "]"
@@ -1490,7 +1490,7 @@ func (env *taskQueueStatsContext) validateDescribeTaskQueueWithEnhancedMode(
 		s.NotNil(resp)
 		s.Nil(resp.Stats, "stats should not be reported by default")
 		//nolint:staticcheck // SA1019 deprecated
-		s.Nil(resp.TaskQueueStatus, "status should not be reported")
+		require.Nil(s.tb, resp.TaskQueueStatus, "status should not be reported")
 	}
 
 	parallelsuite.Await(s, func(s parallelsuite.Scope) {
@@ -1540,7 +1540,7 @@ func (env *taskQueueStatsContext) validateDescribeWorkerDeploymentVersion(
 	s.NoError(err)
 	s.NotNil(resp)
 	for _, info := range resp.VersionTaskQueues {
-		s.Nil(info.Stats, "stats should not be reported by default")
+		require.Nil(s.tb, info.Stats, "stats should not be reported by default")
 	}
 
 	parallelsuite.Await(s, func(s parallelsuite.Scope) {
