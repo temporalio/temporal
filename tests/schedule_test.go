@@ -41,7 +41,6 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/historyutils"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protodiff"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -59,6 +58,16 @@ import (
 
 // contextFactory wraps a base context for CHASM vs V1 differences.
 type contextFactory func(context.Context) context.Context
+
+// scheduleHistoryScope binds a context to a test's assertion handle.
+type scheduleHistoryScope struct {
+	ctx context.Context
+	t   *testing.T
+}
+
+func (s scheduleHistoryScope) Context() context.Context { return s.ctx }
+
+func (s scheduleHistoryScope) AssertionT() require.TestingT { return s.t }
 
 var (
 	chasmContextFactory contextFactory = func(ctx context.Context) context.Context {
