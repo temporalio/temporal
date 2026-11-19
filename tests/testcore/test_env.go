@@ -433,8 +433,9 @@ func (e *TestEnv) RegisterNamespace(
 
 func (e *TestEnv) SendSignal(nsName namespace.Name, execution *commonpb.WorkflowExecution, signalName string,
 	input *commonpb.Payloads, identity string) error {
+	// TODO (alex): change to nsName namespace.Name
 	_, err := e.FrontendClient().SignalWorkflowExecution(NewContext(), &workflowservice.SignalWorkflowExecutionRequest{
-		Namespace:         nsName.String(),
+		Namespace:         nsName,
 		WorkflowExecution: execution,
 		SignalName:        signalName,
 		Input:             input,
