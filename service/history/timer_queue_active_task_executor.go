@@ -1154,7 +1154,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
-	_, ms, release, err := t.loadCachedChasmExecution(ctx, task)
+	wfCtx, ms, release, err := t.loadCachedChasmExecution(ctx, task)
 	if err != nil || ms == nil {
 		return err
 	}
@@ -1162,8 +1162,12 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 
 	ms.RemoveDueChasmMemoryTimers(task)
 	tree := ms.ChasmTree()
-	if _, err := tree.RunMemoryWakeup(ctx, ms.Now()); err != nil {
+	result, err := tree.RunMemoryWakeup(ctx, ms.Now())
+	if err != nil {
 		return err
+	}
+	if result.PersistNow {
+		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
 	}
 	return tree.ScheduleMemoryWakeup()
 }

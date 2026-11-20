@@ -4512,6 +4512,129 @@ func (s *nodeSuite) TestCloseTransaction_CancelsMemoryTimers() {
 	s.Equal(1, cancelled)
 }
 
+func (s *nodeSuite) TestAutoPersist_Disabled() {
+	root, _ := s.cleanTestComponentTree()
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(time.Hour))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_FirstTransitionSetsDeadline() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	scheduled := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+
+	// A later transition before the deadline keeps the deadline.
+	s.timeSource.Update(start.Add(2 * time.Second))
+	s.applySpeculativeChange(root, "b")
+	decision, err = root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+
+	fireTime := start.Add(5*time.Second + autoPersistWakeupBuffer)
+	s.Equal([]time.Time{fireTime, fireTime}, *scheduled)
+}
+
+func (s *nodeSuite) TestAutoPersist_TransitionAfterDeadlinePersists() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(5 * time.Second))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.True(decision.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_WakeupPersistsWhenDue() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Second))
+	s.NoError(err)
+	s.False(result.PersistNow)
+
+	result, err = root.RunMemoryWakeup(context.Background(), start.Add(5*time.Second))
+	s.NoError(err)
+	s.True(result.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_CloseStartsNewWindow() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	scheduled := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	_, ok := root.nextMemoryWakeupTime()
+	s.False(ok)
+
+	// A stale timer finds nothing to persist.
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour))
+	s.NoError(err)
+	s.False(result.PersistNow)
+
+	next := start.Add(3 * time.Second)
+	s.timeSource.Update(next)
+	s.applySpeculativeChange(root, "b")
+	s.Equal([]time.Time{
+		start.Add(5*time.Second + autoPersistWakeupBuffer),
+		next.Add(5*time.Second + autoPersistWakeupBuffer),
+	}, *scheduled)
+}
+
+// enableAutoPersist sets AutoPersist on the test library's root component for this test's registry.
+func (s *nodeSuite) enableAutoPersist(maxUnpersistedDuration time.Duration) {
+	rc, ok := s.registry.ComponentFor(&TestComponent{})
+	s.Require().True(ok)
+	rc.speculativeOptions.AutoPersist = &AutoPersistOptions{MaxUnpersistedDuration: maxUnpersistedDuration}
+}
+
+func (s *nodeSuite) applySpeculativeChange(root *Node, requestID string) {
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	component.(*TestComponent).ComponentData = &protoMessageType{CreateRequestId: requestID}
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+// recordMemoryTimers records the fire times the tree asks the backend to arm.
+func (s *nodeSuite) recordMemoryTimers() *[]time.Time {
+	var scheduled []time.Time
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(fireTime time.Time) error {
+		scheduled = append(scheduled, fireTime)
+		return nil
+	}
+	return &scheduled
+}
+
 func (s *nodeSuite) TestImmediatePureTaskNowStableWithinTaskOnly() {
 	root := s.testComponentTree()
 
@@ -7702,6 +7825,10 @@ func TestTransactionState_EveryFieldCovered(t *testing.T) {
 		{name: "speculative transition failover version", field: "speculativeTransitionFailoverVersion", change: func(s *transactionState) {
 			// Only read while speculativeTransitionPending is set, which hasPendingWrites checks.
 			s.speculativeTransitionFailoverVersion = 7
+		}, ignored: true},
+		{name: "auto persist deadline", field: "autoPersistDeadline", change: func(s *transactionState) {
+			// Only read while speculativeTransitionPending is set, which hasPendingWrites checks.
+			s.autoPersistDeadline = time.Unix(1, 0)
 		}, ignored: true},
 	}
 
