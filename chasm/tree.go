@@ -174,6 +174,9 @@ type (
 		currentMemo proto.Message
 
 		transactionState
+
+		// memoryWakeups are the armed in-memory wake-ups, latest fire time first. CloseTransaction cancels them.
+		memoryWakeups []memoryWakeup
 	}
 
 	// transactionState holds the changes accumulated in a transaction. cleanupTransaction resets all of it, and
@@ -205,6 +208,14 @@ type (
 		// speculative transition. It is only read while speculativeTransitionPending is set.
 		speculativeTransitionFailoverVersion int64
 	}
+
+	memoryWakeup struct {
+		fireTime time.Time // In the execution's logical time.
+		task     *tasks.ChasmMemoryWakeupTask
+	}
+
+	// MemoryWakeupResult is what [Node.RunMemoryWakeup] leaves for the caller to do.
+	MemoryWakeupResult struct{}
 
 	taskWithAttributes struct {
 		task       any
@@ -246,6 +257,9 @@ type (
 		CurrentVersionedTransition() *persistencespb.VersionedTransition
 		GetWorkflowKey() definition.WorkflowKey
 		AddTasks(...tasks.Task)
+		// AddMemoryWakeup schedules an in-memory wake-up of the execution at fireTime, in the
+		// execution's logical time.
+		AddMemoryWakeup(fireTime time.Time) (*tasks.ChasmMemoryWakeupTask, error)
 		AddHistoryEvent(t enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent
 		GenerateEventLoadToken(event *historypb.HistoryEvent) ([]byte, error)
 		LoadHistoryEvent(ctx context.Context, token []byte) (*historypb.HistoryEvent, error)
@@ -1996,6 +2010,80 @@ func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
 }
 
+// memoryWakeupGracePeriod is how long past its fire time an armed wake-up is still expected to run.
+// Older entries may have been lost, so they no longer block arming.
+const memoryWakeupGracePeriod = time.Second
+
+// ArmMemoryWakeup schedules an in-memory wake-up for the next in-memory work of the execution,
+// unless an armed wake-up fires earlier.
+func (n *Node) ArmMemoryWakeup() error {
+	fireTime, ok := n.nextMemoryWakeupTime()
+	if !ok {
+		return nil
+	}
+	return n.armMemoryWakeupAt(fireTime)
+}
+
+// RunMemoryWakeup handles a fired in-memory wake-up. The caller does what the result asks, then
+// calls [Node.ArmMemoryWakeup].
+func (n *Node) RunMemoryWakeup(
+	_ context.Context,
+	wakeup *tasks.ChasmMemoryWakeupTask,
+	now time.Time,
+) (MemoryWakeupResult, error) {
+	// This run handles everything due by now, so other due wake-ups are no longer needed.
+	n.memoryWakeups = slices.DeleteFunc(n.memoryWakeups, func(w memoryWakeup) bool {
+		if w.task == wakeup {
+			return true
+		}
+		if w.fireTime.After(now) {
+			return false
+		}
+		w.task.Cancel()
+		return true
+	})
+	return MemoryWakeupResult{}, nil
+}
+
+// nextMemoryWakeupTime returns when the execution next has in-memory work. The bool is false when
+// it has none.
+func (n *Node) nextMemoryWakeupTime() (time.Time, bool) {
+	// Currently returns false. Will be used to scan side effect task later.
+	return time.Time{}, false
+}
+
+// armMemoryWakeupAt schedules a wake-up at fireTime unless an armed wake-up fires at or before it.
+func (n *Node) armMemoryWakeupAt(fireTime time.Time) error {
+	now := n.backend.Now()
+	if fireTime.Before(now) {
+		fireTime = now
+	}
+
+	// Entries are latest first, so lost wake-ups are at the end.
+	lostBefore := now.Add(-memoryWakeupGracePeriod)
+	for last := len(n.memoryWakeups) - 1; last >= 0 && n.memoryWakeups[last].fireTime.Before(lostBefore); last-- {
+		n.memoryWakeups = n.memoryWakeups[:last]
+	}
+	if last := len(n.memoryWakeups) - 1; last >= 0 && !fireTime.Before(n.memoryWakeups[last].fireTime) {
+		return nil
+	}
+
+	task, err := n.backend.AddMemoryWakeup(fireTime)
+	if err != nil {
+		return err
+	}
+	n.memoryWakeups = append(n.memoryWakeups, memoryWakeup{fireTime: fireTime, task: task})
+	return nil
+}
+
+// cancelMemoryWakeups cancels every armed wake-up.
+func (n *Node) cancelMemoryWakeups() {
+	for _, w := range n.memoryWakeups {
+		w.task.Cancel()
+	}
+	n.memoryWakeups = nil
+}
+
 // TransitionDecision describes the engine's actions for a transition.
 type TransitionDecision struct {
 	// PersistNow requires saving the transition before the update returns.
@@ -2995,6 +3083,9 @@ func (n *Node) andAllChildren() iter.Seq2[[]string, *Node] {
 
 func (n *Node) cleanupTransaction() {
 	n.clearTransactionState()
+	// A persisted transaction leaves no in-memory work, and armed fire times may use an old
+	// time-skipping offset.
+	n.cancelMemoryWakeups()
 
 	// Reset per-node transaction state on all nodes in the tree.
 	for _, node := range n.andAllChildren() {
