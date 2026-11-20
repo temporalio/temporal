@@ -228,3 +228,50 @@ func TestDraftOptionDiscovery(t *testing.T) {
 		})
 	}
 }
+
+type mapImporter map[string]*types.Package
+
+func (m mapImporter) Import(path string) (*types.Package, error) {
+	if pkg, ok := m[path]; ok {
+		return pkg, nil
+	}
+	return nil, fmt.Errorf("unknown package %q", path)
+}
+
+// A hand-written alias or defined type over another package's message exposes that
+// package's fields in this package's scope. The analyzer must not mark them: facts can
+// only be set on objects of the analyzed package, and dependency-mode vet panics otherwise.
+func TestReferencedTypesSkipAliasesAndForeignTypes(t *testing.T) {
+	fset := token.NewFileSet()
+	check := func(path, source string, importer types.Importer) (*types.Package, *types.Info, *ast.File) {
+		file, err := parser.ParseFile(fset, path+".go", source, 0)
+		require.NoError(t, err)
+		info := &types.Info{Defs: make(map[*ast.Ident]types.Object)}
+		pkg, err := (&types.Config{Importer: importer}).Check(path, fset, []*ast.File{file}, info)
+		require.NoError(t, err)
+		return pkg, info, file
+	}
+	other, _, _ := check("go.temporal.io/api/other/v1", `package other
+type Draft struct{}
+type Holder struct{ D *Draft }`, nil)
+	pkg, info, file := check("go.temporal.io/api/test/v1", `package test
+import other "go.temporal.io/api/other/v1"
+type Alias = other.Holder
+type Copy other.Holder`, mapImporter{other.Path(): other})
+	draft := other.Scope().Lookup("Draft")
+	c := &catalog{
+		pass: &analysis.Pass{
+			Fset: fset, Files: []*ast.File{file}, TypesInfo: info, Pkg: pkg,
+			ImportObjectFact: func(obj types.Object, fact analysis.Fact) bool {
+				if obj != draft {
+					return false
+				}
+				*fact.(*apiFact) = apiFact{Features: []string{"feature"}}
+				return true
+			},
+		},
+		facts: make(map[types.Object][]string),
+	}
+	c.addReferencedTypes()
+	require.Empty(t, c.facts)
+}
