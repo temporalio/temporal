@@ -372,27 +372,25 @@ type nexusHandler struct {
 	omitDraftFields               func(any, *draft.Selection) (bool, error)
 }
 
-func omitNexusDraftFields(omit func(any, *draft.Selection) (bool, error), selection *draft.Selection, roots ...any) error {
-	if omit == nil {
-		omit = draft.Omit
-	}
+func omitNexusDraftFields(logger log.Logger, omit func(any, *draft.Selection) (bool, error), selection *draft.Selection, roots ...any) error {
 	for _, root := range roots {
 		if _, err := omit(root, selection); err != nil {
+			logger.Error("draft field omission failed", tag.Error(err))
 			return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "internal error")
 		}
 	}
 	return nil
 }
 
-func (h *nexusHandler) omitDispatchDraftFields(response *matchingservice.DispatchNexusTaskResponse, selection *draft.Selection) error {
+func (h *nexusHandler) omitDispatchDraftFields(logger log.Logger, response *matchingservice.DispatchNexusTaskResponse, selection *draft.Selection) error {
 	switch outcome := response.GetOutcome().(type) {
 	case *matchingservice.DispatchNexusTaskResponse_Failure:
-		return omitNexusDraftFields(h.omitDraftFields, selection, outcome.Failure)
+		return omitNexusDraftFields(logger, h.omitDraftFields, selection, outcome.Failure)
 	case *matchingservice.DispatchNexusTaskResponse_HandlerError: //nolint:staticcheck // Deprecated worker outcomes still require omission.
 		//nolint:staticcheck // Deprecated worker outcomes still require omission.
-		return omitNexusDraftFields(h.omitDraftFields, selection, outcome.HandlerError.GetFailure())
+		return omitNexusDraftFields(logger, h.omitDraftFields, selection, outcome.HandlerError.GetFailure())
 	case *matchingservice.DispatchNexusTaskResponse_Response:
-		return omitNexusDraftFields(h.omitDraftFields, selection, outcome.Response)
+		return omitNexusDraftFields(logger, h.omitDraftFields, selection, outcome.Response)
 	default:
 		return nil
 	}
@@ -518,7 +516,7 @@ func (h *nexusHandler) StartOperation(
 		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "input exceeds size limit")
 	}
 	selection := newNexusDraftSelection(h.enabledDraftFeatureAPIs, oc.namespace.Name().String())
-	if err := omitNexusDraftFields(h.omitDraftFields, selection, request.Request); err != nil {
+	if err := omitNexusDraftFields(oc.logger, h.omitDraftFields, selection, request.Request); err != nil {
 		return nil, err
 	}
 
@@ -531,17 +529,17 @@ func (h *nexusHandler) StartOperation(
 		oc.logger.Error("received error from matching service", tag.Error(err))
 		return nil, commonnexus.ConvertGRPCError(err, false)
 	}
-	if err := h.omitDispatchDraftFields(response, selection); err != nil {
+	if err := h.omitDispatchDraftFields(oc.logger, response, selection); err != nil {
 		return nil, err
 	}
 	switch outcome := response.GetResponse().GetStartOperation().GetVariant().(type) {
 	case *nexuspb.StartOperationResponse_OperationError: //nolint:staticcheck // Deprecated worker outcomes still require omission.
 		//nolint:staticcheck // Deprecated worker outcomes still require omission.
-		if err := omitNexusDraftFields(h.omitDraftFields, selection, outcome.OperationError.GetFailure()); err != nil {
+		if err := omitNexusDraftFields(oc.logger, h.omitDraftFields, selection, outcome.OperationError.GetFailure()); err != nil {
 			return nil, err
 		}
 	case *nexuspb.StartOperationResponse_Failure:
-		if err := omitNexusDraftFields(h.omitDraftFields, selection, outcome.Failure); err != nil {
+		if err := omitNexusDraftFields(oc.logger, h.omitDraftFields, selection, outcome.Failure); err != nil {
 			return nil, err
 		}
 	}
@@ -613,7 +611,6 @@ func (h *nexusHandler) forwardStartOperation(
 		oc.metricsHandler = oc.metricsHandler.WithTags(metrics.OutcomeTag("forwarded_request_error"))
 		return nil, err
 	}
-	nexus.AddHandlerLinks(ctx, resp.Links...)
 
 	if resp.Successful != nil {
 		return &nexus.HandlerStartOperationResultSync[any]{Value: resp.Successful.Reader}, nil
@@ -656,7 +653,7 @@ func (h *nexusHandler) CancelOperation(ctx context.Context, service, operation, 
 		return err
 	}
 	selection := newNexusDraftSelection(h.enabledDraftFeatureAPIs, oc.namespace.Name().String())
-	if err := omitNexusDraftFields(h.omitDraftFields, selection, request.Request); err != nil {
+	if err := omitNexusDraftFields(oc.logger, h.omitDraftFields, selection, request.Request); err != nil {
 		return err
 	}
 
@@ -669,7 +666,7 @@ func (h *nexusHandler) CancelOperation(ctx context.Context, service, operation, 
 		oc.logger.Error("received error from matching service", tag.Error(err))
 		return commonnexus.ConvertGRPCError(err, false)
 	}
-	if err := h.omitDispatchDraftFields(response, selection); err != nil {
+	if err := h.omitDispatchDraftFields(oc.logger, response, selection); err != nil {
 		return err
 	}
 
