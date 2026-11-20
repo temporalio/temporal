@@ -156,7 +156,7 @@ func runDraftFixture(t *testing.T, schema, file *descriptorpb.FileDescriptorProt
 	pass.ImportObjectFact = func(types.Object, analysis.Fact) bool { return false }
 	pass.ExportPackageFact = func(analysis.Fact) {}
 	pass.ExportObjectFact = func(_ types.Object, fact analysis.Fact) {
-		facts[fact.(*apiFact).Symbol] = fact.(*apiFact).Features
+		facts[fact.(*apiFact).Symbol] = []string{fact.(*apiFact).Feature}
 	}
 	_, err := Analyzer.Run(pass)
 	require.NoError(t, err)
@@ -167,7 +167,6 @@ func runDraftFixture(t *testing.T, schema, file *descriptorpb.FileDescriptorProt
 // registered extensions rather than unknown fields.
 func TestRegisteredDraftOptions(t *testing.T) {
 	schema, file := draftFixture()
-	proto.SetExtension(file.MessageType[0].Field[0].Options, protometapb.E_Draft, "field-feature")
 	proto.SetExtension(file.MessageType[0].Options, protometapb.E_DraftMessage, "message-feature")
 	// Every real draft option shares one number, so an unrelated option with that number
 	// on another extendee must not be read as a draft annotation.
@@ -177,12 +176,12 @@ func TestRegisteredDraftOptions(t *testing.T) {
 	require.NoError(t, err)
 	decoded := new(descriptorpb.FileDescriptorProto)
 	require.NoError(t, proto.Unmarshal(data, decoded))
-	require.Empty(t, decoded.MessageType[0].Field[0].Options.ProtoReflect().GetUnknown())
+	require.Empty(t, decoded.MessageType[0].Options.ProtoReflect().GetUnknown())
 
 	diagnostics, facts := runDraftFixture(t, schema, file)
 	require.Empty(t, diagnostics)
 	require.Equal(t, []string{"message-feature"}, facts["go.temporal.io/api/test/v1.Message"])
-	require.Equal(t, []string{"field-feature", "message-feature"}, facts["go.temporal.io/api/test/v1.Message.Draft"])
+	require.Equal(t, []string{"message-feature"}, facts["go.temporal.io/api/test/v1.Message.Draft"])
 	require.Equal(t, []string{"message-feature"}, facts["go.temporal.io/api/test/v1.Message.Notes"])
 }
 
@@ -241,37 +240,33 @@ func (m mapImporter) Import(path string) (*types.Package, error) {
 // A hand-written alias or defined type over another package's message exposes that
 // package's fields in this package's scope. The analyzer must not mark them: facts can
 // only be set on objects of the analyzed package, and dependency-mode vet panics otherwise.
-func TestReferencedTypesSkipAliasesAndForeignTypes(t *testing.T) {
+func TestMarkSkipsForeignObjects(t *testing.T) {
 	fset := token.NewFileSet()
-	check := func(path, source string, importer types.Importer) (*types.Package, *types.Info, *ast.File) {
+	check := func(path, source string, importer types.Importer) (*types.Package, *ast.File) {
 		file, err := parser.ParseFile(fset, path+".go", source, 0)
 		require.NoError(t, err)
-		info := &types.Info{Defs: make(map[*ast.Ident]types.Object)}
-		pkg, err := (&types.Config{Importer: importer}).Check(path, fset, []*ast.File{file}, info)
+		pkg, err := (&types.Config{Importer: importer}).Check(path, fset, []*ast.File{file}, nil)
 		require.NoError(t, err)
-		return pkg, info, file
+		return pkg, file
 	}
-	other, _, _ := check("go.temporal.io/api/other/v1", `package other
+	other, _ := check("go.temporal.io/api/other/v1", `package other
 type Draft struct{}
 type Holder struct{ D *Draft }`, nil)
-	pkg, info, file := check("go.temporal.io/api/test/v1", `package test
+	pkg, file := check("go.temporal.io/api/test/v1", `package test
 import other "go.temporal.io/api/other/v1"
 type Alias = other.Holder
-type Copy other.Holder`, mapImporter{other.Path(): other})
-	draft := other.Scope().Lookup("Draft")
+type Copy other.Holder
+type Local struct{}`, mapImporter{other.Path(): other})
 	c := &catalog{
-		pass: &analysis.Pass{
-			Fset: fset, Files: []*ast.File{file}, TypesInfo: info, Pkg: pkg,
-			ImportObjectFact: func(obj types.Object, fact analysis.Fact) bool {
-				if obj != draft {
-					return false
-				}
-				*fact.(*apiFact) = apiFact{Features: []string{"feature"}}
-				return true
-			},
-		},
-		facts: make(map[types.Object][]string),
+		pass:  &analysis.Pass{Fset: fset, Files: []*ast.File{file}, Pkg: pkg},
+		facts: make(map[types.Object]string),
 	}
-	c.addReferencedTypes()
+	// The field is reachable through Copy's underlying struct but belongs to the other package.
+	foreign := pkg.Scope().Lookup("Copy").Type().Underlying().(*types.Struct).Field(0)
+	require.Equal(t, other, foreign.Pkg())
+	c.mark(foreign, "feature")
 	require.Empty(t, c.facts)
+	local := pkg.Scope().Lookup("Local")
+	c.mark(local, "feature")
+	require.Equal(t, map[types.Object]string{local: "feature"}, c.facts)
 }
