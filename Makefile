@@ -253,7 +253,8 @@ proto-codegen: $(API_BINPB)
 	@printf $(COLOR) "Generate search attributes helpers..."
 	@go generate -run gensearchattributehelpers ./common/searchattribute/...
 	@printf $(COLOR) "Generate draft omission fixtures..."
-	@API_BINPB=$(abspath $(API_BINPB)) PROTOC_GEN_GO=$(abspath $(PROTOC_GEN_GO)) go generate ./common/draft/testfixture
+	@API_BINPB="$(abspath $(API_BINPB))" PROTOC="$(PROTOC)" PROTOC_GEN_GO="$(abspath $(PROTOC_GEN_GO))" \
+		go generate ./common/draft/testfixture
 
 update-go-api:
 	@printf $(COLOR) "Update go.temporal.io/api@master..."
