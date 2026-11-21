@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/draft"
+	"go.temporal.io/server/common/draft/testfixture"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -25,19 +26,20 @@ func TestDraftFieldsHTTPBoundary(t *testing.T) {
 	for _, early := range []bool{false, true} {
 		handlerCalls := 0
 		dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{
-			dynamicconfig.FrontendEnabledDraftFeatureAPIs.Key(): []string{"feature-a"},
+			dynamicconfig.FrontendEnabledDraftFeatureAPIs.Key(): []string{"feature-b"},
 		}, log.NewNoopLogger())
-		source := &workflowservice.GetWorkflowExecutionHistoryResponse{History: draftUpdateHistory("bob")}
+		source := draftBoundaryResponse("preview")
 		var roots []any
 		var selections []*draft.Selection
 		spy := func(root any, selection *draft.Selection) (bool, error) {
 			roots = append(roots, root)
 			selections = append(selections, selection)
-			require.True(t, selection.Enabled("feature-a"))
-			require.False(t, selection.Enabled(draftUpdateFeature))
+			require.True(t, selection.Enabled("feature-b"))
+			require.False(t, selection.Enabled(draftExampleFeature))
 			return draft.Omit(root, selection)
 		}
 		custom := func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			protorequire.ProtoEqual(t, &workflowservice.DescribeNamespaceRequest{Namespace: "namespace"}, req.(*workflowservice.DescribeNamespaceRequest))
 			if early {
 				return source, nil
 			}
@@ -54,23 +56,20 @@ func TestDraftFieldsHTTPBoundary(t *testing.T) {
 		))
 		svc := &draftHTTPService{response: source, calls: &handlerCalls}
 		conn := newInlineClientConn(map[string]any{"temporal.api.workflowservice.v1.WorkflowService": svc}, options.UnaryInterceptors, metrics.NoopMetricsHandler, registry)
-		req := &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "namespace"}
-		reply := &workflowservice.GetWorkflowExecutionHistoryResponse{}
-		err := conn.Invoke(metadata.NewOutgoingContext(t.Context(), metadata.MD{}), draftHistoryMethod, req, reply)
+		req := &workflowservice.DescribeNamespaceRequest{Namespace: "namespace", PreviewNote: "preview"}
+		reply := &testfixture.Parent{}
+		err := conn.Invoke(metadata.NewOutgoingContext(t.Context(), metadata.MD{}), workflowservice.WorkflowService_DescribeNamespace_FullMethodName, req, reply)
 		require.NoError(t, err)
 		require.Len(t, roots, 2)
 		require.Same(t, req, roots[0])
 		require.NotSame(t, source, roots[1])
 		require.Same(t, selections[0], selections[1])
-		require.Equal(t, []string{"bob", "bob"}, draftUpdateUsers(source.GetHistory()))
-		protorequire.ProtoEqual(t, &workflowservice.GetWorkflowExecutionHistoryResponse{History: draftUpdateHistory("")}, reply)
+		protorequire.ProtoEqual(t, draftBoundaryResponse("preview"), source)
+		protorequire.ProtoEqual(t, draftBoundaryResponse(""), reply)
 		_, marshaler := newTemporalProtoMarshaler("", false)
 		encoded, err := marshaler.Marshal(reply)
 		require.NoError(t, err)
-		require.JSONEq(t, `{"history":{"events":[
-			{"eventId":"1","workflowExecutionUpdateAcceptedEventAttributes":{"acceptedRequest":{"meta":{"updateId":"u"}}}},
-			{"eventId":"2","workflowExecutionUpdateAdmittedEventAttributes":{"request":{}}}
-		]}}`, string(encoded))
+		require.JSONEq(t, `{"message":{"stable":"kept"}}`, string(encoded))
 		if early {
 			require.Zero(t, handlerCalls)
 		} else {
@@ -80,11 +79,11 @@ func TestDraftFieldsHTTPBoundary(t *testing.T) {
 }
 
 type draftHTTPService struct {
-	response *workflowservice.GetWorkflowExecutionHistoryResponse
+	response *testfixture.Parent
 	calls    *int
 }
 
-func (s *draftHTTPService) GetWorkflowExecutionHistory(context.Context, *workflowservice.GetWorkflowExecutionHistoryRequest) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
+func (s *draftHTTPService) DescribeNamespace(context.Context, *workflowservice.DescribeNamespaceRequest) (*testfixture.Parent, error) {
 	*s.calls++
 	return s.response, nil
 }

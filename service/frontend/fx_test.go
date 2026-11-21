@@ -10,9 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
-	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
-	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -24,6 +22,7 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/draft/testfixture"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
@@ -38,6 +37,7 @@ import (
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/nettest"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.uber.org/fx"
 	"go.uber.org/mock/gomock"
@@ -46,7 +46,6 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 type rateLimitInterceptorTestCase struct {
@@ -1066,46 +1065,27 @@ func draftBoundaryOptions(
 }
 
 const (
-	draftUpdateFeature = "update-user-tagging"
-	draftHistoryMethod = "/temporal.api.workflowservice.v1.WorkflowService/GetWorkflowExecutionHistory"
-	draftRWTCMethod    = "/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted"
-	draftUpdateMethod  = "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecution"
+	draftExampleFeature = "draft-api-example"
+	draftHistoryMethod  = workflowservice.WorkflowService_GetWorkflowExecutionHistory_FullMethodName
+	draftRWTCMethod     = workflowservice.WorkflowService_RespondWorkflowTaskCompleted_FullMethodName
 )
 
-// The unconstrained value enables the feature; the "tenant" and "namespace"
-// overrides disable it.
-func draftUpdateFeatureCollection() *dynamicconfig.Collection {
+// The unconstrained value enables the features. The "tenant" and "namespace"
+// overrides disable them.
+func draftFeatureCollection() *dynamicconfig.Collection {
 	return dynamicconfig.NewCollection(dynamicconfig.StaticClient{
 		dynamicconfig.FrontendEnabledDraftFeatureAPIs.Key(): []dynamicconfig.ConstrainedValue{
 			{Constraints: dynamicconfig.Constraints{Namespace: "tenant"}, Value: []any{}},
 			{Constraints: dynamicconfig.Constraints{Namespace: "namespace"}, Value: []any{}},
-			{Value: []any{draftUpdateFeature}},
+			{Value: []any{draftExampleFeature, "feature-a"}},
 		},
 	}, log.NewNoopLogger())
 }
 
-// draftUpdateHistory returns a history whose update requests carry the draft
-// user field.
-func draftUpdateHistory(user string) *historypb.History {
-	return &historypb.History{Events: []*historypb.HistoryEvent{
-		{EventId: 1, Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{
-			WorkflowExecutionUpdateAcceptedEventAttributes: &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
-				AcceptedRequest: &updatepb.Request{User: user, Meta: &updatepb.Meta{UpdateId: "u"}},
-			},
-		}},
-		{EventId: 2, Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAdmittedEventAttributes{
-			WorkflowExecutionUpdateAdmittedEventAttributes: &historypb.WorkflowExecutionUpdateAdmittedEventAttributes{
-				Request: &updatepb.Request{User: user},
-			},
-		}},
-	}}
-}
-
-func draftUpdateUsers(h *historypb.History) []string {
-	return []string{
-		h.Events[0].GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest().GetUser(),
-		h.Events[1].GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest().GetUser(),
-	}
+// TODO: Restore omission assertions for accepted and admitted update history events
+// when history has a typed draft field. Encoding a fixture in a payload leaves it opaque.
+func draftBoundaryResponse(note string) *testfixture.Parent {
+	return &testfixture.Parent{Message: &testfixture.Message{Stable: "kept", FeatureA: note}}
 }
 
 // An inner custom interceptor returns an affected response early. The outgoing
@@ -1128,54 +1108,62 @@ func TestDraftFieldsProvider_CustomEarlyReturn(t *testing.T) {
 		name   string
 		method string
 		req    any
-		resp   func() (any, *historypb.History)
-		want   []string
+		want   string
 	}{
-		{"history-by-name", draftHistoryMethod, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "tenant"}, func() (any, *historypb.History) {
-			h := draftUpdateHistory("bob")
-			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: h}, h
-		}, []string{"", ""}},
-		{"history-enabled-namespace", draftHistoryMethod, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "other"}, func() (any, *historypb.History) {
-			h := draftUpdateHistory("bob")
-			return &workflowservice.GetWorkflowExecutionHistoryResponse{History: h}, h
-		}, []string{"bob", "bob"}},
-		{"rwtc-token-only", draftRWTCMethod, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: token}, func() (any, *historypb.History) {
-			h := draftUpdateHistory("bob")
-			return &workflowservice.RespondWorkflowTaskCompletedResponse{WorkflowTask: &workflowservice.PollWorkflowTaskQueueResponse{History: h}}, h
-		}, []string{"", ""}},
+		{"history-by-name", draftHistoryMethod, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "tenant"}, ""},
+		{"history-enabled-namespace", draftHistoryMethod, &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "other"}, "preview"},
+		{"rwtc-token-only", draftRWTCMethod, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: token}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, h := tc.resp()
+			resp := draftBoundaryResponse("preview")
 			custom := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) { return resp, nil }
-			options := draftBoundaryOptions(t, draftUpdateFeatureCollection(), registry, custom)
+			options := draftBoundaryOptions(t, draftFeatureCollection(), registry, custom)
 			chain := chainUnaryServerInterceptors(options.UnaryInterceptors)
 			out, err := chain(t.Context(), tc.req, &grpc.UnaryServerInfo{FullMethod: tc.method}, func(context.Context, any) (any, error) {
 				t.Fatal("custom interceptor must return early")
 				return nil, nil
 			})
 			require.NoError(t, err)
-			require.Equal(t, []string{"bob", "bob"}, draftUpdateUsers(h))
-			var returnedHistory *historypb.History
-			switch response := out.(type) {
-			case *workflowservice.GetWorkflowExecutionHistoryResponse:
-				returnedHistory = response.GetHistory()
-			case *workflowservice.RespondWorkflowTaskCompletedResponse:
-				returnedHistory = response.GetWorkflowTask().GetHistory()
-			default:
-				t.Fatalf("unexpected response type %T", out)
-			}
-			require.NotNil(t, returnedHistory)
-			require.Equal(t, tc.want, draftUpdateUsers(returnedHistory), "response filtering must use the validated namespace")
-			require.Equal(t, int64(1), returnedHistory.Events[0].GetEventId())
-			require.Equal(t, "u", returnedHistory.Events[0].GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest().GetMeta().GetUpdateId())
+			protorequire.ProtoEqual(t, draftBoundaryResponse("preview"), resp)
+			protorequire.ProtoEqual(t, draftBoundaryResponse(tc.want), out.(*testfixture.Parent))
 		})
 	}
 }
 
-// DC redirection returns a remote response for an affected method. The
+func TestDraftFieldsProvider_DescribeNamespaceRequest(t *testing.T) {
+	t.Parallel()
+	info := &grpc.UnaryServerInfo{FullMethod: workflowservice.WorkflowService_DescribeNamespace_FullMethodName}
+	for _, tc := range []struct {
+		name, namespace, want string
+	}{
+		{name: "disabled", namespace: "tenant"},
+		{name: "enabled", namespace: "other", want: "preview"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			registry := namespace.NewMockRegistry(gomock.NewController(t))
+			registry.EXPECT().GetNamespace(namespace.Name(tc.namespace)).Return(namespace.NewLocalNamespaceForTest(
+				&persistencespb.NamespaceInfo{Name: tc.namespace, State: enumspb.NAMESPACE_STATE_REGISTERED}, nil, "local",
+			), nil).AnyTimes()
+			options := draftBoundaryOptions(t, draftFeatureCollection(), registry, nil)
+			chain := chainUnaryServerInterceptors(options.UnaryInterceptors)
+			req := &workflowservice.DescribeNamespaceRequest{Namespace: tc.namespace, PreviewNote: "preview"}
+			var received *workflowservice.DescribeNamespaceRequest
+			_, err := chain(t.Context(), req, info, func(_ context.Context, request any) (any, error) {
+				received = request.(*workflowservice.DescribeNamespaceRequest)
+				return &workflowservice.DescribeNamespaceResponse{}, nil
+			})
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, &workflowservice.DescribeNamespaceRequest{Namespace: tc.namespace, PreviewNote: tc.want}, received)
+		})
+	}
+}
+
+// DC redirection returns a remote status for an affected method. The
 // redirected request is omitted before it is forwarded, and the remote
-// response is omitted before it is returned.
+// status detail is omitted before it is returned.
 func TestDraftFieldsProvider_RedirectionEarlyReturn(t *testing.T) {
+	const describeMethod = workflowservice.WorkflowService_DescribeNamespace_FullMethodName
 	ctrl := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(ctrl)
 	entry := namespace.NewGlobalNamespaceForTest(
@@ -1184,60 +1172,68 @@ func TestDraftFieldsProvider_RedirectionEarlyReturn(t *testing.T) {
 	)
 	registry.EXPECT().GetNamespace(namespace.Name("namespace")).Return(entry, nil).AnyTimes()
 	bean := client.NewMockBean(ctrl)
-	var forwarded *workflowservice.UpdateWorkflowExecutionRequest
-	conn := &draftRemoteConn{invoke: func(_ context.Context, method string, args, reply any, _ ...grpc.CallOption) error {
+	remoteStatus, err := status.New(codes.NotFound, "remote workflow missing").WithDetails(draftBoundaryResponse("preview"))
+	require.NoError(t, err)
+	var forwarded *workflowservice.DescribeNamespaceRequest
+	conn := &draftRemoteConn{invoke: func(_ context.Context, method string, args, _ any, _ ...grpc.CallOption) error {
 		switch method {
 		case draftHistoryMethod:
-			proto.Merge(reply.(proto.Message), &workflowservice.GetWorkflowExecutionHistoryResponse{History: draftUpdateHistory("bob")})
-		case draftUpdateMethod:
-			forwarded = args.(*workflowservice.UpdateWorkflowExecutionRequest)
+			return remoteStatus.Err()
+		case describeMethod:
+			forwarded = args.(*workflowservice.DescribeNamespaceRequest)
 		default:
 			t.Fatalf("unexpected redirected method %s", method)
 		}
 		return nil
 	}}
-	bean.EXPECT().GetRemoteFrontendClient("remote").Return(conn, nil, nil).AnyTimes()
+	bean.EXPECT().GetRemoteFrontendClient("remote").Return(conn, nil, nil).Times(2)
 	custom := func(context.Context, any, *grpc.UnaryServerInfo, grpc.UnaryHandler) (any, error) {
 		t.Fatal("redirection must return early")
 		return nil, nil
 	}
-	options := draftBoundaryOptions(t, draftUpdateFeatureCollection(), registry, custom,
+	options := draftBoundaryOptions(t, draftFeatureCollection(), registry, custom,
 		fx.Replace(
 			config.DCRedirectionPolicy{Policy: interceptor.DCRedirectionPolicyAllAPIsForwarding},
 			fx.Annotate(bean, fx.As(new(client.Bean))),
 		),
+		// DescribeNamespace ordinarily stays local. Register it explicitly to exercise forwarding with a draft request.
+		fx.Decorate(func(redirection *interceptor.Redirection) *interceptor.Redirection {
+			return redirection.WithRedirectResponses(map[string]func() any{
+				describeMethod: func() any { return &workflowservice.DescribeNamespaceResponse{} },
+			})
+		}),
 	)
 	chain := chainUnaryServerInterceptors(options.UnaryInterceptors)
-	out, err := chain(t.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "namespace"}, &grpc.UnaryServerInfo{FullMethod: draftHistoryMethod}, func(context.Context, any) (any, error) {
+	_, err = chain(t.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "namespace"}, &grpc.UnaryServerInfo{FullMethod: draftHistoryMethod}, func(context.Context, any) (any, error) {
 		t.Fatal("redirection must return early")
 		return nil, nil
 	})
-	require.NoError(t, err)
-	require.Equal(t, []string{"", ""}, draftUpdateUsers(out.(*workflowservice.GetWorkflowExecutionHistoryResponse).GetHistory()))
+	wantStatus, statusErr := status.New(codes.NotFound, "remote workflow missing").WithDetails(draftBoundaryResponse(""))
+	require.NoError(t, statusErr)
+	protorequire.ProtoEqual(t, wantStatus.Proto(), status.Convert(err).Proto())
 
-	req := &workflowservice.UpdateWorkflowExecutionRequest{Namespace: "namespace", Request: &updatepb.Request{User: "bob"}}
-	_, err = chain(t.Context(), req, &grpc.UnaryServerInfo{FullMethod: draftUpdateMethod}, func(context.Context, any) (any, error) {
+	req := &workflowservice.DescribeNamespaceRequest{Namespace: "namespace", PreviewNote: "preview"}
+	_, err = chain(t.Context(), req, &grpc.UnaryServerInfo{FullMethod: describeMethod}, func(context.Context, any) (any, error) {
 		t.Fatal("redirection must return early")
 		return nil, nil
 	})
 	require.NoError(t, err)
-	require.NotNil(t, forwarded)
-	require.Empty(t, forwarded.GetRequest().GetUser(), "forwarded request must be omitted before redirection")
+	protorequire.ProtoEqual(t, &workflowservice.DescribeNamespaceRequest{Namespace: "namespace"}, forwarded)
 }
 
 func TestDraftFieldsProvider_OutgoingIsOutermost(t *testing.T) {
 	registry := namespace.NewMockRegistry(gomock.NewController(t))
-	options := draftBoundaryOptions(t, draftUpdateFeatureCollection(), registry, nil)
+	options := draftBoundaryOptions(t, draftFeatureCollection(), registry, nil)
 	require.NotEmpty(t, options.UnaryInterceptors)
 
 	req := &workflowservice.GetWorkflowExecutionHistoryRequest{Namespace: "tenant"}
-	source := &workflowservice.GetWorkflowExecutionHistoryResponse{History: draftUpdateHistory("bob")}
+	source := draftBoundaryResponse("preview")
 	out, err := options.UnaryInterceptors[0](t.Context(), req, &grpc.UnaryServerInfo{FullMethod: draftHistoryMethod}, func(context.Context, any) (any, error) {
 		return source, nil
 	})
 	require.NoError(t, err)
-	require.Equal(t, []string{"", ""}, draftUpdateUsers(out.(*workflowservice.GetWorkflowExecutionHistoryResponse).GetHistory()))
-	require.Equal(t, []string{"bob", "bob"}, draftUpdateUsers(source.GetHistory()))
+	protorequire.ProtoEqual(t, draftBoundaryResponse(""), out.(*testfixture.Parent))
+	protorequire.ProtoEqual(t, draftBoundaryResponse("preview"), source)
 }
 
 func TestDraftFieldsProvider_ErrorWrapperOrder(t *testing.T) {
