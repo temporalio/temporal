@@ -206,6 +206,8 @@ func TestGeneratorMutationDuringJitterPreservesPendingAction(t *testing.T) {
 		// Automatic actual times expected after firing through checkUntil.
 		expected   []time.Time
 		checkUntil time.Time
+		// Generated but skipped by overlap policy; still distinguishes it from a silent drop.
+		overlapSkipped int64
 	}{
 		{
 			name:       "unchanged update",
@@ -220,10 +222,11 @@ func TestGeneratorMutationDuringJitterPreservesPendingAction(t *testing.T) {
 			checkUntil: fire,
 		},
 		{
-			name:       "trigger patch",
-			mutate:     patch(&schedulepb.SchedulePatch{TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{}}),
-			expected:   []time.Time{fire},
-			checkUntil: fire,
+			// The manual start blocks the automatic one under the default SKIP policy.
+			name:           "trigger patch",
+			mutate:         patch(&schedulepb.SchedulePatch{TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{}}),
+			checkUntil:     fire,
+			overlapSkipped: 1,
 		},
 		{
 			// The new spec's 22:01 action fires before the update and must be excluded.
@@ -265,6 +268,7 @@ func TestGeneratorMutationDuringJitterPreservesPendingAction(t *testing.T) {
 					}
 				}
 				require.Equal(t, tc.expected, automatic)
+				require.Equal(t, tc.overlapSkipped, s.Info.GetOverlapSkipped())
 				return nil
 			}))
 		})
