@@ -4,12 +4,15 @@ package worker
 
 import (
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 const (
-	libraryName        = "worker"
-	groupComponentName = "group"
+	libraryName         = "worker"
+	groupComponentName  = "group"
+	workerComponentName = "worker"
 )
 
 var (
@@ -22,6 +25,20 @@ var (
 type WorkerGroup struct {
 	chasm.UnimplementedComponent
 	*workerstatepb.WorkerGroupState
+
+	// Workers is keyed by worker_instance_key.
+	Workers chasm.Map[string, *Worker]
+}
+
+// Worker holds the activity attempts reported by one member of a WorkerGroup.
+type Worker struct {
+	chasm.UnimplementedComponent
+	State       *emptypb.Empty
+	ActivitySet chasm.Field[set.Set[string]]
+}
+
+func (w *Worker) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	return chasm.LifecycleStateRunning
 }
 
 // newWorkerGroup creates an active group without a lease.
@@ -71,8 +88,36 @@ func (g *WorkerGroup) recordHeartbeat(
 	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
 	// Use the minimum allowed timeout for now.
 	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-	// TODO: Track workers and their activity bindings from req.GetFrontendRequest().GetWorkerHeartbeat().
+	// TODO: Apply activity bindings once temporalio/api#907 adds them to WorkerHeartbeat.
 	return nil, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
 		leaseDuration: leaseDuration,
 	})
+}
+
+// applyActivityBindings applies mutations by worker instance key. Empty mutations leave the
+// worker's nodes untouched.
+func (g *WorkerGroup) applyActivityBindings(
+	ctx chasm.MutableContext,
+	byWorker map[string]set.Mutation[string],
+) error {
+	for workerKey, mutation := range byWorker {
+		if mutation.IsEmpty() {
+			continue
+		}
+		field, ok := g.Workers[workerKey]
+		if !ok {
+			if g.Workers == nil {
+				g.Workers = make(chasm.Map[string, *Worker])
+			}
+			field = chasm.NewComponentField(ctx, &Worker{
+				State:       &emptypb.Empty{},
+				ActivitySet: chasm.NewComponentField(ctx, set.NewStringSet()),
+			})
+			g.Workers[workerKey] = field
+		}
+		if err := field.Get(ctx).ActivitySet.Get(ctx).Update(ctx, mutation); err != nil {
+			return err
+		}
+	}
+	return nil
 }
