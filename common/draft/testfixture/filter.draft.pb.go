@@ -4,7 +4,6 @@ package testfixture
 
 import (
 	proto "google.golang.org/protobuf/proto"
-	slices "slices"
 )
 
 // OmitDraftFields clears disabled draft fields and enum values.
@@ -13,30 +12,20 @@ func (m *Message) OmitDraftFields(enabled func(string) bool) (removedEnumValue b
 	if m == nil {
 		return false
 	}
-	if !enabled("feature-a") {
+	if m.FeatureA != "" && !enabled("feature-a") {
 		m.FeatureA = ""
 	}
-	if !enabled("feature-b") {
+	if m.FeatureB != "" && !enabled("feature-b") {
 		m.FeatureB = ""
 	}
-	if !enabled("feature-a") {
+	if m.Child != nil && !enabled("feature-a") {
 		m.Child = nil
 	} else {
 		if m.Child.OmitDraftFields(enabled) {
 			removedEnumValue = true
 		}
 	}
-	for _, child := range m.Items {
-		if child.OmitDraftFields(enabled) {
-			removedEnumValue = true
-		}
-	}
-	for _, child := range m.ByName {
-		if child.OmitDraftFields(enabled) {
-			removedEnumValue = true
-		}
-	}
-	if !enabled("feature-a") {
+	if m.OptionalA != nil && !enabled("feature-a") {
 		m.OptionalA = nil
 	}
 	if _, ok := m.Choice.(*Message_ChoiceA); ok {
@@ -62,20 +51,6 @@ func (m *Parent) OmitDraftFields(enabled func(string) bool) (removedEnumValue bo
 	}
 	if m.Message.OmitDraftFields(enabled) {
 		removedEnumValue = true
-	}
-	return removedEnumValue
-}
-
-// OmitDraftFields clears disabled draft fields and enum values.
-// It reports whether it removed a draft enum value from a retained field.
-func (m *MapParent) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
-	if m == nil {
-		return false
-	}
-	for _, child := range m.Values {
-		if child.OmitDraftFields(enabled) {
-			removedEnumValue = true
-		}
 	}
 	return removedEnumValue
 }
@@ -138,42 +113,30 @@ func (m *DraftReferences) OmitDraftFields(enabled func(string) bool) (removedEnu
 	if m == nil {
 		return false
 	}
-	if !enabled("feature-a") {
+	if m.Child != nil && !enabled("feature-a") {
 		m.Child = nil
 	} else {
 		if m.Child.OmitDraftFields(enabled) {
 			removedEnumValue = true
 		}
 	}
-	if !enabled("feature-a") {
+	if len(m.Items) > 0 && !enabled("feature-a") {
 		m.Items = nil
-	} else {
-		for _, child := range m.Items {
-			if child.OmitDraftFields(enabled) {
-				removedEnumValue = true
-			}
-		}
 	}
-	if !enabled("feature-a") {
+	if len(m.Values) > 0 && !enabled("feature-a") {
 		m.Values = nil
-	} else {
-		for _, child := range m.Values {
-			if child.OmitDraftFields(enabled) {
-				removedEnumValue = true
-			}
-		}
 	}
-	if !enabled("feature-a") {
+	if m.State != 0 && !enabled("feature-a") {
 		m.State = 0
 	}
-	if !enabled("feature-a") {
+	if m.Nested != nil && !enabled("feature-a") {
 		m.Nested = nil
 	} else {
 		if m.Nested.OmitDraftFields(enabled) {
 			removedEnumValue = true
 		}
 	}
-	if !enabled("feature-a") {
+	if m.AlsoDraft != nil && !enabled("feature-a") {
 		m.AlsoDraft = nil
 	} else {
 		if m.AlsoDraft.OmitDraftFields(enabled) {
@@ -200,7 +163,7 @@ func (m *EnumOnlyRef) OmitDraftFields(enabled func(string) bool) (removedEnumVal
 	if m == nil {
 		return false
 	}
-	if !enabled("feature-a") {
+	if m.State != 0 && !enabled("feature-a") {
 		m.State = 0
 	}
 	return removedEnumValue
@@ -212,7 +175,7 @@ func (m *LexicalRef) OmitDraftFields(enabled func(string) bool) (removedEnumValu
 	if m == nil {
 		return false
 	}
-	if !enabled("feature-a") {
+	if m.P != nil && !enabled("feature-a") {
 		m.P = nil
 	} else {
 		if m.P.OmitDraftFields(enabled) {
@@ -231,27 +194,6 @@ func (m *EnumRequest) OmitDraftFields(enabled func(string) bool) (removedEnumVal
 	if m.Value == 2 && !enabled("enum-value") {
 		m.Value = 0
 		removedEnumValue = true
-	}
-	for i, value := range m.Values {
-		if !(value == 2 && !enabled("enum-value")) {
-			continue
-		}
-		kept := slices.Grow(m.Values[:0:0], len(m.Values)-1)
-		kept = append(kept, m.Values[:i]...)
-		for _, value := range m.Values[i+1:] {
-			if !(value == 2 && !enabled("enum-value")) {
-				kept = append(kept, value)
-			}
-		}
-		m.Values = kept
-		removedEnumValue = true
-		break
-	}
-	for key, value := range m.ByName {
-		if value == 2 && !enabled("enum-value") {
-			delete(m.ByName, key)
-			removedEnumValue = true
-		}
 	}
 	if m.OptionalValue != nil && (*m.OptionalValue == 2 && !enabled("enum-value")) {
 		m.OptionalValue = nil
@@ -282,10 +224,10 @@ func (m *EnumRequest) OmitDraftFields(enabled func(string) bool) (removedEnumVal
 			}
 		}
 	}
-	if !enabled("feature-a") {
+	if m.DraftEnum != 0 && !enabled("feature-a") {
 		m.DraftEnum = 0
 	}
-	if !enabled("feature-b") {
+	if m.DraftField != 0 && !enabled("feature-b") {
 		m.DraftField = 0
 	} else {
 		if m.DraftField == 2 && !enabled("enum-value") {
@@ -317,27 +259,6 @@ func (m *EnumValues) OmitDraftFields(enabled func(string) bool) (removedEnumValu
 	if m.Value == 2 && !enabled("enum-value") {
 		m.Value = 0
 		removedEnumValue = true
-	}
-	for i, value := range m.Values {
-		if !(value == 2 && !enabled("enum-value")) {
-			continue
-		}
-		kept := slices.Grow(m.Values[:0:0], len(m.Values)-1)
-		kept = append(kept, m.Values[:i]...)
-		for _, value := range m.Values[i+1:] {
-			if !(value == 2 && !enabled("enum-value")) {
-				kept = append(kept, value)
-			}
-		}
-		m.Values = kept
-		removedEnumValue = true
-		break
-	}
-	for key, value := range m.ByName {
-		if value == 2 && !enabled("enum-value") {
-			delete(m.ByName, key)
-			removedEnumValue = true
-		}
 	}
 	return removedEnumValue
 }
@@ -412,4 +333,30 @@ func (m *OneofGetterCollision) OmitDraftFields(enabled func(string) bool) (remov
 		}
 	}
 	return removedEnumValue
+}
+
+// FixtureServiceDraftMethod describes how draft annotations affect the FixtureService RPC with the
+// given full gRPC method name. feature is the RPC's draft feature, or "" for a stable
+// RPC. request and response report whether the request and response types have
+// OmitDraftFields methods. RPCs that draft annotations do not affect return zero values.
+func FixtureServiceDraftMethod(fullMethod string) (feature string, request, response bool) {
+	switch fullMethod {
+	case "/temporal.api.drafttest.v1.FixtureService/CheckEnums":
+		return "", true, true
+	case "/temporal.api.drafttest.v1.FixtureService/Preview":
+		return "method", true, true
+	}
+	return "", false, false
+}
+
+// DraftFixtureServiceDraftMethod describes how draft annotations affect the DraftFixtureService RPC with the
+// given full gRPC method name. feature is the RPC's draft feature, or "" for a stable
+// RPC. request and response report whether the request and response types have
+// OmitDraftFields methods. RPCs that draft annotations do not affect return zero values.
+func DraftFixtureServiceDraftMethod(fullMethod string) (feature string, request, response bool) {
+	switch fullMethod {
+	case "/temporal.api.drafttest.v1.DraftFixtureService/Preview":
+		return "service", true, true
+	}
+	return "", false, false
 }

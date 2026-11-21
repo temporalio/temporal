@@ -18,7 +18,7 @@ func populatedMessage() *testfixture.Message {
 	}
 	m := &testfixture.Message{
 		Stable: "stable", FeatureA: "a", FeatureB: "b", Child: child(),
-		Items: []*testfixture.Message{child()}, ByName: map[string]*testfixture.Message{"child": child()},
+		Items: []*testfixture.StableMessage{{Stable: "item"}}, ByName: map[string]*testfixture.StableMessage{"item": {Stable: "item"}},
 		OptionalA: proto.Int32(0), Choice: &testfixture.Message_ChoiceA{ChoiceA: ""},
 		Raw: []byte("opaque encoded draft data"), Opaque: &anypb.Any{TypeUrl: "fixture", Value: []byte("opaque")},
 	}
@@ -41,20 +41,16 @@ func TestOmitSelections(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m := populatedMessage()
 			pointer := m
-			item := m.Items[0]
 			reads := 0
 			selection := NewSelection(func() []string { reads++; return tc.features })
 			removedEnumValue, err := Omit(m, selection)
 			require.NoError(t, err)
 			require.False(t, removedEnumValue)
 			require.Same(t, pointer, m)
-			require.Same(t, item, m.Items[0])
 			require.Equal(t, "stable", m.Stable)
 			require.Equal(t, tc.a, m.FeatureA)
 			require.Equal(t, tc.b, m.FeatureB)
 			expectedChild := &testfixture.Message{Stable: "child", FeatureA: tc.childA, FeatureB: tc.childB}
-			require.True(t, proto.Equal(expectedChild, m.Items[0]))
-			require.True(t, proto.Equal(expectedChild, m.ByName["child"]))
 			if tc.child {
 				require.True(t, proto.Equal(expectedChild, m.Child))
 			} else {
@@ -89,22 +85,18 @@ func TestOmitOracleAndNilElements(t *testing.T) {
 	removedEnumValue, err := Omit(typedNil, selection)
 	require.NoError(t, err)
 	require.False(t, removedEnumValue)
-	message := &testfixture.Message{Items: []*testfixture.Message{nil}, ByName: map[string]*testfixture.Message{"nil": nil}, Choice: &testfixture.Message_ChoiceChild{ChoiceChild: &testfixture.Message{Stable: "kept", FeatureA: "a"}}}
+	message := &testfixture.Message{Choice: &testfixture.Message_ChoiceChild{ChoiceChild: &testfixture.Message{Stable: "kept", FeatureA: "a"}}}
 	_, err = Omit(message, selection)
 	require.NoError(t, err)
-	require.Nil(t, message.Items[0])
-	require.Nil(t, message.ByName["nil"])
 	require.Equal(t, "kept", message.GetChoiceChild().Stable)
 	require.Empty(t, message.GetChoiceChild().FeatureA)
-	parents := &testfixture.MapParent{Values: map[string]*testfixture.Parent{
-		"message": {Message: &testfixture.Message{Stable: "stable", FeatureB: "b"}}, "nil": nil,
-	}}
-	_, err = Omit(parents, selection)
+	parent := &testfixture.Parent{Message: &testfixture.Message{Stable: "stable", FeatureB: "b"}}
+	_, err = Omit(parent, selection)
 	require.NoError(t, err)
-	require.Equal(t, "stable", parents.Values["message"].Message.Stable)
-	require.Empty(t, parents.Values["message"].Message.FeatureB)
-	var nilMapParent *testfixture.MapParent
-	_, err = Omit(nilMapParent, selection)
+	require.Equal(t, "stable", parent.Message.Stable)
+	require.Empty(t, parent.Message.FeatureB)
+	var nilParent *testfixture.Parent
+	_, err = Omit(nilParent, selection)
 	require.NoError(t, err)
 }
 
@@ -196,7 +188,7 @@ func TestOmitLazySelectionAndRecovery(t *testing.T) {
 		recovered string
 	}{
 		{panickingOmitter{}, selection, "draft.panickingOmitter", "sensitive payload"},
-		{&testfixture.Message{}, NewSelection(func() []string { panic("config contents") }), "temporal.api.drafttest.v1.Message", "config contents"},
+		{&testfixture.Message{FeatureA: "set"}, NewSelection(func() []string { panic("config contents") }), "temporal.api.drafttest.v1.Message", "config contents"},
 	} {
 		removedEnumValue, err := Omit(tc.message, tc.selection)
 		require.False(t, removedEnumValue)

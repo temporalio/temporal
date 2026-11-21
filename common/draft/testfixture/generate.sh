@@ -14,7 +14,7 @@ go build -o "$tmpdir/protoc-gen-go-helpers" go.temporal.io/api/cmd/protoc-gen-go
   --plugin="protoc-gen-go-helpers=$tmpdir/protoc-gen-go-helpers" \
   --go_out=paths=source_relative:"$tmpdir" \
   --go-grpc_out=paths=source_relative:"$tmpdir" \
-  --go-helpers_out=paths=source_relative,draft_omission=true:"$tmpdir" \
+  --go-helpers_out=paths=source_relative,draft_omission=true,draft_manifest=common/draft/testfixture/draft-manifest.json:"$tmpdir" \
   common/draft/testfixture/filter.proto
 generated="$tmpdir/common/draft/testfixture"
 for companion in common/draft/testfixture/*.draft.pb.go; do

@@ -12,8 +12,9 @@ message Message {
   string feature_a = 2 [(temporal.api.protometa.v1.draft) = "feature-a"];
   string feature_b = 3 [(temporal.api.protometa.v1.draft) = "feature-b"];
   Message child = 4 [(temporal.api.protometa.v1.draft) = "feature-a"];
-  repeated Message items = 5;
-  map<string, Message> by_name = 6;
+  // Collections of messages that reach draft declarations are rejected by the API generator.
+  repeated StableMessage items = 5;
+  map<string, StableMessage> by_name = 6;
   optional int32 optional_a = 7 [(temporal.api.protometa.v1.draft) = "feature-a"];
   oneof choice {
     string choice_a = 8 [(temporal.api.protometa.v1.draft) = "feature-a"];
@@ -26,7 +27,6 @@ message Message {
 message StableMessage { string stable = 1; }
 
 message Parent { Message message = 1; }
-message MapParent { map<string, Parent> values = 1; }
 
 message WholeDraft {
   option (temporal.api.protometa.v1.draft_message) = "feature-a";

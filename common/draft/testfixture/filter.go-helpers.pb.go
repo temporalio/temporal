@@ -117,43 +117,6 @@ func (this *Parent) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type MapParent to the protobuf v3 wire format
-func (val *MapParent) Marshal() ([]byte, error) {
-	return proto.Marshal(val)
-}
-
-// Unmarshal an object of type MapParent from the protobuf v3 wire format
-func (val *MapParent) Unmarshal(buf []byte) error {
-	return proto.Unmarshal(buf, val)
-}
-
-// Size returns the size of the object, in bytes, once serialized
-func (val *MapParent) Size() int {
-	return proto.Size(val)
-}
-
-// Equal returns whether two MapParent values are equivalent by recursively
-// comparing the message's fields.
-// For more information see the documentation for
-// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *MapParent) Equal(that interface{}) bool {
-	if that == nil {
-		return this == nil
-	}
-
-	var that1 *MapParent
-	switch t := that.(type) {
-	case *MapParent:
-		that1 = t
-	case MapParent:
-		that1 = &t
-	default:
-		return false
-	}
-
-	return proto.Equal(this, that1)
-}
-
 // Marshal an object of type WholeDraft to the protobuf v3 wire format
 func (val *WholeDraft) Marshal() ([]byte, error) {
 	return proto.Marshal(val)

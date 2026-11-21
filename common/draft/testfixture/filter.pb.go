@@ -161,18 +161,19 @@ func (x WholeDraft_State) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use WholeDraft_State.Descriptor instead.
 func (WholeDraft_State) EnumDescriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{4, 0}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{3, 0}
 }
 
 type Message struct {
-	state     protoimpl.MessageState `protogen:"open.v1"`
-	Stable    string                 `protobuf:"bytes,1,opt,name=stable,proto3" json:"stable,omitempty"`
-	FeatureA  string                 `protobuf:"bytes,2,opt,name=feature_a,json=featureA,proto3" json:"feature_a,omitempty"`
-	FeatureB  string                 `protobuf:"bytes,3,opt,name=feature_b,json=featureB,proto3" json:"feature_b,omitempty"`
-	Child     *Message               `protobuf:"bytes,4,opt,name=child,proto3" json:"child,omitempty"`
-	Items     []*Message             `protobuf:"bytes,5,rep,name=items,proto3" json:"items,omitempty"`
-	ByName    map[string]*Message    `protobuf:"bytes,6,rep,name=by_name,json=byName,proto3" json:"by_name,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	OptionalA *int32                 `protobuf:"varint,7,opt,name=optional_a,json=optionalA,proto3,oneof" json:"optional_a,omitempty"`
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Stable   string                 `protobuf:"bytes,1,opt,name=stable,proto3" json:"stable,omitempty"`
+	FeatureA string                 `protobuf:"bytes,2,opt,name=feature_a,json=featureA,proto3" json:"feature_a,omitempty"`
+	FeatureB string                 `protobuf:"bytes,3,opt,name=feature_b,json=featureB,proto3" json:"feature_b,omitempty"`
+	Child    *Message               `protobuf:"bytes,4,opt,name=child,proto3" json:"child,omitempty"`
+	// Collections of messages that reach draft declarations are rejected by the API generator.
+	Items     []*StableMessage          `protobuf:"bytes,5,rep,name=items,proto3" json:"items,omitempty"`
+	ByName    map[string]*StableMessage `protobuf:"bytes,6,rep,name=by_name,json=byName,proto3" json:"by_name,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	OptionalA *int32                    `protobuf:"varint,7,opt,name=optional_a,json=optionalA,proto3,oneof" json:"optional_a,omitempty"`
 	// Types that are valid to be assigned to Choice:
 	//
 	//	*Message_ChoiceA
@@ -242,14 +243,14 @@ func (x *Message) GetChild() *Message {
 	return nil
 }
 
-func (x *Message) GetItems() []*Message {
+func (x *Message) GetItems() []*StableMessage {
 	if x != nil {
 		return x.Items
 	}
 	return nil
 }
 
-func (x *Message) GetByName() map[string]*Message {
+func (x *Message) GetByName() map[string]*StableMessage {
 	if x != nil {
 		return x.ByName
 	}
@@ -406,50 +407,6 @@ func (x *Parent) GetMessage() *Message {
 	return nil
 }
 
-type MapParent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Values        map[string]*Parent     `protobuf:"bytes,1,rep,name=values,proto3" json:"values,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MapParent) Reset() {
-	*x = MapParent{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MapParent) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MapParent) ProtoMessage() {}
-
-func (x *MapParent) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MapParent.ProtoReflect.Descriptor instead.
-func (*MapParent) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{3}
-}
-
-func (x *MapParent) GetValues() map[string]*Parent {
-	if x != nil {
-		return x.Values
-	}
-	return nil
-}
-
 type WholeDraft struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Value         string                 `protobuf:"bytes,1,opt,name=value,proto3" json:"value,omitempty"`
@@ -459,7 +416,7 @@ type WholeDraft struct {
 
 func (x *WholeDraft) Reset() {
 	*x = WholeDraft{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[4]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -471,7 +428,7 @@ func (x *WholeDraft) String() string {
 func (*WholeDraft) ProtoMessage() {}
 
 func (x *WholeDraft) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[4]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -484,7 +441,7 @@ func (x *WholeDraft) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WholeDraft.ProtoReflect.Descriptor instead.
 func (*WholeDraft) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{4}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *WholeDraft) GetValue() string {
@@ -502,7 +459,7 @@ type EmptyDraft struct {
 
 func (x *EmptyDraft) Reset() {
 	*x = EmptyDraft{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[5]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -514,7 +471,7 @@ func (x *EmptyDraft) String() string {
 func (*EmptyDraft) ProtoMessage() {}
 
 func (x *EmptyDraft) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[5]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -527,7 +484,7 @@ func (x *EmptyDraft) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmptyDraft.ProtoReflect.Descriptor instead.
 func (*EmptyDraft) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{5}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{4}
 }
 
 type DraftReferences struct {
@@ -550,7 +507,7 @@ type DraftReferences struct {
 
 func (x *DraftReferences) Reset() {
 	*x = DraftReferences{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[6]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -562,7 +519,7 @@ func (x *DraftReferences) String() string {
 func (*DraftReferences) ProtoMessage() {}
 
 func (x *DraftReferences) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[6]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -575,7 +532,7 @@ func (x *DraftReferences) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DraftReferences.ProtoReflect.Descriptor instead.
 func (*DraftReferences) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{6}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *DraftReferences) GetStable() string {
@@ -678,7 +635,7 @@ type EnumOnlyRef struct {
 
 func (x *EnumOnlyRef) Reset() {
 	*x = EnumOnlyRef{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[7]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -690,7 +647,7 @@ func (x *EnumOnlyRef) String() string {
 func (*EnumOnlyRef) ProtoMessage() {}
 
 func (x *EnumOnlyRef) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[7]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -703,7 +660,7 @@ func (x *EnumOnlyRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnumOnlyRef.ProtoReflect.Descriptor instead.
 func (*EnumOnlyRef) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{7}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *EnumOnlyRef) GetState() WholeDraft_State {
@@ -723,7 +680,7 @@ type LexicalRef struct {
 
 func (x *LexicalRef) Reset() {
 	*x = LexicalRef{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[8]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -735,7 +692,7 @@ func (x *LexicalRef) String() string {
 func (*LexicalRef) ProtoMessage() {}
 
 func (x *LexicalRef) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[8]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -748,7 +705,7 @@ func (x *LexicalRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LexicalRef.ProtoReflect.Descriptor instead.
 func (*LexicalRef) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{8}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *LexicalRef) GetP() *WholeDraft_Plain {
@@ -782,7 +739,7 @@ type EnumRequest struct {
 
 func (x *EnumRequest) Reset() {
 	*x = EnumRequest{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[9]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -794,7 +751,7 @@ func (x *EnumRequest) String() string {
 func (*EnumRequest) ProtoMessage() {}
 
 func (x *EnumRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[9]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -807,7 +764,7 @@ func (x *EnumRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnumRequest.ProtoReflect.Descriptor instead.
 func (*EnumRequest) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{9}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *EnumRequest) GetValue() StableEnum {
@@ -943,7 +900,7 @@ type EnumResponse struct {
 
 func (x *EnumResponse) Reset() {
 	*x = EnumResponse{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[10]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -955,7 +912,7 @@ func (x *EnumResponse) String() string {
 func (*EnumResponse) ProtoMessage() {}
 
 func (x *EnumResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[10]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -968,7 +925,7 @@ func (x *EnumResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnumResponse.ProtoReflect.Descriptor instead.
 func (*EnumResponse) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{10}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *EnumResponse) GetValues() *EnumValues {
@@ -989,7 +946,7 @@ type EnumValues struct {
 
 func (x *EnumValues) Reset() {
 	*x = EnumValues{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[11]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1001,7 +958,7 @@ func (x *EnumValues) String() string {
 func (*EnumValues) ProtoMessage() {}
 
 func (x *EnumValues) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[11]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1014,7 +971,7 @@ func (x *EnumValues) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnumValues.ProtoReflect.Descriptor instead.
 func (*EnumValues) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{11}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *EnumValues) GetValue() StableEnum {
@@ -1049,7 +1006,7 @@ type MethodRequest struct {
 
 func (x *MethodRequest) Reset() {
 	*x = MethodRequest{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[12]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1061,7 +1018,7 @@ func (x *MethodRequest) String() string {
 func (*MethodRequest) ProtoMessage() {}
 
 func (x *MethodRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[12]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1074,7 +1031,7 @@ func (x *MethodRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MethodRequest.ProtoReflect.Descriptor instead.
 func (*MethodRequest) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{12}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *MethodRequest) GetNamespace() string {
@@ -1107,7 +1064,7 @@ type MethodResponse struct {
 
 func (x *MethodResponse) Reset() {
 	*x = MethodResponse{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[13]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1119,7 +1076,7 @@ func (x *MethodResponse) String() string {
 func (*MethodResponse) ProtoMessage() {}
 
 func (x *MethodResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[13]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1132,7 +1089,7 @@ func (x *MethodResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MethodResponse.ProtoReflect.Descriptor instead.
 func (*MethodResponse) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{13}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *MethodResponse) GetValues() *EnumValues {
@@ -1151,7 +1108,7 @@ type ServiceRequest struct {
 
 func (x *ServiceRequest) Reset() {
 	*x = ServiceRequest{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[14]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1163,7 +1120,7 @@ func (x *ServiceRequest) String() string {
 func (*ServiceRequest) ProtoMessage() {}
 
 func (x *ServiceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[14]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1176,7 +1133,7 @@ func (x *ServiceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceRequest.ProtoReflect.Descriptor instead.
 func (*ServiceRequest) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{14}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ServiceRequest) GetNamespace() string {
@@ -1194,7 +1151,7 @@ type ServiceResponse struct {
 
 func (x *ServiceResponse) Reset() {
 	*x = ServiceResponse{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[15]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1206,7 +1163,7 @@ func (x *ServiceResponse) String() string {
 func (*ServiceResponse) ProtoMessage() {}
 
 func (x *ServiceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[15]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1219,7 +1176,7 @@ func (x *ServiceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServiceResponse.ProtoReflect.Descriptor instead.
 func (*ServiceResponse) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{15}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{14}
 }
 
 // OneofGetterCollision exercises a generated getter that conflicts with Descriptor.
@@ -1235,7 +1192,7 @@ type OneofGetterCollision struct {
 
 func (x *OneofGetterCollision) Reset() {
 	*x = OneofGetterCollision{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[16]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1247,7 +1204,7 @@ func (x *OneofGetterCollision) String() string {
 func (*OneofGetterCollision) ProtoMessage() {}
 
 func (x *OneofGetterCollision) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[16]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1260,7 +1217,7 @@ func (x *OneofGetterCollision) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OneofGetterCollision.ProtoReflect.Descriptor instead.
 func (*OneofGetterCollision) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{16}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *OneofGetterCollision) GetDescriptor_() isOneofGetterCollision_Descriptor_ {
@@ -1298,7 +1255,7 @@ type WholeDraft_Nested struct {
 
 func (x *WholeDraft_Nested) Reset() {
 	*x = WholeDraft_Nested{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[19]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1310,7 +1267,7 @@ func (x *WholeDraft_Nested) String() string {
 func (*WholeDraft_Nested) ProtoMessage() {}
 
 func (x *WholeDraft_Nested) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[19]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1323,7 +1280,7 @@ func (x *WholeDraft_Nested) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WholeDraft_Nested.ProtoReflect.Descriptor instead.
 func (*WholeDraft_Nested) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{4, 0}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{3, 0}
 }
 
 func (x *WholeDraft_Nested) GetValue() string {
@@ -1343,7 +1300,7 @@ type WholeDraft_Plain struct {
 
 func (x *WholeDraft_Plain) Reset() {
 	*x = WholeDraft_Plain{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[20]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1355,7 +1312,7 @@ func (x *WholeDraft_Plain) String() string {
 func (*WholeDraft_Plain) ProtoMessage() {}
 
 func (x *WholeDraft_Plain) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[20]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1368,7 +1325,7 @@ func (x *WholeDraft_Plain) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WholeDraft_Plain.ProtoReflect.Descriptor instead.
 func (*WholeDraft_Plain) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{4, 1}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{3, 1}
 }
 
 func (x *WholeDraft_Plain) GetValue() string {
@@ -1386,7 +1343,7 @@ type EnumRequest_Reference struct {
 
 func (x *EnumRequest_Reference) Reset() {
 	*x = EnumRequest_Reference{}
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[22]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1398,7 +1355,7 @@ func (x *EnumRequest_Reference) String() string {
 func (*EnumRequest_Reference) ProtoMessage() {}
 
 func (x *EnumRequest_Reference) ProtoReflect() protoreflect.Message {
-	mi := &file_common_draft_testfixture_filter_proto_msgTypes[22]
+	mi := &file_common_draft_testfixture_filter_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1411,20 +1368,20 @@ func (x *EnumRequest_Reference) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EnumRequest_Reference.ProtoReflect.Descriptor instead.
 func (*EnumRequest_Reference) Descriptor() ([]byte, []int) {
-	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{9, 0}
+	return file_common_draft_testfixture_filter_proto_rawDescGZIP(), []int{8, 0}
 }
 
 var File_common_draft_testfixture_filter_proto protoreflect.FileDescriptor
 
 const file_common_draft_testfixture_filter_proto_rawDesc = "" +
 	"\n" +
-	"%common/draft/testfixture/filter.proto\x12\x19temporal.api.drafttest.v1\x1a\x19google/protobuf/any.proto\x1a%temporal/api/protometa/v1/draft.proto\"\xa5\x05\n" +
+	"%common/draft/testfixture/filter.proto\x12\x19temporal.api.drafttest.v1\x1a\x19google/protobuf/any.proto\x1a%temporal/api/protometa/v1/draft.proto\"\xb1\x05\n" +
 	"\aMessage\x12\x16\n" +
 	"\x06stable\x18\x01 \x01(\tR\x06stable\x12*\n" +
 	"\tfeature_a\x18\x02 \x01(\tB\r\xc2\xed/\tfeature-aR\bfeatureA\x12*\n" +
 	"\tfeature_b\x18\x03 \x01(\tB\r\xc2\xed/\tfeature-bR\bfeatureB\x12G\n" +
-	"\x05child\x18\x04 \x01(\v2\".temporal.api.drafttest.v1.MessageB\r\xc2\xed/\tfeature-aR\x05child\x128\n" +
-	"\x05items\x18\x05 \x03(\v2\".temporal.api.drafttest.v1.MessageR\x05items\x12G\n" +
+	"\x05child\x18\x04 \x01(\v2\".temporal.api.drafttest.v1.MessageB\r\xc2\xed/\tfeature-aR\x05child\x12>\n" +
+	"\x05items\x18\x05 \x03(\v2(.temporal.api.drafttest.v1.StableMessageR\x05items\x12G\n" +
 	"\aby_name\x18\x06 \x03(\v2..temporal.api.drafttest.v1.Message.ByNameEntryR\x06byName\x121\n" +
 	"\n" +
 	"optional_a\x18\a \x01(\x05B\r\xc2\xed/\tfeature-aH\x01R\toptionalA\x88\x01\x01\x12*\n" +
@@ -1432,21 +1389,16 @@ const file_common_draft_testfixture_filter_proto_rawDesc = "" +
 	"\fchoice_child\x18\t \x01(\v2\".temporal.api.drafttest.v1.MessageH\x00R\vchoiceChild\x12\x10\n" +
 	"\x03raw\x18\n" +
 	" \x01(\fR\x03raw\x12,\n" +
-	"\x06opaque\x18\v \x01(\v2\x14.google.protobuf.AnyR\x06opaque\x1a]\n" +
+	"\x06opaque\x18\v \x01(\v2\x14.google.protobuf.AnyR\x06opaque\x1ac\n" +
 	"\vByNameEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x128\n" +
-	"\x05value\x18\x02 \x01(\v2\".temporal.api.drafttest.v1.MessageR\x05value:\x028\x01B\b\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12>\n" +
+	"\x05value\x18\x02 \x01(\v2(.temporal.api.drafttest.v1.StableMessageR\x05value:\x028\x01B\b\n" +
 	"\x06choiceB\r\n" +
 	"\v_optional_a\"'\n" +
 	"\rStableMessage\x12\x16\n" +
 	"\x06stable\x18\x01 \x01(\tR\x06stable\"F\n" +
 	"\x06Parent\x12<\n" +
-	"\amessage\x18\x01 \x01(\v2\".temporal.api.drafttest.v1.MessageR\amessage\"\xb3\x01\n" +
-	"\tMapParent\x12H\n" +
-	"\x06values\x18\x01 \x03(\v20.temporal.api.drafttest.v1.MapParent.ValuesEntryR\x06values\x1a\\\n" +
-	"\vValuesEntry\x12\x10\n" +
-	"\x03key\x18\x01 \x01(\tR\x03key\x127\n" +
-	"\x05value\x18\x02 \x01(\v2!.temporal.api.drafttest.v1.ParentR\x05value:\x028\x01\"\x8c\x01\n" +
+	"\amessage\x18\x01 \x01(\v2\".temporal.api.drafttest.v1.MessageR\amessage\"\x8c\x01\n" +
 	"\n" +
 	"WholeDraft\x12\x14\n" +
 	"\x05value\x18\x01 \x01(\tR\x05value\x1a\x1e\n" +
@@ -1556,7 +1508,7 @@ func file_common_draft_testfixture_filter_proto_rawDescGZIP() []byte {
 }
 
 var file_common_draft_testfixture_filter_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_common_draft_testfixture_filter_proto_msgTypes = make([]protoimpl.MessageInfo, 25)
+var file_common_draft_testfixture_filter_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_common_draft_testfixture_filter_proto_goTypes = []any{
 	(StableEnum)(0),               // 0: temporal.api.drafttest.v1.StableEnum
 	(DraftEnum)(0),                // 1: temporal.api.drafttest.v1.DraftEnum
@@ -1564,77 +1516,73 @@ var file_common_draft_testfixture_filter_proto_goTypes = []any{
 	(*Message)(nil),               // 3: temporal.api.drafttest.v1.Message
 	(*StableMessage)(nil),         // 4: temporal.api.drafttest.v1.StableMessage
 	(*Parent)(nil),                // 5: temporal.api.drafttest.v1.Parent
-	(*MapParent)(nil),             // 6: temporal.api.drafttest.v1.MapParent
-	(*WholeDraft)(nil),            // 7: temporal.api.drafttest.v1.WholeDraft
-	(*EmptyDraft)(nil),            // 8: temporal.api.drafttest.v1.EmptyDraft
-	(*DraftReferences)(nil),       // 9: temporal.api.drafttest.v1.DraftReferences
-	(*EnumOnlyRef)(nil),           // 10: temporal.api.drafttest.v1.EnumOnlyRef
-	(*LexicalRef)(nil),            // 11: temporal.api.drafttest.v1.LexicalRef
-	(*EnumRequest)(nil),           // 12: temporal.api.drafttest.v1.EnumRequest
-	(*EnumResponse)(nil),          // 13: temporal.api.drafttest.v1.EnumResponse
-	(*EnumValues)(nil),            // 14: temporal.api.drafttest.v1.EnumValues
-	(*MethodRequest)(nil),         // 15: temporal.api.drafttest.v1.MethodRequest
-	(*MethodResponse)(nil),        // 16: temporal.api.drafttest.v1.MethodResponse
-	(*ServiceRequest)(nil),        // 17: temporal.api.drafttest.v1.ServiceRequest
-	(*ServiceResponse)(nil),       // 18: temporal.api.drafttest.v1.ServiceResponse
-	(*OneofGetterCollision)(nil),  // 19: temporal.api.drafttest.v1.OneofGetterCollision
-	nil,                           // 20: temporal.api.drafttest.v1.Message.ByNameEntry
-	nil,                           // 21: temporal.api.drafttest.v1.MapParent.ValuesEntry
-	(*WholeDraft_Nested)(nil),     // 22: temporal.api.drafttest.v1.WholeDraft.Nested
-	(*WholeDraft_Plain)(nil),      // 23: temporal.api.drafttest.v1.WholeDraft.Plain
-	nil,                           // 24: temporal.api.drafttest.v1.DraftReferences.ValuesEntry
-	(*EnumRequest_Reference)(nil), // 25: temporal.api.drafttest.v1.EnumRequest.Reference
-	nil,                           // 26: temporal.api.drafttest.v1.EnumRequest.ByNameEntry
-	nil,                           // 27: temporal.api.drafttest.v1.EnumValues.ByNameEntry
-	(*anypb.Any)(nil),             // 28: google.protobuf.Any
+	(*WholeDraft)(nil),            // 6: temporal.api.drafttest.v1.WholeDraft
+	(*EmptyDraft)(nil),            // 7: temporal.api.drafttest.v1.EmptyDraft
+	(*DraftReferences)(nil),       // 8: temporal.api.drafttest.v1.DraftReferences
+	(*EnumOnlyRef)(nil),           // 9: temporal.api.drafttest.v1.EnumOnlyRef
+	(*LexicalRef)(nil),            // 10: temporal.api.drafttest.v1.LexicalRef
+	(*EnumRequest)(nil),           // 11: temporal.api.drafttest.v1.EnumRequest
+	(*EnumResponse)(nil),          // 12: temporal.api.drafttest.v1.EnumResponse
+	(*EnumValues)(nil),            // 13: temporal.api.drafttest.v1.EnumValues
+	(*MethodRequest)(nil),         // 14: temporal.api.drafttest.v1.MethodRequest
+	(*MethodResponse)(nil),        // 15: temporal.api.drafttest.v1.MethodResponse
+	(*ServiceRequest)(nil),        // 16: temporal.api.drafttest.v1.ServiceRequest
+	(*ServiceResponse)(nil),       // 17: temporal.api.drafttest.v1.ServiceResponse
+	(*OneofGetterCollision)(nil),  // 18: temporal.api.drafttest.v1.OneofGetterCollision
+	nil,                           // 19: temporal.api.drafttest.v1.Message.ByNameEntry
+	(*WholeDraft_Nested)(nil),     // 20: temporal.api.drafttest.v1.WholeDraft.Nested
+	(*WholeDraft_Plain)(nil),      // 21: temporal.api.drafttest.v1.WholeDraft.Plain
+	nil,                           // 22: temporal.api.drafttest.v1.DraftReferences.ValuesEntry
+	(*EnumRequest_Reference)(nil), // 23: temporal.api.drafttest.v1.EnumRequest.Reference
+	nil,                           // 24: temporal.api.drafttest.v1.EnumRequest.ByNameEntry
+	nil,                           // 25: temporal.api.drafttest.v1.EnumValues.ByNameEntry
+	(*anypb.Any)(nil),             // 26: google.protobuf.Any
 }
 var file_common_draft_testfixture_filter_proto_depIdxs = []int32{
 	3,  // 0: temporal.api.drafttest.v1.Message.child:type_name -> temporal.api.drafttest.v1.Message
-	3,  // 1: temporal.api.drafttest.v1.Message.items:type_name -> temporal.api.drafttest.v1.Message
-	20, // 2: temporal.api.drafttest.v1.Message.by_name:type_name -> temporal.api.drafttest.v1.Message.ByNameEntry
+	4,  // 1: temporal.api.drafttest.v1.Message.items:type_name -> temporal.api.drafttest.v1.StableMessage
+	19, // 2: temporal.api.drafttest.v1.Message.by_name:type_name -> temporal.api.drafttest.v1.Message.ByNameEntry
 	3,  // 3: temporal.api.drafttest.v1.Message.choice_child:type_name -> temporal.api.drafttest.v1.Message
-	28, // 4: temporal.api.drafttest.v1.Message.opaque:type_name -> google.protobuf.Any
+	26, // 4: temporal.api.drafttest.v1.Message.opaque:type_name -> google.protobuf.Any
 	3,  // 5: temporal.api.drafttest.v1.Parent.message:type_name -> temporal.api.drafttest.v1.Message
-	21, // 6: temporal.api.drafttest.v1.MapParent.values:type_name -> temporal.api.drafttest.v1.MapParent.ValuesEntry
-	7,  // 7: temporal.api.drafttest.v1.DraftReferences.child:type_name -> temporal.api.drafttest.v1.WholeDraft
-	7,  // 8: temporal.api.drafttest.v1.DraftReferences.items:type_name -> temporal.api.drafttest.v1.WholeDraft
-	24, // 9: temporal.api.drafttest.v1.DraftReferences.values:type_name -> temporal.api.drafttest.v1.DraftReferences.ValuesEntry
-	2,  // 10: temporal.api.drafttest.v1.DraftReferences.state:type_name -> temporal.api.drafttest.v1.WholeDraft.State
-	22, // 11: temporal.api.drafttest.v1.DraftReferences.nested:type_name -> temporal.api.drafttest.v1.WholeDraft.Nested
-	7,  // 12: temporal.api.drafttest.v1.DraftReferences.also_draft:type_name -> temporal.api.drafttest.v1.WholeDraft
-	7,  // 13: temporal.api.drafttest.v1.DraftReferences.draft_child:type_name -> temporal.api.drafttest.v1.WholeDraft
-	2,  // 14: temporal.api.drafttest.v1.EnumOnlyRef.state:type_name -> temporal.api.drafttest.v1.WholeDraft.State
-	23, // 15: temporal.api.drafttest.v1.LexicalRef.p:type_name -> temporal.api.drafttest.v1.WholeDraft.Plain
-	0,  // 16: temporal.api.drafttest.v1.EnumRequest.value:type_name -> temporal.api.drafttest.v1.StableEnum
-	0,  // 17: temporal.api.drafttest.v1.EnumRequest.values:type_name -> temporal.api.drafttest.v1.StableEnum
-	26, // 18: temporal.api.drafttest.v1.EnumRequest.by_name:type_name -> temporal.api.drafttest.v1.EnumRequest.ByNameEntry
-	0,  // 19: temporal.api.drafttest.v1.EnumRequest.optional_value:type_name -> temporal.api.drafttest.v1.StableEnum
-	0,  // 20: temporal.api.drafttest.v1.EnumRequest.option:type_name -> temporal.api.drafttest.v1.StableEnum
-	0,  // 21: temporal.api.drafttest.v1.EnumRequest.preview:type_name -> temporal.api.drafttest.v1.StableEnum
-	1,  // 22: temporal.api.drafttest.v1.EnumRequest.draft_enum:type_name -> temporal.api.drafttest.v1.DraftEnum
-	0,  // 23: temporal.api.drafttest.v1.EnumRequest.draft_field:type_name -> temporal.api.drafttest.v1.StableEnum
-	14, // 24: temporal.api.drafttest.v1.EnumResponse.values:type_name -> temporal.api.drafttest.v1.EnumValues
-	0,  // 25: temporal.api.drafttest.v1.EnumValues.value:type_name -> temporal.api.drafttest.v1.StableEnum
-	0,  // 26: temporal.api.drafttest.v1.EnumValues.values:type_name -> temporal.api.drafttest.v1.StableEnum
-	27, // 27: temporal.api.drafttest.v1.EnumValues.by_name:type_name -> temporal.api.drafttest.v1.EnumValues.ByNameEntry
-	14, // 28: temporal.api.drafttest.v1.MethodRequest.values:type_name -> temporal.api.drafttest.v1.EnumValues
-	14, // 29: temporal.api.drafttest.v1.MethodResponse.values:type_name -> temporal.api.drafttest.v1.EnumValues
-	3,  // 30: temporal.api.drafttest.v1.Message.ByNameEntry.value:type_name -> temporal.api.drafttest.v1.Message
-	5,  // 31: temporal.api.drafttest.v1.MapParent.ValuesEntry.value:type_name -> temporal.api.drafttest.v1.Parent
-	7,  // 32: temporal.api.drafttest.v1.DraftReferences.ValuesEntry.value:type_name -> temporal.api.drafttest.v1.WholeDraft
-	0,  // 33: temporal.api.drafttest.v1.EnumRequest.ByNameEntry.value:type_name -> temporal.api.drafttest.v1.StableEnum
-	0,  // 34: temporal.api.drafttest.v1.EnumValues.ByNameEntry.value:type_name -> temporal.api.drafttest.v1.StableEnum
-	12, // 35: temporal.api.drafttest.v1.FixtureService.CheckEnums:input_type -> temporal.api.drafttest.v1.EnumRequest
-	15, // 36: temporal.api.drafttest.v1.FixtureService.Preview:input_type -> temporal.api.drafttest.v1.MethodRequest
-	17, // 37: temporal.api.drafttest.v1.DraftFixtureService.Preview:input_type -> temporal.api.drafttest.v1.ServiceRequest
-	13, // 38: temporal.api.drafttest.v1.FixtureService.CheckEnums:output_type -> temporal.api.drafttest.v1.EnumResponse
-	16, // 39: temporal.api.drafttest.v1.FixtureService.Preview:output_type -> temporal.api.drafttest.v1.MethodResponse
-	18, // 40: temporal.api.drafttest.v1.DraftFixtureService.Preview:output_type -> temporal.api.drafttest.v1.ServiceResponse
-	38, // [38:41] is the sub-list for method output_type
-	35, // [35:38] is the sub-list for method input_type
-	35, // [35:35] is the sub-list for extension type_name
-	35, // [35:35] is the sub-list for extension extendee
-	0,  // [0:35] is the sub-list for field type_name
+	6,  // 6: temporal.api.drafttest.v1.DraftReferences.child:type_name -> temporal.api.drafttest.v1.WholeDraft
+	6,  // 7: temporal.api.drafttest.v1.DraftReferences.items:type_name -> temporal.api.drafttest.v1.WholeDraft
+	22, // 8: temporal.api.drafttest.v1.DraftReferences.values:type_name -> temporal.api.drafttest.v1.DraftReferences.ValuesEntry
+	2,  // 9: temporal.api.drafttest.v1.DraftReferences.state:type_name -> temporal.api.drafttest.v1.WholeDraft.State
+	20, // 10: temporal.api.drafttest.v1.DraftReferences.nested:type_name -> temporal.api.drafttest.v1.WholeDraft.Nested
+	6,  // 11: temporal.api.drafttest.v1.DraftReferences.also_draft:type_name -> temporal.api.drafttest.v1.WholeDraft
+	6,  // 12: temporal.api.drafttest.v1.DraftReferences.draft_child:type_name -> temporal.api.drafttest.v1.WholeDraft
+	2,  // 13: temporal.api.drafttest.v1.EnumOnlyRef.state:type_name -> temporal.api.drafttest.v1.WholeDraft.State
+	21, // 14: temporal.api.drafttest.v1.LexicalRef.p:type_name -> temporal.api.drafttest.v1.WholeDraft.Plain
+	0,  // 15: temporal.api.drafttest.v1.EnumRequest.value:type_name -> temporal.api.drafttest.v1.StableEnum
+	0,  // 16: temporal.api.drafttest.v1.EnumRequest.values:type_name -> temporal.api.drafttest.v1.StableEnum
+	24, // 17: temporal.api.drafttest.v1.EnumRequest.by_name:type_name -> temporal.api.drafttest.v1.EnumRequest.ByNameEntry
+	0,  // 18: temporal.api.drafttest.v1.EnumRequest.optional_value:type_name -> temporal.api.drafttest.v1.StableEnum
+	0,  // 19: temporal.api.drafttest.v1.EnumRequest.option:type_name -> temporal.api.drafttest.v1.StableEnum
+	0,  // 20: temporal.api.drafttest.v1.EnumRequest.preview:type_name -> temporal.api.drafttest.v1.StableEnum
+	1,  // 21: temporal.api.drafttest.v1.EnumRequest.draft_enum:type_name -> temporal.api.drafttest.v1.DraftEnum
+	0,  // 22: temporal.api.drafttest.v1.EnumRequest.draft_field:type_name -> temporal.api.drafttest.v1.StableEnum
+	13, // 23: temporal.api.drafttest.v1.EnumResponse.values:type_name -> temporal.api.drafttest.v1.EnumValues
+	0,  // 24: temporal.api.drafttest.v1.EnumValues.value:type_name -> temporal.api.drafttest.v1.StableEnum
+	0,  // 25: temporal.api.drafttest.v1.EnumValues.values:type_name -> temporal.api.drafttest.v1.StableEnum
+	25, // 26: temporal.api.drafttest.v1.EnumValues.by_name:type_name -> temporal.api.drafttest.v1.EnumValues.ByNameEntry
+	13, // 27: temporal.api.drafttest.v1.MethodRequest.values:type_name -> temporal.api.drafttest.v1.EnumValues
+	13, // 28: temporal.api.drafttest.v1.MethodResponse.values:type_name -> temporal.api.drafttest.v1.EnumValues
+	4,  // 29: temporal.api.drafttest.v1.Message.ByNameEntry.value:type_name -> temporal.api.drafttest.v1.StableMessage
+	6,  // 30: temporal.api.drafttest.v1.DraftReferences.ValuesEntry.value:type_name -> temporal.api.drafttest.v1.WholeDraft
+	0,  // 31: temporal.api.drafttest.v1.EnumRequest.ByNameEntry.value:type_name -> temporal.api.drafttest.v1.StableEnum
+	0,  // 32: temporal.api.drafttest.v1.EnumValues.ByNameEntry.value:type_name -> temporal.api.drafttest.v1.StableEnum
+	11, // 33: temporal.api.drafttest.v1.FixtureService.CheckEnums:input_type -> temporal.api.drafttest.v1.EnumRequest
+	14, // 34: temporal.api.drafttest.v1.FixtureService.Preview:input_type -> temporal.api.drafttest.v1.MethodRequest
+	16, // 35: temporal.api.drafttest.v1.DraftFixtureService.Preview:input_type -> temporal.api.drafttest.v1.ServiceRequest
+	12, // 36: temporal.api.drafttest.v1.FixtureService.CheckEnums:output_type -> temporal.api.drafttest.v1.EnumResponse
+	15, // 37: temporal.api.drafttest.v1.FixtureService.Preview:output_type -> temporal.api.drafttest.v1.MethodResponse
+	17, // 38: temporal.api.drafttest.v1.DraftFixtureService.Preview:output_type -> temporal.api.drafttest.v1.ServiceResponse
+	36, // [36:39] is the sub-list for method output_type
+	33, // [33:36] is the sub-list for method input_type
+	33, // [33:33] is the sub-list for extension type_name
+	33, // [33:33] is the sub-list for extension extendee
+	0,  // [0:33] is the sub-list for field type_name
 }
 
 func init() { file_common_draft_testfixture_filter_proto_init() }
@@ -1646,17 +1594,17 @@ func file_common_draft_testfixture_filter_proto_init() {
 		(*Message_ChoiceA)(nil),
 		(*Message_ChoiceChild)(nil),
 	}
-	file_common_draft_testfixture_filter_proto_msgTypes[6].OneofWrappers = []any{
+	file_common_draft_testfixture_filter_proto_msgTypes[5].OneofWrappers = []any{
 		(*DraftReferences_DraftChild)(nil),
 		(*DraftReferences_StableChoice)(nil),
 	}
-	file_common_draft_testfixture_filter_proto_msgTypes[9].OneofWrappers = []any{
+	file_common_draft_testfixture_filter_proto_msgTypes[8].OneofWrappers = []any{
 		(*EnumRequest_Text)(nil),
 		(*EnumRequest_Option)(nil),
 		(*EnumRequest_Reference_)(nil),
 		(*EnumRequest_Preview)(nil),
 	}
-	file_common_draft_testfixture_filter_proto_msgTypes[16].OneofWrappers = []any{
+	file_common_draft_testfixture_filter_proto_msgTypes[15].OneofWrappers = []any{
 		(*OneofGetterCollision_Label)(nil),
 	}
 	type x struct{}
@@ -1665,7 +1613,7 @@ func file_common_draft_testfixture_filter_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_common_draft_testfixture_filter_proto_rawDesc), len(file_common_draft_testfixture_filter_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   25,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   2,
 		},
