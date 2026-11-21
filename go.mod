@@ -68,7 +68,7 @@ require (
 	go.opentelemetry.io/otel/sdk/metric v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
 	go.opentelemetry.io/proto/otlp v1.11.0
-	go.temporal.io/api v1.64.5-0.20261202033814-ea8b6f743b4e
+	go.temporal.io/api v1.64.5-0.20261204224518-3993cb636f87
 	go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475
 	go.temporal.io/sdk v1.49.0
 	go.temporal.io/testx v0.0.0-20261203042003-0f352ae8139f
@@ -235,4 +235,4 @@ tool (
 // Use the local testx; consumers of the server ignore this replace (see .github/workflows/testx-bump.yml).
 replace go.temporal.io/testx => ./common/testx
 
-replace go.temporal.io/api => ../api-go/api_next
+replace go.temporal.io/api => github.com/temporalio/api-go/api_next v0.0.0-20261204224518-3993cb636f87
