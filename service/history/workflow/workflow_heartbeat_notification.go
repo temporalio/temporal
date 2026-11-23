@@ -276,8 +276,6 @@ func SendWorkflowHeartbeatNotification(
 			logger.Error("WHN: Unable to encode workflow heartbeat notification", tag.Error(err))
 			return
 		}
-		// TODO(experimental@whn): relax WorkflowHeartbeatNotificationDispatchTimeout once Matching keeps a shorter
-		// buffer than the 1s Nexus MinDispatchTaskTimeout for WHN commands.
 		dispatchCtx, dispatchCancel := context.WithTimeout(
 			context.WithoutCancel(ctx),
 			shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName),
