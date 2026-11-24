@@ -226,6 +226,7 @@ func BuildWorkflowHeartbeatNotification(
 
 // SendWorkflowHeartbeatNotification submits a best-effort in-memory task after the input transaction succeeds.
 // Admission never waits for a worker. Notifications are dropped when the buffer is full or their queue timeout expires.
+// WorkflowHeartbeatNotificationDispatchTimeout bounds queue wait and dispatch together.
 func SendWorkflowHeartbeatNotification(
 	ctx context.Context,
 	shardCtx historyi.ShardContext,
@@ -239,23 +240,26 @@ func SendWorkflowHeartbeatNotification(
 	cancel()
 	engine, err := shardCtx.GetEngine(lookupCtx)
 	if err != nil {
-		shardCtx.GetLogger().Error("WHN: Unable to get History engine for workflow heartbeat notification", tag.Error(err))
+		shardCtx.GetLogger().Warn("WHN: Unable to get History engine for workflow heartbeat notification", tag.Error(err))
 		return
 	}
 	// Preserve request metadata without retaining its cancellation or deadline after the RPC returns.
 	requestCtx := context.WithoutCancel(ctx)
+	timeout := shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName)
+	deadline := time.Now().Add(timeout)
 	task := &tasks.MemoryImmediateTask{
 		WorkflowKey:  notification.workflowKey,
-		QueueTimeout: shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName),
+		QueueTimeout: timeout,
 		Callback: func(queueCtx context.Context) {
-			dispatchCtx, cancel := context.WithCancel(requestCtx)
+			dispatchCtx, cancel := context.WithDeadline(requestCtx, deadline)
 			stop := context.AfterFunc(queueCtx, cancel)
 			defer stop()
 			defer cancel()
-			if queueCtx.Err() != nil {
-				return
-			}
 			dispatchWorkflowHeartbeatNotification(dispatchCtx, shardCtx, notification)
+		},
+		AbortCallback: func() {
+			metrics.WorkflowHeartbeatNotificationResults.With(workflowHeartbeatNotificationMetricsHandler(shardCtx.GetMetricsHandler(), notification)).
+				Record(1, metrics.StringTag("result", "dropped"))
 		},
 	}
 	engine.NotifyNewTasks(map[tasks.Category][]tasks.Task{tasks.CategoryMemoryImmediate: {task}})
@@ -279,10 +283,7 @@ func dispatchWorkflowHeartbeatNotification(
 	inflight.Record(1, metrics.StringTag("stage", "start"))
 	defer inflight.Record(1, metrics.StringTag("stage", "complete"))
 
-	handler := metricsHandler.WithTags(
-		metrics.NamespaceTag(notification.namespaceName),
-		metrics.EventTypeTag(notification.triggerEventType),
-	)
+	handler := workflowHeartbeatNotificationMetricsHandler(metricsHandler, notification)
 	matchingClient, err := shardCtx.GetMatchingClient()
 	if err != nil {
 		metrics.WorkflowHeartbeatNotificationResults.With(handler).Record(1, metrics.StringTag("result", "internal_error"))
@@ -304,14 +305,16 @@ func dispatchWorkflowHeartbeatNotification(
 		logger.Error("WHN: Unable to encode workflow heartbeat notification", tag.Error(err))
 		return
 	}
-	dispatchCtx, dispatchCancel := context.WithTimeout(
-		ctx,
-		shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName),
-	)
-	defer dispatchCancel()
 	dispatchStart := time.Now()
-	resp, err := matchingClient.DispatchNexusTask(dispatchCtx, request)
+	resp, err := matchingClient.DispatchNexusTask(ctx, request)
 	recordWorkflowHeartbeatNotificationResult(handler, logger, notification, resp, err, time.Since(dispatchStart))
+}
+
+func workflowHeartbeatNotificationMetricsHandler(handler metrics.Handler, notification *WorkflowHeartbeatNotification) metrics.Handler {
+	return handler.WithTags(
+		metrics.NamespaceTag(notification.namespaceName),
+		metrics.EventTypeTag(notification.triggerEventType),
+	)
 }
 
 func recordWorkflowHeartbeatNotificationResult(

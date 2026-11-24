@@ -240,7 +240,7 @@ Keep at zero until all Matching hosts support matching.latencySensitiveMinDispat
 	WorkflowHeartbeatNotificationDispatchTimeout = NewNamespaceDurationSetting(
 		"history.workflowHeartbeatNotificationDispatchTimeout",
 		600*time.Millisecond,
-		`WorkflowHeartbeatNotificationDispatchTimeout limits how long History waits for Matching to dispatch a Workflow Task heartbeat notification and receive a worker response.
+		`WorkflowHeartbeatNotificationDispatchTimeout limits queue wait and dispatch for a Workflow Task heartbeat notification. Notifications still queued when it elapses are dropped.
 If any Matching host still uses component.nexusoperations.limit.dispatch.task.timeout.min for worker commands,
 this timeout must exceed that buffer by enough time for dispatch and response delivery.`,
 	)
