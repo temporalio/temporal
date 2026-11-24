@@ -2554,6 +2554,11 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 		`MemoryTimerProcessorChasmTimerSchedulerWorkerCount is the number of workers that run CHASM memory timer tasks in
 the in memory timer processor.`,
 	)
+	MemoryImmediateProcessorMaxConcurrentTasks = NewGlobalIntSetting(
+		"history.memoryImmediateProcessorMaxConcurrentTasks",
+		64,
+		`MemoryImmediateProcessorMaxConcurrentTasks limits concurrently running in-memory immediate tasks per History host. Tasks are dropped when the limit is reached.`,
+	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(
 		"history.transferTaskBatchSize",
