@@ -19,6 +19,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -2116,15 +2117,21 @@ func (s *activitiesSuite) TestFetchPage_ListErrors() {
 	}{
 		{"workflow invalid argument is non-retryable", enumspb.EXECUTION_TYPE_WORKFLOW, invalidArgument, true},
 		{"activity invalid argument is non-retryable", enumspb.EXECUTION_TYPE_ACTIVITY, invalidArgument, true},
+		{"nexus invalid argument is non-retryable", enumspb.EXECUTION_TYPE_NEXUS_OPERATION, invalidArgument, true},
 		{"workflow other error passes through", enumspb.EXECUTION_TYPE_WORKFLOW, unavailable, false},
 		{"activity other error passes through", enumspb.EXECUTION_TYPE_ACTIVITY, unavailable, false},
+		{"nexus other error passes through", enumspb.EXECUTION_TYPE_NEXUS_OPERATION, unavailable, false},
 	} {
 		s.Run(tc.name, func() {
 			mockSdk := &mocks.Client{}
-			if tc.targetExecutionType == enumspb.EXECUTION_TYPE_ACTIVITY {
+			switch tc.targetExecutionType {
+			case enumspb.EXECUTION_TYPE_ACTIVITY:
 				mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
 				s.mockFrontendClient.EXPECT().ListActivityExecutions(gomock.Any(), gomock.Any()).Return(nil, tc.listErr)
-			} else {
+			case enumspb.EXECUTION_TYPE_NEXUS_OPERATION:
+				mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
+				s.mockFrontendClient.EXPECT().ListNexusOperationExecutions(gomock.Any(), gomock.Any()).Return(nil, tc.listErr)
+			default:
 				mockSdk.On("ListWorkflow", mock.Anything, mock.Anything).Return(nil, tc.listErr).Once()
 			}
 			defer mockSdk.AssertExpectations(s.T())
@@ -2146,6 +2153,68 @@ func (s *activitiesSuite) TestFetchPage_ListErrors() {
 			s.Require().True(ok)
 			s.True(appErr.NonRetryable())
 			s.Equal("InvalidArgument", appErr.Type())
+		})
+	}
+}
+
+func (s *activitiesSuite) TestFetchPage_TargetExecutions() {
+	for _, tc := range []struct {
+		name                string
+		targetExecutionType enumspb.ExecutionType
+		expectList          func()
+		expected            []*commonpb.Execution
+	}{
+		{
+			name:                "activity",
+			targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+			expectList: func() {
+				s.mockFrontendClient.EXPECT().ListActivityExecutions(gomock.Any(), protomock.Eq(&workflowservice.ListActivityExecutionsRequest{
+					Namespace:     "test-namespace",
+					PageSize:      int32(pageSize),
+					NextPageToken: []byte("token"),
+					Query:         "A=B",
+				})).Return(&workflowservice.ListActivityExecutionsResponse{
+					Executions:    []*activitypb.ActivityExecutionListInfo{{ActivityId: "activity-id", RunId: "run-id"}},
+					NextPageToken: []byte("next-token"),
+				}, nil)
+			},
+			expected: []*commonpb.Execution{{Type: enumspb.EXECUTION_TYPE_ACTIVITY, BusinessId: "activity-id", RunId: "run-id"}},
+		},
+		{
+			name:                "nexus operation",
+			targetExecutionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
+			expectList: func() {
+				s.mockFrontendClient.EXPECT().ListNexusOperationExecutions(gomock.Any(), protomock.Eq(&workflowservice.ListNexusOperationExecutionsRequest{
+					Namespace:     "test-namespace",
+					PageSize:      int32(pageSize),
+					NextPageToken: []byte("token"),
+					Query:         "A=B",
+				})).Return(&workflowservice.ListNexusOperationExecutionsResponse{
+					Operations:    []*nexuspb.NexusOperationExecutionListInfo{{OperationId: "operation-id", RunId: "run-id"}},
+					NextPageToken: []byte("next-token"),
+				}, nil)
+			},
+			expected: []*commonpb.Execution{{Type: enumspb.EXECUTION_TYPE_NEXUS_OPERATION, BusinessId: "operation-id", RunId: "run-id"}},
+		},
+	} {
+		s.Run(tc.name, func() {
+			mockSdk := &mocks.Client{}
+			mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
+			defer mockSdk.AssertExpectations(s.T())
+			tc.expectList()
+			config := batchProcessorConfig{
+				targetNamespace:     "test-namespace",
+				adjustedQuery:       "A=B",
+				targetExecutionType: tc.targetExecutionType,
+			}
+
+			p, err := fetchPage(context.Background(), mockSdk, config, []byte("token"), 3)
+
+			s.Require().NoError(err)
+			protorequire.ProtoSliceEqual(s.T(), tc.expected, p.targetExecutionInfo)
+			s.Equal([]byte("next-token"), p.nextPageToken)
+			s.Equal(3, p.pageNumber)
+			s.Empty(p.executionInfos)
 		})
 	}
 }
