@@ -743,6 +743,60 @@ func (s *NexusWorkflowTestSuite) describeChasmOperationAttributes(
 	return opNode.GetMetadata().GetComponentAttributes()
 }
 
+func (s *NexusWorkflowTestSuite) TestCHASMNexusRetryBackoffWithoutTimeSkipping(chasmEnabled bool) {
+	if !chasmEnabled {
+		s.T().Skip("requires CHASM Nexus operations")
+	}
+
+	const retryInterval = 2 * time.Second
+	env := s.newTestEnv(chasmEnabled,
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(chasmnexus.RetryPolicy, chasmnexus.RetryPolicyConfig{
+			InitialInterval: retryInterval,
+			MaxInterval:     retryInterval,
+		}),
+	)
+	ctx := s.Context()
+	taskQueue := testcore.RandomizeStr(s.T().Name())
+
+	var attempts atomic.Int32
+	firstFailure := make(chan time.Time, 1)
+	retryStarted := make(chan time.Time, 1)
+	endpoint := env.createRandomExternalNexusServer(ctx, s.T(), nexustest.Handler{
+		OnStartOperation: func(context.Context, string, string, *nexus.LazyValue, nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+			attempt := attempts.Add(1)
+			if attempt == 1 {
+				firstFailure <- time.Now()
+				return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "intentional retryable error")
+			}
+			if attempt == 2 {
+				retryStarted <- time.Now()
+			}
+			return &nexus.HandlerStartOperationResultSync[any]{Value: "ok"}, nil
+		},
+	})
+	caller := func(ctx workflow.Context) error {
+		return workflow.NewNexusClient(endpoint, "service").
+			ExecuteOperation(ctx, "operation", "input", workflow.NexusOperationOptions{}).Get(ctx, nil)
+	}
+	w := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	w.RegisterWorkflow(caller)
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	// The feature is available in the namespace, but this workflow does not opt in.
+	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, caller)
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+	s.Equal(int32(2), attempts.Load())
+	// The retry policy can reduce the configured interval by up to 20% for jitter.
+	first := s.Rcv(firstFailure)
+	second := s.Rcv(retryStarted)
+	s.GreaterOrEqual(second.Sub(first), retryInterval*4/5-10*time.Millisecond)
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()})
+	s.RequireNoHistoryEvent(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED)
+}
+
 func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEnabled bool) {
 	const retryInterval = 50 * time.Millisecond
 	env := s.newTestEnv(
