@@ -2557,7 +2557,12 @@ the in memory timer processor.`,
 	MemoryImmediateProcessorMaxConcurrentTasks = NewGlobalIntSetting(
 		"history.memoryImmediateProcessorMaxConcurrentTasks",
 		512,
-		`MemoryImmediateProcessorMaxConcurrentTasks limits concurrently running in-memory immediate tasks per History host. Tasks are dropped when the limit is reached.`,
+		`MemoryImmediateProcessorMaxConcurrentTasks limits concurrently running in-memory immediate tasks per History host.`,
+	)
+	MemoryImmediateProcessorMaxPendingTasks = NewGlobalIntSetting(
+		"history.memoryImmediateProcessorMaxPendingTasks",
+		1024,
+		`MemoryImmediateProcessorMaxPendingTasks limits pending in-memory immediate tasks per History host. Tasks are dropped when the buffer is full. Zero disables buffering.`,
 	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(
