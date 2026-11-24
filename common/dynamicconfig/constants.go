@@ -2556,7 +2556,7 @@ the in memory timer processor.`,
 	)
 	MemoryImmediateProcessorMaxConcurrentTasks = NewGlobalIntSetting(
 		"history.memoryImmediateProcessorMaxConcurrentTasks",
-		64,
+		512,
 		`MemoryImmediateProcessorMaxConcurrentTasks limits concurrently running in-memory immediate tasks per History host. Tasks are dropped when the limit is reached.`,
 	)
 
