@@ -102,7 +102,7 @@ func TestNamespaceUpdatedEventRecordsReplicationRoute(t *testing.T) {
 			handler := newNamespaceHandler(logger, events, metadata, nil, clusters,
 				nsreplication.NewReplicator(queue, logger, nil, dynamicconfig.GetBoolPropertyFn(false), "cell-a"),
 				archiver.NewArchivalMetadata(dc, "", false, "", false, &config.ArchivalNamespaceDefaults{}),
-				nil, clock.NewEventTimeSource(), cfg, client, metrics.NoopMetricsHandler, dataMembershipFactory())
+				nil, nil, nil, clock.NewEventTimeSource(), cfg, client, metrics.NoopMetricsHandler, dataMembershipFactory())
 			clusters.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
 			clusters.EXPECT().IsMasterCluster().Return(true).AnyTimes()
 			clusters.EXPECT().GetCurrentClusterName().Return("cell-a").AnyTimes()

@@ -341,6 +341,8 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 		),
 		s.mockResource.GetArchivalMetadata(),
 		s.mockResource.GetArchiverProvider(),
+		nil,
+		nil,
 		clock.NewRealTimeSource(),
 		config,
 		nil,
