@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
+	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -624,7 +625,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 	events := make(chan singleSessionTaskHookEvent, 16)
 	var factory hooks.TaskHookFactory = &singleSessionTaskHookFactory{taskQueue: tv.TaskQueue().GetName(), events: events}
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingTaskHookFactory, factory))
-	env.InjectHook(testhooks.NewHook(testhooks.MatchingDisableSyncMatch, true))
+	testcore.InjectFailpoint(env, matching.SkipSyncMatchKey).On()
 	client := env.FrontendClient()
 
 	// A different current version catches hooks that report the routing target instead of the task's pinned version.
