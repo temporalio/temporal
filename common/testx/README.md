@@ -3,6 +3,8 @@
 Collection of general-purpose Go test helpers.
 
 - `await`: context-bounded polling assertions and channel operations.
+- `failpoint`: change the behavior of code under test at named points; see
+  [failpoint/README.md](failpoint/README.md).
 - `freeport`: reserve available ports for tests.
 - `github`: GitHub Actions run and artifact helpers for CI tools, built on the `gh` CLI and REST API.
 - `junit`: read and write JUnit XML reports.

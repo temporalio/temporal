@@ -55,6 +55,7 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/service/worker"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxevent"
 	expmaps "golang.org/x/exp/maps"
@@ -127,6 +128,7 @@ type (
 		MetricsHandler             metrics.Handler
 		TestHooks                  testhooks.TestHooks
 		EventLoggerProvider        otellog.LoggerProvider
+		FailpointRegistry          *failpoint.Registry
 	}
 )
 
@@ -234,6 +236,15 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 		}
 	}
 
+	// A registry from an option takes precedence over the static config switch.
+	failpointRegistry := so.failpointRegistry
+	if failpointRegistry == nil && so.config.Failpoints.Enabled {
+		failpointRegistry = failpoint.NewRegistry()
+	}
+	if failpointRegistry != nil {
+		logger.Warn("FAILPOINTS ARE ENABLED: this server is not meant for production use.")
+	}
+
 	testHooks := testhooks.NewTestHooks()
 	if so.testHooks != nil {
 		testHooks = *so.testHooks
@@ -311,6 +322,7 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 		MetricsHandler:             metricHandler,
 		TestHooks:                  testHooks,
 		EventLoggerProvider:        eventLoggerProvider,
+		FailpointRegistry:          failpointRegistry,
 	}, nil
 }
 
@@ -379,6 +391,7 @@ type (
 		StaticServiceHosts              map[primitives.ServiceName]static.Hosts `optional:"true"`
 		TaskCategoryRegistry            tasks.TaskCategoryRegistry
 		TestHooks                       testhooks.TestHooks
+		FailpointRegistry               *failpoint.Registry
 	}
 )
 
@@ -459,6 +472,9 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 			},
 			func() tasks.TaskCategoryRegistry {
 				return params.TaskCategoryRegistry
+			},
+			func() *failpoint.Registry {
+				return params.FailpointRegistry
 			},
 		),
 		fx.Decorate(func() testhooks.TestHooks {
