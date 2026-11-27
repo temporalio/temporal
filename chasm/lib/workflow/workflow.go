@@ -167,6 +167,26 @@ func (w *Workflow) CallbackAttachmentEventReference(
 	}, true
 }
 
+// hasUpdateCallbackAttachmentForRequestID reports whether the target Workflow Update owns the
+// attachment for requestID, including callbacks written before CHASM stored event references.
+func (w *Workflow) hasUpdateCallbackAttachmentForRequestID(ctx chasm.Context, updateID, requestID string) bool {
+	if updateField, ok := w.Updates[updateID]; ok {
+		update := readWorkflowUpdate(ctx, updateField)
+		_, hasReference := update.CallbackAttachmentEventReferences[requestID]
+		return hasReference || callback.HasCallbacksForRequestInMap(update.Callbacks, requestID)
+	}
+	return false
+}
+
+// UpdateCallbackAttachmentRequest describes one request to attach completion callbacks to a
+// Workflow Update. A request may attach multiple callbacks that share one history event reference.
+type UpdateCallbackAttachmentRequest struct {
+	UpdateID       string
+	RequestID      string
+	Callbacks      []*commonpb.Callback
+	EventReference *CallbackAttachmentEventReference
+}
+
 func (u *WorkflowUpdate) setCallbackAttachmentEventReference(
 	requestID string,
 	reference CallbackAttachmentEventReference,
@@ -320,38 +340,39 @@ func (w *Workflow) AddCompletionCallbacks(
 	return callback.Attach(ctx, w, requestID, eventTime, completionCallbacks, callback.WithReusedRequestID())
 }
 
-// AddUpdateCompletionCallbacks attaches completion callbacks to the given update, creating its
-// WorkflowUpdate component if needed. Re-attaching a request that is already present is a no-op,
-// which keeps the totals accurate when the same callbacks arrive on more than one event (an
-// update's admitted and accepted events, say).
+// AddUpdateCompletionCallbacks attaches callbacks to the target Workflow Update and records the
+// attachment history event when supplied. Re-attaching an existing request is a no-op, including
+// requests that attached callbacks before CHASM stored event references.
 //
 // NOTE: Aggregate limits are NOT checked here. See [Workflow.ValidateCallbackAddition].
 func (w *Workflow) AddUpdateCompletionCallbacks(
 	ctx chasm.MutableContext,
 	eventTime *timestamppb.Timestamp,
-	updateID string,
-	requestID string,
-	completionCallbacks []*commonpb.Callback,
+	attachment UpdateCallbackAttachmentRequest,
 ) error {
-	// Don't create a WorkflowUpdate component for an update without callbacks.
-	if len(completionCallbacks) == 0 {
+	if len(attachment.Callbacks) == 0 {
+		return nil
+	}
+	updateID, requestID := attachment.UpdateID, attachment.RequestID
+	if requestID != "" && w.hasUpdateCallbackAttachmentForRequestID(ctx, updateID, requestID) {
 		return nil
 	}
 
-	// Create the WorkflowUpdate component if needed.
 	if w.Updates == nil {
 		w.Updates = make(chasm.Map[string, *WorkflowUpdate], 1)
 	}
 	if _, ok := w.Updates[updateID]; !ok {
 		w.Updates[updateID] = chasm.NewComponentField(ctx, NewWorkflowUpdate(ctx, updateID, w.MSPointer))
 	}
-
-	// Wrap the WorkflowUpdate so it can be used as a [callback.Host].
-	wfUpdateHost := updateCallbackHost{
-		workflow: w,
-		update:   w.Updates[updateID].Get(ctx),
+	update := w.Updates[updateID].Get(ctx)
+	host := updateCallbackHost{workflow: w, update: update}
+	if err := callback.Attach(ctx, host, requestID, eventTime, attachment.Callbacks, callback.WithReusedRequestID()); err != nil {
+		return err
 	}
-	return callback.Attach(ctx, wfUpdateHost, requestID, eventTime, completionCallbacks, callback.WithReusedRequestID())
+	if requestID != "" && attachment.EventReference != nil {
+		update.setCallbackAttachmentEventReference(requestID, *attachment.EventReference)
+	}
+	return nil
 }
 
 // addAndApplyHistoryEvent adds a history event to the workflow and applies the corresponding event definition,

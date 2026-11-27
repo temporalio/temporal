@@ -3773,7 +3773,11 @@ func (ms *MutableStateImpl) addUpdateCallbacksChasm(
 		return err
 	}
 
-	return wf.AddUpdateCompletionCallbacks(ctx, event.EventTime, updateID, requestID, updateCallbacks)
+	return wf.AddUpdateCompletionCallbacks(ctx, event.EventTime, chasmworkflow.UpdateCallbackAttachmentRequest{
+		UpdateID:  updateID,
+		RequestID: requestID,
+		Callbacks: updateCallbacks,
+	})
 }
 
 func (ms *MutableStateImpl) addCompletionCallbacks(
