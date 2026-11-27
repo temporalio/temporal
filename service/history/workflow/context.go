@@ -627,6 +627,8 @@ func (c *ContextImpl) CreateWorkflowExecution(
 		return err
 	}
 
+	recordCommittedAttachmentMetrics(ctx, newWorkflow)
+
 	engine, err := shardContext.GetEngine(ctx)
 	if err != nil {
 		return err
@@ -650,6 +652,8 @@ func (c *ContextImpl) ConflictResolveWorkflowExecution(
 	newWorkflowTransactionPolicy *historyi.TransactionPolicy,
 	currentTransactionPolicy *historyi.TransactionPolicy,
 ) (retError error) {
+
+	ctx = WithAttachmentMetrics(ctx)
 
 	defer func() {
 		if retError != nil {
@@ -880,6 +884,8 @@ func (c *ContextImpl) UpdateWorkflowExecutionWithNew(
 	updateWorkflowTransactionPolicy historyi.TransactionPolicy,
 	newWorkflowTransactionPolicy *historyi.TransactionPolicy,
 ) error {
+	ctx = WithAttachmentMetrics(ctx)
+
 	if hook, ok := testhooks.Get(
 		c.testHooks,
 		testhooks.HistoryPassiveReplicationTest,

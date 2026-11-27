@@ -19,11 +19,13 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -41,6 +43,7 @@ func TestContinueAsNewTestSuite(t *testing.T) {
 
 func (s *ContinueAsNewTestSuite) TestContinueAsNewWorkflow() {
 	env := testcore.NewEnv(s.T())
+	capture := env.StartNamespaceMetricCapture()
 
 	id := "functional-continue-as-new-workflow-test"
 	wt := "functional-continue-as-new-workflow-test-type"
@@ -66,7 +69,9 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWorkflow() {
 		},
 	}
 
+	link := &commonpb.Link{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "origin"}}}
 	request := &workflowservice.StartWorkflowExecutionRequest{
+		Links:               []*commonpb.Link{link},
 		RequestId:           uuid.NewString(),
 		Namespace:           env.Namespace().String(),
 		WorkflowId:          id,
@@ -150,6 +155,12 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewWorkflow() {
 	s.NoError(err)
 	s.True(workflowComplete)
 	s.NotNil(lastRunStartedEvent)
+	protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{link}, lastRunStartedEvent.GetLinks())
+	for _, metric := range []string{metrics.HistoryEventLinksAttached.Name(), metrics.HistoryEventLinksPerEvent.Name()} {
+		recordings := capture.Metric(metric)
+		s.Len(recordings, 1)
+		s.Equal(int64(1), recordings[0].Value)
+	}
 	lastRunStartedEventAttrs := lastRunStartedEvent.GetWorkflowExecutionStartedEventAttributes()
 	lastRunStartedEventSearchAttrs := lastRunStartedEventAttrs.GetSearchAttributes()
 	s.Equal(previousRunID, lastRunStartedEventAttrs.GetContinuedExecutionRunId())

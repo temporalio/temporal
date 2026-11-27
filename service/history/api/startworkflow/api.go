@@ -317,6 +317,7 @@ func (s *Starter) Invoke(
 		return nil, StartErr, err
 	}
 
+	ctx = workflow.WithAttachmentMetrics(ctx)
 	creationParams, err := s.prepareNewWorkflow(ctx, request.GetWorkflowId())
 	if err != nil {
 		return nil, StartErr, err

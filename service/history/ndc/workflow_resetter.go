@@ -131,6 +131,8 @@ func (r *workflowResetterImpl) ResetWorkflow(
 	postResetOperations []*workflowpb.PostResetOperation,
 ) (retError error) {
 
+	ctx = workflow.WithAttachmentMetrics(ctx)
+
 	namespaceEntry, err := r.namespaceRegistry.GetNamespaceByID(namespaceID)
 	if err != nil {
 		return err
@@ -259,10 +261,14 @@ func (r *workflowResetterImpl) ResetWorkflow(
 	defer func() { resetWorkflow.GetReleaseFn()(retError) }()
 
 	resetMS := resetWorkflow.GetMutableState()
-	if err := reapplyEventsFn(ctx, resetMS); err != nil {
+	err = resetMS.WithHistoryAttachmentMetricsSuppressed(func() error {
+		if err := reapplyEventsFn(ctx, resetMS); err != nil {
+			return err
+		}
+		_, err := r.reapplyEvents(ctx, resetMS, additionalReapplyEvents, nil)
 		return err
-	}
-	if _, err := r.reapplyEvents(ctx, resetMS, additionalReapplyEvents, nil); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 
