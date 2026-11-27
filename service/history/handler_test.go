@@ -9,7 +9,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -692,6 +694,36 @@ func TestStartNexusOperationWorkflowResultFailureMatchesCallback(t *testing.T) {
 			protorequire.ProtoEqual(t, baselineFailure, resp.GetResponse().GetFailure())
 		})
 	}
+}
+
+func TestStartNexusOperationWorkflowResultFailedWithCanceledFailureIsNotCanceled(t *testing.T) {
+	t.Parallel()
+
+	original := &failurepb.Failure{
+		Message:     "workflow failed with canceled failure",
+		FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}},
+		Cause:       &failurepb.Failure{Message: "root cause"},
+	}
+	_, opErr, err := commonnexus.WorkflowResultFromCloseEvent(&historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+			WorkflowExecutionFailedEventAttributes: &historypb.WorkflowExecutionFailedEventAttributes{Failure: original},
+		},
+	}, 1<<20)
+	require.NoError(t, err)
+	require.Equal(t, nexus.OperationStateFailed, opErr.State)
+
+	resp, err := startWorkflowServiceNexusOperation(t, nexus.NewSyncOperation(
+		commonnexus.GetWorkflowExecutionResultOperation,
+		func(context.Context, string, nexus.StartOperationOptions) (*commonpb.Payload, error) {
+			return nil, opErr
+		},
+	))
+	require.NoError(t, err)
+	// Legacy callers infer a cancellation from the top-level failure type of the synchronous response.
+	wire := resp.GetResponse().GetFailure()
+	require.Nil(t, wire.GetCanceledFailureInfo())
+	protorequire.ProtoEqual(t, original, wire.GetCause())
 }
 
 func startWorkflowServiceNexusOperation(t *testing.T, operation nexus.RegisterableOperation) (*historyservice.StartNexusOperationResponse, error) {

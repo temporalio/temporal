@@ -17,6 +17,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1/workflowservicenexus"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -310,6 +311,25 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 			expectedMetricOutcome: "successful",
 			checkOutcome: func(t *testing.T, op *Operation) {
 				require.Equal(t, nexusoperationpb.OPERATION_STATUS_SUCCEEDED, op.Status)
+			},
+		},
+		{
+			// A handler of any operation can send the result failure type. It must stay an ordinary type.
+			name: "sync failed with the workflow result failure type",
+			onStartOperation: func(ctx context.Context, service, operation string, input *nexus.LazyValue, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+				return nil, &nexus.OperationError{
+					State:   nexus.OperationStateFailed,
+					Message: "operation failed from handler",
+					Cause: &nexus.FailureError{
+						Failure: nexus.Failure{Message: "cause", Metadata: map[string]string{"type": commonnexus.WorkflowResultFailureType}, Details: json.RawMessage(`{"a":1}`)},
+					},
+				}
+			},
+			expectedMetricOutcome: "operation-unsuccessful:failed",
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_FAILED, op.Status)
+				require.Equal(t, "cause", op.LastAttemptFailure.GetCause().GetMessage())
+				require.Equal(t, "NexusFailure", op.LastAttemptFailure.GetCause().GetApplicationFailureInfo().GetType())
 			},
 		},
 		{
@@ -1030,8 +1050,48 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 		},
 	}
 
+	resultService := workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName
+	resultRegistry := func() *chasm.Registry {
+		reg := chasm.NewRegistry(log.NewNoopLogger())
+		serviceProc := chasm.NewNexusServiceProcessor(resultService)
+		serviceProc.MustRegisterOperation(commonnexus.GetWorkflowExecutionResultOperation,
+			chasm.NewRegisterableNexusOperationProcessor(&testStartProcessor{}))
+		reg.NexusEndpointProcessor.MustRegisterServiceProcessor(serviceProc)
+		return reg
+	}
+	wireFailure := func(f *failurepb.Failure) func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
+		return func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
+			client := historyservicemock.NewMockHistoryServiceClient(ctrl)
+			client.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&historyservice.StartNexusOperationResponse{Response: &nexuspb.StartOperationResponse{
+					Variant: &nexuspb.StartOperationResponse_Failure{Failure: f},
+				}}, nil)
+			return client
+		}
+	}
+	handlerFailure := &failurepb.Failure{
+		Message: "handler failed",
+		Source:  "GoSDK",
+		FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{
+			Type:          "INTERNAL",
+			RetryBehavior: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE,
+		}},
+		Cause: &failurepb.Failure{Message: "inner", Source: "JavaSDK"},
+	}
+	failedWithCanceledFailure := &failurepb.Failure{
+		Message: "workflow failed",
+		FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+			Type: "WorkflowFailedWithCanceledFailure", NonRetryable: true,
+		}},
+		Cause: &failurepb.Failure{
+			Message:     "canceled",
+			FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}},
+		},
+	}
+
 	cases := []struct {
 		name                  string
+		service, operation    string // optional override of the scheduled operation
 		setupHistoryClient    func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient
 		setupChasmRegistry    func() *chasm.Registry
 		input                 *commonpb.Payload
@@ -1190,6 +1250,30 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			},
 		},
 		{
+			name:                  "workflow result failure keeps every field",
+			service:               resultService,
+			operation:             commonnexus.GetWorkflowExecutionResultOperation,
+			setupHistoryClient:    wireFailure(handlerFailure),
+			setupChasmRegistry:    resultRegistry,
+			expectedMetricOutcome: "operation-unsuccessful:failed",
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_FAILED, op.Status)
+				protorequire.ProtoEqual(t, handlerFailure, op.LastAttemptFailure)
+			},
+		},
+		{
+			name:                  "workflow result failed with canceled details stays failed",
+			service:               resultService,
+			operation:             commonnexus.GetWorkflowExecutionResultOperation,
+			setupHistoryClient:    wireFailure(failedWithCanceledFailure),
+			setupChasmRegistry:    resultRegistry,
+			expectedMetricOutcome: "operation-unsuccessful:failed",
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_FAILED, op.Status)
+				protorequire.ProtoEqual(t, failedWithCanceledFailure, op.LastAttemptFailure)
+			},
+		},
+		{
 			name: "history service error - retryable",
 			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
 				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
@@ -1274,8 +1358,8 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 				OperationState: &nexusoperationpb.OperationState{
 					Status:                 nexusoperationpb.OPERATION_STATUS_SCHEDULED,
 					Endpoint:               commonnexus.SystemEndpoint,
-					Service:                "service",
-					Operation:              "operation",
+					Service:                cmp.Or(tc.service, "service"),
+					Operation:              cmp.Or(tc.operation, "operation"),
 					ScheduledTime:          timestamppb.Now(),
 					ScheduleToCloseTimeout: durationpb.New(time.Hour),
 					RequestId:              "request-id",

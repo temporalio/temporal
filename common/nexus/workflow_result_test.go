@@ -45,6 +45,9 @@ func TestWorkflowResultFromCloseEventSuccess(t *testing.T) {
 		rejection string
 	}{
 		{name: "absent", limit: 1024, want: httpAbsent},
+		{name: "absent at limit", limit: proto.Size(httpAbsent), want: httpAbsent},
+		{name: "absent over limit", limit: proto.Size(httpAbsent) - 1, rejection: "size limit"},
+		{name: "absent with limit below any success", limit: 0, rejection: "size limit"},
 		{name: "present empty payload", values: []*commonpb.Payload{{}}, limit: 1024, want: &commonpb.Payload{}},
 		{name: "encrypted payload", values: []*commonpb.Payload{stored}, limit: 1024, want: stored},
 		{name: "arbitrary binary metadata", values: []*commonpb.Payload{withBinaryMetadata}, limit: 1024, want: withBinaryMetadata},
@@ -69,12 +72,11 @@ func TestWorkflowResultFromCloseEventSuccess(t *testing.T) {
 				require.Nil(t, got)
 				require.NotNil(t, opErr)
 				require.Equal(t, nexus.OperationStateFailed, opErr.State)
-				failure, err := OperationErrorToTemporalFailure(opErr)
+				failure, err := WorkflowResultOperationErrorToTemporalFailure(opErr)
 				require.NoError(t, err)
 				require.Contains(t, failure.GetMessage(), tc.rejection)
 				require.True(t, failure.GetServerFailureInfo().GetNonRetryable())
 				require.Nil(t, failure.GetCause())
-				require.LessOrEqual(t, proto.Size(failure), tc.limit)
 				return
 			}
 			require.Nil(t, opErr)
@@ -181,12 +183,12 @@ func TestWorkflowResultFromCloseEventFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			got, opErr, err := WorkflowResultFromCloseEvent(tc.event, proto.Size(tc.want))
+			got, opErr, err := WorkflowResultFromCloseEvent(tc.event, 1<<20)
 			require.NoError(t, err)
 			require.Nil(t, got)
 			require.NotNil(t, opErr)
 			require.Equal(t, tc.state, opErr.State)
-			failure, err := OperationErrorToTemporalFailure(opErr)
+			failure, err := WorkflowResultOperationErrorToTemporalFailure(opErr)
 			require.NoError(t, err)
 			protorequire.ProtoEqual(t, tc.want, failure)
 		})
@@ -201,13 +203,12 @@ func TestWorkflowResultFromCloseEventFailure(t *testing.T) {
 		require.Nil(t, got)
 		require.NotNil(t, opErr)
 		require.Equal(t, nexus.OperationStateFailed, opErr.State)
-		failure, err := OperationErrorToTemporalFailure(opErr)
+		failure, err := WorkflowResultOperationErrorToTemporalFailure(opErr)
 		require.NoError(t, err)
 		require.Contains(t, failure.GetMessage(), "size limit")
 		require.True(t, failure.GetServerFailureInfo().GetNonRetryable())
 		require.Nil(t, failure.GetCause())
 		require.Nil(t, failure.GetEncodedAttributes())
-		require.LessOrEqual(t, proto.Size(failure), limit)
 	})
 }
 
@@ -222,11 +223,45 @@ func TestWorkflowResultFromCloseEventRequiresTerminalEvent(t *testing.T) {
 		{name: "missing attributes", event: &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED}},
 		{name: "open", event: &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED}},
 		{
-			name: "successor",
+			name: "completed successor",
 			event: &historypb.HistoryEvent{
 				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED,
 				Attributes: &historypb.HistoryEvent_WorkflowExecutionCompletedEventAttributes{
 					WorkflowExecutionCompletedEventAttributes: &historypb.WorkflowExecutionCompletedEventAttributes{
+						NewExecutionRunId: "successor",
+					},
+				},
+			},
+		},
+		{
+			name: "failed successor",
+			event: &historypb.HistoryEvent{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+					WorkflowExecutionFailedEventAttributes: &historypb.WorkflowExecutionFailedEventAttributes{
+						Failure:           &failurepb.Failure{Message: "retry"},
+						NewExecutionRunId: "successor",
+					},
+				},
+			},
+		},
+		{
+			name: "timed out successor",
+			event: &historypb.HistoryEvent{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIMED_OUT,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionTimedOutEventAttributes{
+					WorkflowExecutionTimedOutEventAttributes: &historypb.WorkflowExecutionTimedOutEventAttributes{
+						NewExecutionRunId: "successor",
+					},
+				},
+			},
+		},
+		{
+			name: "continued as new",
+			event: &historypb.HistoryEvent{
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW,
+				Attributes: &historypb.HistoryEvent_WorkflowExecutionContinuedAsNewEventAttributes{
+					WorkflowExecutionContinuedAsNewEventAttributes: &historypb.WorkflowExecutionContinuedAsNewEventAttributes{
 						NewExecutionRunId: "successor",
 					},
 				},
@@ -241,4 +276,101 @@ func TestWorkflowResultFromCloseEventRequiresTerminalEvent(t *testing.T) {
 			require.Nil(t, opErr)
 		})
 	}
+}
+
+func failedCloseEvent(f *failurepb.Failure) *historypb.HistoryEvent {
+	return &historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+			WorkflowExecutionFailedEventAttributes: &historypb.WorkflowExecutionFailedEventAttributes{Failure: f},
+		},
+	}
+}
+
+func TestWorkflowResultFailureWireSize(t *testing.T) {
+	t.Parallel()
+
+	// A deep cause chain must be encoded once, not once per depth plus once as a separate cause.
+	deep := &failurepb.Failure{Message: "leaf", Source: "GoSDK"}
+	for range 40 {
+		deep = &failurepb.Failure{
+			Message: strings.Repeat("m", 256),
+			Source:  "GoSDK",
+			FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+				ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+					Type:    "Deep",
+					Details: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: make([]byte, 512)}}},
+				},
+			},
+			Cause: deep,
+		}
+	}
+	event := failedCloseEvent(deep)
+	// base64 of binary data plus JSON field names can double the proto, but not 40x.
+	limit := 3 * proto.Size(deep)
+
+	_, opErr, err := WorkflowResultFromCloseEvent(event, limit)
+	require.NoError(t, err)
+	require.NotNil(t, opErr)
+	require.LessOrEqual(t, callbackBodySize(t, opErr), limit)
+	failure, err := WorkflowResultOperationErrorToTemporalFailure(opErr)
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, deep, failure)
+}
+
+func TestWorkflowResultFailureRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	handler := &failurepb.Failure{
+		Message:           "handler failed",
+		Source:            "GoSDK",
+		StackTrace:        "handler stack",
+		EncodedAttributes: &commonpb.Payload{Data: []byte{0xff, 0x00}},
+		FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
+			NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{
+				Type:          "INTERNAL",
+				RetryBehavior: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE,
+			},
+		},
+		Cause: &failurepb.Failure{
+			Message: "inner handler",
+			Source:  "JavaSDK",
+			FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
+				NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{Type: "BAD_REQUEST"},
+			},
+		},
+	}
+	_, opErr, err := WorkflowResultFromCloseEvent(failedCloseEvent(handler), 1<<20)
+	require.NoError(t, err)
+	failure, err := WorkflowResultOperationErrorToTemporalFailure(opErr)
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, handler, failure)
+}
+
+func TestWorkflowResultFailedWithCanceledFailureStaysFailed(t *testing.T) {
+	t.Parallel()
+
+	original := &failurepb.Failure{
+		Message: "workflow failed with canceled failure",
+		FailureInfo: &failurepb.Failure_CanceledFailureInfo{
+			CanceledFailureInfo: &failurepb.CanceledFailureInfo{
+				Details: &commonpb.Payloads{Payloads: []*commonpb.Payload{payloadOf("d")}},
+			},
+		},
+		Cause: &failurepb.Failure{Message: "root cause"},
+	}
+	_, opErr, err := WorkflowResultFromCloseEvent(failedCloseEvent(original), 1<<20)
+	require.NoError(t, err)
+	require.Equal(t, nexus.OperationStateFailed, opErr.State)
+
+	// Callers infer cancellation from the top-level failure type of the unwrapped cause.
+	failure, err := WorkflowResultOperationErrorToTemporalFailure(opErr)
+	require.NoError(t, err)
+	require.Nil(t, failure.GetCanceledFailureInfo())
+	require.NotNil(t, failure.GetApplicationFailureInfo())
+	protorequire.ProtoEqual(t, original, failure.GetCause())
+}
+
+func payloadOf(s string) *commonpb.Payload {
+	return &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("json/plain")}, Data: []byte(s)}
 }

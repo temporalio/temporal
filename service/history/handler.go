@@ -20,7 +20,6 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
-	"go.temporal.io/api/workflowservice/v1/workflowservicenexus"
 	"go.temporal.io/server/api/historyservice/v1"
 	namespacespb "go.temporal.io/server/api/namespace/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -2566,8 +2565,7 @@ func (h *Handler) StartNexusOperation(
 ) (*historyservice.StartNexusOperationResponse, error) {
 	request := req.GetRequest()
 	requestID := request.GetRequestId()
-	workflowResult := request.GetService() == workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName &&
-		request.GetOperation() == commonnexus.GetWorkflowExecutionResultOperation
+	workflowResult := commonnexus.IsWorkflowResultOperation(request.GetService(), request.GetOperation())
 	// Build nexus.StartOperationOptions from the request
 	options := nexus.StartOperationOptions{
 		// Header not supported for system endpoint operations.
@@ -2656,8 +2654,8 @@ func (h *Handler) StartNexusOperation(
 
 func startNexusOperationFailure(opErr *nexus.OperationError, workflowResult bool) (*failurepb.Failure, error) {
 	if workflowResult {
-		// Use the same failure cause as a result callback.
-		return commonnexus.OperationErrorToTemporalFailure(opErr)
+		// Use the same failure cause as a result callback. This process encoded it, so it decodes the result encoding.
+		return commonnexus.WorkflowResultOperationErrorToTemporalFailure(opErr)
 	}
 	nexusFailure, err := nexusrpc.DefaultFailureConverter().ErrorToFailure(opErr)
 	if err != nil {

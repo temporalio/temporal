@@ -19,6 +19,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1/workflowservicenexus"
 	"go.temporal.io/sdk/converter"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -237,6 +238,29 @@ func TestProcessInvocationTask(t *testing.T) {
 				require.Len(t, scheduleToStart, 1)
 				require.Equal(t, time.Duration(0), scheduleToStart[0].Value)
 				require.Empty(t, snapshot[chasmnexus.NexusOperationStartToCloseLatency.Name()])
+			},
+		},
+		{
+			// A handler of any operation can send the result failure type. It must stay an ordinary type.
+			name:            "sync failed with the workflow result failure type",
+			requestTimeout:  time.Hour,
+			destinationDown: false,
+			onStartOperation: func(ctx context.Context, service, operation string, input *nexus.LazyValue, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+				return nil, &nexus.OperationError{
+					State:   nexus.OperationStateFailed,
+					Message: "operation failed from handler",
+					Cause: &nexus.FailureError{
+						Failure: nexus.Failure{Message: "cause", Metadata: map[string]string{"type": commonnexus.WorkflowResultFailureType}, Details: json.RawMessage(`{"a":1}`)},
+					},
+				}
+			},
+			expectedMetricOutcome: "operation-unsuccessful:failed",
+			checkOutcome: func(t *testing.T, op nexusoperations.Operation, events []*historypb.HistoryEvent) {
+				require.Equal(t, enumsspb.NEXUS_OPERATION_STATE_FAILED, op.State())
+				require.Len(t, events, 1)
+				cause := events[0].GetNexusOperationFailedEventAttributes().GetFailure().GetCause().GetCause()
+				require.Equal(t, "cause", cause.GetMessage())
+				require.Equal(t, "NexusFailure", cause.GetApplicationFailureInfo().GetType())
 			},
 		},
 		{
@@ -1811,15 +1835,19 @@ func (t *testOperationProcessor) ProcessInput(ctx chasm.NexusOperationProcessorC
 
 // createTestNexusEndpointProcessor creates a NexusEndpointProcessor with a mock operation for testing
 func createTestNexusEndpointProcessor(result *chasm.NexusOperationProcessorResult, err error) *chasm.NexusEndpointProcessor {
+	return createTestNexusEndpointProcessorFor("service", "operation", result, err)
+}
+
+func createTestNexusEndpointProcessorFor(service, operation string, result *chasm.NexusOperationProcessorResult, err error) *chasm.NexusEndpointProcessor {
 	processor := chasm.NewNexusEndpointProcessor()
-	serviceProcessor := chasm.NewNexusServiceProcessor("service")
+	serviceProcessor := chasm.NewNexusServiceProcessor(service)
 
 	testOp := &testOperationProcessor{
 		result: result,
 		err:    err,
 	}
 
-	serviceProcessor.MustRegisterOperation("operation", chasm.NewRegisterableNexusOperationProcessor(testOp))
+	serviceProcessor.MustRegisterOperation(operation, chasm.NewRegisterableNexusOperationProcessor(testOp))
 	processor.MustRegisterServiceProcessor(serviceProcessor)
 
 	return processor
@@ -1840,6 +1868,7 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 
 	cases := []struct {
 		name                  string
+		service, operation    string // optional override of the scheduled operation
 		setupHistoryClient    func(*testing.T, *gomock.Controller) resource.HistoryClient
 		setupChasmRegistry    func(*testing.T) *chasm.Registry
 		expectedMetricOutcome string
@@ -2016,6 +2045,64 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 			},
 		},
 		{
+			name:      "workflow result failure keeps every field",
+			service:   workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName,
+			operation: commonnexus.GetWorkflowExecutionResultOperation,
+			setupHistoryClient: func(t *testing.T, ctrl *gomock.Controller) resource.HistoryClient {
+				mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
+				mockHistoryClient.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&historyservice.StartNexusOperationResponse{
+						Response: &nexuspb.StartOperationResponse{
+							Variant: &nexuspb.StartOperationResponse_Failure{Failure: workflowResultHandlerFailure()},
+						},
+					}, nil,
+				)
+				return mockHistoryClient
+			},
+			setupChasmRegistry: func(t *testing.T) *chasm.Registry {
+				return &chasm.Registry{NexusEndpointProcessor: createTestNexusEndpointProcessorFor(
+					workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName,
+					commonnexus.GetWorkflowExecutionResultOperation,
+					&chasm.NexusOperationProcessorResult{RoutingKey: mockNexusOperationRoutingKey{shardID: 1}}, nil)}
+			},
+			expectedMetricOutcome: "operation-unsuccessful:failed",
+			checkOutcome: func(t *testing.T, op nexusoperations.Operation, events []*historypb.HistoryEvent) {
+				require.Equal(t, enumsspb.NEXUS_OPERATION_STATE_FAILED, op.State())
+				require.Len(t, events, 1)
+				require.Equal(t, enumspb.EVENT_TYPE_NEXUS_OPERATION_FAILED, events[0].EventType)
+				protorequire.ProtoEqual(t, workflowResultHandlerFailure(), events[0].GetNexusOperationFailedEventAttributes().GetFailure().GetCause())
+			},
+		},
+		{
+			name:      "workflow result failed with canceled details stays failed",
+			service:   workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName,
+			operation: commonnexus.GetWorkflowExecutionResultOperation,
+			setupHistoryClient: func(t *testing.T, ctrl *gomock.Controller) resource.HistoryClient {
+				mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
+				mockHistoryClient.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&historyservice.StartNexusOperationResponse{
+						Response: &nexuspb.StartOperationResponse{
+							Variant: &nexuspb.StartOperationResponse_Failure{Failure: workflowResultFailedWithCanceledFailure()},
+						},
+					}, nil,
+				)
+				return mockHistoryClient
+			},
+			setupChasmRegistry: func(t *testing.T) *chasm.Registry {
+				return &chasm.Registry{NexusEndpointProcessor: createTestNexusEndpointProcessorFor(
+					workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName,
+					commonnexus.GetWorkflowExecutionResultOperation,
+					&chasm.NexusOperationProcessorResult{RoutingKey: mockNexusOperationRoutingKey{shardID: 1}}, nil)}
+			},
+			expectedMetricOutcome: "operation-unsuccessful:failed",
+			checkOutcome: func(t *testing.T, op nexusoperations.Operation, events []*historypb.HistoryEvent) {
+				require.Equal(t, enumsspb.NEXUS_OPERATION_STATE_FAILED, op.State())
+				require.Len(t, events, 1)
+				require.Equal(t, enumspb.EVENT_TYPE_NEXUS_OPERATION_FAILED, events[0].EventType)
+				protorequire.ProtoEqual(t, workflowResultFailedWithCanceledFailure(), events[0].GetNexusOperationFailedEventAttributes().GetFailure().GetCause())
+			},
+		},
+		{
 			name: "history service error - retryable",
 			setupHistoryClient: func(t *testing.T, ctrl *gomock.Controller) resource.HistoryClient {
 				mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
@@ -2083,6 +2170,10 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 			event.GetNexusOperationScheduledEventAttributes().Input = mustToPayload(t, testOperationProcessorInput{"test"})
 			// Set endpoint to SystemEndpoint
 			event.GetNexusOperationScheduledEventAttributes().Endpoint = commonnexus.SystemEndpoint
+			if tc.service != "" {
+				event.GetNexusOperationScheduledEventAttributes().Service = tc.service
+				event.GetNexusOperationScheduledEventAttributes().Operation = tc.operation
+			}
 			backend := &hsmtest.NodeBackend{Events: []*historypb.HistoryEvent{event}}
 			node := newOperationNode(t, backend, backend.Events[0])
 			env := fakeEnv{node: node}
@@ -2299,5 +2390,32 @@ func TestCallerRPSLimitRetriesInQueue(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// workflowResultHandlerFailure carries fields the baseline Nexus handler encoding drops.
+func workflowResultHandlerFailure() *failurepb.Failure {
+	return &failurepb.Failure{
+		Message: "handler failed",
+		Source:  "GoSDK",
+		FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{
+			Type:          "INTERNAL",
+			RetryBehavior: enumspb.NEXUS_HANDLER_ERROR_RETRY_BEHAVIOR_NON_RETRYABLE,
+		}},
+		Cause: &failurepb.Failure{Message: "inner", Source: "JavaSDK"},
+	}
+}
+
+// workflowResultFailedWithCanceledFailure is how History reports a FAILED close whose failure is a CanceledFailure.
+func workflowResultFailedWithCanceledFailure() *failurepb.Failure {
+	return &failurepb.Failure{
+		Message: "workflow failed",
+		FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{
+			Type: "WorkflowFailedWithCanceledFailure", NonRetryable: true,
+		}},
+		Cause: &failurepb.Failure{
+			Message:     "canceled",
+			FailureInfo: &failurepb.Failure_CanceledFailureInfo{CanceledFailureInfo: &failurepb.CanceledFailureInfo{}},
+		},
 	}
 }

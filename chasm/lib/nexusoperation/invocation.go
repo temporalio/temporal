@@ -266,7 +266,12 @@ func (i *invocationSystem) Start(
 		if v.Failure.GetCanceledFailureInfo() != nil {
 			state = nexus.OperationStateCanceled
 		}
-		nexusFailure, convErr := commonnexus.TemporalFailureToNexusFailureInPlace(v.Failure)
+		convert := commonnexus.TemporalFailureToNexusFailureInPlace
+		if commonnexus.IsWorkflowResultOperation(args.service, args.operation) {
+			// The baseline encoding repeats nested causes and drops fields of handler failures.
+			convert = commonnexus.WorkflowResultFailureToNexusFailure
+		}
+		nexusFailure, convErr := convert(v.Failure)
 		if convErr != nil {
 			i.logger.Error("failed to convert temporal failure to nexus failure", tag.Error(convErr), tag.RequestID(args.requestID))
 			he := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "internal error (request ID: %s)", args.requestID)
