@@ -15,6 +15,8 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	callbackspb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/effect"
 	"go.temporal.io/server/common/metrics"
@@ -225,6 +227,49 @@ type MutableStateWithEffects struct {
 func (mse MutableStateWithEffects) CanAddEvent() bool {
 	// Event can be added to the history if workflow is still running.
 	return mse.IsWorkflowExecutionRunning()
+}
+
+// ResolveCallbackAttachmentEventReference prefers the CHASM WorkflowUpdate reference and
+// falls back to legacy mutable state for attachments written by older servers.
+func ResolveCallbackAttachmentEventReference(
+	ctx context.Context,
+	mutableState historyi.MutableState,
+	updateID string,
+	requestID string,
+) (chasmworkflow.CallbackAttachmentEventReference, bool, error) {
+	wf, chasmCtx, err := readCallbackWorkflow(ctx, mutableState)
+	if wf != nil {
+		if reference, found := wf.CallbackAttachmentEventReference(chasmCtx, updateID, requestID); found {
+			return reference, true, nil
+		}
+	}
+
+	if requestIDInfo := mutableState.GetExecutionState().GetRequestIds()[requestID]; requestIDInfo != nil && requestIDInfo.GetAttachTime() == nil {
+		return chasmworkflow.CallbackAttachmentEventReference{
+			EventType: requestIDInfo.GetEventType(),
+			EventID:   requestIDInfo.GetEventId(),
+		}, true, nil
+	}
+
+	return chasmworkflow.CallbackAttachmentEventReference{}, false, err
+}
+
+func readCallbackWorkflow(
+	ctx context.Context,
+	mutableState historyi.MutableState,
+) (*chasmworkflow.Workflow, chasm.Context, error) {
+	if !mutableState.ChasmEnabled() {
+		return nil, nil, nil
+	}
+	wf, chasmCtx, err := mutableState.ChasmWorkflowComponentReadOnly(ctx)
+	if err != nil {
+		// Older executions may not have a CHASM Workflow root.
+		if common.IsNotFoundError(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	return wf, chasmCtx, nil
 }
 
 // GetEffectiveDeployment returns the effective deployment in the following order:
