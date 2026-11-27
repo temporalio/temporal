@@ -73,7 +73,7 @@ func TestInvokeMergesRequestIDReferences(t *testing.T) {
 			EventReference: &chasmworkflow.CallbackAttachmentEventReference{EventType: updateEventType, EventID: 46},
 		},
 	))
-	require.NoError(t, wf.AddIncomingSignalEvent(chasmCtx, "signal-collision", 50))
+	require.True(t, wf.AddIncomingSignalEvent(chasmCtx, "signal-collision", 50))
 
 	ms := historyi.NewMockMutableState(ctrl)
 	ms.EXPECT().GetNamespaceEntry().Return(ns).AnyTimes()
