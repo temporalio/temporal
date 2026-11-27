@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/links"
+	"go.temporal.io/server/common/metrics"
 )
 
 // NewLinksValidatorConfig returns a valid links.ValidatorConfig that can be used to create a new
@@ -24,7 +25,7 @@ func NewLinksValidatorConfig() links.ValidatorConfig {
 func NewLinksValidator(t testing.TB, cfg links.ValidatorConfig) links.Validator {
 	t.Helper()
 
-	v, err := links.NewValidator(cfg)
+	v, err := links.NewValidator(cfg, metrics.NoopMetricsHandler)
 	require.NoError(t, err)
 	return v
 }
