@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
@@ -582,7 +583,7 @@ func TestRequestIDGeneratedWhenMissing(t *testing.T) {
 // the request's own links and those embedded in its completion callbacks reach the link
 // validator. Link shape and limit semantics are covered in common/links.
 func TestValidateAndPopulateStartRequest_CombinesRequestAndCallbackLinks(t *testing.T) {
-	callbackValidator, err := callbacks.NewValidator(test.NewCallbacksValidatorConfig(), nil)
+	callbackValidator, err := callbacks.NewValidator(test.NewCallbacksValidatorConfig(), nil, metrics.NoopMetricsHandler)
 	require.NoError(t, err)
 	linkCfg := test.NewLinksValidatorConfig()
 	linkCfg.MaxLinksPerRequest = func(string) int { return 1 }

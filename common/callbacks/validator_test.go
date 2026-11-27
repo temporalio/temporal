@@ -9,11 +9,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"github.com/uber-go/tally/v4"
+	tallyprometheus "github.com/uber-go/tally/v4/prometheus"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/links"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus"
 	"go.uber.org/mock/gomock"
@@ -67,7 +74,7 @@ func newValidatorConfig() ValidatorConfig {
 
 func mustNewValidator(t *testing.T, cfg ValidatorConfig) Validator {
 	t.Helper()
-	v, err := NewValidator(cfg, nil)
+	v, err := NewValidator(cfg, nil, metrics.NoopMetricsHandler)
 	require.NoError(t, err)
 	return v
 }
@@ -77,7 +84,7 @@ func TestValidatorConfigValidate(t *testing.T) {
 	cfg.URLMaxLength = nil
 	cfg.EndpointRules = nil
 
-	_, err := NewValidator(cfg, nil)
+	_, err := NewValidator(cfg, nil, metrics.NoopMetricsHandler)
 	require.EqualError(t, err, "missing required fields: [URLMaxLength EndpointRules]")
 }
 
@@ -90,7 +97,7 @@ func TestValidatorConfigValidateNamesEveryField(t *testing.T) {
 		fields = append(fields, field.Name)
 	}
 
-	_, err := NewValidator(ValidatorConfig{}, nil)
+	_, err := NewValidator(ValidatorConfig{}, nil, metrics.NoopMetricsHandler)
 	require.EqualError(t, err, fmt.Sprintf("missing required fields: %v", fields))
 }
 
@@ -388,7 +395,7 @@ func TestValidateInternalCallbacks(t *testing.T) {
 					if tc.ref != nil && tc.ref.NamespaceId != "" && tc.ref.BusinessId != "" {
 						registry.EXPECT().GetNamespaceID(namespace.Name(namespaceName)).Return(namespaceID, nil)
 					}
-					v, err := NewValidator(newValidatorConfig(), registry)
+					v, err := NewValidator(newValidatorConfig(), registry, metrics.NoopMetricsHandler)
 					require.NoError(t, err)
 					raw := tc.raw
 					if tc.ref != nil {
@@ -439,7 +446,7 @@ func TestValidateInternalCallbacks(t *testing.T) {
 		registry := namespace.NewMockRegistry(gomock.NewController(t))
 		wantErr := serviceerror.NewNamespaceNotFound(namespaceName)
 		registry.EXPECT().GetNamespaceID(namespace.Name(namespaceName)).Return(namespace.EmptyID, wantErr)
-		v, err := NewValidator(newValidatorConfig(), registry)
+		v, err := NewValidator(newValidatorConfig(), registry, metrics.NoopMetricsHandler)
 		require.NoError(t, err)
 		raw, err := (&persistencespb.ChasmComponentRef{NamespaceId: namespaceID.String(), BusinessId: "business-id"}).Marshal()
 		require.NoError(t, err)
@@ -559,4 +566,108 @@ func TestValidateAdditions(t *testing.T) {
 			require.EqualError(t, err, tc.wantErr)
 		})
 	}
+}
+
+func TestCallbackAttachmentLimitMetrics(t *testing.T) {
+	t.Parallel()
+	validateTaskQueue := func(t *testing.T, validator Validator, taskQueue, message string) {
+		t.Helper()
+		cb := newNexusHandlerCallback()
+		cb.GetNexusHandler().TaskQueueName = taskQueue
+		err := validator.Validate(t.Context(), "test-namespace", []*commonpb.Callback{cb}, ValidatorOptions{
+			EnabledKinds: []Kind{KindNexusHandler},
+		})
+		require.ErrorContains(t, err, message)
+	}
+	for _, tc := range []struct {
+		name  string
+		check func(t *testing.T, validator Validator)
+		limit string
+	}{
+		{"request count", func(t *testing.T, validator Validator) {
+			require.Error(t, validator.Validate(t.Context(), "test-namespace", []*commonpb.Callback{{}, {}}, ValidatorOptions{}))
+		}, "max_callbacks_per_execution"},
+		{"execution count", func(t *testing.T, validator Validator) {
+			require.Error(t, validator.ValidateAdditions("test-namespace", []*commonpb.Callback{newNexusCallback()}, CurrentCallbacksInfo{Count: 1}))
+		}, "max_callbacks_per_execution"},
+		{"execution size", func(t *testing.T, validator Validator) {
+			require.Error(t, validator.ValidateAdditions("test-namespace", []*commonpb.Callback{newNexusCallback()}, CurrentCallbacksInfo{}))
+		}, "total_callbacks_max_size"},
+		{"task queue length", func(t *testing.T, validator Validator) {
+			validateTaskQueue(t, validator, "/_sys/long-name", "taskQueue length exceeds limit")
+		}, "max_id_length"},
+		{"reserved task queue name", func(t *testing.T, validator Validator) {
+			validateTaskQueue(t, validator, "/_sys/1", "task queue name cannot start with reserved prefix")
+		}, ""},
+		{"malformed input", func(t *testing.T, validator Validator) {
+			require.Error(t, validator.Validate(t.Context(), "test-namespace", []*commonpb.Callback{{}}, ValidatorOptions{}))
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			cfg := newValidatorConfig()
+			cfg.MaxCallbacksPerExecution = func(string) int { return 1 }
+			cfg.TotalCallbacksMaxSize = func(string) int { return 1 }
+			validator, err := NewValidator(cfg, nil, handler)
+			require.NoError(t, err)
+			tc.check(t, validator)
+
+			recordings := capture.SnapshotMetric(metrics.AttachLimitExceeded.Name())
+			if tc.limit == "" {
+				require.Empty(t, recordings)
+				return
+			}
+			require.Len(t, recordings, 1)
+			require.Equal(t, int64(1), recordings[0].Value)
+			require.Equal(t, map[string]string{"namespace": "test-namespace", "limit": tc.limit}, recordings[0].Tags)
+		})
+	}
+}
+
+func TestAttachmentLimitMetricsSharePrometheusLabels(t *testing.T) {
+	t.Parallel()
+
+	registry := prometheus.NewRegistry()
+	var registerErrors []error
+	reporter := tallyprometheus.NewReporter(tallyprometheus.Options{
+		Registerer: registry,
+		Gatherer:   registry,
+		OnRegisterError: func(err error) {
+			registerErrors = append(registerErrors, err)
+		},
+	})
+	scope, closer := tally.NewRootScope(tally.ScopeOptions{CachedReporter: reporter}, 0)
+	t.Cleanup(func() { require.NoError(t, closer.Close()) })
+	handler := metrics.NewTallyMetricsHandler(metrics.ClientConfig{}, scope)
+
+	const ns = "test-namespace"
+	callbackConfig := newValidatorConfig()
+	callbackConfig.MaxCallbacksPerExecution = func(string) int { return 1 }
+	callbackValidator, err := NewValidator(callbackConfig, nil, handler)
+	require.NoError(t, err)
+	err = callbackValidator.ValidateAdditions(ns, []*commonpb.Callback{newNexusCallback()}, CurrentCallbacksInfo{Count: 1})
+	var failedPrecondition *serviceerror.FailedPrecondition
+	require.ErrorAs(t, err, &failedPrecondition)
+
+	linkValidator, err := links.NewValidator(links.ValidatorConfig{
+		MaxLinksPerRequest:   func(string) int { return 1 },
+		LinkMaxSize:          func(string) int { return 4096 },
+		MaxLinksPerExecution: func(string) int { return 1 },
+		TotalLinksMaxSize:    func(string) int { return 4096 },
+	}, handler)
+	require.NoError(t, err)
+	err = linkValidator.ValidateAdditions(ns, []*commonpb.Link{{}}, links.Usage{Count: 1})
+	require.ErrorAs(t, err, &failedPrecondition)
+
+	require.NoError(t, closer.Close())
+	const expected = `# HELP attach_limit_exceeded attach_limit_exceeded counter
+# TYPE attach_limit_exceeded counter
+attach_limit_exceeded{limit="max_callbacks_per_execution",namespace="test-namespace"} 1
+attach_limit_exceeded{limit="max_links_per_component",namespace="test-namespace"} 1
+`
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(expected), metrics.AttachLimitExceeded.Name()),
+		"registration errors: %v", registerErrors)
+	require.Empty(t, registerErrors)
 }

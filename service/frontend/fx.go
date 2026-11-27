@@ -1076,7 +1076,11 @@ func OperatorHandlerProvider(
 
 // CallbackValidatorProvider creates a callback Validator using the production dynamic config keys
 // so that existing operator configurations (callback.allowedAddresses) are honored.
-func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry) (callbacks.Validator, error) {
+func CallbackValidatorProvider(
+	dc *dynamicconfig.Collection,
+	namespaceRegistry namespace.Registry,
+	metricsHandler metrics.Handler,
+) (callbacks.Validator, error) {
 	cfg := callbacks.ValidatorConfig{
 		MaxCallbacksPerExecution:         chasmcallback.MaxPerExecution.Get(dc),
 		TotalCallbacksMaxSize:            chasmcallback.TotalMaxSizePerExecution.Get(dc),
@@ -1088,7 +1092,7 @@ func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry n
 		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
 		NexusHandlerSourceContextMaxSize: chasmcallback.NexusHandlerSourceContextMaxSize.Get(dc),
 	}
-	return callbacks.NewValidator(cfg, namespaceRegistry)
+	return callbacks.NewValidator(cfg, namespaceRegistry, metricsHandler)
 }
 
 func HandlerProvider(
