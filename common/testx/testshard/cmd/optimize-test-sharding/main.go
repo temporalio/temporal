@@ -20,26 +20,29 @@ import (
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	if err := run(ctx); err != nil {
+	if err := run(ctx, os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context) error {
-	file := flag.String("file", cmp.Or(os.Getenv(testshard.SaltFileEnv), testshard.DefaultSaltFile), "Sharding salt manifest")
-	repo := flag.String("repo", os.Getenv("GITHUB_REPOSITORY"), "GitHub repository (defaults to the current repository)")
-	workflow := flag.String("workflow", "", "GitHub Actions workflow name or file")
-	pattern := flag.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML")
-	pkg := flag.String("package", "", "Optimize only this Go import path (defaults to every configured package)")
-	branch := flag.String("branch", "main", "Branch to sample")
-	event := flag.String("event", "push", "Workflow event to sample")
-	shards := flag.Int("shards", 0, "Positive shard count")
-	depth := flag.Int("depth", 2, "Maximum test name depth (1 for top-level tests, 2 for suite methods)")
-	tries := flag.Int("tries", 10000, "Number of salts to try")
-	days := flag.Int("days", 7, "Age limit for successful runs")
-	runs := flag.Int("runs", 200, "Maximum number of successful runs")
-	threshold := flag.Float64("threshold", 0.05, "Minimum relative improvement required")
-	flag.Parse()
+func run(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("optimize-test-sharding", flag.ContinueOnError)
+	file := flags.String("file", cmp.Or(os.Getenv(testshard.SaltFileEnv), testshard.DefaultSaltFile), "Sharding salt manifest")
+	repo := flags.String("repo", os.Getenv("GITHUB_REPOSITORY"), "GitHub repository (defaults to the current repository)")
+	workflow := flags.String("workflow", "", "GitHub Actions workflow name or file")
+	pattern := flags.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML")
+	pkg := flags.String("package", "", "Optimize only this Go import path (defaults to every configured package)")
+	branch := flags.String("branch", "main", "Branch to sample")
+	event := flags.String("event", "push", "Workflow event to sample")
+	shards := flags.Int("shards", 0, "Positive shard count")
+	depth := flags.Int("depth", 2, "Maximum test name depth (1 for top-level tests, 2 for suite methods)")
+	tries := flags.Int("tries", 10000, "Number of salts to try")
+	days := flags.Int("days", 7, "Age limit for successful runs")
+	runs := flags.Int("runs", 200, "Maximum number of successful runs")
+	threshold := flags.Float64("threshold", 0.05, "Minimum relative improvement required")
+	if err := flags.Parse(args); err != nil {
+		return err
+	}
 
 	if *shards < 1 || *depth < 1 || *tries < 1 || *days < 1 || *runs < 1 {
 		return errors.New("-shards, -depth, -tries, -days, and -runs must be positive")

@@ -2,6 +2,7 @@
 package testshard
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -87,7 +88,7 @@ func fromEnv(resolveSalt func() (string, error), options []Option) (Shard, error
 		return Shard{}, err
 	}
 	if salt == "" {
-		return Shard{}, fmt.Errorf("sharding salt is required")
+		return Shard{}, errors.New("sharding salt is required")
 	}
 	return Shard{index: index, total: total, salt: salt}, nil
 }

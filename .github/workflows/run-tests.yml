@@ -425,7 +425,7 @@ jobs:
           if [[ -n "$TESTSHARD_COUNT" ]]; then
             packages=$(jq -er '
               .packages | keys |
-              if length > 0 and all(.[]; test("^[A-Za-z0-9_][A-Za-z0-9._/-]+$"))
+              if length > 0 and all(.[]; test("^[A-Za-z0-9_][A-Za-z0-9._/-]+$") and (contains("...") | not))
               then join(" ")
               else error("expected concrete Go package import paths")
               end
