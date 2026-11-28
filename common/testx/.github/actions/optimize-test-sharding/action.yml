@@ -40,6 +40,9 @@ outputs:
   changed:
     description: Whether the optimizer changed any salt ("true" or "false").
     value: ${{ steps.optimize.outputs.changed }}
+  error:
+    description: Last diagnostics of the optimizer if it failed, for a later failure() step to report.
+    value: ${{ steps.optimize.outputs.error }}
   pr_url:
     description: URL of the pull request, if one was created.
     value: ${{ steps.create-pr.outputs.pr_url }}
@@ -49,6 +52,8 @@ runs:
   steps:
     - name: Recalculate salts
       id: optimize
+      # The failure is re-raised by the next step so that the error output is set first.
+      continue-on-error: true
       shell: bash
       env:
         WORKFLOW: ${{ inputs.workflow }}
@@ -58,7 +63,8 @@ runs:
       run: |
         set -euo pipefail
         dir=$(mktemp -d)
-        trap 'rm -rf "$dir"' EXIT
+        err=$(mktemp)
+        trap 'rm -rf "$dir" "$err"' EXIT
         GOWORK=off go -C "$GITHUB_ACTION_PATH/../../.." build -o "$dir/optimize-test-sharding" ./testshard/cmd/optimize-test-sharding
         cd "$GITHUB_WORKSPACE"
         args=(-workflow "$WORKFLOW")
@@ -73,7 +79,24 @@ runs:
             args+=("$arg")
           fi
         done <<< "$EXTRA_ARGS"
-        "$dir/optimize-test-sharding" "${args[@]}"
+        status=0
+        "$dir/optimize-test-sharding" "${args[@]}" 2> "$err" || status=$?
+        cat "$err" >&2
+        if [[ $status -ne 0 ]]; then
+          delimiter="error_$RANDOM$RANDOM"
+          {
+            echo "error<<$delimiter"
+            echo "Test sharding optimization failed:"
+            tail -20 "$err"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
+          exit "$status"
+        fi
+
+    - name: Fail if the optimizer failed
+      if: steps.optimize.outcome == 'failure'
+      shell: bash
+      run: exit 1
 
     - name: Create pull request
       id: create-pr
