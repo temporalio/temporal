@@ -75,7 +75,9 @@ GitHub Actions workflows can use the composite action after checking out the
 repository and setting up Go. It updates the configuration in the checkout. Pass
 a `GH_TOKEN` with Actions read access, and any other flags through `extra-args`,
 one per line. The `file` and `changed` outputs report the configuration path and
-whether any salt changed:
+whether any salt changed. Set `create-pr: "true"` to also push a branch and open a
+pull request (the token needs to push and create pull requests); the `pr_url`
+output holds its URL:
 
 ```yaml
 - uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
