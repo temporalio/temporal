@@ -77,7 +77,7 @@ go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding \
 ```
 
 JUnit reports must identify the package by its Go import path in the suite name
-or testcase classname. The optimizer samples recent successful workflow runs,
+or testcase classname. The optimizer samples recent successful workflow runs
 and uses median durations. Use `-package` to select an ungrouped package or
 `-group` to select a group. Use `-file` to override the configuration file,
 and `-depth 1` for packages that shard at the top-level test. Suite methods use
@@ -98,3 +98,7 @@ The action updates the sharding configuration in the checkout.
   env:
     GH_TOKEN: ${{ github.token }}
 ```
+
+Pass optional CLI flags through `extra-args`, one argument per line. For example,
+use `-group=integration` to select a group or `-event=merge_group` and `-branch=`
+to sample merge-queue runs.

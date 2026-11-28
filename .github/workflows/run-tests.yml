@@ -423,22 +423,18 @@ jobs:
           export TEST_RUNNER_TIMEOUT="$(("$GITHUB_TIMEOUT" - 1))m"
           args=()
           if [[ -n "$TESTSHARD_COUNT" ]]; then
-            config_file="${TESTSHARD_CONFIG_FILE:-.github/test-shard.json}"
-            if [[ "$config_file" != /* ]]; then
-              config_file="$GITHUB_WORKSPACE/$config_file"
-            fi
-            export TESTSHARD_CONFIG_FILE="$config_file"
             packages=$(jq -er '
               .packages | keys |
               if length > 0 and all(.[]; test("^[A-Za-z0-9_][A-Za-z0-9._/-]+$") and (contains("...") | not))
               then join(" ")
               else error("expected concrete Go package import paths")
               end
-            ' "$config_file")
+            ' "$TESTSHARD_CONFIG_FILE")
             args+=("FUNCTIONAL_TEST_ROOT=$packages")
           fi
           ./develop/github/monitor_test.sh ${{ matrix.cmd }} "${args[@]}"
         env:
+          TESTSHARD_CONFIG_FILE: ${{ github.workspace }}/.github/test-shard.json
           TESTSHARD_COUNT: ${{ matrix.total_shards }}
           TESTSHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
           TEST_ARGS: "${{ matrix.test_args }}"

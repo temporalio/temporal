@@ -3,6 +3,7 @@ package testshard
 import (
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -125,23 +126,30 @@ func TestSkipUnlessInShardProcess(t *testing.T) {
 	if os.Getenv("TESTX_SKIP_PROCESS") == "" {
 		return
 	}
-	SkipUnlessInShard(t, os.Getenv("TESTX_SKIP_SALT"))
+	if os.Getenv(ConfigFileEnv) != "" {
+		SkipUnlessInTestShard(t)
+	} else {
+		SkipUnlessInShard(t, os.Getenv("TESTX_SKIP_SALT"))
+	}
 	t.Log("test body ran")
 }
 
 func TestSkipUnlessInShard(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name    string
-		total   string
-		index   string
-		salt    string
-		wantRun bool
-		wantErr string
+		name     string
+		total    string
+		index    string
+		salt     string
+		manifest bool
+		wantRun  bool
+		wantErr  string
 	}{
 		{name: "disabled", wantRun: true},
 		{name: "owns test", total: "4", index: "0", salt: "my-suite", wantRun: true},
 		{name: "other shard", total: "4", index: "1", salt: "my-suite"},
+		{name: "manifest owns test", total: "4", index: "0", manifest: true, wantRun: true},
+		{name: "manifest assigns another shard", total: "4", index: "1", manifest: true},
 		{name: "other salt", total: "4", index: "2", salt: "other", wantRun: true},
 		{name: "missing salt", total: "4", index: "0", wantErr: "sharding salt is required"},
 		{name: "misconfigured", total: "0", index: "0", wantErr: "TESTSHARD_COUNT must be positive: 0"},
@@ -151,8 +159,13 @@ func TestSkipUnlessInShard(t *testing.T) {
 			executable, err := os.Executable()
 			require.NoError(t, err)
 			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestSkipUnlessInShardProcess$", "-test.v")
+			configFile := ""
+			if tc.manifest {
+				configFile = filepath.Join(t.TempDir(), "test-shard.json")
+				require.NoError(t, os.WriteFile(configFile, []byte(`{"packages":{"go.temporal.io/testx/testshard":{"salt":"my-suite"}}}`), 0600))
+			}
 			cmd.Env = append(os.Environ(), "TESTX_SKIP_PROCESS=1", "TESTX_SKIP_SALT="+tc.salt,
-				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index)
+				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index, ConfigFileEnv+"="+configFile)
 			output, err := cmd.CombinedOutput()
 			if tc.wantErr != "" {
 				require.Error(t, err, "%s", output)

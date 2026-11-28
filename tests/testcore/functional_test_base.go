@@ -49,6 +49,7 @@ import (
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/testx/softassert"
+	"go.temporal.io/testx/testshard"
 )
 
 type (
@@ -379,7 +380,7 @@ func sharedClusterPersistence(defaults persistencetests.TestBaseOptions) persist
 // into partitions. Otherwise, the test suite will be executed multiple times
 // in each partition.
 func (s *functionalTestBase) SetupTest() {
-	functionalTestShard(s.T()).SkipUnlessInShard(s.T())
+	testshard.SkipUnlessInTestShard(s.T())
 	testtelemetry.AttachTestName(s.T())
 	s.initAssertions()
 	s.setupSdk()

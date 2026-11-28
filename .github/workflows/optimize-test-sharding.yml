@@ -60,8 +60,8 @@ jobs:
           shards: ${{ steps.shard-count.outputs.count }}
           workflow: run-tests.yml
           artifact-pattern: 'junit-xml--*shard*--functional-test'
-          config-file: ${{ env.SHARD_CONFIG_FILE }}
         env:
+          TESTSHARD_CONFIG_FILE: ${{ env.SHARD_CONFIG_FILE }}
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
 
       - name: Create pull request

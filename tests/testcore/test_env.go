@@ -38,6 +38,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/temporal"
+	"go.temporal.io/testx/testshard"
 )
 
 var _ Env = (*TestEnv)(nil)
@@ -256,7 +257,7 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	t.Helper()
 
 	// Check test sharding early, before any expensive operations.
-	functionalTestShard(t).SkipUnlessInShard(t)
+	testshard.SkipUnlessInTestShard(t)
 
 	options := testOptions{t: t}
 	for _, opt := range opts {

@@ -139,6 +139,17 @@ func SkipUnlessInShard(t *testing.T, salt string, options ...Option) {
 	shard.SkipUnlessInShard(t)
 }
 
+// SkipUnlessInTestShard uses [FromTestEnv] and skips t if it belongs to another shard.
+// Invalid configuration fails the test.
+func SkipUnlessInTestShard(t *testing.T) {
+	t.Helper()
+	shard, err := FromTestEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shard.SkipUnlessInShard(t)
+}
+
 // ShouldRunTest reports whether the full test name should run on this shard.
 func (s Shard) ShouldRunTest(testName string) bool {
 	return s.total == 0 || alreadySelected(testName) || s.testIndex(testName) == s.index
