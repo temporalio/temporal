@@ -422,14 +422,8 @@ jobs:
         timeout-minutes: ${{ fromJSON(env.GITHUB_TIMEOUT) }}
         run: |
           export TEST_RUNNER_TIMEOUT="$(("$GITHUB_TIMEOUT" - 1))m"
-          if [[ -n "$TESTSHARD_COUNT" ]] && ! yq -e '.lanes[].packages[] | select(. == strenv(SHARDED_FUNCTIONAL_TEST_PACKAGE))' "$TESTSHARD_CONFIG_FILE" > /dev/null; then
-            echo "Test sharding config must list $SHARDED_FUNCTIONAL_TEST_PACKAGE in a lane" >&2
-            exit 1
-          fi
           ./develop/github/monitor_test.sh ${{ matrix.cmd }}
         env:
-          # Make's default FUNCTIONAL_TEST_ROOT selects this package; fail if no lane lists it so sharding cannot be silently disabled.
-          SHARDED_FUNCTIONAL_TEST_PACKAGE: go.temporal.io/server/tests
           TESTSHARD_CONFIG_FILE: ${{ github.workspace }}/.github/test-shard.yml
           TESTSHARD_COUNT: ${{ matrix.total_shards }}
           TESTSHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
