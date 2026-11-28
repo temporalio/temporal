@@ -15,13 +15,18 @@ import (
 	"time"
 )
 
+var errNoMatchingArtifacts = errors.New("no matching artifacts")
+
 type githubClient struct {
 	repo string
 }
 
 func (c githubClient) successfulRuns(ctx context.Context, workflow, branch, event, created string, limit int) ([]int64, error) {
-	args := []string{"run", "list", "--workflow", workflow, "--branch", branch, "--event", event,
+	args := []string{"run", "list", "--workflow", workflow, "--event", event,
 		"--created", created, "--status", "success", "--limit", strconv.Itoa(limit), "--json", "databaseId"}
+	if branch != "" {
+		args = append(args, "--branch", branch)
+	}
 	if c.repo != "" {
 		args = append(args, "--repo", c.repo)
 	}
@@ -55,7 +60,7 @@ func (c githubClient) apiPath(suffix string) string {
 	return "repos/" + repo + "/actions/" + suffix
 }
 
-func (c githubClient) runDurations(ctx context.Context, id int64, pattern string, packages []string, depth int) (map[testUnit]float64, error) {
+func (c githubClient) runDurations(ctx context.Context, id int64, pattern string, packages []string, depth, expectedArtifacts int) (map[testUnit]float64, error) {
 	var artifacts []artifact
 	for page := 1; ; page++ {
 		var response struct {
@@ -72,7 +77,10 @@ func (c githubClient) runDurations(ctx context.Context, id int64, pattern string
 	}
 	artifacts = selectArtifacts(artifacts, pattern)
 	if len(artifacts) == 0 {
-		return nil, fmt.Errorf("no artifacts match %q", pattern)
+		return nil, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
+	}
+	if expectedArtifacts > 0 && len(artifacts) != expectedArtifacts {
+		return nil, fmt.Errorf("expected %d artifacts matching %q, found %d", expectedArtifacts, pattern, len(artifacts))
 	}
 
 	units := make(map[testUnit]float64)

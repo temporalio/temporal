@@ -13,7 +13,7 @@ permissions:
   pull-requests: write
 
 env:
-  SALT_FILE: .github/test-shard-salt.json
+  SHARD_CONFIG_FILE: .github/test-shard.json
   BRANCH: auto/optimize-test-sharding
 
 jobs:
@@ -54,23 +54,20 @@ jobs:
           echo "count=$count" >> "$GITHUB_OUTPUT"
 
       - name: Optimize functional test sharding
-        run: |
-          # NOTE: shard count must match shards in run-tests.yml, so it is read from that file.
-          go -C common/testx run ./testshard/cmd/optimize-test-sharding \
-            -shards "${{ steps.shard-count.outputs.count }}" \
-            -workflow run-tests.yml \
-            -artifact-pattern 'junit-xml--*shard*--functional-test' \
-            -days 7 \
-            -runs 200 \
-            -file "../../${{ env.SALT_FILE }}" \
-            -threshold 0.05
+        # NOTE: shard count must match shards in run-tests.yml, so it is read from that file.
+        uses: ./.github/actions/optimize-test-sharding
+        with:
+          shards: ${{ steps.shard-count.outputs.count }}
+          workflow: run-tests.yml
+          artifact-pattern: 'junit-xml--*shard*--functional-test'
+          config-file: ${{ env.SHARD_CONFIG_FILE }}
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
 
       - name: Create pull request
         id: create-pr
         run: |
-          if git diff --quiet -- "${{ env.SALT_FILE }}"; then
+          if git diff --quiet -- "${{ env.SHARD_CONFIG_FILE }}"; then
             echo "No changes to shard salt"
             exit 0
           fi
@@ -83,7 +80,7 @@ jobs:
           git config --local user.email 'commander-data@temporal.io'
 
           git checkout -b ${{ env.BRANCH }}
-          git add "${{ env.SALT_FILE }}"
+          git add "${{ env.SHARD_CONFIG_FILE }}"
           git commit -m "Update test shard salt"
           git push origin ${{ env.BRANCH }}
 

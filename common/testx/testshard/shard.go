@@ -50,7 +50,7 @@ func FromEnv(salt string, options ...Option) (Shard, error) {
 }
 
 // FromEnvForPackage uses the salt configured for pkg, its exact Go import path.
-// It searches parent directories for [DefaultSaltFile] unless [SaltFileEnv] is set.
+// It searches parent directories for [DefaultConfigFile] unless [ConfigFileEnv] is set.
 // When sharding is disabled, it does not read a manifest.
 func FromEnvForPackage(pkg string, options ...Option) (Shard, error) {
 	return fromEnv(func() (string, error) { return packageSalt(pkg) }, options)

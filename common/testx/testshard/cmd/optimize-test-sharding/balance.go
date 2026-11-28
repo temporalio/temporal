@@ -14,7 +14,7 @@ type testUnit struct {
 	name string
 }
 
-func updateSalts(salts testshard.Salts, selected []string, samples map[testUnit][]float64, shards, tries int, threshold float64) (bool, error) {
+func updateSalts(config testshard.Config, selected []string, samples map[testUnit][]float64, shards, tries int, threshold float64) (bool, error) {
 	durations := make(map[string]map[string]float64)
 	for unit, samples := range samples {
 		slices.Sort(samples)
@@ -28,25 +28,53 @@ func updateSalts(salts testshard.Salts, selected []string, samples map[testUnit]
 		}
 		durations[unit.pkg][unit.name] = median
 	}
-	changed := false
 	for _, pkg := range selected {
-		times := durations[pkg]
-		if len(times) == 0 {
+		if len(durations[pkg]) == 0 {
 			return false, fmt.Errorf("no test durations for package %q", pkg)
 		}
-		current := salts.Packages[pkg]
-		names := slices.Sorted(maps.Keys(times))
-		currentMax := slices.Max(shardTotals(times, names, shards, current))
-		best, bestMax := optimizeSalt(times, names, shards, tries)
-		if currentMax == 0 || bestMax >= currentMax || (currentMax-bestMax)/currentMax < threshold {
-			log.Printf("%s: keeping %q (busiest shard %.1fs)", pkg, current, currentMax)
+	}
+
+	groups := make(map[string]map[string]float64)
+	changed := false
+	for _, pkg := range selected {
+		settings := config.Packages[pkg]
+		if settings.Group != "" {
+			if groups[settings.Group] == nil {
+				groups[settings.Group] = make(map[string]float64)
+			}
+			for name, seconds := range durations[pkg] {
+				// Identical test names in a group hash to the same shard.
+				groups[settings.Group][name] += seconds
+			}
 			continue
 		}
-		log.Printf("%s: %q → %q (busiest shard %.1fs → %.1fs)", pkg, current, best, currentMax, bestMax)
-		salts.Packages[pkg] = best
-		changed = true
+		if salt, ok := improvedSalt(pkg, settings.Salt, durations[pkg], shards, tries, threshold); ok {
+			settings.Salt = salt
+			config.Packages[pkg] = settings
+			changed = true
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(groups)) {
+		group := config.Groups[name]
+		if salt, ok := improvedSalt(name, group.Salt, groups[name], shards, tries, threshold); ok {
+			group.Salt = salt
+			config.Groups[name] = group
+			changed = true
+		}
 	}
 	return changed, nil
+}
+
+func improvedSalt(target, current string, times map[string]float64, shards, tries int, threshold float64) (string, bool) {
+	names := slices.Sorted(maps.Keys(times))
+	currentMax := slices.Max(shardTotals(times, names, shards, current))
+	best, bestMax := optimizeSalt(times, names, shards, tries)
+	if currentMax == 0 || bestMax >= currentMax || (currentMax-bestMax)/currentMax < threshold {
+		log.Printf("%s: keeping %q (busiest shard %.1fs)", target, current, currentMax)
+		return current, false
+	}
+	log.Printf("%s: %q → %q (busiest shard %.1fs → %.1fs)", target, current, best, currentMax, bestMax)
+	return best, true
 }
 
 func optimizeSalt(times map[string]float64, names []string, shards, tries int) (string, float64) {

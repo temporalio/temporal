@@ -1,0 +1,69 @@
+name: Optimize test sharding
+description: Recalculate package sharding salts from recent GitHub Actions JUnit reports.
+
+inputs:
+  workflow:
+    description: Workflow name or file to sample.
+    required: true
+  artifact-pattern:
+    description: Glob matching artifacts containing JUnit XML.
+    required: true
+  shards:
+    description: Number of test shards.
+    required: true
+  config-file:
+    description: Configuration path relative to the repository root. Defaults to TESTSHARD_CONFIG_FILE or .github/test-shard.json.
+    default: ""
+  package:
+    description: Optimize a single ungrouped Go import path.
+    default: ""
+  group:
+    description: Optimize a single named package group.
+    default: ""
+  branch:
+    description: Branch to sample. Use an empty string for any branch.
+    default: main
+  event:
+    description: Workflow event to sample.
+    default: push
+  require-all-shards:
+    description: Require one matching artifact per shard in each sampled run.
+    default: "false"
+  skip-empty-runs:
+    description: Skip runs with no matching artifacts.
+    default: "false"
+  depth:
+    description: Maximum test name depth. Use 1 for top-level tests and 2 for suite methods.
+    default: "2"
+
+runs:
+  using: composite
+  steps:
+    - name: Recalculate salts
+      shell: bash
+      env:
+        WORKFLOW: ${{ inputs.workflow }}
+        ARTIFACT_PATTERN: ${{ inputs.artifact-pattern }}
+        SHARDS: ${{ inputs.shards }}
+        CONFIG_FILE: ${{ inputs.config-file }}
+        PACKAGE: ${{ inputs.package }}
+        GROUP: ${{ inputs.group }}
+        BRANCH: ${{ inputs.branch }}
+        EVENT: ${{ inputs.event }}
+        REQUIRE_ALL_SHARDS: ${{ inputs.require-all-shards }}
+        SKIP_EMPTY_RUNS: ${{ inputs.skip-empty-runs }}
+        DEPTH: ${{ inputs.depth }}
+      run: |
+        set -euo pipefail
+        dir=$(mktemp -d)
+        trap 'rm -rf "$dir"' EXIT
+        GOWORK=off go -C "$GITHUB_ACTION_PATH/../../../common/testx" build -o "$dir/optimize-test-sharding" ./testshard/cmd/optimize-test-sharding
+        cd "$GITHUB_WORKSPACE"
+        args=()
+        if [[ -n "$CONFIG_FILE" ]]; then
+          args+=(-file "$CONFIG_FILE")
+        fi
+        "$dir/optimize-test-sharding" "${args[@]}" \
+          -workflow "$WORKFLOW" -artifact-pattern "$ARTIFACT_PATTERN" -shards "$SHARDS" \
+          -package "$PACKAGE" -group "$GROUP" -branch "$BRANCH" -event "$EVENT" -depth "$DEPTH" \
+          -require-all-shards="$REQUIRE_ALL_SHARDS" -skip-empty-runs="$SKIP_EMPTY_RUNS"
