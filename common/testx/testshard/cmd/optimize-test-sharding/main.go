@@ -67,9 +67,9 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	expectedArtifacts := 0
+	expectedShards := 0
 	if *requireAllShards {
-		expectedArtifacts = *shards
+		expectedShards = *shards
 	}
 	created := ">=" + time.Now().UTC().AddDate(0, 0, -*days).Format(time.DateOnly)
 	client := githubClient{repo: *repo}
@@ -80,7 +80,7 @@ func run(ctx context.Context, args []string) error {
 	samples := make(map[testUnit][]float64)
 	for _, id := range ids {
 		log.Printf("Loading workflow run %d", id)
-		durations, err := client.runDurations(ctx, id, *pattern, selected, *depth, expectedArtifacts)
+		durations, err := client.runDurations(ctx, id, *pattern, selected, *depth, expectedShards)
 		if *skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue

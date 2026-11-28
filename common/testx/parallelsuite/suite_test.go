@@ -279,6 +279,9 @@ func TestRunShardingProcess(t *testing.T) {
 		require.Equal(t, strings.Fields(os.Getenv("TESTX_SHARD_WANT")), got)
 	})
 	t.Run("suite", func(t *testing.T) {
+		if os.Getenv("TESTX_SHARD_DUPLICATE_NAME") == "true" {
+			t.Run("TestB", func(*testing.T) {})
+		}
 		if os.Getenv("TESTX_SHARD_PLAIN_RUN") == "true" {
 			Run(t, &shardingSuite{}, ran)
 			return
@@ -301,6 +304,7 @@ func TestRunSharding(t *testing.T) {
 		index           string
 		legacy          bool
 		manifestPackage string
+		duplicateName   bool
 		filter          string
 		want            string
 	}{
@@ -312,6 +316,7 @@ func TestRunSharding(t *testing.T) {
 		{name: "last shard", total: "4", index: "3", want: "TestB"},
 		{name: "empty shard", total: "4", index: "0"},
 		{name: "legacy", total: "4", index: "2", legacy: true, want: "TestA nested"},
+		{name: "duplicate subtest name", total: "4", index: "2", duplicateName: true, filter: "^TestB$", want: "TestB"},
 		{name: "method filter", total: "4", index: "3", filter: "^TestB$", want: "TestB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,7 +332,7 @@ func TestRunSharding(t *testing.T) {
 			}
 			cmd.Env = append(os.Environ(),
 				"TESTX_SHARD_PROCESS=1", "TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index,
-				"TESTX_SHARD_WANT="+tc.want, "TESTX_SHARD_LEGACY="+strconv.FormatBool(tc.legacy),
+				"TESTX_SHARD_DUPLICATE_NAME="+strconv.FormatBool(tc.duplicateName), "TESTX_SHARD_WANT="+tc.want, "TESTX_SHARD_LEGACY="+strconv.FormatBool(tc.legacy),
 				"TESTX_SHARD_PLAIN_RUN="+strconv.FormatBool(tc.manifestPackage != ""), testshard.ConfigFileEnv+"="+configFile)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)

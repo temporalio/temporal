@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -60,7 +61,7 @@ func (c githubClient) apiPath(suffix string) string {
 	return "repos/" + repo + "/actions/" + suffix
 }
 
-func (c githubClient) runDurations(ctx context.Context, id int64, pattern string, packages []string, depth, expectedArtifacts int) (map[testUnit]float64, error) {
+func (c githubClient) runDurations(ctx context.Context, id int64, pattern string, packages []string, depth, expectedShards int) (map[testUnit]float64, error) {
 	var artifacts []artifact
 	for page := 1; ; page++ {
 		var response struct {
@@ -79,8 +80,10 @@ func (c githubClient) runDurations(ctx context.Context, id int64, pattern string
 	if len(artifacts) == 0 {
 		return nil, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
 	}
-	if expectedArtifacts > 0 && len(artifacts) != expectedArtifacts {
-		return nil, fmt.Errorf("expected %d artifacts matching %q, found %d", expectedArtifacts, pattern, len(artifacts))
+	if expectedShards > 0 {
+		if err := validateShardArtifacts(artifacts, expectedShards); err != nil {
+			return nil, err
+		}
 	}
 
 	units := make(map[testUnit]float64)
@@ -100,6 +103,36 @@ func (c githubClient) runDurations(ctx context.Context, id int64, pattern string
 		return nil, errors.New("artifacts contain no durations for the configured packages")
 	}
 	return units, nil
+}
+
+var (
+	labeledShardIndex  = regexp.MustCompile(`(?:^|[-_])shard[-_]?([0-9]+)(?:[-_]|$)`)
+	trailingShardIndex = regexp.MustCompile(`[-_]([0-9]+)$`)
+)
+
+func validateShardArtifacts(artifacts []artifact, count int) error {
+	if len(artifacts) != count {
+		return fmt.Errorf("expected %d shard artifacts, found %d", count, len(artifacts))
+	}
+	seen := make(map[int]string, count)
+	for _, artifact := range artifacts {
+		match := labeledShardIndex.FindStringSubmatch(artifact.Name)
+		if match == nil {
+			match = trailingShardIndex.FindStringSubmatch(artifact.Name)
+		}
+		if match == nil {
+			return fmt.Errorf("artifact %q is missing a shard index", artifact.Name)
+		}
+		index, err := strconv.Atoi(match[1])
+		if err != nil || index >= count {
+			return fmt.Errorf("artifact %q has a shard index outside [0, %d)", artifact.Name, count)
+		}
+		if previous, ok := seen[index]; ok {
+			return fmt.Errorf("multiple artifacts for shard %d: %q and %q", index, previous, artifact.Name)
+		}
+		seen[index] = artifact.Name
+	}
+	return nil
 }
 
 func selectArtifacts(artifacts []artifact, pattern string) []artifact {

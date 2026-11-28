@@ -250,17 +250,6 @@ func run[T TestingSuite](t *testing.T, s T, shard testshard.Shard, methodsParall
 		return // all methods filtered by -testify.m; nothing to run
 	}
 
-	ownsMethod := false
-	for _, method := range methods {
-		if shard.ShouldRunTest(t.Name() + "/" + method.Name) {
-			ownsMethod = true
-			break
-		}
-	}
-	if !ownsMethod {
-		t.Skip("Skipping suite: no test methods belong to this shard")
-	}
-
 	argVals := make([]reflect.Value, len(args))
 	for i, a := range args {
 		argVals[i] = reflect.ValueOf(a)

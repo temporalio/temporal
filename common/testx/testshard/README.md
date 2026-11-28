@@ -82,8 +82,9 @@ and uses median durations. Use `-package` to select an ungrouped package or
 `-group` to select a group. Use `-file` to override the configuration file,
 and `-depth 1` for packages that shard at the top-level test. Suite methods use
 the default depth of two. If your workflow uploads one artifact per shard, use
-`-require-all-shards` to fail on incomplete uploads. Use `-skip-empty-runs`
-if some successful runs skip the entire test matrix.
+`-require-all-shards` to fail on incomplete uploads. Artifact names must contain
+a zero-based shard index, such as `junit-shard0` or `integration-junit-0`.
+Use `-skip-empty-runs` if some successful runs skip the entire test matrix.
 
 GitHub Actions workflows can use the composite action below after checking out
 the repository and setting up Go. Pass a `GH_TOKEN` with Actions read access.

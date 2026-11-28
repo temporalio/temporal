@@ -57,3 +57,30 @@ func TestSelectArtifactsKeepsLatestAttempt(t *testing.T) {
 	ignored := artifact{ID: 4, Name: "junit-xml--10--job--1--unit-test"}
 	require.ElementsMatch(t, []artifact{current, other}, selectArtifacts([]artifact{old, ignored, current, other}, "junit-xml--*--functional-test"))
 }
+
+func TestValidateShardArtifacts(t *testing.T) {
+	t.Parallel()
+	require.ErrorContains(t, validateShardArtifacts([]artifact{
+		{Name: "cds-integration-junit-0"},
+	}, 2), "expected 2 shard artifacts, found 1")
+	require.NoError(t, validateShardArtifacts([]artifact{
+		{Name: "cds-integration-junit-0"},
+		{Name: "cds-integration-junit-1"},
+	}, 2))
+	require.NoError(t, validateShardArtifacts([]artifact{
+		{Name: "junit-xml--10--11--2--cass-es--shard0--functional-test"},
+		{Name: "junit-xml--10--12--2--cass-es--shard1--functional-test"},
+	}, 2))
+	require.ErrorContains(t, validateShardArtifacts([]artifact{
+		{Name: "junit-shard0-attempt1"},
+		{Name: "junit-shard0-attempt2"},
+	}, 2), "multiple artifacts for shard 0")
+	require.ErrorContains(t, validateShardArtifacts([]artifact{
+		{Name: "junit-0"},
+		{Name: "junit-2"},
+	}, 2), "shard index outside [0, 2)")
+	require.ErrorContains(t, validateShardArtifacts([]artifact{
+		{Name: "junit-0"},
+		{Name: "junit-report"},
+	}, 2), "missing a shard index")
+}
