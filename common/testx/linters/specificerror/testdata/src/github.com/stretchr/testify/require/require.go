@@ -11,4 +11,6 @@ func (*Assertions) NotNil(any)           {}
 func (*Assertions) NotEmpty(any)         {}
 func (*Assertions) Len(any, int)         {}
 
-func Error(any, error) {}
+func Error(any, error)                    {}
+func Errorf(any, error, string, ...any)   {}
+func NoErrorf(any, error, string, ...any) {}

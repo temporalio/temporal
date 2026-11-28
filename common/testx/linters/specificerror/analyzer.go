@@ -1,7 +1,7 @@
 // Package specificerror reports tests that assert only that a rejection happened.
 // A test whose only checks on an error are Error, NotNil or NotEmpty passes for
 // any rejection, including the wrong one. The analyzer treats other uses of the
-// error as evidence that the test checks it, except for presence and size checks
+// same value as evidence that the test checks it, except for presence and size checks
 // such as NoError, Nil, Empty and Len.
 package specificerror
 
@@ -38,6 +38,7 @@ type assertion struct {
 	call *ast.CallExpr
 	name string
 	arg  ast.Expr
+	weak bool
 }
 
 func run(pass *analysis.Pass) (any, error) {
@@ -54,69 +55,25 @@ func run(pass *analysis.Pass) (any, error) {
 	return nil, nil //nolint:nilnil // The analyzer reports diagnostics and has no result value.
 }
 
-// checkFunc reports weak assertions in body whose checked variable has no identifying use there,
-// closures included.
+// checkFunc reports weak assertions whose checked value has no identifying use,
+// including in literal callbacks.
 func checkFunc(pass *analysis.Pass, body *ast.BlockStmt) {
-	assertions, neutral := collect(pass.TypesInfo, body)
-	if len(assertions) == 0 {
-		return
+	flow := errorFlow{
+		info:     pass.TypesInfo,
+		initial:  make(valueSet),
+		neutral:  make(map[ast.Expr]bool),
+		receive:  make(map[*ast.AssignStmt]bool),
+		checks:   make(map[*ast.CallExpr]errorCheck),
+		observed: make(valueSet),
 	}
-	used := map[types.Object]bool{}
-	for node := range ast.Preorder(body) {
-		if id, ok := node.(*ast.Ident); ok && !neutral[id] {
-			if obj := pass.TypesInfo.Uses[id]; obj != nil {
-				used[obj] = true
-			}
-		}
+	assertions := flow.collect(body)
+	if len(flow.initial) > 0 {
+		flow.scan(body, flow.initial)
 	}
 	for _, a := range assertions {
-		if unobserved(pass.TypesInfo, a.arg, used) {
+		if _, inline := ast.Unparen(a.arg).(*ast.CallExpr); inline || flow.unobserved(a.call) {
 			pass.Reportf(a.call.Pos(), "%s only checks that a rejection occurred. Check the expected error with ErrorIs, ErrorAs, or EqualError", a.name)
 		}
-	}
-}
-
-// collect returns the weak assertions on rejection results in body and the identifiers that do not
-// identify a value: assignment targets and arguments of presence-only assertions.
-func collect(info *types.Info, body *ast.BlockStmt) ([]assertion, map[*ast.Ident]bool) {
-	var assertions []assertion
-	neutral := map[*ast.Ident]bool{}
-	for node := range ast.Preorder(body) {
-		switch node := node.(type) {
-		case *ast.AssignStmt:
-			for _, lhs := range node.Lhs {
-				if id, ok := lhs.(*ast.Ident); ok {
-					neutral[id] = true
-				}
-			}
-		case *ast.CallExpr:
-			a, ok := presenceAssertion(info, node)
-			if !ok {
-				continue
-			}
-			if id, ok := ast.Unparen(a.arg).(*ast.Ident); ok {
-				neutral[id] = true
-			}
-			if weakAssertions[a.name] && types.Identical(info.TypeOf(a.arg), types.Universe.Lookup("error").Type()) {
-				assertions = append(assertions, a)
-			}
-		default:
-			continue
-		}
-	}
-	return assertions, neutral
-}
-
-// unobserved reports whether nothing in the function identifies the value of arg.
-func unobserved(info *types.Info, arg ast.Expr, used map[types.Object]bool) bool {
-	switch arg := ast.Unparen(arg).(type) {
-	case *ast.CallExpr:
-		return true
-	case *ast.Ident:
-		obj := info.Uses[arg]
-		return obj != nil && !used[obj]
-	default:
-		return false
 	}
 }
 
@@ -127,15 +84,19 @@ func presenceAssertion(info *types.Info, call *ast.CallExpr) (assertion, bool) {
 		return assertion{}, false
 	}
 	name := fn.Name()
-	if !weakAssertions[name] && !presenceAssertions[name] {
+	baseName := strings.TrimSuffix(name, "f")
+	weak := weakAssertions[baseName]
+	if !weak && !presenceAssertions[baseName] {
 		return assertion{}, false
 	}
 	index := 1
-	if fn.Signature().Recv() != nil {
-		index = 0
+	if selector, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr); ok {
+		if selection := info.Selections[selector]; selection != nil && selection.Kind() == types.MethodVal {
+			index = 0
+		}
 	}
 	if len(call.Args) <= index {
 		return assertion{}, false
 	}
-	return assertion{call: call, name: name, arg: call.Args[index]}, true
+	return assertion{call: call, name: name, arg: call.Args[index], weak: weak}, true
 }

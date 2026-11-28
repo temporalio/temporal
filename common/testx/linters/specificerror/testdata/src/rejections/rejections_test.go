@@ -55,3 +55,84 @@ func unrelated(s *suite) {
 	s.NotEmpty(Count())
 	s.NotNil(s)
 }
+
+func reused(t *testing.T, another error) {
+	err := Check()
+	require.Error(t, err) // want "Error only checks that a rejection occurred"
+	err = another
+	require.Error(t, err)
+	new(require.Assertions).ErrorIs(err, another)
+}
+
+func separatePaths(s *suite, another error, choose bool) {
+	err := Check()
+	if choose {
+		err = another
+		s.Error(err) // want "Error only checks that a rejection occurred"
+		return
+	}
+	s.Error(err)
+	s.ErrorIs(err, ErrBad)
+}
+
+func joined(s *suite, another error, choose bool) {
+	err := Check()
+	if choose {
+		err = another
+	}
+	s.Error(err)
+	s.ErrorIs(err, another)
+}
+
+func received(s *suite, errs <-chan error) {
+	err := Check()
+	s.Error(err) // want "Error only checks that a rejection occurred"
+	select {
+	case err = <-errs:
+		s.ErrorIs(err, ErrBad)
+	default:
+	}
+}
+
+func ranged(s *suite, errs []error) {
+	err := Check()
+	s.Error(err) // want "Error only checks that a rejection occurred"
+	for _, err = range errs {
+		s.ErrorIs(err, ErrBad)
+	}
+}
+
+func formatted(t *testing.T, reject bool) {
+	require.Errorf(t, Check(), "expected a rejection") // want "Errorf only checks that a rejection occurred"
+
+	err := Check()
+	if reject {
+		require.Error(t, err) // want "Error only checks that a rejection occurred"
+	} else {
+		require.NoErrorf(t, err, "expected success")
+	}
+}
+
+func fields(s *suite, another error) {
+	result := struct{ Err, Other error }{Check(), another}
+	s.Error(result.Err) // want "Error only checks that a rejection occurred"
+	s.ErrorIs(result.Other, another)
+	result.Err = another
+	s.Error(result.Err)
+	s.ErrorIs(result.Err, another)
+}
+
+func promotedField(s *suite) {
+	type details struct{ Err error }
+	result := struct{ details }{details{Check()}}
+	s.Error(result.Err)
+	s.ErrorIs(result.details.Err, ErrBad)
+}
+
+func methodExpression(r *require.Assertions) {
+	(*require.Assertions).Error(r, Check()) // want "Error only checks that a rejection occurred"
+
+	err := Check()
+	(*require.Assertions).Error(r, err)
+	r.ErrorIs(err, ErrBad)
+}
