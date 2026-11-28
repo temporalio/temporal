@@ -1,77 +1,109 @@
 package testshard
 
 import (
-	"encoding/json"
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
 // DefaultConfigFile is relative to the repository root.
-const DefaultConfigFile = ".github/test-shard.json"
+const DefaultConfigFile = ".github/test-shard.yml"
 
 // ConfigFileEnv overrides the configuration file path used by FromTestEnv and FromEnvForPackage.
 const ConfigFileEnv = "TESTSHARD_CONFIG_FILE"
 
-// Config maps exact Go import paths to their sharding settings.
+// Config describes the sharded CI lanes of a repository.
 type Config struct {
-	Packages map[string]PackageConfig `json:"packages"`
-	Groups   map[string]GroupConfig   `json:"groups,omitempty"`
+	Lanes map[string]Lane `yaml:"lanes"`
 }
 
-// PackageConfig holds the sharding settings for one package.
-type PackageConfig struct {
-	Salt  string `json:"salt,omitempty"`
-	Group string `json:"group,omitempty"`
+// Lane is a set of Go packages that run in the same shard jobs. The packages
+// share the shard count and salt.
+type Lane struct {
+	Shards   int      `yaml:"shards"`
+	Salt     string   `yaml:"salt"`
+	Packages []string `yaml:"packages"`
 }
 
-// GroupConfig holds the shared salt for packages that run in the same shard jobs.
-type GroupConfig struct {
-	Salt string `json:"salt"`
-}
-
-// ReadConfig loads package sharding settings from a configuration file.
+// ReadConfig loads lane settings from a configuration file.
 func ReadConfig(path string) (Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Config{}, err
 	}
 	var config Config
-	if err := json.Unmarshal(data, &config); err != nil {
+	if err := yaml.Unmarshal(data, &config); err != nil {
 		return Config{}, fmt.Errorf("parsing %s: %w", path, err)
 	}
-	if len(config.Packages) == 0 {
-		return Config{}, fmt.Errorf("%s requires at least one package", path)
+	if len(config.Lanes) == 0 {
+		return Config{}, fmt.Errorf("%s requires at least one lane", path)
 	}
-	for name, group := range config.Groups {
-		if strings.TrimSpace(name) == "" || strings.TrimSpace(group.Salt) == "" {
-			return Config{}, fmt.Errorf("%s has an empty group name or salt", path)
+	owners := make(map[string]string)
+	for name, lane := range config.Lanes {
+		if strings.TrimSpace(name) == "" {
+			return Config{}, fmt.Errorf("%s has an empty lane name", path)
 		}
-	}
-	for pkg, settings := range config.Packages {
-		if strings.TrimSpace(pkg) == "" {
-			return Config{}, fmt.Errorf("%s has an empty package path", path)
+		if lane.Shards < 1 {
+			return Config{}, fmt.Errorf("%s: lane %q requires a positive shard count", path, name)
 		}
-		if (strings.TrimSpace(settings.Salt) == "") == (settings.Group == "") {
-			return Config{}, fmt.Errorf("%s: package %q requires exactly one salt or group", path, pkg)
+		if strings.TrimSpace(lane.Salt) == "" {
+			return Config{}, fmt.Errorf("%s: lane %q requires a salt", path, name)
 		}
-		if _, ok := config.Groups[settings.Group]; settings.Group != "" && !ok {
-			return Config{}, fmt.Errorf("%s: package %q references unknown group %q", path, pkg, settings.Group)
+		if len(lane.Packages) == 0 {
+			return Config{}, fmt.Errorf("%s: lane %q requires at least one package", path, name)
+		}
+		for _, pkg := range lane.Packages {
+			if strings.TrimSpace(pkg) == "" {
+				return Config{}, fmt.Errorf("%s: lane %q has an empty package path", path, name)
+			}
+			if owner, ok := owners[pkg]; ok {
+				return Config{}, fmt.Errorf("%s: package %q is in lanes %q and %q", path, pkg, owner, name)
+			}
+			owners[pkg] = name
 		}
 	}
 	return config, nil
 }
 
-// WriteConfig atomically replaces the configuration file and keeps its permissions.
-func WriteConfig(path string, config Config) error {
+// WriteSalts atomically replaces the salts of the named lanes and keeps the
+// file's comments and permissions.
+func WriteSalts(path string, salts map[string]string) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(config, "", "  ")
+	data, err := os.ReadFile(path)
 	if err != nil {
+		return err
+	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return fmt.Errorf("parsing %s: %w", path, err)
+	}
+	if len(doc.Content) == 0 {
+		return fmt.Errorf("%s is empty", path)
+	}
+	lanes := mappingValue(doc.Content[0], "lanes")
+	for name, salt := range salts {
+		node := mappingValue(mappingValue(lanes, name), "salt")
+		if node == nil {
+			return fmt.Errorf("%s has no salt for lane %q", path, name)
+		}
+		node.Value = salt
+	}
+	var buf bytes.Buffer
+	encoder := yaml.NewEncoder(&buf)
+	encoder.SetIndent(2)
+	if err := encoder.Encode(&doc); err != nil {
+		return err
+	}
+	if err := encoder.Close(); err != nil {
 		return err
 	}
 	file, err := os.CreateTemp(filepath.Dir(path), ".test-shard-*")
@@ -83,7 +115,7 @@ func WriteConfig(path string, config Config) error {
 		_ = file.Close()
 		return err
 	}
-	if _, err := file.Write(append(data, '\n')); err != nil {
+	if _, err := file.Write(buf.Bytes()); err != nil {
 		_ = file.Close()
 		return err
 	}
@@ -91,6 +123,19 @@ func WriteConfig(path string, config Config) error {
 		return err
 	}
 	return os.Rename(file.Name(), path)
+}
+
+// mappingValue returns the value stored under key in a YAML mapping node, or nil.
+func mappingValue(node *yaml.Node, key string) *yaml.Node {
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Value == key {
+			return node.Content[i+1]
+		}
+	}
+	return nil
 }
 
 var errPackageNotConfigured = errors.New("no sharding salt for package")
@@ -122,12 +167,10 @@ func readPackageSalt(path, pkg string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	settings, ok := config.Packages[pkg]
-	if !ok {
-		return "", fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
+	for _, lane := range config.Lanes {
+		if slices.Contains(lane.Packages, pkg) {
+			return lane.Salt, nil
+		}
 	}
-	if settings.Group != "" {
-		return config.Groups[settings.Group].Salt, nil
-	}
-	return settings.Salt, nil
+	return "", fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
 }

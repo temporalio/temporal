@@ -6,11 +6,11 @@ inputs:
     description: Workflow name or file to sample.
     required: true
   artifact-pattern:
-    description: Glob matching artifacts containing JUnit XML.
-    required: true
-  shards:
-    description: Number of test shards.
-    required: true
+    description: Glob matching artifacts containing JUnit XML. Defaults to junit-xml--*shard*--<lane>-test.
+    default: ""
+  lane:
+    description: Optimize only this lane. Defaults to every lane.
+    default: ""
   extra-args:
     description: Optional optimizer arguments, one argument per line.
     default: ""
@@ -23,7 +23,7 @@ runs:
       env:
         WORKFLOW: ${{ inputs.workflow }}
         ARTIFACT_PATTERN: ${{ inputs.artifact-pattern }}
-        SHARDS: ${{ inputs.shards }}
+        LANE: ${{ inputs.lane }}
         EXTRA_ARGS: ${{ inputs.extra-args }}
       run: |
         set -euo pipefail
@@ -31,7 +31,13 @@ runs:
         trap 'rm -rf "$dir"' EXIT
         GOWORK=off go -C "$GITHUB_ACTION_PATH/../../.." build -o "$dir/optimize-test-sharding" ./testshard/cmd/optimize-test-sharding
         cd "$GITHUB_WORKSPACE"
-        args=(-workflow "$WORKFLOW" -artifact-pattern "$ARTIFACT_PATTERN" -shards "$SHARDS")
+        args=(-workflow "$WORKFLOW")
+        if [[ -n "$ARTIFACT_PATTERN" ]]; then
+          args+=(-artifact-pattern "$ARTIFACT_PATTERN")
+        fi
+        if [[ -n "$LANE" ]]; then
+          args+=(-lane "$LANE")
+        fi
         while IFS= read -r arg; do
           if [[ -n "$arg" ]]; then
             args+=("$arg")

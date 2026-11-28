@@ -7,7 +7,7 @@ import (
 	"go.temporal.io/testx/testshard"
 )
 
-func TestUpdateSaltsUsesPackageMedians(t *testing.T) {
+func TestUpdateSaltUsesPackageMedians(t *testing.T) {
 	t.Parallel()
 	const pkg, other = "example.com/one", "example.com/two"
 	salt := "old"
@@ -15,21 +15,20 @@ func TestUpdateSaltsUsesPackageMedians(t *testing.T) {
 	for testshard.Index(first, salt, 2) != testshard.Index(second, salt, 2) {
 		salt += "x"
 	}
-	config := testshard.Config{Packages: map[string]testshard.PackageConfig{pkg: {Salt: salt}, other: {Salt: "keep"}}}
+	lane := testshard.Lane{Shards: 2, Salt: salt, Packages: []string{pkg}}
 	samples := map[testUnit][]float64{
 		{pkg, first}:   {1, 1000, 1},
 		{pkg, second}:  {2, 2, 2},
 		{other, first}: {10},
 	}
-	changed, err := updateSalts(config, []string{pkg}, samples, 2, 100, 0.1)
+	got, changed, err := updateSalt("functional", lane, samples, 100, 0.1)
 	require.NoError(t, err)
 	require.True(t, changed)
-	salt = config.Packages[pkg].Salt
-	require.NotEqual(t, testshard.Index(first, salt, 2), testshard.Index(second, salt, 2))
-	require.Equal(t, "keep", config.Packages[other].Salt)
+	require.NotEqual(t, testshard.Index(first, got.Salt, 2), testshard.Index(second, got.Salt, 2))
+	require.Equal(t, lane.Packages, got.Packages)
 }
 
-func TestUpdateSaltsBalancesGroupAcrossPackages(t *testing.T) {
+func TestUpdateSaltBalancesLaneAcrossPackages(t *testing.T) {
 	t.Parallel()
 	const one, two = "example.com/one", "example.com/two"
 	const first, second = "TestOne", "TestTwo"
@@ -37,18 +36,18 @@ func TestUpdateSaltsBalancesGroupAcrossPackages(t *testing.T) {
 	for testshard.Index(first, salt, 2) != testshard.Index(second, salt, 2) {
 		salt += "x"
 	}
-	config := testshard.Config{
-		Packages: map[string]testshard.PackageConfig{one: {Group: "integration"}, two: {Group: "integration"}},
-		Groups:   map[string]testshard.GroupConfig{"integration": {Salt: salt}, "other": {Salt: "keep"}},
-	}
+	lane := testshard.Lane{Shards: 2, Salt: salt, Packages: []string{one, two}}
 	samples := map[testUnit][]float64{{one, first}: {10}, {two, second}: {11}}
 
-	selected, err := selectPackages(config, "", "integration")
-	require.NoError(t, err)
-	changed, err := updateSalts(config, selected, samples, 2, 100, 0.1)
+	got, changed, err := updateSalt("integration", lane, samples, 100, 0.1)
 	require.NoError(t, err)
 	require.True(t, changed)
-	salt = config.Groups["integration"].Salt
-	require.NotEqual(t, testshard.Index(first, salt, 2), testshard.Index(second, salt, 2))
-	require.Equal(t, "keep", config.Groups["other"].Salt)
+	require.NotEqual(t, testshard.Index(first, got.Salt, 2), testshard.Index(second, got.Salt, 2))
+}
+
+func TestUpdateSaltRequiresDurationsForEveryPackage(t *testing.T) {
+	t.Parallel()
+	lane := testshard.Lane{Shards: 2, Salt: "old", Packages: []string{"example.com/one", "example.com/two"}}
+	_, _, err := updateSalt("functional", lane, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 10, 0.1)
+	require.ErrorContains(t, err, `no test durations for package "example.com/two"`)
 }

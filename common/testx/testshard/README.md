@@ -29,20 +29,30 @@ require.NoError(t, err)
 parallelsuite.RunInShard(t, shard, &MySuite{})
 ```
 
-## Package sharding configuration
+## Lane configuration
 
-Projects with several Go test packages can keep their salts in
-`.github/test-shard.json`:
+Projects with several Go test packages can describe their sharded CI lanes in
+`.github/test-shard.yml`. A lane is a set of packages that run in the same shard
+jobs, so they share a shard count and a salt:
 
-```json
-{
-  "packages": {
-    "example.com/project/tests": {
-      "salt": "-salt-2827"
-    }
-  }
-}
+```yaml
+lanes:
+  functional:
+    shards: 5
+    salt: -salt-2827
+    packages:
+      - example.com/project/tests
+  integration:
+    shards: 3
+    salt: -salt-1041
+    packages:
+      - example.com/project/one
+      - example.com/project/two
 ```
+
+A package belongs to at most one lane. CI workflows read `shards` from the file
+so the count lives in one place. The optimizer rewrites only `salt` and keeps
+comments, so comments are safe to add.
 
 With the shard count and index set, `parallelsuite.Run` automatically shards suites
 in packages listed in the file. It gets the import path from the test binary's
@@ -53,33 +63,19 @@ use another file.
 For other test runners, use `testshard.FromTestEnv()` to apply the same convention,
 or `testshard.FromEnvForPackage(importPath)` to select a package explicitly.
 
-Packages that run in the same shard jobs can share a salt:
-
-```json
-{
-  "packages": {
-    "example.com/project/one": {"group": "integration"},
-    "example.com/project/two": {"group": "integration"}
-  },
-  "groups": {
-    "integration": {"salt": "-salt-2827"}
-  }
-}
-```
-
-The optimizer balances the combined test durations across the group's shards.
+The optimizer balances the combined test durations of a lane's packages across its shards.
 
 Run the optimizer from the repository root with an authenticated GitHub CLI:
 
 ```sh
 go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding \
-  -workflow run-tests.yml -artifact-pattern 'junit-xml-*' -shards 5
+  -workflow run-tests.yml
 ```
 
 JUnit reports must identify the package by its Go import path in the suite name
 or testcase classname. The optimizer samples recent successful workflow runs
-and uses median durations. Use `-package` to select an ungrouped package or
-`-group` to select a group. Use `-file` to override the configuration file,
+and uses median durations. It optimizes every lane, or one with `-lane`. Artifacts default to the
+pattern `junit-xml--*shard*--<lane>-test`; override it with `-artifact-pattern`. Use `-file` to override the configuration file,
 and `-depth 1` for packages that shard at the top-level test. Suite methods use
 the default depth of two. If your workflow uploads one artifact per shard, use
 `-require-all-shards` to fail on incomplete uploads. Artifact names must contain
@@ -94,8 +90,6 @@ The action updates the sharding configuration in the checkout.
 - uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
   with:
     workflow: run-tests.yml
-    artifact-pattern: 'junit-xml-*'
-    shards: '5'
   env:
     GH_TOKEN: ${{ github.token }}
 ```

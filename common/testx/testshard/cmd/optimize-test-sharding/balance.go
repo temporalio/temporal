@@ -14,55 +14,36 @@ type testUnit struct {
 	name string
 }
 
-func updateSalts(config testshard.Config, selected []string, samples map[testUnit][]float64, shards, tries int, threshold float64) (bool, error) {
-	durations := make(map[string]map[string]float64)
+// updateSalt returns the lane with a better salt, if one beats the current salt by threshold.
+// Identical test names in different packages hash to the same shard, so their durations add up.
+func updateSalt(name string, lane testshard.Lane, samples map[testUnit][]float64, tries int, threshold float64) (testshard.Lane, bool, error) {
+	pkgs := make(map[string]bool)
+	for _, pkg := range lane.Packages {
+		pkgs[pkg] = true
+	}
+	times := make(map[string]float64)
+	seen := make(map[string]bool)
 	for unit, samples := range samples {
+		if !pkgs[unit.pkg] {
+			continue
+		}
+		seen[unit.pkg] = true
 		slices.Sort(samples)
 		middle := len(samples) / 2
 		median := samples[middle]
 		if len(samples)%2 == 0 {
 			median = (samples[middle-1] + median) / 2
 		}
-		if durations[unit.pkg] == nil {
-			durations[unit.pkg] = make(map[string]float64)
-		}
-		durations[unit.pkg][unit.name] = median
+		times[unit.name] += median
 	}
-	for _, pkg := range selected {
-		if len(durations[pkg]) == 0 {
-			return false, fmt.Errorf("no test durations for package %q", pkg)
+	for _, pkg := range lane.Packages {
+		if !seen[pkg] {
+			return lane, false, fmt.Errorf("no test durations for package %q", pkg)
 		}
 	}
-
-	groups := make(map[string]map[string]float64)
-	changed := false
-	for _, pkg := range selected {
-		settings := config.Packages[pkg]
-		if settings.Group != "" {
-			if groups[settings.Group] == nil {
-				groups[settings.Group] = make(map[string]float64)
-			}
-			for name, seconds := range durations[pkg] {
-				// Identical test names in a group hash to the same shard.
-				groups[settings.Group][name] += seconds
-			}
-			continue
-		}
-		if salt, ok := improvedSalt(pkg, settings.Salt, durations[pkg], shards, tries, threshold); ok {
-			settings.Salt = salt
-			config.Packages[pkg] = settings
-			changed = true
-		}
-	}
-	for _, name := range slices.Sorted(maps.Keys(groups)) {
-		group := config.Groups[name]
-		if salt, ok := improvedSalt(name, group.Salt, groups[name], shards, tries, threshold); ok {
-			group.Salt = salt
-			config.Groups[name] = group
-			changed = true
-		}
-	}
-	return changed, nil
+	salt, ok := improvedSalt(name, lane.Salt, times, lane.Shards, tries, threshold)
+	lane.Salt = salt
+	return lane, ok, nil
 }
 
 func improvedSalt(target, current string, times map[string]float64, shards, tries int, threshold float64) (string, bool) {

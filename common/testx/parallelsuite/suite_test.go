@@ -326,8 +326,8 @@ func TestRunSharding(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
 			configFile := ""
 			if tc.manifestPackage != "" {
-				configFile = filepath.Join(t.TempDir(), "test-shard.json")
-				config := fmt.Sprintf(`{"packages":{%q:{"salt":"-test-salt"}}}`, tc.manifestPackage)
+				configFile = filepath.Join(t.TempDir(), "test-shard.yml")
+				config := fmt.Sprintf("lanes: {a: {shards: 4, salt: -test-salt, packages: [%s]}}", tc.manifestPackage)
 				require.NoError(t, os.WriteFile(configFile, []byte(config), 0600))
 			}
 			cmd.Env = append(os.Environ(),

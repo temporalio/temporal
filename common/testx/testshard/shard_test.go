@@ -161,8 +161,8 @@ func TestSkipUnlessInShard(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestSkipUnlessInShardProcess$", "-test.v")
 			configFile := ""
 			if tc.manifest {
-				configFile = filepath.Join(t.TempDir(), "test-shard.json")
-				require.NoError(t, os.WriteFile(configFile, []byte(`{"packages":{"go.temporal.io/testx/testshard":{"salt":"my-suite"}}}`), 0600))
+				configFile = filepath.Join(t.TempDir(), "test-shard.yml")
+				require.NoError(t, os.WriteFile(configFile, []byte("lanes: {a: {shards: 4, salt: my-suite, packages: [go.temporal.io/testx/testshard]}}"), 0600))
 			}
 			cmd.Env = append(os.Environ(), "TESTX_SKIP_PROCESS=1", "TESTX_SKIP_SALT="+tc.salt,
 				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index, ConfigFileEnv+"="+configFile)
