@@ -15,10 +15,19 @@ inputs:
     description: Optional optimizer arguments, one argument per line.
     default: ""
 
+outputs:
+  file:
+    description: Path of the sharding configuration file.
+    value: ${{ steps.optimize.outputs.file }}
+  changed:
+    description: Whether the optimizer changed any salt ("true" or "false").
+    value: ${{ steps.optimize.outputs.changed }}
+
 runs:
   using: composite
   steps:
     - name: Recalculate salts
+      id: optimize
       shell: bash
       env:
         WORKFLOW: ${{ inputs.workflow }}

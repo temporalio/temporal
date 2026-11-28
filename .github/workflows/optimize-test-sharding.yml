@@ -13,7 +13,6 @@ permissions:
   pull-requests: write
 
 env:
-  SHARD_CONFIG_FILE: .github/test-shard.yml
   BRANCH: auto/optimize-test-sharding
 
 jobs:
@@ -42,6 +41,7 @@ jobs:
           cache: true
 
       - name: Optimize functional test sharding
+        id: optimize
         uses: ./common/testx/.github/actions/optimize-test-sharding
         with:
           workflow: run-tests.yml
@@ -50,12 +50,8 @@ jobs:
 
       - name: Create pull request
         id: create-pr
+        if: steps.optimize.outputs.changed == 'true'
         run: |
-          if git diff --quiet -- "${{ env.SHARD_CONFIG_FILE }}"; then
-            echo "No changes to shard salt"
-            exit 0
-          fi
-
           # Delete remote branch if it exists from a previous run.
           # This will also close a previous, stuck PR if it exists.
           git push origin --delete ${{ env.BRANCH }} 2>/dev/null || true
@@ -64,7 +60,7 @@ jobs:
           git config --local user.email 'commander-data@temporal.io'
 
           git checkout -b ${{ env.BRANCH }}
-          git add "${{ env.SHARD_CONFIG_FILE }}"
+          git add "$SHARD_CONFIG_FILE"
           git commit -m "Update test shard salt"
           git push origin ${{ env.BRANCH }}
 
@@ -75,6 +71,7 @@ jobs:
           echo "pr_url=${pr_url}" >> "${GITHUB_OUTPUT}"
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          SHARD_CONFIG_FILE: ${{ steps.optimize.outputs.file }}
 
       - name: Approve pull request
         if: steps.create-pr.outputs.pr_url != ''

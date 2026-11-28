@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,4 +52,16 @@ func TestUpdateSaltRequiresDurationsForEveryPackage(t *testing.T) {
 	lane := testshard.Lane{Shards: 2, Salt: "old", Packages: []string{"example.com/one", "example.com/two"}}
 	_, _, err := updateSalt("functional", lane, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 10, 0.1)
 	require.ErrorContains(t, err, `no test durations for package "example.com/two"`)
+}
+
+func TestWriteGitHubOutputs(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "output")
+	t.Setenv("GITHUB_OUTPUT", out)
+	require.NoError(t, writeGitHubOutputs(".github/test-shard.yml", true))
+	data, err := os.ReadFile(out)
+	require.NoError(t, err)
+	require.Equal(t, "file=.github/test-shard.yml\nchanged=true\n", string(data))
+
+	t.Setenv("GITHUB_OUTPUT", "")
+	require.NoError(t, writeGitHubOutputs(".github/test-shard.yml", false))
 }

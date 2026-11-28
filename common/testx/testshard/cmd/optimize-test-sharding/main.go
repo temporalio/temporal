@@ -86,10 +86,30 @@ func run(ctx context.Context, args []string) error {
 			salts[name] = lane.Salt
 		}
 	}
-	if len(salts) == 0 {
+	if len(salts) > 0 {
+		if err := testshard.WriteSalts(*file, salts); err != nil {
+			return err
+		}
+	}
+	return writeGitHubOutputs(*file, len(salts) > 0)
+}
+
+// writeGitHubOutputs reports the configuration file and whether it changed as
+// step outputs. It does nothing outside GitHub Actions.
+func writeGitHubOutputs(file string, changed bool) error {
+	name := os.Getenv("GITHUB_OUTPUT")
+	if name == "" {
 		return nil
 	}
-	return testshard.WriteSalts(*file, salts)
+	f, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(f, "file=%s\nchanged=%t\n", file, changed); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 // laneArtifactPattern names the JUnit artifacts that the lane's shard jobs upload.
