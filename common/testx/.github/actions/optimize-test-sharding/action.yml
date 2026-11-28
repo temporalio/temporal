@@ -17,6 +17,9 @@ inputs:
   create-pr:
     description: Push the changed configuration to a branch and open a pull request ("true" or "false"). Requires a GH_TOKEN that can push and create pull requests.
     default: "false"
+  auto-merge:
+    description: Merge method (squash, merge, or rebase) for enabling auto-merge on the pull request. Empty leaves auto-merge off.
+    default: ""
   branch:
     description: Branch for the pull request. An existing remote branch (and its pull request) is replaced.
     default: auto/optimize-test-sharding
@@ -106,12 +109,21 @@ runs:
         BRANCH: ${{ inputs.branch }}
         TITLE: ${{ inputs.title }}
         BODY: ${{ inputs.body }}
+        AUTO_MERGE: ${{ inputs.auto-merge }}
         USER_NAME: ${{ inputs.commit-user-name }}
         USER_EMAIL: ${{ inputs.commit-user-email }}
         CONFIG_FILE: ${{ steps.optimize.outputs.file }}
       run: |
         set -euo pipefail
         cd "$GITHUB_WORKSPACE"
+
+        case "$AUTO_MERGE" in
+          "" | squash | merge | rebase) ;;
+          *)
+            echo "auto-merge must be squash, merge, or rebase, got: $AUTO_MERGE" >&2
+            exit 1
+            ;;
+        esac
 
         # Delete remote branch if it exists from a previous run.
         # This will also close a previous, stuck PR if it exists.
@@ -127,3 +139,7 @@ runs:
 
         pr_url=$(gh pr create --title "$TITLE" --body "$BODY")
         echo "pr_url=${pr_url}" >> "$GITHUB_OUTPUT"
+
+        if [[ -n "$AUTO_MERGE" ]]; then
+          gh pr merge "$pr_url" --auto "--${AUTO_MERGE}"
+        fi
