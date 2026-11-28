@@ -1,5 +1,3 @@
-# Sharded CI lanes. A lane is a set of Go packages that run in the same shard jobs.
-# The optimizer workflow rewrites only the salts.
 lanes:
   functional:
     shards: 5 # Number of shard jobs in run-tests.yml.
