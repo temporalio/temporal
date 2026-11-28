@@ -1,0 +1,5 @@
+{
+  "packages": {
+    "go.temporal.io/server/tests": "-salt-2827"
+  }
+}

@@ -25,7 +25,7 @@ env:
   TEMPORAL_VERSION_CHECK_DISABLED: 1
   TEMPORAL_AWAIT_ATTEMPT_TIMEOUT: 15s
   MAX_TEST_ATTEMPTS: 3
-  SHARD_COUNT: 5 # NOTE: must match shard count in optimize-test-sharding.yml
+  SHARD_COUNT: 5
 
 jobs:
   test-setup:
@@ -421,10 +421,21 @@ jobs:
         timeout-minutes: ${{ fromJSON(env.GITHUB_TIMEOUT) }}
         run: |
           export TEST_RUNNER_TIMEOUT="$(("$GITHUB_TIMEOUT" - 1))m"
-          ./develop/github/monitor_test.sh ${{ matrix.cmd }}
+          args=()
+          if [[ -n "$TESTSHARD_COUNT" ]]; then
+            packages=$(jq -er '
+              .packages | keys |
+              if length > 0 and all(.[]; test("^[A-Za-z0-9_][A-Za-z0-9._/-]+$"))
+              then join(" ")
+              else error("expected concrete Go package import paths")
+              end
+            ' .github/test-shard-salt.json)
+            args+=("FUNCTIONAL_TEST_ROOT=$packages")
+          fi
+          ./develop/github/monitor_test.sh ${{ matrix.cmd }} "${args[@]}"
         env:
-          TEST_TOTAL_SHARDS: ${{ matrix.total_shards }}
-          TEST_SHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
+          TESTSHARD_COUNT: ${{ matrix.total_shards }}
+          TESTSHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
           TEST_ARGS: "${{ matrix.test_args }}"
           TEMPORAL_TEST_LOG_FILE: ${{ github.workspace }}/.testoutput/debug.log
           TEMPORAL_TEST_LOG_LEVEL: warn

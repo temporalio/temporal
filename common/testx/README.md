@@ -11,4 +11,4 @@ Collection of general-purpose Go test helpers.
 - `softassert`: log failed invariants without stopping execution.
 - `testcontext`: shared test contexts with deadlines and decorators.
 - `testhooks`: typed, scoped hooks enabled with `-tags test_dep`.
-- `testlogger`: backend-independent test logging with expectations, captures, and failure diagnostics.
+- `testshard`: package-scoped Go test sharding and a salt optimizer.

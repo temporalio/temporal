@@ -3,10 +3,8 @@ module go.temporal.io/testx
 go 1.27.4
 
 require (
-	github.com/google/go-cmp v0.7.0
-	github.com/jstemmer/go-junit-report/v2 v2.1.0
+	github.com/dgryski/go-farm v0.0.0-20240924180020-3414d57e47da
 	github.com/stretchr/testify v1.11.1
-	golang.org/x/time v0.15.0
 )
 
 require (
