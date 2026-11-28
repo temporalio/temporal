@@ -78,7 +78,8 @@ one per line. The `file` and `changed` outputs report the configuration path and
 whether any salt changed. Set `create-pr: "true"` to also push a branch and open a
 pull request, configured by the `pr-*` inputs (the token needs to push and create
 pull requests); the `pr_url` output holds its URL. Set `pr-auto-merge` to `squash`,
-`merge` or `rebase` to enable auto-merge with the same token. If the optimizer
+`merge` or `rebase` to enable auto-merge with the same token. Set `pr-approve-token`
+to a token of a different identity to approve the pull request. If the optimizer
 fails, the `error` output holds its last diagnostics for a later `if: failure()` step.
 
 ```yaml

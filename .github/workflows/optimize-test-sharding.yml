@@ -47,15 +47,9 @@ jobs:
           workflow: run-tests.yml
           create-pr: "true"
           pr-auto-merge: squash
+          pr-approve-token: ${{ secrets.GITHUB_TOKEN }}
           pr-branch: ${{ env.BRANCH }}
           pr-commit-user-name: Temporal Data
           pr-commit-user-email: commander-data@temporal.io
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
-
-      - name: Approve pull request
-        if: steps.optimize.outputs.pr_url != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ steps.optimize.outputs.pr_url }}
-        run: gh pr review --approve "${PR_URL}"

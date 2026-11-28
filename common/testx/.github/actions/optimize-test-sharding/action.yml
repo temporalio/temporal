@@ -20,6 +20,9 @@ inputs:
   pr-auto-merge:
     description: Merge method (squash, merge, or rebase) for enabling auto-merge on the pull request. Empty leaves auto-merge off.
     default: ""
+  pr-approve-token:
+    description: If set, approve the pull request with this token. It must belong to a different identity than GH_TOKEN, because an author cannot approve its own pull request.
+    default: ""
   pr-branch:
     description: Branch for the pull request. An existing remote branch (and its pull request) is replaced.
     default: auto/optimize-test-sharding
@@ -110,6 +113,7 @@ runs:
         TITLE: ${{ inputs.pr-title }}
         BODY: ${{ inputs.pr-body }}
         AUTO_MERGE: ${{ inputs.pr-auto-merge }}
+        APPROVE_TOKEN: ${{ inputs.pr-approve-token }}
         USER_NAME: ${{ inputs.pr-commit-user-name }}
         USER_EMAIL: ${{ inputs.pr-commit-user-email }}
         CONFIG_FILE: ${{ steps.optimize.outputs.file }}
@@ -142,4 +146,8 @@ runs:
 
         if [[ -n "$AUTO_MERGE" ]]; then
           gh pr merge "$pr_url" --auto "--${AUTO_MERGE}"
+        fi
+
+        if [[ -n "$APPROVE_TOKEN" ]]; then
+          GH_TOKEN="$APPROVE_TOKEN" gh pr review --approve "$pr_url"
         fi
