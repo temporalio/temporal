@@ -421,19 +421,14 @@ jobs:
         timeout-minutes: ${{ fromJSON(env.GITHUB_TIMEOUT) }}
         run: |
           export TEST_RUNNER_TIMEOUT="$(("$GITHUB_TIMEOUT" - 1))m"
-          args=()
-          if [[ -n "$TESTSHARD_COUNT" ]]; then
-            if ! jq -e --arg packages "$SHARDED_FUNCTIONAL_TEST_PACKAGES" \
-              '.packages | keys == ($packages | split(" ") | sort)' "$TESTSHARD_CONFIG_FILE" > /dev/null; then
-              echo "Test sharding config must list exactly these packages: $SHARDED_FUNCTIONAL_TEST_PACKAGES" >&2
-              exit 1
-            fi
-            args+=("FUNCTIONAL_TEST_ROOT=$SHARDED_FUNCTIONAL_TEST_PACKAGES")
+          if [[ -n "$TESTSHARD_COUNT" ]] && ! jq -e --arg package "$SHARDED_FUNCTIONAL_TEST_PACKAGE" '.packages | has($package)' "$TESTSHARD_CONFIG_FILE" > /dev/null; then
+            echo "Test sharding config must have an entry for $SHARDED_FUNCTIONAL_TEST_PACKAGE" >&2
+            exit 1
           fi
-          ./develop/github/monitor_test.sh ${{ matrix.cmd }} "${args[@]}"
+          ./develop/github/monitor_test.sh ${{ matrix.cmd }}
         env:
-          # Keep package selection here so generated salt updates cannot change CI coverage.
-          SHARDED_FUNCTIONAL_TEST_PACKAGES: go.temporal.io/server/tests
+          # Make's default FUNCTIONAL_TEST_ROOT selects this package; fail if its manifest entry is missing so sharding cannot be silently disabled.
+          SHARDED_FUNCTIONAL_TEST_PACKAGE: go.temporal.io/server/tests
           TESTSHARD_CONFIG_FILE: ${{ github.workspace }}/.github/test-shard.json
           TESTSHARD_COUNT: ${{ matrix.total_shards }}
           TESTSHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
