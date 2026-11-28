@@ -34,7 +34,7 @@ jobs:
           ref: main
           token: ${{ steps.generate-token.outputs.token }}
 
-      - name: Optimize functional test sharding
+      - name: Optimize test sharding
         id: optimize
         uses: ./common/testx/.github/actions/optimize-test-sharding
         with:
