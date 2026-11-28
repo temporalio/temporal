@@ -46,10 +46,10 @@ jobs:
         with:
           workflow: run-tests.yml
           create-pr: "true"
-          auto-merge: squash
-          branch: ${{ env.BRANCH }}
-          commit-user-name: Temporal Data
-          commit-user-email: commander-data@temporal.io
+          pr-auto-merge: squash
+          pr-branch: ${{ env.BRANCH }}
+          pr-commit-user-name: Temporal Data
+          pr-commit-user-email: commander-data@temporal.io
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
 

@@ -76,10 +76,10 @@ repository and setting up Go. It updates the configuration in the checkout. Pass
 a `GH_TOKEN` with Actions read access, and any other flags through `extra-args`,
 one per line. The `file` and `changed` outputs report the configuration path and
 whether any salt changed. Set `create-pr: "true"` to also push a branch and open a
-pull request (the token needs to push and create pull requests); the `pr_url`
-output holds its URL. Set `auto-merge` to `squash`, `merge` or `rebase` to enable
-auto-merge with the same token. If the optimizer fails, the `error` output holds its last
-diagnostics for a later `if: failure()` step.
+pull request, configured by the `pr-*` inputs (the token needs to push and create
+pull requests); the `pr_url` output holds its URL. Set `pr-auto-merge` to `squash`,
+`merge` or `rebase` to enable auto-merge with the same token. If the optimizer
+fails, the `error` output holds its last diagnostics for a later `if: failure()` step.
 
 ```yaml
 - uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
