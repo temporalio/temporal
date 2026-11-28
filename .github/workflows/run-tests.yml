@@ -424,7 +424,6 @@ jobs:
           export TEST_RUNNER_TIMEOUT="$(("$GITHUB_TIMEOUT" - 1))m"
           ./develop/github/monitor_test.sh ${{ matrix.cmd }}
         env:
-          TESTSHARD_CONFIG_FILE: ${{ github.workspace }}/.github/test-shard.yml
           TESTSHARD_COUNT: ${{ matrix.total_shards }}
           TESTSHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
           TEST_ARGS: "${{ matrix.test_args }}"
