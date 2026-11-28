@@ -78,3 +78,20 @@ func TestGroupSaltByPackage(t *testing.T) {
 		require.Equal(t, Shard{index: 1, total: 5, salt: "shared"}, shard)
 	}
 }
+
+func TestTestBinaryShardUsesManifestPackage(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test-shard.json")
+	t.Setenv(ConfigFileEnv, path)
+	t.Setenv("TESTSHARD_COUNT", "5")
+	t.Setenv("TESTSHARD_INDEX", "1")
+
+	require.NoError(t, os.WriteFile(path, []byte(`{"packages":{"go.temporal.io/testx/testshard":{"salt":"matched"}}}`), 0600))
+	shard, err := fromTestEnv()
+	require.NoError(t, err)
+	require.Equal(t, Shard{index: 1, total: 5, salt: "matched"}, shard)
+
+	require.NoError(t, os.WriteFile(path, []byte(`{"packages":{"go.temporal.io/testx/testshard/subpackage":{"salt":"other"}}}`), 0600))
+	shard, err = fromTestEnv()
+	require.NoError(t, err)
+	require.Equal(t, Shard{}, shard)
+}

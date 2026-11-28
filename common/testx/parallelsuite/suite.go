@@ -186,12 +186,11 @@ func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, m
 	await.RequireTruef(s.T(), fn, timeout, interval, msg, args...)
 }
 
-var shardForTest = func(*testing.T) testshard.Shard { return testshard.Shard{} }
-
-// ConfigureSharding sets how Run and RunLegacySequential select a shard in this test binary.
-// Call it during package initialization, before running suites.
-func ConfigureSharding(resolve func(*testing.T) testshard.Shard) {
-	shardForTest = resolve
+func shardForTest(t *testing.T) testshard.Shard {
+	t.Helper()
+	shard, err := testshard.FromTestEnv()
+	require.NoError(t, err)
+	return shard
 }
 
 // Run discovers and runs all exported Test* methods on the given suite in parallel.
@@ -200,7 +199,7 @@ func ConfigureSharding(resolve func(*testing.T) testshard.Shard) {
 // *testing.T. Both the suite-level test and each method subtest are marked as
 // parallel. Any sequential setup must happen before calling Run.
 //
-// The suite must embed [Suite] and have no other fields.
+// The suite must embed [Suite] and have no other fields. Sharding follows [testshard.FromTestEnv].
 func Run[T TestingSuite](t *testing.T, s T, args ...any) {
 	t.Helper()
 	run(t, s, shardForTest(t), true, args...)

@@ -12,7 +12,7 @@ import (
 // DefaultConfigFile is relative to the repository root.
 const DefaultConfigFile = ".github/test-shard.json"
 
-// ConfigFileEnv overrides the configuration file path used by FromEnvForPackage.
+// ConfigFileEnv overrides the configuration file path used by FromTestEnv and FromEnvForPackage.
 const ConfigFileEnv = "TESTSHARD_CONFIG_FILE"
 
 // Config maps exact Go import paths to their sharding settings.
@@ -93,6 +93,8 @@ func WriteConfig(path string, config Config) error {
 	return os.Rename(file.Name(), path)
 }
 
+var errPackageNotConfigured = errors.New("no sharding salt for package")
+
 func packageSalt(pkg string) (string, error) {
 	if path := os.Getenv(ConfigFileEnv); path != "" {
 		return readPackageSalt(path, pkg)
@@ -122,7 +124,7 @@ func readPackageSalt(path, pkg string) (string, error) {
 	}
 	settings, ok := config.Packages[pkg]
 	if !ok {
-		return "", fmt.Errorf("no sharding salt for package %q in %s", pkg, path)
+		return "", fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
 	}
 	if settings.Group != "" {
 		return config.Groups[settings.Group].Salt, nil

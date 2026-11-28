@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,10 +57,44 @@ func FromEnvForPackage(pkg string, options ...Option) (Shard, error) {
 	return fromEnv(func() (string, error) { return packageSalt(pkg) }, options)
 }
 
+var testEnvShard = sync.OnceValues(fromTestEnv)
+
+// FromTestEnv uses the current Go test binary's import path to select its salt.
+// Test binaries outside the configuration run unsharded. It caches the result
+// for the lifetime of the test binary.
+func FromTestEnv() (Shard, error) {
+	return testEnvShard()
+}
+
+const shardCountEnv, shardIndexEnv = "TESTSHARD_COUNT", "TESTSHARD_INDEX"
+
+func fromTestEnv() (Shard, error) {
+	if os.Getenv(shardCountEnv) == "" || os.Getenv(shardIndexEnv) == "" {
+		return Shard{}, nil
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return Shard{}, errors.New("missing Go test binary build information")
+	}
+	// go test builds a main package whose import path ends in .test.
+	pkg, ok := strings.CutSuffix(info.Path, ".test")
+	if !ok || pkg == "" {
+		return Shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
+	}
+	salt, err := packageSalt(pkg)
+	if errors.Is(err, errPackageNotConfigured) || (errors.Is(err, os.ErrNotExist) && os.Getenv(ConfigFileEnv) == "") {
+		return Shard{}, nil
+	}
+	if err != nil {
+		return Shard{}, err
+	}
+	return FromEnv(salt)
+}
+
 func fromEnv(resolveSalt func() (string, error), options []Option) (Shard, error) {
 	cfg := config{
-		totalShardsEnv: "TESTSHARD_COUNT",
-		shardIndexEnv:  "TESTSHARD_INDEX",
+		totalShardsEnv: shardCountEnv,
+		shardIndexEnv:  shardIndexEnv,
 	}
 	for _, option := range options {
 		option(&cfg)

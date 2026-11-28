@@ -57,13 +57,14 @@ runs:
         set -euo pipefail
         dir=$(mktemp -d)
         trap 'rm -rf "$dir"' EXIT
-        GOWORK=off go -C "$GITHUB_ACTION_PATH/../../../common/testx" build -o "$dir/optimize-test-sharding" ./testshard/cmd/optimize-test-sharding
+        GOWORK=off go -C "$GITHUB_ACTION_PATH/../../.." build -o "$dir/optimize-test-sharding" ./testshard/cmd/optimize-test-sharding
         cd "$GITHUB_WORKSPACE"
-        args=()
+        args=(
+          -workflow "$WORKFLOW" -artifact-pattern "$ARTIFACT_PATTERN" -shards "$SHARDS"
+          -package "$PACKAGE" -group "$GROUP" -branch "$BRANCH" -event "$EVENT" -depth "$DEPTH"
+          -require-all-shards="$REQUIRE_ALL_SHARDS" -skip-empty-runs="$SKIP_EMPTY_RUNS"
+        )
         if [[ -n "$CONFIG_FILE" ]]; then
           args+=(-file "$CONFIG_FILE")
         fi
-        "$dir/optimize-test-sharding" "${args[@]}" \
-          -workflow "$WORKFLOW" -artifact-pattern "$ARTIFACT_PATTERN" -shards "$SHARDS" \
-          -package "$PACKAGE" -group "$GROUP" -branch "$BRANCH" -event "$EVENT" -depth "$DEPTH" \
-          -require-all-shards="$REQUIRE_ALL_SHARDS" -skip-empty-runs="$SKIP_EMPTY_RUNS"
+        "$dir/optimize-test-sharding" "${args[@]}"

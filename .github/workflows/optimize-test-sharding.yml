@@ -55,7 +55,7 @@ jobs:
 
       - name: Optimize functional test sharding
         # NOTE: shard count must match shards in run-tests.yml, so it is read from that file.
-        uses: ./.github/actions/optimize-test-sharding
+        uses: ./common/testx/.github/actions/optimize-test-sharding
         with:
           shards: ${{ steps.shard-count.outputs.count }}
           workflow: run-tests.yml

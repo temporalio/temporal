@@ -3,8 +3,10 @@ package parallelsuite
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -294,15 +296,16 @@ func TestRunShardingProcess(t *testing.T) {
 func TestRunSharding(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name     string
-		total    string
-		index    string
-		legacy   bool
-		plainRun bool
-		filter   string
-		want     string
+		name            string
+		total           string
+		index           string
+		legacy          bool
+		manifestPackage string
+		filter          string
+		want            string
 	}{
-		{name: "unsharded runner ignores environment", total: "4", index: "invalid", plainRun: true, want: "TestA TestB TestC nested"},
+		{name: "unlisted package ignores environment", total: "4", index: "invalid", manifestPackage: "example.com/other", want: "TestA TestB TestC nested"},
+		{name: "listed package shards by convention", total: "4", index: "2", manifestPackage: "go.temporal.io/testx/parallelsuite", want: "TestA nested"},
 		{name: "disabled", want: "TestA TestB TestC nested"},
 		{name: "one shard", total: "1", index: "0", want: "TestA TestB TestC nested"},
 		{name: "owns nested test", total: "4", index: "2", want: "TestA nested"},
@@ -316,10 +319,16 @@ func TestRunSharding(t *testing.T) {
 			executable, err := os.Executable()
 			require.NoError(t, err)
 			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
+			configFile := ""
+			if tc.manifestPackage != "" {
+				configFile = filepath.Join(t.TempDir(), "test-shard.json")
+				config := fmt.Sprintf(`{"packages":{%q:{"salt":"-test-salt"}}}`, tc.manifestPackage)
+				require.NoError(t, os.WriteFile(configFile, []byte(config), 0600))
+			}
 			cmd.Env = append(os.Environ(),
 				"TESTX_SHARD_PROCESS=1", "TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index,
 				"TESTX_SHARD_WANT="+tc.want, "TESTX_SHARD_LEGACY="+strconv.FormatBool(tc.legacy),
-				"TESTX_SHARD_PLAIN_RUN="+strconv.FormatBool(tc.plainRun))
+				"TESTX_SHARD_PLAIN_RUN="+strconv.FormatBool(tc.manifestPackage != ""), testshard.ConfigFileEnv+"="+configFile)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
 		})

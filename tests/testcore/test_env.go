@@ -256,7 +256,7 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	t.Helper()
 
 	// Check test sharding early, before any expensive operations.
-	FunctionalTestShard(t).SkipUnlessInShard(t)
+	functionalTestShard(t).SkipUnlessInShard(t)
 
 	options := testOptions{t: t}
 	for _, opt := range opts {

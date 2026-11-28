@@ -29,10 +29,6 @@ require.NoError(t, err)
 parallelsuite.RunInShard(t, shard, &MySuite{})
 ```
 
-By default, `parallelsuite.Run` ignores the shard environment. To opt a whole
-test binary into sharding, call `parallelsuite.ConfigureSharding` during package
-initialization.
-
 ## Package sharding configuration
 
 Projects with several Go test packages can keep their salts in
@@ -48,10 +44,14 @@ Projects with several Go test packages can keep their salts in
 }
 ```
 
-Use `testshard.FromEnvForPackage("example.com/project/tests")` at test startup.
-It looks up the exact import path once per call and searches upward from the
-test working directory. Set `TESTSHARD_CONFIG_FILE` to use another file. If the
-shard count and index are set, a missing package or file is a configuration error.
+With the shard count and index set, `parallelsuite.Run` automatically shards suites
+in packages listed in the file. It gets the import path from the test binary's
+build information and searches upward from the test working directory for the
+file. Packages absent from the file run in full. Set `TESTSHARD_CONFIG_FILE` to
+use another file.
+
+For other test runners, use `testshard.FromTestEnv()` to apply the same convention,
+or `testshard.FromEnvForPackage(importPath)` to select a package explicitly.
 
 Packages that run in the same shard jobs can share a salt:
 
@@ -67,8 +67,7 @@ Packages that run in the same shard jobs can share a salt:
 }
 ```
 
-Each package still calls `FromEnvForPackage` with its own import path. The
-optimizer balances the combined test durations across the group's shards.
+The optimizer balances the combined test durations across the group's shards.
 
 Run the optimizer from the repository root with an authenticated GitHub CLI:
 
@@ -91,7 +90,7 @@ the repository and setting up Go. Pass a `GH_TOKEN` with Actions read access.
 The action updates the sharding configuration in the checkout.
 
 ```yaml
-- uses: temporalio/temporal/.github/actions/optimize-test-sharding@<ref>
+- uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
   with:
     workflow: run-tests.yml
     artifact-pattern: 'junit-xml-*'
