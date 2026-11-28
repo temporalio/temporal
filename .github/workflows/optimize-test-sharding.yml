@@ -46,7 +46,6 @@ jobs:
         with:
           workflow: run-tests.yml
         env:
-          TESTSHARD_CONFIG_FILE: ${{ env.SHARD_CONFIG_FILE }}
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
 
       - name: Create pull request
