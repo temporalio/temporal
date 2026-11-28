@@ -31,69 +31,58 @@ parallelsuite.RunInShard(t, shard, &MySuite{})
 
 ## Lane configuration
 
-Projects with several Go test packages can describe their sharded CI lanes in
-`.github/test-shard.yml`. A lane is a set of packages that run in the same shard
-jobs, so they share a shard count and a salt:
+Describe sharded CI lanes in `.github/test-shard.yml`. A lane is a set of
+packages that run in the same shard jobs, so they share a shard count and a salt.
+A package belongs to at most one lane:
 
 ```yaml
 lanes:
   functional:
-    shards: 5
+    shards: 5 # CI workflows read the shard count from here.
     salt: -salt-2827
     packages:
       - example.com/project/tests
-  integration:
-    shards: 3
-    salt: -salt-1041
-    packages:
-      - example.com/project/one
-      - example.com/project/two
 ```
 
-A package belongs to at most one lane. CI workflows read `shards` from the file
-so the count lives in one place. The optimizer rewrites only `salt` and keeps
-comments, so comments are safe to add.
+With the shard count and index set, `parallelsuite.Run` shards suites in listed
+packages. It finds the package from the test binary's build information and the
+file by searching upward from the test working directory. Unlisted packages run
+in full. Set `TESTSHARD_CONFIG_FILE` to use another file. Other test runners can
+call `testshard.FromTestEnv()` or `testshard.FromEnvForPackage(importPath)`.
 
-With the shard count and index set, `parallelsuite.Run` automatically shards suites
-in packages listed in the file. It gets the import path from the test binary's
-build information and searches upward from the test working directory for the
-file. Packages absent from the file run in full. Set `TESTSHARD_CONFIG_FILE` to
-use another file.
+## Optimizer
 
-For other test runners, use `testshard.FromTestEnv()` to apply the same convention,
-or `testshard.FromEnvForPackage(importPath)` to select a package explicitly.
-
-The optimizer balances the combined test durations of a lane's packages across its shards.
-
-Run the optimizer from the repository root with an authenticated GitHub CLI:
+The optimizer balances the median test durations of a lane's packages across its
+shards. It rewrites only `salt` and keeps comments. Run it from the repository
+root with an authenticated GitHub CLI:
 
 ```sh
-go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding \
-  -workflow run-tests.yml
+go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding -workflow run-tests.yml
 ```
 
-JUnit reports must identify the package by its Go import path in the suite name
-or testcase classname. The optimizer samples recent successful workflow runs
-and uses median durations. It optimizes every lane, or one with `-lane`. Artifacts default to the
-pattern `junit-xml--*shard*--<lane>-test`; override it with `-artifact-pattern`. Use `-file` to override the configuration file,
-and `-depth 1` for packages that shard at the top-level test. Suite methods use
-the default depth of two. If your workflow uploads one artifact per shard, use
-`-require-all-shards` to fail on incomplete uploads. Artifact names must contain
-a zero-based shard index, such as `junit-shard0` or `integration-junit-0`.
-Use `-skip-empty-runs` if some successful runs skip the entire test matrix.
+JUnit reports must name the package by its Go import path in the suite name or
+testcase classname. Artifact names default to `junit-xml--*shard*--<lane>-test`
+and must contain a zero-based shard index. Useful flags:
 
-GitHub Actions workflows can use the composite action below after checking out
-the repository and setting up Go. Pass a `GH_TOKEN` with Actions read access.
-The action updates the sharding configuration in the checkout.
+- `-lane` optimizes one lane instead of all.
+- `-artifact-pattern` overrides the artifact pattern.
+- `-file` overrides the configuration file.
+- `-depth 1` shards at the top-level test; the default of 2 covers suite methods.
+- `-require-all-shards` fails on incomplete uploads.
+- `-skip-empty-runs` skips runs whose test matrix was skipped.
+
+GitHub Actions workflows can use the composite action after checking out the
+repository and setting up Go. It updates the configuration in the checkout. Pass
+a `GH_TOKEN` with Actions read access, and any other flags through `extra-args`,
+one per line:
 
 ```yaml
 - uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
   with:
     workflow: run-tests.yml
+    extra-args: |
+      -event=merge_group
+      -branch=
   env:
     GH_TOKEN: ${{ github.token }}
 ```
-
-Pass optional CLI flags through `extra-args`, one argument per line. For example,
-use `-group=integration` to select a group or `-event=merge_group` and `-branch=`
-to sample merge-queue runs.
