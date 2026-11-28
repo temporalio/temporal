@@ -101,7 +101,11 @@ func writeGitHubOutputs(file string, changed bool) error {
 	if name == "" {
 		return nil
 	}
-	f, err := os.OpenFile(name, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
+	return appendOutputs(name, file, changed)
+}
+
+func appendOutputs(path, file string, changed bool) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return err
 	}
