@@ -122,7 +122,10 @@ func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context) error {
 	db.Lock()
 	defer db.Unlock()
 	if db.exclusiveWorkerAssignment != nil {
-		return nil
+		// Unexpected: an acquisition only starts on an unassigned queue. This should only happen when a previous
+		// single-session acquisition did not reach persistence and a new acquisition followed it.
+		softassert.Fail(db.logger, "exclusive worker assignment requested for an already assigned task queue")
+		return serviceerror.NewInternal("task queue is already assigned to an exclusive worker: a previous single-session acquisition may not have been persisted")
 	}
 	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
 	db.lastChange = time.Now()

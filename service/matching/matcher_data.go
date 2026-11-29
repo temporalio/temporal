@@ -49,8 +49,8 @@ type taskForwarderType int32
 const (
 	notTaskForwarder                     taskForwarderType = iota
 	parentTaskForwarder                                    // forwards tasks to parent partition
-	validatorTaskForwarder                                 // validates local backlog tasks
 	sessionWorkerQueueDrainTaskForwarder                   // moves a dead multi-session worker's backlog to the normal queue
+	validatorTaskForwarder                                 // validates local backlog tasks
 )
 
 // maxTokens is the maximum number of tokens we might consume at a time for simpleLimiter. This
@@ -63,7 +63,7 @@ const maxTokens = 1
 
 // pollerList is an intrusive doubly-linked list of waiting pollers. Pollers are matched
 // by walking from the head, so the list is kept in the order we want to match them:
-// local pollers, parent forwarders, validators, then the session worker queue drainer. Within each type, earlier
+// local pollers, parent forwarders, the session worker queue drainer, then validators. Within each type, earlier
 // poll start times come first; ties retain insertion order.
 //
 // It's intrusive (next/prev live in waitingPoller) so there's no per-poller allocation
@@ -461,7 +461,8 @@ func (d *matcherData) findMatch(allowForwarding bool, now int64) (matchedTask *i
 			// on the history side in this code path.
 			// Accepting one would mark the destination assigned in Matching without establishing History's
 			// destination binding, so subsequent workflow tasks would not be routed to this session.
-			// For now, we skip this.
+			// For now, we skip this. Queries should be seen here only when a user mixes single-session workers with
+			// workers without sessions on the same task queue, which lets non-first tasks go to the normal queue.
 			if task.isQuery() && poller.pollMetadata.isSingleSessionAcquisitionInProgress() {
 				continue
 			}

@@ -61,9 +61,11 @@ type (
 		NonNegligibleBacklogPriority() priorityKey
 		GetInternalTaskQueueStatus() []*taskqueuespb.InternalTaskQueueStatus
 		UnloadFromPartitionManager(unloadCause)
-		// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue in the background; done reports
+		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
 		// whether it emptied.
-		StartSessionWorkerQueueDrain(done func(drained bool))
+		DrainSessionWorkerQueueAsync(onDone func(drained bool))
+		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		QueueKey() *PhysicalTaskQueueKey
 		// MakePollerScalingDecision makes a decision on whether to scale pollers up or down based on the current state
 		// of the task queue and the task about to be returned.

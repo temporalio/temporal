@@ -338,7 +338,7 @@ func (tm *priTaskMatcher) drainSessionWorkerQueue(
 	done func(drained bool),
 ) {
 	retrier := tm.newBacklogTaskRetrier()
-	lim := quotas.NewDefaultOutgoingRateLimiter(tm.config.ForwarderMaxRatePerSecond)
+	lim := quotas.NewDefaultOutgoingRateLimiter(tm.config.SessionWorkerQueueDrainMaxRatePerSecond)
 	for {
 		// A draining queue has no pollers and refuses new tasks, so it would otherwise be unloaded as idle.
 		tm.markAlive()
@@ -705,6 +705,9 @@ func (tm *priTaskMatcher) beginSingleSessionAcquisition(ctx context.Context, noW
 	// The main idea here is to have a sequential allowance of pollers that are polling with the
 	// same stable identity so that we do not have multiple pollers with the same identity acquiring tasks
 	// from different workflows at the same time.
+	if tm.partition.TaskQueue().Name() == "" {
+		return false, serviceerror.NewInvalidArgument("single-session workflow polls require a normal task queue name")
+	}
 	tm.singleSessionAcquisitionMutex.Lock()
 	defer tm.singleSessionAcquisitionMutex.Unlock()
 
@@ -731,9 +734,6 @@ func (tm *priTaskMatcher) beginSingleSessionAcquisition(ctx context.Context, noW
 		// Note: Calling Wait here shall release singleSessionAcquisitionMutex so that some other poller can enter
 		// this method
 		tm.singleSessionAcquisitionCV.Wait(ctx.Done())
-	}
-	if tm.partition.TaskQueue().Name() == "" {
-		return false, serviceerror.NewInvalidArgument("single-session workflow polls require a normal task queue name")
 	}
 	tm.singleSessionAcquisitionInProgress = true
 	return true, nil
@@ -834,8 +834,7 @@ func (tm *priTaskMatcher) poll(
 	}
 
 	if pollMetadata.sessionOptions.GetSingleSession() != nil &&
-		(pollMetadata.conditions.GetNoWait() ||
-			(tm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY && !pollMetadata.isSingleSessionAcquisitionInProgress())) {
+		(pollMetadata.conditions.GetNoWait() || tm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY) {
 		// Only an acquisition owner may forward. NoWait cannot await an asynchronous forward. In other words,
 		// if the poller is not the acquisition owner, it will not forward the poll, preventing multiple pollers
 		// from acquiring different workflow tasks at the same time for the same stable identity.

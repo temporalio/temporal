@@ -1520,6 +1520,12 @@ backlog lag, count, and age for VERSIONED queues.`,
 		10,
 		`MatchingForwarderMaxRatePerSecond is the max rate at which add/query can be forwarded`,
 	)
+	MatchingSessionWorkerQueueDrainMaxRatePerSecond = NewTaskQueueFloatSetting(
+		"matching.sessionWorkerQueueDrainMaxRatePerSecond",
+		100,
+		`MatchingSessionWorkerQueueDrainMaxRatePerSecond is the max rate at which a dead multi-session worker's queue asks
+History to unbind the workflows of its backlog tasks`,
+	)
 	MatchingForwarderMaxChildrenPerNode = NewTaskQueueIntSetting(
 		"matching.forwarderMaxChildrenPerNode",
 		20,

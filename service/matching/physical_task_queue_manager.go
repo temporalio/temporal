@@ -851,7 +851,7 @@ func (c *physicalTaskQueueManagerImpl) UnloadFromPartitionManager(unloadCause un
 	c.partitionMgr.unloadPhysicalQueue(c, unloadCause)
 }
 
-func (c *physicalTaskQueueManagerImpl) StartSessionWorkerQueueDrain(done func(drained bool)) {
+func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(drained bool)) {
 	backlogDrained := func() bool {
 		for _, status := range c.backlogMgr.InternalStatus() {
 			if !status.GetBacklogDrained() {
@@ -860,7 +860,7 @@ func (c *physicalTaskQueueManagerImpl) StartSessionWorkerQueueDrain(done func(dr
 		}
 		return true
 	}
-	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, done)
+	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, onDone)
 }
 
 // unbindSession asks History to unbind the task's workflow from this queue's worker.

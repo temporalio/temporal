@@ -823,10 +823,19 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 	if err != nil {
 		return "", false, err
 	}
-	if sticky && !exclusiveSession {
-		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
-			return "", false, err
+	if sticky {
+		switch {
+		case sessionDirective == nil:
+			// An ordinary sticky task: its worker is gone if it has not polled recently.
+			if !stickyWorkerAvailable(pm) {
+				return "", false, serviceerrors.NewStickyWorkerUnavailable()
+			}
+		case !exclusiveSession:
+			if err := e.checkBoundWorker(ctx, pm); err != nil {
+				return "", false, err
+			}
 		}
+		// An exclusive binding's tasks wait for their worker, so it is never checked.
 	}
 
 	// This needs to move to history see - https://go.temporal.io/server/issues/181
@@ -882,10 +891,19 @@ func (e *matchingEngineImpl) AddActivityTask(
 	if err != nil {
 		return "", false, err
 	}
-	if sticky && !sessionDirective.GetIsExclusiveWorkerAssigned() {
-		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
-			return "", false, err
+	if sticky {
+		switch {
+		case sessionDirective == nil:
+			// An ordinary sticky task: its worker is gone if it has not polled recently.
+			if !stickyWorkerAvailable(pm) {
+				return "", false, serviceerrors.NewStickyWorkerUnavailable()
+			}
+		case !sessionDirective.GetIsExclusiveWorkerAssigned():
+			if err := e.checkBoundWorker(ctx, pm); err != nil {
+				return "", false, err
+			}
 		}
+		// An exclusive binding's tasks wait for their worker, so it is never checked.
 	}
 
 	var expirationTime *timestamppb.Timestamp
@@ -927,22 +945,6 @@ func (e *matchingEngineImpl) AddActivityTask(
 }
 
 // persistedTaskQueueInfo reads the partition's metadata from persistence without loading it, or nil if it has none.
-func (e *matchingEngineImpl) persistedTaskQueueInfo(ctx context.Context, partition tqid.Partition) (*persistencespb.TaskQueueInfo, error) {
-	queue := UnversionedQueueKey(partition)
-	response, err := e.taskManager.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{
-		NamespaceID: queue.NamespaceId(),
-		TaskQueue:   queue.PersistenceName(),
-		TaskType:    queue.TaskType(),
-	})
-	if _, notFound := errors.AsType[*serviceerror.NotFound](err); notFound {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	return response.TaskQueueInfo, nil
-}
-
 func (e *matchingEngineImpl) GrantEagerDispatch(
 	ctx context.Context,
 	request *matchingservice.GrantEagerDispatchRequest,
@@ -1951,13 +1953,34 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 		return nil, err
 	}
 
-	if req.ReportStats {
-		// Note: we are not folding stats that are present in each and every sticky task queue partition on a describe task queue for a normal task
-		// queue. This code is specifically designed for enabling support for the WCI + Single Session workers, which query the stats for a specific sticky task queue
-		// partition.
-		sticky := partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY
-		if !pm.Partition().IsRoot() && !sticky {
-			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition or a sticky task queue")
+	if req.ReportStats && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// Stats are only reported for those sticky queues that are assigned to a single-session worker. It has a single partition, this
+		// one, and is unversioned, so its stats are read here directly.
+		if err := pm.WaitUntilInitialized(ctx); err != nil {
+			return nil, err
+		}
+		if !pm.ExclusiveWorkerAssigned() {
+			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition or a sticky task queue assigned to a single-session worker")
+		}
+		partitionResp, err := pm.Describe(ctx, map[string]bool{"": true}, false, true, false, false, false)
+		if err != nil {
+			return nil, err
+		}
+		stats, statsByPriority := &taskqueuepb.TaskQueueStats{}, make(map[int32]*taskqueuepb.TaskQueueStats)
+		for _, vii := range partitionResp.GetVersionsInfoInternal() {
+			for pri, priorityStats := range vii.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey() {
+				if _, ok := statsByPriority[pri]; !ok {
+					statsByPriority[pri] = &taskqueuepb.TaskQueueStats{}
+				}
+				taskqueue.MergeStats(stats, priorityStats)
+				taskqueue.MergeStats(statsByPriority[pri], priorityStats)
+			}
+		}
+		descrResp.DescResponse.Stats = stats
+		descrResp.DescResponse.StatsByPriorityKey = statsByPriority
+	} else if req.ReportStats {
+		if !pm.Partition().IsRoot() {
+			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition")
 		}
 
 		var buildIds []string
@@ -1969,10 +1992,6 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 		}
 
 		// TODO(stephan): cache each version separately to allow re-use of cached stats
-		// TODO (Shivam): only root partitions have a stats cache, so sticky describes always miss it. Not worth it yet:
-		// the intended caller is just the WCI workflow, which calls this on average once every 60 seconds, so a cache
-		// with a 5s TTL (matching.TaskQueueInfoByBuildIdTTL) would rarely hit. Revisit as an optimization if sticky
-		// describes get frequent.
 		cacheKey := "dtq_default:" + strings.Join(buildIds, ",")
 		if ts := pm.GetCache(cacheKey); ts != nil {
 			//revive:disable-next-line:unchecked-type-assertion
@@ -1983,8 +2002,8 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 			taskQueueStats := &taskqueuepb.TaskQueueStats{}
 			taskQueueStatsByPriority := make(map[int32]*taskqueuepb.TaskQueueStats)
 
-			// No version was requested, so we need to query all versions. A sticky task queue is unversioned.
-			if len(buildIds) == 0 && !sticky {
+			// No version was requested, so we need to query all versions.
+			if len(buildIds) == 0 {
 				userData, _, err := pm.GetUserDataManager().GetUserData()
 				if err != nil {
 					return nil, err
@@ -2015,9 +2034,6 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 				reportUnversioned = true
 			}
 
-			if sticky {
-				reportUnversioned = true
-			}
 			if reportUnversioned {
 				buildIds = append(buildIds, "")
 			}
@@ -2025,20 +2041,14 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 			// query each partition for stats
 			// TODO(stephanos): don't query root partition again
 			for i := 0; i < pm.PartitionCount(); i++ {
-				taskQueuePartition := &taskqueuespb.TaskQueuePartition{
-					TaskQueue:     req.TaskQueue.Name,
-					TaskQueueType: req.TaskQueueType,
-					PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(i)},
-				}
-				if sticky {
-					// A sticky task queue has a single partition.
-					taskQueuePartition.TaskQueue = req.TaskQueue.GetNormalName()
-					taskQueuePartition.PartitionId = &taskqueuespb.TaskQueuePartition_StickyName{StickyName: req.TaskQueue.Name}
-				}
 				partitionResp, err := e.matchingRawClient.DescribeTaskQueuePartition(ctx,
 					&matchingservice.DescribeTaskQueuePartitionRequest{
-						NamespaceId:        request.GetNamespaceId(),
-						TaskQueuePartition: taskQueuePartition,
+						NamespaceId: request.GetNamespaceId(),
+						TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+							TaskQueue:     req.TaskQueue.Name,
+							TaskQueueType: req.TaskQueueType,
+							PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(i)},
+						},
 						Versions: &taskqueuepb.TaskQueueVersionSelection{
 							BuildIds:    buildIds,
 							Unversioned: reportUnversioned,
@@ -2978,8 +2988,9 @@ func (e *matchingEngineImpl) ForceUnloadTaskQueuePartition(
 	return &matchingservice.ForceUnloadTaskQueuePartitionResponse{WasLoaded: wasLoaded}, nil
 }
 
-// drainExpiredSessionWorker drains the queue of a multi-session worker whose heartbeats stopped.
-func drainExpiredSessionWorker(
+// getSessionWorkerQueuesDrainer returns a function that drains the queues of a multi-session worker whose heartbeats
+// stopped.
+func getSessionWorkerQueuesDrainer(
 	client matchingservice.MatchingServiceClient,
 	logger log.Logger,
 ) func(namespace.ID, *workerpb.WorkerHeartbeat) {
@@ -3025,17 +3036,13 @@ func (e *matchingEngineImpl) DrainSessionWorkerQueue(
 	if !ns.ActiveInCluster(e.clusterMeta.GetCurrentClusterName()) {
 		return &matchingservice.DrainSessionWorkerQueueResponse{}, nil
 	}
-	// No metadata means nothing was ever queued, and an exclusive worker's tasks wait for its replacement.
-	info, err := e.persistedTaskQueueInfo(ctx, partition)
-	if err != nil {
-		recordSessionWorkerQueueDrain(e.metricsHandler, ns.Name().String(), sessionWorkerQueueDrainStartFailed)
-		return nil, err
-	}
-	if info == nil || info.GetExclusiveWorkerAssignment() != nil {
-		return &matchingservice.DrainSessionWorkerQueueResponse{}, nil
-	}
-	// An unload at any point stops the drain part-way; the drain is best effort.
+	// A dead worker's queue is almost always still loaded, so this rarely reads the database. An unload at any point
+	// stops the drain part-way; the drain is best effort.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, true, loadCauseSessionWorkerQueueDrain)
+	if err == nil {
+		// The queue's exclusive worker assignment is known once it is initialized.
+		err = pm.WaitUntilInitialized(ctx)
+	}
 	if err != nil {
 		recordSessionWorkerQueueDrain(e.metricsHandler, ns.Name().String(), sessionWorkerQueueDrainStartFailed)
 		return nil, err
@@ -4113,22 +4120,12 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 	return pm != nil && pm.HasPollerAfter("", time.Now().Add(-stickyPollerUnavailableWindow))
 }
 
-// checkBoundWorker returns StickyWorkerUnavailable when the worker that owns this sticky queue is dead, so History
-// sends the task to the normal queue instead. The worker counts as alive if it polled the queue recently, or if it
-// still appears in the in-memory heartbeat cache. The heartbeat lookup only applies to tasks History marked with a
-// session directive; an ordinary sticky task without a recent poller is unavailable, as for any sticky queue. Only
-// used for workflows that are not exclusively bound to a worker.
-func (e *matchingEngineImpl) checkBoundWorker(
-	ctx context.Context,
-	pm taskQueuePartitionManager,
-	sessionDirective *taskqueuespb.TaskSessionDirective,
-) error {
+// checkBoundWorker returns StickyWorkerUnavailable when the multi-session worker that owns this sticky queue is dead,
+// so History unbinds the workflow. The worker counts as alive if it polled the queue recently, or if it still appears
+// in the worker heartbeat registry.
+func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager) error {
 	if stickyWorkerAvailable(pm) {
 		return nil
-	}
-	if sessionDirective == nil {
-		// A task without a session directive is an ordinary sticky task: its worker is gone.
-		return serviceerrors.NewStickyWorkerUnavailable()
 	}
 	available, err := e.boundWorkerAvailable(ctx, pm)
 	if err != nil {

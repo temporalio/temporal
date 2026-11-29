@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -1455,7 +1456,8 @@ func TestTaskQueueSingleSessionMetadata(t *testing.T) {
 /*
 TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
 1. Load an unassigned sticky workflow queue and persist its assignment.
-2. Verify the assignment has no expiry and RangeID is unchanged, including when the assignment call is repeated.
+2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
+   changes nothing.
 3. Reload the queue and verify its assignment is still present.
 */
 func TestSingleSessionAssignmentPersists(t *testing.T) {
@@ -1483,7 +1485,8 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	require.Equal(t, rangeID, persisted.RangeID, "assignment preserves the writer's allocated ID block")
 
 	err = db.assignExclusiveWorker(t.Context())
-	require.NoError(t, err)
+	require.ErrorAs(t, err, new(*serviceerror.Internal))
+	require.True(t, db.ExclusiveWorkerAssigned())
 	require.Equal(t, persisted.RangeID, db.RangeID())
 
 	reloaded := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)

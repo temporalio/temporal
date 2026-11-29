@@ -20,6 +20,8 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
@@ -255,11 +257,18 @@ func (e *sessionMoveEnv) requireNextRunOn(worker string, queue *taskqueuepb.Task
 // awaitQueuedOn waits until a task is queued on worker's sticky queue of taskType.
 func (e *sessionMoveEnv) awaitQueuedOn(worker string, taskType enumspb.TaskQueueType) {
 	await.Require(e.t.Context(), e.t, func(t *await.T) {
-		response, err := e.env.FrontendClient().DescribeTaskQueue(t.Context(), &workflowservice.DescribeTaskQueueRequest{
-			Namespace: e.env.Namespace().String(), TaskQueue: e.stickyQueue(worker), TaskQueueType: taskType, ReportStats: true,
+		// DescribeTaskQueue reports stats only for a sticky queue assigned to a single-session worker, so read the
+		// partition directly.
+		response, err := e.env.GetTestCluster().MatchingClient().DescribeTaskQueuePartition(t.Context(), &matchingservice.DescribeTaskQueuePartitionRequest{
+			NamespaceId: e.env.NamespaceID().String(),
+			TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+				TaskQueue: e.tv.TaskQueue().GetName(), TaskQueueType: taskType,
+				PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: e.stickyQueue(worker).GetName()},
+			},
+			Versions: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true}, ReportStats: true, OnlyIfLoaded: true,
 		})
 		require.NoError(t, err)
-		require.Positive(t, response.GetStats().GetApproximateBacklogCount())
+		require.Positive(t, response.GetVersionsInfoInternal()[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount())
 	}, 10*time.Second, 100*time.Millisecond)
 }
 
@@ -286,6 +295,17 @@ func (e *sessionMoveEnv) shutDownWorker(worker string) {
 		},
 	})
 	require.NoError(e.t, err)
+}
+
+// awaitEvicted waits until the worker heartbeat registry no longer knows worker.
+func (e *sessionMoveEnv) awaitEvicted(worker string) {
+	await.Require(e.t.Context(), e.t, func(t *await.T) {
+		_, err := e.env.FrontendClient().DescribeWorker(t.Context(), &workflowservice.DescribeWorkerRequest{
+			Namespace: e.env.Namespace().String(), WorkerInstanceKey: e.instanceKey(worker),
+		})
+		var notFound *serviceerror.NotFound
+		require.ErrorAs(t, err, &notFound)
+	}, 30*time.Second, 100*time.Millisecond)
 }
 
 // recordHeartbeat records worker's last heartbeat as a multi-session worker. With no heartbeat after it, Matching
@@ -432,6 +452,32 @@ func TestWorkflowSessionStaysOnHeartbeatingWorker(t *testing.T) {
 	})
 	require.Error(t, err)
 	e.completeOn("A", e.stickyQueue("A"), 5*time.Second)
+}
+
+/*
+TestWorkflowSessionUnbindsAfterHeartbeatsExpire tests a worker whose heartbeats stop while nothing is queued for it:
+ 1. Worker A binds the session from the normal queue, never polls its sticky queue, and records one heartbeat, so it
+    is alive only through the worker heartbeat registry (as in TestWorkflowSessionStaysOnHeartbeatingWorker).
+ 2. A records no further heartbeat, and the registry evicts it once its TTL passes. Nothing is queued for A, so the
+    eviction's drain moves nothing.
+ 3. The next workflow task is pushed to A's sticky queue; Matching finds A neither polling nor in the registry, so
+    History unbinds the workflow, and session worker B starts the task from the normal queue and binds it.
+*/
+func TestWorkflowSessionUnbindsAfterHeartbeatsExpire(t *testing.T) {
+	t.Parallel()
+	// The registry's eviction loop reads its interval only between runs, so these must be set when Matching starts, on
+	// a dedicated cluster.
+	e := newSessionMoveEnv(t, 10*time.Second,
+		testcore.WithDynamicConfig(dynamicconfig.MatchingWorkerRegistryEntryTTL, time.Second),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingWorkerRegistryEvictionInterval, time.Second),
+	)
+	e.bindToAWith(time.Second)
+	e.recordHeartbeat("A")
+	e.awaitEvicted("A")
+
+	e.signal()
+	e.awaitUnbound()
+	e.completeOn("B", e.tv.TaskQueue(), 30*time.Second)
 }
 
 /*

@@ -102,6 +102,10 @@ func Invoke(
 			}
 			// Session activities wait for a session worker to bind the workflow, and only a session worker starting a
 			// workflow task binds it. Refuse a worker without sessions, so Matching keeps the task for a session worker.
+			// TODO (Shivam): Once the session state machine has been developed, consider updating the Search Attributes so that
+			// the user has more visibility into why their workflow task is not being picked up. Right now, these errors returned
+			// are not very helpful in the case of a user having non-session based pollers as the only type of pollers polling
+			// for a session based workflow.
 			workerHasNoSessions := workerIsSingleSession == nil && req.PollRequest.GetSessionOptions().GetMultiSession() == nil
 			if workerHasNoSessions && mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities() {
 				return nil, serviceerror.NewFailedPrecondition("session activities are waiting for a worker servicing sessions to bind the workflow")

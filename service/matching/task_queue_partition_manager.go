@@ -2094,6 +2094,11 @@ func (pm *taskQueuePartitionManagerImpl) unloadPhysicalQueue(unloadedDbq physica
 // StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running. The partition
 // unloads once drained, and takes tasks again if the drain stops early.
 func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
+	if pm.ExclusiveWorkerAssigned() {
+		// A queue assigned to a single-session worker is never drained: it is named after the worker's stable identity,
+		// and its tasks wait for a worker with that identity to poll it again.
+		return
+	}
 	dbq := pm.defaultQueue()
 	if dbq == nil {
 		return
@@ -2101,7 +2106,7 @@ func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
 	if !pm.sessionWorkerQueueDraining.CompareAndSwap(false, true) {
 		return
 	}
-	dbq.StartSessionWorkerQueueDrain(func(drained bool) {
+	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
 		if drained {
 			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
 			pm.unloadFromEngine(unloadCauseSessionWorkerQueueDrained)
@@ -2110,6 +2115,11 @@ func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
 		recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainStopped)
 		pm.sessionWorkerQueueDraining.Store(false)
 	})
+}
+
+func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerAssigned() bool {
+	dbq := pm.defaultQueue()
+	return dbq != nil && dbq.ExclusiveWorkerAssigned()
 }
 
 func (pm *taskQueuePartitionManagerImpl) unloadFromEngine(unloadCause unloadCause) {

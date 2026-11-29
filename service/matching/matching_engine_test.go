@@ -7693,17 +7693,13 @@ func (s *matchingEngineSuite) TestSingleSessionOfflineWorkflowAdmission() {
 }
 
 /*
-TestDescribeStickyTaskQueueStats tests the sticky backlog a worker controller reads for an absent session worker:
- 1. Spool one exclusive session task to a sticky queue without pollers.
+TestDescribeStickyTaskQueueStats tests the sticky backlog a worker controller reads for an absent single-session worker:
+ 1. Spool one exclusive session task to a sticky queue without pollers, and assign the queue to a single-session worker.
  2. Describe the sticky queue with ReportStats and its normal name: it reports that backlog, from the sticky partition.
  3. Unload the sticky queue and describe it again: the describe loads it and reports the same backlog.
- 4. A non-root normal partition still rejects ReportStats.
+ 4. A sticky queue not assigned to a single-session worker, and a non-root normal partition, reject ReportStats.
 */
 func (s *matchingEngineSuite) TestDescribeStickyTaskQueueStats() {
-	s.mockMatchingClient.EXPECT().DescribeTaskQueuePartition(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(ctx context.Context, request *matchingservice.DescribeTaskQueuePartitionRequest, _ ...grpc.CallOption) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
-			return s.matchingEngine.DescribeTaskQueuePartition(ctx, request)
-		}).AnyTimes()
 	describe := func(ctx context.Context, tv *testvars.TestVars, queue *taskqueuepb.TaskQueue, taskType enumspb.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error) {
 		resp, err := s.matchingEngine.DescribeTaskQueue(ctx, &matchingservice.DescribeTaskQueueRequest{
 			NamespaceId: tv.NamespaceID().String(),
@@ -7735,26 +7731,34 @@ func (s *matchingEngineSuite) TestDescribeStickyTaskQueueStats() {
 			}
 			require.NoError(t, err)
 			require.False(t, syncMatch)
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NoError(t, pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).AssignExclusiveWorker())
 
 			resp, err := describe(ctx, tv, tv.StickyTaskQueue(), taskType)
 			require.NoError(t, err)
 			require.Equal(t, int64(1), resp.GetStats().GetApproximateBacklogCount())
 
-			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
-			require.NoError(t, err)
 			s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
 			resp, err = describe(ctx, tv, tv.StickyTaskQueue(), taskType)
 			require.NoError(t, err)
 			require.Equal(t, int64(1), resp.GetStats().GetApproximateBacklogCount())
 		})
 	}
+	s.Run("sticky queue without a single-session worker", func() {
+		t := s.T()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		_, err := describe(t.Context(), tv, tv.StickyTaskQueue(), enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+		require.ErrorContains(t, err, "sticky task queue assigned to a single-session worker")
+	})
 	s.Run("non-root normal partition", func() {
 		t := s.T()
 		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
 		partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(1)
 		_, err := describe(t.Context(), tv, &taskqueuepb.TaskQueue{Name: partition.RpcName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-		require.ErrorContains(t, err, "root partition or a sticky task queue")
+		require.ErrorContains(t, err, "only supported for the root partition")
 	})
 }
 
@@ -7762,7 +7766,7 @@ func (s *matchingEngineSuite) TestDescribeStickyTaskQueueStats() {
 func TestDrainExpiredSessionWorker(t *testing.T) {
 	t.Parallel()
 	client := matchingservicemock.NewMockMatchingServiceClient(gomock.NewController(t))
-	drain := drainExpiredSessionWorker(client, log.NewNoopLogger())
+	drain := getSessionWorkerQueuesDrainer(client, log.NewNoopLogger())
 
 	drain("ns", &workerpb.WorkerHeartbeat{TaskQueue: "tq"})
 	// A single-session worker's queue is exclusively assigned, so its tasks wait for its replacement.
@@ -7790,10 +7794,11 @@ with the exclusive directive only to skip the bound-worker liveness check; their
  1. A task queued on the worker's sticky queue is handed to History to unbind its workflow, then dropped, and the
     partition unloads once nothing is left.
  2. While the drain runs, new tasks are refused with StickyWorkerUnavailable.
- 3. A queue that was never persisted is not loaded.
+ 3. A queue that was never persisted is loaded, drained with nothing to unbind, and unloaded.
  4. When History will not release a task's workflow (it is bound to a single-session worker, or this cluster is
     standby), the drain stops: the task stays queued and new tasks are admitted again.
- 5. An exclusively assigned queue is left alone: its tasks wait for the single-session worker's replacement, so nothing
+ 5. A drain rate of 0 stops the drain before any unbind: the task stays queued.
+ 6. An exclusively assigned queue is left alone: its tasks wait for the single-session worker's replacement, so nothing
     is unbound or dropped and new tasks are still admitted.
 */
 func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
@@ -7873,11 +7878,12 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 	s.Run("never persisted", func() {
 		t := s.T()
 		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
 		_, err := s.matchingEngine.DrainSessionWorkerQueue(t.Context(), &matchingservice.DrainSessionWorkerQueueRequest{
 			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
 		})
 		require.NoError(t, err)
-		require.Nil(t, loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+		await.RequireTrue(t, func() bool { return loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, 10*time.Second, 50*time.Millisecond)
 	})
 
 	for _, tc := range []struct {
@@ -7920,6 +7926,40 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.Equal(t, 2, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
 		})
 	}
+
+	s.Run("zero drain rate stops the drain", func() {
+		t := s.T()
+		ctx := t.Context()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		metricsHandler := metricstest.NewCaptureHandler()
+		capture := metricsHandler.StartCapture()
+		defer metricsHandler.StopCapture(capture)
+		config := s.newConfig()
+		config.SessionWorkerQueueDrainMaxRatePerSecond = dynamicconfig.GetFloatPropertyFnFilteredByTaskQueue(0)
+		s.matchingEngine.Stop()
+		s.matchingEngine = s.newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager)
+		s.matchingEngine.metricsHandler = metricsHandler
+		s.matchingEngine.Start()
+		require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		})
+		require.NoError(t, err)
+
+		await.RequireTrue(t, func() bool {
+			return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
+		}, 10*time.Second, 50*time.Millisecond)
+		recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
+		require.Len(t, recordings, 1)
+		require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
+		// No unbind was sent, so the task stays queued.
+		pm := loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		require.NotNil(t, pm)
+		queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+		require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+	})
 
 	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
 		s.Run("exclusive assignment/"+taskType.String(), func() {
