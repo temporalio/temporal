@@ -13,7 +13,13 @@ import (
 	"go.temporal.io/server/tools/tdbg/scheduleaudit"
 )
 
-func TestScheduleV1AuditVisibility(t *testing.T) { testScheduleAuditVisibility(t, v1ContextFactory) }
+type ScheduleAuditSuite struct {
+	parallelsuite.Suite[*ScheduleAuditSuite]
+}
+
+func TestScheduleV1AuditVisibility(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleAuditSuite{}, v1ContextFactory)
+}
 func TestScheduleCHASMAuditVisibility(t *testing.T) {
 	parallelsuite.Run(t, &ScheduleAuditSuite{}, chasmContextFactory)
 }

@@ -348,39 +348,6 @@ $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
 	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
-
-.PHONY: lint-parallelsuite
-lint-parallelsuite: $(GOLANGCI_LINT)
-	@printf $(COLOR) "Linting parallel suites in tests/..."
-	@mkdir -p "$(dir $(PARALLELSUITELINT))"
-	@GOWORK=off go -C common/testx/parallelsuitelint build -o "$(PARALLELSUITELINT)" ./cmd/parallelsuitelint
-	@GOWORK=off "$(PARALLELSUITELINT)" -tags "$(ALL_TEST_TAGS)" \
-		-allow-standard-tests "$(MODULE_ROOT)/tests/leakcheck/...,$(MODULE_ROOT)/tests/xdc/...,$(MODULE_ROOT)/tests/passivepath/...,$(MODULE_ROOT)/tests/ndc/...,$(MODULE_ROOT)/tests/testcore/...,$(MODULE_ROOT)/tests/testutils/..." \
-		-runner-packages "$(MODULE_ROOT)/common/testing/parallelsuite" ./tests/...
-
-
-
-	@GOWORK=off GOFLAGS="$(GOFLAGS) -tags=$(ALL_TEST_TAGS)" \
-		$(if $(PARALLELSUITELINT_BASE_REV),bash .github/scripts/lint-parallelsuite-new.sh "$(REVGREP)" "$(PARALLELSUITELINT_BASE_REV)") \
-		"$(PARALLELSUITELINT)" \
-		-allow-standard-tests "$(MODULE_ROOT)/tests/leakcheck/...,$(MODULE_ROOT)/tests/xdc/...,$(MODULE_ROOT)/tests/passivepath/...,$(MODULE_ROOT)/tests/ndc/...,$(MODULE_ROOT)/tests/testcore/...,$(MODULE_ROOT)/tests/testutils/..." \
-		-runner-packages "$(MODULE_ROOT)/common/testing/parallelsuite" ./tests/...
-
-	@GOWORK=off "$(PARALLELSUITE_GOLANGCI_LINT)" run \
-		--config=.github/.golangci-parallelsuite.yml --build-tags "$(ALL_TEST_TAGS)" \
-
-	@GOWORK=off "$(GOLANGCI_LINT)" run --enable-only=parallelsuitelint \
-		--config=.github/.golangci.yml --build-tags "$(ALL_TEST_TAGS)" \
-		$(if $(PARALLELSUITELINT_BASE_REV),--new-from-rev="$(PARALLELSUITELINT_BASE_REV)") ./tests/...
-
-
-$(GOLANGCI_LINT): .github/.custom-gcl.yml \
-		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
-		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
-	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
-
-
-
 lint-yaml:
 	@printf $(COLOR) "Checking YAML formatting..."
 	@$(YAMLFMT) -conf .github/.yamlfmt -lint .

@@ -109,9 +109,9 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 	parallelsuite.Run(t, &ActivityAPIUpdateSuite{})
 }
 
+func (s *ActivityAPIUpdateSuite) TestClient() {
 	for _, api := range updateAPIs() {
-		t.Run(api.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(api.name, func(s *ActivityAPIUpdateSuite) {
 
 			s.Run("ChangeRetryInterval", func(s *ActivityAPIUpdateSuite) {
 				env := testcore.NewEnv(s.T())
@@ -138,16 +138,16 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				retryTimeout := 10 * time.Minute
 				workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, scheduleToCloseTimeout, retryTimeout)
 
-				s.SdkWorker().RegisterWorkflow(workflowFn)
-				s.SdkWorker().RegisterActivity(activityFunction)
+				env.SdkWorker().RegisterWorkflow(workflowFn)
+				env.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
 					ID:        activityUpdateWorkflowID,
-					TaskQueue: s.WorkerTaskQueue(),
+					TaskQueue: env.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				require.NoError(t, err)
+				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				s.NoError(err)
 
 				s.Await(func(s *ActivityAPIUpdateSuite) {
 					description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -156,7 +156,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 					s.Equal(int32(1), startedActivityCount.Load())
 				}, 10*time.Second, 500*time.Millisecond)
 
-				_, err = api.update(ctx, s, workflowRun.GetID(), "activity-id",
+				_, err = api.update(ctx, env, workflowRun.GetID(), "activity-id",
 					&activitypb.ActivityOptions{
 						RetryPolicy: &commonpb.RetryPolicy{
 							InitialInterval: durationpb.New(1 * time.Second),
@@ -165,7 +165,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 					[]string{"retry_policy.initial_interval"},
 					false,
 				)
-				require.NoError(t, err)
+				s.NoError(err)
 
 				description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
 				s.NoError(err)
@@ -174,7 +174,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				select {
 				case activityUpdated <- struct{}{}:
 				case <-ctx.Done():
-					t.Fatal("timed out waiting for activity to receive update signal")
+					s.FailNow("timed out waiting for activity to receive update signal")
 				}
 
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -187,7 +187,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				require.NoError(t, err)
+				s.NoError(err)
 			})
 
 			s.Run("ChangeScheduleToClose", func(s *ActivityAPIUpdateSuite) {
@@ -211,16 +211,16 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 
 				workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, scheduleToCloseTimeout, retryTimeout)
 
-				s.SdkWorker().RegisterWorkflow(workflowFn)
-				s.SdkWorker().RegisterActivity(activityFunction)
+				env.SdkWorker().RegisterWorkflow(workflowFn)
+				env.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
 					ID:        activityUpdateWorkflowID,
-					TaskQueue: s.WorkerTaskQueue(),
+					TaskQueue: env.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				require.NoError(t, err)
+				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				s.NoError(err)
 
 				// wait for activity to start (and fail)
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -232,14 +232,14 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				}, 2*time.Second, 200*time.Millisecond)
 
 				// update schedule_to_close_timeout
-				_, err = api.update(ctx, s, workflowRun.GetID(), "activity-id",
+				_, err = api.update(ctx, env, workflowRun.GetID(), "activity-id",
 					&activitypb.ActivityOptions{
 						ScheduleToCloseTimeout: durationpb.New(1 * time.Second),
 					},
 					[]string{"schedule_to_close_timeout"},
 					false,
 				)
-				require.NoError(t, err)
+				s.NoError(err)
 
 				// activity should fail immediately
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -252,13 +252,13 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 				var activityError *temporal.ActivityError
-				require.ErrorAs(t, err, &activityError)
+				s.ErrorAs(err, &activityError)
 				// SCHEDULE_TO_CLOSE timeout now returns RETRY_STATE_TIMEOUT instead of RETRY_STATE_NON_RETRYABLE_FAILURE
-				require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
+				s.Equal(enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
 				var timeoutError *temporal.TimeoutError
-				require.ErrorAs(t, activityError, &timeoutError)
-				require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
-				require.Equal(t, int32(1), startedActivityCount.Load())
+				s.ErrorAs(activityError, &timeoutError)
+				s.Equal(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
+				s.Equal(int32(1), startedActivityCount.Load())
 			})
 
 			s.Run("ChangeScheduleToCloseAndRetry", func(s *ActivityAPIUpdateSuite) {
@@ -266,7 +266,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				// initial values are chosen in such a way that activity will fail due to schedule to close timeout
 				// we change schedule to close to a longer value and retry policy to a shorter value
 				// after that activity should succeed
-				s := testcore.NewEnv(t)
+				env := testcore.NewEnv(s.T())
 
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
@@ -289,16 +289,16 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				workflowFn := makeActivityUpdateWorkflowFunc(
 					activityFunction, scheduleToCloseTimeout, retryInterval)
 
-				s.SdkWorker().RegisterWorkflow(workflowFn)
-				s.SdkWorker().RegisterActivity(activityFunction)
+				env.SdkWorker().RegisterWorkflow(workflowFn)
+				env.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
 					ID:        activityUpdateWorkflowID,
-					TaskQueue: s.WorkerTaskQueue(),
+					TaskQueue: env.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				require.NoError(t, err)
+				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				s.NoError(err)
 
 				// wait for activity to start (and fail)
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -308,7 +308,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				// update schedule_to_close_timeout, make it longer
 				// also update retry policy interval, make it shorter
 				newScheduleToCloseTimeout := 10 * time.Second
-				respOpts, err := api.update(ctx, s, workflowRun.GetID(), "activity-id",
+				respOpts, err := api.update(ctx, env, workflowRun.GetID(), "activity-id",
 					&activitypb.ActivityOptions{
 						ScheduleToCloseTimeout: durationpb.New(newScheduleToCloseTimeout),
 						RetryPolicy: &commonpb.RetryPolicy{
@@ -318,11 +318,11 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 					[]string{"schedule_to_close_timeout", "retry_policy.initial_interval"},
 					false,
 				)
-				require.NoError(t, err)
+				s.NoError(err)
 				// check that the update was successful
-				require.Equal(t, int64(newScheduleToCloseTimeout.Seconds()), respOpts.ScheduleToCloseTimeout.GetSeconds())
+				s.Equal(int64(newScheduleToCloseTimeout.Seconds()), respOpts.ScheduleToCloseTimeout.GetSeconds())
 				// check that field we didn't update is the same
-				require.Equal(t, int64(scheduleToCloseTimeout.Seconds()), respOpts.StartToCloseTimeout.GetSeconds())
+				s.Equal(int64(scheduleToCloseTimeout.Seconds()), respOpts.StartToCloseTimeout.GetSeconds())
 
 				// now activity should succeed
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -334,7 +334,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
-				require.NoError(t, err)
+				s.NoError(err)
 			})
 
 			s.Run("ResetDefaultOptions", func(s *ActivityAPIUpdateSuite) {
@@ -344,7 +344,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				// 3. reset activity options to default, verify that retry policy is reset to default
 				// 4. update activity options again, this time change schedule to close timeout and retry policy initial interval
 				// 5. let activity finish, verify that it finished with updated options
-				s := testcore.NewEnv(t)
+				env := testcore.NewEnv(s.T())
 
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
@@ -368,16 +368,16 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				retryTimeout := 10 * time.Minute
 				workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, scheduleToCloseTimeout, retryTimeout)
 
-				s.SdkWorker().RegisterWorkflow(workflowFn)
-				s.SdkWorker().RegisterActivity(activityFunction)
+				env.SdkWorker().RegisterWorkflow(workflowFn)
+				env.SdkWorker().RegisterActivity(activityFunction)
 
 				workflowOptions := sdkclient.StartWorkflowOptions{
 					ID:        activityUpdateWorkflowID,
-					TaskQueue: s.WorkerTaskQueue(),
+					TaskQueue: env.WorkerTaskQueue(),
 				}
 
-				workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
-				require.NoError(t, err)
+				workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, workflowOptions, workflowFn)
+				s.NoError(err)
 
 				// wait for activity to start (and fail)
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -388,7 +388,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				}, 10*time.Second, 500*time.Millisecond)
 
 				// update activity options, set retry policy to 1000 attempts
-				_, err = api.update(ctx, s, workflowRun.GetID(), "activity-id",
+				_, err = api.update(ctx, env, workflowRun.GetID(), "activity-id",
 					&activitypb.ActivityOptions{
 						RetryPolicy: &commonpb.RetryPolicy{
 							MaximumAttempts: 1000,
@@ -397,7 +397,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 					[]string{"retry_policy.maximum_attempts"},
 					false,
 				)
-				require.NoError(t, err)
+				s.NoError(err)
 
 				// check that the update was successful
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -408,12 +408,12 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				}, 3*time.Second, 200*time.Millisecond)
 
 				// reset activity options to default
-				_, err = api.update(ctx, s, workflowRun.GetID(), "activity-id",
+				_, err = api.update(ctx, env, workflowRun.GetID(), "activity-id",
 					nil,
 					[]string{},
 					true,
 				)
-				require.NoError(t, err)
+				s.NoError(err)
 
 				// check that the reset was successful
 				s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -425,7 +425,7 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 
 				// update activity options again, this time set retry interval to 1 second
 				newScheduleToCloseTimeout := 10 * time.Second
-				_, err = api.update(ctx, s, workflowRun.GetID(), "activity-id",
+				_, err = api.update(ctx, env, workflowRun.GetID(), "activity-id",
 					&activitypb.ActivityOptions{
 						ScheduleToCloseTimeout: durationpb.New(newScheduleToCloseTimeout),
 						RetryPolicy: &commonpb.RetryPolicy{
@@ -435,13 +435,13 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 					[]string{"schedule_to_close_timeout", "retry_policy.initial_interval"},
 					false,
 				)
-				require.NoError(t, err)
+				s.NoError(err)
 
 				// let activity finish
 				select {
 				case activityUpdated <- struct{}{}:
 				case <-ctx.Done():
-					t.Fatal("timed out waiting for activity to receive update signal")
+					s.FailNow("timed out waiting for activity to receive update signal")
 				}
 
 				// wait for activity to finish
@@ -455,13 +455,13 @@ func TestActivityAPIUpdateSuite(t *testing.T) {
 				var out string
 				err = workflowRun.Get(ctx, &out)
 
-				require.NoError(t, err)
+				s.NoError(err)
 			})
 		})
 	}
 }
 
-// TestActivityUpdateExecutionOptionsApi tests the new UpdateActivityExecutionOptions RPC
+// TestExecutionOptions tests the new UpdateActivityExecutionOptions RPC
 // on workflow activities (workflow_id != ""), verifying it behaves identically to the
 // existing UpdateActivityOptions RPC.
 func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
@@ -484,14 +484,14 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		}
 
 		workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, 30*time.Minute, 10*time.Minute)
-		s.SdkWorker().RegisterWorkflow(workflowFn)
-		s.SdkWorker().RegisterActivity(activityFunction)
+		env.SdkWorker().RegisterWorkflow(workflowFn)
+		env.SdkWorker().RegisterActivity(activityFunction)
 
-		workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+		workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
 			ID:        activityUpdateWorkflowID,
-			TaskQueue: s.WorkerTaskQueue(),
+			TaskQueue: env.WorkerTaskQueue(),
 		}, workflowFn)
-		require.NoError(t, err)
+		s.NoError(err)
 
 		s.Await(func(s *ActivityAPIUpdateSuite) {
 			description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -500,8 +500,8 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 			s.Equal(int32(1), startedActivityCount.Load())
 		}, 10*time.Second, 500*time.Millisecond)
 
-		resp, err := s.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace:  s.Namespace().String(),
+		resp, err := env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace:  env.Namespace().String(),
 			WorkflowId: workflowRun.GetID(),
 			RunId:      workflowRun.GetRunID(),
 			ActivityId: "activity-id",
@@ -518,7 +518,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		select {
 		case activityUpdated <- struct{}{}:
 		case <-ctx.Done():
-			t.Fatal("timed out waiting for activity to receive update signal")
+			s.FailNow("timed out waiting for activity to receive update signal")
 		}
 
 		s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -530,7 +530,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 
 		var out string
 		err = workflowRun.Get(ctx, &out)
-		require.NoError(t, err)
+		s.NoError(err)
 	})
 
 	s.Run("ChangeScheduleToClose", func(s *ActivityAPIUpdateSuite) {
@@ -549,14 +549,14 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		}
 
 		workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, 30*time.Minute, 10*time.Minute)
-		s.SdkWorker().RegisterWorkflow(workflowFn)
-		s.SdkWorker().RegisterActivity(activityFunction)
+		env.SdkWorker().RegisterWorkflow(workflowFn)
+		env.SdkWorker().RegisterActivity(activityFunction)
 
-		workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+		workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
 			ID:        activityUpdateWorkflowID,
-			TaskQueue: s.WorkerTaskQueue(),
+			TaskQueue: env.WorkerTaskQueue(),
 		}, workflowFn)
-		require.NoError(t, err)
+		s.NoError(err)
 
 		s.Await(func(s *ActivityAPIUpdateSuite) {
 			description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -565,8 +565,8 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 			s.Equal(int32(1), startedActivityCount.Load())
 		}, 2*time.Second, 200*time.Millisecond)
 
-		resp, err := s.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace:  s.Namespace().String(),
+		resp, err := env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace:  env.Namespace().String(),
 			WorkflowId: workflowRun.GetID(),
 			RunId:      workflowRun.GetRunID(),
 			ActivityId: "activity-id",
@@ -588,12 +588,12 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		var out string
 		err = workflowRun.Get(ctx, &out)
 		var activityError *temporal.ActivityError
-		require.ErrorAs(t, err, &activityError)
-		require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
+		s.ErrorAs(err, &activityError)
+		s.Equal(enumspb.RETRY_STATE_TIMEOUT, activityError.RetryState())
 		var timeoutError *temporal.TimeoutError
-		require.ErrorAs(t, activityError, &timeoutError)
-		require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
-		require.Equal(t, int32(1), startedActivityCount.Load())
+		s.ErrorAs(activityError, &timeoutError)
+		s.Equal(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, timeoutError.TimeoutType())
+		s.Equal(int32(1), startedActivityCount.Load())
 	})
 
 	s.Run("ChangeScheduleToCloseAndRetry", func(s *ActivityAPIUpdateSuite) {
@@ -613,22 +613,22 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 
 		scheduleToCloseTimeout := 8 * time.Second
 		workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, scheduleToCloseTimeout, 5*time.Second)
-		s.SdkWorker().RegisterWorkflow(workflowFn)
-		s.SdkWorker().RegisterActivity(activityFunction)
+		env.SdkWorker().RegisterWorkflow(workflowFn)
+		env.SdkWorker().RegisterActivity(activityFunction)
 
-		workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+		workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
 			ID:        activityUpdateWorkflowID,
-			TaskQueue: s.WorkerTaskQueue(),
+			TaskQueue: env.WorkerTaskQueue(),
 		}, workflowFn)
-		require.NoError(t, err)
+		s.NoError(err)
 
 		s.Await(func(s *ActivityAPIUpdateSuite) {
 			s.NotZero(startedActivityCount.Load())
 		}, 2*time.Second, 200*time.Millisecond)
 
 		newScheduleToCloseTimeout := 10 * time.Second
-		resp, err := s.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace:  s.Namespace().String(),
+		resp, err := env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace:  env.Namespace().String(),
 			WorkflowId: workflowRun.GetID(),
 			RunId:      workflowRun.GetRunID(),
 			ActivityId: "activity-id",
@@ -654,7 +654,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 
 		var out string
 		err = workflowRun.Get(ctx, &out)
-		require.NoError(t, err)
+		s.NoError(err)
 	})
 
 	s.Run("ResetDefaultOptions", func(s *ActivityAPIUpdateSuite) {
@@ -676,14 +676,14 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		}
 
 		workflowFn := makeActivityUpdateWorkflowFunc(activityFunction, 30*time.Minute, 10*time.Minute)
-		s.SdkWorker().RegisterWorkflow(workflowFn)
-		s.SdkWorker().RegisterActivity(activityFunction)
+		env.SdkWorker().RegisterWorkflow(workflowFn)
+		env.SdkWorker().RegisterActivity(activityFunction)
 
-		workflowRun, err := s.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
+		workflowRun, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
 			ID:        activityUpdateWorkflowID,
-			TaskQueue: s.WorkerTaskQueue(),
+			TaskQueue: env.WorkerTaskQueue(),
 		}, workflowFn)
-		require.NoError(t, err)
+		s.NoError(err)
 
 		s.Await(func(s *ActivityAPIUpdateSuite) {
 			description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
@@ -693,8 +693,8 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		}, 10*time.Second, 500*time.Millisecond)
 
 		// Update max attempts to 1000.
-		resp, err := s.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace:  s.Namespace().String(),
+		resp, err := env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace:  env.Namespace().String(),
 			WorkflowId: workflowRun.GetID(),
 			RunId:      workflowRun.GetRunID(),
 			ActivityId: "activity-id",
@@ -716,8 +716,8 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		}, 3*time.Second, 200*time.Millisecond)
 
 		// Reset to original options.
-		resp, err = s.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace:       s.Namespace().String(),
+		resp, err = env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace:       env.Namespace().String(),
 			WorkflowId:      workflowRun.GetID(),
 			RunId:           workflowRun.GetRunID(),
 			ActivityId:      "activity-id",
@@ -734,8 +734,8 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		}, 3*time.Second, 200*time.Millisecond)
 
 		// Update retry interval to unblock the second attempt.
-		resp, err = s.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-			Namespace:  s.Namespace().String(),
+		resp, err = env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace:  env.Namespace().String(),
 			WorkflowId: workflowRun.GetID(),
 			RunId:      workflowRun.GetRunID(),
 			ActivityId: "activity-id",
@@ -753,7 +753,7 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 		select {
 		case activityUpdated <- struct{}{}:
 		case <-ctx.Done():
-			t.Fatal("timed out waiting for activity to receive update signal")
+			s.FailNow("timed out waiting for activity to receive update signal")
 		}
 
 		s.Await(func(s *ActivityAPIUpdateSuite) {
@@ -765,6 +765,6 @@ func (s *ActivityAPIUpdateSuite) TestExecutionOptions() {
 
 		var out string
 		err = workflowRun.Get(ctx, &out)
-		require.NoError(t, err)
+		s.NoError(err)
 	})
 }

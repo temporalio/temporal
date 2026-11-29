@@ -2,7 +2,7 @@ package parallelsuitelint
 
 import "golang.org/x/tools/go/analysis"
 
-// Analyzer is the parallelsuitelint analyzer.
+// Analyzer checks parallelsuite conventions.
 var Analyzer = New()
 
 // New returns an independent analyzer.

@@ -1738,7 +1738,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 	// Create the env without EnableChasm so that CreateSchedule does not write
 	// a CHASM sentinel (which would block the migration activity).
 	env := newScheduleEnv(
-		t,
+		s.T(),
 		testcore.WithWorkerService("V1 scheduler"),
 		testcore.WithSdkWorker(),
 	)
@@ -1791,7 +1791,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 		Identity:  "test",
 		RequestId: uuid.NewString(),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Wait for the V1 scheduler to start the workflow and record it as running.
 	var runningWfID string
@@ -1820,7 +1820,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 		Identity:   "test",
 		RequestId:  uuid.NewString(),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Wait for the V1 scheduler workflow to complete (migration done).
 	v1WorkflowID := scheduler.WorkflowIDPrefix + sid
@@ -1847,10 +1847,10 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 			FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: nsName, ScheduleId: sid},
 		},
 	)
-	require.NoError(t, err)
+	s.NoError(err)
 
 	recentActions := v2Desc.GetFrontendResponse().GetInfo().GetRecentActions()
-	assertRecentActionsNoDuplicateRunIDs(t, recentActions)
+	assertRecentActionsNoDuplicateRunIDs(s.T(), recentActions)
 
 	// The running workflow should appear exactly once.
 	var count int
@@ -1859,7 +1859,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 			count++
 		}
 	}
-	require.Equal(t, 1, count, "running workflow should appear exactly once in RecentActions, got %d", count)
+	s.Equal(1, count, "running workflow should appear exactly once in RecentActions, got %d", count)
 
 	// Clean up: signal the running workflow to complete.
 	_, err = env.FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
@@ -1867,7 +1867,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2NoDuplicateRecen
 		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: runningWfID},
 		SignalName:        resumeSignal,
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 }
 
 // TestScheduleMigrationDeferredWithRunningWorkflow verifies that
@@ -1880,7 +1880,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 	// Create the env without EnableChasm so that CreateSchedule produces a V1
 	// (workflow-backed) schedule rather than a CHASM sentinel.
 	env := newScheduleEnv(
-		t,
+		s.T(),
 		testcore.WithWorkerService("V1 scheduler"),
 		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerMigrationWithRunningWorkflows, false),
 	)
@@ -1934,7 +1934,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 		Identity:  "test",
 		RequestId: uuid.NewString(),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Wait for the V1 scheduler to start the workflow and record it as running.
 	var runningWfID string
@@ -1974,7 +1974,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 
 	// With the gate off, auto-migration is deferred: the scheduler re-evaluates the
 	// decision every interval but keeps running rather than migrating.
-	require.Never(t, func() bool { return v1Migrated(ctx) }, 5*time.Second, 500*time.Millisecond,
+	s.Never(func() bool { return v1Migrated(ctx) }, 5*time.Second, 500*time.Millisecond,
 		"migration must be deferred while the schedule has a running workflow and the gate is off")
 
 	// Turn the gate on; auto-migration now proceeds even with the workflow running.
@@ -1992,7 +1992,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 			FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: nsName, ScheduleId: sid},
 		},
 	)
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Clean up: signal the running workflow to complete.
 	_, err = env.FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
@@ -2000,7 +2000,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationDeferredWithRunningWor
 		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: runningWfID},
 		SignalName:        resumeSignal,
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 }
 
 // TestDeleteScheduleContextMetadata verifies that DeleteSchedule propagates the
@@ -2463,7 +2463,7 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 // isRunning=false and does not apply SKIP).
 func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSkipPending() {
 	env := newScheduleEnv(
-		t,
+		s.T(),
 		testcore.WithWorkerService("scheduler operations"),
 		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
 	)
@@ -2490,7 +2490,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 		Identity:     "test",
 		RequestId:    uuid.NewString(),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 	runningRunID := startResp.GetRunId()
 	s.Await(func(s *ScheduleMigrationTestSuite) {
 		desc, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
@@ -2575,7 +2575,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 			State:       state,
 		},
 	)
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Wait for both actions to surface in RecentActions:
 	//   - The original running workflow, refreshed to Completed by
@@ -2598,7 +2598,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 
 	// Load-bearing assertion: the pending start must NOT have been dropped
 	// under SKIP overlap policy.
-	require.Equal(t, int64(0), lastDesc.GetFrontendResponse().GetInfo().GetOverlapSkipped(),
+	s.Equal(int64(0), lastDesc.GetFrontendResponse().GetInfo().GetOverlapSkipped(),
 		"stale running entry must not cause the pending start to be dropped under SKIP overlap policy")
 }
 
@@ -2609,7 +2609,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_StaleRunningDoesNotSk
 // payload.
 func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ClosedFailedWorkflowRecordsCompletion() {
 	env := newScheduleEnv(
-		t,
+		s.T(),
 		testcore.WithWorkerService("scheduler operations"),
 		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
 	)
@@ -2633,7 +2633,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ClosedFailedWorkflowR
 		Identity:     "test",
 		RequestId:    uuid.NewString(),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	s.Await(func(s *ScheduleMigrationTestSuite) {
 		desc, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
@@ -2689,7 +2689,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ClosedFailedWorkflowR
 			},
 		},
 	)
-	require.NoError(t, err)
+	s.NoError(err)
 
 	s.Awaitf(func(s *ScheduleMigrationTestSuite) {
 		desc, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
@@ -2845,13 +2845,13 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_NoRunningWorkflows_Ge
 	tweakables.IdleTime = shortIdleTime
 
 	env := newScheduleEnv(
-		t,
+		s.T(),
 		testcore.WithWorkerService("scheduler operations"),
 		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
 	)
 	env.OverrideDynamicConfig(chasmscheduler.CurrentTweakables, tweakables)
 
-	ctx := testcontext.For(t)
+	ctx := testcontext.For(s.T())
 	sid := testcore.RandomizeStr("sched-migrate-no-running")
 	wid := testcore.RandomizeStr("sched-migrate-no-running-wf")
 	wt := testcore.RandomizeStr("sched-migrate-no-running-wt")
@@ -2894,7 +2894,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_NoRunningWorkflows_Ge
 			},
 		},
 	)
-	require.NoError(t, err)
+	s.NoError(err)
 
 	descReq := &schedulerpb.DescribeScheduleRequest{
 		NamespaceId:     nsID,
@@ -2918,10 +2918,10 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigration_NoRunningWorkflows_Ge
 
 func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePreservesRunningWorkflowHistory() {
 	// TODO: This is the admin-API directly poking a migration to v2:
-	t.Skip("admin MigrateSchedule path still injects EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED " +
+	s.T().Skip("admin MigrateSchedule path still injects EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED " +
 		"into a running workflow's history; remove this skip when the retroactive callback-attach is fixed")
 
-	env := newScheduleEnv(t, testcore.WithWorkerService("V1 scheduler"))
+	env := newScheduleEnv(s.T(), testcore.WithWorkerService("V1 scheduler"))
 	ctx := testcore.NewContext()
 
 	sid := testcore.RandomizeStr("sched-admin-migrate")
@@ -2940,11 +2940,11 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePre
 		Spec:   &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(1 * time.Hour)}}},
 		Action: startWorkflowAction(env, wid, wt),
 	}
-	createV1Schedule(ctx, t, env, sid, sched, &schedulepb.SchedulePatch{
+	createV1Schedule(ctx, s.T(), env, sid, sched, &schedulepb.SchedulePatch{
 		TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{},
 	})
 
-	runningWfID := awaitRunningAction(ctx, t, env, sid)
+	runningWfID := awaitRunningAction(ctx, s.T(), env, sid)
 
 	// Ensure the workflow gets unblocked at the end regardless of outcome, so a
 	// failing assertion doesn't leak a permanently-running execution.
@@ -2957,7 +2957,7 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePre
 	}()
 
 	// Sanity: V1 never emits this event type before migration.
-	requireNoOptionsUpdatedEvent(ctx, t, env, runningWfID)
+	requireNoOptionsUpdatedEvent(ctx, s.T(), env, runningWfID)
 
 	// Migrate via the admin RPC while the fired workflow is still running.
 	env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
@@ -2968,14 +2968,14 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2_AdminMigratePre
 		Identity:   "test",
 		RequestId:  testcore.RandomizeStr("request-id"),
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	// Migration is fully applied once the V1 scheduler workflow completes, so its
 	// side effects (including any retroactive callback attach) are already
 	// reflected in the fired workflow's history by this point.
-	awaitV1SchedulerCompleted(ctx, t, env, sid)
+	awaitV1SchedulerCompleted(ctx, s.T(), env, sid)
 
-	requireNoOptionsUpdatedEvent(ctx, t, env, runningWfID)
+	requireNoOptionsUpdatedEvent(ctx, s.T(), env, runningWfID)
 }
 
 // requireNoChasmSentinel asserts that no CHASM entity -- sentinel or otherwise
