@@ -197,7 +197,7 @@ func (e *ChasmEngine) prepareStartExecution(
 	if err != nil {
 		return nil, chasm.UnspecifiedArchetypeID, err
 	}
-	if err := validateChasmOwnership(shardContext, nsEntry, ref.BusinessID, common.EmptyVersion); err != nil {
+	if err := validateExecutionOwnership(shardContext, nsEntry, ref.BusinessID, common.EmptyVersion); err != nil {
 		return nil, chasm.UnspecifiedArchetypeID, err
 	}
 
@@ -208,10 +208,10 @@ func (e *ChasmEngine) prepareStartExecution(
 	return shardContext, archetypeID, nil
 }
 
-// validateChasmOwnership returns NamespaceNotActive unless the current cluster owns the execution.
+// validateExecutionOwnership returns NamespaceNotActive unless the current cluster owns the execution.
 // Ownership follows the newer of the namespace and execution versions, so execution state newer than
 // the namespace cache still counts. Pass common.EmptyVersion when there is no existing execution.
-func validateChasmOwnership(
+func validateExecutionOwnership(
 	shardContext historyi.ShardContext,
 	nsEntry *namespace.Namespace,
 	businessID string,
@@ -371,7 +371,7 @@ func (e *ChasmEngine) updateWithStartExecution(
 	case nil:
 		mutableState := executionLease.GetMutableState()
 		// Loading the lease refreshes namespace metadata and exposes the execution's version.
-		if err := validateChasmOwnership(shardContext, mutableState.GetNamespaceEntry(), executionRef.BusinessID, mutableState.GetCurrentVersion()); err != nil {
+		if err := validateExecutionOwnership(shardContext, mutableState.GetNamespaceEntry(), executionRef.BusinessID, mutableState.GetCurrentVersion()); err != nil {
 			executionLease.GetReleaseFn()(nil)
 			return chasm.EngineUpdateWithStartExecutionResult{}, err
 		}
@@ -687,7 +687,7 @@ func (e *ChasmEngine) updateComponent(
 	}
 
 	mutableState := executionLease.GetMutableState()
-	if err := validateChasmOwnership(shardContext, mutableState.GetNamespaceEntry(), ref.BusinessID, mutableState.GetCurrentVersion()); err != nil {
+	if err := validateExecutionOwnership(shardContext, mutableState.GetNamespaceEntry(), ref.BusinessID, mutableState.GetCurrentVersion()); err != nil {
 		executionLease.GetReleaseFn()(nil)
 		return nil, err
 	}
@@ -1084,7 +1084,7 @@ func (e *ChasmEngine) createNewExecutionWithUpdate(
 	if err != nil {
 		return newExecutionParams{}, err
 	}
-	if err := validateChasmOwnership(shardContext, nsEntry, executionKey.BusinessID, common.EmptyVersion); err != nil {
+	if err := validateExecutionOwnership(shardContext, nsEntry, executionKey.BusinessID, common.EmptyVersion); err != nil {
 		return newExecutionParams{}, err
 	}
 
@@ -1221,7 +1221,7 @@ func (e *ChasmEngine) handleExecutionConflict(
 		return chasm.StartExecutionResult{}, err
 	}
 	// A create conflict can reveal a newer version after the candidate was prepared.
-	if err := validateChasmOwnership(shardContext, nsEntry, ref.BusinessID, currentRunInfo.LastWriteVersion); err != nil {
+	if err := validateExecutionOwnership(shardContext, nsEntry, ref.BusinessID, currentRunInfo.LastWriteVersion); err != nil {
 		return chasm.StartExecutionResult{}, err
 	}
 	// Check if this a retried request using requestID.
