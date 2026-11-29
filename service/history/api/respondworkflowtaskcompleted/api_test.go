@@ -11,8 +11,10 @@ import (
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
 	commandpb "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
@@ -56,6 +58,8 @@ import (
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type (
@@ -1031,6 +1035,297 @@ func (s *WorkflowTaskCompletedHandlerSuite) createPausedWorkflowWithWFT(tv *test
 	release(nil)
 
 	return wfContext, serializedTaskToken
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsTimer() {
+	s.Run("local timer and second workflow task", s.testCommandsAndEventsTimer)
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsTimer() {
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+	wfContext := s.createStartedWorkflow(tv)
+	ms, err := wfContext.LoadMutableState(context.Background(), s.workflowTaskCompletedHandler.shardContext)
+	s.NoError(err)
+	wft, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+	s.NoError(err)
+	_, _, err = ms.AddWorkflowTaskStartedEvent(
+		wft.ScheduledEventID, tv.RunID(), tv.StickyTaskQueue(), tv.Any().String(),
+		nil, nil, nil, false, nil, 0, "",
+	)
+	s.NoError(err)
+	token := &tokenspb.Task{
+		Attempt:          1,
+		NamespaceId:      tv.NamespaceID().String(),
+		WorkflowId:       tv.WorkflowID(),
+		RunId:            tv.RunID(),
+		ScheduledEventId: wft.ScheduledEventID,
+	}
+	serializedToken, err := token.Marshal()
+	s.NoError(err)
+	writtenHistory := s.captureWrittenHistory(1)
+	commandItem := func(command *commandpb.Command) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: command},
+		}
+	}
+	eventItem := func(position int64, eventType enumspb.EventType) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Event{Event: &historypb.HistoryEvent{
+				EventId: position, EventType: eventType,
+			}},
+		}
+	}
+	timerFired := eventItem(2, enumspb.EVENT_TYPE_TIMER_FIRED)
+	timerFired.GetEvent().Attributes = &historypb.HistoryEvent_TimerFiredEventAttributes{
+		TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{TimerId: "local-timer", StartedEventId: 1},
+	}
+	wftStarted := eventItem(4, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED)
+	wftStarted.GetEvent().Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
+		WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{RequestId: tv.Any().String(), ScheduledEventId: 3},
+	}
+	wftCompleted := eventItem(5, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
+	wftCompleted.GetEvent().Attributes = &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
+		WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{
+			ScheduledEventId: 3, StartedEventId: 4,
+			MeteringMetadata: &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: 1},
+		},
+	}
+	secondTimerFired := eventItem(7, enumspb.EVENT_TYPE_TIMER_FIRED)
+	secondTimerFired.GetEvent().Attributes = &historypb.HistoryEvent_TimerFiredEventAttributes{
+		TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{TimerId: "second-local-timer", StartedEventId: 6},
+	}
+	secondWftStarted := eventItem(9, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED)
+	secondWftStarted.GetEvent().Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
+		WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{RequestId: tv.Any().String(), ScheduledEventId: 8},
+	}
+	secondWftCompleted := eventItem(10, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
+	secondWftCompleted.GetEvent().Attributes = &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
+		WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 8, StartedEventId: 9},
+	}
+
+	_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+			TaskToken:        serializedToken,
+			Identity:         tv.Any().String(),
+			MeteringMetadata: &commonpb.MeteringMetadata{NonfirstLocalActivityExecutionAttempts: 2},
+			CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{
+				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+					Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+						TimerId: "local-timer", StartToFireTimeout: durationpb.New(time.Second),
+					}}}),
+				timerFired,
+				eventItem(3, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED),
+				wftStarted,
+				wftCompleted,
+				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+					Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+						TimerId: "second-local-timer", StartToFireTimeout: durationpb.New(time.Second),
+					}}}),
+				secondTimerFired,
+				eventItem(8, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED),
+				secondWftStarted,
+				secondWftCompleted,
+				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}}}),
+			},
+		},
+	})
+	s.NoError(err)
+	history := <-writtenHistory
+	s.EqualHistoryEvents(`
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 TimerStarted
+  6 TimerFired
+  7 WorkflowTaskScheduled
+  8 WorkflowTaskStarted
+  9 WorkflowTaskCompleted
+  10 TimerStarted
+  11 TimerFired
+  12 WorkflowTaskScheduled
+  13 WorkflowTaskStarted
+  14 WorkflowTaskCompleted
+  15 WorkflowExecutionCompleted`, history)
+	s.Equal(uint32(2), history[2].GetWorkflowTaskCompletedEventAttributes().GetMeteringMetadata().GetNonfirstLocalActivityExecutionAttempts())
+	s.Equal(uint32(1), history[7].GetWorkflowTaskCompletedEventAttributes().GetMeteringMetadata().GetNonfirstLocalActivityExecutionAttempts())
+	s.Nil(history[12].GetWorkflowTaskCompletedEventAttributes().GetMeteringMetadata())
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsActivity() {
+	s.Run("local activity and second workflow task", s.testCommandsAndEventsActivity)
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsActivity() {
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+	wfContext := s.createStartedWorkflow(tv)
+	ms, err := wfContext.LoadMutableState(context.Background(), s.workflowTaskCompletedHandler.shardContext)
+	s.NoError(err)
+	wft, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+	s.NoError(err)
+	_, _, err = ms.AddWorkflowTaskStartedEvent(
+		wft.ScheduledEventID, tv.RunID(), tv.StickyTaskQueue(), tv.Any().String(),
+		nil, nil, nil, false, nil, 0, "",
+	)
+	s.NoError(err)
+	token := &tokenspb.Task{
+		Attempt:          1,
+		NamespaceId:      tv.NamespaceID().String(),
+		WorkflowId:       tv.WorkflowID(),
+		RunId:            tv.RunID(),
+		ScheduledEventId: wft.ScheduledEventID,
+	}
+	serializedToken, err := token.Marshal()
+	s.NoError(err)
+	writtenHistory := s.captureWrittenHistory(1)
+	commandItem := func(command *commandpb.Command) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: command},
+		}
+	}
+	eventItem := func(position int64, eventType enumspb.EventType) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Event{Event: &historypb.HistoryEvent{
+				EventId: position, EventType: eventType,
+			}},
+		}
+	}
+	activityStarted := eventItem(2, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED)
+	activityStarted.GetEvent().Attributes = &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
+		ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 1},
+	}
+	activityCompleted := eventItem(3, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED)
+	activityCompleted.GetEvent().Attributes = &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
+		ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
+			ScheduledEventId: 1, StartedEventId: 2, Result: payloads.EncodeString("locally completed"),
+		},
+	}
+	wftStarted := eventItem(5, enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED)
+	wftStarted.GetEvent().Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
+		WorkflowTaskStartedEventAttributes: &historypb.WorkflowTaskStartedEventAttributes{RequestId: tv.Any().String(), ScheduledEventId: 4},
+	}
+	wftCompleted := eventItem(6, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
+	wftCompleted.GetEvent().Attributes = &historypb.HistoryEvent_WorkflowTaskCompletedEventAttributes{
+		WorkflowTaskCompletedEventAttributes: &historypb.WorkflowTaskCompletedEventAttributes{ScheduledEventId: 4, StartedEventId: 5},
+	}
+
+	_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+			TaskToken: serializedToken,
+			Identity:  tv.Any().String(),
+			CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{
+				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+						ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+							ActivityId: "local-activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
+							TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Second),
+						},
+					}}),
+				activityStarted,
+				activityCompleted,
+				eventItem(4, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED),
+				wftStarted,
+				wftCompleted,
+				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}}}),
+			},
+		},
+	})
+	s.NoError(err)
+	s.EqualHistoryEvents(`
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 ActivityTaskScheduled
+  6 ActivityTaskStarted
+  7 ActivityTaskCompleted
+  8 WorkflowTaskScheduled
+  9 WorkflowTaskStarted
+  10 WorkflowTaskCompleted
+  11 WorkflowExecutionCompleted`, <-writtenHistory)
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsPendingLocalActivity() {
+	for _, running := range []bool{false, true} {
+		name := "idle retry"
+		if running {
+			name = "running retry"
+		}
+		s.Run(name, func() {
+			tv := testvars.New(s.T())
+			tv = tv.WithRunID(tv.Any().RunID())
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+			wfContext := s.createStartedWorkflow(tv)
+			ms, err := wfContext.LoadMutableState(context.Background(), s.workflowTaskCompletedHandler.shardContext)
+			s.NoError(err)
+			wft, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+			s.NoError(err)
+			_, _, err = ms.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, tv.RunID(), tv.StickyTaskQueue(),
+				tv.Any().String(), nil, nil, nil, false, nil, 0, "")
+			s.NoError(err)
+			token, err := (&tokenspb.Task{Attempt: 1, NamespaceId: tv.NamespaceID().String(),
+				WorkflowId: tv.WorkflowID(), RunId: tv.RunID(), ScheduledEventId: wft.ScheduledEventID}).Marshal()
+			s.NoError(err)
+			completedAt := timestamppb.New(time.Now().Add(-time.Second))
+			pending := &workflowservice.PendingLocalActivity{
+				ScheduledCommandPosition: 1, Attempt: 3,
+				LastFailure:             &failurepb.Failure{Message: "second attempt failed"},
+				LastAttemptCompleteTime: completedAt, RunningLocally: running,
+				LastHeartbeatDetails:    payloads.EncodeString("progress"),
+				LastHeartbeatUpdateTime: timestamppb.New(time.Now()),
+			}
+			if running {
+				pending.RequestId = "local-attempt-3"
+				pending.StartedTime = timestamppb.New(time.Now())
+			} else {
+				pending.NextAttemptScheduleTime = timestamppb.New(time.Now().Add(time.Second))
+			}
+			writtenHistory := s.captureWrittenHistory(1)
+			_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(),
+				CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken: token, Identity: "local-worker",
+					CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{{
+						Value: &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: &commandpb.Command{
+							CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+							Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+								ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+									ActivityId: "local-activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
+									TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Minute),
+									RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 5},
+								},
+							},
+						}},
+					}},
+					PendingLocalActivities: []*workflowservice.PendingLocalActivity{pending},
+				},
+			})
+			s.NoError(err)
+			s.EqualHistoryEvents(`
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 ActivityTaskScheduled`, <-writtenHistory)
+			ai, ok := ms.GetActivityInfo(5)
+			s.True(ok)
+			s.Equal(int32(3), ai.GetAttempt())
+			s.Equal("second attempt failed", ai.GetRetryLastFailure().GetMessage())
+			s.Equal(pending.GetLastHeartbeatDetails(), ai.GetLastHeartbeatDetails())
+			if running {
+				s.Equal(common.TransientEventID, ai.GetStartedEventId())
+				s.Equal("local-attempt-3", ai.GetRequestId())
+			} else {
+				s.Equal(common.EmptyEventID, ai.GetStartedEventId())
+				s.NotNil(ai.GetScheduledTime())
+			}
+		})
+	}
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination() {

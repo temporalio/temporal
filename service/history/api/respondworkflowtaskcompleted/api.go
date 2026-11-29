@@ -117,6 +117,18 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	releaseLeaseWithError := true
 
 	request := req.CompleteRequest
+	if len(request.GetPendingLocalActivities()) > 0 && len(request.GetCommandsAndEvents()) == 0 {
+		return nil, serviceerror.NewInvalidArgument("pending_local_activities requires commands_and_events")
+	}
+	if len(request.GetCommands()) > 0 && len(request.GetCommandsAndEvents()) > 0 {
+		return nil, serviceerror.NewInvalidArgument("commands and commands_and_events cannot both be set")
+	}
+	if len(request.GetCommandsAndEvents()) > 0 && (request.GetIntermediatePage() || request.GetPageNumber() != 0) {
+		return nil, serviceerror.NewInvalidArgument("commands_and_events does not support completion pagination")
+	}
+	if len(request.GetCommandsAndEvents()) > 0 && len(request.GetMessages()) > 0 {
+		return nil, serviceerror.NewInvalidArgument("commands_and_events does not support protocol messages")
+	}
 	token, err0 := handler.tokenSerializer.Deserialize(request.TaskToken)
 	if err0 != nil {
 		return nil, consts.ErrDeserializingToken
@@ -154,7 +166,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	ms := workflowLease.GetMutableState()
 	currentWorkflowTask := ms.GetWorkflowTaskByID(token.GetScheduledEventId())
 
-	if len(request.Commands) == 0 {
+	if len(request.Commands) == 0 && len(request.GetCommandsAndEvents()) == 0 {
 		// Context metadata is automatically set during mutable state transaction close. For RespondWorkflowTaskCompleted
 		// with no commands (e.g., workflow task heartbeat or only readonly messages like `update.Rejection`), the transaction
 		// is never closed. We explicitly call SetContextMetadata here to ensure workflow metadata is populated in the context.
@@ -327,7 +339,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	// In a mean time, there might be pending commands and messages on the worker side.
 	// If those commands/messages are sent on the heartbeat WT it means that WF is making progress.
 	// WT heartbeat timeout is applicable only when WF doesn't make any progress and does heartbeats only.
-	checkWTHeartbeatTimeout := request.GetForceCreateNewWorkflowTask() && len(commands) == 0 && len(request.Messages) == 0
+	checkWTHeartbeatTimeout := request.GetForceCreateNewWorkflowTask() && len(commands) == 0 && len(request.GetCommandsAndEvents()) == 0 && len(request.Messages) == 0
 
 	if checkWTHeartbeatTimeout {
 		// WorkflowTaskHeartbeatTimeout is a total duration for which workflow is allowed to send continuous heartbeats.
@@ -460,14 +472,18 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			handler.versionCache,
 		)
 
-		if responseMutations, err = workflowTaskHandler.handleCommands(
-			ctx,
-			commands,
-			collection.NewIndexedTakeList(
-				request.Messages,
-				func(msg *protocolpb.Message) string { return msg.Id },
-			),
-		); err != nil {
+		messages := collection.NewIndexedTakeList(
+			request.Messages,
+			func(msg *protocolpb.Message) string { return msg.Id },
+		)
+		if len(request.GetCommandsAndEvents()) > 0 {
+			responseMutations, err = workflowTaskHandler.handleCommandsAndEvents(
+				ctx, request, limits, messages,
+			)
+		} else {
+			responseMutations, err = workflowTaskHandler.handleCommands(ctx, commands, messages)
+		}
+		if err != nil {
 			return nil, err
 		}
 

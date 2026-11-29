@@ -71,6 +71,7 @@ type (
 		mutableState                        historyi.MutableState
 		effects                             effect.Controller
 		initiatedChildExecutionsInBatch     map[string]struct{} // Set of initiated child executions in the workflow task
+		localActivityIDs                    map[string]struct{}
 		updateRegistry                      update.Registry
 		pendingWorkerCommandsByControlQueue map[string][]*workerpb.WorkerCommand // Batched worker commands by control queue
 		eagerActivityCandidates             []eagerActivityCandidate
@@ -104,6 +105,7 @@ type (
 
 	handleCommandResponse struct {
 		workflowTaskResponseMutation workflowTaskResponseMutation
+		historyEvent                 *historypb.HistoryEvent
 	}
 
 	eagerActivityCandidate struct {
@@ -384,6 +386,10 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	if historyEvent != nil && len(command.EventGroupMarkers) > 0 {
 		historyEvent.EventGroupMarkers = command.EventGroupMarkers
 	}
+	if response == nil {
+		response = &handleCommandResponse{}
+	}
+	response.historyEvent = historyEvent
 	return response, nil
 }
 
@@ -538,11 +544,12 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	// newer "default" compatible version).
 	// Note that if `UseWorkflowBuildId` is false, it implies that the activity should run on the "default" version
 	// for the task queue.
-	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
+	_, localActivity := handler.localActivityIDs[attr.GetActivityId()]
+	eagerStartActivity := !localActivity && attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
-	bypassActivityTaskGeneration := eagerStartActivity
+	bypassActivityTaskGeneration := eagerStartActivity || localActivity
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
 		bypassActivityTaskGeneration = true
 		eagerStartActivity = false

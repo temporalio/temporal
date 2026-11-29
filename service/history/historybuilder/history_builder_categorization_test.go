@@ -1239,6 +1239,17 @@ func newHistoryBuilder() *HistoryBuilder {
 	return newHistoryBuilderFromConfig(builderConfig{nextEventId: 42})
 }
 
+func TestWorkerEventBeforeBufferedEvents(t *testing.T) {
+	builder := newHistoryBuilder()
+	buffered := builder.AddTimerFiredEvent(3, "buffered")
+	worker := builder.AddUnbufferedEvent(builder.CreateTimerFiredEvent(4, "worker"))
+
+	require.Equal(t, int64(42), worker.GetEventId())
+	require.Equal(t, common.BufferedEventID, buffered.GetEventId())
+	builder.FlushBufferToCurrentBatch()
+	require.Equal(t, int64(43), buffered.GetEventId())
+}
+
 func historyBuilderWithTimerEventsInDbBuffer(timers ...string) sutTestingAdapter {
 	bufferWithTimerEvents := newDbBufferWithTimerEvents(timers...)
 	return newSUTFromConfig(builderConfig{dbBufferBatch: bufferWithTimerEvents})

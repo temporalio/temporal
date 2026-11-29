@@ -85,6 +85,17 @@ func (b *EventStore) LastEventVersion() (int64, bool) {
 func (b *EventStore) add(
 	event *historypb.HistoryEvent,
 ) (*historypb.HistoryEvent, int64) {
+	return b.addWithBuffering(event, true)
+}
+
+func (b *EventStore) addUnbuffered(event *historypb.HistoryEvent) (*historypb.HistoryEvent, int64) {
+	return b.addWithBuffering(event, false)
+}
+
+func (b *EventStore) addWithBuffering(
+	event *historypb.HistoryEvent,
+	allowBuffering bool,
+) (*historypb.HistoryEvent, int64) {
 	b.assertMutable()
 	if b.workflowFinished {
 		panic("history builder unable to add new event after workflow finish")
@@ -94,7 +105,7 @@ func (b *EventStore) add(
 	}
 
 	batchID := common.EmptyEventID
-	if b.bufferEvent(event.GetEventType()) {
+	if allowBuffering && b.bufferEvent(event.GetEventType()) {
 		event.EventId = common.BufferedEventID
 		b.memBufferBatch = append(b.memBufferBatch, event)
 	} else {

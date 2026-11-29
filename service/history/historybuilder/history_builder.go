@@ -57,6 +57,13 @@ type (
 	BufferedEventFilter = func(*historypb.HistoryEvent) bool
 )
 
+// AddUnbufferedEvent appends an event supplied as part of an ordered Workflow
+// Task completion before the run's independently buffered events are flushed.
+func (b *HistoryBuilder) AddUnbufferedEvent(event *historypb.HistoryEvent) *historypb.HistoryEvent {
+	event, _ = b.addUnbuffered(event)
+	return event
+}
+
 func New(
 	timeSource clock.TimeSource,
 	taskIDGenerator TaskIDGenerator,

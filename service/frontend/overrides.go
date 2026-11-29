@@ -43,6 +43,12 @@ func (o *Overrides) disableEagerDispatch(
 			attrs.RequestEagerExecution = false
 		}
 	}
+	for _, item := range request.GetCommandsAndEvents() {
+		attrs := item.GetCommand().GetScheduleActivityTaskCommandAttributes()
+		if attrs != nil {
+			attrs.RequestEagerExecution = false
+		}
+	}
 }
 
 // DisableEagerActivityDispatchForBuggyClients compensates for SDK versions

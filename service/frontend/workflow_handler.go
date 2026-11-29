@@ -1600,6 +1600,7 @@ func (wh *WorkflowHandler) RecordActivityTaskHeartbeatById(ctx context.Context, 
 		componentRef,
 		0,
 	)
+	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -1798,6 +1799,7 @@ func (wh *WorkflowHandler) RespondActivityTaskCompletedById(ctx context.Context,
 		componentRef,
 		0,
 	)
+	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -2023,6 +2025,7 @@ func (wh *WorkflowHandler) RespondActivityTaskFailedById(ctx context.Context, re
 		componentRef,
 		0,
 	)
+	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -2230,6 +2233,7 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceledById(ctx context.Context, 
 		componentRef,
 		0,
 	)
+	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err

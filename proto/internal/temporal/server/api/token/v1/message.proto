@@ -53,6 +53,8 @@ message Task {
   // Reference to the associated Chasm component, if provided.
   bytes component_ref = 14;
   int32 activity_attempt_stamp = 15;
+  // Optional fence for a locally adopted activity attempt completed by ID.
+  string local_request_id = 16;
 }
 
 message QueryTask {

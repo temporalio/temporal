@@ -694,7 +694,7 @@ func (m *workflowTaskStateMachine) skipWorkflowTaskCompletedEvent(workflowTaskTy
 		return false
 	}
 
-	if len(request.GetCommands()) != 0 {
+	if len(request.GetCommands()) != 0 || len(request.GetCommandsAndEvents()) != 0 {
 		// If worker returned commands, they will be converted to events, which must follow by WorkflowTaskCompletedEvent.
 		metrics.SpeculativeWorkflowTaskCommits.With(m.metricsHandler).Record(1,
 			metrics.ReasonTag("worker_returned_commands"))

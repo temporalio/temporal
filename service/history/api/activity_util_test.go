@@ -50,6 +50,16 @@ func TestIsActivityTaskNotFoundForToken_AttemptMismatch(t *testing.T) {
 	r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
 }
 
+func TestIsActivityTaskNotFoundForToken_LocalRequestID(t *testing.T) {
+	t.Parallel()
+	token := &tokenspb.Task{LocalRequestId: "local-attempt-2"}
+	ai := &persistencespb.ActivityInfo{StartedEventId: 11, RequestId: "local-attempt-3"}
+	completedByID := true
+	require.True(t, IsActivityTaskNotFoundForToken(token, ai, &completedByID))
+	ai.RequestId = token.LocalRequestId
+	require.False(t, IsActivityTaskNotFoundForToken(token, ai, &completedByID))
+}
+
 func TestIsActivityTaskNotFoundForToken_StartVersionChecks(t *testing.T) {
 	t.Parallel()
 	r := require.New(t)

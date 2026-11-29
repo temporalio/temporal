@@ -68,6 +68,9 @@ func IsActivityTaskNotFoundForToken(
 	if token.GetScheduledEventId() != common.EmptyEventID && token.Attempt != ai.Attempt {
 		return true
 	}
+	if token.GetLocalRequestId() != "" && token.GetLocalRequestId() != ai.GetRequestId() {
+		return true
+	}
 	if token.GetStartVersion() != common.EmptyVersion && ai.GetStartVersion() != common.EmptyVersion {
 		return token.GetStartVersion() != ai.GetStartVersion()
 	}
