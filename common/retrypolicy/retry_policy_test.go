@@ -1,6 +1,7 @@
 package retrypolicy
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -432,6 +433,72 @@ func TestValidateRetryPolicy(t *testing.T) {
 			} else {
 				assert.Nil(t, err, "unexpected error")
 			}
+		})
+	}
+}
+
+func TestEnsureDefaultsMaximumIntervalCoefficient(t *testing.T) {
+	t.Parallel()
+
+	const day = 24 * time.Hour
+	testCases := []struct {
+		name        string
+		coefficient float64
+		initial     time.Duration
+		want        time.Duration
+	}{
+		{
+			name:        "whole coefficient",
+			coefficient: 100,
+			initial:     2 * time.Second,
+			want:        200 * time.Second,
+		},
+		{
+			// The coefficient is a float. Converting it to a Duration before
+			// multiplying truncated 1.5 to 1, so MaximumInterval came out
+			// equal to InitialInterval and the backoff never grew.
+			name:        "fractional coefficient is not truncated",
+			coefficient: 1.5,
+			initial:     10 * time.Second,
+			want:        15 * time.Second,
+		},
+		{
+			// 100 x 1100 days does not fit in a Duration. It used to wrap to a
+			// negative MaximumInterval, which Validate then rejected even
+			// though the caller never set MaximumInterval.
+			name:        "overflow is capped instead of wrapping negative",
+			coefficient: 100,
+			initial:     1100 * day,
+			want:        time.Duration(math.MaxInt64),
+		},
+		{
+			// A coefficient below 1 would give a MaximumInterval below
+			// InitialInterval, which Validate rejects. It keeps the result it
+			// always had (0, meaning no maximum) rather than start failing.
+			name:        "coefficient below 1 keeps its existing result",
+			coefficient: 0.5,
+			initial:     10 * time.Second,
+			want:        0,
+		},
+		{
+			name:        "zero coefficient keeps its existing result",
+			coefficient: 0,
+			initial:     10 * time.Second,
+			want:        0,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			policy := &commonpb.RetryPolicy{InitialInterval: durationpb.New(tc.initial)}
+			EnsureDefaults(policy, DefaultRetrySettings{
+				InitialInterval:            time.Second,
+				MaximumIntervalCoefficient: tc.coefficient,
+				BackoffCoefficient:         2,
+			})
+			assert.Equal(t, tc.want, policy.GetMaximumInterval().AsDuration())
+			assert.NoError(t, Validate(policy))
 		})
 	}
 }
