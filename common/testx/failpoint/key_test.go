@@ -34,9 +34,19 @@ func (s *keySuite) TestKeyComparableForNonComparableType() {
 }
 
 func (s *keySuite) TestNewKeyPanicsOnDuplicateName() {
-	s.Panics(func() { failpoint.NewKey[error]("test.error") })
+	s.Panics(func() { failpoint.NewKey[error]("test.error", "test key") })
 }
 
 func (s *keySuite) TestNewKeyPanicsOnEmptyName() {
-	s.Panics(func() { failpoint.NewKey[error]("") })
+	s.Panics(func() { failpoint.NewKey[error]("", "test key") })
+}
+
+func (s *keySuite) TestNewKeyPanicsOnEmptyDescription() {
+	s.Panics(func() { failpoint.NewKey[error]("test.undescribed", "") })
+}
+
+func (s *keySuite) TestDescription() {
+	s.Equal("test key", errorKey.Description())
+	s.Equal("test key", errorKey.ForScope("ns-1").Description())
+	s.Empty(failpoint.UndeclaredKey[error]("test.undeclared").Description())
 }

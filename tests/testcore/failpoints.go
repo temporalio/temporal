@@ -10,8 +10,8 @@ import (
 // InjectFailpoint registers a failpoint for key, scoped to the namespace of env, in the registry
 // of the test cluster. It returns the failpoint to configure. The test's cleanup removes and disables
 // it, and the test fails if the failpoint never fired, unless it has the MayNotFire option.
-func InjectFailpoint[T any](env *TestEnv, key failpoint.Key[T], opts ...failpointtest.Option) *failpoint.Failpoint[T] {
-	return InjectFailpointIn(env.T(), env.GetTestCluster(), key.ForScope(env.NamespaceID().String()), opts...)
+func (e *TestEnv) InjectFailpoint[T any](key failpoint.Key[T], opts ...failpointtest.Option) *failpoint.Failpoint[T] {
+	return InjectFailpointIn(e.T(), e.GetTestCluster(), key.ForScope(e.NamespaceID().String()), opts...)
 }
 
 // InjectFailpointIn is like InjectFailpoint for a key that is already scoped, and a cluster that

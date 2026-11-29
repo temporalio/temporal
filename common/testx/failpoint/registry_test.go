@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"sync"
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
@@ -48,4 +49,34 @@ func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
 	s.Nil(registry.Get(failpoint.Key[int]{}))
 	s.Nil(registry.Get(nil))
 	s.Same(fp, registry.Get(intKey))
+}
+
+// TestConcurrentReadWrite fails under -race if Get or lookup (used by Trip) reads the failpoints
+// without the lock. An unrelated entry stays registered so that readers get past the count check.
+func (s *registrySuite) TestConcurrentReadWrite() {
+	const iterations = 2000
+	registry := failpoint.NewRegistry()
+	registry.Set(failpoint.New[int](intKey))
+	fp := failpoint.New[error](errorKey)
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range iterations {
+				registry.Set(fp)
+				registry.Delete(errorKey)
+			}
+		})
+		wg.Go(func() {
+			for range iterations {
+				_ = registry.Get(errorKey)
+			}
+		})
+		wg.Go(func() {
+			for range iterations {
+				_ = errorKey.ForScope("scope").Trip(registry)
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -27,7 +27,7 @@ func validateEntry(fp entry) {
 // Registry manages failpoint instances.
 // It provides thread-safe operations to register and query failpoints.
 type Registry struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	failpoints map[keyID]entry
 	// mayFire is true while a failpoint is registered. It is updated under mu, and read without it by
 	// Get and lookup, so a lookup in an empty registry doesn't take the lock.
@@ -46,8 +46,8 @@ func (r *Registry) Get(key AnyKey) entry {
 	if key == nil || !r.mayFire.Load() {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return r.failpoints[key.id()]
 }
 
@@ -63,12 +63,12 @@ func (r *Registry) lookup(key keyID) (entry, bool) {
 	if !r.mayFire.Load() {
 		return nil, false
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return r.lookupLocked(key)
 }
 
-// lookupLocked is lookup for a caller that holds r.mu.
+// lookupLocked is lookup for a caller that holds r.mu, shared or exclusive.
 func (r *Registry) lookupLocked(key keyID) (entry, bool) {
 	if fp := r.failpoints[key]; fp != nil {
 		return fp, true

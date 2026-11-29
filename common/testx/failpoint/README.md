@@ -6,13 +6,16 @@ a registry, which is how production runs, the question costs one nil check.
 
 ## Declare a key
 
-Every failpoint has a key: a unique name, and the type of the value that it carries.
+Every failpoint has a key: a unique name, the type of the value that it carries, and a description of
+where it fires and what tests use it for.
 
 ```go
-var SkipCache = failpoint.NewKey[bool]("billing.skipCache")
+var SkipCache = failpoint.NewKey[bool]("billing.skipCache",
+	"Fires before Load reads the cache. Tests use On to force the uncached path.")
 ```
 
-`NewKey` panics if the name is declared twice, so declare each key next to the code that checks it.
+`NewKey` panics if the name is declared twice or the description is empty, so declare each key next to
+the code that checks it. The description is the key's documentation, so it needs no comment.
 
 ## Check it in your code
 
@@ -36,7 +39,8 @@ if s.failpoints != nil && SkipCache.ForScope(tenantID).Trip(s.failpoints) { ... 
 ```
 
 A failpoint registered for a scope affects only calls with that scope. One registered for the
-unscoped key affects all of them.
+unscoped key applies to a scope only when nothing is registered for that scope; a scoped
+registration shadows it, even without an action.
 
 ## Trip it in a test
 

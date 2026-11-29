@@ -2,6 +2,7 @@ package failpointtest_test
 
 import (
 	"runtime"
+	"slices"
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
@@ -35,14 +36,14 @@ func (r *recordingTB) Cleanup(f func()) { r.cleanups = append(r.cleanups, f) }
 
 // finish runs the cleanups, last registered first, like the end of a test.
 func (r *recordingTB) finish() {
-	for i := len(r.cleanups) - 1; i >= 0; i-- {
-		r.cleanups[i]()
+	for _, cleanup := range slices.Backward(r.cleanups) {
+		cleanup()
 	}
 }
 
 var (
-	injectKey = failpoint.NewKey[error]("failpointtest.inject")
-	otherKey  = failpoint.NewKey[error]("failpointtest.other")
+	injectKey = failpoint.NewKey[error]("failpointtest.inject", "test key")
+	otherKey  = failpoint.NewKey[error]("failpointtest.other", "test key")
 )
 
 type injectSuite struct {

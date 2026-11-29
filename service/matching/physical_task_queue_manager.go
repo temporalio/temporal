@@ -121,9 +121,8 @@ var (
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
-	// SkipSyncMatchKey is a failpoint that skips sync matching of a task that history added to a waiting poller,
-	// persisting it to the backlog instead as if no poller was waiting.
-	SkipSyncMatchKey = failpoint.NewKey[bool]("matching.skipSyncMatch")
+	SkipSyncMatchKey = failpoint.NewKey[bool]("matching.skipSyncMatch",
+		"Skips sync matching of a task that history added to a waiting poller, and persists it to the backlog instead as if no poller was waiting.")
 )
 
 func newPhysicalTaskQueueManager(
