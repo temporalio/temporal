@@ -54,9 +54,13 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	for i, item := range items {
 		position := int64(i + 1)
 		if command := item.GetCommand(); command != nil {
-			if phase != completionCommands {
+			if phase == completionTaskScheduled || phase == completionTaskStarted {
 				return nil, serviceerror.NewInvalidArgument("command requires a completed workflow task")
 			}
+			// A local result can wake workflow code again without a new server
+			// Workflow Task. The same completed task owns every command block in
+			// this replay log until an explicit task lifecycle event appears.
+			phase = completionCommands
 			response, err := handler.handleCommand(ctx, command, msgs)
 			if err != nil || handler.stopProcessing {
 				return nil, err

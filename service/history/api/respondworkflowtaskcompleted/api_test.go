@@ -1041,6 +1041,77 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsTimer() {
 	s.Run("local timer and second workflow task", s.testCommandsAndEventsTimer)
 }
 
+func (s *WorkflowTaskCompletedHandlerSuite) TestHeartbeatCommitsMultipleLocalCycles() {
+	s.Run("heartbeat replay log", s.testHeartbeatCommitsMultipleLocalCycles)
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) testHeartbeatCommitsMultipleLocalCycles() {
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+	wfContext := s.createStartedWorkflow(tv)
+	ms, err := wfContext.LoadMutableState(context.Background(), s.workflowTaskCompletedHandler.shardContext)
+	s.NoError(err)
+	wft, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+	s.NoError(err)
+	_, _, err = ms.AddWorkflowTaskStartedEvent(
+		wft.ScheduledEventID, tv.RunID(), tv.StickyTaskQueue(), tv.Any().String(),
+		nil, nil, nil, false, nil, 0, "",
+	)
+	s.NoError(err)
+	token := &tokenspb.Task{
+		Attempt: 1, NamespaceId: tv.NamespaceID().String(), WorkflowId: tv.WorkflowID(),
+		RunId: tv.RunID(), ScheduledEventId: wft.ScheduledEventID,
+	}
+	serializedToken, err := token.Marshal()
+	s.NoError(err)
+	writtenHistory := s.captureWrittenHistory(1)
+	timerCommand := func(id string) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+				Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+					TimerId: id, StartToFireTimeout: durationpb.New(time.Second),
+				}},
+			}},
+		}
+	}
+	timerFired := func(position, started int64, id string) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Event{Event: &historypb.HistoryEvent{
+				EventId: position, EventType: enumspb.EVENT_TYPE_TIMER_FIRED,
+				Attributes: &historypb.HistoryEvent_TimerFiredEventAttributes{TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{
+					TimerId: id, StartedEventId: started,
+				}},
+			}},
+		}
+	}
+	_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+			TaskToken: serializedToken, Identity: tv.Any().String(), ForceCreateNewWorkflowTask: true,
+			CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{
+				timerCommand("a"), timerFired(2, 1, "a"),
+				timerCommand("b"), timerFired(4, 3, "b"), timerCommand("c"),
+			},
+		},
+	})
+	s.NoError(err)
+	history := <-writtenHistory
+	s.EqualHistoryEvents(`
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 WorkflowTaskCompleted
+  5 TimerStarted
+  6 TimerFired
+  7 TimerStarted
+  8 TimerFired
+  9 TimerStarted
+  10 WorkflowTaskScheduled`, history)
+	s.Equal(int64(5), history[4].GetTimerFiredEventAttributes().GetStartedEventId())
+	s.Equal(int64(7), history[6].GetTimerFiredEventAttributes().GetStartedEventId())
+}
+
 func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsTimer() {
 	tv := testvars.New(s.T())
 	tv = tv.WithRunID(tv.Any().RunID())
