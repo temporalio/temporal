@@ -9,6 +9,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/testing/await"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -108,22 +109,30 @@ func cycleDescribeLivenessVersions(s *PartitionManagerTestSuite) {
 }
 
 func testDescribeLiveness(s *PartitionManagerTestSuite, describe func() error) {
+	timeSource := clock.NewEventTimeSource().Update(time.Now())
+	timeSource.UseAsyncTimers(true)
+	s.partitionMgr.engine.timeSource = timeSource
 	s.partitionMgr.config.MaxTaskQueueIdleTime = func() time.Duration { return 100 * time.Millisecond }
 	defer s.partitionMgr.engine.Stop()
 
 	cycleDescribeLivenessVersions(s)
+	timeSource.Advance(100 * time.Millisecond)
 	await.RequireTrue(s.T(), func() bool {
 		return len(loadedDescribeLivenessQueues(s)) == 0
 	}, 3*time.Second, 10*time.Millisecond)
 	s.Require().Empty(loadedDescribeLivenessQueues(s))
 
 	cycleDescribeLivenessVersions(s)
-	started := time.Now()
-	await.RequireTrue(s.T(), func() bool {
+	for range 3 {
 		s.Require().NoError(describe())
-		return time.Since(started) >= 300*time.Millisecond
-	}, time.Second, 50*time.Millisecond)
-	s.Require().Equal([]string{"build-v1", "v2", "v4"}, loadedDescribeLivenessQueues(s))
+		timeSource.Advance(25 * time.Millisecond)
+	}
+	timeSource.Advance(50 * time.Millisecond)
+	expected := []string{"build-v1", "v2", "v4"}
+	await.RequireTrue(s.T(), func() bool {
+		return slices.Equal(expected, loadedDescribeLivenessQueues(s))
+	}, 3*time.Second, 10*time.Millisecond)
+	s.Require().Equal(expected, loadedDescribeLivenessQueues(s))
 }
 
 func (s *PartitionManagerTestSuite) TestLegacyDescribeLiveness() {
