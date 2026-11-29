@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
@@ -1693,8 +1694,9 @@ func (s *mutableStateSuite) TestTimeSkippingClockAdvancesBeforeEventCreation() {
 			}
 			s.mutableState.timeSource = source
 			s.mutableState.wrapTimeSourceWithTimeSkipping()
+			timerID := testvars.New(s).TimerID()
 			s.mutableState.pendingTimerInfoIDs = map[string]*persistencespb.TimerInfo{
-				"next": {TimerId: "next", ExpiryTime: timestamppb.New(base.Add(initialOffset + tc.targetDelay))},
+				timerID: {TimerId: timerID, ExpiryTime: timestamppb.New(base.Add(initialOffset + tc.targetDelay))},
 			}
 			s.mutableState.executionInfo.LastCompletedWorkflowTaskStartedEventId = 1
 			s.mutableState.executionInfo.WorkflowRunExpirationTime = nil
