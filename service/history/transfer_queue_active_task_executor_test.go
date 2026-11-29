@@ -404,13 +404,13 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessActivityTask_Success()
 			}
 			switch {
 			case tc.bound:
-				mutableState.BindExclusiveWorker("sticky-worker")
+				s.Require().NoError(mutableState.BindExclusiveWorker("sticky-worker"))
 			case tc.session:
 				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
 				mutableState.GetExecutionInfo().StickyTaskQueue = "sticky-worker"
 			default:
 				// A regular activity of a sticky workflow without a session.
-				mutableState.SetStickyTaskQueue("sticky-worker", durationpb.New(time.Second))
+				s.Require().NoError(mutableState.SetStickyTaskQueue("sticky-worker", durationpb.New(time.Second)))
 			}
 
 			transferTask := &tasks.ActivityTask{

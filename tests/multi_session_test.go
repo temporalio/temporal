@@ -301,22 +301,14 @@ func (e *sessionMoveEnv) recordHeartbeat(worker string) {
 	require.NoError(e.t, err)
 }
 
-// requireCompletionRejected requires a worker without session options to start a workflow task from the normal queue
-// and have its completion rejected, because session activities wait for a session worker to bind the workflow. It must
-// be the workflow's first such rejection: later attempts are transient and add no event to history.
-func (e *sessionMoveEnv) requireCompletionRejected() {
-	err := e.pollWorkflowTask("", e.tv.TaskQueue(), 30*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+// requireNoWorkflowTaskWithoutSessions requires that a worker without session options polling the normal queue gets no
+// workflow task, because session activities wait for a session worker to bind the workflow.
+func (e *sessionMoveEnv) requireNoWorkflowTaskWithoutSessions() {
+	err := e.pollWorkflowTask("", e.tv.TaskQueue(), 3*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.FailNow(e.t, "a worker without sessions must not start a workflow whose session activities wait for a binding")
+		return nil, nil
 	})
-	var invalidArgument *serviceerror.InvalidArgument
-	require.ErrorAs(e.t, err, &invalidArgument)
-	rejections := 0
-	for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
-		if event.GetWorkflowTaskFailedEventAttributes().GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_SESSION_WORKER_REQUIRED {
-			rejections++
-		}
-	}
-	require.Equal(e.t, 1, rejections)
+	require.Error(e.t, err)
 }
 
 // requireNoActivityOn requires that worker ("" for a worker without session options) polling queue gets nothing.
@@ -449,8 +441,8 @@ TestWorkflowSessionDrainHoldsQueuedActivity tests draining a dead worker's queue
  3. A shuts down, or its heartbeats stop until Matching evicts it, which drains its queues: the workflow is unbound,
     the activity waits for the next binding and is never delivered on the normal queue, and a workflow task is
     scheduled on the normal queue.
- 4. A worker without session options starts that workflow task, but its completion is rejected, and it never receives
-    the activity; or session worker B starts it, binding the workflow to B, and the activity is delivered on B's
+ 4. A worker without session options gets no workflow task, since its start is refused, and never receives the
+    activity; or session worker B starts it, binding the workflow to B, and the activity is delivered on B's
     sticky queue.
 */
 func TestWorkflowSessionDrainHoldsQueuedActivity(t *testing.T) {
@@ -469,7 +461,7 @@ func TestWorkflowSessionDrainHoldsQueuedActivity(t *testing.T) {
 				e.requireNoActivityOn("", e.tv.TaskQueue())
 
 				if pickup.worker == "" {
-					e.requireCompletionRejected()
+					e.requireNoWorkflowTaskWithoutSessions()
 					e.requireNoActivityOn("", e.tv.TaskQueue())
 					return
 				}
@@ -599,25 +591,22 @@ func TestWorkflowSessionRecoversWhenNewWorkerCrashesMidTask(t *testing.T) {
 }
 
 /*
-TestWorkflowSessionRejectsCompletionWithoutSessionsWhileUnbound tests that only a session worker can take over an
-unbound workflow with waiting session activities:
+TestWorkflowSessionRefusesWorkerWithoutSessionsWhileUnbound tests that only a session worker can take over an unbound
+workflow with waiting session activities:
  1. A binds the session and dies with a session activity pending, so the workflow is unbound and a workflow task is
     scheduled on the normal queue.
- 2. Worker Z without session options starts that workflow task, but its completion is rejected: the workflow task
-    fails with SESSION_WORKER_REQUIRED. Z's completion of the retry is rejected too, and adds no failure to
-    history, since the retry is transient. Z never receives the session activity.
- 3. Session worker Y starts the retried workflow task, binding the workflow to Y; its completion is accepted, and the
-    activity is delivered on Y's sticky queue.
+ 2. Worker Z without session options polls the normal queue and gets nothing: History refuses its start, and Matching
+    keeps the task. Z never receives the session activity.
+ 3. Session worker Y starts the workflow task, binding the workflow to Y; its completion is accepted, and the activity
+    is delivered on Y's sticky queue.
 */
-func TestWorkflowSessionRejectsCompletionWithoutSessionsWhileUnbound(t *testing.T) {
+func TestWorkflowSessionRefusesWorkerWithoutSessionsWhileUnbound(t *testing.T) {
 	t.Parallel()
 	e := newSessionMoveEnv(t, 10*time.Second)
 	e.bindToA(time.Second)
 	e.awaitUnbound()
 
-	e.requireCompletionRejected()
-	// The retry is transient: its rejection adds no second WorkflowTaskFailed event.
-	e.requireCompletionRejected()
+	e.requireNoWorkflowTaskWithoutSessions()
 	e.requireNoActivityOn("", e.tv.TaskQueue())
 
 	e.registerStickyActivityPoller("Y")
@@ -631,9 +620,6 @@ behaves like any other workflow:
  1. Worker A binds the session without scheduling session activities, and dies.
  2. Pushing an update's workflow task to A's sticky queue unbinds the workflow, and the task goes to the normal queue.
  3. Worker Z without session options accepts the update, and completes the next workflow task from the normal queue.
-
-A worker without sessions starting a bound workflow's task, which also unbinds it, cannot be reached here: every task
-reaches the normal queue only after an unbind. TestUpdateNonExclusiveWorkerBinding covers it.
 */
 func TestWorkflowSessionUnboundWorkflowRunsOnWorkerWithoutSessions(t *testing.T) {
 	t.Parallel()

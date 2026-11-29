@@ -485,6 +485,8 @@ go.temporal.io/api v1.64.4-0.20261127234415-5b40dcec311b h1:jQ+QSnIVHzA3OJbUFdGD
 go.temporal.io/api v1.64.4-0.20261127234415-5b40dcec311b/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=
 go.temporal.io/api v1.64.4-0.20261129162949-c730953bade6 h1:FtUqIYZIiOUnlTM+zz3FXq/SF6bTj24kpKldX2Bx9bQ=
 go.temporal.io/api v1.64.4-0.20261129162949-c730953bade6/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=
+go.temporal.io/api v1.64.4-0.20261129220433-96ea92329051 h1:ndmL6iRbHWKLBKuKsIGuJgWkoSAW6eHM1UUX7LDGcYs=
+go.temporal.io/api v1.64.4-0.20261129220433-96ea92329051/go.mod h1:acM0I9WPuYg8W3Pd9jOZvEgi7mRUttUQ4+e7fowKVnM=
 go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475 h1:/AcD6Z+ekc2y3BDYI+enFUNWAjDix4JGoh7LDVwvjbk=
 go.temporal.io/auto-scaled-workers v0.0.0-20261113173819-782664acf475/go.mod h1:Wcxj1DAGbC/tQwcfX8VjGhVKM9+/idGDQIvYx/gf13Y=
 go.temporal.io/sdk v1.49.0 h1:CtGI0BUe/SCo3eoqTwuWWtXKueii9GBVus7KrKKH1Vo=

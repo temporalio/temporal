@@ -1249,9 +1249,11 @@ func (mr *MockMutableStateMockRecorder) ApplyRequestCancelExternalWorkflowExecut
 }
 
 // ApplySessionInfo mocks base method.
-func (m *MockMutableState) ApplySessionInfo(info *session.SessionInfo) {
+func (m *MockMutableState) ApplySessionInfo(info *session.SessionInfo) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "ApplySessionInfo", info)
+	ret := m.ctrl.Call(m, "ApplySessionInfo", info)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // ApplySessionInfo indicates an expected call of ApplySessionInfo.
@@ -1735,9 +1737,11 @@ func (mr *MockMutableStateMockRecorder) AttachRequestID(requestID, eventType, ev
 }
 
 // BindExclusiveWorker mocks base method.
-func (m *MockMutableState) BindExclusiveWorker(stableIdentity string) {
+func (m *MockMutableState) BindExclusiveWorker(stableIdentity string) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "BindExclusiveWorker", stableIdentity)
+	ret := m.ctrl.Call(m, "BindExclusiveWorker", stableIdentity)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // BindExclusiveWorker indicates an expected call of BindExclusiveWorker.
@@ -3755,9 +3759,11 @@ func (mr *MockMutableStateMockRecorder) SetSpeculativeWorkflowTaskTimeoutTask(ta
 }
 
 // SetStickyTaskQueue mocks base method.
-func (m *MockMutableState) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) {
+func (m *MockMutableState) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetStickyTaskQueue", name, scheduleToStartTimeout)
+	ret := m.ctrl.Call(m, "SetStickyTaskQueue", name, scheduleToStartTimeout)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // SetStickyTaskQueue indicates an expected call of SetStickyTaskQueue.

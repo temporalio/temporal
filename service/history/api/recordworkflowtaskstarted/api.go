@@ -100,6 +100,12 @@ func Invoke(
 					return nil, serviceerror.NewFailedPrecondition("a workflow with a versioning override cannot run on a multi-session worker")
 				}
 			}
+			// Session activities wait for a session worker to bind the workflow, and only a session worker starting a
+			// workflow task binds it. Refuse a worker without sessions, so Matching keeps the task for a session worker.
+			workerHasNoSessions := workerIsSingleSession == nil && req.PollRequest.GetSessionOptions().GetMultiSession() == nil
+			if workerHasNoSessions && mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities() {
+				return nil, serviceerror.NewFailedPrecondition("session activities are waiting for a worker servicing sessions to bind the workflow")
+			}
 
 			metricsScope := shardContext.GetMetricsHandler().WithTags(metrics.OperationTag(metrics.HistoryRecordWorkflowTaskStartedScope))
 
@@ -230,7 +236,9 @@ func Invoke(
 			if newSingleSessionBinding {
 				// Bind only once the started event is added, so a rejected start binds nothing, and the binding commits in
 				// the same transaction as the started event.
-				mutableState.BindExclusiveWorker(workerStableIdentity)
+				if err := mutableState.BindExclusiveWorker(workerStableIdentity); err != nil {
+					return nil, err
+				}
 				// TODO (Shivam): A single-session worker can acquire a workflow that already has a non-exclusive binding.
 				// Its session activities stay queued at the previously bound worker. Decide how exclusive and non-exclusive
 				// workers on one task queue interact (reschedule, reject the acquisition, or keep unsupported).
@@ -305,16 +313,18 @@ func Invoke(
 			// Runs after the deployment transition, which clears stickiness, so the session follows this worker. It
 			// also runs after the response is built: a worker that polled the normal queue has nothing cached and
 			// must receive full history, even though the new binding's sticky queue now points at it.
-			bindingUpdated, err := mutableState.UpdateNonExclusiveWorkerBinding(
-				req.PollRequest.GetSessionOptions(),
-				req.PollRequest.GetWorkerInstanceKey(),
-			)
-			if err != nil {
-				return nil, err
-			}
-			if bindingUpdated {
-				// A speculative task that binds, moves, or drops a session must be persisted.
-				updateAction.Noop = false
+			if workerIsSingleSession == nil {
+				bindingUpdated, err := mutableState.UpdateNonExclusiveWorkerBinding(
+					req.PollRequest.GetSessionOptions(),
+					req.PollRequest.GetWorkerInstanceKey(),
+				)
+				if err != nil {
+					return nil, err
+				}
+				if bindingUpdated {
+					// A speculative task that binds or drops a session must be persisted.
+					updateAction.Noop = false
+				}
 			}
 
 			return updateAction, nil

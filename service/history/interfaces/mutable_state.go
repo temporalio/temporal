@@ -277,8 +277,8 @@ type (
 		GetApproximatePersistedSize() int
 
 		CurrentTaskQueue() *taskqueuepb.TaskQueue
-		BindExclusiveWorker(stableIdentity string)
-		SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration)
+		BindExclusiveWorker(stableIdentity string) error
+		SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) error
 		// ClearStickyTaskQueue clears the workflow's sticky queue for reason and reports whether it did.
 		ClearStickyTaskQueue(reason StickyClearReason) bool
 		IsStickyTaskQueueSet() bool
@@ -290,7 +290,7 @@ type (
 		// SessionInfo returns the workflow's binding in the shape recorded on history events, or nil if it is not bound.
 		SessionInfo() *sessionpb.SessionInfo
 		// ApplySessionInfo sets the workflow's binding from a replayed history event.
-		ApplySessionInfo(info *sessionpb.SessionInfo)
+		ApplySessionInfo(info *sessionpb.SessionInfo) error
 		UpdateNonExclusiveWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
 		TaskQueueScheduleToStartTimeout(name string) (*taskqueuepb.TaskQueue, *durationpb.Duration)
 

@@ -711,7 +711,7 @@ func (s *mutableStateSuite) TestWorkflowTaskStartedEventRecordsSessionInfo() {
 		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, "", exclusive)
 		s.Require().NoError(err)
 		s.Require().Nil(startedEvent)
-		s.mutableState.BindExclusiveWorker("S")
+		s.Require().NoError(s.mutableState.BindExclusiveWorker("S"))
 
 		_, workflowEvents, err := s.mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
 
@@ -812,7 +812,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Sticky() {
 	sticky := &taskqueuepb.TaskQueue{Name: "sticky-tq", Kind: enumspb.TASK_QUEUE_KIND_STICKY}
 	s.createVersionedMutableStateWithCompletedWFT(tq)
 
-	s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second))
+	s.Require().NoError(s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second)))
 	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 	s.NoError(err)
 	e, wft, err := s.mutableState.AddWorkflowTaskStartedEvent(
@@ -842,7 +842,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_StickyInvalid() {
 	sticky := &taskqueuepb.TaskQueue{Name: "sticky-tq", Kind: enumspb.TASK_QUEUE_KIND_STICKY}
 	s.createVersionedMutableStateWithCompletedWFT(tq)
 
-	s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second))
+	s.Require().NoError(s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second)))
 	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 	s.NoError(err)
 	_, _, err = s.mutableState.AddWorkflowTaskStartedEvent(
@@ -11089,7 +11089,7 @@ func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
 			},
 		})
 	s.Require().NoError(err)
-	ms.BindExclusiveWorker("S")
+	s.Require().NoError(ms.BindExclusiveWorker("S"))
 	ms.executionInfo.DefaultWorkflowTaskTimeout = durationpb.New(time.Second)
 	ms.executionInfo.WorkflowTaskAttempt = 1
 	wt, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
@@ -11145,32 +11145,41 @@ func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
 
 /*
 TestSetStickyTaskQueuePreservesExclusiveBinding tests writes to a workflow bound to a single-session worker:
-1. Bind the workflow to the single-session worker S.
-2. Write the same binding, a different queue, a multi-session binding, or a clear.
-3. The binding, sticky queue S and the normal workflow task queue are kept every time.
+ 1. Bind the workflow to the single-session worker S.
+ 2. Write the same binding, a different queue, a multi-session binding, or a clear.
+ 3. Rewriting the same binding is a no-op; anything else fails with Internal. The binding, sticky queue S and the
+    normal workflow task queue are kept every time.
 */
 func TestSetStickyTaskQueuePreservesExclusiveBinding(t *testing.T) {
 	t.Parallel()
 	single := &persistencespb.SessionState{ExclusiveWorker: true}
 	for _, tc := range []struct {
-		name  string
-		queue string
-		state *persistencespb.SessionState
+		name    string
+		queue   string
+		state   *persistencespb.SessionState
+		wantErr bool
 	}{
 		{name: "same binding", queue: "S", state: single},
-		{name: "different queue", queue: "other", state: single},
-		{name: "multi-session binding", queue: "S", state: &persistencespb.SessionState{}},
-		{name: "cleared"},
+		{name: "different queue", queue: "other", state: single, wantErr: true},
+		{name: "multi-session binding", queue: "S", state: &persistencespb.SessionState{}, wantErr: true},
+		{name: "cleared", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ms := &MutableStateImpl{
 				executionInfo:  &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"},
 				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
+				logger: log.NewNoopLogger(),
 			}
-			ms.BindExclusiveWorker("S")
+			require.NoError(t, ms.BindExclusiveWorker("S"))
 
-			ms.setStickyTaskQueueAndBinding(tc.queue, durationpb.New(time.Second), tc.state)
+			err := ms.setStickyTaskQueueAndBinding(tc.queue, durationpb.New(time.Second), tc.state)
+			if tc.wantErr {
+				var internal *serviceerror.Internal
+				require.ErrorAs(t, err, &internal)
+			} else {
+				require.NoError(t, err)
+			}
 
 			require.True(t, ms.GetExecutionInfo().GetSessionState().GetExclusiveWorker())
 			require.Equal(t, "S", ms.GetExecutionInfo().GetStickyTaskQueue())
@@ -11191,7 +11200,7 @@ func TestSetStickyTaskQueue(t *testing.T) {
 	t.Run("unbound", func(t *testing.T) {
 		t.Parallel()
 		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-		ms.SetStickyTaskQueue("W", durationpb.New(time.Second))
+		require.NoError(t, ms.SetStickyTaskQueue("W", durationpb.New(time.Second)))
 		require.Equal(t, "W", ms.executionInfo.GetStickyTaskQueue())
 		require.Equal(t, time.Second, ms.executionInfo.GetStickyScheduleToStartTimeout().AsDuration())
 		require.Nil(t, ms.executionInfo.GetSessionState())
@@ -11206,10 +11215,10 @@ func TestSetStickyTaskQueue(t *testing.T) {
 		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
 		ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{})
 		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
-		ms.SetStickyTaskQueue("X", durationpb.New(time.Second))
+		require.NoError(t, ms.SetStickyTaskQueue("X", durationpb.New(time.Second)))
 		require.Equal(t, "X", ms.SessionWorkerQueue())
 		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
-		ms.SetStickyTaskQueue("Y", durationpb.New(time.Second))
+		require.NoError(t, ms.SetStickyTaskQueue("Y", durationpb.New(time.Second)))
 		require.Equal(t, "X", ms.SessionWorkerQueue())
 		ms.ClearStickyTaskQueue(historyi.StickyClearForStartedOffStickyQueue)
 		require.Nil(t, ms.executionInfo.GetSessionState())
@@ -11255,7 +11264,7 @@ func TestClearStickyTaskQueue(t *testing.T) {
 			require.Nil(t, danglingTimeout.executionInfo.GetStickyScheduleToStartTimeout())
 
 			unbound := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-			unbound.SetStickyTaskQueue("W", durationpb.New(time.Second))
+			require.NoError(t, unbound.SetStickyTaskQueue("W", durationpb.New(time.Second)))
 			require.True(t, unbound.ClearStickyTaskQueue(reason))
 			require.Empty(t, unbound.executionInfo.GetStickyTaskQueue())
 			require.Nil(t, unbound.executionInfo.GetStickyScheduleToStartTimeout())
@@ -11274,7 +11283,7 @@ func TestClearStickyTaskQueue(t *testing.T) {
 				executionInfo:  &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"},
 				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
 			}
-			single.BindExclusiveWorker("S")
+			require.NoError(t, single.BindExclusiveWorker("S"))
 			require.False(t, single.ClearStickyTaskQueue(reason))
 			require.Equal(t, "S", single.SessionWorkerQueue())
 			require.True(t, single.HasExclusiveBinding())
@@ -11391,11 +11400,11 @@ func TestSingleSessionStickyPolicy(t *testing.T) {
 				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
 			}
 			if tc.bound {
-				ms.BindExclusiveWorker("S")
+				require.NoError(t, ms.BindExclusiveWorker("S"))
 				require.True(t, ms.executionInfo.GetSessionState().GetExclusiveWorker())
 				require.Equal(t, "S", ms.executionInfo.GetStickyTaskQueue())
 				require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
-				ms.SetStickyTaskQueue("S", durationpb.New(3*time.Second))
+				require.NoError(t, ms.SetStickyTaskQueue("S", durationpb.New(3*time.Second)))
 				require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
 				for _, queueName := range []string{"foo", "S"} {
 					queue, timeout := ms.TaskQueueScheduleToStartTimeout(queueName)
@@ -11405,7 +11414,7 @@ func TestSingleSessionStickyPolicy(t *testing.T) {
 					require.Equal(t, time.Hour, timeout.AsDuration())
 				}
 			} else {
-				ms.SetStickyTaskQueue("other", durationpb.New(2*time.Second))
+				require.NoError(t, ms.SetStickyTaskQueue("other", durationpb.New(2*time.Second)))
 				require.Equal(t, "other", ms.executionInfo.GetStickyTaskQueue())
 			}
 			if tc.bound {
@@ -11779,7 +11788,7 @@ TestUpdateNonExclusiveWorkerBinding tests how a task start changes a non-exclusi
  2. Apply the starting poller's session options and instance key, with one ready session activity pending.
  3. A bind or unbind sets the binding and the sticky queue (the worker's instance key, or none) and invalidates the
     activity's queued copy; a bind also sends it to the new worker, while an unbind leaves it waiting for the next
-    binding. Everything else changes nothing.
+    binding. A single-session poller or binding fails with Internal. Everything else changes nothing.
 */
 func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
@@ -11800,6 +11809,7 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 		completedWorkflowTask bool
 		wantAdopted           bool // recorded on WorkflowBoundToSessionWorkerCounter
 		wantUnbound           bool // recorded on WorkflowUnboundFromSessionWorkerCounter
+		wantErr               bool
 	}{
 		{name: "never a session"},
 		{name: "first bind", options: multiSession, workerInstanceKey: "X",
@@ -11813,10 +11823,10 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			wantSessionState: multi, wantSticky: "X"},
 		{name: "dead bound worker is unbound", sessionState: multi, stickyTaskQueue: "X",
 			wantUpdated: true, wantReschedule: true, wantUnbound: true},
-		{name: "exclusive binding is untouched", options: multiSession, workerInstanceKey: "Y", sessionState: single,
+		{name: "exclusive binding fails", options: multiSession, workerInstanceKey: "Y", sessionState: single,
 			stickyTaskQueue:  "S",
-			wantSessionState: single, wantSticky: "S"},
-		{name: "single-session poller is untouched", options: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+			wantSessionState: single, wantSticky: "S", wantErr: true},
+		{name: "single-session poller fails", wantErr: true, options: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
 		}}, workerInstanceKey: "k"},
 	} {
@@ -11836,7 +11846,12 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 
 			updated, err := s.mutableState.UpdateNonExclusiveWorkerBinding(tc.options, tc.workerInstanceKey)
 
-			s.Require().NoError(err)
+			if tc.wantErr {
+				var internal *serviceerror.Internal
+				s.Require().ErrorAs(err, &internal)
+			} else {
+				s.Require().NoError(err)
+			}
 			s.Equal(tc.wantUpdated, updated)
 			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
 			s.Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())
@@ -11883,8 +11898,8 @@ func (s *mutableStateSuite) TestBindExclusiveWorkerCountsBinding() {
 	defer metricsHandler.StopCapture(capture)
 	s.mutableState.metricsHandler = metricsHandler
 
-	s.mutableState.BindExclusiveWorker("S")
-	s.mutableState.BindExclusiveWorker("S")
+	s.Require().NoError(s.mutableState.BindExclusiveWorker("S"))
+	s.Require().NoError(s.mutableState.BindExclusiveWorker("S"))
 
 	recordings := capture.SnapshotMetric(metrics.WorkflowBoundToSessionWorkerCounter.Name())
 	s.Require().Len(recordings, 1)
@@ -11929,7 +11944,7 @@ func (s *mutableStateSuite) TestSessionInfo() {
 TestApplySessionInfo tests replaying a history event's binding:
  1. The workflow starts with some binding, or none.
  2. Applying the event's binding replaces a multi-session binding; no binding unbinds a bound workflow and leaves an
-    unbound one, including its ordinary sticky queue, alone.
+    unbound one, including its ordinary sticky queue, alone. Replacing an exclusive binding fails with Internal.
  3. The sticky queue is the bound worker's queue, with no sticky timeout.
 */
 func (s *mutableStateSuite) TestApplySessionInfo() {
@@ -11942,6 +11957,7 @@ func (s *mutableStateSuite) TestApplySessionInfo() {
 		info             *sessionpb.SessionInfo
 		wantSessionState *persistencespb.SessionState
 		wantSticky       string
+		wantErr          bool
 	}{
 		{name: "no binding unbinds a bound workflow", sessionState: multi, stickyTaskQueue: "X"},
 		{name: "no binding leaves an unbound workflow alone", stickyTaskQueue: "W", wantSticky: "W"},
@@ -11951,13 +11967,21 @@ func (s *mutableStateSuite) TestApplySessionInfo() {
 			info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"}, wantSessionState: single, wantSticky: "S"},
 		{name: "history moves a non-exclusive binding", sessionState: multi, stickyTaskQueue: "X",
 			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: multi, wantSticky: "Y"},
+		{name: "history cannot replace an exclusive binding", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: single, wantSticky: "S", wantErr: true},
 	} {
 		s.Run(tc.name, func() {
 			s.SetupTest()
 			s.mutableState.executionInfo.SessionState = common.CloneProto(tc.sessionState)
 			s.mutableState.executionInfo.StickyTaskQueue = tc.stickyTaskQueue
 
-			s.mutableState.ApplySessionInfo(tc.info)
+			err := s.mutableState.ApplySessionInfo(tc.info)
+			if tc.wantErr {
+				var internal *serviceerror.Internal
+				s.Require().ErrorAs(err, &internal)
+			} else {
+				s.Require().NoError(err)
+			}
 
 			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
 			s.Require().Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())

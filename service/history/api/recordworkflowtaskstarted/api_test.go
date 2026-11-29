@@ -194,6 +194,24 @@ func TestRecordWorkflowTaskStartedBoundOffStickyQueue(t *testing.T) {
 }
 
 /*
+TestRecordWorkflowTaskStartedRefusesWorkerWithoutSessions tests a start by a worker without sessions of a workflow
+whose session activities wait for a binding:
+ 1. Leave the workflow unbound with a pending session activity.
+ 2. Start its workflow task from a worker without session options.
+ 3. Refuse with FailedPrecondition, so Matching keeps the task for a session worker.
+*/
+func TestRecordWorkflowTaskStartedRefusesWorkerWithoutSessions(t *testing.T) {
+	resp, err := invoke(t, func(ms *historyi.MockMutableState) {
+		ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
+		ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
+		ms.EXPECT().HasPendingSessionActivities().Return(true).AnyTimes()
+	})()
+	require.Nil(t, resp)
+	var failedPrecondition *serviceerror.FailedPrecondition
+	require.ErrorAs(t, err, &failedPrecondition)
+}
+
+/*
 TestRecordWorkflowTaskStartedRefusesUnsupportedOverride tests that a session worker cannot take a workflow whose
 versioning override sessions do not support:
  1. Give the unbound workflow a pinned or auto-upgrade versioning override.

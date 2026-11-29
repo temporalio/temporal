@@ -276,7 +276,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err != nil {
 				return nil, err
 			}
-			b.mutableState.ApplySessionInfo(attributes.GetSessionInfo())
+			if err := b.mutableState.ApplySessionInfo(attributes.GetSessionInfo()); err != nil {
+				return nil, err
+			}
 
 			if err := taskGenerator.GenerateStartWorkflowTaskTasks(
 				workflowTask.ScheduledEventID,

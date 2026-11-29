@@ -96,7 +96,7 @@ func (s *mutableStateSuite) TestSetupNewWorkflowForRetryOrCronSessionBinding() {
 				},
 			)
 			s.Require().NoError(err)
-			s.mutableState.ApplySessionInfo(&sessionpb.SessionInfo{WorkerQueue: "X"})
+			s.Require().NoError(s.mutableState.ApplySessionInfo(&sessionpb.SessionInfo{WorkerQueue: "X"}))
 			newRunID := "00000000-0000-4000-8000-000000000002"
 			sessionInfo := s.mutableState.SessionInfo()
 			s.Require().NoError(TimeoutWorkflow(s.mutableState, enumspb.RETRY_STATE_IN_PROGRESS, newRunID))

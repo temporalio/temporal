@@ -214,11 +214,11 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		return nil, serviceerror.NewNotFound("Workflow task not found.")
 	}
 
-	if ms.HasExclusiveBinding() {
+	if workerQueue := ms.SessionWorkerQueue(); workerQueue != "" {
 		requestedStickyQueue := request.GetStickyAttributes().GetWorkerTaskQueue()
-		if requestedStickyQueue != nil && requestedStickyQueue.GetName() != ms.SessionWorkerQueue() {
+		if requestedStickyQueue != nil && requestedStickyQueue.GetName() != workerQueue {
 			releaseLeaseWithError = false
-			return nil, serviceerror.NewInvalidArgument("workflow is bound to another single-session destination")
+			return nil, serviceerror.NewInvalidArgument("workflow is bound to another session worker")
 		}
 	}
 
@@ -395,7 +395,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// It is possible that the WF has been redirected to another build ID since this WFT started, in that case
 			// we should not set sticky queue of the old build ID and keep the normal queue to let Matching send the
 			// next WFT to the right build ID.
-			ms.SetStickyTaskQueue(request.StickyAttributes.WorkerTaskQueue.GetName(), request.StickyAttributes.GetScheduleToStartTimeout())
+			if err := ms.SetStickyTaskQueue(request.StickyAttributes.WorkerTaskQueue.GetName(), request.StickyAttributes.GetScheduleToStartTimeout()); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -441,17 +443,6 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			serviceerror.NewInvalidArgument(
 				"auto-upgrade versioning behavior is not supported on single-session workers: set the pinned behavior on "+
 					"the workflow or the worker's default, or remove the workflow's auto-upgrade versioning override"),
-			false)
-	} else if !wtHeartbeatTimedOut && ms.SessionWorkerQueue() == "" && ms.HasPendingSessionActivities() {
-		// Session activities run only on the worker the workflow is bound to, and only a session worker starting a
-		// workflow task binds it. Unlike scheduling a session activity on an unbound workflow (a bad command), this
-		// fails the completion whatever it contains, so it has its own cause. Until one does, a worker without sessions cannot complete the workflow's tasks; the
-		// task is retried until a session worker takes it, binds the workflow, and the waiting activities are sent to it.
-		wtFailedCause = newWorkflowTaskFailedCause(
-			enumspb.WORKFLOW_TASK_FAILED_CAUSE_SESSION_WORKER_REQUIRED,
-			serviceerror.NewInvalidArgument(
-				"session activities are waiting for a session worker: only a worker servicing sessions can complete this "+
-					"workflow's tasks until one binds it"),
 			false)
 	} else {
 		namespace := namespaceEntry.Name()

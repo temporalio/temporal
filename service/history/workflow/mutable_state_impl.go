@@ -1510,11 +1510,11 @@ func (ms *MutableStateImpl) CurrentTaskQueue() *taskqueuepb.TaskQueue {
 }
 
 // BindExclusiveWorker binds the workflow to a single-session worker, whose sticky queue is its stable identity.
-func (ms *MutableStateImpl) BindExclusiveWorker(stableIdentity string) {
+func (ms *MutableStateImpl) BindExclusiveWorker(stableIdentity string) error {
 	if !ms.HasExclusiveBinding() {
 		ms.recordSessionBound(true)
 	}
-	ms.setStickyTaskQueueAndBinding(stableIdentity, nil, &persistencespb.SessionState{ExclusiveWorker: true})
+	return ms.setStickyTaskQueueAndBinding(stableIdentity, nil, &persistencespb.SessionState{ExclusiveWorker: true})
 }
 
 // recordSessionBound counts a bind of the workflow to a session worker.
@@ -1534,11 +1534,20 @@ func (ms *MutableStateImpl) recordSessionUnbound() {
 
 // setStickyTaskQueueAndBinding is the only writer of the sticky queue and the session binding. For a workflow bound
 // to a worker servicing sessions, the sticky queue is that worker's queue and there is no sticky timeout. session is
-// the binding to write; nil means not bound.
-func (ms *MutableStateImpl) setStickyTaskQueueAndBinding(name string, timeout *durationpb.Duration, session *persistencespb.SessionState) {
-	// An exclusive binding is never replaced or cleared.
+// the binding to write; nil means not bound. An exclusive binding is never replaced or cleared: rewriting it unchanged
+// is a no-op, and anything else is an error.
+func (ms *MutableStateImpl) setStickyTaskQueueAndBinding(name string, timeout *durationpb.Duration, session *persistencespb.SessionState) error {
 	if ms.HasExclusiveBinding() {
-		return
+		if session.GetExclusiveWorker() && name == ms.executionInfo.GetStickyTaskQueue() {
+			// no-op
+			return nil
+		}
+		softassert.Fail(ms.logger, "single-session binding should not be replaced or cleared",
+			tag.WorkflowNamespaceID(ms.executionInfo.GetNamespaceId()),
+			tag.WorkflowID(ms.executionInfo.GetWorkflowId()),
+			tag.WorkflowRunID(ms.executionState.GetRunId()),
+		)
+		return serviceerror.NewInternal("single-session binding cannot be replaced or cleared")
 	}
 	// A bound workflow's tasks wait for their worker instead of falling back to the normal queue, so it has no sticky
 	// timeout.
@@ -1548,6 +1557,7 @@ func (ms *MutableStateImpl) setStickyTaskQueueAndBinding(name string, timeout *d
 	ms.executionInfo.SessionState = session
 	ms.executionInfo.StickyTaskQueue = name
 	ms.executionInfo.StickyScheduleToStartTimeout = timeout
+	return nil
 }
 
 // HasExclusiveBinding reports whether the workflow is bound to a single-session worker.
@@ -1570,26 +1580,26 @@ func (ms *MutableStateImpl) SessionInfo() *sessionpb.SessionInfo {
 // ApplySessionInfo sets the workflow's binding from a replayed history event: a workflow task started event, or the
 // started event of a run that inherited the binding. A non-exclusive binding follows the event; an exclusive binding is
 // never replaced.
-func (ms *MutableStateImpl) ApplySessionInfo(info *sessionpb.SessionInfo) {
+func (ms *MutableStateImpl) ApplySessionInfo(info *sessionpb.SessionInfo) error {
 	if info.GetWorkerQueue() == "" {
 		// The task was started by a worker without sessions, which unbinds a non-exclusive binding.
 		if ms.executionInfo.GetSessionState() != nil {
-			ms.setStickyTaskQueueAndBinding("", nil, nil)
+			return ms.setStickyTaskQueueAndBinding("", nil, nil)
 		}
-		return
+		return nil
 	}
-	ms.setStickyTaskQueueAndBinding(info.GetWorkerQueue(), nil, &persistencespb.SessionState{ExclusiveWorker: info.GetExclusiveWorker()})
+	return ms.setStickyTaskQueueAndBinding(info.GetWorkerQueue(), nil, &persistencespb.SessionState{ExclusiveWorker: info.GetExclusiveWorker()})
 }
 
 // SetStickyTaskQueue sets the sticky queue a worker asked for, keeping the workflow's binding. A workflow bound to a
 // multi-session worker keeps its bound worker's queue: if Matching wrongly took the bound worker for dead while it ran
 // this task, another worker may have taken the binding meanwhile; the late completion must not move it back.
-func (ms *MutableStateImpl) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) {
+func (ms *MutableStateImpl) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) error {
 	session := ms.executionInfo.GetSessionState()
 	if session != nil && !session.GetExclusiveWorker() && name != ms.executionInfo.StickyTaskQueue {
-		return
+		return nil
 	}
-	ms.setStickyTaskQueueAndBinding(name, scheduleToStartTimeout, session)
+	return ms.setStickyTaskQueueAndBinding(name, scheduleToStartTimeout, session)
 }
 
 // ClearStickyTaskQueue clears the workflow's sticky queue for reason and reports whether it did. reason decides whether
@@ -1609,7 +1619,9 @@ func (ms *MutableStateImpl) ClearStickyTaskQueue(reason historyi.StickyClearReas
 		}
 	}
 	wasSticky := ms.IsStickyTaskQueueSet()
-	ms.setStickyTaskQueueAndBinding("", nil, nil)
+	if err := ms.setStickyTaskQueueAndBinding("", nil, nil); err != nil {
+		return false
+	}
 	return wasSticky
 }
 
@@ -1650,8 +1662,13 @@ func (ms *MutableStateImpl) UpdateNonExclusiveWorkerBinding(
 	workerInstanceKey string,
 ) (bool, error) {
 	if options.GetSingleSession() != nil || ms.HasExclusiveBinding() {
-		// Exclusive bindings are made by BindExclusiveWorker.
-		return false, nil
+		// Exclusive bindings are made by BindExclusiveWorker, and the caller only caller is not supposed to call this for single-session workers.
+		softassert.Fail(ms.logger, "UpdateNonExclusiveWorkerBinding called for a single-session worker or binding",
+			tag.WorkflowNamespaceID(ms.executionInfo.GetNamespaceId()),
+			tag.WorkflowID(ms.executionInfo.GetWorkflowId()),
+			tag.WorkflowRunID(ms.executionState.GetRunId()),
+		)
+		return false, serviceerror.NewInternal("UpdateNonExclusiveWorkerBinding called for a single-session worker or binding")
 	}
 	var newWorkerStickyQueue string
 	if options.GetMultiSession() == nil {
@@ -1673,7 +1690,9 @@ func (ms *MutableStateImpl) UpdateNonExclusiveWorkerBinding(
 	default:
 		// Bind: a multi-session worker starts a task of an unbound workflow.
 		ms.recordSessionBound(false)
-		ms.setStickyTaskQueueAndBinding(newWorkerStickyQueue, nil, &persistencespb.SessionState{})
+		if err := ms.setStickyTaskQueueAndBinding(newWorkerStickyQueue, nil, &persistencespb.SessionState{}); err != nil {
+			return false, err
+		}
 	}
 	// A workflow task start leaves nothing to reschedule here: its own task is already started. An activity start
 	// must not leave a copy of the pending workflow task on the previous worker, where it could move the session back.
@@ -3541,7 +3560,9 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionStartedEvent(
 
 	// A new run of a bound workflow (continue-as-new or retry) stays on the previous run's worker.
 	if inheritedSessionInfo := event.GetInheritedSessionInfo(); inheritedSessionInfo != nil {
-		ms.ApplySessionInfo(inheritedSessionInfo)
+		if err := ms.ApplySessionInfo(inheritedSessionInfo); err != nil {
+			return err
+		}
 	}
 
 	if inheritedBuildId := event.InheritedBuildId; inheritedBuildId != "" {

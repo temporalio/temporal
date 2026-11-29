@@ -1134,7 +1134,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Fire() {
 			s.NoError(err)
 
 			if bound {
-				mutableState.SetStickyTaskQueue("S", nil)
+				s.Require().NoError(mutableState.SetStickyTaskQueue("S", nil))
 				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: true}
 			}
 			wt := addWorkflowTaskScheduledEvent(mutableState)
@@ -1455,7 +1455,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestActivityRetryTimer_Fire() {
 			if tc.droppedSession {
 				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
 			} else {
-				mutableState.SetStickyTaskQueue("sticky-worker", durationpb.New(time.Second))
+				s.Require().NoError(mutableState.SetStickyTaskQueue("sticky-worker", durationpb.New(time.Second)))
 			}
 			if tc.session && !tc.droppedSession {
 				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{}

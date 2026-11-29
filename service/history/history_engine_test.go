@@ -295,7 +295,7 @@ func (s *engineSuite) TestGetMutableStateSync() {
 			var expectedSessionState *persistencespb.SessionState
 			if exclusiveWorker {
 				expectedSessionState = &persistencespb.SessionState{ExclusiveWorker: true}
-				ms.BindExclusiveWorker("S")
+				s.Require().NoError(ms.BindExclusiveWorker("S"))
 			}
 			wfMs := workflow.TestCloneToProto(ctx, ms)
 			gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
@@ -762,7 +762,7 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 				wt := addWorkflowTaskScheduledEvent(ms)
 				started := addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "foo", "worker")
 				addWorkflowTaskCompletedEvent(&s.Suite, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
-				ms.SetStickyTaskQueue("S", nil)
+				s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
 				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
 				// The workflow is never updated: a failed query does not unbind it.
 				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
