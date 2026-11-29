@@ -159,4 +159,7 @@ message ChasmNexusCompletion {
   string operation_token = 6;
   // Start time from the callback request, used for completion-before-start.
   google.protobuf.Timestamp start_time = 7;
+  // Idempotency key of the callback that produced this completion, unique per
+  // callback and stable across delivery attempts.
+  string idempotency_key = 8;
 }

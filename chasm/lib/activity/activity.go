@@ -351,6 +351,10 @@ func (a *Activity) addCompletionCallbacks(
 
 		// requestID (unique per API call) + idx (position within the request) ensures unique,idempotent callback IDs.
 		id := fmt.Sprintf("%s-%d", requestID, idx)
+		if _, exists := a.Callbacks[id]; exists {
+			// Already registered, skip to avoid overwriting (and re-keying).
+			continue
+		}
 		callbackObj := callback.NewCallback(requestID, registrationTime, &callbackspb.CallbackState{}, chasmCB)
 		a.Callbacks[id] = chasm.NewComponentField(ctx, callbackObj)
 	}

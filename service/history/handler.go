@@ -2200,6 +2200,7 @@ func (h *Handler) CompleteNexusOperationChasm(
 		RequestId:      request.Completion.RequestId,
 		Links:          request.Links,
 		OperationToken: request.OperationToken,
+		IdempotencyKey: request.IdempotencyKey,
 	}
 	switch variant := request.Outcome.(type) {
 	case *historyservice.CompleteNexusOperationChasmRequest_Failure:

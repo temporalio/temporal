@@ -45,9 +45,12 @@ type mockNexusCompletionGetterComponent struct {
 	err        error
 
 	Callback chasm.Field[*Callback]
+
+	requestIDs []string
 }
 
 func (m *mockNexusCompletionGetterComponent) GetNexusCompletion(_ chasm.Context, requestID string) (nexusrpc.CompleteOperationOptions, error) {
+	m.requestIDs = append(m.requestIDs, requestID)
 	return m.completion, m.err
 }
 
@@ -91,6 +94,7 @@ func TestExecuteInvocationTaskNexus_Outcomes(t *testing.T) {
 		{
 			name: "success",
 			caller: func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "idempotency-key", r.Header.Get("nexus-request-id"))
 				return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
 			},
 			expectedMetricOutcome: "success",
@@ -201,7 +205,8 @@ func TestExecuteInvocationTaskNexus_Outcomes(t *testing.T) {
 
 			callback := &Callback{
 				CallbackState: &callbackspb.CallbackState{
-					RequestId:        "request-id",
+					SourceRequestId:  "request-id",
+					IdempotencyKey:   "idempotency-key",
 					RegistrationTime: timestamppb.New(time.Now()),
 					Callback: &callbackspb.Callback{
 						Variant: &callbackspb.Callback_Nexus_{
@@ -225,14 +230,16 @@ func TestExecuteInvocationTaskNexus_Outcomes(t *testing.T) {
 			}
 			testEngine := chasmtest.NewEngine(t, chasmRegistry)
 			engineCtx := chasm.NewEngineContext(context.Background(), testEngine)
+			var getter *mockNexusCompletionGetterComponent
 			_, err = chasm.StartExecution(
 				engineCtx,
 				executionKey,
 				func(ctx chasm.MutableContext, _ struct{}) (*mockNexusCompletionGetterComponent, error) {
-					return &mockNexusCompletionGetterComponent{
+					getter = &mockNexusCompletionGetterComponent{
 						completion: completion,
 						Callback:   chasm.NewComponentField(ctx, callback),
-					}, nil
+					}
+					return getter, nil
 				},
 				struct{}{},
 			)
@@ -271,6 +278,7 @@ func TestExecuteInvocationTaskNexus_Outcomes(t *testing.T) {
 			)
 			require.NoError(t, err)
 			tc.assertOutcome(t, resultCallback, executeErr)
+			require.Equal(t, []string{"request-id"}, getter.requestIDs)
 		})
 	}
 }
@@ -287,7 +295,7 @@ func TestProcessBackoffTask(t *testing.T) {
 	// Create callback in BACKING_OFF state
 	callback := &Callback{
 		CallbackState: &callbackspb.CallbackState{
-			RequestId: "request-id",
+			SourceRequestId: "request-id",
 			Callback: &callbackspb.Callback{
 				Variant: &callbackspb.Callback_Nexus_{
 					Nexus: &callbackspb.Callback_Nexus{
@@ -370,6 +378,7 @@ func TestExecuteInvocationTaskChasm_Outcomes(t *testing.T) {
 					require.NotNil(t, req.Completion)
 					require.NotNil(t, req.Completion.ComponentRef)
 					require.Equal(t, "request-id", req.Completion.RequestId)
+					require.Equal(t, "idempotency-key", req.IdempotencyKey)
 
 					// Verify successful operation data
 					require.NotNil(t, req.GetSuccess())
@@ -566,7 +575,8 @@ func TestExecuteInvocationTaskChasm_Outcomes(t *testing.T) {
 			// Create callback with chasm internal URL
 			callback := &Callback{
 				CallbackState: &callbackspb.CallbackState{
-					RequestId:        "request-id",
+					SourceRequestId:  "request-id",
+					IdempotencyKey:   "idempotency-key",
 					RegistrationTime: timestamppb.New(timeSource.Now()),
 					Callback: &callbackspb.Callback{
 						Variant: &callbackspb.Callback_Nexus_{
@@ -582,14 +592,15 @@ func TestExecuteInvocationTaskChasm_Outcomes(t *testing.T) {
 			}
 
 			// Set up the CompletionSource field to return our mock completion
-			require.NoError(t, root.SetRootComponent(&mockNexusCompletionGetterComponent{
+			getter := &mockNexusCompletionGetterComponent{
 				completion: tc.completion,
 				// Create callback in SCHEDULED state
 				Callback: chasm.NewComponentField(
 					chasm.NewMutableContext(context.Background(), root),
 					callback,
 				),
-			}))
+			}
+			require.NoError(t, root.SetRootComponent(getter))
 			_, err = root.CloseTransaction()
 			require.NoError(t, err)
 
@@ -661,6 +672,7 @@ func TestExecuteInvocationTaskChasm_Outcomes(t *testing.T) {
 			)
 
 			tc.assertOutcome(t, callback, err)
+			require.Equal(t, []string{"request-id"}, getter.requestIDs)
 		})
 	}
 }

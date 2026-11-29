@@ -38,7 +38,12 @@ type invocableInternal struct {
 	callback   *callbackspb.Callback_Nexus
 	attempt    int32
 	completion nexusrpc.CompleteOperationOptions
-	requestID  string
+	// requestID routes the completion: it must match the ID the target
+	// component saw when the callback was attached (e.g. the scheduler's
+	// start request ID). idempotencyKey disambiguates this callback's
+	// deliveries from other callbacks sharing the same request ID.
+	requestID      string
+	idempotencyKey string
 }
 
 func (c invocableInternal) WrapError(result invocationResult, err error) error {
@@ -154,8 +159,9 @@ func (c invocableInternal) getHistoryRequest(
 			Outcome: &historyservice.CompleteNexusOperationChasmRequest_Success{
 				Success: payload,
 			},
-			CloseTime:  timestamppb.New(c.completion.CloseTime),
-			Completion: completion,
+			CloseTime:      timestamppb.New(c.completion.CloseTime),
+			Completion:     completion,
+			IdempotencyKey: c.idempotencyKey,
 		}
 	} else {
 		failure, err := nexusrpc.DefaultFailureConverter().ErrorToFailure(c.completion.Error)
@@ -176,7 +182,8 @@ func (c invocableInternal) getHistoryRequest(
 			Outcome: &historyservice.CompleteNexusOperationChasmRequest_Failure{
 				Failure: apiFailure,
 			},
-			CloseTime: timestamppb.New(c.completion.CloseTime),
+			CloseTime:      timestamppb.New(c.completion.CloseTime),
+			IdempotencyKey: c.idempotencyKey,
 		}
 	}
 

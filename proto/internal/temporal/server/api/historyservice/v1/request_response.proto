@@ -1230,6 +1230,9 @@ message CompleteNexusOperationChasmRequest {
   string operation_token = 6;
   // Time when the operation was started. Used when completion is received before the started response.
   google.protobuf.Timestamp start_time = 7;
+  // Idempotency key of the callback that produced this completion, unique per
+  // callback and stable across delivery attempts.
+  string idempotency_key = 8;
 }
 
 message CompleteNexusOperationChasmResponse {}

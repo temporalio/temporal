@@ -26,6 +26,9 @@ type invocableOutbound struct {
 	completion        nexusrpc.CompleteOperationOptions
 	workflowID, runID string
 	attempt           int32
+	// requestID is the callback's idempotency key, sent so the handler can
+	// tell this callback's deliveries apart from other callbacks'.
+	requestID string
 }
 
 func (n invocableOutbound) WrapError(result invocationResult, err error) error {
@@ -68,6 +71,9 @@ func (n invocableOutbound) Invoke(
 	startTime := time.Now()
 
 	n.completion.Header = n.callback.Header
+	if n.requestID != "" {
+		n.completion.RequestID = n.requestID
+	}
 	err := client.CompleteOperation(ctx, n.callback.Url, n.completion)
 
 	namespaceTag := metrics.NamespaceTag(ns.Name().String())

@@ -89,6 +89,11 @@ func (c *CompletionHTTPClient) CompleteOperation(ctx context.Context, url string
 // CompleteOperationOptions is input for CompleteOperation.
 // If Error is set, the completion is unsuccessful. Otherwise, it is successful.
 type CompleteOperationOptions struct {
+	// RequestID is sent as the Nexus-Request-Id header so the handler can
+	// disambiguate this callback's deliveries from other callbacks' and from
+	// redeliveries. It must be stable across delivery attempts of the same
+	// callback; when empty, no header is sent.
+	RequestID string
 	// Header to send in the completion request.
 	// Note that this is a Nexus header, not an HTTP header.
 	Header nexus.Header
@@ -165,6 +170,9 @@ func (c CompleteOperationOptions) applyToHTTPRequest(cc *CompletionHTTPClient, r
 	}
 	if c.Header.Get(nexus.HeaderOperationToken) == "" && c.OperationToken != "" {
 		request.Header.Set(nexus.HeaderOperationToken, c.OperationToken)
+	}
+	if c.Header.Get(headerRequestID) == "" && c.RequestID != "" {
+		request.Header.Set(headerRequestID, c.RequestID)
 	}
 	if c.Header.Get(headerOperationStartTime) == "" && !c.StartTime.IsZero() {
 		request.Header.Set(headerOperationStartTime, c.StartTime.Format(http.TimeFormat))

@@ -31,8 +31,14 @@ message CallbackState {
   // https://github.com/temporalio/temporal/pull/8473#discussion_r2427348436
   google.protobuf.Timestamp next_attempt_schedule_time = 8;
 
-  // Request ID that added the callback.
-  string request_id = 9;
+  // Request ID of the API call that added the callback. Used to resolve the
+  // completion payload (e.g. buffered-event links); shared by every callback
+  // attached by the same request, so it must not be used to disambiguate
+  // deliveries.
+  string source_request_id = 9;
+  // Server-generated key, unique per callback and stable across delivery
+  // attempts, sent with each delivery as an idempotency key.
+  string idempotency_key = 10;
 }
 
 // Status of a callback.

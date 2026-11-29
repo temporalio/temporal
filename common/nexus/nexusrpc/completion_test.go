@@ -97,6 +97,51 @@ func TestSuccessfulCompletion(t *testing.T) {
 	require.NoError(t, err)
 }
 
+type requestIDCaptureHandler struct {
+	got string
+}
+
+func (h *requestIDCaptureHandler) CompleteOperation(_ context.Context, completion *nexusrpc.CompletionRequest) error {
+	h.got = completion.HTTPRequest.Header.Get("Nexus-Request-Id")
+	var result int
+	if err := completion.Result.Consume(&result); err != nil {
+		return err
+	}
+	if result != 666 {
+		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid result: %d", result)
+	}
+	return nil
+}
+
+func TestCompletionRequestIDHeader(t *testing.T) {
+	t.Run("set", func(t *testing.T) {
+		handler := &requestIDCaptureHandler{}
+		ctx, callbackURL, teardown := setupForCompletion(t, handler, nil, nil)
+		defer teardown()
+
+		c := nexusrpc.NewCompletionHTTPClient(nexusrpc.CompletionHTTPClientOptions{})
+		err := c.CompleteOperation(ctx, callbackURL, nexusrpc.CompleteOperationOptions{
+			RequestID: "idempotency-key",
+			Result:    666,
+		})
+		require.NoError(t, err)
+		require.Equal(t, "idempotency-key", handler.got)
+	})
+
+	t.Run("unset sends no header", func(t *testing.T) {
+		handler := &requestIDCaptureHandler{}
+		ctx, callbackURL, teardown := setupForCompletion(t, handler, nil, nil)
+		defer teardown()
+
+		c := nexusrpc.NewCompletionHTTPClient(nexusrpc.CompletionHTTPClientOptions{})
+		err := c.CompleteOperation(ctx, callbackURL, nexusrpc.CompleteOperationOptions{
+			Result: 666,
+		})
+		require.NoError(t, err)
+		require.Empty(t, handler.got)
+	})
+}
+
 func TestSuccessfulCompletion_CustomSerializer(t *testing.T) {
 	serializer := &customSerializer{}
 	ctx, callbackURL, teardown := setupForCompletion(t, &successfulCompletionHandler{}, serializer, nil)

@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
@@ -470,6 +471,60 @@ func TestGetNexusCompletion(t *testing.T) {
 			tc.verifyCompletion(t, event, completion)
 		})
 	}
+}
+
+func TestGetNexusCompletion_SourceRequestIDLink(t *testing.T) {
+	nsEntry := tests.LocalNamespaceEntry
+	ms, eventsCache := createMutableState(t, nsEntry, tests.NewDynamicConfig())
+	startWorkflowExecution(t, ms, nsEntry)
+	workflowTask, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	require.NoError(t, err)
+	_, _, err = ms.AddWorkflowTaskStartedEvent(
+		workflowTask.ScheduledEventID,
+		"---",
+		&taskqueuepb.TaskQueue{Name: "irrelevant"},
+		"---",
+		nil,
+		nil,
+		nil,
+		false,
+		nil,
+		0,
+	)
+	require.NoError(t, err)
+	_, err = ms.AddWorkflowTaskCompletedEvent(workflowTask, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Identity: "some random identity",
+	}, historyi.WorkflowTaskCompletionLimits{MaxResetPoints: 10, MaxSearchAttributeValueSize: 10})
+	require.NoError(t, err)
+
+	event, err := ms.AddCompletedWorkflowEvent(ms.GetNextEventID(), &commandpb.CompleteWorkflowExecutionCommandAttributes{}, "")
+	require.NoError(t, err)
+	sealMutableState(t, ms, event)
+
+	eventsCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(event, nil).Times(2)
+
+	// A callback attached at start resolves to an event reference to the start event.
+	startCompletion, err := ms.GetNexusCompletion(context.Background(), "")
+	require.NoError(t, err)
+	require.Len(t, startCompletion.Links, 1)
+	startLink, err := commonnexus.ConvertNexusLinkToLinkWorkflowEvent(startCompletion.Links[0])
+	require.NoError(t, err)
+	require.NotNil(t, startLink.GetEventRef())
+	require.Equal(t, common.FirstEventID, startLink.GetEventRef().GetEventId())
+
+	// A callback attached via options update (buffered, without a final event ID)
+	// resolves to a request ID reference to the attaching request.
+	ms.GetExecutionState().RequestIds["options-request-id"] = &persistencespb.RequestIDInfo{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+		EventId:   common.BufferedEventID,
+	}
+	optionsCompletion, err := ms.GetNexusCompletion(context.Background(), "options-request-id")
+	require.NoError(t, err)
+	require.Len(t, optionsCompletion.Links, 1)
+	optionsLink, err := commonnexus.ConvertNexusLinkToLinkWorkflowEvent(optionsCompletion.Links[0])
+	require.NoError(t, err)
+	require.NotNil(t, optionsLink.GetRequestIdRef())
+	require.Equal(t, "options-request-id", optionsLink.GetRequestIdRef().GetRequestId())
 }
 
 func TestLoadHistoryEventFromToken(t *testing.T) {

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
@@ -35,14 +36,18 @@ type Callback struct {
 }
 
 func NewCallback(
-	requestID string,
+	sourceRequestID string,
 	registrationTime *timestamppb.Timestamp,
 	state *callbackspb.CallbackState,
 	cb *callbackspb.Callback,
 ) *Callback {
 	return &Callback{
 		CallbackState: &callbackspb.CallbackState{
-			RequestId:        requestID,
+			// A single request can attach multiple callbacks, so the source
+			// request ID alone cannot disambiguate deliveries. Each callback
+			// gets a server-generated key, stable across delivery attempts.
+			SourceRequestId:  sourceRequestID,
+			IdempotencyKey:   uuid.NewString(),
 			RegistrationTime: registrationTime,
 			Callback:         cb,
 			Status:           callbackspb.CALLBACK_STATUS_STANDBY,
@@ -81,7 +86,7 @@ func (c *Callback) loadInvocationArgs(
 ) (invocable, error) {
 	target := c.CompletionSource.Get(ctx)
 
-	completion, err := target.GetNexusCompletion(ctx, c.RequestId)
+	completion, err := target.GetNexusCompletion(ctx, c.GetSourceRequestId())
 	if err != nil {
 		return nil, err
 	}
@@ -95,10 +100,11 @@ func (c *Callback) loadInvocationArgs(
 
 	if callback.Url == chasm.NexusCompletionHandlerURL {
 		return invocableInternal{
-			callback:   callback,
-			attempt:    c.Attempt,
-			completion: completion,
-			requestID:  c.RequestId,
+			callback:       callback,
+			attempt:        c.Attempt,
+			completion:     completion,
+			requestID:      c.GetSourceRequestId(),
+			idempotencyKey: c.GetIdempotencyKey(),
 		}, nil
 	}
 	return invocableOutbound{
@@ -107,6 +113,7 @@ func (c *Callback) loadInvocationArgs(
 		workflowID: ctx.ExecutionKey().BusinessID,
 		runID:      ctx.ExecutionKey().RunID,
 		attempt:    c.Attempt,
+		requestID:  c.GetIdempotencyKey(),
 	}, nil
 }
 

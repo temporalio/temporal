@@ -20,7 +20,8 @@ func TestDecodeNode_DecodesCallbackState(t *testing.T) {
 	require.NoError(t, err)
 
 	blob, err := serialization.Encode(&callbackspb.CallbackState{
-		RequestId:        "request-id",
+		SourceRequestId:  "request-id",
+		IdempotencyKey:   "idempotency-key",
 		RegistrationTime: timestamppb.New(time.Now().UTC()),
 	})
 	require.NoError(t, err)
@@ -39,7 +40,8 @@ func TestDecodeNode_DecodesCallbackState(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "component", node.NodeType)
 	require.NotNil(t, node.DecodedData)
-	require.Contains(t, string(node.DecodedData), "\"requestId\":\"request-id\"")
+	require.Contains(t, string(node.DecodedData), "\"sourceRequestId\":\"request-id\"")
+	require.Contains(t, string(node.DecodedData), "\"idempotencyKey\":\"idempotency-key\"")
 	require.Nil(t, node.RawData)
 }
 
