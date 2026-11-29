@@ -1,11 +1,14 @@
 package session
 
 import (
+	"context"
+	"database/sql/driver"
 	"fmt"
 	"net/url"
 	"strings"
 	"testing"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin"
@@ -318,4 +321,58 @@ func buildExpectedURLParams(dbKind sqlplugin.DbKind, attrs map[string]string, is
 		result["interpolateParams"] = []string{"true"}
 	}
 	return result
+}
+
+// A ServiceResolver may return no addresses — the interface promises a list,
+// not a non-empty one, and a discovery-backed resolver can legitimately come
+// back empty. buildDSN used to index [0] and panic; with a PasswordCommand it
+// runs on every new pool connection, so that panic could take down a running
+// server, not just fail startup. It must return an error instead.
+func (s *sessionTestSuite) TestBuildDSN_ResolverReturnsNoAddresses() {
+	for _, addrs := range [][]string{nil, {}} {
+		cfg := config.SQL{
+			User:            "test",
+			Password:        "pass",
+			ConnectProtocol: "tcp",
+			ConnectAddr:     "mysql.service:3306",
+			DatabaseName:    "db1",
+		}
+		r := resolver.NewMockServiceResolver(s.controller)
+		r.EXPECT().Resolve(cfg.ConnectAddr).Return(addrs)
+
+		var (
+			out string
+			err error
+		)
+		s.NotPanics(func() { out, err = buildDSN(sqlplugin.DbKindMain, &cfg, r) }, "resolver returned %#v", addrs)
+		s.Error(err, "resolver returned %#v", addrs)
+		s.ErrorContains(err, cfg.ConnectAddr, "the error should name the address that failed to resolve")
+		s.Empty(out)
+	}
+}
+
+// The runtime path. With a PasswordCommand, createConnection wraps buildDSN in
+// a RefreshingConnector, and database/sql calls Connect for every new pool
+// connection. An empty resolver result there must surface as a Connect error,
+// which database/sql already handles, rather than a panic in a running server.
+func (s *sessionTestSuite) TestRefreshingConnector_ResolverReturnsNoAddresses() {
+	cfg := config.SQL{
+		User:            "test",
+		Password:        "pass",
+		ConnectProtocol: "tcp",
+		ConnectAddr:     "mysql.service:3306",
+		DatabaseName:    "db1",
+	}
+	r := resolver.NewMockServiceResolver(s.controller)
+	r.EXPECT().Resolve(cfg.ConnectAddr).Return(nil)
+
+	c := sqlplugin.NewRefreshingConnector(
+		func() (string, error) { return buildDSN(sqlplugin.DbKindMain, &cfg, r) },
+		func(dsn string) (driver.Connector, error) { return mysql.MySQLDriver{}.OpenConnector(dsn) },
+		mysql.MySQLDriver{},
+	)
+
+	var err error
+	s.NotPanics(func() { _, err = c.Connect(context.Background()) })
+	s.ErrorContains(err, "returned no addresses")
 }

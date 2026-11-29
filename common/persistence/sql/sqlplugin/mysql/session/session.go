@@ -128,7 +128,15 @@ func buildDSN(
 
 	mysqlConfig.User = cfg.User
 	mysqlConfig.Passwd = password
-	mysqlConfig.Addr = r.Resolve(cfg.ConnectAddr)[0]
+	// ServiceResolver promises a list, not a non-empty one, and a custom
+	// resolver backed by service discovery can come back empty. Indexing [0]
+	// panicked; with a PasswordCommand this runs on every new pool connection,
+	// so it could take down a running server rather than just fail startup.
+	addrs := r.Resolve(cfg.ConnectAddr)
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("persistence service resolver returned no addresses for %q", cfg.ConnectAddr)
+	}
+	mysqlConfig.Addr = addrs[0]
 	mysqlConfig.DBName = cfg.DatabaseName
 	mysqlConfig.Net = cfg.ConnectProtocol
 	mysqlConfig.Params, err = buildDSNAttrs(dbKind, cfg)
