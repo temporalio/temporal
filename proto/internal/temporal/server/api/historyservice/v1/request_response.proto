@@ -227,7 +227,7 @@ message ResetStickyTaskQueueRequest {
 
 message ResetStickyTaskQueueResponse {}
 
-message UnbindWorkflowFromSessionWorkerRequest {
+message UnbindSessionRequest {
   option (routing).workflow_id = "execution.workflow_id";
 
   string namespace_id = 1;
@@ -236,7 +236,7 @@ message UnbindWorkflowFromSessionWorkerRequest {
   string worker_queue = 3;
 }
 
-message UnbindWorkflowFromSessionWorkerResponse {}
+message UnbindSessionResponse {}
 
 message ExecuteMultiOperationRequest {
   option (routing).workflow_id = "workflow_id";

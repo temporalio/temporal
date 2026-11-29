@@ -78,7 +78,6 @@ const (
 	errorPrefix                                    = "*"
 	ScalerShadowModeTagName                        = "scaler_shadow_mode"
 	sessionAdmissionModeTagName                    = "session_admission_mode"
-	bindingChangeTagName                           = "change"
 
 	queryTypeStackTrace       = "__stack_trace"
 	queryTypeOpenSessions     = "__open_sessions"
@@ -723,11 +722,6 @@ func SessionAdmissionModeTag(exclusive bool) Tag {
 		return Tag{Key: sessionAdmissionModeTagName, Value: "single"}
 	}
 	return Tag{Key: sessionAdmissionModeTagName, Value: "multi"}
-}
-
-// BindingChangeTag is how a workflow's binding to a multi-session worker changed: move or unbind.
-func BindingChangeTag(change string) Tag {
-	return Tag{Key: bindingChangeTagName, Value: change}
 }
 
 func ScalerShadowModeTag(enabled bool) Tag {

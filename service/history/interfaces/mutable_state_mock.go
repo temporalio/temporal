@@ -4023,18 +4023,18 @@ func (mr *MockMutableStateMockRecorder) UpdateLastRunningClock(arg0 any) *gomock
 }
 
 // UpdateNonExclusiveWorkerBinding mocks base method.
-func (m *MockMutableState) UpdateNonExclusiveWorkerBinding(options *session.WorkerSessionOptions, workerInstanceKey, previousWorkerStickyQueue string) (bool, error) {
+func (m *MockMutableState) UpdateNonExclusiveWorkerBinding(options *session.WorkerSessionOptions, workerInstanceKey string) (bool, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateNonExclusiveWorkerBinding", options, workerInstanceKey, previousWorkerStickyQueue)
+	ret := m.ctrl.Call(m, "UpdateNonExclusiveWorkerBinding", options, workerInstanceKey)
 	ret0, _ := ret[0].(bool)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // UpdateNonExclusiveWorkerBinding indicates an expected call of UpdateNonExclusiveWorkerBinding.
-func (mr *MockMutableStateMockRecorder) UpdateNonExclusiveWorkerBinding(options, workerInstanceKey, previousWorkerStickyQueue any) *gomock.Call {
+func (mr *MockMutableStateMockRecorder) UpdateNonExclusiveWorkerBinding(options, workerInstanceKey any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateNonExclusiveWorkerBinding", reflect.TypeOf((*MockMutableState)(nil).UpdateNonExclusiveWorkerBinding), options, workerInstanceKey, previousWorkerStickyQueue)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateNonExclusiveWorkerBinding", reflect.TypeOf((*MockMutableState)(nil).UpdateNonExclusiveWorkerBinding), options, workerInstanceKey)
 }
 
 // UpdateResetRunID mocks base method.

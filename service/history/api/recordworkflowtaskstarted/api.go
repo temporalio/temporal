@@ -16,10 +16,12 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
@@ -142,10 +144,21 @@ func Invoke(
 			currentTaskQueue := mutableState.CurrentTaskQueue()
 			pollerTaskQueue := req.PollRequest.TaskQueue
 
-			// The clear below also clears a non-exclusive binding, so read the bound worker's sticky queue first.
-			previousWorkerStickyQueue := mutableState.SessionWorkerQueue()
 			if currentTaskQueue.Kind == enumspb.TASK_QUEUE_KIND_STICKY &&
 				currentTaskQueue.GetName() != pollerTaskQueue.GetName() {
+				if mutableState.SessionWorkerQueue() != "" {
+					// A bound workflow's tasks are only scheduled on its worker's sticky queue, and every path that moves
+					// them elsewhere unbinds the workflow first, so a copy on another queue is unexpected. Drop it: the
+					// bound worker takes the original.
+					softassert.Fail(shardContext.GetLogger(), "workflow task of a session-bound workflow started off its worker's sticky queue",
+						tag.WorkflowNamespaceID(req.GetNamespaceId()),
+						tag.WorkflowID(req.GetWorkflowExecution().GetWorkflowId()),
+						tag.WorkflowRunID(req.GetWorkflowExecution().GetRunId()),
+						tag.WorkflowScheduledEventID(scheduledEventID),
+						tag.TaskQueueName(pollerTaskQueue.GetName()),
+					)
+					return nil, serviceerrors.NewObsoleteMatchingTask("workflow task started off its bound worker's sticky queue")
+				}
 				// For versioned workflows we additionally check for the poller queue to not be a sticky queue itself.
 				// Although it's ideal to check this for unversioned workflows as well, we can't rely on older clients
 				// setting the poller TQ kind.
@@ -291,11 +304,10 @@ func Invoke(
 
 			// Runs after the deployment transition, which clears stickiness, so the session follows this worker. It
 			// also runs after the response is built: a worker that polled the normal queue has nothing cached and
-			// must receive full history, even though the restored sticky queue now points at it.
+			// must receive full history, even though the new binding's sticky queue now points at it.
 			bindingUpdated, err := mutableState.UpdateNonExclusiveWorkerBinding(
 				req.PollRequest.GetSessionOptions(),
 				req.PollRequest.GetWorkerInstanceKey(),
-				previousWorkerStickyQueue,
 			)
 			if err != nil {
 				return nil, err

@@ -1,4 +1,4 @@
-package unbindworkflowfromsessionworker
+package unbindsession
 
 import (
 	"context"
@@ -14,10 +14,10 @@ import (
 
 func Invoke(
 	ctx context.Context,
-	request *historyservice.UnbindWorkflowFromSessionWorkerRequest,
+	request *historyservice.UnbindSessionRequest,
 	shardContext historyi.ShardContext,
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
-) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
+) (*historyservice.UnbindSessionResponse, error) {
 	// A standby cluster must not change the workflow.
 	if _, err := api.GetActiveNamespace(shardContext, namespace.ID(request.GetNamespaceId()), request.GetExecution().GetWorkflowId()); err != nil {
 		return nil, err
@@ -32,7 +32,7 @@ func Invoke(
 			request.GetExecution().GetRunId(),
 		),
 		func(workflowLease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
-			return unbindWorkflowFromSessionWorker(workflowLease.GetMutableState(), request.GetWorkerQueue())
+			return unbindSession(workflowLease.GetMutableState(), request.GetWorkerQueue())
 		},
 		nil,
 		shardContext,
@@ -41,7 +41,7 @@ func Invoke(
 	if err != nil {
 		return nil, err
 	}
-	return &historyservice.UnbindWorkflowFromSessionWorkerResponse{}, nil
+	return &historyservice.UnbindSessionResponse{}, nil
 }
 
 // UnbindFromDeadWorker unbinds a workflow from its multi-session worker once Matching reports that worker dead, rather
@@ -49,7 +49,7 @@ func Invoke(
 // in-process, as a query clears a dead sticky queue. A completed workflow has nothing to unbind.
 func UnbindFromDeadWorker(
 	ctx context.Context,
-	request *historyservice.UnbindWorkflowFromSessionWorkerRequest,
+	request *historyservice.UnbindSessionRequest,
 	shardContext historyi.ShardContext,
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 ) error {
@@ -60,7 +60,7 @@ func UnbindFromDeadWorker(
 	return err
 }
 
-func unbindWorkflowFromSessionWorker(mutableState historyi.MutableState, workerQueue string) (*api.UpdateWorkflowAction, error) {
+func unbindSession(mutableState historyi.MutableState, workerQueue string) (*api.UpdateWorkflowAction, error) {
 	if !mutableState.IsWorkflowExecutionRunning() {
 		return nil, consts.ErrWorkflowCompleted
 	}
@@ -71,7 +71,7 @@ func unbindWorkflowFromSessionWorker(mutableState historyi.MutableState, workerQ
 		// Only a multi-session worker's queue is drained; a single-session binding is never released.
 		return nil, serviceerror.NewFailedPrecondition("workflow is bound to a single-session worker and cannot be unbound from it")
 	}
-	unbound, err := mutableState.UpdateNonExclusiveWorkerBinding(nil, "", workerQueue)
+	unbound, err := mutableState.UpdateNonExclusiveWorkerBinding(nil, "")
 	if err != nil {
 		return nil, err
 	}

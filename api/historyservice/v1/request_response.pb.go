@@ -1111,7 +1111,7 @@ func (*ResetStickyTaskQueueResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_historyservice_v1_request_response_proto_rawDescGZIP(), []int{8}
 }
 
-type UnbindWorkflowFromSessionWorkerRequest struct {
+type UnbindSessionRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	NamespaceId string                 `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	Execution   *v14.WorkflowExecution `protobuf:"bytes,2,opt,name=execution,proto3" json:"execution,omitempty"`
@@ -1121,20 +1121,20 @@ type UnbindWorkflowFromSessionWorkerRequest struct {
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *UnbindWorkflowFromSessionWorkerRequest) Reset() {
-	*x = UnbindWorkflowFromSessionWorkerRequest{}
+func (x *UnbindSessionRequest) Reset() {
+	*x = UnbindSessionRequest{}
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *UnbindWorkflowFromSessionWorkerRequest) String() string {
+func (x *UnbindSessionRequest) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*UnbindWorkflowFromSessionWorkerRequest) ProtoMessage() {}
+func (*UnbindSessionRequest) ProtoMessage() {}
 
-func (x *UnbindWorkflowFromSessionWorkerRequest) ProtoReflect() protoreflect.Message {
+func (x *UnbindSessionRequest) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1146,52 +1146,52 @@ func (x *UnbindWorkflowFromSessionWorkerRequest) ProtoReflect() protoreflect.Mes
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use UnbindWorkflowFromSessionWorkerRequest.ProtoReflect.Descriptor instead.
-func (*UnbindWorkflowFromSessionWorkerRequest) Descriptor() ([]byte, []int) {
+// Deprecated: Use UnbindSessionRequest.ProtoReflect.Descriptor instead.
+func (*UnbindSessionRequest) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_historyservice_v1_request_response_proto_rawDescGZIP(), []int{9}
 }
 
-func (x *UnbindWorkflowFromSessionWorkerRequest) GetNamespaceId() string {
+func (x *UnbindSessionRequest) GetNamespaceId() string {
 	if x != nil {
 		return x.NamespaceId
 	}
 	return ""
 }
 
-func (x *UnbindWorkflowFromSessionWorkerRequest) GetExecution() *v14.WorkflowExecution {
+func (x *UnbindSessionRequest) GetExecution() *v14.WorkflowExecution {
 	if x != nil {
 		return x.Execution
 	}
 	return nil
 }
 
-func (x *UnbindWorkflowFromSessionWorkerRequest) GetWorkerQueue() string {
+func (x *UnbindSessionRequest) GetWorkerQueue() string {
 	if x != nil {
 		return x.WorkerQueue
 	}
 	return ""
 }
 
-type UnbindWorkflowFromSessionWorkerResponse struct {
+type UnbindSessionResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
-func (x *UnbindWorkflowFromSessionWorkerResponse) Reset() {
-	*x = UnbindWorkflowFromSessionWorkerResponse{}
+func (x *UnbindSessionResponse) Reset() {
+	*x = UnbindSessionResponse{}
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
 
-func (x *UnbindWorkflowFromSessionWorkerResponse) String() string {
+func (x *UnbindSessionResponse) String() string {
 	return protoimpl.X.MessageStringOf(x)
 }
 
-func (*UnbindWorkflowFromSessionWorkerResponse) ProtoMessage() {}
+func (*UnbindSessionResponse) ProtoMessage() {}
 
-func (x *UnbindWorkflowFromSessionWorkerResponse) ProtoReflect() protoreflect.Message {
+func (x *UnbindSessionResponse) ProtoReflect() protoreflect.Message {
 	mi := &file_temporal_server_api_historyservice_v1_request_response_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
@@ -1203,8 +1203,8 @@ func (x *UnbindWorkflowFromSessionWorkerResponse) ProtoReflect() protoreflect.Me
 	return mi.MessageOf(x)
 }
 
-// Deprecated: Use UnbindWorkflowFromSessionWorkerResponse.ProtoReflect.Descriptor instead.
-func (*UnbindWorkflowFromSessionWorkerResponse) Descriptor() ([]byte, []int) {
+// Deprecated: Use UnbindSessionResponse.ProtoReflect.Descriptor instead.
+func (*UnbindSessionResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_historyservice_v1_request_response_proto_rawDescGZIP(), []int{10}
 }
 
@@ -11053,12 +11053,12 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x1bResetStickyTaskQueueRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12G\n" +
 	"\texecution\x18\x02 \x01(\v2).temporal.api.common.v1.WorkflowExecutionR\texecution:\x1b\x92\xc4\x03\x17*\x15execution.workflow_id\"\x1e\n" +
-	"\x1cResetStickyTaskQueueResponse\"\xd4\x01\n" +
-	"&UnbindWorkflowFromSessionWorkerRequest\x12!\n" +
+	"\x1cResetStickyTaskQueueResponse\"\xc2\x01\n" +
+	"\x14UnbindSessionRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12G\n" +
 	"\texecution\x18\x02 \x01(\v2).temporal.api.common.v1.WorkflowExecutionR\texecution\x12!\n" +
-	"\fworker_queue\x18\x03 \x01(\tR\vworkerQueue:\x1b\x92\xc4\x03\x17*\x15execution.workflow_id\")\n" +
-	"'UnbindWorkflowFromSessionWorkerResponse\"\xe0\x03\n" +
+	"\fworker_queue\x18\x03 \x01(\tR\vworkerQueue:\x1b\x92\xc4\x03\x17*\x15execution.workflow_id\"\x17\n" +
+	"\x15UnbindSessionResponse\"\xe0\x03\n" +
 	"\x1cExecuteMultiOperationRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -11768,8 +11768,8 @@ var file_temporal_server_api_historyservice_v1_request_response_proto_goTypes = 
 	(*PollMutableStateResponse)(nil),                        // 6: temporal.server.api.historyservice.v1.PollMutableStateResponse
 	(*ResetStickyTaskQueueRequest)(nil),                     // 7: temporal.server.api.historyservice.v1.ResetStickyTaskQueueRequest
 	(*ResetStickyTaskQueueResponse)(nil),                    // 8: temporal.server.api.historyservice.v1.ResetStickyTaskQueueResponse
-	(*UnbindWorkflowFromSessionWorkerRequest)(nil),          // 9: temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerRequest
-	(*UnbindWorkflowFromSessionWorkerResponse)(nil),         // 10: temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerResponse
+	(*UnbindSessionRequest)(nil),                            // 9: temporal.server.api.historyservice.v1.UnbindSessionRequest
+	(*UnbindSessionResponse)(nil),                           // 10: temporal.server.api.historyservice.v1.UnbindSessionResponse
 	(*ExecuteMultiOperationRequest)(nil),                    // 11: temporal.server.api.historyservice.v1.ExecuteMultiOperationRequest
 	(*ExecuteMultiOperationResponse)(nil),                   // 12: temporal.server.api.historyservice.v1.ExecuteMultiOperationResponse
 	(*RecordWorkflowTaskStartedRequest)(nil),                // 13: temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedRequest
@@ -12108,7 +12108,7 @@ var file_temporal_server_api_historyservice_v1_request_response_proto_depIdxs = 
 	200, // 45: temporal.server.api.historyservice.v1.PollMutableStateResponse.workflow_state:type_name -> temporal.server.api.enums.v1.WorkflowExecutionState
 	193, // 46: temporal.server.api.historyservice.v1.PollMutableStateResponse.workflow_status:type_name -> temporal.api.enums.v1.WorkflowExecutionStatus
 	195, // 47: temporal.server.api.historyservice.v1.ResetStickyTaskQueueRequest.execution:type_name -> temporal.api.common.v1.WorkflowExecution
-	195, // 48: temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerRequest.execution:type_name -> temporal.api.common.v1.WorkflowExecution
+	195, // 48: temporal.server.api.historyservice.v1.UnbindSessionRequest.execution:type_name -> temporal.api.common.v1.WorkflowExecution
 	167, // 49: temporal.server.api.historyservice.v1.ExecuteMultiOperationRequest.operations:type_name -> temporal.server.api.historyservice.v1.ExecuteMultiOperationRequest.Operation
 	168, // 50: temporal.server.api.historyservice.v1.ExecuteMultiOperationResponse.responses:type_name -> temporal.server.api.historyservice.v1.ExecuteMultiOperationResponse.Response
 	195, // 51: temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedRequest.workflow_execution:type_name -> temporal.api.common.v1.WorkflowExecution

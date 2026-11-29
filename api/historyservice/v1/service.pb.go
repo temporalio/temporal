@@ -26,13 +26,13 @@ var File_temporal_server_api_historyservice_v1_service_proto protoreflect.FileDe
 
 const file_temporal_server_api_historyservice_v1_service_proto_rawDesc = "" +
 	"\n" +
-	"3temporal/server/api/historyservice/v1/service.proto\x12%temporal.server.api.historyservice.v1\x1a0temporal/server/api/common/v1/api_category.proto\x1a<temporal/server/api/historyservice/v1/request_response.proto2\x96l\n" +
+	"3temporal/server/api/historyservice/v1/service.proto\x12%temporal.server.api.historyservice.v1\x1a0temporal/server/api/common/v1/api_category.proto\x1a<temporal/server/api/historyservice/v1/request_response.proto2\xe0k\n" +
 	"\x0eHistoryService\x12\xad\x01\n" +
 	"\x16StartWorkflowExecution\x12D.temporal.server.api.historyservice.v1.StartWorkflowExecutionRequest\x1aE.temporal.server.api.historyservice.v1.StartWorkflowExecutionResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\x98\x01\n" +
 	"\x0fGetMutableState\x12=.temporal.server.api.historyservice.v1.GetMutableStateRequest\x1a>.temporal.server.api.historyservice.v1.GetMutableStateResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\x9b\x01\n" +
 	"\x10PollMutableState\x12>.temporal.server.api.historyservice.v1.PollMutableStateRequest\x1a?.temporal.server.api.historyservice.v1.PollMutableStateResponse\"\x06\x8a\xb5\x18\x02\b\x02\x12\xa7\x01\n" +
-	"\x14ResetStickyTaskQueue\x12B.temporal.server.api.historyservice.v1.ResetStickyTaskQueueRequest\x1aC.temporal.server.api.historyservice.v1.ResetStickyTaskQueueResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xc8\x01\n" +
-	"\x1fUnbindWorkflowFromSessionWorker\x12M.temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerRequest\x1aN.temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xb6\x01\n" +
+	"\x14ResetStickyTaskQueue\x12B.temporal.server.api.historyservice.v1.ResetStickyTaskQueueRequest\x1aC.temporal.server.api.historyservice.v1.ResetStickyTaskQueueResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\x92\x01\n" +
+	"\rUnbindSession\x12;.temporal.server.api.historyservice.v1.UnbindSessionRequest\x1a<.temporal.server.api.historyservice.v1.UnbindSessionResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xb6\x01\n" +
 	"\x19RecordWorkflowTaskStarted\x12G.temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedRequest\x1aH.temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xb6\x01\n" +
 	"\x19RecordActivityTaskStarted\x12G.temporal.server.api.historyservice.v1.RecordActivityTaskStartedRequest\x1aH.temporal.server.api.historyservice.v1.RecordActivityTaskStartedResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xbf\x01\n" +
 	"\x1cRespondWorkflowTaskCompleted\x12J.temporal.server.api.historyservice.v1.RespondWorkflowTaskCompletedRequest\x1aK.temporal.server.api.historyservice.v1.RespondWorkflowTaskCompletedResponse\"\x06\x8a\xb5\x18\x02\b\x01\x12\xb6\x01\n" +
@@ -116,7 +116,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_goTypes = []any{
 	(*GetMutableStateRequest)(nil),                         // 1: temporal.server.api.historyservice.v1.GetMutableStateRequest
 	(*PollMutableStateRequest)(nil),                        // 2: temporal.server.api.historyservice.v1.PollMutableStateRequest
 	(*ResetStickyTaskQueueRequest)(nil),                    // 3: temporal.server.api.historyservice.v1.ResetStickyTaskQueueRequest
-	(*UnbindWorkflowFromSessionWorkerRequest)(nil),         // 4: temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerRequest
+	(*UnbindSessionRequest)(nil),                           // 4: temporal.server.api.historyservice.v1.UnbindSessionRequest
 	(*RecordWorkflowTaskStartedRequest)(nil),               // 5: temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedRequest
 	(*RecordActivityTaskStartedRequest)(nil),               // 6: temporal.server.api.historyservice.v1.RecordActivityTaskStartedRequest
 	(*RespondWorkflowTaskCompletedRequest)(nil),            // 7: temporal.server.api.historyservice.v1.RespondWorkflowTaskCompletedRequest
@@ -195,7 +195,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_goTypes = []any{
 	(*GetMutableStateResponse)(nil),                        // 80: temporal.server.api.historyservice.v1.GetMutableStateResponse
 	(*PollMutableStateResponse)(nil),                       // 81: temporal.server.api.historyservice.v1.PollMutableStateResponse
 	(*ResetStickyTaskQueueResponse)(nil),                   // 82: temporal.server.api.historyservice.v1.ResetStickyTaskQueueResponse
-	(*UnbindWorkflowFromSessionWorkerResponse)(nil),        // 83: temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerResponse
+	(*UnbindSessionResponse)(nil),                          // 83: temporal.server.api.historyservice.v1.UnbindSessionResponse
 	(*RecordWorkflowTaskStartedResponse)(nil),              // 84: temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedResponse
 	(*RecordActivityTaskStartedResponse)(nil),              // 85: temporal.server.api.historyservice.v1.RecordActivityTaskStartedResponse
 	(*RespondWorkflowTaskCompletedResponse)(nil),           // 86: temporal.server.api.historyservice.v1.RespondWorkflowTaskCompletedResponse
@@ -276,7 +276,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_depIdxs = []int32{
 	1,   // 1: temporal.server.api.historyservice.v1.HistoryService.GetMutableState:input_type -> temporal.server.api.historyservice.v1.GetMutableStateRequest
 	2,   // 2: temporal.server.api.historyservice.v1.HistoryService.PollMutableState:input_type -> temporal.server.api.historyservice.v1.PollMutableStateRequest
 	3,   // 3: temporal.server.api.historyservice.v1.HistoryService.ResetStickyTaskQueue:input_type -> temporal.server.api.historyservice.v1.ResetStickyTaskQueueRequest
-	4,   // 4: temporal.server.api.historyservice.v1.HistoryService.UnbindWorkflowFromSessionWorker:input_type -> temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerRequest
+	4,   // 4: temporal.server.api.historyservice.v1.HistoryService.UnbindSession:input_type -> temporal.server.api.historyservice.v1.UnbindSessionRequest
 	5,   // 5: temporal.server.api.historyservice.v1.HistoryService.RecordWorkflowTaskStarted:input_type -> temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedRequest
 	6,   // 6: temporal.server.api.historyservice.v1.HistoryService.RecordActivityTaskStarted:input_type -> temporal.server.api.historyservice.v1.RecordActivityTaskStartedRequest
 	7,   // 7: temporal.server.api.historyservice.v1.HistoryService.RespondWorkflowTaskCompleted:input_type -> temporal.server.api.historyservice.v1.RespondWorkflowTaskCompletedRequest
@@ -355,7 +355,7 @@ var file_temporal_server_api_historyservice_v1_service_proto_depIdxs = []int32{
 	80,  // 80: temporal.server.api.historyservice.v1.HistoryService.GetMutableState:output_type -> temporal.server.api.historyservice.v1.GetMutableStateResponse
 	81,  // 81: temporal.server.api.historyservice.v1.HistoryService.PollMutableState:output_type -> temporal.server.api.historyservice.v1.PollMutableStateResponse
 	82,  // 82: temporal.server.api.historyservice.v1.HistoryService.ResetStickyTaskQueue:output_type -> temporal.server.api.historyservice.v1.ResetStickyTaskQueueResponse
-	83,  // 83: temporal.server.api.historyservice.v1.HistoryService.UnbindWorkflowFromSessionWorker:output_type -> temporal.server.api.historyservice.v1.UnbindWorkflowFromSessionWorkerResponse
+	83,  // 83: temporal.server.api.historyservice.v1.HistoryService.UnbindSession:output_type -> temporal.server.api.historyservice.v1.UnbindSessionResponse
 	84,  // 84: temporal.server.api.historyservice.v1.HistoryService.RecordWorkflowTaskStarted:output_type -> temporal.server.api.historyservice.v1.RecordWorkflowTaskStartedResponse
 	85,  // 85: temporal.server.api.historyservice.v1.HistoryService.RecordActivityTaskStarted:output_type -> temporal.server.api.historyservice.v1.RecordActivityTaskStartedResponse
 	86,  // 86: temporal.server.api.historyservice.v1.HistoryService.RespondWorkflowTaskCompleted:output_type -> temporal.server.api.historyservice.v1.RespondWorkflowTaskCompletedResponse

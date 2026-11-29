@@ -7846,11 +7846,11 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.NoError(t, addTask(ctx, tv, taskType))
 
 			release := make(chan struct{})
-			s.mockHistoryClient.EXPECT().UnbindWorkflowFromSessionWorker(gomock.Any(), protomock.Eq(&historyservice.UnbindWorkflowFromSessionWorkerRequest{
+			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), protomock.Eq(&historyservice.UnbindSessionRequest{
 				NamespaceId: tv.NamespaceID().String(), Execution: tv.WorkflowExecution(), WorkerQueue: tv.StickyTaskQueue().GetName(),
-			})).DoAndReturn(func(context.Context, *historyservice.UnbindWorkflowFromSessionWorkerRequest, ...grpc.CallOption) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
+			})).DoAndReturn(func(context.Context, *historyservice.UnbindSessionRequest, ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
 				<-release
-				return &historyservice.UnbindWorkflowFromSessionWorkerResponse{}, nil
+				return &historyservice.UnbindSessionResponse{}, nil
 			})
 
 			_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
@@ -7899,7 +7899,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			s.matchingEngine.metricsHandler = metricsHandler
 			s.matchingEngine.Start()
 			require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
-			s.mockHistoryClient.EXPECT().UnbindWorkflowFromSessionWorker(gomock.Any(), gomock.Any()).Return(nil, tc.unbindErr)
+			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Return(nil, tc.unbindErr)
 
 			_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
 				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
@@ -7933,7 +7933,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
 			require.NoError(t, queue.AssignExclusiveWorker())
 			require.NoError(t, addTask(ctx, tv, taskType))
-			s.mockHistoryClient.EXPECT().UnbindWorkflowFromSessionWorker(gomock.Any(), gomock.Any()).Times(0)
+			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
 
 			_, err = s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
 				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, taskType),

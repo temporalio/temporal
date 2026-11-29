@@ -1,4 +1,4 @@
-package unbindworkflowfromsessionworker
+package unbindsession
 
 import (
 	"errors"
@@ -10,14 +10,14 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
-func TestUnbindWorkflowFromSessionWorker(t *testing.T) {
+func TestUnbindSession(t *testing.T) {
 	const drainedQueue = "drained-worker-queue"
 
 	t.Run("workflow completed", func(t *testing.T) {
 		ms := historyi.NewMockMutableState(gomock.NewController(t))
 		ms.EXPECT().IsWorkflowExecutionRunning().Return(false)
 
-		_, err := unbindWorkflowFromSessionWorker(ms, drainedQueue)
+		_, err := unbindSession(ms, drainedQueue)
 		var notFound *serviceerror.NotFound
 		require.ErrorAs(t, err, &notFound)
 	})
@@ -34,7 +34,7 @@ func TestUnbindWorkflowFromSessionWorker(t *testing.T) {
 			ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 			ms.EXPECT().SessionWorkerQueue().Return(tc.boundQueue)
 
-			action, err := unbindWorkflowFromSessionWorker(ms, drainedQueue)
+			action, err := unbindSession(ms, drainedQueue)
 			require.NoError(t, err)
 			require.True(t, action.Noop)
 		})
@@ -52,10 +52,10 @@ func TestUnbindWorkflowFromSessionWorker(t *testing.T) {
 			ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 			ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
 			ms.EXPECT().HasExclusiveBinding().Return(false)
-			ms.EXPECT().UpdateNonExclusiveWorkerBinding(nil, "", drainedQueue).Return(true, nil)
+			ms.EXPECT().UpdateNonExclusiveWorkerBinding(nil, "").Return(true, nil)
 			ms.EXPECT().HasPendingSessionActivities().Return(tc.pendingSessionActivity)
 
-			action, err := unbindWorkflowFromSessionWorker(ms, drainedQueue)
+			action, err := unbindSession(ms, drainedQueue)
 			require.NoError(t, err)
 			require.False(t, action.Noop)
 			// A workflow task lets a session worker bind the workflow and pick up its waiting activities.
@@ -69,7 +69,7 @@ func TestUnbindWorkflowFromSessionWorker(t *testing.T) {
 		ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
 		ms.EXPECT().HasExclusiveBinding().Return(true)
 
-		_, err := unbindWorkflowFromSessionWorker(ms, drainedQueue)
+		_, err := unbindSession(ms, drainedQueue)
 		var failedPrecondition *serviceerror.FailedPrecondition
 		require.ErrorAs(t, err, &failedPrecondition)
 	})
@@ -79,9 +79,9 @@ func TestUnbindWorkflowFromSessionWorker(t *testing.T) {
 		ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 		ms.EXPECT().SessionWorkerQueue().Return(drainedQueue)
 		ms.EXPECT().HasExclusiveBinding().Return(false)
-		ms.EXPECT().UpdateNonExclusiveWorkerBinding(nil, "", drainedQueue).Return(false, errors.New("reschedule failed"))
+		ms.EXPECT().UpdateNonExclusiveWorkerBinding(nil, "").Return(false, errors.New("reschedule failed"))
 
-		_, err := unbindWorkflowFromSessionWorker(ms, drainedQueue)
+		_, err := unbindSession(ms, drainedQueue)
 		require.EqualError(t, err, "reschedule failed")
 	})
 }

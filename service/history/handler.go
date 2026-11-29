@@ -1371,8 +1371,8 @@ func (h *Handler) ResetStickyTaskQueue(ctx context.Context, request *historyserv
 	return resp, nil
 }
 
-// UnbindWorkflowFromSessionWorker unbinds a workflow from a dead multi-session worker whose queue Matching is draining.
-func (h *Handler) UnbindWorkflowFromSessionWorker(ctx context.Context, request *historyservice.UnbindWorkflowFromSessionWorkerRequest) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
+// UnbindSession unbinds a workflow from a dead multi-session worker whose queue Matching is draining.
+func (h *Handler) UnbindSession(ctx context.Context, request *historyservice.UnbindSessionRequest) (*historyservice.UnbindSessionResponse, error) {
 	namespaceID := namespace.ID(request.GetNamespaceId())
 	if namespaceID == "" {
 		return nil, h.convertError(errNamespaceNotSet)
@@ -1388,7 +1388,7 @@ func (h *Handler) UnbindWorkflowFromSessionWorker(ctx context.Context, request *
 		return nil, h.convertError(err)
 	}
 
-	resp, err := engine.UnbindWorkflowFromSessionWorker(ctx, request)
+	resp, err := engine.UnbindSession(ctx, request)
 	if err != nil {
 		return nil, h.convertError(err)
 	}

@@ -24,7 +24,7 @@ const (
 	HistoryService_GetMutableState_FullMethodName                        = "/temporal.server.api.historyservice.v1.HistoryService/GetMutableState"
 	HistoryService_PollMutableState_FullMethodName                       = "/temporal.server.api.historyservice.v1.HistoryService/PollMutableState"
 	HistoryService_ResetStickyTaskQueue_FullMethodName                   = "/temporal.server.api.historyservice.v1.HistoryService/ResetStickyTaskQueue"
-	HistoryService_UnbindWorkflowFromSessionWorker_FullMethodName        = "/temporal.server.api.historyservice.v1.HistoryService/UnbindWorkflowFromSessionWorker"
+	HistoryService_UnbindSession_FullMethodName                          = "/temporal.server.api.historyservice.v1.HistoryService/UnbindSession"
 	HistoryService_RecordWorkflowTaskStarted_FullMethodName              = "/temporal.server.api.historyservice.v1.HistoryService/RecordWorkflowTaskStarted"
 	HistoryService_RecordActivityTaskStarted_FullMethodName              = "/temporal.server.api.historyservice.v1.HistoryService/RecordActivityTaskStarted"
 	HistoryService_RespondWorkflowTaskCompleted_FullMethodName           = "/temporal.server.api.historyservice.v1.HistoryService/RespondWorkflowTaskCompleted"
@@ -123,9 +123,9 @@ type HistoryServiceClient interface {
 	// 1. StickyTaskQueue
 	// 2. StickyScheduleToStartTimeout
 	ResetStickyTaskQueue(ctx context.Context, in *ResetStickyTaskQueueRequest, opts ...grpc.CallOption) (*ResetStickyTaskQueueResponse, error)
-	// UnbindWorkflowFromSessionWorker unbinds a workflow from a dead multi-session worker, moving its pending tasks to the
-	// normal task queue.
-	UnbindWorkflowFromSessionWorker(ctx context.Context, in *UnbindWorkflowFromSessionWorkerRequest, opts ...grpc.CallOption) (*UnbindWorkflowFromSessionWorkerResponse, error)
+	// UnbindSession unbinds a workflow from a dead multi-session worker, moving its pending tasks to the normal task queue.
+	// The API is generic so that it can later also remove bindings from activities.
+	UnbindSession(ctx context.Context, in *UnbindSessionRequest, opts ...grpc.CallOption) (*UnbindSessionResponse, error)
 	// RecordWorkflowTaskStarted is called by the Matchingservice before it hands a workflow task to the application worker in response to
 	// a PollWorkflowTaskQueue call. It records in the history the event that the workflow task has started. It will return 'TaskAlreadyStartedError',
 	// if the workflow's execution history already includes a record of the event starting.
@@ -434,9 +434,9 @@ func (c *historyServiceClient) ResetStickyTaskQueue(ctx context.Context, in *Res
 	return out, nil
 }
 
-func (c *historyServiceClient) UnbindWorkflowFromSessionWorker(ctx context.Context, in *UnbindWorkflowFromSessionWorkerRequest, opts ...grpc.CallOption) (*UnbindWorkflowFromSessionWorkerResponse, error) {
-	out := new(UnbindWorkflowFromSessionWorkerResponse)
-	err := c.cc.Invoke(ctx, HistoryService_UnbindWorkflowFromSessionWorker_FullMethodName, in, out, opts...)
+func (c *historyServiceClient) UnbindSession(ctx context.Context, in *UnbindSessionRequest, opts ...grpc.CallOption) (*UnbindSessionResponse, error) {
+	out := new(UnbindSessionResponse)
+	err := c.cc.Invoke(ctx, HistoryService_UnbindSession_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1153,9 +1153,9 @@ type HistoryServiceServer interface {
 	// 1. StickyTaskQueue
 	// 2. StickyScheduleToStartTimeout
 	ResetStickyTaskQueue(context.Context, *ResetStickyTaskQueueRequest) (*ResetStickyTaskQueueResponse, error)
-	// UnbindWorkflowFromSessionWorker unbinds a workflow from a dead multi-session worker, moving its pending tasks to the
-	// normal task queue.
-	UnbindWorkflowFromSessionWorker(context.Context, *UnbindWorkflowFromSessionWorkerRequest) (*UnbindWorkflowFromSessionWorkerResponse, error)
+	// UnbindSession unbinds a workflow from a dead multi-session worker, moving its pending tasks to the normal task queue.
+	// The API is generic so that it can later also remove bindings from activities.
+	UnbindSession(context.Context, *UnbindSessionRequest) (*UnbindSessionResponse, error)
 	// RecordWorkflowTaskStarted is called by the Matchingservice before it hands a workflow task to the application worker in response to
 	// a PollWorkflowTaskQueue call. It records in the history the event that the workflow task has started. It will return 'TaskAlreadyStartedError',
 	// if the workflow's execution history already includes a record of the event starting.
@@ -1437,8 +1437,8 @@ func (UnimplementedHistoryServiceServer) PollMutableState(context.Context, *Poll
 func (UnimplementedHistoryServiceServer) ResetStickyTaskQueue(context.Context, *ResetStickyTaskQueueRequest) (*ResetStickyTaskQueueResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ResetStickyTaskQueue not implemented")
 }
-func (UnimplementedHistoryServiceServer) UnbindWorkflowFromSessionWorker(context.Context, *UnbindWorkflowFromSessionWorkerRequest) (*UnbindWorkflowFromSessionWorkerResponse, error) {
-	return nil, status.Errorf(codes.Unimplemented, "method UnbindWorkflowFromSessionWorker not implemented")
+func (UnimplementedHistoryServiceServer) UnbindSession(context.Context, *UnbindSessionRequest) (*UnbindSessionResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method UnbindSession not implemented")
 }
 func (UnimplementedHistoryServiceServer) RecordWorkflowTaskStarted(context.Context, *RecordWorkflowTaskStartedRequest) (*RecordWorkflowTaskStartedResponseWithRawHistory, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RecordWorkflowTaskStarted not implemented")
@@ -1747,20 +1747,20 @@ func _HistoryService_ResetStickyTaskQueue_Handler(srv interface{}, ctx context.C
 	return interceptor(ctx, in, info, handler)
 }
 
-func _HistoryService_UnbindWorkflowFromSessionWorker_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UnbindWorkflowFromSessionWorkerRequest)
+func _HistoryService_UnbindSession_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(UnbindSessionRequest)
 	if err := dec(in); err != nil {
 		return nil, err
 	}
 	if interceptor == nil {
-		return srv.(HistoryServiceServer).UnbindWorkflowFromSessionWorker(ctx, in)
+		return srv.(HistoryServiceServer).UnbindSession(ctx, in)
 	}
 	info := &grpc.UnaryServerInfo{
 		Server:     srv,
-		FullMethod: HistoryService_UnbindWorkflowFromSessionWorker_FullMethodName,
+		FullMethod: HistoryService_UnbindSession_FullMethodName,
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(HistoryServiceServer).UnbindWorkflowFromSessionWorker(ctx, req.(*UnbindWorkflowFromSessionWorkerRequest))
+		return srv.(HistoryServiceServer).UnbindSession(ctx, req.(*UnbindSessionRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3129,8 +3129,8 @@ var HistoryService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _HistoryService_ResetStickyTaskQueue_Handler,
 		},
 		{
-			MethodName: "UnbindWorkflowFromSessionWorker",
-			Handler:    _HistoryService_UnbindWorkflowFromSessionWorker_Handler,
+			MethodName: "UnbindSession",
+			Handler:    _HistoryService_UnbindSession_Handler,
 		},
 		{
 			MethodName: "RecordWorkflowTaskStarted",

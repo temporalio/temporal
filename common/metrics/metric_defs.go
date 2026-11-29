@@ -1903,11 +1903,11 @@ var (
 	// Workflow sessions
 	WorkflowBoundToSessionWorkerCounter = NewCounterDef(
 		"workflow_bound_to_session_worker",
-		WithDescription("Workflows that use sessions, by the session admission mode of their worker: counted once per workflow, when a single-session worker acquires it or a multi-session worker binds it before its first workflow task completes. Later binding changes are counted by workflow_binding_change."),
+		WithDescription("Binds of workflows to session workers, by the session admission mode of the worker: counted each time a single-session worker acquires a workflow or a multi-session worker binds an unbound one."),
 	)
-	WorkflowBindingChangeCounter = NewCounterDef(
-		"workflow_binding_change",
-		WithDescription("Binding changes of workflows on multi-session workers after their first bind, by change: move (bound to another worker, or bound again after an unbind) or unbind (the bound worker is gone, or a worker without sessions took over)."),
+	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
+		"workflow_unbound_from_session_worker",
+		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
 	)
 	SessionWorkerQueueDrainCounter = NewCounterDef(
 		"session_worker_queue_drain",

@@ -1061,15 +1061,15 @@ func (c *retryableClient) TerminateWorkflowExecution(
 	return resp, err
 }
 
-func (c *retryableClient) UnbindWorkflowFromSessionWorker(
+func (c *retryableClient) UnbindSession(
 	ctx context.Context,
-	request *historyservice.UnbindWorkflowFromSessionWorkerRequest,
+	request *historyservice.UnbindSessionRequest,
 	opts ...grpc.CallOption,
-) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
-	var resp *historyservice.UnbindWorkflowFromSessionWorkerResponse
+) (*historyservice.UnbindSessionResponse, error) {
+	var resp *historyservice.UnbindSessionResponse
 	op := func(ctx context.Context) error {
 		var err error
-		resp, err = c.client.UnbindWorkflowFromSessionWorker(ctx, request, opts...)
+		resp, err = c.client.UnbindSession(ctx, request, opts...)
 		return err
 	}
 	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)

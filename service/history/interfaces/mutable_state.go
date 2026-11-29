@@ -57,9 +57,8 @@ const (
 	// part of the workflow's state and is kept.
 	StickyClearForStateRebuild
 	// StickyClearForStartedOffStickyQueue means a worker started the task from a queue other than the sticky queue, so
-	// the sticky worker did not take it. This should not happen for a workflow bound to a session worker, since a dead
-	// bound worker unbinds the workflow first; if it does, a multi-session binding is released here and
-	// UpdateNonExclusiveWorkerBinding binds the starting worker.
+	// the sticky worker did not take it. A workflow bound to a session worker never gets here: such a start is
+	// rejected, since a dead bound worker unbinds the workflow first.
 	StickyClearForStartedOffStickyQueue
 	// StickyClearForBoundWorkerLost means the workflow's bound multi-session worker no longer serves it: a worker
 	// without sessions started one of its tasks, or the bound worker is gone. The binding is released; the caller
@@ -292,7 +291,7 @@ type (
 		SessionInfo() *sessionpb.SessionInfo
 		// ApplySessionInfo sets the workflow's binding from a replayed history event.
 		ApplySessionInfo(info *sessionpb.SessionInfo)
-		UpdateNonExclusiveWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string, previousWorkerStickyQueue string) (bool, error)
+		UpdateNonExclusiveWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
 		TaskQueueScheduleToStartTimeout(name string) (*taskqueuepb.TaskQueue, *durationpb.Duration)
 
 		IsWorkflowExecutionRunning() bool

@@ -1463,24 +1463,24 @@ func (mr *MockHistoryServiceClientMockRecorder) TerminateWorkflowExecution(ctx, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TerminateWorkflowExecution", reflect.TypeOf((*MockHistoryServiceClient)(nil).TerminateWorkflowExecution), varargs...)
 }
 
-// UnbindWorkflowFromSessionWorker mocks base method.
-func (m *MockHistoryServiceClient) UnbindWorkflowFromSessionWorker(ctx context.Context, in *historyservice.UnbindWorkflowFromSessionWorkerRequest, opts ...grpc.CallOption) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
+// UnbindSession mocks base method.
+func (m *MockHistoryServiceClient) UnbindSession(ctx context.Context, in *historyservice.UnbindSessionRequest, opts ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
 	m.ctrl.T.Helper()
 	varargs := []any{ctx, in}
 	for _, a := range opts {
 		varargs = append(varargs, a)
 	}
-	ret := m.ctrl.Call(m, "UnbindWorkflowFromSessionWorker", varargs...)
-	ret0, _ := ret[0].(*historyservice.UnbindWorkflowFromSessionWorkerResponse)
+	ret := m.ctrl.Call(m, "UnbindSession", varargs...)
+	ret0, _ := ret[0].(*historyservice.UnbindSessionResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// UnbindWorkflowFromSessionWorker indicates an expected call of UnbindWorkflowFromSessionWorker.
-func (mr *MockHistoryServiceClientMockRecorder) UnbindWorkflowFromSessionWorker(ctx, in any, opts ...any) *gomock.Call {
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockHistoryServiceClientMockRecorder) UnbindSession(ctx, in any, opts ...any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	varargs := append([]any{ctx, in}, opts...)
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindWorkflowFromSessionWorker", reflect.TypeOf((*MockHistoryServiceClient)(nil).UnbindWorkflowFromSessionWorker), varargs...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockHistoryServiceClient)(nil).UnbindSession), varargs...)
 }
 
 // UnpauseActivity mocks base method.
@@ -2849,19 +2849,19 @@ func (mr *MockHistoryServiceServerMockRecorder) TerminateWorkflowExecution(arg0,
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TerminateWorkflowExecution", reflect.TypeOf((*MockHistoryServiceServer)(nil).TerminateWorkflowExecution), arg0, arg1)
 }
 
-// UnbindWorkflowFromSessionWorker mocks base method.
-func (m *MockHistoryServiceServer) UnbindWorkflowFromSessionWorker(arg0 context.Context, arg1 *historyservice.UnbindWorkflowFromSessionWorkerRequest) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
+// UnbindSession mocks base method.
+func (m *MockHistoryServiceServer) UnbindSession(arg0 context.Context, arg1 *historyservice.UnbindSessionRequest) (*historyservice.UnbindSessionResponse, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UnbindWorkflowFromSessionWorker", arg0, arg1)
-	ret0, _ := ret[0].(*historyservice.UnbindWorkflowFromSessionWorkerResponse)
+	ret := m.ctrl.Call(m, "UnbindSession", arg0, arg1)
+	ret0, _ := ret[0].(*historyservice.UnbindSessionResponse)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
-// UnbindWorkflowFromSessionWorker indicates an expected call of UnbindWorkflowFromSessionWorker.
-func (mr *MockHistoryServiceServerMockRecorder) UnbindWorkflowFromSessionWorker(arg0, arg1 any) *gomock.Call {
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockHistoryServiceServerMockRecorder) UnbindSession(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindWorkflowFromSessionWorker", reflect.TypeOf((*MockHistoryServiceServer)(nil).UnbindWorkflowFromSessionWorker), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockHistoryServiceServer)(nil).UnbindSession), arg0, arg1)
 }
 
 // UnpauseActivity mocks base method.

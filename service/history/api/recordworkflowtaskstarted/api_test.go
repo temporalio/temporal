@@ -16,6 +16,9 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/service/history/api"
@@ -103,6 +106,8 @@ func invoke(t *testing.T, modifyMutableState mutableStateModifier, modifyRequest
 	shardContext := historyi.NewMockShardContext(ctrl)
 	shardContext.EXPECT().GetNamespaceRegistry().Return(mockNamespaceRegistry).AnyTimes()
 	shardContext.EXPECT().GetClusterMetadata().Return(mockClusterMetadata).AnyTimes()
+	shardContext.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
+	shardContext.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
 
 	mutableState := historyi.NewMockMutableState(ctrl)
 	modifyMutableState(mutableState) // must come before setting defaults
@@ -114,6 +119,7 @@ func invoke(t *testing.T, modifyMutableState mutableStateModifier, modifyRequest
 	mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
 
 	mockWorkflowContext := historyi.NewMockWorkflowContext(ctrl)
+	mockWorkflowContext.EXPECT().UpdateRegistry(gomock.Any()).Return(nil).AnyTimes()
 	workflowLease := api.NewWorkflowLease(mockWorkflowContext, func(_ error) {}, mutableState)
 
 	consistencyChecker := api.NewMockWorkflowConsistencyChecker(ctrl)
@@ -166,6 +172,25 @@ func TestRecordWorkflowTaskStartedSingleSessionRejection(t *testing.T) {
 			require.ErrorAs(t, err, &obsolete)
 		})
 	}
+}
+
+/*
+TestRecordWorkflowTaskStartedBoundOffStickyQueue tests a start of a bound workflow's task from another queue:
+ 1. Bind the workflow to multi-session worker queue X.
+ 2. Start its workflow task from the normal queue.
+ 3. Reject the start as obsolete, keeping the binding: the bound worker takes the original task.
+*/
+func TestRecordWorkflowTaskStartedBoundOffStickyQueue(t *testing.T) {
+	resp, err := invoke(t, func(ms *historyi.MockMutableState) {
+		ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
+		ms.EXPECT().SessionWorkerQueue().Return("X").AnyTimes()
+		ms.EXPECT().CurrentTaskQueue().Return(&taskqueuepb.TaskQueue{Name: "X", Kind: enumspb.TASK_QUEUE_KIND_STICKY}).AnyTimes()
+		ms.EXPECT().GetNextEventID().Return(int64(100)).AnyTimes()
+		ms.EXPECT().GetWorkflowKey().Return(definition.WorkflowKey{}).AnyTimes()
+	})()
+	require.Nil(t, resp)
+	var obsolete *serviceerrors.ObsoleteMatchingTask
+	require.ErrorAs(t, err, &obsolete)
 }
 
 /*

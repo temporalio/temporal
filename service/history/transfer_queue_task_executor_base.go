@@ -24,7 +24,7 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/service/history/api"
-	"go.temporal.io/server/service/history/api/unbindworkflowfromsessionworker"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/deletemanager"
@@ -125,8 +125,8 @@ func addActivityTask(
 			// A standby cluster cannot change the workflow.
 			return nil, err
 		}
-		return &matchingservice.AddActivityTaskResponse{}, unbindworkflowfromsessionworker.UnbindFromDeadWorker(ctx,
-			&historyservice.UnbindWorkflowFromSessionWorkerRequest{
+		return &matchingservice.AddActivityTaskResponse{}, unbindsession.UnbindFromDeadWorker(ctx,
+			&historyservice.UnbindSessionRequest{
 				NamespaceId: request.GetNamespaceId(),
 				Execution:   request.GetExecution(),
 				WorkerQueue: request.GetTaskQueue().GetName(),

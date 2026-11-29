@@ -42,7 +42,7 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
-	"go.temporal.io/server/service/history/api/unbindworkflowfromsessionworker"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -403,7 +403,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		// alike (MTC-934).
 		return err
 	case workflow.IsMultiSessionDirective(sessionDirective):
-		return unbindworkflowfromsessionworker.UnbindFromDeadWorker(ctx, &historyservice.UnbindWorkflowFromSessionWorkerRequest{
+		return unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
 			NamespaceId: transferTask.NamespaceID,
 			Execution:   &commonpb.WorkflowExecution{WorkflowId: transferTask.WorkflowID, RunId: transferTask.RunID},
 			WorkerQueue: taskQueue.GetName(),

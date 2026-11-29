@@ -11775,12 +11775,11 @@ func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_Nothin
 
 /*
 TestUpdateNonExclusiveWorkerBinding tests how a task start changes a non-exclusive binding:
- 1. Set the session state and sticky queue the workflow had, and the bound worker's queue read before the start.
+ 1. Set the session state and sticky queue the workflow had.
  2. Apply the starting poller's session options and instance key, with one ready session activity pending.
- 3. A bind, move or unbind sets the binding and the sticky queue (the worker's instance key, or none) and
-    invalidates the activity's queued copy; a bind or move also sends it to the new worker, while an unbind leaves it
-    waiting for the next binding. A restart from the normal queue by the same worker only restores the binding;
-    everything else changes nothing.
+ 3. A bind or unbind sets the binding and the sticky queue (the worker's instance key, or none) and invalidates the
+    activity's queued copy; a bind also sends it to the new worker, while an unbind leaves it waiting for the next
+    binding. Everything else changes nothing.
 */
 func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
@@ -11789,41 +11788,33 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 	multi := &persistencespb.SessionState{}
 	single := &persistencespb.SessionState{ExclusiveWorker: true}
 	for _, tc := range []struct {
-		name                      string
-		options                   *sessionpb.WorkerSessionOptions
-		workerInstanceKey         string
-		sessionState              *persistencespb.SessionState
-		stickyTaskQueue           string
-		previousWorkerStickyQueue string
-		wantUpdated               bool
-		wantSessionState          *persistencespb.SessionState
-		wantSticky                string
-		wantReschedule            bool
-		completedWorkflowTask     bool
-		wantAdopted               bool   // recorded on WorkflowBoundToSessionWorkerCounter
-		wantChange                string // recorded on WorkflowBindingChangeCounter
+		name                  string
+		options               *sessionpb.WorkerSessionOptions
+		workerInstanceKey     string
+		sessionState          *persistencespb.SessionState
+		stickyTaskQueue       string
+		wantUpdated           bool
+		wantSessionState      *persistencespb.SessionState
+		wantSticky            string
+		wantReschedule        bool
+		completedWorkflowTask bool
+		wantAdopted           bool // recorded on WorkflowBoundToSessionWorkerCounter
+		wantUnbound           bool // recorded on WorkflowUnboundFromSessionWorkerCounter
 	}{
 		{name: "never a session"},
 		{name: "first bind", options: multiSession, workerInstanceKey: "X",
 			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantAdopted: true},
 		{name: "first bind replaces an ordinary sticky queue", options: multiSession, workerInstanceKey: "X", stickyTaskQueue: "W",
 			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantAdopted: true},
-		{name: "bind after the first workflow task is a move", options: multiSession, workerInstanceKey: "X", completedWorkflowTask: true,
-			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantChange: "move"},
+		{name: "rebind after an unbind", options: multiSession, workerInstanceKey: "X", completedWorkflowTask: true,
+			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantAdopted: true},
 		{name: "same worker on its sticky queue", options: multiSession, workerInstanceKey: "X", sessionState: multi,
-			stickyTaskQueue: "X", previousWorkerStickyQueue: "X",
+			stickyTaskQueue:  "X",
 			wantSessionState: multi, wantSticky: "X"},
-		{name: "same worker from normal queue restores the binding", options: multiSession, workerInstanceKey: "X",
-			previousWorkerStickyQueue: "X",
-			wantSessionState:          multi, wantSticky: "X"},
-		{name: "move to another worker", options: multiSession, workerInstanceKey: "Y", previousWorkerStickyQueue: "X",
-			wantUpdated: true, wantSessionState: multi, wantSticky: "Y", wantReschedule: true, wantChange: "move"},
-		{name: "worker without sessions unbinds", workerInstanceKey: "N", previousWorkerStickyQueue: "X",
-			wantUpdated: true, wantReschedule: true, wantChange: "unbind"},
-		{name: "drained worker is unbound without a start", sessionState: multi, stickyTaskQueue: "X",
-			previousWorkerStickyQueue: "X", wantUpdated: true, wantReschedule: true, wantChange: "unbind"},
+		{name: "dead bound worker is unbound", sessionState: multi, stickyTaskQueue: "X",
+			wantUpdated: true, wantReschedule: true, wantUnbound: true},
 		{name: "exclusive binding is untouched", options: multiSession, workerInstanceKey: "Y", sessionState: single,
-			stickyTaskQueue: "S", previousWorkerStickyQueue: "S",
+			stickyTaskQueue:  "S",
 			wantSessionState: single, wantSticky: "S"},
 		{name: "single-session poller is untouched", options: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
@@ -11843,7 +11834,7 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			defer metricsHandler.StopCapture(capture)
 			s.mutableState.metricsHandler = metricsHandler
 
-			updated, err := s.mutableState.UpdateNonExclusiveWorkerBinding(tc.options, tc.workerInstanceKey, tc.previousWorkerStickyQueue)
+			updated, err := s.mutableState.UpdateNonExclusiveWorkerBinding(tc.options, tc.workerInstanceKey)
 
 			s.Require().NoError(err)
 			s.Equal(tc.wantUpdated, updated)
@@ -11870,13 +11861,12 @@ func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
 			} else {
 				s.Empty(adoptions)
 			}
-			changes := capture.SnapshotMetric(metrics.WorkflowBindingChangeCounter.Name())
-			if tc.wantChange != "" {
-				s.Require().Len(changes, 1)
-				s.Equal(int64(1), changes[0].Value)
-				s.Equal(tc.wantChange, changes[0].Tags["change"])
+			unbinds := capture.SnapshotMetric(metrics.WorkflowUnboundFromSessionWorkerCounter.Name())
+			if tc.wantUnbound {
+				s.Require().Len(unbinds, 1)
+				s.Equal(int64(1), unbinds[0].Value)
 			} else {
-				s.Empty(changes)
+				s.Empty(unbinds)
 			}
 		})
 	}

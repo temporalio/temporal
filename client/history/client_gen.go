@@ -1441,18 +1441,18 @@ func (c *clientImpl) TerminateWorkflowExecution(
 	return response, nil
 }
 
-func (c *clientImpl) UnbindWorkflowFromSessionWorker(
+func (c *clientImpl) UnbindSession(
 	ctx context.Context,
-	request *historyservice.UnbindWorkflowFromSessionWorkerRequest,
+	request *historyservice.UnbindSessionRequest,
 	opts ...grpc.CallOption,
-) (*historyservice.UnbindWorkflowFromSessionWorkerResponse, error) {
+) (*historyservice.UnbindSessionResponse, error) {
 	shardID := c.shardIDFromWorkflowID(request.GetNamespaceId(), request.GetExecution().GetWorkflowId())
-	var response *historyservice.UnbindWorkflowFromSessionWorkerResponse
+	var response *historyservice.UnbindSessionResponse
 	op := func(ctx context.Context, client historyservice.HistoryServiceClient) error {
 		var err error
 		ctx, cancel := c.createContext(ctx)
 		defer cancel()
-		response, err = client.UnbindWorkflowFromSessionWorker(ctx, request, opts...)
+		response, err = client.UnbindSession(ctx, request, opts...)
 		return err
 	}
 	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {

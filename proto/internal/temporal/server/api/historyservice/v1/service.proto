@@ -40,9 +40,9 @@ service HistoryService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
-  // UnbindWorkflowFromSessionWorker unbinds a workflow from a dead multi-session worker, moving its pending tasks to the
-  // normal task queue.
-  rpc UnbindWorkflowFromSessionWorker(UnbindWorkflowFromSessionWorkerRequest) returns (UnbindWorkflowFromSessionWorkerResponse) {
+  // UnbindSession unbinds a workflow from a dead multi-session worker, moving its pending tasks to the normal task queue.
+  // The API is generic so that it can later also remove bindings from activities.
+  rpc UnbindSession(UnbindSessionRequest) returns (UnbindSessionResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 

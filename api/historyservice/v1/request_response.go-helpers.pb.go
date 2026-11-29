@@ -338,35 +338,35 @@ func (this *ResetStickyTaskQueueResponse) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type UnbindWorkflowFromSessionWorkerRequest to the protobuf v3 wire format
-func (val *UnbindWorkflowFromSessionWorkerRequest) Marshal() ([]byte, error) {
+// Marshal an object of type UnbindSessionRequest to the protobuf v3 wire format
+func (val *UnbindSessionRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type UnbindWorkflowFromSessionWorkerRequest from the protobuf v3 wire format
-func (val *UnbindWorkflowFromSessionWorkerRequest) Unmarshal(buf []byte) error {
+// Unmarshal an object of type UnbindSessionRequest from the protobuf v3 wire format
+func (val *UnbindSessionRequest) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *UnbindWorkflowFromSessionWorkerRequest) Size() int {
+func (val *UnbindSessionRequest) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two UnbindWorkflowFromSessionWorkerRequest values are equivalent by recursively
+// Equal returns whether two UnbindSessionRequest values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *UnbindWorkflowFromSessionWorkerRequest) Equal(that interface{}) bool {
+func (this *UnbindSessionRequest) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *UnbindWorkflowFromSessionWorkerRequest
+	var that1 *UnbindSessionRequest
 	switch t := that.(type) {
-	case *UnbindWorkflowFromSessionWorkerRequest:
+	case *UnbindSessionRequest:
 		that1 = t
-	case UnbindWorkflowFromSessionWorkerRequest:
+	case UnbindSessionRequest:
 		that1 = &t
 	default:
 		return false
@@ -375,35 +375,35 @@ func (this *UnbindWorkflowFromSessionWorkerRequest) Equal(that interface{}) bool
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type UnbindWorkflowFromSessionWorkerResponse to the protobuf v3 wire format
-func (val *UnbindWorkflowFromSessionWorkerResponse) Marshal() ([]byte, error) {
+// Marshal an object of type UnbindSessionResponse to the protobuf v3 wire format
+func (val *UnbindSessionResponse) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type UnbindWorkflowFromSessionWorkerResponse from the protobuf v3 wire format
-func (val *UnbindWorkflowFromSessionWorkerResponse) Unmarshal(buf []byte) error {
+// Unmarshal an object of type UnbindSessionResponse from the protobuf v3 wire format
+func (val *UnbindSessionResponse) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *UnbindWorkflowFromSessionWorkerResponse) Size() int {
+func (val *UnbindSessionResponse) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two UnbindWorkflowFromSessionWorkerResponse values are equivalent by recursively
+// Equal returns whether two UnbindSessionResponse values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *UnbindWorkflowFromSessionWorkerResponse) Equal(that interface{}) bool {
+func (this *UnbindSessionResponse) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *UnbindWorkflowFromSessionWorkerResponse
+	var that1 *UnbindSessionResponse
 	switch t := that.(type) {
-	case *UnbindWorkflowFromSessionWorkerResponse:
+	case *UnbindSessionResponse:
 		that1 = t
-	case UnbindWorkflowFromSessionWorkerResponse:
+	case UnbindSessionResponse:
 		that1 = &t
 	default:
 		return false
