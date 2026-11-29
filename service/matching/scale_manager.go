@@ -44,6 +44,7 @@ type scaleManager struct {
 	batchSize              int64 // fixed at creation time
 	settings               dynamicconfig.TypedPropertyFn[dynamicconfig.PartitionScaleManagerSettings]
 	getWritePartitions     dynamicconfig.IntPropertyFn
+	getReadPartitions      dynamicconfig.IntPropertyFn
 	shouldEmitGaugeMetrics dynamicconfig.BoolPropertyFn
 	timeSource             clock.TimeSource
 	background             *goro.Handle
@@ -80,6 +81,7 @@ func newScaleManager(
 	timeSource clock.TimeSource,
 	settings dynamicconfig.TypedPropertyFn[dynamicconfig.PartitionScaleManagerSettings],
 	getWritePartitions dynamicconfig.IntPropertyFn,
+	getReadPartitions dynamicconfig.IntPropertyFn,
 	emitGaugeMetrics dynamicconfig.BoolPropertyFn,
 ) *scaleManager {
 	return &scaleManager{
@@ -92,6 +94,7 @@ func newScaleManager(
 		batchSize:              int64(settings().BatchSize),
 		settings:               settings,
 		getWritePartitions:     getWritePartitions,
+		getReadPartitions:      getReadPartitions,
 		shouldEmitGaugeMetrics: emitGaugeMetrics,
 		timeSource:             timeSource,
 		background:             goro.NewHandle(baseCtx),
@@ -240,10 +243,17 @@ func (sm *scaleManager) callScaler() {
 	}
 
 	mayHaveBacklog := target
+	writePartitions := int32(sm.getWritePartitions())
+	if !shadowMode && prevTarget == 0 && target > 0 && int32(sm.getReadPartitions()) > writePartitions {
+		// A partition decrease must finish draining before managed scaling can shrink
+		// the read range further.
+		sm.nextDecision = sm.timeSource.Now().Add(time.Duration(float32(time.Second) / settings.MaxRate))
+		return
+	}
 	if prevTarget == 0 && target > 0 {
 		// Turning on managed partition scaling: consider all partitions from dynamic
 		// config as having backlog also.
-		mayHaveBacklog = max(mayHaveBacklog, int32(sm.getWritePartitions()))
+		mayHaveBacklog = max(mayHaveBacklog, writePartitions)
 	}
 	for i := range mayHaveBacklog {
 		newState.BacklogState = bitSet(newState.BacklogState).set(i)
