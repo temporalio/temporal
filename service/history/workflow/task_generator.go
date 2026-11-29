@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/transitionhistory"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/service/history/configs"
@@ -242,7 +243,7 @@ func (r *TaskGeneratorImpl) GenerateWorkflowCloseTasks(
 				Version:     closeVersion,
 			},
 		)
-		if r.archivalEnabled() {
+		if r.archivalEnabled() && !r.skipArchivalForInternalWorkflow() {
 			retention, err := r.getRetention()
 			if err != nil {
 				return err
@@ -915,6 +916,15 @@ func (r *TaskGeneratorImpl) getTargetNamespaceID(
 	}
 
 	return namespace.ID(r.mutableState.GetExecutionInfo().NamespaceId), nil
+}
+
+// skipArchivalForInternalWorkflow returns true if archival should be skipped for this
+// workflow because it is a server-internal per-namespace workflow (e.g. worker deployment,
+// batch, scheduler). These workflows churn frequently and carry no user data worth the
+// archival cost, so they fall through to the retention-based history deletion path instead.
+func (r *TaskGeneratorImpl) skipArchivalForInternalWorkflow() bool {
+	return r.config.SkipArchivalForPerNsWorkflows() &&
+		primitives.IsInternalPerNsTaskQueue(r.mutableState.GetExecutionInfo().GetTaskQueue())
 }
 
 // archivalEnabled returns true if archival is enabled for either history or visibility.

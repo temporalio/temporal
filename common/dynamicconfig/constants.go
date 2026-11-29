@@ -1774,6 +1774,13 @@ timeout timer when execution timeout is specified when starting a workflow.`,
 		`EnableUpdateWorkflowModeIgnoreCurrent controls whether to enable the new logic for updating closed workflow execution
 by mutation using UpdateWorkflowModeIgnoreCurrent`,
 	)
+	SkipArchivalForPerNsWorkflows = NewGlobalBoolSetting(
+		"history.skipArchivalForPerNsWorkflows",
+		true,
+		`SkipArchivalForPerNsWorkflows controls whether to skip archival for server-internal per-namespace
+workflows (worker deployment, batch, scheduler) running on internal per-namespace task queues.
+Skipped workflows are deleted after the namespace retention period instead of being archived.`,
+	)
 	EnableTransitionHistory = NewNamespaceBoolSetting(
 		"history.enableTransitionHistory",
 		true,

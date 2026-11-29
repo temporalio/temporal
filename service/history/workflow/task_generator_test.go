@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/components/callbacks"
@@ -56,6 +57,8 @@ type testParams struct {
 	HistoryArchivalEnabledInNamespace    bool
 	VisibilityArchivalEnabledForCluster  bool
 	VisibilityArchivalEnabledInNamespace bool
+	TaskQueue                            string
+	SkipArchivalForPerNsWorkflows        bool
 
 	ExpectCloseExecutionVisibilityTask              bool
 	ExpectArchiveExecutionTask                      bool
@@ -160,6 +163,35 @@ func TestTaskGeneratorImpl_GenerateWorkflowCloseTasks(t *testing.T) {
 				p.ExpectArchiveExecutionTask = false
 			},
 		},
+		{
+			Name: "internal per-ns workflow skips archival",
+			ConfigFn: func(p *testParams) {
+				p.TaskQueue = primitives.PerNSWorkerTaskQueue
+
+				p.ExpectCloseExecutionVisibilityTask = true
+				p.ExpectDeleteHistoryEventTask = true
+				p.ExpectArchiveExecutionTask = false
+			},
+		},
+		{
+			Name: "normal task queue still archived with skip enabled",
+			ConfigFn: func(p *testParams) {
+				p.TaskQueue = "normal-task-queue"
+
+				p.ExpectCloseExecutionVisibilityTask = true
+				p.ExpectArchiveExecutionTask = true
+			},
+		},
+		{
+			Name: "internal per-ns workflow archived when skip disabled",
+			ConfigFn: func(p *testParams) {
+				p.TaskQueue = primitives.PerNSWorkerTaskQueue
+				p.SkipArchivalForPerNsWorkflows = false
+
+				p.ExpectCloseExecutionVisibilityTask = true
+				p.ExpectArchiveExecutionTask = true
+			},
+		},
 	} {
 		t.Run(c.Name, func(t *testing.T) {
 			t.Parallel()
@@ -176,6 +208,7 @@ func TestTaskGeneratorImpl_GenerateWorkflowCloseTasks(t *testing.T) {
 				HistoryArchivalEnabledInNamespace:    true,
 				VisibilityArchivalEnabledForCluster:  true,
 				VisibilityArchivalEnabledInNamespace: true,
+				SkipArchivalForPerNsWorkflows:        true,
 
 				ExpectCloseExecutionVisibilityTask:              false,
 				ExpectArchiveExecutionTask:                      false,
@@ -226,6 +259,7 @@ func TestTaskGeneratorImpl_GenerateWorkflowCloseTasks(t *testing.T) {
 			mutableState.EXPECT().GetExecutionInfo().DoAndReturn(func() *persistencespb.WorkflowExecutionInfo {
 				return &persistencespb.WorkflowExecutionInfo{
 					NamespaceId: namespaceEntry.ID().String(),
+					TaskQueue:   p.TaskQueue,
 				}
 			}).AnyTimes()
 			mutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey(
@@ -240,6 +274,9 @@ func TestTaskGeneratorImpl_GenerateWorkflowCloseTasks(t *testing.T) {
 				},
 				ArchivalProcessorArchiveDelay: func() time.Duration {
 					return p.ArchivalProcessorArchiveDelay
+				},
+				SkipArchivalForPerNsWorkflows: func() bool {
+					return p.SkipArchivalForPerNsWorkflows
 				},
 			}
 			closeTime := time.Unix(0, 0)
