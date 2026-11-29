@@ -2629,6 +2629,24 @@ func (s *historyBuilderSuite) TestAddWorkflowExecutionTimeSkippingTransitionedEv
 		s.True(attrs.DisabledAfterFastForward)
 		s.True(event.WorkerMayIgnore)
 	})
+
+	for _, tc := range []struct {
+		name        string
+		targetDelay time.Duration
+	}{
+		{name: "PastTargetIsClamped", targetDelay: -time.Second},
+		{name: "CurrentTargetIsPreserved"},
+	} {
+		s.Run(tc.name, func() {
+			event := s.historyBuilder.AddWorkflowExecutionTimeSkippingTransitionedEvent(s.now.Add(tc.targetDelay), true)
+
+			protorequire.ProtoEqual(s.T(), &historypb.WorkflowExecutionTimeSkippingTransitionedEventAttributes{
+				TargetTime:               timestamppb.New(s.now),
+				WallClockTime:            timestamppb.New(s.now),
+				DisabledAfterFastForward: true,
+			}, event.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes())
+		})
+	}
 }
 
 func (s *historyBuilderSuite) payloadEncode(value any) (*commonpb.Payload, error) {
