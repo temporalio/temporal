@@ -657,6 +657,32 @@ type (
 		Audience string `yaml:"audience"`
 		// RemoteClusterAuth controls outbound credentials carried on cross-cluster RPCs.
 		RemoteClusterAuth RemoteClusterAuth `yaml:"remoteClusterAuth"`
+		// Optional, additive rules granting roles from standard OIDC claims (e.g. hd, email,
+		// groups) on tokens that carry no Temporal-shaped permissions claim. Each rule matches
+		// a top-level claim with exactly one of equals/in/contains and grants permissions in
+		// the same `namespace:role` format as the permissions claim. Granted roles are OR'd
+		// with the roles from the permissions claim. With no roleRules configured nothing
+		// changes. Note a grant of `temporal-system:admin` gives full admin access; for Google
+		// tokens prefer matching `hd` (set by Google for Workspace accounts only) over
+		// matching an email suffix.
+		RoleRules []RoleRule `yaml:"roleRules"`
+	}
+
+	// RoleRule grants permissions when a top-level JWT claim matches. Exactly one of
+	// Equals, In or Contains must be set: Equals and In match string claims, Contains
+	// matches an array claim such as groups. A rule on the email claim only matches when
+	// the token's email_verified claim is true.
+	RoleRule struct {
+		// Name of the top-level JWT claim to match.
+		Claim string `yaml:"claim"`
+		// Matches when the claim is a string equal to this value.
+		Equals string `yaml:"equals"`
+		// Matches when the claim is a string equal to one of these values.
+		In []string `yaml:"in"`
+		// Matches when the claim is an array containing this string value.
+		Contains string `yaml:"contains"`
+		// Permissions granted on match, in the same format as the permissions claim.
+		Grant []string `yaml:"grant"`
 	}
 
 	// RemoteClusterAuth controls outbound auth on cross-cluster RPCs.
