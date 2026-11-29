@@ -2,12 +2,14 @@ package log
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -15,6 +17,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/tests/testutils"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 type LogSuite struct {
@@ -201,3 +204,114 @@ func TestEmptyMsg(t *testing.T) {
 	fmt.Println(out, lineNum)
 	assert.Regexp(t, `{"level":"info","msg":"`+defaultMsgForEmpty+`","error":"test error","wf-action":"add-workflow-started-event","logging-call-at":".*zap_logger_test.go:`+lineNum+`"}`+"\n", out)
 }
+
+// buildZapLoggerToFile builds a logger through the same path the server uses
+// and returns what it wrote, so the tests assert on the bytes on the wire
+// rather than on the encoder config that produced them.
+func buildZapLoggerToFile(t *testing.T, cfg Config, write func(*zap.Logger)) []map[string]any {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "log-*.json")
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	cfg.OutputFile = f.Name()
+
+	logger := buildZapLogger(cfg, false)
+	write(logger)
+	_ = logger.Sync()
+
+	raw, err := os.ReadFile(f.Name())
+	require.NoError(t, err)
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &rec), "not JSON: %s", line)
+		records = append(records, rec)
+	}
+	return records
+}
+
+func TestECSFormatUsesECSFieldNames(t *testing.T) {
+	recs := buildZapLoggerToFile(t, Config{Format: "ecs", Level: "info"}, func(l *zap.Logger) {
+		l.Named("history").Info("shard acquired", zap.Int("shard-id", 7))
+	})
+	require.Len(t, recs, 1)
+	rec := recs[0]
+
+	assert.Equal(t, "shard acquired", rec["message"])
+	assert.Equal(t, "info", rec["log.level"])
+	assert.Equal(t, "history", rec["log.logger"])
+	assert.Equal(t, ecsVersion, rec["ecs.version"], "ECS requires ecs.version on every record")
+	assert.EqualValues(t, 7, rec["shard-id"], "caller fields pass through unchanged")
+	assert.Contains(t, rec, "@timestamp")
+
+	// None of the default-format keys may leak through alongside the ECS ones,
+	// or a consumer would index both.
+	for _, k := range []string{"msg", "level", "ts", "logger"} {
+		assert.NotContains(t, rec, k, "default key %q leaked into ECS output", k)
+	}
+}
+
+func TestECSTimestampIsUTCWithMillis(t *testing.T) {
+	recs := buildZapLoggerToFile(t, Config{Format: "ecs", Level: "info"}, func(l *zap.Logger) {
+		l.Info("tick")
+	})
+	require.Len(t, recs, 1)
+	ts, ok := recs[0]["@timestamp"].(string)
+	require.True(t, ok, "@timestamp must be a string")
+
+	parsed, err := time.Parse("2006-01-02T15:04:05.000Z", ts)
+	require.NoError(t, err, "@timestamp %q is not UTC RFC 3339 with millis", ts)
+	assert.WithinDuration(t, time.Now().UTC(), parsed, time.Minute)
+	assert.True(t, strings.HasSuffix(ts, "Z"), "@timestamp %q must be UTC, not a local offset", ts)
+}
+
+func TestECSStacktraceKey(t *testing.T) {
+	recs := buildZapLoggerToFile(t, Config{Format: "ecs", Level: "info"}, func(l *zap.Logger) {
+		l.WithOptions(zap.AddStacktrace(zap.ErrorLevel)).Error("boom")
+	})
+	require.Len(t, recs, 1)
+	assert.Contains(t, recs[0], "error.stack_trace")
+	assert.NotContains(t, recs[0], "stacktrace")
+}
+
+func TestDefaultFormatIsUnchangedByECS(t *testing.T) {
+	// The default must not pick up ECS keys or ecs.version: existing pipelines
+	// parse "msg" and "level", and silently renaming them would break them.
+	for _, format := range []string{"", "json"} {
+		recs := buildZapLoggerToFile(t, Config{Format: format, Level: "info"}, func(l *zap.Logger) {
+			l.Info("hello")
+		})
+		require.Len(t, recs, 1, "format %q", format)
+		assert.Equal(t, "hello", recs[0]["msg"], "format %q", format)
+		assert.Equal(t, "info", recs[0]["level"], "format %q", format)
+		assert.NotContains(t, recs[0], "message", "format %q", format)
+		assert.NotContains(t, recs[0], "ecs.version", "format %q", format)
+	}
+}
+
+// TestECSTimeEncoderConvertsToUTC drives the encoder with a fixed non-UTC time.
+// TestECSTimestampIsUTCWithMillis goes through time.Now(), so on a host already
+// running in UTC a local-time encoder would print the same "Z" and pass; this
+// one cannot be satisfied by the host's zone.
+func TestECSTimeEncoderConvertsToUTC(t *testing.T) {
+	pst := time.FixedZone("PST", -8*60*60)
+	in := time.Date(2026, 3, 9, 23, 30, 15, 123_000_000, pst)
+
+	enc := &stringArrayEncoder{}
+	ecsTimeEncoder(in, enc)
+
+	require.Len(t, enc.values, 1)
+	assert.Equal(t, "2026-03-10T07:30:15.123Z", enc.values[0],
+		"23:30 PST must render as 07:30 the next day in UTC")
+}
+
+// stringArrayEncoder captures what a zapcore time encoder appends.
+type stringArrayEncoder struct {
+	zapcore.PrimitiveArrayEncoder
+	values []string
+}
+
+func (e *stringArrayEncoder) AppendString(v string) { e.values = append(e.values, v) }
