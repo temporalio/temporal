@@ -248,6 +248,7 @@ func (sm *scaleManager) callScaler() {
 		// A partition decrease must finish draining before managed scaling can shrink
 		// the read range further.
 		sm.nextDecision = sm.timeSource.Now().Add(time.Duration(float32(time.Second) / settings.MaxRate))
+		sm.logger.Debug("defer managed scaling during partition decrease")
 		return
 	}
 	if prevTarget == 0 && target > 0 {
