@@ -35,11 +35,12 @@ var (
 		true,
 		`AdminEnableListHistoryTasks is the key for enabling listing history tasks`,
 	)
-	AdminEnableDescribeMutableStateRateLimit = NewGlobalBoolSetting(
-		"admin.enableDescribeMutableStateRateLimit",
-		false,
-		`AdminEnableDescribeMutableStateRateLimit gates whether AdminService.DescribeMutableState is subject to
-pod-level rate limiting. Read once at process startup: changing this value requires a restart to take effect.`,
+	AdminEnablePodLevelRateLimit = NewGlobalBoolSetting(
+		"admin.enablePodLevelRateLimit",
+		true,
+		`AdminEnablePodLevelRateLimit gates whether AdminService.DescribeMutableState, GetWorkflowExecutionRawHistory
+and GetWorkflowExecutionRawHistoryV2 are subject to pod-level rate limiting. Read once at process startup:
+changing this value requires a restart to take effect.`,
 	)
 	AdminMatchingNamespaceToPartitionDispatchRate = NewNamespaceFloatSetting(
 		"admin.matchingNamespaceToPartitionDispatchRate",
@@ -229,6 +230,11 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 		"system.enableCancelActivityWorkerCommand",
 		false,
 		`EnableCancelActivityWorkerCommand enables pushing activity cancellation to workers via Nexus worker commands`,
+	)
+	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
+		"history.workflowHeartbeatNotificationRolloutPercent",
+		0,
+		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.`,
 	)
 	WorkerCommandsDispatchTimeout = NewGlobalDurationSetting(
 		"system.workerCommandsDispatchTimeout",
@@ -1111,6 +1117,13 @@ and deployment interaction in matching and history.`,
 		false,
 		`If set to true (default is false), namespaces that are Nexus endpoint targets will be prevented from being deleted.`,
 	)
+	EnableNamespaceSoftDelete = NewGlobalBoolSetting(
+		"frontend.enableNamespaceSoftDelete",
+		false,
+		`EnableNamespaceSoftDelete enables the SoftDeleteNamespace API. History discards the tasks of a
+soft-deleted namespace, and only RestoreNamespace regenerates them, so keep this off until restore
+is available.`,
+	)
 
 	RefreshNexusEndpointsLongPollTimeout = NewGlobalDurationSetting(
 		"system.refreshNexusEndpointsLongPollTimeout",
@@ -1167,6 +1180,17 @@ task dispatch by endpoint URLs for forwarded Nexus requests. If set to true, for
 dispatch type (by endpoint or by namespace + task queue) as the original request. If false, dispatch by namespace + task
 queue will always be used for forwarded requests. Defaults to false because Nexus endpoints do not support replication,
 so forwarding by endpoint ID will not work out of the box.`,
+	)
+	FrontendNexusEnforceJWTAudience = NewGlobalBoolSetting(
+		"frontend.nexusEnforceJWTAudience",
+		false,
+		`Controls whether the frontend Nexus HTTP handlers verify the "aud" claim of an inbound JWT bearer token against
+the server's expected audience. When true, requests whose token audience does not match fail claim extraction and are
+rejected the same way as any other invalid token: Nexus operation requests fail as unauthenticated (HTTP 401), and Nexus
+completion requests currently fail with an internal error (HTTP 500). Has no effect unless a JWT audience is configured (authorization.audience or a custom JWTAudienceMapper) and the claim mapper
+honors AuthInfo.Audience, as the default JWT claim mapper does. Requests without an Authorization header are unaffected.
+When enabling, keep this setting consistent across connected clusters: forwarded Nexus requests carry the original caller's
+token and are checked again by the receiving cluster.`,
 	)
 	FrontendCallbackURLMaxLength = NewNamespaceIntSetting(
 		"frontend.callbackURLMaxLength",
@@ -2249,6 +2273,14 @@ NOTE: The outbound queue has a separate configuration: outboundQueueMaxPredicate
 		10,
 		`Max number of pending task keys for which a multi-cursor slice shrinks its predicate back to exactly those
 keys.`,
+	)
+	EnableQueueStateCompaction = NewGlobalBoolSetting(
+		"history.enableQueueStateCompaction",
+		false,
+		`EnableQueueStateCompaction makes the history service persist multi-cursor queue state in compact form:
+namespace IDs as 16-byte entries in a shared table, and scopes that share a predicate grouped under one copy of it.
+Applies to the transfer, timer, visibility, archival and outbound queues, and to every shard in the cluster. Every
+history host must run a version that can read the compact form before this is enabled.`,
 	)
 	QueueMoveGroupTaskCountBase = NewGlobalIntSetting(
 		"history.queueMoveGroupTaskCountBase",
@@ -3507,6 +3539,25 @@ Requires service restart to take effect.`,
 		`EnableCHASMSkipPersistence controls whether CHASM CloseTransaction omits nodes whose serialized data is unchanged.
 This optimization should only be enabled after every cluster that may receive CHASM replication supports invalidating
 hydrated ancestor components when applying child-node mutations.`,
+	)
+
+	EnableCHASMSkipCleanUpdates = NewNamespaceBoolSetting(
+		"history.enableCHASMSkipCleanUpdates",
+		false,
+		`EnableCHASMSkipCleanUpdates controls whether a CHASM UpdateComponent call skips persisting a non-workflow
+execution when the update made no durable change, e.g. because it only changed ephemeral components or didn't change
+anything.`,
+	)
+	VerifyCHASMSkipCleanUpdates = NewNamespaceBoolSetting(
+		"history.verifyCHASMSkipCleanUpdates",
+		false,
+		`VerifyCHASMSkipCleanUpdates makes a CHASM UpdateComponent call that would skip persisting a clean update persist
+it anyway, and log a failed assertion ("CHASM transaction judged clean has changes to persist") if the write changes
+anything that skipping it would have dropped. It takes precedence over history.enableCHASMSkipCleanUpdates, and costs a
+copy of the execution info and state per transaction of a non-workflow execution.
+This setting is temporary, for the rollout of history.enableCHASMSkipCleanUpdates: turn it on first, and turn on the
+skip only after it has run for a while without logging that assertion. Functional tests run with it on. It will be
+removed once the skip is enabled by default.`,
 	)
 
 	ChasmDLQScheduledPureTaskOnValidation = NewNamespaceBoolSetting(

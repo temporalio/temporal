@@ -698,6 +698,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				false,
 				nil,
 				-1, // sentinel: inline path didn't consult matching, has no routing revision
+				currentWorkflowTask.WorkerControlQueue,
 				ms.SessionInfo(),
 			)
 			if err != nil {
@@ -829,6 +830,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			false,
 			nil,
 			-1, // sentinel: inline path didn't consult matching, has no routing revision
+			currentWorkflowTask.WorkerControlQueue,
 			ms.SessionInfo(),
 		)
 		if err != nil {

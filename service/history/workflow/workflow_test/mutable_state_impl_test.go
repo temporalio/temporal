@@ -141,6 +141,7 @@ func (c *mutationTestCase) startWFT(
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	if err != nil {
@@ -454,6 +455,7 @@ func TestGetNexusCompletion(t *testing.T) {
 				false,
 				nil,
 				0,
+				"",
 				nil,
 			)
 			require.NoError(t, err)

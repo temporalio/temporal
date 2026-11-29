@@ -295,7 +295,7 @@ func (t *ForwarderTestSuite) TestForwardPollWithTargetSource() {
 	}
 }
 
-func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInstanceKey() {
+func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInformation() {
 	t.usingTaskqueuePartition(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 
 	pollerID := uuid.NewString()
@@ -317,8 +317,10 @@ func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInst
 		SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"},
 	}}
 	task, err := t.fwdr.ForwardPoll(ctx, &pollMetadata{
-		workerInstanceKey: workerInstanceKey,
-		sessionOptions:    sessionOptions,
+		workerInstanceKey:        workerInstanceKey,
+		workerControlTaskQueue:   "worker-control",
+		workflowTaskCapabilities: &workflowservice.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowHeartbeatNotification: true},
+		sessionOptions:           sessionOptions,
 	})
 	t.Require().NoError(err)
 	t.Require().Same(sessionOptions, request.GetPollRequest().GetSessionOptions())
@@ -326,6 +328,8 @@ func (t *ForwarderTestSuite) TestForwardPollWorkflowTaskQueuePreservesWorkerInst
 	t.NotNil(request)
 	t.Equal(workerInstanceKey, request.GetPollRequest().GetWorkerInstanceKey(),
 		"WorkerInstanceKey should be preserved when forwarding workflow poll")
+	t.Equal("worker-control", request.GetPollRequest().GetWorkerControlTaskQueue())
+	t.True(request.GetPollRequest().GetCapabilities().GetSupportsWorkflowHeartbeatNotification())
 }
 
 func (t *ForwarderTestSuite) TestForwardPollForActivity() {

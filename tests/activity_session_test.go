@@ -55,7 +55,7 @@ func TestSessionActivityWithoutPlacementRollsBackCommands(t *testing.T) {
 	require.ErrorContains(t, err, "require the workflow to be bound to a worker servicing sessions")
 	execution := tv.WithRunID(started.RunId).WorkflowExecution()
 	failed := false
-	for _, event := range env.GetHistory(env.Namespace().String(), execution) {
+	for _, event := range env.RequireHistoryWithT(t, execution) {
 		require.NotEqual(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, event.GetEventType())
 		if attrs := event.GetWorkflowTaskFailedEventAttributes(); attrs != nil {
 			failed = true

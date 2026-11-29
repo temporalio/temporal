@@ -59,6 +59,9 @@ type (
 		config                 *Config
 		chasmNsReplClient      namespacereplicationpb.NamespaceReplicationServiceClient
 		metricsHandler         metrics.Handler
+		// replicationResolverFactory resolves replica membership. Deployments can
+		// derive membership from namespace state other than ReplicationConfig.Clusters.
+		replicationResolverFactory namespace.ReplicationResolverFactory
 	}
 
 	namespaceReplicationTransportMode int
@@ -81,6 +84,7 @@ var (
 	errCannotDoNamespaceFailoverAndUpdate = serviceerror.NewInvalidArgument("Cannot set active cluster to current cluster when other parameters are set.")
 	errInvalidRetentionPeriod             = serviceerror.NewInvalidArgument("A valid retention period is not set on request.")
 	errInvalidNamespaceStateUpdate        = serviceerror.NewInvalidArgument("Invalid namespace state update.")
+	errSoftDeleteSystemNamespace          = serviceerror.NewFailedPrecondition("The system namespace can't be soft-deleted.")
 
 	errCustomSearchAttributeFieldAlreadyAllocated = serviceerror.NewInvalidArgument("Custom search attribute field name already allocated.")
 )
@@ -99,6 +103,7 @@ func newNamespaceHandler(
 	config *Config,
 	chasmNsReplClient namespacereplicationpb.NamespaceReplicationServiceClient,
 	metricsHandler metrics.Handler,
+	replicationResolverFactory namespace.ReplicationResolverFactory,
 ) *namespaceHandler {
 	return &namespaceHandler{
 		logger:                 logger,
@@ -114,7 +119,14 @@ func newNamespaceHandler(
 		config:                 config,
 		chasmNsReplClient:      chasmNsReplClient,
 		metricsHandler:         metricsHandler,
+
+		replicationResolverFactory: replicationResolverFactory,
 	}
+}
+
+// replicationClusters returns the cells that hold a replica of the namespace.
+func (d *namespaceHandler) replicationClusters(detail *persistencespb.NamespaceDetail) []string {
+	return d.replicationResolverFactory(detail).ClusterNames(namespace.EmptyBusinessID)
 }
 
 // RegisterNamespace register a new namespace
@@ -269,19 +281,25 @@ func (d *namespaceHandler) RegisterNamespace(
 		IsGlobalNamespace: isGlobalNamespace,
 	}
 	transportMode := d.effectiveNamespaceReplicationTransportMode()
+	replicationClusters := d.replicationClusters(namespaceRequest.Namespace)
+	shouldReplicate := nsreplication.ShouldReplicateNamespace(false, isGlobalNamespace, replicationClusters, false, info.GetState())
+	legacyRoute := legacyReplicationRoute(transportMode, shouldReplicate)
 
 	applyLegacy := func() (string, error) {
 		response, err := d.metadataMgr.CreateNamespace(ctx, namespaceRequest)
 		if err != nil {
 			return "", err
 		}
-		d.emitNamespaceRegistered(buildNamespaceRegisteredInput(namespaceRequest, response.ID, registerRequest))
+		event := buildNamespaceRegisteredInput(namespaceRequest, response.ID, registerRequest)
+		event.Replication = legacyRoute
+		d.emitNamespaceRegistered(event)
 		err = d.namespaceReplicator.HandleTransmissionTask(
 			ctx,
 			enumsspb.NAMESPACE_OPERATION_CREATE,
 			namespaceRequest.Namespace.Info,
 			namespaceRequest.Namespace.Config,
 			namespaceRequest.Namespace.ReplicationConfig,
+			replicationClusters,
 			false,
 			namespaceRequest.Namespace.ConfigVersion,
 			namespaceRequest.Namespace.FailoverVersion,
@@ -295,16 +313,20 @@ func (d *namespaceHandler) RegisterNamespace(
 	var namespaceID string
 	switch transportMode {
 	case namespaceReplicationTransportCHASM:
-		if nsreplication.ShouldReplicateNamespace(false, isGlobalNamespace, replicationConfig.GetClusters(), false, info.GetState()) {
+		if shouldReplicate {
 			namespaceID = info.GetId()
-			err = d.triggerNamespaceMutation(ctx, namespaceID+":"+uuid.NewString(), &namespacereplicationpb.NamespaceMutation{
+			mutation := &namespacereplicationpb.NamespaceMutation{
 				Operation:         enumsspb.NAMESPACE_OPERATION_CREATE,
 				NamespaceDetail:   namespaceRequest.Namespace,
-				PeerCells:         peerCellsFromClusters(d.clusterMetadata.GetCurrentClusterName(), replicationConfig.GetClusters(), nil),
+				PeerCells:         peerCellsFromClusters(d.clusterMetadata.GetCurrentClusterName(), replicationClusters, nil),
+				RemovedPeers:      removedPeersFromClusters(d.clusterMetadata.GetCurrentClusterName(), replicationClusters, nil),
 				IsGlobalNamespace: isGlobalNamespace,
-			})
+			}
+			err = d.triggerNamespaceMutation(ctx, namespaceID+":"+uuid.NewString(), mutation)
 			if err == nil {
-				d.emitNamespaceRegistered(buildNamespaceRegisteredInput(namespaceRequest, namespaceID, registerRequest))
+				event := buildNamespaceRegisteredInput(namespaceRequest, namespaceID, registerRequest)
+				event.Replication = chasmReplicationRoute(mutation)
+				d.emitNamespaceRegistered(event)
 			}
 		} else {
 			namespaceID, err = applyLegacy()
@@ -325,6 +347,7 @@ func (d *namespaceHandler) RegisterNamespace(
 					nil,
 				),
 				0,
+				replicationClusters,
 				nil,
 				isGlobalNamespace,
 				false,
@@ -447,26 +470,33 @@ func (d *namespaceHandler) describeNamespaceFromRegistry(request *workflowservic
 }
 
 // UpdateNamespace update the namespace
-//
-//nolint:revive // cognitive complexity grandfathered
 func (d *namespaceHandler) UpdateNamespace(
 	ctx context.Context,
 	updateRequest *workflowservice.UpdateNamespaceRequest,
 ) (*workflowservice.UpdateNamespaceResponse, error) {
+	return d.updateNamespace(ctx, updateRequest, internalUpdateOptions{})
+}
 
-	// must get the metadata (notificationVersion) first
-	// this version can be regarded as the lock on the v2 namespace table
-	// and since we do not know which table will return the namespace afterwards
-	// this call has to be made
-	metadata, err := d.metadataMgr.GetMetadata(ctx)
+// internalUpdateOptions let the namespace lifecycle APIs reuse UpdateNamespace. The public
+// UpdateNamespace never sets them.
+type internalUpdateOptions struct {
+	// namespaceID reads the namespace by ID instead of by the request's name.
+	namespaceID namespace.ID
+	// allowSoftDelete permits the REGISTERED to SOFT_DELETED state change.
+	allowSoftDelete bool
+}
+
+//nolint:revive // cognitive complexity grandfathered
+func (d *namespaceHandler) updateNamespace(
+	ctx context.Context,
+	updateRequest *workflowservice.UpdateNamespaceRequest,
+	opts internalUpdateOptions,
+) (*workflowservice.UpdateNamespaceResponse, error) {
+	getResponse, notificationVersion, err := d.readNamespaceForWrite(ctx, namespace.Name(updateRequest.GetNamespace()), opts.namespaceID)
 	if err != nil {
 		return nil, err
 	}
-	notificationVersion := metadata.NotificationVersion
-	getResponse, err := d.metadataMgr.GetNamespace(ctx, &persistence.GetNamespaceRequest{Name: updateRequest.GetNamespace()})
-	if err != nil {
-		return nil, err
-	}
+	previousReplicationClusters := d.replicationClusters(common.CloneProto(getResponse.Namespace))
 	info := getResponse.Namespace.Info
 	config := getResponse.Namespace.Config
 	replicationConfig := getResponse.Namespace.ReplicationConfig
@@ -544,7 +574,7 @@ func (d *namespaceHandler) UpdateNamespace(
 		}
 		if updatedInfo.State != enumspb.NAMESPACE_STATE_UNSPECIFIED && info.State != updatedInfo.State {
 			configurationChanged = true
-			if err := validateStateUpdate(getResponse, updateRequest); err != nil {
+			if err := validateStateUpdate(getResponse, updateRequest, opts.allowSoftDelete); err != nil {
 				return nil, err
 			}
 			info.State = updatedInfo.State
@@ -721,19 +751,27 @@ func (d *namespaceHandler) UpdateNamespace(
 		}
 	}
 
+	replicationClusters := d.replicationClusters(detail)
+	replicationClustersChanged := clusterListChanged ||
+		!slices.Equal(slices.Sorted(slices.Values(previousReplicationClusters)), slices.Sorted(slices.Values(replicationClusters)))
+	shouldReplicate := nsreplication.ShouldReplicateNamespace(false, isGlobalNamespace, replicationClusters, replicationClustersChanged, info.GetState())
+	legacyRoute := legacyReplicationRoute(transportMode, shouldReplicate)
+
 	applyLegacy := func() error {
 		if updateReq != nil {
 			if err := d.metadataMgr.UpdateNamespace(ctx, updateReq); err != nil {
 				return err
 			}
-			d.emitNamespaceUpdated(buildNamespaceUpdatedInput(
+			event := buildNamespaceUpdatedInput(
 				eventBefore,
 				updateReq.Namespace,
 				isGlobalNamespace,
 				activeClusterChanged && isGlobalNamespace,
 				needsNamespacePromotion,
 				updateRequest,
-			))
+			)
+			event.Replication = legacyRoute
+			d.emitNamespaceUpdated(event)
 		}
 		return d.namespaceReplicator.HandleTransmissionTask(
 			ctx,
@@ -741,7 +779,8 @@ func (d *namespaceHandler) UpdateNamespace(
 			info,
 			config,
 			replicationConfig,
-			clusterListChanged,
+			replicationClusters,
+			replicationClustersChanged,
 			configVersion,
 			failoverVersion,
 			isGlobalNamespace,
@@ -752,26 +791,30 @@ func (d *namespaceHandler) UpdateNamespace(
 
 	switch transportMode {
 	case namespaceReplicationTransportCHASM:
-		if nsreplication.ShouldReplicateNamespace(false, isGlobalNamespace, replicationConfig.GetClusters(), clusterListChanged, info.GetState()) {
-			err = d.triggerNamespaceMutation(ctx, info.GetId()+":"+uuid.NewString(), &namespacereplicationpb.NamespaceMutation{
+		if shouldReplicate {
+			mutation := &namespacereplicationpb.NamespaceMutation{
 				Operation:         enumsspb.NAMESPACE_OPERATION_UPDATE,
 				NamespaceDetail:   detail,
 				ExpectedVersion:   notificationVersion,
-				PeerCells:         peerCellsFromClusters(d.clusterMetadata.GetCurrentClusterName(), replicationConfig.GetClusters(), oldReplicationClusters),
+				PeerCells:         peerCellsFromClusters(d.clusterMetadata.GetCurrentClusterName(), replicationClusters, previousReplicationClusters),
+				RemovedPeers:      removedPeersFromClusters(d.clusterMetadata.GetCurrentClusterName(), replicationClusters, previousReplicationClusters),
 				IsGlobalNamespace: isGlobalNamespace,
 				// A no-op republishes the source snapshot without a local write
 				// or consuming a notification-version CAS slot.
 				ReplicateOnly: updateReq == nil,
-			})
+			}
+			err = d.triggerNamespaceMutation(ctx, info.GetId()+":"+uuid.NewString(), mutation)
 			if err == nil && updateReq != nil {
-				d.emitNamespaceUpdated(buildNamespaceUpdatedInput(
+				event := buildNamespaceUpdatedInput(
 					eventBefore,
 					updateReq.Namespace,
 					isGlobalNamespace,
 					activeClusterChanged && isGlobalNamespace,
 					needsNamespacePromotion,
 					updateRequest,
-				))
+				)
+				event.Replication = chasmReplicationRoute(mutation)
+				d.emitNamespaceUpdated(event)
 			}
 		} else {
 			err = applyLegacy()
@@ -792,9 +835,10 @@ func (d *namespaceHandler) UpdateNamespace(
 					failoverHistory,
 				),
 				notificationVersion,
-				oldReplicationClusters,
+				replicationClusters,
+				previousReplicationClusters,
 				isGlobalNamespace,
-				clusterListChanged,
+				replicationClustersChanged,
 			)
 		}
 	default:
@@ -815,6 +859,40 @@ func (d *namespaceHandler) UpdateNamespace(
 		tag.WorkflowNamespaceID(info.Id),
 	)
 	return response, nil
+}
+
+// readNamespaceForWrite reads the notification version, which is the lock on the namespace table,
+// then the namespace. It must be read first: the version is the expected value of the update's
+// compare-and-swap.
+func (d *namespaceHandler) readNamespaceForWrite(
+	ctx context.Context,
+	nsName namespace.Name,
+	nsID namespace.ID,
+) (*persistence.GetNamespaceResponse, int64, error) {
+	metadata, err := d.metadataMgr.GetMetadata(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	getResponse, err := d.metadataMgr.GetNamespace(ctx, &persistence.GetNamespaceRequest{
+		Name: nsName.String(),
+		ID:   nsID.String(),
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return getResponse, metadata.NotificationVersion, nil
+}
+
+// SoftDeleteNamespace moves a REGISTERED namespace to SOFT_DELETED. It is an UpdateNamespace of the
+// state, so it gets the same validation, versioning, and replication. On a namespace that is
+// already SOFT_DELETED the update changes nothing and replicates the record again, so a retry
+// still reaches peers.
+func (d *namespaceHandler) SoftDeleteNamespace(ctx context.Context, nsName namespace.Name, nsID namespace.ID) error {
+	_, err := d.updateNamespace(ctx, &workflowservice.UpdateNamespaceRequest{
+		Namespace:  nsName.String(),
+		UpdateInfo: &namespacepb.UpdateNamespaceInfo{State: enumspb.NAMESPACE_STATE_SOFT_DELETED},
+	}, internalUpdateOptions{namespaceID: nsID, allowSoftDelete: true})
+	return err
 }
 
 func (d *namespaceHandler) updateReplicationRamps(
@@ -1474,7 +1552,13 @@ func validateReplicationStateUpdate(existingNamespace *persistence.GetNamespaceR
 	return nil
 }
 
-func validateStateUpdate(existingNamespace *persistence.GetNamespaceResponse, nsUpdateRequest *workflowservice.UpdateNamespaceRequest) error {
+// validateStateUpdate checks the request's namespace state change. allowSoftDelete permits
+// REGISTERED to SOFT_DELETED, which only SoftDeleteNamespace requests.
+func validateStateUpdate(
+	existingNamespace *persistence.GetNamespaceResponse,
+	nsUpdateRequest *workflowservice.UpdateNamespaceRequest,
+	allowSoftDelete bool,
+) error {
 	if nsUpdateRequest.UpdateInfo == nil {
 		return nil // no change
 	}
@@ -1493,6 +1577,14 @@ func validateStateUpdate(existingNamespace *persistence.GetNamespaceResponse, ns
 	case enumspb.NAMESPACE_STATE_REGISTERED:
 		switch newState {
 		case enumspb.NAMESPACE_STATE_DELETED, enumspb.NAMESPACE_STATE_DEPRECATED:
+			return nil
+		case enumspb.NAMESPACE_STATE_SOFT_DELETED:
+			if !allowSoftDelete {
+				return errInvalidNamespaceStateUpdate
+			}
+			if existingNamespace.Namespace.Info.Id == primitives.SystemNamespaceID {
+				return errSoftDeleteSystemNamespace
+			}
 			return nil
 		default:
 			return errInvalidNamespaceStateUpdate
@@ -1522,6 +1614,7 @@ func (d *namespaceHandler) invokeShadowNamespaceMutation(
 	chasmDetail *persistencespb.NamespaceDetail,
 	legacyDetail *persistencespb.NamespaceDetail,
 	expectedVersion int64,
+	currentClusters []string,
 	previousClusters []string,
 	isGlobalNamespace bool,
 	clusterListChanged bool,
@@ -1529,7 +1622,7 @@ func (d *namespaceHandler) invokeShadowNamespaceMutation(
 	if !nsreplication.ShouldReplicateNamespace(
 		false,
 		isGlobalNamespace,
-		chasmDetail.GetReplicationConfig().GetClusters(),
+		currentClusters,
 		clusterListChanged,
 		chasmDetail.GetInfo().GetState(),
 	) {
@@ -1539,7 +1632,7 @@ func (d *namespaceHandler) invokeShadowNamespaceMutation(
 	legacyTask := nsreplication.NamespaceDetailToTaskAttributes(operation, legacyDetail)
 	namespaceID := chasmDetail.GetInfo().GetId()
 	businessID := namespaceID + ":" + uuid.NewString()
-	peerCells := peerCellsFromClusters(d.clusterMetadata.GetCurrentClusterName(), chasmDetail.GetReplicationConfig().GetClusters(), previousClusters)
+	peerCells := peerCellsFromClusters(d.clusterMetadata.GetCurrentClusterName(), currentClusters, previousClusters)
 	legacyPayload, err := nsreplication.MarshalNamespaceTask(legacyTask)
 	d.recordShadowSourceOutcome(legacyTask, legacyPayload, businessID, peerCells, "prepare", err)
 	if err != nil {
@@ -1561,6 +1654,7 @@ func (d *namespaceHandler) invokeShadowNamespaceMutation(
 			NamespaceDetail:         chasmDetail,
 			ExpectedVersion:         expectedVersion,
 			PeerCells:               peerCells,
+			RemovedPeers:            removedPeersFromClusters(d.clusterMetadata.GetCurrentClusterName(), currentClusters, previousClusters),
 			IsGlobalNamespace:       isGlobalNamespace,
 			Shadow:                  true,
 			ShadowLegacyTaskPayload: legacyPayload,
@@ -1574,6 +1668,17 @@ func (d *namespaceHandler) invokeShadowNamespaceMutation(
 			)
 		}
 	}()
+}
+
+func (m namespaceReplicationTransportMode) String() string {
+	switch m {
+	case namespaceReplicationTransportShadow:
+		return dynamicconfig.NamespaceReplicationTransportModeShadow
+	case namespaceReplicationTransportCHASM:
+		return dynamicconfig.NamespaceReplicationTransportModeCHASM
+	default:
+		return dynamicconfig.NamespaceReplicationTransportModeLegacy
+	}
 }
 
 func (d *namespaceHandler) effectiveNamespaceReplicationTransportMode() namespaceReplicationTransportMode {
@@ -1599,18 +1704,20 @@ func (d *namespaceHandler) triggerNamespaceMutation(
 	businessID string,
 	mutation *namespacereplicationpb.NamespaceMutation,
 ) error {
+	info := mutation.GetNamespaceDetail().GetInfo()
 	_, err := d.chasmNsReplClient.TriggerNamespaceMutation(ctx, &namespacereplicationpb.TriggerNamespaceMutationRequest{
-		NamespaceId:       mutation.GetNamespaceDetail().GetInfo().GetId(),
+		NamespaceId:       info.GetId(),
 		SystemNamespaceId: primitives.SystemNamespaceID,
 		BusinessId:        businessID,
 		Mutation:          mutation,
 	})
 	if err != nil && !mutation.GetShadow() {
-		// A start or poll error does not prove the mutation failed: the component
-		// may still commit locally and fan out. The business ID correlates it.
+		// A timeout or Unavailable can leave the local commit outcome unknown.
+		// The business ID links the error to the execution if one started.
 		d.logger.Warn(
-			"namespace replication authoritative trigger RPC did not complete",
-			tag.WorkflowNamespaceID(mutation.GetNamespaceDetail().GetInfo().GetId()),
+			"namespace replication authoritative trigger returned an error",
+			tag.WorkflowNamespaceID(info.GetId()),
+			tag.WorkflowNamespace(info.GetName()),
 			tag.NewStringTag("business_id", businessID),
 			tag.Operation(mutation.GetOperation().String()),
 			tag.Error(err),
@@ -1637,4 +1744,18 @@ func peerCellsFromClusters(currentCluster string, newClusters, previousClusters 
 	add(newClusters)
 	add(previousClusters)
 	return peerCells
+}
+
+// removedPeersFromClusters returns the peers that leave the replica set. The
+// source records them with the mutation so delivery does not derive membership
+// again, which could disagree when membership depends on more than the snapshot.
+func removedPeersFromClusters(currentCluster string, newClusters, previousClusters []string) *namespacereplicationpb.RemovedPeers {
+	removed := &namespacereplicationpb.RemovedPeers{}
+	for _, clusterName := range previousClusters {
+		if clusterName == currentCluster || slices.Contains(newClusters, clusterName) || slices.Contains(removed.Cells, clusterName) {
+			continue
+		}
+		removed.Cells = append(removed.Cells, clusterName)
+	}
+	return removed
 }

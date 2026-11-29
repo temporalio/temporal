@@ -60,6 +60,7 @@ import (
 	serviceerror2 "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/fakedata"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
@@ -74,6 +75,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/softassert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -347,6 +349,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Valid() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -355,6 +358,225 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Valid() {
 	s.Equal("b2", s.mutableState.GetAssignedBuildId())
 	s.Equal(int64(1), wft.BuildIdRedirectCounter)
 	s.Equal(int64(1), s.mutableState.GetExecutionInfo().GetBuildIdRedirectCounter())
+}
+
+func (s *mutableStateSuite) TestActivityLimiterReleasedOnCompletion() {
+	tq, completedEvent := s.scheduleCompletedWFTForBatchIDTest()
+	s.mutableState.PopTasks()
+
+	_, activityInfo, err := s.mutableState.AddActivityTaskScheduledEvent(
+		completedEvent.GetEventId(),
+		&commandpb.ScheduleActivityTaskCommandAttributes{
+			ActivityId:   "activity-id",
+			ActivityType: &commonpb.ActivityType{Name: "activity-type"},
+			TaskQueue:    tq,
+		},
+		true,
+	)
+	s.Require().NoError(err)
+	limiters := []*taskqueuespb.LimiterRef{{
+		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:         "limiter-1",
+		SlotId:      uuid.NewString(),
+	}}
+	activityInfo.Limiters = limiters
+
+	_, err = s.mutableState.AddActivityTaskStartedEvent(
+		activityInfo,
+		activityInfo.ScheduledEventId,
+		uuid.NewString(),
+		"worker-identity",
+		nil,
+		nil,
+		nil,
+		"",
+		nil,
+	)
+	s.Require().NoError(err)
+	_, err = s.mutableState.AddActivityTaskCompletedEvent(
+		activityInfo.ScheduledEventId,
+		activityInfo.StartedEventId,
+		&workflowservice.RespondActivityTaskCompletedRequest{},
+	)
+	s.Require().NoError(err)
+
+	s.requireReleaseLimiterTask(limiters)
+}
+
+func (s *mutableStateSuite) TestWorkflowCloseReleasesPendingTaskLimiters() {
+	s.mutableState.PopTasks()
+	activityLimiter := &taskqueuespb.LimiterRef{
+		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:         "activity-limiter",
+		SlotId:      uuid.NewString(),
+	}
+	s.mutableState.pendingActivityInfoIDs[123] = &persistencespb.ActivityInfo{
+		Limiters: []*taskqueuespb.LimiterRef{activityLimiter},
+	}
+	s.mutableState.executionState.State = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
+	s.mutableState.stateInDB = enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING
+
+	s.mutableState.closeTransactionGenerateReleaseLimiterTask(historyi.TransactionPolicyActive)
+
+	transferTasks := s.mutableState.PopTasks()[tasks.CategoryTransfer]
+	s.Require().Len(transferTasks, 1)
+	releaseTask, ok := transferTasks[0].(*tasks.ReleaseLimiterTask)
+	s.Require().True(ok)
+	protorequire.ProtoElementsMatch(
+		s.T(),
+		[]*taskqueuespb.LimiterRef{activityLimiter},
+		releaseTask.Limiters,
+	)
+}
+
+func (s *mutableStateSuite) TestPassiveTransactionDoesNotReleaseLimiters() {
+	s.mutableState.PopTasks()
+	s.mutableState.releaseLimiterRefs = []*taskqueuespb.LimiterRef{{
+		LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,
+		Key:         "limiter",
+		SlotId:      uuid.NewString(),
+	}}
+
+	s.mutableState.closeTransactionGenerateReleaseLimiterTask(historyi.TransactionPolicyPassive)
+
+	s.Empty(s.mutableState.PopTasks()[tasks.CategoryTransfer])
+}
+
+func (s *mutableStateSuite) requireReleaseLimiterTask(limiters []*taskqueuespb.LimiterRef) {
+	s.mutableState.closeTransactionGenerateReleaseLimiterTask(historyi.TransactionPolicyActive)
+	transferTasks := s.mutableState.PopTasks()[tasks.CategoryTransfer]
+	s.Require().Len(transferTasks, 1)
+	releaseTask, ok := transferTasks[0].(*tasks.ReleaseLimiterTask)
+	s.Require().True(ok)
+	protorequire.ProtoElementsMatch(s.T(), limiters, releaseTask.Limiters)
+}
+
+func (s *mutableStateSuite) TestWorkflowTaskWorkerControlQueueLifecycle() {
+	for _, tc := range []struct {
+		name  string
+		close func(wft *historyi.WorkflowTaskInfo) error
+	}{
+		{
+			name: "completed",
+			close: func(wft *historyi.WorkflowTaskInfo) error {
+				_, err := s.mutableState.AddWorkflowTaskCompletedEvent(wft, &workflowservice.RespondWorkflowTaskCompletedRequest{}, workflowTaskCompletionLimits)
+				return err
+			},
+		},
+		{
+			name: "failed",
+			close: func(wft *historyi.WorkflowTaskInfo) error {
+				_, err := s.mutableState.AddWorkflowTaskFailedEvent(
+					wft,
+					enumspb.WORKFLOW_TASK_FAILED_CAUSE_WORKFLOW_WORKER_UNHANDLED_FAILURE,
+					failure.NewServerFailure("failure", false),
+					"",
+					nil,
+					"",
+					"",
+					"",
+					0,
+				)
+				return err
+			},
+		},
+		{
+			name: "timed out",
+			close: func(wft *historyi.WorkflowTaskInfo) error {
+				_, err := s.mutableState.AddWorkflowTaskTimedOutEvent(wft)
+				return err
+			},
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.Assertions = require.New(s.T())
+			tq := &taskqueuepb.TaskQueue{Name: "tq"}
+			s.createVersionedMutableStateWithCompletedWFT(tq)
+
+			wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+			s.NoError(err)
+			s.Empty(wft.WorkerControlQueue)
+			_, wft, err = s.mutableState.AddWorkflowTaskStartedEvent(
+				wft.ScheduledEventID,
+				"",
+				tq,
+				"",
+				worker_versioning.StampFromBuildId("b1"),
+				nil,
+				nil,
+				false,
+				nil,
+				0,
+				"worker-control",
+				nil,
+			)
+			s.NoError(err)
+			s.Equal("worker-control", wft.WorkerControlQueue)
+			s.Equal("worker-control", s.mutableState.GetStartedWorkflowTask().WorkerControlQueue)
+
+			s.NoError(tc.close(s.mutableState.GetStartedWorkflowTask()))
+			s.Empty(s.mutableState.GetExecutionInfo().GetWorkflowTaskWorkerControlQueue())
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestSpeculativeWorkflowTaskWorkerControlQueueStaysInMemory() {
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	s.installEngineCapturingSpeculativeTimeout()
+
+	tq := &taskqueuepb.TaskQueue{Name: "tq"}
+	_, err := s.mutableState.AddWorkflowExecutionStartedEvent(
+		&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		&historyservice.StartWorkflowExecutionRequest{
+			NamespaceId: tests.NamespaceID.String(),
+			StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+				WorkflowId:          tests.WorkflowID,
+				WorkflowType:        &commonpb.WorkflowType{Name: "workflow-type"},
+				TaskQueue:           tq,
+				WorkflowRunTimeout:  durationpb.New(time.Hour),
+				WorkflowTaskTimeout: durationpb.New(time.Minute),
+			},
+			FirstWorkflowTaskBackoff: durationpb.New(time.Minute),
+		},
+	)
+	s.NoError(err)
+	_, _, err = s.mutableState.CloseTransactionAsSnapshot(context.Background(), historyi.TransactionPolicyActive)
+	s.NoError(err)
+
+	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+	s.NoError(err)
+	_, wft, err = s.mutableState.AddWorkflowTaskStartedEvent(
+		wft.ScheduledEventID,
+		"request-id",
+		tq,
+		"worker-identity",
+		nil,
+		nil,
+		nil,
+		false,
+		nil,
+		0,
+		"worker-control",
+		nil,
+	)
+	s.NoError(err)
+	s.Equal("worker-control", wft.WorkerControlQueue)
+	s.Equal("worker-control", s.mutableState.GetStartedWorkflowTask().WorkerControlQueue)
+	s.False(s.mutableState.IsDirty())
+}
+
+func (s *mutableStateSuite) TestSyncExecutionInfoReplicatesWorkflowTaskWorkerControlQueue() {
+	incoming := common.CloneProto(s.mutableState.GetExecutionInfo())
+	incoming.WorkflowTaskScheduledEventId = 5
+	incoming.WorkflowTaskStartedEventId = 6
+	incoming.WorkflowTaskWorkerControlQueue = "worker-control"
+	incoming.WorkflowTaskLastUpdateVersionedTransition = &persistencespb.VersionedTransition{
+		NamespaceFailoverVersion: 7,
+		TransitionCount:          10,
+	}
+
+	s.NoError(s.mutableState.syncExecutionInfo(s.mutableState.executionInfo, incoming, false))
+	s.Equal("worker-control", s.mutableState.GetExecutionInfo().GetWorkflowTaskWorkerControlQueue())
 }
 
 func (s *mutableStateSuite) TestDirtySpeculativeWorkflowTaskConvertsToNormalOnTransactionClose() {
@@ -402,6 +624,7 @@ func (s *mutableStateSuite) TestDirtySpeculativeWorkflowTaskConvertsToNormalOnTr
 		false,
 		nil,
 		0,
+		"worker-control",
 		nil,
 	)
 	s.NoError(err)
@@ -419,6 +642,7 @@ func (s *mutableStateSuite) TestDirtySpeculativeWorkflowTaskConvertsToNormalOnTr
 	)
 	s.NoError(err)
 	s.Equal(enumsspb.WORKFLOW_TASK_TYPE_NORMAL, mutation.ExecutionInfo.GetWorkflowTaskType())
+	s.Equal("worker-control", mutation.ExecutionInfo.GetWorkflowTaskWorkerControlQueue())
 	s.NotEmpty(mutation.Tasks[tasks.CategoryVisibility])
 	s.NotEmpty(mutation.Tasks[tasks.CategoryTimer])
 
@@ -469,7 +693,7 @@ func (s *mutableStateSuite) TestWorkflowTaskStartedEventRecordsSessionInfo() {
 		wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 		s.Require().NoError(err)
 
-		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, exclusive)
+		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, "", exclusive)
 
 		s.Require().NoError(err)
 		protorequire.ProtoEqual(s.T(), exclusive, startedEvent.GetWorkflowTaskStartedEventAttributes().GetSessionInfo())
@@ -484,7 +708,7 @@ func (s *mutableStateSuite) TestWorkflowTaskStartedEventRecordsSessionInfo() {
 		s.Require().NoError(err)
 		wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
 		s.Require().NoError(err)
-		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, exclusive)
+		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, "", exclusive)
 		s.Require().NoError(err)
 		s.Require().Nil(startedEvent)
 		s.mutableState.BindExclusiveWorker("S")
@@ -522,6 +746,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Invalid() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
@@ -547,6 +772,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_EmptyRedirectInfo() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
@@ -572,6 +798,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_EmptyStamp() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
@@ -599,6 +826,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Sticky() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -628,6 +856,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_StickyInvalid() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
@@ -654,6 +883,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_UnexpectedSticky() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
@@ -718,6 +948,7 @@ func (s *mutableStateSuite) TestPopulateDeleteTasks_WithWorkflowTaskTimeouts() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -774,6 +1005,7 @@ func (s *mutableStateSuite) TestPopulateDeleteTasks_LongTimeout_NotIncluded() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -845,6 +1077,7 @@ func (s *mutableStateSuite) createVersionedMutableStateWithCompletedWFT(tq *task
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1184,6 +1417,7 @@ func (s *mutableStateSuite) createMutableStateWithVersioningBehavior(
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1237,6 +1471,7 @@ func (s *mutableStateSuite) TestUnpinnedTransition() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1279,6 +1514,7 @@ func (s *mutableStateSuite) TestUnpinnedTransitionFailed() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1324,6 +1560,7 @@ func (s *mutableStateSuite) TestUnpinnedTransitionTimeout() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1526,6 +1763,7 @@ func (s *mutableStateSuite) TestOverride_BaseDeploymentUpdatedOnCompletion() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1584,6 +1822,7 @@ func (s *mutableStateSuite) TestOneTimeOverrideClearedAfterTargetWorkflowTaskCom
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1618,6 +1857,7 @@ func (s *mutableStateSuite) TestOneTimeOverrideNotClearedAfterDifferentWorkflowT
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -1680,6 +1920,7 @@ func (s *mutableStateSuite) TestOneTimeOverrideContinueAsNewAfterTargetWorkflowT
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -2157,6 +2398,7 @@ func (s *mutableStateSuite) TestAddWorkflowExecutionPausedEvent() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -2231,6 +2473,7 @@ func (s *mutableStateSuite) TestAddWorkflowExecutionPausedEvent_StartedWorkflowT
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -2272,6 +2515,7 @@ func (s *mutableStateSuite) TestAddWorkflowExecutionUnpausedEvent() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -2540,6 +2784,7 @@ func (s *mutableStateSuite) TestTransientWorkflowTaskStart_CurrentVersionChanged
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -6236,6 +6481,216 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_Workf
 	s.Empty(mutation.Tasks[tasks.CategoryTimer])
 }
 
+// newCleanCheckMutableState returns a mutable state in an open transaction with nothing pending, whose CHASM tree is a
+// mock reporting the given archetype. Verify mode is on, so the transaction has a clean-transaction baseline unless the
+// archetype is the workflow's.
+func (s *mutableStateSuite) newCleanCheckMutableState(
+	archetypeID chasm.ArchetypeID,
+) (*MutableStateImpl, *historyi.MockChasmTree) {
+	dbState := s.buildWorkflowMutableState()
+	mutableState, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, dbState, 123)
+	s.NoError(err)
+	// Close a transaction first to clear unrelated tasks like UserTimer and ActivityTimeout.
+	_, err = mutableState.StartTransaction(s.namespaceEntry)
+	s.NoError(err)
+	_, _, err = mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+	s.NoError(err)
+	_, err = mutableState.StartTransaction(s.namespaceEntry)
+	s.NoError(err)
+
+	mockChasmTree := historyi.NewMockChasmTree(s.controller)
+	mutableState.chasmTree = mockChasmTree
+	mockChasmTree.EXPECT().ArchetypeID().Return(archetypeID).AnyTimes()
+	mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes()
+
+	// StartTransaction ran with the real tree, so capture the baseline again now that the archetype is the mock's.
+	original := s.mockConfig.VerifyCHASMSkipCleanUpdates
+	s.mockConfig.VerifyCHASMSkipCleanUpdates = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.T().Cleanup(func() { s.mockConfig.VerifyCHASMSkipCleanUpdates = original })
+	mutableState.captureCleanTransactionBaseline(s.namespaceEntry)
+	return mutableState, mockChasmTree
+}
+
+func (s *mutableStateSuite) TestCloseTransactionIfClean() {
+	nonWorkflowArchetypeID := chasm.WorkflowArchetypeID + 101
+
+	testCases := []struct {
+		name        string
+		archetypeID chasm.ArchetypeID
+		// change is made in the transaction, outside the CHASM tree.
+		change func(*MutableStateImpl)
+		// treeClean is what the tree's CloseTransactionIfClean returns. It's nil when the tree isn't asked.
+		treeClean *bool
+		wantClean bool
+	}{
+		{name: "clean", archetypeID: nonWorkflowArchetypeID, treeClean: new(true), wantClean: true},
+		{name: "tree not clean", archetypeID: nonWorkflowArchetypeID, treeClean: new(false)},
+		{name: "workflow", archetypeID: chasm.WorkflowArchetypeID},
+		{
+			name:        "tasks added",
+			archetypeID: nonWorkflowArchetypeID,
+			change: func(ms *MutableStateImpl) {
+				ms.AddTasks(&tasks.ChasmTaskPure{WorkflowKey: ms.GetWorkflowKey(), VisibilityTimestamp: time.Now()})
+			},
+		},
+		{
+			name:        "request ID attached",
+			archetypeID: nonWorkflowArchetypeID,
+			change: func(ms *MutableStateImpl) {
+				ms.AttachChasmRequestID("request-id")
+			},
+		},
+		{
+			name:        "time-skipping config set",
+			archetypeID: nonWorkflowArchetypeID,
+			change: func(ms *MutableStateImpl) {
+				ms.SetTimeSkippingConfig(&commonpb.TimeSkippingConfig{Enabled: true})
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mutableState, mockChasmTree := s.newCleanCheckMutableState(tc.archetypeID)
+			if tc.treeClean != nil {
+				mockChasmTree.EXPECT().CloseTransactionIfClean(false).Return(*tc.treeClean, nil).Times(1)
+			}
+			if tc.change != nil {
+				tc.change(mutableState)
+			}
+
+			clean, err := mutableState.CloseTransactionIfClean(false)
+			s.NoError(err)
+			s.Equal(tc.wantClean, clean)
+			s.False(mutableState.verifyCleanTransaction)
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestCloseTransactionIfClean_VerifyOnly() {
+	testCases := []struct {
+		name string
+		// changeDuringClose is made after the transaction was judged clean, as a step of the close could.
+		changeDuringClose func(*MutableStateImpl)
+		wantAssertion     bool
+	}{
+		{name: "clean close"},
+		{
+			name: "close changes state without a dirty flag",
+			changeDuringClose: func(ms *MutableStateImpl) {
+				ms.executionInfo.TaskQueue = "changed-during-close"
+			},
+			wantAssertion: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mutableState, mockChasmTree := s.newCleanCheckMutableState(chasm.WorkflowArchetypeID + 101)
+			logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+			failedAssertion := logger.Expect(testlogger.Error, "judged clean", softassert.FailedAssertion)
+			mutableState.logger = logger
+			mockChasmTree.EXPECT().CloseTransactionIfClean(true).Return(true, nil).Times(1)
+
+			// A clean transaction isn't skipped, but its close is verified.
+			clean, err := mutableState.CloseTransactionIfClean(true)
+			s.NoError(err)
+			s.False(clean)
+			s.True(mutableState.verifyCleanTransaction)
+
+			if tc.changeDuringClose != nil {
+				tc.changeDuringClose(mutableState)
+			}
+			mockChasmTree.EXPECT().IsDirty().Return(false).AnyTimes()
+			mockChasmTree.EXPECT().SpeculativeTransitionFailoverVersion().Return(int64(0), false).AnyTimes()
+			mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), true).Return(chasm.NodesMutation{}, nil).Times(1)
+			_, _, err = mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+			s.NoError(err)
+			s.False(mutableState.verifyCleanTransaction)
+			s.Equal(tc.wantAssertion, failedAssertion.Matched())
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestCloseTransactionIfClean_VerifyOnlyWithoutBaseline() {
+	mutableState, _ := s.newCleanCheckMutableState(chasm.WorkflowArchetypeID + 101)
+	// Verify mode was turned on during the transaction, so there is nothing to compare the close with. The strict
+	// mock tree fails the test if it's asked.
+	mutableState.cleanTransactionBaseline = nil
+
+	clean, err := mutableState.CloseTransactionIfClean(true)
+	s.NoError(err)
+	s.False(clean)
+	s.False(mutableState.verifyCleanTransaction)
+}
+
+func (s *mutableStateSuite) TestCleanTransactionViolations() {
+	testCases := []struct {
+		name           string
+		change         func(*MutableStateImpl)
+		mutation       chasm.NodesMutation
+		wantViolations []string
+	}{
+		{name: "none"},
+		{
+			name:           "updated CHASM nodes",
+			mutation:       chasm.NodesMutation{UpdatedNodes: map[string]*persistencespb.ChasmNode{"": {}}},
+			wantViolations: []string{"updated CHASM nodes"},
+		},
+		{
+			name:           "deleted CHASM nodes",
+			mutation:       chasm.NodesMutation{DeletedNodes: map[string]struct{}{"child": {}}},
+			wantViolations: []string{"deleted CHASM nodes"},
+		},
+		{
+			name: "tasks",
+			change: func(ms *MutableStateImpl) {
+				ms.AddTasks(&tasks.ChasmTaskPure{WorkflowKey: ms.GetWorkflowKey(), VisibilityTimestamp: time.Now()})
+			},
+			wantViolations: []string{"tasks"},
+		},
+		{
+			name: "state outside the CHASM tree",
+			change: func(ms *MutableStateImpl) {
+				ms.AttachChasmRequestID("request-id")
+			},
+			// The request ID both sets a dirty flag and changes the execution state.
+			wantViolations: []string{"state outside the CHASM tree", "execution state"},
+		},
+		{
+			// A change that sets no dirty flag is still caught by comparing with the baseline.
+			name: "execution info",
+			change: func(ms *MutableStateImpl) {
+				ms.executionInfo.TaskQueue = "changed-without-dirty-flag"
+				s.False(ms.isNonChasmStateDirty())
+			},
+			wantViolations: []string{"execution info"},
+		},
+		{
+			// Turning a run into a zombie doesn't set a dirty flag.
+			name: "execution state",
+			change: func(ms *MutableStateImpl) {
+				_, err := ms.UpdateWorkflowStateStatus(
+					enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE,
+					enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				)
+				s.NoError(err)
+			},
+			wantViolations: []string{"execution state"},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mutableState, _ := s.newCleanCheckMutableState(chasm.WorkflowArchetypeID + 101)
+			if tc.change != nil {
+				tc.change(mutableState)
+			}
+			s.ElementsMatch(tc.wantViolations, mutableState.cleanTransactionViolations(tc.mutation))
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_NonWorkflow_Active() {
 	dbState := s.buildWorkflowMutableState()
 
@@ -8212,6 +8667,7 @@ func (s *mutableStateSuite) TestSetContextMetadata_ActivityResolution() {
 	s.NoError(err)
 	_, _, err = s.mutableState.AddWorkflowTaskStartedEvent(
 		di.ScheduledEventID, di.RequestID, di.TaskQueue, "identity", nil, nil, nil, false, nil, 0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -8306,6 +8762,7 @@ func (s *mutableStateSuite) TestAddActivityTaskStartedEventStoresWorkerControlTa
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -8404,6 +8861,7 @@ func (s *mutableStateSuite) TestAddActivityTaskStartedEventApproximateSize() {
 				false,
 				nil,
 				0,
+				"",
 				nil,
 			)
 			s.NoError(err)
@@ -8480,6 +8938,7 @@ func (s *mutableStateSuite) TestUpdateActivityProgressApproximateSize() {
 		false,
 		nil,
 		0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -10276,6 +10735,7 @@ func (s *mutableStateSuite) scheduleCompletedWFTForBatchIDTest() (
 		wft.ScheduledEventID, "", tq, "",
 		worker_versioning.StampFromBuildId("b1"),
 		nil, nil, false, nil, 0,
+		"",
 		nil,
 	)
 	s.NoError(err)
@@ -10635,7 +11095,7 @@ func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
 	wt, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 	s.Require().NoError(err)
 	s.Equal("S", wt.TaskQueue.GetName())
-	_, wt, err = ms.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "request", ms.CurrentTaskQueue(), "worker-1", nil, nil, nil, false, nil, 0, nil)
+	_, wt, err = ms.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "request", ms.CurrentTaskQueue(), "worker-1", nil, nil, nil, false, nil, 0, "", nil)
 	s.Require().NoError(err)
 	_, err = ms.AddWorkflowTaskTimedOutEvent(wt)
 	s.Require().NoError(err)
@@ -10669,7 +11129,7 @@ func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
 	s.Equal(wt.ScheduledEventID, transferTask.ScheduledEventID)
 	s.Equal(int32(2), wt.Attempt)
 
-	_, resumed, err := reloaded.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "replacement-request", reloaded.CurrentTaskQueue(), "worker-2", nil, nil, nil, false, nil, 0, nil)
+	_, resumed, err := reloaded.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "replacement-request", reloaded.CurrentTaskQueue(), "worker-2", nil, nil, nil, false, nil, 0, "", nil)
 	s.Require().NoError(err)
 	s.True(reloaded.HasStartedWorkflowTask())
 	s.Equal("S", resumed.TaskQueue.GetName())
@@ -11178,7 +11638,7 @@ func (s *mutableStateSuite) TestNonExclusiveBindingSurvivesWorkflowTaskFailures(
 	wt, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 	s.Require().NoError(err)
 	s.Equal("X", wt.TaskQueue.GetName())
-	_, wt, err = ms.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "request", ms.CurrentTaskQueue(), "worker-1", nil, nil, nil, false, nil, 0, nil)
+	_, wt, err = ms.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "request", ms.CurrentTaskQueue(), "worker-1", nil, nil, nil, false, nil, 0, "", nil)
 	s.Require().NoError(err)
 	_, err = ms.AddWorkflowTaskTimedOutEvent(wt)
 	s.Require().NoError(err)

@@ -141,6 +141,7 @@ type (
 		updateActivityInfos            map[int64]*persistencespb.ActivityInfo // Modified activities from last update.
 		deleteActivityInfos            map[int64]struct{}                     // Deleted activities from last update.
 		syncActivityTasks              map[int64]struct{}                     // Activity to be sync to remote
+		releaseLimiterRefs             []*taskqueuespb.LimiterRef
 
 		pendingTimerInfoIDs     map[string]*persistencespb.TimerInfo // User Timer ID -> Timer Info.
 		pendingTimerEventIDToID map[int64]string                     // User Timer Start Event ID -> User Timer ID.
@@ -236,6 +237,16 @@ type (
 
 		// timeSkippingInfoUpdated is used to track if executionInfo.TimeSkippingInfo is updated.
 		timeSkippingInfoUpdated bool
+
+		// verifyCleanTransaction is set when CloseTransactionIfClean judged the transaction clean in verify mode. The
+		// transaction is then closed as usual, and closing it reports a failed assertion if it persists anything that
+		// skipping it would have dropped. Verify mode is temporary, for the rollout of the skip; see
+		// dynamicconfig.VerifyCHASMSkipCleanUpdates.
+		verifyCleanTransaction bool
+		// cleanTransactionBaseline holds copies of the execution info and state from the start of the transaction, in
+		// verify mode for non-workflow executions. Closing a transaction judged clean compares them with the final
+		// state, which catches changes that set no dirty flag.
+		cleanTransactionBaseline *cleanTransactionBaseline
 
 		// in memory fields to track potential reapply events that needs to be reapplied during workflow update
 		// should only be used in the state based replication as state based replication does not have
@@ -2416,6 +2427,7 @@ func (ms *MutableStateImpl) DeleteActivity(
 	scheduledEventID int64,
 ) error {
 	if activityInfo, ok := ms.pendingActivityInfoIDs[scheduledEventID]; ok {
+		ms.trackRemovedLimiterRefs(activityInfo.Limiters, nil)
 		delete(ms.pendingActivityInfoIDs, scheduledEventID)
 		delete(ms.pendingActivityTimerHeartbeats, scheduledEventID)
 		ms.approximateSize -= activityInfo.Size() + int64SizeBytes
@@ -3959,13 +3971,14 @@ func (ms *MutableStateImpl) AddWorkflowTaskStartedEvent(
 	skipVersioningCheck bool,
 	targetDeploymentVersion *deploymentpb.WorkerDeploymentVersion,
 	targetRevisionNumber int64,
+	workerControlQueue string,
 	sessionInfo *sessionpb.SessionInfo,
 ) (*historypb.HistoryEvent, *historyi.WorkflowTaskInfo, error) {
 	opTag := tag.WorkflowActionWorkflowTaskStarted
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, nil, err
 	}
-	return ms.workflowTaskManager.AddWorkflowTaskStartedEvent(scheduledEventID, requestID, taskQueue, identity, versioningStamp, redirectInfo, skipVersioningCheck, updateReg, targetDeploymentVersion, targetRevisionNumber, sessionInfo)
+	return ms.workflowTaskManager.AddWorkflowTaskStartedEvent(scheduledEventID, requestID, taskQueue, identity, versioningStamp, redirectInfo, skipVersioningCheck, updateReg, targetDeploymentVersion, targetRevisionNumber, workerControlQueue, sessionInfo)
 }
 
 func (ms *MutableStateImpl) ApplyWorkflowTaskStartedEvent(
@@ -4934,7 +4947,6 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 	if err := ms.ApplyActivityTaskCompletedEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -4984,7 +4996,6 @@ func (ms *MutableStateImpl) AddActivityTaskFailedEvent(
 	if err := ms.ApplyActivityTaskFailedEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -5036,7 +5047,6 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 	if err := ms.ApplyActivityTaskTimedOutEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -5248,7 +5258,6 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 	if err := ms.ApplyActivityTaskCanceledEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -7257,7 +7266,6 @@ func (ms *MutableStateImpl) RetryActivity(
 		}); err != nil {
 			return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
 		}
-
 		// TODO: uncomment once RETRY_STATE_PAUSED is supported
 		// return enumspb.RETRY_STATE_PAUSED, nil
 		return enumspb.RETRY_STATE_IN_PROGRESS, nil
@@ -7363,6 +7371,7 @@ func (ms *MutableStateImpl) UpdateActivity(scheduledEventId int64, updater histo
 	}
 
 	prevPause := ai.Paused
+	previousLimiters := ai.Limiters
 	var originalSize int
 	if prev, ok := ms.pendingActivityInfoIDs[ai.ScheduledEventId]; ok {
 		originalSize = prev.Size()
@@ -7372,6 +7381,7 @@ func (ms *MutableStateImpl) UpdateActivity(scheduledEventId int64, updater histo
 	if err := updater(ai, ms); err != nil {
 		return err
 	}
+	ms.trackRemovedLimiterRefs(previousLimiters, ai.Limiters)
 
 	if prevPause != ai.Paused {
 		err := ms.updatePauseInfoSearchAttribute()
@@ -7931,6 +7941,11 @@ func (ms *MutableStateImpl) ValidateChasmSpeculativeTransition() error {
 // isStateDirty is used upon closing transaction to determine if application data has been updated, and
 // mutable state should move to a new versioned transition.
 func (ms *MutableStateImpl) isStateDirty() bool {
+	return ms.isNonChasmStateDirty() || ms.chasmTree.IsStateDirty()
+}
+
+// isNonChasmStateDirty is isStateDirty excluding the CHASM tree.
+func (ms *MutableStateImpl) isNonChasmStateDirty() bool {
 	// TODO: we need to track more workflow state changes
 	// e.g. changes to executionInfo.CancelRequested
 	// They are mostly covered by history builder check today.
@@ -7952,7 +7967,6 @@ func (ms *MutableStateImpl) isStateDirty() bool {
 		ms.executionStateUpdated ||
 		ms.workflowTaskUpdated ||
 		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty()) ||
-		ms.chasmTree.IsStateDirty() ||
 		ms.isResetStateUpdated ||
 		ms.timeSkippingInfoUpdated
 }
@@ -7991,7 +8005,81 @@ func (ms *MutableStateImpl) StartTransaction(
 		return false, err
 	}
 
+	ms.captureCleanTransactionBaseline(namespaceEntry)
 	return flushBeforeReady, nil
+}
+
+// captureCleanTransactionBaseline copies the execution info and state at the start of a transaction, in verify mode
+// for non-workflow executions.
+func (ms *MutableStateImpl) captureCleanTransactionBaseline(namespaceEntry *namespace.Namespace) {
+	ms.cleanTransactionBaseline = nil
+	if ms.config.VerifyCHASMSkipCleanUpdates == nil ||
+		!ms.config.VerifyCHASMSkipCleanUpdates(namespaceEntry.Name().String()) ||
+		ms.IsWorkflow() {
+		return
+	}
+	ms.cleanTransactionBaseline = &cleanTransactionBaseline{
+		executionInfo:  common.CloneProto(ms.executionInfo),
+		executionState: common.CloneProto(ms.executionState),
+	}
+}
+
+// cleanTransactionBaseline is the execution info and state at the start of a transaction, see
+// MutableStateImpl.cleanTransactionBaseline.
+type cleanTransactionBaseline struct {
+	executionInfo  *persistencespb.WorkflowExecutionInfo
+	executionState *persistencespb.WorkflowExecutionState
+}
+
+func (ms *MutableStateImpl) CloseTransactionIfClean(verifyOnly bool) (bool, error) {
+	if ms.IsWorkflow() || len(ms.InsertTasks) > 0 || ms.isNonChasmStateDirty() {
+		return false, nil
+	}
+	if verifyOnly && ms.cleanTransactionBaseline == nil {
+		// Verify mode was turned on during the transaction, so there is nothing to compare with. Persist as usual.
+		return false, nil
+	}
+	clean, err := ms.chasmTree.CloseTransactionIfClean(verifyOnly)
+	if err != nil || !clean {
+		return false, err
+	}
+	if verifyOnly {
+		ms.verifyCleanTransaction = true
+		return false, nil
+	}
+	return true, nil
+}
+
+// cleanTransactionViolations lists what closing a transaction that CloseTransactionIfClean judged clean changed so
+// far. Skipping the transaction would have dropped all of it, so the list must be empty.
+func (ms *MutableStateImpl) cleanTransactionViolations(chasmNodesMutation chasm.NodesMutation) []string {
+	var violations []string
+	if len(chasmNodesMutation.UpdatedNodes) != 0 {
+		violations = append(violations, "updated CHASM nodes")
+	}
+	if len(chasmNodesMutation.DeletedNodes) != 0 {
+		violations = append(violations, "deleted CHASM nodes")
+	}
+	for _, categoryTasks := range ms.InsertTasks {
+		if len(categoryTasks) != 0 {
+			violations = append(violations, "tasks")
+			break
+		}
+	}
+	if ms.isNonChasmStateDirty() {
+		violations = append(violations, "state outside the CHASM tree")
+	}
+	// Comparing the protos rather than trusting dirty flags also catches changes that set none, such as turning a run
+	// into a zombie. Nothing in them is bumped for the new transition yet, so any difference would be dropped.
+	if baseline := ms.cleanTransactionBaseline; baseline != nil {
+		if !proto.Equal(baseline.executionInfo, ms.executionInfo) {
+			violations = append(violations, "execution info")
+		}
+		if !proto.Equal(baseline.executionState, ms.executionState) {
+			violations = append(violations, "execution state")
+		}
+	}
+	return violations
 }
 
 func (ms *MutableStateImpl) CloseTransactionAsMutation(
@@ -8227,6 +8315,13 @@ func (ms *MutableStateImpl) closeTransaction(
 	// Enforce the CHASM request-ID limit before the executionState blob is captured into the
 	// mutation/snapshot below. Gating (active + attached-this-transaction) lives in the helper.
 	ms.closeTransactionSweepChasmRequestIDs(transactionPolicy)
+
+	if ms.verifyCleanTransaction {
+		if violations := ms.cleanTransactionViolations(chasmNodesMutation); len(violations) != 0 {
+			softassert.Fail(ms.logger, "CHASM transaction judged clean has changes to persist",
+				tag.String("changes", strings.Join(violations, ", ")))
+		}
+	}
 
 	if isStateDirty {
 		if err := ms.closeTransactionUpdateTransitionHistory(
@@ -8750,6 +8845,8 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 	clearBufferEvents bool,
 	regenerateTimerTasksForTimeSkipping bool,
 ) error {
+	ms.closeTransactionGenerateReleaseLimiterTask(transactionPolicy)
+
 	if err := ms.closeTransactionHandleWorkflowResetTask(
 		transactionPolicy,
 	); err != nil {
@@ -8976,6 +9073,7 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.updateActivityInfos = make(map[int64]*persistencespb.ActivityInfo)
 	ms.deleteActivityInfos = make(map[int64]struct{})
 	ms.syncActivityTasks = make(map[int64]struct{})
+	ms.releaseLimiterRefs = nil
 
 	ms.updateTimerInfos = make(map[string]*persistencespb.TimerInfo)
 	ms.deleteTimerInfos = make(map[string]struct{})
@@ -8998,6 +9096,8 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.chasmRequestIDsAdded = false
 	ms.isResetStateUpdated = false
 	ms.timeSkippingInfoUpdated = false
+	ms.verifyCleanTransaction = false
+	ms.cleanTransactionBaseline = nil
 	ms.updateInfoUpdated = make(map[string]struct{})
 	ms.timerInfosUserDataUpdated = make(map[string]struct{})
 	ms.activityInfosUserDataUpdated = make(map[int64]struct{})
@@ -10076,6 +10176,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			AttemptsSinceLastSuccess: incoming.WorkflowTaskAttemptsSinceLastSuccess,
 			Stamp:                    incoming.WorkflowTaskStamp,
 			StartedTime:              incoming.WorkflowTaskStartedTime.AsTime(),
+			WorkerControlQueue:       incoming.WorkflowTaskWorkerControlQueue,
 			ScheduledTime:            incoming.WorkflowTaskScheduledTime.AsTime(),
 
 			OriginalScheduledTime: incoming.WorkflowTaskOriginalScheduledTime.AsTime(),
@@ -10114,6 +10215,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			&info.WorkflowTaskTimeout,
 			&info.WorkflowTaskAttempt,
 			&info.WorkflowTaskStartedTime,
+			&info.WorkflowTaskWorkerControlQueue,
 			&info.WorkflowTaskScheduledTime,
 			&info.WorkflowTaskOriginalScheduledTime,
 			&info.WorkflowTaskType,

@@ -184,6 +184,10 @@ func Invoke(
 				return nil, err
 			}
 
+			var workerControlQueue string
+			if req.PollRequest.GetCapabilities().GetSupportsWorkflowHeartbeatNotification() {
+				workerControlQueue = req.PollRequest.GetWorkerControlTaskQueue()
+			}
 			// The worker this workflow is bound to once this task starts, recorded on the started event. Mutable state
 			// is only updated further below, by BindExclusiveWorker and UpdateNonExclusiveWorkerBinding.
 			var sessionInfo *sessionpb.SessionInfo
@@ -201,6 +205,7 @@ func Invoke(
 				false,
 				req.TargetDeploymentVersion,
 				req.TaskDispatchRevisionNumber,
+				workerControlQueue,
 				sessionInfo,
 			)
 			if err != nil {

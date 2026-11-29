@@ -1127,7 +1127,7 @@ func TestSingleSessionWorkflowTaskFailureStaysOnWorker(t *testing.T) {
 		}},
 		{name: "timeout", respond: func(e *singleSessionEnv) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			await.RequireTrue(e.t, func() bool {
-				for _, event := range e.env.GetHistory(e.env.Namespace().String(), e.tv.WorkflowExecution()) {
+				for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
 					if event.GetWorkflowTaskTimedOutEventAttributes().GetTimeoutType() == enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
 						return true
 					}

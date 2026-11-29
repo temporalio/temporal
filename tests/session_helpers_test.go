@@ -90,7 +90,7 @@ func startWithVersioningOverride(t *testing.T, env *testcore.TestEnv, tv *testva
 // requireWorkflowTaskFailedWith requires the last WorkflowTaskFailed event in the execution's history to have cause.
 func requireWorkflowTaskFailedWith(t *testing.T, env *testcore.TestEnv, execution *commonpb.WorkflowExecution, cause enumspb.WorkflowTaskFailedCause) {
 	var failedCause enumspb.WorkflowTaskFailedCause
-	for _, event := range env.GetHistory(env.Namespace().String(), execution) {
+	for _, event := range env.RequireHistoryWithT(t, execution) {
 		if attributes := event.GetWorkflowTaskFailedEventAttributes(); attributes != nil {
 			failedCause = attributes.GetCause()
 		}

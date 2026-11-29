@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
@@ -29,6 +31,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/archiver/provider"
 	"go.temporal.io/server/common/backoff"
@@ -78,6 +81,11 @@ import (
 )
 
 type (
+	testConcurrencyServiceClient struct {
+		fcpb.ConcurrencyServiceClient
+		batch func(context.Context, *fcpb.ConcurrencyServiceBatchRequest, ...grpc.CallOption) (*fcpb.ConcurrencyServiceBatchResponse, error)
+	}
+
 	transferQueueActiveTaskExecutorSuite struct {
 		suite.Suite
 		*require.Assertions
@@ -116,6 +124,14 @@ type (
 		transferQueueActiveTaskExecutor *transferQueueActiveTaskExecutor
 	}
 )
+
+func (c *testConcurrencyServiceClient) Batch(
+	ctx context.Context,
+	request *fcpb.ConcurrencyServiceBatchRequest,
+	opts ...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+	return c.batch(ctx, request, opts...)
+}
 
 var defaultWorkflowTaskCompletionLimits = historyi.WorkflowTaskCompletionLimits{MaxResetPoints: primitives.DefaultHistoryMaxAutoResetPoints, MaxSearchAttributeValueSize: 2048}
 
@@ -237,6 +253,7 @@ func (s *transferQueueActiveTaskExecutorSuite) SetupTest() {
 		config,
 		s.mockShard.Resource.HistoryClient,
 		s.mockShard.Resource.MatchingClient,
+		nil,
 		s.mockVisibilityManager,
 		s.mockChasmEngine,
 		nil,
@@ -248,6 +265,88 @@ func (s *transferQueueActiveTaskExecutorSuite) SetupTest() {
 func (s *transferQueueActiveTaskExecutorSuite) TearDownTest() {
 	s.controller.Finish()
 	s.mockShard.StopForTest()
+}
+
+func (s *transferQueueActiveTaskExecutorSuite) TestProcessReleaseLimiterTask_Success() {
+	var mu sync.Mutex
+	var requests []*fcpb.ConcurrencyServiceBatchRequest
+	s.transferQueueActiveTaskExecutor.concurrencyServiceClient = &testConcurrencyServiceClient{
+		batch: func(
+			_ context.Context,
+			request *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			mu.Lock()
+			requests = append(requests, request)
+			mu.Unlock()
+			return &fcpb.ConcurrencyServiceBatchResponse{}, nil
+		},
+	}
+	task := &tasks.ReleaseLimiterTask{
+		WorkflowKey: tests.WorkflowKey,
+		TaskID:      s.mustGenerateTaskID(),
+		Limiters: []*taskqueuespb.LimiterRef{
+			{
+				LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,
+				Key:         "limiter-1",
+				SlotId:      uuid.NewString(),
+			},
+			{
+				LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY,
+				Key:         "limiter-2",
+				SlotId:      uuid.NewString(),
+			},
+		},
+	}
+
+	response := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(task))
+
+	s.Require().NoError(response.ExecutionErr)
+	s.Require().Len(requests, len(task.Limiters))
+	expectedRequests := make([]*fcpb.ConcurrencyServiceBatchRequest, len(task.Limiters))
+	for i, limiter := range task.Limiters {
+		expectedRequests[i] = &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId:  task.NamespaceID,
+			Key:          limiter.GetKey(),
+			ReleaseSlots: []string{limiter.GetSlotId()},
+		}
+	}
+	protorequire.ProtoElementsMatch(s.T(), expectedRequests, requests)
+}
+
+func (s *transferQueueActiveTaskExecutorSuite) TestProcessReleaseLimiterTask_AttemptsAllReleasesOnError() {
+	releaseErr := serviceerror.NewUnavailable("release failed")
+	var mu sync.Mutex
+	var requests []*fcpb.ConcurrencyServiceBatchRequest
+	s.transferQueueActiveTaskExecutor.concurrencyServiceClient = &testConcurrencyServiceClient{
+		batch: func(
+			_ context.Context,
+			request *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			mu.Lock()
+			requests = append(requests, request)
+			mu.Unlock()
+			if request.GetKey() == "limiter-2" {
+				return nil, releaseErr
+			}
+			return &fcpb.ConcurrencyServiceBatchResponse{}, nil
+		},
+	}
+	task := &tasks.ReleaseLimiterTask{
+		WorkflowKey: tests.WorkflowKey,
+		TaskID:      s.mustGenerateTaskID(),
+		Limiters: []*taskqueuespb.LimiterRef{
+			{LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: "limiter-1", SlotId: uuid.NewString()},
+			{LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: "limiter-2", SlotId: uuid.NewString()},
+			{LimiterType: enumsspb.LIMITER_TYPE_CONCURRENCY, Key: "limiter-3", SlotId: uuid.NewString()},
+		},
+	}
+
+	response := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(task))
+
+	s.Require().ErrorIs(response.ExecutionErr, releaseErr)
+	s.Require().Len(requests, len(task.Limiters))
 }
 
 func (s *transferQueueActiveTaskExecutorSuite) TestProcessActivityTask_Success() {
@@ -430,6 +529,7 @@ func (s *transferQueueActiveTaskExecutorSuite) TestExecuteChasmSideEffectTransfe
 		tests.NewDynamicConfig(),
 		s.mockShard.Resource.HistoryClient,
 		s.mockShard.Resource.MatchingClient,
+		nil,
 		s.mockVisibilityManager,
 		s.mockChasmEngine,
 		nil,

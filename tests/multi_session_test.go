@@ -311,7 +311,7 @@ func (e *sessionMoveEnv) requireCompletionRejected() {
 	var invalidArgument *serviceerror.InvalidArgument
 	require.ErrorAs(e.t, err, &invalidArgument)
 	rejections := 0
-	for _, event := range e.env.GetHistory(e.env.Namespace().String(), e.tv.WorkflowExecution()) {
+	for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
 		if event.GetWorkflowTaskFailedEventAttributes().GetCause() == enumspb.WORKFLOW_TASK_FAILED_CAUSE_SESSION_WORKER_REQUIRED {
 			rejections++
 		}
@@ -411,7 +411,7 @@ func TestWorkflowSessionStaysOnBusyWorker(t *testing.T) {
 	e.completeOn("A", e.stickyQueue("A"), 5*time.Second)
 
 	timedOut := false
-	for _, event := range e.env.GetHistory(e.env.Namespace().String(), e.tv.WorkflowExecution()) {
+	for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
 		if attrs := event.GetWorkflowTaskTimedOutEventAttributes(); attrs != nil && attrs.GetTimeoutType() == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START {
 			timedOut = true
 		}
@@ -575,7 +575,7 @@ func TestWorkflowSessionRecoversWhenNewWorkerCrashesMidTask(t *testing.T) {
 	err := e.pollWorkflowTask("B", e.tv.TaskQueue(), 30*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 		// B crashes: it never responds before the task's start-to-close timeout fires.
 		await.RequireTrue(t, func() bool {
-			for _, event := range e.env.GetHistory(e.env.Namespace().String(), e.tv.WorkflowExecution()) {
+			for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
 				if event.GetWorkflowTaskTimedOutEventAttributes().GetTimeoutType() == enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
 					return true
 				}
@@ -592,7 +592,7 @@ func TestWorkflowSessionRecoversWhenNewWorkerCrashesMidTask(t *testing.T) {
 	e.completeOn("C", e.tv.TaskQueue(), time.Minute)
 	e.requireSessionActivityOn(e.stickyQueue("C"))
 
-	for _, event := range e.env.GetHistory(e.env.Namespace().String(), e.tv.WorkflowExecution()) {
+	for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
 		require.NotEqual(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START, event.GetWorkflowTaskTimedOutEventAttributes().GetTimeoutType(),
 			"the retry waits on B's sticky queue without timing out until the queue is drained")
 	}
@@ -714,7 +714,7 @@ func TestWorkflowSessionUpdateUnbindsFromDeadWorker(t *testing.T) {
 			protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("Y")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
 			requireStartedEventRecordsBinding(t, e.env, e.tv.WorkflowExecution())
 			completed := 0
-			for _, event := range e.env.GetHistory(e.env.Namespace().String(), e.tv.WorkflowExecution()) {
+			for _, event := range e.env.RequireHistoryWithT(e.t, e.tv.WorkflowExecution()) {
 				if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
 					completed++
 				}
