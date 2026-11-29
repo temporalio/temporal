@@ -5367,10 +5367,10 @@ func (m *createWorkflowExecutionRequestMatcher) String() string {
 /*
 TestRecordWorkflowTaskStartedBindsMultiSessionWorker tests a workflow task start by a multi-session worker:
  1. Start from the normal queue, either for a workflow with no binding or one bound to worker X.
- 2. The worker gets full history (sticky execution disabled), since a worker coming from the normal queue has
-    nothing cached, even though the start binds the workflow to it.
- 3. The persisted state binds the workflow to the polling worker: its sticky queue is the worker's queue, with no
-    sticky schedule-to-start timeout.
+ 2. An unbound workflow: the worker gets full history (sticky execution disabled), since a worker coming from the
+    normal queue has nothing cached, and the persisted state binds the workflow to it, with no sticky
+    schedule-to-start timeout.
+ 3. A workflow bound to X: the start is rejected as obsolete and nothing is persisted, since X takes the original.
 */
 func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 	for _, tc := range []struct {
@@ -5378,7 +5378,7 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 		boundTo string
 	}{
 		{name: "first bind"},
-		{name: "move from a dead worker", boundTo: "worker-x-sticky"},
+		{name: "bound to another worker is rejected", boundTo: "worker-x-sticky"},
 	} {
 		s.Run(tc.name, func() {
 			s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(&persistence.ReadHistoryBranchResponse{
@@ -5407,7 +5407,7 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
 				&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(context.Background(), ms)}, nil)
 			var persisted *persistencespb.WorkflowExecutionInfo
-			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).MaxTimes(1).DoAndReturn(
 				func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
 					persisted = request.UpdateWorkflowMutation.ExecutionInfo
 					return tests.UpdateWorkflowExecutionResponse, nil
@@ -5428,6 +5428,12 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 				},
 			})
 
+			if tc.boundTo != "" {
+				var obsolete *serviceerrors.ObsoleteMatchingTask
+				s.Require().ErrorAs(err, &obsolete)
+				s.Nil(persisted)
+				return
+			}
 			s.Require().NoError(err)
 			s.False(response.GetStickyExecutionEnabled(), "a worker coming from the normal queue needs full history")
 			s.Require().NotNil(persisted)
