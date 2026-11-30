@@ -86,17 +86,15 @@ func checkSuiteCall(pass *analysis.Pass, call *ast.CallExpr) {
 	}
 }
 
+// suiteHandles are the suite accessors that return the active test handle or assertion target.
+var suiteHandles = map[string]bool{"T": true, "TB": true, "AssertionT": true}
+
+// testHandles are the suite accessors that return the active test handle.
+var testHandles = map[string]bool{"T": true, "TB": true}
+
 func suiteHandle(pass *analysis.Pass, expr ast.Expr) bool {
 	accessor := suiteAccessor(pass, expr)
-	if accessor == nil {
-		return false
-	}
-	switch accessor.Sel.Name {
-	case "T", "TB", "AssertionT":
-		return true
-	default:
-		return false
-	}
+	return accessor != nil && suiteHandles[accessor.Sel.Name]
 }
 
 func suiteAccessor(pass *analysis.Pass, expr ast.Expr) *ast.SelectorExpr {
@@ -111,47 +109,49 @@ func suiteAccessor(pass *analysis.Pass, expr ast.Expr) *ast.SelectorExpr {
 	return sel
 }
 
+// awaitReplacement names the suite method that replaces a standalone await call and
+// the index of the test handle argument; calls with a context also pass it first.
+type awaitReplacement struct {
+	method      string
+	handleIndex int
+}
+
+var awaitReplacements = map[string]awaitReplacement{
+	"Require":      {"Await", 1},
+	"Requiref":     {"Awaitf", 1},
+	"RequireTrue":  {"AwaitTrue", 0},
+	"RequireTruef": {"AwaitTruef", 0},
+	"Rcv":          {"Rcv", 0},
+	"Snd":          {"Snd", 0},
+}
+
 // checkSuiteAwaitCall flags standalone await calls that already use the suite's scope.
 func checkSuiteAwaitCall(pass *analysis.Pass, call *ast.CallExpr, fn *types.Func) {
 	name := fn.Name()
-	var method string
-	handleIndex := 0
-	switch name {
-	case "Require":
-		method, handleIndex = "Await", 1
-	case "Requiref":
-		method, handleIndex = "Awaitf", 1
-	case "RequireTrue":
-		method = "AwaitTrue"
-	case "RequireTruef":
-		method = "AwaitTruef"
-	case "Rcv", "Snd":
-		method = name
-	default:
+	replacement, ok := awaitReplacements[name]
+	if !ok || len(call.Args) <= replacement.handleIndex || !isAwaitFunction(fn) {
 		return
 	}
-	if len(call.Args) <= handleIndex || !isAwaitFunction(fn) {
+	handle := suiteAccessor(pass, call.Args[replacement.handleIndex])
+	if handle == nil || !testHandles[handle.Sel.Name] {
 		return
 	}
-	handle := suiteAccessor(pass, call.Args[handleIndex])
-	if handle == nil || (handle.Sel.Name != "T" && handle.Sel.Name != "TB") {
-		return
-	}
-	if handleIndex == 1 {
+	if replacement.handleIndex == 1 {
 		ctx := suiteAccessor(pass, call.Args[0])
 		if ctx == nil || ctx.Sel.Name != "Context" || !sameSuiteReceiver(pass, ctx.X, handle.X) {
 			return
 		}
 	}
-	pass.Reportf(call.Pos(), "use suite %s instead of await.%s", method, name)
+	pass.Reportf(call.Pos(), "use suite %s instead of await.%s", replacement.method, name)
 }
+
+const awaitPath = "go.temporal.io/testx/await"
 
 func isAwaitFunction(fn *types.Func) bool {
 	if fn.Signature().Recv() != nil {
 		return false
 	}
 
-	const awaitPath = "go.temporal.io/testx/await"
 	pkg := fn.Pkg()
 	if pkg.Path() == awaitPath {
 		return true

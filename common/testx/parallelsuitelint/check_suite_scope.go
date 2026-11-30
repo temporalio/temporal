@@ -4,6 +4,7 @@ import (
 	"go/ast"
 	"go/token"
 	"go/types"
+	"maps"
 
 	"golang.org/x/tools/go/analysis"
 	"golang.org/x/tools/go/cfg"
@@ -52,12 +53,12 @@ func (c *suiteScopeChecker) root(expr ast.Expr) types.Object {
 func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]bool) {
 	graph := cfg.New(body, func(*ast.CallExpr) bool { return true })
 	states := make(map[*cfg.Block]map[types.Object]bool)
-	states[graph.Blocks[0]] = clone(initial)
+	states[graph.Blocks[0]] = maps.Clone(initial)
 	queue := []*cfg.Block{graph.Blocks[0]}
 	for len(queue) > 0 {
 		block := queue[0]
 		queue = queue[1:]
-		state := clone(states[block])
+		state := maps.Clone(states[block])
 		for _, node := range block.Nodes {
 			c.node(node, state)
 		}
@@ -140,7 +141,7 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		state[obj] = true
 		for _, arg := range call.Args {
 			if fn, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
-				c.body(fn.Body, clone(state))
+				c.body(fn.Body, maps.Clone(state))
 			}
 		}
 		return
@@ -169,7 +170,7 @@ func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Obje
 		if !ok {
 			continue
 		}
-		childState := clone(state)
+		childState := maps.Clone(state)
 		childState[parent] = true
 		previous := c.awaitParents[parent]
 		c.awaitParents[parent] = true
@@ -223,12 +224,4 @@ func checkSuiteScope(pass *analysis.Pass) {
 			}
 		}
 	}
-}
-
-func clone(state map[types.Object]bool) map[types.Object]bool {
-	result := make(map[types.Object]bool)
-	for obj := range state {
-		result[obj] = true
-	}
-	return result
 }
