@@ -757,6 +757,65 @@ func TestWorkflowSessionUpdateUnbindsFromDeadWorker(t *testing.T) {
 }
 
 /*
+TestWorkflowSessionWorkflowTaskFailureStaysOnWorker tests that a live multi-session worker keeps its workflow after a
+failed or timed-out workflow task:
+ 1. Worker A binds the session and polls its sticky queue, so it is alive, and a signal schedules the next workflow task
+    on A's sticky queue.
+ 2. A fails that workflow task, or starts it and never responds so it times out.
+ 3. The retry is delivered on A's sticky queue, never on the normal queue, and A completes it.
+*/
+func TestWorkflowSessionWorkflowTaskFailureStaysOnWorker(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		// timeout is true when A starts the workflow task and never responds, so it times out.
+		timeout bool
+	}{
+		{name: "failure"},
+		{name: "timeout", timeout: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newSessionMoveEnv(t, 2*time.Second)
+			e.bindToAWith(time.Minute)
+			e.registerStickyPoller("A")
+
+			e.signal()
+			err := e.pollWorkflowTask("A", e.stickyQueue("A"), 10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				if tc.timeout {
+					await.RequireTrue(t, func() bool {
+						for _, event := range e.env.RequireHistoryWithT(t, e.tv.WorkflowExecution()) {
+							if event.GetWorkflowTaskTimedOutEventAttributes().GetTimeoutType() == enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
+								return true
+							}
+						}
+						return false
+					}, 10*time.Second, 100*time.Millisecond)
+				}
+				return nil, context.Canceled
+			})
+			if tc.timeout {
+				require.Error(t, err, "A's late failure is rejected because the task already timed out")
+			} else {
+				require.NoError(t, err, "A reports the workflow task as failed")
+			}
+
+			err = e.pollWorkflowTask("B", e.tv.TaskQueue(), stickyPollTimeout, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				require.FailNow(t, "the retry of a live session worker's workflow task must stay on that worker")
+				return nil, nil
+			})
+			require.Error(t, err)
+			err = e.pollWorkflowTask("A", e.stickyQueue("A"), 10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				require.Greater(t, task.GetAttempt(), int32(1), "expected the retry of the failed workflow task")
+				return &workflowservice.RespondWorkflowTaskCompletedRequest{StickyAttributes: e.stickyAttributes("A", time.Second)}, nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, e.stickyQueue("A").GetName(), persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue())
+		})
+	}
+}
+
+/*
 TestWorkflowSessionKeepsWorkerAfterFailedUpdateTask tests a failed speculative workflow task on a live worker:
  1. Worker A binds the session and polls its sticky queue, so it is alive.
  2. An update creates a speculative workflow task on A's sticky queue, and A fails it.
@@ -874,6 +933,22 @@ func TestWorkflowSessionActivityStaysOnLiveWorker(t *testing.T) {
 	require.Equal(t, "session-activity", e.completeActivityAs("A", e.stickyQueue("A")).GetActivityId())
 
 	e.completeOn("A", e.stickyQueue("A"), 10*time.Second)
+}
+
+/*
+TestWorkflowSessionChildStartsUnbound tests that a child workflow does not inherit its parent's multi-session binding:
+ 1. Worker A binds the parent and starts a child workflow on the same task queue.
+ 2. The child's first workflow task goes to the normal queue, where a worker without session options completes it, and
+    the child is not bound to any worker.
+*/
+func TestWorkflowSessionChildStartsUnbound(t *testing.T) {
+	t.Parallel()
+	e := newSessionMoveEnv(t, 10*time.Second)
+	childID := e.tv.WorkflowID() + "-child"
+	e.registerStickyPoller("A")
+	e.bindToAWith(time.Second, startChildCommand(e.tv, childID))
+
+	requireChildStartsUnbound(t, e.env, e.poller, e.tv, childID)
 }
 
 /*
@@ -1343,4 +1418,32 @@ func TestWorkflowSessionRefusesWorkflowWithVersioningOverride(t *testing.T) {
 			e.completeOn("", e.tv.TaskQueue(), 10*time.Second)
 		})
 	}
+}
+
+// startChildCommand starts a child workflow of tv's type on tv's normal task queue.
+func startChildCommand(tv *testvars.TestVars, childID string) *commandpb.Command {
+	return &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_START_CHILD_WORKFLOW_EXECUTION,
+		Attributes: &commandpb.Command_StartChildWorkflowExecutionCommandAttributes{StartChildWorkflowExecutionCommandAttributes: &commandpb.StartChildWorkflowExecutionCommandAttributes{
+			WorkflowId: childID, WorkflowType: tv.WorkflowType(), TaskQueue: tv.TaskQueue(),
+			WorkflowRunTimeout: durationpb.New(time.Minute), WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+		}},
+	}
+}
+
+// requireChildStartsUnbound requires that the child's first workflow task reaches a worker without session options on
+// the normal queue, and that the child is not bound to any worker. A parent's task polled on the way is completed.
+func requireChildStartsUnbound(t *testing.T, env *testcore.TestEnv, poller *taskpoller.TaskPoller, tv *testvars.TestVars, childID string) {
+	child := &commonpb.WorkflowExecution{WorkflowId: childID}
+	for child.GetRunId() == "" {
+		_, err := poller.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: tv.TaskQueue()}).HandleTask(tv,
+			func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+				if task.GetWorkflowExecution().GetWorkflowId() == childID {
+					child.RunId = task.GetWorkflowExecution().GetRunId()
+				}
+				return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+			}, taskpoller.WithTimeout(30*time.Second))
+		require.NoError(t, err)
+	}
+	require.Nil(t, persistedBinding(t, env, child), "a child workflow does not inherit its parent's binding")
 }

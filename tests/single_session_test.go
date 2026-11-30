@@ -1185,6 +1185,23 @@ func TestSingleSessionUpdateTaskStaysOnWorker(t *testing.T) {
 }
 
 /*
+TestSingleSessionChildStartsUnbound tests that a child workflow does not inherit its parent's single-session binding:
+ 1. Single-session worker S acquires the parent and starts a child workflow on the same task queue.
+ 2. The child's first workflow task goes to the normal queue, where a worker without session options completes it, and
+    the child is not bound to any worker.
+*/
+func TestSingleSessionChildStartsUnbound(t *testing.T) {
+	t.Parallel()
+	var childID string
+	e := newSingleSessionEnv(t, 10*time.Second, func(tv *testvars.TestVars) []*commandpb.Command {
+		childID = tv.WorkflowID() + "-child"
+		return []*commandpb.Command{startChildCommand(tv, childID)}
+	})
+
+	requireChildStartsUnbound(t, e.env, e.poller, e.tv, childID)
+}
+
+/*
 TestSingleSessionActivityRetryStaysOnWorker tests that a session activity's retry stays with the single-session worker:
  1. Single-session worker S acquires the workflow and schedules a session activity, which is delivered on S's sticky
     activity queue.
