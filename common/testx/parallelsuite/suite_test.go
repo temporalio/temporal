@@ -269,6 +269,7 @@ func TestRunShardingProcess(t *testing.T) {
 	if os.Getenv("TESTX_SHARD_PROCESS") == "" {
 		return
 	}
+
 	ran := make(chan string, 4)
 	t.Cleanup(func() {
 		close(ran)
@@ -279,10 +280,12 @@ func TestRunShardingProcess(t *testing.T) {
 		slices.Sort(got)
 		require.Equal(t, strings.Fields(os.Getenv("TESTX_SHARD_WANT")), got)
 	})
+
 	t.Run("suite", func(t *testing.T) {
 		if os.Getenv("TESTX_SHARD_DUPLICATE_NAME") == "true" {
 			t.Run("TestB", func(*testing.T) {})
 		}
+
 		if os.Getenv("TESTX_SHARD_LEGACY") == "true" {
 			RunLegacySequential(t, &shardingSuite{}, ran) //nolint:staticcheck // SA1019: sharding must also work in the legacy runner.
 		} else {
@@ -293,6 +296,7 @@ func TestRunShardingProcess(t *testing.T) {
 
 func TestRunSharding(t *testing.T) {
 	t.Parallel()
+
 	for _, tc := range []struct {
 		name            string
 		total           string
@@ -315,17 +319,27 @@ func TestRunSharding(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			executable, err := os.Executable()
-			require.NoError(t, err)
-			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
+
+			// The shard configuration comes from a manifest, as it does in CI.
 			manifestPackage := cmp.Or(tc.manifestPackage, "go.temporal.io/testx/parallelsuite")
 			configFile := filepath.Join(t.TempDir(), "test-shard.yml")
 			config := fmt.Sprintf("lanes: {a: {shards: 4, salt: -test-salt, packages: [%s]}}", manifestPackage)
 			require.NoError(t, os.WriteFile(configFile, []byte(config), 0600))
+
+			// Run the suite in a child process so each case sees its own environment.
+			executable, err := os.Executable()
+			require.NoError(t, err)
+			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
 			cmd.Env = append(os.Environ(),
-				"TESTX_SHARD_PROCESS=1", "TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index,
-				"TESTX_SHARD_DUPLICATE_NAME="+strconv.FormatBool(tc.duplicateName), "TESTX_SHARD_WANT="+tc.want, "TESTX_SHARD_LEGACY="+strconv.FormatBool(tc.legacy),
-				testshard.ConfigFileEnv+"="+configFile)
+				"TESTX_SHARD_PROCESS=1",
+				"TESTX_SHARD_DUPLICATE_NAME="+strconv.FormatBool(tc.duplicateName),
+				"TESTX_SHARD_LEGACY="+strconv.FormatBool(tc.legacy),
+				"TESTX_SHARD_WANT="+tc.want,
+				"TESTSHARD_COUNT="+tc.total,
+				"TESTSHARD_INDEX="+tc.index,
+				testshard.ConfigFileEnv+"="+configFile,
+			)
+
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, "%s", output)
 		})
