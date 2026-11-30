@@ -23,7 +23,9 @@ func (s *pluginSuite) TestFixtures() {
 		settings any
 		packages []string
 	}{
-		{name: "defaults", packages: []string{"policy/required", "policy/adapted"}},
+		{
+			name:     "defaults",
+			packages: []string{"policy/required", "policy/adapted"}},
 		{
 			name:     "adoption exclusions preserve other checks",
 			settings: map[string]any{"allow-non-parallelsuite-tests": []string{"policy/allowed/..."}},
