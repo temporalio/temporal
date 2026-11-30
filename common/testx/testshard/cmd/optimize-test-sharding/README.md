@@ -27,7 +27,9 @@ The flags are defined in [`main.go`](main.go); run the command with `-h` to list
 
 Workflows can run the optimizer with the composite action in
 [`.github/actions/optimize-test-sharding`](../../../.github/actions/optimize-test-sharding/action.yml)
-after checking out the repository. It installs Go, runs the optimizer on the
+after checking out the repository. 
+
+It installs Go, runs the optimizer on the
 checkout, and can open a pull request with the result. Pass a `GH_TOKEN` with
 Actions read access.
 
