@@ -1,12 +1,6 @@
 package github
 
-import (
-	"testing"
-
-	"github.com/stretchr/testify/require"
-)
-
-func TestRunShortSHA(t *testing.T) {
+func (s *githubSuite) TestRunShortSHA() {
 	tests := []struct {
 		name     string
 		sha      string
@@ -30,9 +24,9 @@ func TestRunShortSHA(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		s.Run(tt.name, func(s *githubSuite) {
 			run := Run{HeadSHA: tt.sha}
-			require.Equal(t, tt.expected, run.ShortSHA())
+			s.Equal(tt.expected, run.ShortSHA())
 		})
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// These tests replace the package-level API client and set GH_TOKEN, so they cannot run in a parallel suite.
 func TestGetJSONRetriesAfterRateLimit(t *testing.T) {
 	attempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {

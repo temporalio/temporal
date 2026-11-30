@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.temporal.io/server/tools/common/junit"
+	"go.temporal.io/testx/junit"
 )
 
 const (
