@@ -12,51 +12,63 @@ import (
 // RequireTrue is a thin bool-predicate adapter over the same polling runner
 // covered by require_ctx_test.go, so these tests focus on adapter behavior.
 
-func (s *awaitSuite) TestRequireTrue_ImmediateSuccess() {
+func TestRequireTrue_ImmediateSuccess(t *testing.T) {
+	t.Parallel()
+
 	attempts := 0
 
-	await.RequireTrue(s.T(), func() bool {
+	await.RequireTrue(t, func() bool {
 		attempts++
 		return true
 	}, time.Second, 100*time.Millisecond)
 
-	s.Equal(1, attempts, "condition should be called exactly once")
+	require.Equal(t, 1, attempts, "condition should be called exactly once")
 }
 
-func (s *awaitSuite) TestRequireTrue_RetriesFalseUntilTrue() {
+func TestRequireTrue_RetriesFalseUntilTrue(t *testing.T) {
+	t.Parallel()
+
 	var attempts atomic.Int32
 
-	await.RequireTrue(s.T(), func() bool {
+	await.RequireTrue(t, func() bool {
 		return attempts.Add(1) >= 3
 	}, time.Second, 100*time.Millisecond)
 
-	s.Equal(int32(3), attempts.Load())
+	require.Equal(t, int32(3), attempts.Load())
 }
 
-func (s *awaitSuite) TestRequireTrue_FailureScenarios() {
-	s.Run("reports timeout", func(s *awaitSuite) {
+func TestRequireTrue_FailureScenarios(t *testing.T) {
+	t.Parallel()
+
+	t.Run("reports timeout", func(t *testing.T) {
+		t.Parallel()
+
 		tb := newRecordingTB()
 		tb.run(func() {
 			await.RequireTrue(tb, func() bool {
 				return false
 			}, time.Second, 100*time.Millisecond)
 		})
-		s.True(tb.Failed())
-		s.Contains(tb.fatals(), "not satisfied after")
+		require.True(t, tb.Failed())
+		require.Contains(t, tb.fatals(), "not satisfied after")
 	})
 
-	s.Run("RequireTruef includes message on timeout", func(s *awaitSuite) {
+	t.Run("RequireTruef includes message on timeout", func(t *testing.T) {
+		t.Parallel()
+
 		tb := newRecordingTB()
 		tb.run(func() {
 			await.RequireTruef(tb, func() bool {
 				return false
 			}, time.Second, 100*time.Millisecond, "workflow %s not ready", "wf-123")
 		})
-		s.True(tb.Failed())
-		s.Contains(tb.fatals(), "workflow wf-123 not ready")
+		require.True(t, tb.Failed())
+		require.Contains(t, tb.fatals(), "workflow wf-123 not ready")
 	})
 
-	s.Run("reports real TB misuse", func(s *awaitSuite) {
+	t.Run("reports real TB misuse", func(t *testing.T) {
+		t.Parallel()
+
 		for _, tc := range []struct {
 			name   string
 			misuse func(*recordingTB)
@@ -64,7 +76,9 @@ func (s *awaitSuite) TestRequireTrue_FailureScenarios() {
 			{"Fatal stops real TB", func(tb *recordingTB) { tb.Fatal("wrong t used") }},
 			{"Errorf marks real TB failed", func(tb *recordingTB) { tb.Errorf("assert-style misuse") }},
 		} {
-			s.Run(tc.name, func(s *awaitSuite) {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+
 				tb := newRecordingTB()
 				tb.run(func() {
 					await.RequireTrue(tb, func() bool {
@@ -72,13 +86,15 @@ func (s *awaitSuite) TestRequireTrue_FailureScenarios() {
 						return true
 					}, time.Second, 100*time.Millisecond)
 				})
-				s.True(tb.Failed())
-				s.Contains(tb.fatals(), "do not use test assertions")
+				require.True(t, tb.Failed())
+				require.Contains(t, tb.fatals(), "do not use test assertions")
 			})
 		}
 	})
 
-	s.Run("does not poll after prior failure", func(s *awaitSuite) {
+	t.Run("does not poll after prior failure", func(t *testing.T) {
+		t.Parallel()
+
 		conditionCalled := false
 
 		tb := newRecordingTB()
@@ -89,9 +105,9 @@ func (s *awaitSuite) TestRequireTrue_FailureScenarios() {
 				return true
 			}, time.Second, 100*time.Millisecond)
 		})
-		s.True(tb.Failed())
-		s.Empty(tb.fatals())
-		s.False(conditionCalled, "condition should not run when test already failed")
+		require.True(t, tb.Failed())
+		require.Empty(t, tb.fatals())
+		require.False(t, conditionCalled, "condition should not run when test already failed")
 	})
 }
 

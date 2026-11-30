@@ -5,16 +5,8 @@ package testhooks
 import (
 	"testing"
 
-	"go.temporal.io/testx/parallelsuite"
+	"github.com/stretchr/testify/require"
 )
-
-type hooksSuite struct {
-	parallelsuite.Suite[*hooksSuite]
-}
-
-func TestHooksSuite(t *testing.T) {
-	parallelsuite.Run(t, &hooksSuite{})
-}
 
 type scopeID string
 
@@ -25,158 +17,160 @@ var (
 	globalKey = NewGlobalKey[int]()
 )
 
-func (s *hooksSuite) TestGet() {
+func TestGet(t *testing.T) {
 	th := NewTestHooks()
 
-	s.RunSequential("returns false for unset key", func(s *hooksSuite) {
+	t.Run("returns false for unset key", func(t *testing.T) {
 		_, ok := Get(th, boolKey, scopeID("scope1"))
-		s.False(ok)
+		require.False(t, ok)
 	})
 
-	s.RunSequential("returns set value", func(s *hooksSuite) {
+	t.Run("returns set value", func(t *testing.T) {
 		cleanup := Set(th, intKey, 42, scopeID("scope1"))
 		defer cleanup()
 
 		v, ok := Get(th, intKey, scopeID("scope1"))
-		s.True(ok)
-		s.Equal(42, v)
+		require.True(t, ok)
+		require.Equal(t, 42, v)
 	})
 
-	s.RunSequential("returns a set nil interface value", func(s *hooksSuite) {
+	t.Run("returns a set nil interface value", func(t *testing.T) {
 		key := NewKey[error, scopeID]()
 		scope := scopeID("scope1")
-		s.T().Cleanup(Set(th, key, nil, scope))
+		t.Cleanup(Set(th, key, nil, scope))
 
 		value, ok := Get(th, key, scope)
-		s.True(ok)
-		s.NoError(value)
+		require.True(t, ok)
+		require.NoError(t, value)
 	})
 
-	s.RunSequential("cleanup removes value", func(s *hooksSuite) {
+	t.Run("cleanup removes value", func(t *testing.T) {
 		cleanup := Set(th, intKey, 42, scopeID("scope1"))
 		cleanup()
 
 		_, ok := Get(th, intKey, scopeID("scope1"))
-		s.False(ok)
+		require.False(t, ok)
 	})
 }
 
-func (s *hooksSuite) TestCall() {
+func TestCall(t *testing.T) {
 	th := NewTestHooks()
 
-	s.RunSequential("does nothing for unset key", func(s *hooksSuite) {
+	t.Run("does nothing for unset key", func(t *testing.T) {
 		Call(th, funcKey, scopeID("scope1")) // should not panic
 	})
 
-	s.RunSequential("calls set function", func(s *hooksSuite) {
+	t.Run("calls set function", func(t *testing.T) {
 		called := false
 		cleanup := Set(th, funcKey, func() { called = true }, scopeID("scope1"))
 		defer cleanup()
 
 		Call(th, funcKey, scopeID("scope1"))
-		s.True(called)
+		require.True(t, called)
 	})
 }
 
-func (s *hooksSuite) TestSet() {
+func TestSet(t *testing.T) {
 	th := NewTestHooks()
 
-	s.RunSequential("values are isolated by scope", func(s *hooksSuite) {
+	t.Run("values are isolated by scope", func(t *testing.T) {
 		cleanup1 := Set(th, boolKey, true, scopeID("scope1"))
 		defer cleanup1()
 
 		cleanup2 := Set(th, boolKey, false, scopeID("scope2"))
 
 		v, ok := Get(th, boolKey, scopeID("scope1"))
-		s.True(ok)
-		s.True(v)
+		require.True(t, ok)
+		require.True(t, v)
 
 		v, ok = Get(th, boolKey, scopeID("scope2"))
-		s.True(ok)
-		s.False(v)
+		require.True(t, ok)
+		require.False(t, v)
 
 		_, ok = Get(th, boolKey, scopeID("other"))
-		s.False(ok)
+		require.False(t, ok)
 
 		// Cleanup only affects the selected scope.
 		cleanup2()
 		_, ok = Get(th, boolKey, scopeID("scope2"))
-		s.False(ok)
+		require.False(t, ok)
 
 		v, ok = Get(th, boolKey, scopeID("scope1"))
-		s.True(ok)
-		s.True(v)
+		require.True(t, ok)
+		require.True(t, v)
 	})
 
-	s.RunSequential("global-scoped keys", func(s *hooksSuite) {
+	t.Run("global-scoped keys", func(t *testing.T) {
 		cleanup := Set(th, globalKey, 42, GlobalScope)
 		defer cleanup()
 
 		v, ok := Get(th, globalKey, GlobalScope)
-		s.True(ok)
-		s.Equal(42, v)
+		require.True(t, ok)
+		require.Equal(t, 42, v)
 	})
 
-	s.RunSequential("overwrites previous value for same scope", func(s *hooksSuite) {
+	t.Run("overwrites previous value for same scope", func(t *testing.T) {
 		cleanup1 := Set(th, intKey, 1, scopeID("scope1"))
 		cleanup2 := Set(th, intKey, 2, scopeID("scope1"))
 
 		v, ok := Get(th, intKey, scopeID("scope1"))
-		s.True(ok)
-		s.Equal(2, v)
+		require.True(t, ok)
+		require.Equal(t, 2, v)
 
 		cleanup2()
 		_, ok = Get(th, intKey, scopeID("scope1"))
-		s.False(ok)
+		require.False(t, ok)
 
 		cleanup1() // should not panic
 	})
 
-	s.RunSequential("old cleanup leaves the replacement registered", func(s *hooksSuite) {
+	t.Run("old cleanup leaves the replacement registered", func(t *testing.T) {
 		key := NewKey[struct{}, scopeID]()
 		scope := scopeID("scope1")
 		first := Set(th, key, struct{}{}, scope)
 		second := Set(th, key, struct{}{}, scope)
-		s.T().Cleanup(second)
+		t.Cleanup(second)
 
 		first()
 		_, ok := Get(th, key, scope)
-		s.True(ok)
+		require.True(t, ok)
 
 		second()
 		_, ok = Get(th, key, scope)
-		s.False(ok)
+		require.False(t, ok)
 	})
 }
 
-func (s *hooksSuite) TestHookScopes() {
+func TestHookScopes(t *testing.T) {
+	t.Parallel()
+
 	hooks := NewTestHooks()
 
-	s.Run("value scope", func(s *hooksSuite) {
+	t.Run("value scope", func(t *testing.T) {
 		key := NewKey[int, scopeID]()
 		hook := NewHook(key, 42)
 		scope := scopeID("scope")
-		s.Equal(ScopeValue, hook.Scope())
-		s.Panics(func() { hook.Apply(hooks, string(scope)) })
+		require.Equal(t, ScopeValue, hook.Scope())
+		require.Panics(t, func() { hook.Apply(hooks, string(scope)) })
 
 		cleanup := hook.Apply(hooks, scope)
 		value, ok := Get(hooks, key, scope)
-		s.True(ok)
-		s.Equal(42, value)
+		require.True(t, ok)
+		require.Equal(t, 42, value)
 
 		cleanup()
 		_, ok = Get(hooks, key, scope)
-		s.False(ok)
+		require.False(t, ok)
 	})
 
-	s.Run("global scope", func(s *hooksSuite) {
+	t.Run("global scope", func(t *testing.T) {
 		key := NewGlobalKey[int]()
 		hook := NewHook(key, 42)
-		s.Equal(ScopeGlobal, hook.Scope())
-		s.T().Cleanup(hook.Apply(hooks, GlobalScope))
+		require.Equal(t, ScopeGlobal, hook.Scope())
+		t.Cleanup(hook.Apply(hooks, GlobalScope))
 
 		value, ok := Get(hooks, key, GlobalScope)
-		s.True(ok)
-		s.Equal(42, value)
+		require.True(t, ok)
+		require.Equal(t, 42, value)
 	})
 }

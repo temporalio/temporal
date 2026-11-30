@@ -5,29 +5,25 @@ package testhooks
 import (
 	"testing"
 
-	"go.temporal.io/testx/parallelsuite"
+	"github.com/stretchr/testify/require"
 )
 
-type hooksSuite struct {
-	parallelsuite.Suite[*hooksSuite]
-}
+func TestHooksDisabled(t *testing.T) {
+	t.Parallel()
 
-func TestHooksSuite(t *testing.T) {
-	parallelsuite.Run(t, &hooksSuite{})
-}
-
-func (s *hooksSuite) TestHooksDisabled() {
 	hooks := NewTestHooks()
 	key := NewKey[int, string]()
 	value, ok := Get(hooks, key, "scope")
-	s.Zero(value)
-	s.False(ok)
-	s.Panics(func() { Set(hooks, key, 42, "scope") })
+	require.Zero(t, value)
+	require.False(t, ok)
+	require.Panics(t, func() { Set(hooks, key, 42, "scope") })
 }
 
-func (s *hooksSuite) TestHookDisabled() {
+func TestHookDisabled(t *testing.T) {
+	t.Parallel()
+
 	var hook Hook
-	s.Panics(func() { NewHook(NewGlobalKey[int](), 42) })
-	s.Panics(func() { hook.Scope() })
-	s.Panics(func() { hook.Apply(NewTestHooks(), GlobalScope) })
+	require.Panics(t, func() { NewHook(NewGlobalKey[int](), 42) })
+	require.Panics(t, func() { hook.Scope() })
+	require.Panics(t, func() { hook.Apply(NewTestHooks(), GlobalScope) })
 }

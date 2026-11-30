@@ -4,26 +4,35 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/testcontext"
 )
 
-func (s *awaitSuite) TestRcv() {
-	s.Run("receives value", func(s *awaitSuite) {
+func TestRcv(t *testing.T) {
+	t.Parallel()
+
+	t.Run("receives value", func(t *testing.T) {
+		t.Parallel()
+
 		ch := make(chan string, 1)
 		ch <- "value"
 
-		s.Equal("value", await.Rcv(s.T(), ch))
+		require.Equal(t, "value", await.Rcv(t, ch))
 	})
 
-	s.Run("returns zero value when channel closes", func(s *awaitSuite) {
+	t.Run("returns zero value when channel closes", func(t *testing.T) {
+		t.Parallel()
+
 		ch := make(chan string)
 		close(ch)
 
-		s.Empty(await.Rcv(s.T(), ch))
+		require.Empty(t, await.Rcv(t, ch))
 	})
 
-	s.Run("fails when context ends", func(s *awaitSuite) {
+	t.Run("fails when context ends", func(t *testing.T) {
+		t.Parallel()
+
 		ch := make(chan string)
 		tb := newRecordingTB()
 
@@ -32,19 +41,25 @@ func (s *awaitSuite) TestRcv() {
 			await.Rcv(tb, ch)
 		})
 
-		s.Contains(tb.fatals(), "context canceled")
+		require.Contains(t, tb.fatals(), "context canceled")
 	})
 }
 
-func (s *awaitSuite) TestSnd() {
-	s.Run("sends value", func(s *awaitSuite) {
-		ch := make(chan string, 1)
-		await.Snd(s.T(), ch, "value")
+func TestSnd(t *testing.T) {
+	t.Parallel()
 
-		s.Equal("value", <-ch)
+	t.Run("sends value", func(t *testing.T) {
+		t.Parallel()
+
+		ch := make(chan string, 1)
+		await.Snd(t, ch, "value")
+
+		require.Equal(t, "value", <-ch)
 	})
 
-	s.Run("fails instead of panicking when channel closes", func(s *awaitSuite) {
+	t.Run("fails instead of panicking when channel closes", func(t *testing.T) {
+		t.Parallel()
+
 		ch := make(chan string)
 		close(ch)
 		tb := newRecordingTB()
@@ -53,10 +68,12 @@ func (s *awaitSuite) TestSnd() {
 			await.Snd(tb, ch, "value")
 		})
 
-		s.Contains(tb.fatals(), "channel closed before sending a value")
+		require.Contains(t, tb.fatals(), "channel closed before sending a value")
 	})
 
-	s.Run("fails when context ends", func(s *awaitSuite) {
+	t.Run("fails when context ends", func(t *testing.T) {
+		t.Parallel()
+
 		ch := make(chan string)
 		tb := newRecordingTB()
 
@@ -65,7 +82,7 @@ func (s *awaitSuite) TestSnd() {
 			await.Snd(tb, ch, "value")
 		})
 
-		s.Contains(tb.fatals(), "context canceled")
+		require.Contains(t, tb.fatals(), "context canceled")
 	})
 }
 
