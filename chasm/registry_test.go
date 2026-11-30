@@ -2,6 +2,7 @@ package chasm_test
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -36,11 +37,19 @@ type (
 		Visibility chasm.Field[*chasm.Visibility]
 	}
 
+	testIterComponent struct {
+		chasm.UnimplementedComponent
+	}
+
 	testComponentWithReservedFieldName struct {
 		chasm.UnimplementedComponent
 		RequestIDs chasm.Field[*chasm.MockComponent] `name:"__chasm_requestIDs"`
 	}
 )
+
+func (t *testIterComponent) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	return chasm.LifecycleStateRunning
+}
 
 func (t *testComponentWithVisibility) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
@@ -167,6 +176,58 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithRetention() {
 	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
 	_, ok = normalRC.Retention(testNamespace)
 	s.Require().False(ok)
+}
+
+func (s *RegistryTestSuite) TestRegistry_ComponentsAndTasksIterateAll() {
+	r := chasm.NewRegistry(s.logger)
+	ctrl := gomock.NewController(s.T())
+	lib := chasm.NewMockLibrary(ctrl)
+	lib.EXPECT().Name().Return("TestLibrary").AnyTimes()
+	lib.EXPECT().Components().Return([]*chasm.RegistrableComponent{
+		chasm.NewRegistrableComponent[*chasm.MockComponent]("Component1"),
+		chasm.NewRegistrableComponent[*testIterComponent]("Component2"),
+	})
+	lib.EXPECT().Tasks().Return([]*chasm.RegistrableTask{
+		chasm.NewRegistrableSideEffectTask(
+			"Task1",
+			chasm.NewMockSideEffectTaskHandler[*chasm.MockComponent, testTask1](ctrl),
+		),
+		chasm.NewRegistrablePureTask(
+			"Task2",
+			chasm.NewMockPureTaskHandler[testTaskComponentInterface, testTask2](ctrl),
+		),
+	})
+	lib.EXPECT().NexusServices().Return(nil)
+	lib.EXPECT().NexusServiceProcessors().Return(nil)
+	s.Require().NoError(r.Register(lib))
+
+	var componentIDs []uint32
+	componentFqns := map[uint32]string{}
+	for id, rc := range r.Components() {
+		s.Equal(id, rc.ID())
+		componentIDs = append(componentIDs, id)
+		componentFqns[id] = rc.FullyQualifiedName()
+	}
+	mockID, ok := r.ComponentIDFor(chasm.NewMockComponent(ctrl))
+	s.Require().True(ok)
+	iterID, ok := r.ComponentIDFor(&testIterComponent{})
+	s.Require().True(ok)
+	s.ElementsMatch([]uint32{mockID, iterID}, componentIDs)
+	s.True(slices.IsSorted(componentIDs))
+	s.Equal("TestLibrary.Component1", componentFqns[mockID])
+	s.Equal("TestLibrary.Component2", componentFqns[iterID])
+
+	var taskIDs []uint32
+	for id, rt := range r.Tasks() {
+		s.NotNil(rt)
+		taskIDs = append(taskIDs, id)
+	}
+	task1ID, ok := r.TaskIDFor(testTask1{})
+	s.Require().True(ok)
+	task2ID, ok := r.TaskIDFor(testTask2{})
+	s.Require().True(ok)
+	s.ElementsMatch([]uint32{task1ID, task2ID}, taskIDs)
+	s.True(slices.IsSorted(taskIDs))
 }
 
 func (s *RegistryTestSuite) TestRegistry_RegisterTasks_Success() {
