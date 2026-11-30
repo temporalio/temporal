@@ -205,12 +205,6 @@ func Run[T TestingSuite](t *testing.T, s T, args ...any) {
 	run(t, s, shardForTest(t), true, args...)
 }
 
-// RunInShard runs the suite methods selected by shard using their full test names.
-// Nested subtests stay with their method. See [testshard.FromEnv] for configuration.
-func RunInShard[T TestingSuite](t *testing.T, shard testshard.Shard, s T, args ...any) {
-	run(t, s, shard, true, args...)
-}
-
 // RunLegacySequential behaves like [Run] but does not mark test methods as parallel.
 //
 // Deprecated: use [Run] for new tests. This only exists for backwards-compatibility
@@ -218,13 +212,6 @@ func RunInShard[T TestingSuite](t *testing.T, shard testshard.Shard, s T, args .
 func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 	t.Helper()
 	run(t, s, shardForTest(t), false, args...)
-}
-
-// RunLegacySequentialInShard runs selected suite methods sequentially.
-//
-// Deprecated: use [RunInShard] for new tests.
-func RunLegacySequentialInShard[T TestingSuite](t *testing.T, shard testshard.Shard, s T, args ...any) {
-	run(t, s, shard, false, args...)
 }
 
 func run[T TestingSuite](t *testing.T, s T, shard testshard.Shard, methodsParallel bool, args ...any) {

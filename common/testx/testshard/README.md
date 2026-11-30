@@ -21,13 +21,7 @@ nested subtests stay on the same shard.
 Use `WithTotalShardsEnv("CI_TOTAL_SHARDS")` and
 `WithShardIndexEnv("CI_SHARD_INDEX")` to read different variables.
 
-To shard a parallel suite, pass a configured shard to `RunInShard`:
-
-```go
-shard, err := testshard.FromEnv("my-suite")
-require.NoError(t, err)
-parallelsuite.RunInShard(t, shard, &MySuite{})
-```
+`parallelsuite.Run` shards suites automatically; see the lane configuration below.
 
 ## Lane configuration
 
