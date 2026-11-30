@@ -5372,7 +5372,7 @@ completed workflow task:
  2. An unbound workflow: the worker gets full history, since a worker coming from the normal queue has nothing cached,
     and the persisted state binds the workflow to it, with no sticky schedule-to-start timeout.
  3. A workflow bound to the polling worker, polled on its sticky queue: the worker gets only the events after its last
-    completed workflow task, and the binding is unchanged.
+    completed workflow task, and the binding is unchanged, also when an older client leaves the poll's kind unset.
  4. A workflow bound to X: the start is rejected as obsolete and nothing is persisted, since X takes the original.
 */
 func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
@@ -5381,11 +5381,13 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 		name         string
 		boundTo      string
 		pollSticky   bool
+		unsetKind    bool
 		wantPartial  bool
 		wantRejected bool
 	}{
 		{name: "first bind from the normal queue"},
 		{name: "bound worker on its sticky queue", boundTo: workerQueue, pollSticky: true, wantPartial: true},
+		{name: "older client polling its sticky queue without a kind", boundTo: workerQueue, pollSticky: true, unsetKind: true, wantPartial: true},
 		{name: "bound to another worker is rejected", boundTo: "worker-x-sticky", wantRejected: true},
 	} {
 		s.Run(tc.name, func() {
@@ -5427,6 +5429,9 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 			pollQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
 			if tc.pollSticky {
 				pollQueue = &taskqueuepb.TaskQueue{Name: workerQueue, Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: tl}
+				if tc.unsetKind {
+					pollQueue.Kind = enumspb.TASK_QUEUE_KIND_UNSPECIFIED
+				}
 			}
 
 			_, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), &historyservice.RecordWorkflowTaskStartedRequest{

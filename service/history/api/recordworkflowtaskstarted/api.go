@@ -55,7 +55,7 @@ func Invoke(
 
 	var workflowKey definition.WorkflowKey
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
-	var workerHasCachedHistory bool
+	var boundByThisStart bool
 
 	err = api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -128,10 +128,6 @@ func Invoke(
 			workflowKey = mutableState.GetWorkflowKey()
 			updateAction := &api.UpdateWorkflowAction{}
 			updateRegistry := workflowLease.GetContext().UpdateRegistry(ctx)
-			// A worker that polled the workflow's sticky queue has its history cached and gets only the new events; any
-			// other worker, including one binding the workflow from the normal queue, gets full history.
-			workerHasCachedHistory = req.PollRequest.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY &&
-				req.PollRequest.GetTaskQueue().GetName() == mutableState.CurrentTaskQueue().GetName()
 
 			if workflowTask.StartedEventID != common.EmptyEventID {
 				// If workflow task is started as part of the current request scope then return a positive response
@@ -331,6 +327,7 @@ func Invoke(
 				// A new binding is not tracked by IsDirty, so it is checked explicitly.
 				updateAction.Noop = !newSingleSessionBinding && !bindingUpdated && !mutableState.IsDirty()
 			}
+			boundByThisStart = newSingleSessionBinding || bindingUpdated
 			return updateAction, nil
 		},
 		nil,
@@ -353,7 +350,7 @@ func Invoke(
 		eventNotifier,
 		persistenceVisibilityMgr,
 		resp,
-		workerHasCachedHistory,
+		boundByThisStart,
 	)
 	if err != nil {
 		return nil, err
@@ -371,12 +368,13 @@ func setHistoryForRecordWfTaskStartedResp(
 	eventNotifier events.Notifier,
 	persistenceVisibilityMgr manager.VisibilityManager,
 	response *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory,
-	workerHasCachedHistory bool,
+	boundByThisStart bool,
 ) (retError error) {
 
 	firstEventID := common.FirstEventID
 	nextEventID := response.GetNextEventId()
-	if workerHasCachedHistory {
+	// A worker that just bound the workflow polled the normal queue and has nothing cached.
+	if response.GetStickyExecutionEnabled() && !boundByThisStart {
 		// sticky tasks only need partial history
 		firstEventID = response.GetPreviousStartedEventId() + 1
 	}

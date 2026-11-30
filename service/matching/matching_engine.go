@@ -946,7 +946,6 @@ func (e *matchingEngineImpl) AddActivityTask(
 	})
 }
 
-// persistedTaskQueueInfo reads the partition's metadata from persistence without loading it, or nil if it has none.
 func (e *matchingEngineImpl) GrantEagerDispatch(
 	ctx context.Context,
 	request *matchingservice.GrantEagerDispatchRequest,
