@@ -2997,7 +2997,7 @@ func getSessionWorkerQueuesDrainer(
 	return func(nsID namespace.ID, hb *workerpb.WorkerHeartbeat) {
 		// A multi-session worker's queue is named after its instance key.
 		workerQueue := hb.GetWorkerInstanceKey()
-		if hb.GetSessionOptions().GetMultiSession() == nil || workerQueue == "" {
+		if hb.GetSessionOptions().GetMultiSession() == nil || workerQueue == "" || hb.GetSessionOptions().GetSingleSession() != nil {
 			return
 		}
 		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {

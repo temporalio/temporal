@@ -55,6 +55,7 @@ func Invoke(
 
 	var workflowKey definition.WorkflowKey
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
+	var workerHasCachedHistory bool
 
 	err = api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -127,6 +128,10 @@ func Invoke(
 			workflowKey = mutableState.GetWorkflowKey()
 			updateAction := &api.UpdateWorkflowAction{}
 			updateRegistry := workflowLease.GetContext().UpdateRegistry(ctx)
+			// A worker that polled the workflow's sticky queue has its history cached and gets only the new events; any
+			// other worker, including one binding the workflow from the normal queue, gets full history.
+			workerHasCachedHistory = req.PollRequest.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY &&
+				req.PollRequest.GetTaskQueue().GetName() == mutableState.CurrentTaskQueue().GetName()
 
 			if workflowTask.StartedEventID != common.EmptyEventID {
 				// If workflow task is started as part of the current request scope then return a positive response
@@ -248,14 +253,7 @@ func Invoke(
 				// workers on one task queue interact (reschedule, reject the acquisition, or keep unsupported).
 			}
 
-			if workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
-				// A speculative workflow task can remain in memory only if starting it did not
-				// produce changes that need to be persisted. Otherwise, closing the transaction
-				// converts it to a normal workflow task and persists all of the changes.
-				// Note: newSingleSessionBinding is set to true when a worker is bound to a single-session sticky task queue.
-				// When this bit is set, we have to persist it immediately, which is why we don't have updateAction.Noop set to true.
-				updateAction.Noop = !newSingleSessionBinding && !mutableState.IsDirty()
-			} else {
+			if workflowTask.Type != enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
 				// Start the deployment transition here only for a normal WFT. For a speculative WFT,
 				// even when dirty mutable state causes the start to be persisted, the transition can
 				// wait because once the speculative task completes it will be applied
@@ -302,6 +300,18 @@ func Invoke(
 				metrics.WorkerDeploymentBuildIDTag(pollerDeployment.GetBuildId(), breakdownMetricsByBuildID),
 			)
 
+			// Runs after the deployment transition, which clears stickiness, so the session follows this worker.
+			var bindingUpdated bool
+			if workerIsSingleSession == nil {
+				bindingUpdated, err = mutableState.UpdateNonExclusiveWorkerBinding(
+					req.PollRequest.GetSessionOptions(),
+					req.PollRequest.GetWorkerInstanceKey(),
+				)
+				if err != nil {
+					return nil, err
+				}
+			}
+
 			resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 				ctx,
 				mutableState,
@@ -314,23 +324,13 @@ func Invoke(
 				return nil, err
 			}
 
-			// Runs after the deployment transition, which clears stickiness, so the session follows this worker. It
-			// also runs after the response is built: a worker that polled the normal queue has nothing cached and
-			// must receive full history, even though the new binding's sticky queue now points at it.
-			if workerIsSingleSession == nil {
-				bindingUpdated, err := mutableState.UpdateNonExclusiveWorkerBinding(
-					req.PollRequest.GetSessionOptions(),
-					req.PollRequest.GetWorkerInstanceKey(),
-				)
-				if err != nil {
-					return nil, err
-				}
-				if bindingUpdated {
-					// A speculative task that binds or drops a session must be persisted.
-					updateAction.Noop = false
-				}
+			if workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
+				// A speculative workflow task can remain in memory only if starting it did not
+				// produce changes that need to be persisted. Otherwise, closing the transaction
+				// converts it to a normal workflow task and persists all of the changes.
+				// A new binding is not tracked by IsDirty, so it is checked explicitly.
+				updateAction.Noop = !newSingleSessionBinding && !bindingUpdated && !mutableState.IsDirty()
 			}
-
 			return updateAction, nil
 		},
 		nil,
@@ -353,6 +353,7 @@ func Invoke(
 		eventNotifier,
 		persistenceVisibilityMgr,
 		resp,
+		workerHasCachedHistory,
 	)
 	if err != nil {
 		return nil, err
@@ -370,11 +371,12 @@ func setHistoryForRecordWfTaskStartedResp(
 	eventNotifier events.Notifier,
 	persistenceVisibilityMgr manager.VisibilityManager,
 	response *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory,
+	workerHasCachedHistory bool,
 ) (retError error) {
 
 	firstEventID := common.FirstEventID
 	nextEventID := response.GetNextEventId()
-	if response.GetStickyExecutionEnabled() {
+	if workerHasCachedHistory {
 		// sticky tasks only need partial history
 		firstEventID = response.GetPreviousStartedEventId() + 1
 	}

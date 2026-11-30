@@ -5365,31 +5365,40 @@ func (m *createWorkflowExecutionRequestMatcher) String() string {
 }
 
 /*
-TestRecordWorkflowTaskStartedBindsMultiSessionWorker tests a workflow task start by a multi-session worker:
- 1. Start from the normal queue, either for a workflow with no binding or one bound to worker X.
- 2. An unbound workflow: the worker gets full history (sticky execution disabled), since a worker coming from the
-    normal queue has nothing cached, and the persisted state binds the workflow to it, with no sticky
-    schedule-to-start timeout.
- 3. A workflow bound to X: the start is rejected as obsolete and nothing is persisted, since X takes the original.
+TestRecordWorkflowTaskStartedBindsMultiSessionWorker tests a workflow task start by a multi-session worker, after one
+completed workflow task:
+ 1. Start from the normal queue for an unbound workflow, or for one bound to worker X; or start from the worker's own
+    sticky queue for a workflow bound to it.
+ 2. An unbound workflow: the worker gets full history, since a worker coming from the normal queue has nothing cached,
+    and the persisted state binds the workflow to it, with no sticky schedule-to-start timeout.
+ 3. A workflow bound to the polling worker, polled on its sticky queue: the worker gets only the events after its last
+    completed workflow task, and the binding is unchanged.
+ 4. A workflow bound to X: the start is rejected as obsolete and nothing is persisted, since X takes the original.
 */
 func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
+	const workerQueue = "worker-y-sticky"
 	for _, tc := range []struct {
-		name    string
-		boundTo string
+		name         string
+		boundTo      string
+		pollSticky   bool
+		wantPartial  bool
+		wantRejected bool
 	}{
-		{name: "first bind"},
-		{name: "bound to another worker is rejected", boundTo: "worker-x-sticky"},
+		{name: "first bind from the normal queue"},
+		{name: "bound worker on its sticky queue", boundTo: workerQueue, pollSticky: true, wantPartial: true},
+		{name: "bound to another worker is rejected", boundTo: "worker-x-sticky", wantRejected: true},
 	} {
 		s.Run(tc.name, func() {
-			s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(&persistence.ReadHistoryBranchResponse{
-				HistoryEvents: []*historypb.HistoryEvent{
-					{EventId: 1, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED},
-					{EventId: 2, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED},
-					{EventId: 3, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED},
-				},
-				NextPageToken: []byte{},
-				Size:          3,
-			}, nil).AnyTimes()
+			var readFrom int64
+			s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchResponse, error) {
+					readFrom = request.MinEventID
+					var events []*historypb.HistoryEvent
+					for id := request.MinEventID; id < request.MaxEventID; id++ {
+						events = append(events, &historypb.HistoryEvent{EventId: id, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED})
+					}
+					return &persistence.ReadHistoryBranchResponse{HistoryEvents: events, NextPageToken: []byte{}, Size: len(events)}, nil
+				}).AnyTimes()
 			s.mockShard.Resource.SearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).Return(searchattribute.TestNameTypeMap(), nil).AnyTimes()
 			s.mockShard.Resource.SearchAttributesMapperProvider.EXPECT().GetMapper(tests.Namespace).
 				Return(&searchattribute.TestMapper{Namespace: tests.Namespace.String()}, nil).AnyTimes()
@@ -5399,6 +5408,9 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.mockEventsCache, tests.LocalNamespaceEntry,
 				we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
 			addWorkflowExecutionStartedEvent(ms, we, "wType", tl, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, "identity")
+			first := addWorkflowTaskScheduledEvent(ms)
+			started := addWorkflowTaskStartedEvent(ms, first.ScheduledEventID, tl, "identity")
+			addWorkflowTaskCompletedEvent(&s.Suite, ms, first.ScheduledEventID, started.GetEventId(), "identity")
 			if tc.boundTo != "" {
 				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
 				ms.GetExecutionInfo().StickyTaskQueue = tc.boundTo
@@ -5412,32 +5424,40 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
 					persisted = request.UpdateWorkflowMutation.ExecutionInfo
 					return tests.UpdateWorkflowExecutionResponse, nil
 				})
+			pollQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+			if tc.pollSticky {
+				pollQueue = &taskqueuepb.TaskQueue{Name: workerQueue, Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: tl}
+			}
 
-			response, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), &historyservice.RecordWorkflowTaskStartedRequest{
+			_, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), &historyservice.RecordWorkflowTaskStartedRequest{
 				NamespaceId:       tests.NamespaceID.String(),
 				WorkflowExecution: we,
 				ScheduledEventId:  wt.ScheduledEventID,
 				RequestId:         "reqId",
 				PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
-					TaskQueue: &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+					TaskQueue: pollQueue,
 					Identity:  "worker-y",
 					SessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
 						MultiSession: &sessionpb.MultiSessionOptions{},
 					}},
-					WorkerInstanceKey: "worker-y-sticky",
+					WorkerInstanceKey: workerQueue,
 				},
 			})
 
-			if tc.boundTo != "" {
+			if tc.wantRejected {
 				var obsolete *serviceerrors.ObsoleteMatchingTask
 				s.Require().ErrorAs(err, &obsolete)
 				s.Nil(persisted)
 				return
 			}
 			s.Require().NoError(err)
-			s.False(response.GetStickyExecutionEnabled(), "a worker coming from the normal queue needs full history")
+			if tc.wantPartial {
+				s.Equal(started.GetEventId()+1, readFrom, "a worker on its sticky queue gets only the new events")
+			} else {
+				s.Equal(common.FirstEventID, readFrom, "a worker coming from the normal queue needs full history")
+			}
 			s.Require().NotNil(persisted)
-			s.Equal("worker-y-sticky", persisted.GetStickyTaskQueue())
+			s.Equal(workerQueue, persisted.GetStickyTaskQueue())
 			s.Require().NotNil(persisted.GetSessionState())
 			s.False(persisted.GetSessionState().GetExclusiveWorker())
 			s.Nil(persisted.GetStickyScheduleToStartTimeout())
