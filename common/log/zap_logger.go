@@ -322,6 +322,8 @@ func buildZapLogger(cfg Config, disableCaller bool) *zap.Logger {
 	case "ecs":
 		// Still JSON on the wire; only the field names differ.
 		encodeConfig = ecsEncoderConfig(disableCaller)
+	default:
+		// "json" or unset: keep the default JSON encoder config.
 	}
 	config := zap.Config{
 		Level:            zap.NewAtomicLevelAt(ParseZapLevel(cfg.Level)),

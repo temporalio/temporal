@@ -240,17 +240,17 @@ func TestECSFormatUsesECSFieldNames(t *testing.T) {
 	require.Len(t, recs, 1)
 	rec := recs[0]
 
-	assert.Equal(t, "shard acquired", rec["message"])
-	assert.Equal(t, "info", rec["log.level"])
-	assert.Equal(t, "history", rec["log.logger"])
-	assert.Equal(t, ecsVersion, rec["ecs.version"], "ECS requires ecs.version on every record")
-	assert.EqualValues(t, 7, rec["shard-id"], "caller fields pass through unchanged")
-	assert.Contains(t, rec, "@timestamp")
+	require.Equal(t, "shard acquired", rec["message"])
+	require.Equal(t, "info", rec["log.level"])
+	require.Equal(t, "history", rec["log.logger"])
+	require.Equal(t, ecsVersion, rec["ecs.version"], "ECS requires ecs.version on every record")
+	require.EqualValues(t, 7, rec["shard-id"], "caller fields pass through unchanged")
+	require.Contains(t, rec, "@timestamp")
 
 	// None of the default-format keys may leak through alongside the ECS ones,
 	// or a consumer would index both.
 	for _, k := range []string{"msg", "level", "ts", "logger"} {
-		assert.NotContains(t, rec, k, "default key %q leaked into ECS output", k)
+		require.NotContains(t, rec, k, "default key %q leaked into ECS output", k)
 	}
 }
 
@@ -264,8 +264,8 @@ func TestECSTimestampIsUTCWithMillis(t *testing.T) {
 
 	parsed, err := time.Parse("2006-01-02T15:04:05.000Z", ts)
 	require.NoError(t, err, "@timestamp %q is not UTC RFC 3339 with millis", ts)
-	assert.WithinDuration(t, time.Now().UTC(), parsed, time.Minute)
-	assert.True(t, strings.HasSuffix(ts, "Z"), "@timestamp %q must be UTC, not a local offset", ts)
+	require.WithinDuration(t, time.Now().UTC(), parsed, time.Minute)
+	require.True(t, strings.HasSuffix(ts, "Z"), "@timestamp %q must be UTC, not a local offset", ts)
 }
 
 func TestECSStacktraceKey(t *testing.T) {
@@ -273,8 +273,8 @@ func TestECSStacktraceKey(t *testing.T) {
 		l.WithOptions(zap.AddStacktrace(zap.ErrorLevel)).Error("boom")
 	})
 	require.Len(t, recs, 1)
-	assert.Contains(t, recs[0], "error.stack_trace")
-	assert.NotContains(t, recs[0], "stacktrace")
+	require.Contains(t, recs[0], "error.stack_trace")
+	require.NotContains(t, recs[0], "stacktrace")
 }
 
 func TestDefaultFormatIsUnchangedByECS(t *testing.T) {
@@ -285,10 +285,10 @@ func TestDefaultFormatIsUnchangedByECS(t *testing.T) {
 			l.Info("hello")
 		})
 		require.Len(t, recs, 1, "format %q", format)
-		assert.Equal(t, "hello", recs[0]["msg"], "format %q", format)
-		assert.Equal(t, "info", recs[0]["level"], "format %q", format)
-		assert.NotContains(t, recs[0], "message", "format %q", format)
-		assert.NotContains(t, recs[0], "ecs.version", "format %q", format)
+		require.Equal(t, "hello", recs[0]["msg"], "format %q", format)
+		require.Equal(t, "info", recs[0]["level"], "format %q", format)
+		require.NotContains(t, recs[0], "message", "format %q", format)
+		require.NotContains(t, recs[0], "ecs.version", "format %q", format)
 	}
 }
 
@@ -298,13 +298,13 @@ func TestDefaultFormatIsUnchangedByECS(t *testing.T) {
 // one cannot be satisfied by the host's zone.
 func TestECSTimeEncoderConvertsToUTC(t *testing.T) {
 	pst := time.FixedZone("PST", -8*60*60)
-	in := time.Date(2026, 3, 9, 23, 30, 15, 123_000_000, pst)
+	in := time.Date(2026, 3, 9, 23, 30, 15, 123000000, pst)
 
 	enc := &stringArrayEncoder{}
 	ecsTimeEncoder(in, enc)
 
 	require.Len(t, enc.values, 1)
-	assert.Equal(t, "2026-03-10T07:30:15.123Z", enc.values[0],
+	require.Equal(t, "2026-03-10T07:30:15.123Z", enc.values[0],
 		"23:30 PST must render as 07:30 the next day in UTC")
 }
 
