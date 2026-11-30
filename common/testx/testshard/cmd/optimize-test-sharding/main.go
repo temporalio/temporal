@@ -64,15 +64,18 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	created := ">=" + time.Now().UTC().AddDate(0, 0, -*days).Format(time.DateOnly)
-	client := githubClient{repo: os.Getenv("GITHUB_REPOSITORY")}
-	ids, err := client.successfulRuns(ctx, *workflow, *branch, *event, created, *runs)
+	repo, err := currentRepository(ctx)
+	if err != nil {
+		return err
+	}
+	ids, err := successfulRuns(ctx, repo, *workflow, *branch, *event, created, *runs)
 	if err != nil {
 		return err
 	}
 	salts := make(map[string]string)
 	for _, name := range lanes {
 		lane := config.Lanes[name]
-		laneChanged, err := optimizeLane(ctx, client, ids, name, &lane, laneOptions{
+		laneChanged, err := optimizeLane(ctx, repo, ids, name, &lane, laneOptions{
 			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
 			depth:            *depth,
 			requireAllShards: *requireAllShards,
@@ -127,7 +130,7 @@ type laneOptions struct {
 	skipEmptyRuns    bool
 }
 
-func optimizeLane(ctx context.Context, client githubClient, ids []int64, name string, lane *testshard.Lane, opts laneOptions) (bool, error) {
+func optimizeLane(ctx context.Context, repo string, ids []int64, name string, lane *testshard.Lane, opts laneOptions) (bool, error) {
 	if _, err := path.Match(opts.pattern, ""); err != nil {
 		return false, fmt.Errorf("invalid artifact pattern: %w", err)
 	}
@@ -138,7 +141,7 @@ func optimizeLane(ctx context.Context, client githubClient, ids []int64, name st
 	samples := make(map[testUnit][]float64)
 	for _, id := range ids {
 		log.Printf("Loading workflow run %d for lane %q", id, name)
-		durations, err := client.runDurations(ctx, id, opts.pattern, lane.Packages, opts.depth, expectedShards)
+		durations, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.depth, expectedShards)
 		if opts.skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue

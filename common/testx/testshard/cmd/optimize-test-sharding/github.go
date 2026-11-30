@@ -1,9 +1,7 @@
 package main
 
 import (
-	"archive/zip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,27 +12,38 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"go.temporal.io/testx/github"
 )
 
 var errNoMatchingArtifacts = errors.New("no matching artifacts")
 
-type githubClient struct {
-	repo string
+// currentRepository returns the repository to sample: GITHUB_REPOSITORY in Actions and,
+// elsewhere, the repository of the working directory.
+func currentRepository(ctx context.Context) (string, error) {
+	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
+		return repo, nil
+	}
+	cmd := exec.CommandContext(ctx, "gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+	cmd.Stderr = os.Stderr
+	output, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("finding the current repository: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
 }
 
-func (c githubClient) successfulRuns(ctx context.Context, workflow, branch, event, created string, limit int) ([]int64, error) {
-	args := []string{"run", "list", "--workflow", workflow, "--event", event,
-		"--created", created, "--status", "success", "--limit", strconv.Itoa(limit), "--json", "databaseId"}
-	if branch != "" {
-		args = append(args, "--branch", branch)
-	}
-	if c.repo != "" {
-		args = append(args, "--repo", c.repo)
-	}
-	var runs []struct {
-		ID int64 `json:"databaseId"`
-	}
-	if err := ghJSON(ctx, &runs, args...); err != nil {
+func successfulRuns(ctx context.Context, repo, workflow, branch, event, created string, limit int) ([]int64, error) {
+	runs, err := github.ListRuns(ctx, github.RunListOptions{
+		Repo:     repo,
+		Workflow: workflow,
+		Branch:   branch,
+		Event:    event,
+		Status:   "success",
+		Created:  created,
+		Limit:    limit,
+	})
+	if err != nil {
 		return nil, err
 	}
 	if len(runs) == 0 {
@@ -42,39 +51,15 @@ func (c githubClient) successfulRuns(ctx context.Context, workflow, branch, even
 	}
 	ids := make([]int64, 0, len(runs))
 	for _, run := range runs {
-		ids = append(ids, run.ID)
+		ids = append(ids, run.DatabaseID)
 	}
 	return ids, nil
 }
 
-type artifact struct {
-	ID      int64  `json:"id"`
-	Name    string `json:"name"`
-	Expired bool   `json:"expired"`
-}
-
-func (c githubClient) apiPath(suffix string) string {
-	repo := c.repo
-	if repo == "" {
-		repo = "{owner}/{repo}"
-	}
-	return "repos/" + repo + "/actions/" + suffix
-}
-
-func (c githubClient) runDurations(ctx context.Context, id int64, pattern string, packages []string, depth, expectedShards int) (map[testUnit]float64, error) {
-	var artifacts []artifact
-	for page := 1; ; page++ {
-		var response struct {
-			Artifacts []artifact `json:"artifacts"`
-		}
-		endpoint := c.apiPath(fmt.Sprintf("runs/%d/artifacts?per_page=100&page=%d", id, page))
-		if err := ghJSON(ctx, &response, "api", endpoint); err != nil {
-			return nil, err
-		}
-		artifacts = append(artifacts, response.Artifacts...)
-		if len(response.Artifacts) < 100 {
-			break
-		}
+func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, depth, expectedShards int) (map[testUnit]float64, error) {
+	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
+	if err != nil {
+		return nil, err
 	}
 	artifacts = selectArtifacts(artifacts, pattern)
 	if len(artifacts) == 0 {
@@ -91,7 +76,7 @@ func (c githubClient) runDurations(ctx context.Context, id int64, pattern string
 		if artifact.Expired {
 			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
 		}
-		durations, err := c.artifactDurations(ctx, artifact.ID, packages, depth)
+		durations, err := artifactDurations(ctx, repo, artifact.ID, packages, depth)
 		if err != nil {
 			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
 		}
@@ -110,7 +95,7 @@ var (
 	trailingShardIndex = regexp.MustCompile(`[-_]([0-9]+)$`)
 )
 
-func validateShardArtifacts(artifacts []artifact, count int) error {
+func validateShardArtifacts(artifacts []github.Artifact, count int) error {
 	if len(artifacts) != count {
 		return fmt.Errorf("expected %d shard artifacts, found %d", count, len(artifacts))
 	}
@@ -135,9 +120,9 @@ func validateShardArtifacts(artifacts []artifact, count int) error {
 	return nil
 }
 
-func selectArtifacts(artifacts []artifact, pattern string) []artifact {
+func selectArtifacts(artifacts []github.Artifact, pattern string) []github.Artifact {
 	type match struct {
-		artifact artifact
+		artifact github.Artifact
 		group    string
 		attempt  int
 	}
@@ -148,31 +133,28 @@ func selectArtifacts(artifacts []artifact, pattern string) []artifact {
 			continue
 		}
 		// Temporal's artifact names identify reruns of the same matrix job.
-		parts := strings.SplitN(artifact.Name, "--", 5)
 		entry := match{artifact: artifact}
-		if len(parts) == 5 && parts[0] == "junit-xml" {
-			if attempt, err := strconv.Atoi(parts[3]); err == nil && attempt > 0 {
-				entry.group, entry.attempt = parts[4], attempt
-				latestAttempts[entry.group] = max(latestAttempts[entry.group], attempt)
-			}
+		if parsed, ok := github.ParseArtifactName(artifact.Name); ok && parsed.Type == "junit-xml" {
+			entry.group, entry.attempt = parsed.NameSuffix, parsed.RunAttempt
+			latestAttempts[entry.group] = max(latestAttempts[entry.group], entry.attempt)
 		}
 		matches = append(matches, entry)
 	}
-	var selected []artifact
+	var selected []github.Artifact
 	for _, entry := range matches {
 		if entry.attempt == 0 || entry.attempt == latestAttempts[entry.group] {
 			selected = append(selected, entry.artifact)
 		}
 	}
-	slices.SortFunc(selected, func(a, b artifact) int { return strings.Compare(a.Name, b.Name) })
+	slices.SortFunc(selected, func(a, b github.Artifact) int { return strings.Compare(a.Name, b.Name) })
 	return selected
 }
 
-func (c githubClient) artifactDurations(ctx context.Context, id int64, packages []string, depth int) (map[testUnit]float64, error) {
+func artifactDurations(ctx context.Context, repo string, id int64, packages []string, depth int) (map[testUnit]float64, error) {
 	var err error
 	for attempt := range 3 {
 		var durations map[testUnit]float64
-		durations, err = c.downloadArtifact(ctx, id, packages, depth)
+		durations, err = downloadArtifact(ctx, repo, id, packages, depth)
 		if err == nil {
 			return durations, nil
 		}
@@ -190,40 +172,22 @@ func (c githubClient) artifactDurations(ctx context.Context, id int64, packages 
 	return nil, fmt.Errorf("download failed after 3 attempts: %w", err)
 }
 
-func (c githubClient) downloadArtifact(ctx context.Context, id int64, packages []string, depth int) (map[testUnit]float64, error) {
-	file, err := os.CreateTemp("", "testshard-artifact-*.zip")
+func downloadArtifact(ctx context.Context, repo string, id int64, packages []string, depth int) (map[testUnit]float64, error) {
+	dir, err := os.MkdirTemp("", "testshard-artifact-*")
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	download, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
+	defer func() { _ = os.RemoveAll(dir) }()
 
-	cmd := exec.CommandContext(download, "gh", "api", c.apiPath(fmt.Sprintf("artifacts/%d/zip", id)))
-	cmd.Stdout = file
-	cmd.Stderr = os.Stderr
-	err = cmd.Run()
-	closeErr := file.Close()
+	zipPath, err := github.DownloadArtifact(ctx, repo, id, dir)
 	if err != nil {
 		return nil, err
 	}
-	if closeErr != nil {
-		return nil, closeErr
-	}
-	report, err := zip.OpenReader(file.Name())
+	paths, err := github.ExtractArtifactFiles(zipPath, dir, func(name string) bool {
+		return strings.EqualFold(path.Ext(name), ".xml")
+	})
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = report.Close() }()
-	return reportDurations(report.File, packages, depth)
-}
-
-func ghJSON(ctx context.Context, target any, args ...string) error {
-	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.Stderr = os.Stderr
-	data, err := cmd.Output()
-	if err != nil {
-		return fmt.Errorf("gh %s: %w", args[0], err)
-	}
-	return json.Unmarshal(data, target)
+	return reportDurations(paths, packages, depth)
 }

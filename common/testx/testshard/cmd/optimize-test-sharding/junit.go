@@ -1,93 +1,46 @@
 package main
 
 import (
-	"archive/zip"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"io"
 	"math"
-	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+
+	"go.temporal.io/testx/junit"
 )
 
 var retrySuffix = regexp.MustCompile(` \(retry \d+\)$`)
 
-type junitSuite struct {
-	Name  string      `xml:"name,attr"`
-	Cases []junitCase `xml:"testcase"`
-}
-
-type junitCase struct {
-	Name    string    `xml:"name,attr"`
-	Package string    `xml:"classname,attr"`
-	Time    string    `xml:"time,attr"`
-	Skipped *struct{} `xml:"skipped"`
-}
-
-func reportDurations(files []*zip.File, packages []string, depth int) (map[testUnit]float64, error) {
+func reportDurations(paths []string, packages []string, depth int) (map[testUnit]float64, error) {
 	observed := make(map[string]map[string]float64)
 	for _, pkg := range packages {
 		observed[pkg] = make(map[string]float64)
 	}
-	reports := 0
-	for _, file := range files {
-		if file.FileInfo().IsDir() || !strings.EqualFold(path.Ext(file.Name), ".xml") {
-			continue
-		}
-		reports++
-		report, err := file.Open()
-		if err != nil {
-			return nil, err
-		}
-		err = readReport(report, observed)
-		_ = report.Close()
-		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", file.Name, err)
-		}
-	}
-	if reports == 0 {
+	if len(paths) == 0 {
 		return nil, errors.New("artifact contains no JUnit XML files")
+	}
+	for _, path := range paths {
+		report, err := junit.Read(path)
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", filepath.Base(path), err)
+		}
+		for _, suite := range report.Suites {
+			for _, tc := range suite.Testcases {
+				if err := recordDuration(observed, suite.Name, tc); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	return shardingUnits(observed, depth), nil
 }
 
-func readReport(report io.Reader, observed map[string]map[string]float64) error {
-	var document struct {
-		XMLName xml.Name
-		junitSuite
-		Suites []junitSuite `xml:"testsuite"`
-	}
-	decoder := xml.NewDecoder(report)
-	if err := decoder.Decode(&document); err != nil {
-		return err
-	}
-	if _, err := io.Copy(io.Discard, report); err != nil {
-		return err
-	}
-	suites := document.Suites
-	switch document.XMLName.Local {
-	case "testsuite":
-		suites = []junitSuite{document.junitSuite}
-	case "testsuites":
-	default:
-		return fmt.Errorf("unexpected JUnit root %q", document.XMLName.Local)
-	}
-	for _, suite := range suites {
-		for _, tc := range suite.Cases {
-			if err := recordDuration(observed, suite.Name, tc); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func recordDuration(observed map[string]map[string]float64, suite string, tc junitCase) error {
-	times := observed[tc.Package]
+func recordDuration(observed map[string]map[string]float64, suite string, tc junit.Testcase) error {
+	times := observed[tc.Classname]
 	if times == nil {
 		times = observed[suite]
 	}
