@@ -172,7 +172,7 @@ message ActivityState {
 
   // The current activity task has durably handed off to external completion.
   // Remains true while a pause, cancellation, or reset request is pending.
-  bool awaiting_completion = 26;
+  bool handed_off = 26;
 
   // Last accepted handoff time. Retained through ordinary retry backoff and terminal closure;
   // cleared on applied reset or the next worker pickup.

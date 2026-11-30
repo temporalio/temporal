@@ -1472,7 +1472,7 @@ func TestHandleHandoff(t *testing.T) {
 			input.Request.NamespaceId = "other-namespace-id"
 			_, err = act.HandleHandoff(ctx, input)
 			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-			require.False(t, act.GetAwaitingCompletion())
+			require.False(t, act.GetHandedOff())
 			require.Nil(t, act.GetHandoffTime())
 
 			// A valid task token records handoff without changing the status or activity attempt.
@@ -1480,7 +1480,7 @@ func TestHandleHandoff(t *testing.T) {
 			result, err := act.HandleHandoff(ctx, input)
 			require.NoError(t, err)
 			require.True(t, result.NewlyRecorded)
-			require.True(t, act.GetAwaitingCompletion())
+			require.True(t, act.GetHandedOff())
 			require.Equal(t, defaultTime, act.GetHandoffTime().AsTime())
 			require.Equal(t, testCase.status, act.GetStatus())
 			require.Empty(t, ctx.Tasks, "reporting alone must not restart legacy timers")
@@ -1552,7 +1552,7 @@ func TestHandleHandoffRejectsInvalidTask(t *testing.T) {
 			result, err := act.HandleHandoff(ctx, input)
 			require.ErrorAs(t, err, new(*serviceerror.NotFound))
 			require.Nil(t, result)
-			require.False(t, act.GetAwaitingCompletion())
+			require.False(t, act.GetHandedOff())
 			require.Nil(t, act.GetHandoffTime())
 		})
 	}
@@ -1601,7 +1601,7 @@ func TestReportedTimeoutDoesNotConvertToScheduleToClose(t *testing.T) {
 			t.Parallel()
 
 			a, ctx := newHandoffRetryTestActivity(t)
-			a.AwaitingCompletion = handedOff
+			a.HandedOff = handedOff
 			// Prevent another retry without firing a server timeout; the reported failure must remain unchanged.
 			a.ScheduleToCloseTimeout = durationpb.New(ctx.Now(a).Sub(a.GetScheduleTime().AsTime()) + time.Second)
 			timeoutType := enumspb.TIMEOUT_TYPE_START_TO_HANDOFF

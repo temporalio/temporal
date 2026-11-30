@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -58,7 +59,7 @@ func ValidateAndNormalizeStandaloneActivity(
 	return validateAndNormalizeTimeouts(activityID, activityType, durationpb.New(0), options)
 }
 
-// ValidateAndNormalizeEmbeddedActivity validates and normalizes the attributes for an embedded activity.
+// ValidateAndNormalizeEmbeddedActivity validates and normalizes workflow activity attributes.
 func ValidateAndNormalizeEmbeddedActivity(
 	activityID string,
 	activityType string,
@@ -74,6 +75,30 @@ func ValidateAndNormalizeEmbeddedActivity(
 		return err
 	}
 
+	if options.GetHandoffOptions() != nil {
+		err := validateActivityAttributes(
+			activityID,
+			activityType,
+			getDefaultActivityRetrySettings,
+			maxIDLengthLimit,
+			namespaceName,
+			options,
+			priority,
+		)
+		if err != nil {
+			return err
+		}
+
+		defaults := getDefaultActivityRetrySettings(namespaceName.String())
+		if err := validateAndNormalizeHandoffOptions(options, &defaults); err != nil {
+			return err
+		}
+
+		capActivityTimeouts(options, runTimeout)
+
+		return nil
+	}
+
 	return validateAndNormalizeActivityAttributes(
 		activityID,
 		activityType,
@@ -86,7 +111,7 @@ func ValidateAndNormalizeEmbeddedActivity(
 }
 
 // ValidateAndNormalizeActivityAttributes validates and normalizes the common activity request attributes.
-// This validation is shared by both standalone and embedded activities.
+// This validation is shared by standalone and workflow activities.
 // IMPORTANT: this method mutates the input params; in cases where it's critical to maintain immutability
 // (i.e., when incoming request can potentially be retried), clone the params first before passing it in.
 //
@@ -232,22 +257,8 @@ func validateAndNormalizeTimeouts(
 		return serviceerror.NewInvalidArgumentf("a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId=%s ActivityType=%s",
 			activityID, activityType)
 	}
-	// ensure activity timeout never exceeds runTimeout
-	if runTimeout.AsDuration() > 0 {
-		runTimeoutDur := runTimeout.AsDuration()
-		if options.ScheduleToCloseTimeout.AsDuration() > runTimeoutDur {
-			options.ScheduleToCloseTimeout = runTimeout
-		}
-		if options.ScheduleToStartTimeout.AsDuration() > runTimeoutDur {
-			options.ScheduleToStartTimeout = runTimeout
-		}
-		if options.StartToCloseTimeout.AsDuration() > runTimeoutDur {
-			options.StartToCloseTimeout = runTimeout
-		}
-		if options.HeartbeatTimeout.AsDuration() > runTimeoutDur {
-			options.HeartbeatTimeout = runTimeout
-		}
-	}
+
+	capActivityTimeouts(options, runTimeout)
 
 	options.HeartbeatTimeout = timestamp.MinDurationPtr(options.HeartbeatTimeout, options.StartToCloseTimeout)
 
@@ -933,9 +944,10 @@ func validateAndExtractHandoffTaskToken(token *tokenspb.Task) (string, error) {
 			return "", serviceerror.NewInvalidArgument("activity component reference is missing business ID")
 		}
 
-		// Standalone activity task tokens address the activity root, not another component.
-		if ref.GetArchetypeId() != ArchetypeID || len(ref.GetComponentPath()) != 0 {
-			return "", serviceerror.NewInvalidArgument("activity task token must reference the activity root")
+		standalone := ref.GetArchetypeId() == ArchetypeID && len(ref.GetComponentPath()) == 0
+		embedded := ref.GetArchetypeId() == chasm.WorkflowArchetypeID && len(ref.GetComponentPath()) > 0 && token.GetWorkflowId() == ref.GetBusinessId()
+		if !standalone && !embedded {
+			return "", serviceerror.NewInvalidArgument("activity task token does not reference an activity")
 		}
 
 		if ref.GetNamespaceId() != token.GetNamespaceId() {
@@ -1113,4 +1125,33 @@ func validateHandoffRetryPolicyUpdate(
 	}
 
 	return nil
+}
+
+// capActivityTimeouts caps enabled activity timeouts at maxTimeout, preserving disabled values.
+func capActivityTimeouts(options *activitypb.ActivityOptions, maxTimeout *durationpb.Duration) {
+	maxTimeoutDuration := maxTimeout.AsDuration()
+	if maxTimeoutDuration <= 0 {
+		return
+	}
+
+	for _, timeout := range []**durationpb.Duration{
+		&options.ScheduleToCloseTimeout,
+		&options.ScheduleToStartTimeout,
+		&options.StartToCloseTimeout,
+		&options.HeartbeatTimeout,
+	} {
+		if (*timeout).AsDuration() > maxTimeoutDuration {
+			*timeout = maxTimeout
+		}
+	}
+
+	if handoff := options.GetHandoffOptions(); handoff != nil {
+		for _, timeout := range []**durationpb.Duration{
+			&handoff.StartToHandoffTimeout,
+			&handoff.HandoffToCloseTimeout,
+			&handoff.HeartbeatTimeout,
+		} {
+			*timeout = capPositive(*timeout, maxTimeout)
+		}
+	}
 }

@@ -4,8 +4,9 @@ import (
 	"context"
 
 	"go.temporal.io/api/serviceerror"
-	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
+	"go.temporal.io/server/chasm"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/locks"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -55,26 +56,17 @@ func GetActivityScheduledEventID(
 	return activityInfo.ScheduledEventId, nil
 }
 
-func IsActivityTaskNotFoundForToken(
+// ChasmWorkflowForActivityByID resolves execution ownership for a synthesized by-ID credential.
+// Ordinary worker tokens must use the component reference issued at pickup.
+func ChasmWorkflowForActivityByID(
+	ctx context.Context,
+	ms historyi.MutableState,
 	token *tokenspb.Task,
-	ai *persistencespb.ActivityInfo,
-	isCompletedByID *bool,
-) bool {
-	if isCompletedByID == nil || !*isCompletedByID {
-		if ai.StartedEventId == common.EmptyEventID {
-			return true
-		}
+	scheduledEventID int64,
+) (*chasmworkflow.Workflow, chasm.MutableContext, error) {
+	if token.GetScheduledEventId() != common.EmptyEventID {
+		return nil, nil, nil
 	}
-	if token.GetScheduledEventId() != common.EmptyEventID && token.Attempt != ai.Attempt {
-		return true
-	}
-	if token.GetStartVersion() != common.EmptyVersion && ai.GetStartVersion() != common.EmptyVersion {
-		return token.GetStartVersion() != ai.GetStartVersion()
-	}
-	if token.GetVersion() != common.EmptyVersion && token.GetVersion() != ai.GetVersion() {
-		// For backward compatibility. We should not check version here because ai.Version is last write version,
-		// but token.Version is generated when task is created. We should use start version instead.
-		return true
-	}
-	return false
+
+	return ms.ChasmWorkflowForActivity(ctx, scheduledEventID)
 }

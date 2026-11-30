@@ -105,6 +105,11 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		return failedCause, err
 	}
 
+	if attributes.GetHandoffOptions() != nil &&
+		!v.config.WorkflowActivityHandoffEnabled(namespaceEntry.Name().String()) {
+		return failedCause, serviceerror.NewInvalidArgument("workflow activity async handoff is not enabled for this namespace")
+	}
+
 	opts := &activitypb.ActivityOptions{
 		TaskQueue:              attributes.TaskQueue,
 		ScheduleToCloseTimeout: attributes.GetScheduleToCloseTimeout(),
@@ -112,6 +117,7 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 		StartToCloseTimeout:    attributes.GetStartToCloseTimeout(),
 		HeartbeatTimeout:       attributes.GetHeartbeatTimeout(),
 		RetryPolicy:            attributes.RetryPolicy,
+		HandoffOptions:         attributes.GetHandoffOptions(),
 	}
 
 	err = activity.ValidateAndNormalizeEmbeddedActivity(
@@ -134,6 +140,7 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 	attributes.StartToCloseTimeout = opts.StartToCloseTimeout
 	attributes.HeartbeatTimeout = opts.HeartbeatTimeout
 	attributes.RetryPolicy = opts.RetryPolicy
+	attributes.HandoffOptions = opts.HandoffOptions
 
 	return enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, nil
 }

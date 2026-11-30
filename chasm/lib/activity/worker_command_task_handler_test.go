@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -114,8 +115,17 @@ func TestWorkerCommandDispatchTaskHandler_Validate(t *testing.T) {
 	}
 }
 
-func TestAddWorkerCommandDispatchTask_NoControlQueue(t *testing.T) {
-	ctx := &chasm.MockMutableContext{}
+func TestOnActivityCancelRequestedWithoutControlQueue(t *testing.T) {
+	ctx := &chasm.MockMutableContext{
+		MockContext: chasm.MockContext{
+			HandleNamespaceEntry: testNamespaceEntry,
+			GoCtx: context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{
+				config: &Config{
+					EnableCancelActivityWorkerCommand: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				},
+			}),
+		},
+	}
 	attemptState := &activitypb.ActivityAttemptState{
 		WorkerControlTaskQueue: "",
 	}
@@ -126,9 +136,7 @@ func TestAddWorkerCommandDispatchTask_NoControlQueue(t *testing.T) {
 		LastAttempt: chasm.NewDataField(ctx, attemptState),
 	}
 
-	a.addWorkerCommandDispatchTask(ctx, &activitypb.WorkerCommandDispatchTask{
-		Command: &activitypb.WorkerCommandDispatchTask_Cancel{},
-	})
+	a.OnActivityCancelRequested(ctx, a)
 
 	require.Empty(t, ctx.Tasks, "no task should be created when worker has no control queue")
 }

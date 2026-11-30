@@ -23,9 +23,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/chasm/lib/activity"
 	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/chasm/lib/callback"
@@ -15767,68 +15765,5 @@ func (s *standaloneActivityTestSuite) TestHandoff() {
 		response, err = env.FrontendClient().DescribeActivityExecution(ctx, describeRequest)
 		require.NoError(t, err)
 		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, response.GetInfo().GetStatus())
-	})
-
-	// TODO remove when WFA handoff is supported
-	s.Run("RejectWorkflowActivityHandoff", func(s *standaloneActivityTestSuite) {
-		env := s.newTestEnv()
-		t := s.T()
-		ctx := s.Context()
-
-		taskQueue := env.Tv().TaskQueue().GetName()
-		activityType := env.Tv().ActivityType().GetName()
-		workflowFn := func(ctx workflow.Context) error {
-			ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
-				TaskQueue:             taskQueue,
-				StartToCloseTimeout:   defaultStartToCloseTimeout,
-				DisableEagerExecution: true,
-			})
-			return workflow.ExecuteActivity(ctx, activityType).Get(ctx, nil)
-		}
-		env.SdkWorker().RegisterWorkflow(workflowFn)
-		run, err := env.SdkClient().ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{
-			ID:        env.Tv().WorkflowID(),
-			TaskQueue: env.WorkerTaskQueue(),
-		}, workflowFn)
-		require.NoError(t, err)
-
-		task, err := env.pollActivityTaskQueue(ctx, taskQueue)
-		require.NoError(t, err)
-
-		// The flag cannot enable updates until the workflow activity path persists handoff options.
-		env.OverrideDynamicConfig(activity.WorkflowHandoffEnabled, true)
-
-		// Neither workflow update API may opt an activity into the standalone-only feature.
-		for _, path := range []string{"handoff_options", "handoffOptions.heartbeatTimeout"} {
-			_, err = env.FrontendClient().UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
-				Namespace: env.Namespace().String(), WorkflowId: run.GetID(), RunId: run.GetRunID(), ActivityId: task.GetActivityId(),
-				ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
-				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{path}},
-			})
-			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-
-			_, err = env.FrontendClient().UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
-				Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
-				Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: task.GetActivityId()},
-				ActivityOptions: &activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
-				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{path}},
-			})
-			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-		}
-
-		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
-			Namespace: env.Namespace().String(),
-			TaskToken: task.GetTaskToken(),
-		})
-		require.ErrorAs(t, err, new(*serviceerror.Unimplemented))
-
-		// Rejected handoff leaves the activity task available for normal completion.
-		_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
-			Namespace: env.Namespace().String(),
-			TaskToken: task.GetTaskToken(),
-			Result:    defaultResult,
-		})
-		require.NoError(t, err)
-		require.NoError(t, run.Get(ctx, nil))
 	})
 }

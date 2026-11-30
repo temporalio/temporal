@@ -221,7 +221,7 @@ type retryEvent struct {
 }
 
 func (a *Activity) retryTypeForFailure() activitypb.ActivityRetryType {
-	return retryTypeForFailure(a.GetHandoffOptions() != nil, a.GetAwaitingCompletion())
+	return retryTypeForFailure(a.GetHandoffOptions() != nil, a.GetHandedOff())
 }
 
 func (a *Activity) retryPolicyAndCount(ctx chasm.Context, retryType activitypb.ActivityRetryType) (*commonpb.RetryPolicy, int32) {
@@ -239,7 +239,7 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 	if event.serverTimeoutType == enumspb.TIMEOUT_TYPE_UNSPECIFIED {
 		retryType = a.retryTypeForFailure()
 	} else {
-		retryType = retryTypeForTimeout(a.GetHandoffOptions() != nil, a.GetAwaitingCompletion(), event.serverTimeoutType)
+		retryType = retryTypeForTimeout(a.GetHandoffOptions() != nil, a.GetHandedOff(), event.serverTimeoutType)
 	}
 
 	if retryType == activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED {
@@ -457,7 +457,7 @@ func (a *Activity) handoffDeadlines(ctx chasm.Context, deliveryActive bool) (han
 		HandoffAt:                   timestamp.TimeValue(a.GetHandoffTime()),
 		LastHeartbeatAt:             timestamp.TimeValue(heartbeat.GetRecordedTime()),
 		DeliveryActive:              deliveryActive,
-		AwaitingCompletion:          a.GetAwaitingCompletion(),
+		HandedOff:                   a.GetHandedOff(),
 	})
 }
 
@@ -584,8 +584,8 @@ func createActivityTimeoutFailure(timeoutType enumspb.TimeoutType) *failurepb.Fa
 	}
 }
 
-func retryTypeForFailure(optionsPresent, awaitingCompletion bool) activitypb.ActivityRetryType {
-	if optionsPresent && !awaitingCompletion {
+func retryTypeForFailure(optionsPresent, handedOff bool) activitypb.ActivityRetryType {
+	if optionsPresent && !handedOff {
 		return activitypb.ACTIVITY_RETRY_TYPE_HANDOFF
 	}
 
@@ -593,12 +593,12 @@ func retryTypeForFailure(optionsPresent, awaitingCompletion bool) activitypb.Act
 }
 
 // retryTypeForTimeout classifies authoritative server timers, not worker-reported failures.
-func retryTypeForTimeout(optionsPresent, awaitingCompletion bool, timeoutType enumspb.TimeoutType) activitypb.ActivityRetryType {
+func retryTypeForTimeout(optionsPresent, handedOff bool, timeoutType enumspb.TimeoutType) activitypb.ActivityRetryType {
 	switch timeoutType {
 	case enumspb.TIMEOUT_TYPE_START_TO_CLOSE:
 		return activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY
 	case enumspb.TIMEOUT_TYPE_HEARTBEAT:
-		return retryTypeForFailure(optionsPresent, awaitingCompletion)
+		return retryTypeForFailure(optionsPresent, handedOff)
 	case enumspb.TIMEOUT_TYPE_START_TO_HANDOFF:
 		if !optionsPresent {
 			return activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED
@@ -617,8 +617,8 @@ func retryTypeForTimeout(optionsPresent, awaitingCompletion bool, timeoutType en
 }
 
 // activeHeartbeatTimeout selects the configured timeout for an opted-in activity's current phase.
-func activeHeartbeatTimeout(awaitingCompletion bool, activityTimeout, handoffTimeout time.Duration) time.Duration {
-	if !awaitingCompletion {
+func activeHeartbeatTimeout(handedOff bool, activityTimeout, handoffTimeout time.Duration) time.Duration {
+	if !handedOff {
 		return handoffTimeout
 	}
 
@@ -667,7 +667,7 @@ type handoffDeadlineInput struct {
 	// First pickup time used for start-to-close, preserved across handoff retries.
 	// Cleared when the attempt ends or fully pauses; the next pickup sets a new start time.
 	StartToCloseStartedAt time.Time
-	// Accepted handoff time; may be historical when AwaitingCompletion is false.
+	// Accepted handoff time; may be historical when HandedOff is false.
 	HandoffAt       time.Time
 	LastHeartbeatAt time.Time
 
@@ -675,7 +675,7 @@ type handoffDeadlineInput struct {
 	// False during retry backoff, queue wait, or full pause.
 	DeliveryActive bool
 	// True after handoff for the current task; requires DeliveryActive.
-	AwaitingCompletion bool
+	HandedOff bool
 }
 
 type handoffDeadlines struct {
@@ -686,7 +686,7 @@ type handoffDeadlines struct {
 // keeps start-to-close active independently of DeliveryActive. Active deliveries require both
 // TaskStartedAt and StartToCloseStartedAt, even when their timeouts are disabled.
 func calculateHandoffDeadlines(input handoffDeadlineInput) (handoffDeadlines, error) {
-	if input.AwaitingCompletion && !input.DeliveryActive {
+	if input.HandedOff && !input.DeliveryActive {
 		return handoffDeadlines{}, serviceerror.NewInternal("activity completion phase has no active delivery")
 	}
 
@@ -698,7 +698,7 @@ func calculateHandoffDeadlines(input handoffDeadlineInput) (handoffDeadlines, er
 		return handoffDeadlines{}, serviceerror.NewInternal("active start-to-close budget has no start time")
 	}
 
-	if input.AwaitingCompletion && input.HandoffAt.IsZero() {
+	if input.HandedOff && input.HandoffAt.IsZero() {
 		return handoffDeadlines{}, serviceerror.NewInternal("activity completion phase has no handoff time")
 	}
 
@@ -712,7 +712,7 @@ func calculateHandoffDeadlines(input handoffDeadlineInput) (handoffDeadlines, er
 	}
 
 	phaseStartedAt := input.TaskStartedAt
-	if input.AwaitingCompletion {
+	if input.HandedOff {
 		phaseStartedAt = input.HandoffAt
 		if input.HandoffToCloseTimeout > 0 {
 			result.HandoffToClose = phaseStartedAt.Add(input.HandoffToCloseTimeout)
@@ -721,7 +721,7 @@ func calculateHandoffDeadlines(input handoffDeadlineInput) (handoffDeadlines, er
 		result.StartToHandoff = phaseStartedAt.Add(input.StartToHandoffTimeout)
 	}
 
-	heartbeatTimeout := activeHeartbeatTimeout(input.AwaitingCompletion, input.PostHandoffHeartbeatTimeout, input.PreHandoffHeartbeatTimeout)
+	heartbeatTimeout := activeHeartbeatTimeout(input.HandedOff, input.PostHandoffHeartbeatTimeout, input.PreHandoffHeartbeatTimeout)
 	if heartbeatTimeout > 0 {
 		heartbeatStartedAt := phaseStartedAt
 		if input.LastHeartbeatAt.After(heartbeatStartedAt) {

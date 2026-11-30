@@ -387,7 +387,7 @@ type ActivityState struct {
 	CallbackMetadata *v13.CallbackMetadata `protobuf:"bytes,25,opt,name=callback_metadata,json=callbackMetadata,proto3" json:"callback_metadata,omitempty"`
 	// The current activity task has durably handed off to external completion.
 	// Remains true while a pause, cancellation, or reset request is pending.
-	AwaitingCompletion bool `protobuf:"varint,26,opt,name=awaiting_completion,json=awaitingCompletion,proto3" json:"awaiting_completion,omitempty"`
+	HandedOff bool `protobuf:"varint,26,opt,name=handed_off,json=handedOff,proto3" json:"handed_off,omitempty"`
 	// Last accepted handoff time. Retained through ordinary retry backoff and terminal closure;
 	// cleared on applied reset or the next worker pickup.
 	HandoffTime *timestamppb.Timestamp `protobuf:"bytes,27,opt,name=handoff_time,json=handoffTime,proto3" json:"handoff_time,omitempty"`
@@ -602,9 +602,9 @@ func (x *ActivityState) GetCallbackMetadata() *v13.CallbackMetadata {
 	return nil
 }
 
-func (x *ActivityState) GetAwaitingCompletion() bool {
+func (x *ActivityState) GetHandedOff() bool {
 	if x != nil {
-		return x.AwaitingCompletion
+		return x.HandedOff
 	}
 	return false
 }
@@ -1489,7 +1489,7 @@ var File_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto protor
 
 const file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_rawDesc = "" +
 	"\n" +
-	"@temporal/server/chasm/lib/activity/proto/v1/activity_state.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a9temporal/server/chasm/lib/callback/proto/v1/message.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&temporal/api/activity/v1/message.proto\x1a$temporal/api/common/v1/message.proto\x1a(temporal/api/deployment/v1/message.proto\x1a$temporal/api/enums/v1/workflow.proto\x1a%temporal/api/failure/v1/message.proto\x1a#temporal/api/nexus/v1/message.proto\x1a'temporal/api/sdk/v1/user_metadata.proto\x1a'temporal/api/taskqueue/v1/message.proto\"\xa3\x10\n" +
+	"@temporal/server/chasm/lib/activity/proto/v1/activity_state.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a9temporal/server/chasm/lib/callback/proto/v1/message.proto\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&temporal/api/activity/v1/message.proto\x1a$temporal/api/common/v1/message.proto\x1a(temporal/api/deployment/v1/message.proto\x1a$temporal/api/enums/v1/workflow.proto\x1a%temporal/api/failure/v1/message.proto\x1a#temporal/api/nexus/v1/message.proto\x1a'temporal/api/sdk/v1/user_metadata.proto\x1a'temporal/api/taskqueue/v1/message.proto\"\x91\x10\n" +
 	"\rActivityState\x12I\n" +
 	"\ractivity_type\x18\x01 \x01(\v2$.temporal.api.common.v1.ActivityTypeR\factivityType\x12C\n" +
 	"\n" +
@@ -1518,8 +1518,9 @@ const file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_rawD
 	"\x15last_reset_request_id\x18\x16 \x01(\tR\x12lastResetRequestId\x12B\n" +
 	"\x1elast_update_options_request_id\x18\x17 \x01(\tR\x1alastUpdateOptionsRequestId\x128\n" +
 	"\x18eager_execution_accepted\x18\x18 \x01(\bR\x16eagerExecutionAccepted\x12k\n" +
-	"\x11callback_metadata\x18\x19 \x01(\v2>.temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadataR\x10callbackMetadata\x12/\n" +
-	"\x13awaiting_completion\x18\x1a \x01(\bR\x12awaitingCompletion\x12=\n" +
+	"\x11callback_metadata\x18\x19 \x01(\v2>.temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadataR\x10callbackMetadata\x12\x1d\n" +
+	"\n" +
+	"handed_off\x18\x1a \x01(\bR\thandedOff\x12=\n" +
 	"\fhandoff_time\x18\x1b \x01(\v2\x1a.google.protobuf.TimestampR\vhandoffTime\x12Q\n" +
 	"\x0fhandoff_options\x18\x1c \x01(\v2(.temporal.api.activity.v1.HandoffOptionsR\x0ehandoffOptions\"\xa7\x01\n" +
 	"\x13ActivityCancelState\x12\x1d\n" +

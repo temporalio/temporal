@@ -6,6 +6,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
@@ -41,6 +42,9 @@ type Workflow struct {
 
 	// Operations map is used to store the Nexus operations for the workflow, keyed by scheduled event ID.
 	Operations chasm.Map[int64, *nexusoperation.Operation]
+
+	// Activities are keyed by their scheduled event ID and retain backend ownership after opt-out.
+	Activities chasm.Map[int64, *activity.Activity]
 
 	// IncomingSignals map is used to track incoming signals, keyed by request ID,
 	// to allow DescribeWorkflow to resolve RequestIDRef signal backlinks.

@@ -833,6 +833,8 @@ func TestTransitionCompleted(t *testing.T) {
 
 	controller := gomock.NewController(t)
 	baseHandler := metrics.NewMockHandler(controller)
+	ctx.HandleMetricsHandler = func() metrics.Handler { return baseHandler }
+	baseHandler.EXPECT().WithTags(metrics.OperationTag(metrics.HistoryRespondActivityTaskCompletedScope)).Return(baseHandler)
 	enrichedHandler := metrics.NewMockHandler(controller)
 
 	timerStartToCloseLatency := metrics.NewMockTimerIface(controller)
@@ -860,7 +862,6 @@ func TestTransitionCompleted(t *testing.T) {
 
 	err := TransitionCompleted.Apply(activity, ctx, completeEvent{
 		req:             req,
-		baseHandler:     baseHandler,
 		enrichedHandler: enrichedHandler,
 	})
 	require.NoError(t, err)
@@ -905,6 +906,8 @@ func TestTransitionCompleted_ForceCompleteWithNoAttempt(t *testing.T) {
 
 			controller := gomock.NewController(t)
 			baseHandler := metrics.NewMockHandler(controller)
+			ctx.HandleMetricsHandler = func() metrics.Handler { return baseHandler }
+			baseHandler.EXPECT().WithTags(metrics.OperationTag(metrics.HistoryRespondActivityTaskCompletedScope)).Return(baseHandler)
 			enrichedHandler := metrics.NewMockHandler(controller)
 
 			// No attempt was ever started, so ActivityStartToCloseLatency must not be recorded.
@@ -931,7 +934,6 @@ func TestTransitionCompleted_ForceCompleteWithNoAttempt(t *testing.T) {
 
 			err := TransitionCompleted.Apply(activity, ctx, completeEvent{
 				req:             req,
-				baseHandler:     baseHandler,
 				enrichedHandler: enrichedHandler,
 			})
 			require.NoError(t, err)
@@ -1464,12 +1466,12 @@ func TestHandoffLifecycle(t *testing.T) {
 	t.Parallel()
 
 	for _, test := range []struct {
-		name               string
-		status             activitypb.ActivityExecutionStatus
-		awaitingCompletion bool
-		keepPaused         bool
-		retainTime         bool
-		apply              func(*Activity, chasm.MutableContext) error
+		name       string
+		status     activitypb.ActivityExecutionStatus
+		handedOff  bool
+		keepPaused bool
+		retainTime bool
+		apply      func(*Activity, chasm.MutableContext) error
 	}{
 		{
 			name:   "applied reset",
@@ -1479,27 +1481,27 @@ func TestHandoffLifecycle(t *testing.T) {
 			},
 		},
 		{
-			name:               "deferred reset to paused",
-			status:             activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
-			awaitingCompletion: true,
-			keepPaused:         true,
+			name:       "deferred reset to paused",
+			status:     activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
+			handedOff:  true,
+			keepPaused: true,
 			apply: func(a *Activity, ctx chasm.MutableContext) error {
 				return TransitionResetAttemptFailedToPaused.Apply(a, ctx, rescheduleEvent{retryType: activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY})
 			},
 		},
 		{
-			name:               "deferred reset to scheduled",
-			status:             activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
-			awaitingCompletion: true,
+			name:      "deferred reset to scheduled",
+			status:    activitypb.ACTIVITY_EXECUTION_STATUS_RESET_REQUESTED,
+			handedOff: true,
 			apply: func(a *Activity, ctx chasm.MutableContext) error {
 				return TransitionResetAttemptFailedToScheduled.Apply(a, ctx, rescheduleEvent{retryType: activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY})
 			},
 		},
 		{
-			name:               "full pause retains handoff time",
-			status:             activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED,
-			awaitingCompletion: true,
-			retainTime:         true,
+			name:       "full pause retains handoff time",
+			status:     activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED,
+			handedOff:  true,
+			retainTime: true,
 			apply: func(a *Activity, ctx chasm.MutableContext) error {
 				return TransitionAttemptFailedWhilePauseRequested.Apply(a, ctx, rescheduleEvent{retryType: activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY})
 			},
@@ -1512,15 +1514,15 @@ func TestHandoffLifecycle(t *testing.T) {
 			handoffTime := timestamppb.New(defaultTime.Add(-time.Minute))
 			a := &Activity{
 				ActivityState: &activitypb.ActivityState{
-					Status:             test.status,
-					AwaitingCompletion: test.awaitingCompletion,
-					ResetShouldPause:   test.keepPaused,
-					HandoffTime:        handoffTime,
+					Status:           test.status,
+					HandedOff:        test.handedOff,
+					ResetShouldPause: test.keepPaused,
+					HandoffTime:      handoffTime,
 				},
 				LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Count: 1}),
 			}
 			require.NoError(t, test.apply(a, ctx))
-			require.False(t, a.GetAwaitingCompletion())
+			require.False(t, a.GetHandedOff())
 			if test.retainTime {
 				require.Same(t, handoffTime, a.GetHandoffTime())
 			} else {

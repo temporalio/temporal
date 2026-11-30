@@ -400,7 +400,7 @@ func TestHandoffRetryPolicySelection(t *testing.T) {
 
 			a, ctx := newHandoffRetryTestActivity(t)
 			attempt := a.LastAttempt.Get(ctx)
-			a.AwaitingCompletion = testCase.handedOff
+			a.HandedOff = testCase.handedOff
 			if testCase.mainNil {
 				a.RetryPolicy = nil
 			}
@@ -453,7 +453,7 @@ func TestHandoffRetryPolicySelection(t *testing.T) {
 			expected.DispatchTime = timestamppb.New(now.Add(testCase.expectedRetryInterval))
 			protorequire.ProtoEqual(t, expected, attempt)
 			require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, a.GetStatus())
-			require.False(t, a.GetAwaitingCompletion())
+			require.False(t, a.GetHandedOff())
 			require.Equal(t, []chasm.MockTask{
 				{Component: a, Attributes: chasm.TaskAttributes{ScheduledTime: expected.DispatchTime.AsTime().Add(scheduleToStartTimeout)}, Payload: &activitypb.ScheduleToStartTimeoutTask{Stamp: expected.Stamp}},
 				{Component: a, Attributes: chasm.TaskAttributes{ScheduledTime: expected.DispatchTime.AsTime()}, Payload: &activitypb.ActivityDispatchTask{Stamp: expected.Stamp, DispatchReason: activitypb.DISPATCH_REASON_RETRY, StartDelayBucket: activitypb.START_DELAY_BUCKET_NONE}},
@@ -507,7 +507,7 @@ func TestHandoffRetryEligibility(t *testing.T) {
 
 			a, ctx := newHandoffRetryTestActivity(t)
 			attempt := a.LastAttempt.Get(ctx)
-			a.AwaitingCompletion = testCase.handedOff
+			a.HandedOff = testCase.handedOff
 			if testCase.scheduleToCloseRemaining > 0 {
 				a.ScheduleToCloseTimeout = durationpb.New(ctx.Now(a).Sub(a.GetScheduleTime().AsTime()) + testCase.scheduleToCloseRemaining)
 			}
@@ -618,7 +618,7 @@ func TestHandoffRetryOperatorPrecedence(t *testing.T) {
 			t.Parallel()
 
 			a, ctx := newHandoffRetryTestActivity(t)
-			a.AwaitingCompletion = testCase.handedOff
+			a.HandedOff = testCase.handedOff
 			if !testCase.optionsPresent {
 				a.HandoffOptions = nil
 			}
@@ -754,13 +754,13 @@ func TestCalculateHandoffDeadlines(t *testing.T) {
 		},
 		{
 			name: "completion phase ignores past submission deadline",
-			input: handoffDeadlineInput{DeliveryActive: true, AwaitingCompletion: true, TaskStartedAt: start, StartToCloseStartedAt: start, HandoffAt: start.Add(20 * time.Second), LastHeartbeatAt: start.Add(15 * time.Second),
+			input: handoffDeadlineInput{DeliveryActive: true, HandedOff: true, TaskStartedAt: start, StartToCloseStartedAt: start, HandoffAt: start.Add(20 * time.Second), LastHeartbeatAt: start.Add(15 * time.Second),
 				StartToCloseTimeout: 2 * time.Hour, StartToHandoffTimeout: 10 * time.Second, HandoffToCloseTimeout: time.Hour, PostHandoffHeartbeatTimeout: 30 * time.Second},
 			expected: handoffDeadlines{StartToClose: start.Add(2 * time.Hour), HandoffToClose: start.Add(time.Hour + 20*time.Second), Heartbeat: start.Add(50 * time.Second)},
 		},
 		{
 			name: "heartbeat after handoff",
-			input: handoffDeadlineInput{DeliveryActive: true, AwaitingCompletion: true, TaskStartedAt: start, StartToCloseStartedAt: start, HandoffAt: start.Add(20 * time.Second),
+			input: handoffDeadlineInput{DeliveryActive: true, HandedOff: true, TaskStartedAt: start, StartToCloseStartedAt: start, HandoffAt: start.Add(20 * time.Second),
 				LastHeartbeatAt: start.Add(40 * time.Second), PostHandoffHeartbeatTimeout: 30 * time.Second},
 			expected: handoffDeadlines{Heartbeat: start.Add(70 * time.Second)},
 		},
@@ -779,7 +779,7 @@ func TestCalculateHandoffDeadlines(t *testing.T) {
 		},
 		{
 			name: "post handoff heartbeat disabled independently",
-			input: handoffDeadlineInput{DeliveryActive: true, AwaitingCompletion: true, TaskStartedAt: start, StartToCloseStartedAt: start,
+			input: handoffDeadlineInput{DeliveryActive: true, HandedOff: true, TaskStartedAt: start, StartToCloseStartedAt: start,
 				HandoffAt: start.Add(20 * time.Second), PreHandoffHeartbeatTimeout: time.Second},
 		},
 		{
@@ -803,12 +803,12 @@ func TestCalculateHandoffDeadlines(t *testing.T) {
 		},
 		{
 			name:    "missing handoff",
-			input:   handoffDeadlineInput{DeliveryActive: true, AwaitingCompletion: true, TaskStartedAt: start, StartToCloseStartedAt: start},
+			input:   handoffDeadlineInput{DeliveryActive: true, HandedOff: true, TaskStartedAt: start, StartToCloseStartedAt: start},
 			invalid: true,
 		},
 		{
 			name:    "completion without delivery",
-			input:   handoffDeadlineInput{AwaitingCompletion: true, HandoffAt: start},
+			input:   handoffDeadlineInput{HandedOff: true, HandoffAt: start},
 			invalid: true,
 		},
 	} {

@@ -792,7 +792,7 @@ func TestHandoffTimeoutUpdates(t *testing.T) {
 
 			a.HandoffOptions.HeartbeatTimeout = durationpb.New(20 * time.Second)
 			a.HeartbeatTimeout = durationpb.New(30 * time.Second)
-			a.AwaitingCompletion = testCase.handedOff
+			a.HandedOff = testCase.handedOff
 			if testCase.handedOff {
 				a.HandoffTime = timestamppb.New(defaultTime.Add(20 * time.Second))
 				ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(40 * time.Second) }
@@ -925,7 +925,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 			setup: func(a *Activity, ctx *chasm.MockMutableContext) {
 				a.HandoffOptions = nil
 				a.LastAttempt.Get(ctx).HandoffState = nil
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(10 * time.Second))
 				ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime.Add(60 * time.Second) }
 			},
@@ -937,7 +937,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				// The current pickup differs from both the first pickup and accepted handoff.
 				a.LastAttempt.Get(ctx).StartedTime = timestamppb.New(defaultTime.Add(5 * time.Second))
 				a.HeartbeatTimeout = durationpb.New(20 * time.Second)
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(7 * time.Second))
 			},
 		},
@@ -975,7 +975,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 			options: &apiactivitypb.ActivityOptions{},
 			setup: func(a *Activity, _ *chasm.MockMutableContext) {
 				a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
-				a.AwaitingCompletion = true
+				a.HandedOff = true
 				a.HandoffTime = timestamppb.New(defaultTime.Add(time.Second))
 			},
 		},
@@ -1073,7 +1073,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				}
 			}
 
-			require.Equal(t, testCase.expectedCompletion, a.GetAwaitingCompletion())
+			require.Equal(t, testCase.expectedCompletion, a.GetHandedOff())
 			protorequire.ProtoEqual(t, beforeState.GetHandoffTime(), a.GetHandoffTime())
 			protorequire.ProtoEqual(t, beforeState.GetOriginalOptions(), a.GetOriginalOptions())
 

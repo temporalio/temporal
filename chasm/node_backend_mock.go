@@ -7,10 +7,13 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/service/history/tasks"
@@ -49,6 +52,19 @@ type MockNodeBackend struct {
 	HandleRecordTimeSkippingTransition        func(transition *TimeSkippingTransition)
 
 	HandleChasmDLQScheduledPureTaskOnValidationEnabled func() bool
+
+	HandlePrepareWorkflowActivity func(
+		ctx context.Context,
+		scheduledEventID int64,
+		attempt WorkflowActivityAttempt,
+	) (bool, error)
+	HandleRecordWorkflowActivityEvent   func(ctx context.Context, event WorkflowActivityEvent) error
+	HandleWorkflowActivityInfo          func(scheduledEventID int64) (WorkflowActivityTaskInfo, error)
+	HandleRecordWorkflowActivityHandoff func(ctx context.Context, token *tokenspb.Task) (metrics.Handler, bool, error)
+	HandleRetainWorkflowActivityFailure func(
+		scheduledEventID int64,
+		previous, failure *failurepb.Failure,
+	) (*failurepb.Failure, error)
 
 	// Recorded calls (protected by mu).
 	mu                  sync.Mutex
@@ -315,4 +331,49 @@ func (m *MockNodeBackend) NumTasksAdded() int {
 		count += len(ts)
 	}
 	return count
+}
+
+func (m *MockNodeBackend) PrepareWorkflowActivity(
+	ctx context.Context,
+	scheduledEventID int64,
+	attempt WorkflowActivityAttempt,
+) (bool, error) {
+	if m.HandlePrepareWorkflowActivity != nil {
+		return m.HandlePrepareWorkflowActivity(ctx, scheduledEventID, attempt)
+	}
+	return false, nil
+}
+
+func (m *MockNodeBackend) RecordWorkflowActivityEvent(ctx context.Context, event WorkflowActivityEvent) error {
+	if m.HandleRecordWorkflowActivityEvent != nil {
+		return m.HandleRecordWorkflowActivityEvent(ctx, event)
+	}
+	return nil
+}
+
+func (m *MockNodeBackend) WorkflowActivityInfo(scheduledEventID int64) (WorkflowActivityTaskInfo, error) {
+	if m.HandleWorkflowActivityInfo != nil {
+		return m.HandleWorkflowActivityInfo(scheduledEventID)
+	}
+	return WorkflowActivityTaskInfo{}, nil
+}
+
+func (m *MockNodeBackend) RecordWorkflowActivityHandoff(
+	ctx context.Context,
+	token *tokenspb.Task,
+) (metrics.Handler, bool, error) {
+	if m.HandleRecordWorkflowActivityHandoff != nil {
+		return m.HandleRecordWorkflowActivityHandoff(ctx, token)
+	}
+	return nil, false, nil
+}
+
+func (m *MockNodeBackend) RetainWorkflowActivityFailure(
+	scheduledEventID int64,
+	previous, failure *failurepb.Failure,
+) (*failurepb.Failure, error) {
+	if m.HandleRetainWorkflowActivityFailure != nil {
+		return m.HandleRetainWorkflowActivityFailure(scheduledEventID, previous, failure)
+	}
+	return nil, nil
 }

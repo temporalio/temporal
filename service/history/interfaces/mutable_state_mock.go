@@ -1795,6 +1795,22 @@ func (mr *MockMutableStateMockRecorder) ChasmWorkflowComponentReadOnly(ctx any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ChasmWorkflowComponentReadOnly", reflect.TypeOf((*MockMutableState)(nil).ChasmWorkflowComponentReadOnly), ctx)
 }
 
+// ChasmWorkflowForActivity mocks base method.
+func (m *MockMutableState) ChasmWorkflowForActivity(ctx context.Context, scheduledEventID int64) (*workflow1.Workflow, chasm.MutableContext, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ChasmWorkflowForActivity", ctx, scheduledEventID)
+	ret0, _ := ret[0].(*workflow1.Workflow)
+	ret1, _ := ret[1].(chasm.MutableContext)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// ChasmWorkflowForActivity indicates an expected call of ChasmWorkflowForActivity.
+func (mr *MockMutableStateMockRecorder) ChasmWorkflowForActivity(ctx, scheduledEventID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ChasmWorkflowForActivity", reflect.TypeOf((*MockMutableState)(nil).ChasmWorkflowForActivity), ctx, scheduledEventID)
+}
+
 // CheckResettable mocks base method.
 func (m *MockMutableState) CheckResettable() error {
 	m.ctrl.T.Helper()

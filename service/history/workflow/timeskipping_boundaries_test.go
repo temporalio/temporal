@@ -95,6 +95,7 @@ func TestPendingActivityRetryUsesVirtualTime(t *testing.T) {
 			t.Parallel()
 			ctrl := gomock.NewController(t)
 			ms := historyi.NewMockMutableState(ctrl)
+			ms.EXPECT().ChasmEnabled().Return(false)
 			ms.EXPECT().Now().Return(virtualNow)
 			ms.EXPECT().GetActivityType(gomock.Any(), gomock.Any()).Return(&commonpb.ActivityType{Name: "activity"}, nil)
 			ai := &persistencespb.ActivityInfo{

@@ -225,6 +225,11 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 		false,
 		`EnableActivityEagerDispatchCheck controls whether history asks matching for a grant before eagerly dispatching an activity.`,
 	)
+	WorkflowActivityHandoffEnabled = NewNamespaceBoolSetting(
+		"activity.workflowAsyncHandoffEnabled",
+		false,
+		`Enables workflow activity handoff reporting and handoff options.`,
+	)
 	EnableCancelActivityWorkerCommand = NewNamespaceBoolSetting(
 		"system.enableCancelActivityWorkerCommand",
 		false,

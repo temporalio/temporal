@@ -19,6 +19,7 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -58,13 +59,18 @@ func (d *wfaDriver) testContext() context.Context {
 // wfaHandle is a handle to a workflow-scheduled activity.
 type wfaHandle struct {
 	activityDriverState
-	model      *activityModel // the model state reached, so driveEvent can check each event
-	d          *wfaDriver
-	run        sdkclient.WorkflowRun
-	workflowID string
-	runID      string
-	activityID string
-	taskQueue  string
+	model             *activityModel // the model state reached, so driveEvent can check each event
+	d                 *wfaDriver
+	run               sdkclient.WorkflowRun
+	workflowID        string
+	runID             string
+	activityID        string
+	taskQueue         string
+	workflowTaskQueue string
+	scheduledEventID  int64
+
+	// Workflow tasks are driven directly through RPCs instead of an SDK workflow worker.
+	rawWorkflow bool
 }
 
 // driveTrace starts a workflow, which schedules an activity, and then advances that activity
@@ -89,7 +95,7 @@ func (a *wfaHandle) testContext() context.Context {
 }
 
 func (a *wfaHandle) awaitTimeout(t testing.TB, e model.Event, deadline time.Time) {
-	awaitActivityTimeout(t, a, e, deadline, false)
+	awaitActivityTimeout(t, a, e, deadline, timeoutType(e), false)
 }
 
 // timeoutInfo is the most recent timeout the activity reports. DescribeWorkflowExecution exposes the
@@ -98,10 +104,18 @@ func (a *wfaHandle) awaitTimeout(t testing.TB, e model.Event, deadline time.Time
 func (a *wfaHandle) timeoutInfo(t require.TestingT) activityTimeoutInfo {
 	if pa := a.pendingActivityInfo(t); pa != nil {
 		return activityTimeoutInfo{
-			timeout: pa.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType(),
-			attempt: pa.GetAttempt(),
+			timeout:        pa.GetLastFailure().GetTimeoutFailureInfo().GetTimeoutType(),
+			attempt:        pa.GetAttempt(),
+			handoffAttempt: pa.GetHandoffAttempt(),
 		}
 	}
+
+	if a.rawWorkflow {
+		event := a.terminalEvent()
+		typ := event.GetActivityTaskTimedOutEventAttributes().GetFailure().GetTimeoutFailureInfo().GetTimeoutType()
+		return activityTimeoutInfo{terminal: true, timeout: typ, outcomeTimeout: typ}
+	}
+
 	if timeoutErr, ok := errors.AsType[*temporal.TimeoutError](a.run.Get(a.testContext(), nil)); ok {
 		return activityTimeoutInfo{timeout: timeoutErr.TimeoutType(), outcomeTimeout: timeoutErr.TimeoutType(), terminal: true}
 	}
@@ -124,9 +138,10 @@ func (a *wfaHandle) awaitDispatchDelay(t testing.TB, e model.Event) {
 }
 
 func (d *wfaDriver) start(t *testing.T, cfg activityConfig) *wfaHandle {
-	if cfg.EagerStart {
-		return d.startEager(t, cfg)
+	if cfg.EagerStart || cfg.HandoffOptions != nil {
+		return d.startRawWorkflow(t, cfg)
 	}
+
 	cfg.StartDelay = 0 // WFA does not support start delay, but SAA/WFA tests often share config
 	wfTQ := testcore.RandomizeStr("wfa-wf")
 	actTQ := testcore.RandomizeStr("wfa-act")
@@ -163,7 +178,16 @@ func (d *wfaDriver) start(t *testing.T, cfg activityConfig) *wfaHandle {
 	return a
 }
 
-func (d *wfaDriver) startEager(t *testing.T, cfg activityConfig) *wfaHandle {
+// startRawWorkflow drives workflow tasks directly so tests can set handoff options
+// before SDK support exists and inspect eager tasks returned by workflow-task completion.
+// TODO: Use the SDK workflow worker for handoff tests once SDK scheduling supports handoff options.
+func (d *wfaDriver) startRawWorkflow(t *testing.T, cfg activityConfig) *wfaHandle {
+	requestEagerExecution := cfg.EagerStart
+	if cfg.HandoffOptions != nil {
+		// Handoff-enabled WFA uses Matching, even when eager execution is requested.
+		cfg.EagerStart = false
+	}
+
 	wfTQ := testcore.RandomizeStr("wfa-eager-wf")
 	actTQ := testcore.RandomizeStr("wfa-eager-act")
 	const actID = "act"
@@ -189,37 +213,47 @@ func (d *wfaDriver) startEager(t *testing.T, cfg activityConfig) *wfaHandle {
 	require.NoError(t, err)
 	require.NotEmpty(t, workflowTask.GetTaskToken(), "workflow start did not produce a workflow task")
 
-	activityTask, err := fc.RespondWorkflowTaskCompleted(d.testContext(), &workflowservice.RespondWorkflowTaskCompletedRequest{
-		Namespace: d.env.Namespace().String(),
-		Identity:  d.env.Tv().WorkerIdentity(),
-		TaskToken: workflowTask.GetTaskToken(),
-		Commands: []*commandpb.Command{{
-			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-					ActivityId:             actID,
-					ActivityType:           d.env.Tv().ActivityType(),
-					TaskQueue:              &taskqueuepb.TaskQueue{Name: actTQ},
-					Input:                  payloads.EncodeString(activityInput),
-					StartToCloseTimeout:    durationpb.New(cfg.startToClose()),
-					ScheduleToCloseTimeout: optionalDuration(cfg.ScheduleToClose),
-					ScheduleToStartTimeout: optionalDuration(cfg.ScheduleToStart),
-					HeartbeatTimeout:       optionalDuration(cfg.HeartbeatTimeout),
-					RetryPolicy: &commonpb.RetryPolicy{
-						InitialInterval:        durationpb.New(cfg.retryInterval()),
-						BackoffCoefficient:     cmp.Or(cfg.BackoffCoefficient, 1.0),
-						MaximumInterval:        durationpb.New(cmp.Or(cfg.MaxRetryInterval, cfg.retryInterval())),
-						MaximumAttempts:        cfg.MaxAttempts,
-						NonRetryableErrorTypes: cfg.NonRetryableErrorTypes,
+	activityTask, err := fc.RespondWorkflowTaskCompleted(
+		d.testContext(),
+		&workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: d.env.Namespace().String(),
+			Identity:  d.env.Tv().WorkerIdentity(),
+			TaskToken: workflowTask.GetTaskToken(),
+			Commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId:             actID,
+						ActivityType:           d.env.Tv().ActivityType(),
+						TaskQueue:              &taskqueuepb.TaskQueue{Name: actTQ},
+						Input:                  payloads.EncodeString(activityInput),
+						StartToCloseTimeout:    durationpb.New(cfg.startToClose()),
+						ScheduleToCloseTimeout: optionalDuration(cfg.ScheduleToClose),
+						ScheduleToStartTimeout: optionalDuration(cfg.ScheduleToStart),
+						HeartbeatTimeout:       optionalDuration(cfg.HeartbeatTimeout),
+						RetryPolicy: &commonpb.RetryPolicy{
+							InitialInterval:        durationpb.New(cfg.retryInterval()),
+							BackoffCoefficient:     cmp.Or(cfg.BackoffCoefficient, 1.0),
+							MaximumInterval:        durationpb.New(cmp.Or(cfg.MaxRetryInterval, cfg.retryInterval())),
+							MaximumAttempts:        cfg.MaxAttempts,
+							NonRetryableErrorTypes: cfg.NonRetryableErrorTypes,
+						},
+						RequestEagerExecution: requestEagerExecution,
+						HandoffOptions:        cfg.HandoffOptions,
 					},
-					RequestEagerExecution: true,
 				},
-			},
-		}},
-	})
+			}},
+		},
+	)
 	require.NoError(t, err)
-	require.Len(t, activityTask.GetActivityTasks(), 1, "eager workflow activity start did not return a task")
-	task := activityTask.GetActivityTasks()[0]
+
+	var task *workflowservice.PollActivityTaskQueueResponse
+	if cfg.EagerStart {
+		require.Len(t, activityTask.GetActivityTasks(), 1, "eager workflow activity start did not return a task")
+		task = activityTask.GetActivityTasks()[0]
+	} else {
+		require.Empty(t, activityTask.GetActivityTasks())
+	}
 
 	t.Cleanup(func() {
 		if err := d.env.SdkClient().TerminateWorkflow(context.Background(), wfID, started.GetRunId(), "eager activity driver cleanup"); err != nil {
@@ -227,14 +261,24 @@ func (d *wfaDriver) startEager(t *testing.T, cfg activityConfig) *wfaHandle {
 		}
 	})
 	return &wfaHandle{
-		activityDriverState: activityDriverState{cfg: cfg, token: task.GetTaskToken(), lastTask: task, startedAttempt: task.GetAttempt()},
-		model:               newActivityModel(cfg),
-		d:                   d,
-		run:                 d.env.SdkClient().GetWorkflow(d.testContext(), wfID, started.GetRunId()),
-		workflowID:          wfID,
-		runID:               started.GetRunId(),
-		activityID:          actID,
-		taskQueue:           actTQ,
+		activityDriverState: activityDriverState{
+			cfg:                   cfg,
+			token:                 task.GetTaskToken(),
+			lastTask:              task,
+			startedAttempt:        task.GetAttempt(),
+			startedHandoffAttempt: task.GetHandoffAttempt(),
+		},
+		model:             newActivityModel(cfg),
+		d:                 d,
+		run:               d.env.SdkClient().GetWorkflow(d.testContext(), wfID, started.GetRunId()),
+		workflowID:        wfID,
+		runID:             started.GetRunId(),
+		activityID:        actID,
+		taskQueue:         actTQ,
+		workflowTaskQueue: wfTQ,
+		// After WorkflowTaskStarted, +1 is WorkflowTaskCompleted and +2 is ActivityTaskScheduled.
+		scheduledEventID: workflowTask.GetStartedEventId() + 2,
+		rawWorkflow:      true,
 	}
 }
 
@@ -317,6 +361,26 @@ func (a *wfaHandle) activityInfo(t require.TestingT) activityInfo {
 // terminalOutcome waits for the activity to reach a terminal state and reports it. A workflow activity's
 // terminal status is not in PendingActivities, so it is read from the workflow-result error's cause.
 func (a *wfaHandle) terminalOutcome(t require.TestingT) activityTerminalOutcome {
+	if a.rawWorkflow {
+		event := a.terminalEvent()
+		switch event.GetEventType() {
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+			return activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+			return activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED}
+		case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+			return activityTerminalOutcome{
+				status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
+				retryState: event.GetActivityTaskTimedOutEventAttributes().GetRetryState(),
+			}
+		default:
+			return activityTerminalOutcome{
+				status:     enumspb.ACTIVITY_EXECUTION_STATUS_FAILED,
+				retryState: event.GetActivityTaskFailedEventAttributes().GetRetryState(),
+			}
+		}
+	}
+
 	err := a.run.Get(a.testContext(), nil)
 	if err == nil {
 		return activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED}
@@ -354,7 +418,13 @@ func (a *wfaHandle) observedState(t require.TestingT) activityState {
 	if pendingActivity == nil {
 		return activityState{closed: true}
 	}
-	return activityState{runState: pendingActivity.GetState(), attempt: pendingActivity.GetAttempt()}
+
+	return activityState{
+		runState:       pendingActivity.GetState(),
+		attempt:        pendingActivity.GetAttempt(),
+		handoffAttempt: pendingActivity.GetHandoffAttempt(),
+		handedOff:      pendingActivity.GetHandedOff(),
+	}
 }
 
 // wfaActivityInfo converts PendingActivityInfo to the projection shared by both the WFA and SAA
@@ -369,13 +439,22 @@ func wfaActivityInfo(p *workflowpb.PendingActivityInfo) activityInfo {
 	}
 }
 
-// waitForCancelRequested waits until the workflow-initiated cancellation reaches the activity.
+// waitForCancelRequested waits for cancellation to be pending or to close an unstarted activity.
 func (a *wfaHandle) waitForCancelRequested(t testing.TB) {
-	await.Require(a.testContext(), t, func(t *await.T) {
-		pendingActivity := a.pendingActivityInfo(t)
-		t.Require().NotNil(pendingActivity, "activity is no longer in progress")
-		t.Require().Equal(enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED, pendingActivity.GetState())
-	}, activityDriverTimeout, activityDriverPollInterval)
+	await.Require(
+		a.testContext(),
+		t,
+		func(t *await.T) {
+			pendingActivity := a.pendingActivityInfo(t)
+			if pendingActivity == nil {
+				return
+			}
+
+			t.Require().Equal(enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED, pendingActivity.GetState())
+		},
+		activityDriverTimeout,
+		activityDriverPollInterval,
+	)
 }
 
 func (a *wfaHandle) respondCanceledByID() error {
@@ -398,6 +477,15 @@ func (a *wfaHandle) rpc(t testing.TB, e model.Event) error {
 	ns := a.d.env.Namespace().String()
 	ctx := a.testContext()
 	switch e.Type {
+	case model.HandoffType:
+		_, err := fc.RespondActivityTaskHandoff(
+			ctx,
+			&workflowservice.RespondActivityTaskHandoffRequest{
+				Namespace: ns,
+				TaskToken: a.token,
+			},
+		)
+		return err
 	case model.HeartbeatType:
 		_, err := fc.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
 			Namespace: ns, TaskToken: a.token, Details: activityRecordedHeartbeatDetails,
@@ -449,6 +537,37 @@ func (a *wfaHandle) rpc(t testing.TB, e model.Event) error {
 		); err != nil {
 			return err
 		}
+
+		if a.rawWorkflow {
+			task, err := fc.PollWorkflowTaskQueue(
+				ctx,
+				&workflowservice.PollWorkflowTaskQueueRequest{
+					Namespace: ns,
+					TaskQueue: &taskqueuepb.TaskQueue{Name: a.workflowTaskQueue},
+				},
+			)
+			if err != nil {
+				return err
+			}
+
+			_, err = fc.RespondWorkflowTaskCompleted(
+				ctx,
+				&workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: ns,
+					TaskToken: task.GetTaskToken(),
+					Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+							RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: a.scheduledEventID},
+						},
+					}},
+				},
+			)
+			if err != nil {
+				return err
+			}
+		}
+
 		a.waitForCancelRequested(t)
 		return nil
 	case model.PauseType:
@@ -494,11 +613,85 @@ func (a *wfaHandle) pollForTask(t require.TestingT, timeout time.Duration) *work
 }
 
 func (a *wfaHandle) handoffInfo(t require.TestingT) activityHandoffInfo {
-	require.FailNow(t, "TODO: implement workflow activity handoff metadata")
-	return activityHandoffInfo{}
+	info := a.pendingActivityInfo(t)
+	if info == nil {
+		return activityHandoffInfo{}
+	}
+
+	return activityHandoffInfo{
+		handoffTime:            info.GetHandoffTime(),
+		options:                info.GetActivityOptions().GetHandoffOptions(),
+		handedOff:              info.GetHandedOff(),
+		startToCloseTimeout:    info.GetActivityOptions().GetStartToCloseTimeout().AsDuration(),
+		scheduleToCloseTimeout: info.GetActivityOptions().GetScheduleToCloseTimeout().AsDuration(),
+	}
 }
 
 func (a *wfaHandle) terminalFailureInfo(t require.TestingT) activityFailureInfo {
-	require.FailNow(t, "TODO: implement retained workflow activity failure metadata")
-	return activityFailureInfo{}
+	event := a.terminalEvent()
+	attributes := event.GetActivityTaskFailedEventAttributes()
+	outcome := &activitypb.ActivityExecutionOutcome{
+		RetryState: attributes.GetRetryState(),
+		Value:      &activitypb.ActivityExecutionOutcome_Failure{Failure: attributes.GetFailure()},
+	}
+	return activityFailureInfo{
+		attempt:         a.lastTask.GetAttempt(),
+		handoffAttempt:  a.lastTask.GetHandoffAttempt(),
+		lastFailure:     attributes.GetFailure(),
+		recordedOutcome: outcome,
+	}
+}
+
+// terminalEvent waits for the activity's completion, failure, cancellation, or timeout event.
+// It reads history because manually driven workflows stay open after the activity closes.
+func (a *wfaHandle) terminalEvent() *historypb.HistoryEvent {
+	var terminal *historypb.HistoryEvent
+	await.Require(
+		a.testContext(),
+		a.d.t,
+		func(t *await.T) {
+			response, err := a.d.env.FrontendClient().GetWorkflowExecutionHistory(
+				t.Context(),
+				&workflowservice.GetWorkflowExecutionHistoryRequest{
+					Namespace: a.d.env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{
+						WorkflowId: a.workflowID,
+						RunId:      a.runID,
+					},
+				},
+			)
+			require.NoError(t, err)
+
+			scheduledID := a.scheduledEventID
+			for _, event := range response.GetHistory().GetEvents() {
+				if event.GetActivityTaskScheduledEventAttributes().GetActivityId() == a.activityID {
+					scheduledID = event.GetEventId()
+				}
+
+				var id int64
+				switch event.GetEventType() {
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+					id = event.GetActivityTaskCompletedEventAttributes().GetScheduledEventId()
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+					id = event.GetActivityTaskFailedEventAttributes().GetScheduledEventId()
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+					id = event.GetActivityTaskTimedOutEventAttributes().GetScheduledEventId()
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+					id = event.GetActivityTaskCanceledEventAttributes().GetScheduledEventId()
+				default:
+					continue
+				}
+
+				if id != 0 && id == scheduledID {
+					terminal = event
+				}
+			}
+
+			require.NotNil(t, terminal, "activity has no terminal history event")
+		},
+		activityDriverTimeout,
+		activityDriverPollInterval,
+	)
+
+	return terminal
 }

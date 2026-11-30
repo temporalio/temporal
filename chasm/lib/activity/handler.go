@@ -683,23 +683,46 @@ func (h *handler) RespondActivityTaskHandoff(
 		return nil, err
 	}
 
-	// TODO: Implement workflow activity handoff.
-	if len(token.GetComponentRef()) == 0 {
-		return nil, serviceerror.NewUnimplemented("workflow activity handoff is not supported")
-	}
-
 	ns, err := h.namespaceRegistry.GetNamespaceByID(namespace.ID(req.GetNamespaceId()))
 	if err != nil {
 		return nil, err
 	}
 
 	namespaceName := ns.Name().String()
-	if !h.config.Enabled(namespaceName) || !h.config.StandaloneHandoffEnabled(namespaceName) {
+	if token.GetWorkflowId() != "" {
+		if !h.config.WorkflowActivityHandoffEnabled(namespaceName) {
+			return nil, serviceerror.NewUnimplemented("workflow activity handoff is disabled")
+		}
+	} else if !h.config.Enabled(namespaceName) || !h.config.StandaloneHandoffEnabled(namespaceName) {
 		return nil, serviceerror.NewUnimplemented("standalone activity handoff is disabled")
 	}
 
-	result, _, err := chasm.UpdateComponent(ctx, token.GetComponentRef(), (*Activity).HandleHandoff,
-		WithToken[*activitypb.RespondActivityTaskHandoffRequest]{Token: token, Request: req})
+	ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
+
+	input := WithToken[*activitypb.RespondActivityTaskHandoffRequest]{Token: token, Request: req}
+	var result *HandoffResult
+	// Workflow activities scheduled without handoff options can still report handoff.
+	if len(token.GetComponentRef()) == 0 {
+		ref := chasm.NewComponentRefByArchetypeID(chasm.ExecutionKey{
+			NamespaceID: token.GetNamespaceId(),
+			BusinessID:  token.GetWorkflowId(),
+			RunID:       token.GetRunId(),
+		}, chasm.WorkflowArchetypeID)
+		result, _, err = chasm.UpdateComponent(
+			ctx,
+			ref,
+			func(
+				target workflowActivityHandoffTarget,
+				mutableContext chasm.MutableContext,
+				input WithToken[*activitypb.RespondActivityTaskHandoffRequest],
+			) (*HandoffResult, error) {
+				return target.HandoffActivity(mutableContext, input)
+			},
+			input,
+		)
+	} else {
+		result, _, err = chasm.UpdateComponent(ctx, token.GetComponentRef(), (*Activity).HandleHandoff, input)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -709,4 +732,11 @@ func (h *handler) RespondActivityTaskHandoff(
 	}
 
 	return &activitypb.RespondActivityTaskHandoffResponse{FrontendResponse: result.Response}, nil
+}
+
+// workflowActivityHandoffTarget allows handoff reporting through the workflow root.
+// The interface avoids importing the workflow package, which already imports activity.
+// TODO: Remove this interface once workflow activities are fully ported to CHASM.
+type workflowActivityHandoffTarget interface {
+	HandoffActivity(chasm.MutableContext, WithToken[*activitypb.RespondActivityTaskHandoffRequest]) (*HandoffResult, error)
 }

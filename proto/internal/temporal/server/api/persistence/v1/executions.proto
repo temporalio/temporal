@@ -782,6 +782,15 @@ message ActivityInfo {
   // Replication: This field is part of ActivityInfo and is automatically replicated
   // via state-based replication. No special handling is needed.
   temporal.server.api.clock.v1.VectorClock started_clock = 52;
+
+  // True while the current activity task is handed off and awaiting external completion.
+  // CHASM-backed activities store this flag in their activity component instead.
+  bool handed_off = 53;
+
+  // First accepted handoff time for the most recent activity task.
+  // Retained until the next worker pickup or applied reset.
+  // CHASM-backed activities store this timestamp in their activity component instead.
+  google.protobuf.Timestamp handoff_time = 54;
 }
 
 // timer_map column

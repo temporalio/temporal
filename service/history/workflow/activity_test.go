@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/namespace"
@@ -57,7 +58,8 @@ func (s *activitySuite) SetupTest() {
 
 	s.mockMutableState = historyi.NewMockMutableState(s.controller)
 	s.mockMutableState.EXPECT().Now().DoAndReturn(s.mockShard.GetTimeSource().Now).AnyTimes()
-
+	s.mockMutableState.EXPECT().ChasmEnabled().Return(false).AnyTimes()
+	s.mockMutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), gomock.Any()).Return(nil, nil, nil).AnyTimes()
 	s.mockNamespaceRegistry = s.mockShard.Resource.NamespaceCache
 
 	s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.GlobalNamespaceEntry, nil).AnyTimes()
@@ -354,6 +356,7 @@ func (s *activitySuite) AddActivityInfo() *persistencespb.ActivityInfo {
 
 func (s *activitySuite) TestResetPausedActivityAcceptance() {
 	ai := s.AddActivityInfo()
+	ai.HandoffTime = timestamppb.New(time.Unix(100, 0))
 
 	prevStamp := ai.Stamp
 	pauseInfo := &persistencespb.ActivityInfo_PauseInfo{
@@ -387,6 +390,7 @@ func (s *activitySuite) TestResetPausedActivityAcceptance() {
 	s.True(ai.Paused, "ActivityInfo.Paused shouldn't change by reset")
 	s.Equal(pauseInfo, ai.PauseInfo, "ActivityInfo.PauseInfo shouldn't change by reset")
 	s.Equal(timerTaskStatus, ai.TimerTaskStatus, "ActivityInfo.TimerTaskStatus shouldn't change by reset")
+	s.Nil(ai.HandoffTime, "an applied reset must clear the handoff time even while kept paused")
 }
 
 func (s *activitySuite) TestResetAndUnPauseActivityAcceptance() {
@@ -434,6 +438,9 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 	ai := s.AddActivityInfo()
 	ai.StartedEventId = 2
 	ai.StartedTime = timestamppb.New(s.mockShard.GetTimeSource().Now())
+	handoffTime := timestamppb.New(time.Unix(100, 0))
+	ai.HandoffTime = handoffTime
+	ai.HandedOff = true
 
 	pauseInfo := &persistencespb.ActivityInfo_PauseInfo{
 		PauseTime: timestamppb.New(s.mockShard.GetTimeSource().Now()),
@@ -457,6 +464,10 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 	s.False(ai.Paused, "ActivityInfo.Paused should be cleared by reset")
 	s.Nil(ai.PauseInfo, "ActivityInfo.PauseInfo should be cleared by reset")
 	s.Equal(int32(TimerTaskStatusNone), ai.TimerTaskStatus, "ActivityInfo.TimerTaskStatus should be reset to none")
+
+	// The running task keeps its handoff state until the pending reset applies.
+	s.Equal(handoffTime, ai.HandoffTime)
+	s.True(ai.HandedOff)
 
 	// Simulate the transaction-close step that recreates activity timers.
 	timerCreated, err := NewTimerSequence(s.mutableState).CreateNextActivityTimer()
@@ -625,4 +636,86 @@ func (s *activitySuite) TestResetActivity_ScheduledEventLookupErrors() {
 			tc.assertErr(err)
 		})
 	}
+}
+
+func TestIsActivityTaskNotFoundForToken(t *testing.T) {
+	t.Parallel()
+
+	t.Run("NotStarted", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{}
+		ai := &persistencespb.ActivityInfo{StartedEventId: common.EmptyEventID}
+
+		// isCompletedByID unset -> treat as false
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// isCompletedByID = false -> still true if not started
+		completed := false
+		r.True(IsActivityTaskNotFoundForToken(token, ai, &completed))
+	})
+
+	t.Run("CompletionByIDBeforeStart", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{}
+		ai := &persistencespb.ActivityInfo{StartedEventId: common.EmptyEventID}
+
+		completed := true
+		// When completed-by-ID path, missing StartedEventId should not trigger not-found
+		r.False(IsActivityTaskNotFoundForToken(token, ai, &completed))
+	})
+
+	t.Run("AttemptMismatch", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{ScheduledEventId: 10, Attempt: 2}
+		ai := &persistencespb.ActivityInfo{StartedEventId: 11, Attempt: 3}
+
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// Match attempt -> not found should be false (no other mismatches)
+		ai.Attempt = 2
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+	})
+
+	t.Run("StartVersion", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{StartVersion: 5}
+		ai := &persistencespb.ActivityInfo{StartedEventId: 11, StartVersion: 6}
+
+		// Both non-empty and different -> true
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// Equal -> false
+		ai.StartVersion = 5
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// One side empty -> start-version check is skipped
+		ai.StartVersion = common.EmptyVersion
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+	})
+
+	t.Run("Version", func(t *testing.T) {
+		t.Parallel()
+		r := require.New(t)
+
+		token := &tokenspb.Task{Version: 7}
+		ai := &persistencespb.ActivityInfo{StartedEventId: 11, Version: 8}
+
+		r.True(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		ai.Version = 7
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+
+		// If token.Version is empty, version check is skipped -> false
+		token.Version = common.EmptyVersion
+		ai.Version = 12345
+		r.False(IsActivityTaskNotFoundForToken(token, ai, nil))
+	})
 }

@@ -141,6 +141,10 @@ func recordActivityTaskStarted(
 		return nil, rejectCodeUndefined, err
 	}
 
+	if scheduledEvent.GetActivityTaskScheduledEventAttributes().GetHandoffOptions() != nil {
+		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask("activity task must be started through its CHASM component")
+	}
+
 	response := &historyservice.RecordActivityTaskStartedResponse{
 		ScheduledEvent:              scheduledEvent,
 		CurrentAttemptScheduledTime: ai.ScheduledTime,
