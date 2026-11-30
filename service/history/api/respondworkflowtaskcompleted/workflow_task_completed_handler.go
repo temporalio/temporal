@@ -60,6 +60,7 @@ type (
 		identity                string
 		workerControlTaskQueue  string
 		workflowTaskCompletedID int64
+		completedEvent          *historypb.HistoryEvent
 		workflowTaskDeployment  *deploymentpb.Deployment
 
 		// internal state
@@ -623,7 +624,7 @@ func (handler *workflowTaskCompletedHandler) handleEagerActivityCandidates(
 			continue
 		}
 
-		mutation, err := handler.handlePostCommandEagerExecuteActivity(candidate.attr, candidate.activityInfo)
+		mutation, err := handler.handlePostCommandEagerExecuteActivity(candidate.attr, candidate.activityInfo, false)
 		if err != nil {
 			return nil, err
 		}
@@ -697,29 +698,31 @@ func eagerDispatchRequestCount(items []*matchingservice.GrantEagerDispatchReques
 func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivity(
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
 	ai *persistencespb.ActivityInfo,
+	alreadyStarted bool,
 ) (workflowTaskResponseMutation, error) {
-	var stamp *commonpb.WorkerVersionStamp
-	// eager activity always uses workflow's build ID
-	buildId := handler.mutableState.GetAssignedBuildId()
-	stamp = &commonpb.WorkerVersionStamp{UseVersioning: buildId != "", BuildId: buildId}
-
-	shardClock, err := handler.shard.NewVectorClock()
-	if err != nil {
-		return nil, err
-	}
-
-	if _, err := handler.mutableState.AddActivityTaskStartedEvent(
-		ai,
-		ai.GetScheduledEventId(),
-		uuid.NewString(),
-		handler.identity,
-		stamp,
-		handler.workflowTaskDeployment,
-		nil,
-		handler.workerControlTaskQueue, // Eager: activity runs on the same worker that completed the WFT.
-		shardClock,
-	); err != nil {
-		return nil, err
+	shardClock := ai.GetStartedClock()
+	if !alreadyStarted {
+		// Eager activity always uses the workflow's build ID.
+		buildId := handler.mutableState.GetAssignedBuildId()
+		stamp := &commonpb.WorkerVersionStamp{UseVersioning: buildId != "", BuildId: buildId}
+		var err error
+		shardClock, err = handler.shard.NewVectorClock()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := handler.mutableState.AddActivityTaskStartedEvent(
+			ai,
+			ai.GetScheduledEventId(),
+			uuid.NewString(),
+			handler.identity,
+			stamp,
+			handler.workflowTaskDeployment,
+			nil,
+			handler.workerControlTaskQueue,
+			shardClock,
+		); err != nil {
+			return nil, err
+		}
 	}
 
 	executionInfo := handler.mutableState.GetExecutionInfo()

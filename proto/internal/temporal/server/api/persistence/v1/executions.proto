@@ -333,6 +333,10 @@ message WorkflowExecutionInfo {
   // never reads or sets it. The value describes the local copy of the record, so it is not
   // replicated, and applying a replicated snapshot or mutation keeps the local value.
   bytes persistence_metadata = 118;
+
+  // The history format selected by the first successful Workflow Task completion.
+  // Unspecified with an earlier completion means legacy history.
+  temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 120;
 }
 
 message TimeSkippingInfo {

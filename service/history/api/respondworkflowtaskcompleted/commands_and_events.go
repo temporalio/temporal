@@ -2,24 +2,27 @@ package respondworkflowtaskcompleted
 
 import (
 	"context"
+	"time"
 
-	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
-	enumsspb "go.temporal.io/server/api/enums/v1"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/metrics"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type workerEventAppender interface {
+	PrepareOrderedWorkflowTask(*historyi.WorkflowTaskInfo, *workflowservice.RespondWorkflowTaskCompletedRequest)
 	AddWorkflowTaskWorkerEvent(*historypb.HistoryEvent, string) (*historypb.HistoryEvent, error)
-	AdoptPendingLocalActivity(int64, *workflowservice.PendingLocalActivity, string) error
+	AdoptPendingActivity(int64, *workflowservice.PendingActivityHandoff, time.Time, string, *clockspb.VectorClock) error
+	SetWorkflowTaskEventTime(*time.Time)
 }
 
 type completionStreamPhase int
@@ -27,8 +30,6 @@ type completionStreamPhase int
 const (
 	completionCommands completionStreamPhase = iota
 	completionResults
-	completionTaskScheduled
-	completionTaskStarted
 )
 
 func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
@@ -36,9 +37,14 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	request *workflowservice.RespondWorkflowTaskCompletedRequest,
 	limits historyi.WorkflowTaskCompletionLimits,
 	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
+	workflowTask *historyi.WorkflowTaskInfo,
 ) ([]workflowTaskResponseMutation, error) {
 	items := request.GetCommandsAndEvents()
-	if err := handler.validateCompletionStream(items, request.GetPendingLocalActivities()); err != nil {
+	taskStarted := workflowTask.StartedTime
+	if err := validateOrderedOffsets(request); err != nil {
+		return nil, err
+	}
+	if err := handler.validateCompletionStream(items, request.GetPendingActivities()); err != nil {
 		return nil, err
 	}
 
@@ -46,16 +52,58 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	if !ok {
 		return nil, serviceerror.NewInternal("mutable state cannot append worker events")
 	}
+	defer workerState.SetWorkflowTaskEventTime(nil)
+	workerState.PrepareOrderedWorkflowTask(workflowTask, request)
+	completionBoundary := 0
+	for i, item := range items {
+		if item.GetEvent() != nil {
+			completionBoundary = i + 1
+		}
+	}
+	for _, pending := range request.GetPendingActivities() {
+		if position := int(pending.GetScheduledCommandPosition()); position > completionBoundary {
+			completionBoundary = position
+		}
+	}
 	generatedIDs := make(map[int64]int64, len(items))
 	phase := completionCommands
-	var pendingTask *historyi.WorkflowTaskInfo
 	var mutations []workflowTaskResponseMutation
+	var prefixCommandEvents []*historypb.HistoryEvent
+	completeTask := func() error {
+		workerState.SetWorkflowTaskEventTime(nil)
+		event, err := handler.mutableState.AddWorkflowTaskCompletedEvent(workflowTask, request, limits)
+		if err != nil {
+			return err
+		}
+		if event == nil {
+			return serviceerror.NewInternal("ordered workflow task completion was not recorded")
+		}
+		handler.completedEvent = event
+		handler.workflowTaskCompletedID = event.GetEventId()
+		for _, commandEvent := range prefixCommandEvents {
+			switch attrs := commandEvent.GetAttributes().(type) {
+			case *historypb.HistoryEvent_ActivityTaskScheduledEventAttributes:
+				attrs.ActivityTaskScheduledEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			case *historypb.HistoryEvent_TimerStartedEventAttributes:
+				attrs.TimerStartedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			}
+		}
+		return nil
+	}
 
 	for i, item := range items {
+		if i == completionBoundary {
+			if err := completeTask(); err != nil {
+				return nil, err
+			}
+		}
 		position := int64(i + 1)
+		itemTime := taskStarted.Add(item.GetElapsedSinceTaskDelivery().AsDuration())
+		workerState.SetWorkflowTaskEventTime(&itemTime)
 		if command := item.GetCommand(); command != nil {
-			if phase == completionTaskScheduled || phase == completionTaskStarted {
-				return nil, serviceerror.NewInvalidArgument("command requires a completed workflow task")
+			if i < completionBoundary && command.GetCommandType() != enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK &&
+				command.GetCommandType() != enumspb.COMMAND_TYPE_START_TIMER {
+				return nil, serviceerror.NewInvalidArgument("unsupported command before ordered workflow task completion")
 			}
 			// A local result can wake workflow code again without a new server
 			// Workflow Task. The same completed task owns every command block in
@@ -68,6 +116,9 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			if response != nil {
 				if response.historyEvent != nil {
 					generatedIDs[position] = response.historyEvent.GetEventId()
+					if i < completionBoundary {
+						prefixCommandEvents = append(prefixCommandEvents, response.historyEvent)
+					}
 				}
 				if response.workflowTaskResponseMutation != nil {
 					mutations = append(mutations, response.workflowTaskResponseMutation)
@@ -85,10 +136,10 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 		switch input.GetEventType() {
 		case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
 			enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+			enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+			enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+			enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
 			enumspb.EVENT_TYPE_TIMER_FIRED:
-			if phase != completionCommands && phase != completionResults {
-				return nil, serviceerror.NewInvalidArgument("worker result requires a completed workflow task")
-			}
 			resolved := proto.Clone(input).(*historypb.HistoryEvent)
 			if err = resolveWorkerEventReferences(resolved, generatedIDs); err != nil {
 				return nil, err
@@ -105,81 +156,6 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			recorded, err = workerState.AddWorkflowTaskWorkerEvent(resolved, handler.identity)
 			phase = completionResults
 
-		case enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:
-			if phase != completionCommands && phase != completionResults {
-				return nil, serviceerror.NewInvalidArgument("workflow task is already pending")
-			}
-			pendingTask, err = handler.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
-			if err == nil {
-				generatedIDs[position] = pendingTask.ScheduledEventID
-				phase = completionTaskScheduled
-			}
-
-		case enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED:
-			if phase != completionTaskScheduled {
-				return nil, serviceerror.NewInvalidArgument("workflow task start requires a scheduled task")
-			}
-			attrs := input.GetWorkflowTaskStartedEventAttributes()
-			if attrs == nil {
-				return nil, serviceerror.NewInvalidArgument("workflow task start has no attributes")
-			}
-			if attrs.GetScheduledEventId() != 0 {
-				scheduledID, ok := generatedIDs[attrs.GetScheduledEventId()]
-				if !ok || scheduledID != pendingTask.ScheduledEventID {
-					return nil, serviceerror.NewInvalidArgument("workflow task start references a different scheduled task")
-				}
-			}
-			requestID := attrs.GetRequestId()
-			if requestID == "" {
-				requestID = uuid.NewString()
-			}
-			queue := pendingTask.TaskQueue
-			recorded, pendingTask, err = handler.mutableState.AddWorkflowTaskStartedEvent(
-				pendingTask.ScheduledEventID, requestID, queue, handler.identity,
-				request.GetWorkerVersionStamp(), nil, handler.updateRegistry, true,
-				nil, 0, handler.workerControlTaskQueue,
-			)
-			if err == nil {
-				phase = completionTaskStarted
-			}
-
-		case enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED:
-			if phase != completionTaskStarted {
-				return nil, serviceerror.NewInvalidArgument("workflow task completion requires a started task")
-			}
-			if attrs := input.GetWorkflowTaskCompletedEventAttributes(); attrs != nil {
-				if attrs.GetScheduledEventId() != 0 {
-					scheduledID, ok := generatedIDs[attrs.GetScheduledEventId()]
-					if !ok || scheduledID != pendingTask.ScheduledEventID {
-						return nil, serviceerror.NewInvalidArgument("workflow task completion references a different scheduled task")
-					}
-				}
-				if attrs.GetStartedEventId() != 0 {
-					startedID, ok := generatedIDs[attrs.GetStartedEventId()]
-					if !ok || startedID != pendingTask.StartedEventID {
-						return nil, serviceerror.NewInvalidArgument("workflow task completion references a different started task")
-					}
-				}
-			}
-			// The outer RPC metadata belongs to the polled task. Each locally
-			// completed task has its own optional SDK and metering metadata.
-			localCompletion := *request
-			localCompletion.Commands = nil
-			localCompletion.CommandsAndEvents = nil
-			localCompletion.Messages = nil
-			localCompletion.QueryResults = nil
-			localCompletion.SdkMetadata = input.GetWorkflowTaskCompletedEventAttributes().GetSdkMetadata()
-			localCompletion.MeteringMetadata = input.GetWorkflowTaskCompletedEventAttributes().GetMeteringMetadata()
-			recorded, err = handler.mutableState.AddWorkflowTaskCompletedEvent(pendingTask, &localCompletion, limits)
-			if err == nil && recorded == nil {
-				return nil, serviceerror.NewInternal("local workflow task completion was not recorded")
-			}
-			if err == nil {
-				handler.workflowTaskCompletedID = recorded.GetEventId()
-				pendingTask = nil
-				phase = completionCommands
-			}
-
 		default:
 			return nil, serviceerror.NewInvalidArgument("unsupported event in commands_and_events")
 		}
@@ -190,14 +166,16 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			generatedIDs[position] = recorded.GetEventId()
 		}
 	}
-	if phase == completionTaskScheduled || phase == completionTaskStarted {
-		return nil, serviceerror.NewInvalidArgument("local workflow task is incomplete")
+	if handler.completedEvent == nil {
+		if err := completeTask(); err != nil {
+			return nil, err
+		}
 	}
 	if phase == completionResults {
 		handler.hasBufferedEventsOrMessages = true
 	}
-	seenPending := make(map[int64]struct{}, len(request.GetPendingLocalActivities()))
-	for _, pending := range request.GetPendingLocalActivities() {
+	seenPending := make(map[int64]struct{}, len(request.GetPendingActivities()))
+	for _, pending := range request.GetPendingActivities() {
 		position := pending.GetScheduledCommandPosition()
 		if _, duplicate := seenPending[position]; duplicate {
 			return nil, serviceerror.NewInvalidArgument("duplicate pending local activity")
@@ -207,8 +185,28 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 		if !ok || id == 0 {
 			return nil, serviceerror.NewInvalidArgument("pending local activity must reference a scheduled activity command")
 		}
-		if err := workerState.AdoptPendingLocalActivity(id, pending, handler.identity); err != nil {
+		var startedClock *clockspb.VectorClock
+		if pending.GetRunningLocally() {
+			var err error
+			startedClock, err = handler.shard.NewVectorClock()
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := workerState.AdoptPendingActivity(id, pending, taskStarted, handler.identity, startedClock); err != nil {
 			return nil, err
+		}
+		if pending.GetRunningLocally() {
+			activityInfo, ok := handler.mutableState.GetActivityInfo(id)
+			if !ok {
+				return nil, serviceerror.NewInternal("adopted activity disappeared")
+			}
+			attrs := items[position-1].GetCommand().GetScheduleActivityTaskCommandAttributes()
+			mutation, err := handler.handlePostCommandEagerExecuteActivity(attrs, activityInfo, true)
+			if err != nil {
+				return nil, err
+			}
+			mutations = append(mutations, mutation)
 		}
 	}
 
@@ -228,7 +226,56 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	return mutations, nil
 }
 
-func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*workflowservice.WorkflowTaskCommandOrEvent, pending []*workflowservice.PendingLocalActivity) error {
+func validateOrderedOffsets(request *workflowservice.RespondWorkflowTaskCompletedRequest) error {
+	elapsed := request.GetElapsedSinceTaskDeliveryAtSend()
+	if elapsed == nil || elapsed.CheckValid() != nil || elapsed.AsDuration() < 0 {
+		return serviceerror.NewInvalidArgument("invalid elapsed time at send")
+	}
+	validObserved := func(offset *durationpb.Duration) bool {
+		return offset != nil && offset.CheckValid() == nil &&
+			offset.AsDuration() >= 0 && offset.AsDuration() <= elapsed.AsDuration()
+	}
+	var previous, visible time.Duration
+	for _, item := range request.GetCommandsAndEvents() {
+		if !validObserved(item.GetElapsedSinceTaskDelivery()) {
+			return serviceerror.NewInvalidArgument("invalid ordered item elapsed offset")
+		}
+		offset := item.GetElapsedSinceTaskDelivery().AsDuration()
+		if offset < previous {
+			return serviceerror.NewInvalidArgument("ordered item offsets must be nondecreasing")
+		}
+		previous = offset
+		if item.GetCommand() != nil && offset != visible {
+			return serviceerror.NewInvalidArgument("command offset must equal its activation time")
+		}
+		if event := item.GetEvent(); event != nil {
+			switch event.GetEventType() {
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+				enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+				enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+				enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+				enumspb.EVENT_TYPE_TIMER_FIRED:
+				visible = offset
+			}
+		}
+	}
+	for _, pending := range request.GetPendingActivities() {
+		for _, offset := range []*durationpb.Duration{
+			pending.GetLastAttemptCompleteOffset(), pending.GetLastHeartbeatUpdateOffset(), pending.GetStartedOffset(),
+		} {
+			if offset != nil && !validObserved(offset) {
+				return serviceerror.NewInvalidArgument("invalid pending activity observed offset")
+			}
+		}
+		if offset := pending.GetNextAttemptScheduleOffset(); offset != nil &&
+			(offset.CheckValid() != nil || offset.AsDuration() < 0) {
+			return serviceerror.NewInvalidArgument("invalid pending activity retry offset")
+		}
+	}
+	return nil
+}
+
+func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*workflowservice.WorkflowTaskCommandOrEvent, pending []*workflowservice.PendingActivityHandoff) error {
 	generatedActivityIDs := make(map[int64]string)
 	startedPositions := make(map[int64]struct{})
 	completedStarts := make(map[int64]struct{})
@@ -261,9 +308,24 @@ func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*w
 			if event.GetActivityTaskStartedEventAttributes() != nil {
 				startedPositions[event.GetEventId()] = struct{}{}
 			}
-			if attrs := event.GetActivityTaskCompletedEventAttributes(); attrs != nil {
-				completedStarts[attrs.GetStartedEventId()] = struct{}{}
-				if id, ok := generatedActivityIDs[attrs.GetScheduledEventId()]; ok {
+			var scheduled, started int64
+			switch {
+			case event.GetActivityTaskCompletedEventAttributes() != nil:
+				attrs := event.GetActivityTaskCompletedEventAttributes()
+				scheduled, started = attrs.GetScheduledEventId(), attrs.GetStartedEventId()
+			case event.GetActivityTaskFailedEventAttributes() != nil:
+				attrs := event.GetActivityTaskFailedEventAttributes()
+				scheduled, started = attrs.GetScheduledEventId(), attrs.GetStartedEventId()
+			case event.GetActivityTaskTimedOutEventAttributes() != nil:
+				attrs := event.GetActivityTaskTimedOutEventAttributes()
+				scheduled, started = attrs.GetScheduledEventId(), attrs.GetStartedEventId()
+			case event.GetActivityTaskCanceledEventAttributes() != nil:
+				attrs := event.GetActivityTaskCanceledEventAttributes()
+				scheduled, started = attrs.GetScheduledEventId(), attrs.GetStartedEventId()
+			}
+			if started != 0 {
+				completedStarts[started] = struct{}{}
+				if id, ok := generatedActivityIDs[scheduled]; ok {
 					handler.localActivityIDs[id] = struct{}{}
 				}
 			}
@@ -271,7 +333,7 @@ func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*w
 	}
 	for position := range startedPositions {
 		if _, completed := completedStarts[position]; !completed {
-			return serviceerror.NewInvalidArgument("unfinished local activity start must be reported in pending_local_activities without a history event")
+			return serviceerror.NewInvalidArgument("unfinished local activity start must be reported in pending_activities without a history event")
 		}
 	}
 	return handler.attrValidator.ValidateCommandSequence(commands)
@@ -284,6 +346,18 @@ func resolveWorkerEventReferences(event *historypb.HistoryEvent, generatedIDs ma
 			return 0, serviceerror.NewInvalidArgument("worker event references an output without a history event")
 		}
 		return id, nil
+	}
+	resolveActivity := func(scheduled, started *int64) error {
+		scheduledID, err := resolve(*scheduled)
+		if err != nil {
+			return err
+		}
+		startedID, err := resolve(*started)
+		if err != nil {
+			return err
+		}
+		*scheduled, *started = scheduledID, startedID
+		return nil
 	}
 	switch event.GetEventType() {
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
@@ -301,16 +375,32 @@ func resolveWorkerEventReferences(event *historypb.HistoryEvent, generatedIDs ma
 		if attrs == nil {
 			return serviceerror.NewInvalidArgument("activity completed event has no attributes")
 		}
-		scheduledID, err := resolve(attrs.GetScheduledEventId())
+		return resolveActivity(&attrs.ScheduledEventId, &attrs.StartedEventId)
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+		attrs := event.GetActivityTaskFailedEventAttributes()
+		if attrs == nil {
+			return serviceerror.NewInvalidArgument("activity failed event has no attributes")
+		}
+		return resolveActivity(&attrs.ScheduledEventId, &attrs.StartedEventId)
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+		attrs := event.GetActivityTaskTimedOutEventAttributes()
+		if attrs == nil {
+			return serviceerror.NewInvalidArgument("activity timed out event has no attributes")
+		}
+		return resolveActivity(&attrs.ScheduledEventId, &attrs.StartedEventId)
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+		attrs := event.GetActivityTaskCanceledEventAttributes()
+		if attrs == nil {
+			return serviceerror.NewInvalidArgument("activity canceled event has no attributes")
+		}
+		if err := resolveActivity(&attrs.ScheduledEventId, &attrs.StartedEventId); err != nil {
+			return err
+		}
+		cancelRequestedID, err := resolve(attrs.GetLatestCancelRequestedEventId())
 		if err != nil {
 			return err
 		}
-		startedID, err := resolve(attrs.GetStartedEventId())
-		if err != nil {
-			return err
-		}
-		attrs.ScheduledEventId = scheduledID
-		attrs.StartedEventId = startedID
+		attrs.LatestCancelRequestedEventId = cancelRequestedID
 	case enumspb.EVENT_TYPE_TIMER_FIRED:
 		attrs := event.GetTimerFiredEventAttributes()
 		if attrs == nil {

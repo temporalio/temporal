@@ -24,8 +24,15 @@ import (
 )
 
 type EventFactory struct {
-	timeSource clock.TimeSource
-	version    int64
+	timeSource        clock.TimeSource
+	version           int64
+	eventTimeOverride *time.Time
+}
+
+// SetEventTimeOverride anchors worker-produced history to the polled Workflow Task.
+// The caller must clear the override before processing independently arriving events.
+func (b *EventFactory) SetEventTimeOverride(eventTime *time.Time) {
+	b.eventTimeOverride = eventTime
 }
 
 func (b *EventFactory) CreateWorkflowExecutionStartedEvent(
@@ -1087,6 +1094,9 @@ func (b *EventFactory) createHistoryEvent(
 	eventType enumspb.EventType,
 	time time.Time,
 ) *historypb.HistoryEvent {
+	if b.eventTimeOverride != nil {
+		time = *b.eventTimeOverride
+	}
 	historyEvent := &historypb.HistoryEvent{}
 	historyEvent.EventTime = timestamppb.New(time.UTC())
 	historyEvent.EventType = eventType

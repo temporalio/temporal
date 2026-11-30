@@ -677,7 +677,7 @@ func TestHandlePostCommandEagerExecuteActivity(t *testing.T) {
 		ActivityType: &commonpb.ActivityType{Name: "test-activity"},
 	}
 
-	mutation, err := handler.handlePostCommandEagerExecuteActivity(attr, ai)
+	mutation, err := handler.handlePostCommandEagerExecuteActivity(attr, ai, false)
 	require.NoError(t, err)
 	require.NotNil(t, mutation)
 }

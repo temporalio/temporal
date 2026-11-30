@@ -10,24 +10,27 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 func TestRejectMixedWorkflowTaskCompletionFields(t *testing.T) {
 	handler := &WorkflowTaskCompletedHandler{}
 	_, err := handler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
 		CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
-			Commands:          []*commandpb.Command{{}},
-			CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{{}},
+			Commands:                       []*commandpb.Command{{}},
+			CommandsAndEvents:              []*workflowservice.WorkflowTaskCommandOrEvent{{}},
+			WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS,
+			ElapsedSinceTaskDeliveryAtSend: durationpb.New(0),
 		},
 	})
 	require.ErrorContains(t, err, "cannot both be set")
 }
 
-func TestRejectPendingLocalActivitiesWithoutStream(t *testing.T) {
+func TestRejectPendingActivitiesWithoutStream(t *testing.T) {
 	handler := &WorkflowTaskCompletedHandler{}
 	_, err := handler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
 		CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
-			PendingLocalActivities: []*workflowservice.PendingLocalActivity{{ScheduledCommandPosition: 1, Attempt: 1}},
+			PendingActivities: []*workflowservice.PendingActivityHandoff{{ScheduledCommandPosition: 1, Attempt: 1}},
 		},
 	})
 	require.ErrorContains(t, err, "requires commands_and_events")

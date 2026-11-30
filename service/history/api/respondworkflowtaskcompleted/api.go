@@ -117,17 +117,21 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	releaseLeaseWithError := true
 
 	request := req.CompleteRequest
-	if len(request.GetPendingLocalActivities()) > 0 && len(request.GetCommandsAndEvents()) == 0 {
-		return nil, serviceerror.NewInvalidArgument("pending_local_activities requires commands_and_events")
+	orderedCompletion := request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS
+	if !orderedCompletion && len(request.GetCommandsAndEvents()) > 0 {
+		return nil, serviceerror.NewInvalidArgument("commands_and_events requires the ordered workflow history format")
 	}
-	if len(request.GetCommands()) > 0 && len(request.GetCommandsAndEvents()) > 0 {
+	if orderedCompletion && request.GetElapsedSinceTaskDeliveryAtSend() == nil {
+		return nil, serviceerror.NewInvalidArgument("ordered completion requires elapsed time at send")
+	}
+	if len(request.GetPendingActivities()) > 0 && len(request.GetCommandsAndEvents()) == 0 {
+		return nil, serviceerror.NewInvalidArgument("pending_activities requires commands_and_events")
+	}
+	if len(request.GetCommands()) > 0 && orderedCompletion {
 		return nil, serviceerror.NewInvalidArgument("commands and commands_and_events cannot both be set")
 	}
-	if len(request.GetCommandsAndEvents()) > 0 && (request.GetIntermediatePage() || request.GetPageNumber() != 0) {
+	if orderedCompletion && (request.GetIntermediatePage() || request.GetPageNumber() != 0) {
 		return nil, serviceerror.NewInvalidArgument("commands_and_events does not support completion pagination")
-	}
-	if len(request.GetCommandsAndEvents()) > 0 && len(request.GetMessages()) > 0 {
-		return nil, serviceerror.NewInvalidArgument("commands_and_events does not support protocol messages")
 	}
 	token, err0 := handler.tokenSerializer.Deserialize(request.TaskToken)
 	if err0 != nil {
@@ -367,7 +371,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		}
 	}
 	// WT wasn't timed out (due to too many heartbeats), therefore WTCompleted event should be created.
-	if !wtHeartbeatTimedOut {
+	if !wtHeartbeatTimedOut && request.GetWorkflowHistoryFormat() != enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
 		completedEvent, err = ms.AddWorkflowTaskCompletedEvent(currentWorkflowTask, request, limits)
 		if err != nil {
 			return nil, err
@@ -476,10 +480,11 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			request.Messages,
 			func(msg *protocolpb.Message) string { return msg.Id },
 		)
-		if len(request.GetCommandsAndEvents()) > 0 {
+		if request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
 			responseMutations, err = workflowTaskHandler.handleCommandsAndEvents(
-				ctx, request, limits, messages,
+				ctx, request, limits, messages, currentWorkflowTask,
 			)
+			completedEvent = workflowTaskHandler.completedEvent
 		} else {
 			responseMutations, err = workflowTaskHandler.handleCommands(ctx, commands, messages)
 		}
@@ -1003,6 +1008,7 @@ func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse
 	}
 
 	resp := &workflowservice.PollWorkflowTaskQueueResponse{
+		WorkflowHistoryFormat: matchingResp.WorkflowHistoryFormat,
 		TaskToken:                  matchingResp.TaskToken,
 		WorkflowExecution:          matchingResp.WorkflowExecution,
 		WorkflowType:               matchingResp.WorkflowType,

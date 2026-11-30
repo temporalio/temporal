@@ -38,8 +38,9 @@ import (
 
 type (
 	workflowTaskStateMachine struct {
-		ms             *MutableStateImpl
-		metricsHandler metrics.Handler
+		ms                         *MutableStateImpl
+		metricsHandler             metrics.Handler
+		orderedStartedMaterialized bool
 	}
 )
 
@@ -762,17 +763,82 @@ func (m *workflowTaskStateMachine) skipWorkflowTaskCompletedEvent(workflowTaskTy
 	return true
 }
 
+// Materialize the task lifecycle before replaying worker-produced events. For a
+// speculative or transient task, the legacy path normally writes these events
+// at completion. Ordered completions can contain commands before completion,
+// so their task lifecycle must already occupy its canonical history IDs.
+func (m *workflowTaskStateMachine) materializeOrderedWorkflowTaskStarted(
+	workflowTask *historyi.WorkflowTaskInfo,
+	request *workflowservice.RespondWorkflowTaskCompletedRequest,
+) {
+	if !m.ms.IsTransientWorkflowTask() && workflowTask.Type != enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
+		return
+	}
+	m.addDeferredWorkflowTaskStartedEvents(workflowTask, request)
+	m.orderedStartedMaterialized = true
+}
+
+func (m *workflowTaskStateMachine) addDeferredWorkflowTaskStartedEvents(
+	workflowTask *historyi.WorkflowTaskInfo,
+	request *workflowservice.RespondWorkflowTaskCompletedRequest,
+) {
+	scheduledEvent := m.ms.hBuilder.AddWorkflowTaskScheduledEvent(
+		m.ms.CurrentTaskQueue(),
+		durationpb.New(workflowTask.WorkflowTaskTimeout),
+		workflowTask.Attempt,
+		workflowTask.ScheduledTime.UTC(),
+	)
+	workflowTask.ScheduledEventID = scheduledEvent.GetEventId()
+	//nolint:staticcheck // SA1019
+	versioningStamp := request.GetWorkerVersionStamp()
+	if versioningStamp.GetUseVersioning() && m.ms.GetAssignedBuildId() == "" {
+		versioningStamp = nil
+	}
+	startedEvent := m.ms.hBuilder.AddWorkflowTaskStartedEvent(
+		workflowTask.ScheduledEventID,
+		workflowTask.RequestID,
+		request.GetIdentity(),
+		workflowTask.StartedTime,
+		workflowTask.SuggestContinueAsNew,
+		workflowTask.HistorySizeBytes,
+		versioningStamp,
+		workflowTask.BuildIdRedirectCounter,
+		workflowTask.SuggestContinueAsNewReasons,
+		m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+	)
+	m.ms.hBuilder.FlushAndCreateNewBatch()
+	workflowTask.StartedEventID = startedEvent.GetEventId()
+}
+
 func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	workflowTask *historyi.WorkflowTaskInfo,
 	request *workflowservice.RespondWorkflowTaskCompletedRequest,
 	limits historyi.WorkflowTaskCompletionLimits,
 ) (*historypb.HistoryEvent, error) {
+	format := request.GetWorkflowHistoryFormat()
+	if format == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED {
+		format = enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY
+	}
+	if format != enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY &&
+		format != enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
+		return nil, serviceerror.NewInvalidArgument("invalid workflow history format")
+	}
+	selected := m.ms.executionInfo.GetWorkflowHistoryFormat()
+	if selected == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED &&
+		m.ms.executionInfo.GetLastCompletedWorkflowTaskStartedEventId() != 0 {
+		selected = enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY
+	}
+	if selected != enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED && selected != format {
+		return nil, serviceerror.NewInvalidArgument("workflow history format cannot change after first completion")
+	}
 
 	m.ms.RemoveSpeculativeWorkflowTaskTimeoutTask()
 
 	// Capture if WorkflowTaskScheduled and WorkflowTaskStarted events were created
 	// before calling m.beforeAddWorkflowTaskCompletedEvent() because it will delete workflow task info from mutable state.
-	workflowTaskScheduledStartedEventsCreated := !m.ms.IsTransientWorkflowTask() && workflowTask.Type != enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE
+	workflowTaskScheduledStartedEventsCreated := m.orderedStartedMaterialized ||
+		(!m.ms.IsTransientWorkflowTask() && workflowTask.Type != enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+	m.orderedStartedMaterialized = false
 	m.beforeAddWorkflowTaskCompletedEvent()
 
 	if m.skipWorkflowTaskCompletedEvent(workflowTask.Type, request) {
@@ -781,36 +847,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 
 	if !workflowTaskScheduledStartedEventsCreated {
 		// Create corresponding WorkflowTaskScheduled and WorkflowTaskStarted events for transient/speculative workflow tasks.
-		scheduledEvent := m.ms.hBuilder.AddWorkflowTaskScheduledEvent(
-			m.ms.CurrentTaskQueue(),
-			durationpb.New(workflowTask.WorkflowTaskTimeout),
-			workflowTask.Attempt,
-			workflowTask.ScheduledTime.UTC(),
-		)
-
-		workflowTask.ScheduledEventID = scheduledEvent.GetEventId()
-		//nolint:staticcheck // SA1019
-		versioningStamp := request.GetWorkerVersionStamp()
-		if versioningStamp.GetUseVersioning() && m.ms.GetAssignedBuildId() == "" {
-			// WV2 is not used. making sure the versioning stamp does not go through otherwise the
-			// workflow will start using WV2 which can cause issues.
-			// TODO: remove this block after deleting old wv [cleanup-old-wv]
-			versioningStamp = nil
-		}
-		startedEvent := m.ms.hBuilder.AddWorkflowTaskStartedEvent(
-			workflowTask.ScheduledEventID,
-			workflowTask.RequestID,
-			request.GetIdentity(),
-			workflowTask.StartedTime,
-			workflowTask.SuggestContinueAsNew,
-			workflowTask.HistorySizeBytes,
-			versioningStamp,
-			workflowTask.BuildIdRedirectCounter,
-			workflowTask.SuggestContinueAsNewReasons,
-			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
-		)
-		m.ms.hBuilder.FlushAndCreateNewBatch()
-		workflowTask.StartedEventID = startedEvent.GetEventId()
+		m.addDeferredWorkflowTaskStartedEvents(workflowTask, request)
 	}
 
 	deploymentName := request.GetDeploymentOptions().GetDeploymentName()
@@ -824,6 +861,15 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	wftDeployment := worker_versioning.DeploymentOrVersion(request.Deployment, wftDeploymentVersion)
 
 	// Now write the completed event
+	if format == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
+		completionTime := workflowTask.StartedTime
+		for _, item := range request.GetCommandsAndEvents() {
+			if item.GetEvent() != nil {
+				completionTime = workflowTask.StartedTime.Add(item.GetElapsedSinceTaskDelivery().AsDuration())
+			}
+		}
+		m.ms.hBuilder.SetEventTimeOverride(&completionTime)
+	}
 	event := m.ms.hBuilder.AddWorkflowTaskCompletedEvent(
 		workflowTask.ScheduledEventID,
 		workflowTask.StartedEventID,
@@ -836,6 +882,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 		wftDeployment,
 		request.VersioningBehavior,
 	)
+	m.ms.hBuilder.SetEventTimeOverride(nil)
+	event.GetWorkflowTaskCompletedEventAttributes().WorkflowHistoryFormat = format
 
 	override := m.ms.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride()
 	// Capture the pending one-time target before afterAddWorkflowTaskCompletedEvent,
@@ -1329,6 +1377,11 @@ func (m *workflowTaskStateMachine) afterAddWorkflowTaskCompletedEvent(
 	wftScheduleToClose time.Duration,
 ) error {
 	attrs := event.GetWorkflowTaskCompletedEventAttributes()
+	format := attrs.GetWorkflowHistoryFormat()
+	if format == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED {
+		format = enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY
+	}
+	m.ms.executionInfo.WorkflowHistoryFormat = format
 	m.ms.executionInfo.LastCompletedWorkflowTaskStartedEventId = attrs.GetStartedEventId()
 	m.ms.executionInfo.MostRecentWorkerVersionStamp = attrs.GetWorkerVersion()
 	m.ms.executionInfo.WorkerDeploymentName = attrs.GetWorkerDeploymentName()

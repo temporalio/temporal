@@ -3709,6 +3709,7 @@ func (e *matchingEngineImpl) convertPollWorkflowTaskQueueResponse(
 		History:                    history,
 		NextPageToken:              resp.NextPageToken,
 		PollerScalingDecision:      resp.PollerScalingDecision,
+		WorkflowHistoryFormat:      resp.WorkflowHistoryFormat,
 	}
 	return newResp, nil
 }

@@ -1224,6 +1224,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		Queries:                    matchingResp.Queries,
 		Messages:                   matchingResp.Messages,
 		PollerScalingDecision:      matchingResp.PollerScalingDecision,
+		WorkflowHistoryFormat:      matchingResp.WorkflowHistoryFormat,
 	}, nil
 }
 
@@ -1600,7 +1601,6 @@ func (wh *WorkflowHandler) RecordActivityTaskHeartbeatById(ctx context.Context, 
 		componentRef,
 		0,
 	)
-	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -1799,7 +1799,6 @@ func (wh *WorkflowHandler) RespondActivityTaskCompletedById(ctx context.Context,
 		componentRef,
 		0,
 	)
-	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -2025,7 +2024,6 @@ func (wh *WorkflowHandler) RespondActivityTaskFailedById(ctx context.Context, re
 		componentRef,
 		0,
 	)
-	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -2233,7 +2231,6 @@ func (wh *WorkflowHandler) RespondActivityTaskCanceledById(ctx context.Context, 
 		componentRef,
 		0,
 	)
-	taskToken.LocalRequestId = request.GetLocalRequestId()
 	token, err := wh.tokenSerializer.Serialize(taskToken)
 	if err != nil {
 		return nil, err
@@ -3578,6 +3575,7 @@ func (wh *WorkflowHandler) GetSystemInfo(ctx context.Context, request *workflows
 			CountGroupByExecutionStatus:     true,
 			Nexus:                           wh.httpEnabled,
 			ServerScaledDeployments:         true,
+			WorkflowCommandsAndEvents:       true,
 		},
 	}, nil
 }

@@ -410,6 +410,7 @@ func CreateRecordWorkflowTaskStartedResponse(
 		Messages:                   rawResp.Messages,
 		Version:                    rawResp.Version,
 		NextPageToken:              rawResp.NextPageToken,
+		WorkflowHistoryFormat:      rawResp.WorkflowHistoryFormat,
 	}, nil
 }
 
@@ -442,6 +443,11 @@ func CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 	response.ScheduledTime = timestamppb.New(workflowTask.ScheduledTime)
 	response.StartedTime = timestamppb.New(workflowTask.StartedTime)
 	response.Version = workflowTask.Version
+	response.WorkflowHistoryFormat = executionInfo.GetWorkflowHistoryFormat()
+	if response.WorkflowHistoryFormat == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED &&
+		executionInfo.GetLastCompletedWorkflowTaskStartedEventId() != common.EmptyEventID {
+		response.WorkflowHistoryFormat = enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY
+	}
 
 	// TODO (alex-update): Transient needs to be renamed to "TransientOrSpeculative"
 	response.TransientWorkflowTask = ms.GetTransientWorkflowTaskInfo(workflowTask, identity)

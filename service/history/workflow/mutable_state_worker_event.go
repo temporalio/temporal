@@ -1,24 +1,41 @@
 package workflow
 
 import (
+	"time"
+
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log/tag"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func (ms *MutableStateImpl) PrepareOrderedWorkflowTask(
+	workflowTask *historyi.WorkflowTaskInfo,
+	request *workflowservice.RespondWorkflowTaskCompletedRequest,
+) {
+	ms.workflowTaskManager.materializeOrderedWorkflowTaskStarted(workflowTask, request)
+}
+
+func (ms *MutableStateImpl) SetWorkflowTaskEventTime(eventTime *time.Time) {
+	ms.hBuilder.SetEventTimeOverride(eventTime)
+}
 
 // AdoptPendingLocalActivity saves the latest worker attempt snapshot without
 // adding an intermediate ActivityTaskStarted event to history. A running local
 // attempt remains transient; an idle one gets a server dispatch/retry task.
-func (ms *MutableStateImpl) AdoptPendingLocalActivity(
+func (ms *MutableStateImpl) AdoptPendingActivity(
 	scheduledEventID int64,
-	pending *workflowservice.PendingLocalActivity,
+	pending *workflowservice.PendingActivityHandoff,
+	taskStarted time.Time,
 	identity string,
+	startedClock *clockspb.VectorClock,
 ) error {
 	if err := ms.checkMutability(tag.WorkflowActionWorkflowTaskCompleted); err != nil {
 		return err
@@ -32,41 +49,54 @@ func (ms *MutableStateImpl) AdoptPendingLocalActivity(
 		(ai.RetryMaximumAttempts > 0 && attempt > ai.RetryMaximumAttempts) {
 		return serviceerror.NewInvalidArgument("invalid pending local activity attempt")
 	}
-	if attempt > 1 && (pending.GetLastFailure() == nil || pending.GetLastAttemptCompleteTime() == nil ||
-		(!pending.GetRunningLocally() && pending.GetNextAttemptScheduleTime() == nil)) {
+	if attempt > 1 && (pending.GetLastFailure() == nil || pending.GetLastAttemptCompleteOffset() == nil ||
+		(!pending.GetRunningLocally() && pending.GetNextAttemptScheduleOffset() == nil)) {
 		return serviceerror.NewInvalidArgument("retried local activity requires last failure, completion time, and idle retry schedule")
 	}
-	if attempt == 1 && (pending.GetLastFailure() != nil || pending.GetLastAttemptCompleteTime() != nil ||
-		pending.GetNextAttemptScheduleTime() != nil) {
+	if attempt == 1 && (pending.GetLastFailure() != nil || pending.GetLastAttemptCompleteOffset() != nil ||
+		pending.GetNextAttemptScheduleOffset() != nil) {
 		return serviceerror.NewInvalidArgument("first local activity attempt cannot have retry state")
 	}
-	if pending.GetRunningLocally() && (pending.GetRequestId() == "" || pending.GetStartedTime() == nil) {
-		return serviceerror.NewInvalidArgument("running local activity requires a request ID and start time")
+	if pending.GetRunningLocally() && pending.GetStartedOffset() == nil {
+		return serviceerror.NewInvalidArgument("running local activity requires a start offset")
 	}
-	if pending.GetRunningLocally() && pending.GetNextAttemptScheduleTime() != nil {
+	if pending.GetRunningLocally() && pending.GetNextAttemptScheduleOffset() != nil {
 		return serviceerror.NewInvalidArgument("running local activity cannot have a next attempt schedule time")
 	}
-	if !pending.GetRunningLocally() && (pending.GetStartedTime() != nil || pending.GetRequestId() != "") {
+	if !pending.GetRunningLocally() && pending.GetStartedOffset() != nil {
 		return serviceerror.NewInvalidArgument("idle local activity cannot have a started attempt")
 	}
+	var lastAttemptCompleteTime, lastHeartbeatUpdateTime, startedTime *timestamppb.Timestamp
+	if offset := pending.GetLastAttemptCompleteOffset(); offset != nil {
+		lastAttemptCompleteTime = timestamppb.New(taskStarted.Add(offset.AsDuration()))
+	}
+	if offset := pending.GetLastHeartbeatUpdateOffset(); offset != nil {
+		lastHeartbeatUpdateTime = timestamppb.New(taskStarted.Add(offset.AsDuration()))
+	}
+	if offset := pending.GetStartedOffset(); offset != nil {
+		startedTime = timestamppb.New(taskStarted.Add(offset.AsDuration()))
+	}
 	if attempt > 1 {
-		nextTime := pending.GetNextAttemptScheduleTime().AsTime()
-		if nextTime.IsZero() {
-			nextTime = pending.GetStartedTime().AsTime()
+		nextTime := taskStarted
+		if offset := pending.GetNextAttemptScheduleOffset(); offset != nil {
+			nextTime = nextTime.Add(offset.AsDuration())
+		} else if startedTime != nil {
+			nextTime = startedTime.AsTime()
 		}
 		if err := ms.updateActivityInfoForRetries(ai, nextTime, attempt, pending.GetLastFailure()); err != nil {
 			return err
 		}
 	}
 	if err := ms.UpdateActivity(scheduledEventID, func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-		info.LastAttemptCompleteTime = pending.GetLastAttemptCompleteTime()
+		info.LastAttemptCompleteTime = lastAttemptCompleteTime
 		info.LastHeartbeatDetails = pending.GetLastHeartbeatDetails()
-		info.LastHeartbeatUpdateTime = pending.GetLastHeartbeatUpdateTime()
+		info.LastHeartbeatUpdateTime = lastHeartbeatUpdateTime
 		if pending.GetRunningLocally() {
 			info.StartedEventId = common.TransientEventID
 			info.StartVersion = ms.GetCurrentVersion()
-			info.RequestId = pending.GetRequestId()
-			info.StartedTime = pending.GetStartedTime()
+			info.StartedClock = startedClock
+			info.RequestId = uuid.NewString()
+			info.StartedTime = startedTime
 			info.StartedIdentity = identity
 		}
 		return nil
@@ -144,6 +174,62 @@ func (ms *MutableStateImpl) AddWorkflowTaskWorkerEvent(
 		)
 		ms.hBuilder.AddUnbufferedEvent(event)
 		if err := ms.ApplyActivityTaskCompletedEvent(event); err != nil {
+			return nil, err
+		}
+		return event, nil
+
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+		attrs := input.GetActivityTaskFailedEventAttributes()
+		if attrs == nil || attrs.GetFailure() == nil {
+			return nil, serviceerror.NewInvalidArgument("activity failed event has no failure")
+		}
+		ai, ok := ms.GetActivityInfo(attrs.GetScheduledEventId())
+		if !ok || ai.StartedEventId != attrs.GetStartedEventId() || ai.StartedEventId == common.EmptyEventID {
+			return nil, serviceerror.NewInvalidArgument("activity failure does not match a started activity")
+		}
+		event := ms.hBuilder.CreateActivityTaskFailedEvent(
+			ai.ScheduledEventId, ai.StartedEventId, attrs.GetFailure(), attrs.GetRetryState(), identity,
+		)
+		event.GetActivityTaskFailedEventAttributes().Cause = attrs.GetCause()
+		ms.hBuilder.AddUnbufferedEvent(event)
+		if err := ms.ApplyActivityTaskFailedEvent(event); err != nil {
+			return nil, err
+		}
+		return event, nil
+
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
+		attrs := input.GetActivityTaskTimedOutEventAttributes()
+		if attrs == nil || attrs.GetFailure() == nil {
+			return nil, serviceerror.NewInvalidArgument("activity timed out event has no failure")
+		}
+		ai, ok := ms.GetActivityInfo(attrs.GetScheduledEventId())
+		if !ok || ai.StartedEventId != attrs.GetStartedEventId() || ai.StartedEventId == common.EmptyEventID {
+			return nil, serviceerror.NewInvalidArgument("activity timeout does not match a started activity")
+		}
+		event := ms.hBuilder.CreateActivityTaskTimedOutEvent(
+			ai.ScheduledEventId, ai.StartedEventId, attrs.GetFailure(), attrs.GetRetryState(),
+		)
+		ms.hBuilder.AddUnbufferedEvent(event)
+		if err := ms.ApplyActivityTaskTimedOutEvent(event); err != nil {
+			return nil, err
+		}
+		return event, nil
+
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+		attrs := input.GetActivityTaskCanceledEventAttributes()
+		if attrs == nil {
+			return nil, serviceerror.NewInvalidArgument("activity canceled event has no attributes")
+		}
+		ai, ok := ms.GetActivityInfo(attrs.GetScheduledEventId())
+		if !ok || ai.StartedEventId != attrs.GetStartedEventId() || ai.StartedEventId == common.EmptyEventID ||
+			!ai.CancelRequested || ai.CancelRequestId != attrs.GetLatestCancelRequestedEventId() {
+			return nil, serviceerror.NewInvalidArgument("activity cancellation does not match a pending cancel request")
+		}
+		event := ms.hBuilder.CreateActivityTaskCanceledEvent(
+			ai.ScheduledEventId, ai.StartedEventId, ai.CancelRequestId, attrs.GetDetails(), identity,
+		)
+		ms.hBuilder.AddUnbufferedEvent(event)
+		if err := ms.ApplyActivityTaskCanceledEvent(event); err != nil {
 			return nil, err
 		}
 		return event, nil
