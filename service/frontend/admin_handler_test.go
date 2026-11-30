@@ -1801,7 +1801,6 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 				return
 			}
 			s.NoError(err)
-			s.NotNil(response)
 			s.ProtoEqual(tc.expectedResponse, response)
 		})
 	}
