@@ -12,8 +12,30 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/testx/parallelsuite"
 	testxlogger "go.temporal.io/testx/testlogger"
 )
+
+type compatibilitySuite struct {
+	parallelsuite.Suite[*compatibilitySuite]
+}
+
+func TestCompatibilitySuite(t *testing.T) {
+	parallelsuite.Run(t, &compatibilitySuite{})
+}
+
+func (s *compatibilitySuite) TestWithLoggerPreservesServerInterface() {
+	testLogger := testlogger.NewTestLogger(s.T(), testlogger.FailOnExpectedErrorOnly)
+	capture := testLogger.StartCapture()
+
+	log.With(testLogger, tag.String("inherited", "value")).Info("with")
+	testLogger.WithTags(tag.String("direct", "value")).Info("with-tags")
+
+	s.Equal([]testlogger.CapturedLog{
+		{Level: testlogger.Info, Message: "with", Tags: []tag.Tag{tag.String("inherited", "value")}},
+		{Level: testlogger.Info, Message: "with-tags", Tags: []tag.Tag{tag.String("direct", "value")}},
+	}, capture.Snapshot())
+}
 
 type outputT struct {
 	*testing.T
@@ -73,7 +95,7 @@ func TestFailureReportsCaller(t *testing.T) {
 			cmd.Env = append(os.Environ(), "TESTLOGGER_FAILURE_PROBE="+level)
 			output, err := cmd.CombinedOutput()
 			require.Error(t, err)
-			require.Regexp(t, `output_test.go:[0-9]+: (FAIL: Unexpected|captured log pattern not found)`, string(output))
+			require.Regexp(t, `logger_test.go:[0-9]+: (FAIL: Unexpected|captured log pattern not found)`, string(output))
 		})
 	}
 }
