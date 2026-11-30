@@ -16,7 +16,12 @@ import (
 	"github.com/cenkalti/backoff/v5"
 )
 
-const artifactDownloadTimeout = 60 * time.Second
+const (
+	artifactDownloadTimeout = 60 * time.Second
+	artifactFetchAttempts   = 3
+	artifactFetchBackoff    = 5 * time.Second
+	artifactFetchFactor     = 2
+)
 
 // Artifact represents a downloadable GitHub Actions artifact.
 type Artifact struct {
@@ -217,17 +222,12 @@ func LatestAttemptArtifacts(artifacts []Artifact, pattern string) []Artifact {
 	return selected
 }
 
-const (
-	artifactFetchAttempts = 3
-	artifactFetchBackoff  = 5 * time.Second
-)
-
 // FetchArtifactFiles downloads an artifact and extracts the files selected by include into
 // outputDir. Transient failures are retried with exponential backoff.
 func FetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
 	policy := backoff.NewExponentialBackOff()
 	policy.InitialInterval = artifactFetchBackoff
-	policy.Multiplier = 2
+	policy.Multiplier = artifactFetchFactor
 	return backoff.Retry(ctx, func() ([]string, error) {
 		zipPath, err := DownloadArtifact(ctx, repo, artifactID, outputDir)
 		if err != nil {
