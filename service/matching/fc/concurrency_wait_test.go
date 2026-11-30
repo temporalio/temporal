@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -41,7 +42,7 @@ func newWaitingConcurrencyLimiter() (*Readiness, *concurrencyState, <-chan concu
 			return nil, ctx.Err()
 		}
 	}}
-	r := NewReadiness(client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	setTokens(r, 7, 0)
 	return r, r.getConcurrencyLimiter(testNsID, testConKey), calls
 }
@@ -140,7 +141,7 @@ func TestConcurrencyWaitNotFoundAllowsReserve(t *testing.T) {
 				return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, ReserveSuccess: []bool{true}}, nil
 			},
 		}
-		r := NewReadiness(client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+		r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 		defer r.Stop()
 		setTokens(r, 7, 0)
 		ready := make(chan struct{}, 1)

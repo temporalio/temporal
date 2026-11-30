@@ -9,7 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.temporal.io/server/tools/common/junit"
+	"go.temporal.io/testx/junit"
 )
 
 func TestReadJUnitReport(t *testing.T) {

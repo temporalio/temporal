@@ -12,6 +12,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
 var errCommitFailure = serviceerror.NewFailedPrecondition("commit failed")
@@ -64,6 +65,18 @@ func (r *Readiness) makeLimiterTx(nsID namespace.ID, task fcTask, lim Limiter) l
 		pri := makeWakePriority(task.PriorityAndAge())
 
 		return newConcurrencyTx(cs, config, lim.ConfigVersion, pri)
+
+	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
+		lls := r.getLocalLimiter(nsID, lim.Key)
+
+		// if config is missing or wrong type, zero params means "no limit"
+		var config simplelimiter.Params
+		if p, ok := lim.Config.(*simplelimiter.Params); ok && p != nil {
+			config = *p
+		}
+		pri := makeWakePriority(task.PriorityAndAge())
+
+		return newLocalLimiterTx(lls, config, pri)
 
 	default:
 		// TODO(fc): log or notify here

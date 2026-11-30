@@ -134,6 +134,7 @@ func NewWorkflowWithSignal(
 			nil,
 			-1, // sentinel: eager-exec path didn't consult matching, has no routing revision
 			workerControlQueue,
+			newMutableState.SessionInfo(),
 		)
 		if err != nil {
 			// Unable to add WorkflowTaskStarted event to history

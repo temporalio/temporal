@@ -10,6 +10,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
@@ -58,7 +59,7 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 		}
 		return &fcpb.ConcurrencyServiceBatchResponse{Generation: generation, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}, nil
 	}}
-	r := NewReadiness(client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
 	defer tx.Close()
@@ -115,7 +116,7 @@ func TestConcurrencyIgnoresOlderGenerationHint(t *testing.T) {
 
 func checkedConcurrencyTx(t *testing.T) (*Readiness, *Tx) {
 	t.Helper()
-	r := NewReadiness(nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
 	setTokens(r, 1, 1)
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
@@ -145,7 +146,9 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 			cancels <- cancelCall{req: req, contextErr: ctx.Err(), deadline: deadline, hasDeadline: ok}
 			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, AvailableSlotsHint: 1}, nil
 		}}
-		r := NewReadiness(client, readinessConfig{cancelReservationTimeout: func() time.Duration { return timeout }})
+		r := NewReadiness(clock.NewRealTimeSource(), client, readinessConfig{
+			cancelReservationTimeout: func() time.Duration { return timeout },
+		})
 		defer r.Stop()
 		tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
 		defer tx.Close()
@@ -174,7 +177,7 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 }
 
 func TestSkipCheck_DoesNotConsumeOrReturnTokens(t *testing.T) {
-	r := NewReadiness(nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
 	setTokens(r, 1, 5)
 
