@@ -1121,9 +1121,9 @@ func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_DualVisibility() {
 
 	testIndexName1 := testIndexName + "-1"
 	testIndexName2 := testIndexName + "-2"
-	mockVisManager1.EXPECT().GetStoreNames().Return([]string{elasticsearch.PersistenceName}).AnyTimes()
+	mockVisManager1.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName}).AnyTimes()
 	mockVisManager1.EXPECT().GetIndexName().Return(testIndexName1).AnyTimes()
-	mockVisManager2.EXPECT().GetStoreNames().Return([]string{elasticsearch.PersistenceName}).AnyTimes()
+	mockVisManager2.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName}).AnyTimes()
 	mockVisManager2.EXPECT().GetIndexName().Return(testIndexName2).AnyTimes()
 
 	saTypeMap := searchattribute.TestEsNameTypeMap()
