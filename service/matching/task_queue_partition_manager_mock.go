@@ -120,6 +120,20 @@ func (mr *MocktaskQueuePartitionManagerMockRecorder) DispatchQueryTask(ctx, task
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DispatchQueryTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).DispatchQueryTask), ctx, taskId, request)
 }
 
+// ExclusiveWorkerAssigned mocks base method.
+func (m *MocktaskQueuePartitionManager) ExclusiveWorkerAssigned() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExclusiveWorkerAssigned")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// ExclusiveWorkerAssigned indicates an expected call of ExclusiveWorkerAssigned.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) ExclusiveWorkerAssigned() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerAssigned", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).ExclusiveWorkerAssigned))
+}
+
 // GetAllPollerInfo mocks base method.
 func (m *MocktaskQueuePartitionManager) GetAllPollerInfo() []*taskqueue.PollerInfo {
 	m.ctrl.T.Helper()
@@ -366,6 +380,18 @@ func (m *MocktaskQueuePartitionManager) Start() {
 func (mr *MocktaskQueuePartitionManagerMockRecorder) Start() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).Start))
+}
+
+// StartSessionWorkerQueueDrain mocks base method.
+func (m *MocktaskQueuePartitionManager) StartSessionWorkerQueueDrain() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "StartSessionWorkerQueueDrain")
+}
+
+// StartSessionWorkerQueueDrain indicates an expected call of StartSessionWorkerQueueDrain.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) StartSessionWorkerQueueDrain() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartSessionWorkerQueueDrain", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).StartSessionWorkerQueueDrain))
 }
 
 // Stop mocks base method.

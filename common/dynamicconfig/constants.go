@@ -1274,6 +1274,16 @@ Links embedded in completion callbacks are not included; they count toward callb
 to allow waiting on the "Accepted" lifecycle stage.`,
 	)
 
+	EnableSingleSessionWorkers = NewNamespaceBoolSetting(
+		"frontend.enableSingleSessionWorkers",
+		false,
+		`EnableSingleSessionWorkers allows workflow and activity polls with single-session worker options.`,
+	)
+	EnableMultiSessionWorkers = NewNamespaceBoolSetting(
+		"frontend.enableMultiSessionWorkers",
+		false,
+		`EnableMultiSessionWorkers allows workflow and activity polls with multi-session worker options.`,
+	)
 	FrontendEnableWorkerVersioningDataAPIs = NewNamespaceBoolSetting(
 		"frontend.workerVersioningDataAPIs",
 		false,
@@ -1310,6 +1320,26 @@ to a version that supports the DeleteExecution API.`,
 		`DeleteNamespaceDeleteActivityRPS is an RPS per every parallel delete executions activity.
 Total RPS is equal to DeleteNamespaceDeleteActivityRPS * DeleteNamespaceConcurrentDeleteExecutionsActivities.
 Default value is 100. Despite starting with 'frontend.' this setting is used by a worker and can be changed while namespace is deleted.`,
+	)
+	NamespaceRestoreConvergenceWait = NewGlobalDurationSetting(
+		"frontend.namespaceRestoreConvergenceWait",
+		5*time.Second,
+		`NamespaceRestoreConvergenceWait is how long RestoreNamespace waits for every cluster in the
+namespace's replication config to apply the restore before it returns UNAVAILABLE.`,
+	)
+	NamespaceRestoreRefreshRPS = NewNamespaceIntSetting(
+		"worker.namespaceRestoreRefreshRPS",
+		100,
+		`NamespaceRestoreRefreshRPS is the rate at which the restore job of a namespace sends refresh
+requests. Each execution is refreshed on every cluster that holds it, one request per cluster, and
+failed requests are retried. Can be changed while a restore runs, to slow a restore whose tasks
+history can't keep up with.`,
+	)
+	NamespaceRestoreRefreshConcurrency = NewGlobalIntSetting(
+		"worker.namespaceRestoreRefreshConcurrency",
+		20,
+		`NamespaceRestoreRefreshConcurrency is the number of executions a namespace restore job refreshes
+concurrently. Read at the start of each page of executions.`,
 	)
 	DeleteNamespacePageSize = NewGlobalIntSetting(
 		"frontend.deleteNamespaceDeletePageSize",
@@ -1509,6 +1539,12 @@ backlog lag, count, and age for VERSIONED queues.`,
 		"matching.forwarderMaxRatePerSecond",
 		10,
 		`MatchingForwarderMaxRatePerSecond is the max rate at which add/query can be forwarded`,
+	)
+	MatchingSessionWorkerQueueDrainMaxRatePerSecond = NewTaskQueueFloatSetting(
+		"matching.sessionWorkerQueueDrainMaxRatePerSecond",
+		100,
+		`MatchingSessionWorkerQueueDrainMaxRatePerSecond is the max rate at which a dead multi-session worker's queue asks
+History to unbind the workflows of its backlog tasks`,
 	)
 	MatchingForwarderMaxChildrenPerNode = NewTaskQueueIntSetting(
 		"matching.forwarderMaxChildrenPerNode",

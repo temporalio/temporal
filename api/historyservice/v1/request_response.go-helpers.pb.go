@@ -338,6 +338,80 @@ func (this *ResetStickyTaskQueueResponse) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type UnbindSessionRequest to the protobuf v3 wire format
+func (val *UnbindSessionRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type UnbindSessionRequest from the protobuf v3 wire format
+func (val *UnbindSessionRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *UnbindSessionRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two UnbindSessionRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *UnbindSessionRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *UnbindSessionRequest
+	switch t := that.(type) {
+	case *UnbindSessionRequest:
+		that1 = t
+	case UnbindSessionRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type UnbindSessionResponse to the protobuf v3 wire format
+func (val *UnbindSessionResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type UnbindSessionResponse from the protobuf v3 wire format
+func (val *UnbindSessionResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *UnbindSessionResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two UnbindSessionResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *UnbindSessionResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *UnbindSessionResponse
+	switch t := that.(type) {
+	case *UnbindSessionResponse:
+		that1 = t
+	case UnbindSessionResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type ExecuteMultiOperationRequest to the protobuf v3 wire format
 func (val *ExecuteMultiOperationRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
