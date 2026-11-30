@@ -145,12 +145,8 @@ func (c *fairBacklogManagerImpl) initState(state taskQueueState, err error) {
 	// Pass scale info back to physical tq from unversioned (default) queue.
 	// This must be done before c.initializedError.Set().
 	// If we're going to set up draining, let the draining manager do it, so it can merge state.
-	if c.queueKey().Partition().IsRoot() && !c.queueKey().IsVersioned() {
-		if c.isDraining {
-			c.pqMgr.MergeScaleStateAndStartScaleManager(state.scaleState)
-		} else if !state.otherHasTasks {
-			c.pqMgr.StartScaleManager(state.scaleState)
-		}
+	if c.queueKey().Partition().IsRoot() && !c.queueKey().IsVersioned() && (c.isDraining || !state.otherHasTasks) {
+		c.pqMgr.StartScaleManager(state.scaleState, c.isDraining)
 	}
 
 	if state.otherHasTasks {

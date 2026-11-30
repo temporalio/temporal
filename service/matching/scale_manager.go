@@ -563,12 +563,7 @@ func mergeScaleStates(
 		merged = &persistencespb.PartitionScaleState{}
 	}
 	merged.MaxTarget = max(merged.MaxTarget, older.GetMaxTarget())
-	olderBits := bitSet(older.GetBacklogState())
-	for i := range olderBits.len() {
-		if olderBits.get(i) {
-			merged.BacklogState = bitSet(merged.BacklogState).set(i)
-		}
-	}
+	merged.BacklogState = bitSet(merged.BacklogState).union(older.GetBacklogState())
 	if proto.Equal(merged, active) {
 		return active, false
 	}

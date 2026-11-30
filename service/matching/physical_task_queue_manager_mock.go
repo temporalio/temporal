@@ -226,18 +226,6 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) MarkAlive() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAlive", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).MarkAlive))
 }
 
-// MergeScaleStateAndStartScaleManager mocks base method.
-func (m *MockphysicalTaskQueueManager) MergeScaleStateAndStartScaleManager(arg0 *persistence.PartitionScaleState) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "MergeScaleStateAndStartScaleManager", arg0)
-}
-
-// MergeScaleStateAndStartScaleManager indicates an expected call of MergeScaleStateAndStartScaleManager.
-func (mr *MockphysicalTaskQueueManagerMockRecorder) MergeScaleStateAndStartScaleManager(arg0 any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MergeScaleStateAndStartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).MergeScaleStateAndStartScaleManager), arg0)
-}
-
 // NonNegligibleBacklogPriority mocks base method.
 func (m *MockphysicalTaskQueueManager) NonNegligibleBacklogPriority() priorityKey {
 	m.ctrl.T.Helper()
@@ -356,15 +344,15 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) Start() *gomock.Call {
 }
 
 // StartScaleManager mocks base method.
-func (m *MockphysicalTaskQueueManager) StartScaleManager(arg0 *persistence.PartitionScaleState) {
+func (m *MockphysicalTaskQueueManager) StartScaleManager(scaleState *persistence.PartitionScaleState, fromDraining bool) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "StartScaleManager", arg0)
+	m.ctrl.Call(m, "StartScaleManager", scaleState, fromDraining)
 }
 
 // StartScaleManager indicates an expected call of StartScaleManager.
-func (mr *MockphysicalTaskQueueManagerMockRecorder) StartScaleManager(arg0 any) *gomock.Call {
+func (mr *MockphysicalTaskQueueManagerMockRecorder) StartScaleManager(scaleState, fromDraining any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).StartScaleManager), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).StartScaleManager), scaleState, fromDraining)
 }
 
 // Stop mocks base method.
