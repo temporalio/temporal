@@ -10,15 +10,15 @@ import (
 	"go.temporal.io/testx/parallelsuite"
 )
 
-type githubSuite struct {
-	parallelsuite.Suite[*githubSuite]
+type artifactsSuite struct {
+	parallelsuite.Suite[*artifactsSuite]
 }
 
-func TestGitHub(t *testing.T) {
-	parallelsuite.Run(t, &githubSuite{})
+func TestArtifacts(t *testing.T) {
+	parallelsuite.Run(t, &artifactsSuite{})
 }
 
-func (s *githubSuite) TestExtractArtifactFiles() {
+func (s *artifactsSuite) TestExtractArtifactFiles() {
 	zipPath := filepath.Join(s.T().TempDir(), "artifact.zip")
 	zipFile, err := os.Create(zipPath)
 	s.NoError(err)
@@ -52,7 +52,7 @@ func (s *githubSuite) TestExtractArtifactFiles() {
 	s.ErrorIs(err, os.ErrNotExist)
 }
 
-func (s *githubSuite) TestParseArtifactName() {
+func (s *artifactsSuite) TestParseArtifactName() {
 	parsed, ok := ParseArtifactName("junit-xml--22373551837--64609560060--2--integration-0--Integration--functional-test")
 	s.True(ok)
 	s.Equal(ArtifactName{

@@ -1,6 +1,20 @@
 package github
 
-func (s *githubSuite) TestRunShortSHA() {
+import (
+	"testing"
+
+	"go.temporal.io/testx/parallelsuite"
+)
+
+type runsSuite struct {
+	parallelsuite.Suite[*runsSuite]
+}
+
+func TestRuns(t *testing.T) {
+	parallelsuite.Run(t, &runsSuite{})
+}
+
+func (s *runsSuite) TestRunShortSHA() {
 	tests := []struct {
 		name     string
 		sha      string
@@ -24,7 +38,7 @@ func (s *githubSuite) TestRunShortSHA() {
 	}
 
 	for _, tt := range tests {
-		s.Run(tt.name, func(s *githubSuite) {
+		s.Run(tt.name, func(s *runsSuite) {
 			run := Run{HeadSHA: tt.sha}
 			s.Equal(tt.expected, run.ShortSHA())
 		})
