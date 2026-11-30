@@ -2,7 +2,6 @@ syntax = "proto3";
 
 package temporal.server.chasm.lib.historydlq.proto.v1;
 
-import "google/protobuf/timestamp.proto";
 import "temporal/server/api/common/v1/dlq.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/historydlq/gen/historydlqpb;historydlqpb";
@@ -18,18 +17,18 @@ enum Resolution {
 message SegmentState {
   // Queue whose entries are stored in this segment.
   temporal.server.api.common.v1.HistoryDLQKey queue = 1;
-  // Source shard whose tasks belong to this segment.
-  int32 source_shard_id = 2;
   // Conservative retained-byte budget, including metadata and framework reserves.
   int64 retained_bytes = 4;
   // Smallest pending message ID, or -1 when the segment is empty.
   int64 min_message_id = 6;
 }
 
-// EntryTaskIdentity identifies an original task within its segment.
+// EntryTaskIdentity identifies an original persisted task.
 message EntryTaskIdentity {
   // ID assigned when the original task was persisted.
   int64 task_id = 1;
+  // Shard that persisted the original task. Task IDs are only unique within a shard.
+  int32 source_shard_id = 2;
 }
 
 // EntryState contains metadata for one task in a DLQ segment.
@@ -38,8 +37,12 @@ message EntryState {
   EntryTaskIdentity source_task_identity = 1;
   // Server-assigned numeric bound for operator requests; collisions are allowed.
   int64 message_id = 2;
-  // Server time assigned once when the entry is accepted.
-  google.protobuf.Timestamp enqueued_at = 3;
-  // Serialized HistoryTask size, released from the segment budget on resolution.
-  int64 payload_size_bytes = 7;
+}
+
+// Entry stores one task in a DLQ segment.
+message Entry {
+  // Metadata for the task.
+  EntryState state = 1;
+  // Task that failed processing.
+  temporal.server.api.common.v1.HistoryTask task = 2;
 }

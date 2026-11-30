@@ -2,10 +2,7 @@ package historydlq
 
 import "go.temporal.io/server/chasm"
 
-const (
-	libraryName        = "historydlq"
-	entryComponentName = "entry"
-)
+const libraryName = "historydlq"
 
 type Library struct {
 	chasm.UnimplementedLibrary
@@ -14,9 +11,3 @@ type Library struct {
 func NewNilLibrary() *Library { return &Library{} }
 
 func (l *Library) Name() string { return libraryName }
-
-func (l *Library) Components() []*chasm.RegistrableComponent {
-	return []*chasm.RegistrableComponent{
-		chasm.NewRegistrableComponent[*Entry](entryComponentName),
-	}
-}

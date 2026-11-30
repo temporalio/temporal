@@ -23,13 +23,14 @@ func queueProtoToKey(queue *commonspb.HistoryDLQKey) QueueKey {
 
 func taskIdentityToEntryProto(identity TaskIdentity) *historydlqpb.EntryTaskIdentity {
 	return &historydlqpb.EntryTaskIdentity{
-		TaskId: identity.TaskID,
+		TaskId:        identity.TaskID,
+		SourceShardId: identity.SourceShardID,
 	}
 }
 
-func entryTaskIdentityProtoToIdentity(identity *historydlqpb.EntryTaskIdentity, sourceShardID int32) TaskIdentity {
+func entryTaskIdentityProtoToIdentity(identity *historydlqpb.EntryTaskIdentity) TaskIdentity {
 	return TaskIdentity{
-		SourceShardID: sourceShardID,
+		SourceShardID: identity.GetSourceShardId(),
 		TaskID:        identity.GetTaskId(),
 	}
 }

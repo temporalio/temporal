@@ -1,7 +1,6 @@
 package historydlq
 
 import (
-	"math"
 	"testing"
 	"time"
 
@@ -39,16 +38,16 @@ func TestEntryKeyStableIdentity(t *testing.T) {
 func TestSegmentBusinessIDAndEntryKey(t *testing.T) {
 	t.Parallel()
 	req := testRequest()
-	segmentID, err := SegmentBusinessID(req.Queue, req.SourceTaskIdentity)
+	segmentID, err := SegmentBusinessID(req.Queue)
 	require.NoError(t, err)
-	require.Equal(t, "historydlq:segment:v0:cddf00dcfd41d2032ea4e88aef9efa6043544cb4c2f8d03c797633ffef508d96", segmentID)
+	require.Equal(t, "historydlq:segment:v0:977cb5a3e38019336f18d1b6112e4a3eed74fe7ce1a899201c1122c616a5aca1", segmentID)
 	entryKey, err := EntryKey(req.Queue, req.SourceTaskIdentity)
 	require.NoError(t, err)
 	require.Equal(t, "4a76d13b0b77cdd05d1b1197dcd6dcdd560b5984e9e1b047635b1e146578e1bb", entryKey)
 
 	changed := req
 	changed.SourceTaskIdentity.TaskID++
-	unchangedSegmentID, err := SegmentBusinessID(changed.Queue, changed.SourceTaskIdentity)
+	unchangedSegmentID, err := SegmentBusinessID(changed.Queue)
 	require.NoError(t, err)
 	require.Equal(t, segmentID, unchangedSegmentID)
 	otherEntryKey, err := EntryKey(changed.Queue, changed.SourceTaskIdentity)
@@ -56,62 +55,24 @@ func TestSegmentBusinessIDAndEntryKey(t *testing.T) {
 	require.NotEqual(t, entryKey, otherEntryKey)
 }
 
-func TestSegmentBusinessIDTaskIDsDoNotChangePool(t *testing.T) {
+func TestSegmentBusinessIDByQueue(t *testing.T) {
 	t.Parallel()
-	req := testRequest()
-	for _, tc := range []struct {
-		name     string
-		firstID  int64
-		secondID int64
-	}{
-		{"first and distant", 1, 128},
-		{"distant IDs", 128, 1 << 40},
-		{"last IDs", math.MaxInt64 - 126, math.MaxInt64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			first, second := req.SourceTaskIdentity, req.SourceTaskIdentity
-			first.TaskID, second.TaskID = tc.firstID, tc.secondID
-			firstID, err := SegmentBusinessID(req.Queue, first)
-			require.NoError(t, err)
-			secondID, err := SegmentBusinessID(req.Queue, second)
-			require.NoError(t, err)
-			require.Equal(t, firstID, secondID)
-			second.SourceShardID++
-			otherShardID, err := SegmentBusinessID(req.Queue, second)
-			require.NoError(t, err)
-			require.NotEqual(t, firstID, otherShardID)
-		})
-	}
-}
-
-func TestSegmentRoutingByQueueAndSourceShard(t *testing.T) {
-	t.Parallel()
-	req := testRequest()
-	baseID, err := SegmentBusinessID(req.Queue, req.SourceTaskIdentity)
+	queue := testRequest().Queue
+	baseID, err := SegmentBusinessID(queue)
 	require.NoError(t, err)
-	for _, tc := range []struct {
-		name        string
-		mutate      func(*EnqueueRequest)
-		sameSegment bool
-	}{
-		{"task", func(r *EnqueueRequest) { r.SourceTaskIdentity.TaskID += 1 << 40 }, true},
-		{"category", func(r *EnqueueRequest) { r.Queue.CategoryID++ }, false},
-		{"source cluster", func(r *EnqueueRequest) { r.Queue.SourceCluster += "-other" }, false},
-		{"target cluster", func(r *EnqueueRequest) { r.Queue.TargetCluster += "-other" }, false},
-		{"source shard", func(r *EnqueueRequest) { r.SourceTaskIdentity.SourceShardID++ }, false},
+	for name, change := range map[string]func(*QueueKey){
+		"category":         func(q *QueueKey) { q.CategoryID++ },
+		"source cluster":   func(q *QueueKey) { q.SourceCluster += "-other" },
+		"target cluster":   func(q *QueueKey) { q.TargetCluster += "-other" },
+		"tuple boundaries": func(q *QueueKey) { q.SourceCluster = "sour"; q.TargetCluster = "cetarget" },
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			changed := req
-			tc.mutate(&changed)
-			changedID, err := SegmentBusinessID(changed.Queue, changed.SourceTaskIdentity)
+			changed := queue
+			change(&changed)
+			changedID, err := SegmentBusinessID(changed)
 			require.NoError(t, err)
-			if tc.sameSegment {
-				require.Equal(t, baseID, changedID)
-			} else {
-				require.NotEqual(t, baseID, changedID)
-			}
+			require.NotEqual(t, baseID, changedID)
 		})
 	}
 }
@@ -161,23 +122,31 @@ func TestMessageID(t *testing.T) {
 
 func TestIdentityRequiresQueueAndPersistedTask(t *testing.T) {
 	t.Parallel()
-	for name, change := range map[string]func(*EnqueueRequest){
-		"category":     func(req *EnqueueRequest) { req.Queue.CategoryID = 0 },
-		"source":       func(req *EnqueueRequest) { req.Queue.SourceCluster = "" },
-		"target":       func(req *EnqueueRequest) { req.Queue.TargetCluster = "" },
-		"source shard": func(req *EnqueueRequest) { req.SourceTaskIdentity.SourceShardID = 0 },
-		"task":         func(req *EnqueueRequest) { req.SourceTaskIdentity.TaskID = 0 },
+	for _, tc := range []struct {
+		name         string
+		change       func(*EnqueueRequest)
+		invalidQueue bool
+	}{
+		{"category", func(req *EnqueueRequest) { req.Queue.CategoryID = 0 }, true},
+		{"source", func(req *EnqueueRequest) { req.Queue.SourceCluster = "" }, true},
+		{"target", func(req *EnqueueRequest) { req.Queue.TargetCluster = "" }, true},
+		{"source shard", func(req *EnqueueRequest) { req.SourceTaskIdentity.SourceShardID = 0 }, false},
+		{"task", func(req *EnqueueRequest) { req.SourceTaskIdentity.TaskID = 0 }, false},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			req := testRequest()
-			change(&req)
-			id, err := EntryKey(req.Queue, req.SourceTaskIdentity)
+			tc.change(&req)
+			key, err := EntryKey(req.Queue, req.SourceTaskIdentity)
 			require.Error(t, err)
-			require.Empty(t, id)
-			id, err = SegmentBusinessID(req.Queue, req.SourceTaskIdentity)
-			require.Error(t, err)
-			require.Empty(t, id)
+			require.Empty(t, key)
+			id, err := SegmentBusinessID(req.Queue)
+			if tc.invalidQueue {
+				require.Error(t, err)
+				require.Empty(t, id)
+			} else {
+				require.NoError(t, err)
+			}
 		})
 	}
 }
