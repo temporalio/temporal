@@ -46,11 +46,9 @@ func TestMySuite(t *testing.T) {
 ```
 
 With the shard count and index set, it runs only the suite methods that hash to
-the current shard, using their full test names and the salt of the package's lane.
-A method's nested subtests stay with it. It finds the package from the test
-binary's build information, and the manifest by searching upward from the test
-working directory. Unlisted packages run in full. Set `TESTSHARD_CONFIG_FILE` to
-use another file.
+the current shard, using the salt of the package's lane. Subtests stay with their
+method. Packages not in the manifest run in full. The manifest is found by
+searching upward from the test directory, or at `TESTSHARD_CONFIG_FILE`.
 
 Other test runners can call `testshard.FromTestEnv()` or
 `testshard.FromEnvForPackage(importPath)`.
