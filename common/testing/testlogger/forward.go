@@ -55,3 +55,12 @@ func SetLogLevel(tt CleanupCapableT, level zapcore.Level) LoggerOption {
 		})
 	}
 }
+
+// TODO: Remove WithTags once callers outside this repository use With and a type assertion;
+// without it, the embedded Engine.WithTags would return an *Engine instead of a *TestLogger.
+// WithTags gives you a new logger, copying the tags of the source, appending the provided new Tags
+func (tl *TestLogger) WithTags(tags ...tag.Tag) *TestLogger {
+	clone := *tl
+	clone.Engine = tl.Engine.WithTags(tags...)
+	return &clone
+}

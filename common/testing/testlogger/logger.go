@@ -46,13 +46,6 @@ func NewTestLogger(t TestingT, mode Mode, opts ...LoggerOption) *TestLogger {
 	return tl
 }
 
-// WithTags gives you a new logger, copying the tags of the source, appending the provided new Tags
-func (tl *TestLogger) WithTags(tags ...tag.Tag) *TestLogger {
-	clone := *tl
-	clone.Engine = tl.Engine.WithTags(tags...)
-	return &clone
-}
-
 // With implements log.WithLogger
 func (tl *TestLogger) With(tags ...tag.Tag) log.Logger {
 	clone := *tl
