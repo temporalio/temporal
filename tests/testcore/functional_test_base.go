@@ -15,7 +15,6 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	historypb "go.temporal.io/api/history/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -24,6 +23,7 @@ import (
 	"go.temporal.io/server/api/adminservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	persistenceclient "go.temporal.io/server/common/persistence/client"
 	persistencetests "go.temporal.io/server/common/persistence/persistence-tests"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -47,6 +48,7 @@ import (
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
+	"go.temporal.io/testx/softassert"
 )
 
 type (
@@ -132,6 +134,13 @@ func WithDynamicConfigOverrides(overrides map[dynamicconfig.Key]any) TestCluster
 	}
 }
 
+// WithAdditionalServerOptions adds server options to each test cluster.
+func WithAdditionalServerOptions(options ...temporal.ServerOption) TestClusterOption {
+	return func(params *testClusterParams) {
+		params.AdditionalServerOptions = append(params.AdditionalServerOptions, options...)
+	}
+}
+
 func withArchivalConfig() TestClusterOption {
 	return func(params *testClusterParams) {
 		params.EnableArchival = true
@@ -196,10 +205,6 @@ func WithSharedCluster() TestClusterOption {
 
 func (s *functionalTestBase) GetTestCluster() *TestCluster {
 	return s.testCluster
-}
-
-func (s *functionalTestBase) GetTestClusterConfig() *TestClusterConfig {
-	return s.testClusterConfig
 }
 
 func (s *functionalTestBase) FrontendClient() workflowservice.WorkflowServiceClient {
@@ -298,7 +303,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 		}
 		tl := testlogger.NewTestLogger(s.t, testlogger.FailOnExpectedErrorOnly)
 		// Fail tests when a soft assertion fires (see `softassert` package).
-		tl.Expect(testlogger.Error, ".*", tag.FailedAssertion)
+		tl.Expect(testlogger.Error, ".*", softassert.FailedAssertion)
 		s.Logger = tl
 	}
 
@@ -343,6 +348,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 	s.Require().NoError(err)
 
 	// Setup test cluster namespaces.
+	testtelemetry.AttachTestName(s.T())
 	ctx := testcontext.For(s.T())
 	s.namespace = namespace.Name(RandomizeStr("namespace"))
 	s.namespaceID, err = s.RegisterNamespace(ctx, s.Namespace(), 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
@@ -374,12 +380,14 @@ func sharedClusterPersistence(defaults persistencetests.TestBaseOptions) persist
 // in each partition.
 func (s *functionalTestBase) SetupTest() {
 	s.checkTestShard()
+	testtelemetry.AttachTestName(s.T())
 	s.initAssertions()
 	s.setupSdk()
 	s.taskPoller = taskpoller.New(s.T(), s.FrontendClient(), s.Namespace().String())
 }
 
 func (s *functionalTestBase) SetupSubTest() {
+	testtelemetry.AttachTestName(s.T())
 	s.initAssertions()
 }
 
@@ -543,7 +551,18 @@ func (s *functionalTestBase) RegisterNamespace(
 		},
 		IsGlobalNamespace: false,
 	}
-	_, err := s.testCluster.testBase.MetadataManager.CreateNamespace(ctx, namespaceRequest)
+
+	// Parallel namespace creation can exhaust the normal retry budget, so test setup uses a larger
+	// budget for transient errors across all persistence backends.
+	metadataMgr := persistence.NewMetadataPersistenceRetryableClient(
+		s.testCluster.testBase.MetadataManager,
+		backoff.NewExponentialRetryPolicy(100*time.Millisecond).
+			WithMaximumInterval(time.Second).
+			WithMaximumAttempts(10).
+			WithExpirationInterval(10*time.Second),
+		persistenceclient.IsPersistenceTransientError,
+	)
+	_, err := metadataMgr.CreateNamespace(ctx, namespaceRequest)
 
 	if err != nil {
 		return namespace.EmptyID, err
@@ -619,34 +638,6 @@ func (s *functionalTestBase) MarkNamespaceAsDeleted(
 	return err
 }
 
-func (s *functionalTestBase) GetHistoryFunc(nsName string, execution *commonpb.WorkflowExecution) func() []*historypb.HistoryEvent {
-	return func() []*historypb.HistoryEvent {
-		historyResponse, err := s.FrontendClient().GetWorkflowExecutionHistory(NewContext(), &workflowservice.GetWorkflowExecutionHistoryRequest{
-			Namespace:       nsName,
-			Execution:       execution,
-			MaximumPageSize: 5, // Use small page size to force pagination code path
-		})
-		s.Require().NoError(err)
-
-		events := historyResponse.History.Events
-		for historyResponse.NextPageToken != nil {
-			historyResponse, err = s.FrontendClient().GetWorkflowExecutionHistory(NewContext(), &workflowservice.GetWorkflowExecutionHistoryRequest{
-				Namespace:     nsName,
-				Execution:     execution,
-				NextPageToken: historyResponse.NextPageToken,
-			})
-			s.Require().NoError(err)
-			events = append(events, historyResponse.History.Events...)
-		}
-
-		return events
-	}
-}
-
-func (s *functionalTestBase) GetHistory(nsName string, execution *commonpb.WorkflowExecution) []*historypb.HistoryEvent {
-	return s.GetHistoryFunc(nsName, execution)()
-}
-
 func (s *functionalTestBase) DecodePayloadsInt(ps *commonpb.Payloads) int {
 	s.T().Helper()
 	var r int
@@ -708,20 +699,6 @@ func (s *functionalTestBase) RunTestWithMatchingBehavior(subtest func()) {
 			subtest()
 		})
 	}
-}
-
-// TODO (alex): change to nsName namespace.Name
-func (s *functionalTestBase) SendSignal(nsName string, execution *commonpb.WorkflowExecution, signalName string,
-	input *commonpb.Payloads, identity string) error {
-	_, err := s.FrontendClient().SignalWorkflowExecution(NewContext(), &workflowservice.SignalWorkflowExecutionRequest{
-		Namespace:         nsName,
-		WorkflowExecution: execution,
-		SignalName:        signalName,
-		Input:             input,
-		Identity:          identity,
-	})
-
-	return err
 }
 
 // RegisterTest records t as currently using this cluster. At t's Cleanup it
