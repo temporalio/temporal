@@ -81,7 +81,7 @@ func (a *saaHandle) testContext() context.Context {
 }
 
 func (a *saaHandle) awaitTimeout(t testing.TB, e model.Event, deadline time.Time) {
-	awaitActivityTimeout(t, a, e, deadline, false)
+	awaitActivityTimeout(t, a, e, deadline, timeoutType(e), false)
 }
 
 // timeoutInfo is the most recent timeout the activity reports.
@@ -237,7 +237,7 @@ func (a *saaHandle) observedState(t require.TestingT) activityState {
 	case enumspb.ACTIVITY_EXECUTION_STATUS_RUNNING, enumspb.ACTIVITY_EXECUTION_STATUS_PAUSED:
 		return activityState{
 			runState: info.GetRunState(), attempt: info.GetAttempt(),
-			handoffAttempt: info.GetHandoffAttempt(), awaitingCompletion: info.GetHandedOff(),
+			handoffAttempt: info.GetHandoffAttempt(), handedOff: info.GetHandedOff(),
 		}
 	default:
 		return activityState{closed: true}
@@ -249,7 +249,7 @@ func (a *saaHandle) handoffInfo(t require.TestingT) activityHandoffInfo {
 	return activityHandoffInfo{
 		handoffTime:            info.GetHandoffTime(),
 		options:                info.GetHandoffOptions(),
-		awaitingCompletion:     info.GetHandedOff(),
+		handedOff:              info.GetHandedOff(),
 		startToCloseTimeout:    info.GetStartToCloseTimeout().AsDuration(),
 		scheduleToCloseTimeout: info.GetScheduleToCloseTimeout().AsDuration(),
 	}

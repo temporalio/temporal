@@ -8,6 +8,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
@@ -173,7 +174,7 @@ func (a *Activity) runState() enumspb.PendingActivityState {
 	case activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED:
 		return enumspb.PENDING_ACTIVITY_STATE_SCHEDULED
 	case activitypb.ACTIVITY_EXECUTION_STATUS_STARTED:
-		if a.GetAwaitingCompletion() {
+		if a.GetHandedOff() {
 			return enumspb.PENDING_ACTIVITY_STATE_HANDED_OFF
 		}
 		return enumspb.PENDING_ACTIVITY_STATE_STARTED
@@ -184,7 +185,8 @@ func (a *Activity) runState() enumspb.PendingActivityState {
 		if a.IsPaused() {
 			return enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED
 		}
-		if a.GetAwaitingCompletion() {
+
+		if a.GetHandedOff() {
 			return enumspb.PENDING_ACTIVITY_STATE_HANDED_OFF
 		}
 		return enumspb.PENDING_ACTIVITY_STATE_STARTED
@@ -213,7 +215,7 @@ func (a *Activity) buildActivityExecutionInfo(
 	status := InternalStatusToAPIStatus(a.GetStatus())
 	runState := a.runState()
 
-	requestData := a.RequestData.Get(ctx)
+	requestData, _ := a.RequestData.TryGet(ctx)
 	attempt := a.LastAttempt.Get(ctx)
 	heartbeat, _ := a.LastHeartbeat.TryGet(ctx)
 	key := ctx.ExecutionKey()
@@ -230,8 +232,9 @@ func (a *Activity) buildActivityExecutionInfo(
 		expirationTime = timestamppb.New(deadline)
 	}
 
-	sa := &commonpb.SearchAttributes{
-		IndexedFields: a.Visibility.Get(ctx).CustomSearchAttributes(ctx),
+	sa := &commonpb.SearchAttributes{}
+	if visibility, ok := a.Visibility.TryGet(ctx); ok {
+		sa.IndexedFields = visibility.CustomSearchAttributes(ctx)
 	}
 
 	info := &apiactivitypb.ActivityExecutionInfo{
@@ -240,7 +243,7 @@ func (a *Activity) buildActivityExecutionInfo(
 		HandoffOptions:                      a.GetHandoffOptions(),
 		HandoffTime:                         a.GetHandoffTime(),
 		Attempt:                             attempt.GetCount(),
-		HandedOff:                           a.hasAttemptInProgress() && a.GetAwaitingCompletion(),
+		HandedOff:                           a.hasAttemptInProgress() && a.GetHandedOff(),
 		CanceledReason:                      a.CancelState.GetReason(),
 		ClosedByPrincipal:                   resolvedPrincipal(executionInfo.ClosedByPrincipal),
 		CloseTime:                           closeTime,
@@ -318,7 +321,8 @@ func (a *Activity) buildDescribeActivityExecutionResponse(
 
 	var input *commonpb.Payloads
 	if request.GetIncludeInput() {
-		input = a.RequestData.Get(ctx).GetInput()
+		requestData, _ := a.RequestData.TryGet(ctx)
+		input = requestData.GetInput()
 	}
 
 	callbackInfos, err := a.buildCallbackInfos(ctx)
@@ -418,6 +422,13 @@ func (a *Activity) outcome(ctx chasm.Context) *apiactivitypb.ActivityExecutionOu
 	if !a.LifecycleState(ctx).IsClosed() {
 		return nil
 	}
+
+	return a.ClosingOutcome(ctx)
+}
+
+// ClosingOutcome returns the result or failure written by a closing transition.
+// The transition's history callback runs before its terminal status is assigned.
+func (a *Activity) ClosingOutcome(ctx chasm.Context) *apiactivitypb.ActivityExecutionOutcome {
 	activityOutcome := a.Outcome.Get(ctx)
 	if successful := activityOutcome.GetSuccessful(); successful != nil {
 		return &apiactivitypb.ActivityExecutionOutcome{
@@ -456,4 +467,59 @@ func (a *Activity) taskResponseTimes(attempt *activitypb.ActivityAttemptState) (
 	}
 
 	return a.dispatchTimeForAttempt(attempt), attempt.GetStartedTime()
+}
+
+// PendingActivityInfo builds the activity's DescribeWorkflowExecution entry from its current state.
+func (a *Activity) PendingActivityInfo(ctx chasm.Context, activityID string) *workflowpb.PendingActivityInfo {
+	attempt := a.LastAttempt.Get(ctx)
+	heartbeat, _ := a.LastHeartbeat.TryGet(ctx)
+	info := &workflowpb.PendingActivityInfo{
+		ActivityId:              activityID,
+		ActivityType:            a.GetActivityType(),
+		State:                   a.runState(),
+		Attempt:                 attempt.GetCount(),
+		MaximumAttempts:         a.GetRetryPolicy().GetMaximumAttempts(),
+		HeartbeatDetails:        heartbeat.GetDetails(),
+		LastHeartbeatTime:       heartbeat.GetRecordedTime(),
+		LastStartedTime:         attempt.GetStartedTime(),
+		LastWorkerIdentity:      attempt.GetLastWorkerIdentity(),
+		ScheduledTime:           a.GetScheduleTime(),
+		LastFailure:             attempt.GetLastFailureDetails().GetFailure(),
+		LastAttemptCompleteTime: attempt.GetCompleteTime(),
+		CurrentRetryInterval:    a.currentRetryInterval(ctx, attempt),
+		NextAttemptScheduleTime: a.nextAttemptDispatchTime(ctx, attempt),
+		Paused:                  a.IsPaused(),
+		Priority:                a.GetPriority(),
+		LastDeploymentVersion:   attempt.GetLastDeploymentVersion(),
+		HandoffTime:             a.GetHandoffTime(),
+		HandedOff:               a.GetHandedOff(),
+		ActivityOptions:         a.updateActivityExecutionOptionsResponse().GetFrontendResponse().GetActivityOptions(),
+	}
+	// Workflow reset can rebuild an activity as SCHEDULED while preserving its cancellation request.
+	// Show CANCEL_REQUESTED in Describe while it waits for pickup; its execution state stays unchanged.
+	if a.GetCancelState() != nil {
+		info.State = enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED
+	}
+
+	if a.GetHandoffOptions() != nil {
+		info.HandoffAttempt = attempt.GetHandoffState().GetCount()
+	}
+
+	if deadline := a.scheduleToCloseDeadline(); !deadline.IsZero() {
+		info.ExpirationTime = timestamppb.New(deadline)
+	}
+
+	if pause := a.GetLastPauseState(); info.Paused && pause != nil {
+		info.PauseInfo = &workflowpb.PendingActivityInfo_PauseInfo{
+			PauseTime: pause.GetPauseTime(),
+			PausedBy: &workflowpb.PendingActivityInfo_PauseInfo_Manual_{
+				Manual: &workflowpb.PendingActivityInfo_PauseInfo_Manual{
+					Identity: pause.GetIdentity(),
+					Reason:   pause.GetReason(),
+				},
+			},
+		}
+	}
+
+	return common.CloneProto(info)
 }

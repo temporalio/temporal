@@ -14,6 +14,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
@@ -32,59 +33,96 @@ import (
 )
 
 func TestActivityDispatchTaskHook(t *testing.T) {
-	t.Run("wraps active dispatch", func(t *testing.T) {
-		controller := gomock.NewController(t)
-		engine := chasm.NewMockEngine(controller)
-		matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
-		activityRef := chasm.NewComponentRef[*Activity](chasm.ExecutionKey{NamespaceID: "namespace-id"})
-		task := &activitypb.ActivityDispatchTask{DispatchReason: activitypb.DISPATCH_REASON_RETRY}
-		chasmCtx := &chasm.MockMutableContext{
-			MockContext: chasm.MockContext{
-				HandleRef: func(chasm.Component) ([]byte, error) {
-					return []byte("component-ref"), nil
+	for _, testCase := range []struct {
+		name          string
+		workflowOwned bool
+	}{
+		{name: "standalone activity"},
+		{name: "workflow activity", workflowOwned: true},
+	} {
+		t.Run("wraps active dispatch/"+testCase.name, func(t *testing.T) {
+			controller := gomock.NewController(t)
+			engine := chasm.NewMockEngine(controller)
+			matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+			activityRef := chasm.NewComponentRef[*Activity](chasm.ExecutionKey{NamespaceID: "namespace-id"})
+			task := &activitypb.ActivityDispatchTask{DispatchReason: activitypb.DISPATCH_REASON_RETRY}
+			chasmCtx := &chasm.MockMutableContext{
+				MockContext: chasm.MockContext{
+					HandleRef: func(chasm.Component) ([]byte, error) {
+						return []byte("component-ref"), nil
+					},
 				},
-			},
-		}
-		activity := &Activity{
-			ActivityState: &activitypb.ActivityState{
-				TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"},
-			},
-			LastAttempt: chasm.NewDataField(chasmCtx, &activitypb.ActivityAttemptState{Stamp: 7}),
-		}
+			}
+			activity := &Activity{
+				ActivityState: &activitypb.ActivityState{
+					TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"},
+				},
+				LastAttempt: chasm.NewDataField(chasmCtx, &activitypb.ActivityAttemptState{Stamp: 7}),
+			}
 
-		engine.EXPECT().ReadComponent(gomock.Any(), activityRef, gomock.Any()).DoAndReturn(
-			func(
-				_ context.Context,
-				_ chasm.ComponentRef,
-				readFn func(chasm.Context, chasm.Component) error,
-				_ ...chasm.TransitionOption,
-			) error {
-				return readFn(chasmCtx, activity)
-			},
-		)
-		matchingClient.EXPECT().AddActivityTask(gomock.Any(), gomock.Any()).Return(nil, nil)
+			if testCase.workflowOwned {
+				activity.Store = chasm.NewMockParentPtr[ActivityStore](&workflowActivityDispatchTestStore{Activity: activity})
+			}
 
-		hookCalls := 0
-		handler := newActivityDispatchTaskHandler(activityDispatchTaskHandlerOptions{
-			MatchingClient: matchingClient,
-			DispatchTaskHook: func(
-				ctx context.Context,
-				namespaceID string,
-				actualTask *activitypb.ActivityDispatchTask,
-				dispatch func(context.Context) error,
-			) error {
-				hookCalls++
-				require.Equal(t, "namespace-id", namespaceID)
-				require.Same(t, task, actualTask)
+			engine.EXPECT().ReadComponent(gomock.Any(), activityRef, gomock.Any()).DoAndReturn(
+				func(
+					_ context.Context,
+					_ chasm.ComponentRef,
+					readFn func(chasm.Context, chasm.Component) error,
+					_ ...chasm.TransitionOption,
+				) error {
+					return readFn(chasmCtx, activity)
+				},
+			)
 
-				return dispatch(ctx)
-			},
+			var hookRequest *matchingservice.AddActivityTaskRequest
+			matchingClient.EXPECT().AddActivityTask(
+				gomock.Any(),
+				gomock.Cond(func(request *matchingservice.AddActivityTaskRequest) bool {
+					return request == hookRequest
+				}),
+			).Return(nil, nil)
+
+			hookCalls := 0
+			handler := newActivityDispatchTaskHandler(activityDispatchTaskHandlerOptions{
+				MatchingClient: matchingClient,
+				DispatchTaskHook: func(
+					ctx context.Context,
+					actualTask *activitypb.ActivityDispatchTask,
+					request *matchingservice.AddActivityTaskRequest,
+					dispatch func(context.Context) error,
+				) error {
+					hookCalls++
+					require.Same(t, task, actualTask)
+
+					expectedRequest := &matchingservice.AddActivityTaskRequest{
+						NamespaceId:  "namespace-id",
+						TaskQueue:    &taskqueuepb.TaskQueue{Name: "task-queue"},
+						ComponentRef: []byte("component-ref"),
+						Stamp:        7,
+					}
+					if testCase.workflowOwned {
+						expectedRequest.Execution = &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"}
+						expectedRequest.ScheduledEventId = 42
+					}
+
+					protorequire.ProtoEqual(t, expectedRequest, request)
+					hookRequest = request
+
+					return dispatch(ctx)
+				},
+			})
+
+			err := handler.Execute(
+				chasm.NewEngineContext(context.Background(), engine),
+				activityRef,
+				chasm.TaskAttributes{},
+				task,
+			)
+			require.NoError(t, err)
+			require.Equal(t, 1, hookCalls)
 		})
-
-		err := handler.Execute(chasm.NewEngineContext(context.Background(), engine), activityRef, chasm.TaskAttributes{}, task)
-		require.NoError(t, err)
-		require.Equal(t, 1, hookCalls)
-	})
+	}
 
 	t.Run("honors hook result", func(t *testing.T) {
 		hookErr := errors.New("hook failed")
@@ -130,8 +168,8 @@ func TestActivityDispatchTaskHook(t *testing.T) {
 					MatchingClient: matchingservicemock.NewMockMatchingServiceClient(controller),
 					DispatchTaskHook: func(
 						context.Context,
-						string,
 						*activitypb.ActivityDispatchTask,
+						*matchingservice.AddActivityTaskRequest,
 						func(context.Context) error,
 					) error {
 						return tc.hookErr
@@ -166,8 +204,8 @@ func TestActivityDispatchTaskHook(t *testing.T) {
 			MatchingClient: matchingservicemock.NewMockMatchingServiceClient(controller),
 			DispatchTaskHook: func(
 				context.Context,
-				string,
 				*activitypb.ActivityDispatchTask,
+				*matchingservice.AddActivityTaskRequest,
 				func(context.Context) error,
 			) error {
 				hookCalls++
@@ -221,8 +259,8 @@ func TestActivityDispatchTaskHook(t *testing.T) {
 			MatchingClient: matchingClient,
 			DispatchTaskHook: func(
 				context.Context,
-				string,
 				*activitypb.ActivityDispatchTask,
+				*matchingservice.AddActivityTaskRequest,
 				func(context.Context) error,
 			) error {
 				hookCalls++
@@ -689,8 +727,8 @@ func TestHandoffTimeoutTasks(t *testing.T) {
 
 				timeoutType := testCase.timeoutType
 				a, ctx := newHandoffRetryTestActivity(t)
-				a.AwaitingCompletion = timeoutType == enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE
-				typ := retryTypeForTimeout(true, a.GetAwaitingCompletion(), timeoutType)
+				a.HandedOff = timeoutType == enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE
+				typ := retryTypeForTimeout(true, a.GetHandedOff(), timeoutType)
 				policy, count := a.retryPolicyAndCount(ctx, typ)
 				expectedType := timeoutType
 				expectedState := enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED
@@ -735,7 +773,7 @@ func TestHandoffTimeoutTasks(t *testing.T) {
 				protorequire.ProtoEqual(t, prior, failure.GetCause())
 				protorequire.ProtoEqual(t, payloads.EncodeString("progress"), failure.GetTimeoutFailureInfo().GetLastHeartbeatDetails())
 				require.Equal(t, [2]int32{beforeMain, beforeHandoff}, [2]int32{attempt.GetCount(), attempt.GetHandoffState().GetCount()})
-				require.False(t, a.GetAwaitingCompletion())
+				require.False(t, a.GetHandedOff())
 				require.Nil(t, attempt.GetHandoffState().GetStartToCloseStartedTime())
 				require.Empty(t, ctx.Tasks)
 			})
@@ -829,7 +867,7 @@ func TestHandoffTimeoutTasks(t *testing.T) {
 			mutate func(*Activity, chasm.Context)
 		}{
 			{name: "missing pickup", mutate: func(a *Activity, ctx chasm.Context) { a.LastAttempt.Get(ctx).StartedTime = nil }},
-			{name: "missing handoff anchor", mutate: func(a *Activity, _ chasm.Context) { a.AwaitingCompletion = true }},
+			{name: "missing handoff anchor", mutate: func(a *Activity, _ chasm.Context) { a.HandedOff = true }},
 			{name: "missing budget anchor", mutate: func(a *Activity, ctx chasm.Context) {
 				a.LastAttempt.Get(ctx).HandoffState.StartToCloseStartedTime = nil
 			}},
@@ -845,4 +883,20 @@ func TestHandoffTimeoutTasks(t *testing.T) {
 			})
 		}
 	})
+}
+
+// workflowActivityDispatchTestStore supplies the workflow-owned Matching fields.
+type workflowActivityDispatchTestStore struct {
+	*Activity
+}
+
+func (s *workflowActivityDispatchTestStore) PrepareAddActivityTaskRequest(
+	_ chasm.Context,
+	_ *Activity,
+	request *matchingservice.AddActivityTaskRequest,
+) error {
+	request.Execution = &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"}
+	request.ScheduledEventId = 42
+
+	return nil
 }

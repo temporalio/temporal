@@ -119,9 +119,7 @@ func (a *Activity) emitHeartbeatMetrics(ctx chasm.Context, details *commonpb.Pay
 
 func (a *Activity) emitOnCompletedMetrics(
 	ctx chasm.Context,
-	baseHandler metrics.Handler,
 	enrichedHandler metrics.Handler,
-	result *commonpb.Payloads,
 	attemptWasStarted bool,
 ) {
 	attempt := a.LastAttempt.Get(ctx)
@@ -136,7 +134,6 @@ func (a *Activity) emitOnCompletedMetrics(
 	metrics.ActivityScheduleToCloseLatency.With(enrichedHandler).Record(scheduleToCloseLatency)
 
 	metrics.ActivitySuccess.With(enrichedHandler).Record(1)
-	emitPayloadSizeMetric(baseHandler, result.Size())
 }
 
 func (a *Activity) emitOnFailedMetrics(

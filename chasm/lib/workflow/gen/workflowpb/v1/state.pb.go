@@ -71,6 +71,70 @@ func (x *WorkflowState) GetCallbackMetadata() *v1.CallbackMetadata {
 	return nil
 }
 
+// ActivityParentData links a CHASM-backed workflow activity to its workflow history.
+type ActivityParentData struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Event ID of the ACTIVITY_TASK_SCHEDULED event.
+	ScheduledEventId int64 `protobuf:"varint,1,opt,name=scheduled_event_id,json=scheduledEventId,proto3" json:"scheduled_event_id,omitempty"`
+	// Token for loading the scheduled event without retaining its input in mutable state.
+	ScheduledEventToken []byte `protobuf:"bytes,2,opt,name=scheduled_event_token,json=scheduledEventToken,proto3" json:"scheduled_event_token,omitempty"`
+	// Exact current worker token, used by worker cancellation commands.
+	StartedTaskToken []byte `protobuf:"bytes,3,opt,name=started_task_token,json=startedTaskToken,proto3" json:"started_task_token,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ActivityParentData) Reset() {
+	*x = ActivityParentData{}
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ActivityParentData) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ActivityParentData) ProtoMessage() {}
+
+func (x *ActivityParentData) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ActivityParentData.ProtoReflect.Descriptor instead.
+func (*ActivityParentData) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ActivityParentData) GetScheduledEventId() int64 {
+	if x != nil {
+		return x.ScheduledEventId
+	}
+	return 0
+}
+
+func (x *ActivityParentData) GetScheduledEventToken() []byte {
+	if x != nil {
+		return x.ScheduledEventToken
+	}
+	return nil
+}
+
+func (x *ActivityParentData) GetStartedTaskToken() []byte {
+	if x != nil {
+		return x.StartedTaskToken
+	}
+	return nil
+}
+
 // NexusOperationParentData contains workflow-specific data stored in a nexus operation's
 // parent_data field when the operation is embedded in a workflow.
 type NexusOperationParentData struct {
@@ -85,7 +149,7 @@ type NexusOperationParentData struct {
 
 func (x *NexusOperationParentData) Reset() {
 	*x = NexusOperationParentData{}
-	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[1]
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -97,7 +161,7 @@ func (x *NexusOperationParentData) String() string {
 func (*NexusOperationParentData) ProtoMessage() {}
 
 func (x *NexusOperationParentData) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[1]
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -110,7 +174,7 @@ func (x *NexusOperationParentData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NexusOperationParentData.ProtoReflect.Descriptor instead.
 func (*NexusOperationParentData) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{1}
+	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *NexusOperationParentData) GetScheduledEventId() int64 {
@@ -139,7 +203,7 @@ type NexusCancellationParentData struct {
 
 func (x *NexusCancellationParentData) Reset() {
 	*x = NexusCancellationParentData{}
-	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[2]
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -151,7 +215,7 @@ func (x *NexusCancellationParentData) String() string {
 func (*NexusCancellationParentData) ProtoMessage() {}
 
 func (x *NexusCancellationParentData) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[2]
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -164,7 +228,7 @@ func (x *NexusCancellationParentData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use NexusCancellationParentData.ProtoReflect.Descriptor instead.
 func (*NexusCancellationParentData) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{2}
+	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *NexusCancellationParentData) GetRequestedEventId() int64 {
@@ -185,7 +249,7 @@ type IncomingSignalData struct {
 
 func (x *IncomingSignalData) Reset() {
 	*x = IncomingSignalData{}
-	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -197,7 +261,7 @@ func (x *IncomingSignalData) String() string {
 func (*IncomingSignalData) ProtoMessage() {}
 
 func (x *IncomingSignalData) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -210,7 +274,7 @@ func (x *IncomingSignalData) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IncomingSignalData.ProtoReflect.Descriptor instead.
 func (*IncomingSignalData) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{3}
+	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *IncomingSignalData) GetEventId() int64 {
@@ -226,7 +290,11 @@ const file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDesc = "" 
 	"\n" +
 	"7temporal/server/chasm/lib/workflow/proto/v1/state.proto\x12+temporal.server.chasm.lib.workflow.proto.v1\x1a9temporal/server/chasm/lib/callback/proto/v1/message.proto\"|\n" +
 	"\rWorkflowState\x12k\n" +
-	"\x11callback_metadata\x18\x01 \x01(\v2>.temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadataR\x10callbackMetadata\"|\n" +
+	"\x11callback_metadata\x18\x01 \x01(\v2>.temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadataR\x10callbackMetadata\"\xa4\x01\n" +
+	"\x12ActivityParentData\x12,\n" +
+	"\x12scheduled_event_id\x18\x01 \x01(\x03R\x10scheduledEventId\x122\n" +
+	"\x15scheduled_event_token\x18\x02 \x01(\fR\x13scheduledEventToken\x12,\n" +
+	"\x12started_task_token\x18\x03 \x01(\fR\x10startedTaskToken\"|\n" +
 	"\x18NexusOperationParentData\x12,\n" +
 	"\x12scheduled_event_id\x18\x01 \x01(\x03R\x10scheduledEventId\x122\n" +
 	"\x15scheduled_event_token\x18\x02 \x01(\fR\x13scheduledEventToken\"K\n" +
@@ -247,16 +315,17 @@ func file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescGZIP() 
 	return file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDescData
 }
 
-var file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
 var file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_goTypes = []any{
 	(*WorkflowState)(nil),               // 0: temporal.server.chasm.lib.workflow.proto.v1.WorkflowState
-	(*NexusOperationParentData)(nil),    // 1: temporal.server.chasm.lib.workflow.proto.v1.NexusOperationParentData
-	(*NexusCancellationParentData)(nil), // 2: temporal.server.chasm.lib.workflow.proto.v1.NexusCancellationParentData
-	(*IncomingSignalData)(nil),          // 3: temporal.server.chasm.lib.workflow.proto.v1.IncomingSignalData
-	(*v1.CallbackMetadata)(nil),         // 4: temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata
+	(*ActivityParentData)(nil),          // 1: temporal.server.chasm.lib.workflow.proto.v1.ActivityParentData
+	(*NexusOperationParentData)(nil),    // 2: temporal.server.chasm.lib.workflow.proto.v1.NexusOperationParentData
+	(*NexusCancellationParentData)(nil), // 3: temporal.server.chasm.lib.workflow.proto.v1.NexusCancellationParentData
+	(*IncomingSignalData)(nil),          // 4: temporal.server.chasm.lib.workflow.proto.v1.IncomingSignalData
+	(*v1.CallbackMetadata)(nil),         // 5: temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata
 }
 var file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_depIdxs = []int32{
-	4, // 0: temporal.server.chasm.lib.workflow.proto.v1.WorkflowState.callback_metadata:type_name -> temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata
+	5, // 0: temporal.server.chasm.lib.workflow.proto.v1.WorkflowState.callback_metadata:type_name -> temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata
 	1, // [1:1] is the sub-list for method output_type
 	1, // [1:1] is the sub-list for method input_type
 	1, // [1:1] is the sub-list for extension type_name
@@ -275,7 +344,7 @@ func file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDesc), len(file_temporal_server_chasm_lib_workflow_proto_v1_state_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   4,
+			NumMessages:   5,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

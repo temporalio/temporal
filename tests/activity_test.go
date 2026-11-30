@@ -15,23 +15,32 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/activity"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/adminservice/v1"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	"go.temporal.io/server/chasm/lib/activity/model"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/convert"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -1585,4 +1594,510 @@ func (s *ActivityClientTestSuite) TestActivity_AttemptsExceeded() {
 
 	history := env.GetHistory(string(env.Namespace()), &commonpb.WorkflowExecution{WorkflowId: workflowRun.GetID()})
 	s.ContainsHistory(`ActivityTaskFailed`, &historypb.History{Events: history})
+}
+
+func (s *ActivityTestSuite) TestEmbeddedActivityTerminalIdentity() {
+	for _, testCase := range []struct {
+		name   string
+		cancel bool
+	}{
+		{name: "Failure"},
+		{name: "Cancellation", cancel: true},
+	} {
+		s.Run(testCase.name, func(s *ActivityTestSuite) {
+			t := s.T()
+			env := testcore.NewEnv(t)
+			env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
+			env.OverrideDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true)
+			a := newWFADriver(
+				t,
+				env,
+				activityConfig{HandoffOptions: &activitypb.HandoffOptions{}},
+			).driveTrace(
+				t,
+				[]model.Event{
+					model.Poll,
+					model.Handoff,
+				},
+			)
+			identity := env.Tv().ClientIdentity()
+			if testCase.cancel {
+				a.driveEvent(t, model.RequestCancel)
+				_, err := env.FrontendClient().RespondActivityTaskCanceled(
+					s.Context(),
+					&workflowservice.RespondActivityTaskCanceledRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: a.taskResponse().GetTaskToken(),
+						Identity:  identity,
+					},
+				)
+				require.NoError(t, err)
+				require.Equal(t, identity, a.terminalEvent().GetActivityTaskCanceledEventAttributes().GetIdentity())
+			} else {
+				_, err := env.FrontendClient().RespondActivityTaskFailed(
+					s.Context(),
+					&workflowservice.RespondActivityTaskFailedRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: a.taskResponse().GetTaskToken(),
+						Identity:  identity,
+						Failure: &failurepb.Failure{
+							FailureInfo: &failurepb.Failure_ApplicationFailureInfo{
+								ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{NonRetryable: true},
+							},
+						},
+					},
+				)
+				require.NoError(t, err)
+				require.Equal(t, identity, a.terminalEvent().GetActivityTaskFailedEventAttributes().GetIdentity())
+			}
+		})
+	}
+}
+
+// Raw workflow commands exercise the typed handoff API without depending on unreleased SDK options.
+func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
+	for _, testCase := range []struct {
+		name               string
+		completeByID       bool
+		forceComplete      bool
+		retryBeforeHandoff bool
+		retryAfterHandoff  bool
+		withoutOptions     bool
+
+		failCommandBatch         bool
+		bufferCompletion         bool
+		enableAfterWorkflowStart bool
+		persistedChasmRoot       bool
+	}{
+		{name: "CompleteWithTaskToken"},
+		{name: "EnableAfterWorkflowStartWithoutChasmRoot", enableAfterWorkflowStart: true},
+		{
+			name:                     "EnableAfterWorkflowStartWithChasmRoot",
+			enableAfterWorkflowStart: true,
+			persistedChasmRoot:       true,
+		},
+		{name: "ReportingOnlyWithoutOptions", withoutOptions: true},
+		{name: "CompleteByID", completeByID: true},
+		{name: "ForceCompleteByIDBeforePickup", forceComplete: true},
+		{name: "HandoffRetry", retryBeforeHandoff: true},
+		{name: "ActivityRetryAfterHandoff", retryAfterHandoff: true},
+
+		{name: "FailedCommandBatchDoesNotRetainChild", failCommandBatch: true},
+		{name: "CompletionBufferedDuringWorkflowTask", bufferCompletion: true},
+	} {
+		s.Run(testCase.name, func(s *ActivityTestSuite) {
+			t := s.T()
+			env := testcore.NewEnv(t)
+			env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
+			env.OverrideDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, !testCase.enableAfterWorkflowStart)
+
+			if testCase.enableAfterWorkflowStart {
+				env.OverrideDynamicConfig(dynamicconfig.EnableCHASMWorkflowRootOnStart, testCase.persistedChasmRoot)
+			}
+
+			env.OverrideDynamicConfig(chasmactivity.Enabled, false)
+			ctx := s.Context()
+			tv := env.Tv()
+			client := env.FrontendClient()
+			workflowPriority := &commonpb.Priority{
+				PriorityKey:    1,
+				FairnessKey:    "workflow-fairness",
+				FairnessWeight: 2,
+			}
+
+			started, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace:          env.Namespace().String(),
+				WorkflowId:         tv.WorkflowID(),
+				WorkflowType:       tv.WorkflowType(),
+				TaskQueue:          tv.TaskQueue(),
+				RequestId:          tv.RequestID(),
+				WorkflowRunTimeout: durationpb.New(5 * time.Minute),
+				Priority:           workflowPriority,
+			})
+			require.NoError(t, err)
+
+			pollWorkflow := func() *workflowservice.PollWorkflowTaskQueueResponse {
+				t.Helper()
+				task, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: tv.TaskQueue(),
+					Identity:  tv.WorkerIdentity(),
+				})
+				require.NoError(t, err)
+				require.NotEmpty(t, task.GetTaskToken())
+				return task
+			}
+
+			reloadWorkflow := func() *adminservice.DescribeMutableStateResponse {
+				t.Helper()
+				// DescribeMutableState clears the workflow cache and loads its persisted state.
+				response, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+					Namespace: env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
+				})
+				require.NoError(t, err)
+				return response
+			}
+
+			handoffOptions := &activitypb.HandoffOptions{
+				StartToHandoffTimeout: durationpb.New(time.Minute),
+				HandoffToCloseTimeout: durationpb.New(time.Minute),
+			}
+			if testCase.withoutOptions {
+				handoffOptions = nil
+			}
+
+			input := payloads.EncodeString("activity input")
+			header := &commonpb.Header{
+				Fields: map[string]*commonpb.Payload{
+					"trace-context": payload.EncodeString("activity trace context"),
+				},
+			}
+			activityPriority := &commonpb.Priority{PriorityKey: 4}
+
+			scheduleCommand := &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId:          tv.ActivityID(),
+						ActivityType:        tv.ActivityType(),
+						TaskQueue:           tv.TaskQueue(),
+						StartToCloseTimeout: durationpb.New(time.Minute),
+						Input:               input,
+						Header:              header,
+						Priority:            activityPriority,
+						HandoffOptions:      handoffOptions,
+					},
+				},
+			}
+			task := pollWorkflow()
+			var originalActivityTask *workflowservice.PollActivityTaskQueueResponse
+			if testCase.enableAfterWorkflowStart {
+				// Leave an ordinary activity running before enabling handoff on this workflow.
+				ordinary := common.CloneProto(scheduleCommand)
+				attributes := ordinary.GetScheduleActivityTaskCommandAttributes()
+				attributes.ActivityId = tv.ActivityID() + "-ordinary"
+				attributes.HandoffOptions = nil
+				_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: task.GetTaskToken(),
+					Commands:  []*commandpb.Command{ordinary},
+				})
+				require.NoError(t, err)
+
+				originalActivityTask, err = client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: tv.TaskQueue(),
+					Identity:  tv.WorkerIdentity(),
+				})
+				require.NoError(t, err)
+				require.NotEmpty(t, originalActivityTask.GetTaskToken())
+				require.Nil(t, originalActivityTask.GetHandoffOptions())
+
+				persisted := reloadWorkflow().GetDatabaseMutableState()
+				_, rootPresent := persisted.GetChasmNodes()[""]
+				require.Equal(t, testCase.persistedChasmRoot, rootPresent)
+
+				env.OverrideDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true)
+				_, err = client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace:         env.Namespace().String(),
+					WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: started.GetRunId()},
+					SignalName:        "schedule-handoff-activity",
+				})
+				require.NoError(t, err)
+				task = pollWorkflow()
+			}
+
+			if testCase.failCommandBatch {
+				_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: task.GetTaskToken(),
+					Commands: []*commandpb.Command{
+						scheduleCommand,
+						scheduleCommand,
+					},
+				})
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+
+				description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{
+						WorkflowId: tv.WorkflowID(),
+						RunId:      started.GetRunId(),
+					},
+				})
+				require.NoError(t, err)
+				require.Empty(t, description.GetPendingActivities())
+
+				task = pollWorkflow()
+			}
+
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(),
+				TaskToken: task.GetTaskToken(),
+				Identity:  tv.WorkerIdentity(),
+				Commands:  []*commandpb.Command{scheduleCommand},
+			})
+			require.NoError(t, err)
+
+			if originalActivityTask != nil {
+				// The existing activity supports reporting, but keeps its original execution policy and token.
+				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: originalActivityTask.GetTaskToken(),
+				})
+				require.NoError(t, err)
+
+				description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{
+						WorkflowId: tv.WorkflowID(),
+						RunId:      started.GetRunId(),
+					},
+				})
+				require.NoError(t, err)
+				require.Len(t, description.GetPendingActivities(), 2)
+				var originalInfo *workflowpb.PendingActivityInfo
+				for _, info := range description.GetPendingActivities() {
+					if info.GetActivityId() == originalActivityTask.GetActivityId() {
+						originalInfo = info
+						break
+					}
+				}
+				require.NotNil(t, originalInfo)
+				require.Nil(t, originalInfo.GetActivityOptions().GetHandoffOptions())
+				require.Zero(t, originalInfo.GetHandoffAttempt())
+				require.Equal(t, originalActivityTask.GetAttempt(), originalInfo.GetAttempt())
+				require.True(t, originalInfo.GetHandedOff())
+
+				_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: originalActivityTask.GetTaskToken(),
+					Result:    payloads.EncodeString("ordinary result"),
+				})
+				require.NoError(t, err)
+			}
+
+			var activityTask *workflowservice.PollActivityTaskQueueResponse
+			if !testCase.forceComplete {
+				// Legacy and CHASM-backed activities must preserve the same task fields, including on retries.
+				assertActivityTask := func(task *workflowservice.PollActivityTaskQueueResponse) {
+					t.Helper()
+					require.Equal(t, tv.ActivityID(), task.GetActivityId())
+					require.Empty(t, task.GetActivityRunId())
+					require.Equal(t, env.Namespace().String(), task.GetWorkflowNamespace())
+					protorequire.ProtoEqual(t, tv.ActivityType(), task.GetActivityType())
+					protorequire.ProtoEqual(t, tv.WorkflowType(), task.GetWorkflowType())
+					protorequire.ProtoEqual(t, &commonpb.WorkflowExecution{
+						WorkflowId: tv.WorkflowID(),
+						RunId:      started.GetRunId(),
+					}, task.GetWorkflowExecution())
+					protorequire.ProtoEqual(t, input, task.GetInput())
+					protorequire.ProtoEqual(t, header, task.GetHeader())
+					protorequire.ProtoEqual(t, &commonpb.Priority{
+						PriorityKey:    activityPriority.GetPriorityKey(),
+						FairnessKey:    workflowPriority.GetFairnessKey(),
+						FairnessWeight: workflowPriority.GetFairnessWeight(),
+					}, task.GetPriority())
+				}
+
+				activityTask, err = client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: tv.TaskQueue(),
+					Identity:  tv.WorkerIdentity(),
+				})
+				require.NoError(t, err)
+				require.NotEmpty(t, activityTask.GetTaskToken())
+				assertActivityTask(activityTask)
+				require.EqualValues(t, 1, activityTask.GetAttempt())
+
+				if testCase.withoutOptions {
+					require.Zero(t, activityTask.GetHandoffAttempt())
+					require.Nil(t, activityTask.GetHandoffOptions())
+				} else {
+					require.EqualValues(t, 1, activityTask.GetHandoffAttempt())
+					require.NotNil(t, activityTask.GetHandoffOptions())
+				}
+
+				retryTask := func(afterHandoff bool) {
+					t.Helper()
+					staleToken := activityTask.GetTaskToken()
+					_, err := client.RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: staleToken,
+						Failure: &failurepb.Failure{
+							Message:     "retry",
+							FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retry"}},
+						},
+					})
+					require.NoError(t, err)
+
+					activityTask, err = client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+						Namespace: env.Namespace().String(),
+						TaskQueue: tv.TaskQueue(),
+						Identity:  tv.WorkerIdentity(),
+					})
+					require.NoError(t, err)
+					assertActivityTask(activityTask)
+
+					if afterHandoff {
+						require.EqualValues(t, 2, activityTask.GetAttempt())
+						require.EqualValues(t, 1, activityTask.GetHandoffAttempt())
+					} else {
+						require.EqualValues(t, 1, activityTask.GetAttempt())
+						require.EqualValues(t, 2, activityTask.GetHandoffAttempt())
+					}
+
+					_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: staleToken,
+					})
+					require.ErrorAs(t, err, new(*serviceerror.NotFound))
+				}
+
+				if testCase.retryBeforeHandoff {
+					retryTask(false)
+				}
+
+				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: activityTask.GetTaskToken(),
+				})
+				require.NoError(t, err)
+
+				if testCase.enableAfterWorkflowStart {
+					// Restore the new activity from persistence after it has accepted handoff.
+					reloadWorkflow()
+				}
+
+				describe, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(),
+					Execution: &commonpb.WorkflowExecution{
+						WorkflowId: tv.WorkflowID(),
+						RunId:      started.GetRunId(),
+					},
+				})
+				require.NoError(t, err)
+				require.Len(t, describe.GetPendingActivities(), 1)
+				pending := describe.GetPendingActivities()[0]
+				require.True(t, pending.GetHandedOff())
+				require.NotNil(t, pending.GetHandoffTime())
+				require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_HANDED_OFF, pending.GetState())
+
+				if testCase.retryAfterHandoff {
+					retryTask(true)
+					_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+						Namespace: env.Namespace().String(),
+						TaskToken: activityTask.GetTaskToken(),
+					})
+					require.NoError(t, err)
+				}
+
+			}
+
+			var pendingWorkflowTask *workflowservice.PollWorkflowTaskQueueResponse
+			if testCase.bufferCompletion {
+				_, err := client.SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(),
+					WorkflowExecution: &commonpb.WorkflowExecution{
+						WorkflowId: tv.WorkflowID(),
+						RunId:      started.GetRunId(),
+					},
+					SignalName: "hold-workflow-task",
+				})
+				require.NoError(t, err)
+
+				pendingWorkflowTask = pollWorkflow()
+			}
+
+			result := payloads.EncodeString("done")
+
+			if testCase.completeByID || testCase.forceComplete {
+				_, err = client.RespondActivityTaskCompletedById(ctx, &workflowservice.RespondActivityTaskCompletedByIdRequest{
+					Namespace:  env.Namespace().String(),
+					WorkflowId: tv.WorkflowID(),
+					RunId:      started.GetRunId(),
+					ActivityId: tv.ActivityID(),
+					Result:     result,
+					Identity:   tv.ClientIdentity(),
+				})
+			} else {
+				_, err = client.RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: activityTask.GetTaskToken(),
+					Result:    result,
+					Identity:  tv.ClientIdentity(),
+				})
+			}
+			require.NoError(t, err)
+
+			if pendingWorkflowTask != nil {
+				_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: pendingWorkflowTask.GetTaskToken(),
+				})
+				require.NoError(t, err)
+			}
+
+			task = pollWorkflow()
+			if activityTask != nil {
+				// Every terminal path must close the child and revoke its worker token.
+				_, err = client.RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+					Namespace: env.Namespace().String(),
+					TaskToken: activityTask.GetTaskToken(),
+				})
+				require.ErrorAs(t, err, new(*serviceerror.NotFound))
+			}
+
+			var completed []*historypb.ActivityTaskCompletedEventAttributes
+			var pickups []*historypb.ActivityTaskStartedEventAttributes
+			var scheduledEventID int64
+			for _, event := range task.GetHistory().GetEvents() {
+				if event.GetActivityTaskScheduledEventAttributes().GetActivityId() == tv.ActivityID() {
+					scheduledEventID = event.GetEventId()
+				}
+
+				if attributes := event.GetActivityTaskStartedEventAttributes(); attributes != nil && attributes.GetScheduledEventId() == scheduledEventID {
+					pickups = append(pickups, attributes)
+				}
+
+				if attributes := event.GetActivityTaskCompletedEventAttributes(); attributes != nil && attributes.GetScheduledEventId() == scheduledEventID {
+					completed = append(completed, attributes)
+				}
+			}
+
+			require.Len(t, completed, 1)
+			require.Equal(t, tv.ClientIdentity(), completed[0].GetIdentity())
+			protorequire.ProtoEqual(t, result, completed[0].GetResult())
+			require.Len(t, pickups, 1)
+			require.Positive(t, completed[0].GetStartedEventId())
+
+			expectedAttempt := int32(1)
+			if activityTask != nil {
+				expectedAttempt = activityTask.GetAttempt()
+			}
+
+			require.Equal(t, expectedAttempt, pickups[0].GetAttempt())
+
+			if !testCase.forceComplete {
+				require.Equal(t, tv.WorkerIdentity(), pickups[0].GetIdentity())
+			}
+
+			_, err = client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+				Namespace: env.Namespace().String(),
+				TaskToken: task.GetTaskToken(),
+				Commands: []*commandpb.Command{{
+					CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+						CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{Result: result},
+					},
+				}},
+			})
+			require.NoError(t, err)
+
+			var output string
+			require.NoError(t, env.SdkClient().GetWorkflow(ctx, tv.WorkflowID(), started.GetRunId()).Get(ctx, &output))
+			require.Equal(t, "done", output)
+		})
+	}
 }

@@ -53,7 +53,7 @@ func TestCompletionMetricsWorkerDeploymentLabelKeyParity(t *testing.T) {
 
 	baseHandler := activity.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
 	completionHandler := activity.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
-	activity.emitOnCompletedMetrics(ctx, baseHandler, completionHandler, nil, true)
+	activity.emitOnCompletedMetrics(ctx, completionHandler, true)
 	activity.emitOnFailedMetrics(ctx, baseHandler, completionHandler, &failurepb.Failure{})
 	activity.emitOnCanceledMetrics(ctx, completionHandler, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
 	activity.emitOnTimedOutMetrics(
@@ -143,10 +143,10 @@ func TestHandoffMetrics(t *testing.T) {
 			}}
 			activity := &Activity{
 				ActivityState: &activitypb.ActivityState{
-					ActivityType:       &commonpb.ActivityType{Name: "test-activity-type"},
-					TaskQueue:          &taskqueuepb.TaskQueue{Name: "test-task-queue"},
-					Status:             activitypb.ACTIVITY_EXECUTION_STATUS_STARTED,
-					AwaitingCompletion: test.alreadyRecorded,
+					ActivityType: &commonpb.ActivityType{Name: "test-activity-type"},
+					TaskQueue:    &taskqueuepb.TaskQueue{Name: "test-task-queue"},
+					Status:       activitypb.ACTIVITY_EXECUTION_STATUS_STARTED,
+					HandedOff:    test.alreadyRecorded,
 				},
 				LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{Count: 1, StartedStamp: 3}),
 			}

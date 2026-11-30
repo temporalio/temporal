@@ -168,30 +168,64 @@ func (s *activityParityTestSuite) TestMetrics() {
 	}
 	scenarios := []scenario{
 		{name: "Success", trace: []model.Event{model.Poll, model.Complete}, cfg: activityConfig{MaxAttempts: 1}},
+		{
+			name: "HandoffSuccess",
+			trace: []model.Event{
+				model.Poll,
+				model.Handoff,
+				model.Complete,
+			},
+			cfg: activityConfig{
+				MaxAttempts:    1,
+				HandoffOptions: &activitypb.HandoffOptions{},
+			},
+		},
 		{name: "TerminalFailure", trace: []model.Event{model.Poll, model.FailNonRetryably}, cfg: activityConfig{MaxAttempts: 1}},
 		{name: "Cancel", trace: []model.Event{model.Poll, model.RequestCancel, model.RespondCanceled}, cfg: activityConfig{MaxAttempts: 1}},
 		{name: "TerminalTimeout", trace: []model.Event{model.Poll, model.StartToCloseElapses}, cfg: activityConfig{MaxAttempts: 1, StartToClose: activityShortTimeout}, anchor: metrics.ActivityTimeout.Name()},
 		{name: "RetryableTimeout", trace: []model.Event{model.Poll, model.StartToCloseElapses}, cfg: activityConfig{MaxAttempts: 2, StartToClose: activityShortTimeout}, anchor: metrics.ActivityTaskTimeout.Name()},
-		// TODO: Compare these shared metric series with WFA once workflow handoff is supported.
 		{
-			name: "TerminalHandoffTimeout", trace: []model.Event{model.Poll, model.StartToHandoffElapses},
-			cfg:     activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1}}},
-			saaOnly: true, anchor: metrics.ActivityTimeout.Name(), taskTimeouts: 1, terminalTimeouts: 1,
+			name:  "TerminalHandoffTimeout",
+			trace: []model.Event{model.Poll, model.StartToHandoffElapses},
+			cfg: activityConfig{
+				MaxAttempts:    1,
+				HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1}},
+			},
+			anchor:           metrics.ActivityTimeout.Name(),
+			taskTimeouts:     1,
+			terminalTimeouts: 1,
 		},
 		{
-			name: "RetryableHandoffTimeout", trace: []model.Event{model.Poll, model.StartToHandoffElapses},
-			cfg:     activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 2, InitialInterval: durationpb.New(activityLongDuration)}}},
-			saaOnly: true, anchor: metrics.ActivityTaskTimeout.Name(), taskTimeouts: 1,
+			name:  "RetryableHandoffTimeout",
+			trace: []model.Event{model.Poll, model.StartToHandoffElapses},
+			cfg: activityConfig{
+				MaxAttempts: 2,
+				HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{
+					MaximumAttempts: 2,
+					InitialInterval: durationpb.New(activityLongDuration),
+				}},
+			},
+			anchor:       metrics.ActivityTaskTimeout.Name(),
+			taskTimeouts: 1,
 		},
 		{
-			name: "TerminalCompletionTimeout", trace: []model.Event{model.Poll, model.Handoff, model.HandoffToCloseElapses},
-			cfg:     activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}},
-			saaOnly: true, anchor: metrics.ActivityTimeout.Name(), taskTimeouts: 1, terminalTimeouts: 1,
+			name:             "TerminalCompletionTimeout",
+			trace:            []model.Event{model.Poll, model.Handoff, model.HandoffToCloseElapses},
+			cfg:              activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{}},
+			anchor:           metrics.ActivityTimeout.Name(),
+			taskTimeouts:     1,
+			terminalTimeouts: 1,
 		},
 		{
-			name: "RetryableCompletionTimeout", trace: []model.Event{model.Poll, model.Handoff, model.HandoffToCloseElapses},
-			cfg:     activityConfig{MaxAttempts: 2, RetryInterval: activityLongDuration, HandoffOptions: &activitypb.HandoffOptions{}},
-			saaOnly: true, anchor: metrics.ActivityTaskTimeout.Name(), taskTimeouts: 1,
+			name:  "RetryableCompletionTimeout",
+			trace: []model.Event{model.Poll, model.Handoff, model.HandoffToCloseElapses},
+			cfg: activityConfig{
+				MaxAttempts:    2,
+				RetryInterval:  activityLongDuration,
+				HandoffOptions: &activitypb.HandoffOptions{},
+			},
+			anchor:       metrics.ActivityTaskTimeout.Name(),
+			taskTimeouts: 1,
 		},
 		{name: "RetryableTaskFailure", trace: []model.Event{model.Poll, model.FailRetryably}, cfg: activityConfig{MaxAttempts: 2}},
 		{name: "RetryableTaskFailureWithHeartbeatDetails", trace: []model.Event{model.Poll, {Type: model.RespondFailedType, Failure: &model.Failure{}, HasHeartbeatDetails: true}}, cfg: activityConfig{MaxAttempts: 2}},

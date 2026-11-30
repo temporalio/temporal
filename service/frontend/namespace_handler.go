@@ -1211,6 +1211,7 @@ func (d *namespaceHandler) createResponse(
 			WorkflowPause:                      d.config.WorkflowPauseEnabled(info.Name),
 			StandaloneActivities:               d.config.Activity.Enabled(info.Name),
 			StandaloneActivityHandoff:          d.config.Activity.Enabled(info.Name) && d.config.Activity.StandaloneHandoffEnabled(info.Name),
+			WorkflowActivityHandoff:            d.config.EnableChasm(info.Name) && d.config.Activity.WorkflowActivityHandoffEnabled(info.Name),
 			StandaloneActivityStartDelay:       d.config.Activity.Enabled(info.Name) && d.config.Activity.StartDelayEnabled(info.Name),
 			StandaloneActivityOperatorCommands: d.config.Activity.Enabled(info.Name) && d.config.Activity.EnableStandaloneActivityOperatorCommands(info.Name),
 			StandaloneActivityBatchOperations:  d.config.Activity.Enabled(info.Name) && d.config.EnableBatchOperationsForStandaloneActivities(info.Name),

@@ -278,12 +278,7 @@ func (a *Activity) RequestCancel(ctx chasm.MutableContext, request *activitypb.R
 			return nil, err
 		}
 	} else {
-		actCtx := activityContextFromChasm(ctx)
-		if actCtx.config.EnableCancelActivityWorkerCommand(ctx.NamespaceEntry().Name().String()) {
-			a.addWorkerCommandDispatchTask(ctx, &activitypb.WorkerCommandDispatchTask{
-				Command: &activitypb.WorkerCommandDispatchTask_Cancel{},
-			})
-		}
+		a.StoreOrSelf(ctx).OnActivityCancelRequested(ctx, a)
 	}
 
 	return &activitypb.RequestCancelActivityExecutionResponse{}, nil
@@ -768,7 +763,7 @@ func (a *Activity) handoffStateForOptionsUpdate(ctx chasm.Context, willHaveHando
 	taskStartedAt := timestamp.TimeValue(attempt.GetStartedTime())
 	startToCloseStartedAt := timestamp.TimeValue(state.GetStartToCloseStartedTime())
 
-	if a.GetAwaitingCompletion() && (!deliveryActive || timestamp.TimeValue(a.GetHandoffTime()).IsZero()) {
+	if a.GetHandedOff() && (!deliveryActive || timestamp.TimeValue(a.GetHandoffTime()).IsZero()) {
 		return 0, time.Time{}, serviceerror.NewInternal("activity completion phase has no active delivery or handoff time")
 	}
 
