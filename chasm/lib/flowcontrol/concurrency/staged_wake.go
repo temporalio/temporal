@@ -45,7 +45,7 @@ func doWake(
 	cctx chasm.MutableContext,
 	c *Component,
 	opts StagedWakeOptions,
-	getWakeTime func(int32) (int64, bool),
+	getWakeLevel func(int32) (int64, bool),
 ) {
 	opts.MaxStage = min(opts.MaxStage, 10) // avoid overflow
 
@@ -61,7 +61,7 @@ func doWake(
 		return // no slots available or done, return without modifying wake state
 	}
 
-	wakeUpTo, wakeAll := getWakeTime(wantTokens)
+	wakeUpTo, wakeAll := getWakeLevel(wantTokens)
 	c.WakeUpTo = max(c.WakeUpTo, wakeUpTo)
 	c.WakeAll = wakeAll
 

@@ -19,7 +19,7 @@ func TestDoWakeNoAvailableSlots(t *testing.T) {
 	c.Slots = []*fcpb.ConcurrencyState_Slot{{SlotId: "committed", Committed: true}}
 
 	doWake(cctx, c, defaultStagedWakeOptions, func(int32) (int64, bool) {
-		t.Fatal("getWakeTime called without capacity")
+		t.Fatal("getWakeLevel called without capacity")
 		return 0, false
 	})
 
@@ -34,7 +34,7 @@ func TestDoWakeAlreadyWakingAll(t *testing.T) {
 	c.WakeAll = true
 
 	doWake(cctx, c, defaultStagedWakeOptions, func(int32) (int64, bool) {
-		t.Fatal("getWakeTime called after wake all")
+		t.Fatal("getWakeLevel called after wake all")
 		return 0, false
 	})
 
@@ -95,7 +95,7 @@ func TestDoWakeStageCapWakesAll(t *testing.T) {
 	c.WakeUpTo = 100
 
 	doWake(cctx, c, defaultStagedWakeOptions, func(int32) (int64, bool) {
-		t.Fatal("getWakeTime called at stage cap")
+		t.Fatal("getWakeLevel called at stage cap")
 		return 0, false
 	})
 
@@ -119,7 +119,7 @@ func TestDoWakeUsesOptions(t *testing.T) {
 	cctx = newTestMutableContext(now)
 	c.WakeStage = 2
 	doWake(cctx, c, opts, func(int32) (int64, bool) {
-		t.Fatal("getWakeTime called at stage cap")
+		t.Fatal("getWakeLevel called at stage cap")
 		return 0, false
 	})
 	require.True(t, c.WakeAll)
@@ -146,7 +146,7 @@ func TestDoWakeLargeStageDoesNotOverflow(t *testing.T) {
 	cctx = newTestMutableContext(now)
 	c.WakeStage = 10
 	doWake(cctx, c, opts, func(int32) (int64, bool) {
-		t.Fatal("getWakeTime called at stage cap")
+		t.Fatal("getWakeLevel called at stage cap")
 		return 0, false
 	})
 	require.True(t, c.WakeAll)
