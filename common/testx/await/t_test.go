@@ -1,16 +1,12 @@
 package await_test
 
 import (
-	"testing"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
 )
 
-func TestT_CollectsAssertionFailures(t *testing.T) {
-	t.Parallel()
-
+func (s *awaitSuite) TestT_CollectsAssertionFailures() {
 	for _, tc := range []struct {
 		name  string
 		fail  func(*await.T)
@@ -57,9 +53,7 @@ func TestT_CollectsAssertionFailures(t *testing.T) {
 			stops: true,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
+		s.Run(tc.name, func(s *awaitSuite) {
 			at := &await.T{}
 			continuedAfterFailure := false
 			run := func() {
@@ -68,13 +62,13 @@ func TestT_CollectsAssertionFailures(t *testing.T) {
 			}
 
 			if tc.stops {
-				require.Panics(t, run)
-				require.False(t, continuedAfterFailure)
+				s.Panics(run)
+				s.False(continuedAfterFailure)
 			} else {
-				require.NotPanics(t, run)
-				require.True(t, continuedAfterFailure)
+				s.NotPanics(run)
+				s.True(continuedAfterFailure)
 			}
-			require.True(t, at.Failed())
+			s.True(at.Failed())
 		})
 	}
 }
