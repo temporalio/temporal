@@ -405,6 +405,7 @@ func MutableStateToGetResponse(
 		WorkflowState:                         workflowState,
 		WorkflowStatus:                        workflowStatus,
 		IsStickyTaskQueueEnabled:              mutableState.IsStickyTaskQueueSet(),
+		SessionState:                          common.CloneProto(executionInfo.GetSessionState()),
 		VersionHistories: versionhistory.CopyVersionHistories(
 			mutableState.GetExecutionInfo().GetVersionHistories(),
 		),
@@ -415,5 +416,6 @@ func MutableStateToGetResponse(
 		TransitionHistory:            transitionhistory.CopyVersionedTransitions(mutableState.GetExecutionInfo().TransitionHistory),
 		VersioningInfo:               common.CloneProto(mutableState.GetExecutionInfo().VersioningInfo),
 		TransientOrSpeculativeTasks:  transientOrSpeculativeTasks,
+		NexusSerializationContext:    common.CloneProto(executionInfo.GetPropagatedNexusSerializationContext()),
 	}, nil
 }
