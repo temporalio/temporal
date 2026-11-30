@@ -16,11 +16,21 @@ import (
 	"go.uber.org/zap/zaptest"
 )
 
+// globalFileCore is a process-wide singleton zapcore.Core that writes to the file specified
+// by TEMPORAL_TEST_LOG_FILE. It is a NopCore when the env var is unset.
+var (
+	globalFileCore     zapcore.Core = zapcore.NewNopCore()
+	globalFileCoreOnce sync.Once
+)
+
 // TestLogger is a log.Logger implementation that logs to the test's logger
 // _but_ will fail the test if log levels _above_ Warn are present
 type TestLogger struct {
 	*testlogger.Engine[tag.Tag]
 }
+
+var _ log.Logger = (*TestLogger)(nil)
+var _ log.WithLogger = (*TestLogger)(nil)
 
 // NewTestLogger creates a new TestLogger that logs to the provided testing.T.
 // Mode controls the behavior of the logger for when an expected or unexpected error is encountered.
@@ -49,16 +59,6 @@ func (tl *TestLogger) With(tags ...tag.Tag) log.Logger {
 	clone.Engine = tl.Engine.With(tags...)
 	return &clone
 }
-
-var _ log.Logger = (*TestLogger)(nil)
-var _ log.WithLogger = (*TestLogger)(nil)
-
-// globalFileCore is a process-wide singleton zapcore.Core that writes to the file specified
-// by TEMPORAL_TEST_LOG_FILE. It is a NopCore when the env var is unset.
-var (
-	globalFileCore     zapcore.Core = zapcore.NewNopCore()
-	globalFileCoreOnce sync.Once
-)
 
 func getGlobalFileCore() zapcore.Core {
 	globalFileCoreOnce.Do(func() {

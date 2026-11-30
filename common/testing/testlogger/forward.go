@@ -1,4 +1,5 @@
 // TODO: Remove this forwarding file once all callers use go.temporal.io/testx/testlogger.
+
 package testlogger
 
 import (
@@ -10,21 +11,6 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-type CapturedLog = testlogger.CapturedLog[tag.Tag]
-type CapturedLogPattern = testlogger.CapturedLogPattern[tag.Tag]
-type Capture = testlogger.Capture[tag.Tag]
-
-// AnyTagValue matches any formatted value for a tag that must be present.
-var AnyTagValue = testlogger.AnyTagValue
-
-type (
-	Level           = testlogger.Level
-	Mode            = testlogger.Mode
-	TestingT        = testlogger.TestingT
-	CleanupCapableT = testlogger.CleanupCapableT
-	Expectation     = testlogger.Expectation[tag.Tag]
-)
-
 const (
 	Debug                    = testlogger.Debug
 	Info                     = testlogger.Info
@@ -32,6 +18,20 @@ const (
 	Error                    = testlogger.Error
 	FailOnAnyUnexpectedError = testlogger.FailOnAnyUnexpectedError
 	FailOnExpectedErrorOnly  = testlogger.FailOnExpectedErrorOnly
+)
+
+// AnyTagValue matches any formatted value for a tag that must be present.
+var AnyTagValue = testlogger.AnyTagValue
+
+type (
+	CapturedLog        = testlogger.CapturedLog[tag.Tag]
+	CapturedLogPattern = testlogger.CapturedLogPattern[tag.Tag]
+	Capture            = testlogger.Capture[tag.Tag]
+	Level              = testlogger.Level
+	Mode               = testlogger.Mode
+	TestingT           = testlogger.TestingT
+	CleanupCapableT    = testlogger.CleanupCapableT
+	Expectation        = testlogger.Expectation[tag.Tag]
 )
 
 // Options that callers outside this repository pass to NewTestLogger.
