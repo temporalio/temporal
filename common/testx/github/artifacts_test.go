@@ -75,3 +75,15 @@ func (s *artifactsSuite) TestParseArtifactName() {
 	_, ok = ParseArtifactName("test-results")
 	s.False(ok)
 }
+
+func (s *artifactsSuite) TestLatestAttemptArtifacts() {
+	old := Artifact{ID: 1, Name: "junit-xml--10--job--1--db-shard0--functional-test"}
+	current := Artifact{ID: 2, Name: "junit-xml--10--job--2--db-shard0--functional-test"}
+	other := Artifact{ID: 3, Name: "junit-xml--10--job--1--db-shard1--functional-test"}
+	ignored := Artifact{ID: 4, Name: "junit-xml--10--job--1--unit-test"}
+	unconventional := Artifact{ID: 5, Name: "junit-xml-custom--functional-test"}
+
+	selected := LatestAttemptArtifacts([]Artifact{old, ignored, current, other, unconventional}, "junit-xml*--functional-test")
+
+	s.Equal([]Artifact{other, current, unconventional}, selected) // sorted by name
+}
