@@ -167,24 +167,6 @@ func TestWorkflowResultRejectsWholeChainWithoutBuildingTheBody(t *testing.T) {
 	}
 }
 
-func TestWorkflowResultSuccessSizingBuildsNoHeader(t *testing.T) {
-	// A header copies the metadata. Sizing must not, even when the body is one byte over the ceiling.
-	p := &commonpb.Payload{
-		Metadata: map[string][]byte{
-			"encoding": []byte("unknown/nexus-content"),
-			"big":      make([]byte, 1<<20),
-		},
-		Data: make([]byte, rpc.MaxNexusAPIRequestBodyBytes+1),
-	}
-	event := completedCloseEvent(p)
-	var opErr *nexus.OperationError
-	allocated := allocatedBy(func() {
-		_, opErr, _ = WorkflowResultFromCloseEvent(event, 8*1024*1024)
-	})
-	require.NotNil(t, opErr)
-	require.Less(t, allocated, uint64(256*1024))
-}
-
 func TestWorkflowResultFailureEncoderKeepsEverything(t *testing.T) {
 	t.Parallel()
 

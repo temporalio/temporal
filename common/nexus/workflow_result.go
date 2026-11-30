@@ -1,6 +1,7 @@
 package nexus
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -23,15 +24,8 @@ import (
 )
 
 // maxWorkflowResultFailureDepth is the deepest cause chain, wrapper included, a workflow result failure may have.
-// The strictest decoder a failure reaches is an SDK's: the Python SDK 1.37.0 core decodes the worker's poll response
-// with prost, whose recursion limit is 100 nested messages, and it decoded a 95-level failure in the target's own
-// poll but rejected the equivalent poll of the caller, where the failure also sits under a Nexus operation failure.
-// In the caller's poll the failure chain starts under four envelope levels (response, history, event, attributes)
-// and the Nexus operation failure, and its deepest level has up to four more levels of nested payload data. That is
-// 9 levels of 100, and the optional canceled-typed wrapper is counted in the chain itself. The budget keeps about
-// 25 levels of headroom beyond that for other envelopes, such as the lang SDK activation, and for future wrappers.
-// Server decoders stop at 10000 levels, so they never bind. Real failures are a handful of levels deep. The budget
-// counts known messages only: groups in unknown fields are rejected outright (see hasUnknownGroup).
+// SDKs decode with prost (recursion limit 100); a caller's poll wraps the chain in about 9 more levels, so 64 leaves
+// headroom for other envelopes. Groups in unknown fields are rejected outright (see hasUnknownGroup).
 const maxWorkflowResultFailureDepth = 64
 
 var (
@@ -60,8 +54,9 @@ func IsTrustedWorkflowResultOperation(endpoint, service, operation string) bool 
 // WorkflowResultFromCloseEvent converts a terminal workflow event into a detached Nexus outcome.
 // There are two bounds. The limit is the namespace result cap, applied to the stored payload or failure proto, which
 // is what the caller persists. Independently the callback body must fit the fixed ingress ceiling
-// (rpc.MaxNexusAPIRequestBodyBytes), whatever the namespace cap is. The body length is known exactly before anything
-// is built (serializedPayloadLength for a success, resultFailureBodyLen for a failure), so rejecting oversized
+// (rpc.MaxNexusAPIRequestBodyBytes), whatever the namespace cap is. Both body lengths are known before anything is built:
+// a success is bounded by proto.Size of the payload, which is never smaller than its body, and a failure's body length
+// is exact (failureBodyFixedLen plus base64 of proto.Size, checked via maxResultFailureProtoSize), so rejecting oversized
 // content costs no copy of it. A failure nested deeper than maxWorkflowResultFailureDepth also settles as a bounded
 // failure.
 // The fixed diagnostic that replaces oversized content is a constant of about a hundred bytes and is exempt from the
@@ -88,7 +83,7 @@ func WorkflowResultFromCloseEvent(event *historypb.HistoryEvent, limit int) (*co
 			}
 			return absent, nil, nil
 		case 1:
-			if proto.Size(values[0]) > limit || serializedPayloadLength(values[0]) > rpc.MaxNexusAPIRequestBodyBytes {
+			if proto.Size(values[0]) > min(limit, rpc.MaxNexusAPIRequestBodyBytes) {
 				cause = sizeLimitFailure()
 				break
 			}
@@ -186,6 +181,15 @@ func WorkflowResultFailureToNexusFailure(f *failurepb.Failure) (nexus.Failure, e
 	return encodeResultFailure(f, math.MaxInt)
 }
 
+// StartFailureToNexusFailure converts the failure History returned for a system operation start. The workflow result
+// operation uses its own encoding, since the baseline one repeats nested causes and drops fields of handler failures.
+func StartFailureToNexusFailure(service, operation string, f *failurepb.Failure) (nexus.Failure, error) {
+	if IsWorkflowResultOperation(service, operation) {
+		return WorkflowResultFailureToNexusFailure(f)
+	}
+	return TemporalFailureToNexusFailureInPlace(f)
+}
+
 // WorkflowResultFailureType is the metadata type of a Nexus failure that carries a whole Temporal failure, causes
 // included, as a JSON string of the base64 of its binary protobuf in the details. It is how a workflow result failure
 // travels between servers: one copy of the failure whose exact size is known without building it, with unknown
@@ -212,17 +216,25 @@ func maxResultFailureProtoSize() int {
 // messages nested in one failure: its info, payloads, a payload and its external payload details.
 const resultFailureNestedMessages = 8
 
+// failureTooDeep reports whether the cause chain is longer than maxWorkflowResultFailureDepth.
+func failureTooDeep(f *failurepb.Failure) bool {
+	depth := 0
+	for l := f; l != nil; l = l.GetCause() {
+		if depth++; depth > maxWorkflowResultFailureDepth {
+			return true
+		}
+	}
+	return false
+}
+
 // encodeResultFailure encodes the whole cause chain as one binary protobuf (see WorkflowResultFailureType). Every bound
 // is checked before anything is allocated, so oversized content is rejected without a copy of it: first the depth,
 // by walking the chain, then one proto.Size against both the namespace cap, which applies to what the caller
 // persists, and the ingress ceiling, which applies to the body. The chosen encoding costs a third more bytes than the
 // proto, so a failure fits the 2 MiB ceiling up to maxResultFailureProtoSize, about 1.5 MiB.
 func encodeResultFailure(f *failurepb.Failure, namespaceCap int) (nexus.Failure, error) {
-	depth := 0
-	for l := f; l != nil; l = l.GetCause() {
-		if depth++; depth > maxWorkflowResultFailureDepth {
-			return nexus.Failure{}, errFailureTooDeep
-		}
+	if failureTooDeep(f) {
+		return nexus.Failure{}, errFailureTooDeep
 	}
 	size := proto.Size(f)
 	if size > namespaceCap || size > maxResultFailureProtoSize() {
@@ -252,14 +264,6 @@ func encodeResultFailure(f *failurepb.Failure, namespaceCap int) (nexus.Failure,
 // Only call it when server state, not the message, says the operation is the workflow result operation: the persisted
 // endpoint, service and operation (IsTrustedWorkflowResultOperation), or a failure this process encoded itself. The
 // type is plain metadata that any handler or callback can send, so NexusFailureToTemporalFailure never decodes it.
-// The call sites are the History handler of the result operation, the HSM operation completion
-// (handleOperationError, which serves both the synchronous failure and the callback) and the CHASM synchronous
-// failure (newInvocationResult).
-//
-// The CHASM completion callback is not one of them yet. The frontend converts the callback's failure before the
-// operation is loaded, so it cannot know the identity, and today it takes the baseline conversion. E1 owns that
-// integration and it must land before the result operation is registered: it needs the raw Nexus failure carried to
-// the loaded operation, which verifies IsTrustedWorkflowResultOperation and then calls this function.
 //
 // The decoder accepts exactly what the sender produces and nothing else: a quoted padded base64 string no longer
 // than the sender's allowance, a failure no deeper than maxWorkflowResultFailureDepth, and no parse deeper than that
@@ -277,28 +281,21 @@ func WorkflowResultFailureFromNexus(f nexus.Failure) (*failurepb.Failure, error)
 	if len(encoded) > base64.StdEncoding.EncodedLen(maxResultFailureProtoSize()) {
 		return nil, errFailureTooLarge
 	}
-	if len(encoded)%4 != 0 {
+	// Decode skips line breaks, which the sender never writes.
+	if len(encoded)%4 != 0 || bytes.ContainsAny(encoded, "\r\n") {
 		return nil, errFailureMalformed
 	}
 	data := make([]byte, base64.StdEncoding.DecodedLen(len(encoded)))
 	n, err := base64.StdEncoding.Strict().Decode(data, encoded)
-	// Decode skips line breaks, which the sender never writes: the length tells.
-	padding := 0
-	for padding < 2 && padding < len(encoded) && encoded[len(encoded)-1-padding] == '=' {
-		padding++
-	}
-	if err != nil || n != len(encoded)/4*3-padding {
+	if err != nil {
 		return nil, errFailureMalformed
 	}
 	decoded := &failurepb.Failure{}
 	if err := (proto.UnmarshalOptions{RecursionLimit: maxWorkflowResultFailureDepth + resultFailureNestedMessages}).Unmarshal(data[:n], decoded); err != nil {
 		return nil, errFailureMalformed
 	}
-	depth := 0
-	for l := decoded; l != nil; l = l.GetCause() {
-		if depth++; depth > maxWorkflowResultFailureDepth {
-			return nil, errFailureTooDeep
-		}
+	if failureTooDeep(decoded) {
+		return nil, errFailureTooDeep
 	}
 	// Parsing can normalize bytes into a larger failure, such as a map entry without its value, so the cap holds for
 	// what is returned, not only for what was received: the sender checks the same size.

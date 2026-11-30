@@ -2,8 +2,6 @@ package nexus
 
 import (
 	"encoding/base64"
-	"net/http"
-	"net/http/httptest"
 	"runtime"
 	"strings"
 	"testing"
@@ -13,60 +11,9 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
-	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/rpc"
 	"google.golang.org/protobuf/proto"
 )
-
-// successBodyLength is the body length of a success callback built by the real completion client.
-func successBodyLength(t testing.TB, payload *commonpb.Payload) int {
-	t.Helper()
-	size := 0
-	client := nexusrpc.NewCompletionHTTPClient(nexusrpc.CompletionHTTPClientOptions{
-		Serializer: PayloadSerializer,
-		HTTPCaller: func(r *http.Request) (*http.Response, error) {
-			rec := httptest.NewRecorder()
-			n, err := rec.Body.ReadFrom(r.Body)
-			require.NoError(t, err)
-			size = int(n)
-			return rec.Result(), nil
-		},
-	})
-	require.NoError(t, client.CompleteOperation(t.Context(), "http://localhost", nexusrpc.CompleteOperationOptions{Result: payload}))
-	return size
-}
-
-func TestSerializedPayloadLengthMatchesCompletionCodec(t *testing.T) {
-	t.Parallel()
-
-	meta := func(kv ...string) map[string][]byte {
-		m := map[string][]byte{}
-		for i := 0; i < len(kv); i += 2 {
-			m[kv[i]] = []byte(kv[i+1])
-		}
-		return m
-	}
-	data := []byte("some data \x00\xff")
-	for name, p := range map[string]*commonpb.Payload{
-		"nil":                {},
-		"no metadata":        {Data: data},
-		"binary/null":        {Metadata: meta("encoding", "binary/null")},
-		"binary/plain":       {Metadata: meta("encoding", "binary/plain"), Data: data},
-		"json/plain":         {Metadata: meta("encoding", "json/plain"), Data: data},
-		"json/plain extra":   {Metadata: meta("encoding", "json/plain", "codec", "x"), Data: data},
-		"binary/protobuf":    {Metadata: meta("encoding", "binary/protobuf", "messageType", "a.B"), Data: data},
-		"protobuf no type":   {Metadata: meta("encoding", "binary/protobuf"), Data: data},
-		"json/protobuf":      {Metadata: meta("encoding", "json/protobuf", "messageType", "a.B"), Data: data},
-		"encrypted":          {Metadata: meta("encoding", "binary/encrypted"), Data: data},
-		"unknown content":    {Metadata: meta("encoding", "unknown/nexus-content", "type", "text/plain"), Data: data},
-		"unknown no encoded": {Metadata: meta("custom", "v"), Data: data},
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			require.Equal(t, successBodyLength(t, p), serializedPayloadLength(p))
-		})
-	}
-}
 
 func TestWorkflowResultFailureBodySizeMatchesCompletionCodec(t *testing.T) {
 	t.Parallel()

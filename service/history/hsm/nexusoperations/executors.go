@@ -1275,12 +1275,7 @@ func (e taskExecutor) startOnHistoryService(
 		if v.Failure.GetCanceledFailureInfo() != nil {
 			state = nexus.OperationStateCanceled
 		}
-		convert := commonnexus.TemporalFailureToNexusFailureInPlace
-		if commonnexus.IsWorkflowResultOperation(args.service, args.operation) {
-			// The baseline encoding repeats nested causes and drops fields of handler failures.
-			convert = commonnexus.WorkflowResultFailureToNexusFailure
-		}
-		nexusFailure, convErr := convert(v.Failure)
+		nexusFailure, convErr := commonnexus.StartFailureToNexusFailure(args.service, args.operation, v.Failure)
 		if convErr != nil {
 			e.Logger.Error("failed to convert temporal failure to nexus failure", tag.Error(convErr), tag.RequestID(args.requestID))
 			he := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "internal error (request ID: %s)", args.requestID)

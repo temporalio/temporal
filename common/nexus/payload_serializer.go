@@ -11,7 +11,6 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/sdk"
-	"google.golang.org/protobuf/proto"
 )
 
 type payloadSerializer struct{}
@@ -115,94 +114,51 @@ func (payloadSerializer) Serialize(v any) (*nexus.Content, error) {
 		return &nexus.Content{Header: nexus.Header{}}, nil
 	}
 
-	kind := classifyPayload(payload)
-	if kind == payloadSentWhole {
+	if len(payload.GetMetadata()) == 0 {
 		return xTemporalPayload(payload)
 	}
-	return &nexus.Content{Header: payloadContentHeader(payload, kind), Data: payload.Data}, nil
-}
 
-// payloadKind is how a payload is sent: as raw content, with the payload data as the body and a header describing
-// it, or whole, as an application/x-temporal-payload.
-type payloadKind int
-
-const (
-	payloadSentWhole payloadKind = iota
-	payloadUnknownContent
-	payloadJSONProtobuf
-	payloadBinaryProtobuf
-	payloadJSON
-	payloadNull
-	payloadBinaryPlain
-)
-
-// classifyPayload decides how a payload is sent. It allocates nothing. Serialize and serializedPayloadLength share it,
-// so the length of a body is known without building its header.
-func classifyPayload(payload *commonpb.Payload) payloadKind {
-	if len(payload.GetMetadata()) == 0 {
-		return payloadSentWhole
-	}
-	hasMessageType := len(payload.Metadata["messageType"]) > 0
-	switch string(payload.Metadata["encoding"]) {
-	case "unknown/nexus-content":
-		return payloadUnknownContent
-	case "json/protobuf":
-		if len(payload.Metadata) == 2 && hasMessageType {
-			return payloadJSONProtobuf
-		}
-	case "binary/protobuf":
-		if len(payload.Metadata) == 2 && hasMessageType {
-			return payloadBinaryProtobuf
-		}
-	case "json/plain":
-		if len(payload.Metadata) == 1 {
-			return payloadJSON
-		}
-	case "binary/null":
-		if len(payload.Metadata) == 1 {
-			return payloadNull
-		}
-	case "binary/plain":
-		if len(payload.Metadata) == 1 {
-			return payloadBinaryPlain
-		}
-	default:
-	}
-	return payloadSentWhole
-}
-
-// payloadContentHeader builds the Nexus content header of a payload that is sent as raw content.
-func payloadContentHeader(payload *commonpb.Payload, kind payloadKind) nexus.Header {
-	header := nexus.Header{}
+	content := nexus.Content{Header: nexus.Header{}, Data: payload.Data}
+	encoding := string(payload.Metadata["encoding"])
 	messageType := string(payload.Metadata["messageType"])
-	switch kind { // nolint:exhaustive // Nothing to add for the null content.
-	case payloadUnknownContent:
+
+	switch encoding {
+	case "unknown/nexus-content":
 		for k, v := range payload.Metadata {
 			if k != "encoding" {
-				header[k] = string(v)
+				content.Header[k] = string(v)
 			}
 		}
-	case payloadJSONProtobuf:
-		header["type"] = fmt.Sprintf("application/json; format=protobuf; message-type=%q", messageType)
-	case payloadBinaryProtobuf:
-		header["type"] = fmt.Sprintf("application/x-protobuf; message-type=%q", messageType)
-	case payloadJSON:
-		header["type"] = "application/json"
-	case payloadBinaryPlain:
-		header["type"] = "application/octet-stream"
+	case "json/protobuf":
+		if len(payload.Metadata) != 2 || messageType == "" {
+			return xTemporalPayload(payload)
+		}
+		content.Header["type"] = fmt.Sprintf("application/json; format=protobuf; message-type=%q", messageType)
+	case "binary/protobuf":
+		if len(payload.Metadata) != 2 || messageType == "" {
+			return xTemporalPayload(payload)
+		}
+		content.Header["type"] = fmt.Sprintf("application/x-protobuf; message-type=%q", messageType)
+	case "json/plain":
+		if len(payload.Metadata) != 1 {
+			return xTemporalPayload(payload)
+		}
+		content.Header["type"] = "application/json"
+	case "binary/null":
+		if len(payload.Metadata) != 1 {
+			return xTemporalPayload(payload)
+		}
+		// type is unset
+	case "binary/plain":
+		if len(payload.Metadata) != 1 {
+			return xTemporalPayload(payload)
+		}
+		content.Header["type"] = "application/octet-stream"
 	default:
+		return xTemporalPayload(payload)
 	}
-	return header
-}
 
-// serializedPayloadLength is the length of the body Serialize produces for the payload, computed without building
-// it or its header: the data itself for raw content, or the marshaled payload otherwise. Content headers are not
-// counted.
-func serializedPayloadLength(payload *commonpb.Payload) int {
-	if classifyPayload(payload) == payloadSentWhole {
-		return proto.Size(payload)
-	}
-	return len(payload.GetData())
+	return &content, nil
 }
 
 func xTemporalPayload(payload *commonpb.Payload) (*nexus.Content, error) {
