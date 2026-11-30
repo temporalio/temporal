@@ -8,11 +8,14 @@ import (
 	"sync"
 
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
+var errCommitFailure = serviceerror.NewFailedPrecondition("commit failed")
 var errInvalidTxState = serviceerror.NewInternal("invalid fc tx state")
 
 // NewTx should be called when a client of the flow control system is ready to match a task, to
@@ -51,6 +54,18 @@ func (r *Readiness) NewTx(nsID namespace.ID, task fcTask, cb ReadinessCallback) 
 
 func (r *Readiness) makeLimiterTx(nsID namespace.ID, task fcTask, lim Limiter) limiterTx {
 	switch lim.Type {
+	case enumsspb.LIMITER_TYPE_CONCURRENCY:
+		cs := r.getConcurrencyLimiter(nsID, lim.Key)
+
+		// if config is missing or wrong type, just leave it out
+		var config *taskqueuepb.ConcurrencyLimit
+		if p, ok := lim.Config.(*taskqueuepb.ConcurrencyLimit); ok {
+			config = p
+		}
+		pri := makeWakePriority(task.PriorityAndAge())
+
+		return newConcurrencyTx(cs, config, lim.ConfigVersion, pri)
+
 	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
 		lls := r.getLocalLimiter(nsID, lim.Key)
 
@@ -73,6 +88,7 @@ func (r *Readiness) makeLimiterTx(nsID namespace.ID, task fcTask, lim Limiter) l
 type Tx struct {
 	limiters     []txEntry // points into limitersBuf unless there are more than MaxLimiters
 	limitersBuf  [MaxLimiters]txEntry
+	refs         []*taskqueuespb.LimiterRef // built lazily by LimiterRefs
 	cb           ReadinessCallback
 	closed       bool
 	skippedCheck bool // true if SkipCheck was used, so there are no local tokens to return.
@@ -85,6 +101,7 @@ type limiterTx interface {
 	commit(context.Context) error
 	cancelReserve(context.Context)
 	close()
+	ref() *taskqueuespb.LimiterRef
 }
 
 // txEntry is the part of a Tx for one limiter.
@@ -103,6 +120,21 @@ const (
 	txStateCommitFailed
 	txStateCanceled
 )
+
+// LimiterRefs returns references to limiters that should be passed to history and stored with
+// activity/workflow task state.
+func (tx *Tx) LimiterRefs() []*taskqueuespb.LimiterRef {
+	if tx == nil {
+		return nil
+	} else if tx.refs == nil {
+		for _, lim := range tx.limiters {
+			if ref := lim.ref(); ref != nil {
+				tx.refs = append(tx.refs, ref)
+			}
+		}
+	}
+	return tx.refs
+}
 
 // Check checks and consumes local tokens for each limiter.
 // If it's not ready and a callback was passed to NewTx, the callback will be registered to be
@@ -276,3 +308,4 @@ func (noopLimiterTx) reserve(context.Context) error    { return nil }
 func (noopLimiterTx) commit(context.Context) error     { return nil }
 func (noopLimiterTx) cancelReserve(context.Context)    {}
 func (noopLimiterTx) close()                           {}
+func (noopLimiterTx) ref() *taskqueuespb.LimiterRef    { return nil }

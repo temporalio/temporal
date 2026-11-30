@@ -3,6 +3,7 @@ package fc
 import (
 	"context"
 
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
@@ -36,4 +37,8 @@ func (llt *localLimiterTx) cancelReserve(context.Context) {
 }
 
 func (llt *localLimiterTx) close() {
+}
+
+func (llt *localLimiterTx) ref() *taskqueuespb.LimiterRef {
+	return nil
 }

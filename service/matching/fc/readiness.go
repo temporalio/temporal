@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/namespace"
 )
@@ -18,7 +19,10 @@ const (
 
 type (
 	Readiness struct {
-		timeSource clock.TimeSource
+		timeSource               clock.TimeSource
+		concurrencyServiceClient fcpb.ConcurrencyServiceClient
+		seed                     maphash.Seed
+		config                   readinessConfig
 
 		// Readiness state sharding and locking:
 		//
@@ -31,8 +35,6 @@ type (
 		// relations can't cross namespaces, so this is safe. Each shard uses a mutex to
 		// synchronize access to its maps.
 		shards [readinessStateShards]readinessShard
-
-		seed maphash.Seed
 	}
 
 	readinessShard struct {
@@ -42,7 +44,8 @@ type (
 		// localLimiterState.
 		lock sync.Mutex
 
-		localLimiters map[string]*localLimiterState // key is nsID+key
+		localLimiters       map[string]*localLimiterState // key is nsID+key
+		concurrencyLimiters map[string]*concurrencyState  // key is nsID+key
 
 		// forward map, sorted by <pri, pointer(cb)>
 		fwd map[limiterState][]fwdMapEntry
@@ -95,15 +98,22 @@ const (
 	notifySync
 )
 
-func NewReadiness(timeSource clock.TimeSource) *Readiness {
+func NewReadiness(
+	timeSource clock.TimeSource,
+	concurrencyServiceClient fcpb.ConcurrencyServiceClient,
+	config readinessConfig,
+) *Readiness {
 	r := &Readiness{
-		seed:       maphash.MakeSeed(),
-		timeSource: timeSource,
+		timeSource:               timeSource,
+		concurrencyServiceClient: concurrencyServiceClient,
+		seed:                     maphash.MakeSeed(),
+		config:                   config,
 	}
 	for i := range r.shards {
 		rs := &r.shards[i]
 		rs.r = r
 		rs.localLimiters = make(map[string]*localLimiterState)
+		rs.concurrencyLimiters = make(map[string]*concurrencyState)
 		rs.fwd = make(map[limiterState][]fwdMapEntry)
 		rs.rev = make(map[ReadinessCallback][]revMapEntry)
 	}
@@ -136,6 +146,10 @@ func (rs *readinessShard) stop() {
 		v.syncLocked(&rsu)
 	}
 	clear(rs.localLimiters)
+	for _, v := range rs.concurrencyLimiters {
+		v.syncLocked(&rsu)
+	}
+	clear(rs.concurrencyLimiters)
 }
 
 func (r *Readiness) CancelAllCallbacks(nsID namespace.ID, cb ReadinessCallback) {
