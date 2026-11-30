@@ -3,9 +3,9 @@ module go.temporal.io/testx
 go 1.27.4
 
 require (
-	github.com/dgryski/go-farm v0.0.0-20240924180020-3414d57e47da
+	github.com/jstemmer/go-junit-report/v2 v2.1.0
 	github.com/stretchr/testify v1.11.1
-	gopkg.in/yaml.v3 v3.0.1
+	golang.org/x/time v0.15.0
 )
 
 require (
