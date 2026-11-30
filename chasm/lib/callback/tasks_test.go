@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
@@ -35,6 +37,7 @@ import (
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/service/history/queues/common"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
+	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -217,6 +220,18 @@ func TestExecuteInvocationTaskNexus_Outcomes(t *testing.T) {
 				return &http.Response{StatusCode: 400, Body: http.NoBody}, nil
 			},
 			expectedMetricOutcome: "handler-error:BAD_REQUEST",
+			expectedEvent:         "nonretryable-error",
+			assertOutcome: func(t *testing.T, cb *Callback, err error) {
+				require.NoError(t, err)
+				require.Equal(t, callbackspb.CALLBACK_STATUS_FAILED, cb.Status)
+			},
+		},
+		{
+			name: "redirect-rejected",
+			caller: func(r *http.Request) (*http.Response, error) {
+				return nil, &url.Error{Op: "Post", URL: r.URL.String(), Err: commonnexus.ErrRedirectNotAllowed}
+			},
+			expectedMetricOutcome: "unknown-error",
 			expectedEvent:         "nonretryable-error",
 			assertOutcome: func(t *testing.T, cb *Callback, err error) {
 				require.NoError(t, err)
@@ -876,4 +891,12 @@ func TestExecuteInvocationTaskChasm_Outcomes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// tasks.Tags can't import this package, so it repeats InvocationTaskGroup as a string literal.
+// This test fails if the group is renamed without updating tasks.Tags.
+func TestInvocationTaskGroupTaggedAsHandlerOutbound(t *testing.T) {
+	task := &tasks.ChasmTask{Category: tasks.CategoryOutbound, Info: &persistencespb.ChasmTaskInfo{}}
+	task.SetOutboundTaskGroup(InvocationTaskGroup)
+	require.Contains(t, tasks.Tags(task), tag.NexusStageHandlerOutbound)
 }

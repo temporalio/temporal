@@ -147,6 +147,25 @@ func (s *xdcBaseSuite) createBufferedEventsNamespace(ctx context.Context) buffer
 	return bufferedEventsNamespace{Name: name, ID: response.NamespaceInfo.Id}
 }
 
+// runWithEventBatchSizes runs test once with each transaction written as a single history batch and
+// once with every event in its own batch, so a replicated transaction spans several batches.
+func (s *xdcBaseSuite) runWithEventBatchSizes(test func()) {
+	for _, tc := range []struct {
+		name                     string
+		maxEventBatchSizeInBytes int
+	}{
+		{name: "SingleBatch", maxEventBatchSizeInBytes: 0},
+		{name: "SplitBatches", maxEventBatchSizeInBytes: 1},
+	} {
+		s.Run(tc.name, func() {
+			for _, cluster := range s.clusters {
+				cluster.OverrideDynamicConfig(s.T(), dynamicconfig.MaximumEventBatchSizeInBytes, tc.maxEventBatchSizeInBytes)
+			}
+			test()
+		})
+	}
+}
+
 func (s *xdcBaseSuite) enableWorkflowPauseForTest() {
 	s.T().Helper()
 	for _, cluster := range s.clusters {
@@ -781,6 +800,7 @@ func (s *xdcBaseSuite) completeWorkflowTaskAndReturnNext(
 func (s *xdcBaseSuite) blockReplicationForWorkflow(
 	clusterIndex int,
 	workflowID string,
+	transform ...func(*replicationspb.ReplicationTask) error,
 ) <-chan *blockedReplicationTask {
 	s.T().Helper()
 	// The interceptor runs on the receiving cluster, so clusterIndex identifies the replication
@@ -795,6 +815,11 @@ func (s *xdcBaseSuite) blockReplicationForWorkflow(
 		) error {
 			if workflowIDFromReplicationTask(task) != workflowID {
 				return execute()
+			}
+			for _, fn := range transform {
+				if err := fn(task); err != nil {
+					return err
+				}
 			}
 			blockedTask := &blockedReplicationTask{
 				execute: execute,
