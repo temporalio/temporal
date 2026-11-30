@@ -21,27 +21,17 @@ const (
 	maxAPIRetries   = 1
 )
 
-// apiEndpoint is a GitHub API server and how requests to it are sent, limited, and authorized.
-// Tests use their own endpoint instead of changing the default one.
-type apiEndpoint struct {
-	url     string
-	client  *http.Client
-	limiter *rate.Limiter
-	token   func(context.Context) (string, error)
-}
+var apiURL = "https://api.github.com"
 
-var api = &apiEndpoint{
-	url: "https://api.github.com",
-	client: &http.Client{Transport: func() *http.Transport {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.MaxIdleConns = 100
-		transport.MaxIdleConnsPerHost = 100
-		transport.IdleConnTimeout = 90 * time.Second
-		return transport
-	}()},
-	limiter: rate.NewLimiter(DefaultAPIRPS, apiBurst),
-	token:   apiToken,
-}
+var apiClient = &http.Client{Transport: func() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 100
+	transport.MaxIdleConnsPerHost = 100
+	transport.IdleConnTimeout = 90 * time.Second
+	return transport
+}()}
+
+var apiLimiter = rate.NewLimiter(DefaultAPIRPS, apiBurst)
 
 // RateLimitError indicates GitHub continued rate limiting after the requested retry.
 type RateLimitError struct {
@@ -73,23 +63,15 @@ func SetAPIRPS(rps int) error {
 	if rps < 1 {
 		return errors.New("GitHub API requests per second must be at least 1")
 	}
-	api.limiter.SetLimit(rate.Limit(rps))
+	apiLimiter.SetLimit(rate.Limit(rps))
 	return nil
 }
 
 func getJSON(ctx context.Context, path string, out any) error {
-	return api.getJSON(ctx, path, out)
-}
-
-func get(ctx context.Context, path string) (*http.Response, error) {
-	return api.get(ctx, path)
-}
-
-func (a *apiEndpoint) getJSON(ctx context.Context, path string, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
 
-	response, err := a.get(ctx, path)
+	response, err := get(ctx, path)
 	if err != nil {
 		return err
 	}
@@ -101,15 +83,15 @@ func (a *apiEndpoint) getJSON(ctx context.Context, path string, out any) error {
 	return nil
 }
 
-func (a *apiEndpoint) get(ctx context.Context, path string) (*http.Response, error) {
-	token, err := a.token(ctx)
+func get(ctx context.Context, path string) (*http.Response, error) {
+	token, err := apiToken(ctx)
 	if err != nil {
 		return nil, err
 	}
 	var rateLimitStatus string
 	var retryDelay time.Duration
 	for attempt := 0; attempt <= maxAPIRetries; attempt++ {
-		response, err := a.getResponse(ctx, path, token)
+		response, err := getResponse(ctx, path, token)
 		if err != nil {
 			if attempt > 0 {
 				return nil, retryFailure(rateLimitStatus, retryDelay, fmt.Errorf("GitHub retry request failed: %w", err))
@@ -142,12 +124,12 @@ func (a *apiEndpoint) get(ctx context.Context, path string) (*http.Response, err
 	return nil, errors.New("unreachable GitHub request retry state")
 }
 
-func (a *apiEndpoint) getResponse(ctx context.Context, path, token string) (*http.Response, error) {
-	if err := a.limiter.Wait(ctx); err != nil {
+func getResponse(ctx context.Context, path, token string) (*http.Response, error) {
+	if err := apiLimiter.Wait(ctx); err != nil {
 		return nil, err
 	}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, a.url+path, nil)
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+path, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create GitHub request: %w", err)
 	}
@@ -155,7 +137,7 @@ func (a *apiEndpoint) getResponse(ctx context.Context, path, token string) (*htt
 	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
-	response, err := a.client.Do(request)
+	response, err := apiClient.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("GitHub request failed: %w", err)
 	}

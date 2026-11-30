@@ -6,18 +6,10 @@ import (
 	"path/filepath"
 	"testing"
 
-	"go.temporal.io/testx/parallelsuite"
+	"github.com/stretchr/testify/require"
 )
 
-type junitSuite struct {
-	parallelsuite.Suite[*junitSuite]
-}
-
-func TestJUnit(t *testing.T) {
-	parallelsuite.Run(t, &junitSuite{})
-}
-
-func (s *junitSuite) TestRead() {
+func TestRead(t *testing.T) {
 	tests := []struct {
 		name    string
 		content string
@@ -76,22 +68,22 @@ func (s *junitSuite) TestRead() {
 	}
 
 	for _, tt := range tests {
-		s.Run(tt.name, func(s *junitSuite) {
-			path := filepath.Join(s.T().TempDir(), "junit.xml")
-			s.NoError(os.WriteFile(path, []byte(tt.content), 0o644))
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "junit.xml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o644))
 
 			report, err := Read(path)
-			s.NoError(err)
-			s.Equal(tt.want, *report)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, *report)
 		})
 	}
 }
 
-func (s *junitSuite) TestReadErrors() {
-	s.Run("missing file", func(s *junitSuite) {
-		_, err := Read(filepath.Join(s.T().TempDir(), "missing.xml"))
-		s.ErrorContains(err, "failed to open JUnit report file")
-		s.NotErrorIs(err, errRead)
+func TestReadErrors(t *testing.T) {
+	t.Run("missing file", func(t *testing.T) {
+		_, err := Read(filepath.Join(t.TempDir(), "missing.xml"))
+		require.ErrorContains(t, err, "failed to open JUnit report file")
+		require.NotErrorIs(t, err, errRead)
 	})
 
 	tests := []struct {
@@ -112,19 +104,19 @@ func (s *junitSuite) TestReadErrors() {
 	}
 
 	for _, tt := range tests {
-		s.Run(tt.name, func(s *junitSuite) {
-			path := filepath.Join(s.T().TempDir(), "junit.xml")
-			s.NoError(os.WriteFile(path, []byte(tt.content), 0o644))
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "junit.xml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o644))
 
 			_, err := Read(path)
-			s.ErrorContains(err, tt.wantErr)
-			s.ErrorIs(err, errRead)
+			require.ErrorContains(t, err, tt.wantErr)
+			require.ErrorIs(t, err, errRead)
 		})
 	}
 }
 
-func (s *junitSuite) TestWrite() {
-	path := filepath.Join(s.T().TempDir(), "junit.xml")
+func TestWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "junit.xml")
 	report := &Testsuites{
 		Tests: 1,
 		Suites: []Testsuite{{
@@ -141,24 +133,24 @@ func (s *junitSuite) TestWrite() {
 		}},
 	}
 
-	s.NoError(Write(path, report))
+	require.NoError(t, Write(path, report))
 	content, err := os.ReadFile(path)
-	s.NoError(err)
-	s.Equal(`<testsuites tests="1">
+	require.NoError(t, err)
+	require.Equal(t, `<testsuites tests="1">
     <testsuite name="suite" tests="1" failures="0" errors="0" id="0" time="">
         <testcase name="TestOne" classname="example.com/tests"></testcase>
     </testsuite>
 </testsuites>`, string(content))
 }
 
-func (s *junitSuite) TestReadTestcases() {
-	path := filepath.Join(s.T().TempDir(), "junit.xml")
-	s.NoError(os.WriteFile(path, []byte(`<testsuites>
+func TestReadTestcases(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "junit.xml")
+	require.NoError(t, os.WriteFile(path, []byte(`<testsuites>
 	<testsuite name="suite-1"><testcase name="TestOne"></testcase></testsuite>
 	<testsuite name="suite-2"><testcase name="TestTwo"></testcase></testsuite>
 </testsuites>`), 0o600))
 
 	cases, err := ReadTestcases(path)
-	s.NoError(err)
-	s.Equal([]Testcase{{Name: "TestOne"}, {Name: "TestTwo"}}, cases)
+	require.NoError(t, err)
+	require.Equal(t, []Testcase{{Name: "TestOne"}, {Name: "TestTwo"}}, cases)
 }
