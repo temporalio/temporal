@@ -1,6 +1,6 @@
 ALTER TABLE executions_visibility
 ADD COLUMN TemporalTimeSkippingState VARCHAR(255)
-GENERATED ALWAYS AS (JSON_UNQUOTE(search_attributes->"$.TemporalTimeSkippingState"));
+GENERATED ALWAYS AS (search_attributes->>"$.TemporalTimeSkippingState");
 
 CREATE INDEX by_temporal_time_skipping_state
 ON executions_visibility (

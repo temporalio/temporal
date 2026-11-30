@@ -55,7 +55,7 @@ CREATE TABLE executions_visibility (
   TemporalExternalPayloadCount BIGINT GENERATED ALWAYS AS (search_attributes->"$.TemporalExternalPayloadCount"),
   TemporalPriorityKey BIGINT GENERATED ALWAYS AS (search_attributes->"$.TemporalPriorityKey"),
   TemporalFairnessKey VARCHAR(255) GENERATED ALWAYS AS (search_attributes->>"$.TemporalFairnessKey"),
-  TemporalTimeSkippingState VARCHAR(255) GENERATED ALWAYS AS (JSON_UNQUOTE(search_attributes->"$.TemporalTimeSkippingState")),
+  TemporalTimeSkippingState VARCHAR(255) GENERATED ALWAYS AS (search_attributes->>"$.TemporalTimeSkippingState"),
   PRIMARY KEY (namespace_id, run_id)
 );
 
