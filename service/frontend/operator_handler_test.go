@@ -1093,7 +1093,7 @@ func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_DualVisibility() {
 			Namespace:        testNamespace,
 		},
 	)
-	s.NoError(err)
+	s.Require().NoError(err)
 	s.NotNil(resp)
 }
 
