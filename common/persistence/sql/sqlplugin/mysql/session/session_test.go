@@ -345,8 +345,8 @@ func (s *sessionTestSuite) TestBuildDSN_ResolverReturnsNoAddresses() {
 			err error
 		)
 		s.NotPanics(func() { out, err = buildDSN(sqlplugin.DbKindMain, &cfg, r) }, "resolver returned %#v", addrs)
-		s.Error(err, "resolver returned %#v", addrs)
-		s.ErrorContains(err, cfg.ConnectAddr, "the error should name the address that failed to resolve")
+		s.Require().Error(err, "resolver returned %#v", addrs)
+		s.Require().ErrorContains(err, cfg.ConnectAddr, "the error should name the address that failed to resolve")
 		s.Empty(out)
 	}
 }
@@ -374,5 +374,5 @@ func (s *sessionTestSuite) TestRefreshingConnector_ResolverReturnsNoAddresses() 
 
 	var err error
 	s.NotPanics(func() { _, err = c.Connect(context.Background()) })
-	s.ErrorContains(err, "returned no addresses")
+	s.Require().ErrorContains(err, "returned no addresses")
 }
