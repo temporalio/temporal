@@ -819,6 +819,8 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 	// should be spooled to the backlog
 	sessionDirective := addRequest.GetSessionDirective()
 	exclusiveSession := sessionDirective.GetIsExclusiveWorkerAssigned()
+	// TODO (Shivam): for a multi-session task, load with create=false first, run checkBoundWorker, and load with
+	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseTask)
 	if err != nil {
 		return "", false, err
@@ -888,6 +890,8 @@ func (e *matchingEngineImpl) AddActivityTask(
 	}
 	sticky := partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY
 	sessionDirective := addRequest.GetSessionDirective()
+	// TODO (Shivam): for a multi-session task, load with create=false first, run checkBoundWorker, and load with
+	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseTask)
 	if err != nil {
 		return "", false, err

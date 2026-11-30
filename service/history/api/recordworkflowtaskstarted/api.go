@@ -55,7 +55,7 @@ func Invoke(
 
 	var workflowKey definition.WorkflowKey
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
-	var boundByThisStart bool
+	var sessionWorkerHasNoCache bool
 
 	err = api.GetAndUpdateWorkflowWithNew(
 		ctx,
@@ -132,6 +132,9 @@ func Invoke(
 			if workflowTask.StartedEventID != common.EmptyEventID {
 				// If workflow task is started as part of the current request scope then return a positive response
 				if workflowTask.RequestID == requestID {
+					// A retry of the start, possibly one that bound the workflow.
+					sessionWorkerHasNoCache = mutableState.SessionWorkerQueue() != "" &&
+						req.PollRequest.GetTaskQueue().GetName() != mutableState.CurrentTaskQueue().GetName()
 					resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, mutableState, updateRegistry, workflowTask, req.PollRequest.GetIdentity(), false)
 					if err != nil {
 						return nil, err
@@ -327,7 +330,9 @@ func Invoke(
 				// A new binding is not tracked by IsDirty, so it is checked explicitly.
 				updateAction.Noop = !newSingleSessionBinding && !bindingUpdated && !mutableState.IsDirty()
 			}
-			boundByThisStart = newSingleSessionBinding || bindingUpdated
+			// A worker that bound the workflow polled the normal queue, not the sticky queue the binding now points at.
+			sessionWorkerHasNoCache = mutableState.SessionWorkerQueue() != "" &&
+				req.PollRequest.GetTaskQueue().GetName() != mutableState.CurrentTaskQueue().GetName()
 			return updateAction, nil
 		},
 		nil,
@@ -350,7 +355,7 @@ func Invoke(
 		eventNotifier,
 		persistenceVisibilityMgr,
 		resp,
-		boundByThisStart,
+		sessionWorkerHasNoCache,
 	)
 	if err != nil {
 		return nil, err
@@ -368,13 +373,15 @@ func setHistoryForRecordWfTaskStartedResp(
 	eventNotifier events.Notifier,
 	persistenceVisibilityMgr manager.VisibilityManager,
 	response *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory,
-	boundByThisStart bool,
+	sessionWorkerHasNoCache bool,
 ) (retError error) {
 
 	firstEventID := common.FirstEventID
 	nextEventID := response.GetNextEventId()
-	// A worker that just bound the workflow polled the normal queue and has nothing cached.
-	if response.GetStickyExecutionEnabled() && !boundByThisStart {
+	// A session worker that did not poll the workflow's sticky queue, such as one that just bound the workflow from the
+	// normal queue, has nothing cached. Non session workers that use the sticky queue still use the GetStickyExecutionEnabled
+	// to determine if they need partial history.
+	if response.GetStickyExecutionEnabled() && !sessionWorkerHasNoCache {
 		// sticky tasks only need partial history
 		firstEventID = response.GetPreviousStartedEventId() + 1
 	}
