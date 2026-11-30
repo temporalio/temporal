@@ -3,9 +3,17 @@ package softassert_test
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/softassert"
 )
+
+type softassertSuite struct {
+	parallelsuite.Suite[*softassertSuite]
+}
+
+func TestSoftassert(t *testing.T) {
+	parallelsuite.Run(t, &softassertSuite{})
+}
 
 type detail string
 
@@ -29,8 +37,7 @@ func (l *recordingLogger) Error(message string, tags ...softassert.Tag) {
 	l.calls++
 }
 
-func TestThat(t *testing.T) {
-	t.Parallel()
+func (s *softassertSuite) TestThat() {
 	for _, tc := range []struct {
 		name        string
 		condition   bool
@@ -50,22 +57,20 @@ func TestThat(t *testing.T) {
 			wantTags:    []softassert.Tag{softassert.FailedAssertion, detail("value")},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *softassertSuite) {
 			logger := &recordingLogger{}
-			require.Equal(t, tc.condition, softassert.That(logger, tc.condition, "invariant", detail("value")))
-			require.Equal(t, tc.wantCalls, logger.calls)
-			require.Equal(t, tc.wantMessage, logger.message)
-			require.Equal(t, tc.wantTags, logger.tags)
+			s.Equal(tc.condition, softassert.That(logger, tc.condition, "invariant", detail("value")))
+			s.Equal(tc.wantCalls, logger.calls)
+			s.Equal(tc.wantMessage, logger.message)
+			s.Equal(tc.wantTags, logger.tags)
 		})
 	}
 }
 
-func TestFail(t *testing.T) {
-	t.Parallel()
+func (s *softassertSuite) TestFail() {
 	logger := &recordingLogger{}
 	softassert.Fail(logger, "unreachable", detail("value"))
-	require.Equal(t, 1, logger.calls)
-	require.Equal(t, "failed assertion: unreachable", logger.message)
-	require.Equal(t, []softassert.Tag{softassert.FailedAssertion, detail("value")}, logger.tags)
+	s.Equal(1, logger.calls)
+	s.Equal("failed assertion: unreachable", logger.message)
+	s.Equal([]softassert.Tag{softassert.FailedAssertion, detail("value")}, logger.tags)
 }
