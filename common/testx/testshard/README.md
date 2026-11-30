@@ -18,9 +18,6 @@ Run indices `0` through `3` for this example. If either variable is empty, all
 tests run. Sharded runs require a non-empty salt. Selected tests and their
 nested subtests stay on the same shard.
 
-Use `WithTotalShardsEnv("CI_TOTAL_SHARDS")` and
-`WithShardIndexEnv("CI_SHARD_INDEX")` to read different variables.
-
 `parallelsuite.Run` shards suites automatically; see the lane configuration below.
 
 ## Lane configuration

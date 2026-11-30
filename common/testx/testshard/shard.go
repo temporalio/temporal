@@ -24,37 +24,19 @@ type Shard struct {
 	salt  string
 }
 
-type config struct {
-	totalShardsEnv string
-	shardIndexEnv  string
-}
-
-// Option configures shard selection.
-type Option func(*config)
-
-// WithTotalShardsEnv sets the variable used for the shard count; the default is TESTSHARD_COUNT.
-func WithTotalShardsEnv(name string) Option {
-	return func(cfg *config) { cfg.totalShardsEnv = name }
-}
-
-// WithShardIndexEnv sets the variable used for the zero-based index; the default is TESTSHARD_INDEX.
-func WithShardIndexEnv(name string) Option {
-	return func(cfg *config) { cfg.shardIndexEnv = name }
-}
-
-// FromEnv reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX by default.
-// Sharding is disabled when either configured variable is empty.
+// FromEnv reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
+// Sharding is disabled when either variable is empty.
 // A non-empty salt is required when sharding is enabled.
 // The salt is appended to the full test name before hashing with FarmHash Fingerprint32.
-func FromEnv(salt string, options ...Option) (Shard, error) {
-	return fromEnv(func() (string, error) { return salt, nil }, options)
+func FromEnv(salt string) (Shard, error) {
+	return fromEnv(func() (string, error) { return salt, nil })
 }
 
 // FromEnvForPackage uses the salt configured for pkg, its exact Go import path.
 // It searches parent directories for [DefaultConfigFile] unless [ConfigFileEnv] is set.
 // When sharding is disabled, it does not read a manifest.
-func FromEnvForPackage(pkg string, options ...Option) (Shard, error) {
-	return fromEnv(func() (string, error) { return packageSalt(pkg) }, options)
+func FromEnvForPackage(pkg string) (Shard, error) {
+	return fromEnv(func() (string, error) { return packageSalt(pkg) })
 }
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
@@ -91,32 +73,25 @@ func fromTestEnv() (Shard, error) {
 	return FromEnv(salt)
 }
 
-func fromEnv(resolveSalt func() (string, error), options []Option) (Shard, error) {
-	cfg := config{
-		totalShardsEnv: shardCountEnv,
-		shardIndexEnv:  shardIndexEnv,
-	}
-	for _, option := range options {
-		option(&cfg)
-	}
-	totalStr := os.Getenv(cfg.totalShardsEnv)
-	indexStr := os.Getenv(cfg.shardIndexEnv)
+func fromEnv(resolveSalt func() (string, error)) (Shard, error) {
+	totalStr := os.Getenv(shardCountEnv)
+	indexStr := os.Getenv(shardIndexEnv)
 	if totalStr == "" || indexStr == "" {
 		return Shard{}, nil
 	}
 	total, err := strconv.Atoi(totalStr)
 	if err != nil {
-		return Shard{}, fmt.Errorf("parsing %s: %w", cfg.totalShardsEnv, err)
+		return Shard{}, fmt.Errorf("parsing %s: %w", shardCountEnv, err)
 	}
 	if total < 1 {
-		return Shard{}, fmt.Errorf("%s must be positive: %d", cfg.totalShardsEnv, total)
+		return Shard{}, fmt.Errorf("%s must be positive: %d", shardCountEnv, total)
 	}
 	index, err := strconv.Atoi(indexStr)
 	if err != nil {
-		return Shard{}, fmt.Errorf("parsing %s: %w", cfg.shardIndexEnv, err)
+		return Shard{}, fmt.Errorf("parsing %s: %w", shardIndexEnv, err)
 	}
 	if index < 0 || index >= total {
-		return Shard{}, fmt.Errorf("%s out of bounds: %d must be in [0, %d)", cfg.shardIndexEnv, index, total)
+		return Shard{}, fmt.Errorf("%s out of bounds: %d must be in [0, %d)", shardIndexEnv, index, total)
 	}
 	salt, err := resolveSalt()
 	if err != nil {
@@ -130,9 +105,9 @@ func fromEnv(resolveSalt func() (string, error), options []Option) (Shard, error
 
 // SkipUnlessInShard reads shard configuration and skips t if it belongs to another shard.
 // Invalid configuration fails the test.
-func SkipUnlessInShard(t *testing.T, salt string, options ...Option) {
+func SkipUnlessInShard(t *testing.T, salt string) {
 	t.Helper()
-	shard, err := FromEnv(salt, options...)
+	shard, err := FromEnv(salt)
 	if err != nil {
 		t.Fatal(err)
 	}

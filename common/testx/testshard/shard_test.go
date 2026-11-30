@@ -84,44 +84,6 @@ func TestSkipUnlessInShardInheritsSelection(t *testing.T) {
 	require.False(t, alreadySelected(t.Name()+"/suite"), "selection must be removed when its test finishes")
 }
 
-func TestFromEnvCustomVariables(t *testing.T) {
-	t.Setenv("TESTSHARD_COUNT", "invalid")
-	t.Setenv("TESTSHARD_INDEX", "invalid")
-	for _, tc := range []struct {
-		name    string
-		total   string
-		index   string
-		salt    string
-		want    Shard
-		wantErr string
-	}{
-		{name: "custom salt", total: "4", index: "1", salt: "-test-salt", want: Shard{index: 1, total: 4, salt: "-test-salt"}},
-		{name: "second salt", total: "4", index: "2", salt: "-salt-2827", want: Shard{index: 2, total: 4, salt: "-salt-2827"}},
-		{name: "missing salt", total: "4", index: "0", wantErr: "sharding salt is required"},
-		{name: "missing total", index: "1"},
-		{name: "invalid total", total: "four", index: "0", wantErr: `parsing CI_TOTAL_SHARDS: strconv.Atoi: parsing "four": invalid syntax`},
-		{name: "zero total", total: "0", index: "0", wantErr: "CI_TOTAL_SHARDS must be positive: 0"},
-		{name: "invalid index", total: "4", index: "first", wantErr: `parsing CI_SHARD_INDEX: strconv.Atoi: parsing "first": invalid syntax`},
-		{name: "index out of bounds", total: "4", index: "4", wantErr: "CI_SHARD_INDEX out of bounds: 4 must be in [0, 4)"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("CI_TOTAL_SHARDS", tc.total)
-			t.Setenv("CI_SHARD_INDEX", tc.index)
-			shard, err := FromEnv(
-				tc.salt,
-				WithTotalShardsEnv("CI_TOTAL_SHARDS"),
-				WithShardIndexEnv("CI_SHARD_INDEX"),
-			)
-			if tc.wantErr != "" {
-				require.EqualError(t, err, tc.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, tc.want, shard)
-		})
-	}
-}
-
 func TestSkipUnlessInShardProcess(t *testing.T) {
 	if os.Getenv("TESTX_SKIP_PROCESS") == "" {
 		return
