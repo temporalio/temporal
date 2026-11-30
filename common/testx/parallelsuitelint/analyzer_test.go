@@ -1,21 +1,30 @@
-package parallelsuitelint
+package parallelsuitelint_test
 
 import (
 	"testing"
 
 	"go.temporal.io/testx/parallelsuite"
+	"go.temporal.io/testx/parallelsuitelint"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
 
-type requiredSuitesSuite struct {
-	parallelsuite.Suite[*requiredSuitesSuite]
+type analyzerSuite struct {
+	parallelsuite.Suite[*analyzerSuite]
 }
 
-func TestRequiredSuites(t *testing.T) {
-	parallelsuite.Run(t, &requiredSuitesSuite{})
+func TestAnalyzer(t *testing.T) {
+	parallelsuite.Run(t, &analyzerSuite{})
 }
 
-func (s *requiredSuitesSuite) TestPolicies() {
+func (s *analyzerSuite) TestConventions() {
+	analysistest.Run(s.T(), analysistest.TestData(), parallelsuitelint.Analyzer, "conventions", "awaitwrapper")
+}
+
+func (s *analyzerSuite) TestScope() {
+	analysistest.Run(s.T(), analysistest.TestData(), parallelsuitelint.Analyzer, "ownership")
+}
+
+func (s *analyzerSuite) TestRequiredPolicies() {
 	for _, tc := range []struct {
 		name     string
 		allow    string
@@ -45,8 +54,8 @@ func (s *requiredSuitesSuite) TestPolicies() {
 			packages: []string{"policy/adapted"},
 		},
 	} {
-		s.Run(tc.name, func(s *requiredSuitesSuite) {
-			analyzer := New()
+		s.Run(tc.name, func(s *analyzerSuite) {
+			analyzer := parallelsuitelint.New()
 			s.NoError(analyzer.Flags.Set("allow-non-parallelsuite-tests", tc.allow))
 			analysistest.Run(s.T(), analysistest.TestData(), analyzer, tc.packages...)
 		})

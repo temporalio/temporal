@@ -23,9 +23,8 @@ func (s *pluginSuite) TestFixtures() {
 		settings any
 		packages []string
 	}{
-		{
-			name:     "defaults",
-			packages: []string{"policy/required", "policy/adapted"}},
+		// The analyzer's own tests cover the default checks; this only proves the plugin builds with no settings.
+		{name: "defaults"},
 		{
 			name:     "adoption exclusions preserve other checks",
 			settings: map[string]any{"allow-non-parallelsuite-tests": []string{"policy/allowed/..."}},
@@ -40,7 +39,10 @@ func (s *pluginSuite) TestFixtures() {
 			analyzers, err := plugin.BuildAnalyzers()
 			s.NoError(err)
 			s.Len(analyzers, 1)
-			analysistest.Run(s.T(), filepath.Join(analysistest.TestData(), "..", "..", "testdata"), analyzers[0], tc.packages...)
+
+			if len(tc.packages) > 0 {
+				analysistest.Run(s.T(), filepath.Join(analysistest.TestData(), "..", "..", "testdata"), analyzers[0], tc.packages...)
+			}
 		})
 	}
 }
