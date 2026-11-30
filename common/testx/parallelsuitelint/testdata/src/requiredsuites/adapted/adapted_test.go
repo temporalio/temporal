@@ -4,7 +4,7 @@ package adapted
 import (
 	"testing"
 
-	"adapter"
+	"example.com/adapter"
 	ps "go.temporal.io/testx/parallelsuite"
 )
 

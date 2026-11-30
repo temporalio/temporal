@@ -4,7 +4,7 @@ package required
 import (
 	"testing"
 
-	"adapter"
+	"example.com/adapter"
 	legacy "github.com/stretchr/testify/suite"
 	ps "go.temporal.io/testx/parallelsuite"
 )
