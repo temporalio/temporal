@@ -113,7 +113,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 
 func TestRequireTrue_DeadlockDetected(t *testing.T) {
 	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts
-	t.Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
+	t.Setenv("AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
 
 	const awaitTimeout = 10 * time.Second
 

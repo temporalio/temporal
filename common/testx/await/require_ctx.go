@@ -13,7 +13,7 @@ const requireMisuseHint = "use the *await.T passed to the callback, not s.T() or
 
 // softDeadlockTimeoutEnvVar overrides the default soft-deadlock timeout.
 // Parsed as a Go duration, e.g. "10s".
-const softDeadlockTimeoutEnvVar = "TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT"
+const softDeadlockTimeoutEnvVar = "AWAIT_SOFT_DEADLOCK_TIMEOUT"
 
 // defaultSoftDeadlockTimeout caps how long a single attempt can run before its
 // context is cancelled (soft deadlock). Capped further by the overall await
@@ -26,7 +26,7 @@ func softDeadlockTimeout() time.Duration {
 
 // hardDeadlockTimeoutEnvVar overrides the default hard-deadlock timeout.
 // Parsed as a Go duration, e.g. "100ms".
-const hardDeadlockTimeoutEnvVar = "TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT"
+const hardDeadlockTimeoutEnvVar = "AWAIT_HARD_DEADLOCK_TIMEOUT"
 
 // defaultHardDeadlockTimeout is how long runAttempt waits AFTER cancelling the
 // attempt context (soft deadlock) for the condition goroutine to honor the
