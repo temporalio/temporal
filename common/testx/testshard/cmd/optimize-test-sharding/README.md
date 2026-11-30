@@ -21,17 +21,7 @@ It expects:
   matching `junit-xml--*shard*--<lane>-test`, with a zero-based shard index. Only
   the latest attempt of each job is used, so reruns are not counted twice.
 
-Flags:
-
-- `-workflow` names the workflow whose successful runs are sampled. It is required.
-- `-branch`, `-event`, `-days` and `-runs` choose the runs. The defaults are `main`,
-  `push`, 7 days and 200 runs.
-- `-lane` optimizes one lane instead of all.
-- `-artifact-pattern` overrides the artifact pattern.
-- `-file` overrides the configuration file.
-- `-depth 1` shards at the top-level test; the default of 2 covers suite methods.
-- `-require-all-shards` fails on incomplete uploads.
-- `-skip-empty-runs` skips runs whose test matrix was skipped.
+The flags are defined in [`main.go`](main.go); run the command with `-h` to list them.
 
 ## GitHub Action
 
