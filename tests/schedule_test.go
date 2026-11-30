@@ -6653,8 +6653,8 @@ func TestScheduleCHASMSuite(t *testing.T) {
 	parallelsuite.Run(t, &ScheduleCHASMSuite{})
 }
 
-func (suite *ScheduleCHASMSuite) TestStartsAfterAPSRetryExhaustion() {
-	t := suite.T()
+func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
+	t.Parallel()
 	for _, policy := range []enumspb.ScheduleOverlapPolicy{
 		enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
 		enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL,
