@@ -667,13 +667,14 @@ const scheduleSDKNoneValue = "none"
 
 // Matching task dropped reason tag values
 const (
-	DroppedTaskReasonNotFound                = "not_found"
-	DroppedTaskReasonInternalError           = "internal_error"
-	DroppedTaskReasonDataLoss                = "data_loss"
-	DroppedTaskReasonExpiredRead             = "expired_read"
-	DroppedTaskReasonExpiredMemory           = "expired_memory"
-	DroppedTaskReasonStickyWorkerUnavailable = "sticky_worker_unavailable"
-	DroppedTaskReasonInvalid                 = "invalid"
+	DroppedTaskReasonNotFound                   = "not_found"
+	DroppedTaskReasonInternalError              = "internal_error"
+	DroppedTaskReasonDataLoss                   = "data_loss"
+	DroppedTaskReasonExpiredRead                = "expired_read"
+	DroppedTaskReasonExpiredMemory              = "expired_memory"
+	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
+	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
+	DroppedTaskReasonInvalid                    = "invalid"
 )
 
 var (
@@ -1912,6 +1913,20 @@ var (
 	VersioningDataPropagationLatency                  = NewTimerDef("versioning_data_propagation_latency")
 	SlowVersioningDataPropagationCounter              = NewCounterDef("slow_versioning_data_propagation")
 	WorkflowTargetVersionChangedCount                 = NewCounterDef("workflow_target_version_changed_count")
+
+	// Workflow sessions
+	WorkflowBoundToSessionWorkerCounter = NewCounterDef(
+		"workflow_bound_to_session_worker",
+		WithDescription("Binds of workflows to session workers, by the session admission mode of the worker: counted each time a single-session worker acquires a workflow or a multi-session worker binds an unbound one."),
+	)
+	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
+		"workflow_unbound_from_session_worker",
+		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
+	)
+	SessionWorkerQueueDrainCounter = NewCounterDef(
+		"session_worker_queue_drain",
+		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early; the drain is best effort), or start_failed."),
+	)
 
 	// Continue-as-new
 	WorkflowContinueAsNewCount        = NewCounterDef("workflow_continue_as_new_count")
