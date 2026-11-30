@@ -497,8 +497,8 @@ func TestEnsureDefaultsMaximumIntervalCoefficient(t *testing.T) {
 				MaximumIntervalCoefficient: tc.coefficient,
 				BackoffCoefficient:         2,
 			})
-			assert.Equal(t, tc.want, policy.GetMaximumInterval().AsDuration())
-			assert.NoError(t, Validate(policy))
+			require.Equal(t, tc.want, policy.GetMaximumInterval().AsDuration())
+			require.NoError(t, Validate(policy))
 		})
 	}
 }
