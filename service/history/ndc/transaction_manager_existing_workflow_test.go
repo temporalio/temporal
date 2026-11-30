@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -566,7 +567,8 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NoRebuild_CurrentWorkflowNotGuaranteed_NotCurrent_UpdateAsZombie_NewRunDoesNotExists() {
-	ctx := context.Background()
+	ctx, events := withTestConflictEvents(context.Background())
+	s.mockShard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 
 	namespaceID := namespace.ID("some random namespace ID")
 	workflowID := "some random workflow ID"
@@ -597,6 +599,9 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	newWorkflow.EXPECT().GetReleaseFn().Return(newReleaseFn).AnyTimes()
 
 	currentWorkflow := NewMockWorkflow(s.controller)
+	currentMutableState := historyi.NewMockMutableState(s.controller)
+	currentMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: currentRunID}).AnyTimes()
+	currentWorkflow.EXPECT().GetMutableState().Return(currentMutableState).AnyTimes()
 	var currentReleaseFn historyi.ReleaseWorkflowContextFunc = func(error) { currentReleaseCalled = true }
 	currentWorkflow.EXPECT().GetReleaseFn().Return(currentReleaseFn).AnyTimes()
 
@@ -619,6 +624,10 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
 	s.mockTransactionMgr.EXPECT().CheckWorkflowExists(ctx, namespaceID, workflowID, newRunID, chasm.WorkflowArchetypeID).Return(false, nil)
 
+	targetMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	targetMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+	newMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	newMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(false, nil)
 	targetWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
 	newWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
@@ -638,10 +647,20 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.True(targetReleaseCalled)
 	s.True(newReleaseCalled)
 	s.True(currentReleaseCalled)
+
+	expectedRunIDs := []string{targetRunID, newRunID}
+	s.Require().Len(events.payloads, len(expectedRunIDs))
+	for i, runID := range expectedRunIDs {
+		requireConflictEvent(s.T(), events.payloads[i], wideevents.ConflictResolutionPhaseRunSuperseded, runID, map[string]any{
+			"superseding_run_id": currentRunID,
+			"outcome":            wideevents.ConflictResolutionOutcomeZombie,
+		})
+	}
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_NoRebuild_CurrentWorkflowNotGuaranteed_NotCurrent_UpdateAsZombie_NewRunDoesExists() {
-	ctx := context.Background()
+	ctx, events := withTestConflictEvents(context.Background())
+	s.mockShard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 
 	namespaceID := namespace.ID("some random namespace ID")
 	workflowID := "some random workflow ID"
@@ -672,6 +691,9 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	newWorkflow.EXPECT().GetReleaseFn().Return(newReleaseFn).AnyTimes()
 
 	currentWorkflow := NewMockWorkflow(s.controller)
+	currentMutableState := historyi.NewMockMutableState(s.controller)
+	currentMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: currentRunID}).AnyTimes()
+	currentWorkflow.EXPECT().GetMutableState().Return(currentMutableState).AnyTimes()
 	var currentReleaseFn historyi.ReleaseWorkflowContextFunc = func(error) { currentReleaseCalled = true }
 	currentWorkflow.EXPECT().GetReleaseFn().Return(currentReleaseFn).AnyTimes()
 
@@ -694,6 +716,10 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
 	s.mockTransactionMgr.EXPECT().CheckWorkflowExists(ctx, namespaceID, workflowID, newRunID, chasm.WorkflowArchetypeID).Return(true, nil)
 
+	targetMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	targetMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+	newMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	newMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(false, nil)
 	targetWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
 	newWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
@@ -713,6 +739,15 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.True(targetReleaseCalled)
 	s.True(newReleaseCalled)
 	s.True(currentReleaseCalled)
+
+	expectedRunIDs := []string{targetRunID}
+	s.Require().Len(events.payloads, len(expectedRunIDs))
+	for i, runID := range expectedRunIDs {
+		requireConflictEvent(s.T(), events.payloads[i], wideevents.ConflictResolutionPhaseRunSuperseded, runID, map[string]any{
+			"superseding_run_id": currentRunID,
+			"outcome":            wideevents.ConflictResolutionOutcomeZombie,
+		})
+	}
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_Rebuild_IsCurrent() {
@@ -773,7 +808,8 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_Rebuild_NotCurrent_UpdateAsCurrent() {
-	ctx := context.Background()
+	ctx, events := withTestConflictEvents(context.Background())
+	s.mockShard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 
 	namespaceID := namespace.ID("some random namespace ID")
 	workflowID := "some random workflow ID"
@@ -823,6 +859,13 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(true, nil)
 	currentMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
+	currentMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId: namespaceID.String(),
+		WorkflowId:  workflowID,
+	}).AnyTimes()
+	currentMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: currentRunID}).AnyTimes()
+	currentMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+	newMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: "successor run ID"}).AnyTimes()
 	currentWorkflow.EXPECT().SuppressBy(targetWorkflow, gomock.Any()).Return(historyi.TransactionPolicyActive, nil)
 	targetWorkflow.EXPECT().Revive(gomock.Any(), gomock.Any()).Return(nil)
 
@@ -845,10 +888,18 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.True(targetReleaseCalled)
 	s.True(newReleaseCalled)
 	s.True(currentReleaseCalled)
+
+	// The target's successor becomes current, so it is the superseding run.
+	s.Require().Len(events.payloads, 1)
+	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseRunSuperseded, currentRunID, map[string]any{
+		"superseding_run_id": "successor run ID",
+		"outcome":            wideevents.ConflictResolutionOutcomeTerminated,
+	})
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_Rebuild_NotCurrent_UpdateAsZombie_NewRunDoesNotExists() {
-	ctx := context.Background()
+	ctx, events := withTestConflictEvents(context.Background())
+	s.mockShard.EXPECT().GetShardID().Return(int32(1)).AnyTimes()
 
 	namespaceID := namespace.ID("some random namespace ID")
 	workflowID := "some random workflow ID"
@@ -879,6 +930,9 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	newWorkflow.EXPECT().GetReleaseFn().Return(newReleaseFn).AnyTimes()
 
 	currentWorkflow := NewMockWorkflow(s.controller)
+	currentMutableState := historyi.NewMockMutableState(s.controller)
+	currentMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: currentRunID}).AnyTimes()
+	currentWorkflow.EXPECT().GetMutableState().Return(currentMutableState).AnyTimes()
 	var currentReleaseFn historyi.ReleaseWorkflowContextFunc = func(error) { currentReleaseCalled = true }
 	currentWorkflow.EXPECT().GetReleaseFn().Return(currentReleaseFn).AnyTimes()
 
@@ -900,6 +954,10 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.mockTransactionMgr.EXPECT().LoadWorkflow(ctx, namespaceID, workflowID, currentRunID, chasm.WorkflowArchetypeID).Return(currentWorkflow, nil)
 	s.mockTransactionMgr.EXPECT().CheckWorkflowExists(ctx, namespaceID, workflowID, newRunID, chasm.WorkflowArchetypeID).Return(false, nil)
 
+	targetMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	targetMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+	newMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	newMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 	targetWorkflow.EXPECT().HappensAfter(currentWorkflow).Return(false, nil)
 	targetWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
 	newWorkflow.EXPECT().SuppressBy(currentWorkflow, gomock.Any()).Return(historyi.TransactionPolicyPassive, nil)
@@ -923,6 +981,15 @@ func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow
 	s.True(targetReleaseCalled)
 	s.True(newReleaseCalled)
 	s.True(currentReleaseCalled)
+
+	expectedRunIDs := []string{targetRunID, newRunID}
+	s.Require().Len(events.payloads, len(expectedRunIDs))
+	for i, runID := range expectedRunIDs {
+		requireConflictEvent(s.T(), events.payloads[i], wideevents.ConflictResolutionPhaseRunSuperseded, runID, map[string]any{
+			"superseding_run_id": currentRunID,
+			"outcome":            wideevents.ConflictResolutionOutcomeZombie,
+		})
+	}
 }
 
 func (s *transactionMgrForExistingWorkflowSuite) TestDispatchForExistingWorkflow_Rebuild_NotCurrent_UpdateAsZombie_NewRunDoesExists() {

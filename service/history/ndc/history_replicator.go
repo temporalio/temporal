@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -236,6 +237,7 @@ func (r *HistoryReplicatorImpl) doApplyBackfillEvents(
 	task replicationTask,
 	action func(context.Context, historyi.MutableState, historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, replicationTask) error,
 ) (retError error) {
+	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskHistory)
 	wfContext, releaseFn, err := r.workflowCache.GetOrCreateWorkflowExecution(
 		ctx,
 		r.shardContext,
@@ -431,6 +433,7 @@ func (r *HistoryReplicatorImpl) doApplyEvents(
 	ctx context.Context,
 	task replicationTask,
 ) (retError error) {
+	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskHistory)
 
 	wfContext, releaseFn, err := r.workflowCache.GetOrCreateWorkflowExecution(
 		ctx,

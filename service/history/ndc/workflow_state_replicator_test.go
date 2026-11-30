@@ -2266,6 +2266,11 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
 		RunId: s.runID,
 	}).AnyTimes()
+	mockMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+	// Initiated on the local branch after the fork point, so the source branch orphans it.
+	mockMutableState.EXPECT().GetPendingChildExecutionInfos().Return(map[int64]*persistencespb.ChildExecutionInfo{
+		35: {Version: 1},
+	}).AnyTimes()
 	sourceClusterName := "test-cluster"
 
 	mockWeCtx := historyi.NewMockWorkflowContext(s.controller)
@@ -2291,8 +2296,9 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		NewBranchToken: forkedBranchToken,
 	}, nil)
 	mockMutableState.EXPECT().SetHistoryBuilder(gomock.Any()).Times(1)
+	ctx, events := withTestConflictEvents(context.Background())
 	newRunBranch, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
-		context.Background(),
+		ctx,
 		namespace.ID(namespaceID),
 		s.workflowID,
 		s.runID,
@@ -2308,6 +2314,23 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 	s.Equal(int32(2), localVersionHistoryies.CurrentVersionHistoryIndex)
 	s.NotNil(newRunBranch)
 	s.Equal(int64(17), executionInfo.LastFirstEventTxnId)
+
+	s.Require().Len(events.payloads, 2)
+	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseBranchCreated, s.runID, map[string]any{
+		"fork_event_id":                int64(30),
+		"fork_version":                 int64(1),
+		"branch_index":                 int32(2),
+		"current_branch_last_event_id": int64(40),
+	})
+	requireConflictEvent(s.T(), events.payloads[1], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
+		"from_branch_index":         int32(0),
+		"to_branch_index":           int32(2),
+		"new_branch":                true,
+		"orphaned_children":         true,
+		"fork_event_id":             int64(30),
+		"from_branch_last_event_id": int64(40),
+		"to_branch_last_event_id":   int64(30),
+	})
 }
 
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_CreateNewBranch_LinksToForkPoint() {

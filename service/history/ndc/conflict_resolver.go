@@ -173,10 +173,19 @@ func (r *ConflictResolverImpl) rebuild(
 		return nil, serviceerror.NewInternal("ConflictResolver encounter mismatch version history after Rebuild")
 	}
 
+	fromIndex := versionHistories.GetCurrentVersionHistoryIndex()
+	fromVersionHistory, err := versionhistory.GetCurrentVersionHistory(versionHistories)
+	if err != nil {
+		return nil, err
+	}
 	// set the current branch index to target branch index
 	if err := versionhistory.SetCurrentVersionHistoryIndex(versionHistories, branchIndex); err != nil {
 		return nil, err
 	}
+	addBranchSwitchedEvent(
+		ctx, r.shard, rebuildMutableState, fromVersionHistory, fromIndex, replayVersionHistory, branchIndex, false,
+		r.mutableState, replayVersionHistory,
+	)
 	rebuildMutableState.GetExecutionInfo().VersionHistories = versionHistories
 	rebuildMutableState.AddHistorySize(historySize)
 	rebuildMutableState.AddExternalPayloadSize(externalPayloadSize)
