@@ -16,6 +16,3 @@ require (
 	golang.org/x/sync v0.24.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
-
-// Tests use the local testx; consumers of this module ignore this replace.
-replace go.temporal.io/testx => ../
