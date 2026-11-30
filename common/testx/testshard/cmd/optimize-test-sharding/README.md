@@ -25,16 +25,13 @@ The flags are defined in [`main.go`](main.go); run the command with `-h` to list
 
 ## GitHub Action
 
-Workflows can run the optimizer with the composite action in
-[`.github/actions/optimize-test-sharding`](../../../.github/actions/optimize-test-sharding/action.yml)
-after checking out the repository. 
-
-It installs Go, runs the optimizer on the
-checkout, and can open a pull request with the result. Pass a `GH_TOKEN` with
-Actions read access.
+Workflows can run the optimizer with the
+[`optimize-test-sharding` action](https://github.com/temporalio/public-actions/tree/main/golang/optimize-test-sharding)
+in `temporalio/public-actions`. It installs the optimizer from this module, runs it
+on the checkout, and can open a pull request with the result.
 
 ```yaml
-- uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
+- uses: temporalio/public-actions/golang/optimize-test-sharding@main
   with:
     workflow: run-tests.yml
     create-pr: "true"
@@ -42,5 +39,3 @@ Actions read access.
   env:
     GH_TOKEN: ${{ github.token }}
 ```
-
-`action.yml` documents the inputs and outputs.

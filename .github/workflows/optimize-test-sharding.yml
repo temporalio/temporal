@@ -36,7 +36,8 @@ jobs:
 
       - name: Optimize test sharding
         id: optimize
-        uses: ./common/testx/.github/actions/optimize-test-sharding
+        # TODO: Use a ref on main once https://github.com/temporalio/public-actions/pull/38 merges.
+        uses: temporalio/public-actions/golang/optimize-test-sharding@7ef4826bf9e2144f14220650f377630fca2db8a3
         with:
           workflow: run-tests.yml
           create-pr: "true"
