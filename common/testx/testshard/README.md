@@ -35,7 +35,7 @@ lanes:
       - example.com/project/tests
 ```
 
-## Parallel suites
+## parallelsuite package
 
 `parallelsuite.Run` shards suites without further configuration:
 
