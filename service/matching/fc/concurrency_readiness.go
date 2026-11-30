@@ -84,6 +84,7 @@ func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
 	_ = cs.rs.update(cs, notifyAsync, func() error {
 		if tokensSeq == cs.tokensSeq {
 			// this could theoretically go over the limit but it doesn't matter here
+			// because this is just a hint, the actual limit is enforced on the server side.
 			cs.tokens++
 		}
 		return nil
