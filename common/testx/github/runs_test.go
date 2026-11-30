@@ -3,10 +3,18 @@ package github
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestRunShortSHA(t *testing.T) {
+type runsSuite struct {
+	parallelsuite.Suite[*runsSuite]
+}
+
+func TestRuns(t *testing.T) {
+	parallelsuite.Run(t, &runsSuite{})
+}
+
+func (s *runsSuite) TestRunShortSHA() {
 	tests := []struct {
 		name     string
 		sha      string
@@ -30,9 +38,9 @@ func TestRunShortSHA(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		s.Run(tt.name, func(s *runsSuite) {
 			run := Run{HeadSHA: tt.sha}
-			require.Equal(t, tt.expected, run.ShortSHA())
+			s.Equal(tt.expected, run.ShortSHA())
 		})
 	}
 }
