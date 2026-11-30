@@ -79,7 +79,7 @@ func (tl *TestLogger) configureLogger(t TestingT) {
 	zapOptions := []zap.Option{
 		zap.ErrorOutput(writer.WithMarkFailed(true)),
 		zap.AddStacktrace(zap.ErrorLevel), // only include stack traces for logs with level error and above
-		zap.WithCaller(tl.logCaller),
+		zap.WithCaller(true),
 	}
 
 	// Skip(1) skips the shared engine

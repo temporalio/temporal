@@ -9,49 +9,17 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-type (
-	Level           = testlogger.Level
-	Mode            = testlogger.Mode
-	TestingT        = testlogger.TestingT
-	CleanupCapableT = testlogger.CleanupCapableT
-	Expectation     = testlogger.Expectation[tag.Tag]
-	Failure         = testlogger.Failure[tag.Tag]
-)
-
-const (
-	Debug                    = testlogger.Debug
-	Info                     = testlogger.Info
-	Warn                     = testlogger.Warn
-	Error                    = testlogger.Error
-	Fatal                    = testlogger.Fatal
-	DPanic                   = testlogger.DPanic
-	Panic                    = testlogger.Panic
-	FailOnAnyUnexpectedError = testlogger.FailOnAnyUnexpectedError
-	FailOnExpectedErrorOnly  = testlogger.FailOnExpectedErrorOnly
-)
-
 // TestLogger is a log.Logger implementation that logs to the test's logger
 // _but_ will fail the test if log levels _above_ Warn are present
 type TestLogger struct {
 	*testlogger.Engine[tag.Tag]
-	wrapped   log.Logger
-	level     zapcore.Level
-	logCaller bool
+	wrapped log.Logger
+	level   zapcore.Level
 }
 
 type LoggerOption func(*TestLogger)
 
-func DontFailOnError(t *TestLogger) *TestLogger {
-	t.FailOnError(false)
-	return t
-}
-
-func DontFailOnDPanic(t *TestLogger) *TestLogger {
-	t.FailOnDPanic(false)
-	return t
-}
-
-func LogExpectations(t *TestLogger) *TestLogger {
+func logExpectations(t *TestLogger) *TestLogger {
 	testlogger.LogExpectations(t.Engine)
 	return t
 }
@@ -63,25 +31,10 @@ func WithLogTags(tags ...tag.Tag) LoggerOption {
 	}
 }
 
-func WrapLogger(l log.Logger) LoggerOption {
+func wrapLogger(l log.Logger) LoggerOption {
 	return func(t *TestLogger) {
 		t.wrapped = l
 		testlogger.WrapLogger[tag.Tag](l)(t.Engine)
-	}
-}
-
-func LogLevel(level zapcore.Level) LoggerOption {
-	return func(t *TestLogger) {
-		t.level = level
-	}
-}
-
-// WithoutCaller stops the TestLogger from logging the caller.
-// This is primarily intended for use when parsing log.Logger-generated logs in files
-// or coming from subprocesses.
-func WithoutCaller() LoggerOption {
-	return func(t *TestLogger) {
-		t.logCaller = false
 	}
 }
 
@@ -101,7 +54,7 @@ func SetLogLevel(tt CleanupCapableT, level zapcore.Level) LoggerOption {
 // NewTestLogger creates a new TestLogger that logs to the provided testing.T.
 // Mode controls the behavior of the logger for when an expected or unexpected error is encountered.
 func NewTestLogger(t TestingT, mode Mode, opts ...LoggerOption) *TestLogger {
-	tl := &TestLogger{level: zapcore.DebugLevel, logCaller: true}
+	tl := &TestLogger{level: zapcore.DebugLevel}
 	tl.Engine = testlogger.NewEngine[tag.Tag](t, mode, nil, func(e *testlogger.Engine[tag.Tag]) {
 		tl.Engine = e
 		for _, opt := range opts {

@@ -12,3 +12,20 @@ type Capture = testlogger.Capture[tag.Tag]
 
 // AnyTagValue matches any formatted value for a tag that must be present.
 var AnyTagValue = testlogger.AnyTagValue
+
+type (
+	Level           = testlogger.Level
+	Mode            = testlogger.Mode
+	TestingT        = testlogger.TestingT
+	CleanupCapableT = testlogger.CleanupCapableT
+	Expectation     = testlogger.Expectation[tag.Tag]
+)
+
+const (
+	Debug                    = testlogger.Debug
+	Info                     = testlogger.Info
+	Warn                     = testlogger.Warn
+	Error                    = testlogger.Error
+	FailOnAnyUnexpectedError = testlogger.FailOnAnyUnexpectedError
+	FailOnExpectedErrorOnly  = testlogger.FailOnExpectedErrorOnly
+)
