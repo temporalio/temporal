@@ -5,33 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"go.temporal.io/testx/github"
 )
 
 var errNoMatchingArtifacts = errors.New("no matching artifacts")
-
-// currentRepository returns the repository to sample: GITHUB_REPOSITORY in Actions and,
-// elsewhere, the repository of the working directory.
-func currentRepository(ctx context.Context) (string, error) {
-	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
-		return repo, nil
-	}
-	cmd := exec.CommandContext(ctx, "gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
-	cmd.Stderr = os.Stderr
-	output, err := cmd.Output()
-	if err != nil {
-		return "", fmt.Errorf("finding the current repository: %w", err)
-	}
-	return strings.TrimSpace(string(output)), nil
-}
 
 func successfulRuns(ctx context.Context, repo, workflow, branch, event, created string, limit int) ([]int64, error) {
 	runs, err := github.ListRuns(ctx, github.RunListOptions{
@@ -61,7 +43,7 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 	if err != nil {
 		return nil, err
 	}
-	artifacts = selectArtifacts(artifacts, pattern)
+	artifacts = github.LatestAttemptArtifacts(artifacts, pattern)
 	if len(artifacts) == 0 {
 		return nil, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
 	}
@@ -120,70 +102,14 @@ func validateShardArtifacts(artifacts []github.Artifact, count int) error {
 	return nil
 }
 
-func selectArtifacts(artifacts []github.Artifact, pattern string) []github.Artifact {
-	type match struct {
-		artifact github.Artifact
-		group    string
-		attempt  int
-	}
-	var matches []match
-	latestAttempts := make(map[string]int)
-	for _, artifact := range artifacts {
-		if ok, _ := path.Match(pattern, artifact.Name); !ok {
-			continue
-		}
-		// Temporal's artifact names identify reruns of the same matrix job.
-		entry := match{artifact: artifact}
-		if parsed, ok := github.ParseArtifactName(artifact.Name); ok && parsed.Type == "junit-xml" {
-			entry.group, entry.attempt = parsed.NameSuffix, parsed.RunAttempt
-			latestAttempts[entry.group] = max(latestAttempts[entry.group], entry.attempt)
-		}
-		matches = append(matches, entry)
-	}
-	var selected []github.Artifact
-	for _, entry := range matches {
-		if entry.attempt == 0 || entry.attempt == latestAttempts[entry.group] {
-			selected = append(selected, entry.artifact)
-		}
-	}
-	slices.SortFunc(selected, func(a, b github.Artifact) int { return strings.Compare(a.Name, b.Name) })
-	return selected
-}
-
 func artifactDurations(ctx context.Context, repo string, id int64, packages []string, depth int) (map[testUnit]float64, error) {
-	var err error
-	for attempt := range 3 {
-		var durations map[testUnit]float64
-		durations, err = downloadArtifact(ctx, repo, id, packages, depth)
-		if err == nil {
-			return durations, nil
-		}
-		if attempt == 2 {
-			break
-		}
-		timer := time.NewTimer(5 * time.Second << attempt)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return nil, ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return nil, fmt.Errorf("download failed after 3 attempts: %w", err)
-}
-
-func downloadArtifact(ctx context.Context, repo string, id int64, packages []string, depth int) (map[testUnit]float64, error) {
 	dir, err := os.MkdirTemp("", "testshard-artifact-*")
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	zipPath, err := github.DownloadArtifact(ctx, repo, id, dir)
-	if err != nil {
-		return nil, err
-	}
-	paths, err := github.ExtractArtifactFiles(zipPath, dir, func(name string) bool {
+	paths, err := github.FetchArtifactFiles(ctx, repo, id, dir, func(name string) bool {
 		return strings.EqualFold(path.Ext(name), ".xml")
 	})
 	if err != nil {

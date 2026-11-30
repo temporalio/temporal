@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/testshard"
 )
 
@@ -64,7 +65,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	created := ">=" + time.Now().UTC().AddDate(0, 0, -*days).Format(time.DateOnly)
-	repo, err := currentRepository(ctx)
+	repo, err := github.CurrentRepository(ctx)
 	if err != nil {
 		return err
 	}

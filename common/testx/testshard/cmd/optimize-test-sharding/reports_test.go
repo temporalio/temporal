@@ -60,14 +60,6 @@ func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
 	s.ErrorContains(err, "no JUnit XML files")
 }
 
-func (s *reportsSuite) TestSelectArtifactsKeepsLatestAttempt() {
-	old := github.Artifact{ID: 1, Name: "junit-xml--10--job--1--db-shard0--functional-test"}
-	current := github.Artifact{ID: 2, Name: "junit-xml--10--job--2--db-shard0--functional-test"}
-	other := github.Artifact{ID: 3, Name: "junit-xml--10--job--1--db-shard1--functional-test"}
-	ignored := github.Artifact{ID: 4, Name: "junit-xml--10--job--1--unit-test"}
-	s.ElementsMatch([]github.Artifact{current, other}, selectArtifacts([]github.Artifact{old, ignored, current, other}, "junit-xml--*--functional-test"))
-}
-
 func (s *reportsSuite) TestValidateShardArtifacts() {
 	s.ErrorContains(validateShardArtifacts([]github.Artifact{
 		{Name: "cds-integration-junit-0"},
