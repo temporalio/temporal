@@ -17,6 +17,14 @@ var SkipCache = failpoint.NewSwitch("billing.skipCache",
 `NewSwitch` panics if the name is declared twice or the description is empty, so declare each key
 next to the code that checks it. The description is the key's documentation, so it needs no comment.
 
+A key can be fired at random by chaos rules (see below) unless it is declared `failpoint.NoChaos`.
+Declare a key `NoChaos` if firing it is not legal behavior of the code in production, such as a
+synchronization point of a test:
+
+```go
+var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.NoChaos)
+```
+
 ## Check it in your code
 
 ```go
@@ -84,3 +92,37 @@ fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.M
 never fired, so a wrong key or scope can't make a test pass without testing anything. Pass
 `failpointtest.MayNotFire()` if the test may legitimately never reach it. `fp.Disable()` turns the
 failpoint off in the middle of a test. A failpoint is off until the test calls `On`.
+
+## Chaos
+
+Chaos fires switches at random, with a seed, so that a run can be repeated. It does not need a
+test to register a failpoint: a registry has a list of rules, set with `registry.SetRules(seed,
+rules)`.
+
+```go
+err := registry.SetRules(42, []failpoint.Rule{
+	{Key: "billing.*", ActivationProbability: 0.5, Probability: 0.1},
+})
+```
+
+- `Key` is the name of a declared key, or a pattern in which `*` matches any text. A pattern
+  never matches a `NoChaos` key; an exact name does. A pattern that matches no key is valid.
+- `Scope` limits the rule to the executions that its `Matcher` matches.
+- `ActivationProbability` is the chance that a matching key is on for the run, decided once per key.
+  `Probability` is the chance that an execution of an activated key fires.
+- The first rule that matches the key and the scope decides, even if it did not activate the key.
+  A rule with an activation probability of 0 keeps a key out of the rules after it.
+
+The rules apply only to a key for which no failpoint is registered for the scope, so a test's
+failpoint always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
+
+Every draw is a pure function of the seed, the key name and the number of the execution, so the same
+seed fires the same executions. Executions are numbered per scope, and the scope is not part of the
+draw: the scopes that select the same rule see the same sequence of fires. `failpoint.Pick` makes a seeded choice outside of
+the keys, such as the value of a setting, the same way.
+
+`SetRules` replaces the list. A rule that is equal to one of the previous list keeps its counters,
+unless the seed changes. It rejects an invalid list and changes nothing.
+
+The two-level idea, activating a site for a run and then firing it with a probability, is
+FoundationDB's BUGGIFY.

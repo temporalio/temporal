@@ -1,0 +1,337 @@
+package failpoint_test
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
+)
+
+type rulesSuite struct {
+	parallelsuite.Suite[*rulesSuite]
+}
+
+func TestRulesSuite(t *testing.T) {
+	parallelsuite.Run(t, &rulesSuite{})
+}
+
+// newRulesRegistry returns a registry with the rules set.
+func (s *rulesSuite) newRulesRegistry(seed uint64, rules ...failpoint.Rule) *failpoint.Registry {
+	registry := failpoint.NewRegistry()
+	s.NoError(registry.SetRules(seed, rules))
+	return registry
+}
+
+// sequence returns which of the first n executions of key in scope fire, as a string of 0 and 1.
+func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope ...failpoint.ScopeValue) string {
+	var b strings.Builder
+	for range n {
+		if key.Trip(registry, scope...) {
+			b.WriteByte('1')
+		} else {
+			b.WriteByte('0')
+		}
+	}
+	return b.String()
+}
+
+func (s *rulesSuite) TestSetRulesValidates() {
+	for _, tc := range []struct {
+		name    string
+		rule    failpoint.Rule
+		wantErr string
+	}{
+		{name: "pattern", rule: failpoint.Rule{Key: "test.*"}},
+		{name: "pattern that matches no key", rule: failpoint.Rule{Key: "nothing.*"}},
+		{name: "declared key", rule: failpoint.Rule{Key: "test.switch"}},
+		{name: "empty key", rule: failpoint.Rule{}, wantErr: "key must not be empty"},
+		{name: "activation above 1", rule: failpoint.Rule{Key: "*", ActivationProbability: 1.5}, wantErr: "probability 1.5"},
+		{name: "negative probability", rule: failpoint.Rule{Key: "*", Probability: -0.1}, wantErr: "probability -0.1"},
+		{name: "NaN probability", rule: failpoint.Rule{Key: "*", Probability: math.NaN()}, wantErr: "probability NaN"},
+		{
+			name:    "undeclared key",
+			rule:    failpoint.Rule{Key: "test.swich"},
+			wantErr: `"test.swich" is not declared; declared keys: `,
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{tc.rule})
+			if tc.wantErr == "" {
+				s.NoError(err)
+				return
+			}
+			s.ErrorContains(err, tc.wantErr)
+		})
+	}
+
+	s.Run("the error names the declared keys", func(s *rulesSuite) {
+		err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "unknown"}})
+		s.ErrorContains(err, "test.only, test.switch")
+	})
+
+	s.Run("duplicate key and scope", func(s *rulesSuite) {
+		err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*"}, {Key: "a.*"}})
+		s.ErrorContains(err, `duplicate failpoint rule for key "a.*"`)
+
+		s.NoError(failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*"}, {Key: "a.*", Scope: tenant.Matches("t1")}}))
+	})
+
+	s.Run("an invalid list changes nothing", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(1, failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Probability: 1})
+		s.Error(registry.SetRules(1, []failpoint.Rule{{Key: "test.swich"}}))
+		s.True(testSwitch.Trip(registry))
+	})
+}
+
+func (s *rulesSuite) TestFireSequenceIsDeterministic() {
+	rule := failpoint.Rule{Key: "seq.*", ActivationProbability: 1, Probability: 0.5}
+	names := []string{"seq.a", "seq.b", "seq.c"}
+	run := func(seed uint64) map[string]string {
+		registry := s.newRulesRegistry(seed, rule)
+		got := map[string]string{}
+		for _, name := range names {
+			got[name] = sequence(registry, failpoint.UndeclaredSwitch(name), 32)
+		}
+		return got
+	}
+
+	// The exact fire sequences of seed 42.
+	s.Equal(map[string]string{
+		"seq.a": "11000010000101100101000011100000",
+		"seq.b": "10011101011011000110011010111101",
+		"seq.c": "10011000000010100100101111110011",
+	}, run(42))
+	first, again := run(42), run(42)
+	s.Equal(first, again)
+	s.NotEqual(first, run(43))
+}
+
+func (s *rulesSuite) TestActivationIsPerKeyAndRun() {
+	registry := s.newRulesRegistry(7, failpoint.Rule{Key: "act.*", ActivationProbability: 0.5, Probability: 1})
+	activated := 0
+	for i := range 200 {
+		// An activated key fires on every execution, and the others never do.
+		got := sequence(registry, failpoint.UndeclaredSwitch(fmt.Sprintf("act.%d", i)), 3)
+		s.Contains([]string{"000", "111"}, got)
+		if got == "111" {
+			activated++
+		}
+	}
+	s.InDelta(100, activated, 25)
+}
+
+func (s *rulesSuite) TestFailpointWinsOverRule() {
+	registry := s.newRulesRegistry(1, failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Probability: 1})
+	s.True(testSwitch.Trip(registry))
+
+	fp := failpoint.New(testSwitch)
+	registry.Set(fp, failpoint.AnyScope)
+	s.False(testSwitch.Trip(registry), "an off failpoint shadows the rule")
+	fp.On()
+	s.True(testSwitch.Trip(registry))
+	fp.Disable()
+	s.False(testSwitch.Trip(registry))
+	s.EqualValues(1, fp.TotalFires())
+
+	registry.Delete(testSwitch, failpoint.AnyScope)
+	s.True(testSwitch.Trip(registry), "the rule applies again")
+
+	registry.Set(failpoint.New(testSwitch), tenant.Matches("t1"))
+	s.False(testSwitch.Trip(registry, tenant.Is("t1")))
+	s.True(testSwitch.Trip(registry, tenant.Is("t2")), "a failpoint of another scope does not shadow the rule")
+}
+
+func (s *rulesSuite) TestNoChaos() {
+	always := failpoint.Rule{Key: "*", ActivationProbability: 1, Probability: 1}
+
+	registry := s.newRulesRegistry(1, always)
+	s.True(testSwitch.Trip(registry))
+	s.False(noChaosSwitch.Trip(registry), "a pattern does not match a NoChaos key")
+	s.False(failpoint.Switch{}.Trip(registry), "a pattern does not match a zero key")
+
+	registry = s.newRulesRegistry(1, failpoint.Rule{Key: "test.only", ActivationProbability: 1, Probability: 1})
+	s.True(noChaosSwitch.Trip(registry), "an exact key does")
+}
+
+func (s *rulesSuite) TestScope() {
+	rule := failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Probability: 0.5}
+	key := scopeSwitch
+
+	s.Run("every scope has its own counter and the same sequence", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(5, rule)
+		want := sequence(s.newRulesRegistry(5, rule), key, 24)
+		s.Equal(want, sequence(registry, key, 24, tenant.Is("t1")))
+		s.Equal(want, sequence(registry, key, 24, tenant.Is("t2")))
+		s.Equal(want, sequence(registry, key, 24))
+	})
+
+	s.Run("a scope matcher limits the rule", func(s *rulesSuite) {
+		scoped := rule
+		scoped.Scope = tenant.Matches("t1")
+		registry := s.newRulesRegistry(5, scoped)
+		s.Contains(sequence(registry, key, 24, tenant.Is("t1")), "1")
+		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24, tenant.Is("t2")))
+		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24))
+	})
+
+	s.Run("the first matching rule decides, even if it did not activate the key", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(5,
+			failpoint.Rule{Key: "scope.a", ActivationProbability: 0},
+			failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Probability: 1},
+		)
+		s.Equal("0000", sequence(registry, key, 4))
+		s.Equal("1111", sequence(registry, failpoint.UndeclaredSwitch("scope.b"), 4))
+	})
+
+	s.Run("a rule for another scope does not decide", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(5,
+			failpoint.Rule{Key: "scope.*", Scope: tenant.Matches("t1"), ActivationProbability: 0},
+			failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Probability: 1},
+		)
+		s.Equal("0000", sequence(registry, key, 4, tenant.Is("t1")))
+		s.Equal("1111", sequence(registry, key, 4, tenant.Is("t2")))
+	})
+}
+
+func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
+	rule := failpoint.Rule{Key: "keep.*", ActivationProbability: 1, Probability: 0.5}
+	other := failpoint.Rule{Key: "other.*", ActivationProbability: 1, Probability: 1}
+	key := failpoint.UndeclaredSwitch("keep.a")
+	whole := sequence(s.newRulesRegistry(9, rule), key, 24)
+
+	s.Run("a list with the rule unchanged continues the sequence", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(9, rule)
+		first := sequence(registry, key, 10)
+		s.NoError(registry.SetRules(9, []failpoint.Rule{other, rule}))
+		s.Equal(whole, first+sequence(registry, key, 14))
+	})
+
+	s.Run("a changed rule starts over", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(9, rule)
+		sequence(registry, key, 10)
+		changed := rule
+		changed.Probability = 0.75
+		s.NoError(registry.SetRules(9, []failpoint.Rule{changed}))
+		s.Equal(sequence(s.newRulesRegistry(9, changed), key, 14), sequence(registry, key, 14))
+	})
+
+	s.Run("a new seed starts over", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(9, rule)
+		sequence(registry, key, 10)
+		s.NoError(registry.SetRules(10, []failpoint.Rule{rule}))
+		s.Equal(sequence(s.newRulesRegistry(10, rule), key, 14), sequence(registry, key, 14))
+	})
+
+	s.Run("setting the same list again changes nothing, and no rules clears the list", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(9, rule)
+		first := sequence(registry, key, 10)
+		s.NoError(registry.SetRules(9, []failpoint.Rule{rule}))
+		s.Equal(whole, first+sequence(registry, key, 14))
+
+		s.NoError(registry.SetRules(9, nil))
+		s.Equal(strings.Repeat("0", 8), sequence(registry, key, 8))
+	})
+}
+
+// TestConcurrentExecutions fails under -race if the hit path shares state without synchronization.
+// The execution numbers are handed out atomically, so the executions that fire in total are those
+// of the numbers 1..N whatever the interleaving.
+func (s *rulesSuite) TestConcurrentExecutions() {
+	const (
+		goroutines = 8
+		executions = 500
+		total      = goroutines * executions
+	)
+	rule := failpoint.Rule{Key: "conc.*", ActivationProbability: 1, Probability: 0.5}
+	key := failpoint.UndeclaredSwitch("conc.a")
+	want := strings.Count(sequence(s.newRulesRegistry(3, rule), key, total), "1")
+
+	registry := s.newRulesRegistry(3, rule)
+	var fired atomic.Int64
+	var wg sync.WaitGroup
+	for range goroutines {
+		wg.Go(func() {
+			for range executions {
+				if key.Trip(registry) {
+					fired.Add(1)
+				}
+			}
+		})
+	}
+	// Publishing lists that keep the rule unchanged, and registering failpoints of other keys,
+	// races with the executions and keeps the counters.
+	other := failpoint.Rule{Key: "other.*", ActivationProbability: 1, Probability: 1}
+	setErr := make(chan error, 1)
+	wg.Go(func() {
+		defer close(setErr)
+		for i := range 200 {
+			rules := []failpoint.Rule{rule}
+			if i%2 == 0 {
+				rules = []failpoint.Rule{other, rule}
+			}
+			if err := registry.SetRules(3, rules); err != nil {
+				setErr <- err
+				return
+			}
+			registry.Set(failpoint.New(failpoint.UndeclaredSwitch("conc.other")), failpoint.AnyScope)
+		}
+	})
+	wg.Wait()
+	s.NoError(<-setErr)
+	s.EqualValues(want, fired.Load())
+}
+
+func (s *rulesSuite) TestPick() {
+	alternatives := []string{"a", "b", "c", "d"}
+
+	s.Run("is a function of the seed and the name", func(s *rulesSuite) {
+		for _, name := range []string{"x", "y", "z"} {
+			v1, ok1 := failpoint.Pick(11, name, 1, alternatives...)
+			v2, ok2 := failpoint.Pick(11, name, 1, alternatives...)
+			s.True(ok1)
+			s.True(ok2)
+			s.Equal(v1, v2)
+		}
+		picked := map[string]bool{}
+		for i := range 100 {
+			v, _ := failpoint.Pick(uint64(i), "x", 1, alternatives...)
+			picked[v] = true
+		}
+		s.Len(picked, len(alternatives), "every alternative is picked for some seed")
+	})
+
+	s.Run("activation", func(s *rulesSuite) {
+		_, ok := failpoint.Pick(11, "x", 0, alternatives...)
+		s.False(ok)
+		_, ok = failpoint.Pick(11, "x", math.NaN(), alternatives...)
+		s.False(ok)
+		v, ok := failpoint.Pick[string](11, "x", 1)
+		s.False(ok)
+		s.Empty(v)
+	})
+}
+
+// Not in rulesSuite because testing.AllocsPerRun cannot run in parallel with other tests.
+func TestRuleExecutionDoesNotAllocate(t *testing.T) {
+	registry := failpoint.NewRegistry()
+	require.NoError(t, registry.SetRules(1, []failpoint.Rule{
+		{Key: "alloc.hit.*", ActivationProbability: 1, Probability: 0.5},
+	}))
+	hit := failpoint.UndeclaredSwitch("alloc.hit.a")
+	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
+	for _, key := range []failpoint.Switch{hit, miss} {
+		t.Run(key.Name(), func(t *testing.T) {
+			_ = key.Trip(registry, tenant.Is("t1"), region.Is("eu")) // Creates the state.
+			allocs := testing.AllocsPerRun(100, func() {
+				_ = key.Trip(registry, tenant.Is("t1"), region.Is("eu"))
+			})
+			require.Zero(t, allocs)
+		})
+	}
+}
