@@ -67,8 +67,8 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 		var response struct {
 			Artifacts []Artifact `json:"artifacts"`
 		}
-		path := fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=100&page=%d", repo, githubActionsRunID, page)
-		if err := getJSON(ctx, path, &response); err != nil {
+		endpoint := fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=100&page=%d", repo, githubActionsRunID, page)
+		if err := getJSON(ctx, endpoint, &response); err != nil {
 			return nil, fmt.Errorf("failed to fetch artifacts page %d for GitHub Actions run %d: %w", page, githubActionsRunID, err)
 		}
 
@@ -89,10 +89,10 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 
 // DownloadArtifact downloads a single GitHub Actions artifact zip file.
 func DownloadArtifact(ctx context.Context, repo string, artifactID int64, outputDir string) (string, error) {
-	path := fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, artifactID)
+	endpoint := fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, artifactID)
 	downloadCtx, cancel := context.WithTimeout(ctx, artifactDownloadTimeout)
 	defer cancel()
-	response, err := get(downloadCtx, path)
+	response, err := get(downloadCtx, endpoint)
 	if err != nil {
 		return "", fmt.Errorf("failed to download artifact %d: %w", artifactID, err)
 	}
