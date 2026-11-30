@@ -34,8 +34,9 @@ type (
 	Expectation        = testlogger.Expectation[tag.Tag]
 )
 
-// Options that callers outside this repository pass to NewTestLogger.
-// TODO: Remove them once those callers use TestLogger.WithTags and set the log level directly.
+// TODO: Remove the options once callers outside this repository use TestLogger.WithTags and set the log level directly.
+
+// LoggerOption is an option that callers outside this repository pass to NewTestLogger.
 type LoggerOption func(*TestLogger)
 
 // WithLogTags adds tags to the logs emitted by the underlying logger
@@ -58,6 +59,7 @@ func SetLogLevel(tt CleanupCapableT, level zapcore.Level) LoggerOption {
 
 // TODO: Remove WithTags once callers outside this repository use With and a type assertion;
 // without it, the embedded Engine.WithTags would return an *Engine instead of a *TestLogger.
+
 // WithTags gives you a new logger, copying the tags of the source, appending the provided new Tags
 func (tl *TestLogger) WithTags(tags ...tag.Tag) *TestLogger {
 	clone := *tl
