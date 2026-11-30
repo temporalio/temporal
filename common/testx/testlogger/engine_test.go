@@ -3,9 +3,17 @@ package testlogger_test
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testlogger"
 )
+
+type engineSuite struct {
+	parallelsuite.Suite[*engineSuite]
+}
+
+func TestEngine(t *testing.T) {
+	parallelsuite.Run(t, &engineSuite{})
+}
 
 type field struct {
 	key   string
@@ -25,18 +33,16 @@ func (discardLogger) DPanic(string, ...field) {}
 func (discardLogger) Panic(string, ...field)  {}
 func (discardLogger) Fatal(string, ...field)  {}
 
-func TestEngineUsesCallerFieldType(t *testing.T) {
-	t.Parallel()
-
-	logger := testlogger.NewEngine[field](t, testlogger.FailOnAnyUnexpectedError, discardLogger{})
+func (s *engineSuite) TestEngineUsesCallerFieldType() {
+	logger := testlogger.NewEngine[field](s.T(), testlogger.FailOnAnyUnexpectedError, discardLogger{})
 	expected := logger.Expect(testlogger.Error, "expected error", field{"code", "4[0-9]+"})
 	capture := logger.StartCapture(field{"tenant", "one"})
 
 	logger.WithTags(field{"tenant", "one"}).Error("expected error", field{"code", 404})
 	logger.Info("another tenant", field{"tenant", "two"})
 
-	require.True(t, expected.Matched())
-	require.Equal(t, []testlogger.CapturedLog[field]{
+	s.True(expected.Matched())
+	s.Equal([]testlogger.CapturedLog[field]{
 		{
 			Level:   testlogger.Error,
 			Message: "expected error",
@@ -46,7 +52,7 @@ func TestEngineUsesCallerFieldType(t *testing.T) {
 			},
 		},
 	}, capture.Snapshot())
-	capture.RequireContains(t, testlogger.CapturedLogPattern[field]{
+	capture.RequireContains(s.T(), testlogger.CapturedLogPattern[field]{
 		Level:   testlogger.Error,
 		Message: "expected error",
 		Tags:    map[string]any{"code": 404},
@@ -55,7 +61,7 @@ func TestEngineUsesCallerFieldType(t *testing.T) {
 	logger.StopCapture(capture)
 	logger.Info("not captured", field{"tenant", "one"})
 
-	require.Len(t, capture.Snapshot(), 1)
+	s.Len(capture.Snapshot(), 1)
 	expected.Forget()
 }
 

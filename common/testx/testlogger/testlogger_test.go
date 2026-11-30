@@ -5,7 +5,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/testlogger"
 )
 
@@ -52,119 +51,113 @@ func (m *mockT) Fatalf(format string, args ...any) {
 
 var _ testlogger.TestingT = (*mockT)(nil)
 
-func assertMatches(t *testing.T, level testlogger.Level, msg string, tags []field) {
-	tl := newEngine(t, testlogger.FailOnAnyUnexpectedError)
+func (s *engineSuite) assertMatches(level testlogger.Level, msg string, tags []field) {
+	tl := newEngine(s.T(), testlogger.FailOnAnyUnexpectedError)
 	tl.Expect(level, msg, tags...)
 
 	switch level {
 	case testlogger.Error:
 		tl.Error(msg, tags...)
 	case testlogger.Fatal:
-		require.Panics(t, func() {
+		s.Panics(func() {
 			tl.Fatal(msg, tags...)
 		})
 	case testlogger.DPanic:
-		require.NotPanics(t, func() {
+		s.NotPanics(func() {
 			tl.DPanic(msg, tags...)
 		})
 	case testlogger.Panic:
-		require.Panics(t, func() {
+		s.Panics(func() {
 			tl.Panic(msg, tags...)
 		})
 	default:
-		t.Fatalf("Unknown log level %s", level)
+		s.T().Fatalf("Unknown log level %s", level)
 	}
 }
 
-func TestTestLogger_ExpectationsMatch(t *testing.T) {
-	t.Parallel()
-
+func (s *engineSuite) TestTestLogger_ExpectationsMatch() {
 	for _, level := range []testlogger.Level{testlogger.Error, testlogger.DPanic, testlogger.Panic, testlogger.Fatal} {
-		t.Run(level.String()+" with tags", func(t *testing.T) {
-			assertMatches(t, level, "message with tags", []field{field{"key", "value"}})
+		s.Run(level.String()+" with tags", func(s *engineSuite) {
+			s.assertMatches(level, "message with tags", []field{field{"key", "value"}})
 		})
-		t.Run(level.String()+" without tags", func(t *testing.T) {
-			assertMatches(t, level, "message without tags", nil)
+		s.Run(level.String()+" without tags", func(s *engineSuite) {
+			s.assertMatches(level, "message without tags", nil)
 		})
-		t.Run(level.String()+" no message only tags", func(t *testing.T) {
-			assertMatches(t, level, "", []field{field{"key", "value"}})
+		s.Run(level.String()+" no message only tags", func(s *engineSuite) {
+			s.assertMatches(level, "", []field{field{"key", "value"}})
 		})
 	}
 
 }
 
-func TestTestLogger_InfoExpectationMatchCount(t *testing.T) {
-	t.Parallel()
-
-	tl := newEngine(t, testlogger.FailOnAnyUnexpectedError)
+func (s *engineSuite) TestTestLogger_InfoExpectationMatchCount() {
+	tl := newEngine(s.T(), testlogger.FailOnAnyUnexpectedError)
 	expected := tl.Expect(testlogger.Info, "expected info", field{"key", "value"})
-	require.False(t, expected.Matched())
-	require.Zero(t, expected.MatchCount())
+	s.False(expected.Matched())
+	s.Zero(expected.MatchCount())
 
 	tl.Info("expected info", field{"key", "other"})
-	require.False(t, expected.Matched())
-	require.Zero(t, expected.MatchCount())
+	s.False(expected.Matched())
+	s.Zero(expected.MatchCount())
 
 	tl.Info("expected info", field{"key", "value"})
-	require.True(t, expected.Matched())
-	require.Equal(t, int64(1), expected.MatchCount())
+	s.True(expected.Matched())
+	s.Equal(int64(1), expected.MatchCount())
 
 	tl.Info("expected info", field{"key", "value"})
-	require.Equal(t, int64(2), expected.MatchCount())
+	s.Equal(int64(2), expected.MatchCount())
 }
 
-func assertFails(t *testing.T, level testlogger.Level, msg string, tags []field) {
-	mt := &mockT{T: t}
+func (s *engineSuite) assertFails(level testlogger.Level, msg string, tags []field) {
+	mt := &mockT{T: s.T()}
 	tl := newEngine(mt, testlogger.FailOnAnyUnexpectedError)
 
 	switch level {
 	case testlogger.Error:
 		tl.Error(msg, tags...)
-		require.True(t, mt.Failed())
+		s.True(mt.Failed())
 	case testlogger.Fatal:
 		tl.Fatal(msg, tags...)
-		require.True(t, mt.Failed())
+		s.True(mt.Failed())
 	case testlogger.DPanic:
 		tl.DPanic(msg, tags...)
-		require.True(t, mt.Failed())
+		s.True(mt.Failed())
 	case testlogger.Panic:
 		tl.Panic(msg, tags...)
-		require.True(t, mt.Failed())
+		s.True(mt.Failed())
 	default:
-		t.Fatalf("Unknown log level %s", level)
+		s.T().Fatalf("Unknown log level %s", level)
 	}
 }
 
-func TestTestLogger_Uncaught(t *testing.T) {
-	t.Parallel()
-
+func (s *engineSuite) TestTestLogger_Uncaught() {
 	// Non-panicking levels
 	for _, level := range []testlogger.Level{testlogger.Error, testlogger.DPanic} {
-		t.Run(level.String()+" with tags", func(t *testing.T) {
-			assertFails(t, level, "message with tags", []field{field{"key", "value"}})
+		s.Run(level.String()+" with tags", func(s *engineSuite) {
+			s.assertFails(level, "message with tags", []field{field{"key", "value"}})
 		})
-		t.Run(level.String()+" without tags", func(t *testing.T) {
-			assertFails(t, level, "message without tags", nil)
+		s.Run(level.String()+" without tags", func(s *engineSuite) {
+			s.assertFails(level, "message without tags", nil)
 		})
-		t.Run(level.String()+" no message only tags", func(t *testing.T) {
-			assertFails(t, level, "", []field{field{"key", "value"}})
+		s.Run(level.String()+" no message only tags", func(s *engineSuite) {
+			s.assertFails(level, "", []field{field{"key", "value"}})
 		})
 	}
 	// Panicking levels
 	for _, level := range []testlogger.Level{testlogger.Panic, testlogger.Fatal} {
-		t.Run(level.String()+" with tags", func(t *testing.T) {
-			require.Panics(t, func() {
-				assertFails(t, level, "message with tags", []field{field{"key", "value"}})
+		s.Run(level.String()+" with tags", func(s *engineSuite) {
+			s.Panics(func() {
+				s.assertFails(level, "message with tags", []field{field{"key", "value"}})
 			})
 		})
-		t.Run(level.String()+" without tags", func(t *testing.T) {
-			require.Panics(t, func() {
-				assertFails(t, level, "message without tags", nil)
+		s.Run(level.String()+" without tags", func(s *engineSuite) {
+			s.Panics(func() {
+				s.assertFails(level, "message without tags", nil)
 			})
 		})
-		t.Run(level.String()+" no message only tags", func(t *testing.T) {
-			require.Panics(t, func() {
-				assertFails(t, level, "", []field{field{"key", "value"}})
+		s.Run(level.String()+" no message only tags", func(s *engineSuite) {
+			s.Panics(func() {
+				s.assertFails(level, "", []field{field{"key", "value"}})
 			})
 		})
 	}
@@ -173,54 +166,48 @@ func TestTestLogger_Uncaught(t *testing.T) {
 // TestTestLogger_Failure_StickyOnAnyUnexpected verifies that Failure() captures
 // the first failure-worthy log in FailOnAnyUnexpectedError mode and that
 // subsequent failures do not overwrite it (first-failure-wins via CAS).
-func TestTestLogger_Failure_StickyOnAnyUnexpected(t *testing.T) {
-	t.Parallel()
-
-	mt := &mockT{T: t}
+func (s *engineSuite) TestTestLogger_Failure_StickyOnAnyUnexpected() {
+	mt := &mockT{T: s.T()}
 	tl := newEngine(mt, testlogger.FailOnAnyUnexpectedError)
-	require.Nil(t, tl.Failure())
+	s.Nil(tl.Failure())
 
 	fields := []field{{"code", 400}}
 	tl.Error("first", fields...)
 	first := tl.Failure()
-	require.NotNil(t, first)
-	require.Equal(t, testlogger.Error, first.Level)
-	require.Equal(t, "first", first.Msg)
-	require.NotEmpty(t, first.Stack)
+	s.NotNil(first)
+	s.Equal(testlogger.Error, first.Level)
+	s.Equal("first", first.Msg)
+	s.NotEmpty(first.Stack)
 
 	fields[0] = field{"code", 500}
 	tl.Error("second", fields...)
-	require.Same(t, first, tl.Failure(), "first failure should win")
-	require.Equal(t, []field{{"code", 400}}, first.Tags)
+	s.Same(first, tl.Failure(), "first failure should win")
+	s.Equal([]field{{"code", 400}}, first.Tags)
 }
 
 // TestTestLogger_Failure_OnExpectedMatch is the soft-assert path: in
 // FailOnExpectedErrorOnly mode, an Error matching a registered expectation
 // (e.g. a failed assertion tag) should mark Failure().
-func TestTestLogger_Failure_OnExpectedMatch(t *testing.T) {
-	t.Parallel()
-
-	mt := &mockT{T: t}
+func (s *engineSuite) TestTestLogger_Failure_OnExpectedMatch() {
+	mt := &mockT{T: s.T()}
 	tl := newEngine(mt, testlogger.FailOnExpectedErrorOnly)
 	tl.Expect(testlogger.Error, ".*", field{"failed-assertion", true})
-	require.Nil(t, tl.Failure())
+	s.Nil(tl.Failure())
 
 	tl.Error("failed assertion: bad", field{"failed-assertion", true})
 
 	f := tl.Failure()
-	require.NotNil(t, f)
-	require.Equal(t, "failed assertion: bad", f.Msg)
+	s.NotNil(f)
+	s.Equal("failed assertion: bad", f.Msg)
 }
 
 // TestTestLogger_Failure_NoMatch verifies that FailOnExpectedErrorOnly remains an
 // escape hatch: an Error with no matching expectation does not flip Failure().
-func TestTestLogger_Failure_NoMatch(t *testing.T) {
-	t.Parallel()
-
-	mt := &mockT{T: t}
+func (s *engineSuite) TestTestLogger_Failure_NoMatch() {
+	mt := &mockT{T: s.T()}
 	tl := newEngine(mt, testlogger.FailOnExpectedErrorOnly)
-	require.Nil(t, tl.Failure())
+	s.Nil(tl.Failure())
 
 	tl.Error("ignored")
-	require.Nil(t, tl.Failure())
+	s.Nil(tl.Failure())
 }
