@@ -15,29 +15,6 @@ import (
 
 var errNoMatchingArtifacts = errors.New("no matching artifacts")
 
-func successfulRuns(ctx context.Context, repo, workflow, branch, event, created string, limit int) ([]int64, error) {
-	runs, err := github.ListRuns(ctx, github.RunListOptions{
-		Repo:     repo,
-		Workflow: workflow,
-		Branch:   branch,
-		Event:    event,
-		Status:   "success",
-		Created:  created,
-		Limit:    limit,
-	})
-	if err != nil {
-		return nil, err
-	}
-	if len(runs) == 0 {
-		return nil, errors.New("no successful workflow runs in the sampling window")
-	}
-	ids := make([]int64, 0, len(runs))
-	for _, run := range runs {
-		ids = append(ids, run.DatabaseID)
-	}
-	return ids, nil
-}
-
 func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, depth, expectedShards int) (map[testUnit]float64, error) {
 	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
 	if err != nil {
