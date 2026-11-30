@@ -83,7 +83,11 @@ func (q *QueueStore) EnqueueMessageToDLQ(
 	}
 
 	// Use negative queue type as the dlq type
-	return q.tryEnqueue(ctx, q.getDLQTypeFromQueueType(), lastMessageID+1, blob)
+	messageID, err := q.tryEnqueue(ctx, q.getDLQTypeFromQueueType(), lastMessageID+1, blob)
+	if err == nil {
+		persistence.RecordNamespaceReplicationDLQMessageID(ctx, messageID)
+	}
+	return messageID, err
 }
 
 func (q *QueueStore) tryEnqueue(

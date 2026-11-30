@@ -21,6 +21,27 @@ const (
 
 var _ NamespaceReplicationQueue = (*namespaceReplicationQueueImpl)(nil)
 
+// NamespaceReplicationDLQWriteObservation describes one call to publish to the namespace DLQ.
+// It is populated synchronously before the call returns.
+type NamespaceReplicationDLQWriteObservation struct {
+	Stage             string
+	MessageID         *int64
+	ReportedMessageID *int64
+}
+
+type namespaceReplicationDLQWriteObservationKey struct{}
+
+func WithNamespaceReplicationDLQWriteObservation(ctx context.Context, observation *NamespaceReplicationDLQWriteObservation) context.Context {
+	return context.WithValue(ctx, namespaceReplicationDLQWriteObservationKey{}, observation)
+}
+
+// RecordNamespaceReplicationDLQMessageID records the ID inserted by the store on an acknowledged write.
+func RecordNamespaceReplicationDLQMessageID(ctx context.Context, id int64) {
+	if observation, ok := ctx.Value(namespaceReplicationDLQWriteObservationKey{}).(*NamespaceReplicationDLQWriteObservation); ok {
+		observation.MessageID = &id
+	}
+}
+
 // NewNamespaceReplicationQueue creates a new NamespaceReplicationQueue instance
 func NewNamespaceReplicationQueue(
 	queue Queue,
@@ -105,13 +126,23 @@ func (q *namespaceReplicationQueueImpl) Publish(ctx context.Context, task *repli
 }
 
 func (q *namespaceReplicationQueueImpl) PublishToDLQ(ctx context.Context, task *replicationspb.ReplicationTask) error {
+	observation, observed := ctx.Value(namespaceReplicationDLQWriteObservationKey{}).(*NamespaceReplicationDLQWriteObservation)
+	if observed {
+		observation.Stage = "serialize"
+	}
 	blob, err := q.serializer.ReplicationTaskToBlob(task)
 	if err != nil {
 		return fmt.Errorf("failed to encode message: %v", err)
 	}
+	if observed {
+		observation.Stage = "enqueue"
+	}
 	messageID, err := q.queue.EnqueueMessageToDLQ(ctx, blob)
 	if err != nil {
 		return err
+	}
+	if observed && observation.MessageID == nil {
+		observation.ReportedMessageID = &messageID
 	}
 
 	metrics.NamespaceReplicationDLQMaxLevelGauge.With(q.metricsHandler).

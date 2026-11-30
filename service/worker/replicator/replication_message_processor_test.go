@@ -19,6 +19,8 @@ import (
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	matchingclient "go.temporal.io/server/client/matching"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -30,6 +32,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -292,6 +295,77 @@ func TestHandleTaskQueueUserDataAppliedOutcome(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	require.Equal(t, taskQueueUserDataMetricsOutcomeApplied, outcomes[0].Tags[metrics.OutcomeTag("").Key])
 	require.Len(t, capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyEndToEndLatency.Name()], 1)
+}
+
+func TestTaskQueueUserDataWideEventsForMatchingRetryAndDLQ(t *testing.T) {
+	t.Parallel()
+
+	p, task, _, queue, eventLogger := newReplicationEventTestProcessor(t, false, 2)
+	p.userDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
+		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true}
+	}
+	controller := gomock.NewController(t)
+	registry := namespace.NewMockRegistry(controller)
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+	retryPolicy := backoff.NewExponentialRetryPolicy(time.Millisecond).WithMaximumAttempts(2)
+	p.namespaceRegistry = registry
+	p.matchingClient = matchingclient.NewRetryableClient(matchingClient, retryPolicy, retryPolicy, common.IsServiceClientTransientError)
+	task.TaskType = enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA
+	task.Attributes = &replicationspb.ReplicationTask_TaskQueueUserDataAttributes{
+		TaskQueueUserDataAttributes: &replicationspb.TaskQueueUserDataAttributes{
+			NamespaceId:   "namespace-id",
+			TaskQueueName: "queue",
+		},
+	}
+	ns := namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: "namespace-id", Name: "payments"},
+		nil,
+		&persistencespb.NamespaceReplicationConfig{Clusters: []string{"cluster-a", "cluster-b"}},
+		0,
+	)
+	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(ns, nil).Times(3)
+	var calls []*matchingservice.TaskQueueUserDataReplicationInfo
+	gomock.InOrder(
+		matchingClient.EXPECT().ApplyTaskQueueUserDataReplicationEvent(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest, _ ...grpc.CallOption) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+				calls = append(calls, request.GetReplicationInfo())
+				return nil, serviceerror.NewUnavailable("owner response lost")
+			}),
+		matchingClient.EXPECT().ApplyTaskQueueUserDataReplicationEvent(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest, _ ...grpc.CallOption) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+				calls = append(calls, request.GetReplicationInfo())
+				return nil, serviceerror.NewInvalidArgument("version 392 != 393")
+			}),
+		queue.EXPECT().PublishToDLQ(gomock.Any(), task).Return(&persistence.TimeoutError{Msg: "write outcome unknown"}),
+		queue.EXPECT().PublishToDLQ(gomock.Any(), task).
+			DoAndReturn(func(ctx context.Context, _ *replicationspb.ReplicationTask) error {
+				persistence.RecordNamespaceReplicationDLQMessageID(ctx, 0)
+				return nil
+			}),
+		queue.EXPECT().GetDLQAckLevel(gomock.Any()).Return(int64(3), nil),
+	)
+
+	p.handleReplicationTasks()
+
+	require.Len(t, calls, 2)
+	require.NotEmpty(t, calls[0].GetDeliveryId())
+	require.Equal(t, calls[0].GetDeliveryId(), calls[1].GetDeliveryId())
+	require.Equal(t, int32(1), calls[0].GetWorkerAttempt())
+	require.Equal(t, int32(1), calls[1].GetWorkerAttempt())
+	require.Equal(t, task.GetSourceTaskId(), p.lastProcessedMessageID)
+	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult, wideevents.TaskQueueUserDataDLQWrite}, replicationEventPhases(eventLogger.records))
+	apply := replicationEventDetails(t, eventLogger.records[0])
+	require.InDelta(t, 1, apply["attempt_count"], 0)
+	require.Equal(t, "InvalidArgument", apply["error_code"])
+	require.Equal(t, "non_retryable_error", apply["retry_stop_reason"])
+	require.Equal(t, calls[0].GetDeliveryId(), apply["delivery_id"])
+	dlq := replicationEventDetails(t, eventLogger.records[1])
+	require.Equal(t, calls[0].GetDeliveryId(), dlq["delivery_id"])
+	require.Equal(t, "acknowledged", dlq["outcome"])
+	require.InDelta(t, 2, dlq["attempt_count"], 0)
+	require.Equal(t, true, dlq["earlier_worker_attempt_outcome_unknown"])
+	require.InDelta(t, 0, dlq["dlq_message_id"], 0)
+	require.Equal(t, false, dlq["above_observed_dlq_ack_level"])
 }
 
 func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {

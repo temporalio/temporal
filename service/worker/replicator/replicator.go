@@ -40,6 +40,7 @@ type (
 		logger                           log.Logger
 		eventLogger                      otellog.Logger
 		emitNamespaceLifecycleEvents     dynamicconfig.BoolPropertyFn
+		userDataReplicationEvents        dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig]
 		eventDataProvider                wideevents.NamespaceReplicationTaskEventDataProvider
 		metricsHandler                   metrics.Handler
 		hostInfo                         membership.HostInfo
@@ -65,6 +66,7 @@ func NewReplicator(
 	logger log.Logger,
 	eventLogger otellog.Logger,
 	emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn,
+	userDataReplicationEvents dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig],
 	eventDataProvider wideevents.NamespaceReplicationTaskEventDataProvider,
 	metricsHandler metrics.Handler,
 	hostInfo membership.HostInfo,
@@ -85,6 +87,7 @@ func NewReplicator(
 		logger:                           log.With(logger, tag.ComponentReplicator),
 		eventLogger:                      eventLogger,
 		emitNamespaceLifecycleEvents:     emitNamespaceLifecycleEvents,
+		userDataReplicationEvents:        userDataReplicationEvents,
 		eventDataProvider:                eventDataProvider,
 		metricsHandler:                   metricsHandler,
 		namespaceReplicationQueue:        namespaceReplicationQueue,
@@ -176,6 +179,7 @@ func (r *Replicator) listenToClusterMetadataChange() {
 						r.matchingClient,
 						r.namespaceRegistry,
 					)
+					processor.userDataReplicationEvents = r.userDataReplicationEvents
 					processor.Start()
 					r.namespaceProcessors[clusterName] = processor
 				}
