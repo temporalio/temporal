@@ -47,8 +47,12 @@ call `testshard.FromTestEnv()` or `testshard.FromEnvForPackage(importPath)`.
 ## Optimizer
 
 The optimizer balances the median test durations of a lane's packages across its
-shards. It rewrites only `salt` and keeps comments. A GitHub Actions workflow runs
-it through the composite action below.
+shards. It rewrites only `salt` and keeps comments. Run it from the repository
+root with an authenticated GitHub CLI:
+
+```sh
+go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding -workflow run-tests.yml
+```
 
 JUnit reports must name the package by its Go import path in the suite name or
 testcase classname. Artifact names default to `junit-xml--*shard*--<lane>-test`
