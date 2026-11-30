@@ -20,10 +20,11 @@ import (
 // task processing completes successfully without sending the Activity to Matching. Hook errors are
 // returned to task processing; returning an error after dispatch succeeds may cause the task to
 // retry and resend. Standby discard spills bypass the hook.
+// The Matching request supplies the namespace and, for workflow activities, workflow identity.
 type DispatchTaskHook func(
 	ctx context.Context,
-	namespaceID string,
 	task *activitypb.ActivityDispatchTask,
+	request *matchingservice.AddActivityTaskRequest,
 	dispatch func(context.Context) error,
 ) error
 
@@ -79,8 +80,8 @@ func (h *activityDispatchTaskHandler) Execute(
 	if h.opts.DispatchTaskHook != nil {
 		return h.opts.DispatchTaskHook(
 			ctx,
-			activityRef.NamespaceID,
 			task,
+			request,
 			func(ctx context.Context) error {
 				_, err := h.opts.MatchingClient.AddActivityTask(ctx, request)
 
@@ -379,7 +380,7 @@ func (h *startToHandoffTimeoutTaskHandler) Validate(ctx chasm.Context, a *Activi
 		return false, nil
 	}
 
-	if !a.hasAttemptInProgress() || a.GetAwaitingCompletion() {
+	if !a.hasAttemptInProgress() || a.GetHandedOff() {
 		return false, nil
 	}
 
@@ -410,7 +411,7 @@ func (h *handoffToCloseTimeoutTaskHandler) Validate(ctx chasm.Context, a *Activi
 		return false, nil
 	}
 
-	if !a.hasAttemptInProgress() || !a.GetAwaitingCompletion() {
+	if !a.hasAttemptInProgress() || !a.GetHandedOff() {
 		return false, nil
 	}
 

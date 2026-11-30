@@ -7,10 +7,12 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
@@ -329,4 +331,40 @@ func (b *readOnlyNodeBackend) GetNexusUpdateCompletion(
 ) (nexusrpc.CompleteOperationOptions, error) {
 	b.unsupported("GetNexusUpdateCompletion")
 	return nexusrpc.CompleteOperationOptions{}, nil
+}
+
+func (b *readOnlyNodeBackend) PrepareWorkflowActivity(
+	context.Context,
+	int64,
+	WorkflowActivityAttempt,
+) (bool, error) {
+	b.unsupported("PrepareWorkflowActivity")
+	return false, nil
+}
+
+func (b *readOnlyNodeBackend) RecordWorkflowActivityEvent(context.Context, WorkflowActivityEvent) error {
+	b.unsupported("RecordWorkflowActivityEvent")
+	return nil
+}
+
+func (b *readOnlyNodeBackend) WorkflowActivityInfo(int64) (WorkflowActivityTaskInfo, error) {
+	b.unsupported("WorkflowActivityInfo")
+	return WorkflowActivityTaskInfo{}, nil
+}
+
+func (b *readOnlyNodeBackend) RecordWorkflowActivityHandoff(
+	context.Context,
+	*tokenspb.Task,
+) (metrics.Handler, bool, error) {
+	b.unsupported("RecordWorkflowActivityHandoff")
+	return nil, false, nil
+}
+
+func (b *readOnlyNodeBackend) RetainWorkflowActivityFailure(
+	int64,
+	*failurepb.Failure,
+	*failurepb.Failure,
+) (*failurepb.Failure, error) {
+	b.unsupported("RetainWorkflowActivityFailure")
+	return nil, nil
 }

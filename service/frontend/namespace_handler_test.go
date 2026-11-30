@@ -2698,13 +2698,13 @@ func (s *namespaceHandlerCommonSuite) TestHandoffCapabilities() {
 		{name: "workflow separate", standalone: true, workflow: true},
 	} {
 		s.Run(test.name, func() {
+			s.config.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(true)
 			s.config.Activity.Enabled = dc.GetBoolPropertyFnFilteredByNamespace(test.standalone)
 			s.config.Activity.StandaloneHandoffEnabled = dc.GetBoolPropertyFnFilteredByNamespace(test.handoff)
-			s.config.Activity.WorkflowHandoffEnabled = dc.GetBoolPropertyFnFilteredByNamespace(test.workflow)
+			s.config.Activity.WorkflowActivityHandoffEnabled = dc.GetBoolPropertyFnFilteredByNamespace(test.workflow)
 			info, _, _, _ := s.handler.createResponse(&persistencespb.NamespaceInfo{Name: "namespace"}, &persistencespb.NamespaceConfig{}, &persistencespb.NamespaceReplicationConfig{})
 			s.Equal(test.standalone && test.handoff, info.GetCapabilities().GetStandaloneActivityHandoff())
-			// The workflow switch is reserved until its handoff handler is implemented.
-			s.False(info.GetCapabilities().GetWorkflowActivityHandoff())
+			s.Equal(test.workflow, info.GetCapabilities().GetWorkflowActivityHandoff())
 		})
 	}
 }
