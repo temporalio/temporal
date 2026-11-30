@@ -583,6 +583,7 @@ func (p *replicationMessageProcessor) handleTaskQueueUserDataReplicationTask(
 		}
 	case *serviceerror.NamespaceNotFound:
 		if observed {
+			// Clear any name from an earlier attempt so the allowlist suppresses this skip.
 			delivery.info.Namespace = ""
 		}
 		// The namespace in the request isn't registered on this cluster, drop the replication task.
