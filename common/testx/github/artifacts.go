@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -177,4 +179,79 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 	}
 
 	return extractedFiles, nil
+}
+
+// LatestAttemptArtifacts returns the artifacts whose names match the glob pattern. When a job ran
+// more than once, only the artifacts of its latest run attempt are kept. Jobs are identified by
+// the artifact type and name suffix of the repository's naming convention; artifacts that do not
+// follow it are always kept. The result is sorted by name.
+func LatestAttemptArtifacts(artifacts []Artifact, pattern string) []Artifact {
+	type candidate struct {
+		artifact Artifact
+		job      string
+		attempt  int
+	}
+	var candidates []candidate
+	latest := make(map[string]int)
+	for _, artifact := range artifacts {
+		if ok, _ := path.Match(pattern, artifact.Name); !ok {
+			continue
+		}
+		entry := candidate{artifact: artifact}
+		if parsed, ok := ParseArtifactName(artifact.Name); ok {
+			entry.job, entry.attempt = parsed.Type+"--"+parsed.NameSuffix, parsed.RunAttempt
+			latest[entry.job] = max(latest[entry.job], entry.attempt)
+		}
+		candidates = append(candidates, entry)
+	}
+
+	var selected []Artifact
+	for _, entry := range candidates {
+		if entry.attempt == 0 || entry.attempt == latest[entry.job] {
+			selected = append(selected, entry.artifact)
+		}
+	}
+	slices.SortFunc(selected, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
+	return selected
+}
+
+const (
+	artifactFetchAttempts = 3
+	artifactFetchBackoff  = 5 * time.Second
+)
+
+// FetchArtifactFiles downloads an artifact and extracts the files selected by include into
+// outputDir. Transient failures are retried with exponential backoff.
+func FetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
+	return retry(ctx, artifactFetchAttempts, artifactFetchBackoff, func() ([]string, error) {
+		zipPath, err := DownloadArtifact(ctx, repo, artifactID, outputDir)
+		if err != nil {
+			return nil, err
+		}
+		return ExtractArtifactFiles(zipPath, outputDir, include)
+	})
+}
+
+// retry calls fn up to attempts times, waiting backoff, then twice that, and so on between calls.
+func retry[T any](ctx context.Context, attempts int, backoff time.Duration, fn func() (T, error)) (T, error) {
+	var zero T
+	var err error
+	for attempt := range attempts {
+		var result T
+		result, err = fn()
+		if err == nil {
+			return result, nil
+		}
+		if attempt == attempts-1 {
+			break
+		}
+		timer := time.NewTimer(backoff << attempt)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return zero, fmt.Errorf("failed after %d attempts: %w", attempts, err)
 }

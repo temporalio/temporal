@@ -18,6 +18,19 @@ var fallbackToken struct {
 	value string
 }
 
+// CurrentRepository returns the repository to operate on as owner/name: GITHUB_REPOSITORY in
+// Actions and, elsewhere, the repository of the working directory.
+func CurrentRepository(ctx context.Context) (string, error) {
+	if repo := os.Getenv("GITHUB_REPOSITORY"); repo != "" {
+		return repo, nil
+	}
+	output, err := commandOutput(ctx, defaultTimeout, "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+	if err != nil {
+		return "", fmt.Errorf("failed to find the current repository: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
+}
+
 func apiToken(ctx context.Context) (string, error) {
 	if token := os.Getenv("GH_TOKEN"); token != "" {
 		return token, nil
