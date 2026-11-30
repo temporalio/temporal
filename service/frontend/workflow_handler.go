@@ -25,6 +25,7 @@ import (
 	querypb "go.temporal.io/api/query/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -79,6 +80,7 @@ import (
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/sqlquery"
+	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
@@ -1130,6 +1132,11 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		return nil, err
 	}
 
+	//nolint:staticcheck // SA1019: worker versioning v0.31
+	if err := wh.validateWorkerSessionOptions(request.GetNamespace(), request.GetSessionOptions(), request.GetTaskQueue(), request.GetWorkerInstanceKey(), request.GetDeploymentOptions(), request.GetWorkerVersionCapabilities()); err != nil {
+		return nil, err
+	}
+
 	callTime := time.Now().UTC()
 
 	namespaceEntry, err := wh.namespaceRegistry.GetNamespace(namespace.Name(request.GetNamespace()))
@@ -1385,6 +1392,11 @@ func (wh *WorkflowHandler) PollActivityTaskQueue(ctx context.Context, request *w
 	if err := tqid.NormalizeAndValidate(request.TaskQueue, "", wh.config.MaxIDLengthLimit()); err != nil {
 		return nil, err
 	}
+	//nolint:staticcheck // SA1019: worker versioning v0.31
+	if err := wh.validateWorkerSessionOptions(request.GetNamespace(), request.GetSessionOptions(), request.GetTaskQueue(), request.GetWorkerInstanceKey(), request.GetDeploymentOptions(), request.GetWorkerVersionCapabilities()); err != nil {
+		return nil, err
+	}
+
 	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
 		return nil, errIdentityTooLong
 	}
@@ -3124,6 +3136,28 @@ func (wh *WorkflowHandler) ShutdownWorker(ctx context.Context, request *workflow
 					tag.Error(err))
 			}
 		})
+	}
+
+	// A multi-session worker's queue, named after its instance key, is drained instead, so its sessions move to other
+	// workers; the drain unloads the queue once it is empty. The final heartbeat has removed the worker first.
+	// DrainSessionWorkerQueue returns once the drain has started, so a failure to start fails the shutdown like the
+	// unload below; the drain itself runs in Matching and is best effort.
+	heartbeat := request.GetWorkerHeartbeat()
+	if workerQueue := heartbeat.GetWorkerInstanceKey(); heartbeat.GetSessionOptions().GetMultiSession() != nil && workerQueue != "" {
+		waitGroup.Wait()
+		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			_, err := wh.matchingClient.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+				NamespaceId: namespaceID.String(),
+				TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+					TaskQueue: request.GetTaskQueue(), TaskQueueType: taskType,
+					PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: workerQueue},
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return &workflowservice.ShutdownWorkerResponse{}, nil
 	}
 
 	// Unload sticky task queue (required - error fails shutdown)
@@ -7996,4 +8030,67 @@ func (wh *WorkflowHandler) PollWorkflowExecutionTimeSkipping(ctx context.Context
 		return nil, err
 	}
 	return histResp.GetResponse(), nil
+}
+
+func (wh *WorkflowHandler) validateWorkerSessionOptions(
+	namespaceName string,
+	options *sessionpb.WorkerSessionOptions,
+	taskQueue *taskqueuepb.TaskQueue,
+	workerInstanceKey string,
+	deploymentOptions *deploymentpb.WorkerDeploymentOptions,
+	versionCapabilities *commonpb.WorkerVersionCapabilities,
+) error {
+	if options == nil {
+		return nil
+	}
+	sticky := taskQueue.GetKind() == enumspb.TASK_QUEUE_KIND_STICKY
+	normalQueue := taskQueue.GetName()
+	if sticky {
+		normalQueue = taskQueue.GetNormalName()
+	}
+	if workerInstanceKey == "" {
+		// Matching looks a session worker up by its instance key in its heartbeat registry.
+		return serviceerror.NewInvalidArgument("session worker instance key is required")
+	}
+	switch options.GetAdmission().(type) {
+	case *sessionpb.WorkerSessionOptions_MultiSession:
+		if !wh.config.EnableMultiSessionWorkers(namespaceName) {
+			return errMultiSessionWorkersDisabled
+		}
+		// Sent on both normal and sticky polls.
+		if deploymentOptions.GetWorkerVersioningMode() == enumspb.WORKER_VERSIONING_MODE_VERSIONED || versionCapabilities.GetUseVersioning() {
+			// TODO (Shivam): Bindings of multi-session workers do not follow versioning transitions yet (MTC-934).
+			return serviceerror.NewInvalidArgument("multi-session workers do not support worker versioning yet")
+		}
+	case *sessionpb.WorkerSessionOptions_SingleSession:
+		if !wh.config.EnableSingleSessionWorkers(namespaceName) {
+			return errSingleSessionWorkersDisabled
+		}
+		// Sent on sticky polls only.
+		if !sticky {
+			return serviceerror.NewInvalidArgument("Worker session options require a sticky task queue")
+		}
+		if options.GetSingleSession().GetStableIdentity() == "" {
+			return serviceerror.NewInvalidArgument("single-session stable identity is required")
+		}
+		// Only Worker Deployment versioning is supported. Go SDK workers using it also set the old use_versioning bit,
+		// so they are told apart by their versioning mode.
+		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
+			// TODO (Shivam): Bindings of single-session workers do not follow build-ID or deployment-series versioning
+			// (MTC-934).
+			return serviceerror.NewInvalidArgument("single-session workers do not support this worker versioning mode yet")
+		}
+	default:
+		// Without a mode, the server cannot tell which queue the worker's sticky queue is named after.
+		return serviceerror.NewInvalidArgument("session options require an admission mode")
+	}
+	workerStickyQueue := taskqueue.SessionWorkerStickyQueue(options, workerInstanceKey)
+	if workerStickyQueue == normalQueue {
+		return serviceerror.NewInvalidArgument("session worker's sticky queue must not be the normal task queue")
+	}
+	if sticky && taskQueue.GetName() != workerStickyQueue {
+		return serviceerror.NewInvalidArgument(
+			"session worker's sticky queue must be named after its instance key (multi-session) or stable identity (single-session)")
+	}
+	return nil
 }

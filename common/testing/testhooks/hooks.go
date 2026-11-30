@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/rpc/httpfaults"
 	historytasks "go.temporal.io/server/service/history/tasks"
+	matchinghooks "go.temporal.io/server/service/matching/hooks"
 	testxhooks "go.temporal.io/testx/testhooks"
 	"go.uber.org/fx"
 )
@@ -33,6 +34,7 @@ type HistoryPassiveReplicationTestHook interface {
 // Test hook keys with their return type and scope.
 // Try to avoid global scope as it requires a dedicated test cluster.
 var (
+	MatchingTaskHookFactory                     = testxhooks.NewKey[matchinghooks.TaskHookFactory, namespace.ID]()
 	MatchingDisableSyncMatch                    = testxhooks.NewKey[bool, namespace.ID]()
 	MatchingLBForceReadPartition                = testxhooks.NewKey[int, namespace.ID]()
 	MatchingLBForceWritePartition               = testxhooks.NewKey[int, namespace.ID]()
