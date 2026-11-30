@@ -1,6 +1,7 @@
 package priorities
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -95,6 +96,7 @@ func TestValidate(t *testing.T) {
 		{p: &commonpb.Priority{FairnessWeight: 0.1}},
 		{p: &commonpb.Priority{FairnessWeight: 1e10}},
 		{p: &commonpb.Priority{FairnessWeight: -3}, err: true},
+		{p: &commonpb.Priority{FairnessWeight: float32(math.NaN())}, err: true},
 	}
 
 	for _, tc := range testcases {
@@ -106,5 +108,21 @@ func TestValidate(t *testing.T) {
 				assert.NoError(t, err)
 			}
 		})
+	}
+}
+
+func TestValidateFairnessWeight(t *testing.T) {
+	for _, w := range []float32{0.001, 1, 1e10} {
+		require.NoError(t, ValidateFairnessWeight(w), "weight %v", w)
+		require.NoError(t, ValidatePriorityFairnessWeight(w), "weight %v", w)
+	}
+
+	// 0 means "use the default weight" on a Priority, but an override has to set one.
+	require.ErrorIs(t, ValidateFairnessWeight(0), ErrInvalidFairnessWeight)
+	require.NoError(t, ValidatePriorityFairnessWeight(0))
+
+	for _, w := range []float32{-1, float32(math.NaN())} {
+		require.ErrorIs(t, ValidateFairnessWeight(w), ErrInvalidFairnessWeight, "weight %v", w)
+		require.ErrorIs(t, ValidatePriorityFairnessWeight(w), ErrInvalidFairnessWeight, "weight %v", w)
 	}
 }
