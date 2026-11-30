@@ -147,6 +147,7 @@ func (r *WorkflowStateReplicatorImpl) SyncWorkflowState(
 		workflowStatus:     executionState.GetStatus(),
 		sourceClusterName:  request.GetRemoteCluster(),
 	})
+	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskSyncWorkflowState)
 
 	// SyncWorkflowState is not used by new state-based replication stack,
 	// but CHASM only uses state-based replication, so we can continue to use
@@ -315,6 +316,7 @@ func (r *WorkflowStateReplicatorImpl) ReplicateVersionedTransition(
 		workflowStatus:     executionState.GetStatus(),
 		sourceClusterName:  sourceClusterName,
 	})
+	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskSyncVersionedTransition)
 
 	namespaceID := namespace.ID(executionInfo.GetNamespaceId())
 	wid := executionInfo.GetWorkflowId()
@@ -1526,6 +1528,13 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 		localLastItem, err = versionhistory.GetLastVersionHistoryItem(versionHistoryToAppend)
 		if err != nil {
 			return newBranchToken, err
+		}
+		if index != originalIndex {
+			// Pending children are still those of the branch being moved off.
+			addBranchSwitchedEvent(
+				ctx, r.shardContext, localMutableState, localVersionHistories.Histories[originalIndex], originalIndex,
+				versionHistoryToAppend, index, isNewBranch, localMutableState, sourceVersionHistory,
+			)
 		}
 		// LastFirstEventTxnId still points at the branch we moved off. Chain onto this branch instead.
 		if isNewBranch || index != originalIndex {

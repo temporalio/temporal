@@ -130,6 +130,28 @@ const (
 	ParentChildOutcomeReplaced          = "replaced"
 )
 
+// Conflict-resolution diagnostics reuse the ReplicationLifecycle event and store this vocabulary in
+// details, like parent-child diagnostics. Each event is emitted once the change is committed.
+const (
+	ConflictResolutionEventType = "conflict_resolution"
+
+	// ConflictResolutionPhaseBranchCreated: incoming events diverged from the local history and
+	// were stored on a new, not yet current, history branch.
+	ConflictResolutionPhaseBranchCreated = "branch_created"
+	// ConflictResolutionPhaseBranchSwitched: the run's current history branch changed, so local
+	// events after the fork point are no longer part of its history.
+	ConflictResolutionPhaseBranchSwitched = "branch_switched"
+	// ConflictResolutionPhaseRunSuperseded: another run of the same workflow ID won, and this run
+	// was terminated or turned into a zombie.
+	ConflictResolutionPhaseRunSuperseded = "run_superseded"
+
+	ConflictResolutionOutcomeTerminated = "terminated"
+	ConflictResolutionOutcomeZombie     = "zombie"
+	// ConflictResolutionOutcomeTerminatedBySource: the cluster that wrote the run had already
+	// terminated it for the same conflict before it arrived here.
+	ConflictResolutionOutcomeTerminatedBySource = "terminated_by_source"
+)
+
 // EmitReplicationError normalizes the common error envelope and emits it into the existing
 // replication_lifecycle event, not a separate event table.
 func EmitReplicationError(
