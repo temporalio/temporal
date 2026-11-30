@@ -834,8 +834,9 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 			if err := e.checkBoundWorker(ctx, pm); err != nil {
 				return "", false, err
 			}
+		default:
+			// An exclusive binding's tasks wait for their worker, so it is never checked.
 		}
-		// An exclusive binding's tasks wait for their worker, so it is never checked.
 	}
 
 	// This needs to move to history see - https://go.temporal.io/server/issues/181
@@ -902,8 +903,9 @@ func (e *matchingEngineImpl) AddActivityTask(
 			if err := e.checkBoundWorker(ctx, pm); err != nil {
 				return "", false, err
 			}
+		default:
+			// An exclusive binding's tasks wait for their worker, so it is never checked.
 		}
-		// An exclusive binding's tasks wait for their worker, so it is never checked.
 	}
 
 	var expirationTime *timestamppb.Timestamp

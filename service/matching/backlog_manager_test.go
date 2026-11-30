@@ -1455,10 +1455,10 @@ func TestTaskQueueSingleSessionMetadata(t *testing.T) {
 
 /*
 TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
-1. Load an unassigned sticky workflow queue and persist its assignment.
-2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
-   changes nothing.
-3. Reload the queue and verify its assignment is still present.
+ 1. Load an unassigned sticky workflow queue and persist its assignment.
+ 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
+    changes nothing.
+ 3. Reload the queue and verify its assignment is still present.
 */
 func TestSingleSessionAssignmentPersists(t *testing.T) {
 	t.Parallel()

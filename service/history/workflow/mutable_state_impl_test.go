@@ -3685,7 +3685,7 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 			dbState.BufferedEvents = nil
 			ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, tests.LocalNamespaceEntry, dbState, 123)
 			s.Require().NoError(err)
-			ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
+			s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
 			completedEvent, err := ms.AddWorkflowTaskCompletedEvent(
 				ms.GetStartedWorkflowTask(), &workflowservice.RespondWorkflowTaskCompletedRequest{}, workflowTaskCompletionLimits)
 			s.Require().NoError(err)
@@ -11213,7 +11213,7 @@ func TestSetStickyTaskQueue(t *testing.T) {
 	t.Run("multi-session binding", func(t *testing.T) {
 		t.Parallel()
 		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-		ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{})
+		require.NoError(t, ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{}))
 		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
 		require.NoError(t, ms.SetStickyTaskQueue("X", durationpb.New(time.Second)))
 		require.Equal(t, "X", ms.SessionWorkerQueue())
@@ -11270,7 +11270,7 @@ func TestClearStickyTaskQueue(t *testing.T) {
 			require.Nil(t, unbound.executionInfo.GetStickyScheduleToStartTimeout())
 
 			multi := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
-			multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
+			require.NoError(t, multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
 			require.Equal(t, !keepsMultiSession, multi.ClearStickyTaskQueue(reason))
 			if keepsMultiSession {
 				require.Equal(t, "X", multi.SessionWorkerQueue())
@@ -11629,7 +11629,7 @@ func (s *mutableStateSuite) TestNonExclusiveBindingSurvivesWorkflowTaskFailures(
 			},
 		})
 	s.Require().NoError(err)
-	ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{})
+	s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
 	requireSessionOnX := func() {
 		s.Equal("X", ms.SessionWorkerQueue())
 		s.Nil(ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
