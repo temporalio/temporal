@@ -402,6 +402,110 @@ func TestPartitionScaling_Disable_ToMorePartitions(t *testing.T) {
 	s.Len(pollsByPartition, 4)
 }
 
+// TestPartitionScaling_FairnessSwitch checks that partition scale state survives switching
+// between fairness and non-fairness modes. The two modes keep separate task queue metadata
+// records, and scale state is stored in metadata, so the root must merge the state from the
+// other mode's record when it switches. Otherwise it would forget about partitions that still
+// have backlog.
+func TestPartitionScaling_FairnessSwitch(t *testing.T) {
+	// default dynamic config to 1 to ensure we turn on managed scaling immediately
+	s := testcore.NewEnv(t, append(
+		scalerEnvOptions(1, scalerShrinkFast),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnableFairness, false),
+	)...)
+
+	// scaleUpThenSwitch builds a backlog on partitions [0, high) in the current mode, lowers
+	// the target to 2, and then switches fairness mode. After the switch, the read count must
+	// still cover all partitions with backlog.
+	scaleUpThenSwitch := func(high int, fairnessAfter bool) {
+		t.Logf("set to %d partitions using scaler", high)
+		s.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Fixed:   int32(high),
+		})
+
+		t.Log("start sending 10 tasks/s")
+		stopTasks := scalerBackgroundTasks(s, s.Tv(), 10)
+		defer stopTasks()
+
+		allParts := make([]int, high)
+		for i := range allParts {
+			allParts[i] = i
+		}
+		t.Logf("wait until partitions 0-%d have 3 tasks backlog", high-1)
+		await.RequireTrue(t, scalerBacklogAtLeast(s, s.Tv(), 3, allParts...), 30*time.Second, time.Second)
+
+		t.Log("stop sending tasks")
+		stopTasks()
+
+		t.Log("set to 2 partitions using scaler (others keep backlog since there are no pollers)")
+		s.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Fixed:   2,
+		})
+		await.Require(t.Context(), t, func(c *await.T) {
+			info := scalerGetScaleInfo(c, s, s.Tv())
+			require.Equal(c, int32(high), info.GetRead())
+			require.Equal(c, int32(2), info.GetWrite())
+		}, 15*time.Second, 200*time.Millisecond)
+
+		t.Log("switch fairness to", fairnessAfter)
+		s.OverrideDynamicConfig(dynamicconfig.MatchingEnableFairness, fairnessAfter)
+
+		t.Log("wait until root reloads in the new mode, draining the old one, and has applied target 2")
+		await.Require(t.Context(), t, func(c *await.T) {
+			res := scalerDescribeRoot(c, s, s.Tv())
+			var hasDraining bool
+			for _, v := range res.GetVersionsInfoInternal() {
+				for _, st := range v.GetPhysicalTaskQueueInfo().GetInternalTaskQueueStatus() {
+					hasDraining = hasDraining || st.GetDraining()
+				}
+			}
+			require.True(c, hasDraining)
+			require.Equal(c, int32(2), res.GetScaleInfo().GetWrite())
+		}, 15*time.Second, 200*time.Millisecond)
+
+		t.Log("read count should still cover all partitions with backlog")
+		info := scalerGetScaleInfo(t, s, s.Tv())
+		require.Equal(t, int32(high), info.GetRead())
+
+		t.Log("start background polls")
+		stopPolls := scalerBackgroundPolls(s, s.Tv(), s.TaskPoller(), 3)
+		defer stopPolls()
+
+		t.Log("wait until all are drained")
+		await.RequireTrue(t, scalerBacklogEmpty(s, s.Tv(), allParts...), 30*time.Second, time.Second)
+
+		t.Log("wait until read count drops to 2")
+		await.Require(t.Context(), t, func(c *await.T) {
+			require.Equal(c, int32(2), scalerGetScaleInfo(c, s, s.Tv()).GetRead())
+		}, 15*time.Second, 200*time.Millisecond)
+	}
+
+	// pri -> fair: fair metadata doesn't exist yet
+	scaleUpThenSwitch(6, true)
+	// fair -> pri: pri metadata exists but has stale scale state (6 partitions)
+	scaleUpThenSwitch(8, false)
+}
+
+func scalerDescribeRoot(t require.TestingT, s testcore.Env, tv *testvars.TestVars) *adminservice.DescribeTaskQueuePartitionResponse {
+	res, err := s.AdminClient().DescribeTaskQueuePartition(testcore.NewContext(), &adminservice.DescribeTaskQueuePartitionRequest{
+		Namespace: s.Namespace().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     tv.TaskQueue().Name,
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+		},
+		BuildIds: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+	})
+	require.NoError(t, err)
+	return res
+}
+
+func scalerGetScaleInfo(t require.TestingT, s testcore.Env, tv *testvars.TestVars) *taskqueuespb.PartitionScaleInfo {
+	return scalerDescribeRoot(t, s, tv).GetScaleInfo()
+}
+
 func scalerBackgroundTasks(s testcore.Env, tv *testvars.TestVars, rate float32) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 

@@ -226,6 +226,18 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) MarkAlive() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkAlive", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).MarkAlive))
 }
 
+// MergeScaleStateAndStartScaleManager mocks base method.
+func (m *MockphysicalTaskQueueManager) MergeScaleStateAndStartScaleManager(arg0 *persistence.PartitionScaleState) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MergeScaleStateAndStartScaleManager", arg0)
+}
+
+// MergeScaleStateAndStartScaleManager indicates an expected call of MergeScaleStateAndStartScaleManager.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) MergeScaleStateAndStartScaleManager(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MergeScaleStateAndStartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).MergeScaleStateAndStartScaleManager), arg0)
+}
+
 // NonNegligibleBacklogPriority mocks base method.
 func (m *MockphysicalTaskQueueManager) NonNegligibleBacklogPriority() priorityKey {
 	m.ctrl.T.Helper()

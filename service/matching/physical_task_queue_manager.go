@@ -299,9 +299,43 @@ func (c *physicalTaskQueueManagerImpl) WaitUntilInitialized(ctx context.Context)
 	return err
 }
 
-// StartScaleManager is called by backlog manager after it's loaded metadata from the default queue. (New matcher only.)
+// StartScaleManager is called by the active backlog manager of the root partition's default
+// queue after it's loaded metadata, if there's no draining backlog manager.
 func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState) {
 	c.partitionMgr.StartScaleManager(scaleState)
+}
+
+// MergeScaleStateAndStartScaleManager is called by the draining backlog manager of the root
+// partition's default queue after it's loaded metadata from the other table.
+//
+// Scale state is stored in task queue metadata, and the fairness and non-fairness tables have
+// separate metadata, so when we switch, the active one may have missing or stale scale state.
+// The active backlog manager defers starting the scale manager when it has a draining backlog
+// manager, so we can merge in the other table's scale state here first.
+//
+// This is sufficient to never lose track of partitions with backlog, without having to read
+// both metadata records on every load:
+//   - The draining backlog manager always writes OtherHasTasks=true to its own (the other)
+//     record. So the first time the root loads after a switch, the active record will have
+//     OtherHasTasks=true, and we'll get here.
+//   - The scale manager doesn't start, so scale state in the active record doesn't change,
+//     until after the draining backlog manager has taken ownership of the other record.
+//   - The merged state is in the active db in memory before the drain can finish, so the
+//     write that sets OtherHasTasks=false on the active record also persists the merged state.
+//
+// So whenever the active record has OtherHasTasks=false, its scale state supersedes the other.
+func (c *physicalTaskQueueManagerImpl) MergeScaleStateAndStartScaleManager(otherState *persistencespb.PartitionScaleState) {
+	db := c.backlogMgr.getDB()
+	merged, changed := mergeScaleStates(db.getScaleState(), otherState, time.Now())
+	if changed {
+		c.logger.Info("merged partition scale state from draining queue",
+			tag.Int32("read", scaleStateToReadCount(merged)),
+			tag.Int32("target", merged.GetTarget()))
+		// Update in memory only (ctx is unused). This will be persisted on the next metadata
+		// write, which will be no later than the write that clears OtherHasTasks.
+		_ = db.UpdateScaleState(c.tqCtx, merged, false)
+	}
+	c.partitionMgr.StartScaleManager(merged)
 }
 
 func (c *physicalTaskQueueManagerImpl) UpdateScaleState(scaleState *persistencespb.PartitionScaleState, syncToDB bool) error {
