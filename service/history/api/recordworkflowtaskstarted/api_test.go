@@ -14,6 +14,8 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/service/history/api"
@@ -63,7 +65,76 @@ func TestRecordWorkflowTaskStarted_Errors(t *testing.T) {
 	})
 }
 
+// After an MCN handover, a cell that is no longer active for a workflow may still hold matching tasks
+// for it. Those tasks must be validated against this cell's copy of the workflow before the active
+// check, so that obsolete tasks are dropped by matching instead of being redispatched forever.
+func TestRecordWorkflowTaskStarted_NotActiveCluster(t *testing.T) {
+	t.Run("Task already started elsewhere is reported as started", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, func(mutableState *historyi.MockMutableState) {
+			mutableState.EXPECT().GetWorkflowTaskByID(gomock.Any()).Return(&historyi.WorkflowTaskInfo{
+				ScheduledEventID: 42,
+				StartedEventID:   43,
+				RequestID:        "other-request",
+			}).Times(1)
+		})()
+
+		require.Nil(t, resp)
+		var alreadyStartedErr *serviceerrors.TaskAlreadyStarted
+		require.ErrorAs(t, err, &alreadyStartedErr)
+	})
+
+	t.Run("Stamp mismatch is reported as obsolete", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, func(mutableState *historyi.MockMutableState) {
+			executionInfo := &persistencespb.WorkflowExecutionInfo{WorkflowTaskStamp: 1}
+			mutableState.EXPECT().GetExecutionInfo().Return(executionInfo).Times(1)
+		})()
+
+		require.Nil(t, resp)
+		var obsoleteErr *serviceerrors.ObsoleteMatchingTask
+		require.ErrorAs(t, err, &obsoleteErr)
+	})
+
+	t.Run("Workflow completed is reported as completed", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, func(mutableState *historyi.MockMutableState) {
+			mutableState.EXPECT().IsWorkflowExecutionRunning().Return(false).Times(1)
+		})()
+
+		require.Nil(t, resp)
+		require.Equal(t, consts.ErrWorkflowCompleted, err)
+	})
+
+	t.Run("Valid task is rejected as namespace not active", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, func(*historyi.MockMutableState) {})()
+
+		require.Nil(t, resp)
+		var notActiveErr *serviceerror.NamespaceNotActive
+		require.ErrorAs(t, err, &notActiveErr)
+	})
+
+	t.Run("Retry of a start recorded by the same request is rejected as namespace not active", func(t *testing.T) {
+		resp, err := invokeInCluster(t, cluster.TestAlternativeClusterName, func(mutableState *historyi.MockMutableState) {
+			mutableState.EXPECT().GetWorkflowTaskByID(gomock.Any()).Return(&historyi.WorkflowTaskInfo{
+				ScheduledEventID: 42,
+				StartedEventID:   43,
+				RequestID:        "test-request",
+			}).Times(1)
+		})()
+
+		require.Nil(t, resp)
+		var notActiveErr *serviceerror.NamespaceNotActive
+		require.ErrorAs(t, err, &notActiveErr)
+	})
+}
+
 func invoke(t *testing.T, modifyMutableState mutableStateModifier) func() (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
+	return invokeInCluster(t, cluster.TestCurrentClusterName, modifyMutableState)
+}
+
+func invokeInCluster(
+	t *testing.T,
+	currentClusterName string,
+	modifyMutableState mutableStateModifier,
+) func() (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
 	ctx := context.Background()
 	ctrl := gomock.NewController(t)
 	t.Cleanup(ctrl.Finish)
@@ -93,10 +164,11 @@ func invoke(t *testing.T, modifyMutableState mutableStateModifier) func() (*hist
 	mockNamespaceRegistry := namespace.NewMockRegistry(ctrl)
 	mockNamespaceRegistry.EXPECT().GetNamespaceByID(testNamespaceID).Return(tests.GlobalNamespaceEntry, nil).AnyTimes()
 	mockClusterMetadata := cluster.NewMockMetadata(ctrl)
-	mockClusterMetadata.EXPECT().GetCurrentClusterName().Return("active").AnyTimes()
+	mockClusterMetadata.EXPECT().GetCurrentClusterName().Return(currentClusterName).AnyTimes()
 	shardContext := historyi.NewMockShardContext(ctrl)
 	shardContext.EXPECT().GetNamespaceRegistry().Return(mockNamespaceRegistry).AnyTimes()
 	shardContext.EXPECT().GetClusterMetadata().Return(mockClusterMetadata).AnyTimes()
+	shardContext.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
 
 	mutableState := historyi.NewMockMutableState(ctrl)
 	modifyMutableState(mutableState) // must come before setting defaults
@@ -107,7 +179,11 @@ func invoke(t *testing.T, modifyMutableState mutableStateModifier) func() (*hist
 	mutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
 	mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
 
+	mutableState.EXPECT().GetNextEventID().Return(scheduledEventID + 1).AnyTimes()
+	mutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey(testNamespaceID.String(), workflowID, runID)).AnyTimes()
+
 	mockWorkflowContext := historyi.NewMockWorkflowContext(ctrl)
+	mockWorkflowContext.EXPECT().UpdateRegistry(gomock.Any()).Return(nil).AnyTimes()
 	workflowLease := api.NewWorkflowLease(mockWorkflowContext, func(_ error) {}, mutableState)
 
 	consistencyChecker := api.NewMockWorkflowConsistencyChecker(ctrl)

@@ -41,18 +41,14 @@ func Invoke(
 	persistenceVisibilityMgr manager.VisibilityManager,
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 ) (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
-	namespaceEntry, err := api.GetActiveNamespace(shardContext, namespace.ID(req.GetNamespaceId()), req.WorkflowExecution.WorkflowId)
-	if err != nil {
-		return nil, err
-	}
-
+	var namespaceEntry *namespace.Namespace
 	scheduledEventID := req.GetScheduledEventId()
 	requestID := req.GetRequestId()
 
 	var workflowKey definition.WorkflowKey
 	var resp *historyservice.RecordWorkflowTaskStartedResponseWithRawHistory
 
-	err = api.GetAndUpdateWorkflowWithNew(
+	err := api.GetAndUpdateWorkflowWithNew(
 		ctx,
 		req.Clock,
 		definition.NewWorkflowKey(
@@ -95,20 +91,30 @@ func Invoke(
 			updateAction := &api.UpdateWorkflowAction{}
 			updateRegistry := workflowLease.GetContext().UpdateRegistry(ctx)
 
-			if workflowTask.StartedEventID != common.EmptyEventID {
-				// If workflow task is started as part of the current request scope then return a positive response
-				if workflowTask.RequestID == requestID {
-					resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, mutableState, updateRegistry, workflowTask, req.PollRequest.GetIdentity(), false)
-					if err != nil {
-						return nil, err
-					}
-					updateAction.Noop = true
-					return updateAction, nil
-				}
-
+			if workflowTask.StartedEventID != common.EmptyEventID && workflowTask.RequestID != requestID {
 				// Looks like WorkflowTask already started as a result of another call.
 				// It is OK to drop the task at this point.
 				return nil, serviceerrors.NewTaskAlreadyStarted("Workflow")
+			}
+
+			// The active check runs only after the task is proven still valid on this cell's copy of the
+			// workflow. A task that is obsolete here (e.g. it was started on another cell and replicated back
+			// after an MCN handover) is dropped by matching instead of being redispatched while this cell is
+			// not active for the workflow.
+			var err error
+			namespaceEntry, err = api.GetActiveNamespace(shardContext, namespace.ID(req.GetNamespaceId()), req.WorkflowExecution.WorkflowId)
+			if err != nil {
+				return nil, err
+			}
+
+			if workflowTask.StartedEventID != common.EmptyEventID {
+				// The workflow task was started as part of the current request scope, so return a positive response.
+				resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, mutableState, updateRegistry, workflowTask, req.PollRequest.GetIdentity(), false)
+				if err != nil {
+					return nil, err
+				}
+				updateAction.Noop = true
+				return updateAction, nil
 			}
 
 			// Assuming a workflow is running on a sticky task queue by a workerA.

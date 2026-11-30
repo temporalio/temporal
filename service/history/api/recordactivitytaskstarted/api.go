@@ -109,12 +109,6 @@ func recordActivityTaskStarted(
 	matchingClient matchingservice.MatchingServiceClient,
 	routingInfoCache worker_versioning.RoutingInfoCache,
 ) (*historyservice.RecordActivityTaskStartedResponse, rejectCode, error) {
-	namespaceEntry, err := api.GetActiveNamespace(shardContext, namespace.ID(request.GetNamespaceId()), request.WorkflowExecution.WorkflowId)
-	if err != nil {
-		return nil, rejectCodeUndefined, err
-	}
-	namespaceName := namespaceEntry.Name().String()
-
 	scheduledEventID := request.GetScheduledEventId()
 	requestID := request.GetRequestId()
 	ai, isRunning := mutableState.GetActivityInfo(scheduledEventID)
@@ -148,39 +142,49 @@ func recordActivityTaskStarted(
 	}
 
 	if ai.StartedEventId != common.EmptyEventID {
-		// If activity is started as part of the current request scope then return a positive response
-		if ai.RequestId == requestID {
-			response.StartedTime = ai.StartedTime
-			response.Attempt = ai.Attempt
-			if ai.StartedClock != nil {
-				response.Clock = ai.StartedClock
-			} else {
-				// Activity started before the StartedClock field was added.
-				// Create a fresh clock for the shard staleness check.
-				response.Clock, err = shardContext.NewVectorClock()
-				if err != nil {
-					return nil, rejectCodeUndefined, err
-				}
-			}
-			return response, rejectCodeAccepted, nil
+		if ai.RequestId != requestID {
+			// Looks like ActivityTask already started as a result of another call.
+			// It is OK to drop the task at this point.
+			return nil, rejectCodeUndefined, serviceerrors.NewTaskAlreadyStarted("Activity")
 		}
+	} else if ai.Stamp != request.Stamp {
+		// This happens when the activity task was rescheduled.
+		errorMessage := fmt.Sprintf(
+			"Activity task rejected; stamp has changed. Id: %s,: type: %s, current stamp: %d",
+			ai.ActivityId, ai.ActivityType.Name, ai.Stamp)
+		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask(errorMessage)
+	}
 
-		// Looks like ActivityTask already started as a result of another call.
-		// It is OK to drop the task at this point.
-		return nil, rejectCodeUndefined, serviceerrors.NewTaskAlreadyStarted("Activity")
+	// The active check runs only after the task is proven still valid on this cell's copy of the
+	// workflow. A task that is obsolete here (e.g. it was started on another cell and replicated back
+	// after an MCN handover) is dropped by matching instead of being redispatched while this cell is
+	// not active for the workflow.
+	namespaceEntry, err := api.GetActiveNamespace(shardContext, namespace.ID(request.GetNamespaceId()), request.WorkflowExecution.WorkflowId)
+	if err != nil {
+		return nil, rejectCodeUndefined, err
+	}
+	namespaceName := namespaceEntry.Name().String()
+
+	if ai.StartedEventId != common.EmptyEventID {
+		// The activity was started as part of the current request scope, so return a positive response.
+		response.StartedTime = ai.StartedTime
+		response.Attempt = ai.Attempt
+		if ai.StartedClock != nil {
+			response.Clock = ai.StartedClock
+		} else {
+			// Activity started before the StartedClock field was added.
+			// Create a fresh clock for the shard staleness check.
+			response.Clock, err = shardContext.NewVectorClock()
+			if err != nil {
+				return nil, rejectCodeUndefined, err
+			}
+		}
+		return response, rejectCodeAccepted, nil
 	}
 
 	code, err := processActivityWorkflowRules(shardContext, request, mutableState, ai)
 	if err != nil || code == rejectCodePaused {
 		return nil, code, err
-	}
-
-	if ai.Stamp != request.Stamp {
-		// This happens when the workflow task was rescheduled.
-		errorMessage := fmt.Sprintf(
-			"Activity task rejected; stamp has changed. Id: %s,: type: %s, current stamp: %d",
-			ai.ActivityId, ai.ActivityType.Name, ai.Stamp)
-		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask(errorMessage)
 	}
 
 	wfBehavior := mutableState.GetEffectiveVersioningBehavior()
