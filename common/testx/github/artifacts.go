@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
 )
 
 const artifactDownloadTimeout = 60 * time.Second
@@ -223,35 +225,14 @@ const (
 // FetchArtifactFiles downloads an artifact and extracts the files selected by include into
 // outputDir. Transient failures are retried with exponential backoff.
 func FetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
-	return retry(ctx, artifactFetchAttempts, artifactFetchBackoff, func() ([]string, error) {
+	policy := backoff.NewExponentialBackOff()
+	policy.InitialInterval = artifactFetchBackoff
+	policy.Multiplier = 2
+	return backoff.Retry(ctx, func() ([]string, error) {
 		zipPath, err := DownloadArtifact(ctx, repo, artifactID, outputDir)
 		if err != nil {
 			return nil, err
 		}
 		return ExtractArtifactFiles(zipPath, outputDir, include)
-	})
-}
-
-// retry calls fn up to attempts times, waiting backoff, then twice that, and so on between calls.
-func retry[T any](ctx context.Context, attempts int, backoff time.Duration, fn func() (T, error)) (T, error) {
-	var zero T
-	var err error
-	for attempt := range attempts {
-		var result T
-		result, err = fn()
-		if err == nil {
-			return result, nil
-		}
-		if attempt == attempts-1 {
-			break
-		}
-		timer := time.NewTimer(backoff << attempt)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return zero, ctx.Err()
-		case <-timer.C:
-		}
-	}
-	return zero, fmt.Errorf("failed after %d attempts: %w", attempts, err)
+	}, backoff.WithBackOff(policy), backoff.WithMaxTries(artifactFetchAttempts))
 }
