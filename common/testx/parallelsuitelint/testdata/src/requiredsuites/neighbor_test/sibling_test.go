@@ -1,3 +1,4 @@
+// Package sibling checks that an opt-out for requiredsuites/neighbor does not cover requiredsuites/neighbor_test.
 package sibling
 
 import "testing"

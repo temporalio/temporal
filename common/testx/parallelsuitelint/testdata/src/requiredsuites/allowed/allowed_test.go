@@ -1,3 +1,4 @@
+// Package allowed exercises a package that is opted out of the required-suites check.
 package allowed
 
 import (

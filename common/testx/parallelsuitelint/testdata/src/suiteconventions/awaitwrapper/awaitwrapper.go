@@ -1,3 +1,4 @@
+// Package awaitwrapper exercises await-call detection through packages that alias await.T.
 package awaitwrapper
 
 import (

@@ -1,3 +1,4 @@
+// Package adapter provides suite runners that forward to parallelsuite, and one that does not.
 package adapter
 
 import (

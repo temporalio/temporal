@@ -1,3 +1,4 @@
+// Package child exercises a package covered only by a recursive opt-out of its parent.
 package child
 
 import (

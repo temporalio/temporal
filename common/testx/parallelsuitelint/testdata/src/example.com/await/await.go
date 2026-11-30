@@ -1,3 +1,4 @@
+// Package await forwards to await and aliases its T, as a wrapper package would.
 package await
 
 import (

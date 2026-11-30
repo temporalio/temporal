@@ -1,3 +1,4 @@
+// Package suite stands in for testify/suite so fixtures can use legacy suites.
 package suite
 
 import "testing"

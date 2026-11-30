@@ -1,3 +1,4 @@
+// Package required exercises ordinary and testify tests that the required-suites check reports.
 package required
 
 import (

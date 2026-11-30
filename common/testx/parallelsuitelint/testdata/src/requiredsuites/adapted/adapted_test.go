@@ -1,3 +1,4 @@
+// Package adapted exercises suites that run through a forwarding adapter instead of parallelsuite.Run.
 package adapted
 
 import (

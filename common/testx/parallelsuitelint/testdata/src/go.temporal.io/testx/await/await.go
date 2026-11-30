@@ -1,3 +1,4 @@
+// Package await stands in for the await package so fixtures can call it.
 package await
 
 import (

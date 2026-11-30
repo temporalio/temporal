@@ -1,3 +1,4 @@
+// Package otherawait looks like await but defines its own T, so its calls are not await calls.
 package otherawait
 
 import (

@@ -1,3 +1,4 @@
+// Package suiteconventions exercises the checks on suite naming, assertions, and await calls.
 package suiteconventions
 
 import (
