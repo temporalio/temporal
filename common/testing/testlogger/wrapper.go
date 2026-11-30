@@ -1,38 +1,15 @@
 package testlogger
 
 import (
-	"os"
-
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/testx/testlogger"
-	"go.uber.org/zap/zapcore"
 )
 
 // TestLogger is a log.Logger implementation that logs to the test's logger
 // _but_ will fail the test if log levels _above_ Warn are present
 type TestLogger struct {
 	*testlogger.Engine[tag.Tag]
-}
-
-type LoggerOption func(*TestLogger)
-
-// WithLogTags adds tags to the logs emitted by the underlying logger
-func WithLogTags(tags ...tag.Tag) LoggerOption {
-	return func(t *TestLogger) {
-		testlogger.WithLogTags(tags...)(t.Engine)
-	}
-}
-
-// SetLogLevel overrides the temporal test log level during this test.
-func SetLogLevel(tt CleanupCapableT, level zapcore.Level) LoggerOption {
-	return func(*TestLogger) {
-		oldLevel := os.Getenv(log.TestLogLevelEnvVar)
-		_ = os.Setenv(log.TestLogLevelEnvVar, level.String())
-		tt.Cleanup(func() {
-			_ = os.Setenv(log.TestLogLevelEnvVar, oldLevel)
-		})
-	}
 }
 
 // NewTestLogger creates a new TestLogger that logs to the provided testing.T.
