@@ -228,6 +228,7 @@ func (j *junitReport) collectTestCaseFailures() []string {
 	return leafFailures
 }
 
+//revive:disable-next-line:cognitive-complexity
 func mergeReports(reports []*junitReport) (*junitReport, error) {
 	if len(reports) == 0 {
 		return nil, errors.New("no reports to merge")

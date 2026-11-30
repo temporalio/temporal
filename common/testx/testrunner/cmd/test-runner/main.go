@@ -1,7 +1,7 @@
 package main
 
 import (
-	"go.temporal.io/server/tools/testrunner"
+	"go.temporal.io/testx/testrunner"
 )
 
 func main() {
