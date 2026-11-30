@@ -3,12 +3,19 @@ package parallelsuitelint_test
 import (
 	"testing"
 
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/parallelsuitelint"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
 
-func TestSuiteConventions(t *testing.T) {
-	t.Parallel()
+type conventionsSuite struct {
+	parallelsuite.Suite[*conventionsSuite]
+}
 
-	analysistest.Run(t, analysistest.TestData(), parallelsuitelint.Analyzer, "conventions", "awaitwrapper")
+func TestSuiteConventions(t *testing.T) {
+	parallelsuite.Run(t, &conventionsSuite{})
+}
+
+func (s *conventionsSuite) TestFixtures() {
+	analysistest.Run(s.T(), analysistest.TestData(), parallelsuitelint.Analyzer, "conventions", "awaitwrapper")
 }

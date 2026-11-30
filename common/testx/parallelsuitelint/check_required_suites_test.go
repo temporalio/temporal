@@ -3,13 +3,19 @@ package parallelsuitelint
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 	"golang.org/x/tools/go/analysis/analysistest"
 )
 
-func TestRequiredSuites(t *testing.T) {
-	t.Parallel()
+type requiredSuitesSuite struct {
+	parallelsuite.Suite[*requiredSuitesSuite]
+}
 
+func TestRequiredSuites(t *testing.T) {
+	parallelsuite.Run(t, &requiredSuitesSuite{})
+}
+
+func (s *requiredSuitesSuite) TestPolicies() {
 	for _, tc := range []struct {
 		name     string
 		allow    string
@@ -39,12 +45,10 @@ func TestRequiredSuites(t *testing.T) {
 			packages: []string{"policy/adapted"},
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
+		s.Run(tc.name, func(s *requiredSuitesSuite) {
 			analyzer := New()
-			require.NoError(t, analyzer.Flags.Set("allow-non-parallelsuite-tests", tc.allow))
-			analysistest.Run(t, analysistest.TestData(), analyzer, tc.packages...)
+			s.NoError(analyzer.Flags.Set("allow-non-parallelsuite-tests", tc.allow))
+			analysistest.Run(s.T(), analysistest.TestData(), analyzer, tc.packages...)
 		})
 	}
 }
