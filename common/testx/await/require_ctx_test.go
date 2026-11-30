@@ -561,3 +561,23 @@ func (r *recordingTB) logs() string {
 	defer r.mu.Unlock()
 	return strings.Join(r.logMessages, "\n")
 }
+
+func TestRequire_RejectsInvalidEnv(t *testing.T) { //nolint:parallelsuitelint // t.Setenv forbids parallel tests
+	for _, name := range []string{"AWAIT_ATTEMPT_TIMEOUT", "AWAIT_SOFT_DEADLOCK_TIMEOUT", "AWAIT_HARD_DEADLOCK_TIMEOUT"} {
+		for _, value := range []string{"nope", "50", "0s", "-1s"} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				t.Setenv(name, value)
+
+				called := false
+				tb := newRecordingTB()
+				tb.run(func() {
+					await.RequireTruef(tb, func() bool { called = true; return true }, time.Second, time.Millisecond, "waiting")
+				})
+
+				require.True(t, tb.Failed())
+				require.Contains(t, tb.fatals(), "invalid "+name)
+				require.False(t, called)
+			})
+		}
+	}
+}
