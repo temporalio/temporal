@@ -87,7 +87,7 @@ func buildCLI() *cli.App {
 				for _, fileName := range c.Args().Slice() {
 					contents, err := os.ReadFile(fileName)
 					if err != nil {
-						return err
+						return cli.Exit(err, 1)
 					}
 					result := dynamicconfig.LoadYamlFile(contents)
 					total += len(result.Errors)
@@ -100,7 +100,9 @@ func buildCLI() *cli.App {
 					_ = t.Execute(os.Stdout, result)
 				}
 				if total > 0 {
-					return fmt.Errorf("%d total errors", total)
+					// Use cli.Exit so the process exits non-zero: main ignores the error returned
+					// by app.Run, so a plain error would exit 0.
+					return cli.Exit(fmt.Sprintf("%d total errors", total), 1)
 				}
 				return nil
 			},
