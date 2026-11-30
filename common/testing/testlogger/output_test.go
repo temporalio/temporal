@@ -12,8 +12,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/testing/testlogger"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
+	testxlogger "go.temporal.io/testx/testlogger"
 )
 
 type outputT struct {
@@ -79,37 +78,27 @@ func TestFailureReportsCaller(t *testing.T) {
 	}
 }
 
-func (s *compatibilitySuite) TestWrappedOutputPreservesCaller() {
-	core, records := observer.New(zap.InfoLevel)
-	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError,
-		testlogger.WrapLogger(log.NewZapLogger(zap.New(core)).Skip(1)),
-	)
-	_, file, line, _ := runtime.Caller(0)
-	logger.Info("visible")
-
-	s.Len(records.All(), 1)
-	s.Equal(map[string]any{"logging-call-at": fmt.Sprintf("%s:%d", file, line+1)}, records.All()[0].ContextMap())
-}
-
 type customTag struct{}
 
 func (customTag) Key() string { return "custom" }
 func (customTag) Value() any  { return "value" }
 
-func (s *compatibilitySuite) TestCustomTagsSurviveAdapter() {
-	core, records := observer.New(zap.InfoLevel)
-	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError,
-		testlogger.WrapLogger(log.NewZapLogger(zap.New(core))),
-	)
+func TestCustomTagsSurviveAdapter(t *testing.T) {
+	t.Setenv(log.TestLogFormatEnvVar, "json")
+	t.Setenv(log.TestLogFileEnvVar, "")
+	tb := &outputT{T: t}
+	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError)
 	expected := logger.Expect(testlogger.Info, "message", customTag{})
 	capture := logger.StartCapture(customTag{})
 	logger.Info("message", customTag{})
 
-	s.Len(records.All(), 1)
-	s.Equal("value", records.All()[0].ContextMap()["custom"])
-	s.True(expected.Matched())
-	s.Len(capture.Snapshot(), 1)
-	s.Equal("value", capture.Snapshot()[0].Tags[0].Value())
+	require.Len(t, tb.logs, 1)
+	var record map[string]any
+	require.NoError(t, json.Unmarshal([]byte(tb.logs[0]), &record))
+	require.Equal(t, "value", record["custom"])
+	require.True(t, expected.Matched())
+	require.Len(t, capture.Snapshot(), 1)
+	require.Equal(t, "value", capture.Snapshot()[0].Tags[0].Value())
 }
 
 func (s *compatibilitySuite) TestOptionsReceiveInitializedLogger() {
@@ -128,7 +117,7 @@ func TestExpectationOutputPreservesCaller(t *testing.T) {
 	t.Setenv(log.TestLogFileEnvVar, "")
 	tb := &outputT{T: t}
 	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError, func(logger *testlogger.TestLogger) {
-		testlogger.LogExpectations(logger)
+		testxlogger.LogExpectations(logger.Engine)
 	})
 	_, file, line, _ := runtime.Caller(0)
 	logger.Expect(testlogger.Info, "expected")

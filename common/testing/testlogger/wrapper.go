@@ -13,16 +13,9 @@ import (
 // _but_ will fail the test if log levels _above_ Warn are present
 type TestLogger struct {
 	*testlogger.Engine[tag.Tag]
-	wrapped log.Logger
-	level   zapcore.Level
 }
 
 type LoggerOption func(*TestLogger)
-
-func logExpectations(t *TestLogger) *TestLogger {
-	testlogger.LogExpectations(t.Engine)
-	return t
-}
 
 // WithLogTags adds tags to the logs emitted by the underlying logger
 func WithLogTags(tags ...tag.Tag) LoggerOption {
@@ -31,39 +24,27 @@ func WithLogTags(tags ...tag.Tag) LoggerOption {
 	}
 }
 
-func wrapLogger(l log.Logger) LoggerOption {
-	return func(t *TestLogger) {
-		t.wrapped = l
-		testlogger.WrapLogger[tag.Tag](l)(t.Engine)
-	}
-}
-
 // SetLogLevel overrides the temporal test log level during this test.
 func SetLogLevel(tt CleanupCapableT, level zapcore.Level) LoggerOption {
-	return func(t *TestLogger) {
+	return func(*TestLogger) {
 		oldLevel := os.Getenv(log.TestLogLevelEnvVar)
 		_ = os.Setenv(log.TestLogLevelEnvVar, level.String())
 		tt.Cleanup(func() {
 			_ = os.Setenv(log.TestLogLevelEnvVar, oldLevel)
 		})
-
-		t.level = level
 	}
 }
 
 // NewTestLogger creates a new TestLogger that logs to the provided testing.T.
 // Mode controls the behavior of the logger for when an expected or unexpected error is encountered.
 func NewTestLogger(t TestingT, mode Mode, opts ...LoggerOption) *TestLogger {
-	tl := &TestLogger{level: zapcore.DebugLevel}
+	tl := &TestLogger{}
 	tl.Engine = testlogger.NewEngine[tag.Tag](t, mode, nil, func(e *testlogger.Engine[tag.Tag]) {
 		tl.Engine = e
 		for _, opt := range opts {
 			opt(tl)
 		}
-		if tl.wrapped == nil {
-			tl.configureLogger(t)
-		}
-		testlogger.WrapLogger[tag.Tag](tl.wrapped)(e)
+		testlogger.WrapLogger[tag.Tag](newZapLogger(t))(e)
 	})
 	return tl
 }

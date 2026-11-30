@@ -54,7 +54,7 @@ func getGlobalFileCore() zapcore.Core {
 	return globalFileCore
 }
 
-func (tl *TestLogger) configureLogger(t TestingT) {
+func newZapLogger(t TestingT) log.Logger {
 	writer := zaptest.NewTestingWriter(t)
 
 	// Console core: format and level controlled by TEMPORAL_TEST_LOG_FORMAT / TEMPORAL_TEST_LOG_LEVEL.
@@ -68,7 +68,7 @@ func (tl *TestLogger) configureLogger(t TestingT) {
 	default:
 		t.Fatalf("unknown log encoding %q", format)
 	}
-	consoleLevel := tl.level
+	consoleLevel := zapcore.DebugLevel
 	if levelV := os.Getenv(log.TestLogLevelEnvVar); levelV != "" {
 		consoleLevel = log.ParseZapLevel(levelV)
 	}
@@ -83,5 +83,5 @@ func (tl *TestLogger) configureLogger(t TestingT) {
 	}
 
 	// Skip(1) skips the shared engine
-	tl.wrapped = log.NewZapLogger(zap.New(core, zapOptions...)).Skip(1)
+	return log.NewZapLogger(zap.New(core, zapOptions...)).Skip(1)
 }
