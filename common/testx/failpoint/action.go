@@ -9,8 +9,8 @@ const (
 	// ActionNone means that no action is configured: the failpoint is disabled or was never
 	// configured, so its executions don't fire.
 	ActionNone Action = iota
-	// ActionOn activates a boolean switch failpoint (e.g. "skip cache" or "use smaller batch")
-	// without returning a specific value or error. Call sites check it with Trip.
+	// ActionOn activates a switch failpoint (e.g. "skip cache" or "use smaller batch"). Call sites
+	// check it with Trip.
 	ActionOn
 )
 

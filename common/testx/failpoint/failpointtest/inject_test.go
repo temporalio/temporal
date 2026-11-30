@@ -27,11 +27,6 @@ func (r *recordingTB) Fatal(...any) {
 	runtime.Goexit()
 }
 
-func (r *recordingTB) Fatalf(string, ...any) {
-	r.failed = true
-	runtime.Goexit()
-}
-
 func (r *recordingTB) Cleanup(f func()) { r.cleanups = append(r.cleanups, f) }
 
 // finish runs the cleanups, last registered first, like the end of a test.
@@ -42,8 +37,9 @@ func (r *recordingTB) finish() {
 }
 
 var (
-	injectKey = failpoint.NewKey[error]("failpointtest.inject", "test key")
-	otherKey  = failpoint.NewKey[error]("failpointtest.other", "test key")
+	injectKey = failpoint.NewSwitch("failpointtest.inject", "test key")
+	otherKey  = failpoint.NewSwitch("failpointtest.other", "test key")
+	tenant    = failpoint.NewDimension("tenant")
 )
 
 type injectSuite struct {
@@ -55,18 +51,30 @@ func TestInjectSuite(t *testing.T) {
 }
 
 func (s *injectSuite) TestInject() {
-
 	s.Run("registers the failpoint and removes it when the test ends", func(s *injectSuite) {
 		registry := failpoint.NewRegistry()
 		rec := &recordingTB{TB: s.T()}
 		fp := failpointtest.Inject(rec, registry, injectKey)
-		s.Same(fp, registry.Get(injectKey))
+		s.Same(fp, registry.Get(injectKey, failpoint.AnyScope))
 		fp.On()
 		s.True(injectKey.Trip(registry))
 
 		rec.finish()
-		s.Nil(registry.Get(injectKey))
+		s.Nil(registry.Get(injectKey, failpoint.AnyScope))
 		s.False(injectKey.Trip(registry))
+		s.False(rec.failed)
+	})
+
+	s.Run("Scoped limits the failpoint to the scope", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		matcher := tenant.Matches("t1")
+		failpointtest.Inject(rec, registry, injectKey, failpointtest.Scoped(matcher)).On()
+		s.True(injectKey.Trip(registry, tenant.Is("t1")))
+		s.False(injectKey.Trip(registry, tenant.Is("t2")))
+
+		rec.finish()
+		s.Nil(registry.Get(injectKey, matcher))
 		s.False(rec.failed)
 	})
 
@@ -94,10 +102,10 @@ func (s *injectSuite) TestInject() {
 		rec := &recordingTB{TB: s.T()}
 		failpointtest.Inject(rec, registry, injectKey, failpointtest.MayNotFire())
 		replacement := failpoint.New(injectKey)
-		registry.Set(replacement)
+		registry.Set(replacement, failpoint.AnyScope)
 
 		rec.finish()
-		s.Same(replacement, registry.Get(injectKey))
+		s.Same(replacement, registry.Get(injectKey, failpoint.AnyScope))
 	})
 
 	s.Run("fails the test for a nil registry", func(s *injectSuite) {

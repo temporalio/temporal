@@ -16,37 +16,20 @@ func TestKeySuite(t *testing.T) {
 }
 
 func (s *keySuite) TestKey() {
-	scoped := errorKey.ForScope("ns-1")
-	s.Equal("test.error", errorKey.Name())
-	s.Empty(errorKey.Scope())
-	s.Equal("test.error", errorKey.String())
-	s.Equal("test.error", scoped.Name())
-	s.Equal("ns-1", scoped.Scope())
-	s.Equal("test.error@ns-1", scoped.String())
-	s.NotEqual(errorKey, scoped)
+	s.Equal("test.switch", testSwitch.Name())
+	s.Equal("test.switch", testSwitch.String())
+	s.Equal("test key", testSwitch.Description())
+	s.Empty(failpoint.UndeclaredSwitch("test.undeclared").Description())
 }
 
-func (s *keySuite) TestKeyComparableForNonComparableType() {
-	k := failpoint.UndeclaredKey[func()]("test.func")
-	m := map[failpoint.Key[func()]]int{k: 1}
-	s.Equal(1, m[k])
-	s.NotEqual(k, k.ForScope("s"))
-}
-
-func (s *keySuite) TestNewKeyPanicsOnDuplicateName() {
-	s.Panics(func() { failpoint.NewKey[error]("test.error", "test key") })
-}
-
-func (s *keySuite) TestNewKeyPanicsOnEmptyName() {
-	s.Panics(func() { failpoint.NewKey[error]("", "test key") })
-}
-
-func (s *keySuite) TestNewKeyPanicsOnEmptyDescription() {
-	s.Panics(func() { failpoint.NewKey[error]("test.undescribed", "") })
-}
-
-func (s *keySuite) TestDescription() {
-	s.Equal("test key", errorKey.Description())
-	s.Equal("test key", errorKey.ForScope("ns-1").Description())
-	s.Empty(failpoint.UndeclaredKey[error]("test.undeclared").Description())
+func (s *keySuite) TestNewSwitchPanics() {
+	s.Run("duplicate name", func(s *keySuite) {
+		s.Panics(func() { failpoint.NewSwitch("test.switch", "test key") })
+	})
+	s.Run("empty name", func(s *keySuite) {
+		s.Panics(func() { failpoint.NewSwitch("", "test key") })
+	})
+	s.Run("empty description", func(s *keySuite) {
+		s.Panics(func() { failpoint.NewSwitch("test.undescribed", "") })
+	})
 }

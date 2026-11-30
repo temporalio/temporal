@@ -12,6 +12,7 @@ type Option func(*options)
 
 type options struct {
 	mayNotFire bool
+	matcher    failpoint.Matcher
 }
 
 // MayNotFire lets the test pass although the failpoint never fired. Without it, the test fails if
@@ -21,15 +22,21 @@ func MayNotFire() Option {
 	return func(o *options) { o.mayNotFire = true }
 }
 
+// Scoped limits the failpoint to the executions that matcher matches. Without it, the failpoint
+// applies to every execution that no other failpoint of the key matches.
+func Scoped(matcher failpoint.Matcher) Option {
+	return func(o *options) { o.matcher = matcher }
+}
+
 // Inject registers a new failpoint for key in registry and returns it for the test to configure.
 // When the test ends, it removes the failpoint, unless the test replaced it, and disables it,
 // and it fails the test if the failpoint never fired, unless it has the MayNotFire option.
-func Inject[T any](
+func Inject(
 	t testing.TB,
 	registry *failpoint.Registry,
-	key failpoint.Key[T],
+	key failpoint.Switch,
 	opts ...Option,
-) *failpoint.Failpoint[T] {
+) *failpoint.Failpoint {
 	t.Helper()
 	var options options
 	for _, opt := range opts {
@@ -39,11 +46,11 @@ func Inject[T any](
 		t.Fatal("failpointtest.Inject: the registry is nil")
 	}
 	fp := failpoint.New(key)
-	registry.Set(fp)
+	registry.Set(fp, options.matcher)
 	t.Cleanup(func() {
 		// Remove only this registration; the test may have replaced it.
-		if registry.Get(key) == fp {
-			registry.Delete(key)
+		if registry.Get(key, options.matcher) == fp {
+			registry.Delete(key, options.matcher)
 		}
 		fp.Disable()
 		// A failpoint with the wrong key or scope would otherwise make the test pass without

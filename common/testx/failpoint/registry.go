@@ -5,99 +5,109 @@ import (
 	"sync/atomic"
 )
 
-// entry is a failpoint that a Registry holds. *Failpoint[T] implements it for every T. The
-// registry keys an entry by the key of the failpoint, so an entry is always registered under the
-// key whose type it has.
-type entry interface {
-	Disable()
-	id() keyID
-}
-
-func validateEntry(fp entry) {
-	if fp == nil {
-		//nolint:forbidigo // registering a nil failpoint is a programming error
-		panic("failpoint: nil failpoint")
-	}
-	if fp.id().name == "" {
-		//nolint:forbidigo // registering a failpoint with an empty key name is a programming error
-		panic("failpoint: empty key name")
-	}
+// registration is a failpoint and the executions that it applies to.
+type registration struct {
+	matcher   Matcher
+	failpoint *Failpoint
 }
 
 // Registry manages failpoint instances.
 // It provides thread-safe operations to register and query failpoints.
 type Registry struct {
-	mu         sync.RWMutex
-	failpoints map[keyID]entry
-	// mayFire is true while a failpoint is registered. It is updated under mu, and read without it by
-	// Get and lookup, so a lookup in an empty registry doesn't take the lock.
+	mu sync.RWMutex
+	// failpoints holds the registrations of each key name. A name has few registrations, so lookup
+	// walks them.
+	failpoints map[string][]registration
+	// mayFire is true while a failpoint is registered. It is updated under mu, and read without it
+	// by Get and lookup, so a lookup in an empty registry doesn't take the lock.
 	mayFire atomic.Bool
 }
 
 // NewRegistry creates a new failpoint registry for testing.
 func NewRegistry() *Registry {
 	return &Registry{
-		failpoints: make(map[keyID]entry),
+		failpoints: make(map[string][]registration),
 	}
 }
 
-// Get retrieves a failpoint by key. Returns nil if not found.
-func (r *Registry) Get(key AnyKey) entry {
-	if key == nil || !r.mayFire.Load() {
+// Get retrieves the failpoint that is registered for key with exactly matcher. Returns nil if
+// not found.
+func (r *Registry) Get(key Switch, matcher Matcher) *Failpoint {
+	if !r.mayFire.Load() {
 		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.failpoints[key.id()]
+	for _, reg := range r.failpoints[key.name] {
+		if reg.matcher == matcher {
+			return reg.failpoint
+		}
+	}
+	return nil
 }
 
-// updateMayFireLocked publishes mayFire after a change of the failpoints. The caller must hold
-// r.mu.
-func (r *Registry) updateMayFireLocked() {
-	r.mayFire.Store(len(r.failpoints) > 0)
-}
-
-// lookup returns the failpoint registered for key or, for a scoped key, for the unscoped key,
-// from one snapshot of the registry.
-func (r *Registry) lookup(key keyID) (entry, bool) {
+// lookup returns the failpoint that applies to the execution of name in scope. It takes a
+// registration whose matcher matches the scope before one that matches any scope, even if the
+// failpoint of the first is off.
+func (r *Registry) lookup(name string, scope Scope) *Failpoint {
 	if !r.mayFire.Load() {
-		return nil, false
+		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.lookupLocked(key)
-}
-
-// lookupLocked is lookup for a caller that holds r.mu, shared or exclusive.
-func (r *Registry) lookupLocked(key keyID) (entry, bool) {
-	if fp := r.failpoints[key]; fp != nil {
-		return fp, true
-	}
-	if key.scope != "" {
-		if fp := r.failpoints[keyID{name: key.name}]; fp != nil {
-			return fp, true
+	var fallback *Failpoint
+	for _, reg := range r.failpoints[name] {
+		switch {
+		case reg.matcher.any():
+			fallback = reg.failpoint
+		case reg.matcher.matches(scope):
+			return reg.failpoint
+		default:
 		}
 	}
-	return nil, false
+	return fallback
 }
 
-// Set registers fp for its key, replacing the failpoint registered for the key, if any. It panics
-// if fp is nil or its key has an empty name.
-func (r *Registry) Set(fp entry) {
-	validateEntry(fp)
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.failpoints[fp.id()] = fp
-	r.updateMayFireLocked()
-}
-
-// Delete removes a failpoint from the registry.
-func (r *Registry) Delete(key AnyKey) {
-	if key == nil {
-		return
+// Set registers fp for its key and matcher, replacing the failpoint registered for the same key
+// and matcher, if any. It panics if fp is nil or its key has an empty name.
+func (r *Registry) Set(fp *Failpoint, matcher Matcher) {
+	if fp == nil {
+		//nolint:forbidigo // registering a nil failpoint is a programming error
+		panic("failpoint: nil failpoint")
+	}
+	name := fp.key.name
+	if name == "" {
+		//nolint:forbidigo // registering a failpoint with an empty key name is a programming error
+		panic("failpoint: empty key name")
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.failpoints, key.id())
-	r.updateMayFireLocked()
+	regs := r.failpoints[name]
+	for i := range regs {
+		if regs[i].matcher == matcher {
+			regs[i].failpoint = fp
+			return
+		}
+	}
+	r.failpoints[name] = append(regs, registration{matcher: matcher, failpoint: fp})
+	r.mayFire.Store(true)
+}
+
+// Delete removes the failpoint registered for key and matcher.
+func (r *Registry) Delete(key Switch, matcher Matcher) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	regs := r.failpoints[key.name]
+	for i := range regs {
+		if regs[i].matcher == matcher {
+			regs = append(regs[:i:i], regs[i+1:]...)
+			break
+		}
+	}
+	if len(regs) == 0 {
+		delete(r.failpoints, key.name)
+	} else {
+		r.failpoints[key.name] = regs
+	}
+	r.mayFire.Store(len(r.failpoints) > 0)
 }
