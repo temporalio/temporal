@@ -3,12 +3,22 @@ package testlogger_test
 import (
 	"errors"
 	"sync"
+	"testing"
 	"time"
 
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testlogger"
 )
 
-func (s *engineSuite) TestCaptureLifecycle() {
+type captureSuite struct {
+	parallelsuite.Suite[*captureSuite]
+}
+
+func TestCapture(t *testing.T) {
+	parallelsuite.Run(t, &captureSuite{})
+}
+
+func (s *captureSuite) TestCaptureLifecycle() {
 	testLogger := newEngine(s.T(), testlogger.FailOnExpectedErrorOnly)
 	testLogger.Info("before") // won't be captured
 
@@ -29,7 +39,7 @@ func (s *engineSuite) TestCaptureLifecycle() {
 	}, capture.Snapshot())
 }
 
-func (s *engineSuite) TestCaptureSharesStateWithDerivedLoggers() {
+func (s *captureSuite) TestCaptureSharesStateWithDerivedLoggers() {
 	testLogger := newEngine(s.T(), testlogger.FailOnExpectedErrorOnly)
 	capture := testLogger.StartCapture()
 
@@ -42,7 +52,7 @@ func (s *engineSuite) TestCaptureSharesStateWithDerivedLoggers() {
 	}, capture.Snapshot())
 }
 
-func (s *engineSuite) TestCaptureFiltersIndependently() {
+func (s *captureSuite) TestCaptureFiltersIndependently() {
 	testLogger := newEngine(s.T(), testlogger.FailOnExpectedErrorOnly)
 	all := testLogger.StartCapture()
 	matching := testLogger.StartCapture(field{"keep", "true"})
@@ -58,7 +68,7 @@ func (s *engineSuite) TestCaptureFiltersIndependently() {
 	}}, matching.Snapshot())
 }
 
-func (s *engineSuite) TestCaptureSnapshotIsDefensiveCopy() {
+func (s *captureSuite) TestCaptureSnapshotIsDefensiveCopy() {
 	testLogger := newEngine(s.T(), testlogger.FailOnExpectedErrorOnly)
 	capture := testLogger.StartCapture()
 	tags := []field{field{"key", "original"}}
@@ -78,12 +88,12 @@ func (s *engineSuite) TestCaptureSnapshotIsDefensiveCopy() {
 	}}, capture.Snapshot())
 }
 
-func (s *engineSuite) TestCaptureRequireContains() {
+func (s *captureSuite) TestCaptureRequireContains() {
 	testLogger := newEngine(s.T(), testlogger.FailOnExpectedErrorOnly)
 	capture := testLogger.StartCapture()
 	testLogger.Error("failed", field{"operation", "StartOperation"}, field{"attempt-start", time.Now()}, field{"error", errors.New("failure")})
 
-	s.Run("matching pattern", func(s *engineSuite) {
+	s.Run("matching pattern", func(s *captureSuite) {
 		capture.RequireContains(s.T(), testlogger.CapturedLogPattern[field]{
 			Level:   testlogger.Error,
 			Message: "failed",
@@ -95,7 +105,7 @@ func (s *engineSuite) TestCaptureRequireContains() {
 		})
 	})
 
-	s.Run("mismatched tag", func(s *engineSuite) {
+	s.Run("mismatched tag", func(s *captureSuite) {
 		recorder := &mockT{T: s.T()}
 		capture.RequireContains(recorder, testlogger.CapturedLogPattern[field]{
 			Level:   testlogger.Error,
@@ -114,7 +124,7 @@ func (s *engineSuite) TestCaptureRequireContains() {
 	})
 
 	// A pattern with an extra tag matches nothing.
-	s.Run("extra tag", func(s *engineSuite) {
+	s.Run("extra tag", func(s *captureSuite) {
 		recorder := &mockT{T: s.T()}
 		capture.RequireContains(recorder, testlogger.CapturedLogPattern[field]{
 			Level:   testlogger.Error,
@@ -131,7 +141,7 @@ func (s *engineSuite) TestCaptureRequireContains() {
 		s.Contains(*failure, "unexpected")
 	})
 
-	s.Run("missing level and message", func(s *engineSuite) {
+	s.Run("missing level and message", func(s *captureSuite) {
 		recorder := &mockT{T: s.T()}
 		capture.RequireContains(recorder, testlogger.CapturedLogPattern[field]{
 			Level:   testlogger.Warn,
@@ -145,7 +155,7 @@ func (s *engineSuite) TestCaptureRequireContains() {
 	})
 }
 
-func (s *engineSuite) TestCaptureRecordsConcurrentDerivedLoggers() {
+func (s *captureSuite) TestCaptureRecordsConcurrentDerivedLoggers() {
 	testLogger := newEngine(s.T(), testlogger.FailOnExpectedErrorOnly)
 	capture := testLogger.StartCapture()
 
