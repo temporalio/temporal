@@ -59,8 +59,9 @@ type (
 
 	// Failpoints let tests and tools change the behavior of server code at named points.
 	Failpoints struct {
-		// Enabled installs failpoints and logs a warning at startup.
-		// It is false by default, and then nothing about failpoints is active.
+		// Enabled makes the server create a failpoint registry at startup and log a warning.
+		// It is false by default. A registry passed with temporal.WithFailpointRegistry is used
+		// regardless of it.
 		Enabled bool `yaml:"enabled"`
 	}
 

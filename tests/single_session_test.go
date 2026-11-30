@@ -625,7 +625,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 	events := make(chan singleSessionTaskHookEvent, 16)
 	var factory hooks.TaskHookFactory = &singleSessionTaskHookFactory{taskQueue: tv.TaskQueue().GetName(), events: events}
 	env.InjectHook(testhooks.NewHook(testhooks.MatchingTaskHookFactory, factory))
-	env.InjectFailpoint(matching.SkipSyncMatchKey).On()
+	env.InjectFailpoint(matching.SkipSyncMatch).On()
 	client := env.FrontendClient()
 
 	// A different current version catches hooks that report the routing target instead of the task's pinned version.

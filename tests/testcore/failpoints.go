@@ -1,36 +1,34 @@
 package testcore
 
 import (
+	"slices"
 	"testing"
 
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/testing/serverfailpoints"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/failpoint/failpointtest"
 )
 
-// InjectFailpoint registers a failpoint for key, scoped to the namespace of env, in the registry
-// of the test cluster. It returns the failpoint to configure. The test's cleanup removes and disables
-// it, and the test fails if the failpoint never fired, unless it has the MayNotFire option.
-func (e *TestEnv) InjectFailpoint[T any](key failpoint.Key[T], opts ...failpointtest.Option) *failpoint.Failpoint[T] {
-	return InjectFailpointIn(e.T(), e.GetTestCluster(), key.ForScope(e.NamespaceID().String()), opts...)
+// InjectFailpoint registers a failpoint for key in the registry of the test cluster, limited to the
+// namespace of env, and returns it for the test to configure. The test's cleanup removes and
+// disables it, and the test fails if the failpoint never fired, unless it has the MayNotFire option.
+func (e *TestEnv) InjectFailpoint(key failpoint.Switch, opts ...failpointtest.Option) *failpoint.Failpoint {
+	return InjectFailpointIn(e.t, e.cluster, e.nsID, key, opts...)
 }
 
-// InjectFailpointIn is like InjectFailpoint for a key that is already scoped, and a cluster that
-// is not necessarily the one of a TestEnv. It fails the test for an unscoped key, which would apply
-// to every namespace of a shared cluster.
-func InjectFailpointIn[T any](
+// InjectFailpointIn is InjectFailpoint for a namespace and a cluster that are not necessarily the
+// ones of a TestEnv. A failpoint is always limited to one namespace, because a shared cluster
+// runs the tests of many namespaces.
+func InjectFailpointIn(
 	t testing.TB,
 	cluster *TestCluster,
-	key failpoint.Key[T],
+	nsID namespace.ID,
+	key failpoint.Switch,
 	opts ...failpointtest.Option,
-) *failpoint.Failpoint[T] {
-	if key.Scope() == "" {
-		t.Fatalf("failpoint %s is unscoped and would apply to every namespace of a shared cluster", key)
-	}
-	return failpointtest.Inject(t, failpointRegistry(cluster), key, opts...)
-}
-
-// failpointRegistry returns the failpoint registry of the cluster.
-// On a shared cluster it holds the failpoints of other tests too.
-func failpointRegistry(cluster *TestCluster) *failpoint.Registry {
-	return cluster.host.failpointRegistry
+) *failpoint.Failpoint {
+	t.Helper()
+	// Build a new slice, so that the append can't write into the caller's backing array.
+	scoped := append(slices.Clip(opts), failpointtest.Scoped(serverfailpoints.NamespaceID.Matches(nsID.String())))
+	return failpointtest.Inject(t, cluster.host.failpointRegistry, key, scoped...)
 }

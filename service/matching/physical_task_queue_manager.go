@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
+	"go.temporal.io/server/common/testing/serverfailpoints"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
@@ -121,7 +122,7 @@ var (
 	backlogTagPriorityDrain = tag.String("backlog", "priority-drain")
 	backlogTagFairnessDrain = tag.String("backlog", "fairness-drain")
 
-	SkipSyncMatchKey = failpoint.NewKey[bool]("matching.skipSyncMatch",
+	SkipSyncMatch = failpoint.NewSwitch("matching.skipSyncMatch",
 		"Skips sync matching of a task that history added to a waiting poller, and persists it to the backlog instead as if no poller was waiting.")
 )
 
@@ -647,7 +648,7 @@ func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *i
 
 		// If failpoint is enabled, the task is persisted and dispatched from the backlog, as if no poller was waiting.
 		if registry := c.partitionMgr.engine.failpointRegistry; registry != nil &&
-			SkipSyncMatchKey.ForScope(c.partitionMgr.ns.ID().String()).Trip(registry) {
+			SkipSyncMatch.Trip(registry, serverfailpoints.Scope(c.partitionMgr.ns.ID(), c.partitionMgr.ns.Name())...) {
 			return syncMatchNoPoller, nil
 		}
 	}

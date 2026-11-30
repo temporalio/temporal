@@ -3,13 +3,13 @@ package failpoint
 
 import "sync"
 
-// Failpoint injects a fault or alternate branch at a named key in code under test.
-// A new failpoint starts off and is configured with On. Call Disable to turn it off.
-type Failpoint[T any] struct {
+// Failpoint switches an alternate branch on at a named key in code under test. A new failpoint
+// starts off and is configured with On. Call Disable to turn it off.
+type Failpoint struct {
 	// mu guards all fields in this struct.
 	mu sync.Mutex
 
-	key    Key[T]
+	key    Switch
 	action Action
 
 	// totalFires counts every fire of the failpoint, so tests can check that it was reached.
@@ -17,33 +17,31 @@ type Failpoint[T any] struct {
 }
 
 // New creates a Failpoint with the given key.
-func New[T any](key Key[T]) *Failpoint[T] {
-	return &Failpoint[T]{
-		key:    key,
-		action: ActionNone,
-	}
+func New(key Switch) *Failpoint {
+	return &Failpoint{key: key}
 }
 
 // Disable turns the failpoint off.
-func (f *Failpoint[T]) Disable() {
+func (f *Failpoint) Disable() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.action = ActionNone
 }
 
-// On turns the failpoint on. It is a boolean switch (e.g. to force an alternate code path):
-// Trip returns true.
-func (f *Failpoint[T]) On() {
+// On turns the failpoint on: Trip returns true. It returns the failpoint, so a test can inject
+// and turn it on in one line and keep the handle.
+func (f *Failpoint) On() *Failpoint {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	f.action = ActionOn
+	return f
 }
 
 // fire reports whether the failpoint fires, which it does if it is configured with On, and
 // counts the fire if it does.
-func (f *Failpoint[T]) fire() bool {
+func (f *Failpoint) fire() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -55,13 +53,9 @@ func (f *Failpoint[T]) fire() bool {
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.
-func (f *Failpoint[T]) TotalFires() int64 {
+func (f *Failpoint) TotalFires() int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
 	return f.totalFires
-}
-
-func (f *Failpoint[T]) id() keyID {
-	return f.key.id()
 }
