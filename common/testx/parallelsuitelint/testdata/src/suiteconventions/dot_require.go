@@ -1,4 +1,4 @@
-package conventions
+package suiteconventions
 
 import (
 	. "github.com/stretchr/testify/require"

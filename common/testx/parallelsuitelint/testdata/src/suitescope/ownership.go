@@ -1,4 +1,4 @@
-package ownership
+package suitescope
 
 import (
 	"time"

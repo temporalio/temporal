@@ -27,8 +27,8 @@ func (s *pluginSuite) TestFixtures() {
 		{name: "defaults"},
 		{
 			name:     "adoption exclusions preserve other checks",
-			settings: map[string]any{"allow-non-parallelsuite-tests": []string{"policy/allowed/..."}},
-			packages: []string{"policy/allowed", "policy/allowed/child"},
+			settings: map[string]any{"allow-non-parallelsuite-tests": []string{"requiredsuites/allowed/..."}},
+			packages: []string{"requiredsuites/allowed", "requiredsuites/allowed/child"},
 		},
 	} {
 		s.Run(tc.name, func(s *pluginSuite) {
