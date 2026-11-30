@@ -17,6 +17,13 @@ import (
 	"go.temporal.io/testx/testshard"
 )
 
+const (
+	// saltTries is the number of salts to try per lane.
+	saltTries = 10000
+	// minImprovement is the minimum relative improvement required to replace a salt.
+	minImprovement = 0.05
+)
+
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -28,7 +35,6 @@ func main() {
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("optimize-test-sharding", flag.ContinueOnError)
 	file := flags.String("file", cmp.Or(os.Getenv(testshard.ConfigFileEnv), testshard.DefaultConfigFile), "Test sharding configuration file")
-	repo := flags.String("repo", os.Getenv("GITHUB_REPOSITORY"), "GitHub repository (defaults to the current repository)")
 	workflow := flags.String("workflow", "", "GitHub Actions workflow name or file")
 	pattern := flags.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML (default: junit-xml--*shard*--<lane>-test)")
 	laneName := flags.String("lane", "", "Optimize only this lane (default: every lane)")
@@ -37,22 +43,17 @@ func run(ctx context.Context, args []string) error {
 	requireAllShards := flags.Bool("require-all-shards", false, "Require one matching artifact per shard in each sampled run")
 	skipEmptyRuns := flags.Bool("skip-empty-runs", false, "Skip runs with no matching artifacts")
 	depth := flags.Int("depth", 2, "Maximum test name depth (1 for top-level tests, 2 for suite methods)")
-	tries := flags.Int("tries", 10000, "Number of salts to try")
 	days := flags.Int("days", 7, "Age limit for successful runs")
 	runs := flags.Int("runs", 200, "Maximum number of successful runs")
-	threshold := flags.Float64("threshold", 0.05, "Minimum relative improvement required")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 
-	if *depth < 1 || *tries < 1 || *days < 1 || *runs < 1 {
-		return errors.New("-depth, -tries, -days, and -runs must be positive")
+	if *depth < 1 || *days < 1 || *runs < 1 {
+		return errors.New("-depth, -days, and -runs must be positive")
 	}
 	if *workflow == "" {
 		return errors.New("-workflow is required")
-	}
-	if *threshold < 0 || *threshold > 1 {
-		return errors.New("-threshold must be in [0, 1]")
 	}
 	config, err := testshard.ReadConfig(*file)
 	if err != nil {
@@ -63,7 +64,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	created := ">=" + time.Now().UTC().AddDate(0, 0, -*days).Format(time.DateOnly)
-	client := githubClient{repo: *repo}
+	client := githubClient{repo: os.Getenv("GITHUB_REPOSITORY")}
 	ids, err := client.successfulRuns(ctx, *workflow, *branch, *event, created, *runs)
 	if err != nil {
 		return err
@@ -74,8 +75,6 @@ func run(ctx context.Context, args []string) error {
 		laneChanged, err := optimizeLane(ctx, client, ids, name, &lane, laneOptions{
 			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
 			depth:            *depth,
-			tries:            *tries,
-			threshold:        *threshold,
 			requireAllShards: *requireAllShards,
 			skipEmptyRuns:    *skipEmptyRuns,
 		})
@@ -124,8 +123,6 @@ func laneArtifactPattern(lane string) string {
 type laneOptions struct {
 	pattern          string
 	depth            int
-	tries            int
-	threshold        float64
 	requireAllShards bool
 	skipEmptyRuns    bool
 }
@@ -153,7 +150,7 @@ func optimizeLane(ctx context.Context, client githubClient, ids []int64, name st
 			samples[unit] = append(samples[unit], seconds)
 		}
 	}
-	updated, changed, err := updateSalt(name, *lane, samples, opts.tries, opts.threshold)
+	updated, changed, err := updateSalt(name, *lane, samples, saltTries, minImprovement)
 	*lane = updated
 	return changed, err
 }
