@@ -546,6 +546,7 @@ func (s *workflowResetterSuite) TestFailWorkflowTask_WorkflowTaskScheduled() {
 		TaskQueue:        workflowTaskSchedule.TaskQueue,
 	}
 	mutableState.EXPECT().GetPendingWorkflowTask().Return(workflowTaskSchedule).AnyTimes()
+	mutableState.EXPECT().SessionInfo().Return(nil).AnyTimes()
 	mutableState.EXPECT().AddWorkflowTaskStartedEvent(
 		workflowTaskSchedule.ScheduledEventID,
 		workflowTaskSchedule.RequestID,
@@ -557,6 +558,8 @@ func (s *workflowResetterSuite) TestFailWorkflowTask_WorkflowTaskScheduled() {
 		true,
 		nil,
 		gomock.Any(),
+		"",
+		nil,
 	).Return(&historypb.HistoryEvent{}, workflowTaskStart, nil)
 	mutableState.EXPECT().AddWorkflowTaskFailedEvent(
 		workflowTaskStart,
@@ -1879,6 +1882,7 @@ func (s *workflowResetterSuite) TestWorkflowRestartAfterExecutionTimeout() {
 		RequestID:        workflowTaskSchedule.RequestID,
 		TaskQueue:        workflowTaskSchedule.TaskQueue,
 	}
+	resetMutableState.EXPECT().SessionInfo().Return(nil).AnyTimes()
 	resetMutableState.EXPECT().AddWorkflowTaskStartedEvent(
 		workflowTaskSchedule.ScheduledEventID,
 		workflowTaskSchedule.RequestID,
@@ -1890,6 +1894,8 @@ func (s *workflowResetterSuite) TestWorkflowRestartAfterExecutionTimeout() {
 		true,
 		nil,
 		gomock.Any(),
+		"",
+		nil,
 	).Return(&historypb.HistoryEvent{}, workflowTaskStart, nil)
 
 	resetMutableState.EXPECT().AddWorkflowTaskFailedEvent(
@@ -2469,6 +2475,30 @@ func (s *workflowResetterSuite) TestCherryPickHSMEvent() {
 			} else {
 				s.NoError(err)
 			}
+		})
+	}
+}
+
+func TestCanReapplyOnReset(t *testing.T) {
+	t.Parallel()
+	smReg := hsm.NewRegistry()
+	require.NoError(t, nexusoperations.RegisterEventDefinitions(smReg))
+
+	for eventType, expected := range map[enumspb.EventType]bool{
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:         true,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:  true,
+		enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED:             true,
+		enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED:           false,
+		enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED:    false,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED: false,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:       false,
+		enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED:  false,
+		enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED:             false,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED:             false,
+	} {
+		t.Run(eventType.String(), func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, expected, CanReapplyOnReset(smReg, &historypb.HistoryEvent{EventType: eventType}))
 		})
 	}
 }

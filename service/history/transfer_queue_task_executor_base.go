@@ -8,7 +8,9 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
@@ -21,6 +23,8 @@ import (
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/searchattribute"
+	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/deletemanager"
@@ -28,6 +32,7 @@ import (
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/vclock"
+	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -92,31 +97,73 @@ func newTransferQueueTaskExecutorBase(
 	}
 }
 
+// addActivityTask pushes an activity task to Matching. When Matching reports the sticky queue's worker unavailable:
+//   - a single-session workflow never leaves its worker; Matching only reports it unavailable on a versioning mismatch,
+//     which is not handled yet (MTC-934), so the error is returned and the task retried rather than sent elsewhere.
+//   - a workflow bound to a multi-session worker is unbound on the active cluster, and its session activities wait for a
+//     session worker; a standby cluster cannot change the workflow, so it returns the error.
+//   - any other task goes to the activity's normal queue.
+func addActivityTask(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	workflowCache wcache.Cache,
+	matchingClient resource.MatchingRawClient,
+	request *matchingservice.AddActivityTaskRequest,
+	transactionPolicy historyi.TransactionPolicy,
+) (*matchingservice.AddActivityTaskResponse, error) {
+	resp, err := matchingClient.AddActivityTask(ctx, request)
+	if !common.IsStickyWorkerUnavailable(err) {
+		return resp, err
+	}
+	directive := request.GetSessionDirective()
+	switch {
+	case workflow.IsSingleSessionDirective(directive):
+		// tasks bound to a single-session worker are not re-directed to the normal queue and are retried on the queue
+		return nil, err
+	case workflow.IsMultiSessionDirective(directive):
+		if transactionPolicy == historyi.TransactionPolicyPassive {
+			// A standby cluster cannot change the workflow.
+			return nil, err
+		}
+		return &matchingservice.AddActivityTaskResponse{}, unbindsession.UnbindFromDeadWorker(ctx,
+			&historyservice.UnbindSessionRequest{
+				NamespaceId: request.GetNamespaceId(),
+				Execution:   request.GetExecution(),
+				WorkerQueue: request.GetTaskQueue().GetName(),
+			}, shardContext, api.NewWorkflowConsistencyChecker(shardContext, workflowCache))
+	default:
+		// non-session based sticky tasks are redirected to the normal queue
+		request.TaskQueue = &taskqueuepb.TaskQueue{Name: request.GetTaskQueue().GetNormalName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+		request.SessionDirective = nil
+		return matchingClient.AddActivityTask(ctx, request)
+	}
+}
+
 func (t *transferQueueTaskExecutorBase) pushActivity(
 	ctx context.Context,
 	task *tasks.ActivityTask,
+	taskQueue *taskqueuepb.TaskQueue,
+	sessionState *persistencespb.SessionState,
 	activityScheduleToStartTimeout time.Duration,
 	directive *taskqueuespb.TaskVersionDirective,
 	priority *commonpb.Priority,
 	transactionPolicy historyi.TransactionPolicy,
 ) error {
-	resp, err := t.matchingRawClient.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+	resp, err := addActivityTask(ctx, t.shardContext, t.cache, t.matchingRawClient, &matchingservice.AddActivityTaskRequest{
 		NamespaceId: task.NamespaceID,
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: task.WorkflowID,
 			RunId:      task.RunID,
 		},
-		TaskQueue: &taskqueuepb.TaskQueue{
-			Name: task.TaskQueue,
-			Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
-		},
+		TaskQueue:              taskQueue,
+		SessionDirective:       workflow.TaskSessionDirective(sessionState, taskQueue),
 		ScheduledEventId:       task.ScheduledEventID,
 		ScheduleToStartTimeout: durationpb.New(activityScheduleToStartTimeout),
 		Clock:                  vclock.NewVectorClock(t.shardContext.GetClusterMetadata().GetClusterID(), t.shardContext.GetShardID(), task.TaskID),
 		VersionDirective:       directive,
 		Stamp:                  task.Stamp,
 		Priority:               priority,
-	})
+	}, transactionPolicy)
 	if _, isNotFound := err.(*serviceerror.NotFound); isNotFound {
 		// NotFound error is not expected for AddTasks calls
 		// but will be ignored by task error handling logic, so log it here
@@ -148,6 +195,7 @@ func (t *transferQueueTaskExecutorBase) pushWorkflowTask(
 	ctx context.Context,
 	task *tasks.WorkflowTask,
 	taskqueue *taskqueuepb.TaskQueue,
+	sessionState *persistencespb.SessionState,
 	workflowTaskScheduleToStartTimeout time.Duration,
 	directive *taskqueuespb.TaskVersionDirective,
 	priority *commonpb.Priority,
@@ -164,6 +212,7 @@ func (t *transferQueueTaskExecutorBase) pushWorkflowTask(
 			RunId:      task.RunID,
 		},
 		TaskQueue:              taskqueue,
+		SessionDirective:       workflow.TaskSessionDirective(sessionState, taskqueue),
 		ScheduledEventId:       task.ScheduledEventID,
 		ScheduleToStartTimeout: sst,
 		Clock:                  vclock.NewVectorClock(t.shardContext.GetClusterMetadata().GetClusterID(), t.shardContext.GetShardID(), task.TaskID),

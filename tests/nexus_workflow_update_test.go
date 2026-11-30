@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -483,7 +484,7 @@ func (s *NexusWorkflowUpdateTestSuite) assertCallerLinkToUpdate(
 ) {
 	env := caller.env
 	operationLinks := s.operationLinks(caller, op)
-	s.Require().Len(operationLinks, 1)
+	s.Len(operationLinks, 1)
 	targetLink := operationLinks[0].GetWorkflowEvent()
 	s.NotNil(targetLink)
 	s.Equal(env.Namespace().String(), targetLink.GetNamespace())
@@ -557,7 +558,7 @@ func (s *NexusWorkflowUpdateTestSuite) assertUpdateAcceptedCallbackLink(
 	acceptedEvent := s.findHistoryEvent(caller.env, targetWorkflowID, targetRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
 	s.NotNil(acceptedEvent)
 	acceptedCallbacks := acceptedEvent.GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest().GetCompletionCallbacks()
-	s.Require().Len(acceptedCallbacks, 1)
+	s.Len(acceptedCallbacks, 1)
 	protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{wantCallerLink}, acceptedCallbacks[0].GetLinks())
 }
 
@@ -650,7 +651,7 @@ func (s *NexusWorkflowUpdateTestSuite) assertReappliedUpdateInNewRun(
 			if attrs.GetRequest().GetMeta().GetUpdateId() == updateID {
 				found = true
 				admittedCallbacks := attrs.GetRequest().GetCompletionCallbacks()
-				s.Require().Len(admittedCallbacks, 1, "reapplied update should preserve completion callbacks")
+				s.Len(admittedCallbacks, 1, "reapplied update should preserve completion callbacks")
 				protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{wantCallerLink}, admittedCallbacks[0].GetLinks())
 			}
 		}
@@ -1983,11 +1984,11 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowNexusHandlerCallbackLinks(sta
 
 	// TODO(https://github.com/temporalio/temporal/issues/11958): Callback invocations should have their own request ID, since its used as an idempotency key.
 	startRequestInfo, ok := desc.GetWorkflowExtendedInfo().GetRequestIdInfos()[cbInfo.GetRequestId()]
-	s.Require().True(ok, "callback request ID should be the one that started the workflow")
+	s.True(ok, "callback request ID should be the one that started the workflow")
 	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, startRequestInfo.GetEventType())
 
 	gotLinks := s.Rcv(inboundLinks)
-	s.Require().Len(gotLinks, 1)
+	s.Len(gotLinks, 1)
 	gotCallbackLink, err := commonnexus.ConvertNexusLinkToLinkCallback(commonnexus.ConvertLinksFromProto(gotLinks)[0])
 	s.NoError(err)
 	protorequire.ProtoEqual(s.T(), &commonpb.Link_Callback{
@@ -2102,7 +2103,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateNexusHandlerCallbackLin
 	// Outbound half: the handler was handed a Link_Callback addressing the Update's callback. The
 	// component path is what distinguishes it from a callback attached to the workflow itself.
 	gotLinks := s.Rcv(inboundLinks)
-	s.Require().Len(gotLinks, 1)
+	s.Len(gotLinks, 1)
 	gotCallbackLink, err := commonnexus.ConvertNexusLinkToLinkCallback(commonnexus.ConvertLinksFromProto(gotLinks)[0])
 	s.NoError(err)
 
@@ -2178,7 +2179,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinkOnUpdateReadmittedAfterRegistryCl
 		wf,
 		"initial input",
 	)
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	// Delay starting the worker so the update cannot be accepted before the shard reload.
 
@@ -2235,9 +2236,9 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinkOnUpdateReadmittedAfterRegistryCl
 	case <-time.After(10 * time.Second):
 		s.FailNow("timed out waiting for the Update response")
 	}
-	s.Require().NoError(result.err)
+	s.NoError(result.err)
 	requestIDRef := result.response.GetLink().GetWorkflowEvent().GetRequestIdRef()
-	s.Require().NotNil(requestIDRef, "link should be a RequestIdRef")
+	s.NotNil(requestIDRef, "link should be a RequestIdRef")
 	s.Equal(requestID, requestIDRef.GetRequestId())
 	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, requestIDRef.GetEventType())
 
@@ -2262,7 +2263,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinksOnRepeatedUpdates(standalone boo
 	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{
 		TaskQueue: taskQueue,
 	}, wf, "initial input")
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	callbackLink := &commonpb.Link{
 		Variant: &commonpb.Link_WorkflowEvent_{
@@ -2305,19 +2306,19 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinksOnRepeatedUpdates(standalone boo
 
 	firstRequestID := uuid.NewString()
 	firstResp, err := sendUpdate(firstRequestID, nil)
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	// Second call reuses the same update ID once the first is already accepted, so
 	// it resolves immediately as a duplicate rather than waiting on a new WFT.
 	secondRequestID := uuid.NewString()
 	secondResp, err := sendUpdate(secondRequestID, []*commonpb.Link{callbackLink})
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	requireRequestIDLink := func(resp *workflowservice.UpdateWorkflowExecutionResponse, requestID string, eventType enumspb.EventType) {
 		requestIDRef := resp.GetLink().GetWorkflowEvent().GetRequestIdRef()
-		s.Require().NotNil(requestIDRef, "link should be a RequestIdReference")
-		s.Require().Equal(requestID, requestIDRef.GetRequestId())
-		s.Require().Equal(eventType, requestIDRef.GetEventType())
+		s.NotNil(requestIDRef, "link should be a RequestIdReference")
+		s.Equal(requestID, requestIDRef.GetRequestId())
+		s.Equal(eventType, requestIDRef.GetEventType())
 	}
 	requireRequestIDLink(firstResp, firstRequestID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
 	requireRequestIDLink(secondResp, secondRequestID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED)
@@ -2335,15 +2336,15 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinksOnRepeatedUpdates(standalone boo
 		},
 		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
 	})
-	s.Require().NoError(err)
+	s.NoError(err)
 
 	// Verify history has the OptionsUpdated event with the second requestID attached.
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: run.GetID()})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID()})
 	updatedEvent := s.RequireHistoryEvent(hist, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED)
 	updateOptions := updatedEvent.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions()
-	s.Require().Len(updateOptions, 1)
-	s.Require().Equal(secondRequestID, updateOptions[0].GetAttachedRequestId())
-	s.Require().Len(updateOptions[0].GetAttachedCompletionCallbacks(), 1)
+	s.Len(updateOptions, 1)
+	s.Equal(secondRequestID, updateOptions[0].GetAttachedRequestId())
+	s.Len(updateOptions[0].GetAttachedCompletionCallbacks(), 1)
 	protorequire.ProtoSliceEqual(
 		s.T(),
 		[]*commonpb.Link{callbackLink},
@@ -2352,14 +2353,175 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinksOnRepeatedUpdates(standalone boo
 
 	thirdRequestID := uuid.NewString()
 	thirdResp, err := sendUpdate(thirdRequestID, nil)
-	s.Require().NoError(err)
+	s.NoError(err)
 	eventRef := thirdResp.GetLink().GetWorkflowEvent().GetEventRef()
-	s.Require().NotNil(eventRef, "link should be an EventReference")
+	s.NotNil(eventRef, "link should be an EventReference")
 
 	updateAcceptedEvent := s.RequireHistoryEvent(hist, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
-	s.Require().Equal(updateAcceptedEvent.EventId, eventRef.EventId, "eventID should match the Accepted eventID of the original request")
-	s.Require().Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, eventRef.EventType)
+	s.Equal(updateAcceptedEvent.EventId, eventRef.EventId, "eventID should match the Accepted eventID of the original request")
+	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, eventRef.EventType)
 
 	// Clean up.
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "stop", nil))
+}
+
+// admitUpdateWithCallback sends an update request with one completion callback to the history
+// service, which supports waiting for admission. It returns the stage the update reached.
+func (s *NexusWorkflowUpdateTestSuite) admitUpdateWithCallback(
+	env *NexusTestEnv,
+	execution *commonpb.WorkflowExecution,
+	updateID, requestID, callbackURL string,
+) enumspb.UpdateWorkflowExecutionLifecycleStage {
+	resp, err := env.GetTestCluster().HistoryClient().UpdateWorkflowExecution(s.Context(), &historyservice.UpdateWorkflowExecutionRequest{
+		NamespaceId: env.NamespaceID().String(),
+		Request: &workflowservice.UpdateWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: execution,
+			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED},
+			Request: &updatepb.Request{
+				Meta: &updatepb.Meta{UpdateId: updateID},
+				Input: &updatepb.Input{
+					Name: "update",
+					Args: &commonpb.Payloads{Payloads: []*commonpb.Payload{testcore.MustToPayload(s.T(), "test")}},
+				},
+				RequestId: requestID,
+				CompletionCallbacks: []*commonpb.Callback{{
+					Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: callbackURL}},
+				}},
+			},
+		},
+	})
+	s.NoError(err)
+	return resp.GetResponse().GetStage()
+}
+
+// TestCallbacksAttachedForDuplicateOfAdmittedUpdate verifies that a second request with the same
+// update ID attaches its callbacks while the update is admitted but not yet sent to a worker.
+func (s *NexusWorkflowUpdateTestSuite) TestCallbacksAttachedForDuplicateOfAdmittedUpdate(standalone bool) {
+	if standalone {
+		s.T().Skip("test has no Nexus caller")
+	}
+	env := newNexusTestEnv(s.T(), true, enableUpdateCallbacksOpts()...)
+	ctx := s.Context()
+	taskQueue := testcore.RandomizeStr(s.T().Name())
+	updateID := "duplicate-admitted-update"
+	wf := newUpdateChildWorkflow(false)
+
+	// The worker starts only after both requests are applied, so the update stays admitted.
+	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		TaskQueue: taskQueue,
+	}, wf, "initial input")
+	s.NoError(err)
+
+	execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
+	firstRequestID, secondRequestID := uuid.NewString(), uuid.NewString()
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
+		s.admitUpdateWithCallback(env, execution, updateID, firstRequestID, "http://localhost:9999/first"))
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
+		s.admitUpdateWithCallback(env, execution, updateID, secondRequestID, "http://localhost:9999/second"))
+
+	s.startWorker(env, taskQueue, wf)
+	_, err = env.FrontendClient().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
+		Namespace: env.Namespace().String(),
+		UpdateRef: &updatepb.UpdateRef{
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+			UpdateId:          updateID,
+		},
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+	})
+	s.NoError(err)
+
+	// The first request's callbacks are in the UpdateAccepted event; the second request's are in an
+	// OptionsUpdated event.
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID()})
+	acceptedRequest := s.RequireHistoryEvent(hist, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED).
+		GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest()
+	s.Equal(firstRequestID, acceptedRequest.GetRequestId())
+	s.Len(acceptedRequest.GetCompletionCallbacks(), 1)
+	s.Equal("http://localhost:9999/first", acceptedRequest.GetCompletionCallbacks()[0].GetNexus().GetUrl())
+
+	updateOptions := s.RequireHistoryEvent(hist, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED).
+		GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions()
+	s.Len(updateOptions, 1)
+	s.Equal(secondRequestID, updateOptions[0].GetAttachedRequestId())
+	s.Len(updateOptions[0].GetAttachedCompletionCallbacks(), 1)
+	s.Equal("http://localhost:9999/second", updateOptions[0].GetAttachedCompletionCallbacks()[0].GetNexus().GetUrl())
+
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "stop", nil))
+}
+
+// TestCallbacksAttachedForDuplicateOfReappliedUpdate verifies that after a reset reapplies an
+// update as an UpdateAdmitted event, a request from another caller attaches its callbacks, and a
+// retry of the original request does not attach its callbacks a second time.
+func (s *NexusWorkflowUpdateTestSuite) TestCallbacksAttachedForDuplicateOfReappliedUpdate(standalone bool) {
+	if standalone {
+		s.T().Skip("test has no Nexus caller")
+	}
+	env := newNexusTestEnv(s.T(), true, enableUpdateCallbacksOpts()...)
+	ctx := s.Context()
+	taskQueue := testcore.RandomizeStr(s.T().Name())
+	updateID := "duplicate-reapplied-update"
+	// The update handler blocks on a signal, so the update is in-flight when the workflow is reset.
+	wf := newUpdateChildWorkflow(true)
+
+	// Accept the update in the first run, then stop the worker so that the reapplied update stays
+	// admitted in the new run.
+	firstWorker := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	firstWorker.RegisterWorkflow(wf)
+	s.NoError(firstWorker.Start())
+	s.T().Cleanup(firstWorker.Stop)
+	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{
+		ID:        taskQueue,
+		TaskQueue: taskQueue,
+	}, wf, "initial input")
+	s.NoError(err)
+	firstRequestID := uuid.NewString()
+	s.admitUpdateWithCallback(env, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		updateID, firstRequestID, "http://localhost:9999/first")
+	s.awaitUpdateAccepted(env, run.GetID(), run.GetRunID())
+	firstWorker.Stop()
+
+	resetResp, err := env.FrontendClient().ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()},
+		Reason:                    "test reset with in-flight update",
+		RequestId:                 uuid.NewString(),
+		WorkflowTaskFinishEventId: s.getFirstWFTaskCompleteEventID(env, run.GetID(), run.GetRunID()),
+	})
+	s.NoError(err)
+	newRunID := resetResp.GetRunId()
+
+	newExecution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: newRunID}
+	secondRequestID := uuid.NewString()
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
+		s.admitUpdateWithCallback(env, newExecution, updateID, secondRequestID, "http://localhost:9999/second"))
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED,
+		s.admitUpdateWithCallback(env, newExecution, updateID, firstRequestID, "http://localhost:9999/first"))
+
+	s.startWorker(env, taskQueue, wf)
+	s.awaitUpdateAccepted(env, run.GetID(), newRunID)
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), newRunID, "complete-update", nil))
+	_, err = env.FrontendClient().PollWorkflowExecutionUpdate(ctx, &workflowservice.PollWorkflowExecutionUpdateRequest{
+		Namespace: env.Namespace().String(),
+		UpdateRef: &updatepb.UpdateRef{
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: newRunID},
+			UpdateId:          updateID,
+		},
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED},
+	})
+	s.NoError(err)
+
+	// The new run attaches only the second request's callbacks, in a single OptionsUpdated event.
+	// The first request's callbacks were attached by the reapplied UpdateAdmitted event.
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: newRunID})
+	var updateOptions []*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate
+	for _, event := range hist {
+		updateOptions = append(updateOptions, event.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions()...)
+	}
+	s.Len(updateOptions, 1)
+	s.Equal(secondRequestID, updateOptions[0].GetAttachedRequestId())
+	s.Len(updateOptions[0].GetAttachedCompletionCallbacks(), 1)
+	s.Equal("http://localhost:9999/second", updateOptions[0].GetAttachedCompletionCallbacks()[0].GetNexus().GetUrl())
+
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), newRunID, "stop", nil))
 }

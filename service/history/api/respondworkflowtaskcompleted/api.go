@@ -19,7 +19,6 @@ import (
 	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
-	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/effect"
@@ -52,7 +51,6 @@ type (
 		config                         *configs.Config
 		shardContext                   historyi.ShardContext
 		workflowConsistencyChecker     api.WorkflowConsistencyChecker
-		timeSource                     clock.TimeSource
 		namespaceRegistry              namespace.Registry
 		eventNotifier                  events.Notifier
 		tokenSerializer                *tasktoken.Serializer
@@ -86,7 +84,6 @@ func NewWorkflowTaskCompletedHandler(
 		config:                     shardContext.GetConfig(),
 		shardContext:               shardContext,
 		workflowConsistencyChecker: workflowConsistencyChecker,
-		timeSource:                 shardContext.GetTimeSource(),
 		namespaceRegistry:          shardContext.GetNamespaceRegistry(),
 		eventNotifier:              eventNotifier,
 		tokenSerializer:            tokenSerializer,
@@ -171,7 +168,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// Otherwise, leave it nil here to avoid clearing the workflow context (but still return error to the caller).
 			errForRelease = retError
 		}
-		if retError != nil && currentWorkflowTask != nil && currentWorkflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE && ms.IsStickyTaskQueueSet() {
+		if retError != nil && currentWorkflowTask != nil && currentWorkflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE && ms.IsStickyTaskQueueSet() &&
+			ms.SessionWorkerQueue() == "" {
 			// If, while completing WFT, error is occurred and returned to the worker then worker will clear its cache.
 			// New WFT will also be created on sticky task queue and sent to worker.
 			// Because worker doesn't have a workflow in cache, it needs to replay it from the beginning,
@@ -183,6 +181,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// and will have full history attached to it.
 			// This is NOT 100% bulletproof solution because this write operation may also fail.
 			// TODO: remove this call when GetWorkflowExecutionHistory includes speculative WFT events.
+			//
+			// TODO(Shivam): This piece of code seems stale given that history.sendTransientOrSpeculativeWorkflowTaskEvents is true by default.
+			// Revisit this if session based workers in the future need added support for this. For now, we are taking the risk of shipping these
+			// events but not giving up worker affinity.
 			if clearStickyErr := handler.clearStickyTaskQueue(ctx, workflowLease.GetContext()); clearStickyErr != nil {
 				handler.logger.Error("Failed to clear stickiness after speculative workflow task failed to complete.",
 					tag.NewErrorTag("clear-sticky-error", clearStickyErr),
@@ -210,6 +212,14 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		// Mutable state wasn't changed yet and doesn't have to be cleared.
 		releaseLeaseWithError = false
 		return nil, serviceerror.NewNotFound("Workflow task not found.")
+	}
+
+	if workerQueue := ms.SessionWorkerQueue(); workerQueue != "" {
+		requestedStickyQueue := request.GetStickyAttributes().GetWorkerTaskQueue()
+		if requestedStickyQueue != nil && requestedStickyQueue.GetName() != workerQueue {
+			releaseLeaseWithError = false
+			return nil, serviceerror.NewInvalidArgument("workflow is bound to another session worker")
+		}
 	}
 
 	// We don't accept the request to create a new workflow task if the workflow is paused.
@@ -292,7 +302,12 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 	// When pagination is enabled, buffer intermediate pages and merge them into the final page
 	// before continuing through the normal workflow task completion path.
-	paginationResp, mergedCommands, err := handler.applyTaskCompletionPagination(weContext, token, request, nsName)
+	paginationResp, mergedCommands, releasePagination, err := handler.applyTaskCompletionPagination(weContext, token, request, nsName)
+	if releasePagination != nil {
+		// Keep the merged pages reserved in the pagination limiter until the transaction
+		// is persisted, so the limiter also bounds the memory held while persisting
+		defer releasePagination()
+	}
 	// In case of a buffer overflow fall through and fail the workflow task below
 	paginationOverflow := errors.Is(err, workflow.ErrTaskCompletionBufferSizeExceeded)
 	if !paginationOverflow && (paginationResp != nil || err != nil) {
@@ -330,13 +345,14 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	if checkWTHeartbeatTimeout {
 		// WorkflowTaskHeartbeatTimeout is a total duration for which workflow is allowed to send continuous heartbeats.
 		// Default is 30 minutes.
-		// Heartbeat duration is computed between now and OriginalScheduledTime, which is set when WT is scheduled and
+		// Heartbeat duration uses the workflow clock because OriginalScheduledTime includes skipped time.
+		// OriginalScheduledTime is set when WT is scheduled and
 		// carried over to the consequence WTs if they are heartbeat WTs.
 		// After this timeout is expired, WT is timed out (although this specific WT doesn't)
 		// and new WT will be scheduled on non-sticky task queue (see ClearStickyTaskQueue call bellow).
 		wtHeartbeatTimeoutDuration := handler.config.WorkflowTaskHeartbeatTimeout(nsName)
 		if currentWorkflowTask.OriginalScheduledTime.UnixNano() > 0 &&
-			handler.timeSource.Now().After(currentWorkflowTask.OriginalScheduledTime.Add(wtHeartbeatTimeoutDuration)) {
+			ms.Now().After(currentWorkflowTask.OriginalScheduledTime.Add(wtHeartbeatTimeoutDuration)) {
 
 			scope := handler.metricsHandler.WithTags(
 				metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope),
@@ -347,7 +363,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			if err != nil {
 				return nil, err
 			}
-			ms.ClearStickyTaskQueue()
+			// A slow but alive bound worker keeps the binding; only its death moves the workflow.
+			ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure)
 			wtHeartbeatTimedOut = true
 		}
 	}
@@ -365,7 +382,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		metrics.CompleteWorkflowTaskWithStickyDisabledCounter.With(handler.metricsHandler).Record(
 			1,
 			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope))
-		ms.ClearStickyTaskQueue()
+		// The binding, not the worker's cache, decides where a bound workflow's tasks go.
+		ms.ClearStickyTaskQueue(historyi.StickyClearForCacheDisabled)
 	} else {
 		metrics.CompleteWorkflowTaskWithStickyEnabledCounter.With(handler.metricsHandler).Record(
 			1,
@@ -377,7 +395,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// It is possible that the WF has been redirected to another build ID since this WFT started, in that case
 			// we should not set sticky queue of the old build ID and keep the normal queue to let Matching send the
 			// next WFT to the right build ID.
-			ms.SetStickyTaskQueue(request.StickyAttributes.WorkerTaskQueue.GetName(), request.StickyAttributes.GetScheduleToStartTimeout())
+			if err := ms.SetStickyTaskQueue(request.StickyAttributes.WorkerTaskQueue.GetName(), request.StickyAttributes.GetScheduleToStartTimeout()); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -411,6 +431,18 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				"binary %v is marked as bad deployment",
 				//nolint:staticcheck // SA1019 deprecated stamp will clean up later
 				request.GetBinaryChecksum()),
+			false)
+	} else if !wtHeartbeatTimedOut && ms.HasExclusiveBinding() &&
+		ms.GetEffectiveVersioningBehavior() == enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE {
+		// A workflow bound to a single-session worker cannot leave it to follow a new current version, so only pinned
+		// (or unversioned) bound workflows are supported. The task keeps failing on the bound worker until the workflow
+		// is declared pinned, or its auto-upgrade versioning override is removed. A task already timed out by
+		// heartbeating is not failed again.
+		wtFailedCause = newWorkflowTaskFailedCause(
+			enumspb.WORKFLOW_TASK_FAILED_CAUSE_FEATURE_DISABLED,
+			serviceerror.NewInvalidArgument(
+				"auto-upgrade versioning behavior is not supported on single-session workers: set the pinned behavior on "+
+					"the workflow or the worker's default, or remove the workflow's auto-upgrade versioning override"),
 			false)
 	} else {
 		namespace := namespaceEntry.Name()
@@ -657,6 +689,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				false,
 				nil,
 				-1, // sentinel: inline path didn't consult matching, has no routing revision
+				currentWorkflowTask.WorkerControlQueue,
+				ms.SessionInfo(),
 			)
 			if err != nil {
 				return nil, err
@@ -787,6 +821,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			false,
 			nil,
 			-1, // sentinel: inline path didn't consult matching, has no routing revision
+			currentWorkflowTask.WorkerControlQueue,
+			ms.SessionInfo(),
 		)
 		if err != nil {
 			return nil, err
@@ -851,21 +887,22 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 // request proceeds through the normal completion path:
 //   - intermediate pages are buffered on the cached workflow context
 //   - for the final page the buffered intermediate pages are returned as mergedCommands,
-//     to be merged ahead of the page's own commands by the caller
+//     to be merged ahead of the page's own commands by the caller, together with
+//     releaseBuffer, which the caller invokes after the transaction is persisted
 func (handler *WorkflowTaskCompletedHandler) applyTaskCompletionPagination(
 	weContext historyi.WorkflowContext,
 	token *tokenspb.Task,
 	request *workflowservice.RespondWorkflowTaskCompletedRequest,
 	nsName string,
-) (resp *historyservice.RespondWorkflowTaskCompletedResponse, mergedCommands []*commandpb.Command, err error) {
+) (resp *historyservice.RespondWorkflowTaskCompletedResponse, mergedCommands []*commandpb.Command, releaseBuffer func(), err error) {
 	if !handler.config.EnableWorkflowTaskCompletionPagination(nsName) {
 		if request.GetIntermediatePage() || request.GetPageNumber() > 0 {
-			return nil, nil, serviceerror.NewFailedPreconditionf(
+			return nil, nil, nil, serviceerror.NewFailedPreconditionf(
 				"workflow task completion pagination is disabled for this namespace %s",
 				nsName,
 			)
 		}
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 
 	schedID := token.GetScheduledEventId()
@@ -875,21 +912,21 @@ func (handler *WorkflowTaskCompletedHandler) applyTaskCompletionPagination(
 	case request.GetIntermediatePage():
 		// Buffer this page on the cached context
 		if err := weContext.AppendTaskCompletionPage(schedID, attempt, request); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return &historyservice.RespondWorkflowTaskCompletedResponse{}, nil, nil
+		return &historyservice.RespondWorkflowTaskCompletedResponse{}, nil, nil, nil
 	case request.GetPageNumber() > 0:
 		// Final page: return the buffered intermediate pages so the caller can merge
 		// them ahead of this page's own commands.
-		mergedCommands, err := weContext.GetMergedTaskCompletionPages(schedID, attempt, request)
+		mergedCommands, releaseBuffer, err := weContext.GetMergedTaskCompletionPages(schedID, attempt, request)
 		if err != nil {
 			// Buffer lost (e.g. the context was evicted between pages).
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
-		return nil, mergedCommands, nil
+		return nil, mergedCommands, releaseBuffer, nil
 	}
 
-	return nil, nil, nil
+	return nil, nil, nil, nil
 }
 
 func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse(
@@ -1192,7 +1229,7 @@ func (handler *WorkflowTaskCompletedHandler) clearStickyTaskQueue(ctx context.Co
 	if err != nil {
 		return err
 	}
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure)
 	err = wfContext.UpdateWorkflowExecutionAsActive(ctx, handler.shardContext)
 	if err != nil {
 		return err

@@ -21,8 +21,14 @@ func getCommands(
 	taskCategoryRegistry tasks.TaskCategoryRegistry,
 	prompterFactory PrompterFactory,
 	taskBlobEncoder TaskBlobEncoder,
+	namespaceReplicationOptions namespaceReplicationOptions,
 ) []*cli.Command {
 	return []*cli.Command{
+		{
+			Name:        "namespace",
+			Usage:       "Run admin operations on namespaces",
+			Subcommands: newNamespaceReplicationCommands(clientFactory, namespaceReplicationOptions, prompterFactory),
+		},
 		{
 			Name:        "execution",
 			Aliases:     []string{"e", "w", "workflow"},
@@ -81,6 +87,12 @@ func getCommands(
 			Aliases:     []string{"vis"},
 			Usage:       "Run admin operation on visibility",
 			Subcommands: newAdminVisibilityCommands(clientFactory),
+		},
+		{
+			Name:        "worker-deployment",
+			Aliases:     []string{"wd"},
+			Usage:       "Run admin operation on a Worker Deployment",
+			Subcommands: newAdminWorkerDeploymentCommands(clientFactory),
 		},
 		{
 			Name:        "decode",
@@ -358,6 +370,35 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 			},
 			Action: func(c *cli.Context) error {
 				return AdminDeleteWorkflow(c, clientFactory, prompterFactory(c))
+			},
+		},
+	}
+}
+
+func newAdminWorkerDeploymentCommands(clientFactory ClientFactory) []*cli.Command {
+	return []*cli.Command{
+		{
+			Name:  "describe",
+			Usage: "Print a Worker Deployment's state as JSON, including its version count, as of the start of its current (or given) run",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:     FlagNamespace,
+					Usage:    "Namespace name",
+					Required: true,
+				},
+				&cli.StringFlag{
+					Name:     FlagDeploymentName,
+					Usage:    "Worker Deployment name",
+					Required: true,
+				},
+				&cli.StringFlag{
+					Name:    FlagRunID,
+					Aliases: FlagRunIDAlias,
+					Usage:   "Run ID of the Worker Deployment workflow (default: current run)",
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminDescribeWorkerDeployment(c, clientFactory)
 			},
 		},
 	}

@@ -225,7 +225,7 @@ func (c *operationContext) interceptRequest(
 			if source, ok := respHeaders[commonnexus.FailureSourceHeaderName]; ok && source != commonnexus.FailureSourceWorker {
 				c.requestErrorHandler.HandleError(
 					request,
-					"",
+					c.apiName,
 					c.metricsHandlerForInterceptors,
 					[]tag.Tag{tag.Operation(c.method), tag.WorkflowNamespace(c.namespaceName)},
 					retErr,
@@ -692,7 +692,7 @@ func (h *nexusHandler) nexusClientForActiveCluster(oc *operationContext, service
 		oc.logger.Error("failed to forward Nexus request. error constructing ServiceBaseURL",
 			tag.URL(httpClient.BaseURL()),
 			tag.WorkflowNamespace(oc.namespaceName),
-			tag.WorkflowTaskQueueName(oc.taskQueue),
+			tag.TaskQueueName(oc.taskQueue),
 			tag.Error(err))
 		oc.metricsHandler = oc.metricsHandler.WithTags(metrics.OutcomeTag("request_forwarding_failed"))
 		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "request forwarding failed")
