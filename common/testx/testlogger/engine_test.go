@@ -138,7 +138,7 @@ func (s *engineSuite) assertMatches(level testlogger.Level, msg string, tags []f
 			tl.Panic(msg, tags...)
 		})
 	default:
-		s.T().Fatalf("Unknown log level %s", level)
+		s.Failf("unknown log level", "level %s", level)
 	}
 }
 
@@ -193,7 +193,7 @@ func (s *engineSuite) assertFails(level testlogger.Level, msg string, tags []fie
 		tl.Panic(msg, tags...)
 		s.True(mt.Failed())
 	default:
-		s.T().Fatalf("Unknown log level %s", level)
+		s.Failf("unknown log level", "level %s", level)
 	}
 }
 
