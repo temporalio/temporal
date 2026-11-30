@@ -54,12 +54,10 @@ func generateReport(names []string, suffix string, kind failureType) *junitRepor
 		})
 	}
 	return &junitReport{
-		Testsuites: junit.Testsuites{
-			Suites: []junit.Testsuite{
-				{
-					Name:      "suite",
-					Testcases: testcases,
-				},
+		Suites: []junit.Testsuite{
+			{
+				Name:      "suite",
+				Testcases: testcases,
 			},
 		},
 	}
