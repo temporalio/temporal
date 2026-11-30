@@ -18,7 +18,7 @@ Run indices `0` through `3` for this example. If either variable is empty, all
 tests run. Sharded runs require a non-empty salt. Selected tests and their
 nested subtests stay on the same shard.
 
-`parallelsuite.Run` shards suites automatically; see the lane configuration below.
+Parallel suites shard without calling it; see [Parallel suites](#parallel-suites).
 
 ## Lane configuration
 
@@ -35,11 +35,25 @@ lanes:
       - example.com/project/tests
 ```
 
-With the shard count and index set, `parallelsuite.Run` shards suites in listed
-packages. It finds the package from the test binary's build information and the
-file by searching upward from the test working directory. Unlisted packages run
-in full. Set `TESTSHARD_CONFIG_FILE` to use another file. Other test runners can
-call `testshard.FromTestEnv()` or `testshard.FromEnvForPackage(importPath)`.
+## Parallel suites
+
+`parallelsuite.Run` shards suites without further configuration:
+
+```go
+func TestMySuite(t *testing.T) {
+	parallelsuite.Run(t, &MySuite{})
+}
+```
+
+With the shard count and index set, it runs only the suite methods that hash to
+the current shard, using their full test names and the salt of the package's lane.
+A method's nested subtests stay with it. It finds the package from the test
+binary's build information, and the manifest by searching upward from the test
+working directory. Unlisted packages run in full. Set `TESTSHARD_CONFIG_FILE` to
+use another file.
+
+Other test runners can call `testshard.FromTestEnv()` or
+`testshard.FromEnvForPackage(importPath)`.
 
 ## Optimizer
 
