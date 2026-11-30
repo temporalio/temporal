@@ -552,25 +552,6 @@ message ApplyTaskQueueUserDataReplicationEventRequest {
 
 message ApplyTaskQueueUserDataReplicationEventResponse {}
 
-message TaskQueueUserDataReplicationInfo {
-  // Cluster that published the source task.
-  string source_cluster = 1;
-  // Cluster processing the source task.
-  string target_cluster = 2;
-  // ID assigned by the source namespace replication queue.
-  int64 source_task_id = 3;
-  // Identifies one delivery of the task to the target worker.
-  string delivery_id = 4;
-  // One-based worker attempt within this delivery.
-  int32 worker_attempt = 5;
-  // Host serving the root Matching apply invocation.
-  string root_host = 6;
-  // Identifies one root Matching apply invocation.
-  string call_id = 7;
-  // Namespace name resolved at the root Matching partition.
-  string namespace = 8;
-}
-
 message GetBuildIdTaskQueueMappingRequest {
   string namespace_id = 1;
   string build_id = 2;
@@ -890,4 +871,23 @@ message PollConditions {
   // response. This is most useful combined with min_priority, to poll for task at a specific
   // priority level on a partition that you think is there.
   bool no_wait = 2;
+}
+
+message TaskQueueUserDataReplicationInfo {
+  // Cluster that published the source task.
+  string source_cluster = 1;
+  // Cluster processing the source task.
+  string target_cluster = 2;
+  // ID assigned by the source namespace replication queue.
+  int64 source_task_id = 3;
+  // Identifies one delivery of the task to the target worker.
+  string delivery_id = 4;
+  // One-based worker attempt within this delivery.
+  int32 worker_attempt = 5;
+  // Host serving the root Matching apply invocation.
+  string root_host = 6;
+  // Identifies one root Matching apply invocation.
+  string call_id = 7;
+  // Namespace name resolved by the worker and refreshed by root Matching.
+  string namespace = 8;
 }

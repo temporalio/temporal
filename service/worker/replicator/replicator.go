@@ -168,6 +168,7 @@ func (r *Replicator) listenToClusterMetadataChange() {
 						log.With(r.logger, tag.ComponentReplicationTaskProcessor, tag.SourceCluster(clusterName)),
 						r.eventLogger,
 						r.emitNamespaceLifecycleEvents,
+						r.userDataReplicationEvents,
 						r.eventDataProvider,
 						remoteAdminClient,
 						r.metricsHandler,
@@ -179,7 +180,6 @@ func (r *Replicator) listenToClusterMetadataChange() {
 						r.matchingClient,
 						r.namespaceRegistry,
 					)
-					processor.userDataReplicationEvents = r.userDataReplicationEvents
 					processor.Start()
 					r.namespaceProcessors[clusterName] = processor
 				}

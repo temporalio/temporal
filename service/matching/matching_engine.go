@@ -2811,6 +2811,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 	observation := e.newUserDataReplicationApplyObservation(req)
 	if observation != nil {
 		defer func() {
+			// A panic leaves both return values unset and is handled by the caller.
 			if response != nil || retErr != nil {
 				e.emitUserDataReplicationRootApply(req, observation, retErr)
 			}

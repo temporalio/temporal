@@ -79,6 +79,7 @@ func TestRetryPolicyForTask(t *testing.T) {
 		nil, // logger
 		nil, // eventLogger
 		dynamicconfig.GetBoolPropertyFn(false),
+		nil, // userDataReplicationEvents
 		wideevents.NewDefaultNamespaceReplicationTaskEventDataProvider(),
 		nil,                        // remotePeer
 		metrics.NoopMetricsHandler, // metricsHandler — actually used by constructor
@@ -356,6 +357,7 @@ func TestTaskQueueUserDataWideEventsForMatchingRetryAndDLQ(t *testing.T) {
 	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult, wideevents.TaskQueueUserDataDLQWrite}, replicationEventPhases(eventLogger.records))
 	apply := replicationEventDetails(t, eventLogger.records[0])
 	require.InDelta(t, 1, apply["attempt_count"], 0)
+	require.NotContains(t, apply, "worker_attempt")
 	require.Equal(t, "InvalidArgument", apply["error_code"])
 	require.Equal(t, "non_retryable_error", apply["retry_stop_reason"])
 	require.Equal(t, calls[0].GetDeliveryId(), apply["delivery_id"])
@@ -363,13 +365,16 @@ func TestTaskQueueUserDataWideEventsForMatchingRetryAndDLQ(t *testing.T) {
 	require.Equal(t, calls[0].GetDeliveryId(), dlq["delivery_id"])
 	require.Equal(t, "acknowledged", dlq["outcome"])
 	require.InDelta(t, 2, dlq["attempt_count"], 0)
-	require.Equal(t, true, dlq["earlier_worker_attempt_outcome_unknown"])
+	require.Equal(t, true, dlq["earlier_worker_dlq_attempt_unknown"])
 	require.InDelta(t, 0, dlq["dlq_message_id"], 0)
 	require.Equal(t, false, dlq["above_observed_dlq_ack_level"])
 }
 
 func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
-	p, task, _, _, _ := newReplicationEventTestProcessor(t, false, 1)
+	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 1)
+	p.userDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
+		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true, SuccessNamespaces: []string{"payments"}}
+	}
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	metricsHandler := metricstest.NewCaptureHandler()
@@ -388,6 +393,7 @@ func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
 
 	p.handleReplicationTasks()
 
+	require.Empty(t, eventLogger.records)
 	outcomes := capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyOutcomes.Name()]
 	require.Len(t, outcomes, 1)
 	require.Equal(t, taskQueueUserDataMetricsOutcomeNotAdmitted, outcomes[0].Tags[metrics.OutcomeTag("").Key])
@@ -395,7 +401,10 @@ func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
 }
 
 func TestHandleTaskQueueUserDataLocalNamespaceNotAdmitted(t *testing.T) {
-	p, task, _, _, _ := newReplicationEventTestProcessor(t, false, 1)
+	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 1)
+	p.userDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
+		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true, SuccessNamespaces: []string{"payments"}}
+	}
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	metricsHandler := metricstest.NewCaptureHandler()
@@ -420,6 +429,10 @@ func TestHandleTaskQueueUserDataLocalNamespaceNotAdmitted(t *testing.T) {
 
 	p.handleReplicationTasks()
 
+	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult}, replicationEventPhases(eventLogger.records))
+	details := replicationEventDetails(t, eventLogger.records[0])
+	require.Equal(t, "skipped", details["outcome"])
+	require.Equal(t, "local_namespace", details["skip_reason"])
 	outcomes := capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyOutcomes.Name()]
 	require.Len(t, outcomes, 1)
 	require.Equal(t, taskQueueUserDataMetricsOutcomeNotAdmitted, outcomes[0].Tags[metrics.OutcomeTag("").Key])

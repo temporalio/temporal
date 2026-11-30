@@ -50,6 +50,7 @@ func newReplicationMessageProcessor(
 	logger log.Logger,
 	eventLogger otellog.Logger,
 	emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn,
+	userDataReplicationEvents dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig],
 	eventDataProvider wideevents.NamespaceReplicationTaskEventDataProvider,
 	remotePeer adminservice.AdminServiceClient,
 	metricsHandler metrics.Handler,
@@ -90,6 +91,7 @@ func newReplicationMessageProcessor(
 		logger:                       logger,
 		eventLogger:                  eventLogger,
 		emitNamespaceLifecycleEvents: emitNamespaceLifecycleEvents,
+		userDataReplicationEvents:    userDataReplicationEvents,
 		eventDataProvider:            eventDataProvider,
 		remotePeer:                   remotePeer,
 		namespaceTaskExecutor:        namespaceTaskExecutor,
@@ -335,17 +337,17 @@ func (p *replicationMessageProcessor) emitTaskQueueUserDataApplyResult(
 	delivery *taskQueueUserDataDelivery,
 	err error,
 ) {
-	var outcome string
-	switch {
-	case err != nil:
+	outcome := "acknowledged"
+	if err != nil {
 		outcome = "failed"
-	case delivery.skipReason != "":
-		outcome = "skipped"
-	default:
-		if !slices.Contains(delivery.config.SuccessNamespaces, delivery.info.GetNamespace()) {
+	} else {
+		namespaceName := delivery.info.GetNamespace()
+		if namespaceName == "" || !slices.Contains(delivery.config.SuccessNamespaces, namespaceName) {
 			return
 		}
-		outcome = "acknowledged"
+		if delivery.skipReason != "" {
+			outcome = "skipped"
+		}
 	}
 
 	details := map[string]any{
@@ -401,7 +403,7 @@ func (p *replicationMessageProcessor) writeNamespaceReplicationDLQ(
 			attemptCtx = persistence.WithNamespaceReplicationDLQWriteObservation(ctx, observation)
 		}
 		err := p.putNamespaceReplicationTaskToDLQ(attemptCtx, task, observation)
-		unknown = observation != nil && observation.Stage == "enqueue" &&
+		unknown = observation != nil && observation.Stage == persistence.NamespaceReplicationDLQStageEnqueue &&
 			wideevents.TaskQueueUserDataReplicationOutcomeUnknown(err)
 		return err
 	}, policy, isTransientRetryableError)
@@ -409,8 +411,8 @@ func (p *replicationMessageProcessor) writeNamespaceReplicationDLQ(
 		return err
 	}
 	details := map[string]any{
-		"attempt_count":                          attemptCount,
-		"earlier_worker_attempt_outcome_unknown": earlierUnknown,
+		"attempt_count":                      attemptCount,
+		"earlier_worker_dlq_attempt_unknown": earlierUnknown,
 	}
 	switch {
 	case err == nil:
@@ -434,8 +436,6 @@ func (p *replicationMessageProcessor) writeNamespaceReplicationDLQ(
 		} else {
 			details["dlq_ack_lookup_error_code"] = wideevents.TaskQueueUserDataReplicationErrorCode(ackErr).String()
 		}
-	} else if observation.ReportedMessageID != nil {
-		details["reported_dlq_message_id"] = *observation.ReportedMessageID
 	}
 	wideevents.Emit(p.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
 		Phase:       wideevents.TaskQueueUserDataDLQWrite,
@@ -493,7 +493,7 @@ func (p *replicationMessageProcessor) putNamespaceReplicationTaskToDLQ(
 			return err
 		}
 		if observation != nil {
-			observation.Stage = "enqueue"
+			observation.Stage = persistence.NamespaceReplicationDLQStageEnqueue
 		}
 		metrics.NamespaceReplicationEnqueueDLQCount.With(p.metricsHandler).
 			Record(1,
@@ -583,7 +583,7 @@ func (p *replicationMessageProcessor) handleTaskQueueUserDataReplicationTask(
 		}
 	case *serviceerror.NamespaceNotFound:
 		if observed {
-			delivery.skipReason = "namespace_not_found"
+			delivery.info.Namespace = ""
 		}
 		// The namespace in the request isn't registered on this cluster, drop the replication task.
 		// This is okay and enables using the cluster-global replication queue to replicate different namespaces to

@@ -42,7 +42,9 @@ func (e TaskQueueUserDataReplicationEvent) Attributes() []log.KeyValue {
 			details["source_cluster"] = e.Info.GetSourceCluster()
 			details["source_task_id"] = e.Info.GetSourceTaskId()
 			details["delivery_id"] = e.Info.GetDeliveryId()
-			details["worker_attempt"] = e.Info.GetWorkerAttempt()
+			if e.Phase == TaskQueueUserDataRootApply || e.Phase == TaskQueueUserDataTargetWrite {
+				details["worker_attempt"] = e.Info.GetWorkerAttempt()
+			}
 		}
 		if e.Info.GetCallId() != "" {
 			details["call_id"] = e.Info.GetCallId()

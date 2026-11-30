@@ -296,7 +296,7 @@ response to a StartWorkflowExecution request and skipping the trip through match
 	TaskQueueUserDataReplicationEvents = NewGlobalTypedSetting(
 		"system.taskQueueUserDataReplicationEvents",
 		TaskQueueUserDataReplicationEventsConfig{},
-		`Controls emission of task queue user data replication wide events. Enabled emits failures and skips, and SuccessNamespaces enables success events for the specified namespace names.`,
+		`Controls emission of task queue user data replication wide events. Enabled emits failures. SuccessNamespaces also enables successful applies, commits, and skips for those namespace names.`,
 	)
 	PersistenceHealthSignalMetricsEnabled = NewGlobalBoolSetting(
 		"system.persistenceHealthSignalMetricsEnabled",

@@ -185,8 +185,11 @@ func (q *sqlQueue) EnqueueMessageToDLQ(
 	if err != nil {
 		return persistence.EmptyQueueMessageID, serviceerror.NewUnavailable(err.Error())
 	}
-	persistence.RecordNamespaceReplicationDLQMessageID(ctx, insertedMessageID)
-	return lastMessageID + 1, nil
+	messageID := lastMessageID + 1
+	if insertedMessageID != messageID {
+		persistence.RecordNamespaceReplicationDLQMessageID(ctx, insertedMessageID)
+	}
+	return messageID, nil
 }
 
 func (q *sqlQueue) ReadMessagesFromDLQ(
