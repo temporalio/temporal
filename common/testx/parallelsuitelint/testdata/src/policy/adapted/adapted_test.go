@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"adapter"
+
 	ps "go.temporal.io/testx/parallelsuite"
 )
 

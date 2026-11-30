@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"adapter"
+
 	legacy "github.com/stretchr/testify/suite"
 	ps "go.temporal.io/testx/parallelsuite"
 )

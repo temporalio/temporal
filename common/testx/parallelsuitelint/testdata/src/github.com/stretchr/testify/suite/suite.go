@@ -10,7 +10,7 @@ type TestingSuite interface {
 
 type Suite struct{}
 
-func (*Suite) T() *testing.T { return nil }
-func (*Suite) SetT(*testing.T) {}
-func (*Suite) SetS(TestingSuite) {}
+func (*Suite) T() *testing.T       { return nil }
+func (*Suite) SetT(*testing.T)     {}
+func (*Suite) SetS(TestingSuite)   {}
 func Run(*testing.T, TestingSuite) {}
