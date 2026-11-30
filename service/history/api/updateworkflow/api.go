@@ -417,11 +417,12 @@ func (u *Updater) OnSuccess(
 				// The bound multi-session worker is dead: unbind now, as for any other task. That write turns this
 				// speculative task into a normal one, so it stays in history even if the update is rejected; it then
 				// goes to the normal queue, where a session worker binds the workflow.
-				if err = unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
+				err = unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
 					NamespaceId: u.wfKey.NamespaceID,
 					Execution:   &commonpb.WorkflowExecution{WorkflowId: u.wfKey.WorkflowID, RunId: u.wfKey.RunID},
 					WorkerQueue: u.taskQueue.GetName(),
-				}, u.shardCtx, u.workflowConsistencyChecker); err == nil {
+				}, u.shardCtx, u.workflowConsistencyChecker)
+				if err == nil {
 					err = u.addWorkflowTaskToNormalQueue(ctx)
 				}
 			default:
