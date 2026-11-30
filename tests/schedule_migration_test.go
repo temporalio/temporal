@@ -47,6 +47,129 @@ type ScheduleMigrationTestSuite struct {
 	parallelsuite.Suite[*ScheduleMigrationTestSuite]
 }
 
+func TestScheduleCreateReservations(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		prior            string
+		viaV2            bool
+		differentRequest bool
+		want             string
+		wantV1           bool
+		wantV2           bool
+	}{
+		{name: "new V1", wantV1: true},
+		{name: "new V2", viaV2: true, wantV2: true},
+		{name: "V1 reservation retry V1", prior: "CHASM sentinel", wantV1: true},
+		{name: "V1 reservation retry V2", prior: "CHASM sentinel", viaV2: true, want: "retry"},
+		{name: "V2 reservation retry V1", prior: "dummy", want: "retry"},
+		{name: "V2 reservation retry V2", prior: "dummy", viaV2: true, wantV2: true},
+		{name: "legacy V2 reservation retry V1", prior: "legacy dummy", want: "retry"},
+		{name: "legacy V2 reservation retry V2", prior: "legacy dummy", viaV2: true, wantV2: true},
+		{name: "both reservations retry V1", prior: "both", want: "retry"},
+		{name: "both reservations retry V2", prior: "both", viaV2: true, want: "retry"},
+		{name: "V1 succeeded retry V1", prior: "V1", wantV1: true},
+		{name: "V1 succeeded retry V2", prior: "V1", viaV2: true, want: "conflict", wantV1: true},
+		{name: "V2 succeeded retry V2", prior: "V2", viaV2: true, wantV2: true},
+		{name: "V2 succeeded retry V1", prior: "V2", want: "conflict", wantV2: true},
+		{name: "legacy V2 succeeded retry V2", prior: "legacy V2", viaV2: true, wantV2: true},
+		{name: "legacy V2 succeeded retry V1", prior: "legacy V2", want: "conflict", wantV2: true},
+		{name: "foreign V1", prior: "V1", differentRequest: true, want: "conflict", wantV1: true},
+		{name: "foreign V2", prior: "V2", viaV2: true, differentRequest: true, want: "conflict", wantV2: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := newScheduleEnv(t,
+				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+				testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerCreation, false),
+				testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, true),
+			)
+			ctx := testcontext.For(t)
+			nsName, nsID := env.Namespace().String(), env.NamespaceID().String()
+			sid, requestID := testcore.RandomizeStr("reservation"), uuid.NewString()
+			create := func(viaV2 bool, rid string) error {
+				_, err := env.FrontendClient().CreateSchedule(contextFactoryFor(viaV2)(ctx), &workflowservice.CreateScheduleRequest{
+					Namespace: nsName, ScheduleId: sid, RequestId: rid,
+					Schedule: &schedulepb.Schedule{
+						Spec:  &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+						State: &schedulepb.ScheduleState{Paused: true},
+						Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
+							StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+								WorkflowId: sid + "-action", WorkflowType: &commonpb.WorkflowType{Name: "unused"},
+								TaskQueue: &taskqueuepb.TaskQueue{Name: "unused"},
+							},
+						}},
+					},
+				})
+				return err
+			}
+			if tc.prior == "dummy" || tc.prior == "legacy dummy" || tc.prior == "legacy V2" || tc.prior == "both" {
+				dummyRequestID := uuid.NewString()
+				if strings.HasPrefix(tc.prior, "legacy") {
+					// Unfixed V2 frontends reused the caller's real-create request ID.
+					dummyRequestID = requestID
+				}
+				_, err := env.GetTestCluster().HistoryClient().StartWorkflowExecution(ctx, common.CreateHistoryStartWorkflowRequest(
+					nsID, &workflowservice.StartWorkflowExecutionRequest{
+						Namespace: nsName, WorkflowId: scheduler.WorkflowIDPrefix + sid,
+						WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+						TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+						RequestId:                dummyRequestID,
+						WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+						WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+					}, nil, nil, time.Now().UTC(),
+				))
+				require.NoError(t, err)
+			}
+			if tc.prior == "CHASM sentinel" || tc.prior == "both" {
+				_, err := env.GetTestCluster().SchedulerClient().CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
+					NamespaceId: nsID, Namespace: nsName, ScheduleId: sid,
+				})
+				require.NoError(t, err)
+			}
+			if tc.prior == "V1" || tc.prior == "V2" || tc.prior == "legacy V2" {
+				require.NoError(t, create(tc.prior != "V1", requestID))
+			}
+			if tc.differentRequest {
+				requestID = uuid.NewString()
+			}
+			err := create(tc.viaV2, requestID)
+			switch tc.want {
+			case "retry":
+				var unavailable *serviceerror.Unavailable
+				require.ErrorAs(t, err, &unavailable)
+			case "conflict":
+				var conflict *serviceerror.WorkflowExecutionAlreadyStarted
+				require.ErrorAs(t, err, &conflict)
+			default:
+				require.NoError(t, err)
+			}
+
+			v1, err := env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+				NamespaceId: nsID,
+				Request: &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: nsName, Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + sid},
+				},
+			})
+			if _, notFound := errors.AsType[*serviceerror.NotFound](err); !notFound {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantV1, v1.GetWorkflowExecutionInfo().GetType().GetName() == scheduler.WorkflowType)
+			v2, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(ctx, &schedulerpb.DescribeScheduleRequest{
+				NamespaceId:     nsID,
+				FrontendRequest: &workflowservice.DescribeScheduleRequest{Namespace: nsName, ScheduleId: sid},
+			})
+			if tc.wantV2 {
+				require.NoError(t, err)
+				require.NotNil(t, v2)
+			} else {
+				var notFound *serviceerror.NotFound
+				require.ErrorAs(t, err, &notFound)
+			}
+		})
+	}
+}
+
 func TestScheduleMigrationTestSuite(t *testing.T) {
 	testcore.UseSuiteScopedCluster(t)                                   //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.
 	parallelsuite.RunLegacySequential(t, &ScheduleMigrationTestSuite{}) //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.

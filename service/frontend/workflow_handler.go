@@ -3695,15 +3695,13 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 		FrontendRequest: request,
 	})
 	if err != nil {
-		// The CHASM handler returns NotFound when the key is occupied by a
-		// sentinel (written by a V1-path node that raced us). Translate to
-		// WorkflowExecutionAlreadyStarted so the SDK can map it to
-		// ErrScheduleAlreadyRunning.
+		// A sentinel reserves the ID but does not prove a schedule exists.
+		// Let the client retry creation rather than reporting a real conflict.
 		if isSchedulerErrorLegacyRoutable(err) {
 			wh.logger.Warn("CreateSchedule race detected: sentinel found at CHASM key",
 				tag.ScheduleID(request.ScheduleId))
-			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-				fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+			return nil, serviceerror.NewUnavailablef(
+				"schedule %q: creation is in progress, retry", request.GetScheduleId())
 		}
 		if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyExistsErr.Message, "", "")
@@ -3803,7 +3801,7 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 		SearchAttributes:         sa,
 		Priority:                 &commonpb.Priority{}, // ie default priority
 	}
-	_, err = wh.historyClient.StartWorkflowExecution(
+	startResp, err := wh.historyClient.StartWorkflowExecution(
 		ctx,
 		common.CreateHistoryStartWorkflowRequest(
 			namespaceID.String(),
@@ -3825,13 +3823,29 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 				// A dummy workflow exists — a CHASM-path node raced us.
 				wh.logger.Warn("CreateSchedule race detected: sentinel found at V1 key",
 					tag.ScheduleID(request.ScheduleId))
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+				return nil, serviceerror.NewUnavailablef(
+					"schedule %q: creation is in progress, retry", request.GetScheduleId())
 			}
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
 				fmt.Sprintf("schedule %q is already registered", request.ScheduleId), "", "")
 		}
 		return nil, err
+	}
+	// Older frontends used the real create's request ID for dummy reservations.
+	// A successful start can therefore be deduplicated onto a dummy workflow.
+	descResp, err := wh.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+		NamespaceId: namespaceID.String(),
+		Request: &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: request.GetNamespace(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: startResp.GetRunId()},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if descResp.GetWorkflowExecutionInfo().GetType().GetName() != scheduler.WorkflowType {
+		return nil, serviceerror.NewUnavailablef(
+			"schedule %q: creation is in progress, retry", request.GetScheduleId())
 	}
 	token := make([]byte, 8)
 	binary.BigEndian.PutUint64(token, scheduler.InitialConflictToken)
@@ -3849,12 +3863,13 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 	request *workflowservice.CreateScheduleRequest,
 ) error {
 	startReq := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:                request.Namespace,
-		WorkflowId:               scheduler.WorkflowIDPrefix + request.ScheduleId,
-		WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
-		TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
-		Identity:                 request.Identity,
-		RequestId:                request.RequestId,
+		Namespace:    request.Namespace,
+		WorkflowId:   scheduler.WorkflowIDPrefix + request.ScheduleId,
+		WorkflowType: &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+		TaskQueue:    &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+		Identity:     request.Identity,
+		// A reservation must not deduplicate with a real scheduler start.
+		RequestId:                uuid.NewString(),
 		WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		// Set TemporalNamespaceDivision so the dummy is hidden from

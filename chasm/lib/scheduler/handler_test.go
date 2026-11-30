@@ -110,6 +110,17 @@ func TestSentinelHandler_MigrateToWorkflow(t *testing.T) {
 }
 
 func TestHandler_CreateSchedule_Sentinel(t *testing.T) {
+	t.Parallel()
+	for _, requestID := range []string{"", "same-as-create"} {
+		t.Run("sentinel request ID "+requestID, func(t *testing.T) {
+			t.Parallel()
+			testCreateScheduleSentinel(t, requestID)
+		})
+	}
+}
+
+func testCreateScheduleSentinel(t *testing.T, sentinelRequestID string) {
+	t.Helper()
 	logger := log.NewTestLogger()
 	h := scheduler.NewTestHandler(logger)
 	_, engineCtx := newTestEngineContext(t, logger)
@@ -123,6 +134,7 @@ func TestHandler_CreateSchedule_Sentinel(t *testing.T) {
 			return scheduler.NewSentinel(ctx, namespace, namespaceID, scheduleID), nil
 		},
 		struct{}{},
+		chasm.WithRequestID(sentinelRequestID),
 	)
 	require.NoError(t, err)
 
@@ -130,6 +142,7 @@ func TestHandler_CreateSchedule_Sentinel(t *testing.T) {
 		NamespaceId: namespaceID,
 		FrontendRequest: &workflowservice.CreateScheduleRequest{
 			ScheduleId: scheduleID,
+			RequestId:  "same-as-create",
 		},
 	})
 

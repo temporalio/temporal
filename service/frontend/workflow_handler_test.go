@@ -77,6 +77,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/worker/batcher"
+	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -5879,6 +5880,69 @@ func (s *WorkflowHandlerSuite) TestShutdownWorkerWithPartialCancellationFailure(
 		TaskQueue:         taskQueue,
 	})
 	s.NoError(err, "ShutdownWorker should succeed even with partial cancellation failures")
+}
+
+func (s *WorkflowHandlerSuite) TestScheduleSentinelDoesNotReuseCreateRequestID() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	request := &workflowservice.CreateScheduleRequest{
+		Namespace: s.testNamespace.String(), ScheduleId: "schedule-id", RequestId: "create-request-id",
+	}
+	s.mockHistoryClient.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, start *historyservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.StartWorkflowExecutionResponse, error) {
+			s.NotEmpty(start.GetStartRequest().GetRequestId())
+			s.NotEqual(request.GetRequestId(), start.GetStartRequest().GetRequestId())
+			s.Equal(scheduler.WorkflowIDPrefix+request.GetScheduleId(), start.GetStartRequest().GetWorkflowId())
+			return &historyservice.StartWorkflowExecutionResponse{}, nil
+		},
+	)
+	s.NoError(wh.writeSchedulerWorkflowSentinel(context.Background(), s.testNamespaceID.String(), request))
+}
+
+func (s *WorkflowHandlerSuite) TestCreateScheduleWorkflowChecksStartedExecutionType() {
+	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).Return(nil, nil).AnyTimes()
+	s.mockSearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).Return(searchattribute.TestNameTypeMap(), nil).AnyTimes()
+	s.mockVisibilityMgr.EXPECT().ValidateCustomSearchAttributes(gomock.Any()).Return(nil, nil).AnyTimes()
+	for _, tc := range []struct {
+		name         string
+		workflowType string
+		describeErr  error
+		wantError    bool
+	}{
+		{name: "real scheduler", workflowType: scheduler.WorkflowType},
+		{name: "legacy dummy deduplicated as success", workflowType: dummy.DummyWFTypeName, wantError: true},
+		{name: "unrelated workflow deduplicated as success", workflowType: "other-workflow", wantError: true},
+		{name: "verification unavailable", describeErr: serviceerror.NewUnavailable("injected"), wantError: true},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			config := s.newConfig()
+			config.EnableCHASMSchedulerSentinels = dc.GetBoolPropertyFnFilteredByNamespace(false)
+			wh := s.getWorkflowHandler(config)
+			s.mockNamespaceCache.EXPECT().GetNamespaceID(s.testNamespace).Return(s.testNamespaceID, nil)
+			s.mockHistoryClient.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+				&historyservice.StartWorkflowExecutionResponse{RunId: "returned-run", Started: true}, nil,
+			)
+			s.mockHistoryClient.EXPECT().DescribeWorkflowExecution(gomock.Any(), gomock.Eq(&historyservice.DescribeWorkflowExecutionRequest{
+				NamespaceId: s.testNamespaceID.String(),
+				Request: &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: s.testNamespace.String(),
+					Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + "schedule-id", RunId: "returned-run"},
+				},
+			})).Return(&historyservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Type: &commonpb.WorkflowType{Name: tc.workflowType}},
+			}, tc.describeErr)
+			_, err := wh.createScheduleWorkflow(context.Background(), &workflowservice.CreateScheduleRequest{
+				Namespace: s.testNamespace.String(), ScheduleId: "schedule-id", RequestId: "create-request-id",
+				Schedule: &schedulepb.Schedule{Spec: &schedulepb.ScheduleSpec{}, State: &schedulepb.ScheduleState{Paused: true}},
+			})
+			if tc.wantError {
+				var unavailable *serviceerror.Unavailable
+				require.ErrorAs(t, err, &unavailable)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func (s *WorkflowHandlerSuite) TestPatchSchedule_TriggerImmediatelyScheduledTime() {

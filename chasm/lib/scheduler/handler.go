@@ -28,13 +28,14 @@ func newHandler(logger log.Logger, specBuilder *legacyscheduler.SpecBuilder) *ha
 	}
 }
 
-func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (bool, error) {
+func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID, runID string) (bool, error) {
 	return chasm.ReadComponent(
 		ctx,
 		chasm.NewComponentRef[*Scheduler](
 			chasm.ExecutionKey{
 				NamespaceID: namespaceID,
 				BusinessID:  scheduleID,
+				RunID:       runID,
 			},
 		),
 		func(s *Scheduler, _ chasm.Context, _ *struct{}) (bool, error) {
@@ -47,7 +48,7 @@ func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (b
 func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateScheduleRequest) (resp *schedulerpb.CreateScheduleResponse, err error) {
 	defer log.CapturePanic(h.logger, &err)
 
-	_, err = chasm.StartExecution(
+	result, err := chasm.StartExecution(
 		ctx,
 		chasm.ExecutionKey{
 			NamespaceID: req.NamespaceId,
@@ -58,19 +59,23 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 		chasm.WithRequestID(req.FrontendRequest.RequestId),
 	)
 
-	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
-		// Check if the existing schedule is a sentinel.
-		//
-		// TODO lina@ - this can be removed (as well as all other sentinel business)
-		// after fully migrated to CHASM schedulers.
-		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId)
+	alreadyStarted, conflict := errors.AsType[*chasm.ExecutionAlreadyStartedError](err)
+	if conflict || (err == nil && !result.Created) {
+		// A deduplicated start must refer to a real schedule, not a reservation.
+		runID := result.ExecutionKey.RunID
+		if conflict {
+			runID = alreadyStarted.CurrentRunID
+		}
+		isSentinel, readErr := isSchedulerSentinel(ctx, req.GetNamespaceId(), req.GetFrontendRequest().GetScheduleId(), runID)
 		if readErr != nil {
 			return nil, readErr
 		}
 		if isSentinel {
 			return nil, ErrSentinel
 		}
-		return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", req.FrontendRequest.ScheduleId)
+		if conflict {
+			return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", req.GetFrontendRequest().GetScheduleId())
+		}
 	}
 
 	return &schedulerpb.CreateScheduleResponse{
@@ -96,11 +101,11 @@ func (h *handler) CreateFromMigrationState(ctx context.Context, req *schedulerpb
 		req,
 	)
 
-	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// Check if the existing schedule is a sentinel. Sentinels are
 		// auto-deleted SentinelIdleTime after schedule creation; the
 		// V1 schedule will keep retrying migration until it expires.
-		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, scheduleID)
+		isSentinel, readErr := isSchedulerSentinel(ctx, req.GetNamespaceId(), scheduleID, alreadyStarted.CurrentRunID)
 		if readErr != nil {
 			return nil, readErr
 		}
