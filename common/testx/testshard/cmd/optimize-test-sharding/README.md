@@ -35,9 +35,11 @@ Flags:
 
 ## GitHub Action
 
-Workflows can run the optimizer with a composite action after checking out the
-repository. It installs Go, runs the optimizer on the checkout, and can open a pull
-request with the result. Pass a `GH_TOKEN` with Actions read access.
+Workflows can run the optimizer with the composite action in
+[`.github/actions/optimize-test-sharding`](../../../.github/actions/optimize-test-sharding/action.yml)
+after checking out the repository. It installs Go, runs the optimizer on the
+checkout, and can open a pull request with the result. Pass a `GH_TOKEN` with
+Actions read access.
 
 ```yaml
 - uses: temporalio/temporal/common/testx/.github/actions/optimize-test-sharding@<ref>
@@ -49,29 +51,4 @@ request with the result. Pass a `GH_TOKEN` with Actions read access.
     GH_TOKEN: ${{ github.token }}
 ```
 
-Inputs:
-
-| Input | Default | Description |
-|---|---|---|
-| `workflow` | required | Workflow name or file to sample (`-workflow`). |
-| `lane` | all lanes | Optimize only this lane (`-lane`). |
-| `artifact-pattern` | `junit-xml--*shard*--<lane>-test` | Glob matching the JUnit artifacts (`-artifact-pattern`). |
-| `extra-args` | none | Other optimizer flags, one per line. |
-| `go-version-file` | `go.mod` | File in the checkout that sets the Go version. |
-| `create-pr` | `false` | Push the changed configuration to a branch and open a pull request. The token needs to push and create pull requests. |
-| `pr-branch` | `auto/optimize-test-sharding` | Branch for the pull request. An existing remote branch and its pull request are replaced. |
-| `pr-title` | `Update test shard salt` | Commit message and pull request title. |
-| `pr-body` | a generated note | Pull request description. |
-| `pr-commit-user-name` | `github-actions[bot]` | Git author name for the commit. |
-| `pr-commit-user-email` | the bot's noreply address | Git author email for the commit. |
-| `pr-auto-merge` | off | `squash`, `merge` or `rebase`, to enable auto-merge with the same token. |
-| `pr-approve-token` | none | Approve the pull request with this token. It must belong to a different identity than `GH_TOKEN`. |
-
-Outputs:
-
-| Output | Description |
-|---|---|
-| `file` | Path of the configuration file. |
-| `changed` | `true` if any salt changed. |
-| `pr_url` | URL of the pull request, if one was created. |
-| `error` | The optimizer's last diagnostics if it failed, for a later `if: failure()` step. |
+`action.yml` documents the inputs and outputs.
