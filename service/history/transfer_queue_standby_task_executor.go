@@ -271,6 +271,11 @@ func (t *transferQueueStandbyTaskExecutor) processWorkflowTask(
 			Name: mutableState.GetExecutionInfo().TaskQueue,
 			Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
 		}
+		if mutableState.SessionWorkerQueue() != "" {
+			// A workflow bound to a session worker is pushed to that worker's sticky queue, as its session activities are,
+			// so after a failover no other worker can take the task.
+			taskQueue = mutableState.CurrentTaskQueue()
+		}
 
 		err := CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), wtInfo.Version, transferTask.Version, transferTask)
 		if err != nil {
@@ -739,7 +744,7 @@ func (t *transferQueueStandbyTaskExecutor) pushWorkflowTask(
 		ctx,
 		task.(*tasks.WorkflowTask),
 		pushwtInfo.taskqueue,
-		nil,
+		pushwtInfo.sessionState,
 		pushwtInfo.workflowTaskScheduleToStartTimeout,
 		pushwtInfo.versionDirective,
 		pushwtInfo.priority,

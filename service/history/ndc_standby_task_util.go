@@ -216,6 +216,7 @@ type (
 		taskqueue                          *taskqueuepb.TaskQueue
 		versionDirective                   *taskqueuespb.TaskVersionDirective
 		priority                           *commonpb.Priority
+		sessionState                       *persistencespb.SessionState
 	}
 )
 
@@ -257,6 +258,7 @@ func newWorkflowTaskPostActionInfo(
 		taskqueue:                          taskqueue,
 		versionDirective:                   directive,
 		priority:                           priority,
+		sessionState:                       common.CloneProto(mutableState.GetExecutionInfo().GetSessionState()),
 	}, nil
 }
 

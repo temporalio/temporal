@@ -39,6 +39,7 @@ import (
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/searchattribute"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/mockapi/workflowservicemock/v1"
@@ -551,6 +552,24 @@ func (s *transferQueueStandbyTaskExecutorSuite) TestProcessActivityTask_Paused()
 }
 
 func (s *transferQueueStandbyTaskExecutorSuite) TestProcessWorkflowTask_Pending() {
+	s.processPendingWorkflowTask(nil)
+}
+
+// TestProcessWorkflowTask_PendingSingleSession tests that a workflow bound to a single-session worker is pushed to that
+// worker's sticky queue, so after a failover no other worker can take the task.
+func (s *transferQueueStandbyTaskExecutorSuite) TestProcessWorkflowTask_PendingSingleSession() {
+	s.processPendingWorkflowTask(&persistencespb.SessionState{ExclusiveWorker: true})
+}
+
+// TestProcessWorkflowTask_PendingMultiSession tests that a workflow bound to a multi-session worker is pushed to that
+// worker's sticky queue; the worker never polls a standby cluster, so the push fails and the task is retried without
+// changing the workflow.
+func (s *transferQueueStandbyTaskExecutorSuite) TestProcessWorkflowTask_PendingMultiSession() {
+	s.processPendingWorkflowTask(&persistencespb.SessionState{})
+}
+
+func (s *transferQueueStandbyTaskExecutorSuite) processPendingWorkflowTask(sessionState *persistencespb.SessionState) {
+	s.T().Helper()
 	execution := &commonpb.WorkflowExecution{
 		WorkflowId: "some random workflow ID",
 		RunId:      uuid.NewString(),
@@ -573,6 +592,13 @@ func (s *transferQueueStandbyTaskExecutorSuite) TestProcessWorkflowTask_Pending(
 		},
 	)
 	s.NoError(err)
+
+	expectedTaskQueue := &taskqueuepb.TaskQueue{Name: taskQueueName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	if sessionState != nil {
+		mutableState.GetExecutionInfo().SessionState = sessionState
+		mutableState.GetExecutionInfo().StickyTaskQueue = "sticky-worker"
+		expectedTaskQueue = &taskqueuepb.TaskQueue{Name: "sticky-worker", Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: taskQueueName}
+	}
 
 	taskID := s.mustGenerateTaskID()
 	wt := addWorkflowTaskScheduledEvent(mutableState)
@@ -606,8 +632,20 @@ func (s *transferQueueStandbyTaskExecutorSuite) TestProcessWorkflowTask_Pending(
 
 	// push to matching post action
 	s.mockShard.SetCurrentTime(s.clusterName, now.Add(s.discardDuration))
-	s.mockMatchingClient.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any(), gomock.Any()).Return(&matchingservice.AddWorkflowTaskResponse{}, nil)
+	var matchingErr error
+	if sessionState != nil && !sessionState.GetExclusiveWorker() {
+		matchingErr = serviceerrors.NewStickyWorkerUnavailable()
+	}
+	s.mockMatchingClient.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Cond(func(request *matchingservice.AddWorkflowTaskRequest) bool {
+		return proto.Equal(expectedTaskQueue, request.GetTaskQueue()) &&
+			proto.Equal(workflow.TaskSessionDirective(sessionState, expectedTaskQueue), request.GetSessionDirective())
+	}), gomock.Any()).Return(&matchingservice.AddWorkflowTaskResponse{}, matchingErr)
 	resp = s.transferQueueStandbyTaskExecutor.Execute(context.Background(), s.newTaskExecutable(transferTask))
+	if matchingErr != nil {
+		// The task is retried, and the workflow is not unbound: the execution manager mock fails on any write.
+		s.ErrorAs(resp.ExecutionErr, new(*serviceerrors.StickyWorkerUnavailable))
+		return
+	}
 	s.NoError(resp.ExecutionErr)
 }
 
