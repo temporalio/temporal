@@ -8,7 +8,7 @@ Collection of general-purpose Go test helpers.
 - [`objectleak`](objectleak/README.md): detect objects that a test leaves reachable after GC, with the path that retains them.
 - `junit`: read and write JUnit XML reports.
 - `parallelsuite`: isolated parallel test suites with fail-fast assertions.
-- `parallelsuitelint`: a separate module that checks suite ownership, naming, assertions, and test adoption. Run it directly or as a `golangci-lint` plugin.
+- `parallelsuitelint`: a linter that checks idiomatic use of parallelsuite.
 - [`protorequire`](protorequire/README.md): compare protobuf messages in tests by content, with readable diffs.
 - `softassert`: log failed invariants without stopping execution.
 - `testcontext`: shared test contexts with deadlines and decorators.
