@@ -9,11 +9,19 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 	"golang.org/x/time/rate"
 )
 
-func TestGetJSONRetriesAfterRateLimit(t *testing.T) {
+type apiSuite struct {
+	parallelsuite.Suite[*apiSuite]
+}
+
+func TestAPI(t *testing.T) {
+	parallelsuite.Run(t, &apiSuite{})
+}
+
+func (s *apiSuite) TestGetJSONRetriesAfterRateLimit() {
 	attempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		attempts++
@@ -26,15 +34,14 @@ func TestGetJSONRetriesAfterRateLimit(t *testing.T) {
 	}))
 	defer server.Close()
 
-	restoreAPIClient(t, server.URL, server.Client())
-	t.Setenv("GH_TOKEN", "test-token")
+	endpoint := testEndpoint(server.URL, server.Client())
 
 	var response map[string]any
-	require.NoError(t, getJSON(context.Background(), "/test", &response))
-	require.Equal(t, 2, attempts)
+	s.NoError(endpoint.getJSON(context.Background(), "/test", &response))
+	s.Equal(2, attempts)
 }
 
-func TestGetJSONFailsAfterRateLimitRetry(t *testing.T) {
+func (s *apiSuite) TestGetJSONFailsAfterRateLimitRetry() {
 	attempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		attempts++
@@ -43,17 +50,16 @@ func TestGetJSONFailsAfterRateLimitRetry(t *testing.T) {
 	}))
 	defer server.Close()
 
-	restoreAPIClient(t, server.URL, server.Client())
-	t.Setenv("GH_TOKEN", "test-token")
+	endpoint := testEndpoint(server.URL, server.Client())
 
-	err := getJSON(context.Background(), "/test", &map[string]any{})
+	err := endpoint.getJSON(context.Background(), "/test", &map[string]any{})
 	var rateLimitErr *RateLimitError
-	require.ErrorAs(t, err, &rateLimitErr)
-	require.Equal(t, "429 Too Many Requests", rateLimitErr.Status)
-	require.Equal(t, 2, attempts)
+	s.ErrorAs(err, &rateLimitErr)
+	s.Equal("429 Too Many Requests", rateLimitErr.Status)
+	s.Equal(2, attempts)
 }
 
-func TestGetJSONFailsWhenRateLimitRetryRequestFails(t *testing.T) {
+func (s *apiSuite) TestGetJSONFailsWhenRateLimitRetryRequestFails() {
 	attempts := 0
 	client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 		attempts++
@@ -68,14 +74,13 @@ func TestGetJSONFailsWhenRateLimitRetryRequestFails(t *testing.T) {
 		return nil, errors.New("connection reset")
 	})}
 
-	restoreAPIClient(t, "https://api.example.test", client)
-	t.Setenv("GH_TOKEN", "test-token")
+	endpoint := testEndpoint("https://api.example.test", client)
 
-	err := getJSON(context.Background(), "/test", &map[string]any{})
+	err := endpoint.getJSON(context.Background(), "/test", &map[string]any{})
 	var rateLimitErr *RateLimitError
-	require.ErrorAs(t, err, &rateLimitErr)
-	require.ErrorContains(t, rateLimitErr, "GitHub retry request failed")
-	require.Equal(t, 2, attempts)
+	s.ErrorAs(err, &rateLimitErr)
+	s.ErrorContains(rateLimitErr, "GitHub retry request failed")
+	s.Equal(2, attempts)
 }
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -84,17 +89,11 @@ func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, erro
 	return f(request)
 }
 
-func restoreAPIClient(t *testing.T, url string, client *http.Client) {
-	t.Helper()
-	originalURL := apiURL
-	originalClient := apiClient
-	originalLimiter := apiLimiter
-	apiURL = url
-	apiClient = client
-	apiLimiter = rate.NewLimiter(rate.Inf, 1)
-	t.Cleanup(func() {
-		apiURL = originalURL
-		apiClient = originalClient
-		apiLimiter = originalLimiter
-	})
+func testEndpoint(url string, client *http.Client) *apiEndpoint {
+	return &apiEndpoint{
+		url:     url,
+		client:  client,
+		limiter: rate.NewLimiter(rate.Inf, 1),
+		token:   func(context.Context) (string, error) { return "test-token", nil },
+	}
 }
