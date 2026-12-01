@@ -1821,12 +1821,12 @@ an optional feature and also requires a metrics collection system that can handl
 	)
 	MatchingEnableWorkerConfigEvents = NewNamespaceBoolSetting(
 		"matching.enableWorkerConfigEvents",
-		false,
+		true,
 		`MatchingEnableWorkerConfigEvents controls whether to emit worker_config wide events when a worker first registers.`,
 	)
 	MatchingEnableWorkerMetricsEvents = NewNamespaceBoolSetting(
 		"matching.enableWorkerMetricsEvents",
-		false,
+		true,
 		`MatchingEnableWorkerMetricsEvents controls whether to emit worker_metrics wide events from worker heartbeats.`,
 	)
 	MatchingWorkerMetricsEventInterval = NewNamespaceDurationSetting(
