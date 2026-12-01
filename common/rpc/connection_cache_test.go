@@ -3,6 +3,7 @@ package rpc
 import (
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -111,105 +112,104 @@ func TestInternodeConnCache_EvictsOnMembershipRemoval(t *testing.T) {
 }
 
 func TestInternodeConnCache_WatchMembershipEvicts(t *testing.T) {
-	ctrl := gomock.NewController(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
 
-	resolver := membership.NewMockServiceResolver(ctrl)
-	monitor := membership.NewMockMonitor(ctrl)
+		resolver := membership.NewMockServiceResolver(ctrl)
+		monitor := membership.NewMockMonitor(ctrl)
 
-	// History resolver succeeds; matching returns unknown (not all services run all resolvers).
-	monitor.EXPECT().GetResolver(primitives.HistoryService).Return(resolver, nil)
-	monitor.EXPECT().GetResolver(primitives.MatchingService).Return(nil, membership.ErrUnknownService)
+		// History resolver succeeds; matching returns unknown (not all services run all resolvers).
+		monitor.EXPECT().GetResolver(primitives.HistoryService).Return(resolver, nil)
+		monitor.EXPECT().GetResolver(primitives.MatchingService).Return(nil, membership.ErrUnknownService)
 
-	// Capture the listener channel so we can inject membership events.
-	listenerCh := make(chan chan<- *membership.ChangedEvent, 1)
-	resolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).Do(
-		func(_ string, ch chan<- *membership.ChangedEvent) {
-			listenerCh <- ch
-		}).Return(nil)
-	resolver.EXPECT().RemoveListener(gomock.Any()).Return(nil).AnyTimes()
-	resolver.EXPECT().Members().Return(nil).AnyTimes()
+		var ch chan<- *membership.ChangedEvent
+		resolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).Do(
+			func(_ string, c chan<- *membership.ChangedEvent) {
+				ch = c
+			}).Return(nil)
+		resolver.EXPECT().RemoveListener(gomock.Any()).Return(nil).AnyTimes()
+		resolver.EXPECT().Members().Return(nil).AnyTimes()
 
-	f := NewFactory(nil, "tester", log.NewNoopLogger(), metrics.NoopMetricsHandler,
-		nil, "", "", 0, nil, nil, nil, nil, monitor, nil)
-	f.membershipEvictionDelay = 10 * time.Millisecond
-	f.membershipEvictionTickInterval = 20 * time.Millisecond
+		f := NewFactory(nil, "tester", log.NewNoopLogger(), metrics.NoopMetricsHandler,
+			nil, "", "", 0, nil, nil, nil, nil, monitor, nil)
+		f.membershipEvictionDelay = 10 * time.Millisecond
+		f.membershipEvictionTickInterval = 20 * time.Millisecond
 
-	conn := f.CreateHistoryGRPCConnection(hostA)
-	require.NotNil(t, conn)
+		conn := f.CreateHistoryGRPCConnection(hostA)
+		require.NotNil(t, conn)
 
-	f.StartMembershipEviction()
-	defer f.Close()
+		f.StartMembershipEviction()
+		defer f.Close()
 
-	// Wait for the watcher to register its listener.
-	var ch chan<- *membership.ChangedEvent
-	select {
-	case ch = <-listenerCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for membership listener registration")
-	}
+		synctest.Wait()
+		require.NotNil(t, ch, "listener should have been registered")
 
-	// Send removal event.
-	ch <- &membership.ChangedEvent{
-		HostsRemoved: []membership.HostInfo{membership.NewHostInfoFromAddress(hostA)},
-	}
+		// Send removal event.
+		ch <- &membership.ChangedEvent{
+			HostsRemoved: []membership.HostInfo{membership.NewHostInfoFromAddress(hostA)},
+		}
 
-	// Eviction uses a delay + ticker; wait for it.
-	require.Eventually(t, func() bool {
-		_, ok := cachedConn(f, hostA)
-		return !ok
-	}, 2*time.Second, 10*time.Millisecond, "connection should be evicted after membership removal")
+		// Advance fake time past the eviction delay + tick interval.
+		time.Sleep(50 * time.Millisecond) // nolint:forbidigo // synctest fake time
+		synctest.Wait()
+
+		_, cached := cachedConn(f, hostA)
+		require.False(t, cached, "connection should be evicted after membership removal")
+	})
 }
 
 func TestInternodeConnCache_WatchMembershipCancelsEvictionOnReAdd(t *testing.T) {
-	ctrl := gomock.NewController(t)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
 
-	resolver := membership.NewMockServiceResolver(ctrl)
-	monitor := membership.NewMockMonitor(ctrl)
+		resolver := membership.NewMockServiceResolver(ctrl)
+		monitor := membership.NewMockMonitor(ctrl)
 
-	monitor.EXPECT().GetResolver(primitives.HistoryService).Return(resolver, nil)
-	monitor.EXPECT().GetResolver(primitives.MatchingService).Return(nil, membership.ErrUnknownService)
+		monitor.EXPECT().GetResolver(primitives.HistoryService).Return(resolver, nil)
+		monitor.EXPECT().GetResolver(primitives.MatchingService).Return(nil, membership.ErrUnknownService)
 
-	listenerCh := make(chan chan<- *membership.ChangedEvent, 1)
-	resolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).Do(
-		func(_ string, ch chan<- *membership.ChangedEvent) {
-			listenerCh <- ch
-		}).Return(nil)
-	resolver.EXPECT().RemoveListener(gomock.Any()).Return(nil).AnyTimes()
-	// Host is still a member — re-add cancels eviction.
-	resolver.EXPECT().Members().Return([]membership.HostInfo{
-		membership.NewHostInfoFromAddress(hostA),
-	}).AnyTimes()
+		var ch chan<- *membership.ChangedEvent
+		resolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).Do(
+			func(_ string, c chan<- *membership.ChangedEvent) {
+				ch = c
+			}).Return(nil)
+		resolver.EXPECT().RemoveListener(gomock.Any()).Return(nil).AnyTimes()
+		// Host is still a member — re-add cancels eviction.
+		resolver.EXPECT().Members().Return([]membership.HostInfo{
+			membership.NewHostInfoFromAddress(hostA),
+		}).AnyTimes()
 
-	f := NewFactory(nil, "tester", log.NewNoopLogger(), metrics.NoopMetricsHandler,
-		nil, "", "", 0, nil, nil, nil, nil, monitor, nil)
-	f.membershipEvictionDelay = 500 * time.Millisecond
-	f.membershipEvictionTickInterval = 20 * time.Millisecond
+		f := NewFactory(nil, "tester", log.NewNoopLogger(), metrics.NoopMetricsHandler,
+			nil, "", "", 0, nil, nil, nil, nil, monitor, nil)
+		f.membershipEvictionDelay = 500 * time.Millisecond
+		f.membershipEvictionTickInterval = 20 * time.Millisecond
 
-	conn := f.CreateHistoryGRPCConnection(hostA)
-	require.NotNil(t, conn)
+		conn := f.CreateHistoryGRPCConnection(hostA)
+		require.NotNil(t, conn)
 
-	f.StartMembershipEviction()
-	defer f.Close()
+		f.StartMembershipEviction()
+		defer f.Close()
 
-	var ch chan<- *membership.ChangedEvent
-	select {
-	case ch = <-listenerCh:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for membership listener registration")
-	}
+		synctest.Wait()
+		require.NotNil(t, ch, "listener should have been registered")
 
-	// Remove then immediately re-add.
-	ch <- &membership.ChangedEvent{
-		HostsRemoved: []membership.HostInfo{membership.NewHostInfoFromAddress(hostA)},
-	}
-	ch <- &membership.ChangedEvent{
-		HostsAdded: []membership.HostInfo{membership.NewHostInfoFromAddress(hostA)},
-	}
+		// Remove then immediately re-add.
+		ch <- &membership.ChangedEvent{
+			HostsRemoved: []membership.HostInfo{membership.NewHostInfoFromAddress(hostA)},
+		}
+		synctest.Wait()
+		ch <- &membership.ChangedEvent{
+			HostsAdded: []membership.HostInfo{membership.NewHostInfoFromAddress(hostA)},
+		}
+		synctest.Wait()
 
-	// Wait longer than the eviction delay — connection should NOT be evicted because re-added.
-	time.Sleep(700 * time.Millisecond)
-	_, cached := cachedConn(f, hostA)
-	require.True(t, cached, "re-added host should not be evicted")
+		// Advance fake time past the eviction delay — connection should NOT be evicted because re-added.
+		time.Sleep(700 * time.Millisecond) // nolint:forbidigo // synctest fake time
+		synctest.Wait()
+
+		_, cached := cachedConn(f, hostA)
+		require.True(t, cached, "re-added host should not be evicted")
+	})
 }
 
 func TestInternodeConnCache_ConcurrentCreate(t *testing.T) {

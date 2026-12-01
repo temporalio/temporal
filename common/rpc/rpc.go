@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/convert"
+	"go.temporal.io/server/common/goro"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
@@ -36,10 +37,10 @@ import (
 
 var _ common.RPCFactory = (*RPCFactory)(nil)
 
-// Minimum interval between (traffic-triggered) sweeps of shut-down connections.
-const internodeConnCleanupInterval = 30 * time.Minute
-
 const (
+	// Minimum interval between (traffic-triggered) sweeps of shut-down connections.
+	internodeConnCleanupInterval = 30 * time.Minute
+
 	internodeEvictionCheckInterval = 30 * time.Second
 	internodeEvictionDelay         = 30 * time.Second
 )
@@ -75,9 +76,7 @@ type RPCFactory struct {
 	remoteFrontendGRPCConns  map[string]*grpc.ClientConn
 
 	internodeConnCleanupTicker     *time.Ticker
-	stopCh                         chan struct{}
-	stopOnce                       sync.Once
-	watchersWg                     sync.WaitGroup
+	watchers                       goro.Group
 	membershipEvictionDelay        time.Duration
 	membershipEvictionTickInterval time.Duration
 	// A OnceValue wrapper for createLocalFrontendGRPCConnection.
@@ -134,7 +133,6 @@ func NewFactory(
 	f.internodeGRPCConnections = make(map[string]*grpc.ClientConn)
 	f.remoteFrontendGRPCConns = make(map[string]*grpc.ClientConn)
 	f.internodeConnCleanupTicker = time.NewTicker(internodeConnCleanupInterval)
-	f.stopCh = make(chan struct{})
 	f.membershipEvictionDelay = internodeEvictionDelay
 	f.membershipEvictionTickInterval = internodeEvictionCheckInterval
 	f.localFrontendGRPCConn = sync.OnceValue(f.createLocalFrontendGRPCConnection)
@@ -411,12 +409,10 @@ func (d *RPCFactory) cleanupInternodeConns() {
 
 func (d *RPCFactory) evictInternodeConn(hostName string) {
 	d.connectionsMu.Lock()
-	conn, ok := d.internodeGRPCConnections[hostName]
-	if ok {
-		delete(d.internodeGRPCConnections, hostName)
-	}
+	conn := d.internodeGRPCConnections[hostName]
+	delete(d.internodeGRPCConnections, hostName)
 	d.connectionsMu.Unlock()
-	if ok {
+	if conn != nil {
 		_ = conn.Close()
 	}
 }
@@ -433,13 +429,14 @@ func (d *RPCFactory) StartMembershipEviction() {
 			d.logger.Debug("Skipping membership eviction for service", tag.Service(svc), tag.Error(err))
 			continue
 		}
-		d.watchersWg.Add(1)
-		go d.watchMembership(resolver, svc)
+		d.watchers.Go(func(ctx context.Context) error {
+			d.watchMembership(ctx, resolver, svc)
+			return nil
+		})
 	}
 }
 
-func (d *RPCFactory) watchMembership(resolver membership.ServiceResolver, svc primitives.ServiceName) {
-	defer d.watchersWg.Done()
+func (d *RPCFactory) watchMembership(ctx context.Context, resolver membership.ServiceResolver, svc primitives.ServiceName) {
 	listenerName := fmt.Sprintf("rpcfactory-eviction-%s-%p", svc, d)
 	ch := make(chan *membership.ChangedEvent, 1)
 	if err := resolver.AddListener(listenerName, ch); err != nil {
@@ -450,10 +447,9 @@ func (d *RPCFactory) watchMembership(resolver membership.ServiceResolver, svc pr
 
 	evictAt := make(map[string]time.Time)
 	ticker := time.NewTicker(d.membershipEvictionTickInterval)
-	defer ticker.Stop()
 	for {
 		select {
-		case <-d.stopCh:
+		case <-ctx.Done():
 			return
 		case event := <-ch:
 			for _, h := range event.HostsRemoved {
@@ -511,8 +507,8 @@ func (d *RPCFactory) dial(hostName string, tlsClientConfig *tls.Config, dialOpti
 
 // Close shuts down all cached connections. Later requests return closed connections.
 func (d *RPCFactory) Close() {
-	d.stopOnce.Do(func() { close(d.stopCh) })
-	d.watchersWg.Wait()
+	d.watchers.Cancel()
+	d.watchers.Wait()
 	d.internodeConnCleanupTicker.Stop()
 	_ = d.localFrontendGRPCConn().Close()
 
