@@ -205,7 +205,8 @@ func propagateTimeSkippingToNextRun(
 // closeTransactionGenerateTimeSkippingVisibilityTask publishes flag changes after time skipping
 // finishes. Visibility task coalescing merges this task with other writes in the transaction.
 func (ms *MutableStateImpl) closeTransactionGenerateTimeSkippingVisibilityTask() error {
-	if !ms.timeSkippingVisibilityUpdated || !ms.IsWorkflow() {
+	if !ms.timeSkippingVisibilityUpdated || !ms.IsWorkflow() ||
+		!ms.config.TimeSkippingSearchAttributesEnabled() {
 		return nil
 	}
 	ms.visibilityUpdated = true

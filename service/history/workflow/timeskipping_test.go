@@ -19,6 +19,7 @@ import (
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -2751,6 +2752,7 @@ func TestAdjustNowWithTimeSkipping(t *testing.T) {
 }
 
 func (s *mutableStateSuite) TestUpsertVisibilityOnTimeSkippingChange() {
+	s.mockConfig.TimeSkippingSearchAttributesEnabled = dynamicconfig.GetBoolPropertyFn(true)
 	eventTime := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
 	transitionEvent := func(targetTime *timestamppb.Timestamp, disabledAfterFastForward bool) *historypb.HistoryEvent {
 		return &historypb.HistoryEvent{
@@ -2775,6 +2777,18 @@ func (s *mutableStateSuite) TestUpsertVisibilityOnTimeSkippingChange() {
 		s.mutableState.visibilityUpdated = false
 	}
 	visibilityTasks := func() []tasks.Task { return s.mutableState.PopTasks()[tasks.CategoryVisibility] }
+
+	s.Run("DisabledByDefault_NoUpsert", func() {
+		setup()
+		s.mockConfig.TimeSkippingSearchAttributesEnabled = dynamicconfig.TimeSkippingSearchAttributesEnabled.Get(dynamicconfig.NewNoopCollection())
+		s.Require().NoError(s.mutableState.ApplyWorkflowExecutionTimeSkippingTransitionedEvent(
+			context.Background(), transitionEvent(timestamppb.New(eventTime.Add(30*time.Minute)), false)))
+		s.True(s.mutableState.timeSkippingVisibilityUpdated)
+		s.Require().NoError(s.mutableState.closeTransactionGenerateTimeSkippingVisibilityTask())
+		s.Empty(visibilityTasks())
+		s.False(s.mutableState.visibilityUpdated)
+		s.mockConfig.TimeSkippingSearchAttributesEnabled = dynamicconfig.GetBoolPropertyFn(true)
+	})
 
 	s.Run("FirstSkip_UpsertsOnce", func() {
 		setup()

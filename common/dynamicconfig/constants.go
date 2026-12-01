@@ -4173,6 +4173,11 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		false,
 		`WorkflowTimeSkippingEnabled is a "feature enable" flag. When enabled it allows clients to skip time in executions.`,
 	)
+	TimeSkippingSearchAttributesEnabled = NewGlobalBoolSetting(
+		"history.timeSkippingSearchAttributesEnabled",
+		false,
+		`TimeSkippingSearchAttributesEnabled enables writing time-skipping visibility search attributes and generating visibility updates when their values change.`,
+	)
 	CHASMSchedulerTimeSkippingEnabled = NewNamespaceBoolSetting(
 		"system.chasmSchedulerTimeSkippingEnabled",
 		false,

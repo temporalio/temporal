@@ -2364,7 +2364,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 
 // TestTimeSkipping_SearchAttributes verifies visibility tracks whether time skipping is enabled.
 func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
-	env := testcore.NewEnv(s.T())
+	env := testcore.NewEnv(s.T(), testcore.WithDedicatedCluster())
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 	tv := testvars.New(s.T())
 	ctx := s.Context()
@@ -2392,7 +2392,10 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 		return result
 	}
 
-	awaitVisible("TimeSkippingEnabled = false AND TimeSkippingHasSkippedDuration = false")
+	visible := awaitVisible("TimeSkippingEnabled IS NULL AND TimeSkippingHasSkippedDuration IS NULL")
+	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TimeSkippingEnabled)
+	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TimeSkippingHasSkippedDuration)
+	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
 	for _, enabled := range []bool{true, false, true, false} {
 		_, err := env.FrontendClient().UpdateWorkflowExecutionOptions(ctx, &workflowservice.UpdateWorkflowExecutionOptionsRequest{
 			Namespace: env.Namespace().String(), WorkflowExecution: execution,
@@ -2420,7 +2423,8 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 // TestTimeSkipping_FirstSkippedDurationSearchAttribute verifies the first skip becomes visible
 // while the workflow is still running with time skipping enabled.
 func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttribute() {
-	env := testcore.NewEnv(s.T())
+	env := testcore.NewEnv(s.T(), testcore.WithDedicatedCluster())
+	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 	tv := testvars.New(s.T())
 	s.startWorkflowWithTimeSkipping(env, tv, 24*time.Hour)
@@ -2475,7 +2479,8 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 // TestTimeSkipping_HasSkippedDurationSearchAttribute verifies skipped time is visible after automatic
 // disabling and remains visible at completion after another session.
 func (s *TimeSkippingTestSuite) TestTimeSkipping_HasSkippedDurationSearchAttribute() {
-	env := testcore.NewEnv(s.T())
+	env := testcore.NewEnv(s.T(), testcore.WithDedicatedCluster())
+	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 	tv := testvars.New(s.T())
 	ctx := s.Context()

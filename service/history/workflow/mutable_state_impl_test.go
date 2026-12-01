@@ -10551,6 +10551,7 @@ func (s *mutableStateSuite) TestApplyWorkflowExecutionStartedEvent_TimeSkippingC
 }
 
 func (s *mutableStateSuite) TestApplyWorkflowExecutionOptionsUpdatedEvent_TimeSkippingConfig() {
+	s.mockConfig.TimeSkippingSearchAttributesEnabled = dynamicconfig.GetBoolPropertyFn(true)
 	initialConfig := &commonpb.TimeSkippingConfig{
 		Enabled:           true,
 		FastForwardConfig: &commonpb.FastForwardConfig{Duration: durationpb.New(time.Hour)}}
