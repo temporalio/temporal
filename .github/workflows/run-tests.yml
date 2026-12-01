@@ -255,6 +255,15 @@ jobs:
 
       - run: GOOS=darwin GOARCH=arm64 make clean-bins bins
 
+      - name: Install protoc
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          max_attempts: 3
+          retry_wait_seconds: 5
+          timeout_minutes: 2
+          shell: bash
+          command: mise install protoc
+
       - run: make clean-bins ci-build-misc
 
   unit-test:
