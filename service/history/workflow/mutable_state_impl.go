@@ -9304,7 +9304,7 @@ func (ms *MutableStateImpl) dirtyHSMToReplicationTask(
 
 func (ms *MutableStateImpl) updatePendingEventIDs(
 	scheduledIDToStartedID map[int64]int64,
-	requestIDToEventID map[string]int64,
+	requestIDToEventID map[historybuilder.RequestEventKey]int64,
 ) error {
 	for scheduledEventID, startedEventID := range scheduledIDToStartedID {
 		if activityInfo, ok := ms.GetActivityInfo(scheduledEventID); ok {
@@ -9319,26 +9319,29 @@ func (ms *MutableStateImpl) updatePendingEventIDs(
 			continue
 		}
 	}
-	if len(requestIDToEventID) > 0 {
+	for key, eventID := range requestIDToEventID {
+		info := ms.executionState.GetRequestIds()[key.RequestID]
+		if info.GetEventId() == common.BufferedEventID && info.GetEventType() == key.EventType {
+			info.EventId = eventID
+		}
+	}
+
+	if len(requestIDToEventID) > 0 && ms.ChasmSignalBacklinksEnabled() {
 		var wf *chasmworkflow.Workflow
 		var chasmCtx chasm.MutableContext
-		var err error
-		if ms.ChasmSignalBacklinksEnabled() {
-			wf, chasmCtx, err = ms.ChasmWorkflowComponent(context.Background())
-			if err != nil {
-				return err
+		for key, eventID := range requestIDToEventID {
+			if key.EventType != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+				continue
 			}
-		}
-
-		for requestID, eventID := range requestIDToEventID {
-			if requestIDInfo, ok := ms.executionState.RequestIds[requestID]; ok {
-				requestIDInfo.EventId = eventID
-			}
-			if wf != nil {
-				// UpdateIncomingSignalEvent is a no-op for non-signal request IDs as they won't exist in the map.
-				if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
+			if wf == nil {
+				var err error
+				wf, chasmCtx, err = ms.ChasmWorkflowComponent(context.Background())
+				if err != nil {
 					return err
 				}
+			}
+			if err := wf.UpdateIncomingSignalEvent(chasmCtx, key.RequestID, eventID); err != nil {
+				return err
 			}
 		}
 	}
