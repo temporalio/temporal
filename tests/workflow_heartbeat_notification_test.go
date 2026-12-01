@@ -797,13 +797,14 @@ func (s *WorkflowHeartbeatNotificationSuite) TestImmediateQueueSaturation() {
 	second := first.WithWorkflowIDNumber(2)
 	firstStart := s.startWorkflow(env, first, true)
 	secondStart := s.startWorkflow(env, second, true)
-	capture := env.StartGlobalMetricCapture()
+	schedulerCapture := env.StartNamespaceMetricCaptureFor(metrics.NamespaceTag("").Value)
+	capture := env.StartNamespaceMetricCapture()
 	s.signal(env, first, firstStart.GetRunId())
 	notification, _ := s.pollNotification(env, first, nil)
 	// Holding the worker response keeps the single host-wide dispatch slot occupied.
 	s.signal(env, second, secondStart.GetRunId())
 	s.Await(func(s *WorkflowHeartbeatNotificationSuite) {
-		rejected := capture.Metric(metrics.DynamicWorkerPoolSchedulerRejectedTasks.Name())
+		rejected := schedulerCapture.Metric(metrics.DynamicWorkerPoolSchedulerRejectedTasks.Name())
 		s.Len(rejected, 1)
 		s.Equal("MemoryImmediateQueueProcessor", rejected[0].Tags["operation"])
 		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
