@@ -4578,7 +4578,7 @@ func (s *chasmEngineSuite) TestNamespaceValidationNewerExecution() {
 							s.Equal(serviceerror.NewNamespaceNotActive(s.namespaceEntry.Name().String(), cluster.TestCurrentClusterName, owner), err)
 							s.Empty(resultKey)
 						case closed && !duplicate:
-							s.Equal(serviceerror.NewUnavailablef("execution write version %d is older than existing execution version %d", tests.Version, executionVersion), err)
+							s.Equal(serviceerror.NewUnavailablef("namespace %s information on this host is out of date, retry later", s.namespaceEntry.Name().String()), err)
 							s.Empty(resultKey)
 						default:
 							s.NoError(err)
