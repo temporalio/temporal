@@ -774,13 +774,23 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.config.Activity.StartDelayEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	s.config.Activity.EnableStandaloneActivityOperatorCommands = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.EnableBatchOperationsForStandaloneActivities = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
 		Namespace: "ns",
 	})
 	s.Require().NoError(err)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityStartDelay)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityOperatorCommands)
+	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+
+	s.config.EnableBatcher = dc.GetBoolPropertyFnFilteredByNamespace(false)
+	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+		Namespace: "ns",
+	})
+	s.Require().NoError(err)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
 }
 
 func (s *namespaceHandlerCommonSuite) TestRegisterNamespace_WithOneCluster() {
