@@ -9300,6 +9300,15 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 		return nil, nil, nil, false, err
 	}
 
+	if err := ms.repairSignalBacklinks(historyMutation.BufferedEventIDs.SignalRequestIDToEventID); err != nil {
+		ms.logger.Warn("Unable to repair buffered signal backlinks",
+			tag.WorkflowNamespaceID(ms.executionInfo.GetNamespaceId()),
+			tag.WorkflowID(ms.executionInfo.GetWorkflowId()),
+			tag.WorkflowRunID(ms.executionState.GetRunId()),
+			tag.Error(err),
+		)
+	}
+
 	workflowEventsSeq := make([]*persistence.WorkflowEvents, len(newEventsBatches))
 	historyNodeTxnIDs, err := ms.shard.GenerateTaskIDs(len(newEventsBatches))
 	if err != nil {
@@ -9445,6 +9454,22 @@ func (ms *MutableStateImpl) dirtyHSMToReplicationTask(
 	}
 }
 
+func (ms *MutableStateImpl) repairSignalBacklinks(eventIDs map[string]int64) error {
+	if len(eventIDs) == 0 || !ms.ChasmSignalBacklinksEnabled() {
+		return nil
+	}
+	wf, chasmCtx, err := ms.ChasmWorkflowComponent(context.Background())
+	if err != nil {
+		return err
+	}
+	for requestID, eventID := range eventIDs {
+		if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (ms *MutableStateImpl) updatePendingEventIDs(ids historybuilder.BufferedEventIDs) error {
 	for scheduledEventID, startedEventID := range ids.ScheduledIDToStartedID {
 		if activityInfo, ok := ms.GetActivityInfo(scheduledEventID); ok {
@@ -9459,11 +9484,9 @@ func (ms *MutableStateImpl) updatePendingEventIDs(ids historybuilder.BufferedEve
 			continue
 		}
 	}
-	// Flush and transaction close can both process these mappings. Once a reference is durable,
-	// subsequent calls leave it alone.
-	for requestID, eventID := range ids.LegacyRequestIDToEventID {
-		info := ms.executionState.GetRequestIds()[requestID]
-		if info.GetEventId() == common.BufferedEventID && info.GetBufferedEventPosition() == 0 {
+	for key, eventID := range ids.LegacyRequestIDToEventID {
+		info := ms.executionState.GetRequestIds()[key.RequestID]
+		if info.GetEventId() == common.BufferedEventID && info.GetBufferedEventPosition() == 0 && info.GetEventType() == key.EventType {
 			info.EventId = eventID
 		}
 	}
@@ -9473,17 +9496,6 @@ func (ms *MutableStateImpl) updatePendingEventIDs(ids historybuilder.BufferedEve
 			info.GetBufferedEventPosition() == key.BufferedEventIndex+1 && info.GetEventType() == key.EventType {
 			info.EventId = eventID
 			info.BufferedEventPosition = 0
-		}
-	}
-	if len(ids.LegacyRequestIDToEventID) > 0 && ms.ChasmSignalBacklinksEnabled() {
-		wf, chasmCtx, err := ms.ChasmWorkflowComponent(context.Background())
-		if err != nil {
-			return err
-		}
-		for requestID, eventID := range ids.LegacyRequestIDToEventID {
-			if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
-				return err
-			}
 		}
 	}
 	if len(ids.UpdateCallbackEventIDs) == 0 || !ms.ChasmEnabled() {
