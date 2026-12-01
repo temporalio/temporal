@@ -4,14 +4,13 @@ package testshard
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
-
-	"github.com/dgryski/go-farm"
 )
 
 // Selections live until their owning test's cleanup, including all of its subtests.
@@ -27,7 +26,7 @@ type Shard struct {
 // FromEnv reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
 // Sharding is disabled when either variable is empty.
 // A non-empty salt is required when sharding is enabled.
-// The salt is appended to the full test name before hashing with FarmHash Fingerprint32.
+// The salt is appended to the full test name before hashing with 32-bit FNV-1a.
 func FromEnv(salt string) (Shard, error) {
 	return fromEnv(func() (string, error) { return salt, nil })
 }
@@ -151,8 +150,14 @@ func (s Shard) testIndex(name string) int {
 }
 
 // Index returns the zero-based shard for a test name. Count must be positive.
+//
+// It maps the hash to a shard with its high bits. The low bits of FNV-1a only
+// depend on the low bits of the input, so a plain modulo would assign tests to
+// shards the same way for every salt when the count is a power of two.
 func Index(name, salt string, count int) int {
-	return int(uint64(farm.Fingerprint32([]byte(name+salt))) % uint64(count))
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name + salt))
+	return int(uint64(h.Sum32()) * uint64(count) >> 32)
 }
 
 func alreadySelected(name string) bool {

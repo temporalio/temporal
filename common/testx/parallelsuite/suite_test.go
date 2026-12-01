@@ -310,12 +310,12 @@ func TestRunSharding(t *testing.T) {
 		{name: "unlisted package ignores environment", total: "4", index: "invalid", manifestPackage: "example.com/other", want: "TestA TestB TestC nested"},
 		{name: "disabled", want: "TestA TestB TestC nested"},
 		{name: "one shard", total: "1", index: "0", want: "TestA TestB TestC nested"},
-		{name: "owns nested test", total: "4", index: "2", want: "TestA nested"},
-		{name: "last shard", total: "4", index: "3", want: "TestB"},
-		{name: "empty shard", total: "4", index: "0"},
-		{name: "legacy", total: "4", index: "2", legacy: true, want: "TestA nested"},
-		{name: "duplicate subtest name", total: "4", index: "2", duplicateName: true, filter: "^TestB$", want: "TestB"},
-		{name: "method filter", total: "4", index: "3", filter: "^TestB$", want: "TestB"},
+		{name: "owns nested test", total: "4", index: "3", want: "TestA nested"},
+		{name: "shard with two tests", total: "4", index: "0", want: "TestB TestC"},
+		{name: "empty shard", total: "4", index: "1"},
+		{name: "legacy", total: "4", index: "3", legacy: true, want: "TestA nested"},
+		{name: "duplicate subtest name", total: "4", index: "0", duplicateName: true, filter: "^TestB$", want: "TestB"},
+		{name: "method filter", total: "4", index: "0", filter: "^TestB$", want: "TestB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
