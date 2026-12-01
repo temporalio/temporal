@@ -208,7 +208,7 @@ func TestReaderSignaling(t *testing.T) {
 		"Spool task should signal taskReader")
 
 	clearNotifications()
-	poller, _ := runOneShotPoller(context.Background(), tqMgr)
+	poller, _ := runOneShotPoller(context.Background(), t, tqMgr, makePollMetadata(rpsInf))
 	defer poller.Cancel()
 
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
@@ -232,10 +232,11 @@ func makePollMetadata(rps float64) *pollMetadata {
 
 // runOneShotPoller spawns a goroutine to call tqMgr.PollTask on the provided tqMgr.
 // The second return value is a channel of either error or *internalTask.
-func runOneShotPoller(ctx context.Context, tqm physicalTaskQueueManager) (*goro.Handle, chan any) {
+func runOneShotPoller(ctx context.Context, t testing.TB, tqm *physicalTaskQueueManagerImpl, metadata *pollMetadata) (*goro.Handle, chan any) {
+	t.Helper()
 	out := make(chan any, 1)
 	handle := goro.NewHandle(ctx).Go(func(ctx context.Context) error {
-		task, err := tqm.PollTask(ctx, makePollMetadata(rpsInf))
+		task, err := tqm.PollTask(ctx, metadata)
 		if task == nil {
 			out <- err
 			return nil
@@ -244,9 +245,7 @@ func runOneShotPoller(ctx context.Context, tqm physicalTaskQueueManager) (*goro.
 		out <- task
 		return nil
 	})
-	// tqMgr.PollTask() needs some time to attach the goro started above to the
-	// internal task channel. Sorry for this but it appears unavoidable.
-	time.Sleep(10 * time.Millisecond)
+	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, time.Second, time.Millisecond)
 	return handle, out
 }
 
@@ -519,7 +518,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestTQMInterruptsPollOnClose() {
 	pollStart := time.Now()
 	pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, pollCh := runOneShotPoller(pollCtx, s.tqMgr)
+	_, pollCh := runOneShotPoller(pollCtx, s.T(), s.tqMgr, makePollMetadata(rpsInf))
 
 	s.tqMgr.Stop(unloadCauseUnspecified) // should interrupt poller
 
@@ -970,35 +969,59 @@ func TestDrainCompletionNoReloadDraining(t *testing.T) {
 		"no new UpdateTaskQueue calls should be made to drained table after reload")
 }
 
-// syncMatchOneTask offers a task to a waiting local poller and blocks until PollTask has returned,
-// which is when the task trackers are updated.
-func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(forwardInfo *taskqueuespb.TaskForwardInfo) {
-	poller, pollResult := runOneShotPoller(context.Background(), s.tqMgr)
+// syncMatchOneTask waits for PollTask to return so the task trackers are up to date.
+func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(metadata *pollMetadata, forwardInfo *taskqueuespb.TaskForwardInfo) {
+	ctx := s.T().Context()
+	poller, pollResult := runOneShotPoller(ctx, s.T(), s.tqMgr, metadata)
 	defer poller.Cancel()
 
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
 		CreateTime: timestamppb.New(time.Now()),
 	}, forwardInfo, 0, nil)
 
-	outcome, err := s.tqMgr.TrySyncMatch(context.Background(), task)
+	outcome, err := s.tqMgr.TrySyncMatch(ctx, task)
 	s.Require().NoError(err)
 	s.Require().Equal(syncMatchSuccess, outcome)
-	s.Require().IsType(&internalTask{}, <-pollResult, "poller should have received the task")
+	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
 }
 
 func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateCountsLocallyAddedTasks() {
 	// Counterpart to TestSyncMatchRateExcludesForwardedTasks: a locally added task is counted.
-	s.syncMatchOneTask(nil)
+	s.syncMatchOneTask(makePollMetadata(rpsInf), nil)
 
 	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
 	s.Positive(addRate)
 	s.Positive(syncMatchRate)
 }
 
+// A task added at the root can match a poll forwarded from a child.
+// Counting both the add and the match at the root keeps the v2 ratio from asking for another poller.
+func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateCountsMatchesOnForwardedPolls() {
+	s.useSignalsV2ForPollerScaling(true)
+	s.tqMgr.partitionMgr.config.PollerScalingTaskAddToDispatchRatio = func() float64 { return 1.2 }
+	ts := s.freezePollScalingTime()
+	metadata := makePollMetadata(rpsInf)
+	metadata.forwardedFrom = "/_sys/" + taskQueueName + "/1"
+
+	// Add the task at the root and match it with the poll from child partition 1.
+	s.syncMatchOneTask(metadata, nil)
+
+	// Advance one second so each event contributes one task per second to its rate.
+	ts.Update(ts.Now().Add(time.Second))
+
+	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
+	s.Require().InDelta(1, addRate, 1e-6)
+	s.Require().InDelta(addRate, syncMatchRate, 1e-6)
+	s.Require().False(s.tqMgr.ratioSignalFiring(nil))
+	// The child that forwarded the poll records the dispatch.
+	stats := s.tqMgr.GetStatsByPriority(true)
+	s.Require().Zero(stats[int32(s.tqMgr.config.DefaultPriorityKey)].GetTasksDispatchRate())
+}
+
 func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateExcludesForwardedTasks() {
 	// TrySyncMatch does not count a forwarded task as added on this partition, so a match of one
 	// must not count toward the sync match rate either.
-	s.syncMatchOneTask(&taskqueuespb.TaskForwardInfo{
+	s.syncMatchOneTask(makePollMetadata(rpsInf), &taskqueuespb.TaskForwardInfo{
 		SourcePartition: "/_sys/" + taskQueueName + "/1",
 		TaskSource:      enumsspb.TASK_SOURCE_HISTORY,
 	})
