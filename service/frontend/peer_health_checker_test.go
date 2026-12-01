@@ -21,7 +21,6 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/primitives"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -899,7 +898,7 @@ func TestGRPCPeerProbe_Serving(t *testing.T) {
 		"temporal.api.workflowservice.v1.HistoryService": healthpb.HealthCheckResponse_SERVING,
 	})
 	conn := newPeerTestConn(t, addr)
-	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn }, testhooks.NewTestHooks())
+	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn })
 
 	require.NoError(t, probe(context.Background(), primitives.HistoryService, addr))
 }
@@ -909,7 +908,7 @@ func TestGRPCPeerProbe_NotServing(t *testing.T) {
 		"temporal.api.workflowservice.v1.HistoryService": healthpb.HealthCheckResponse_NOT_SERVING,
 	})
 	conn := newPeerTestConn(t, addr)
-	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn }, testhooks.NewTestHooks())
+	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn })
 
 	// Any answer from the host counts as a response, NOT_SERVING included.
 	require.NoError(t, probe(context.Background(), primitives.HistoryService, addr))
@@ -923,7 +922,7 @@ func TestGRPCPeerProbe_PermissionDenied(t *testing.T) {
 		"temporal.api.workflowservice.v1.HistoryService": healthpb.HealthCheckResponse_SERVING,
 	})
 	conn := newPeerTestConn(t, addr)
-	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn }, testhooks.NewTestHooks())
+	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn })
 
 	err := probe(context.Background(), primitives.HistoryService, addr)
 	require.Error(t, err)
@@ -936,7 +935,7 @@ func TestGRPCPeerProbe_ConnectionRefused(t *testing.T) {
 	addr := lis.Addr().String()
 	require.NoError(t, lis.Close())
 	conn := newPeerTestConn(t, addr)
-	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn }, testhooks.NewTestHooks())
+	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -950,7 +949,7 @@ func TestGRPCPeerProbe_ConnectionRefused(t *testing.T) {
 func TestGRPCPeerProbe_BlackHole(t *testing.T) {
 	const addr = "10.255.255.1:7234"
 	conn := newPeerTestConn(t, addr)
-	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn }, testhooks.NewTestHooks())
+	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn })
 
 	for i := range 2 {
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
@@ -962,24 +961,4 @@ func TestGRPCPeerProbe_BlackHole(t *testing.T) {
 			t.Skipf("environment does not black-hole %s (probe %d classified %q: %v)", addr, i+1, got, err)
 		}
 	}
-}
-
-func TestGRPCPeerProbe_TestHookOverrides(t *testing.T) {
-	addr := startPeerHealthServer(t, nil, map[string]healthpb.HealthCheckResponse_ServingStatus{
-		"temporal.api.workflowservice.v1.HistoryService":  healthpb.HealthCheckResponse_SERVING,
-		"temporal.api.workflowservice.v1.MatchingService": healthpb.HealthCheckResponse_SERVING,
-	})
-	conn := newPeerTestConn(t, addr)
-	th := testhooks.NewTestHooks()
-	cleanup := testhooks.Set(th, testhooks.FrontendPeerHealthProbe, func(role primitives.ServiceName, _ string) error {
-		if role == primitives.MatchingService {
-			return errors.New("injected")
-		}
-		return nil
-	}, testhooks.GlobalScope)
-	t.Cleanup(cleanup)
-	probe := newGRPCPeerProbe(func(primitives.ServiceName, string) grpc.ClientConnInterface { return conn }, th)
-
-	require.Error(t, probe(context.Background(), primitives.MatchingService, addr))
-	require.NoError(t, probe(context.Background(), primitives.HistoryService, addr))
 }

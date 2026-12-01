@@ -1121,7 +1121,6 @@ func HandlerProvider(
 	nsHandler *namespaceHandler,
 	metricsHandler metrics.Handler,
 	rpcFactory common.RPCFactory,
-	testHooks testhooks.TestHooks,
 ) Handler {
 	workerDeploymentReadRateLimiter := configs.NewGlobalNamespaceRateLimiter(
 		frontendServiceResolver,
@@ -1138,7 +1137,7 @@ func HandlerProvider(
 	}
 	peerHealthChecker := newPeerHealthChecker(
 		membershipMonitor,
-		newGRPCPeerProbe(connFn, testHooks),
+		newGRPCPeerProbe(connFn),
 		func(s healthpb.HealthCheckResponse_ServingStatus) {
 			healthServer.SetServingStatus(WorkflowServiceName, s)
 		},
