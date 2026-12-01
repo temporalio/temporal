@@ -346,10 +346,20 @@ func CreateSchedulerFromMigration(
 	sched.Visibility = chasm.NewComponentField(ctx, visibility)
 
 	// Defer generation until SchedulerCallbacksTask resolves stale running-workflow
-	// state; if there are none, generate directly.
+	// state; if there are none, kick both components directly, as the callbacks
+	// task would.
+	//
+	// The Invoker must be kicked here, not just the Generator: V1 migrates after
+	// buffering an action that's due but before starting it, so that action
+	// arrives as a pending BufferedStart while V1's high water mark already
+	// covers it. The Generator then has nothing new to enqueue, so nothing would
+	// process the carried-over start until the next tick's action is enqueued
+	// alongside it -- starting it an interval late (SKIP / BUFFER_ONE) or
+	// replacing it outright (TERMINATE_OTHER / CANCEL_OTHER).
 	if slices.ContainsFunc(state.GetInvokerState().GetBufferedStarts(), needsCallback) {
 		ctx.AddTask(sched, chasm.TaskAttributes{}, &schedulerpb.SchedulerCallbacksTask{})
 	} else {
+		sched.Invoker.Get(ctx).addTasks(ctx)
 		sched.Generator.Get(ctx).Generate(ctx)
 	}
 
