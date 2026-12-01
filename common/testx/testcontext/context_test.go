@@ -240,7 +240,7 @@ func TestContextDecorators(t *testing.T) {
 		ctx := For(t)
 		require.Equal(t, "decorated", ctx.Value(key{}))
 
-		// The same key stays a no-op, even after For handed out the context.
+		// The same key stays a no-op after For.
 		AttachDecorator(t, key{}, decorator)
 		require.Same(t, ctx, For(t))
 		require.Equal(t, int32(1), calls.Load(), "decorator should only be applied once")
@@ -303,25 +303,18 @@ func TestContextDecorators(t *testing.T) {
 		})
 	})
 
-	t.Run("new key after For fails", func(t *testing.T) {
+	t.Run("new key after For reaches only later calls", func(t *testing.T) {
 		t.Parallel()
 
 		type key struct{}
 
-		tb := newRecordingTB()
-		var ctx context.Context
-		tb.run(func() {
-			ctx = For(tb)
-			AttachDecorator(tb, key{}, func(ctx context.Context) context.Context {
-				return context.WithValue(ctx, key{}, "decorated")
-			})
+		before := For(t)
+		AttachDecorator(t, key{}, func(ctx context.Context) context.Context {
+			return context.WithValue(ctx, key{}, "decorated")
 		})
 
-		require.Equal(t,
-			"testcontext: decorator testcontext.key attached after For handed out the context; attach it before the first For call",
-			tb.fatal(),
-		)
-		require.Nil(t, ctx.Value(key{}))
+		require.Nil(t, before.Value(key{}))
+		require.Equal(t, "decorated", For(t).Value(key{}))
 	})
 }
 

@@ -115,21 +115,22 @@ func DefaultTimeout() time.Duration {
 // return the same context, but an explicit different timeout fails instead
 // of being silently ignored.
 //
-// The result is safe to cache: the context never changes once handed out.
-// [AttachDecorator] therefore fails for a new decorator after the first call;
-// use [Configure] to set a timeout before attaching decorators.
+// The deadline never changes, so the result is safe to cache, but it only
+// carries the decorators attached so far: [AttachDecorator] gives later calls
+// a decorated context and leaves one obtained earlier as it was. Obtain the
+// context after attaching decorators.
 func For(tb testing.TB, opts ...Option) context.Context {
 	tb.Helper()
 
 	st := getOrCreateContextState(tb, newConfig(opts))
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.handedOut = true
 	return st.current
 }
 
-// Configure creates the test context for tb like [For], but without handing
-// it out, so [AttachDecorator] may still add decorators.
+// Configure creates the test context for tb like [For], without returning it.
+// It sets the timeout before [AttachDecorator] creates the context with the
+// default one.
 func Configure(tb testing.TB, opts ...Option) {
 	tb.Helper()
 	getOrCreateContextState(tb, newConfig(opts))
@@ -171,8 +172,8 @@ func newConfig(opts []Option) config {
 // AttachDecorator creates it with the default timeout. Call [Configure] with
 // [WithTimeout] first when using a custom timeout.
 //
-// A new key fails the test once [For] has handed out the context: a copy
-// obtained earlier would silently miss the decorator.
+// A context obtained from [For] before the decorator was attached does not
+// have it; later calls do.
 func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.Context) context.Context) {
 	tb.Helper()
 
@@ -193,10 +194,6 @@ func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.
 	defer st.mu.Unlock()
 
 	if slices.Contains(st.decoratorKeys, any(key)) {
-		return
-	}
-	if st.handedOut {
-		tb.Fatalf("testcontext: decorator %T attached after For handed out the context; attach it before the first For call", key)
 		return
 	}
 	st.current = decorator(st.current)
@@ -233,9 +230,6 @@ type contextState struct {
 	// callers see a canceled context instead of a panic.
 	current       context.Context
 	decoratorKeys []any
-	// handedOut records whether For returned current, after which a new
-	// decorator would be missed by earlier copies.
-	handedOut bool
 }
 
 func newContextState(tb testing.TB, timeout time.Duration, explicitTimeout bool) *contextState {
