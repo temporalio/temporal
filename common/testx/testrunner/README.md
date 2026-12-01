@@ -58,13 +58,7 @@ test-runner test … --total-timeout=30m …
 ```
 
 When the budget runs out, the runner keeps the results that finished, adds a failing test
-<<<<<<< HEAD
 named `testrunner.TotalTimeout`, and exits with 1. If `go test -timeout` fires first, the
-=======
-named `testrunner.TotalTimeout`, and exits with 1. 
-
-If `go test -timeout` fires first, the
->>>>>>> stephanos/testrunner-rerun-threshold
 timed-out tests are reported as `TIMEOUT` failures and are not retried.
 
 ## 4. Spot data races and panics
@@ -75,7 +69,6 @@ alerts.
 
 ## 5. Summarize failures for a pull request
 
-<<<<<<< HEAD
 `generate-summary` reads the reports of one or more jobs and writes `test-summary.md`, an
 HTML table of the failed tests, and `test-summary.json`. The table lists every failed test
 case, including tests that passed on a retry. If no report has a failure, it writes nothing.
@@ -98,18 +91,6 @@ exists:
 
 Quote the glob so that the shell does not expand it. Upload `test-summary.json` as an
 artifact if other tools need it.
-=======
-```sh
-test-runner generate-summary \
-  '--junit-glob=reports/junit.*.xml' \
-  --summary-output-dir=summary
-cat summary/test-summary.md >> "$GITHUB_STEP_SUMMARY"
-```
-
-This writes `test-summary.md`, an HTML table for the job summary, and `test-summary.json`.
-The table lists every failed test case, including tests that passed on a retry. If no report
-has a failure, nothing is written. Quote the glob so that the shell does not expand it.
->>>>>>> stephanos/testrunner-rerun-threshold
 
 ## 6. Report a job that crashed
 
