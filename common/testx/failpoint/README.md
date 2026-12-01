@@ -60,7 +60,7 @@ leaves a tenant out of one that applies to everyone. With a general failpoint th
 
 ```go
 failpointtest.Inject(t, registry, SkipCache).On()
-failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("t1")), failpointtest.MayNotFire())
+failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("t1")))
 ```
 
 | Call | Failpoint that applies | `Trip` returns |
