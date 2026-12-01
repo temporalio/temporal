@@ -205,16 +205,16 @@ func AddTelemetryContext(ctx context.Context, metricsHandler metrics.Handler) co
 }
 
 func (ti *TelemetryInterceptor) RecordLatencyMetrics(ctx context.Context, startTime time.Time, metricsHandler metrics.Handler) {
-	userLatencyDuration := time.Duration(0)
-	if val, ok := metrics.ContextCounterGet(ctx, metrics.HistoryWorkflowExecutionCacheLatency.Name()); ok {
-		userLatencyDuration = time.Duration(val)
-		metrics.ServiceLatencyUserLatency.With(metricsHandler).Record(userLatencyDuration)
+	latency := time.Since(startTime)
+	noUser, user, ok := noUserLatency(ctx, latency)
+	if ok {
+		metrics.ServiceLatencyUserLatency.With(metricsHandler).Record(user)
 	}
 
-	latency := time.Since(startTime)
 	metrics.ServiceLatency.With(metricsHandler).Record(latency)
-	noUserLatency := max(0, latency-userLatencyDuration)
-	metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUserLatency)
+	metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUser)
+}
+
 // noUserLatency subtracts workflow lock/cache acquisition time accumulated in ctx from latency.
 //
 // The "user" naming is confusing, think of it as "latency excluding workflow lock contention".
