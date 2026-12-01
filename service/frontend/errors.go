@@ -84,6 +84,7 @@ var (
 	errSearchAttributeIsReservedMessage               = "Search attribute %s is reserved by system."
 	errSearchAttributeIsPreallocatedFieldMessage      = "Search attribute %s is a pre-allocated custom search attribute field name and cannot be registered."
 	errSearchAttributeIsClusterLevelMessage           = "Search attribute %s is already a cluster-level custom search attribute and cannot be used as an alias."
+	errSearchAttributeIsClusterLevelRemoveMessage     = "Search attribute %s is a cluster-level custom search attribute used by every namespace. Remove it without a namespace."
 	errSearchAttributeAlreadyExistsMessage            = "Search attribute %s already exists."
 	errSearchAttributeDoesntExistMessage              = "Search attribute %s doesn't exist."
 	errUnknownSearchAttributeTypeMessage              = "Unknown search attribute type: %v."

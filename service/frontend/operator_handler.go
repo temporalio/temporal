@@ -204,18 +204,13 @@ func (h *OperatorHandlerImpl) addSearchAttributesInternal(
 	if err := validateNoPreallocatedFieldNames(request.GetSearchAttributes()); err != nil {
 		return err
 	}
-	if !h.useElasticsearchNamespaceAliases() {
+	// With namespace aliases enabled, custom search attributes are registered as namespace aliases
+	// of pre-allocated fields, like SQL ones. Otherwise (legacy), they are added to the index
+	// mapping and cluster metadata.
+	if !h.config.EnableElasticsearchNamespaceSearchAttributeAliases() {
 		return h.addSearchAttributesElasticsearch(ctx, request, visManager)
 	}
 	return h.addSearchAttributeAliases(ctx, request, visManager)
-}
-
-// useElasticsearchNamespaceAliases returns true if custom search attributes of an Elasticsearch
-// visibility store are registered as namespace aliases of pre-allocated fields, like SQL ones,
-// instead of being added to the index mapping and cluster metadata (legacy).
-func (h *OperatorHandlerImpl) useElasticsearchNamespaceAliases() bool {
-	return h.config.EnableElasticsearchNamespaceSearchAttributeAliases != nil &&
-		h.config.EnableElasticsearchNamespaceSearchAttributeAliases()
 }
 
 // validateNamespaceIsActive rejects namespace alias changes for a global namespace on a cluster
@@ -293,7 +288,7 @@ func (h *OperatorHandlerImpl) addSearchAttributesElasticsearch(
 
 // addSearchAttributeAliases registers custom search attributes as namespace aliases of
 // pre-allocated fields. It's used by SQL visibility stores, and by Elasticsearch ones when
-// useElasticsearchNamespaceAliases is enabled.
+// EnableElasticsearchNamespaceSearchAttributeAliases is enabled.
 func (h *OperatorHandlerImpl) addSearchAttributeAliases(
 	ctx context.Context,
 	request *operatorservice.AddSearchAttributesRequest,
@@ -445,9 +440,9 @@ func (h *OperatorHandlerImpl) removeSearchAttributesInternal(
 		return h.removeSearchAttributesElasticsearch(ctx, request, visManager)
 	}
 
-	// Custom search attributes registered in cluster metadata are removed from cluster metadata,
-	// and the rest are removed from the namespace aliases. Namespace aliases can exist even when
-	// they are not used to add custom search attributes (eg: replicated from another cluster).
+	// Names that are not custom search attributes registered in cluster metadata are removed from
+	// the namespace aliases. Namespace aliases can exist even when they are not used to add custom
+	// search attributes (eg: replicated from another cluster).
 	currentSearchAttributes, err := h.saManager.GetSearchAttributes(visManager.GetIndexName(), true)
 	if err != nil {
 		return serviceerror.NewUnavailable(fmt.Sprintf(errUnableToGetSearchAttributesMessage, err))
@@ -459,6 +454,14 @@ func (h *OperatorHandlerImpl) removeSearchAttributesInternal(
 		} else {
 			aliases = append(aliases, saName)
 		}
+	}
+	// With namespace aliases enabled, a request with a namespace only changes that namespace:
+	// custom search attributes registered in cluster metadata are used by every namespace, so they
+	// are only removed by a request without a namespace. Without namespace aliases (legacy), they
+	// are removed from cluster metadata regardless of the namespace, since clients (eg: the CLI)
+	// always set one.
+	if len(clusterLevel) > 0 && h.config.EnableElasticsearchNamespaceSearchAttributeAliases() {
+		return serviceerror.NewInvalidArgumentf(errSearchAttributeIsClusterLevelRemoveMessage, clusterLevel[0])
 	}
 	if len(aliases) > 0 {
 		if err := h.removeSearchAttributeAliases(ctx, request.GetNamespace(), aliases, visManager); err != nil {

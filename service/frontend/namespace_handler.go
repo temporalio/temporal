@@ -1407,9 +1407,6 @@ func (d *namespaceHandler) mergeNamespaceData(
 // With dual visibility, the namespace aliases are shared by both visibility stores, and the
 // operator API keeps them consistent, so they are not validated here.
 func (d *namespaceHandler) validateSearchAttributeAliases(fieldToAliasMap map[string]string) error {
-	if d.visibilityMgr == nil || d.saProvider == nil {
-		return nil
-	}
 	if _, ok := d.visibilityMgr.(*visibility.VisibilityManagerDual); ok {
 		return nil
 	}

@@ -81,7 +81,10 @@ func (s *operatorHandlerSuite) SetupTest() {
 	)
 
 	args := NewOperatorHandlerImplArgs{
-		&Config{NumHistoryShards: 4},
+		&Config{
+			NumHistoryShards: 4,
+			EnableElasticsearchNamespaceSearchAttributeAliases: dynamicconfig.GetBoolPropertyFn(false),
+		},
 		s.mockResource.Logger,
 		nil,
 		s.mockResource.GetSDKClientFactory(),
@@ -1107,21 +1110,10 @@ func (s *operatorHandlerSuite) Test_SearchAttributeAliases_RejectedOnStandbyClus
 	s.Require().ErrorAs(err, &notActiveErr)
 }
 
-func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchNamespaceAliases() {
-	// Namespace aliases are removed whether or not they are used to add custom search attributes:
-	// they can be replicated from another cluster.
-	for _, namespaceAliases := range []bool{false, true} {
-		s.Run(fmt.Sprintf("namespaceAliases=%v", namespaceAliases), func() {
-			s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return namespaceAliases }
-			s.removeSearchAttributesElasticsearchNamespaceAliases()
-		})
-	}
-}
-
-func (s *operatorHandlerSuite) removeSearchAttributesElasticsearchNamespaceAliases() {
-	ctx := context.Background()
-	saTypeMap := esTypeMapWithPreallocatedFields()
-
+// expectNamespaceAliasesForRemove sets the expectations of removing search attributes of the
+// test namespace on an Elasticsearch visibility store with legacy cluster-level search attributes
+// and the alias Keyword05 -> NewAttr.
+func (s *operatorHandlerSuite) expectNamespaceAliasesForRemove(saTypeMap searchattribute.NameTypeMap) {
 	s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
 	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
 	s.mockResource.SearchAttributesManager.EXPECT().
@@ -1137,8 +1129,11 @@ func (s *operatorHandlerSuite) removeSearchAttributesElasticsearchNamespaceAlias
 			Config: &namespacepb.NamespaceConfig{
 				CustomSearchAttributeAliases: map[string]string{"Keyword05": "NewAttr"},
 			},
-		}, nil)
-	// The alias is removed from the namespace...
+		}, nil).
+		AnyTimes()
+}
+
+func (s *operatorHandlerSuite) expectRemoveNewAttrAlias() {
 	s.mockResource.FrontendClient.EXPECT().
 		UpdateNamespace(gomock.Any(), &workflowservice.UpdateNamespaceRequest{
 			Namespace: testNamespace,
@@ -1147,15 +1142,27 @@ func (s *operatorHandlerSuite) removeSearchAttributesElasticsearchNamespaceAlias
 			},
 		}).
 		Return(&workflowservice.UpdateNamespaceResponse{}, nil)
-	// ...and the legacy cluster-level search attribute from cluster metadata.
+}
+
+func (s *operatorHandlerSuite) expectRemoveClusterLevelCustomKeywordField(saTypeMap searchattribute.NameTypeMap) {
 	expectedCustomSearchAttributes := maps.Clone(saTypeMap.Custom())
 	delete(expectedCustomSearchAttributes, "CustomKeywordField")
 	s.mockResource.SearchAttributesManager.EXPECT().
 		SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
 		Return(nil)
+}
+
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchLegacyWithNamespace() {
+	// Without namespace aliases, a request with a namespace (eg: from the CLI, which always sets
+	// one) still removes cluster-level search attributes from cluster metadata. Namespace aliases
+	// are removed too, since they can be replicated from another cluster.
+	saTypeMap := esTypeMapWithPreallocatedFields()
+	s.expectNamespaceAliasesForRemove(saTypeMap)
+	s.expectRemoveNewAttrAlias()
+	s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
 
 	err := s.handler.removeSearchAttributesInternal(
-		ctx,
+		context.Background(),
 		&operatorservice.RemoveSearchAttributesRequest{
 			SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
 			Namespace:        testNamespace,
@@ -1163,6 +1170,62 @@ func (s *operatorHandlerSuite) removeSearchAttributesElasticsearchNamespaceAlias
 		s.mockResource.VisibilityManager,
 	)
 	s.Require().NoError(err)
+}
+
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchNamespaceAliases() {
+	saTypeMap := esTypeMapWithPreallocatedFields()
+	// Each subtest gets a new handler (see Run), so namespace aliases are enabled in each of them.
+	enableNamespaceAliases := func() {
+		s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return true }
+	}
+
+	s.Run("namespace aliases are removed from the namespace", func() {
+		enableNamespaceAliases()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		s.expectRemoveNewAttrAlias()
+		err := s.handler.removeSearchAttributesInternal(
+			context.Background(),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr"},
+				Namespace:        testNamespace,
+			},
+			s.mockResource.VisibilityManager,
+		)
+		s.Require().NoError(err)
+	})
+
+	s.Run("cluster-level search attributes are not removed with a namespace", func() {
+		enableNamespaceAliases()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		// Nothing is changed: neither the alias nor cluster metadata.
+		err := s.handler.removeSearchAttributesInternal(
+			context.Background(),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+				Namespace:        testNamespace,
+			},
+			s.mockResource.VisibilityManager,
+		)
+		var invalidArgumentErr *serviceerror.InvalidArgument
+		s.Require().ErrorAs(err, &invalidArgumentErr)
+		s.Require().ErrorContains(err, "CustomKeywordField")
+	})
+
+	s.Run("cluster-level search attributes are removed without a namespace", func() {
+		enableNamespaceAliases()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(saTypeMap, nil)
+		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		err := s.handler.removeSearchAttributesInternal(
+			context.Background(),
+			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
+			s.mockResource.VisibilityManager,
+		)
+		s.Require().NoError(err)
+	})
 }
 
 func (s *operatorHandlerSuite) Test_ListSearchAttributes_SQL() {
