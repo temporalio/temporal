@@ -7796,6 +7796,8 @@ func (wh *WorkflowHandler) recordDurableWorkerHeartbeats(ctx context.Context, na
 	if len(heartbeats) == 0 {
 		return nil
 	}
+	// TODO: Move the grouping key to the root of RecordWorkerHeartbeatRequest
+	// so workers in the same request cannot have different grouping keys.
 	groupingKey := heartbeats[0].GetHostInfo().GetWorkerGroupingKey()
 	for _, heartbeat := range heartbeats[1:] {
 		if heartbeat.GetHostInfo().GetWorkerGroupingKey() != groupingKey {
