@@ -7,10 +7,15 @@ import (
 	"golang.org/x/tools/go/analysis"
 )
 
+// suiteRunnerFact marks a function that forwards its first two parameters to a suite
+// runner. Facts cross package boundaries, so a wrapper in one package is recognized
+// when a test in another package calls it.
 type suiteRunnerFact struct{}
 
 func (*suiteRunnerFact) AFact() {}
 
+// suiteRunner reports whether fn runs a suite: parallelsuite.Run, RunLegacySequential,
+// or a wrapper recorded by recordSuiteRunners, in this or an imported package.
 func suiteRunner(pass *analysis.Pass, fn *types.Func) bool {
 	if fn == nil || fn.Pkg() == nil || !packageFunction(fn) {
 		return false
@@ -22,6 +27,12 @@ func suiteRunner(pass *analysis.Pass, fn *types.Func) bool {
 }
 
 // recordSuiteRunners propagates verified forwarding wrappers across package boundaries.
+// It repeats until no new wrapper appears, so a wrapper of a wrapper is found too.
+//
+//	func Run[T parallelsuite.TestingSuite](t *testing.T, s T, args ...any) {
+//		t.Helper()
+//		parallelsuite.Run(t, s, args...) // makes Run a suite runner
+//	}
 func recordSuiteRunners(pass *analysis.Pass) {
 	var candidates []*ast.FuncDecl
 	for _, file := range pass.Files {
@@ -44,6 +55,14 @@ func recordSuiteRunners(pass *analysis.Pass) {
 	}
 }
 
+// forwardsSuiteRunner reports whether body is exactly an optional t.Helper() followed
+// by a call to a suite runner that passes fn's first two parameters, in order. Any
+// other logic disqualifies the function, because it might not run the suite.
+//
+//	func Run(t *testing.T, s S)  { t.Helper(); parallelsuite.Run(t, s) } // true
+//	func Run(t *testing.T, s S)  { parallelsuite.Run(t, s) }             // true
+//	func Run(t *testing.T, s S)  { setup(); parallelsuite.Run(t, s) }    // false
+//	func Run(t *testing.T, s S)  { parallelsuite.Run(t, other) }         // false
 func forwardsSuiteRunner(pass *analysis.Pass, fn *types.Func, body *ast.BlockStmt) bool {
 	params := fn.Type().(*types.Signature).Params()
 	if params.Len() < 2 || len(body.List) == 0 || len(body.List) > 2 {
@@ -72,6 +91,7 @@ func forwardsSuiteRunner(pass *analysis.Pass, fn *types.Func, body *ast.BlockStm
 		parameterArgument(pass, call.Args[0], params.At(0)) && parameterArgument(pass, call.Args[1], params.At(1))
 }
 
+// parameterArgument reports whether argument is exactly the parameter, ignoring parentheses.
 func parameterArgument(pass *analysis.Pass, argument ast.Expr, parameter types.Object) bool {
 	id, ok := ast.Unparen(argument).(*ast.Ident)
 	return ok && pass.TypesInfo.ObjectOf(id) == parameter

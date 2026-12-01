@@ -10,6 +10,24 @@ import (
 	"golang.org/x/tools/go/cfg"
 )
 
+// suiteScopeChecker finds calls on a suite receiver after the suite started a subtest
+// or await attempt, where the receiver is sealed and the callback's suite must be used.
+//
+//	func (s *suite) TestThing() {
+//		s.Run("child", func(s *suite) {
+//			s.Equal(1, 1) // expected: the callback's suite
+//		})
+//		s.Equal(1, 1) // reported: the receiver is sealed by Run
+//	}
+//
+// Await attempts follow the same rule with a different report:
+//
+//	s.Await(func(s *suite) {
+//		s.Equal(1, 1) // expected
+//	}, time.Second, time.Millisecond)
+//
+// The fields are filled by a first pass over the package (aliases and writes) and
+// updated while walking each function body (reported and awaitParents).
 type suiteScopeChecker struct {
 	pass         *analysis.Pass
 	aliases      map[types.Object]types.Object
@@ -18,6 +36,12 @@ type suiteScopeChecker struct {
 	awaitParents map[types.Object]bool
 }
 
+// alias counts a write to the variable on the left and, when the matching right side is
+// a plain variable, records it as an alias of that variable.
+//
+//	parent := s // parent is an alias of s, written once
+//	var t = s   // the same, as a declaration
+//	s = other   // an extra write to s, so root stops trusting its aliases
 func (c *suiteScopeChecker) alias(lhs ast.Expr, rhs []ast.Expr, i int) {
 	id, ok := lhs.(*ast.Ident)
 	if !ok {
@@ -33,6 +57,15 @@ func (c *suiteScopeChecker) alias(lhs ast.Expr, rhs []ast.Expr, i int) {
 	}
 }
 
+// root returns the variable that expr stands for, following aliases that were written
+// exactly once, or nil if the variable is reassigned and so cannot be tracked.
+//
+//	parent := s
+//	parent.T() // root(parent) is s, so it is checked like s.T()
+//
+//	t := s
+//	t = other
+//	t.T()      // nil: t is written twice, so it is not an alias of s
 func (c *suiteScopeChecker) root(expr ast.Expr) types.Object {
 	id, ok := ast.Unparen(expr).(*ast.Ident)
 	if !ok {
@@ -50,6 +83,21 @@ func (c *suiteScopeChecker) root(expr ast.Expr) types.Object {
 	return obj
 }
 
+// body walks a function body along its control flow graph and propagates the set of
+// sealed receivers from block to block until nothing changes. A receiver sealed on any
+// incoming path is sealed at the join point, so a call after a branch that ran a
+// subtest is reported:
+//
+//	if b {
+//		s.Run("child", func(s *suite) { s.T() })
+//	}
+//	s.T() // reported: sealed on the path through the if
+//
+//	if b {
+//		s.Run("child", func(s *suite) { s.T() })
+//		return
+//	}
+//	s.T() // not reported: that path returned before this call
 func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]bool) {
 	graph := cfg.New(body, func(*ast.CallExpr) bool { return true })
 	states := make(map[*cfg.Block]map[types.Object]bool)
@@ -82,6 +130,9 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 	}
 }
 
+// node applies the effects of one statement to state in evaluation order. Function
+// literals, defer and go statements are skipped here: a literal passed to Run or Await
+// is walked by call, and the others run at another time.
 func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -108,6 +159,12 @@ func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool) {
 	})
 }
 
+// reset unseals a variable that gets a new value. It applies only when that assignment
+// is the variable's single write and not an alias of another variable.
+//
+//	s.Run("child", func(s *suite) {}) // seals s
+//	s = newSuite(t)                   // the only write to s: a new value, unsealed
+//	s.T()                             // not reported
 func (c *suiteScopeChecker) reset(expr ast.Expr, state map[types.Object]bool) {
 	id, ok := expr.(*ast.Ident)
 	if !ok {
@@ -119,6 +176,18 @@ func (c *suiteScopeChecker) reset(expr ast.Expr, state map[types.Object]bool) {
 	}
 }
 
+// call handles one call expression, after its operands. For a method call on a suite
+// receiver it does one of three things:
+//
+//   - Run or RunSequential seals the receiver and walks the callback with the receiver
+//     sealed. Calls on the receiver inside the callback are reported.
+//   - Await or Awaitf walks the callback with the receiver marked as an await parent.
+//   - Any other suite method on a sealed receiver is reported.
+//
+// The reports differ by cause:
+//
+//	s.Run("child", func(s *suite) {}); s.T()            // sealed by Run; use the child callback suite
+//	s.Await(func(a *suite) { s.Equal(1, 1) }, d, i)     // use the callback suite inside Await
 func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool) {
 	c.node(call.Fun, state)
 	for _, arg := range call.Args {
@@ -164,6 +233,12 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 	}
 }
 
+// awaitCallbacks walks each callback of an Await call with the parent receiver sealed,
+// because an attempt has its own assertion target and context.
+//
+//	s.Await(func(s *suite) {
+//		s.Equal(1, 1) // expected: the attempt's suite
+//	}, time.Second, time.Millisecond)
 func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Object, state map[types.Object]bool) {
 	for _, arg := range call.Args {
 		callback, ok := ast.Unparen(arg).(*ast.FuncLit)
@@ -179,6 +254,14 @@ func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Obje
 	}
 }
 
+// recordWrites counts how often each variable is written and records plain aliases, in
+// a pass that runs before any function body is analyzed. Increment statements add one
+// write, and range variables add two so that they never count as single-assignment
+// aliases.
+//
+//	x := s       // one write: alias of s
+//	x = other    // second write: no longer an alias
+//	for _, x := range suites {} // x is never trusted
 func (c *suiteScopeChecker) recordWrites(n ast.Node) bool {
 	switch n := n.(type) {
 	case *ast.AssignStmt:

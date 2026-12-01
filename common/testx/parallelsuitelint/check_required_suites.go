@@ -16,6 +16,12 @@ const testifySuitePath = "github.com/stretchr/testify/suite"
 
 // checkRequiredSuites requires suite entrypoints unless the package allows ordinary tests.
 // Benchmarks, fuzz tests, examples and TestMain retain their standard entrypoints.
+//
+//	func TestThing(t *testing.T) { parallelsuite.Run(t, &thingSuite{}) } // expected
+//	func TestThing(t *testing.T) { require.True(t, true) }               // reported
+//
+// The reports are "use parallelsuite.Run for tests", "use parallelsuite.Suite instead
+// of testify/suite.Suite" and "use parallelsuite.Run instead of testify/suite.Run".
 func checkRequiredSuites(pass *analysis.Pass, allowedPackages string) {
 	recordSuiteRunners(pass)
 	if standardTestsAllowed(packageImportPath(pass), allowedPackages) {
@@ -41,6 +47,15 @@ func checkRequiredSuites(pass *analysis.Pass, allowedPackages string) {
 }
 
 // checkTestEntrypoint requires ordinary tests to delegate directly to a suite runner.
+//
+//	func TestThing(t *testing.T) {
+//		parallelsuite.Run(t, &thingSuite{}) // expected
+//	}
+//
+//	func TestThing(t *testing.T) { // reported
+//		t.Parallel()
+//		require.NotNil(t, thing())
+//	}
 func checkTestEntrypoint(pass *analysis.Pass, fn *ast.FuncDecl) {
 	if ordinaryTest(pass, fn) && !suiteEntrypoint(pass, fn) {
 		pass.Reportf(fn.Pos(), "use parallelsuite.Run for tests; allow ordinary tests with -allow-non-parallelsuite-tests")
@@ -48,6 +63,9 @@ func checkTestEntrypoint(pass *analysis.Pass, fn *ast.FuncDecl) {
 }
 
 // checkTestifySuiteType rejects legacy suite inheritance and type aliases.
+//
+//	type thingSuite struct{ suite.Suite }                // reported: testify/suite.Suite
+//	type thingSuite struct{ parallelsuite.Suite[*thingSuite] } // expected
 func checkTestifySuiteType(pass *analysis.Pass, id *ast.Ident) {
 	typ, ok := pass.TypesInfo.Uses[id].(*types.TypeName)
 	if !ok || typ.Pkg() == nil {
@@ -59,6 +77,9 @@ func checkTestifySuiteType(pass *analysis.Pass, id *ast.Ident) {
 }
 
 // checkTestifyRunner rejects the legacy testify test runner.
+//
+//	suite.Run(t, &thingSuite{})         // reported: testify/suite.Run
+//	parallelsuite.Run(t, &thingSuite{}) // expected
 func checkTestifyRunner(pass *analysis.Pass, call *ast.CallExpr) {
 	fn := calledFunction(pass, call.Fun)
 	if fn == nil || fn.Pkg() == nil {
@@ -69,6 +90,12 @@ func checkTestifyRunner(pass *analysis.Pass, call *ast.CallExpr) {
 	}
 }
 
+// standardTestsAllowed reports whether pkg matches one of the comma-separated patterns of
+// the -allow-non-parallelsuite-tests flag.
+//
+//	"example.com/a"       // exactly that package
+//	"example.com/a/..."   // that package and its descendants
+//	"..."                 // every package
 func standardTestsAllowed(pkg, patterns string) bool {
 	for pattern := range strings.SplitSeq(patterns, ",") {
 		pattern = strings.TrimSpace(pattern)
@@ -84,6 +111,11 @@ func standardTestsAllowed(pkg, patterns string) bool {
 	return false
 }
 
+// packageImportPath returns the import path used for the allow list. An external test
+// package, whose path ends in _test, maps back to the package it tests.
+//
+//	example.com/a       // example.com/a
+//	example.com/a_test  // example.com/a, when the files live in the directory of a
 func packageImportPath(pass *analysis.Pass) string {
 	pkg := pass.Pkg.Path()
 	if !strings.HasSuffix(pkg, "_test") || len(pass.Files) == 0 {
@@ -105,6 +137,12 @@ func packageImportPath(pass *analysis.Pass) string {
 	return pkg
 }
 
+// ordinaryTest reports whether fn looks like a standard test function: a package-level
+// func TestXxx(*testing.T) whose name continues with a non-lowercase rune.
+//
+//	func TestThing(t *testing.T)    // true
+//	func Testthing(t *testing.T)    // false: not a test function by Go's rules
+//	func (x *X) TestThing(t *testing.T) // false: a method
 func ordinaryTest(pass *analysis.Pass, fn *ast.FuncDecl) bool {
 	if fn.Recv != nil || fn.Body == nil {
 		return false
@@ -128,6 +166,22 @@ func ordinaryTest(pass *analysis.Pass, fn *ast.FuncDecl) bool {
 	return ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == "testing" && named.Obj().Name() == "T"
 }
 
+// suiteEntrypoint reports whether the body of an ordinary test only delegates to a suite
+// runner: optional setup calls to package functions, then a final runner call that
+// passes the test's own *testing.T and a suite.
+//
+//	func TestThing(t *testing.T) {
+//		parallelsuite.Run(t, &thingSuite{}) // true
+//	}
+//
+//	func TestThing(t *testing.T) {
+//		setup()                             // allowed: a plain call statement
+//		parallelsuite.Run(t, &thingSuite{}) // true
+//	}
+//
+//	func TestThing(t *testing.T) {
+//		parallelsuite.Run(subtest, &thingSuite{}) // false: not the test's own t
+//	}
 func suiteEntrypoint(pass *analysis.Pass, fn *ast.FuncDecl) bool {
 	if len(fn.Body.List) == 0 {
 		return false

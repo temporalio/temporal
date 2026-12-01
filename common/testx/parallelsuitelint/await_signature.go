@@ -6,6 +6,16 @@ import (
 )
 
 // Export data can omit declarations from packages that are imported only transitively.
+// When the await package's own declaration is unavailable, the signature is rebuilt
+// from the await function's name and compared structurally. For example, a forwarding
+// wrapper in another package matches when it declares:
+//
+//	func Require(ctx context.Context, tb testing.TB, condition func(*await.T), timeout, interval time.Duration)
+//	func RequireTrue(tb testing.TB, condition func() bool, timeout, interval time.Duration)
+//	func Rcv[T any](tb testing.TB, ch <-chan T) T
+//
+// A function with the same name but another shape, such as a different callback
+// type or an extra parameter, does not match.
 func matchesAwaitSignature(fn *types.Func, awaitType *types.Named) bool {
 	switch fn.Name() {
 	case "Rcv", "Snd":
@@ -17,6 +27,10 @@ func matchesAwaitSignature(fn *types.Func, awaitType *types.Named) bool {
 	}
 }
 
+// matchesAwaitChannelSignature matches the generic channel helpers.
+//
+//	func Rcv[T any](tb testing.TB, ch <-chan T) T
+//	func Snd[T any](tb testing.TB, ch chan<- T, value T)
 func matchesAwaitChannelSignature(fn *types.Func) bool {
 	sig := fn.Signature()
 	params, results := sig.Params(), sig.Results()
@@ -37,6 +51,15 @@ func matchesAwaitChannelSignature(fn *types.Func) bool {
 		types.Identical(params.At(2).Type(), element)
 }
 
+// matchesAwaitPollingSignature matches the four polling helpers. The shape depends on
+// the name: Require and Requiref take a context first and a callback over *await.T,
+// the RequireTrue forms take no context and a func() bool, and the f forms end with a
+// format string and variadic arguments.
+//
+//	Require     (ctx, tb, func(*await.T), timeout, interval)
+//	Requiref    (ctx, tb, func(*await.T), timeout, interval, msg string, args ...any)
+//	RequireTrue (tb, func() bool, timeout, interval)
+//	RequireTruef(tb, func() bool, timeout, interval, msg string, args ...any)
 func matchesAwaitPollingSignature(fn *types.Func, awaitType *types.Named) bool {
 	sig := fn.Signature()
 	name := fn.Name()
@@ -76,6 +99,9 @@ func matchesAwaitPollingSignature(fn *types.Func, awaitType *types.Named) bool {
 		types.Identical(params.At(arity-1).Type(), types.NewSlice(types.Universe.Lookup("any").Type()))
 }
 
+// isNamedType reports whether t is the named type path.name, looking through aliases.
+//
+//	isNamedType(t, "testing", "TB")
 func isNamedType(t types.Type, path, name string) bool {
 	named, ok := types.Unalias(t).(*types.Named)
 	if !ok {
