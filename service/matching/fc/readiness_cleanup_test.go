@@ -3,12 +3,38 @@ package fc
 import (
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
+
+func TestCleanupWorkerCollectsAfterIdleInterval(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, _ := newTestReadiness(t, nil)
+		lim := r.getLocalLimiter(namespace.ID("ns"), "key")
+		lim.unpin()
+		cachedLimiter := func() *localLimiterState {
+			lim.rs.lock.Lock()
+			defer lim.rs.lock.Unlock()
+			return lim.rs.localLimiters[lim.mapKey]
+		}
+
+		r.Start()
+		synctest.Wait()
+		await.Rcv(t, time.After(defaultCleanupOptions.IdleInterval-time.Nanosecond))
+		synctest.Wait()
+		require.Same(t, lim, cachedLimiter())
+
+		await.Rcv(t, time.After(time.Nanosecond))
+		synctest.Wait()
+		require.Nil(t, cachedLimiter())
+	})
+}
 
 func TestCleanupBatchCursor(t *testing.T) {
 	r, ts := newTestReadiness(t, nil)
