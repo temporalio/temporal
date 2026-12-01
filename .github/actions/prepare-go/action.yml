@@ -37,9 +37,10 @@ runs:
       env:
         MISE_HTTP_TIMEOUT: 60s
       with:
-        version: '2026.12.0'
         install_args: go
         cache_save_post: true
+        minimum_release_age: 14d
+        auto_update: true
 
     - name: Resolve Go cache paths
       id: go-env
