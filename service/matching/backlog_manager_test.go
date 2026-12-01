@@ -14,11 +14,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
@@ -27,10 +30,12 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -339,7 +344,7 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnDrained() {
 	// - ackLevel gets set to maxReadLevel
 	// - backlog counts reset to 0
 	for _, t := range s.capturedTasks() {
-		t.finish(taskFinishResult{consumedToken: true})
+		t.finish(nil)
 	}
 
 	_, ackLevel = blm.subqueues[subqueueZero].getLevels()
@@ -534,7 +539,7 @@ func (s *BacklogManagerTestSuite) testSetReadLevelAfterGapExpiredTail(maxReadLev
 	// Complete the valid task before the reader scans the expired tail.
 	tasks := s.capturedTasks()
 	s.Require().Len(tasks, 1)
-	tasks[0].finish(taskFinishResult{consumedToken: true})
+	tasks[0].finish(nil)
 	s.Require().Equal(start+1, s.dbAckLevel(blm))
 
 	batch, err := tr.getTaskBatch(blm.tqCtx)
@@ -577,7 +582,7 @@ func (s *BacklogManagerTestSuite) TestProcessTaskBatch_IgnoresAlreadyAckedTasks(
 	tasks := s.capturedTasks()
 	s.Require().Len(tasks, 2)
 	for _, t := range tasks {
-		t.finish(taskFinishResult{consumedToken: true})
+		t.finish(nil)
 	}
 	_, ackLevel := tr.getLevels()
 	s.Require().Equal(start+2, ackLevel)
@@ -687,13 +692,13 @@ func (s *BacklogManagerTestSuite) TestCompleteTask_OutOfOrder() {
 	s.Require().EqualValues(3, blm.db.getTotalApproximateBacklogCount())
 
 	for _, id := range []int64{start + 2, start + 3} {
-		tasks[id].finish(taskFinishResult{consumedToken: true})
+		tasks[id].finish(nil)
 		_, ackLevel := tr.getLevels()
 		s.Equal(start, ackLevel, "ack level should not move past an outstanding task")
 		s.EqualValues(3, blm.db.getTotalApproximateBacklogCount(), "count should not change until ack level moves")
 	}
 
-	tasks[start+1].finish(taskFinishResult{consumedToken: true})
+	tasks[start+1].finish(nil)
 	_, ackLevel := tr.getLevels()
 	s.Equal(start+3, ackLevel)
 	s.Equal(start+3, s.dbAckLevel(blm))
@@ -718,7 +723,7 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, 5*time.Second, 10*time.Millisecond)
 	task1 := s.capturedTasks()[0]
 
-	task1.finish(taskFinishResult{err: errors.New("failed to start"), consumedToken: true})
+	task1.finish(errors.New("failed to start"))
 
 	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, 5*time.Second, 10*time.Millisecond)
 	task2 := s.capturedTasks()[1]
@@ -730,7 +735,7 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 	queue := s.blm.getDB().queue
 	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, 5*time.Second, 10*time.Millisecond)
 
-	task2.finish(taskFinishResult{consumedToken: true})
+	task2.finish(nil)
 	s.Zero(totalApproximateBacklogCount(s.blm))
 }
 
@@ -766,13 +771,13 @@ func (s *BacklogManagerTestSuite) TestTaskGC_BatchSize() {
 
 	for batch := range 2 {
 		// The first two completions in a batch are below the batch size, so they stay.
-		tasks[3*batch].finish(taskFinishResult{consumedToken: true})
-		tasks[3*batch+1].finish(taskFinishResult{consumedToken: true})
+		tasks[3*batch].finish(nil)
+		tasks[3*batch+1].finish(nil)
 		time.Sleep(50 * time.Millisecond) //nolint:forbidigo // checking that something doesn't happen
 		s.Equal(taskCount-3*batch, dbTaskCount())
 
 		// The third one reaches the batch size.
-		tasks[3*batch+2].finish(taskFinishResult{consumedToken: true})
+		tasks[3*batch+2].finish(nil)
 		await.RequireTrue(s.T(), func() bool { return dbTaskCount() == taskCount-3*(batch+1) }, 5*time.Second, 10*time.Millisecond)
 	}
 }
@@ -866,7 +871,7 @@ func (s *BacklogManagerTestSuite) testSkipExpiredTasks(batchSize int, blocks ...
 
 	// Complete the delivered tasks.
 	for _, t := range s.capturedTasks() {
-		t.finish(taskFinishResult{consumedToken: true})
+		t.finish(nil)
 	}
 
 	// Verify the ack level advances past all tasks (expired + valid).
@@ -1243,7 +1248,7 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 		for sleepUntil(func() bool { return delta() >= -p.gap }) {
 			if t := getTask(); t != nil {
 				// TODO: error sometimes?
-				t.finish(taskFinishResult{consumedToken: true})
+				t.finish(nil)
 
 				tindex := t.event.Data.ScheduledEventId
 				if _, loaded := tracker.LoadAndDelete(tindex); loaded {
@@ -1336,7 +1341,7 @@ func (s *BacklogManagerTestSuite) TestFairReaderReMergeOfCompletedWriteKeepsRead
 	finish := func(id int64) {
 		for _, t := range s.capturedTasks() {
 			if t.fairLevel() == lvl(id) {
-				t.finish(taskFinishResult{consumedToken: true})
+				t.finish(nil)
 				return
 			}
 		}
@@ -1378,4 +1383,115 @@ func (s *BacklogManagerTestSuite) TestFairReaderReMergeOfCompletedWriteKeepsRead
 	tr.mergeTasks([]*persistencespb.AllocatedTaskInfo{mkTask(6)}, mergeWrite)
 	s.Require().Equal(2, s.capturedTasksLen(), "reader should still deliver new tasks")
 	s.Require().Equal(1, tr.getLoadedTasks())
+}
+
+/*
+TestTaskQueueSingleSessionMetadata tests assignment metadata across repeated reloads:
+1. Create assigned and unassigned sticky workflow queues with an expiry.
+2. Reload each queue, update its ack level, and synchronize metadata three times.
+3. Preserve assignment data, including unknown fields, and omit expiry only for assigned queues.
+*/
+func TestTaskQueueSingleSessionMetadata(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		assigned bool
+	}{
+		{name: "unassigned"},
+		{name: "assigned", assigned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tv := testvars.New(t)
+			logger := log.NewTestLogger()
+			store := newTestTaskManager(logger)
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).
+				StickyPartition(tv.StickyTaskQueue().GetName())
+			queue := UnversionedQueueKey(partition)
+			cfg := newTaskQueueConfig(partition.TaskQueue(), NewConfig(dynamicconfig.NewCollection(dynamicconfig.NewMemoryClient(), logger)), tv.NamespaceName())
+			info := &persistencespb.TaskQueueInfo{
+				NamespaceId:    queue.NamespaceId(),
+				Name:           queue.PersistenceName(),
+				TaskType:       queue.TaskType(),
+				Kind:           enumspb.TASK_QUEUE_KIND_STICKY,
+				LastUpdateTime: timestamppb.Now(),
+				ExpiryTime:     timestamppb.New(time.Now().Add(time.Hour)),
+			}
+			if tc.assigned {
+				info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+				unknownField := protowire.AppendTag(nil, 1, protowire.BytesType)
+				unknownField = protowire.AppendString(unknownField, "future-session-reference")
+				info.GetExclusiveWorkerAssignment().ProtoReflect().SetUnknown(unknownField)
+			}
+			_, err := store.CreateTaskQueue(t.Context(), &persistence.CreateTaskQueueRequest{
+				RangeID: 1, TaskQueueInfo: info,
+			})
+			require.NoError(t, err)
+
+			for iteration := range 3 {
+				db := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+				_, err = db.RenewLease(t.Context())
+				require.NoError(t, err)
+				db.updateAckLevelAndBacklogStats(subqueueZero, int64(iteration+1), 0, time.Time{})
+				require.NoError(t, db.SyncState(t.Context()))
+
+				persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
+					NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
+				})
+				require.NoError(t, err)
+				require.Equal(t, tc.assigned, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment() != nil)
+				require.Equal(t, int64(iteration+1), persisted.TaskQueueInfo.GetAckLevel())
+				if tc.assigned {
+					protorequire.ProtoEqual(t, info.GetExclusiveWorkerAssignment(), persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
+					require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
+				} else {
+					require.NotNil(t, persisted.TaskQueueInfo.GetExpiryTime())
+					require.True(t, persisted.TaskQueueInfo.GetExpiryTime().AsTime().After(time.Now()))
+				}
+			}
+		})
+	}
+}
+
+/*
+TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
+ 1. Load an unassigned sticky workflow queue and persist its assignment.
+ 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
+    changes nothing.
+ 3. Reload the queue and verify its assignment is still present.
+*/
+func TestSingleSessionAssignmentPersists(t *testing.T) {
+	t.Parallel()
+	tv := testvars.New(t)
+	logger := log.NewTestLogger()
+	store := newTestTaskManager(logger)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+	queue := UnversionedQueueKey(partition)
+	cfg := newTaskQueueConfig(partition.TaskQueue(), NewConfig(dynamicconfig.NewNoopCollection()), tv.NamespaceName())
+	db := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err := db.RenewLease(t.Context())
+	require.NoError(t, err)
+	require.False(t, db.ExclusiveWorkerAssigned())
+	rangeID := db.RangeID()
+
+	err = db.assignExclusiveWorker(t.Context())
+	require.NoError(t, err)
+	persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
+		NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
+	require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
+	require.Equal(t, rangeID, persisted.RangeID, "assignment preserves the writer's allocated ID block")
+
+	err = db.assignExclusiveWorker(t.Context())
+	require.ErrorAs(t, err, new(*serviceerror.Internal))
+	require.True(t, db.ExclusiveWorkerAssigned())
+	require.Equal(t, persisted.RangeID, db.RangeID())
+
+	reloaded := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err = reloaded.RenewLease(t.Context())
+	require.NoError(t, err)
+	require.True(t, reloaded.ExclusiveWorkerAssigned())
+	require.NoError(t, reloaded.SyncState(t.Context()))
 }

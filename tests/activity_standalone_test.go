@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -23,15 +25,20 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/chasm/lib/activity"
+	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/authorization"
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/tasktoken"
@@ -42,6 +49,7 @@ import (
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -120,6 +128,237 @@ func (s *standaloneActivityTestSuite) newTestEnv(opts ...testcore.TestOption) *s
 	cluster.OverrideDynamicConfig(s.T(), activity.EnableCallbacks, nsValues(true))
 	cluster.OverrideDynamicConfig(s.T(), activity.EnableStandaloneActivityOperatorCommands, nsValues(true))
 	return env
+}
+
+func (s *standaloneActivityTestSuite) TestPrincipalAttributionIsPersistedAndDescribed() {
+	const (
+		principalType        = "jwt"
+		startPrincipalName   = "client-subject"
+		pollPrincipalName    = "poll-worker-subject"
+		respondPrincipalName = "respond-worker-subject"
+		respondIdentity      = "respond-worker-identity"
+	)
+
+	env := s.newTestEnv(
+		testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+	)
+	t := s.T()
+
+	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
+		return &authorization.Claims{
+			Subject:  "test-subject",
+			AuthType: principalType,
+			System:   authorization.RoleAdmin,
+		}, nil
+	})
+	env.SetOnAuthorize(func(_ context.Context, _ *authorization.Claims, target *authorization.CallTarget) (authorization.Result, error) {
+		principalName := startPrincipalName
+		switch target.APIName {
+		case "/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue":
+			principalName = pollPrincipalName
+		case "/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted":
+			principalName = respondPrincipalName
+		default:
+		}
+		return authorization.Result{
+			Decision: authorization.DecisionAllow,
+			Principal: &commonpb.Principal{
+				Type: principalType,
+				Name: principalName,
+			},
+		}, nil
+	})
+
+	activityID := testcore.RandomizeStr(t.Name())
+	taskQueue := testcore.RandomizeStr(t.Name())
+	startResp := env.startAndValidateActivity(s.Context(), t, activityID, taskQueue)
+	pollTaskResp := env.pollActivityTaskAndValidate(s.Context(), t, activityID, taskQueue, startResp.RunId)
+
+	shardID := common.WorkflowIDToHistoryShard(
+		env.NamespaceID().String(),
+		activityID,
+		env.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+	)
+	loadLastAttempt := func() *activitystatepb.ActivityAttemptState {
+		persistedExecution, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: env.NamespaceID().String(),
+			WorkflowID:  activityID,
+			RunID:       startResp.RunId,
+			ArchetypeID: activity.ArchetypeID,
+		})
+		require.NoError(t, err)
+
+		attemptNode := persistedExecution.State.ChasmNodes["LastAttempt"]
+		require.NotNil(t, attemptNode)
+		attemptState := &activitystatepb.ActivityAttemptState{}
+		require.NoError(t, serialization.Decode(attemptNode.Data, attemptState))
+		return attemptState
+	}
+
+	attemptState := loadLastAttempt()
+	require.Equal(t, env.Tv().WorkerIdentity(), attemptState.GetLastWorkerIdentity())
+	protorequire.ProtoEqual(t, &commonpb.Principal{
+		Type: principalType,
+		Name: pollPrincipalName,
+	}, attemptState.GetLastWorkerPrincipal())
+
+	_, err := env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: pollTaskResp.TaskToken,
+		Result:    defaultResult,
+		Identity:  respondIdentity,
+	})
+	require.NoError(t, err)
+
+	attemptState = loadLastAttempt()
+	require.Equal(t, respondIdentity, attemptState.GetLastWorkerIdentity())
+	protorequire.ProtoEqual(t, &commonpb.Principal{
+		Type: principalType,
+		Name: respondPrincipalName,
+	}, attemptState.GetLastWorkerPrincipal())
+
+	describeResp, err := env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		ActivityId: activityID,
+		RunId:      startResp.RunId,
+	})
+	require.NoError(t, err)
+	info := describeResp.GetInfo()
+	protorequire.ProtoEqual(t, &commonpb.ResolvedPrincipal{
+		Type:            principalType,
+		NameAtWriteTime: startPrincipalName,
+	}, info.GetStartedByPrincipal())
+	protorequire.ProtoEqual(t, &commonpb.ResolvedPrincipal{
+		Type:            principalType,
+		NameAtWriteTime: respondPrincipalName,
+	}, info.GetClosedByPrincipal())
+	protorequire.ProtoEqual(t, &commonpb.ResolvedPrincipal{
+		Type:            principalType,
+		NameAtWriteTime: respondPrincipalName,
+	}, info.GetLastWorkerPrincipal())
+}
+
+func (s *standaloneActivityTestSuite) TestLastWorkerAttributionSurvivesTerminationAndTimeout() {
+	const (
+		principalType           = "jwt"
+		startPrincipalName      = "client-subject"
+		workerPrincipalName     = "worker-subject"
+		terminatorPrincipalName = "terminator-subject"
+		workerIdentity          = "worker-identity"
+	)
+
+	env := s.newTestEnv(
+		testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+	)
+	t := s.T()
+	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
+		return &authorization.Claims{
+			Subject:  "test-subject",
+			AuthType: principalType,
+			System:   authorization.RoleAdmin,
+		}, nil
+	})
+	env.SetOnAuthorize(func(_ context.Context, _ *authorization.Claims, target *authorization.CallTarget) (authorization.Result, error) {
+		principalName := startPrincipalName
+		switch target.APIName {
+		case "/temporal.api.workflowservice.v1.WorkflowService/PollActivityTaskQueue":
+			principalName = workerPrincipalName
+		case "/temporal.api.workflowservice.v1.WorkflowService/TerminateActivityExecution":
+			principalName = terminatorPrincipalName
+		default:
+		}
+		return authorization.Result{
+			Decision: authorization.DecisionAllow,
+			Principal: &commonpb.Principal{
+				Type: principalType,
+				Name: principalName,
+			},
+		}, nil
+	})
+
+	assertLastWorker := func(t *testing.T, activityID, runID string) *activitypb.ActivityExecutionInfo {
+		t.Helper()
+		describeResp, err := env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
+			Namespace:  env.Namespace().String(),
+			ActivityId: activityID,
+			RunId:      runID,
+		})
+		require.NoError(t, err)
+		info := describeResp.GetInfo()
+		require.Equal(t, workerIdentity, info.GetLastWorkerIdentity())
+		protorequire.ProtoEqual(t, &commonpb.ResolvedPrincipal{
+			Type:            principalType,
+			NameAtWriteTime: workerPrincipalName,
+		}, info.GetLastWorkerPrincipal())
+		return info
+	}
+
+	t.Run("termination does not overwrite the last worker", func(t *testing.T) {
+		activityID := testcore.RandomizeStr(t.Name())
+		taskQueue := testcore.RandomizeStr(t.Name())
+		startResp := env.startAndValidateActivity(s.Context(), t, activityID, taskQueue)
+
+		pollTaskResp, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{
+				Name: taskQueue,
+				Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+			},
+			Identity: workerIdentity,
+		})
+		require.NoError(t, err)
+		require.Equal(t, activityID, pollTaskResp.GetActivityId())
+
+		_, err = env.FrontendClient().TerminateActivityExecution(s.Context(), &workflowservice.TerminateActivityExecutionRequest{
+			Namespace:  env.Namespace().String(),
+			ActivityId: activityID,
+			RunId:      startResp.RunId,
+			Identity:   terminatorPrincipalName,
+		})
+		require.NoError(t, err)
+
+		info := assertLastWorker(t, activityID, startResp.RunId)
+		protorequire.ProtoEqual(t, &commonpb.ResolvedPrincipal{
+			Type:            principalType,
+			NameAtWriteTime: terminatorPrincipalName,
+		}, info.GetClosedByPrincipal())
+	})
+
+	t.Run("timeout does not overwrite the last worker", func(t *testing.T) {
+		timedOutCtx, cancel := context.WithTimeout(s.Context(), 30*time.Second)
+		defer cancel()
+
+		activityID := testcore.RandomizeStr(t.Name())
+		taskQueue := testcore.RandomizeStr(t.Name())
+		startResp, err := env.FrontendClient().StartActivityExecution(timedOutCtx, &workflowservice.StartActivityExecutionRequest{
+			Namespace:           env.Namespace().String(),
+			ActivityId:          activityID,
+			ActivityType:        env.Tv().ActivityType(),
+			Input:               defaultInput,
+			TaskQueue:           &taskqueuepb.TaskQueue{Name: taskQueue},
+			StartToCloseTimeout: durationpb.New(time.Second),
+			RetryPolicy:         &commonpb.RetryPolicy{MaximumAttempts: 1},
+			RequestId:           env.Tv().RequestID(),
+		})
+		require.NoError(t, err)
+
+		_, err = env.FrontendClient().PollActivityTaskQueue(timedOutCtx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{
+				Name: taskQueue,
+				Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+			},
+			Identity: workerIdentity,
+		})
+		require.NoError(t, err)
+		env.eventuallyTimedOut(timedOutCtx, t, activityID, startResp.RunId)
+
+		info := assertLastWorker(t, activityID, startResp.RunId)
+		require.Nil(t, info.GetClosedByPrincipal())
+	})
 }
 
 func (s *standaloneActivityTestSuite) TestIDReusePolicy() {
@@ -435,12 +674,19 @@ func (s *standaloneActivityTestSuite) TestIDConflictPolicy() {
 					},
 					Links:             originalLinks,
 					OnConflictOptions: onConflictOpts,
+					PropagatedNexusSerializationContext: &nexuspb.PropagatedSerializationContext{
+						Endpoint:  "endpoint",
+						Service:   "service",
+						Operation: "operation",
+					},
 				}
+				metricCapture := env.StartNamespaceMetricCapture()
 
 				// First call attaches both values.
 				resp1, err := env.FrontendClient().StartActivityExecution(s.Context(), startReq)
 				require.NoError(t, err)
 				require.False(t, resp1.GetStarted())
+				require.Len(t, metricCapture.Metric(metrics.NexusActivityUseExisting.Name()), 1)
 
 				// A retry with the same request ID is ignored even if its payload changed.
 				startReq.CompletionCallbacks = []*commonpb.Callback{
@@ -450,6 +696,7 @@ func (s *standaloneActivityTestSuite) TestIDConflictPolicy() {
 				resp2, err := env.FrontendClient().StartActivityExecution(s.Context(), startReq)
 				require.NoError(t, err)
 				require.False(t, resp2.GetStarted())
+				require.Len(t, metricCapture.Metric(metrics.NexusActivityUseExisting.Name()), 1, "a retry must not count again")
 
 				descResp, err := env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
 					Namespace:  env.Namespace().String(),
@@ -580,6 +827,52 @@ func (s *standaloneActivityTestSuite) TestIDConflictPolicy() {
 				require.Len(t, descResp.GetCallbacks(), 1)
 				require.Equal(t, callbackAddress, descResp.GetCallbacks()[0].GetInfo().GetCallback().GetNexus().GetUrl())
 				protorequire.ProtoSliceEqual(t, originalLinks, descResp.GetInfo().GetLinks())
+			})
+			t.Run("ConcurrentAttachesWithSameRequestIdAttachOnce", func(t *testing.T) {
+				activityID := testcore.RandomizeStr(t.Name())
+				taskQueue := testcore.RandomizeStr(t.Name())
+				startResp := env.startAndValidateActivity(ctx, t, activityID, taskQueue)
+				requestID := env.Tv().Any().String()
+
+				const attempts = 2
+				var wg sync.WaitGroup
+				responses := make([]*workflowservice.StartActivityExecutionResponse, attempts)
+				errs := make([]error, attempts)
+				for i := range attempts {
+					wg.Go(func() {
+						responses[i], errs[i] = env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+							Namespace:           env.Namespace().String(),
+							ActivityId:          activityID,
+							ActivityType:        env.Tv().ActivityType(),
+							Identity:            env.Tv().WorkerIdentity(),
+							Input:               defaultInput,
+							TaskQueue:           &taskqueuepb.TaskQueue{Name: taskQueue},
+							StartToCloseTimeout: durationpb.New(time.Minute),
+							IdConflictPolicy:    enumspb.ACTIVITY_ID_CONFLICT_POLICY_USE_EXISTING,
+							RequestId:           requestID,
+							CompletionCallbacks: []*commonpb.Callback{{
+								Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/concurrent-cb"}},
+							}},
+							Links:             []*commonpb.Link{workflowEventLink("concurrent")},
+							OnConflictOptions: onConflictOpts,
+						})
+					})
+				}
+				wg.Wait()
+
+				for i := range attempts {
+					require.NoError(t, errs[i])
+					require.False(t, responses[i].GetStarted())
+					require.Equal(t, startResp.GetRunId(), responses[i].GetRunId())
+				}
+				descResp, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+					Namespace:  env.Namespace().String(),
+					ActivityId: activityID,
+					RunId:      startResp.GetRunId(),
+				})
+				require.NoError(t, err)
+				require.Len(t, descResp.GetCallbacks(), 1, "the same request ID must attach only once")
+				require.Len(t, descResp.GetInfo().GetLinks(), 1, "the same request ID must attach only once")
 			})
 		})
 
@@ -1174,7 +1467,35 @@ func (s *standaloneActivityTestSuite) TestStart() {
 			Links:               links,
 		})
 		require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
-		require.ErrorContains(t, err, "cannot attach more than 2 links to an activity")
+		require.ErrorContains(t, err, "cannot attach more than 2 links to an execution")
+	})
+
+	t.Run("PerExecutionTotalSizeCapEnforcedOnCreate", func(t *testing.T) {
+		link := &commonpb.Link{
+			Variant: &commonpb.Link_WorkflowEvent_{
+				WorkflowEvent: &commonpb.Link_WorkflowEvent{
+					Namespace:  env.Namespace().String(),
+					WorkflowId: "size-cap-wf",
+					RunId:      "size-cap-run",
+				},
+			},
+		}
+		cleanup := env.OverrideDynamicConfig(dynamicconfig.TotalLinksMaxSizePerComponent, link.Size()-1)
+		defer cleanup()
+
+		_, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+			Namespace:           env.Namespace().String(),
+			ActivityId:          testcore.RandomizeStr(t.Name()),
+			ActivityType:        env.Tv().ActivityType(),
+			Identity:            env.Tv().WorkerIdentity(),
+			Input:               defaultInput,
+			TaskQueue:           &taskqueuepb.TaskQueue{Name: testcore.RandomizeStr(t.Name())},
+			StartToCloseTimeout: durationpb.New(defaultStartToCloseTimeout),
+			RequestId:           env.Tv().Any().String(),
+			Links:               []*commonpb.Link{link},
+		})
+		require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
+		require.ErrorContains(t, err, "bytes of links to an execution")
 	})
 
 	t.Run("PerExecutionCapNotEnforcedWhenLinksWillBeDropped", func(t *testing.T) {
@@ -1249,8 +1570,33 @@ func (s *standaloneActivityTestSuite) TestStart() {
 }
 
 func (s *standaloneActivityTestSuite) TestEagerStartResponseAndNoRedelivery() {
-	env := s.newTestEnv(testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true))
+	const (
+		principalType = "jwt"
+		principalName = "eager-worker-subject"
+	)
+
+	env := s.newTestEnv(
+		testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+	)
 	t := s.T()
+	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
+		return &authorization.Claims{
+			Subject:  principalName,
+			AuthType: principalType,
+			System:   authorization.RoleAdmin,
+		}, nil
+	})
+	env.SetOnAuthorize(func(context.Context, *authorization.Claims, *authorization.CallTarget) (authorization.Result, error) {
+		return authorization.Result{
+			Decision: authorization.DecisionAllow,
+			Principal: &commonpb.Principal{
+				Type: principalType,
+				Name: principalName,
+			},
+		}, nil
+	})
 	ctx := metadata.NewOutgoingContext(s.Context(), metadata.Pairs(
 		headers.ClientNameHeaderName, headers.ClientNameGoSDK,
 		headers.ClientVersionHeaderName, temporal.SDKVersion,
@@ -1288,6 +1634,11 @@ func (s *standaloneActivityTestSuite) TestEagerStartResponseAndNoRedelivery() {
 	require.Equal(t, headers.ClientNameGoSDK, describe.GetInfo().GetSdkName())
 	require.Equal(t, temporal.SDKVersion, describe.GetInfo().GetSdkVersion())
 	require.True(t, describe.GetInfo().GetEagerExecutionAccepted())
+	require.Equal(t, defaultIdentity, describe.GetInfo().GetLastWorkerIdentity())
+	protorequire.ProtoEqual(t, &commonpb.ResolvedPrincipal{
+		Type:            principalType,
+		NameAtWriteTime: principalName,
+	}, describe.GetInfo().GetLastWorkerPrincipal())
 
 	retry, err := env.FrontendClient().StartActivityExecution(ctx, request)
 	require.NoError(t, err)
@@ -3094,6 +3445,59 @@ func (s *standaloneActivityTestSuite) TestRequestCancel() {
 		require.ErrorAs(t, err, &notFoundErr)
 		require.Equal(t, fmt.Sprintf("activity not found for ID: %s", activityID), notFoundErr.Message)
 	})
+}
+
+// TestDispatchCancelCommandToWorker tests that when a standalone activity is cancelled,
+// the server dispatches a cancel command to the worker's control queue.
+func (s *standaloneActivityTestSuite) TestDispatchCancelCommandToWorker() {
+	env := s.newTestEnv()
+	t := s.T()
+	ctx := s.Context()
+
+	env.GetTestCluster().OverrideDynamicConfig(
+		t, dynamicconfig.EnableCancelActivityWorkerCommand,
+		true,
+	)
+
+	activityID := testcore.RandomizeStr(t.Name())
+	taskQueue := testcore.RandomizeStr(t.Name())
+	tv := env.Tv()
+	controlQueueName := tv.ControlQueueName(env.Namespace().String())
+
+	startResp := env.startAndValidateActivity(ctx, t, activityID, taskQueue)
+	runID := startResp.RunId
+
+	// Poll for the activity task with WorkerInstanceKey + WorkerControlTaskQueue so the server
+	// knows this worker supports worker commands.
+	activityPollResp, err := env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueue: &taskqueuepb.TaskQueue{
+			Name: taskQueue,
+			Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+		},
+		Identity:               tv.WorkerIdentity(),
+		WorkerInstanceKey:      tv.WorkerInstanceKey(),
+		WorkerControlTaskQueue: controlQueueName,
+	})
+	require.NoError(t, err)
+	require.Equal(t, activityID, activityPollResp.GetActivityId())
+	require.NotEmpty(t, activityPollResp.TaskToken)
+
+	// Request cancellation of the standalone activity.
+	_, err = env.FrontendClient().RequestCancelActivityExecution(ctx, &workflowservice.RequestCancelActivityExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		ActivityId: activityID,
+		RunId:      runID,
+		Identity:   "cancelling-client",
+		Reason:     "test cancel command dispatch",
+	})
+	require.NoError(t, err)
+
+	execReq := env.pollWorkerCommand(ctx, t, controlQueueName, tv.WorkerIdentity())
+	require.Len(t, execReq.Commands, 1, "expected exactly 1 command")
+	cancelCmd := execReq.Commands[0].GetCancelActivity()
+	require.NotNil(t, cancelCmd, "expected CancelActivity command")
+	require.Equal(t, activityPollResp.TaskToken, cancelCmd.TaskToken)
 }
 
 func (s *standaloneActivityTestSuite) TestTerminate() {
@@ -15237,4 +15641,57 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 		})
 		require.NoError(t, err)
 	})
+}
+
+// pollWorkerCommand polls the worker control queue for a worker command and returns the parsed
+// ExecuteCommandsRequest. Fails the test if no command arrives within the timeout.
+func (env *standaloneActivityEnv) pollWorkerCommand(
+	ctx context.Context,
+	t *testing.T,
+	controlQueueName string,
+	workerIdentity string,
+) *workerservicepb.ExecuteCommandsRequest {
+	t.Helper()
+	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
+	await.RequireTrue(t, func() bool {
+		pollCtx, pollCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer pollCancel()
+		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
+			Identity:  workerIdentity,
+		})
+		if err == nil && resp != nil && resp.Request != nil {
+			nexusPollResp = resp
+			return true
+		}
+		return false
+	}, 30*time.Second, 200*time.Millisecond)
+
+	startOp := nexusPollResp.Request.GetStartOperation()
+	require.NotNil(t, startOp, "expected StartOperation in Nexus request")
+	require.Equal(t, "ExecuteCommands", startOp.Operation)
+	require.NotNil(t, startOp.Payload)
+
+	var executeReq workerservicepb.ExecuteCommandsRequest
+	require.NoError(t, proto.Unmarshal(startOp.Payload.Data, &executeReq))
+
+	// Complete the Nexus task so matching doesn't block waiting for a response.
+	_, err := env.FrontendClient().RespondNexusTaskCompleted(ctx, &workflowservice.RespondNexusTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		Identity:  workerIdentity,
+		TaskToken: nexusPollResp.GetTaskToken(),
+		Response: &nexuspb.Response{
+			Variant: &nexuspb.Response_StartOperation{
+				StartOperation: &nexuspb.StartOperationResponse{
+					Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+						SyncSuccess: &nexuspb.StartOperationResponse_Sync{},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	return &executeReq
 }

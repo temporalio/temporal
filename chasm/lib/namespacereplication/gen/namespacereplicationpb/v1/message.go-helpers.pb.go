@@ -44,6 +44,43 @@ func (this *NamespaceMutation) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type RemovedPeers to the protobuf v3 wire format
+func (val *RemovedPeers) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type RemovedPeers from the protobuf v3 wire format
+func (val *RemovedPeers) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *RemovedPeers) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two RemovedPeers values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *RemovedPeers) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *RemovedPeers
+	switch t := that.(type) {
+	case *RemovedPeers:
+		that1 = t
+	case RemovedPeers:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type NamespaceMutationState to the protobuf v3 wire format
 func (val *NamespaceMutationState) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
@@ -182,6 +219,7 @@ var (
 		"Committed":     2,
 		"Failed":        3,
 		"Indeterminate": 4,
+		"SkippedShadow": 5,
 	}
 )
 
@@ -205,6 +243,8 @@ var (
 		"FailedRetriable": 4,
 		"FailedTerminal":  5,
 		"NotAdmitted":     6,
+		"ShadowMatch":     7,
+		"ShadowMismatch":  8,
 	}
 )
 

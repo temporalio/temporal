@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -53,6 +54,7 @@ type (
 
 		Config                        *Config
 		Logger                        log.Logger
+		EventLogger                   otellog.Logger
 		ThrottledLogger               log.Logger
 		TaskManager                   persistence.TaskManager
 		FairTaskManager               persistence.FairTaskManager
@@ -119,6 +121,7 @@ func NewHandler(
 			params.Serializer,
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
+			params.EventLogger,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,
@@ -484,6 +487,14 @@ func (h *Handler) ForceUnloadTaskQueuePartition(
 ) (_ *matchingservice.ForceUnloadTaskQueuePartitionResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
 	return h.engine.ForceUnloadTaskQueuePartition(ctx, request)
+}
+
+func (h *Handler) DrainSessionWorkerQueue(
+	ctx context.Context,
+	request *matchingservice.DrainSessionWorkerQueueRequest,
+) (_ *matchingservice.DrainSessionWorkerQueueResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
+	return h.engine.DrainSessionWorkerQueue(ctx, request)
 }
 
 func (h *Handler) ForceLoadTaskQueuePartition(

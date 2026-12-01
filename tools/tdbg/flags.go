@@ -7,11 +7,13 @@ var (
 	FlagNamespaceID                = "namespace-id"
 	FlagNamespace                  = "namespace"
 	FlagNamespaceAlias             = []string{"n"}
+	FlagAllNamespaces              = "all-namespaces"
 	FlagShardID                    = "shard-id"
 	FlagWorkflowID                 = "workflow-id"
 	FlagWorkflowIDAlias            = []string{"wid"}
 	FlagRunID                      = "run-id"
 	FlagRunIDAlias                 = []string{"rid"}
+	FlagDeploymentName             = "name"
 	FlagBusinessID                 = "business-id"
 	FlagBusinessIDAlias            = []string{"bid", FlagWorkflowID, FlagWorkflowIDAlias[0]}
 	FlagArchetype                  = "archetype"
