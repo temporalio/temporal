@@ -65,5 +65,4 @@ Tests that don't use `parallelsuite` can call `testshard.SkipUnlessInTestShard(t
 ## Optimize
 
 The [`optimize-test-sharding`](cmd/optimize-test-sharding/README.md) command rebalances
-the salts from the test durations of recent CI runs. It also runs as a GitHub Action
-that can open a pull request with the result.
+the salts from the test durations of recent CI runs.
