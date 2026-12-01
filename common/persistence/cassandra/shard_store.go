@@ -169,8 +169,8 @@ func (d *ShardStore) AssertShardOwnership(
 		defaultVisibilityTimestamp,
 		rowTypeShardTaskID,
 		request.RangeID,
-	).WithContext(ctx)
-	applied, err := query.MapScanCAS(make(map[string]any))
+	)
+	applied, err := query.MapScanCAS(ctx, make(map[string]any))
 	if err != nil {
 		return gocql.ConvertError("AssertShardOwnership", err)
 	}
