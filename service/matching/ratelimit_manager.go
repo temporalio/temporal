@@ -188,6 +188,26 @@ func (r *rateLimitManager) GetEffectiveRPSAndSource() (float64, enumspb.RateLimi
 	return r.effectiveRPS * float64(r.numReadPartitions), r.rateLimitSource
 }
 
+// GetWholeQueueLimit returns the current whole-queue limit. Returns a snapshot of the current parameters.
+func (r *rateLimitManager) GetWholeQueueLimit() *simplelimiter.Params {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	params := r.wholeQueueLimit
+	return &params
+}
+
+func (r *rateLimitManager) GetPerKeyLimit(pri *commonpb.Priority) simplelimiter.Params {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.perKeyLimit.Limited() {
+		return r.perKeyLimit
+	}
+
+	weight := getEffectiveWeight(r.perKeyOverrides, pri)
+	return r.perKeyLimit.DivideInterval(weight)
+}
+
 // Updates the API-configured RPS based on the latest user data
 // and applies the new rate limit if the effective RPS has changed.
 func (r *rateLimitManager) UserDataChanged() {

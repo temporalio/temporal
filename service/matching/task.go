@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"cmp"
 	"context"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -91,6 +93,7 @@ type (
 		// in between priority levels.
 		effectivePriority priorityKey
 		pollForwarderType pollForwarderType
+		limiters          []fc.Limiter
 	}
 
 	// taskResponse is used to report the result of either a match with a local poller,
@@ -275,6 +278,23 @@ func (task *internalTask) workflowExecution() *commonpb.WorkflowExecution {
 		return task.started.activityTaskInfo.WorkflowExecution
 	}
 	return &commonpb.WorkflowExecution{}
+}
+
+// Limiters implements fc.fcTask interface.
+func (task *internalTask) Limiters() []fc.Limiter {
+	return task.limiters
+}
+
+// PriorityAndAge implements fc.fcTask interface.
+func (task *internalTask) PriorityAndAge() (int32, time.Time) {
+	pri := cmp.Or(task.getPriority().GetPriorityKey(), int32(task.effectivePriority/effectivePriorityFactor))
+	createTime := task.getCreateTime().AsTime()
+	return pri, createTime
+}
+
+func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {
+	task.limiters, err = manager.UpdateLimitersFromConfig(task.limiters, task)
+	return
 }
 
 // pollWorkflowTaskQueueResponse returns the poll response for a workflow task that is
