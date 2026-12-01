@@ -233,9 +233,15 @@ func makePollMetadata(rps float64) *pollMetadata {
 // runOneShotPoller spawns a goroutine to call tqMgr.PollTask on the provided tqMgr.
 // The second return value is a channel of either error or *internalTask.
 func runOneShotPoller(ctx context.Context, tqm physicalTaskQueueManager) (*goro.Handle, chan any) {
+	return runOneShotPollerWithMetadata(ctx, tqm, makePollMetadata(rpsInf))
+}
+
+// runOneShotPollerWithMetadata is runOneShotPoller with caller-provided poll metadata, e.g. to
+// simulate a poll forwarded in from a child partition.
+func runOneShotPollerWithMetadata(ctx context.Context, tqm physicalTaskQueueManager, pm *pollMetadata) (*goro.Handle, chan any) {
 	out := make(chan any, 1)
 	handle := goro.NewHandle(ctx).Go(func(ctx context.Context) error {
-		task, err := tqm.PollTask(ctx, makePollMetadata(rpsInf))
+		task, err := tqm.PollTask(ctx, pm)
 		if task == nil {
 			out <- err
 			return nil
@@ -973,7 +979,12 @@ func TestDrainCompletionNoReloadDraining(t *testing.T) {
 // syncMatchOneTask offers a task to a waiting local poller and blocks until PollTask has returned,
 // which is when the task trackers are updated.
 func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(forwardInfo *taskqueuespb.TaskForwardInfo) {
-	poller, pollResult := runOneShotPoller(context.Background(), s.tqMgr)
+	s.syncMatchOneTaskWithPoll(forwardInfo, makePollMetadata(rpsInf))
+}
+
+// syncMatchOneTaskWithPoll is syncMatchOneTask with caller-provided poll metadata.
+func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTaskWithPoll(forwardInfo *taskqueuespb.TaskForwardInfo, pm *pollMetadata) {
+	poller, pollResult := runOneShotPollerWithMetadata(context.Background(), s.tqMgr, pm)
 	defer poller.Cancel()
 
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
@@ -1006,6 +1017,40 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateExcludesForwardedTa
 	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
 	s.Zero(addRate, "a forwarded task is not an add on this partition")
 	s.Zero(syncMatchRate, "a forwarded task must not count toward the sync match rate")
+}
+
+// forwardedPollMetadata returns metadata for a poll forwarded in from child partition 1.
+func forwardedPollMetadata() *pollMetadata {
+	pm := makePollMetadata(rpsInf)
+	pm.forwardedFrom = "/_sys/" + taskQueueName + "/1"
+	return pm
+}
+
+func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateCountsMatchesViaForwardedPolls() {
+	// A task added on this (root) partition and matched by a poll forwarded in from a child is a
+	// sync match of a task added here. The child only gets back a started task and never counts it,
+	// so this partition must, or its add:sync-match ratio is inflated.
+	ts := s.freezePollScalingTime()
+	s.syncMatchOneTaskWithPoll(nil, forwardedPollMetadata())
+	ts.Update(ts.Now().Add(time.Second))
+
+	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
+	s.Positive(addRate)
+	s.Equal(addRate, syncMatchRate, "the match via a forwarded poll counts as a sync match here")
+}
+
+func (s *PhysicalTaskQueueManagerTestSuite) TestRatioSignalDoesNotFireWhenTasksMatchViaForwardedPolls() {
+	// Regression test: when every task added on the root is sync-matched by polls forwarded from
+	// child partitions, the ratio signal must not ask workers to scale up. Previously the root
+	// counted the adds but not these matches, so the ratio was +Inf and fired on every decision.
+	s.useSignalsV2ForPollerScaling(true)
+	ts := s.freezePollScalingTime()
+	for range 5 {
+		s.syncMatchOneTaskWithPoll(nil, forwardedPollMetadata())
+	}
+	ts.Update(ts.Now().Add(time.Second))
+	// Under signals v2 the ratio signal reads the task trackers, not the stats argument.
+	s.False(s.tqMgr.ratioSignalFiring(nil))
 }
 
 // useSignalsV2ForPollerScaling sets matching.useSignalsV2ForPollerScaling for the manager under
