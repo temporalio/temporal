@@ -30,6 +30,7 @@ to `go test`. The three flags above are required.
 
 A failed test is retried on its own, up to three attempts in total. The command exits with
 the status of the last attempt, so a test that passes on a retry does not fail the job.
+
 With more than 20 failures, the runner repeats the whole previous run, because that many
 failures usually point at a shared problem such as an unavailable database.
 
@@ -67,16 +68,28 @@ alerts.
 
 ## 5. Summarize failures for a pull request
 
-```sh
-test-runner generate-summary \
-  '--junit-glob=reports/junit.*.xml' \
-  --summary-output-dir=summary
-cat summary/test-summary.md >> "$GITHUB_STEP_SUMMARY"
+`generate-summary` reads the reports of one or more jobs and writes `test-summary.md`, an
+HTML table of the failed tests, and `test-summary.json`. The table lists every failed test
+case, including tests that passed on a retry. If no report has a failure, it writes nothing.
+
+To show the table on the workflow run's summary page, append the file to
+`$GITHUB_STEP_SUMMARY`. Run the step even when the tests failed, and check that the file
+exists:
+
+```yaml
+- name: Summarize test failures
+  if: always()
+  run: |
+    test-runner generate-summary \
+      '--junit-glob=reports/junit.*.xml' \
+      --summary-output-dir=summary
+    if [ -f summary/test-summary.md ]; then
+      cat summary/test-summary.md >> "$GITHUB_STEP_SUMMARY"
+    fi
 ```
 
-This writes `test-summary.md`, an HTML table for the job summary, and `test-summary.json`.
-The table lists every failed test case, including tests that passed on a retry. If no report
-has a failure, nothing is written. Quote the glob so that the shell does not expand it.
+Quote the glob so that the shell does not expand it. Upload `test-summary.json` as an
+artifact if other tools need it.
 
 ## 6. Report a job that crashed
 
