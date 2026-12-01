@@ -85,6 +85,40 @@ func (tc *queryConverterTestCase) expected(dialect Dialect) (out string, errMsg 
 
 var queryConverterTestCases = []queryConverterTestCase{
 	{
+		name: "reject sorting TimeSkippingEnabled ASC",
+		in:   "ORDER BY StartTime DESC, TimeSkippingEnabled ASC",
+		err:  "operation is not supported: unable to sort by search attribute TimeSkippingEnabled",
+	},
+	{
+		name: "reject sorting TimeSkippingEnabled DESC",
+		in:   "ORDER BY StartTime DESC, TimeSkippingEnabled DESC",
+		err:  "operation is not supported: unable to sort by search attribute TimeSkippingEnabled",
+	},
+	{
+		name: "reject sorting TimeSkippingHasSkippedDuration ASC",
+		in:   "ORDER BY StartTime DESC, TimeSkippingHasSkippedDuration ASC",
+		err:  "operation is not supported: unable to sort by search attribute TimeSkippingHasSkippedDuration",
+	},
+	{
+		name: "reject sorting TimeSkippingHasSkippedDuration DESC",
+		in:   "ORDER BY StartTime DESC, TimeSkippingHasSkippedDuration DESC",
+		err:  "operation is not supported: unable to sort by search attribute TimeSkippingHasSkippedDuration",
+	},
+	{
+		name:    "filter TimeSkippingEnabled with StartTime sorting",
+		in:      "TimeSkippingEnabled = true ORDER BY StartTime DESC",
+		sql:     "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('TF', 'TT')",
+		es:      `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["TF","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+		orderBy: "order by start_time desc",
+	},
+	{
+		name:    "filter TimeSkippingHasSkippedDuration with StartTime sorting",
+		in:      "TimeSkippingHasSkippedDuration = true ORDER BY StartTime DESC",
+		sql:     "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FT', 'TT')",
+		es:      `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FT","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+		orderBy: "order by start_time desc",
+	},
+	{
 		name: "TimeSkippingEnabled not equal true",
 		in:   "TimeSkippingEnabled != true",
 		sql:  "TemporalNamespaceDivision is null and (not TemporalTimeSkippingState in ('TF', 'TT'))",
