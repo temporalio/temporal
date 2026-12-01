@@ -398,7 +398,7 @@ const file_temporal_server_api_enums_v1_task_proto_rawDesc = "" +
 	"TaskSource\x12\x1b\n" +
 	"\x17TASK_SOURCE_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13TASK_SOURCE_HISTORY\x10\x01\x12\x1a\n" +
-	"\x16TASK_SOURCE_DB_BACKLOG\x10\x02*\xcb\n" +
+	"\x16TASK_SOURCE_DB_BACKLOG\x10\x02*\xfa\n" +
 	"\n" +
 	"\bTaskType\x12\x19\n" +
 	"\x15TASK_TYPE_UNSPECIFIED\x10\x00\x12!\n" +
@@ -436,7 +436,8 @@ const file_temporal_server_api_enums_v1_task_proto_rawDesc = "" +
 	"&TASK_TYPE_REPLICATION_DELETE_EXECUTION\x10\"\x12\x1d\n" +
 	"\x19TASK_TYPE_WORKER_COMMANDS\x10#\x12 \n" +
 	"\x1cTASK_TYPE_TIMESKIPPING_TIMER\x10$\x12&\n" +
-	"\"TASK_TYPE_TRANSFER_RELEASE_LIMITER\x10%\"\x04\b\t\x10\t\"\x04\b\v\x10\v\"\x04\b\x17\x10\x17*\\\n" +
+	"\"TASK_TYPE_TRANSFER_RELEASE_LIMITER\x10%\x12-\n" +
+	")TASK_TYPE_DEFERRED_CHILD_COMPLETION_TIMER\x10&\"\x04\b\t\x10\t\"\x04\b\v\x10\v\"\x04\b\x17\x10\x17*\\\n" +
 	"\fTaskPriority\x12\x1d\n" +
 	"\x19TASK_PRIORITY_UNSPECIFIED\x10\x00\x12\x16\n" +
 	"\x12TASK_PRIORITY_HIGH\x10\x01\x12\x15\n" +

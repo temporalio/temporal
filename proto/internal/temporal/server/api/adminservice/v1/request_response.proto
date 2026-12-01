@@ -7,6 +7,7 @@ import "google/protobuf/timestamp.proto";
 import "temporal/api/common/v1/message.proto";
 import "temporal/api/enums/v1/batch_operation.proto";
 import "temporal/api/enums/v1/common.proto";
+import "temporal/api/enums/v1/namespace.proto";
 import "temporal/api/enums/v1/task_queue.proto";
 import "temporal/api/namespace/v1/message.proto";
 import "temporal/api/replication/v1/message.proto";
@@ -243,6 +244,10 @@ message ApplyNamespaceMutationRequest {
 
   // Selects direct operator-repair handling and records the repair's audit context.
   NamespaceMutationAttribution attribution = 11;
+
+  // Cluster the source addressed this delivery to. A receiver rejects a delivery
+  // whose target_cluster names another cluster. Unset by older sources.
+  string target_cluster = 12;
 }
 
 message ApplyNamespaceMutationResponse {
@@ -773,6 +778,16 @@ message StartAdminBatchOperationRequest {
   // The identity of the worker/client.
   string identity = 6;
 
+  // Apply the operation to executions matching `visibility_query` in all namespaces, including
+  // temporal-system, as one batch workflow. Requires `visibility_query`;
+  // `namespace` and `executions` must be empty.
+  // The query can only use system and predefined search attributes, not custom ones. Unlike a
+  // query in one namespace, it also matches executions with TemporalNamespaceDivision set, such as
+  // schedules and batch jobs; add `TemporalNamespaceDivision IS NULL` to skip them. That does not
+  // skip temporal-system workflows that leave it unset, such as scanners.
+  // Currently supported only for refresh_tasks_operation.
+  bool all_namespaces = 7;
+
   // The admin batch operation to perform.
   oneof operation {
     BatchOperationRefreshTasks refresh_tasks_operation = 10;
@@ -886,3 +901,12 @@ message NamespaceMutationAttribution {
   // Operator-provided explanation recorded in repair events.
   string reason = 3;
 }
+
+message CloseNamespaceRestoreRequest {
+  string namespace_id = 1;
+  string restore_id = 2;
+  // NAMESPACE_RESTORE_STATE_COMPLETED or NAMESPACE_RESTORE_STATE_FAILED.
+  temporal.api.enums.v1.NamespaceRestoreState state = 3;
+}
+
+message CloseNamespaceRestoreResponse {}
