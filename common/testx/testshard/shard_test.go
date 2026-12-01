@@ -46,15 +46,15 @@ func TestFromEnv(t *testing.T) {
 	}
 }
 
-func TestShouldRunTestCompatibility(t *testing.T) {
+func TestShouldRunTestOwner(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		salt  string
 		owner string
 	}{
-		{name: "TestSuite/TestMethod", salt: "-salt-2827", owner: "2"},
-		{name: "TestSuite/TestOther", salt: "-salt-2827", owner: "0"},
-		{name: "TestSuite/TestMethod", salt: "-test-salt", owner: "1"},
+		{name: "TestSuite/TestMethod", salt: "-salt-2827", owner: "0"},
+		{name: "TestSuite/TestOther", salt: "-salt-2827", owner: "1"},
+		{name: "TestSuite/TestMethod", salt: "-test-salt", owner: "3"},
 	} {
 		t.Run(tc.name+tc.salt, func(t *testing.T) {
 			t.Setenv("TESTSHARD_COUNT", "4")
