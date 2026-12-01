@@ -176,21 +176,8 @@ func attachBatchOperationStats(ctx workflow.Context, result HeartBeatDetails) er
 	return workflow.UpsertMemo(ctx, memo)
 }
 
-// targetExecutionType returns the type of execution the batch operation type
-// operates on. Keep in sync with TargetExecutionTypeForRequest.
-func targetExecutionType(batchType enumspb.BatchOperationType) enumspb.ExecutionType {
-	switch batchType {
-	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY,
-		enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY:
-		return enumspb.EXECUTION_TYPE_ACTIVITY
-	default:
-		return enumspb.EXECUTION_TYPE_WORKFLOW
-	}
-}
-
 // TargetExecutionTypeForRequest returns the type of execution the request's
-// operation targets. Keep in sync with targetExecutionType.
+// operation targets.
 func TargetExecutionTypeForRequest(request *workflowservice.StartBatchOperationRequest) enumspb.ExecutionType {
 	switch request.GetOperation().(type) {
 	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,

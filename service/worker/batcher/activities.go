@@ -53,10 +53,10 @@ var (
 
 // batchProcessorConfig holds the configuration for batch processing
 type batchProcessorConfig struct {
-	targetNamespace string
-	adjustedQuery   string
-	batchType       enumspb.BatchOperationType
-	concurrency     int
+	targetNamespace     string
+	adjustedQuery       string
+	targetExecutionType enumspb.ExecutionType
+	concurrency         int
 	// heartbeatTimeout is the activity's heartbeat timeout. Zero means unset.
 	heartbeatTimeout  time.Duration
 	initialPageToken  []byte
@@ -189,7 +189,7 @@ func fetchPage(
 	var targetExecutionInfo []*commonpb.Execution
 	var nextPageToken []byte
 	var err error
-	switch executionType := targetExecutionType(config.batchType); executionType {
+	switch config.targetExecutionType {
 	case enumspb.EXECUTION_TYPE_ACTIVITY:
 		targetExecutionInfo, nextPageToken, err = listActivityExecutions(ctx, sdkClient, config, pageToken)
 	case enumspb.EXECUTION_TYPE_WORKFLOW:
@@ -206,7 +206,7 @@ func fetchPage(
 		}
 	default:
 		err = temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("unsupported target execution type %v", executionType), "UnsupportedTargetExecutionType", nil)
+			fmt.Sprintf("unsupported target execution type %v", config.targetExecutionType), "UnsupportedTargetExecutionType", nil)
 	}
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
@@ -297,14 +297,14 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 	// Initialize the first p from initial executions or fetch from query
 	var p *page
 	if len(config.initialTargetExecutions) > 0 {
-		if targetExecutionType(config.batchType) != enumspb.EXECUTION_TYPE_WORKFLOW {
+		if config.targetExecutionType != enumspb.EXECUTION_TYPE_WORKFLOW {
 			p = &page{
 				targetExecutionInfo: config.initialTargetExecutions,
 				nextPageToken:       config.initialPageToken,
 				pageNumber:          hbd.CurrentPage,
 			}
 		} else {
-			// Workflow batch types process tasks via executionInfo, not
+			// Workflow targets process tasks via executionInfo, not
 			// targetExecutionInfo; convert the target executions
 			// (business_id/run_id) into WorkflowExecutionInfo.
 			executionInfos := make([]*workflowpb.WorkflowExecutionInfo, 0, len(config.initialTargetExecutions))
@@ -323,11 +323,11 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 			}
 		}
 	} else if len(config.initialExecutions) > 0 {
-		if executionType := targetExecutionType(config.batchType); executionType != enumspb.EXECUTION_TYPE_WORKFLOW {
+		if config.targetExecutionType != enumspb.EXECUTION_TYPE_WORKFLOW {
 			targetExecutions := make([]*commonpb.Execution, 0, len(config.initialExecutions))
 			for _, exec := range config.initialExecutions {
 				targetExecutions = append(targetExecutions, &commonpb.Execution{
-					Type:       executionType,
+					Type:       config.targetExecutionType,
 					BusinessId: exec.GetWorkflowId(),
 					RunId:      exec.GetRunId(),
 				})
@@ -499,6 +499,8 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 		}))
 	}
 
+	targetExecutionType := TargetExecutionTypeForRequest(batchParams.GetRequest())
+
 	if startOver {
 		estimateCount := int64(len(executions) + len(targetExecutions)) // NOTE: only one of these will ever be > 0
 		if len(visibilityQuery) > 0 {
@@ -511,7 +513,7 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 					count = resp.GetCount()
 				}
 			} else {
-				switch executionType := targetExecutionType(batchParams.BatchType); executionType {
+				switch targetExecutionType {
 				case enumspb.EXECUTION_TYPE_ACTIVITY:
 					var resp *workflowservice.CountActivityExecutionsResponse
 					resp, err = sdkClientForTargetNS.WorkflowService().CountActivityExecutions(ctx, &workflowservice.CountActivityExecutionsRequest{
@@ -531,7 +533,7 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 					}
 				default:
 					err = temporal.NewNonRetryableApplicationError(
-						fmt.Sprintf("unsupported target execution type %v", executionType), "UnsupportedTargetExecutionType", nil)
+						fmt.Sprintf("unsupported target execution type %v", targetExecutionType), "UnsupportedTargetExecutionType", nil)
 				}
 			}
 			if err != nil {
@@ -551,7 +553,7 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 	config := batchProcessorConfig{
 		targetNamespace:         targetNS,
 		adjustedQuery:           visibilityQuery,
-		batchType:               batchParams.BatchType,
+		targetExecutionType:     targetExecutionType,
 		concurrency:             a.getOperationConcurrency(int(batchParams.Concurrency)),
 		heartbeatTimeout:        batchParams.GetActivityHeartbeatTimeout().AsDuration(),
 		initialPageToken:        hbd.PageToken,

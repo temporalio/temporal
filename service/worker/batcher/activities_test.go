@@ -1017,8 +1017,8 @@ func (s *activitiesSuite) TestStartTaskProcessor_SignalForwardsRequestFields() {
 func (s *activitiesSuite) TestStartTaskProcessor_AdminBatchRouting() {
 	targetNamespace := "target-namespace"
 
-	testTask := func(batchType enumspb.BatchOperationType) task {
-		if targetExecutionType(batchType) == enumspb.EXECUTION_TYPE_ACTIVITY {
+	testTask := func(executionType enumspb.ExecutionType) task {
+		if executionType == enumspb.EXECUTION_TYPE_ACTIVITY {
 			testPage := &page{
 				targetExecutionInfo: []*commonpb.Execution{{
 					Type:       enumspb.EXECUTION_TYPE_ACTIVITY,
@@ -1057,7 +1057,7 @@ func (s *activitiesSuite) TestStartTaskProcessor_AdminBatchRouting() {
 		taskCh := make(chan task, 1)
 		respCh := make(chan taskResponse, 1)
 		limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 100 }))
-		taskCh <- testTask(batchOperation.GetBatchType())
+		taskCh <- testTask(TargetExecutionTypeForRequest(batchOperation.GetRequest()))
 
 		go a.startTaskProcessor(ctx, batchOperation, targetNamespace, taskCh, respCh, limiter, s.mockFrontendClient, metrics.NoopMetricsHandler, log.NewTestLogger())
 
@@ -1689,8 +1689,9 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_ProcessesAll
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		adjustedQuery: "ExecutionStatus = 'Completed'",
-		concurrency:   3,
+		adjustedQuery:       "ExecutionStatus = 'Completed'",
+		targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+		concurrency:         3,
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
 
@@ -1782,10 +1783,10 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_ProcessesAll
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		targetNamespace: "test-namespace",
-		adjustedQuery:   "ActivityType = 'test-activity'",
-		batchType:       enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		concurrency:     3,
+		targetNamespace:     "test-namespace",
+		adjustedQuery:       "ActivityType = 'test-activity'",
+		targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+		concurrency:         3,
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
 
@@ -1810,27 +1811,27 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_ProcessesAll
 }
 
 // TestProcessWorkflowsWithProactiveFetching_InitialTargetExecutions verifies
-// that config.initialTargetExecutions builds tasks with the field the batch
-// type's processor actually reads: executionInfo for workflow batch types,
-// targetExecution for activity batch types. Regression test for a panic
+// that config.initialTargetExecutions builds tasks with the field the
+// target's processor actually reads: executionInfo for workflow targets,
+// targetExecution for activity targets. Regression test for a panic
 // where a workflow-targeted TargetExecutions batch always populated
 // targetExecution (leaving executionInfo nil), causing a nil pointer
 // dereference in the workflow-op processors (e.g. TerminationOperation).
 func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_InitialTargetExecutions() {
 	tests := []struct {
-		name              string
-		batchType         enumspb.BatchOperationType
-		wantExecutionInfo bool
+		name                string
+		targetExecutionType enumspb.ExecutionType
+		wantExecutionInfo   bool
 	}{
 		{
-			name:              "workflow batch type uses executionInfo",
-			batchType:         enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
-			wantExecutionInfo: true,
+			name:                "workflow target uses executionInfo",
+			targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+			wantExecutionInfo:   true,
 		},
 		{
-			name:              "activity batch type uses targetExecution",
-			batchType:         enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-			wantExecutionInfo: false,
+			name:                "activity target uses targetExecution",
+			targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+			wantExecutionInfo:   false,
 		},
 	}
 	for _, tt := range tests {
@@ -1870,7 +1871,7 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_InitialTarge
 
 			a := &activities{}
 			config := batchProcessorConfig{
-				batchType:               tt.batchType,
+				targetExecutionType:     tt.targetExecutionType,
 				concurrency:             1,
 				initialTargetExecutions: targetExecutions,
 			}
@@ -1933,9 +1934,9 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_LegacyActivi
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		batchType:         enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		concurrency:       1,
-		initialExecutions: legacyExecutions,
+		targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+		concurrency:         1,
+		initialExecutions:   legacyExecutions,
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
 
@@ -2006,19 +2007,19 @@ func (s *activitiesSuite) TestFetchPage_ListErrors() {
 	invalidArgument := serviceerror.NewInvalidArgument("bad query")
 	unavailable := serviceerror.NewUnavailable("try again")
 	for _, tc := range []struct {
-		name              string
-		batchType         enumspb.BatchOperationType
-		listErr           error
-		expectNonRetrying bool
+		name                string
+		targetExecutionType enumspb.ExecutionType
+		listErr             error
+		expectNonRetrying   bool
 	}{
-		{"workflow invalid argument is non-retryable", enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW, invalidArgument, true},
-		{"activity invalid argument is non-retryable", enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY, invalidArgument, true},
-		{"workflow other error passes through", enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW, unavailable, false},
-		{"activity other error passes through", enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY, unavailable, false},
+		{"workflow invalid argument is non-retryable", enumspb.EXECUTION_TYPE_WORKFLOW, invalidArgument, true},
+		{"activity invalid argument is non-retryable", enumspb.EXECUTION_TYPE_ACTIVITY, invalidArgument, true},
+		{"workflow other error passes through", enumspb.EXECUTION_TYPE_WORKFLOW, unavailable, false},
+		{"activity other error passes through", enumspb.EXECUTION_TYPE_ACTIVITY, unavailable, false},
 	} {
 		s.Run(tc.name, func() {
 			mockSdk := &mocks.Client{}
-			if tc.batchType == enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY {
+			if tc.targetExecutionType == enumspb.EXECUTION_TYPE_ACTIVITY {
 				mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
 				s.mockFrontendClient.EXPECT().ListActivityExecutions(gomock.Any(), gomock.Any()).Return(nil, tc.listErr)
 			} else {
@@ -2026,9 +2027,9 @@ func (s *activitiesSuite) TestFetchPage_ListErrors() {
 			}
 			defer mockSdk.AssertExpectations(s.T())
 			config := batchProcessorConfig{
-				targetNamespace: "test-namespace",
-				adjustedQuery:   "A=B",
-				batchType:       tc.batchType,
+				targetNamespace:     "test-namespace",
+				adjustedQuery:       "A=B",
+				targetExecutionType: tc.targetExecutionType,
 			}
 
 			_, err := fetchPage(context.Background(), mockSdk, config, nil, 0)
@@ -2145,9 +2146,9 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_HeartbeatsWi
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		batchType:        enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
-		concurrency:      1,
-		heartbeatTimeout: heartbeatTimeout,
+		targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+		concurrency:         1,
+		heartbeatTimeout:    heartbeatTimeout,
 		initialExecutions: []*commonpb.WorkflowExecution{
 			{WorkflowId: "wf-1", RunId: "run-1"},
 		},
