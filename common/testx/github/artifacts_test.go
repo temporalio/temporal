@@ -7,13 +7,21 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestExtractArtifactFiles(t *testing.T) {
-	zipPath := filepath.Join(t.TempDir(), "artifact.zip")
+type artifactsSuite struct {
+	parallelsuite.Suite[*artifactsSuite]
+}
+
+func TestArtifacts(t *testing.T) {
+	parallelsuite.Run(t, &artifactsSuite{})
+}
+
+func (s *artifactsSuite) TestExtractArtifactFiles() {
+	zipPath := filepath.Join(s.T().TempDir(), "artifact.zip")
 	zipFile, err := os.Create(zipPath)
-	require.NoError(t, err)
+	s.NoError(err)
 	writer := zip.NewWriter(zipFile)
 	for name, content := range map[string]string{
 		"reports/one.xml": "one",
@@ -21,33 +29,33 @@ func TestExtractArtifactFiles(t *testing.T) {
 		"ignored.txt":     "ignored",
 	} {
 		file, err := writer.Create(name)
-		require.NoError(t, err)
+		s.NoError(err)
 		_, err = file.Write([]byte(content))
-		require.NoError(t, err)
+		s.NoError(err)
 	}
-	require.NoError(t, writer.Close())
-	require.NoError(t, zipFile.Close())
+	s.NoError(writer.Close())
+	s.NoError(zipFile.Close())
 
-	outputDir := t.TempDir()
+	outputDir := s.T().TempDir()
 	paths, err := ExtractArtifactFiles(zipPath, outputDir, func(name string) bool {
 		return strings.EqualFold(filepath.Ext(name), ".xml")
 	})
-	require.NoError(t, err)
-	require.ElementsMatch(t, []string{
+	s.NoError(err)
+	s.ElementsMatch([]string{
 		filepath.Join(outputDir, "one.xml"),
 		filepath.Join(outputDir, "two.XML"),
 	}, paths)
 	one, err := os.ReadFile(filepath.Join(outputDir, "one.xml"))
-	require.NoError(t, err)
-	require.Equal(t, "one", string(one))
+	s.NoError(err)
+	s.Equal("one", string(one))
 	_, err = os.Stat(filepath.Join(outputDir, "ignored.txt"))
-	require.ErrorIs(t, err, os.ErrNotExist)
+	s.ErrorIs(err, os.ErrNotExist)
 }
 
-func TestParseArtifactName(t *testing.T) {
+func (s *artifactsSuite) TestParseArtifactName() {
 	parsed, ok := ParseArtifactName("junit-xml--22373551837--64609560060--2--integration-0--Integration--functional-test")
-	require.True(t, ok)
-	require.Equal(t, ArtifactName{
+	s.True(ok)
+	s.Equal(ArtifactName{
 		Type:       "junit-xml",
 		RunID:      "22373551837",
 		JobID:      "64609560060",
@@ -56,8 +64,8 @@ func TestParseArtifactName(t *testing.T) {
 	}, parsed)
 
 	parsed, ok = ParseArtifactName("junit-xml--1--2--invalid--mysql8--shard0--functional-test")
-	require.False(t, ok)
-	require.Equal(t, ArtifactName{
+	s.False(ok)
+	s.Equal(ArtifactName{
 		Type:       "junit-xml",
 		RunID:      "1",
 		JobID:      "2",
@@ -65,5 +73,5 @@ func TestParseArtifactName(t *testing.T) {
 	}, parsed)
 
 	_, ok = ParseArtifactName("test-results")
-	require.False(t, ok)
+	s.False(ok)
 }
