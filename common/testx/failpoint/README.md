@@ -83,5 +83,4 @@ fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.M
 `failpointtest.Inject` removes the failpoint when the test ends, and fails the test if the failpoint
 never fired, so a wrong key or scope can't make a test pass without testing anything. Pass
 `failpointtest.MayNotFire()` if the test may legitimately never reach it. `fp.Disable()` turns the
-failpoint off in the middle of a test. A failpoint is off until the test calls `On`, which returns the failpoint, so injecting and turning
-it on is one line.
+failpoint off in the middle of a test. A failpoint is off until the test calls `On`.
