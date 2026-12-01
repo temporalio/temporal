@@ -2,6 +2,8 @@ package testcontext
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"sync"
@@ -11,16 +13,22 @@ import (
 
 const (
 	defaultTimeout = 90 * time.Second
-	// maxTimeout caps the *total* lifetime of a test context that uses the
-	// default or TEMPORAL_TEST_TIMEOUT-configured timeout, measured from its
-	// creation - it is not a per-extension budget. [EnsureRemaining] may
-	// extend such a context until createdAt+max(timeout, maxTimeout) and no
-	// further.
+	// maxTimeout is the lifetime of a test context that uses the default or
+	// TEMPORAL_TEST_TIMEOUT-configured timeout, measured from its creation,
+	// unless that timeout is larger: such a context lasts max(timeout,
+	// maxTimeout), so awaits late in a test still get the time they ask for.
 	//
-	// A timeout requested via [WithTimeout] is its own ceiling and is never
-	// extended beyond it.
+	// A timeout requested via [WithTimeout] is its own deadline and is used
+	// exactly.
 	maxTimeout        = 2 * time.Minute
 	testTimeoutEnvVar = "TEMPORAL_TEST_TIMEOUT"
+)
+
+// What limited a test context's deadline; reported by [TimeoutError].
+const (
+	limitTestTimeout     = "test timeout"
+	limitExplicitTimeout = "explicit test timeout"
+	limitGoTestTimeout   = "go test timeout"
 )
 
 // contextStore tracks one context state per test.
@@ -41,22 +49,30 @@ type config struct {
 	timeout time.Duration
 }
 
-// contextDecorator records a keyed transformation to replay on replacement contexts.
-type contextDecorator struct {
-	key      any
-	decorate func(context.Context) context.Context
-}
-
 // ownerKey marks a context as belonging to a test's context chain. Context
-// values are inherited, so any context derived from a test context - including
-// an outdated one - carries the mark too.
+// values are inherited, so any context derived from a test context carries the
+// mark too.
 type ownerKey struct{}
 
-// testContext wraps every context this package hands out, so [EnsureRemaining]
-// can tell one apart from a context the caller derived further (adding its own
-// deadline, cancellation, or values), which is not safe to replace.
-type testContext struct {
-	context.Context
+// TimeoutError is the cause of a test context whose deadline passed; see
+// [context.Cause]. Contexts derived from the test context report it too, so it
+// tells a test context timeout apart from a deadline the caller added.
+//
+// It wraps [context.DeadlineExceeded], so errors.Is matches either.
+type TimeoutError struct {
+	// Timeout is the test context's lifetime, from creation to deadline.
+	Timeout time.Duration
+	// LimitedBy names what set the deadline: the test timeout, an explicit
+	// [WithTimeout], or the `go test -timeout` deadline.
+	LimitedBy string
+}
+
+func (e *TimeoutError) Error() string {
+	return fmt.Sprintf("test exceeded timeout of %v (limited by %s)", e.Timeout, e.LimitedBy)
+}
+
+func (e *TimeoutError) Unwrap() error {
+	return context.DeadlineExceeded
 }
 
 // GoTestDeadline returns the deadline imposed by `go test -timeout`, if any.
@@ -78,51 +94,45 @@ func GoTestDeadline(tb testing.TB) (deadline time.Time, ok bool) {
 	return d.Deadline()
 }
 
-// newTestContext creates a context for st that expires at deadline, capped by
-// the `go test -timeout` deadline.
-func newTestContext(tb testing.TB, st *contextState, deadline time.Time) (context.Context, context.CancelFunc) {
-	if goTestDeadline, ok := GoTestDeadline(tb); ok {
-		deadline = minTime(deadline, goTestDeadline)
-	}
-
-	ctx, cancel := context.WithDeadline(tb.Context(), deadline)
-	ctx = context.WithValue(ctx, ownerKey{}, st)
-
-	// Apply context decorators, in order.
-	for _, decorator := range st.decorators {
-		ctx = decorator.decorate(ctx)
-	}
-
-	return &testContext{Context: ctx}, cancel
-}
-
-// DefaultTimeout returns the effective default timeout for test contexts.
+// DefaultTimeout returns the effective default timeout, honoring
+// TEMPORAL_TEST_TIMEOUT. Helpers use it to bound a single operation; the test
+// context itself lasts at least [maxTimeout].
 func DefaultTimeout() time.Duration {
 	timeout, _ := effectiveTimeout(0)
 	return timeout
 }
 
 // For returns the test context for tb. The context is canceled when the test
-// ends or when the configured test timeout expires.
+// ends or when its deadline passes.
+//
+// The deadline is fixed when the context is created: max(timeout,
+// [maxTimeout]) for the default or TEMPORAL_TEST_TIMEOUT-configured timeout,
+// exactly the timeout requested via [WithTimeout], and never later than the
+// `go test -timeout` deadline. When it passes, [context.Cause] returns a
+// [*TimeoutError].
 //
 // The first call creates the test context and fixes its timeout. Later calls
-// return the current context, but an explicit different timeout fails instead
+// return the same context, but an explicit different timeout fails instead
 // of being silently ignored.
 //
-// The result is not worth caching: [EnsureRemaining] replaces the context when
-// it extends the deadline, so a stored copy keeps the old, shorter one.
+// The result is safe to cache: the context never changes once handed out.
+// [AttachDecorator] therefore fails for a new decorator after the first call;
+// use [Configure] to set a timeout before attaching decorators.
 func For(tb testing.TB, opts ...Option) context.Context {
 	tb.Helper()
 
-	var cfg config
-	for _, opt := range opts {
-		opt(&cfg)
-	}
-
-	st := getOrCreateContextState(tb, cfg)
+	st := getOrCreateContextState(tb, newConfig(opts))
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.handedOut = true
 	return st.current
+}
+
+// Configure creates the test context for tb like [For], but without handing
+// it out, so [AttachDecorator] may still add decorators.
+func Configure(tb testing.TB, opts ...Option) {
+	tb.Helper()
+	getOrCreateContextState(tb, newConfig(opts))
 }
 
 // Name returns the owning test's name, or an empty string for a foreign context.
@@ -138,7 +148,7 @@ func Name(ctx context.Context) string {
 type Option func(*config)
 
 // WithTimeout sets a custom timeout for the test context. An explicitly
-// requested timeout is also the ceiling for [EnsureRemaining].
+// requested timeout is used exactly, even below [maxTimeout].
 func WithTimeout(timeout time.Duration) Option {
 	return func(cfg *config) {
 		if timeout <= 0 {
@@ -148,10 +158,21 @@ func WithTimeout(timeout time.Duration) Option {
 	}
 }
 
+func newConfig(opts []Option) config {
+	var cfg config
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return cfg
+}
+
 // AttachDecorator applies decorator to the test context once for key.
 // Reusing the same key is a no-op. If the test context does not exist yet,
-// AttachDecorator creates it with the default timeout. Call [For] with [WithTimeout]
-// first when using a custom timeout.
+// AttachDecorator creates it with the default timeout. Call [Configure] with
+// [WithTimeout] first when using a custom timeout.
+//
+// A new key fails the test once [For] has handed out the context: a copy
+// obtained earlier would silently miss the decorator.
 func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.Context) context.Context) {
 	tb.Helper()
 
@@ -171,120 +192,77 @@ func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	for _, existing := range st.decorators {
-		if existing.key == key {
-			return
-		}
+	if slices.Contains(st.decoratorKeys, any(key)) {
+		return
 	}
-	next := contextDecorator{
-		key:      key,
-		decorate: decorator,
+	if st.handedOut {
+		tb.Fatalf("testcontext: decorator %T attached after For handed out the context; attach it before the first For call", key)
+		return
 	}
-	st.current = &testContext{Context: next.decorate(st.current)}
-	st.decorators = append(st.decorators, next)
+	st.current = decorator(st.current)
+	st.decoratorKeys = append(st.decoratorKeys, key)
 }
 
-// EnsureRemaining extends the test context so at least minRemaining remains
-// from now, and returns the context to use.
+// EnsureRemaining returns ctx unchanged.
 //
-// A context created with [WithTimeout] is never extended past that timeout;
-// one using the default or a TEMPORAL_TEST_TIMEOUT-configured timeout may
-// grow to a total lifetime of max(timeout, [maxTimeout]).
+// The test context's deadline is fixed when it is created, so there is
+// nothing to extend: see [For].
 //
-// Only the returned context - and later [For] calls - see the extension: a
-// context captured earlier keeps its original, shorter deadline, since a
-// context's effective deadline can only shrink as it is derived further, never
-// grow.
+// Deprecated: the test context already lasts as long as it can. Use ctx
+// directly.
 //
-// The context to extend is resolved from ctx, not tb, so a subtest's tb can
-// extend a context owned by its parent test - the dominant pattern in tests/,
-// e.g. await.Require(s.Context(), t, ...) inside a t.Run started from suite
-// method s.
-//
-// ctx comes back unchanged if it is not a test context at all (extension is an
-// optimization, so a foreign context is left alone rather than failing the
-// caller), or if the caller derived it further - e.g.
-// context.WithTimeout(env.Context(), ...) - because swapping it out would
-// silently discard that wrapping. The underlying test context is still
-// extended for later callers.
-func EnsureRemaining(ctx context.Context, tb testing.TB, minRemaining time.Duration) context.Context {
-	tb.Helper()
-	if ctx == nil {
-		tb.Fatal("testcontext: nil context")
-		return nil
-	}
-	if minRemaining <= 0 {
-		tb.Fatalf("testcontext: min remaining must be positive: %v", minRemaining)
-		return ctx
-	}
-
-	st, ok := ctx.Value(ownerKey{}).(*contextState)
-	if !ok {
-		// ctx isn't derived from any test context - e.g. one built directly
-		// from context.Background(), or tb.Context() itself - so there is
-		// nothing to extend.
-		return ctx
-	}
-
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	testDeadline, ok := st.current.Deadline()
-	if !ok {
-		tb.Fatal("testcontext: current context has no deadline")
-		return ctx
-	}
-
-	// Cap the requested deadline at the context's ceiling.
-	requestedDeadline := minTime(time.Now().Add(minRemaining), st.maxDeadline())
-
-	// Only a context this package handed out can be swapped for the extended
-	// one without dropping state the caller derived onto it.
-	_, bare := ctx.(*testContext)
-
-	// Extend the test context if the requested deadline is after the current deadline.
-	if requestedDeadline.After(testDeadline) {
-		st.push(newTestContext(st.owner, st, requestedDeadline))
-	}
-
-	if bare {
-		return st.current
-	}
+// TODO: Remove once no caller uses it.
+func EnsureRemaining(ctx context.Context, _ testing.TB, _ time.Duration) context.Context {
 	return ctx
 }
 
-// contextState is the mutable test context state shared by test helpers.
+// contextState is the test context state shared by test helpers.
 type contextState struct {
-	// owner is the testing.TB this state was created for; immutable. Used to
-	// derive replacement contexts even when [EnsureRemaining] is reached
-	// through a different tb (e.g. a subtest given a parent's context).
-	owner     testing.TB
-	createdAt time.Time
+	// owner is the testing.TB this state was created for; immutable.
+	owner testing.TB
 	// timeout is the timeout the context was created with; immutable.
 	timeout time.Duration
-	// explicitTimeout records whether timeout was pinned via [WithTimeout],
-	// making it a hard ceiling. TEMPORAL_TEST_TIMEOUT only raises the
-	// baseline and remains extendable, like the default. Immutable.
-	explicitTimeout bool
+	// base is the undecorated test context; immutable.
+	base   context.Context
+	cancel context.CancelFunc
+	// cause is the base context's deadline cause; immutable.
+	cause *TimeoutError
 
 	mu sync.Mutex
-	// current is the newest context; [EnsureRemaining] replaces it when the
-	// deadline is extended. Never nil, so late callers see a canceled context
-	// instead of a panic.
-	current context.Context
-	// cancels tracks every context created for this test so cleanup can release them all.
-	cancels    []context.CancelFunc
-	decorators []contextDecorator
+	// current is the context with every decorator attached. Never nil, so late
+	// callers see a canceled context instead of a panic.
+	current       context.Context
+	decoratorKeys []any
+	// handedOut records whether For returned current, after which a new
+	// decorator would be missed by earlier copies.
+	handedOut bool
 }
 
 func newContextState(tb testing.TB, timeout time.Duration, explicitTimeout bool) *contextState {
-	st := &contextState{
-		owner:           tb,
-		createdAt:       time.Now(),
-		timeout:         timeout,
-		explicitTimeout: explicitTimeout,
+	createdAt := time.Now()
+
+	lifetime, limitedBy := timeout, limitExplicitTimeout
+	if !explicitTimeout {
+		// A defaulted or TEMPORAL_TEST_TIMEOUT-configured timeout lasts
+		// whichever of the two is larger; see [maxTimeout].
+		lifetime, limitedBy = max(timeout, maxTimeout), limitTestTimeout
 	}
-	st.push(newTestContext(tb, st, st.createdAt.Add(timeout)))
+	deadline := createdAt.Add(lifetime)
+	if goTestDeadline, ok := GoTestDeadline(tb); ok && goTestDeadline.Before(deadline) {
+		deadline, limitedBy = goTestDeadline, limitGoTestTimeout
+	}
+
+	cause := &TimeoutError{Timeout: deadline.Sub(createdAt), LimitedBy: limitedBy}
+	ctx, cancel := context.WithDeadlineCause(tb.Context(), deadline, cause)
+
+	st := &contextState{
+		owner:   tb,
+		timeout: timeout,
+		cancel:  cancel,
+		cause:   cause,
+	}
+	st.base = context.WithValue(ctx, ownerKey{}, st)
+	st.current = st.base
 	return st
 }
 
@@ -306,8 +284,8 @@ func getOrCreateContextState(tb testing.TB, cfg config) *contextState {
 			delete(testContexts.byTest, tb)
 			testContexts.Unlock()
 
-			if timedOut, timeout := st.cleanup(); timedOut {
-				tb.Errorf("test exceeded timeout of %v", timeout)
+			if err := st.cleanup(); err != nil {
+				tb.Errorf("%v", err)
 			}
 		})
 	}
@@ -321,44 +299,22 @@ func getOrCreateContextState(tb testing.TB, cfg config) *contextState {
 	return st
 }
 
-// maxDeadline is the furthest deadline [EnsureRemaining] may extend to.
-func (s *contextState) maxDeadline() time.Time {
-	limit := s.timeout
-	if !s.explicitTimeout {
-		// A defaulted or TEMPORAL_TEST_TIMEOUT-configured timeout may grow,
-		// up to whichever of the two is larger; see [maxTimeout].
-		limit = max(limit, maxTimeout)
-	}
-	return s.createdAt.Add(limit)
-}
-
-func (s *contextState) push(ctx context.Context, cancel context.CancelFunc) {
-	s.current = ctx
-	s.cancels = append(s.cancels, cancel)
-}
-
-// cleanup cancels every context created for the test and reports whether the
-// test's context deadline had already fired, and how long after createdAt that was.
-func (s *contextState) cleanup() (timedOut bool, timeout time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	timedOut = s.current.Err() == context.DeadlineExceeded
-	timeout = s.timeout
-
-	if deadline, ok := s.current.Deadline(); ok {
-		timeout = deadline.Sub(s.createdAt)
-	}
-
-	for _, cancel := range slices.Backward(s.cancels) {
-		cancel()
-	}
+// cleanup cancels the test context and returns its [*TimeoutError] if the
+// deadline had already passed.
+func (s *contextState) cleanup() error {
+	// A context keeps the cause of whatever ended it first, so this is ours
+	// only if the deadline passed before the test ended and tb.Context() was
+	// canceled.
+	var timeoutErr *TimeoutError
+	timedOut := errors.As(context.Cause(s.base), &timeoutErr) && timeoutErr == s.cause
 
 	// Keep current: it is canceled now, but callers still racing with cleanup
-	// must get a context, not a panic. Clearing cancels makes cleanup idempotent.
-	s.cancels = nil
-	s.decorators = nil
-	return timedOut, timeout
+	// must get a context, not a panic.
+	s.cancel()
+	if !timedOut {
+		return nil
+	}
+	return timeoutErr
 }
 
 // effectiveTimeout resolves the timeout to use and reports whether it was
@@ -370,7 +326,7 @@ func effectiveTimeout(customTimeout time.Duration) (timeout time.Duration, expli
 	}
 
 	// 2. TEMPORAL_TEST_TIMEOUT environment variable. Like the default, this
-	// only raises the baseline - it does not pin a hard ceiling.
+	// is raised to maxTimeout if lower - it does not pin an exact deadline.
 	if envTimeout := os.Getenv(testTimeoutEnvVar); envTimeout != "" {
 		if dur, err := time.ParseDuration(envTimeout); err == nil && dur > 0 {
 			return dur, false
@@ -379,12 +335,4 @@ func effectiveTimeout(customTimeout time.Duration) (timeout time.Duration, expli
 
 	// 3. Default timeout.
 	return defaultTimeout, false
-}
-
-// minTime returns the earlier of two given time.Time
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
 }
