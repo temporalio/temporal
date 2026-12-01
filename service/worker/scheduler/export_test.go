@@ -56,3 +56,22 @@ func GenerateScheduledActionsForTest(
 	}
 	return results, nil
 }
+
+// V1Activities exposes the activities type so external tests can mock its methods.
+type V1Activities = activities
+
+// SchedulerWorkflowWithMigration runs the V1 workflow with the CHASM migration
+// dynamic config supplied by the caller.
+func SchedulerWorkflowWithMigration(enable, withRunning func() bool) func(workflow.Context, *schedulespb.StartScheduleArgs) error {
+	return func(ctx workflow.Context, args *schedulespb.StartScheduleArgs) error {
+		dc := dynamicconfig.NewNoopCollection()
+		b := NewSpecBuilder(
+			dynamicconfig.SchedulerSpecWarnIterations.Get(dc),
+			dynamicconfig.SchedulerSpecMaxIterations.Get(dc),
+		)
+		return schedulerWorkflowWithSpecBuilder(ctx, args, b, schedulerDynamicConfig{
+			enableCHASMMigration:        enable,
+			migrateWithRunningWorkflows: withRunning,
+		})
+	}
+}
