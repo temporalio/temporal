@@ -10,6 +10,70 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestHTTPHeaderToNexusHeader(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		header  http.Header
+		want    nexus.Header
+		wantErr string
+	}{
+		{
+			name:   "plain headers remain supported",
+			header: http.Header{"X-Trace": {"hello"}},
+			want:   nexus.Header{"x-trace": "hello"},
+		},
+		{
+			name:   "server encoded user header",
+			header: http.Header{"Temporal-User-Header-782d7472616365": {"aGVsbG8"}},
+			want:   nexus.Header{"x-trace": "hello"},
+		},
+		{
+			name: "encoded header cannot replace a plain header",
+			header: http.Header{
+				"X-Trace":                             {"plain"},
+				"Temporal-User-Header-782d7472616365": {"aGVsbG8"},
+			},
+			wantErr: "conflicts with HTTP header",
+		},
+		{
+			name:    "malformed key",
+			header:  http.Header{"Temporal-User-Header-not-hex": {"aGVsbG8"}},
+			wantErr: "invalid encoded user header key",
+		},
+		{
+			name:    "malformed value",
+			header:  http.Header{"Temporal-User-Header-782d7472616365": {"!"}},
+			wantErr: "invalid encoded user header value",
+		},
+		{
+			name:    "invalid decoded key",
+			header:  http.Header{"Temporal-User-Header-0a": {"aGVsbG8"}},
+			wantErr: "invalid encoded user header",
+		},
+		{
+			name: "duplicate decoded key",
+			header: http.Header{
+				"Temporal-User-Header-782d7472616365": {"aGVsbG8"},
+				"temporal-user-header-782d7472616365": {"d29ybGQ"},
+			},
+			wantErr: "duplicate encoded user header",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := httpHeaderToNexusHeader(tc.header)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestAddLinksToHeader(t *testing.T) {
 	type testcase struct {
 		name   string
