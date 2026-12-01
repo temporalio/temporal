@@ -215,6 +215,25 @@ func (ti *TelemetryInterceptor) RecordLatencyMetrics(ctx context.Context, startT
 	metrics.ServiceLatency.With(metricsHandler).Record(latency)
 	noUserLatency := max(0, latency-userLatencyDuration)
 	metrics.ServiceLatencyNoUserLatency.With(metricsHandler).Record(noUserLatency)
+// noUserLatency subtracts workflow lock/cache acquisition time accumulated in ctx from latency.
+//
+// The "user" naming is confusing, think of it as "latency excluding workflow lock contention".
+// Lock waits are mostly driven by the user's workload (e.g. many concurrent requests on one hot
+// workflow), so removing them leaves a better signal of the server's own performance.
+//
+// Returns:
+//   - noUser: latency minus time spent waiting on workflow locks (never below 0)
+//   - user: time spent waiting on workflow locks
+//   - ok: whether the request acquired the workflow lock
+func noUserLatency(ctx context.Context, latency time.Duration) (noUser time.Duration, user time.Duration, ok bool) {
+	userNanos, ok := metrics.ContextCounterGet(ctx, metrics.HistoryWorkflowExecutionCacheLatency.Name())
+	if !ok {
+		return latency, 0, false
+	}
+
+	user = time.Duration(userNanos)
+
+	return max(0, latency-user), user, true
 }
 
 func (ti *TelemetryInterceptor) StreamIntercept(
