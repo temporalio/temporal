@@ -146,10 +146,15 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 			cancels <- cancelCall{req: req, contextErr: ctx.Err(), deadline: deadline, hasDeadline: ok}
 			return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, AvailableSlotsHint: 1}, nil
 		}}
-		r := NewReadiness(clock.NewRealTimeSource(), client, readinessConfig{
-			cancelReservationTimeout: func() time.Duration { return timeout },
-		})
+		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+		cfg.cancelReservationTimeout = func() time.Duration { return timeout }
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
 		defer r.Stop()
+		defer func() {
+			// Let the batcher exit before leaving the synctest bubble.
+			synctest.Wait()
+			await.Rcv(t, time.After(cfg.clientBatcherOptions().IdleTime))
+		}()
 		tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
 		defer tx.Close()
 		ctx, cancel := context.WithCancel(t.Context())

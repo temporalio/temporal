@@ -1,0 +1,167 @@
+package concurrency
+
+import (
+	"context"
+	"slices"
+
+	"go.temporal.io/api/serviceerror"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/streambatcher"
+	"google.golang.org/grpc"
+)
+
+type clientBatchKey struct {
+	namespaceID string
+	key         string
+}
+
+type clientBatchItem struct {
+	ctx context.Context
+	req *fcpb.ConcurrencyServiceBatchRequest
+}
+
+type clientBatchResult struct {
+	res *fcpb.ConcurrencyServiceBatchResponse
+	err error
+}
+
+// HintHandler is called with the limiter state (generation and available slots) from a Batch response.
+type HintHandler func(namespaceID, key string, generation int64, availableSlots int32)
+
+// BatchingClient batches calls to ConcurrencyService.Batch by limiter.
+//
+// Limiter state in Batch responses is passed to the HintHandler once per rpc, before any caller
+// receives its result, so callers see the updated state as soon as their call returns. The
+// responses returned to callers contain only their own results.
+type BatchingClient struct {
+	fcpb.ConcurrencyServiceClient
+
+	hintHandler HintHandler
+	batchers    *streambatcher.KeyedBatcher[clientBatchKey, clientBatchItem, clientBatchResult]
+}
+
+// NewBatchingClient returns a BatchingClient. hintHandler may be nil.
+func NewBatchingClient(
+	client fcpb.ConcurrencyServiceClient,
+	opts streambatcher.BatcherOptions,
+	timeSource clock.TimeSource,
+	hintHandler HintHandler,
+) *BatchingClient {
+	c := &BatchingClient{ConcurrencyServiceClient: client, hintHandler: hintHandler}
+	c.batchers = streambatcher.NewKeyedBatcherWithPerItemResults(c.applyBatch, opts, timeSource)
+	return c
+}
+
+func (c *BatchingClient) Batch(
+	ctx context.Context,
+	req *fcpb.ConcurrencyServiceBatchRequest,
+	opts ...grpc.CallOption,
+) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+	if len(opts) > 0 {
+		res, err := c.ConcurrencyServiceClient.Batch(ctx, req, opts...)
+		if err != nil {
+			return nil, err
+		} else if res == nil {
+			return nil, serviceerror.NewInternal("nil response")
+		}
+		c.reportHint(req.GetNamespaceId(), req.GetKey(), res)
+		return &fcpb.ConcurrencyServiceBatchResponse{
+			ReserveSuccess: res.ReserveSuccess,
+			CommitSuccess:  res.CommitSuccess,
+		}, nil
+	}
+	res, err := c.batchers.Add(ctx, clientBatchKey{
+		namespaceID: req.GetNamespaceId(),
+		key:         req.GetKey(),
+	}, clientBatchItem{ctx: ctx, req: req})
+	if err != nil {
+		return nil, err
+	}
+	if res.res == nil && res.err == nil {
+		res.err = serviceerror.NewInternal("nil response")
+	}
+	return res.res, res.err
+}
+
+func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem) []clientBatchResult {
+	var reserveCount, cancelCount, commitCount, releaseCount int
+	var configItem *clientBatchItem
+	for i := range items {
+		item := &items[i]
+		reserveCount += len(item.req.GetReserveSlots())
+		cancelCount += len(item.req.GetCancelReservationSlots())
+		commitCount += len(item.req.GetCommitSlots())
+		releaseCount += len(item.req.GetReleaseSlots())
+		if item.req.GetConfigUpdate() != nil &&
+			(configItem == nil || item.req.GetConfigUpdateVersion() > configItem.req.GetConfigUpdateVersion()) {
+			configItem = item
+		}
+	}
+
+	req := &fcpb.ConcurrencyServiceBatchRequest{
+		NamespaceId: key.namespaceID,
+		Key:         key.key,
+	}
+	if reserveCount > 0 {
+		req.ReserveSlots = make([]string, 0, reserveCount)
+	}
+	if cancelCount > 0 {
+		req.CancelReservationSlots = make([]string, 0, cancelCount)
+	}
+	if commitCount > 0 {
+		req.CommitSlots = make([]string, 0, commitCount)
+	}
+	if releaseCount > 0 {
+		req.ReleaseSlots = make([]string, 0, releaseCount)
+	}
+	if configItem != nil {
+		req.ConfigUpdate = configItem.req.GetConfigUpdate()
+		req.ConfigUpdateVersion = configItem.req.GetConfigUpdateVersion()
+	}
+	for _, item := range items {
+		req.ReserveSlots = append(req.ReserveSlots, item.req.GetReserveSlots()...)
+		req.CancelReservationSlots = append(req.CancelReservationSlots, item.req.GetCancelReservationSlots()...)
+		req.CommitSlots = append(req.CommitSlots, item.req.GetCommitSlots()...)
+		req.ReleaseSlots = append(req.ReleaseSlots, item.req.GetReleaseSlots()...)
+	}
+
+	ctx := items[0].ctx
+	for _, item := range items {
+		if item.ctx.Err() == nil {
+			ctx = item.ctx
+			break
+		}
+	}
+	res, err := c.ConcurrencyServiceClient.Batch(ctx, req)
+	if err == nil && (res == nil || len(res.ReserveSuccess) != reserveCount || len(res.CommitSuccess) != commitCount) {
+		err = serviceerror.NewInternal("invalid concurrency batch response")
+	}
+	if err != nil {
+		return slices.Repeat([]clientBatchResult{{err: err}}, len(items))
+	}
+
+	// Report state once for the whole batch, before any caller sees its result.
+	c.reportHint(key.namespaceID, key.key, res)
+
+	results := make([]clientBatchResult, len(items))
+	reserveOff := 0
+	commitOff := 0
+	for i, item := range items {
+		reserveLen := len(item.req.GetReserveSlots())
+		commitLen := len(item.req.GetCommitSlots())
+		results[i].res = &fcpb.ConcurrencyServiceBatchResponse{
+			ReserveSuccess: res.ReserveSuccess[reserveOff : reserveOff+reserveLen],
+			CommitSuccess:  res.CommitSuccess[commitOff : commitOff+commitLen],
+		}
+		reserveOff += reserveLen
+		commitOff += commitLen
+	}
+	return results
+}
+
+func (c *BatchingClient) reportHint(namespaceID, key string, res *fcpb.ConcurrencyServiceBatchResponse) {
+	if c.hintHandler != nil {
+		c.hintHandler(namespaceID, key, res.GetGeneration(), res.GetAvailableSlotsHint())
+	}
+}

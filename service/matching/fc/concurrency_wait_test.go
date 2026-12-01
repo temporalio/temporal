@@ -141,8 +141,14 @@ func TestConcurrencyWaitNotFoundAllowsReserve(t *testing.T) {
 				return &fcpb.ConcurrencyServiceBatchResponse{Generation: 7, ReserveSuccess: []bool{true}}, nil
 			},
 		}
-		r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
 		defer r.Stop()
+		defer func() {
+			// Let the batcher exit before leaving the synctest bubble.
+			synctest.Wait()
+			await.Rcv(t, time.After(cfg.clientBatcherOptions().IdleTime))
+		}()
 		setTokens(r, 7, 0)
 		ready := make(chan struct{}, 1)
 		cb := &testCallback{onReady: func() { ready <- struct{}{} }}
