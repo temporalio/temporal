@@ -527,7 +527,7 @@ func (t *visibilityQueueTaskExecutor) getVisibilityRequestBase(
 		visibilityMemo   = getWorkflowMemo(copyMapPayload(memoMap))
 		searchAttributes = getSearchAttributes(copyMapPayload(searchAttributesMap))
 	)
-	if mutableState.IsWorkflow() {
+	if mutableState.IsWorkflow() && t.shardContext.GetConfig().TimeSkippingSearchAttributesEnabled() {
 		searchAttributes = withTimeSkippingSearchAttributes(searchAttributes, executionInfo.GetTimeSkippingInfo())
 	}
 

@@ -2,6 +2,8 @@
 
 ## Visibility search attributes
 
+Writing these fields requires the global dynamic config `history.timeSkippingSearchAttributesEnabled`, which defaults to `false`. When disabled, time-skipping changes do not generate extra visibility updates. Enabling it takes effect on the next visibility write; existing records are not backfilled. Disabling it does not immediately remove previously indexed values; the next visibility write omits them.
+
 These predefined Boolean search attributes are available through both the Temporal CLI and tdbg:
 
 - `TimeSkippingEnabled`: whether time skipping is currently enabled for the workflow. If it was enabled and is later disabled, either manually or automatically, this value becomes `false`.
