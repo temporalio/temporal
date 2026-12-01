@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"go.temporal.io/api/serviceerror"
-	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 )
@@ -69,14 +68,18 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 // cannot undo newer activity updates and retried heartbeats are not applied twice.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
-	heartbeats []*workerpb.WorkerHeartbeat,
-	leaseDuration time.Duration,
-) error {
+	req *workerstatepb.RecordHeartbeatRequest,
+) (chasm.NoValue, error) {
+	//nolint:revive // unchecked-type-assertion: missing config indicates a library registration bug
+	config := ctx.Value(configContextKey{}).(*Config)
+	// TODO: Read the heartbeat timeout from the request once SDKs send it,
+	// and enforce the minimum allowed timeout. Use the minimum for now.
+	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
 	if err := validateHeartbeat(leaseDuration); err != nil {
-		return err
+		return nil, err
 	}
-	// TODO: Track workers and their activity bindings from these heartbeats.
-	return transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
+	// TODO: Track workers and their activity bindings from req.GetFrontendRequest().GetWorkerHeartbeat().
+	return nil, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
 		leaseDuration: leaseDuration,
 	})
 }

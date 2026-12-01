@@ -33,6 +33,9 @@ func (l *Library) Name() string {
 func (l *Library) Components() []*chasm.RegistrableComponent {
 	var groupOptions []chasm.RegistrableComponentOption
 	if l.config != nil {
+		groupOptions = append(groupOptions, chasm.WithContextValues(map[any]any{
+			configContextKey{}: l.config,
+		}))
 		groupOptions = append(groupOptions, chasm.WithRetention(func(ns *namespace.Namespace) time.Duration {
 			return l.config.GroupRetention(ns.Name().String())
 		}))

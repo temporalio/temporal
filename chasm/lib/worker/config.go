@@ -30,6 +30,8 @@ type Config struct {
 	GroupRetention      dynamicconfig.DurationPropertyFnWithNamespaceFilter
 }
 
+type configContextKey struct{}
+
 func configProvider(dc *dynamicconfig.Collection) *Config {
 	return &Config{
 		MinHeartbeatTimeout: MinWorkerHeartbeatTimeout.Get(dc),

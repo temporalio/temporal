@@ -10,12 +10,10 @@ import (
 
 type handler struct {
 	workerstatepb.UnimplementedWorkerServiceServer
-
-	config *Config
 }
 
-func newHandler(config *Config) *handler {
-	return &handler{config: config}
+func newHandler() *handler {
+	return &handler{}
 }
 
 // RecordHeartbeat creates or renews the shared lease for the group.
@@ -33,12 +31,7 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 		func(chasm.MutableContext, *workerstatepb.RecordHeartbeatRequest) (*WorkerGroup, error) {
 			return newWorkerGroup(), nil
 		},
-		func(group *WorkerGroup, mctx chasm.MutableContext, req *workerstatepb.RecordHeartbeatRequest) (chasm.NoValue, error) {
-			// TODO: Read the heartbeat timeout from the request once SDKs send it,
-			// and enforce the minimum allowed timeout. Use the minimum for now.
-			heartbeatTimeout := h.config.MinHeartbeatTimeout(mctx.NamespaceEntry().Name().String())
-			return nil, group.recordHeartbeat(mctx, req.GetFrontendRequest().GetWorkerHeartbeat(), heartbeatTimeout)
-		},
+		(*WorkerGroup).recordHeartbeat,
 		req,
 		chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyAllowDuplicate, chasm.BusinessIDConflictPolicyUseExisting),
 	)
