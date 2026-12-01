@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 // maxRaceSites caps how many conflicting-access lines we surface per race in
