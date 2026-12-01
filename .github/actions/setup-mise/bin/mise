@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -eu
+
+# Make captures stdout from mise when resolving tool paths. Keep failed attempts out of that result.
+output=$(mktemp)
+trap 'rm -f "$output"' EXIT
+
+for attempt in 1 2 3; do
+  status=0
+  "$MISE_RETRY_BIN" "$@" > "$output" || status=$?
+
+  if (( status == 0 || status >= 128 || attempt == 3 )); then
+    cat "$output"
+    exit "$status"
+  fi
+
+  cat "$output" >&2
+  printf 'mise attempt %s failed with exit status %s. Retrying in 5 seconds.\n' "$attempt" "$status" >&2
+  sleep 5
+done

@@ -13,12 +13,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: lint actions
         run: |
@@ -33,12 +28,7 @@ jobs:
         with:
           submodules: true
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: lint protobuf definitions
         run: |
@@ -51,12 +41,7 @@ jobs:
         with:
           submodules: true
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: lint protobuf API definitions
         run: |
@@ -69,12 +54,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: lint system workflows with workflowcheck
         run: make workflowcheck
@@ -86,12 +66,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: lint nil-safety
         run: make lint-nilaway
@@ -103,12 +78,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: apply formatters
         run: |
@@ -130,12 +100,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: check test parallelization
         run: make parallelize-tests
@@ -157,12 +122,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
-        with:
-          install_args: go
-          cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
+      - uses: ./.github/actions/setup-mise
 
       - name: lint code
         run: |

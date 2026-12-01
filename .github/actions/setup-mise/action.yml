@@ -1,0 +1,51 @@
+name: Set up mise
+description: Install mise and Go, and retry mise commands in CI.
+runs:
+  using: composite
+  steps:
+    - name: Set up mise
+      id: setup
+      uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+      continue-on-error: true
+      with:
+        install_args: go
+        cache_save_post: true
+        minimum_release_age: 14d
+        auto_update: true
+
+    - name: Wait before retrying mise setup
+      if: ${{ steps.setup.outcome == 'failure' }}
+      shell: bash
+      run: sleep 5
+
+    - name: Retry mise setup
+      id: retry
+      if: ${{ steps.setup.outcome == 'failure' }}
+      uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+      continue-on-error: true
+      with:
+        install_args: go
+        cache_save_post: true
+        minimum_release_age: 14d
+        auto_update: true
+
+    - name: Wait before retrying mise setup again
+      if: ${{ steps.retry.outcome == 'failure' }}
+      shell: bash
+      run: sleep 5
+
+    - name: Retry mise setup again
+      if: ${{ steps.retry.outcome == 'failure' }}
+      uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+      with:
+        install_args: go
+        cache_save_post: true
+        minimum_release_age: 14d
+        auto_update: true
+
+    - name: Enable mise retries for subsequent commands
+      shell: bash
+      run: |
+        mise_bin=$(command -v mise)
+        printf 'MISE_RETRY_BIN=%s\n' "$mise_bin" >> "$GITHUB_ENV"
+        printf '%s\n' "$GITHUB_ACTION_PATH/bin" >> "$GITHUB_PATH"
