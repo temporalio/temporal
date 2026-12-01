@@ -40,10 +40,3 @@ func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.
 	tb.Helper()
 	testcontext.AttachDecorator(tb, key, decorator)
 }
-
-// Deprecated: see [testcontext.EnsureRemaining].
-func EnsureRemaining(ctx context.Context, tb testing.TB, minRemaining time.Duration) context.Context {
-	tb.Helper()
-	//nolint:staticcheck // Forward the deprecated no-op until callers are gone.
-	return testcontext.EnsureRemaining(ctx, tb, minRemaining)
-}

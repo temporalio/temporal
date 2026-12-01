@@ -200,19 +200,6 @@ func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.
 	st.decoratorKeys = append(st.decoratorKeys, key)
 }
 
-// EnsureRemaining returns ctx unchanged.
-//
-// The test context's deadline is fixed when it is created, so there is
-// nothing to extend: see [For].
-//
-// Deprecated: the test context already lasts as long as it can. Use ctx
-// directly.
-//
-// TODO: Remove once no caller uses it.
-func EnsureRemaining(ctx context.Context, _ testing.TB, _ time.Duration) context.Context {
-	return ctx
-}
-
 // contextState is the test context state shared by test helpers.
 type contextState struct {
 	// owner is the testing.TB this state was created for; immutable.
