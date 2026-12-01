@@ -7,6 +7,7 @@ var (
 	FlagNamespaceID                = "namespace-id"
 	FlagNamespace                  = "namespace"
 	FlagNamespaceAlias             = []string{"n"}
+	FlagAllNamespaces              = "all-namespaces"
 	FlagShardID                    = "shard-id"
 	FlagWorkflowID                 = "workflow-id"
 	FlagWorkflowIDAlias            = []string{"wid"}
@@ -98,7 +99,6 @@ var (
 	FlagDelayThreshold             = "delay-threshold"
 	FlagIncludePaused              = "include-paused"
 	FlagQuiet                      = "quiet"
-	FlagAllNamespaces              = "all-namespaces"
 	FlagExcludeNamespace           = "exclude-namespace"
 	FlagChasmOnly                  = "chasm-only"
 	FlagVerifyMisses               = "verify-misses"

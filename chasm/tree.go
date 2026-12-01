@@ -128,6 +128,11 @@ type (
 		// and only needed for the current transaction. Set via SetDeleteAfterClose.
 		deleteAfterClose bool
 
+		// ephemeral is true for nodes created from a field with the ComponentFieldEphemeral option, and for all of
+		// their descendants. Ephemeral nodes are never persisted or replicated, so they are lost when the mutable state
+		// is reloaded.
+		ephemeral bool
+
 		// subtreeIsDirty is true if this node, any ancestor, or any descendant was mutated
 		// in the current transaction (valueState >= valueStateNeedSerialize), or if
 		// ExecutePureTask ran on this node or any such relative.
@@ -138,6 +143,15 @@ type (
 		//
 		// This is a per-node field (not in nodeBase) and is reset after each transaction.
 		subtreeIsDirty bool
+
+		// encodedNodeValue is the node's value as encoded by CloseTransactionIfClean, which CloseTransaction reuses
+		// instead of encoding the value again. It is reset whenever the value state changes, and after each transaction.
+		encodedNodeValue *commonpb.DataBlob
+
+		// verifiedUnchanged is set by CloseTransactionIfClean in verify mode for a node whose value matches the
+		// persisted value. CloseTransaction then doesn't write the node, just as skipping the transaction wouldn't. It is
+		// reset whenever the value state changes, and after each transaction.
+		verifiedUnchanged bool
 	}
 
 	// nodeBase is a set of dependencies and states shared by all nodes in a CHASM tree.
@@ -148,9 +162,24 @@ type (
 		logger         log.Logger
 		metricsHandler metrics.Handler
 
-		// Following fields are changes accumulated in this transaction,
-		// and will get cleaned up after CloseTransaction().
+		// Node value -> node
+		// Only component and data node values are tracked right now
+		valueToNode map[any]*Node
 
+		taskValueCache map[*commonpb.DataBlob]reflect.Value
+
+		// Root component's search attributes and memo at the start of a transaction.
+		// They will be updated upon CloseTransaction() if they are changed.
+		currentSA   map[string]VisibilityValue
+		currentMemo proto.Message
+
+		transactionState
+	}
+
+	// transactionState holds the changes accumulated in a transaction. cleanupTransaction resets all of it, and
+	// CloseTransactionIfClean skips the write only if none of it is pending. A new field must be handled by both
+	// clearTransactionState and hasPendingWrites; TestTransactionState_EveryFieldCovered fails until it is.
+	transactionState struct {
 		// mutation field captures all user state changes (those will be replicated)
 		mutation NodesMutation
 		// systemMutation field captures all cell specific system changes (those will NOT be replicated)
@@ -165,20 +194,16 @@ type (
 		pendingRequestLinks map[any]map[string][]*commonpb.Link
 		pendingUserMetadata map[any]*sdkpb.UserMetadata
 
-		// Node value -> node
-		// Only component and data node values are tracked right now
-		valueToNode map[any]*Node
-
-		taskValueCache map[*commonpb.DataBlob]reflect.Value
-
-		// Root component's search attributes and memo at the start of a transaction.
-		// They will be updated upon CloseTransaction() if they are changed.
-		currentSA   map[string]VisibilityValue
-		currentMemo proto.Message
-
 		needsPointerResolution bool
 
 		totalTimeSkippedUpdatedInPassive bool
+
+		// speculativeTransitionPending is set when a speculative transition left changes in the tree that
+		// aren't persisted. The next active CloseTransaction persists them.
+		speculativeTransitionPending bool
+		// speculativeTransitionFailoverVersion is the namespace failover version of the pending
+		// speculative transition. It is only read while speculativeTransitionPending is set.
+		speculativeTransitionFailoverVersion int64
 	}
 
 	taskWithAttributes struct {
@@ -334,21 +359,9 @@ func newTreeHelper(
 		logger:         logger,
 		metricsHandler: metricsHandler,
 
-		mutation: NodesMutation{
-			UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
-			DeletedNodes: make(map[string]struct{}),
-		},
-		systemMutation: NodesMutation{
-			UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
-			DeletedNodes: make(map[string]struct{}),
-		},
-		newTasks:               make(map[any][]taskWithAttributes),
-		immediatePureTasks:     make(map[any][]taskWithAttributes),
-		pendingRequestLinks:    make(map[any]map[string][]*commonpb.Link),
-		pendingUserMetadata:    make(map[any]*sdkpb.UserMetadata),
-		valueToNode:            make(map[any]*Node),
-		taskValueCache:         make(map[*commonpb.DataBlob]reflect.Value),
-		needsPointerResolution: false,
+		valueToNode:      make(map[any]*Node),
+		taskValueCache:   make(map[*commonpb.DataBlob]reflect.Value),
+		transactionState: newTransactionState(),
 	}
 
 	return newNode(base, nil, "")
@@ -396,7 +409,11 @@ func (n *Node) SetRootComponent(
 	if componentID, ok := n.registry.ComponentIDFor(rootComponent); ok {
 		root.serializedNode.GetMetadata().GetComponentAttributes().TypeId = componentID
 	}
-	return root.syncSubComponents()
+	if err := root.syncSubComponents(); err != nil {
+		return err
+	}
+	root.setValueState(valueStateNeedSyncStructure)
+	return nil
 }
 
 // setValue sets the value field of the node.
@@ -421,6 +438,8 @@ func (n *Node) setValue(value any) {
 
 func (n *Node) setValueState(state valueState) {
 	n.valueState = state
+	n.encodedNodeValue = nil
+	n.verifiedUnchanged = false
 	if state >= valueStateNeedSerialize {
 		n.markSubtreeDirty()
 	}
@@ -713,6 +732,24 @@ func (n *Node) isDetached() bool {
 	return componentAttr.GetDetached()
 }
 
+// shouldPersist reports whether the node is persisted and replicated. Ephemeral nodes never are. A map that was never
+// persisted is only persisted once it holds a durable item, so that adding an ephemeral item to an empty map doesn't
+// persist the map.
+func (n *Node) shouldPersist() bool {
+	if n.ephemeral {
+		return false
+	}
+	if !n.isMap() || len(n.children) == 0 || n.serializedNode.GetMetadata().GetLastUpdateVersionedTransition() != nil {
+		return true
+	}
+	for _, child := range n.children {
+		if !child.ephemeral {
+			return true
+		}
+	}
+	return false
+}
+
 func (n *Node) fieldType() fieldType {
 	if n.serializedNode.GetMetadata().GetComponentAttributes() != nil {
 		return fieldTypeComponent
@@ -871,7 +908,7 @@ func (n *Node) serializeComponentNode() error {
 		var blob *commonpb.DataBlob
 		if !field.val.IsNil() {
 			var err error
-			if blob, err = encodeChasmBlob(field.val.Interface().(proto.Message)); err != nil {
+			if blob, err = n.encodeValue(field.val.Interface().(proto.Message)); err != nil {
 				return err
 			}
 		}
@@ -986,6 +1023,7 @@ func (n *Node) syncSubComponents() error {
 			collectionNode := n.children[field.name]
 			if collectionNode == nil {
 				collectionNode = newNode(n.nodeBase, n, field.name)
+				collectionNode.ephemeral = n.ephemeral
 				collectionNode.initSerializedCollectionNode()
 				collectionNode.setValueState(valueStateNeedSyncStructure)
 				n.children[field.name] = collectionNode
@@ -1021,7 +1059,13 @@ func (n *Node) syncSubComponents() error {
 			if err := collectionNode.deleteChildren(collectionItemsToKeep); err != nil {
 				return err
 			}
-			collectionNode.setValueState(min(valueStateNeedSerialize, collectionNode.valueState))
+			if collectionNode.serializedNode.GetMetadata().GetLastUpdateVersionedTransition() == nil {
+				// The collection was never persisted, either because it's new or because it only held ephemeral items
+				// so far. Serialize it in case it now holds an item that must be persisted.
+				collectionNode.setValueState(valueStateNeedSerialize)
+			} else {
+				collectionNode.setValueState(min(valueStateNeedSerialize, collectionNode.valueState))
+			}
 			childrenToKeep[field.name] = struct{}{}
 		}
 	}
@@ -1158,12 +1202,24 @@ func (n *Node) syncSubField(
 		return
 	}
 
+	if internal.node != nil && n.children[fieldN] != internal.node {
+		// The field was copied from another field, possibly of a component whose node was deleted. Either way, the node
+		// isn't persisted at the field's path.
+		err = softassert.UnexpectedInternalErr(
+			n.logger,
+			"field holds a node that isn't at the field's path",
+			fmt.Errorf("field at path %v holds the node at path %v", append(n.path(), fieldN), internal.node.path()),
+		)
+		return
+	}
+
 	fieldValue := internal.value()
 	if internal.node == nil && fieldValue != nil {
 		fieldType := internal.fieldType()
 
 		// Field is not empty but tree node is not set. It means this is a new field, and a node must be created.
 		childNode := newNode(n.nodeBase, n, fieldN)
+		childNode.ephemeral = internal.ephemeral || n.ephemeral
 		childNode.initSerializedNode(fieldType)
 		childNode.setValueState(valueStateNeedSerialize)
 
@@ -1171,6 +1227,20 @@ func (n *Node) syncSubField(
 		switch fieldType {
 		case fieldTypeComponent:
 			if err = assertStructPointer(reflect.TypeOf(fieldValue)); err != nil {
+				return
+			}
+			if attachedNode, ok := n.valueToNode[fieldValue]; ok {
+				// The component's subtree and metadata belong to its node, so a new field can't take over the
+				// component, whether at another path or at the same one.
+				err = softassert.UnexpectedInternalErr(
+					n.logger,
+					"component is already attached to the tree",
+					fmt.Errorf(
+						"field at path %v holds the component at path %v",
+						append(n.path(), fieldN),
+						attachedNode.path(),
+					),
+				)
 				return
 			}
 
@@ -1205,6 +1275,15 @@ func (n *Node) syncSubField(
 				fmt.Errorf("%d", fieldType),
 			)
 			return
+		}
+
+		if oldChildNode, ok := n.children[fieldN]; ok {
+			// The field's value was replaced. The new node may not overwrite the replaced node's whole subtree, or any
+			// of it if the new node is ephemeral, so delete the subtree. Paths that the new node writes are removed
+			// from DeletedNodes when it's serialized.
+			if err = oldChildNode.delete(false); err != nil {
+				return
+			}
 		}
 		childNode.setValue(fieldValue)
 
@@ -1251,7 +1330,7 @@ func (n *Node) serializeDataNode() error {
 	var blob *commonpb.DataBlob
 	if protoValue != nil {
 		var err error
-		if blob, err = encodeChasmBlob(protoValue); err != nil {
+		if blob, err = n.encodeValue(protoValue); err != nil {
 			return err
 		}
 	}
@@ -1260,6 +1339,15 @@ func (n *Node) serializeDataNode() error {
 	n.setValueState(valueStateSynced)
 
 	return nil
+}
+
+// encodeValue encodes the value of a component's data field or of a data node, reusing the encoding from
+// CloseTransactionIfClean if the node's value hasn't changed since.
+func (n *Node) encodeValue(value proto.Message) (*commonpb.DataBlob, error) {
+	if n.encodedNodeValue != nil {
+		return n.encodedNodeValue, nil
+	}
+	return encodeChasmBlob(value)
 }
 
 // serializeCollectionNode serializes the collection node.
@@ -1452,6 +1540,14 @@ func (n *Node) Ref(
 	if err != nil {
 		return nil, err
 	}
+	// A component created by a pending speculative transition has a creation version that isn't
+	// persisted. A later transition can give another component at the same path the same version.
+	if n.speculativeTransitionPending && ref.componentInitialVT != nil {
+		if savedVT := n.backend.CurrentVersionedTransition(); savedVT != nil &&
+			transitionhistory.Compare(ref.componentInitialVT, savedVT) > 0 {
+			return nil, ErrSpeculativeComponentRef
+		}
+	}
 	return ref.Serialize(n.registry)
 }
 
@@ -1607,7 +1703,7 @@ func (n *Node) closeTransactionApplyPendingComponentMetadata() error {
 		return nil
 	}
 	for _, node := range n.andAllChildren() {
-		if !node.applyPendingComponentMetadata() {
+		if !node.applyPendingComponentMetadata() || node.ephemeral {
 			continue
 		}
 		if err := n.markMetadataUpdated(node); err != nil {
@@ -1802,6 +1898,12 @@ func (n *Node) AddTask(
 // active transaction creates or closes the execution; standby clusters receive it
 // through replication.
 func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutation, error) {
+	// Speculative changes are never replicated, so a passive transaction must not persist them.
+	// The tree is left unchanged.
+	if !isActive && n.speculativeTransitionPending {
+		return NodesMutation{}, serviceerror.NewUnavailable("passive transaction cannot persist a pending speculative CHASM transition")
+	}
+
 	defer n.cleanupTransaction()
 
 	if err := n.executeImmediatePureTasks(); err != nil {
@@ -1866,6 +1968,172 @@ func (n *Node) CloseTransaction(ctx context.Context, isActive bool) (NodesMutati
 	return n.mutation, nil
 }
 
+// ApplySpeculativeTransition runs the in-memory part of CloseTransaction for a transition.
+func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
+	if err := n.executeImmediatePureTasks(); err != nil {
+		return err
+	}
+
+	if err := n.syncSubComponents(); err != nil {
+		return err
+	}
+
+	// Resolved pointers become regular pointers, so resolving again at CloseTransaction is a no-op.
+	if n.needsPointerResolution {
+		if err := n.resolveDeferredPointers(); err != nil {
+			return err
+		}
+	}
+
+	n.speculativeTransitionPending = true
+	n.speculativeTransitionFailoverVersion = n.backend.GetCurrentVersion()
+	return nil
+}
+
+// SpeculativeTransitionFailoverVersion returns the namespace failover version of the pending speculative
+// transition. The bool is false when none is pending.
+func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
+	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
+}
+
+// TransitionDecision describes the engine's actions for a transition.
+type TransitionDecision struct {
+	// PersistNow requires saving the transition before the update returns.
+	PersistNow bool
+	// NotifyPollers wakes PollComponent waiters when the transition stays in memory.
+	NotifyPollers bool
+}
+
+// SpeculativeTransitionDecision returns how the engine handles the current speculative transition.
+// Call it after ApplySpeculativeTransition.
+func (n *Node) SpeculativeTransitionDecision(ctx context.Context) (TransitionDecision, error) {
+	closes, err := n.speculativeTransitionClosesExecution(ctx)
+	if err != nil {
+		return TransitionDecision{}, err
+	}
+	return TransitionDecision{PersistNow: closes, NotifyPollers: true}, nil
+}
+
+// speculativeTransitionClosesExecution reports whether the root is closed in memory while the
+// persisted execution is still open.
+func (n *Node) speculativeTransitionClosesExecution(ctx context.Context) (bool, error) {
+	if n.backend.IsWorkflow() ||
+		n.backend.GetExecutionState().State == enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED {
+		return false, nil
+	}
+	if n.terminated {
+		return true, nil
+	}
+	immutableContext := NewContext(ctx, n)
+	rootComponent, err := n.Component(immutableContext, ComponentRef{})
+	if err != nil {
+		return false, err
+	}
+	return rootComponent.LifecycleState(immutableContext).IsClosed(), nil
+}
+
+// CloseTransactionIfClean closes the transaction without a mutation if it has nothing to persist, e.g. because it only
+// read components or only changed ephemeral components. Otherwise it returns false and leaves the transaction open, in
+// which case the caller must close it with CloseTransaction, which reuses the values already encoded here. Only the
+// tree is checked: the caller must check its own state, including changes the tree made through the backend, such as
+// the time-skipping config. This method should only be invoked on the root node.
+//
+// With verifyOnly, a clean transaction is left open as well, and true is returned. The caller then closes it with
+// CloseTransaction, which writes none of the values verified here, so its mutation is what skipping the transaction
+// would have dropped.
+func (n *Node) CloseTransactionIfClean(verifyOnly bool) (bool, error) {
+	// Syncing the structure is repeatable, so CloseTransaction can still be called if the transaction isn't clean.
+	if err := n.syncSubComponents(); err != nil {
+		return false, err
+	}
+	if n.hasPendingWrites() {
+		return false, nil
+	}
+
+	// Return as soon as the transaction is known not to be clean. CloseTransaction encodes the values that weren't
+	// encoded here, so stopping early costs no extra encoding.
+	var unchangedNodes []*Node
+	for _, node := range n.andAllChildren() {
+		if node.terminated {
+			return false, nil
+		}
+		if node.valueState < valueStateNeedSerialize {
+			continue
+		}
+		if node.shouldPersist() {
+			unchanged, err := node.encodeAndCompareValue()
+			if err != nil || !unchanged {
+				return false, err
+			}
+		}
+		unchangedNodes = append(unchangedNodes, node)
+	}
+
+	if verifyOnly {
+		for _, node := range unchangedNodes {
+			node.verifiedUnchanged = true
+		}
+		return true, nil
+	}
+	for _, node := range unchangedNodes {
+		node.setValueState(valueStateSynced)
+	}
+	n.cleanupTransaction()
+	return true, nil
+}
+
+// encodeAndCompareValue encodes the node's value for CloseTransaction and reports whether it matches the persisted
+// value.
+func (n *Node) encodeAndCompareValue() (bool, error) {
+	if n.serializedNode.GetMetadata().GetLastUpdateVersionedTransition() == nil {
+		// The node was never persisted.
+		return false, nil
+	}
+
+	switch attributes := n.serializedNode.GetMetadata().GetAttributes().(type) {
+	case *persistencespb.ChasmNodeMetadata_ComponentAttributes:
+		for field := range n.valueFields() {
+			if field.err != nil {
+				return false, field.err
+			}
+			if field.kind != fieldKindData {
+				continue
+			}
+			if field.val.IsNil() {
+				return n.serializedNode.GetData() == nil, nil
+			}
+			return n.encodeAndCompareData(field.val.Interface().(proto.Message))
+		}
+		return n.serializedNode.GetData() == nil, nil
+	case *persistencespb.ChasmNodeMetadata_DataAttributes:
+		protoValue, ok := n.value.(proto.Message)
+		if !ok {
+			return false, serviceerror.NewInternal("only support proto.Message as chasm data")
+		}
+		if protoValue == nil {
+			return n.serializedNode.GetData() == nil, nil
+		}
+		return n.encodeAndCompareData(protoValue)
+	case *persistencespb.ChasmNodeMetadata_CollectionAttributes:
+		// Collections have no value. Added and removed items are nodes of their own.
+		return true, nil
+	case *persistencespb.ChasmNodeMetadata_PointerAttributes:
+		path, ok := n.value.([]string)
+		return ok && slices.Equal(path, attributes.PointerAttributes.GetNodePath()), nil
+	default:
+		return false, softassert.UnexpectedInternalErr(n.logger, "unknown node type", nil)
+	}
+}
+
+func (n *Node) encodeAndCompareData(value proto.Message) (bool, error) {
+	blob, err := encodeChasmBlob(value)
+	if err != nil {
+		return false, err
+	}
+	n.encodedNodeValue = blob
+	return bytes.Equal(blob.GetData(), n.serializedNode.GetData().GetData()), nil
+}
+
 func (n *Node) executeImmediatePureTasks() error {
 
 	// We must sync structure before running any tasks here because,
@@ -1896,6 +2164,12 @@ func (n *Node) executeImmediatePureTasks() error {
 				taskNode, ok := n.valueToNode[component]
 				if !ok {
 					break
+				}
+				if taskNode.ephemeral {
+					return softassert.UnexpectedInternalErr(
+						n.logger,
+						"tasks can't be added to ephemeral components",
+						fmt.Errorf("node %s", taskNode.nodeName))
 				}
 
 				// Only syncStructure on next iteration if task is executed (the first return value).
@@ -2082,6 +2356,13 @@ func (n *Node) closeTransactionSerializeNodes() error {
 			continue
 		}
 
+		if !node.shouldPersist() || node.verifiedUnchanged {
+			// The in-memory value is the only copy of the node, or CloseTransactionIfClean verified that the
+			// persisted value matches it.
+			node.setValueState(valueStateSynced)
+			continue
+		}
+
 		encodedPath, err := node.getEncodedPath()
 		if err != nil {
 			return err
@@ -2163,6 +2444,16 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 		// no-op if node is not a component
 		componentAttr := node.serializedNode.Metadata.GetComponentAttributes()
 		if componentAttr == nil {
+			continue
+		}
+
+		if node.ephemeral {
+			if len(n.newTasks[node.value]) > 0 {
+				return softassert.UnexpectedInternalErr(
+					n.logger,
+					"tasks can't be added to ephemeral components",
+					fmt.Errorf("node %s", node.nodeName))
+			}
 			continue
 		}
 
@@ -2643,6 +2934,14 @@ func (n *Node) resolveDeferredPointers() error {
 					}
 				case proto.Message:
 					resolvedPath, err = n.dataNodePath(value)
+					// Component pointers target ancestors, so only data pointers can outlive an ephemeral target.
+					if err == nil && n.valueToNode[value].ephemeral && !internal.node.ephemeral {
+						err = fmt.Errorf(
+							"pointer at path %v targets ephemeral data at path %v",
+							internal.node.path(),
+							resolvedPath,
+						)
+					}
 				default:
 					err = softassert.UnexpectedInternalErr(
 						n.logger,
@@ -2695,40 +2994,77 @@ func (n *Node) andAllChildren() iter.Seq2[[]string, *Node] {
 }
 
 func (n *Node) cleanupTransaction() {
-	n.mutation = NodesMutation{
+	n.clearTransactionState()
+
+	// Reset per-node transaction state on all nodes in the tree.
+	for _, node := range n.andAllChildren() {
+		node.subtreeIsDirty = false
+		node.encodedNodeValue = nil
+		node.verifiedUnchanged = false
+	}
+}
+
+func newTransactionState() transactionState {
+	return transactionState{
+		mutation: NodesMutation{
+			UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
+			DeletedNodes: make(map[string]struct{}),
+		},
+		systemMutation: NodesMutation{
+			UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
+			DeletedNodes: make(map[string]struct{}),
+		},
+		newTasks:            make(map[any][]taskWithAttributes),
+		immediatePureTasks:  make(map[any][]taskWithAttributes),
+		pendingRequestLinks: make(map[any]map[string][]*commonpb.Link),
+		pendingUserMetadata: make(map[any]*sdkpb.UserMetadata),
+	}
+}
+
+// clearTransactionState clears the transaction state for the next transaction. Maps that are usually empty are reused.
+func (s *transactionState) clearTransactionState() {
+	s.mutation = NodesMutation{
 		UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
 		DeletedNodes: make(map[string]struct{}),
 	}
-
-	// System mutation are most likely to be empty, so we reuse existing ones if possible.
-	if len(n.systemMutation.UpdatedNodes) != 0 {
-		n.systemMutation.UpdatedNodes = make(map[string]*persistencespb.ChasmNode)
+	if len(s.systemMutation.UpdatedNodes) != 0 {
+		s.systemMutation.UpdatedNodes = make(map[string]*persistencespb.ChasmNode)
 	}
-	if len(n.systemMutation.DeletedNodes) != 0 {
-		n.systemMutation.DeletedNodes = make(map[string]struct{})
+	if len(s.systemMutation.DeletedNodes) != 0 {
+		s.systemMutation.DeletedNodes = make(map[string]struct{})
 	}
 
-	n.newTasks = make(map[any][]taskWithAttributes)
-	if len(n.immediatePureTasks) != 0 {
-		// n.immediatePureTasks should already be empty after executeImmediatePureTasks()
-		// unless there's an error.
-		n.immediatePureTasks = make(map[any][]taskWithAttributes)
+	s.newTasks = make(map[any][]taskWithAttributes)
+	if len(s.immediatePureTasks) != 0 {
+		// immediatePureTasks should already be empty after executeImmediatePureTasks() unless there's an error.
+		s.immediatePureTasks = make(map[any][]taskWithAttributes)
+	}
+	if len(s.pendingRequestLinks) != 0 {
+		s.pendingRequestLinks = make(map[any]map[string][]*commonpb.Link)
+	}
+	if len(s.pendingUserMetadata) != 0 {
+		s.pendingUserMetadata = make(map[any]*sdkpb.UserMetadata)
 	}
 
-	if len(n.pendingRequestLinks) != 0 {
-		n.pendingRequestLinks = make(map[any]map[string][]*commonpb.Link)
-	}
-	if len(n.pendingUserMetadata) != 0 {
-		n.pendingUserMetadata = make(map[any]*sdkpb.UserMetadata)
-	}
+	s.needsPointerResolution = false
+	s.totalTimeSkippedUpdatedInPassive = false
+	s.speculativeTransitionPending = false
+	s.speculativeTransitionFailoverVersion = 0
+}
 
-	n.needsPointerResolution = false
-	n.totalTimeSkippedUpdatedInPassive = false
-
-	// Reset per-node subtreeIsDirty on all nodes in the tree.
-	for _, node := range n.andAllChildren() {
-		node.subtreeIsDirty = false
-	}
+// hasPendingWrites reports whether the transaction has anything to persist other than changed node values.
+func (s *transactionState) hasPendingWrites() bool {
+	return len(s.mutation.UpdatedNodes) != 0 ||
+		len(s.mutation.DeletedNodes) != 0 ||
+		len(s.systemMutation.UpdatedNodes) != 0 ||
+		len(s.systemMutation.DeletedNodes) != 0 ||
+		len(s.newTasks) != 0 ||
+		len(s.immediatePureTasks) != 0 ||
+		len(s.pendingRequestLinks) != 0 ||
+		len(s.pendingUserMetadata) != 0 ||
+		s.needsPointerResolution ||
+		s.totalTimeSkippedUpdatedInPassive ||
+		s.speculativeTransitionPending
 }
 
 // Snapshot returns all nodes in the tree that have been modified after the given min versioned transition.
@@ -2755,7 +3091,7 @@ func (n *Node) snapshotInternal(
 	exclusiveMinVT *persistencespb.VersionedTransition,
 	nodes map[string]*persistencespb.ChasmNode,
 ) {
-	if n == nil {
+	if n == nil || !n.shouldPersist() {
 		return
 	}
 
@@ -3053,6 +3389,10 @@ func (n *Node) applyUpdates(
 			return err
 		}
 
+		if err := n.deleteEphemeralNodeOnPath(path, isSystemUpdates); err != nil {
+			return err
+		}
+
 		node, ok := n.findNode(path)
 		if !ok {
 			// Node doesn't exist, we need to create it.
@@ -3104,6 +3444,31 @@ func (n *Node) applyUpdates(
 		}
 	}
 
+	return nil
+}
+
+// deleteEphemeralNodeOnPath deletes the first ephemeral node on the path, along with its subtree, so that a replicated
+// node at the path replaces it rather than ending up under it. This can happen when the source cluster created a node
+// at the same path after a failover, while the mutable state that holds the ephemeral node stayed loaded.
+func (n *Node) deleteEphemeralNodeOnPath(
+	path []string,
+	isSystemUpdates bool,
+) error {
+	node := n
+	for _, childName := range path {
+		childNode, ok := node.children[childName]
+		if !ok {
+			return nil
+		}
+		if childNode.ephemeral {
+			if err := childNode.delete(isSystemUpdates); err != nil {
+				return err
+			}
+			n.clearAncestorNodeValues(node)
+			return nil
+		}
+		node = childNode
+	}
 	return nil
 }
 

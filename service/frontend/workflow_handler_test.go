@@ -27,6 +27,7 @@ import (
 	replicationpb "go.temporal.io/api/replication/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -54,6 +55,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
@@ -307,6 +309,7 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 
 	cbValidator, err := callbacks.NewValidator(test.NewCallbacksValidatorConfig(), s.mockNamespaceCache)
 	s.NoError(err)
+	linkValidator := test.NewLinksValidator(s.T(), test.NewLinksValidatorConfig())
 
 	saValidator := searchattribute.NewValidator(
 		s.mockResource.GetSearchAttributesProvider(),
@@ -323,17 +326,37 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 		metrics.NoopMetricsHandler,
 		log.NewNoopLogger(),
 	)
-	return NewWorkflowHandler(
-		cbValidator,
-		config,
-		s.mockProducer,
-		s.mockResource.GetVisibilityManager(),
+	nsHandler := newNamespaceHandler(
 		s.mockResource.GetLogger(),
 		wideevents.NoopLogger(),
+		s.mockResource.GetMetadataManager(),
+		s.mockResource.GetNamespaceRegistry(),
+		s.mockResource.GetClusterMetadata(),
+		nsreplication.NewReplicator(
+			s.mockProducer,
+			s.mockResource.GetLogger(),
+			wideevents.NoopLogger(),
+			config.EmitNamespaceLifecycleEvents,
+			s.mockResource.GetClusterMetadata().GetCurrentClusterName(),
+		),
+		s.mockResource.GetArchivalMetadata(),
+		s.mockResource.GetArchiverProvider(),
+		clock.NewRealTimeSource(),
+		config,
+		nil,
+		metrics.NoopMetricsHandler,
+		namespace.NewDefaultReplicationResolverFactory(),
+	)
+	return NewWorkflowHandler(
+		cbValidator,
+		linkValidator,
+		config,
+		nsHandler,
+		s.mockResource.GetVisibilityManager(),
+		s.mockResource.GetLogger(),
 		s.mockResource.GetThrottledLogger(),
 		s.mockResource.GetExecutionManager().GetName(),
 		s.mockResource.GetClusterMetadataManager(),
-		s.mockResource.GetMetadataManager(),
 		s.mockResource.GetHistoryClient(),
 		s.mockResource.GetMatchingClient(),
 		nil,
@@ -347,7 +370,6 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 		s.mockResource.GetClusterMetadata(),
 		s.mockResource.GetArchivalMetadata(),
 		health.NewServer(),
-		clock.NewRealTimeSource(),
 		s.mockResource.GetMembershipMonitor(),
 		healthInterceptor,
 		scheduler.NewSpecBuilder(func() int { return 0 }, func() int { return 0 }),
@@ -374,9 +396,8 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 			}, log.NewNoopLogger())),
 			s.mockSearchAttributesMapperProvider,
 			saValidator,
+			linkValidator,
 		),
-		nil,
-		metrics.NoopMetricsHandler,
 	)
 }
 
@@ -419,6 +440,8 @@ func (s *WorkflowHandlerSuite) TestRespondNexusTaskCompleted_PreservesTaskQueueK
 			s.mockMatchingClient.EXPECT().
 				RespondNexusTaskCompleted(gomock.Any(), gomock.Any(), gomock.Any()).
 				DoAndReturn(func(_ context.Context, req *matchingservice.RespondNexusTaskCompletedRequest, _ ...grpc.CallOption) (*matchingservice.RespondNexusTaskCompletedResponse, error) {
+					s.Require().Equal(s.testNamespaceID.String(), req.GetNamespaceId())
+					s.Require().Equal("test-task-id", req.GetTaskId())
 					s.Equal(tc.expectedKind, req.GetTaskQueue().GetKind())
 					return &matchingservice.RespondNexusTaskCompletedResponse{}, nil
 				})
@@ -471,6 +494,8 @@ func (s *WorkflowHandlerSuite) TestRespondNexusTaskFailed_PreservesTaskQueueKind
 			s.mockMatchingClient.EXPECT().
 				RespondNexusTaskFailed(gomock.Any(), gomock.Any(), gomock.Any()).
 				DoAndReturn(func(_ context.Context, req *matchingservice.RespondNexusTaskFailedRequest, _ ...grpc.CallOption) (*matchingservice.RespondNexusTaskFailedResponse, error) {
+					s.Require().Equal(s.testNamespaceID.String(), req.GetNamespaceId())
+					s.Require().Equal("test-task-id", req.GetTaskId())
 					s.Equal(tc.expectedKind, req.GetTaskQueue().GetKind())
 					return &matchingservice.RespondNexusTaskFailedResponse{}, nil
 				})
@@ -1149,7 +1174,6 @@ func (s *WorkflowHandlerSuite) TestStartWorkflowExecution_DefaultWorkflowIdDupli
 func (s *WorkflowHandlerSuite) TestStartWorkflowExecution_Failed_InvalidLinks() {
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).AnyTimes().Return(nil, nil)
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(10)
 	wh := s.getWorkflowHandler(config)
 
 	req := &workflowservice.StartWorkflowExecutionRequest{
@@ -1352,7 +1376,6 @@ func (s *WorkflowHandlerSuite) TestStartWorkflowExecution_Failed_InvalidCallback
 func (s *WorkflowHandlerSuite) TestStartWorkflowExecution_Failed_InvalidAggregatedLinks() {
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).AnyTimes().Return(nil, nil)
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(10)
 	config.CallbackEndpointConfigs = dc.GetTypedPropertyFnFilteredByNamespace(callbacks.AddressMatchRules{
 		Rules: []callbacks.AddressMatchRule{
 			{
@@ -1505,7 +1528,6 @@ func (s *WorkflowHandlerSuite) TestSignalWithStartWorkflowExecution_DefaultWorkf
 func (s *WorkflowHandlerSuite) TestSignalWithStartWorkflowExecution_Failed_InvalidLinks() {
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).AnyTimes().Return(nil, nil)
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(10)
 	wh := s.getWorkflowHandler(config)
 
 	req := &workflowservice.SignalWithStartWorkflowExecutionRequest{
@@ -1567,7 +1589,6 @@ func (s *WorkflowHandlerSuite) TestSignalWithStartWorkflowExecution_Priority() {
 func (s *WorkflowHandlerSuite) TestSignalWorkflowExecution_Failed_InvalidLinks() {
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).AnyTimes().Return(nil, nil)
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(10)
 	wh := s.getWorkflowHandler(config)
 
 	req := &workflowservice.SignalWorkflowExecutionRequest{
@@ -1599,7 +1620,6 @@ func (s *WorkflowHandlerSuite) TestSignalWorkflowExecution_Failed_InvalidLinks()
 func (s *WorkflowHandlerSuite) TestTerminateWorkflowExecution_Failed_InvalidLinks() {
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).AnyTimes().Return(nil, nil)
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(10)
 	wh := s.getWorkflowHandler(config)
 
 	req := &workflowservice.TerminateWorkflowExecutionRequest{
@@ -1702,7 +1722,6 @@ func (s *WorkflowHandlerSuite) TestTerminateWorkflowExecution_Succeed_WithCustom
 func (s *WorkflowHandlerSuite) TestRequestCancelWorkflowExecution_Failed_InvalidLinks() {
 	s.mockSearchAttributesMapperProvider.EXPECT().GetMapper(gomock.Any()).AnyTimes().Return(nil, nil)
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(10)
 	wh := s.getWorkflowHandler(config)
 
 	req := &workflowservice.RequestCancelWorkflowExecutionRequest{
@@ -6846,8 +6865,10 @@ func (s *WorkflowHandlerSuite) TestUpdateWorkflowExecutionOptions_TimeSkipping_D
 
 func (s *WorkflowHandlerSuite) TestPrepareUpdateWorkflowRequest_ValidatesCompletionCallbacks() {
 	config := s.newConfig()
-	config.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(1)
 	wh := s.getWorkflowHandler(config)
+	linkCfg := test.NewLinksValidatorConfig()
+	linkCfg.MaxLinksPerRequest = dc.GetIntPropertyFnFilteredByNamespace(1)
+	wh.linkValidator = test.NewLinksValidator(s.T(), linkCfg)
 	newRequest := func(callbacks []*commonpb.Callback) *workflowservice.UpdateWorkflowExecutionRequest {
 		return &workflowservice.UpdateWorkflowExecutionRequest{
 			Namespace:         s.testNamespace.String(),
@@ -7045,5 +7066,174 @@ func nexusCallbackVariant() *commonpb.Callback_Nexus_ {
 		Nexus: &commonpb.Callback_Nexus{
 			Url: "https://localhost/nexus-callback",
 		},
+	}
+}
+
+func (s *WorkflowHandlerSuite) TestStickyActivityPollForwardedToMatching() {
+	config := s.newConfig()
+	config.EnableMultiSessionWorkers = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	wh := s.getWorkflowHandler(config)
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.testNamespace).Return(s.testNamespaceID, nil)
+	request := &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: s.testNamespace.String(),
+		TaskQueue: &taskqueuepb.TaskQueue{Name: "sticky-worker", Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: "normal-queue"},
+		SessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
+			MultiSession: &sessionpb.MultiSessionOptions{},
+		}},
+		WorkerInstanceKey: "sticky-worker",
+	}
+	s.mockMatchingClient.EXPECT().PollActivityTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *matchingservice.PollActivityTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollActivityTaskQueueResponse, error) {
+			s.Require().Same(request, req.PollRequest)
+			s.Require().Equal(s.testNamespaceID.String(), req.NamespaceId)
+			return &matchingservice.PollActivityTaskQueueResponse{}, nil
+		})
+	ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+	defer cancel()
+	_, err := wh.PollActivityTaskQueue(ctx, request)
+	s.Require().NoError(err)
+}
+
+/*
+TestWorkerSessionPolls tests the namespace gates for workflow and activity polls:
+1. Ordinary polls continue while both session worker modes are disabled.
+2. Single-session and multi-session polls are each rejected before Matching when their namespace flag is off.
+3. Enabling a flag admits that mode's polls and leaves the original requests unchanged.
+*/
+func (s *WorkflowHandlerSuite) TestWorkerSessionPolls() {
+	singleSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+		SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "sticky-worker"},
+	}}
+	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
+		MultiSession: &sessionpb.MultiSessionOptions{},
+	}}
+	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+		s.Run(taskType.String(), func() {
+			for _, tc := range []struct {
+				name      string
+				namespace string
+				kind      enumspb.TaskQueueKind
+				options   *sessionpb.WorkerSessionOptions
+				disabled  string // the error a rejected poll returns
+			}{
+				{name: "ordinary normal poll", namespace: "disabled-namespace", kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+				{name: "ordinary sticky poll", namespace: "disabled-namespace", kind: enumspb.TASK_QUEUE_KIND_STICKY},
+				{name: "multi session disabled by default", namespace: "disabled-namespace", kind: enumspb.TASK_QUEUE_KIND_STICKY, options: multiSession, disabled: "Multi-session workers are disabled for this namespace"},
+				{name: "multi session enabled for namespace", namespace: "enabled-namespace", kind: enumspb.TASK_QUEUE_KIND_STICKY, options: multiSession},
+				{name: "single session disabled by default", namespace: "disabled-namespace", kind: enumspb.TASK_QUEUE_KIND_STICKY, options: singleSession, disabled: "Single-session workers are disabled for this namespace"},
+				{name: "single session enabled for namespace", namespace: "enabled-namespace", kind: enumspb.TASK_QUEUE_KIND_STICKY, options: singleSession},
+			} {
+				s.Run(tc.name, func() {
+					client := dc.NewMemoryClient()
+					client.OverrideSetting(dc.EnableSingleSessionWorkers, []dc.ConstrainedValue{{
+						Constraints: dc.Constraints{Namespace: "enabled-namespace"}, Value: true,
+					}})
+					client.OverrideSetting(dc.EnableMultiSessionWorkers, []dc.ConstrainedValue{{
+						Constraints: dc.Constraints{Namespace: "enabled-namespace"}, Value: true,
+					}})
+					config := NewConfig(dc.NewCollection(client, log.NewNoopLogger()), numHistoryShards)
+					wh := s.getWorkflowHandler(config)
+					ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+					defer cancel()
+					taskQueue := &taskqueuepb.TaskQueue{Name: "sticky-worker", Kind: tc.kind}
+					if tc.kind == enumspb.TASK_QUEUE_KIND_STICKY {
+						taskQueue.NormalName = "normal-queue"
+					}
+					var err error
+					if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+						request := &workflowservice.PollWorkflowTaskQueueRequest{
+							Namespace: tc.namespace, TaskQueue: taskQueue, SessionOptions: common.CloneProto(tc.options), WorkerInstanceKey: "sticky-worker",
+						}
+						original := common.CloneProto(request)
+						if tc.disabled == "" {
+							ns := namespace.NewLocalNamespaceForTest(
+								&persistencespb.NamespaceInfo{Id: s.testNamespaceID.String(), Name: tc.namespace},
+								&persistencespb.NamespaceConfig{}, cluster.TestCurrentClusterName,
+							)
+							s.mockNamespaceCache.EXPECT().GetNamespace(namespace.Name(tc.namespace)).Return(ns, nil)
+							s.mockMatchingClient.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+								func(_ context.Context, requestToMatching *matchingservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+									s.Require().Same(request, requestToMatching.GetPollRequest())
+									return &matchingservice.PollWorkflowTaskQueueResponse{}, nil
+								})
+						}
+						_, err = wh.PollWorkflowTaskQueue(ctx, request)
+						s.ProtoEqual(original, request)
+					} else {
+						request := &workflowservice.PollActivityTaskQueueRequest{
+							Namespace: tc.namespace, TaskQueue: taskQueue, SessionOptions: common.CloneProto(tc.options), WorkerInstanceKey: "sticky-worker",
+						}
+						original := common.CloneProto(request)
+						if tc.disabled == "" {
+							s.mockNamespaceCache.EXPECT().GetNamespaceID(namespace.Name(tc.namespace)).Return(s.testNamespaceID, nil)
+							s.mockMatchingClient.EXPECT().PollActivityTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+								func(_ context.Context, requestToMatching *matchingservice.PollActivityTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollActivityTaskQueueResponse, error) {
+									s.Require().Same(request, requestToMatching.GetPollRequest())
+									return &matchingservice.PollActivityTaskQueueResponse{}, nil
+								})
+						}
+						_, err = wh.PollActivityTaskQueue(ctx, request)
+						s.ProtoEqual(original, request)
+					}
+					if tc.disabled != "" {
+						var disabled *serviceerror.FailedPrecondition
+						s.Require().ErrorAs(err, &disabled)
+						s.Require().ErrorContains(err, tc.disabled)
+					} else {
+						s.Require().NoError(err)
+					}
+				})
+			}
+		})
+	}
+}
+
+func (s *WorkflowHandlerSuite) TestOnNamespaceStateChange_CancelsPollsOfSoftDeletedNamespace() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	info := func(state enumspb.NamespaceState) *persistencespb.NamespaceInfo {
+		return &persistencespb.NamespaceInfo{Id: s.testNamespaceID.String(), Name: s.testNamespace.String(), State: state}
+	}
+	activeHere := &persistencespb.NamespaceReplicationConfig{
+		ActiveClusterName: cluster.TestCurrentClusterName,
+		Clusters:          []string{cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName},
+	}
+
+	testCases := []struct {
+		name       string
+		ns         *namespace.Namespace
+		wantCancel bool
+	}{
+		{
+			name:       "local soft-deleted",
+			ns:         namespace.NewLocalNamespaceForTest(info(enumspb.NAMESPACE_STATE_SOFT_DELETED), nil, cluster.TestCurrentClusterName),
+			wantCancel: true,
+		},
+		{
+			name:       "global soft-deleted, active here",
+			ns:         namespace.NewGlobalNamespaceForTest(info(enumspb.NAMESPACE_STATE_SOFT_DELETED), nil, activeHere, 1),
+			wantCancel: true,
+		},
+		{
+			name:       "registered",
+			ns:         namespace.NewLocalNamespaceForTest(info(enumspb.NAMESPACE_STATE_REGISTERED), nil, cluster.TestCurrentClusterName),
+			wantCancel: false,
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			pollCtx := wh.registerOutstandingPollContext(context.Background(), "poller", s.testNamespaceID.String())
+			otherPollCtx := wh.registerOutstandingPollContext(context.Background(), "poller", "other-namespace-id")
+			defer wh.unregisterOutstandingPollContext("poller", s.testNamespaceID.String())
+			defer wh.unregisterOutstandingPollContext("poller", "other-namespace-id")
+
+			wh.onNamespaceStateChange(tc.ns, false)
+
+			if tc.wantCancel {
+				s.ErrorIs(pollCtx.Err(), context.Canceled)
+			} else {
+				s.NoError(pollCtx.Err())
+			}
+			s.NoError(otherPollCtx.Err())
+		})
 	}
 }
