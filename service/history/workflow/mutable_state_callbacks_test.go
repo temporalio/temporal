@@ -68,6 +68,150 @@ func (s *mutableStateSuite) chasmWorkflowComponent(ms *MutableStateImpl) *chasmw
 	return wf
 }
 
+func (s *mutableStateSuite) addBufferedLegacyAdmission(requestID string) (*updatepb.Request, *historypb.HistoryEvent) {
+	s.T().Helper()
+	ms := s.mutableState
+	s.Require().False(ms.ChasmEnabled())
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	request := &updatepb.Request{
+		Meta:                &updatepb.Meta{UpdateId: "update-id"},
+		RequestId:           requestID,
+		CompletionCallbacks: testCompletionCallbacks(1),
+	}
+	admitted, err := ms.AddWorkflowExecutionUpdateAdmittedEvent(request, enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY)
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, admitted.GetEventId())
+	return request, admitted
+}
+
+func (s *mutableStateSuite) assertLegacyRequestReference(requestID string, event *historypb.HistoryEvent) {
+	s.T().Helper()
+	info := s.mutableState.GetExecutionState().GetRequestIds()[requestID]
+	s.Require().Positive(event.GetEventId())
+	s.Equal(event.GetEventType(), info.GetEventType())
+	s.Equal(event.GetEventId(), info.GetEventId())
+}
+
+func (s *mutableStateSuite) TestFlushBufferedLegacyUpdateRequestID() {
+	const requestID = "admitted-request"
+	_, admitted := s.addBufferedLegacyAdmission(requestID)
+	s.mutableState.FlushBufferedEvents()
+	s.assertLegacyRequestReference(requestID, admitted)
+}
+
+func (s *mutableStateSuite) TestFlushBufferedLegacyUpdateRequestIDSharedWithSignal() {
+	const requestID = "shared-request"
+	_, admitted := s.addBufferedLegacyAdmission(requestID)
+	signal, err := s.mutableState.AddWorkflowExecutionSignaled("signal", nil, "", nil, requestID, nil)
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, signal.GetEventId())
+
+	s.mutableState.FlushBufferedEvents()
+	s.assertLegacyRequestReference(requestID, admitted)
+}
+
+func (s *mutableStateSuite) TestFlushBufferedLegacyUpdateRequestIDSharedWithOptionsUpdated() {
+	const requestID = "shared-request"
+	request, _ := s.addBufferedLegacyAdmission(requestID)
+	options, err := s.mutableState.AddWorkflowExecutionOptionsUpdatedEvent(nil, false, "", nil, nil, "", nil, nil, false,
+		[]*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate{{
+			UpdateId: request.GetMeta().GetUpdateId(), AttachedRequestId: requestID, AttachedCompletionCallbacks: request.GetCompletionCallbacks(),
+		}})
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, options.GetEventId())
+
+	s.mutableState.FlushBufferedEvents()
+	s.assertLegacyRequestReference(requestID, options)
+}
+
+func (s *mutableStateSuite) TestFlushBufferedLegacyUpdateRequestIDPreservesAcceptance() {
+	const requestID = "accepted-request"
+	request, _ := s.addBufferedLegacyAdmission(requestID)
+	accepted, err := s.mutableState.AddWorkflowExecutionUpdateAcceptedEvent(request.GetMeta().GetUpdateId(), "accepted-message", 1, request)
+	s.Require().NoError(err)
+	s.assertLegacyRequestReference(requestID, accepted)
+
+	s.mutableState.FlushBufferedEvents()
+	s.assertLegacyRequestReference(requestID, accepted)
+}
+
+func (s *mutableStateSuite) TestFlushBufferedRequestIDDoesNotRepairLaterAdmission() {
+	ms := s.mutableState
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	const requestID = "shared-request"
+	first, err := ms.AddWorkflowExecutionUpdateAdmittedEvent(&updatepb.Request{
+		Meta: &updatepb.Meta{UpdateId: "first-update"}, RequestId: requestID,
+	}, enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY)
+	s.Require().NoError(err)
+	ms.FlushBufferedEvents()
+	s.Require().Positive(first.GetEventId())
+	s.Require().Equal(first.GetEventId(), ms.GetExecutionState().GetRequestIds()[requestID].GetEventId())
+
+	second, err := ms.AddWorkflowExecutionUpdateAdmittedEvent(&updatepb.Request{
+		Meta: &updatepb.Meta{UpdateId: "second-update"}, RequestId: requestID,
+	}, enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY)
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, second.GetEventId())
+
+	// An in-flight Workflow Task leaves the second admission buffered at transaction close.
+	ms.executionInfo.WorkflowTaskScheduledEventId = first.GetEventId() + 1
+	ms.executionInfo.WorkflowTaskStartedEventId = first.GetEventId() + 2
+	s.Require().True(ms.HasStartedWorkflowTask())
+	_, _, buffered, _, err := ms.closeTransactionPrepareEvents(historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Equal([]*historypb.HistoryEvent{second}, buffered)
+	s.Equal(common.BufferedEventID, ms.GetExecutionState().GetRequestIds()[requestID].GetEventId())
+}
+
+func (s *mutableStateSuite) TestFlushBufferedSignalAndLegacyUpdateWithSharedRequestID() {
+	s.mockConfig.EnableCHASMSignalBacklinks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ms := s.enableChasmCallbacks(2)
+	s.Require().True(ms.ChasmSignalBacklinksEnabled())
+	const requestID = "shared-request"
+	signal, err := ms.AddWorkflowExecutionSignaled("signal", nil, "", nil, requestID, nil)
+	s.Require().NoError(err)
+	admitted, err := ms.AddWorkflowExecutionUpdateAdmittedEvent(&updatepb.Request{
+		Meta: &updatepb.Meta{UpdateId: "update-id"}, RequestId: requestID,
+	}, enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY)
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, signal.GetEventId())
+	s.Require().Equal(common.BufferedEventID, admitted.GetEventId())
+
+	ms.FlushBufferedEvents()
+	wf, chasmCtx, err := ms.ChasmWorkflowComponentReadOnly(s.T().Context())
+	s.Require().NoError(err)
+	s.Require().NotEqual(signal.GetEventId(), admitted.GetEventId())
+	s.Equal(signal.GetEventId(), wf.IncomingSignals[requestID].Get(chasmCtx).GetEventId())
+	s.Equal(admitted.GetEventId(), ms.GetExecutionState().GetRequestIds()[requestID].GetEventId())
+}
+
+func (s *mutableStateSuite) TestRetryFlushedSignalBacklinkAtTransactionClose() {
+	s.mockConfig.EnableCHASMSignalBacklinks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ms := s.enableChasmCallbacks(2)
+	s.Require().True(ms.ChasmSignalBacklinksEnabled())
+
+	const requestID = "signal-request"
+	signal, err := ms.AddWorkflowExecutionSignaled("signal", nil, "", nil, requestID, nil)
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, signal.GetEventId())
+
+	// Fail the root lookup during the early flush. Transaction close can resolve the root again.
+	validTree := ms.chasmTree
+	logger := log.NewNoopLogger()
+	ms.chasmTree = chasm.NewEmptyTree(chasm.NewRegistry(logger), ms, chasm.DefaultPathEncoder, logger, ms.metricsHandler)
+	ms.FlushBufferedEvents()
+	ms.chasmTree = validTree
+
+	s.Require().Positive(signal.GetEventId())
+	wf, chasmCtx, err := ms.ChasmWorkflowComponentReadOnly(s.T().Context())
+	s.Require().NoError(err)
+	s.Equal(common.BufferedEventID, wf.IncomingSignals[requestID].Get(chasmCtx).GetEventId())
+
+	_, _, _, _, err = ms.closeTransactionPrepareEvents(historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Equal(signal.GetEventId(), wf.IncomingSignals[requestID].Get(chasmCtx).GetEventId())
+}
+
 func (s *mutableStateSuite) TestChasmCompletionCallbacks_ValidateCallbackAddition() {
 	ms := s.enableChasmCallbacks(2)
 

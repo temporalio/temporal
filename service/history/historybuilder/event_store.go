@@ -42,8 +42,8 @@ type EventStore struct {
 
 	// scheduled to started event ID mapping
 	scheduledIDToStartedID map[int64]int64
-	// request id to event ID mapping
-	requestIDToEventID map[string]int64
+	// Signal backlinks can be repaired again at transaction close after an earlier flush.
+	signalRequestIDToEventID map[RequestEventKey]int64
 
 	metricsHandler metrics.Handler
 }
@@ -164,9 +164,9 @@ func (b *EventStore) SizeInBytesOfBufferedEvents() int {
 	return size
 }
 
-func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]int64) {
+func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[RequestEventKey]int64) {
 	if len(b.dbBufferBatch) == 0 && len(b.memBufferBatch) == 0 {
-		return b.scheduledIDToStartedID, b.requestIDToEventID
+		return b.scheduledIDToStartedID, nil
 	}
 
 	b.assertMutable()
@@ -178,7 +178,7 @@ func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]in
 		// above will generate 2 then 1
 		b.dbBufferBatch = nil
 		b.memBufferBatch = nil
-		return b.scheduledIDToStartedID, b.requestIDToEventID
+		return b.scheduledIDToStartedID, nil
 	}
 
 	b.dbClearBuffer = b.dbClearBuffer || len(b.dbBufferBatch) > 0
@@ -196,13 +196,13 @@ func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]in
 	}
 
 	// 2nd wire event ID, e.g. activity, child workflow
-	b.wireEventIDs(bufferBatch)
+	requestIDToEventID := b.wireEventIDs(bufferBatch)
 
 	for _, event := range bufferBatch {
 		b.appendToLatestBatch(event)
 	}
 
-	return b.scheduledIDToStartedID, b.requestIDToEventID
+	return b.scheduledIDToStartedID, requestIDToEventID
 }
 
 func (b *EventStore) FlushAndCreateNewBatch() {
@@ -223,8 +223,9 @@ func (b *EventStore) Finish(
 		b.state = HistoryBuilderStateSealed
 	}()
 
+	var requestIDToEventID map[RequestEventKey]int64
 	if flushBufferEvent {
-		_, _ = b.FlushBufferToCurrentBatch()
+		_, requestIDToEventID = b.FlushBufferToCurrentBatch()
 	}
 	b.FlushAndCreateNewBatch()
 
@@ -234,7 +235,7 @@ func (b *EventStore) Finish(
 	memBufferBatch := b.dbBufferBatch
 	memBufferBatch = append(memBufferBatch, dbBufferBatch...)
 	scheduledIDToStartedID := b.scheduledIDToStartedID
-	requestIDToEventID := b.requestIDToEventID
+	signalRequestIDToEventID := b.signalRequestIDToEventID
 
 	b.memEventsBatches = nil
 	b.memBufferBatch = nil
@@ -243,18 +244,20 @@ func (b *EventStore) Finish(
 	b.dbClearBuffer = false
 	b.dbBufferBatch = nil
 	b.scheduledIDToStartedID = nil
+	b.signalRequestIDToEventID = nil
 
 	if err := b.assignTaskIDs(dbEventsBatches); err != nil {
 		return nil, err
 	}
 
 	return &HistoryMutation{
-		DBEventsBatches:        dbEventsBatches,
-		DBClearBuffer:          dbClearBuffer,
-		DBBufferBatch:          dbBufferBatch,
-		MemBufferBatch:         memBufferBatch,
-		ScheduledIDToStartedID: scheduledIDToStartedID,
-		RequestIDToEventID:     requestIDToEventID,
+		DBEventsBatches:          dbEventsBatches,
+		DBClearBuffer:            dbClearBuffer,
+		DBBufferBatch:            dbBufferBatch,
+		MemBufferBatch:           memBufferBatch,
+		ScheduledIDToStartedID:   scheduledIDToStartedID,
+		RequestIDToEventID:       requestIDToEventID,
+		SignalRequestIDToEventID: signalRequestIDToEventID,
 	}, nil
 }
 
@@ -386,7 +389,26 @@ func (b *EventStore) finishEvent(
 //nolint:revive
 func (b *EventStore) wireEventIDs(
 	bufferEvents []*historypb.HistoryEvent,
-) {
+) map[RequestEventKey]int64 {
+	// Request mappings apply only to this flush. A later buffered event can reuse the key.
+	var requestIDToEventID map[RequestEventKey]int64
+	recordRequestEventID := func(requestID string, event *historypb.HistoryEvent) {
+		if requestID == "" {
+			return
+		}
+		if requestIDToEventID == nil {
+			requestIDToEventID = make(map[RequestEventKey]int64)
+		}
+		key := RequestEventKey{RequestID: requestID, EventType: event.GetEventType()}
+		eventID := event.GetEventId()
+		requestIDToEventID[key] = eventID
+		if key.EventType == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			if b.signalRequestIDToEventID == nil {
+				b.signalRequestIDToEventID = make(map[RequestEventKey]int64)
+			}
+			b.signalRequestIDToEventID[key] = eventID
+		}
+	}
 	for _, event := range bufferEvents {
 		switch event.GetEventType() {
 		case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
@@ -444,25 +466,23 @@ func (b *EventStore) wireEventIDs(
 				attributes.StartedEventId = startedEventID
 			}
 
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
+			request := event.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest()
+			recordRequestEventID(request.GetRequestId(), event)
+
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
 			attributes := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
-			if attributes.GetAttachedRequestId() != "" {
-				b.requestIDToEventID[attributes.AttachedRequestId] = event.GetEventId()
-			}
+			recordRequestEventID(attributes.GetAttachedRequestId(), event)
 			// Request IDs of duplicate updates are recorded per update, not on the event.
 			for _, updateOptions := range attributes.GetWorkflowUpdateOptions() {
-				if updateOptions.GetAttachedRequestId() != "" {
-					b.requestIDToEventID[updateOptions.AttachedRequestId] = event.GetEventId()
-				}
+				recordRequestEventID(updateOptions.GetAttachedRequestId(), event)
 			}
 
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
-			attributes := event.GetWorkflowExecutionSignaledEventAttributes()
-			if attributes.GetRequestId() != "" {
-				b.requestIDToEventID[attributes.RequestId] = event.GetEventId()
-			}
+			recordRequestEventID(event.GetWorkflowExecutionSignaledEventAttributes().GetRequestId(), event)
 		}
 	}
+	return requestIDToEventID
 }
 
 // TODO remove this function once we keep all info in DB, e.g. activity / timer / child workflow
