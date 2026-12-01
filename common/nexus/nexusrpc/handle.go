@@ -30,7 +30,11 @@ func (h *OperationHandle[T]) Cancel(ctx context.Context, options nexus.CancelOpe
 	request.Header.Set(nexus.HeaderOperationToken, h.Token)
 	addContextTimeoutToHTTPHeader(ctx, request.Header)
 	request.Header.Set(headerUserAgent, userAgent)
-	addNexusHeaderToHTTPHeader(options.Header, request.Header)
+	if h.client.encodeUserHeaders {
+		addEncodedUserHeaderToHTTPHeader(options.Header, request.Header)
+	} else {
+		addNexusHeaderToHTTPHeader(options.Header, request.Header)
+	}
 	response, err := h.client.httpCaller(request)
 	if err != nil {
 		return err

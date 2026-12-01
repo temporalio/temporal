@@ -31,6 +31,9 @@ type HTTPClientOptions struct {
 	// A [FailureConverter] to convert a [Failure] instance to and from an [error]. Defaults to
 	// [DefaultFailureConverter].
 	FailureConverter FailureConverter
+	// EncodeUserHeaders uses the reserved Temporal wire headers for operation headers.
+	// Enable only when the target server can decode them.
+	EncodeUserHeaders bool
 }
 
 // User-Agent header set on HTTP requests.
@@ -145,8 +148,9 @@ func (c *baseHTTPClient) bestEffortHandlerErrorFromResponse(response *http.Respo
 // [Nexus HTTP API]: https://github.com/nexus-rpc/api
 type HTTPClient struct {
 	baseHTTPClient
-	service        string
-	serviceBaseURL *url.URL
+	service           string
+	serviceBaseURL    *url.URL
+	encodeUserHeaders bool
 }
 
 // NewHTTPClient creates a new [HTTPClient] from provided [HTTPClientOptions].
@@ -182,8 +186,9 @@ func NewHTTPClient(options HTTPClientOptions) (*HTTPClient, error) {
 			failureConverter: options.FailureConverter,
 			httpCaller:       options.HTTPCaller,
 		},
-		serviceBaseURL: baseURL,
-		service:        options.Service,
+		serviceBaseURL:    baseURL,
+		service:           options.Service,
+		encodeUserHeaders: options.EncodeUserHeaders,
 	}, nil
 }
 
@@ -281,7 +286,11 @@ func (c *HTTPClient) StartOperation(
 		return nil, fmt.Errorf("failed to serialize links into header: %w", err)
 	}
 	addContextTimeoutToHTTPHeader(ctx, request.Header)
-	addNexusHeaderToHTTPHeader(options.Header, request.Header)
+	if c.encodeUserHeaders {
+		addEncodedUserHeaderToHTTPHeader(options.Header, request.Header)
+	} else {
+		addNexusHeaderToHTTPHeader(options.Header, request.Header)
+	}
 
 	response, err := c.httpCaller(request)
 	if err != nil {

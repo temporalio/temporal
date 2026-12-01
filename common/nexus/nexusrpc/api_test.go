@@ -74,6 +74,26 @@ func TestHTTPHeaderToNexusHeader(t *testing.T) {
 	}
 }
 
+func TestEncodedUserHeaderRoundTrip(t *testing.T) {
+	t.Parallel()
+	request := http.Header{}
+	request.Set(headerRequestID, "server-request-id")
+	addEncodedUserHeaderToHTTPHeader(nexus.Header{
+		"x-trace":                    "value with spaces",
+		nexus.HeaderOperationTimeout: "10s",
+	}, request)
+
+	require.Empty(t, request.Get("x-trace"))
+	require.Equal(t, "10s", request.Get(nexus.HeaderOperationTimeout))
+	got, err := httpHeaderToNexusHeader(request)
+	require.NoError(t, err)
+	require.Equal(t, nexus.Header{
+		headerRequestID:              "server-request-id",
+		"x-trace":                    "value with spaces",
+		nexus.HeaderOperationTimeout: "10s",
+	}, got)
+}
+
 func TestAddLinksToHeader(t *testing.T) {
 	type testcase struct {
 		name   string
