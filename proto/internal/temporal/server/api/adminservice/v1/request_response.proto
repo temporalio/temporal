@@ -778,6 +778,16 @@ message StartAdminBatchOperationRequest {
   // The identity of the worker/client.
   string identity = 6;
 
+  // Apply the operation to executions matching `visibility_query` in all namespaces, including
+  // temporal-system, as one batch workflow. Requires `visibility_query`;
+  // `namespace` and `executions` must be empty.
+  // The query can only use system and predefined search attributes, not custom ones. Unlike a
+  // query in one namespace, it also matches executions with TemporalNamespaceDivision set, such as
+  // schedules and batch jobs; add `TemporalNamespaceDivision IS NULL` to skip them. That does not
+  // skip temporal-system workflows that leave it unset, such as scanners.
+  // Currently supported only for refresh_tasks_operation.
+  bool all_namespaces = 7;
+
   // The admin batch operation to perform.
   oneof operation {
     BatchOperationRefreshTasks refresh_tasks_operation = 10;

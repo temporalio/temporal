@@ -6205,6 +6205,15 @@ type StartAdminBatchOperationRequest struct {
 	Executions []*v1.WorkflowExecution `protobuf:"bytes,5,rep,name=executions,proto3" json:"executions,omitempty"`
 	// The identity of the worker/client.
 	Identity string `protobuf:"bytes,6,opt,name=identity,proto3" json:"identity,omitempty"`
+	// Apply the operation to executions matching `visibility_query` in all namespaces, including
+	// temporal-system, as one batch workflow. Requires `visibility_query`;
+	// `namespace` and `executions` must be empty.
+	// The query can only use system and predefined search attributes, not custom ones. Unlike a
+	// query in one namespace, it also matches executions with TemporalNamespaceDivision set, such as
+	// schedules and batch jobs; add `TemporalNamespaceDivision IS NULL` to skip them. That does not
+	// skip temporal-system workflows that leave it unset, such as scanners.
+	// Currently supported only for refresh_tasks_operation.
+	AllNamespaces bool `protobuf:"varint,7,opt,name=all_namespaces,json=allNamespaces,proto3" json:"all_namespaces,omitempty"`
 	// The admin batch operation to perform.
 	//
 	// Types that are valid to be assigned to Operation:
@@ -6286,6 +6295,13 @@ func (x *StartAdminBatchOperationRequest) GetIdentity() string {
 		return x.Identity
 	}
 	return ""
+}
+
+func (x *StartAdminBatchOperationRequest) GetAllNamespaces() bool {
+	if x != nil {
+		return x.AllNamespaces
+	}
+	return false
 }
 
 func (x *StartAdminBatchOperationRequest) GetOperation() isStartAdminBatchOperationRequest_Operation {
@@ -7557,7 +7573,7 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\fpartition_id\x18\x04 \x01(\x05R\vpartitionId\"\x90\x01\n" +
 	"\x1cGetTaskQueueUserDataResponse\x12V\n" +
 	"\tuser_data\x18\x01 \x01(\v29.temporal.server.api.persistence.v1.TaskQueueTypeUserDataR\buserData\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion\"\xe8\x03\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\"\x8f\x04\n" +
 	"\x1fStartAdminBatchOperationRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12)\n" +
 	"\x10visibility_query\x18\x02 \x01(\tR\x0fvisibilityQuery\x12\x15\n" +
@@ -7566,7 +7582,8 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\n" +
 	"executions\x18\x05 \x03(\v2).temporal.api.common.v1.WorkflowExecutionR\n" +
 	"executions\x12\x1a\n" +
-	"\bidentity\x18\x06 \x01(\tR\bidentity\x12y\n" +
+	"\bidentity\x18\x06 \x01(\tR\bidentity\x12%\n" +
+	"\x0eall_namespaces\x18\a \x01(\bR\rallNamespaces\x12y\n" +
 	"\x17refresh_tasks_operation\x18\n" +
 	" \x01(\v2?.temporal.server.api.adminservice.v1.BatchOperationRefreshTasksH\x00R\x15refreshTasksOperation\x12^\n" +
 	"\x14delegation_operation\x18\v \x01(\x0e2).temporal.api.enums.v1.BatchOperationTypeH\x00R\x13delegationOperationB\v\n" +
