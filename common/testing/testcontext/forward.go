@@ -11,6 +11,8 @@ import (
 
 type Option = testcontext.Option
 
+type TimeoutError = testcontext.TimeoutError
+
 func GoTestDeadline(tb testing.TB) (time.Time, bool) {
 	tb.Helper()
 	return testcontext.GoTestDeadline(tb)
@@ -25,6 +27,11 @@ func For(tb testing.TB, opts ...Option) context.Context {
 	return testcontext.For(tb, opts...)
 }
 
+func Configure(tb testing.TB, opts ...Option) {
+	tb.Helper()
+	testcontext.Configure(tb, opts...)
+}
+
 func WithTimeout(timeout time.Duration) Option {
 	return testcontext.WithTimeout(timeout)
 }
@@ -34,7 +41,9 @@ func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.
 	testcontext.AttachDecorator(tb, key, decorator)
 }
 
+// Deprecated: see [testcontext.EnsureRemaining].
 func EnsureRemaining(ctx context.Context, tb testing.TB, minRemaining time.Duration) context.Context {
 	tb.Helper()
+	//nolint:staticcheck // Forward the deprecated no-op until callers are gone.
 	return testcontext.EnsureRemaining(ctx, tb, minRemaining)
 }

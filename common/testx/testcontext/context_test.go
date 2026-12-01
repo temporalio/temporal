@@ -24,7 +24,7 @@ func TestWithTimeout(t *testing.T) {
 			ctx := For(t)
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok)
-			require.Equal(t, start.Add(DefaultTimeout()), deadline)
+			require.Equal(t, start.Add(maxTimeout), deadline)
 			require.Equal(t, 90*time.Second, DefaultTimeout())
 		})
 	})
@@ -39,6 +39,143 @@ func TestWithTimeout(t *testing.T) {
 			require.True(t, ok)
 			require.Equal(t, start.Add(time.Second), deadline)
 		})
+	})
+
+	t.Run("custom above the default lifetime", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx := For(t, WithTimeout(5*time.Minute))
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, start.Add(5*time.Minute), deadline)
+		})
+	})
+
+	t.Run("capped by go test timeout", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			tb := newRecordingTB()
+			tb.goTestDeadline = start.Add(time.Minute)
+			tb.run(func() {
+				ctx := For(tb, WithTimeout(5*time.Minute))
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+				require.Equal(t, tb.goTestDeadline, deadline)
+				<-ctx.Done()
+				require.Equal(t, &TimeoutError{Timeout: time.Minute, LimitedBy: limitGoTestTimeout}, context.Cause(ctx))
+			})
+			require.Equal(t, "test exceeded timeout of 1m0s (limited by go test timeout)", tb.error())
+		})
+	})
+
+	t.Run("conflicting timeout fails", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newRecordingTB()
+		tb.run(func() {
+			Configure(tb, WithTimeout(time.Minute))
+			For(tb, WithTimeout(time.Second))
+		})
+		require.Equal(t, "testcontext: test context already exists with timeout 1m0s; cannot change it to 1s", tb.fatal())
+	})
+
+	t.Run("done closes at the reported deadline", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			tb := newRecordingTB()
+			tb.run(func() {
+				ctx := For(tb)
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok)
+
+				<-ctx.Done()
+				require.Equal(t, deadline, time.Now())
+				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				require.Equal(t, &TimeoutError{Timeout: maxTimeout, LimitedBy: limitTestTimeout}, context.Cause(ctx))
+				require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
+			})
+		})
+	})
+
+	t.Run("captured context and children outlive the default timeout", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx := For(t)
+			child, cancel := context.WithTimeout(ctx, time.Hour)
+			defer cancel()
+
+			// A child cannot outlive its parent: its deadline is the test
+			// context's.
+			want, _ := ctx.Deadline()
+			got, ok := child.Deadline()
+			require.True(t, ok)
+			require.Equal(t, want, got)
+
+			select {
+			case <-child.Done():
+				t.Fatalf("child ended before the test context deadline: %v", context.Cause(child))
+			case <-time.After(DefaultTimeout() + 10*time.Second):
+			}
+			require.NoError(t, ctx.Err())
+			require.Same(t, ctx, For(t), "the test context must never be replaced")
+		})
+	})
+
+	t.Run("children see the test context's cause", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			tb := newRecordingTB()
+			tb.run(func() {
+				ctx := For(tb, WithTimeout(time.Second))
+				child, cancel := context.WithTimeout(ctx, time.Hour)
+				defer cancel()
+
+				<-child.Done()
+				require.ErrorIs(t, child.Err(), context.DeadlineExceeded)
+				var timeoutErr *TimeoutError
+				require.ErrorAs(t, context.Cause(child), &timeoutErr)
+				require.Equal(t, &TimeoutError{Timeout: time.Second, LimitedBy: limitExplicitTimeout}, timeoutErr)
+			})
+		})
+	})
+
+	t.Run("shorter child keeps its own deadline", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			ctx := For(t)
+			child, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+
+			<-child.Done()
+			require.NoError(t, ctx.Err())
+			require.Equal(t, context.DeadlineExceeded, context.Cause(child), "the child's own deadline is not a test timeout")
+		})
+	})
+
+	t.Run("concurrent calls share one context", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := For(t)
+		var wg sync.WaitGroup
+		got := make([]context.Context, 8)
+		for i := range got {
+			wg.Go(func() {
+				got[i] = For(t)
+			})
+		}
+		wg.Wait()
+
+		for _, c := range got {
+			require.Same(t, ctx, c)
+		}
 	})
 }
 
@@ -64,13 +201,6 @@ func TestName(t *testing.T) {
 			name:     "derived",
 			context:  func(t *testing.T) context.Context { return context.WithoutCancel(For(t)) },
 			wantName: t.Name() + "/derived",
-		},
-		{
-			name: "extended",
-			context: func(t *testing.T) context.Context {
-				return EnsureRemaining(For(t), t, DefaultTimeout()+time.Second)
-			},
-			wantName: t.Name() + "/extended",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -110,9 +240,9 @@ func TestContextDecorators(t *testing.T) {
 		ctx := For(t)
 		require.Equal(t, "decorated", ctx.Value(key{}))
 
+		// The same key stays a no-op, even after For handed out the context.
 		AttachDecorator(t, key{}, decorator)
-		ctx = For(t)
-		require.Equal(t, "decorated", ctx.Value(key{}))
+		require.Same(t, ctx, For(t))
 		require.Equal(t, int32(1), calls.Load(), "decorator should only be applied once")
 	})
 
@@ -153,19 +283,45 @@ func TestContextDecorators(t *testing.T) {
 		require.Equal(t, "two", ctx.Value(key2{}))
 	})
 
-	t.Run("later call decorates cached context", func(t *testing.T) {
+	t.Run("after Configure", func(t *testing.T) {
+		t.Parallel()
+
+		synctest.Test(t, func(t *testing.T) {
+			type key struct{}
+
+			start := time.Now()
+			Configure(t, WithTimeout(time.Minute))
+			AttachDecorator(t, key{}, func(ctx context.Context) context.Context {
+				return context.WithValue(ctx, key{}, "decorated")
+			})
+			ctx := For(t)
+
+			require.Equal(t, "decorated", ctx.Value(key{}))
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, start.Add(time.Minute), deadline)
+		})
+	})
+
+	t.Run("new key after For fails", func(t *testing.T) {
 		t.Parallel()
 
 		type key struct{}
 
-		ctx := For(t)
-		require.Nil(t, ctx.Value(key{}))
-
-		AttachDecorator(t, key{}, func(ctx context.Context) context.Context {
-			return context.WithValue(ctx, key{}, "decorated")
+		tb := newRecordingTB()
+		var ctx context.Context
+		tb.run(func() {
+			ctx = For(tb)
+			AttachDecorator(tb, key{}, func(ctx context.Context) context.Context {
+				return context.WithValue(ctx, key{}, "decorated")
+			})
 		})
-		ctx = For(t)
-		require.Equal(t, "decorated", ctx.Value(key{}))
+
+		require.Equal(t,
+			"testcontext: decorator testcontext.key attached after For handed out the context; attach it before the first For call",
+			tb.fatal(),
+		)
+		require.Nil(t, ctx.Value(key{}))
 	})
 }
 
@@ -178,6 +334,7 @@ func TestCleanupCancelsContext(t *testing.T) {
 		require.NoError(t, ctx.Err())
 	})
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Equal(t, context.Canceled, context.Cause(ctx), "the test ended before its deadline")
 }
 
 func TestCleanup(t *testing.T) {
@@ -187,21 +344,30 @@ func TestCleanup(t *testing.T) {
 		t.Parallel()
 
 		synctest.Test(t, func(t *testing.T) {
-			timeout := time.Millisecond
-
 			tb := newRecordingTB()
 			tb.run(func() {
 				ctx := For(tb, WithTimeout(time.Millisecond))
 				<-ctx.Done() // let the deadline pass
 			})
 
-			require.Equal(t, fmt.Sprintf("test exceeded timeout of %v", timeout), tb.error())
+			require.Equal(t, "test exceeded timeout of 1ms (limited by explicit test timeout)", tb.error())
 		})
+	})
+
+	t.Run("silent when the test ends in time", func(t *testing.T) {
+		t.Parallel()
+
+		tb := newRecordingTB()
+		tb.run(func() {
+			For(tb)
+		})
+
+		require.Empty(t, tb.error())
 	})
 }
 
 func TestEnvTimeout(t *testing.T) {
-	t.Run("from env", func(t *testing.T) {
+	t.Run("below the default lifetime", func(t *testing.T) {
 		t.Setenv("TEMPORAL_TEST_TIMEOUT", "10s")
 
 		synctest.Test(t, func(t *testing.T) {
@@ -209,7 +375,22 @@ func TestEnvTimeout(t *testing.T) {
 			ctx := For(t)
 			deadline, ok := ctx.Deadline()
 			require.True(t, ok)
-			require.Equal(t, start.Add(10*time.Second), deadline)
+			// TEMPORAL_TEST_TIMEOUT only raises the lifetime; it does not pin
+			// an exact deadline the way WithTimeout does.
+			require.Equal(t, start.Add(maxTimeout), deadline)
+			require.Equal(t, 10*time.Second, DefaultTimeout())
+		})
+	})
+
+	t.Run("above the default lifetime", func(t *testing.T) {
+		t.Setenv("TEMPORAL_TEST_TIMEOUT", "5m")
+
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			ctx := For(t)
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.Equal(t, start.Add(5*time.Minute), deadline)
 		})
 	})
 
@@ -224,265 +405,44 @@ func TestEnvTimeout(t *testing.T) {
 			require.Equal(t, start.Add(time.Second), deadline)
 		})
 	})
-
-	t.Run("remains extendable, unlike an explicit WithTimeout", func(t *testing.T) {
-		t.Setenv("TEMPORAL_TEST_TIMEOUT", "10s")
-
-		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			ctx := For(t)
-			originalDeadline, ok := ctx.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(10*time.Second), originalDeadline)
-
-			// TEMPORAL_TEST_TIMEOUT only raises the baseline; it must not pin
-			// a hard ceiling the way WithTimeout does.
-			refreshed := EnsureRemaining(ctx, t, time.Minute)
-
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(time.Minute), refreshedDeadline)
-		})
-	})
 }
 
 func TestEnsureRemaining(t *testing.T) {
 	t.Parallel()
 
-	t.Run("extends when remaining time is too short", func(t *testing.T) {
+	t.Run("returns ctx unchanged", func(t *testing.T) {
 		t.Parallel()
 
 		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
 			ctx := For(t)
-			originalDeadline, ok := ctx.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(DefaultTimeout()), originalDeadline)
+			deadline, _ := ctx.Deadline()
 
-			refreshed := EnsureRemaining(ctx, t, DefaultTimeout()+10*time.Second)
-
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(DefaultTimeout()+10*time.Second), refreshedDeadline)
-		})
-	})
-
-	t.Run("caps ensured remaining time", func(t *testing.T) {
-		t.Parallel()
-
-		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			ctx := For(t)
-			originalDeadline, ok := ctx.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(DefaultTimeout()), originalDeadline)
-
-			refreshed := EnsureRemaining(ctx, t, 10*time.Minute)
-
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(maxTimeout), refreshedDeadline)
-		})
-	})
-
-	t.Run("does not extend beyond an explicitly requested timeout", func(t *testing.T) {
-		t.Parallel()
-
-		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			ctx := For(t, WithTimeout(100*time.Millisecond))
-
-			refreshed := EnsureRemaining(ctx, t, 10*time.Minute)
-
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(100*time.Millisecond), refreshedDeadline)
-			require.Same(t, ctx, refreshed, "context should not have been replaced")
-		})
-	})
-
-	t.Run("keeps a caller-derived context's own deadline", func(t *testing.T) {
-		t.Parallel()
-
-		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			ctx := For(t)
-
-			// The caller wrapped the test context with its own, tighter
-			// deadline (e.g. context.WithTimeout(env.Context(), ...)).
-			// Swapping it for the extended test context would silently
-			// discard that wrapping, so it must come back unchanged.
-			derived, cancel := context.WithTimeout(ctx, time.Second)
-			defer cancel()
-
-			refreshed := EnsureRemaining(derived, t, DefaultTimeout()+10*time.Second)
-
-			require.Same(t, derived, refreshed, "the caller's own wrapping must not be discarded")
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(time.Second), refreshedDeadline, "the caller's tighter deadline still governs")
-
-			// The underlying test context is still extended for later callers.
-			extendedDeadline, ok := For(t).Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(DefaultTimeout()+10*time.Second), extendedDeadline)
-		})
-	})
-
-	t.Run("replays decorators", func(t *testing.T) {
-		t.Parallel()
-
-		type key struct{}
-
-		AttachDecorator(t, key{}, func(ctx context.Context) context.Context {
-			return context.WithValue(ctx, key{}, "decorated")
-		})
-		ctx := For(t)
-		require.Equal(t, "decorated", ctx.Value(key{}))
-
-		refreshed := EnsureRemaining(ctx, t, DefaultTimeout()+10*time.Second)
-
-		require.NotSame(t, ctx, refreshed, "context should have been replaced")
-		require.Equal(t, "decorated", refreshed.Value(key{}))
-	})
-
-	t.Run("recognizes older context after repeated extensions", func(t *testing.T) {
-		t.Parallel()
-
-		synctest.Test(t, func(t *testing.T) {
-			original := For(t)
-
-			firstRefresh := EnsureRemaining(original, t, DefaultTimeout()+10*time.Second)
-			firstDeadline, ok := firstRefresh.Deadline()
-			require.True(t, ok)
-			require.Equal(t, time.Now().Add(DefaultTimeout()+10*time.Second), firstDeadline)
-
-			// The original context is outdated by now, but still recognized.
-			refreshed := EnsureRemaining(original, t, DefaultTimeout()+20*time.Second)
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, time.Now().Add(DefaultTimeout()+20*time.Second), refreshedDeadline)
+			//nolint:staticcheck // Exercise the deprecated no-op.
+			require.Same(t, ctx, EnsureRemaining(ctx, t, 10*time.Minute))
+			got, _ := For(t).Deadline()
+			require.Equal(t, deadline, got, "the deadline is fixed")
 		})
 	})
 
 	t.Run("leaves a foreign context unchanged", func(t *testing.T) {
 		t.Parallel()
 
-		synctest.Test(t, func(t *testing.T) {
-			tb := newRecordingTB()
-			tb.run(func() {
-				For(tb, WithTimeout(5*time.Millisecond))
-
-				withDeadline, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-				defer cancel()
-
-				// Neither context is derived from a test context - e.g. a
-				// standalone RPC context built from context.Background().
-				// Extending is an optimization, so it isn't in a position to
-				// fail the call; leave the caller's own deadline and
-				// cancellation intact.
-				require.Same(t, withDeadline, EnsureRemaining(withDeadline, tb, 10*time.Millisecond))
-				// context.Background() isn't a pointer, so require.Same can't
-				// compare it; require.Equal is identity-equivalent here since
-				// it's a zero-sized singleton value.
-				require.Equal(t, context.Background(), EnsureRemaining(context.Background(), tb, 10*time.Millisecond))
-			})
-
-			require.Empty(t, tb.fatal())
-		})
-	})
-
-	t.Run("accepts the testing context unchanged", func(t *testing.T) {
-		t.Parallel()
-
-		For(t)
-
-		// t.Context() is the test context's parent, so it carries no owner
-		// marker and has no deadline to extend: it comes back unchanged.
+		//nolint:staticcheck // Exercise the deprecated no-op.
 		require.Same(t, t.Context(), EnsureRemaining(t.Context(), t, DefaultTimeout()))
-	})
-
-	t.Run("extends a context belonging to a different tb", func(t *testing.T) {
-		t.Parallel()
-
-		// Mirrors the dominant pattern in tests/: a suite's context is
-		// handed to a subtest, whose own tb differs from the one the
-		// context was created for. Ownership is resolved from ctx, not
-		// tb, so this must extend the owning (here, parent) state rather
-		// than failing or silently no-op'ing.
-		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			other := For(t)
-
-			tb := newRecordingTB()
-			var refreshed context.Context
-			tb.run(func() {
-				For(tb) // tb has its own, unrelated state too
-
-				refreshed = EnsureRemaining(other, tb, DefaultTimeout()+10*time.Second)
-			})
-
-			require.Empty(t, tb.fatal())
-			refreshedDeadline, ok := refreshed.Deadline()
-			require.True(t, ok)
-			require.Equal(t, start.Add(DefaultTimeout()+10*time.Second), refreshedDeadline)
-
-			// The extension is visible to the owning test too.
-			require.Same(t, refreshed, For(t))
-		})
-	})
-
-	t.Run("fails for non-positive minimum remaining", func(t *testing.T) {
-		t.Parallel()
-
-		tb := newRecordingTB()
-		tb.run(func() {
-			ctx := For(tb, WithTimeout(5*time.Millisecond))
-
-			EnsureRemaining(ctx, tb, 0)
-		})
-
-		require.Equal(t,
-			"testcontext: min remaining must be positive: 0s",
-			tb.fatal(),
-		)
-	})
-
-	t.Run("safe concurrent calls", func(t *testing.T) {
-		t.Parallel()
-
-		synctest.Test(t, func(t *testing.T) {
-			start := time.Now()
-			ctx := For(t)
-
-			var wg sync.WaitGroup
-			refreshed := make([]context.Context, 8)
-			for i := range refreshed {
-				wg.Go(func() {
-					refreshed[i] = EnsureRemaining(ctx, t, DefaultTimeout()+10*time.Second)
-				})
-			}
-			wg.Wait()
-
-			// All callers observe the extended deadline, no matter who extended it.
-			for _, got := range refreshed {
-				deadline, ok := got.Deadline()
-				require.True(t, ok)
-				require.Equal(t, start.Add(DefaultTimeout()+10*time.Second), deadline)
-			}
-		})
 	})
 }
 
 // recordingTB records failures instead of failing a real test.
 //
-// NOTE: it deliberately does not implement Deadline, so it stands in for a
-// testing.TB without a `go test -timeout` deadline.
+// NOTE: unless goTestDeadline is set, its Deadline reports none, so it stands
+// in for a testing.TB without a `go test -timeout` deadline.
 type recordingTB struct {
 	testing.TB
 
 	ctx       context.Context
 	cancelCtx context.CancelFunc
+	// goTestDeadline is returned by Deadline, which only exists when it is set.
+	goTestDeadline time.Time
 
 	mu       sync.Mutex
 	cleanups []func()
@@ -501,6 +461,10 @@ func (r *recordingTB) Helper() {}
 
 func (r *recordingTB) Name() string {
 	return "recordingTB"
+}
+
+func (r *recordingTB) Deadline() (time.Time, bool) {
+	return r.goTestDeadline, !r.goTestDeadline.IsZero()
 }
 
 func (r *recordingTB) Context() context.Context {
