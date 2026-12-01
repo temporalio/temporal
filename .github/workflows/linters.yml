@@ -15,10 +15,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: lint actions
         run: |
@@ -35,10 +34,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: lint protobuf definitions
         run: |
@@ -53,10 +51,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: lint protobuf API definitions
         run: |
@@ -71,10 +68,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: lint system workflows with workflowcheck
         run: make workflowcheck
@@ -88,10 +84,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: lint nil-safety
         run: make lint-nilaway
@@ -105,10 +100,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: apply formatters
         run: |
@@ -132,10 +126,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: check test parallelization
         run: make parallelize-tests
@@ -159,10 +152,9 @@ jobs:
 
       - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
+          version: '2026.12.0'
           install_args: go
           cache_save_post: true
-          minimum_release_age: 14d
-          auto_update: true
 
       - name: lint code
         run: |

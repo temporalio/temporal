@@ -1,6 +1,5 @@
-min_version = "2026.10.9"
-
 [settings]
+lockfile = true # Enable lockfile mainly to cut down on extra calls to GitHub in CI, which sometimes get rate limited and cause failures
 # Go version comes from go.mod; no second pin to keep in sync.
 idiomatic_version_file_enable_tools = ["go"]
 
