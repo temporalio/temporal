@@ -2,9 +2,8 @@ name: Optimize Test Sharding
 
 on:
   schedule:
-    # Mondays at 0700 UTC, covering the week that just ended. Running daily would mostly sample
-    # the same runs again and rewrite the salt based on noise rather than meaningful test changes.
-    - cron: "0 7 * * 1"
+    # Runs at 0700 UTC daily
+    - cron: "0 7 * * *"
   workflow_dispatch: # Allow manual trigger
 
 permissions:
