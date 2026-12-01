@@ -161,6 +161,14 @@ func (w *Workflow) existingCallbacks(ctx chasm.Context, updateID string) chasm.M
 	return nil
 }
 
+// HasUpdateCallbackAttachment reports whether the target Update already has callbacks for requestID.
+func (w *Workflow) HasUpdateCallbackAttachment(ctx chasm.Context, updateID, requestID string) bool {
+	if updateID == "" {
+		return false
+	}
+	return callback.HasCallbacksForRequestInMap(w.existingCallbacks(ctx, updateID), requestID)
+}
+
 // ValidateCallbackAddition checks that addition can be attached to this execution without
 // breaching aggregate callback validation checks, e.g. callback count or total size.
 // Callers must pass a read-only CHASM context.

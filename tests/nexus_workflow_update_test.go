@@ -2525,3 +2525,126 @@ func (s *NexusWorkflowUpdateTestSuite) TestCallbacksAttachedForDuplicateOfReappl
 
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), newRunID, "stop", nil))
 }
+
+func (s *NexusWorkflowUpdateTestSuite) TestResetReappliesOnlyNewUpdateCallbacks(standalone bool) {
+	if standalone {
+		s.T().Skip("test has no Nexus caller")
+	}
+	env := newNexusTestEnv(s.T(), true, enableUpdateCallbacksOpts()...)
+	ctx := s.Context()
+	taskQueue := env.Tv().TaskQueue().Name
+	const updateID = "update-id"
+	const originalRequestID, newRequestID = "original-callback", "new-callback"
+	var wf func(workflow.Context, bool) error
+	wf = func(ctx workflow.Context, continued bool) error {
+		handler := func(ctx workflow.Context) (string, error) {
+			workflow.GetSignalChannel(ctx, "complete-update").Receive(ctx, nil)
+			return "done", nil
+		}
+		if err := workflow.SetUpdateHandler(ctx, "update", handler); err != nil {
+			return err
+		}
+		if !continued {
+			workflow.GetSignalChannel(ctx, "continue").Receive(ctx, nil)
+			return workflow.NewContinueAsNewError(ctx, wf, true)
+		}
+		workflow.GetSignalChannel(ctx, "stop").Receive(ctx, nil)
+		return nil
+	}
+	w := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	w.RegisterWorkflow(wf)
+	s.NoError(w.Start())
+	stopped := false
+	s.T().Cleanup(func() {
+		if !stopped {
+			w.Stop()
+		}
+	})
+	first, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, wf, false)
+	s.NoError(err)
+	workflowID, firstRunID := first.GetID(), first.GetRunID()
+	execution := func(runID string) *commonpb.WorkflowExecution {
+		return &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID}
+	}
+	update := func(runID, requestID string, withCallback bool) {
+		req := &workflowservice.UpdateWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: execution(runID),
+			WaitPolicy:        &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED},
+			Request: &updatepb.Request{
+				RequestId: requestID,
+				Meta:      &updatepb.Meta{UpdateId: updateID},
+				Input:     &updatepb.Input{Name: "update"},
+			},
+		}
+		if withCallback {
+			req.Request.CompletionCallbacks = []*commonpb.Callback{{
+				Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost:9999/callback"}},
+			}}
+		}
+		resp, err := env.FrontendClient().UpdateWorkflowExecution(ctx, req)
+		s.NoError(err)
+		s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, resp.GetStage())
+	}
+	collectOptions := func(hist []*historypb.HistoryEvent) []string {
+		var requestIDs []string
+		for _, event := range hist {
+			for _, entry := range event.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions() {
+				requestIDs = append(requestIDs, entry.GetAttachedRequestId())
+			}
+		}
+		return requestIDs
+	}
+
+	// Complete the Update so reset can keep its callback attachment in the retained history.
+	update(firstRunID, originalRequestID, true)
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, workflowID, firstRunID, "complete-update", nil))
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		s.NotNil(s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED))
+	}, 10*time.Second, 200*time.Millisecond)
+	accepted := s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED)
+	s.NotNil(accepted)
+	var resetPoint int64
+	for _, event := range env.RequireHistory(s, execution(firstRunID)) {
+		if event.GetEventId() > accepted.GetEventId() && event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED {
+			resetPoint = event.GetEventId()
+			break
+		}
+	}
+	s.Positive(resetPoint)
+	s.NoError(env.SdkClient().SignalWorkflow(ctx, workflowID, firstRunID, "continue", nil))
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		s.NotNil(s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW))
+	}, 10*time.Second, 200*time.Millisecond)
+	firstContinued := s.findHistoryEvent(env, workflowID, firstRunID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW)
+	secondRunID := firstContinued.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
+	s.NotEmpty(secondRunID)
+	// Accept the Update in the second run, then record both attachments as OptionsUpdated events.
+	update(secondRunID, "accept-without-callback", false)
+	update(secondRunID, originalRequestID, true)
+	update(secondRunID, newRequestID, true)
+	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
+		s.Equal([]string{originalRequestID, newRequestID}, collectOptions(env.RequireHistory(s, execution(secondRunID))))
+	}, 10*time.Second, 200*time.Millisecond)
+
+	// Stop the worker so no new workflow tasks run while we inspect the reset history.
+	w.Stop()
+	stopped = true
+	reset, err := env.FrontendClient().ResetWorkflowExecution(ctx, &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         execution(firstRunID),
+		Reason:                    "reset across continue-as-new",
+		RequestId:                 env.Tv().RequestID(),
+		WorkflowTaskFinishEventId: resetPoint,
+		// Exclude later Update requests while still reapplying callback attachment options.
+		ResetReapplyExcludeTypes: []enumspb.ResetReapplyExcludeType{enumspb.RESET_REAPPLY_EXCLUDE_TYPE_UPDATE},
+	})
+	s.NoError(err)
+	s.NotEmpty(reset.GetRunId())
+	hist := env.RequireHistory(s, execution(reset.GetRunId()))
+	acceptedRequest := s.RequireHistoryEvent(hist, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED).
+		GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest()
+	s.Equal(originalRequestID, acceptedRequest.GetRequestId())
+	s.Len(acceptedRequest.GetCompletionCallbacks(), 1)
+	s.Equal([]string{newRequestID}, collectOptions(hist))
+}
