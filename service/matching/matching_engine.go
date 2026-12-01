@@ -45,7 +45,6 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/contextutil"
-	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -145,12 +144,11 @@ type (
 	}
 
 	userDataReplicationApplyObservation struct {
-		info              *matchingservice.TaskQueueUserDataReplicationInfo
-		details           map[string]any
-		stage             string
-		successNamespaces []string
-		cachedUserData    *persistencespb.TaskQueueUserData
-		mergedUserData    *persistencespb.TaskQueueUserData
+		info           *matchingservice.TaskQueueUserDataReplicationInfo
+		details        map[string]any
+		stage          string
+		cachedUserData *persistencespb.TaskQueueUserData
+		mergedUserData *persistencespb.TaskQueueUserData
 	}
 
 	// routeCheck is a time at which ownership of a loaded partition, or of the Nexus endpoints
@@ -2956,18 +2954,15 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 	return &matchingservice.ApplyTaskQueueUserDataReplicationEventResponse{}, err
 }
 
-func (e *matchingEngineImpl) userDataReplicationEventsConfig() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-	if e.eventLogger == nil || e.config.TaskQueueUserDataReplicationEvents == nil {
-		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{}
-	}
-	return e.config.TaskQueueUserDataReplicationEvents()
+func (e *matchingEngineImpl) userDataReplicationEventsEnabled() bool {
+	return e.eventLogger != nil && e.config.TaskQueueUserDataReplicationEvents != nil &&
+		e.config.TaskQueueUserDataReplicationEvents()
 }
 
 func (e *matchingEngineImpl) newUserDataReplicationApplyObservation(
 	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
 ) *userDataReplicationApplyObservation {
-	config := e.userDataReplicationEventsConfig()
-	if !config.Enabled {
+	if !e.userDataReplicationEventsEnabled() {
 		return nil
 	}
 	info := common.CloneProto(req.GetReplicationInfo())
@@ -2979,10 +2974,9 @@ func (e *matchingEngineImpl) newUserDataReplicationApplyObservation(
 	info.CallId = uuid.NewString()
 	info.RootHost = e.hostInfoProvider.HostInfo().Identity()
 	return &userDataReplicationApplyObservation{
-		info:              info,
-		stage:             "namespace_lookup",
-		details:           make(map[string]any),
-		successNamespaces: config.SuccessNamespaces,
+		info:    info,
+		stage:   "namespace_lookup",
+		details: make(map[string]any),
 	}
 }
 
@@ -2991,9 +2985,6 @@ func (e *matchingEngineImpl) emitUserDataReplicationRootApply(
 	observation *userDataReplicationApplyObservation,
 	err error,
 ) {
-	if err == nil && !slices.Contains(observation.successNamespaces, observation.info.GetNamespace()) {
-		return
-	}
 	if observation.mergedUserData != nil {
 		if summary := summarizeDeploymentMerge(req.GetUserData(), observation.cachedUserData, observation.mergedUserData); summary != nil {
 			observation.details["deployment_merge"] = summary
@@ -3203,7 +3194,7 @@ func (e *matchingEngineImpl) UpdateTaskQueueUserData(ctx context.Context, reques
 			Conflicting:     &conflicting,
 		},
 	}
-	if info := request.GetReplicationInfo(); info.GetCallId() != "" && e.userDataReplicationEventsConfig().Enabled {
+	if info := request.GetReplicationInfo(); info.GetCallId() != "" && e.userDataReplicationEventsEnabled() {
 		conflictVersion := int64(-1)
 		update.replicationInfo = info
 		update.update.ConflictVersion = &conflictVersion
@@ -3627,8 +3618,7 @@ func (e *matchingEngineImpl) emitUserDataReplicationTargetWrite(
 	submitted bool,
 	batchErr error,
 ) {
-	config := e.userDataReplicationEventsConfig()
-	if !config.Enabled {
+	if !e.userDataReplicationEventsEnabled() {
 		return
 	}
 	update := &input.update
@@ -3638,9 +3628,6 @@ func (e *matchingEngineImpl) emitUserDataReplicationTargetWrite(
 	case !submitted:
 		details["outcome"] = "overwritten_in_batch"
 	case *update.Applied:
-		if !slices.Contains(config.SuccessNamespaces, input.replicationInfo.GetNamespace()) {
-			return
-		}
 		details["outcome"] = "committed"
 		details["committed_storage_version"] = expectedVersion + 1
 	case *update.Conflicting:

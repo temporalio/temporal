@@ -129,11 +129,7 @@ func TestTaskQueueUserDataReplicationWriteAfterCallerCancellation(t *testing.T) 
 	engine := &matchingEngineImpl{
 		taskManager: store,
 		eventLogger: logger,
-		config: &Config{TaskQueueUserDataReplicationEvents: func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-			return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{
-				Enabled: true, SuccessNamespaces: []string{"payments"},
-			}
-		}},
+		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
 	}
 	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
 		engine.applyUserDataUpdateBatch,
@@ -200,13 +196,11 @@ func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
 	t.Parallel()
 
 	store := persistence.NewMockTaskManager(gomock.NewController(t))
-	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 3)}
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 4)}
 	engine := &matchingEngineImpl{
 		taskManager: store,
 		eventLogger: logger,
-		config: &Config{TaskQueueUserDataReplicationEvents: func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-			return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true}
-		}},
+		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
 	}
 	input := func(queue, callID string) *userDataUpdate {
 		var applied, conflicting bool
@@ -223,15 +217,17 @@ func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
 	overwritten := input("queue", "overwritten")
 	conflicting := input("queue", "conflict")
 	unknown := input("other-queue", "unknown")
+	committed := input("committed-queue", "committed")
 	batchErr := &persistence.ConditionFailedError{Msg: "version 392 != 393"}
 	store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
 		DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
 			*request.Updates["queue"].Conflicting = true
 			*request.Updates["queue"].ConflictVersion = 393
+			*request.Updates["committed-queue"].Applied = true
 			return batchErr
 		})
 
-	require.ErrorIs(t, engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown}), batchErr)
+	require.ErrorIs(t, engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed}), batchErr)
 	details := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
 	require.Equal(t, "overwritten_in_batch", details["outcome"])
 	require.Equal(t, "overwritten", details["call_id"])
@@ -243,6 +239,10 @@ func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
 	require.Equal(t, "unknown", details["outcome"])
 	require.Equal(t, "unknown", details["call_id"])
 	require.NotContains(t, details, "observed_storage_version")
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "committed", details["outcome"])
+	require.Equal(t, "committed", details["call_id"])
+	require.Equal(t, json.Number("393"), details["committed_storage_version"])
 }
 
 func TestTaskQueueUserDataReplicationRootCallCorrelation(t *testing.T) {
@@ -259,9 +259,7 @@ func TestTaskQueueUserDataReplicationRootCallCorrelation(t *testing.T) {
 		eventLogger:       logger,
 		hostInfoProvider:  host,
 		namespaceRegistry: registry,
-		config: &Config{TaskQueueUserDataReplicationEvents: func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-			return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true}
-		}},
+		config:            &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
 	}
 	request := &matchingservice.ApplyTaskQueueUserDataReplicationEventRequest{
 		NamespaceId: "namespace-id",
@@ -3101,9 +3099,7 @@ func (s *matchingEngineSuite) seedTaskQueueUserData(taskQueue string, data *pers
 func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventEmitsDeploymentMerge() {
 	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 1)}
 	s.matchingEngine.eventLogger = logger
-	s.matchingEngine.config.TaskQueueUserDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true, SuccessNamespaces: []string{s.ns.Name().String()}}
-	}
+	s.matchingEngine.config.TaskQueueUserDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	taskQueue := testvars.New(s.T()).TaskQueue().GetName()
 	s.seedTaskQueueUserData(taskQueue, deploymentMergeTestSnapshot(10, &persistencespb.WorkerDeploymentData{
 		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"cached-only": {RevisionNumber: 1}},

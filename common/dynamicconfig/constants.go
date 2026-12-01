@@ -14,11 +14,6 @@ import (
 	"go.temporal.io/server/service/matching/counter"
 )
 
-type TaskQueueUserDataReplicationEventsConfig struct {
-	Enabled           bool
-	SuccessNamespaces []string
-}
-
 const (
 	NamespaceReplicationTransportModeLegacy = "legacy"
 	NamespaceReplicationTransportModeShadow = "shadow"
@@ -293,10 +288,10 @@ response to a StartWorkflowExecution request and skipping the trip through match
 		false,
 		`EmitNamespaceLifecycleEvents controls whether services emit NamespaceLifecycle and NamespaceReplicationLifecycle wide events. Cluster-level; default off.`,
 	)
-	TaskQueueUserDataReplicationEvents = NewGlobalTypedSetting(
+	TaskQueueUserDataReplicationEvents = NewGlobalBoolSetting(
 		"system.taskQueueUserDataReplicationEvents",
-		TaskQueueUserDataReplicationEventsConfig{},
-		`Controls emission of task queue user data replication wide events. Enabled emits failures. SuccessNamespaces also enables successful applies, commits, and skips for those namespace names.`,
+		false,
+		`Controls emission of task queue user data replication wide events. When enabled, every worker apply, root apply, owner write, and DLQ write is emitted, except tasks dropped because their namespace is not registered on this cluster.`,
 	)
 	PersistenceHealthSignalMetricsEnabled = NewGlobalBoolSetting(
 		"system.persistenceHealthSignalMetricsEnabled",

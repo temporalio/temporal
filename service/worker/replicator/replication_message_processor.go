@@ -3,7 +3,6 @@ package replicator
 import (
 	"context"
 	"fmt"
-	"slices"
 	"sync/atomic"
 	"time"
 
@@ -37,6 +36,9 @@ const (
 	taskProcessorErrorRetryBackoffCoefficient = 1
 	taskProcessorErrorRetryMaxAttampts        = 5
 
+	taskQueueUserDataSkipLocalNamespace    = "local_namespace"
+	taskQueueUserDataSkipNamespaceNotFound = "namespace_not_found"
+
 	// Namespace replication tasks (failover, register, update) are gated on the
 	// cluster-global namespace metadata CAS, which can churn under contention.
 	// Allow more attempts than other task types so a brief CAS burst or storage
@@ -50,7 +52,7 @@ func newReplicationMessageProcessor(
 	logger log.Logger,
 	eventLogger otellog.Logger,
 	emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn,
-	userDataReplicationEvents dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig],
+	userDataReplicationEvents dynamicconfig.BoolPropertyFn,
 	eventDataProvider wideevents.NamespaceReplicationTaskEventDataProvider,
 	remotePeer adminservice.AdminServiceClient,
 	metricsHandler metrics.Handler,
@@ -118,7 +120,7 @@ type (
 		logger                       log.Logger
 		eventLogger                  otellog.Logger
 		emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn
-		userDataReplicationEvents    dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig]
+		userDataReplicationEvents    dynamicconfig.BoolPropertyFn
 		eventDataProvider            wideevents.NamespaceReplicationTaskEventDataProvider
 		remotePeer                   adminservice.AdminServiceClient
 		namespaceTaskExecutor        nsreplication.TaskExecutor
@@ -139,7 +141,6 @@ type (
 	taskQueueUserDataDelivery struct {
 		info           *matchingservice.TaskQueueUserDataReplicationInfo
 		attrs          *replicationspb.TaskQueueUserDataAttributes
-		config         dynamicconfig.TaskQueueUserDataReplicationEventsConfig
 		fetchedAt      time.Time
 		startedAt      time.Time
 		visibilityTime time.Time
@@ -308,11 +309,7 @@ func (p *replicationMessageProcessor) newTaskQueueUserDataDelivery(
 	fetchedAt time.Time,
 ) *taskQueueUserDataDelivery {
 	if task.GetTaskType() != enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA ||
-		p.eventLogger == nil || p.userDataReplicationEvents == nil {
-		return nil
-	}
-	config := p.userDataReplicationEvents()
-	if !config.Enabled {
+		p.eventLogger == nil || p.userDataReplicationEvents == nil || !p.userDataReplicationEvents() {
 		return nil
 	}
 	delivery := &taskQueueUserDataDelivery{
@@ -323,7 +320,6 @@ func (p *replicationMessageProcessor) newTaskQueueUserDataDelivery(
 			DeliveryId:    uuid.NewString(),
 		},
 		attrs:     task.GetTaskQueueUserDataAttributes(),
-		config:    config,
 		fetchedAt: fetchedAt,
 		startedAt: time.Now().UTC(),
 	}
@@ -337,17 +333,18 @@ func (p *replicationMessageProcessor) emitTaskQueueUserDataApplyResult(
 	delivery *taskQueueUserDataDelivery,
 	err error,
 ) {
-	outcome := "acknowledged"
-	if err != nil {
+	var outcome string
+	switch {
+	case err != nil:
 		outcome = "failed"
-	} else {
-		namespaceName := delivery.info.GetNamespace()
-		if namespaceName == "" || !slices.Contains(delivery.config.SuccessNamespaces, namespaceName) {
-			return
-		}
-		if delivery.skipReason != "" {
-			outcome = "skipped"
-		}
+	case delivery.skipReason == taskQueueUserDataSkipNamespaceNotFound:
+		// Every cluster connected to the source receives the task, and clusters without the namespace drop it.
+		// The not_admitted outcome metric counts these.
+		return
+	case delivery.skipReason != "":
+		outcome = "skipped"
+	default:
+		outcome = "acknowledged"
 	}
 
 	details := map[string]any{
@@ -565,7 +562,7 @@ func (p *replicationMessageProcessor) handleTaskQueueUserDataReplicationTask(
 		}
 		if !namespaceEntry.IsGlobalNamespace() {
 			if observed {
-				delivery.skipReason = "local_namespace"
+				delivery.skipReason = taskQueueUserDataSkipLocalNamespace
 			}
 			p.logger.Warn(
 				"Task queue user data replication task skipped because namespace is local",
@@ -583,8 +580,7 @@ func (p *replicationMessageProcessor) handleTaskQueueUserDataReplicationTask(
 		}
 	case *serviceerror.NamespaceNotFound:
 		if observed {
-			// Clear any name from an earlier attempt so the allowlist suppresses this skip.
-			delivery.info.Namespace = ""
+			delivery.skipReason = taskQueueUserDataSkipNamespaceNotFound
 		}
 		// The namespace in the request isn't registered on this cluster, drop the replication task.
 		// This is okay and enables using the cluster-global replication queue to replicate different namespaces to

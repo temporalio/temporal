@@ -99,7 +99,7 @@ type (
 		BatcherConcurrency                   dynamicconfig.IntPropertyFnWithNamespaceFilter
 		EnableParentClosePolicyWorker        dynamicconfig.BoolPropertyFn
 		EmitNamespaceLifecycleEvents         dynamicconfig.BoolPropertyFn
-		TaskQueueUserDataReplicationEvents   dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig]
+		TaskQueueUserDataReplicationEvents   dynamicconfig.BoolPropertyFn
 		PerNamespaceWorkerCount              dynamicconfig.TypedSubscribableWithNamespaceFilter[int]
 		PerNamespaceWorkerOptions            dynamicconfig.TypedSubscribableWithNamespaceFilter[sdkworker.Options]
 		PerNamespaceWorkerStartRate          dynamicconfig.FloatPropertyFn

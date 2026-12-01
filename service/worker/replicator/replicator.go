@@ -40,7 +40,7 @@ type (
 		logger                           log.Logger
 		eventLogger                      otellog.Logger
 		emitNamespaceLifecycleEvents     dynamicconfig.BoolPropertyFn
-		userDataReplicationEvents        dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig]
+		userDataReplicationEvents        dynamicconfig.BoolPropertyFn
 		eventDataProvider                wideevents.NamespaceReplicationTaskEventDataProvider
 		metricsHandler                   metrics.Handler
 		hostInfo                         membership.HostInfo
@@ -66,7 +66,7 @@ func NewReplicator(
 	logger log.Logger,
 	eventLogger otellog.Logger,
 	emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn,
-	userDataReplicationEvents dynamicconfig.TypedPropertyFn[dynamicconfig.TaskQueueUserDataReplicationEventsConfig],
+	userDataReplicationEvents dynamicconfig.BoolPropertyFn,
 	eventDataProvider wideevents.NamespaceReplicationTaskEventDataProvider,
 	metricsHandler metrics.Handler,
 	hostInfo membership.HostInfo,

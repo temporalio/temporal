@@ -260,7 +260,8 @@ func TestHandleTaskQueueUserDataDLQEmitsTerminalOutcome(t *testing.T) {
 }
 
 func TestHandleTaskQueueUserDataAppliedOutcome(t *testing.T) {
-	p, task, _, _, _ := newReplicationEventTestProcessor(t, false, 2)
+	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 2)
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
@@ -296,15 +297,18 @@ func TestHandleTaskQueueUserDataAppliedOutcome(t *testing.T) {
 	require.Len(t, outcomes, 1)
 	require.Equal(t, taskQueueUserDataMetricsOutcomeApplied, outcomes[0].Tags[metrics.OutcomeTag("").Key])
 	require.Len(t, capture.Snapshot()[metrics.TaskQueueUserDataReplicationApplyEndToEndLatency.Name()], 1)
+	require.Equal(t, []string{wideevents.TaskQueueUserDataApplyResult}, replicationEventPhases(eventLogger.records))
+	apply := replicationEventDetails(t, eventLogger.records[0])
+	require.Equal(t, "acknowledged", apply["outcome"])
+	require.InDelta(t, 2, apply["attempt_count"], 0)
+	require.Equal(t, "Unavailable", apply["first_error_code"])
 }
 
 func TestTaskQueueUserDataWideEventsForMatchingRetryAndDLQ(t *testing.T) {
 	t.Parallel()
 
 	p, task, _, queue, eventLogger := newReplicationEventTestProcessor(t, false, 2)
-	p.userDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true}
-	}
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
@@ -372,9 +376,7 @@ func TestTaskQueueUserDataWideEventsForMatchingRetryAndDLQ(t *testing.T) {
 
 func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
 	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 1)
-	p.userDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true, SuccessNamespaces: []string{"payments"}}
-	}
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	metricsHandler := metricstest.NewCaptureHandler()
@@ -402,9 +404,7 @@ func TestHandleTaskQueueUserDataNotAdmittedOutcome(t *testing.T) {
 
 func TestHandleTaskQueueUserDataLocalNamespaceNotAdmitted(t *testing.T) {
 	p, task, _, _, eventLogger := newReplicationEventTestProcessor(t, false, 1)
-	p.userDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
-		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true, SuccessNamespaces: []string{"payments"}}
-	}
+	p.userDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
 	controller := gomock.NewController(t)
 	registry := namespace.NewMockRegistry(controller)
 	metricsHandler := metricstest.NewCaptureHandler()
