@@ -201,11 +201,16 @@ func (h *httpHandler) startOperation(service, operation string, writer http.Resp
 		h.WriteFailure(writer, request, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid %q header", headerLink))
 		return
 	}
+	header, err := httpHeaderToNexusHeader(request.Header, "content-", "nexus-callback-")
+	if err != nil {
+		h.WriteFailure(writer, request, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "%v", err))
+		return
+	}
 	options := nexus.StartOperationOptions{
 		RequestID:      request.Header.Get(headerRequestID),
 		CallbackURL:    request.URL.Query().Get(queryCallbackURL),
 		CallbackHeader: prefixStrippedHTTPHeaderToNexusHeader(request.Header, "nexus-callback-"),
-		Header:         httpHeaderToNexusHeader(request.Header, "content-", "nexus-callback-"),
+		Header:         header,
 		Links:          links,
 	}
 	value := nexus.NewLazyValue(
@@ -243,7 +248,12 @@ func (h *httpHandler) startOperation(service, operation string, writer http.Resp
 }
 
 func (h *httpHandler) cancelOperation(service, operation, token string, writer http.ResponseWriter, request *http.Request) {
-	options := nexus.CancelOperationOptions{Header: httpHeaderToNexusHeader(request.Header)}
+	header, err := httpHeaderToNexusHeader(request.Header)
+	if err != nil {
+		h.WriteFailure(writer, request, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "%v", err))
+		return
+	}
+	options := nexus.CancelOperationOptions{Header: header}
 
 	ctx, cancel, ok := h.contextWithTimeoutFromHTTPRequest(writer, request)
 	if !ok {
