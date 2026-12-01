@@ -164,13 +164,25 @@ func NewStandaloneActivity(
 	ctx chasm.MutableContext,
 	request *workflowservice.StartActivityExecutionRequest,
 ) (*Activity, error) {
-	visibility, err := chasm.NewVisibilityWithData(
-		ctx,
-		request.GetSearchAttributes().GetIndexedFields(),
-		nil,
-	)
-	if err != nil {
-		return nil, err
+	return newStandaloneActivity(ctx, request, false)
+}
+
+func newStandaloneActivity(
+	ctx chasm.MutableContext,
+	request *workflowservice.StartActivityExecutionRequest,
+	disableVisibility bool,
+) (*Activity, error) {
+	var visibilityField chasm.Field[*chasm.Visibility]
+	if !disableVisibility {
+		visibility, err := chasm.NewVisibilityWithData(
+			ctx,
+			request.GetSearchAttributes().GetIndexedFields(),
+			nil,
+		)
+		if err != nil {
+			return nil, err
+		}
+		visibilityField = chasm.NewComponentField(ctx, visibility)
 	}
 
 	activity := &Activity{
@@ -208,7 +220,7 @@ func NewStandaloneActivity(
 			UserMetadata: request.GetUserMetadata(), //nolint:staticcheck // intentional dual-write for rollback safety
 		}),
 		Outcome:    chasm.NewDataField(ctx, &activitypb.ActivityOutcome{}),
-		Visibility: chasm.NewComponentField(ctx, visibility),
+		Visibility: visibilityField,
 	}
 
 	if md := request.GetUserMetadata(); md != nil {

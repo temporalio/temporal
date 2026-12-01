@@ -96,10 +96,17 @@ func (h *handler) StartActivityExecution(ctx context.Context, req *activitypb.St
 		NamespaceID: req.GetNamespaceId(),
 		BusinessID:  frontendReq.GetActivityId(),
 	}
+	disableVisibility := h.config.DisableVisibility(frontendReq.GetNamespace())
+
 	// startFn can run on an execution that is then discarded (a start that conflicts with an existing
 	// activity), so eagerTaskData is only used when the result says the activity was created.
 	startFn := func(mutableContext chasm.MutableContext, request *workflowservice.StartActivityExecutionRequest) (*Activity, error) {
-		newActivity, newEagerTaskData, err := h.newActivityForStartExecution(mutableContext, request, req.GetNamespaceId())
+		newActivity, newEagerTaskData, err := h.newActivityForStartExecution(
+			mutableContext,
+			request,
+			req.GetNamespaceId(),
+			disableVisibility,
+		)
 		if err != nil {
 			return nil, err
 		}
@@ -109,6 +116,9 @@ func (h *handler) StartActivityExecution(ctx context.Context, req *activitypb.St
 	startOpts := []chasm.TransitionOption{
 		chasm.WithRequestID(frontendReq.GetRequestId()),
 		chasm.WithBusinessIDPolicy(reusePolicy, conflictPolicy),
+	}
+	if disableVisibility {
+		startOpts = append(startOpts, chasm.WithNoInitialVisibilityTasks())
 	}
 
 	cbs := frontendReq.GetCompletionCallbacks()
@@ -232,8 +242,9 @@ func (h *handler) newActivityForStartExecution(
 	mutableContext chasm.MutableContext,
 	request *workflowservice.StartActivityExecutionRequest,
 	namespaceID string,
+	disableVisibility bool,
 ) (*Activity, *eagerActivityTaskData, error) {
-	newActivity, err := NewStandaloneActivity(mutableContext, request)
+	newActivity, err := newStandaloneActivity(mutableContext, request, disableVisibility)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -181,69 +181,83 @@ func (s *deleteManagerWorkflowSuite) TestDeleteDeletedWorkflowExecution_Error() 
 	s.Error(err)
 }
 
-func (s *deleteManagerWorkflowSuite) TestDeleteWorkflowExecutionByRetention_SkipsReplication() {
-	we := commonpb.WorkflowExecution{
-		WorkflowId: tests.WorkflowID,
-		RunId:      tests.RunID,
+func (s *deleteManagerWorkflowSuite) TestDeleteWorkflowExecutionByRetention() {
+	testCases := []struct {
+		name                  string
+		visibilityNeverQueued bool
+		visibilityTaskID      int64
+		wantSkipped           tasks.DeleteWorkflowExecutionStage
+	}{
+		{
+			name:                  "NeverQueued",
+			visibilityNeverQueued: true,
+			wantSkipped:           tasks.DeleteWorkflowExecutionStageReplication | tasks.DeleteWorkflowExecutionStageVisibility,
+		},
+		{
+			name:        "Unknown",
+			wantSkipped: tasks.DeleteWorkflowExecutionStageReplication,
+		},
+		{
+			name:                  "TaskIDPresent",
+			visibilityNeverQueued: true,
+			visibilityTaskID:      39,
+			wantSkipped:           tasks.DeleteWorkflowExecutionStageReplication,
+		},
 	}
 
-	mockWeCtx := historyi.NewMockWorkflowContext(s.controller)
-	mockMutableState := historyi.NewMockMutableState(s.controller)
-	mockMutableState.EXPECT().GetCurrentBranchToken().Return([]byte{22, 8, 78}, nil)
-	closeExecutionVisibilityTaskID := int64(39)
-	mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
-		CloseVisibilityTaskId: closeExecutionVisibilityTaskID,
-	})
-	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{})
-	mockMutableState.EXPECT().GetWorkflowCloseTime(gomock.Any()).Return(time.Unix(0, 0).UTC(), nil)
-	mockMutableState.EXPECT().ChasmTree().Return(workflow.NoopChasmTree).AnyTimes()
-	stage := tasks.DeleteWorkflowExecutionStageNone
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			we := &commonpb.WorkflowExecution{
+				WorkflowId: tests.WorkflowID,
+				RunId:      tests.RunID,
+			}
+			mockWeCtx := historyi.NewMockWorkflowContext(s.controller)
+			mockMutableState := historyi.NewMockMutableState(s.controller)
+			mockMutableState.EXPECT().GetCurrentBranchToken().Return(nil, nil)
+			mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+				CloseVisibilityTaskId: tc.visibilityTaskID,
+				VisibilityNeverQueued: tc.visibilityNeverQueued,
+			})
+			mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{})
+			mockMutableState.EXPECT().GetWorkflowCloseTime(gomock.Any()).Return(time.Unix(0, 0).UTC(), nil)
+			mockMutableState.EXPECT().ChasmTree().Return(workflow.NoopChasmTree)
+			stage := tasks.DeleteWorkflowExecutionStageNone
+			skippedBeforeDelete := tasks.DeleteWorkflowExecutionStageNone
 
-	s.mockShardContext.EXPECT().DeleteWorkflowExecution(
-		gomock.Any(),
-		definition.WorkflowKey{
-			NamespaceID: tests.NamespaceID.String(),
-			WorkflowID:  tests.WorkflowID,
-			RunID:       tests.RunID,
-		},
-		workflow.NoopChasmTree.ArchetypeID(),
-		common.EmptyVersion,
-		[]byte{22, 8, 78},
-		closeExecutionVisibilityTaskID,
-		time.Unix(0, 0).UTC(),
-		time.Unix(0, 0).UTC(),
-		time.Unix(0, 0).UTC(),
-		gomock.Any(),
-		true,
-	).DoAndReturn(func(
-		_ context.Context,
-		_ definition.WorkflowKey,
-		_ chasm.ArchetypeID,
-		_ int64,
-		_ []byte,
-		_ int64,
-		_ time.Time,
-		_ time.Time,
-		_ time.Time,
-		stagePtr *tasks.DeleteWorkflowExecutionStage,
-		_ bool,
-	) error {
-		// Verify that replication stage is already marked as processed before DeleteWorkflowExecution is called.
-		s.True(stagePtr.IsProcessed(tasks.DeleteWorkflowExecutionStageReplication),
-			"Replication stage should be pre-marked as processed for retention-based deletion")
-		return nil
-	})
-	mockWeCtx.EXPECT().Clear()
+			s.mockShardContext.EXPECT().DeleteWorkflowExecution(
+				gomock.Any(),
+				definition.WorkflowKey{
+					NamespaceID: tests.NamespaceID.String(),
+					WorkflowID:  tests.WorkflowID,
+					RunID:       tests.RunID,
+				},
+				workflow.NoopChasmTree.ArchetypeID(),
+				common.EmptyVersion,
+				gomock.Nil(),
+				tc.visibilityTaskID,
+				time.Unix(0, 0).UTC(),
+				time.Unix(0, 0).UTC(),
+				time.Unix(0, 0).UTC(),
+				gomock.Cond(func(stage *tasks.DeleteWorkflowExecutionStage) bool {
+					skippedBeforeDelete = *stage
+					return true
+				}),
+				true,
+			).Return(nil)
+			mockWeCtx.EXPECT().Clear()
 
-	err := s.deleteManager.DeleteWorkflowExecutionByRetention(
-		context.Background(),
-		tests.NamespaceID,
-		&we,
-		mockWeCtx,
-		mockMutableState,
-		&stage,
-	)
-	s.NoError(err)
+			err := s.deleteManager.DeleteWorkflowExecutionByRetention(
+				s.T().Context(),
+				tests.NamespaceID,
+				we,
+				mockWeCtx,
+				mockMutableState,
+				&stage,
+			)
+			s.Require().NoError(err)
+			s.Require().Equal(tc.wantSkipped, skippedBeforeDelete)
+		})
+	}
 }
 
 func (s *deleteManagerWorkflowSuite) TestDeleteWorkflowExecutionByRetention_TimeSkipped_PassesCreateTime() {

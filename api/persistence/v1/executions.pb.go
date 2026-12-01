@@ -380,9 +380,12 @@ type WorkflowExecutionInfo struct {
 	// replicated, and applying a replicated snapshot or mutation keeps the local value.
 	PersistenceMetadata []byte `protobuf:"bytes,118,opt,name=persistence_metadata,json=persistenceMetadata,proto3" json:"persistence_metadata,omitempty"`
 	// The workflow's session binding. Unset when the workflow is not bound to a worker.
-	SessionState  *SessionState `protobuf:"bytes,120,opt,name=session_state,json=sessionState,proto3" json:"session_state,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SessionState *SessionState `protobuf:"bytes,120,opt,name=session_state,json=sessionState,proto3" json:"session_state,omitempty"`
+	// True when this execution is known to have never queued a visibility write.
+	// False also covers older executions whose visibility task history is unknown.
+	VisibilityNeverQueued bool `protobuf:"varint,121,opt,name=visibility_never_queued,json=visibilityNeverQueued,proto3" json:"visibility_never_queued,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *WorkflowExecutionInfo) Reset() {
@@ -1187,6 +1190,13 @@ func (x *WorkflowExecutionInfo) GetSessionState() *SessionState {
 		return x.SessionState
 	}
 	return nil
+}
+
+func (x *WorkflowExecutionInfo) GetVisibilityNeverQueued() bool {
+	if x != nil {
+		return x.VisibilityNeverQueued
+	}
+	return false
 }
 
 type isWorkflowExecutionInfo_LastWorkflowTaskFailure interface {
@@ -5306,7 +5316,7 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12D\n" +
 	"\x05value\x18\x02 \x01(\v2..temporal.server.api.persistence.v1.QueueStateR\x05value:\x028\x01J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
-	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11\"\x8fF\n" +
+	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11\"\xc7F\n" +
 	"\x15WorkflowExecutionInfo\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -5423,7 +5433,8 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"\x1amutable_state_rebuild_time\x18t \x01(\v2\x1a.google.protobuf.TimestampR\x17mutableStateRebuildTime\x12\x8a\x01\n" +
 	"&propagated_nexus_serialization_context\x18u \x01(\v25.temporal.api.nexus.v1.PropagatedSerializationContextR#propagatedNexusSerializationContext\x121\n" +
 	"\x14persistence_metadata\x18v \x01(\fR\x13persistenceMetadata\x12U\n" +
-	"\rsession_state\x18x \x01(\v20.temporal.server.api.persistence.v1.SessionStateR\fsessionState\x1ad\n" +
+	"\rsession_state\x18x \x01(\v20.temporal.server.api.persistence.v1.SessionStateR\fsessionState\x126\n" +
+	"\x17visibility_never_queued\x18y \x01(\bR\x15visibilityNeverQueued\x1ad\n" +
 	"\x15SearchAttributesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x125\n" +
 	"\x05value\x18\x02 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\x05value:\x028\x01\x1aX\n" +

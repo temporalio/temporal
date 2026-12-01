@@ -644,6 +644,8 @@ func NewSanitizedMutableState(
 	// we have to keep the sanitization logic here as well for backward compatibility in case
 	// source cluster is running an old version and doesn't do the sanitization.
 	SanitizeMutableState(mutableStateRecord)
+	// The incoming record cannot establish this cluster's visibility task history.
+	mutableStateRecord.GetExecutionInfo().VisibilityNeverQueued = false
 	if err := common.DiscardUnknownProto(mutableStateRecord); err != nil {
 		return nil, err
 	}
@@ -7792,6 +7794,9 @@ func (ms *MutableStateImpl) AddTasks(
 			}
 		}
 
+		if category == tasks.CategoryVisibility && ms.executionInfo.GetVisibilityNeverQueued() {
+			ms.executionInfo.VisibilityNeverQueued = false
+		}
 		ms.InsertTasks[category] = append(ms.InsertTasks[category], task)
 	}
 }
@@ -10245,10 +10250,13 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 		}
 		return ignoreFields
 	}
+	// Both copies must have proof that no visibility write was queued.
+	visibilityNeverQueued := current.GetVisibilityNeverQueued() && incoming.GetVisibilityNeverQueued()
 	err := common.MergeProtoExcludingFields(current, incoming, doNotSync)
 	if err != nil {
 		return err
 	}
+	current.VisibilityNeverQueued = visibilityNeverQueued
 	if current.GetTimeSkippingInfo() != nil {
 		ms.wrapTimeSourceWithTimeSkipping()
 	}
