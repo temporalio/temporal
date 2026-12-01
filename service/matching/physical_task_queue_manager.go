@@ -469,11 +469,8 @@ func (c *physicalTaskQueueManagerImpl) PollTask(
 		if pollMetadata.forwardedFrom == "" { // track the task on the child, not where a poll was forwarded to
 			c.incTaskTracker(c.tasksDispatched, pri, 1)
 		}
-		// Count the sync match on the partition that counted the add: TrySyncMatch counts an add
-		// only for a task that wasn't forwarded in from a child, so mirror that guard here. This
-		// must include polls forwarded in from a child partition: they match tasks added here, and
-		// the child only gets back a started task (no source), so it never counts them. Skipping
-		// them left the root's add:sync-match ratio inflated and over-signaled poller scale-ups.
+		// Count the sync match where the add was counted (see TrySyncMatch), including for polls
+		// forwarded in from a child: the child gets back a started task and never counts it.
 		if task.source == enumsspb.TASK_SOURCE_HISTORY && !task.isForwarded() {
 			c.incTaskTracker(c.tasksSyncMatched, pri, 1)
 		}
