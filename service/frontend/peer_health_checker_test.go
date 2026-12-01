@@ -845,11 +845,13 @@ func TestStart_ZeroIntervalDoesNotPanic(t *testing.T) {
 	})
 }
 
-func TestPeerHealthCheckIntervalZeroFallsBack(t *testing.T) {
-	cfg := withPeerSettings(testPeerHealthCheckConfig(1, 0.5, time.Second), func(s *dynamicconfig.PeerHealthCheckSettings) {
-		s.Interval = 0
-	})
-	require.Equal(t, minPeerHealthCheckInterval, newPeerTestChecker(nil, nil, cfg).interval())
+func TestPeerHealthCheckIntervalFloor(t *testing.T) {
+	for _, interval := range []time.Duration{-time.Second, 0, time.Millisecond} {
+		cfg := withPeerSettings(testPeerHealthCheckConfig(1, 0.5, time.Second), func(s *dynamicconfig.PeerHealthCheckSettings) {
+			s.Interval = interval
+		})
+		require.Equal(t, minPeerHealthCheckInterval, newPeerTestChecker(nil, nil, cfg).interval(), interval)
+	}
 }
 
 func TestStop_BeforeStartPreventsStart(t *testing.T) {

@@ -9,11 +9,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.temporal.io/api/serviceerror"
-	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -29,7 +27,7 @@ import (
 
 const peerHealthCheckMaxConcurrentProbes = 50
 
-// minPeerHealthCheckInterval guards against a non-positive dynamic config value, which would panic time.NewTicker or spin time.NewTimer.
+// minPeerHealthCheckInterval floors the dynamic config interval, so a zero, negative or tiny value cannot spin the loop.
 const minPeerHealthCheckInterval = time.Second
 
 // peerProbeOutcome classifies one probe. Timeouts and routing errors count as failures.
@@ -77,8 +75,8 @@ type (
 		metricsHandler metrics.Handler
 		logger         log.Logger
 
-		lifecycleMu sync.Mutex // serializes Start and Stop so cancel is set before Stop can read it
-		status      atomic.Int32
+		lifecycleMu sync.Mutex // guards stopped and cancel; cancel is non-nil once started
+		stopped     bool
 		cancel      context.CancelFunc
 		wg          sync.WaitGroup
 		probeSlots  chan struct{}
@@ -406,7 +404,7 @@ func (c *peerHealthChecker) evaluateRound(
 func (c *peerHealthChecker) Start() {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
-	if !c.status.CompareAndSwap(common.DaemonStatusInitialized, common.DaemonStatusStarted) {
+	if c.stopped || c.cancel != nil {
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -420,10 +418,11 @@ func (c *peerHealthChecker) Start() {
 func (c *peerHealthChecker) Stop() {
 	c.lifecycleMu.Lock()
 	defer c.lifecycleMu.Unlock()
-	if c.status.CompareAndSwap(common.DaemonStatusInitialized, common.DaemonStatusStopped) {
+	if c.stopped {
 		return
 	}
-	if !c.status.CompareAndSwap(common.DaemonStatusStarted, common.DaemonStatusStopped) {
+	c.stopped = true
+	if c.cancel == nil {
 		return
 	}
 	c.cancel()
@@ -432,10 +431,7 @@ func (c *peerHealthChecker) Stop() {
 
 // interval returns the live check interval, floored so a bad dynamic config value cannot crash or spin the loop.
 func (c *peerHealthChecker) interval() time.Duration {
-	if d := c.config.Settings().Interval; d > 0 {
-		return d
-	}
-	return minPeerHealthCheckInterval
+	return max(c.config.Settings().Interval, minPeerHealthCheckInterval)
 }
 
 // The accessors below fall back to defaults for out-of-range dynamic config values, so a bad value cannot fail every frontend closed at once.

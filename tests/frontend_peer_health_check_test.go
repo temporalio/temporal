@@ -22,7 +22,7 @@ import (
 
 func newPeerHealthCheckEnv(t *testing.T) *testcore.TestEnv {
 	settings := dynamicconfig.DefaultPeerHealthCheckSettings
-	settings.Interval = 200 * time.Millisecond
+	settings.Interval = time.Second // minPeerHealthCheckInterval
 	return testcore.NewEnv(t,
 		testcore.WithDedicatedCluster(),
 		testcore.WithDynamicConfig(dynamicconfig.FrontendPeerHealthCheckEnabled, true),
