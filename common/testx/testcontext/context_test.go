@@ -400,31 +400,6 @@ func TestEnvTimeout(t *testing.T) {
 	})
 }
 
-func TestEnsureRemaining(t *testing.T) {
-	t.Parallel()
-
-	t.Run("returns ctx unchanged", func(t *testing.T) {
-		t.Parallel()
-
-		synctest.Test(t, func(t *testing.T) {
-			ctx := For(t)
-			deadline, _ := ctx.Deadline()
-
-			//nolint:staticcheck // Exercise the deprecated no-op.
-			require.Same(t, ctx, EnsureRemaining(ctx, t, 10*time.Minute))
-			got, _ := For(t).Deadline()
-			require.Equal(t, deadline, got, "the deadline is fixed")
-		})
-	})
-
-	t.Run("leaves a foreign context unchanged", func(t *testing.T) {
-		t.Parallel()
-
-		//nolint:staticcheck // Exercise the deprecated no-op.
-		require.Same(t, t.Context(), EnsureRemaining(t.Context(), t, DefaultTimeout()))
-	})
-}
-
 // recordingTB records failures instead of failing a real test.
 //
 // NOTE: unless goTestDeadline is set, its Deadline reports none, so it stands
