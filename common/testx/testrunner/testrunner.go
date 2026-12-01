@@ -20,19 +20,20 @@ import (
 )
 
 const (
-	codeCoverageExtension = ".cover.out"
-	maxAttemptsFlag       = "--max-attempts="
-	coverProfileFlag      = "-coverprofile="
-	junitReportFlag       = "--junitfile="
-	junitGlobFlag         = "--junit-glob="
-	summaryOutputDirFlag  = "--summary-output-dir="
-	crashReportNameFlag   = "--crashreportname="
-	gotestsumPathFlag     = "--gotestsum-path="
-	totalTimeoutFlag      = "--total-timeout="
+	codeCoverageExtension  = ".cover.out"
+	maxAttemptsFlag        = "--max-attempts="
+	coverProfileFlag       = "-coverprofile="
+	junitReportFlag        = "--junitfile="
+	junitGlobFlag          = "--junit-glob="
+	summaryOutputDirFlag   = "--summary-output-dir="
+	crashReportNameFlag    = "--crashreportname="
+	gotestsumPathFlag      = "--gotestsum-path="
+	totalTimeoutFlag       = "--total-timeout="
+	fullRerunThresholdFlag = "--full-rerun-threshold="
 
-	// fullRerunThreshold is the number of test failures above which we do a full
-	// rerun instead of retrying only the failed tests.
-	fullRerunThreshold = 20
+	// defaultFullRerunThreshold is the number of test failures above which we do a full
+	// rerun instead of retrying only the failed tests. --full-rerun-threshold overrides it.
+	defaultFullRerunThreshold = 20
 )
 
 const (
@@ -70,22 +71,24 @@ func (a *attempt) run(ctx context.Context, args []string) (string, error) {
 }
 
 type runner struct {
-	gotestsumPath    string
-	junitOutputPath  string
-	coverProfilePath string
-	attempts         []*attempt
-	maxAttempts      int
-	crashName        string
-	junitGlob        string
-	summaryOutputDir string
-	alerts           []alert
-	totalTimeout     time.Duration
+	gotestsumPath      string
+	junitOutputPath    string
+	coverProfilePath   string
+	attempts           []*attempt
+	maxAttempts        int
+	fullRerunThreshold int
+	crashName          string
+	junitGlob          string
+	summaryOutputDir   string
+	alerts             []alert
+	totalTimeout       time.Duration
 }
 
 func newRunner() *runner {
 	return &runner{
-		attempts:    make([]*attempt, 0),
-		maxAttempts: 1,
+		attempts:           make([]*attempt, 0),
+		maxAttempts:        1,
+		fullRerunThreshold: defaultFullRerunThreshold,
 	}
 }
 
@@ -115,6 +118,21 @@ func (r *runner) sanitizeAndParseArgs(command string, args []string) ([]string, 
 				return nil, fmt.Errorf("invalid argument %q: must be greater than zero", totalTimeoutFlag)
 			}
 			continue
+		}
+
+		if strings.HasPrefix(arg, fullRerunThresholdFlag) {
+			if command != testCommand {
+				return nil, fmt.Errorf("argument %q is only valid for command %q", fullRerunThresholdFlag, testCommand)
+			}
+			var err error
+			r.fullRerunThreshold, err = strconv.Atoi(strings.TrimPrefix(arg, fullRerunThresholdFlag))
+			if err != nil {
+				return nil, fmt.Errorf("invalid argument %q: %w", fullRerunThresholdFlag, err)
+			}
+			if r.fullRerunThreshold < 0 {
+				return nil, fmt.Errorf("invalid argument %q: must not be negative", fullRerunThresholdFlag)
+			}
+			continue // this is a `testrunner` only arg and not passed through
 		}
 
 		if strings.HasPrefix(arg, gotestsumPathFlag) {
@@ -407,10 +425,10 @@ func (r *runner) runTests(ctx context.Context, args []string) {
 		}
 
 		// Rerun all tests from previous attempt if there are too many failures in a single suite.
-		if len(failures) > fullRerunThreshold && a < r.maxAttempts {
+		if len(failures) > r.fullRerunThreshold && a < r.maxAttempts {
 			log.Printf(
 				"number of failures exceeds configured threshold (%d/%d) for narrowing down tests to retry, retrying with previous attempt's args",
-				len(failures), fullRerunThreshold)
+				len(failures), r.fullRerunThreshold)
 			continue
 		}
 		args = stripRunFromArgs(args)
