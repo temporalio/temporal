@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -53,6 +54,7 @@ type (
 
 		Config                        *Config
 		Logger                        log.Logger
+		EventLogger                   otellog.Logger
 		ThrottledLogger               log.Logger
 		TaskManager                   persistence.TaskManager
 		FairTaskManager               persistence.FairTaskManager
@@ -119,6 +121,7 @@ func NewHandler(
 			params.Serializer,
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
+			params.EventLogger,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,

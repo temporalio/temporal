@@ -288,6 +288,11 @@ response to a StartWorkflowExecution request and skipping the trip through match
 		false,
 		`EmitNamespaceLifecycleEvents controls whether services emit NamespaceLifecycle and NamespaceReplicationLifecycle wide events. Cluster-level; default off.`,
 	)
+	TaskQueueUserDataReplicationEvents = NewGlobalBoolSetting(
+		"system.taskQueueUserDataReplicationEvents",
+		false,
+		`Controls emission of task queue user data replication wide events. When enabled, every worker apply, root apply, owner write, and DLQ write is emitted, except tasks dropped because their namespace is not registered on this cluster.`,
+	)
 	PersistenceHealthSignalMetricsEnabled = NewGlobalBoolSetting(
 		"system.persistenceHealthSignalMetricsEnabled",
 		true,
