@@ -139,81 +139,131 @@ func TestWorkerHeartbeatIndependentUpdates(t *testing.T) {
 	}
 }
 
-// TestWorkerHeartbeatForwarding verifies which requests reach the worker state
-// machine while every request still reaches the in-memory registry.
-func TestWorkerHeartbeatForwarding(t *testing.T) {
+func TestWorkerHeartbeatForwardsValidBatch(t *testing.T) {
 	t.Parallel()
-	worker := func(groupKey string) *workerpb.WorkerHeartbeat {
-		return &workerpb.WorkerHeartbeat{
-			WorkerInstanceKey: "worker",
-			HostInfo:          &workerpb.WorkerHostInfo{WorkerGroupingKey: groupKey},
-		}
+	request := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace: "namespace",
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{
+			workerHeartbeatForGroup("worker-1", "group"),
+			workerHeartbeatForGroup("worker-2", "group"),
+		},
 	}
-	for _, tc := range []struct {
-		name       string
-		enabled    bool
-		heartbeats []*workerpb.WorkerHeartbeat
-		forward    bool
-		invalid    bool
-	}{
-		{name: "same grouping key", enabled: true, heartbeats: []*workerpb.WorkerHeartbeat{worker("group"), worker("group")}, forward: true},
-		{name: "durable heartbeats disabled", heartbeats: []*workerpb.WorkerHeartbeat{worker("group")}},
-		{name: "missing grouping key", enabled: true, heartbeats: []*workerpb.WorkerHeartbeat{worker("")}},
-		{name: "empty batch", enabled: true},
-		{name: "different grouping keys", enabled: true, heartbeats: []*workerpb.WorkerHeartbeat{worker("group"), worker("other-group")}, invalid: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			controller := gomock.NewController(t)
-			registry := namespace.NewMockRegistry(controller)
-			registry.EXPECT().GetNamespaceID(namespace.Name("namespace")).Return(namespace.ID("namespace-id"), nil)
-			request := &workflowservice.RecordWorkerHeartbeatRequest{
-				Namespace: "namespace", WorkerHeartbeat: tc.heartbeats,
-			}
-			matching := matchingservicemock.NewMockMatchingServiceClient(controller)
-			matching.EXPECT().RecordWorkerHeartbeat(gomock.Any(), &matchingservice.RecordWorkerHeartbeatRequest{
-				NamespaceId: "namespace-id", HeartbeartRequest: request,
-			}).Return(&matchingservice.RecordWorkerHeartbeatResponse{}, nil)
-			var forwarded *workerstatepb.RecordHeartbeatRequest
-			handler := &WorkflowHandler{
-				config: &Config{
-					WorkerHeartbeatsEnabled:       func(string) bool { return true },
-					EnableDurableWorkerHeartbeats: func(string) bool { return tc.enabled },
-				},
-				namespaceRegistry: registry,
-				matchingClient:    matching,
-				logger:            log.NewNoopLogger(),
-				workerClient: &heartbeatTestClient{recordHeartbeat: func(_ context.Context, req *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error) {
-					forwarded = req
-					return &workerstatepb.RecordHeartbeatResponse{}, nil
-				}},
-			}
+	handler, client := newHeartbeatForwardingHandler(t, request, true)
 
-			_, err := handler.RecordWorkerHeartbeat(t.Context(), request)
-			if tc.invalid {
-				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-			} else {
-				require.NoError(t, err)
-			}
-			// Skipped or rejected requests must not create or renew a durable group.
-			if !tc.forward {
-				require.Nil(t, forwarded)
-				return
-			}
-			protorequire.ProtoEqual(t, &workerstatepb.RecordHeartbeatRequest{
-				NamespaceId:       "namespace-id",
-				WorkerGroupingKey: "group",
-				FrontendRequest:   newLivenessHeartbeatRequest(request, "group"),
-			}, forwarded)
-		})
+	_, err := handler.RecordWorkerHeartbeat(t.Context(), request)
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, &workerstatepb.RecordHeartbeatRequest{
+		NamespaceId:       "namespace-id",
+		WorkerGroupingKey: "group",
+		FrontendRequest: &workflowservice.RecordWorkerHeartbeatRequest{
+			Namespace:  "namespace",
+			ResourceId: "group",
+			WorkerHeartbeat: []*workerpb.WorkerHeartbeat{
+				{WorkerInstanceKey: "worker-1"},
+				{WorkerInstanceKey: "worker-2"},
+			},
+		},
+	}, client.request)
+}
+
+func TestWorkerHeartbeatSkipsDurableUpdateWhenDisabled(t *testing.T) {
+	t.Parallel()
+	request := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:       "namespace",
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{workerHeartbeatForGroup("worker", "group")},
+	}
+	handler, client := newHeartbeatForwardingHandler(t, request, false)
+
+	_, err := handler.RecordWorkerHeartbeat(t.Context(), request)
+	require.NoError(t, err)
+	require.Nil(t, client.request)
+}
+
+func TestWorkerHeartbeatSkipsEmptyBatch(t *testing.T) {
+	t.Parallel()
+	request := &workflowservice.RecordWorkerHeartbeatRequest{Namespace: "namespace"}
+	handler, client := newHeartbeatForwardingHandler(t, request, true)
+
+	_, err := handler.RecordWorkerHeartbeat(t.Context(), request)
+	require.NoError(t, err)
+	require.Nil(t, client.request)
+}
+
+func TestWorkerHeartbeatSkipsMissingGroupingKey(t *testing.T) {
+	t.Parallel()
+	request := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:       "namespace",
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{workerHeartbeatForGroup("worker", "")},
+	}
+	handler, client := newHeartbeatForwardingHandler(t, request, true)
+
+	_, err := handler.RecordWorkerHeartbeat(t.Context(), request)
+	require.NoError(t, err)
+	require.Nil(t, client.request)
+}
+
+func TestWorkerHeartbeatRejectsMixedGroups(t *testing.T) {
+	t.Parallel()
+	request := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace: "namespace",
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{
+			workerHeartbeatForGroup("worker-1", "group"),
+			workerHeartbeatForGroup("worker-2", "other-group"),
+		},
+	}
+	handler, client := newHeartbeatForwardingHandler(t, request, true)
+
+	// Rejecting durable tracking must not prevent Matching from recording the heartbeat.
+	_, err := handler.RecordWorkerHeartbeat(t.Context(), request)
+	require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+	require.Nil(t, client.request)
+}
+
+func newHeartbeatForwardingHandler(
+	t *testing.T,
+	request *workflowservice.RecordWorkerHeartbeatRequest,
+	enabled bool,
+) (*WorkflowHandler, *heartbeatTestClient) {
+	t.Helper()
+	controller := gomock.NewController(t)
+	registry := namespace.NewMockRegistry(controller)
+	registry.EXPECT().GetNamespaceID(namespace.Name("namespace")).Return(namespace.ID("namespace-id"), nil)
+	matching := matchingservicemock.NewMockMatchingServiceClient(controller)
+	matching.EXPECT().RecordWorkerHeartbeat(gomock.Any(), &matchingservice.RecordWorkerHeartbeatRequest{
+		NamespaceId: "namespace-id", HeartbeartRequest: request,
+	}).Return(&matchingservice.RecordWorkerHeartbeatResponse{}, nil)
+	client := &heartbeatTestClient{
+		recordHeartbeat: func(context.Context, *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error) {
+			return &workerstatepb.RecordHeartbeatResponse{}, nil
+		},
+	}
+	handler := &WorkflowHandler{
+		config: &Config{
+			WorkerHeartbeatsEnabled:       func(string) bool { return true },
+			EnableDurableWorkerHeartbeats: func(string) bool { return enabled },
+		},
+		namespaceRegistry: registry,
+		matchingClient:    matching,
+		logger:            log.NewNoopLogger(),
+		workerClient:      client,
+	}
+	return handler, client
+}
+
+func workerHeartbeatForGroup(instanceKey, groupKey string) *workerpb.WorkerHeartbeat {
+	return &workerpb.WorkerHeartbeat{
+		WorkerInstanceKey: instanceKey,
+		HostInfo:          &workerpb.WorkerHostInfo{WorkerGroupingKey: groupKey},
 	}
 }
 
 type heartbeatTestClient struct {
 	workerstatepb.WorkerServiceClient
+	request         *workerstatepb.RecordHeartbeatRequest
 	recordHeartbeat func(context.Context, *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error)
 }
 
 func (c *heartbeatTestClient) RecordHeartbeat(ctx context.Context, req *workerstatepb.RecordHeartbeatRequest, _ ...grpc.CallOption) (*workerstatepb.RecordHeartbeatResponse, error) {
+	c.request = req
 	return c.recordHeartbeat(ctx, req)
 }
