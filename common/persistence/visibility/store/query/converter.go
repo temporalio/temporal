@@ -358,6 +358,13 @@ func (c *QueryConverter[ExprT]) convertSelectStmt(
 		if err != nil {
 			return nil, err
 		}
+		if colName.FieldName == sadefs.TimeSkippingEnabled || colName.FieldName == sadefs.TimeSkippingHasSkippedDuration {
+			return nil, NewConverterError(
+				"%s: unable to sort by search attribute %s",
+				NotSupportedErrMessage,
+				colName.Alias,
+			)
+		}
 		if colName.ValueType == enumspb.INDEXED_VALUE_TYPE_TEXT {
 			return nil, NewConverterError(
 				"%s: unable to sort by search attribute type %s",

@@ -9,6 +9,8 @@ These predefined Boolean search attributes are available through both the Tempor
 - `TimeSkippingEnabled`: whether time skipping is currently enabled for the workflow. If it was enabled and is later disabled, either manually or automatically, this value becomes `false`.
 - `TimeSkippingHasSkippedDuration`: the workflow has a positive accumulated skipped duration, including inherited skipped time. This means the workflow uses a virtual clock ahead of wall-clock time, even if time skipping has since been disabled.
 
+These two Boolean fields support filtering but cannot be used in `ORDER BY`. Queries can still sort by other supported fields, for example `TimeSkippingEnabled = true ORDER BY StartTime DESC`.
+
 Use Boolean conditions in `--query`. Both clients send the query to the server, which handles these fields; no client-specific flags or custom search attribute registration are required.
 
 ### Temporal CLI
