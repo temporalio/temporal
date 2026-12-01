@@ -80,6 +80,8 @@ type Config struct {
 	MaxCallbacksPerWorkflow                    dynamicconfig.IntPropertyFnWithNamespaceFilter
 	EnableChasm                                dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCHASMSkipPersistence                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableCHASMSkipCleanUpdates                dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	VerifyCHASMSkipCleanUpdates                dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableChasmNexusWorkflowOperations         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	ChasmNexusWorkflowOperationsRolloutPercent dynamicconfig.IntPropertyFnWithNamespaceFilter
 	EnableCHASMCallbacks                       dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -128,6 +130,7 @@ type Config struct {
 	QueueShrinkPredicateMaxPendingKeys dynamicconfig.IntPropertyFn
 	QueueRangeCompleteBatchSize        dynamicconfig.IntPropertyFn
 	QueueRangeCompleteTimeout          dynamicconfig.DurationPropertyFn
+	EnableQueueStateCompaction         dynamicconfig.BoolPropertyFn
 	QueueMoveGroupTaskCountBase        dynamicconfig.IntPropertyFn
 	QueueMoveGroupTaskCountMultiplier  dynamicconfig.FloatPropertyFn
 
@@ -566,6 +569,8 @@ func NewConfig(
 		MaxCallbacksPerWorkflow:                    dynamicconfig.MaxCallbacksPerWorkflow.Get(dc),
 		EnableChasm:                                dynamicconfig.EnableChasm.Get(dc),
 		EnableCHASMSkipPersistence:                 dynamicconfig.EnableCHASMSkipPersistence.Get(dc),
+		EnableCHASMSkipCleanUpdates:                dynamicconfig.EnableCHASMSkipCleanUpdates.Get(dc),
+		VerifyCHASMSkipCleanUpdates:                dynamicconfig.VerifyCHASMSkipCleanUpdates.Get(dc),
 		EnableChasmNexusWorkflowOperations:         nexusoperation.EnableChasmWorkflowOperations.Get(dc),
 		ChasmNexusWorkflowOperationsRolloutPercent: nexusoperation.ChasmWorkflowOperationsRolloutPercent.Get(dc),
 		ChasmMaxInMemoryPureTasks:                  dynamicconfig.ChasmMaxInMemoryPureTasks.Get(dc),
@@ -612,6 +617,7 @@ func NewConfig(
 		QueueShrinkPredicateMaxPendingKeys: dynamicconfig.QueueShrinkPredicateMaxPendingKeys.Get(dc),
 		QueueRangeCompleteBatchSize:        dynamicconfig.QueueRangeCompleteBatchSize.Get(dc),
 		QueueRangeCompleteTimeout:          dynamicconfig.QueueRangeCompleteTimeout.Get(dc),
+		EnableQueueStateCompaction:         dynamicconfig.EnableQueueStateCompaction.Get(dc),
 		QueueMoveGroupTaskCountBase:        dynamicconfig.QueueMoveGroupTaskCountBase.Get(dc),
 		QueueMoveGroupTaskCountMultiplier:  dynamicconfig.QueueMoveGroupTaskCountMultiplier.Get(dc),
 

@@ -951,6 +951,17 @@ This config is EXPERIMENTAL and may be changed or removed in a later release.`,
 		0*time.Second,
 		`FrontendShutdownFailHealthCheckDuration is the duration of shutdown failure detection`,
 	)
+	FrontendPeerHealthCheckEnabled = NewGlobalBoolSetting(
+		"frontend.peerHealthCheckEnabled",
+		false,
+		`FrontendPeerHealthCheckEnabled enables the frontend peer health checker, which probes History and Matching hosts`,
+	)
+	FrontendPeerHealthCheckSettings = NewGlobalTypedSetting(
+		"frontend.peerHealthCheckSettings",
+		DefaultPeerHealthCheckSettings,
+		`FrontendPeerHealthCheckSettings tunes the frontend peer health checker. Unset fields keep their defaults.
+See PeerHealthCheckSettings comments for details.`,
+	)
 	FrontendMaxBadBinaries = NewNamespaceIntSetting(
 		"frontend.maxBadBinaries",
 		10,
@@ -1117,6 +1128,13 @@ and deployment interaction in matching and history.`,
 		false,
 		`If set to true (default is false), namespaces that are Nexus endpoint targets will be prevented from being deleted.`,
 	)
+	EnableNamespaceSoftDelete = NewGlobalBoolSetting(
+		"frontend.enableNamespaceSoftDelete",
+		false,
+		`EnableNamespaceSoftDelete enables the SoftDeleteNamespace API. History discards the tasks of a
+soft-deleted namespace, and only RestoreNamespace regenerates them, so keep this off until restore
+is available.`,
+	)
 
 	RefreshNexusEndpointsLongPollTimeout = NewGlobalDurationSetting(
 		"system.refreshNexusEndpointsLongPollTimeout",
@@ -1267,6 +1285,16 @@ Links embedded in completion callbacks are not included; they count toward callb
 to allow waiting on the "Accepted" lifecycle stage.`,
 	)
 
+	EnableSingleSessionWorkers = NewNamespaceBoolSetting(
+		"frontend.enableSingleSessionWorkers",
+		false,
+		`EnableSingleSessionWorkers allows workflow and activity polls with single-session worker options.`,
+	)
+	EnableMultiSessionWorkers = NewNamespaceBoolSetting(
+		"frontend.enableMultiSessionWorkers",
+		false,
+		`EnableMultiSessionWorkers allows workflow and activity polls with multi-session worker options.`,
+	)
 	FrontendEnableWorkerVersioningDataAPIs = NewNamespaceBoolSetting(
 		"frontend.workerVersioningDataAPIs",
 		false,
@@ -1303,6 +1331,26 @@ to a version that supports the DeleteExecution API.`,
 		`DeleteNamespaceDeleteActivityRPS is an RPS per every parallel delete executions activity.
 Total RPS is equal to DeleteNamespaceDeleteActivityRPS * DeleteNamespaceConcurrentDeleteExecutionsActivities.
 Default value is 100. Despite starting with 'frontend.' this setting is used by a worker and can be changed while namespace is deleted.`,
+	)
+	NamespaceRestoreConvergenceWait = NewGlobalDurationSetting(
+		"frontend.namespaceRestoreConvergenceWait",
+		5*time.Second,
+		`NamespaceRestoreConvergenceWait is how long RestoreNamespace waits for every cluster in the
+namespace's replication config to apply the restore before it returns UNAVAILABLE.`,
+	)
+	NamespaceRestoreRefreshRPS = NewNamespaceIntSetting(
+		"worker.namespaceRestoreRefreshRPS",
+		100,
+		`NamespaceRestoreRefreshRPS is the rate at which the restore job of a namespace sends refresh
+requests. Each execution is refreshed on every cluster that holds it, one request per cluster, and
+failed requests are retried. Can be changed while a restore runs, to slow a restore whose tasks
+history can't keep up with.`,
+	)
+	NamespaceRestoreRefreshConcurrency = NewGlobalIntSetting(
+		"worker.namespaceRestoreRefreshConcurrency",
+		20,
+		`NamespaceRestoreRefreshConcurrency is the number of executions a namespace restore job refreshes
+concurrently. Read at the start of each page of executions.`,
 	)
 	DeleteNamespacePageSize = NewGlobalIntSetting(
 		"frontend.deleteNamespaceDeletePageSize",
@@ -1502,6 +1550,12 @@ backlog lag, count, and age for VERSIONED queues.`,
 		"matching.forwarderMaxRatePerSecond",
 		10,
 		`MatchingForwarderMaxRatePerSecond is the max rate at which add/query can be forwarded`,
+	)
+	MatchingSessionWorkerQueueDrainMaxRatePerSecond = NewTaskQueueFloatSetting(
+		"matching.sessionWorkerQueueDrainMaxRatePerSecond",
+		100,
+		`MatchingSessionWorkerQueueDrainMaxRatePerSecond is the max rate at which a dead multi-session worker's queue asks
+History to unbind the workflows of its backlog tasks`,
 	)
 	MatchingForwarderMaxChildrenPerNode = NewTaskQueueIntSetting(
 		"matching.forwarderMaxChildrenPerNode",
@@ -1778,12 +1832,12 @@ an optional feature and also requires a metrics collection system that can handl
 	)
 	MatchingEnableWorkerConfigEvents = NewNamespaceBoolSetting(
 		"matching.enableWorkerConfigEvents",
-		false,
+		true,
 		`MatchingEnableWorkerConfigEvents controls whether to emit worker_config wide events when a worker first registers.`,
 	)
 	MatchingEnableWorkerMetricsEvents = NewNamespaceBoolSetting(
 		"matching.enableWorkerMetricsEvents",
-		false,
+		true,
 		`MatchingEnableWorkerMetricsEvents controls whether to emit worker_metrics wide events from worker heartbeats.`,
 	)
 	MatchingWorkerMetricsEventInterval = NewNamespaceDurationSetting(
@@ -2269,6 +2323,14 @@ cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 de
 		5*time.Second,
 		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
 A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
+	EnableQueueStateCompaction = NewGlobalBoolSetting(
+		"history.enableQueueStateCompaction",
+		false,
+		`EnableQueueStateCompaction makes the history service persist multi-cursor queue state in compact form:
+namespace IDs as 16-byte entries in a shared table, and scopes that share a predicate grouped under one copy of it.
+Applies to the transfer, timer, visibility, archival and outbound queues, and to every shard in the cluster. Every
+history host must run a version that can read the compact form before this is enabled.`,
 	)
 	QueueMoveGroupTaskCountBase = NewGlobalIntSetting(
 		"history.queueMoveGroupTaskCountBase",
@@ -3527,6 +3589,25 @@ Requires service restart to take effect.`,
 		`EnableCHASMSkipPersistence controls whether CHASM CloseTransaction omits nodes whose serialized data is unchanged.
 This optimization should only be enabled after every cluster that may receive CHASM replication supports invalidating
 hydrated ancestor components when applying child-node mutations.`,
+	)
+
+	EnableCHASMSkipCleanUpdates = NewNamespaceBoolSetting(
+		"history.enableCHASMSkipCleanUpdates",
+		false,
+		`EnableCHASMSkipCleanUpdates controls whether a CHASM UpdateComponent call skips persisting a non-workflow
+execution when the update made no durable change, e.g. because it only changed ephemeral components or didn't change
+anything.`,
+	)
+	VerifyCHASMSkipCleanUpdates = NewNamespaceBoolSetting(
+		"history.verifyCHASMSkipCleanUpdates",
+		false,
+		`VerifyCHASMSkipCleanUpdates makes a CHASM UpdateComponent call that would skip persisting a clean update persist
+it anyway, and log a failed assertion ("CHASM transaction judged clean has changes to persist") if the write changes
+anything that skipping it would have dropped. It takes precedence over history.enableCHASMSkipCleanUpdates, and costs a
+copy of the execution info and state per transaction of a non-workflow execution.
+This setting is temporary, for the rollout of history.enableCHASMSkipCleanUpdates: turn it on first, and turn on the
+skip only after it has run for a while without logging that assertion. Functional tests run with it on. It will be
+removed once the skip is enabled by default.`,
 	)
 
 	ChasmDLQScheduledPureTaskOnValidation = NewNamespaceBoolSetting(

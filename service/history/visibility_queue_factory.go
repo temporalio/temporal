@@ -168,6 +168,7 @@ func (f *visibilityQueueFactory) CreateQueue(
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
 			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
 			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			CompactQueueState:                   f.Config.EnableQueueStateCompaction,
 		},
 		f.HostReaderRateLimiter,
 		queues.GrouperNamespaceID{},
