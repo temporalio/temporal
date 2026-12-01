@@ -43,9 +43,9 @@ type EventStore struct {
 	// scheduled to started event ID mapping
 	scheduledIDToStartedID map[int64]int64
 	// request id to event ID mapping
-	requestIDToEventID     map[string]int64
-	callbackMirrorEventIDs map[CallbackMirrorEventKey]int64
-	updateCallbackEventIDs map[UpdateCallbackRequestKey]int64
+	signalRequestIDToEventID map[string]int64
+	callbackMirrorEventIDs   map[CallbackMirrorEventKey]int64
+	updateCallbackEventIDs   map[UpdateCallbackRequestKey]int64
 
 	metricsHandler metrics.Handler
 }
@@ -179,7 +179,7 @@ func (b *EventStore) BufferedEventIndex(event *historypb.HistoryEvent) (int32, b
 func (b *EventStore) bufferedEventIDs() BufferedEventIDs {
 	return BufferedEventIDs{
 		ScheduledIDToStartedID:   b.scheduledIDToStartedID,
-		LegacyRequestIDToEventID: b.requestIDToEventID,
+		SignalRequestIDToEventID: b.signalRequestIDToEventID,
 		CallbackMirrorEventIDs:   b.callbackMirrorEventIDs,
 		UpdateCallbackEventIDs:   b.updateCallbackEventIDs,
 	}
@@ -218,13 +218,15 @@ func (b *EventStore) FlushBufferToCurrentBatch() BufferedEventIDs {
 
 	// 2nd wire event ID, e.g. activity, child workflow
 	b.wireEventIDs(reorderedBatch)
-	b.wireRequestEventIDs(bufferBatch)
+	legacyRequestEventIDs := b.wireRequestEventIDs(bufferBatch)
 
 	for _, event := range reorderedBatch {
 		b.appendToLatestBatch(event)
 	}
 
-	return b.bufferedEventIDs()
+	ids := b.bufferedEventIDs()
+	ids.LegacyRequestIDToEventID = legacyRequestEventIDs
+	return ids
 }
 
 func (b *EventStore) FlushAndCreateNewBatch() {
@@ -245,8 +247,9 @@ func (b *EventStore) Finish(
 		b.state = HistoryBuilderStateSealed
 	}()
 
+	bufferedEventIDs := b.bufferedEventIDs()
 	if flushBufferEvent {
-		b.FlushBufferToCurrentBatch()
+		bufferedEventIDs = b.FlushBufferToCurrentBatch()
 	}
 	b.FlushAndCreateNewBatch()
 
@@ -255,7 +258,6 @@ func (b *EventStore) Finish(
 	dbBufferBatch := b.memBufferBatch
 	memBufferBatch := b.dbBufferBatch
 	memBufferBatch = append(memBufferBatch, dbBufferBatch...)
-	bufferedEventIDs := b.bufferedEventIDs()
 
 	b.memEventsBatches = nil
 	b.memBufferBatch = nil
@@ -264,7 +266,7 @@ func (b *EventStore) Finish(
 	b.dbClearBuffer = false
 	b.dbBufferBatch = nil
 	b.scheduledIDToStartedID = nil
-	b.requestIDToEventID = nil
+	b.signalRequestIDToEventID = nil
 	b.callbackMirrorEventIDs = nil
 	b.updateCallbackEventIDs = nil
 
@@ -471,35 +473,47 @@ func (b *EventStore) wireEventIDs(
 	}
 }
 
-func (b *EventStore) wireRequestEventIDs(bufferEvents []*historypb.HistoryEvent) {
+func (b *EventStore) wireRequestEventIDs(bufferEvents []*historypb.HistoryEvent) map[RequestEventKey]int64 {
+	var legacyRequestEventIDs map[RequestEventKey]int64
+	recordLegacyRequestEventID := func(requestID string, event *historypb.HistoryEvent) {
+		if requestID == "" {
+			return
+		}
+		if legacyRequestEventIDs == nil {
+			legacyRequestEventIDs = make(map[RequestEventKey]int64)
+		}
+		legacyRequestEventIDs[RequestEventKey{RequestID: requestID, EventType: event.GetEventType()}] = event.GetEventId()
+	}
 	for i, event := range bufferEvents {
 		switch event.GetEventType() {
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
 			attributes := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
-			if attributes.GetAttachedRequestId() != "" {
-				b.requestIDToEventID[attributes.GetAttachedRequestId()] = event.GetEventId()
-			}
+			recordLegacyRequestEventID(attributes.GetAttachedRequestId(), event)
 			// Request IDs of duplicate updates are recorded per update, not on the event.
 			for _, updateOptions := range attributes.GetWorkflowUpdateOptions() {
-				if requestID := updateOptions.GetAttachedRequestId(); requestID != "" {
-					b.requestIDToEventID[requestID] = event.GetEventId()
-				}
+				recordLegacyRequestEventID(updateOptions.GetAttachedRequestId(), event)
 				b.recordUpdateAttachmentEventID(event, int32(i), updateOptions.GetUpdateId(), updateOptions.GetAttachedRequestId(), len(updateOptions.GetAttachedCompletionCallbacks()) > 0)
 			}
 
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
 			request := event.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest()
+			recordLegacyRequestEventID(request.GetRequestId(), event)
 			b.recordUpdateAttachmentEventID(event, int32(i), request.GetMeta().GetUpdateId(), request.GetRequestId(), len(request.GetCompletionCallbacks()) > 0)
 
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
 			attributes := event.GetWorkflowExecutionSignaledEventAttributes()
-			if attributes.GetRequestId() != "" {
-				b.requestIDToEventID[attributes.GetRequestId()] = event.GetEventId()
+			if requestID := attributes.GetRequestId(); requestID != "" {
+				recordLegacyRequestEventID(requestID, event)
+				if b.signalRequestIDToEventID == nil {
+					b.signalRequestIDToEventID = make(map[string]int64)
+				}
+				b.signalRequestIDToEventID[requestID] = event.GetEventId()
 			}
 		default:
 			// Other buffered events do not carry a request ID that needs repair.
 		}
 	}
+	return legacyRequestEventIDs
 }
 
 func (b *EventStore) recordUpdateAttachmentEventID(event *historypb.HistoryEvent, index int32, updateID, requestID string, hasCallbacks bool) {
