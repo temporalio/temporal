@@ -14,6 +14,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus"
 	"go.uber.org/mock/gomock"
@@ -59,6 +61,8 @@ func newValidatorConfig() ValidatorConfig {
 		URLMaxLength:                     func(string) int { return 1000 },
 		HeaderMaxSize:                    func(string) int { return 4096 },
 		EndpointRules:                    func(string) AddressMatchRules { return allowAllAddresses },
+		RejectNexusHeaders:               func(string) bool { return false },
+		MetricsHandler:                   metrics.NoopMetricsHandler,
 		MaxServiceNameLength:             func(string) int { return 40 },
 		MaxOperationNameLength:           func(string) int { return 40 },
 		NexusHandlerSourceContextMaxSize: func(string) int { return 1000 },
@@ -237,6 +241,55 @@ func TestValidateCallbacks(t *testing.T) {
 	})
 }
 
+func TestNexusCallbackHeaderPolicy(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		url        string
+		headers    map[string]string
+		reject     bool
+		wantErr    string
+		wantMetric bool
+	}{
+		{name: "observe headers", headers: map[string]string{"X-Token": "secret"}, wantMetric: true},
+		{name: "reject headers", headers: map[string]string{"X-Token": "secret"}, reject: true, wantErr: "nexus callback headers are not allowed", wantMetric: true},
+		{name: "allow headerless callback", reject: true},
+		{name: "reject system callback headers", url: nexus.SystemCallbackURL, headers: map[string]string{"Temporal-Callback-Token": "secret"}, reject: true, wantErr: "nexus callback headers are not allowed", wantMetric: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			metricsHandler := metricstest.NewCaptureHandler()
+			capture := metricsHandler.StartCapture()
+			defer metricsHandler.StopCapture(capture)
+			cfg := newValidatorConfig()
+			cfg.RejectNexusHeaders = func(string) bool { return tc.reject }
+			cfg.MetricsHandler = metricsHandler
+			cb := newNexusCallback()
+			if tc.url != "" {
+				cb.GetNexus().Url = tc.url
+			}
+			cb.GetNexus().Header = tc.headers
+			v := mustNewValidator(t, cfg)
+			err := v.Validate(context.Background(), "ns", []*commonpb.Callback{cb}, ValidatorOptions{EnabledKinds: []Kind{KindNexus}})
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			recordings := capture.Snapshot()[NexusHeaderUsageCounter.Name()]
+			if !tc.wantMetric {
+				require.Empty(t, recordings)
+				return
+			}
+			require.Len(t, recordings, 1)
+			require.Equal(t, int64(1), recordings[0].Value)
+			require.Equal(t, "ns", recordings[0].Tags["namespace"])
+			require.Equal(t, fmt.Sprint(tc.reject), recordings[0].Tags["rejected"])
+		})
+	}
+}
+
 func TestValidateNexusHandlerCallback(t *testing.T) {
 	ctx := context.Background()
 
@@ -388,7 +441,9 @@ func TestValidateInternalCallbacks(t *testing.T) {
 					if tc.ref != nil && tc.ref.NamespaceId != "" && tc.ref.BusinessId != "" {
 						registry.EXPECT().GetNamespaceID(namespace.Name(namespaceName)).Return(namespaceID, nil)
 					}
-					v, err := NewValidator(newValidatorConfig(), registry)
+					cfg := newValidatorConfig()
+					cfg.RejectNexusHeaders = func(string) bool { return true }
+					v, err := NewValidator(cfg, registry)
 					require.NoError(t, err)
 					raw := tc.raw
 					if tc.ref != nil {

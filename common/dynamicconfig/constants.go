@@ -1202,6 +1202,12 @@ token and are checked again by the receiving cluster.`,
 		8*1024,
 		`FrontendCallbackHeaderMaxSize is the maximum accumulated size of callback header keys and values`,
 	)
+	FrontendRejectNexusCallbackHeaders = NewNamespaceBoolSetting(
+		"frontend.rejectNexusCallbackHeaders",
+		false,
+		`Reject new Nexus completion callbacks with user-supplied headers. Internal CHASM callbacks remain supported.
+Enable only after clients have migrated away from Nexus callback headers. Existing callbacks are unaffected.`,
+	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
 		"system.maxCallbacksPerWorkflow",
 		32,
