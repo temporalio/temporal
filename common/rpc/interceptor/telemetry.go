@@ -403,7 +403,8 @@ func CreateUnaryMetricsHandlerLogTags(
 func (ti *TelemetryInterceptor) unaryMetricsHandlerLogTags(req any,
 	fullMethod string,
 	methodName string,
-	nsName namespace.Name) (metrics.Handler, []tag.Tag) {
+	nsName namespace.Name,
+) (metrics.Handler, []tag.Tag) {
 	return CreateUnaryMetricsHandlerLogTags(ti.metricsHandler, req, fullMethod, methodName, nsName)
 }
 
