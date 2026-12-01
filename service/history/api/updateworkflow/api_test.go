@@ -8,20 +8,30 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/effect"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protomock"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 )
 
 func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
@@ -84,8 +94,10 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 					})
 				})
 				if tc.stageAtResponse == completed {
-					ms.EXPECT().GetUpdateOutcome(gomock.Any(), updateID).Return(outcome, nil)
-					ms.EXPECT().GetUpdateAcceptedEventID(gomock.Any(), updateID).Return(acceptedEventID, nil)
+					ms.EXPECT().GetCompletedUpdate(gomock.Any(), updateID).Return(&historypb.WorkflowExecutionUpdateCompletedEventAttributes{
+						Outcome:         outcome,
+						AcceptedEventId: acceptedEventID,
+					}, nil)
 					ms.EXPECT().GetUpdateNexusSerializationContext(updateID).Return(nil)
 				} else {
 					ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
@@ -189,6 +201,82 @@ func TestApplyRequest_RejectsUpdateOnPausedWorkflow(t *testing.T) {
 	require.Contains(t, err.Error(), "Workflow is paused")
 }
 
+func TestApplyRequestCountsBufferedUpdates(t *testing.T) {
+	newMutableState := func(t *testing.T, numBufferedEvents int) *historyi.MockMutableState {
+		ms := historyi.NewMockMutableState(gomock.NewController(t))
+		ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("ns-id", "wf-id", "run-id")).AnyTimes()
+		ms.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
+		ms.EXPECT().IsWorkflowExecutionStatusPaused().Return(false).AnyTimes()
+		ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+		ms.EXPECT().IsWorkflowCloseAttempted().Return(false).AnyTimes()
+		ms.EXPECT().HasStartedWorkflowTask().Return(true).AnyTimes()
+		ms.EXPECT().HasPendingWorkflowTask().Return(true).AnyTimes()
+		ms.EXPECT().NumBufferedEvents().Return(numBufferedEvents).AnyTimes()
+		ms.EXPECT().GetCurrentVersion().Return(int64(1))
+		ms.EXPECT().VisitUpdates(gomock.Any())
+		ms.EXPECT().GetCompletedUpdate(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found")).AnyTimes()
+		return ms
+	}
+	applyUpdate := func(t *testing.T, registry update.Registry, ms historyi.MutableState, id string) *Updater {
+		req := createUpdateRequest(id)
+		req.Request.Request.Input = &updatepb.Input{Name: "update"}
+		updater := &Updater{req: req}
+		action, err := updater.ApplyRequest(context.Background(), registry, ms)
+		require.NoError(t, err)
+		require.True(t, action.Noop)
+		require.True(t, updater.bufferedForWorkflowHeartbeatNotification)
+		return updater
+	}
+
+	t.Run("earlier unsent Update", func(t *testing.T) {
+		ms := newMutableState(t, 0)
+		registry := update.NewRegistry(ms)
+		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
+		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWorkflowHeartbeatNotification)
+	})
+
+	t.Run("buffered events", func(t *testing.T) {
+		ms := newMutableState(t, 1)
+		registry := update.NewRegistry(ms)
+		require.False(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
+	})
+}
+
+func TestApplyRequest_MarksNewUpdateWithNexusContext(t *testing.T) {
+	ms := historyi.NewMockMutableState(gomock.NewController(t))
+	ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("ns-id", "wf-id", "run-id")).AnyTimes()
+	ms.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
+	ms.EXPECT().IsWorkflowExecutionStatusPaused().Return(false).AnyTimes()
+	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+	ms.EXPECT().IsWorkflowCloseAttempted().Return(false).AnyTimes()
+	ms.EXPECT().HasStartedWorkflowTask().Return(false).AnyTimes()
+	ms.EXPECT().HasPendingWorkflowTask().Return(true).AnyTimes()
+	ms.EXPECT().GetCurrentVersion().Return(int64(1)).AnyTimes()
+	ms.EXPECT().VisitUpdates(gomock.Any())
+	ms.EXPECT().GetCompletedUpdate(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found")).AnyTimes()
+	registry := update.NewRegistry(ms)
+
+	newUpdater := func(id string, nexusContext *nexuspb.PropagatedSerializationContext) *Updater {
+		req := createUpdateRequest(id)
+		req.Request.Request.Input = &updatepb.Input{Name: "update"}
+		req.Request.Request.PropagatedNexusSerializationContext = nexusContext
+		return &Updater{req: req}
+	}
+	apply := func(updater *Updater) bool {
+		_, err := updater.ApplyRequest(context.Background(), registry, ms)
+		require.NoError(t, err)
+		return updater.newUpdateWithNexusContext
+	}
+	nexusContext := &nexuspb.PropagatedSerializationContext{Endpoint: "endpoint", Service: "service", Operation: "operation"}
+
+	updater := newUpdater("with-context", nexusContext)
+	require.True(t, apply(updater))
+	// Update-with-start can re-apply the same request on the same registry.
+	require.True(t, apply(updater), "re-applying the request that admitted the Update keeps it marked")
+	require.False(t, apply(newUpdater("with-context", nexusContext)), "a duplicate request for an existing Update is not new")
+	require.False(t, apply(newUpdater("without-context", nil)))
+}
+
 // An Update whose callbacks would breach the execution's limits must be rejected before it is
 // admitted and dispatched to a worker: once accepted there, its callbacks are attached without
 // further checks.
@@ -202,7 +290,7 @@ func TestApplyRequest_RejectsUpdateOverCallbackLimits(t *testing.T) {
 	limitErr := serviceerror.NewFailedPrecondition("cannot attach more than 1 callbacks to an execution")
 
 	ms := newRunningMutableStateForCallbacks(ctrl)
-	ms.EXPECT().GetUpdateOutcome(gomock.Any(), updateID).Return(nil, serviceerror.NewNotFound("not found"))
+	ms.EXPECT().GetCompletedUpdate(gomock.Any(), updateID).Return(nil, serviceerror.NewNotFound("not found"))
 	ms.EXPECT().ValidateCallbackAddition(nil, chasmworkflow.CallbackAddition{
 		UpdateID:  updateID,
 		RequestID: "test-request-id",
@@ -229,7 +317,7 @@ func TestApplyRequest_ReservesInFlightCallbacks(t *testing.T) {
 	ctx := context.Background()
 
 	ms := newRunningMutableStateForCallbacks(ctrl)
-	ms.EXPECT().GetUpdateOutcome(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found")).AnyTimes()
+	ms.EXPECT().GetCompletedUpdate(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found")).AnyTimes()
 
 	updateReg := update.NewRegistry(ms)
 	inFlightReq := createUpdateRequestWithCallbacks("in-flight-update-id", "in-flight-request-id")
@@ -274,11 +362,12 @@ func TestApplyRequest_SkipsCallbackValidationForCompletedUpdate(t *testing.T) {
 		updateID        = "test-update-id"
 	)
 	ms := newRunningMutableStateForCallbacks(ctrl)
-	ms.EXPECT().GetUpdateAcceptedEventID(gomock.Any(), updateID).Return(acceptedEventID, nil).AnyTimes()
 	ms.EXPECT().GetExecutionState().AnyTimes()
-	ms.EXPECT().GetUpdateOutcome(gomock.Any(), updateID).
-		Return(&updatepb.Outcome{Value: &updatepb.Outcome_Success{}}, nil).AnyTimes()
-	ms.EXPECT().GetUpdateAcceptedEventID(gomock.Any(), updateID).Return(int64(5), nil).AnyTimes()
+	ms.EXPECT().GetCompletedUpdate(gomock.Any(), updateID).
+		Return(&historypb.WorkflowExecutionUpdateCompletedEventAttributes{
+			Outcome:         &updatepb.Outcome{Value: &updatepb.Outcome_Success{}},
+			AcceptedEventId: acceptedEventID,
+		}, nil).AnyTimes()
 	ms.EXPECT().GetUpdateNexusSerializationContext(updateID).Return(nil).AnyTimes()
 	ms.EXPECT().ValidateCallbackAddition(gomock.Any(), gomock.Any()).Times(0)
 
@@ -303,6 +392,7 @@ func newRunningMutableStateForCallbacks(ctrl *gomock.Controller) *historyi.MockM
 	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
 	ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{}).AnyTimes()
 	ms.EXPECT().IsWorkflowCloseAttempted().Return(false).AnyTimes()
+	ms.EXPECT().HasStartedWorkflowTask().Return(false).AnyTimes()
 	// Required by update.NewRegistry
 	ms.EXPECT().GetCurrentVersion().Return(int64(1)).AnyTimes()
 	ms.EXPECT().VisitUpdates(gomock.Any()).AnyTimes()
@@ -329,4 +419,41 @@ func createUpdateRequest(updateID string) *historyservice.UpdateWorkflowExecutio
 			},
 		},
 	}
+}
+
+/*
+TestSpeculativeDispatchFallsBackWhenStickyWorkerUnavailable tests ordinary speculative dispatch fallback:
+1. Dispatch the task to sticky queue S and return StickyWorkerUnavailable from Matching.
+2. Retry dispatch on the original normal queue foo and accept the task.
+3. Reach the later namespace lookup, whose injected error confirms dispatch continued past fallback.
+*/
+func TestSpeculativeDispatchFallsBackWhenStickyWorkerUnavailable(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	client := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+	shard := historyi.NewMockShardContext(ctrl)
+	registry := namespace.NewMockRegistry(ctrl)
+	namespaceErr := serviceerror.NewNamespaceNotFound("namespace")
+	registry.EXPECT().GetNamespaceByID(gomock.Any()).Return(nil, namespaceErr)
+	shard.EXPECT().GetNamespaceRegistry().Return(registry)
+	shard.EXPECT().NewVectorClock().Return(&clockspb.VectorClock{}, nil).AnyTimes()
+	shard.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
+	count := 0
+	client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *matchingservice.AddWorkflowTaskRequest, _ ...grpc.CallOption) (*matchingservice.AddWorkflowTaskResponse, error) {
+			count++
+			if count == 1 {
+				require.Equal(t, "S", req.GetTaskQueue().GetName())
+				return nil, &serviceerrors.StickyWorkerUnavailable{}
+			}
+			require.Equal(t, "foo", req.GetTaskQueue().GetName())
+			return &matchingservice.AddWorkflowTaskResponse{}, nil
+		}).Times(2)
+	u := &Updater{
+		req: createUpdateRequest("update"), shardCtx: shard, matchingClient: client,
+		scheduledEventID: 5, taskQueue: &taskqueuepb.TaskQueue{Name: "S", Kind: enumspb.TASK_QUEUE_KIND_STICKY},
+		normalTaskQueueName: "foo",
+	}
+	_, err := u.OnSuccess(context.Background())
+	require.ErrorIs(t, err, namespaceErr)
 }
