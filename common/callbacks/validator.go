@@ -12,6 +12,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/tqid"
@@ -53,9 +54,11 @@ type ValidatorConfig struct {
 	MaxIDLengthLimit         dynamicconfig.IntPropertyFn // All ID types use the same global setting.
 
 	// Nexus-variant limits.
-	URLMaxLength  dynamicconfig.IntPropertyFnWithNamespaceFilter
-	HeaderMaxSize dynamicconfig.IntPropertyFnWithNamespaceFilter
-	EndpointRules dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
+	URLMaxLength       dynamicconfig.IntPropertyFnWithNamespaceFilter
+	HeaderMaxSize      dynamicconfig.IntPropertyFnWithNamespaceFilter
+	EndpointRules      dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
+	RejectNexusHeaders dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	MetricsHandler     metrics.Handler
 
 	// NexusHandler-variant limits.
 	MaxServiceNameLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -81,6 +84,12 @@ func (vc *ValidatorConfig) Validate() error {
 	assertGetterIsSet("HeaderMaxSize", vc.HeaderMaxSize)
 	if vc.EndpointRules == nil {
 		missingFields = append(missingFields, "EndpointRules")
+	}
+	if vc.RejectNexusHeaders == nil {
+		missingFields = append(missingFields, "RejectNexusHeaders")
+	}
+	if vc.MetricsHandler == nil {
+		missingFields = append(missingFields, "MetricsHandler")
 	}
 
 	assertGetterIsSet("MaxServiceNameLength", vc.MaxServiceNameLength)
@@ -215,7 +224,23 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 		)
 	}
 	cb.Header = lowerCaseHeaders
-	if rawURL == chasm.NexusCompletionHandlerURL {
+	internal := rawURL == chasm.NexusCompletionHandlerURL
+	rejected := !internal && v.config.RejectNexusHeaders(namespaceName)
+	if len(lowerCaseHeaders) > 0 {
+		deliveryPath := "outbound"
+		if internal {
+			deliveryPath = "chasm_internal"
+		}
+		NexusHeaderUsageCounter.With(v.config.MetricsHandler).Record(1,
+			metrics.NamespaceTag(namespaceName),
+			metrics.StringTag("delivery_path", deliveryPath),
+			metrics.StringTag("rejected", fmt.Sprint(rejected)),
+		)
+		if rejected {
+			return serviceerror.NewInvalidArgument("nexus callback headers are not allowed")
+		}
+	}
+	if internal {
 		return v.validateInternalCallback(namespaceName, cb)
 	}
 	return nil
