@@ -254,15 +254,15 @@ type CallbackAddition struct {
 	Callbacks []*commonpb.Callback
 }
 
-// callbackHolder returns the [callback.Holder] implementation for the given updateID. Or if
-// empty, the workflow's own callbacks. It is nil for an update with no callbacks attached yet.
-func (w *Workflow) callbackHolder(ctx chasm.Context, updateID string) callback.Holder {
+// existingCallbacks returns the callbacks attached to the given Update or to the Workflow
+// when updateID is empty. Callers must pass a read-only CHASM context.
+func (w *Workflow) existingCallbacks(ctx chasm.Context, updateID string) chasm.Map[string, *callback.Callback] {
 	if updateID == "" {
-		return w
+		return w.Callbacks
 	}
 	if updateField, ok := w.Updates[updateID]; ok {
 		if upd, ok := updateField.TryGet(ctx); ok {
-			return upd
+			return upd.Callbacks
 		}
 	}
 	return nil
@@ -270,6 +270,7 @@ func (w *Workflow) callbackHolder(ctx chasm.Context, updateID string) callback.H
 
 // ValidateCallbackAddition checks that addition can be attached to this execution without
 // breaching aggregate callback validation checks, e.g. callback count or total size.
+// Callers must pass a read-only CHASM context.
 //
 // IMPORTANT: This should ONLY be called on initial request paths, and NEVER for replays.
 //
@@ -296,11 +297,9 @@ func (w *Workflow) ValidateCallbackAddition(
 		return nil
 	}
 
-	// A request that already attached its callbacks is a no-op at attach time, so counting it
-	// again here would reject retries that are actually within the limits. This has to precede
-	// the limit checks: target already holds the callbacks being re-offered.
-	target := w.callbackHolder(ctx, addition.UpdateID)
-	if callback.HasCallbacksForRequest(target, addition.RequestID) {
+	// An attachment retry is a no-op. The existing callbacks already count toward the limits,
+	// so counting them again could reject the retry.
+	if callback.HasCallbacksForRequestInMap(w.existingCallbacks(ctx, addition.UpdateID), addition.RequestID) {
 		return nil
 	}
 
@@ -316,7 +315,7 @@ func (w *Workflow) ValidateCallbackAddition(
 		seen[key] = struct{}{}
 		// Already attached, and so already in the totals: a retry of a request persisted with an
 		// UpdateAdmitted event can be buffered again.
-		if callback.HasCallbacksForRequest(w.callbackHolder(ctx, held.UpdateID), held.RequestID) {
+		if callback.HasCallbacksForRequestInMap(w.existingCallbacks(ctx, held.UpdateID), held.RequestID) {
 			continue
 		}
 		usage.Reserve(held.Callbacks)

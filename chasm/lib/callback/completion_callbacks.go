@@ -56,8 +56,9 @@ func completionCallbackID(requestID string, idx int) string {
 	return fmt.Sprintf("%s-%d", requestID, idx)
 }
 
-// HasCallbacksForRequest returns true if the given completion callbacks map has any callbacks attached
-// that came from the given request ID.
+// HasCallbacksForRequest reports whether holder has callbacks attached for requestID.
+// It may initialize the holder's backing map. Use [HasCallbacksForRequestInMap] to check
+// an existing map without initializing it.
 func HasCallbacksForRequest(holder Holder, requestID string) bool {
 	if holder == nil {
 		return false
