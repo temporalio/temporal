@@ -22,3 +22,20 @@ It expects:
   the latest attempt of each job is used, so reruns are not counted twice.
 
 The flags are defined in [`main.go`](main.go); run the command with `-h` to list them.
+
+## GitHub Action
+
+Workflows can run the optimizer with the
+[`optimize-test-sharding` action](https://github.com/temporalio/public-actions/tree/main/golang/optimize-test-sharding)
+in `temporalio/public-actions`. It installs the optimizer from this module, runs it
+on the checkout, and can open a pull request with the result.
+
+```yaml
+- uses: temporalio/public-actions/golang/optimize-test-sharding@main
+  with:
+    workflow: run-tests.yml
+    create-pr: "true"
+    pr-auto-merge: squash
+  env:
+    GH_TOKEN: ${{ github.token }}
+```
