@@ -285,6 +285,7 @@ func TestTaskQueueUserDataReplicationRootCallCorrelation(t *testing.T) {
 		require.Equal(t, "namespace_lookup", event["failure_stage"])
 		require.Equal(t, "Unavailable", event["error_code"])
 		require.NotContains(t, event, "owner_rpc_outcome")
+		require.NotContains(t, event, "deployment_merge")
 	}
 }
 
@@ -3095,6 +3096,39 @@ func (s *matchingEngineSuite) seedTaskQueueUserData(taskQueue string, data *pers
 			taskQueue: {UserData: &persistencespb.VersionedTaskQueueUserData{Data: data}},
 		},
 	}))
+}
+
+func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventEmitsDeploymentMerge() {
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 1)}
+	s.matchingEngine.eventLogger = logger
+	s.matchingEngine.config.TaskQueueUserDataReplicationEvents = func() dynamicconfig.TaskQueueUserDataReplicationEventsConfig {
+		return dynamicconfig.TaskQueueUserDataReplicationEventsConfig{Enabled: true, SuccessNamespaces: []string{s.ns.Name().String()}}
+	}
+	taskQueue := testvars.New(s.T()).TaskQueue().GetName()
+	s.seedTaskQueueUserData(taskQueue, deploymentMergeTestSnapshot(10, &persistencespb.WorkerDeploymentData{
+		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"cached-only": {RevisionNumber: 1}},
+	}))
+	incoming := deploymentMergeTestSnapshot(20, &persistencespb.WorkerDeploymentData{
+		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"incoming-only": {RevisionNumber: 2}},
+	})
+
+	result := s.applyTaskQueueUserDataReplicationEvent(taskQueue, incoming)
+	protorequire.ProtoEqual(s.T(), incoming, result)
+	details := readUserDataReplicationEvent(s.T(), logger, wideevents.TaskQueueUserDataRootApply)
+	s.Equal(map[string]any{
+		"counts": map[string]any{"added_from_incoming": json.Number("1"), "cached_only_dropped": json.Number("1")},
+		"entries": []any{
+			map[string]any{
+				"task_queue_type": "TASK_QUEUE_TYPE_WORKFLOW", "kind": "version", "deployment": "payments",
+				"build_id": "cached-only", "cached_revision": json.Number("1"), "outcome": "cached_only_dropped",
+			},
+			map[string]any{
+				"task_queue_type": "TASK_QUEUE_TYPE_WORKFLOW", "kind": "version", "deployment": "payments",
+				"build_id": "incoming-only", "incoming_revision": json.Number("2"), "result_revision": json.Number("2"), "outcome": "added_from_incoming",
+			},
+		},
+		"truncated": false,
+	}, details["deployment_merge"])
 }
 
 func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventAcceptsClocklessData() {

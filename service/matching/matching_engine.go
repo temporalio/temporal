@@ -149,6 +149,8 @@ type (
 		details           map[string]any
 		stage             string
 		successNamespaces []string
+		cachedUserData    *persistencespb.TaskQueueUserData
+		mergedUserData    *persistencespb.TaskQueueUserData
 	}
 
 	// routeCheck is a time at which ownership of a loaded partition, or of the Nexus endpoints
@@ -2945,6 +2947,9 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 		}
 		if observation != nil {
 			observation.details["revived_build_id_count"] = revivedBuildIDs
+			// Capture immutable snapshots while the cache is locked. Compare them when emitting the event.
+			observation.cachedUserData = current
+			observation.mergedUserData = mergedUserData
 		}
 		return mergedUserData, len(buildIdsToRevive) > 0, nil
 	})
@@ -2988,6 +2993,11 @@ func (e *matchingEngineImpl) emitUserDataReplicationRootApply(
 ) {
 	if err == nil && !slices.Contains(observation.successNamespaces, observation.info.GetNamespace()) {
 		return
+	}
+	if observation.mergedUserData != nil {
+		if summary := summarizeDeploymentMerge(req.GetUserData(), observation.cachedUserData, observation.mergedUserData); summary != nil {
+			observation.details["deployment_merge"] = summary
+		}
 	}
 	if err != nil {
 		observation.details["outcome"] = "failed"
