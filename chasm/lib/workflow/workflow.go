@@ -167,9 +167,9 @@ func (w *Workflow) CallbackAttachmentEventReference(
 	}, true
 }
 
-// hasUpdateCallbackAttachmentForRequestID reports whether the target Workflow Update owns the
+// HasUpdateCallbackAttachmentForRequestID reports whether the target Workflow Update owns the
 // attachment for requestID, including callbacks written before CHASM stored event references.
-func (w *Workflow) hasUpdateCallbackAttachmentForRequestID(ctx chasm.Context, updateID, requestID string) bool {
+func (w *Workflow) HasUpdateCallbackAttachmentForRequestID(ctx chasm.Context, updateID, requestID string) bool {
 	if updateField, ok := w.Updates[updateID]; ok {
 		update := readWorkflowUpdate(ctx, updateField)
 		_, hasReference := update.CallbackAttachmentEventReferences[requestID]
@@ -354,7 +354,7 @@ func (w *Workflow) AddUpdateCompletionCallbacks(
 		return nil
 	}
 	updateID, requestID := attachment.UpdateID, attachment.RequestID
-	if requestID != "" && w.hasUpdateCallbackAttachmentForRequestID(ctx, updateID, requestID) {
+	if requestID != "" && w.HasUpdateCallbackAttachmentForRequestID(ctx, updateID, requestID) {
 		return nil
 	}
 

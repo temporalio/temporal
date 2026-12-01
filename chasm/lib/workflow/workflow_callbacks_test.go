@@ -179,7 +179,7 @@ func TestAddUpdateCompletionCallbacks(t *testing.T) {
 
 		_, ok := wf.CallbackAttachmentEventReference(ctx, "update-id", "request-id")
 		require.False(t, ok)
-		require.True(t, wf.hasUpdateCallbackAttachmentForRequestID(ctx, "update-id", "request-id"))
+		require.True(t, wf.HasUpdateCallbackAttachmentForRequestID(ctx, "update-id", "request-id"))
 		require.Len(t, wf.Updates["update-id"].Get(ctx).Callbacks, 1)
 	})
 }
