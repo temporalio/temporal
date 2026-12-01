@@ -18,6 +18,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/convert"
@@ -31,6 +32,7 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/hsm"
@@ -40,6 +42,7 @@ import (
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/softassert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -216,6 +219,238 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecutionNamespaceNotActive() {
 	}
 }
 
+func (s *chasmEngineSuite) TestChasmNamespaceErrors() {
+	for _, tc := range []struct {
+		name        string
+		namespaceID string
+		lookupErr   error
+		wantErr     error
+	}{
+		{name: "missing ID", wantErr: serviceerror.NewInvalidArgument("Missing namespace UUID.")},
+		{name: "invalid ID", namespaceID: "invalid", wantErr: serviceerror.NewInvalidArgument("Invalid namespace UUID.")},
+		{name: "namespace not found", lookupErr: serviceerror.NewNamespaceNotFound("unknown")},
+		{name: "registry unavailable", lookupErr: serviceerror.NewUnavailable("registry unavailable")},
+	} {
+		s.Run(tc.name, func() {
+			tv := testvars.New(s.T())
+			ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+				NamespaceID: tc.namespaceID, BusinessID: tv.WorkflowID(),
+			})
+			wantErr := tc.wantErr
+			if tc.lookupErr != nil {
+				ref.NamespaceID = tv.NamespaceID().String()
+				wantErr = tc.lookupErr
+				s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(nil, tc.lookupErr).Times(3)
+			}
+			for _, operation := range []string{"start", "update", "update-with-start"} {
+				s.Run(operation, func() {
+					createFn := func(chasm.MutableContext) (chasm.RootComponent, error) {
+						s.FailNow("namespace validation must precede creation")
+						return nil, nil
+					}
+					updateFn := func(chasm.MutableContext, chasm.Component) error {
+						s.FailNow("namespace validation must precede updates")
+						return nil
+					}
+					var err error
+					switch operation {
+					case "start":
+						_, err = s.engine.StartExecution(s.T().Context(), ref, createFn)
+					case "update":
+						_, err = s.engine.UpdateComponent(s.T().Context(), ref, updateFn)
+					case "update-with-start":
+						_, err = s.engine.UpdateWithStartExecution(s.T().Context(), ref, createFn, updateFn)
+					default:
+						s.FailNow("unknown operation: " + operation)
+					}
+					s.Equal(wantErr, err)
+				})
+			}
+		})
+	}
+}
+
+func (s *chasmEngineSuite) TestUpdateComponentNamespaceRefreshAtLease() {
+	tv := testvars.New(s.T())
+	const remoteVersion int64 = 2002
+	initialNamespace := s.namespaceEntry.Clone(namespace.WithID(tv.NamespaceID().String()))
+	refreshedNamespace := namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: tv.NamespaceID().String(), Name: initialNamespace.Name().String()}, nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: cluster.TestAlternativeClusterName,
+			Clusters:          []string{cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName},
+		}, remoteVersion)
+	lookups := 0
+	s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(tv.NamespaceID()).DoAndReturn(
+		func(namespace.ID) (*namespace.Namespace, error) {
+			lookups++
+			if lookups == 1 {
+				return initialNamespace, nil
+			}
+			return refreshedNamespace, nil
+		}).AnyTimes()
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, remoteVersion).
+		Return(cluster.TestAlternativeClusterName).AnyTimes()
+	ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+		NamespaceID: tv.NamespaceID().String(), BusinessID: tv.WorkflowID(), RunID: tv.Any().RunID(),
+	})
+	state := s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{},
+		enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil)
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil)
+	_, err := s.engine.UpdateComponent(s.T().Context(), ref,
+		func(chasm.MutableContext, chasm.Component) error {
+			s.FailNow("the update must observe the namespace refreshed while acquiring the lease")
+			return nil
+		})
+	s.Equal(serviceerror.NewNamespaceNotActive(initialNamespace.Name().String(),
+		cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName), err)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponentNamespaceValidation() {
+	const (
+		localVersion      int64 = 1001
+		remoteVersion     int64 = 1002
+		newerLocalVersion int64 = 2001
+	)
+	for _, version := range []int64{localVersion, newerLocalVersion, common.EmptyVersion} {
+		s.mockClusterMetadata.EXPECT().IsVersionFromSameCluster(cluster.TestCurrentClusterInitialFailoverVersion, version).
+			Return(true).AnyTimes()
+	}
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, localVersion).
+		Return(cluster.TestCurrentClusterName).AnyTimes()
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, remoteVersion).
+		Return(cluster.TestAlternativeClusterName).AnyTimes()
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, newerLocalVersion).
+		Return(cluster.TestCurrentClusterName).AnyTimes()
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(false, common.EmptyVersion).
+		Return(cluster.TestCurrentClusterName).AnyTimes()
+
+	for _, tc := range []struct {
+		name             string
+		namespaceVersion int64
+		stateVersion     int64
+		activeCluster    string
+		local            bool
+		reject           bool
+	}{
+		{name: "active", namespaceVersion: localVersion, stateVersion: localVersion, activeCluster: cluster.TestCurrentClusterName},
+		{name: "passive", namespaceVersion: remoteVersion, stateVersion: remoteVersion, activeCluster: cluster.TestAlternativeClusterName, reject: true},
+		{name: "stale namespace cache", namespaceVersion: localVersion, stateVersion: remoteVersion, activeCluster: cluster.TestCurrentClusterName, reject: true},
+		{name: "newer local state", namespaceVersion: localVersion, stateVersion: newerLocalVersion, activeCluster: cluster.TestCurrentClusterName},
+		{name: "newly active", namespaceVersion: newerLocalVersion, stateVersion: remoteVersion, activeCluster: cluster.TestCurrentClusterName},
+		{name: "local namespace", namespaceVersion: common.EmptyVersion, stateVersion: common.EmptyVersion, activeCluster: cluster.TestCurrentClusterName, local: true},
+	} {
+		s.Run(tc.name, func() {
+			for _, mode := range []string{"durable", "speculative", "duplicate"} {
+				s.Run(mode, func() {
+					tv := testvars.New(s.T())
+					nsInfo := &persistencespb.NamespaceInfo{Id: tv.NamespaceID().String(), Name: tv.NamespaceName().String()}
+					if tc.local {
+						s.namespaceEntry = namespace.NewLocalNamespaceForTest(nsInfo, nil, tc.activeCluster)
+					} else {
+						s.namespaceEntry = namespace.NewGlobalNamespaceForTest(nsInfo, nil,
+							&persistencespb.NamespaceReplicationConfig{
+								ActiveClusterName: tc.activeCluster,
+								Clusters:          []string{cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName},
+							}, tc.namespaceVersion)
+					}
+					s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(s.namespaceEntry.ID()).Return(s.namespaceEntry, nil).AnyTimes()
+					ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+						NamespaceID: tv.NamespaceID().String(), BusinessID: tv.WorkflowID(), RunID: tv.Any().RunID(),
+					})
+					state := s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{},
+						enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil)
+					state.ExecutionInfo.TransitionHistory[0].NamespaceFailoverVersion = tc.stateVersion
+					s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+						Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil)
+
+					var opts []chasm.TransitionOption
+					switch mode {
+					case "speculative":
+						opts = append(opts, chasm.WithSpeculative())
+					case "duplicate":
+						requestID := tv.Any().String()
+						opts = append(opts, chasm.WithRequestID(requestID))
+						state.ExecutionState.RequestIds = map[string]*persistencespb.RequestIDInfo{
+							requestID: {AttachTime: timestamppb.New(s.mockShard.GetTimeSource().Now())},
+						}
+					case "durable":
+						if !tc.reject {
+							s.expectPersistedActivityInfo(ref, &persistencespb.ActivityInfo{})
+						}
+					default:
+						s.FailNow("unknown update mode: " + mode)
+					}
+
+					called := false
+					serializedRef, err := s.engine.UpdateComponent(s.T().Context(), ref,
+						func(_ chasm.MutableContext, component chasm.Component) error {
+							called = true
+							component.(*testComponent).ActivityInfo.ActivityId = tv.ActivityID()
+							return nil
+						}, opts...)
+					switch {
+					case tc.reject:
+						s.Equal(serviceerror.NewNamespaceNotActive(tv.NamespaceName().String(),
+							cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName), err)
+						s.Nil(serializedRef)
+						s.False(called)
+					case mode == "duplicate":
+						s.ErrorIs(err, chasm.ErrRequestIDAlreadyUsed)
+						s.Nil(serializedRef)
+						s.False(called)
+					default:
+						s.NoError(err)
+						s.NotEmpty(serializedRef)
+						s.True(called)
+					}
+				})
+			}
+		})
+	}
+}
+
+func (s *chasmEngineSuite) TestPassiveNamespaceReadsAndDelete() {
+	tv := testvars.New(s.T())
+	const remoteVersion int64 = 1002
+	s.namespaceEntry = namespace.NewGlobalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: tv.NamespaceID().String(), Name: tv.NamespaceName().String()}, nil,
+		&persistencespb.NamespaceReplicationConfig{
+			ActiveClusterName: cluster.TestAlternativeClusterName,
+			Clusters:          []string{cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName},
+		}, remoteVersion)
+	s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(s.namespaceEntry.ID()).Return(s.namespaceEntry, nil).AnyTimes()
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, remoteVersion).
+		Return(cluster.TestAlternativeClusterName).AnyTimes()
+	ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+		NamespaceID: tv.NamespaceID().String(), BusinessID: tv.WorkflowID(), RunID: tv.Any().RunID(),
+	})
+	state := s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{ActivityId: tv.ActivityID()},
+		enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil)
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil)
+
+	s.Equal(tv.ActivityID(), s.readActivityInfo(ref).ActivityId)
+	serializedRef, err := s.engine.PollComponent(s.T().Context(), ref,
+		func(_ chasm.Context, component chasm.Component) (bool, error) {
+			return component.(*testComponent).ActivityInfo.ActivityId == tv.ActivityID(), nil
+		})
+	s.NoError(err)
+	s.NotEmpty(serializedRef)
+
+	s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.AddHistoryTasksRequest) error {
+			transferTasks := request.Tasks[tasks.CategoryTransfer]
+			s.Len(transferTasks, 1)
+			deleteTask, ok := transferTasks[0].(*tasks.DeleteExecutionTask)
+			s.True(ok)
+			s.Equal(ref.BusinessID, deleteTask.WorkflowID)
+			return nil
+		})
+	s.NoError(s.engine.DeleteExecution(s.T().Context(), ref, chasm.DeleteExecutionRequest{}))
+}
+
 func (s *chasmEngineSuite) TestStartExecution_BrandNew() {
 	tv := testvars.New(s.T())
 
@@ -259,6 +494,24 @@ func (s *chasmEngineSuite) TestStartExecution_BrandNew() {
 	s.Equal(expectedExecutionKey, result.ExecutionKey)
 	s.validateNewExecutionResponseRef(result.ExecutionRef, expectedExecutionKey)
 	s.True(result.Created)
+}
+
+func (s *chasmEngineSuite) TestStartExecution_SpeculativeRejected() {
+	tv := testvars.New(s.T())
+	// No persistence call is expected.
+	_, err := s.engine.StartExecution(
+		context.Background(),
+		chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+			NamespaceID: string(tests.NamespaceID),
+			BusinessID:  tv.WorkflowID(),
+		}),
+		func(chasm.MutableContext) (chasm.RootComponent, error) {
+			return &testComponent{ActivityInfo: &persistencespb.ActivityInfo{}}, nil
+		},
+		chasm.WithSpeculative(),
+	)
+	var invalidArgument *serviceerror.InvalidArgument
+	s.ErrorAs(err, &invalidArgument)
 }
 
 func (s *chasmEngineSuite) TestStartExecution_WaitsForShardEngine() {
@@ -1068,6 +1321,115 @@ func (s *chasmEngineSuite) TestUpdateComponent_Success() {
 	s.NoError(err)
 }
 
+func (s *chasmEngineSuite) TestUpdateComponent_SkipCleanUpdates() {
+	s.config.EnableCHASMSkipCleanUpdates = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+		NamespaceID: string(tests.NamespaceID),
+		BusinessID:  tv.WorkflowID(),
+		RunID:       tv.RunID(),
+	})
+
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(&persistence.GetWorkflowExecutionResponse{
+			State: s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{ActivityId: "initial"},
+				enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil),
+		}, nil).Times(1)
+
+	notified, unsubscribe := s.engine.notifier.Subscribe(ref.ExecutionKey)
+	defer unsubscribe()
+
+	// An update without changes isn't persisted, and pollers aren't notified.
+	_, err := s.engine.UpdateComponent(
+		context.Background(),
+		ref,
+		func(ctx chasm.MutableContext, component chasm.Component) error {
+			s.Equal("initial", component.(*testComponent).ActivityInfo.ActivityId)
+			return nil
+		},
+	)
+	s.NoError(err)
+	select {
+	case <-notified:
+		s.Fail("skipped update notified pollers")
+	default:
+	}
+
+	// An update with changes is.
+	s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(tests.UpdateWorkflowExecutionResponse, nil).Times(1)
+	s.mockEngine.EXPECT().NotifyChasmExecution(ref.ExecutionKey, gomock.Any()).Return().Times(1)
+	_, err = s.engine.UpdateComponent(
+		context.Background(),
+		ref,
+		func(ctx chasm.MutableContext, component chasm.Component) error {
+			component.(*testComponent).ActivityInfo.ActivityId = "updated"
+			return nil
+		},
+	)
+	s.NoError(err)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_SkipCleanUpdates_RequestIDIsPersisted() {
+	s.config.EnableCHASMSkipCleanUpdates = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+	for _, dataNode := range []bool{false, true} {
+		s.Run(fmt.Sprintf("request ID data node %t", dataNode), func() {
+			// The request ID is recorded in mutable state, or in a CHASM data node, and must be persisted either way.
+			s.config.EnableChasmRequestIDDataNode = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(dataNode)
+			ref := s.loadRunningTestExecution(1)
+			request := s.expectPersistedActivityInfo(ref, &persistencespb.ActivityInfo{})
+
+			_, err := s.engine.UpdateComponent(context.Background(), ref,
+				func(chasm.MutableContext, chasm.Component) error { return nil },
+				chasm.WithRequestID("request-id"))
+			s.NoError(err)
+			if !dataNode {
+				s.Contains((*request).UpdateWorkflowMutation.ExecutionState.RequestIds, "request-id")
+			}
+		})
+	}
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_SkipCleanUpdatesDisabled() {
+	s.config.EnableCHASMSkipPersistence = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ref := s.loadRunningTestExecution(1)
+	s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(tests.UpdateWorkflowExecutionResponse, nil).
+		Times(1)
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(chasm.MutableContext, chasm.Component) error { return nil })
+	s.NoError(err)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_VerifyCHASMSkipCleanUpdates() {
+	// Verify mode takes precedence over skipping.
+	s.config.EnableCHASMSkipCleanUpdates = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.VerifyCHASMSkipCleanUpdates = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	// The execution's mutable state logs through the shard's logger, so a failed assertion in the close shows up here.
+	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	failedAssertion := logger.Expect(testlogger.Error, ".*", softassert.FailedAssertion)
+	s.mockShard.SetLoggers(logger)
+	ref := s.loadRunningTestExecution(1)
+
+	// The clean update is persisted, but without the CHASM nodes skipping it would have dropped, so pollers aren't
+	// notified. The strict mock engine fails the test on NotifyChasmExecution.
+	s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+			s.Empty(request.UpdateWorkflowMutation.UpsertChasmNodes)
+			s.Empty(request.UpdateWorkflowMutation.DeleteChasmNodes)
+			return tests.UpdateWorkflowExecutionResponse, nil
+		}).Times(1)
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(chasm.MutableContext, chasm.Component) error { return nil })
+	s.NoError(err)
+	// The close persisted nothing that skipping the update would have dropped.
+	s.False(failedAssertion.Matched())
+}
+
 func (s *chasmEngineSuite) TestUpdateComponent_SetsContextMetadata() {
 	tv := testvars.New(s.T())
 	tv = tv.WithRunID(tv.Any().RunID())
@@ -1514,6 +1876,208 @@ func (s *chasmEngineSuite) TestUpdateComponent_StartRequestIDNotDuplicate() {
 
 	s.ErrorIs(update(), chasm.ErrRequestIDAlreadyUsed)
 	s.Equal(1, updateCount)
+}
+
+// loadRunningTestExecution mocks loads of a running test execution from the DB and returns its ref.
+func (s *chasmEngineSuite) loadRunningTestExecution(loads int) chasm.ComponentRef {
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+		NamespaceID: string(tests.NamespaceID),
+		BusinessID:  tv.WorkflowID(),
+		RunID:       tv.RunID(),
+	})
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+			return &persistence.GetWorkflowExecutionResponse{
+				State: s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{},
+					enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil),
+			}, nil
+		}).Times(loads)
+	return ref
+}
+
+// expectPersistedActivityInfo expects one UpdateWorkflowExecution and stores the persisted root state in
+// *persisted. It returns the request so callers can inspect tasks.
+func (s *chasmEngineSuite) expectPersistedActivityInfo(
+	ref chasm.ComponentRef,
+	persisted *persistencespb.ActivityInfo,
+) **persistence.UpdateWorkflowExecutionRequest {
+	var captured *persistence.UpdateWorkflowExecutionRequest
+	s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+			captured = request
+			if rootNode, ok := request.UpdateWorkflowMutation.UpsertChasmNodes[""]; ok {
+				s.NoError(serialization.Decode(rootNode.Data, persisted))
+			}
+			return tests.UpdateWorkflowExecutionResponse, nil
+		}).Times(1)
+	s.mockEngine.EXPECT().NotifyChasmExecution(ref.ExecutionKey, gomock.Any()).Return().Times(1)
+	return &captured
+}
+
+func (s *chasmEngineSuite) setActivityField(field func(*persistencespb.ActivityInfo)) func(chasm.MutableContext, chasm.Component) error {
+	return func(_ chasm.MutableContext, component chasm.Component) error {
+		field(component.(*testComponent).ActivityInfo)
+		return nil
+	}
+}
+
+func (s *chasmEngineSuite) readActivityInfo(ref chasm.ComponentRef) *persistencespb.ActivityInfo {
+	var info *persistencespb.ActivityInfo
+	s.NoError(s.engine.ReadComponent(context.Background(), ref, func(_ chasm.Context, component chasm.Component) error {
+		info = common.CloneProto(component.(*testComponent).ActivityInfo)
+		return nil
+	}))
+	return info
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_NoPersistence() {
+	// No UpdateWorkflowExecution or NotifyChasmExecution is expected, so either call fails the test.
+	ref := s.loadRunningTestExecution(1)
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+	_, err = s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.TaskQueue = "b" }), chasm.WithSpeculative())
+	s.NoError(err)
+
+	info := s.readActivityInfo(ref)
+	s.Equal("a", info.ActivityId)
+	s.Equal("b", info.TaskQueue)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_NotifiesPollers() {
+	ref := s.loadRunningTestExecution(1)
+	notified, unsubscribe := s.engine.notifier.Subscribe(ref.ExecutionKey)
+	defer unsubscribe()
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+
+	select {
+	case <-notified:
+	default:
+		s.Fail("speculative update didn't notify pollers")
+	}
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_FlushedByNextDurableUpdate() {
+	ref := s.loadRunningTestExecution(1)
+	persisted := &persistencespb.ActivityInfo{}
+	s.expectPersistedActivityInfo(ref, persisted)
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+	_, err = s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.TaskQueue = "b" }))
+	s.NoError(err)
+
+	s.Equal("a", persisted.ActivityId)
+	s.Equal("b", persisted.TaskQueue)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_ErrorDropsPendingChanges() {
+	ref := s.loadRunningTestExecution(2)
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+	_, err = s.engine.UpdateComponent(context.Background(), ref,
+		func(chasm.MutableContext, chasm.Component) error { return errors.New("rejected") }, chasm.WithSpeculative())
+	s.Error(err)
+
+	// The error clears the cached execution, including the earlier speculative change.
+	s.Empty(s.readActivityInfo(ref).ActivityId)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_TasksDeferredToNextWrite() {
+	ref := s.loadRunningTestExecution(1)
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		func(ctx chasm.MutableContext, component chasm.Component) error {
+			ctx.AddTask(component, chasm.TaskAttributes{}, &commonpb.Payload{Data: []byte("deferred")})
+			return nil
+		}, chasm.WithSpeculative())
+	s.NoError(err)
+
+	request := s.expectPersistedActivityInfo(ref, &persistencespb.ActivityInfo{})
+	_, err = s.engine.UpdateComponent(context.Background(), ref,
+		func(chasm.MutableContext, chasm.Component) error { return nil })
+	s.NoError(err)
+
+	var chasmTasks []tasks.Task
+	for _, categoryTasks := range (*request).UpdateWorkflowMutation.Tasks {
+		for _, task := range categoryTasks {
+			if _, ok := task.(*tasks.ChasmTask); ok {
+				chasmTasks = append(chasmTasks, task)
+			}
+		}
+	}
+	s.Len(chasmTasks, 1)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_RefUsable() {
+	ref := s.loadRunningTestExecution(1)
+
+	serializedRef, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+	speculativeRef, err := chasm.DeserializeComponentRef(serializedRef)
+	s.NoError(err)
+
+	s.Equal("a", s.readActivityInfo(speculativeRef).ActivityId)
+
+	persisted := &persistencespb.ActivityInfo{}
+	s.expectPersistedActivityInfo(ref, persisted)
+	_, err = s.engine.UpdateComponent(context.Background(), speculativeRef,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.TaskQueue = "b" }))
+	s.NoError(err)
+	s.Equal("a", persisted.ActivityId)
+	s.Equal("b", persisted.TaskQueue)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_CloseIsPersisted() {
+	ref := s.loadRunningTestExecution(1)
+	worker := &commonpb.Principal{Type: "jwt", Name: "worker"}
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+
+	persisted := &persistencespb.ActivityInfo{}
+	request := s.expectPersistedActivityInfo(ref, persisted)
+	_, err = s.engine.UpdateComponent(headers.SetPrincipal(context.Background(), worker), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.CancelRequested = true }), chasm.WithSpeculative())
+	s.NoError(err)
+
+	mutation := (*request).UpdateWorkflowMutation
+	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, mutation.ExecutionState.State)
+	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, mutation.ExecutionState.Status)
+	s.ProtoEqual(worker, mutation.UpsertChasmNodes[""].GetMetadata().GetComponentAttributes().GetClosedByPrincipal())
+	// The earlier pending speculative change is persisted in the same write.
+	s.Equal("a", persisted.ActivityId)
+	s.True(persisted.CancelRequested)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_RequestIDDedup() {
+	ref := s.loadRunningTestExecution(1)
+
+	calls := 0
+	updateFn := func(chasm.MutableContext, chasm.Component) error {
+		calls++
+		return nil
+	}
+	_, err := s.engine.UpdateComponent(context.Background(), ref, updateFn,
+		chasm.WithSpeculative(), chasm.WithRequestID("r1"))
+	s.NoError(err)
+	_, err = s.engine.UpdateComponent(context.Background(), ref, updateFn,
+		chasm.WithSpeculative(), chasm.WithRequestID("r1"))
+	s.ErrorIs(err, chasm.ErrRequestIDAlreadyUsed)
+	s.Equal(1, calls)
 }
 
 func (s *chasmEngineSuite) TestReadComponent_Success() {
@@ -2436,6 +3000,69 @@ func (s *chasmEngineSuite) TestUpdateWithStartExecution_NotFound() {
 	deserializedRef, err := chasm.DeserializeComponentRef(result.ExecutionRef)
 	s.NoError(err)
 	s.Equal(result.ExecutionKey, deserializedRef.ExecutionKey)
+}
+
+func (s *chasmEngineSuite) TestUpdateWithStartExecution_Speculative_ExistingRunning() {
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	executionKey := chasm.ExecutionKey{
+		NamespaceID: string(tests.NamespaceID),
+		BusinessID:  tv.WorkflowID(),
+	}
+
+	s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+		Return(&persistence.GetCurrentExecutionResponse{RunID: tv.RunID()}, nil).Times(1)
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(&persistence.GetWorkflowExecutionResponse{
+			State: s.buildPersistenceMutableState(
+				chasm.ExecutionKey{NamespaceID: executionKey.NamespaceID, BusinessID: executionKey.BusinessID, RunID: tv.RunID()},
+				&persistencespb.ActivityInfo{},
+				enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+				enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				nil,
+			),
+		}, nil).Times(1)
+	// No UpdateWorkflowExecution is expected.
+
+	result, err := s.engine.UpdateWithStartExecution(
+		context.Background(),
+		chasm.NewComponentRef[*testComponent](executionKey),
+		func(chasm.MutableContext) (chasm.RootComponent, error) {
+			s.Fail("startFn must not run for an existing execution")
+			return nil, nil
+		},
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }),
+		useExistingPolicy,
+		chasm.WithSpeculative(),
+	)
+	s.NoError(err)
+	s.False(result.Created)
+}
+
+func (s *chasmEngineSuite) TestUpdateWithStartExecution_Speculative_CreatesNormally() {
+	tv := testvars.New(s.T())
+	executionKey := chasm.ExecutionKey{
+		NamespaceID: string(tests.NamespaceID),
+		BusinessID:  tv.WorkflowID(),
+	}
+
+	s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+		Return(nil, serviceerror.NewNotFound("execution not found")).Times(1)
+	s.mockExecutionManager.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).
+		Return(tests.CreateWorkflowExecutionResponse, nil).Times(1)
+	s.mockEngine.EXPECT().NotifyChasmExecution(gomock.Any(), gomock.Any()).Return().Times(1)
+
+	result, err := s.engine.UpdateWithStartExecution(
+		context.Background(),
+		chasm.NewComponentRef[*testComponent](executionKey),
+		func(chasm.MutableContext) (chasm.RootComponent, error) {
+			return &testComponent{ActivityInfo: &persistencespb.ActivityInfo{}}, nil
+		},
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }),
+		chasm.WithSpeculative(),
+	)
+	s.NoError(err)
+	s.True(result.Created)
 }
 
 func (s *chasmEngineSuite) TestUpdateWithStartExecution_NotFound_SetsContextMetadata() {
@@ -3485,6 +4112,9 @@ type testComponent struct {
 }
 
 func (l *testComponent) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	if l.ActivityInfo.GetCancelRequested() {
+		return chasm.LifecycleStateCompleted
+	}
 	return chasm.LifecycleStateRunning
 }
 
@@ -3564,6 +4194,24 @@ func (l *testChasmLibrary) Components() []*chasm.RegistrableComponent {
 			chasm.WithRecordPrincipals()),
 		chasm.NewRegistrableComponent[*testComponentNoMetadata]("test_component_no_metadata"),
 	}
+}
+
+func (l *testChasmLibrary) Tasks() []*chasm.RegistrableTask {
+	return []*chasm.RegistrableTask{
+		chasm.NewRegistrableSideEffectTask("test_side_effect", &testSideEffectTaskHandler{}),
+	}
+}
+
+type testSideEffectTaskHandler struct {
+	chasm.SideEffectTaskHandlerBase[*commonpb.Payload]
+}
+
+func (h *testSideEffectTaskHandler) Validate(chasm.Context, *testComponent, chasm.TaskInvocation, *commonpb.Payload) (bool, error) {
+	return true, nil
+}
+
+func (h *testSideEffectTaskHandler) Execute(context.Context, chasm.ComponentRef, chasm.TaskAttributes, *commonpb.Payload) error {
+	return nil
 }
 
 func (s *chasmEngineSuite) TestConvertError() {
@@ -3832,4 +4480,117 @@ func (s *chasmEngineSuite) TestConvertError() {
 			require.ErrorIs(t, convertedErr, context.DeadlineExceeded)
 		})
 	})
+}
+
+func (s *chasmEngineSuite) TestNamespaceValidationNewerExecution() {
+	caseVersion := tests.Version + 100
+	for _, operation := range []string{"start", "update-with-start", "update-with-start assume new"} {
+		for _, closed := range []bool{false, true} {
+			for _, remote := range []bool{false, true} {
+				for _, duplicate := range []bool{false, true} {
+					s.Run(fmt.Sprintf("%s/closed=%t/remote=%t/duplicate=%t", operation, closed, remote, duplicate), func() {
+						caseVersion++
+						executionVersion := caseVersion
+						tv := testvars.New(s.T()).WithRunID("11111111-2222-3333-4444-555555555555")
+						ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+							NamespaceID: tests.NamespaceID.String(), BusinessID: tv.WorkflowID(),
+						})
+						owner := cluster.TestCurrentClusterName
+						if remote {
+							owner = cluster.TestAlternativeClusterName
+						}
+						s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, executionVersion).Return(owner).AnyTimes()
+						if !remote {
+							s.mockClusterMetadata.EXPECT().IsVersionFromSameCluster(cluster.TestCurrentClusterInitialFailoverVersion, executionVersion).Return(true).AnyTimes()
+						}
+						executionState := enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING
+						executionStatus := enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+						if closed {
+							executionState = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
+							executionStatus = enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+						}
+						requestIDs := map[string]*persistencespb.RequestIDInfo{}
+						if duplicate {
+							requestIDs[tv.RequestID()] = &persistencespb.RequestIDInfo{}
+						}
+						conflict := &persistence.CurrentWorkflowConditionFailedError{
+							RunID: tv.RunID(), State: executionState, Status: executionStatus,
+							LastWriteVersion: executionVersion, RequestIDs: requestIDs,
+						}
+						if operation != "update-with-start" {
+							s.mockExecutionManager.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, conflict)
+						}
+						if operation != "start" {
+							loads := 1
+							if closed {
+								loads = 2
+							}
+							s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+								Return(&persistence.GetCurrentExecutionResponse{RunID: tv.RunID()}, nil).Times(loads)
+							existingKey := ref.ExecutionKey
+							existingKey.RunID = tv.RunID()
+							state := s.buildPersistenceMutableState(existingKey, &persistencespb.ActivityInfo{}, executionState, executionStatus, nil)
+							state.ExecutionInfo.TransitionHistory[0].NamespaceFailoverVersion = executionVersion
+							state.ExecutionState.RequestIds = requestIDs
+							s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+								Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil)
+							if !remote && !closed && !duplicate {
+								s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+									func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+										history := request.UpdateWorkflowMutation.ExecutionInfo.TransitionHistory
+										s.Equal(executionVersion, history[len(history)-1].NamespaceFailoverVersion)
+										return tests.UpdateWorkflowExecutionResponse, nil
+									})
+								s.mockEngine.EXPECT().NotifyChasmExecution(existingKey, gomock.Any())
+							}
+						}
+
+						createFn := s.newTestExecutionFn(tv.ActivityID())
+						opts := []chasm.TransitionOption{
+							chasm.WithRequestID(tv.RequestID()),
+							chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyAllowDuplicate, chasm.BusinessIDConflictPolicyUseExisting),
+						}
+						var err error
+						var resultKey chasm.ExecutionKey
+						var deduplicated bool
+						loadedUpdateCalled := false
+						if operation == "start" {
+							result, startErr := s.engine.StartExecution(s.T().Context(), ref, createFn, opts...)
+							err, resultKey = startErr, result.ExecutionKey
+							s.False(result.Created)
+						} else {
+							if operation == "update-with-start assume new" {
+								opts = append(opts, chasm.WithAssumeNew())
+							}
+							result, updateErr := s.engine.UpdateWithStartExecution(s.T().Context(), ref, createFn,
+								func(ctx chasm.MutableContext, component chasm.Component) error {
+									if ctx.ExecutionKey().RunID == tv.RunID() {
+										loadedUpdateCalled = true
+										component.(*testComponent).ActivityInfo.ActivityId = tv.ActivityID()
+									}
+									return nil
+								}, opts...)
+							err, resultKey, deduplicated = updateErr, result.ExecutionKey, result.Deduplicated
+							s.False(result.Created)
+						}
+						switch {
+						case remote:
+							s.Equal(serviceerror.NewNamespaceNotActive(s.namespaceEntry.Name().String(), cluster.TestCurrentClusterName, owner), err)
+							s.Empty(resultKey)
+						case closed && !duplicate:
+							s.Equal(serviceerror.NewUnavailablef("execution write version %d is older than existing execution version %d", tests.Version, executionVersion), err)
+							s.Empty(resultKey)
+						default:
+							s.NoError(err)
+							s.Equal(tv.RunID(), resultKey.RunID)
+							if operation != "start" {
+								s.Equal(duplicate, deduplicated)
+							}
+						}
+						s.Equal(operation != "start" && !remote && !closed && !duplicate, loadedUpdateCalled)
+					})
+				}
+			}
+		}
+	}
 }

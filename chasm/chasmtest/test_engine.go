@@ -40,11 +40,12 @@ type (
 	// changes the tree and by [NotifyExecution]. It matches the behavior of the production
 	// engine as closely as possible without persistence or shard logic.
 	Engine struct {
-		t          *testing.T
-		registry   *chasm.Registry
-		logger     log.Logger
-		metrics    metrics.Handler
-		timeSource clock.TimeSource
+		t              *testing.T
+		registry       *chasm.Registry
+		logger         log.Logger
+		metrics        metrics.Handler
+		timeSource     clock.TimeSource
+		namespaceNames map[string]string
 		// currentExecutions maps (namespaceID, businessID) to the latest run (running or closed).
 		currentExecutions map[businessKey]*execution
 		// allExecutions maps (namespaceID, businessID, runID) to any run, for lookups by specific RunID.
@@ -96,6 +97,16 @@ func WithTimeSource(ts clock.TimeSource) EngineOption {
 func WithMetricsHandler(handler metrics.Handler) EngineOption {
 	return func(e *Engine) {
 		e.metrics = handler
+	}
+}
+
+// WithNamespaceName supplies a name for the given namespace ID in test contexts.
+func WithNamespaceName(id, name string) EngineOption {
+	return func(e *Engine) {
+		if e.namespaceNames == nil {
+			e.namespaceNames = make(map[string]string)
+		}
+		e.namespaceNames[id] = name
 	}
 }
 
@@ -163,6 +174,9 @@ func (e *Engine) StartExecution(
 	opts ...chasm.TransitionOption,
 ) (chasm.StartExecutionResult, error) {
 	options := constructTransitionOptions(opts...)
+	if options.Speculative {
+		return chasm.StartExecutionResult{}, chasm.ErrSpeculativeStartExecution
+	}
 	bKey := newBusinessKey(ref.ExecutionKey)
 
 	current, hasCurrent := e.currentExecutions[bKey]
@@ -225,7 +239,7 @@ func (e *Engine) UpdateWithStartExecution(
 			if err := conflictPolicyAllowsUpdate(ref, current, options.ConflictPolicy); err != nil {
 				return chasm.EngineUpdateWithStartExecutionResult{}, err
 			}
-			serializedRef, err := e.updateComponentInExecution(ctx, current, ref, updateFn, options.RequestID)
+			serializedRef, err := e.updateComponentInExecution(ctx, current, ref, updateFn, options.RequestID, options.Speculative)
 			if err != nil {
 				return chasm.EngineUpdateWithStartExecutionResult{}, err
 			}
@@ -290,7 +304,7 @@ func (e *Engine) UpdateComponent(
 		}
 	}
 
-	return e.updateComponentInExecution(ctx, execution, ref, updateFn, options.RequestID)
+	return e.updateComponentInExecution(ctx, execution, ref, updateFn, options.RequestID, options.Speculative)
 }
 
 func (e *Engine) ReadComponent(
@@ -638,8 +652,12 @@ func (e *Engine) newExecution(key chasm.ExecutionKey) *execution {
 		},
 		HandleIsWorkflow: func() bool { return false },
 		HandleGetNamespaceEntry: func() *namespace.Namespace {
+			name := e.namespaceNames[key.NamespaceID]
+			if name == "" {
+				name = key.NamespaceID
+			}
 			return namespace.NewLocalNamespaceForTest(
-				&persistencespb.NamespaceInfo{Id: key.NamespaceID, Name: key.NamespaceID},
+				&persistencespb.NamespaceInfo{Id: key.NamespaceID, Name: name},
 				&persistencespb.NamespaceConfig{},
 				cluster.TestCurrentClusterName,
 			)
@@ -806,6 +824,7 @@ func (e *Engine) updateComponentInExecution(
 	ref chasm.ComponentRef,
 	updateFn func(chasm.MutableContext, chasm.Component) error,
 	requestID string,
+	speculative bool,
 ) ([]byte, error) {
 	mutableCtx := chasm.NewMutableContext(ctx, execution.node)
 	component, err := execution.node.Component(mutableCtx, ref)
@@ -817,9 +836,21 @@ func (e *Engine) updateComponentInExecution(
 		return nil, e.rollback(execution, err)
 	}
 
-	changed, err := e.closeTransaction(ctx, execution)
-	if err != nil {
-		return nil, e.rollback(execution, err)
+	decision := chasm.TransitionDecision{PersistNow: true}
+	if speculative {
+		if err = execution.node.ApplySpeculativeTransition(ctx); err != nil {
+			return nil, err
+		}
+		if decision, err = execution.node.SpeculativeTransitionDecision(ctx); err != nil {
+			return nil, err
+		}
+	}
+	// A speculative transition that isn't persisted leaves the transaction open: the next
+	// non-speculative transition closes it and generates the tasks.
+	if decision.PersistNow {
+		if err = e.closeTransaction(ctx, execution); err != nil {
+			return nil, err
+		}
 	}
 	execution.recordRequestID(requestID)
 
@@ -858,8 +889,6 @@ func constructTransitionOptions(opts ...chasm.TransitionOption) chasm.Transition
 	for _, opt := range opts {
 		opt(&options)
 	}
-	// NOTE: TransitionOptions.Speculative is intentionally not implemented here. It is also
-	// unimplemented in the production engine (see the TODO in service/history/chasm_engine.go).
 	return options
 }
 

@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/chasm"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/common"
+	commonlinks "go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -71,6 +72,7 @@ type TaskExecutorOptions struct {
 	HistoryClient          resource.HistoryClient
 	ChasmRegistry          *chasm.Registry
 	TestHooks              testhooks.TestHooks
+	LinkValidator          commonlinks.Validator
 }
 
 func RegisterExecutor(
@@ -446,7 +448,7 @@ func (e taskExecutor) saveResult(
 			err = e.saveStartedResult(node, operation, result)
 		default:
 			// Operation completed synchronously. Store the result and update the state machine.
-			links := commonnexus.ConvertNexusLinksToProtoLinks(result.Links, e.Logger)
+			links := commonnexus.ConvertAndSanitizeHandlerLinks(result.Links, node.NamespaceName(), e.LinkValidator, e.Logger)
 			err = handleSuccessfulOperationResult(node, operation, result.Successful, links)
 		}
 		if err != nil {
@@ -480,7 +482,7 @@ func (e taskExecutor) saveStartedResult(node *hsm.Node, operation Operation, res
 	if err != nil {
 		return err
 	}
-	links := commonnexus.ConvertNexusLinksToProtoLinks(result.Links, e.Logger)
+	links := commonnexus.ConvertAndSanitizeHandlerLinks(result.Links, node.NamespaceName(), e.LinkValidator, e.Logger)
 	event := node.AddHistoryEvent(enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED, func(e *historypb.HistoryEvent) {
 		// nolint:revive // We must mutate here even if the linter doesn't like it.
 		e.Attributes = &historypb.HistoryEvent_NexusOperationStartedEventAttributes{
@@ -588,6 +590,9 @@ func (e taskExecutor) handleStartOperationError(
 	case errors.Is(callErr, ErrInvalidOperationToken):
 		// Following practices from workflow task completion payload size limit enforcement, we do not retry this
 		// operation if the response's operation token is too large.
+		return handleNonRetryableStartOperationError(node, operation, callErr)
+	case errors.Is(callErr, commonnexus.ErrRedirectNotAllowed):
+		// Redirects are never followed, and the destination will keep redirecting, so do not retry.
 		return handleNonRetryableStartOperationError(node, operation, callErr)
 	case errors.As(callErr, &opTimeoutBelowMinErr):
 		// Not enough time to execute another request, resolve the operation with a timeout.
@@ -931,7 +936,9 @@ func (e taskExecutor) saveCancelationResult(ctx context.Context, env hsm.Environ
 			if callErr != nil {
 				var handlerErr *nexus.HandlerError
 				var opTimeoutBelowMinErr *operationTimeoutBelowMinError
-				isRetryable := !errors.As(callErr, &opTimeoutBelowMinErr) && (!errors.As(callErr, &handlerErr) || handlerErr.Retryable())
+				isRetryable := !errors.As(callErr, &opTimeoutBelowMinErr) &&
+					!errors.Is(callErr, commonnexus.ErrRedirectNotAllowed) &&
+					(!errors.As(callErr, &handlerErr) || handlerErr.Retryable())
 				failure, err := callErrToFailure(callErr, isRetryable)
 				if err != nil {
 					return hsm.TransitionOutput{}, err
@@ -1145,6 +1152,9 @@ func isDestinationDown(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrInvalidOperationToken) {
+		return false
+	}
+	if errors.Is(err, commonnexus.ErrRedirectNotAllowed) {
 		return false
 	}
 	var opTimeoutBelowMinErr *operationTimeoutBelowMinError

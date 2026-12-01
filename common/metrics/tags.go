@@ -68,6 +68,7 @@ const (
 	queryTypeTag                                   = "query_type"
 	namespaceAllValue                              = "all"
 	clientName                                     = "client_name"
+	eventType                                      = "event_type"
 	isInternal                                     = "is_internal"
 	unknownValue                                   = "_unknown_"
 	totalMetricSuffix                              = "_total"
@@ -76,6 +77,7 @@ const (
 	trueValue                                      = "true"
 	errorPrefix                                    = "*"
 	ScalerShadowModeTagName                        = "scaler_shadow_mode"
+	sessionAdmissionModeTagName                    = "session_admission_mode"
 
 	queryTypeStackTrace       = "__stack_trace"
 	queryTypeOpenSessions     = "__open_sessions"
@@ -281,6 +283,14 @@ func CommandTypeTag(value string) Tag {
 		value = unknownValue
 	}
 	return Tag{Key: commandType, Value: value}
+}
+
+// EventTypeTag returns a new event type tag.
+func EventTypeTag(value string) Tag {
+	if len(value) == 0 {
+		value = unknownValue
+	}
+	return Tag{Key: eventType, Value: value}
 }
 
 // Returns a new service role tag.
@@ -704,6 +714,14 @@ func HeaderCallsiteTag(kind string) Tag {
 
 func TimeoutTypeTag(timeoutType string) Tag {
 	return Tag{Key: timeoutTypeTagName, Value: timeoutType}
+}
+
+// SessionAdmissionModeTag is the admission mode of the worker a workflow is bound to: single or multi session.
+func SessionAdmissionModeTag(exclusive bool) Tag {
+	if exclusive {
+		return Tag{Key: sessionAdmissionModeTagName, Value: "single"}
+	}
+	return Tag{Key: sessionAdmissionModeTagName, Value: "multi"}
 }
 
 func ScalerShadowModeTag(enabled bool) Tag {

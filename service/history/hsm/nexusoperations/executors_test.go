@@ -39,6 +39,7 @@ import (
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/resource"
+	test "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm"
@@ -459,6 +460,27 @@ func TestProcessInvocationTask(t *testing.T) {
 			},
 		},
 		{
+			name:           "redirect rejected by HTTP client",
+			requestTimeout: time.Hour,
+			httpCallerErr: &url.Error{
+				Op:  "Post",
+				URL: "http://169.254.169.254/latest/meta-data/",
+				Err: commonnexus.ErrRedirectNotAllowed,
+			},
+			expectedMetricOutcome: "unknown-error",
+			checkOutcome: func(t *testing.T, op nexusoperations.Operation, events []*historypb.HistoryEvent) {
+				require.Equal(t, enumsspb.NEXUS_OPERATION_STATE_FAILED, op.State())
+				require.Len(t, events, 1)
+				failure := events[0].GetNexusOperationFailedEventAttributes().Failure.Cause
+				require.Contains(t, failure.Message, commonnexus.ErrRedirectNotAllowed.Error())
+			},
+			checkCallerMetrics: func(t *testing.T, snapshot metricstest.CaptureSnapshot) {
+				failedCount := snapshot[chasmnexus.NexusOperationFailedCount.Name()]
+				require.Len(t, failedCount, 1)
+				require.Equal(t, "caller_error", failedCount[0].Tags["reason"])
+			},
+		},
+		{
 			name:                  "invocation timeout by request timeout",
 			requestTimeout:        2 * time.Millisecond,
 			schedToCloseTimeout:   time.Hour,
@@ -753,6 +775,7 @@ func TestProcessInvocationTask(t *testing.T) {
 				},
 			}
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				Config: &nexusoperations.Config{
 					RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(tc.requestTimeout),
 					MaxOperationTokenLength: dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
@@ -909,6 +932,7 @@ func TestProcessTimeoutTaskDoesNotEmitMetricWhenDeletionFails(t *testing.T) {
 	capture := captureHandler.StartCapture()
 	defer captureHandler.StopCapture(capture)
 	require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+		LinkValidator:  test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 		MetricsHandler: captureHandler,
 		Config:         &nexusoperations.Config{},
 	}))
@@ -981,6 +1005,7 @@ func TestProcessTimeoutTask_EmitsCallerMetrics(t *testing.T) {
 			defer captureHandler.StopCapture(capture)
 
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+				LinkValidator:  test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				MetricsHandler: captureHandler,
 				Config:         config,
 			}))
@@ -1383,6 +1408,7 @@ func TestProcessCancelationTask(t *testing.T) {
 			}
 
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				Config: &nexusoperations.Config{
 					RequestTimeout:                      dynamicconfig.GetDurationPropertyFnFilteredByDestination(tc.requestTimeout),
 					MinRequestTimeout:                   dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
@@ -1464,6 +1490,7 @@ func TestProcessCancelationTask_OperationCompleted(t *testing.T) {
 		namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0), nil)
 
 	require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+		LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 		Config: &nexusoperations.Config{
 			RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
 			UseNewFailureWireFormat: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
@@ -1672,6 +1699,7 @@ func TestProcessCancelationTask_SystemEndpoint(t *testing.T) {
 			chasmRegistry := tc.setupChasmRegistry(t)
 
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				Config: &nexusoperations.Config{
 					RequestTimeout:                      dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
 					MinRequestTimeout:                   dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
@@ -2096,6 +2124,7 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 			chasmRegistry := tc.setupChasmRegistry(t)
 
 			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 				Config: &nexusoperations.Config{
 					RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
 					MinRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
