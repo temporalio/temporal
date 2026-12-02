@@ -33,7 +33,7 @@ func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
-		rules[i] = Rule{Key: rs.Key, Scope: matcher, ActivationProbability: activation, Probability: probability}
+		rules[i] = Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}
 	}
 	// A throwaway registry validates the rules as a real one will.
 	if err := NewRegistry().SetRules(0, rules); err != nil {

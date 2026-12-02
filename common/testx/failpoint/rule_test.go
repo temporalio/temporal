@@ -70,7 +70,7 @@ func (s *rulesSuite) TestSetRulesValidates() {
 	})
 
 	s.Run("a rule that an earlier rule decides first is an error", func(s *rulesSuite) {
-		rule := func(key string, scope failpoint.Matcher) failpoint.Rule {
+		rule := func(key failpoint.KeyPattern, scope failpoint.Matcher) failpoint.Rule {
 			return failpoint.Rule{Key: key, Scope: scope, ActivationProbability: 1, Probability: 1}
 		}
 		for _, tc := range []struct {

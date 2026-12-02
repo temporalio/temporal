@@ -10,14 +10,44 @@ import (
 	"sync/atomic"
 )
 
+// KeyPattern selects keys by name. "*" matches any text, including none, anywhere in the name;
+// there is no other syntax. A pattern without "*" names one key exactly. Key names cannot contain
+// "*", so every key name is also the pattern that selects only that key.
+type KeyPattern string
+
+// exact reports whether the pattern names one key, so it has no "*".
+func (p KeyPattern) exact() bool {
+	return !strings.Contains(string(p), "*")
+}
+
+// matches reports whether name matches the pattern, where "*" matches any text, including none.
+func (p KeyPattern) matches(name string) bool {
+	parts := strings.Split(string(p), "*")
+	if len(parts) == 1 {
+		return string(p) == name
+	}
+	if !strings.HasPrefix(name, parts[0]) {
+		return false
+	}
+	name = name[len(parts[0]):]
+	last := parts[len(parts)-1]
+	for _, part := range parts[1 : len(parts)-1] {
+		i := strings.Index(name, part)
+		if i < 0 {
+			return false
+		}
+		name = name[i+len(part):]
+	}
+	return strings.HasSuffix(name, last)
+}
+
 // Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
 // key and rule; then each execution of an activated key fires with Probability. Both draws depend
 // only on the seed, the key name and the execution number, so a seed replays the same decisions.
 type Rule struct {
-	// Key is a declared key name or a pattern. In a pattern, "*" matches any text, including none,
-	// anywhere in the name; there is no other syntax. Rules fire switches only. A pattern never
-	// matches a key declared NoChaos, and a rule that names one is an error.
-	Key string
+	// Key selects the keys the rule applies to. Rules fire switches only. A pattern never matches a
+	// key declared NoChaos, and a rule that names one is an error.
+	Key KeyPattern
 	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
 	Scope Matcher
 	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
@@ -27,19 +57,11 @@ type Rule struct {
 	Probability float64
 }
 
-func (r Rule) isPattern() bool {
-	return strings.Contains(r.Key, "*")
-}
-
 // shadows reports whether r decides every execution that later could, so later is never reached. It
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
 // a pattern before a narrower one, and it does not find every case.
 func (r Rule) shadows(later Rule) bool {
-	return matchPattern(r.Key, later.Key) && (r.Scope.any() || r.Scope == later.Scope)
-}
-
-func (r Rule) matchesName(name string) bool {
-	return matchPattern(r.Key, name)
+	return r.Key.matches(string(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
 }
 
 // ruleList is one version of the rules. Only its caches and counters change.
@@ -60,7 +82,7 @@ func (l *ruleList) candidates(name string) []candidate {
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
-		if !rule.matchesName(name) || (noChaos && rule.isPattern()) {
+		if !rule.Key.matches(name) || (noChaos && !rule.Key.exact()) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
@@ -141,30 +163,9 @@ func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 	return c
 }
 
-// matchPattern reports whether name matches pattern, where "*" matches any text, including none.
-func matchPattern(pattern, name string) bool {
-	parts := strings.Split(pattern, "*")
-	if len(parts) == 1 {
-		return pattern == name
-	}
-	if !strings.HasPrefix(name, parts[0]) {
-		return false
-	}
-	name = name[len(parts[0]):]
-	last := parts[len(parts)-1]
-	for _, part := range parts[1 : len(parts)-1] {
-		i := strings.Index(name, part)
-		if i < 0 {
-			return false
-		}
-		name = name[i+len(part):]
-	}
-	return strings.HasSuffix(name, last)
-}
-
 func validateRules(rules []Rule) error {
 	type id struct {
-		key   string
+		key   KeyPattern
 		scope Matcher
 	}
 	seen := make(map[id]bool, len(rules))
@@ -172,8 +173,8 @@ func validateRules(rules []Rule) error {
 		if rule.Key == "" {
 			return errors.New("failpoint rule key must not be empty")
 		}
-		if !rule.isPattern() {
-			if err := requireDeclared(rule.Key); err != nil {
+		if rule.Key.exact() {
+			if err := requireDeclared(string(rule.Key)); err != nil {
 				return err
 			}
 		}
