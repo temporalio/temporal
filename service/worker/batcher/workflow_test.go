@@ -237,6 +237,9 @@ func (s *batcherSuite) TestTargetExecutionTypeForRequest() {
 		{"terminate activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
 		{"cancel activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
 		{"delete activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"terminate nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+		{"cancel nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+		{"delete nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
 	} {
 		s.Run(tc.name, func() {
 			s.Equal(tc.expected, TargetExecutionTypeForRequest(tc.request))
