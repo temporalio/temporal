@@ -43,6 +43,27 @@ func (r Rule) matchesName(name string) bool {
 	return matchPattern(r.Key, name)
 }
 
+// matchPattern reports whether name matches pattern, where "*" matches any text, including none.
+func matchPattern(pattern, name string) bool {
+	parts := strings.Split(pattern, "*")
+	if len(parts) == 1 {
+		return pattern == name
+	}
+	if !strings.HasPrefix(name, parts[0]) {
+		return false
+	}
+	name = name[len(parts[0]):]
+	last := parts[len(parts)-1]
+	for _, part := range parts[1 : len(parts)-1] {
+		i := strings.Index(name, part)
+		if i < 0 {
+			return false
+		}
+		name = name[i+len(part):]
+	}
+	return strings.HasSuffix(name, last)
+}
+
 // SetRules replaces the registry's rules. The registry consults them for a key only when no
 // failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
 //

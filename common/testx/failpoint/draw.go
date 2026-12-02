@@ -4,7 +4,6 @@ import (
 	"hash/fnv"
 	"io"
 	"math/rand/v2"
-	"strings"
 )
 
 // Pick makes a seeded choice outside the failpoints, such as a test harness's configuration value.
@@ -36,25 +35,4 @@ func draw(seed, nameMix, n uint64) float64 {
 	var pcg rand.PCG
 	pcg.Seed(seed^nameMix, n)
 	return float64(pcg.Uint64()>>11) / (1 << 53)
-}
-
-// matchPattern reports whether name matches pattern, where "*" matches any text, including none.
-func matchPattern(pattern, name string) bool {
-	parts := strings.Split(pattern, "*")
-	if len(parts) == 1 {
-		return pattern == name
-	}
-	if !strings.HasPrefix(name, parts[0]) {
-		return false
-	}
-	name = name[len(parts[0]):]
-	last := parts[len(parts)-1]
-	for _, part := range parts[1 : len(parts)-1] {
-		i := strings.Index(name, part)
-		if i < 0 {
-			return false
-		}
-		name = name[i+len(part):]
-	}
-	return strings.HasSuffix(name, last)
 }
