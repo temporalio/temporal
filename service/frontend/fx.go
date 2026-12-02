@@ -1119,12 +1119,31 @@ func HandlerProvider(
 	registry *chasm.Registry,
 	frontendServiceResolver membership.ServiceResolver,
 	nsHandler *namespaceHandler,
+	metricsHandler metrics.Handler,
+	rpcFactory common.RPCFactory,
 ) Handler {
 	workerDeploymentReadRateLimiter := configs.NewGlobalNamespaceRateLimiter(
 		frontendServiceResolver,
 		serviceConfig.GlobalWorkerDeploymentReadRPS,
 		serviceConfig.GlobalWorkerDeploymentReadBurstRatio,
 		log.With(logger, tag.ComponentRPCHandler, tag.ScopeNamespace),
+	)
+
+	connFn := func(role primitives.ServiceName, address string) grpc.ClientConnInterface {
+		if role == primitives.MatchingService {
+			return rpcFactory.CreateMatchingGRPCConnection(address)
+		}
+		return rpcFactory.CreateHistoryGRPCConnection(address)
+	}
+	peerHealthChecker := newPeerHealthChecker(
+		membershipMonitor,
+		newGRPCPeerProbe(connFn),
+		func(s healthpb.HealthCheckResponse_ServingStatus) {
+			healthServer.SetServingStatus(WorkflowServiceName, s)
+		},
+		serviceConfig.PeerHealthCheck,
+		metricsHandler,
+		logger,
 	)
 
 	wfHandler := NewWorkflowHandler(
@@ -1164,6 +1183,7 @@ func HandlerProvider(
 			saValidator,
 			linkValidator,
 		),
+		peerHealthChecker,
 	)
 	return wfHandler
 }

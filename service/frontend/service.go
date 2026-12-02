@@ -249,6 +249,7 @@ type Config struct {
 
 	// Health check
 	HistoryHostErrorPercentage dynamicconfig.FloatPropertyFn
+	PeerHealthCheck            peerHealthCheckConfig
 
 	LogAllReqErrors dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
@@ -456,7 +457,11 @@ func NewConfig(
 
 		MaskInternalErrorDetails: dynamicconfig.FrontendMaskInternalErrorDetails.Get(dc),
 
-		HistoryHostErrorPercentage:              dynamicconfig.HistoryHostErrorPercentage.Get(dc),
+		HistoryHostErrorPercentage: dynamicconfig.HistoryHostErrorPercentage.Get(dc),
+		PeerHealthCheck: peerHealthCheckConfig{
+			Enabled:  dynamicconfig.FrontendPeerHealthCheckEnabled.Get(dc),
+			Settings: dynamicconfig.FrontendPeerHealthCheckSettings.Get(dc),
+		},
 		LogAllReqErrors:                         dynamicconfig.LogAllReqErrors.Get(dc),
 		EnableEagerWorkflowStart:                dynamicconfig.EnableEagerWorkflowStart.Get(dc),
 		EnableSingleSessionWorkers:              dynamicconfig.EnableSingleSessionWorkers.Get(dc),
