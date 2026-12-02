@@ -55,14 +55,21 @@ func (r *Registry) lookup(name string, scope Scope) *Failpoint {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	regs := r.failpoints[name]
 	var fallback *Failpoint
-	for _, reg := range r.failpoints[name] {
+	for _, reg := range regs {
 		switch {
 		case reg.matcher.any():
 			fallback = reg.failpoint
 		case reg.matcher.matches(scope):
 			return reg.failpoint
 		default:
+		}
+	}
+	if fallback == nil {
+		// No registration applies: tell the ones that record why they did not fire.
+		for _, reg := range regs {
+			reg.failpoint.noteMiss(scope)
 		}
 	}
 	return fallback

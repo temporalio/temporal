@@ -1,7 +1,14 @@
 // Package failpoint injects faults at named points in code under test.
 package failpoint
 
-import "sync"
+import (
+	"slices"
+	"sync"
+	"sync/atomic"
+)
+
+// maxMissedScopes bounds the scopes that RecordMisses remembers.
+const maxMissedScopes = 8
 
 // Failpoint switches an alternate branch on at a named key in code under test. A new failpoint
 // starts off and is configured with On. Call Disable to turn it off.
@@ -14,11 +21,50 @@ type Failpoint struct {
 
 	// totalFires counts every fire of the failpoint, so tests can check that it was reached.
 	totalFires int64
+
+	// recording is whether RecordMisses was called. It is read without mu, so an execution that no
+	// registration applies to costs a failpoint that did not ask to record one atomic load.
+	recording atomic.Bool
+	// missed holds the scopes of the executions that no registration applied to, if recording.
+	missed []string
 }
 
 // New creates a Failpoint with the given key.
 func New(key Switch) *Failpoint {
 	return &Failpoint{key: key}
+}
+
+// RecordMisses makes the failpoint remember up to 8 distinct scopes of executions of its key that no
+// registration applied to, for MissedScopes: a test reads them to see why a failpoint never fired.
+// Without this call the failpoint records nothing. It returns the failpoint, so it chains.
+func (f *Failpoint) RecordMisses() *Failpoint {
+	f.recording.Store(true)
+	return f
+}
+
+// MissedScopes returns the scopes that RecordMisses remembered, in the order that they were first
+// seen, each as space-separated name=value pairs, or "no scope" for an execution without one.
+func (f *Failpoint) MissedScopes() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return slices.Clone(f.missed)
+}
+
+// noteMiss remembers the scope of an execution that no registration of the key applied to.
+func (f *Failpoint) noteMiss(scope Scope) {
+	if !f.recording.Load() {
+		return
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	if len(f.missed) >= maxMissedScopes {
+		return
+	}
+	if text := formatScope(scope); !slices.Contains(f.missed, text) {
+		f.missed = append(f.missed, text)
+	}
 }
 
 // Disable turns the failpoint off.

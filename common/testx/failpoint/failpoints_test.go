@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -155,4 +156,56 @@ func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
 			require.Zero(t, allocs)
 		})
 	}
+}
+
+func (s *failpointSuite) TestRecordMisses() {
+	// registerFor returns a failpoint that applies to tenant t1 only, in a new registry.
+	registerFor := func(record bool) (*failpoint.Registry, *failpoint.Failpoint) {
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testSwitch).On()
+		if record {
+			fp.RecordMisses()
+		}
+		registry.Set(fp, tenant.Matches("t1"))
+		return registry, fp
+	}
+
+	s.Run("remembers the scopes that no registration applies to, once each, in order", func(s *failpointSuite) {
+		registry, fp := registerFor(true)
+		for _, id := range []string{"t2", "t3", "t2"} {
+			s.False(testSwitch.Trip(registry, tenant.Is(id)))
+		}
+		s.False(testSwitch.Trip(registry))
+		s.Equal([]string{"tenant=t2", "tenant=t3", "no scope"}, fp.MissedScopes())
+	})
+
+	s.Run("an execution that a registration applies to is not a miss", func(s *failpointSuite) {
+		registry, fp := registerFor(true)
+		s.True(testSwitch.Trip(registry, tenant.Is("t1")))
+		s.Empty(fp.MissedScopes())
+	})
+
+	s.Run("a registration without a matcher applies to every scope", func(s *failpointSuite) {
+		registry, fp := registerFor(true)
+		registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
+		s.True(testSwitch.Trip(registry, tenant.Is("t2")))
+		s.Empty(fp.MissedScopes())
+	})
+
+	s.Run("keeps at most 8 scopes", func(s *failpointSuite) {
+		registry, fp := registerFor(true)
+		for i := range 20 {
+			testSwitch.Trip(registry, tenant.Is(fmt.Sprintf("other-%d", i)))
+		}
+		got := fp.MissedScopes()
+		s.Len(got, 8)
+		s.Equal("tenant=other-0", got[0])
+		s.Equal("tenant=other-7", got[7])
+	})
+
+	s.Run("records nothing unless asked", func(s *failpointSuite) {
+		registry, fp := registerFor(false)
+		s.False(testSwitch.Trip(registry, tenant.Is("t2")))
+		s.Empty(fp.MissedScopes())
+	})
 }

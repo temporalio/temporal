@@ -2,6 +2,7 @@
 package failpointtest
 
 import (
+	"strings"
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
@@ -45,7 +46,7 @@ func Inject(
 	if registry == nil {
 		t.Fatal("failpointtest.Inject: the registry is nil")
 	}
-	fp := failpoint.New(key)
+	fp := failpoint.New(key).RecordMisses()
 	registry.Set(fp, options.matcher)
 	t.Cleanup(func() {
 		// Remove only this registration; the test may have replaced it.
@@ -55,9 +56,23 @@ func Inject(
 		fp.Disable()
 		// A failpoint with the wrong key or scope would otherwise make the test pass without
 		// testing anything.
-		if !options.mayNotFire && fp.TotalFires() == 0 {
-			t.Errorf("failpoint %s was injected but never fired; check its key and scope", key)
+		if fp.TotalFires() == 0 {
+			missed := describeMissed(fp.MissedScopes())
+			if options.mayNotFire {
+				t.Logf("failpoint %s was injected and never fired%s", key, missed)
+			} else {
+				t.Errorf("failpoint %s was injected but never fired; check its key and scope%s", key, missed)
+			}
 		}
 	})
 	return fp
+}
+
+// describeMissed says in which scopes the key was executed instead, to help find the reason that a
+// failpoint did not fire.
+func describeMissed(scopes []string) string {
+	if len(scopes) == 0 {
+		return "; no execution of the key outside its scope was seen"
+	}
+	return "; the key was executed in these scopes instead: [" + strings.Join(scopes, ", ") + "]"
 }
