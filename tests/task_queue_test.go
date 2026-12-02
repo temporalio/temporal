@@ -1606,10 +1606,7 @@ func (s *TaskQueueSuite) TestShutdownWorkerIsIdempotent() {
 }
 
 func (s *TaskQueueSuite) TestShutdownWorkerRefusesLaterPollOfUnloadedTaskQueue() {
-	env := s.newTestEnv(
-		testcore.WithDynamicConfig(dynamicconfig.EnableCancelWorkerPollsOnShutdown, true),
-		testcore.WithDynamicConfig(dynamicconfig.EnableMatchingFanOutForPollCancellation, true),
-	)
+	env := s.newTestEnv()
 
 	tv := testvars.New(s.T())
 	workerInstanceKey := uuid.NewString()

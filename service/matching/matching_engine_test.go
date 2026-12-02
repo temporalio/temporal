@@ -6576,7 +6576,6 @@ func TestCancelOutstandingWorkerPolls(t *testing.T) {
 		ns, registry := createMockNamespaceCache(ctrl, matchingTestNamespace)
 
 		config := defaultTestConfig()
-		config.EnableMatchingFanOutForPollCancellation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 		config.NumTaskqueueReadPartitions = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(2)
 		rawClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
 		rawClient.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).
@@ -6650,10 +6649,8 @@ func TestCancelOutstandingWorkerPolls(t *testing.T) {
 		loadErr := errors.New("could not load namespace")
 		registry.EXPECT().GetNamespaceName(nsID).Return(namespace.Name("test-namespace"), nil)
 		registry.EXPECT().GetNamespaceByID(nsID).Return(nil, loadErr)
-		config := defaultTestConfig()
-		config.EnableMatchingFanOutForPollCancellation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 		engine := &matchingEngineImpl{
-			config:            config,
+			config:            defaultTestConfig(),
 			namespaceRegistry: registry,
 			shutdownWorkers:   cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
 		}
