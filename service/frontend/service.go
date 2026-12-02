@@ -119,6 +119,8 @@ type Config struct {
 	NamespaceMinRetentionLocal              dynamicconfig.DurationPropertyFn
 	NamespaceMinRetentionGlobal             dynamicconfig.DurationPropertyFn
 
+	EnableElasticsearchNamespaceSearchAttributeAliases dynamicconfig.BoolPropertyFn
+
 	SearchAttributesNumberOfKeysLimit dynamicconfig.IntPropertyFnWithNamespaceFilter
 	SearchAttributesSizeOfValueLimit  dynamicconfig.IntPropertyFnWithNamespaceFilter
 	SearchAttributesTotalSizeLimit    dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -180,6 +182,9 @@ type Config struct {
 	// Default is 0, means, namespace will be deleted immediately.
 	DeleteNamespaceNamespaceDeleteDelay dynamicconfig.DurationPropertyFn
 
+	// How long RestoreNamespace waits for every cluster to apply the restore.
+	NamespaceRestoreConvergenceWait dynamicconfig.DurationPropertyFn
+
 	// Enable schedule-related RPCs
 	EnableSchedules dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	// Ceiling on the V1 scheduler workflow's recorded version.
@@ -213,8 +218,9 @@ type Config struct {
 	MaxConcurrentBatchOperation     dynamicconfig.IntPropertyFnWithNamespaceFilter
 	MaxExecutionCountBatchOperation dynamicconfig.IntPropertyFnWithNamespaceFilter
 	// Admin batch operations only run in the temporal-system namespace, so this limit is global.
-	MaxConcurrentAdminBatchOperation             dynamicconfig.IntPropertyFn
-	EnableBatchOperationsForStandaloneActivities dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	MaxConcurrentAdminBatchOperation                  dynamicconfig.IntPropertyFn
+	EnableBatchOperationsForStandaloneActivities      dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableBatchOperationsForStandaloneNexusOperations dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
 	EnableUpdateWorkflowExecution                              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableUpdateWorkflowExecutionAsyncAccepted                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -249,7 +255,9 @@ type Config struct {
 
 	LogAllReqErrors dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
-	EnableEagerWorkflowStart dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableEagerWorkflowStart   dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableSingleSessionWorkers dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableMultiSessionWorkers  dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
 	WorkflowRulesAPIsEnabled     dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	MaxWorkflowRulesPerNamespace dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -401,6 +409,7 @@ func NewConfig(
 		DeleteNamespacePagesPerExecution:                    dynamicconfig.DeleteNamespacePagesPerExecution.Get(dc),
 		DeleteNamespaceConcurrentDeleteExecutionsActivities: dynamicconfig.DeleteNamespaceConcurrentDeleteExecutionsActivities.Get(dc),
 		DeleteNamespaceNamespaceDeleteDelay:                 dynamicconfig.DeleteNamespaceNamespaceDeleteDelay.Get(dc),
+		NamespaceRestoreConvergenceWait:                     dynamicconfig.NamespaceRestoreConvergenceWait.Get(dc),
 
 		MaxFairnessWeightOverrideConfigLimit: dynamicconfig.MatchingMaxFairnessKeyWeightOverrides.Get(dc),
 
@@ -418,11 +427,12 @@ func NewConfig(
 		EnableDeployments:        dynamicconfig.EnableDeployments.Get(dc),
 		EnableDeploymentVersions: dynamicconfig.EnableDeploymentVersions.Get(dc),
 
-		EnableBatcher:                                dynamicconfig.FrontendEnableBatcher.Get(dc),
-		MaxConcurrentBatchOperation:                  dynamicconfig.FrontendMaxConcurrentBatchOperationPerNamespace.Get(dc),
-		MaxExecutionCountBatchOperation:              dynamicconfig.FrontendMaxExecutionCountBatchOperationPerNamespace.Get(dc),
-		MaxConcurrentAdminBatchOperation:             dynamicconfig.FrontendMaxConcurrentAdminBatchOperation.Get(dc),
-		EnableBatchOperationsForStandaloneActivities: dynamicconfig.FrontendEnableBatchOperationsForStandaloneActivities.Get(dc),
+		EnableBatcher:                                     dynamicconfig.FrontendEnableBatcher.Get(dc),
+		MaxConcurrentBatchOperation:                       dynamicconfig.FrontendMaxConcurrentBatchOperationPerNamespace.Get(dc),
+		MaxExecutionCountBatchOperation:                   dynamicconfig.FrontendMaxExecutionCountBatchOperationPerNamespace.Get(dc),
+		MaxConcurrentAdminBatchOperation:                  dynamicconfig.FrontendMaxConcurrentAdminBatchOperation.Get(dc),
+		EnableBatchOperationsForStandaloneActivities:      dynamicconfig.FrontendEnableBatchOperationsForStandaloneActivities.Get(dc),
+		EnableBatchOperationsForStandaloneNexusOperations: dynamicconfig.FrontendEnableBatchOperationsForStandaloneNexusOperations.Get(dc),
 
 		EnableUpdateWorkflowExecution:                              dynamicconfig.FrontendEnableUpdateWorkflowExecution.Get(dc),
 		EnableUpdateWorkflowExecutionAsyncAccepted:                 dynamicconfig.FrontendEnableUpdateWorkflowExecutionAsyncAccepted.Get(dc),
@@ -453,6 +463,8 @@ func NewConfig(
 		HistoryHostErrorPercentage:              dynamicconfig.HistoryHostErrorPercentage.Get(dc),
 		LogAllReqErrors:                         dynamicconfig.LogAllReqErrors.Get(dc),
 		EnableEagerWorkflowStart:                dynamicconfig.EnableEagerWorkflowStart.Get(dc),
+		EnableSingleSessionWorkers:              dynamicconfig.EnableSingleSessionWorkers.Get(dc),
+		EnableMultiSessionWorkers:               dynamicconfig.EnableMultiSessionWorkers.Get(dc),
 		WorkflowRulesAPIsEnabled:                dynamicconfig.WorkflowRulesAPIsEnabled.Get(dc),
 		MaxWorkflowRulesPerNamespace:            dynamicconfig.MaxWorkflowRulesPerNamespace.Get(dc),
 		WorkerHeartbeatsEnabled:                 dynamicconfig.WorkerHeartbeatsEnabled.Get(dc),
@@ -476,6 +488,8 @@ func NewConfig(
 		CHASMSchedulerTimeSkippingEnabled:  dynamicconfig.CHASMSchedulerTimeSkippingEnabled.Get(dc),
 		TimeSkippingMaxSkipPerSession:      dynamicconfig.TimeSkippingMaxSkipPerSession.Get(dc),
 		TimeSkippingMaxAccumulatedDuration: dynamicconfig.TimeSkippingMaxAccumulatedDuration.Get(dc),
+
+		EnableElasticsearchNamespaceSearchAttributeAliases: dynamicconfig.EnableElasticsearchNamespaceSearchAttributeAliases.Get(dc),
 	}
 }
 

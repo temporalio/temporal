@@ -45,6 +45,7 @@ import (
 	"go.temporal.io/server/common/testing/protodiff"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testcontext"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
@@ -542,6 +543,88 @@ func (s *ScheduleCHASMSuite) TestMaxSkipCapsScheduleTimeSkipping() {
 		s.False(tsi.GetFastForwardInfo().GetHasCompleted())
 		s.True(tsi.GetCurrentTime().AsTime().Before(tsi.GetFastForwardInfo().GetTargetTime().AsTime()))
 	}, awaitTimeout, pollInterval)
+}
+
+// TestTimeSkippingFastForwardPropagatedToWorkflows verifies that with EnableFastForwardPropagation the
+// schedule's fast-forward target caps every workflow it starts. Ticks land at +12h and +12h+1w, both
+// before the +1w+1d target, so two workflows start; each sleeps 30d but stops at the shared target, and
+// each one's fast-forward is polled by its own workflow ID.
+func (s *ScheduleCHASMSuite) TestTimeSkippingFastForwardPropagatedToWorkflows() {
+	t := s.T()
+	env := newScheduleEnv(t, append(
+		scheduleCommonOpts(t),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.CHASMSchedulerTimeSkippingEnabled, true),
+	)...)
+	ctx := chasmContextFactory(testcontext.For(t))
+	sid := testcore.RandomizeStr("sched-ff-propagation")
+	wt := testcore.RandomizeStr("sched-ff-propagation-wt")
+	env.SdkWorker().RegisterWorkflowWithOptions(func(ctx workflow.Context) error {
+		return workflow.NewTimer(ctx, 30*24*time.Hour).Get(ctx, nil)
+	}, workflow.RegisterOptions{Name: wt})
+
+	week := 7 * 24 * time.Hour
+	firstTick := time.Now().UTC().Add(12 * time.Hour)
+	ffID := uuid.NewString()
+	_, err := env.FrontendClient().CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{
+		Namespace:  env.Namespace().String(),
+		ScheduleId: sid,
+		Schedule: &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{
+				Interval: durationpb.New(week),
+				Phase:    durationpb.New(time.Duration(firstTick.UnixNano() % week.Nanoseconds())),
+			}}},
+			Action:   startWorkflowAction(env, testcore.RandomizeStr("sched-ff-propagation-wf"), wt),
+			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
+		},
+		InitialPatch: &schedulepb.SchedulePatch{TimeSkippingConfig: &commonpb.TimeSkippingConfig{
+			Enabled: true,
+			FastForwardConfig: &commonpb.FastForwardConfig{
+				Id:                           ffID,
+				Duration:                     durationpb.New(week + 24*time.Hour),
+				EnableFastForwardPropagation: true,
+			},
+		}},
+		Identity:  "test",
+		RequestId: uuid.NewString(),
+	})
+	require.NoError(t, err)
+
+	var desc *workflowservice.DescribeScheduleResponse
+	s.Await(func(s *ScheduleCHASMSuite) {
+		desc, err = env.FrontendClient().DescribeSchedule(chasmContextFactory(s.Context()), &workflowservice.DescribeScheduleRequest{
+			Namespace: env.Namespace().String(), ScheduleId: sid,
+		})
+		s.NoError(err)
+		s.True(desc.GetInfo().GetTimeSkippingInfo().GetFastForwardInfo().GetHasCompleted())
+		s.Len(desc.GetInfo().GetRecentActions(), 2)
+	}, awaitTimeout, pollInterval)
+	require.Equal(t, int64(2), desc.GetInfo().GetActionCount())
+	targetTime := desc.GetInfo().GetTimeSkippingInfo().GetFastForwardInfo().GetTargetTime().AsTime()
+
+	var polls []<-chan fastForwardPollResult
+	var workflowIDs []string
+	for _, action := range desc.GetInfo().GetRecentActions() {
+		workflowID := action.GetStartWorkflowResult().GetWorkflowId()
+		workflowIDs = append(workflowIDs, workflowID)
+		polls = append(polls, pollFastForwardAsync(ctx, env, workflowID, ffID))
+	}
+	require.NotEqual(t, workflowIDs[0], workflowIDs[1])
+	for i, poll := range polls {
+		resp := awaitFastForwardPoll(t, poll)
+		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, resp.GetFastForwardPollingResult())
+		require.Equal(t, targetTime, resp.GetFastForwardInfo().GetTargetTime().AsTime(),
+			"workflow inherits the schedule's target, not a new duration from its own start")
+
+		wfDesc, err := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: env.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: workflowIDs[i]},
+		})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, wfDesc.GetWorkflowExecutionInfo().GetStatus(),
+			"the 30d timer must not fire past the fast-forward target")
+		require.False(t, wfDesc.GetWorkflowExtendedInfo().GetTimeSkippingInfo().GetEffectiveConfig().GetEnabled())
+	}
 }
 
 func testScheduleTimeSkippingWeekly(
@@ -6667,6 +6750,85 @@ type ScheduleCHASMSuite struct {
 
 func TestScheduleCHASMSuite(t *testing.T) {
 	parallelsuite.Run(t, &ScheduleCHASMSuite{})
+}
+
+func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
+	t.Parallel()
+	for _, policy := range []enumspb.ScheduleOverlapPolicy{
+		enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
+		enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL,
+		enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+	} {
+		t.Run(policy.String(), func(t *testing.T) {
+			t.Parallel()
+			opts := append(scheduleCommonOpts(t),
+				testcore.WithDynamicConfig(chasmscheduler.RetryPolicyInitialInterval, 10*time.Millisecond),
+				testcore.WithDynamicConfig(chasmscheduler.RetryPolicyMaximumInterval, 10*time.Millisecond),
+			)
+			env := newScheduleEnv(t, opts...)
+			ctx := chasmContextFactory(testcore.NewContext())
+			capture := env.StartNamespaceMetricCapture()
+			logs := env.StartNamespaceLogCapture()
+			sid, wid, wt := testcore.RandomizeStr("aps-recovery"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
+			var runs, rejected atomic.Int32
+			var firstRequestID atomic.Value
+			firstRequestID.Store("")
+			registerCountingWorkflow(env, wt, &runs)
+			env.InjectRequestFault(func(req any) error {
+				if request, ok := req.(*workflowservice.StartWorkflowExecutionRequest); ok {
+					firstRequestID.CompareAndSwap("", request.RequestId)
+					if request.RequestId != firstRequestID.Load().(string) {
+						return nil
+					}
+					rejected.Add(1)
+					return &serviceerror.ResourceExhausted{Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_APS_LIMIT, Message: "APS limit"}
+				}
+				return nil
+			})
+			first := time.Now().UTC().Truncate(time.Second).Add(3 * time.Second)
+			second := first.Add(20 * time.Second)
+			sched := &schedulepb.Schedule{
+				Spec:     &schedulepb.ScheduleSpec{Calendar: []*schedulepb.CalendarSpec{calendarSpec(first), calendarSpec(second)}},
+				Action:   startWorkflowAction(env, wid, wt),
+				Policies: &schedulepb.SchedulePolicies{OverlapPolicy: policy, CatchupWindow: durationpb.New(time.Hour)},
+			}
+			createSchedule(ctx, t, env, sid, sched)
+			tags := map[string]string{metrics.ScheduleBackendTag: metrics.ScheduleBackendChasm, metrics.ScheduleActionTypeTag: metrics.ScheduleActionStartWorkflow}
+			await.Require(ctx, t, func(t *await.T) {
+				// Side-effect tasks can be delivered more than once, so their
+				// attempt metrics can exceed the logical retry budget.
+				require.GreaterOrEqual(t, countMetric(capture, metrics.ScheduleActionErrors.Name(), tags), chasmscheduler.InvokerMaxStartAttempts+1)
+				require.True(t, slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
+					if record.Level != testlogger.Info || record.Message != "failed to start workflow" {
+						return false
+					}
+					for _, field := range record.Tags {
+						if field.Key() == "error" && fmt.Sprint(field.Value()) == "unprocessable task: retry limit exceeded" {
+							return true
+						}
+					}
+					return false
+				}), "expected the terminal retry-exhaustion log")
+			}, 30*time.Second, pollInterval)
+			require.GreaterOrEqual(t, rejected.Load(), int32(chasmscheduler.InvokerMaxStartAttempts))
+
+			// The later occurrence must start without a patch/update waking the
+			// schedule, while the original request remains permanently rejected.
+			await.Require(ctx, t, func(t *await.T) {
+				response, err := env.FrontendClient().DescribeSchedule(t.Context(), &workflowservice.DescribeScheduleRequest{
+					Namespace: env.Namespace().String(), ScheduleId: sid,
+				})
+				require.NoError(t, err)
+				require.Equal(t, int64(1), response.Info.ActionCount)
+				require.Zero(t, response.Info.BufferSize)
+				require.Len(t, response.Info.RecentActions, 1)
+				require.Equal(t, second, response.Info.RecentActions[0].ScheduleTime.AsTime())
+				require.NotEmpty(t, response.Info.RecentActions[0].StartWorkflowResult.RunId)
+				require.Equal(t, int32(1), runs.Load())
+				require.GreaterOrEqual(t, countMetric(capture, metrics.ScheduleActionSuccess.Name(), tags), 1)
+			}, 30*time.Second, pollInterval)
+		})
+	}
 }
 
 // TestScheduleNextActionTimeVisibility asserts that the CHASM scheduler's

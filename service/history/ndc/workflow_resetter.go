@@ -624,6 +624,7 @@ func (r *workflowResetterImpl) failWorkflowTask(
 			nil,
 			-1, // sentinel: synthetic event, no routing info
 			"",
+			resetMutableState.SessionInfo(),
 		)
 		if err != nil {
 			return err
