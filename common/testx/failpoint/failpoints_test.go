@@ -134,30 +134,6 @@ func (s *failpointSuite) TestNewDimensionPanicsOnEmptyName() {
 	s.Panics(func() { failpoint.NewDimension("") })
 }
 
-// Not in failpointSuite because testing.AllocsPerRun cannot run in parallel with other tests.
-func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
-	other := failpoint.New(failpoint.UndeclaredSwitch("test.other"))
-	other.On()
-	populated := failpoint.NewRegistry()
-	populated.Set(other, failpoint.AnyScope)
-
-	for _, tc := range []struct {
-		name     string
-		registry *failpoint.Registry
-	}{
-		{name: "nil registry", registry: nil},
-		{name: "empty registry", registry: failpoint.NewRegistry()},
-		{name: "only other keys registered", registry: populated},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			allocs := testing.AllocsPerRun(100, func() {
-				_ = testSwitch.Trip(tc.registry, tenant.Is("t1"), region.Is("eu"))
-			})
-			require.Zero(t, allocs)
-		})
-	}
-}
-
 func (s *failpointSuite) TestRecordMisses() {
 	// registerFor returns a failpoint that applies to tenant t1 only, in a new registry.
 	registerFor := func(record bool) (*failpoint.Registry, *failpoint.Failpoint) {
@@ -208,4 +184,28 @@ func (s *failpointSuite) TestRecordMisses() {
 		s.False(testSwitch.Trip(registry, tenant.Is("t2")))
 		s.Empty(fp.MissedScopes())
 	})
+}
+
+// Not in failpointSuite because testing.AllocsPerRun cannot run in parallel with other tests.
+func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
+	other := failpoint.New(failpoint.UndeclaredSwitch("test.other"))
+	other.On()
+	populated := failpoint.NewRegistry()
+	populated.Set(other, failpoint.AnyScope)
+
+	for _, tc := range []struct {
+		name     string
+		registry *failpoint.Registry
+	}{
+		{name: "nil registry", registry: nil},
+		{name: "empty registry", registry: failpoint.NewRegistry()},
+		{name: "only other keys registered", registry: populated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			allocs := testing.AllocsPerRun(100, func() {
+				_ = testSwitch.Trip(tc.registry, tenant.Is("t1"), region.Is("eu"))
+			})
+			require.Zero(t, allocs)
+		})
+	}
 }

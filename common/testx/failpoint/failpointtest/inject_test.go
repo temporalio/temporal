@@ -128,54 +128,54 @@ func (s *injectSuite) TestInject() {
 		<-done
 		s.True(rec.failed)
 	})
-}
 
-func (s *injectSuite) TestNeverFiredNamesTheScopesThatWereExecuted() {
-	for _, tc := range []struct {
-		name       string
-		mayNotFire bool
-		execute    []failpoint.ScopeValue
-		wantMsg    string
-	}{
-		{
-			name:    "the failpoint never fired and the key ran in another scope",
-			execute: []failpoint.ScopeValue{tenant.Is("t2")},
-			wantMsg: "failpoint failpointtest.inject was injected but never fired; check its key and scope; " +
-				"the key was executed in these scopes instead: [tenant=t2]",
-		},
-		{
-			name:    "the key never ran outside the scope",
-			wantMsg: "check its key and scope; no execution of the key outside its scope was seen",
-		},
-		{
-			name:       "MayNotFire logs instead of failing",
-			mayNotFire: true,
-			execute:    []failpoint.ScopeValue{tenant.Is("t2")},
-			wantMsg: "failpoint failpointtest.inject was injected and never fired; " +
-				"the key was executed in these scopes instead: [tenant=t2]",
-		},
-	} {
-		s.Run(tc.name, func(s *injectSuite) {
-			registry := failpoint.NewRegistry()
-			rec := &recordingTB{TB: s.T()}
-			opts := []failpointtest.Option{failpointtest.Scoped(tenant.Matches("t1"))}
-			if tc.mayNotFire {
-				opts = append(opts, failpointtest.MayNotFire())
-			}
-			failpointtest.Inject(rec, registry, injectKey, opts...).On()
-			for _, value := range tc.execute {
-				injectKey.Trip(registry, value)
-			}
+	s.Run("the error of a failpoint that never fired names the scopes that the key ran in", func(s *injectSuite) {
+		for _, tc := range []struct {
+			name       string
+			mayNotFire bool
+			execute    []failpoint.ScopeValue
+			wantMsg    string
+		}{
+			{
+				name:    "the failpoint never fired and the key ran in another scope",
+				execute: []failpoint.ScopeValue{tenant.Is("t2")},
+				wantMsg: "failpoint failpointtest.inject was injected but never fired; check its key and scope; " +
+					"the key was executed in these scopes instead: [tenant=t2]",
+			},
+			{
+				name:    "the key never ran outside the scope",
+				wantMsg: "check its key and scope; no execution of the key outside its scope was seen",
+			},
+			{
+				name:       "MayNotFire logs instead of failing",
+				mayNotFire: true,
+				execute:    []failpoint.ScopeValue{tenant.Is("t2")},
+				wantMsg: "failpoint failpointtest.inject was injected and never fired; " +
+					"the key was executed in these scopes instead: [tenant=t2]",
+			},
+		} {
+			s.Run(tc.name, func(s *injectSuite) {
+				registry := failpoint.NewRegistry()
+				rec := &recordingTB{TB: s.T()}
+				opts := []failpointtest.Option{failpointtest.Scoped(tenant.Matches("t1"))}
+				if tc.mayNotFire {
+					opts = append(opts, failpointtest.MayNotFire())
+				}
+				failpointtest.Inject(rec, registry, injectKey, opts...).On()
+				for _, value := range tc.execute {
+					injectKey.Trip(registry, value)
+				}
 
-			rec.finish()
-			if tc.mayNotFire {
-				s.False(rec.failed)
-				s.Equal([]string{tc.wantMsg}, rec.logs)
-				return
-			}
-			s.True(rec.failed)
-			s.Require().Len(rec.errors, 1)
-			s.Contains(rec.errors[0], tc.wantMsg)
-		})
-	}
+				rec.finish()
+				if tc.mayNotFire {
+					s.False(rec.failed)
+					s.Equal([]string{tc.wantMsg}, rec.logs)
+					return
+				}
+				s.True(rec.failed)
+				s.Require().Len(rec.errors, 1)
+				s.Contains(rec.errors[0], tc.wantMsg)
+			})
+		}
+	})
 }
