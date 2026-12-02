@@ -9,6 +9,8 @@ import (
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/persistence/transitionhistory"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -383,8 +385,23 @@ func (r *TaskRefresherImpl) refreshTasksForActivity(
 	}
 
 	pendingActivityInfos := mutableState.GetPendingActivityInfos()
+	var chasmWorkflow *chasmworkflow.Workflow
+	var chasmContext chasm.Context
+	if len(pendingActivityInfos) > 0 && mutableState.ChasmEnabled() {
+		var err error
+		chasmWorkflow, chasmContext, err = mutableState.ChasmWorkflowComponentReadOnly(ctx)
+		if err != nil {
+			return err
+		}
+	}
 
 	for _, activityInfo := range pendingActivityInfos {
+		if chasmWorkflow != nil && chasmWorkflow.HasActivity(activityInfo.GetScheduledEventId()) {
+			if err := chasmWorkflow.ValidateActivityForRecovery(chasmContext, mutableState.ChasmTree(), activityInfo.GetScheduledEventId()); err != nil {
+				return err
+			}
+			continue
+		}
 
 		// Skip task generation if this activity has not been updated since minVersionedTransition.
 		if transitionhistory.Compare(
