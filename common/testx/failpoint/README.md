@@ -96,7 +96,7 @@ failpoint off in the middle of a test. A failpoint is off until the test calls `
 
 ## Chaos
 
-Chaos fires switches at random from a seed, so a test or a cluster session can be repeated. It needs
+Chaos fires keys at random from a seed, so a test or a cluster session can be repeated. It needs
 no registered failpoint: a registry holds a list of rules, set with `registry.SetRules(seed, rules)`.
 
 ```go
@@ -105,8 +105,9 @@ err := registry.SetRules(42, []failpoint.Rule{
 })
 ```
 
-- `Key` is a declared key name or a pattern in which `*` matches any text. A pattern never matches a
-  `NoChaos` key, but an exact name does. A pattern that matches no key is valid.
+- `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only.
+  A pattern never matches a `NoChaos` key, but an exact name does. A pattern that matches no key is
+  valid.
 - `Scope` limits the rule to the executions its `Matcher` matches.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.

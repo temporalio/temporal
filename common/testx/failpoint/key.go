@@ -19,7 +19,7 @@ type keyInfo struct {
 // KeyOption changes how a key is declared.
 type KeyOption func(*keyInfo)
 
-// NoChaos declares a key that chaos rules must not fire by pattern. Use it for a key whose firing
+// NoChaos declares a key that rules must not fire by pattern. Use it for a key whose firing
 // is not legal behavior of the production code, such as a test's synchronization point. A rule that
 // names the key exactly, and a failpoint that a test registers, still fire it.
 func NoChaos(info *keyInfo) {
@@ -36,7 +36,7 @@ type Switch struct {
 // declared once; NewSwitch panics on an empty or duplicate name so that zero-value keys are always
 // invalid and two failpoints cannot share a name by accident. The description says where the
 // failpoint fires and what tests use it for, and is required so that every declared key can be
-// reported. A key can be fired at random by chaos rules unless it is declared NoChaos.
+// reported. Rules can fire a key at random unless it is declared NoChaos.
 func NewSwitch(name, description string, opts ...KeyOption) Switch {
 	if name == "" {
 		//nolint:forbidigo // an empty key name is a programming error

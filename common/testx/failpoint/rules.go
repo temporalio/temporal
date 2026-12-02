@@ -11,14 +11,13 @@ import (
 	"sync/atomic"
 )
 
-// Rule makes matching switches fire at random. First a key is activated with ActivationProbability,
-// once per key and rule; then each execution of an activated key fires with Probability. Both draws
-// depend only on the seed, the key name and the execution number, so a seed replays the same
-// decisions.
+// Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
+// key and rule; then each execution of an activated key fires with Probability. Both draws depend
+// only on the seed, the key name and the execution number, so a seed replays the same decisions.
 type Rule struct {
 	// Key is a declared key name or a pattern. In a pattern, "*" matches any text, including none,
-	// anywhere in the name; there is no other syntax. A pattern never matches a key declared NoChaos,
-	// but an exact name does.
+	// anywhere in the name; there is no other syntax. Rules fire switches only. A pattern never
+	// matches a key declared NoChaos, but an exact name does.
 	Key string
 	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
 	Scope Matcher
@@ -37,7 +36,7 @@ func (r Rule) matchesName(name string) bool {
 	return matchPattern(r.Key, name)
 }
 
-// SetRules replaces the registry's chaos rules. The registry consults them for a key only when no
+// SetRules replaces the registry's rules. The registry consults them for a key only when no
 // failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
 // The first rule that matches the key and the scope decides, even if it did not activate the key. A
 // rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
