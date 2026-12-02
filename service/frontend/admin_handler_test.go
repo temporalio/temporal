@@ -302,7 +302,8 @@ func TestGetNamespaceReplicationMessagesResume(t *testing.T) {
 				LastProcessedMessageId: tc.requestedID,
 			})
 			if tc.ackLevelsErr != nil {
-				require.IsType(t, &serviceerror.Unavailable{}, err)
+				var unavailable *serviceerror.Unavailable
+				require.ErrorAs(t, err, &unavailable)
 				require.Nil(t, response)
 				return
 			}
