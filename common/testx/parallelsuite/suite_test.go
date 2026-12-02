@@ -275,3 +275,50 @@ func TestRun_RejectsMisplacedSequential(t *testing.T) {
 		"parallelsuite.Run: method misplacedSequentialSuite.TestBad has wrong number of parameters: expected 1, got 3 (func(*parallelsuite.misplacedSequentialSuite, string, parallelsuite.Sequential))",
 		func() { Run(t, &misplacedSequentialSuite{}) })
 }
+
+type markedSuite struct{ Suite[*markedSuite] }
+
+func (s *markedSuite) TestMarked(_ Sequential, name string, count int) {} //nolint:unused
+func (s *markedSuite) TestUnmarked(name string, count int)             {} //nolint:unused
+
+type plainSuite struct{ Suite[*plainSuite] }
+
+func (s *plainSuite) TestUnmarked(name string, count int) {} //nolint:unused
+
+func TestDiscoverSequentialMethods(t *testing.T) {
+	discover := func(suite any, args ...any) []reflect.Method {
+		typ := reflect.TypeOf(suite)
+		return discoverTestMethods(typ, typ.Elem(), args)
+	}
+
+	t.Run("the marker is not an argument", func(t *testing.T) {
+		methods := discover(&markedSuite{}, "name", 1)
+		require.Len(t, methods, 2)
+		marked := map[string]bool{}
+		for _, method := range methods {
+			marked[method.Name] = sequentialMethod(method)
+		}
+		require.Equal(t, map[string]bool{"TestMarked": true, "TestUnmarked": false}, marked)
+	})
+
+	t.Run("arguments after the marker are checked", func(t *testing.T) {
+		require.PanicsWithValue(t,
+			"parallelsuite.Run: method markedSuite.TestMarked parameter 2 has type int but Run arg has type string",
+			func() { discover(&markedSuite{}, "name", "not a count") })
+	})
+
+	t.Run("the marker is counted in the number of parameters", func(t *testing.T) {
+		require.PanicsWithValue(t,
+			"parallelsuite.Run: method markedSuite.TestMarked has wrong number of parameters: expected 5, got 4 (func(*parallelsuite.markedSuite, parallelsuite.Sequential, string, int))",
+			func() { discover(&markedSuite{}, "name", 1, "extra") })
+	})
+
+	t.Run("the marker cannot be a Run argument", func(t *testing.T) {
+		require.Panics(t, func() { discover(&markedSuite{}, Sequential{}, 1) })
+	})
+
+	t.Run("only a suite with a marked method runs its own test sequentially", func(t *testing.T) {
+		require.False(t, rootParallel(discover(&markedSuite{}, "name", 1)))
+		require.True(t, rootParallel(discover(&plainSuite{}, "name", 1)))
+	})
+}

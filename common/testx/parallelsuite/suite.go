@@ -223,6 +223,12 @@ func sequentialMethod(method reflect.Method) bool {
 	return method.Type.NumIn() > 1 && method.Type.In(1) == reflect.TypeFor[Sequential]()
 }
 
+// rootParallel reports whether the suite's own test may run in parallel. It may not
+// if a method is [Sequential], because Go forbids t.Setenv under a parallel ancestor.
+func rootParallel(methods []reflect.Method) bool {
+	return !slices.ContainsFunc(methods, sequentialMethod)
+}
+
 func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 	t.Helper()
 
@@ -251,8 +257,7 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 		argVals[i] = reflect.ValueOf(a)
 	}
 
-	rootParallel := !slices.ContainsFunc(methods, sequentialMethod)
-	s.initSuite(t, rootParallel, nil, nil)
+	s.initSuite(t, rootParallel(methods), nil, nil)
 	if initializer, ok := any(s).(AssertionsInitializer); ok {
 		initializer.InitAssertions()
 	}

@@ -8,7 +8,6 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -46,54 +45,6 @@ func (t *outputT) Logf(format string, args ...any) {
 	t.logs = append(t.logs, fmt.Sprintf(format, args...))
 }
 
-func TestFailureReportsCaller(t *testing.T) {
-	if level := os.Getenv("TESTLOGGER_FAILURE_PROBE"); level != "" {
-		logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
-		switch level {
-		case "Error":
-			logger.Error("unexpected")
-		case "DPanic":
-			logger.DPanic("unexpected")
-		case "Panic":
-			logger.Panic("unexpected")
-		case "Fatal":
-			logger.Fatal("unexpected")
-		case "Capture":
-			logger.StartCapture().RequireContains(t, testlogger.CapturedLogPattern{Message: "missing"})
-		default:
-			t.Fatalf("unknown failure probe %q", level)
-		}
-		return
-	}
-	t.Parallel()
-	for _, level := range []string{"Error", "DPanic", "Panic", "Fatal", "Capture"} {
-		t.Run(level, func(t *testing.T) {
-			t.Parallel()
-			cmd := exec.Command(os.Args[0], "-test.run=^TestFailureReportsCaller$")
-			cmd.Env = append(os.Environ(), "TESTLOGGER_FAILURE_PROBE="+level)
-			output, err := cmd.CombinedOutput()
-			require.Error(t, err)
-			require.Regexp(t, `logger_test.go:[0-9]+: (FAIL: Unexpected|captured log pattern not found)`, string(output))
-		})
-	}
-}
-
-type customTag struct{}
-
-func (customTag) Key() string { return "custom" }
-func (customTag) Value() any  { return "value" }
-
-func (s *compatibilitySuite) TestOptionsReceiveInitializedLogger() {
-	var expected *testlogger.Expectation
-	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError, func(logger *testlogger.TestLogger) {
-		s.Same(s.T(), logger.T())
-		logger.FailOnFatal(false)
-		expected = logger.Expect(testlogger.Info, "configured")
-	})
-	logger.Info("configured")
-	s.True(expected.Matched())
-}
-
 func (s *compatibilitySuite) TestOutputPreservesServerConfiguration(parallelsuite.Sequential) {
 	s.T().Setenv(log.TestLogFormatEnvVar, "json")
 	s.T().Setenv(log.TestLogLevelEnvVar, "info")
@@ -116,6 +67,41 @@ func (s *compatibilitySuite) TestOutputPreservesServerConfiguration(parallelsuit
 	}, record)
 }
 
+func (s *compatibilitySuite) TestFailureReportsCaller() {
+	if level := os.Getenv("TESTLOGGER_FAILURE_PROBE"); level != "" {
+		logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+		switch level {
+		case "Error":
+			logger.Error("unexpected")
+		case "DPanic":
+			logger.DPanic("unexpected")
+		case "Panic":
+			logger.Panic("unexpected")
+		case "Fatal":
+			logger.Fatal("unexpected")
+		case "Capture":
+			logger.StartCapture().RequireContains(s.T(), testlogger.CapturedLogPattern{Message: "missing"})
+		default:
+			s.T().Fatalf("unknown failure probe %q", level)
+		}
+		return
+	}
+	for _, level := range []string{"Error", "DPanic", "Panic", "Fatal", "Capture"} {
+		s.Run(level, func(s *compatibilitySuite) {
+			cmd := exec.Command(os.Args[0], "-test.run=^TestCompatibilitySuite$/^TestFailureReportsCaller$")
+			cmd.Env = append(os.Environ(), "TESTLOGGER_FAILURE_PROBE="+level)
+			output, err := cmd.CombinedOutput()
+			s.Error(err)
+			s.Regexp(`logger_test.go:[0-9]+: (FAIL: Unexpected|captured log pattern not found)`, string(output))
+		})
+	}
+}
+
+type customTag struct{}
+
+func (customTag) Key() string { return "custom" }
+func (customTag) Value() any  { return "value" }
+
 func (s *compatibilitySuite) TestCustomTagsSurviveAdapter(parallelsuite.Sequential) {
 	s.T().Setenv(log.TestLogFormatEnvVar, "json")
 	s.T().Setenv(log.TestLogFileEnvVar, "")
@@ -132,6 +118,17 @@ func (s *compatibilitySuite) TestCustomTagsSurviveAdapter(parallelsuite.Sequenti
 	s.True(expected.Matched())
 	s.Len(capture.Snapshot(), 1)
 	s.Equal("value", capture.Snapshot()[0].Tags[0].Value())
+}
+
+func (s *compatibilitySuite) TestOptionsReceiveInitializedLogger() {
+	var expected *testlogger.Expectation
+	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError, func(logger *testlogger.TestLogger) {
+		s.Same(s.T(), logger.T())
+		logger.FailOnFatal(false)
+		expected = logger.Expect(testlogger.Info, "configured")
+	})
+	logger.Info("configured")
+	s.True(expected.Matched())
 }
 
 func (s *compatibilitySuite) TestExpectationOutputPreservesCaller(parallelsuite.Sequential) {
