@@ -101,13 +101,15 @@ func buildDSN(
 		return "", err
 	}
 	resolvedAddr := r.Resolve(cfg.ConnectAddr)[0]
+	// pgx follows libpq and treats '+' as a literal in query parameters.
+	query := strings.ReplaceAll(tlsAttrs.Encode(), "+", "%20")
 	return fmt.Sprintf(
 		dsnFmt,
 		cfg.User,
 		url.QueryEscape(password),
 		resolvedAddr,
 		cfg.DatabaseName,
-		tlsAttrs.Encode(),
+		query,
 	), nil
 }
 
