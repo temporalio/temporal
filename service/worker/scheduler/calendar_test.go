@@ -97,6 +97,16 @@ func (s *calendarSuite) TestCalendarMatch() {
 		}, time.UTC)
 		s.False(cc.matches(time.Date(2022, time.March, 7, 0, 0, 0, 0, time.UTC)), dow) // monday
 	}
+
+	// ranges that start at 1 and run through 7 cover the whole week, including sunday
+	for _, dow := range []string{"1-7", "1-7/1", "mon-7", "1/1"} {
+		cc = s.mustCompileCalendarSpec(&schedulepb.CalendarSpec{
+			DayOfWeek: dow,
+		}, time.UTC)
+		for day := 6; day <= 12; day++ { // 2022-03-06 is a sunday
+			s.True(cc.matches(time.Date(2022, time.March, day, 0, 0, 0, 0, time.UTC)), "%s on March %d", dow, day)
+		}
+	}
 }
 
 func (s *calendarSuite) TestParseCronString() {
