@@ -250,18 +250,23 @@ func TestGuardSeal(t *testing.T) {
 
 type sequentialSuite struct{ Suite[*sequentialSuite] }
 
-func (s *sequentialSuite) TestEnv(_ Sequential, name string) {
-	s.T().Setenv(name, "set")
-	s.Equal("set", os.Getenv(name))
+// TestParallel sorts before TestSequentialEnv, so it would run first if the methods were
+// serialized. It runs only after the sequential method has finished and undone its Setenv.
+func (s *sequentialSuite) TestParallel(name string, done *atomic.Bool, baseline string) {
+	s.True(done.Load(), "the sequential method has finished")
+	s.Equal(baseline, os.Getenv(name), "its Setenv has been undone")
 }
 
-// TestParallel runs after the sequential method, so its Setenv has been undone.
-func (s *sequentialSuite) TestParallel(name string) {
-	s.Empty(os.Getenv(name))
+func (s *sequentialSuite) TestSequentialEnv(_ Sequential, name string, done *atomic.Bool, _ string) {
+	s.T().Setenv(name, "set")
+	s.Equal("set", os.Getenv(name))
+	done.Store(true)
 }
 
 func TestSequentialMethods(t *testing.T) {
-	Run(t, &sequentialSuite{}, "PARALLELSUITE_SEQUENTIAL")
+	const name = "PARALLELSUITE_SEQUENTIAL"
+	var done atomic.Bool
+	Run(t, &sequentialSuite{}, name, &done, os.Getenv(name))
 }
 
 type misplacedSequentialSuite struct {
@@ -271,9 +276,10 @@ type misplacedSequentialSuite struct {
 func (s *misplacedSequentialSuite) TestBad(_ string, _ Sequential) {} //nolint:unused
 
 func TestRun_RejectsMisplacedSequential(t *testing.T) {
-	require.PanicsWithValue(t,
-		"parallelsuite.Run: method misplacedSequentialSuite.TestBad has wrong number of parameters: expected 1, got 3 (func(*parallelsuite.misplacedSequentialSuite, string, parallelsuite.Sequential))",
-		func() { Run(t, &misplacedSequentialSuite{}) })
+	const want = "parallelsuite.Run: method misplacedSequentialSuite.TestBad declares parallelsuite.Sequential as parameter 2; " +
+		"it must be the first parameter (func(*parallelsuite.misplacedSequentialSuite, string, parallelsuite.Sequential))"
+	require.PanicsWithValue(t, want, func() { Run(t, &misplacedSequentialSuite{}) })
+	require.PanicsWithValue(t, want, func() { Run(t, &misplacedSequentialSuite{}, "name", Sequential{}) })
 }
 
 type markedSuite struct{ Suite[*markedSuite] }
@@ -303,7 +309,7 @@ func TestDiscoverSequentialMethods(t *testing.T) {
 
 	t.Run("arguments after the marker are checked", func(t *testing.T) {
 		require.PanicsWithValue(t,
-			"parallelsuite.Run: method markedSuite.TestMarked parameter 2 has type int but Run arg has type string",
+			"parallelsuite.Run: method markedSuite.TestMarked parameter 3 has type int but Run arg has type string",
 			func() { discover(&markedSuite{}, "name", "not a count") })
 	})
 

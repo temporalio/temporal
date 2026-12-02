@@ -190,7 +190,8 @@ func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, m
 //
 // Each method gets its own fresh suite instance initialized for the subtest's
 // *testing.T. Both the suite-level test and each method subtest are marked as
-// parallel. Any sequential setup must happen before calling Run.
+// parallel, except in a suite with a [Sequential] method. Any sequential setup
+// must happen before calling Run.
 //
 // The suite must embed [Suite] and have no other fields.
 func Run[T TestingSuite](t *testing.T, s T, args ...any) {
@@ -214,8 +215,11 @@ func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 //	}
 //
 // Go also forbids those under a parallel ancestor, so a suite with a Sequential
-// method runs its own test sequentially too. Sequential methods run in order,
-// before the suite's parallel methods resume.
+// method runs its own test sequentially too. The test passed to [Run] and its
+// ancestors must not be parallel either, or the method's t.Setenv still panics.
+// Sequential methods run in order, before the suite's parallel methods resume.
+//
+// It must be the first parameter. A Sequential parameter anywhere else is rejected.
 type Sequential struct{}
 
 // sequentialMethod reports whether method declares the [Sequential] marker.
@@ -350,6 +354,16 @@ func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect
 		}
 
 		mt := method.Type
+		for i := 2; i < mt.NumIn(); i++ {
+			if mt.In(i) == reflect.TypeFor[Sequential]() {
+				//nolint:forbidigo // Panics are fine in testing code.
+				panic(fmt.Sprintf(
+					"parallelsuite.Run: method %s.%s declares parallelsuite.Sequential as parameter %d; it must be the first parameter (%v)",
+					structType.Name(), method.Name, i, mt,
+				))
+			}
+		}
+
 		// The receiver is followed by the optional Sequential marker, then the Run args.
 		argOffset := 1
 		expectedNumIn := 1 + len(args)
@@ -379,7 +393,7 @@ func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect
 				//nolint:forbidigo // Panics are fine in testing code.
 				panic(fmt.Sprintf(
 					"parallelsuite.Run: method %s.%s parameter %d has type %v but Run arg has type %v",
-					structType.Name(), method.Name, j+1, paramType, argType,
+					structType.Name(), method.Name, argOffset+j, paramType, argType,
 				))
 			}
 		}
