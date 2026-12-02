@@ -45,10 +45,12 @@ func (r Rule) matchesName(name string) bool {
 
 // SetRules replaces the registry's rules. The registry consults them for a key only when no
 // failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
+//
 // The first rule that matches the key and the scope decides, even if it did not activate the key. A
-// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it. SetRules
-// returns an error for a rule that an earlier rule always decides first, such as an exact key after
-// a pattern that matches it, since it could never fire.
+// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
+//
+// SetRules returns an error for a rule that an earlier rule always decides first, such as an exact
+// key after a pattern that matches it, since it could never fire.
 //
 // SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
 // outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
