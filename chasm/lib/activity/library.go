@@ -75,7 +75,7 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 }
 
 func (l *componentOnlyLibrary) principalPropagationEnabled(ns *namespace.Namespace) bool {
-	return ns != nil && l.config.principalPropagationEnabled(ns.Name().String())
+	return l.config.EnablePrincipalPropagation(ns.Name().String())
 }
 
 // NewNilLibrary creates a Library with all nil handlers. Useful for

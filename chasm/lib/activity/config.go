@@ -108,7 +108,3 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		VisibilityMaxPageSize:                     dynamicconfig.FrontendVisibilityMaxPageSize.Get(dc),
 	}
 }
-
-func (c *Config) principalPropagationEnabled(namespace string) bool {
-	return c != nil && c.EnablePrincipalPropagation != nil && c.EnablePrincipalPropagation(namespace)
-}
