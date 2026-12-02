@@ -3,6 +3,7 @@ package worker
 import (
 	"time"
 
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
 )
 
@@ -31,6 +32,11 @@ type Config struct {
 }
 
 type configContextKey struct{}
+
+func configFromContext(ctx chasm.Context) *Config {
+	//nolint:revive // unchecked-type-assertion: missing config indicates a library registration bug
+	return ctx.Value(configContextKey{}).(*Config)
+}
 
 func configProvider(dc *dynamicconfig.Collection) *Config {
 	return &Config{

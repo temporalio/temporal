@@ -11,7 +11,6 @@ import (
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/common"
-	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/protorequire"
 )
@@ -45,34 +44,6 @@ func TestRecordHeartbeat(t *testing.T) {
 	require.Equal(t, now.Add(time.Minute), ctx.Tasks[1].Attributes.ScheduledTime)
 }
 
-func TestRecordHeartbeatInvalidDuration(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name          string
-		leaseDuration time.Duration
-	}{
-		{name: "zero lease"},
-		{name: "negative lease", leaseDuration: -time.Minute},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			ctx := &chasm.MockMutableContext{}
-			config := configureHeartbeatContext(t, ctx)
-			group := newWorkerGroup()
-			_, err := group.recordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{})
-			require.NoError(t, err)
-			before := common.CloneProto(group.WorkerGroupState)
-
-			// An invalid renewal must preserve the existing lease and schedule no task.
-			config.MinHeartbeatTimeout = dynamicconfig.GetDurationPropertyFnFilteredByNamespace(tc.leaseDuration)
-			_, err = group.recordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{})
-			require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-			protorequire.ProtoEqual(t, before, group.WorkerGroupState)
-			require.Len(t, ctx.Tasks, 1)
-		})
-	}
-}
-
 func TestRecordHeartbeatInactiveGroup(t *testing.T) {
 	t.Parallel()
 	ctx := &chasm.MockMutableContext{}
@@ -91,7 +62,7 @@ func TestRecordHeartbeatInactiveGroup(t *testing.T) {
 	require.Len(t, ctx.Tasks, 1)
 }
 
-func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) *Config {
+func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) {
 	t.Helper()
 	const namespaceName = "test-namespace"
 	ctx.HandleNamespaceEntry = func() *namespace.Namespace {
@@ -104,5 +75,4 @@ func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) *Con
 		},
 	}
 	ctx.GoCtx = context.WithValue(context.Background(), configContextKey{}, config)
-	return config
 }

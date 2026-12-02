@@ -3,9 +3,6 @@
 package worker
 
 import (
-	"time"
-
-	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 )
@@ -70,23 +67,12 @@ func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
 ) (chasm.NoValue, error) {
-	//nolint:revive // unchecked-type-assertion: missing config indicates a library registration bug
-	config := ctx.Value(configContextKey{}).(*Config)
-	// TODO: Read the heartbeat timeout from the request once SDKs send it,
-	// and enforce the minimum allowed timeout. Use the minimum for now.
+	config := configFromContext(ctx)
+	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
+	// Use the minimum allowed timeout for now.
 	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-	if err := validateHeartbeat(leaseDuration); err != nil {
-		return nil, err
-	}
 	// TODO: Track workers and their activity bindings from req.GetFrontendRequest().GetWorkerHeartbeat().
 	return nil, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
 		leaseDuration: leaseDuration,
 	})
-}
-
-func validateHeartbeat(leaseDuration time.Duration) error {
-	if leaseDuration <= 0 {
-		return serviceerror.NewInvalidArgument("worker lease duration must be positive")
-	}
-	return nil
 }
