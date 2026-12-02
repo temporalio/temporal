@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -396,7 +397,7 @@ func (s *namespaceHandlerCommonSuite) TestDeprecateNamespaceEventUsesPersistedAf
 	s.Require().Len(eventLogger.records, 1)
 
 	var detailsJSON string
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == "details" {
 			detailsJSON = kv.Value.AsString()
 		}
@@ -2174,7 +2175,7 @@ func (s *namespaceHandlerCommonSuite) TestCreateWorkflowRule_Acceptance() {
 	s.Require().Len(eventLogger.records, 1)
 
 	var detailsJSON string
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == "details" {
 			detailsJSON = kv.Value.AsString()
 		}

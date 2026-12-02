@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	commandpb "go.temporal.io/api/command/v1"
@@ -108,8 +109,8 @@ func readUserDataReplicationEvent(t *testing.T, logger *userDataReplicationEvent
 	record := await.Rcv(t, logger.records)
 	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
 	fields := make(map[string]string)
-	record.WalkAttributes(func(attr otellog.KeyValue) bool {
-		fields[attr.Key] = attr.Value.AsString()
+	record.WalkAttributes(func(attr attribute.KeyValue) bool {
+		fields[string(attr.Key)] = attr.Value.AsString()
 		return true
 	})
 	require.Equal(t, phase, fields["phase"])
