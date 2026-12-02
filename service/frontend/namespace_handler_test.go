@@ -24,6 +24,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/archiver/provider"
+	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
@@ -725,6 +726,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationNexusHandlerCallbacks)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
 	s.False(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
@@ -773,6 +775,28 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.Equal(int64(1024), resp.NamespaceInfo.Limits.BlobSizeLimitError)
 	s.Equal(int64(512), resp.NamespaceInfo.Limits.MemoSizeLimitError)
 	s.Equal(int64(4096), resp.NamespaceInfo.Limits.WorkflowTaskCompletionSizeLimitError)
+
+	// NexusHandler callbacks on standalone Nexus operations require both standalone Nexus operations and the
+	// NexusHandler callback kind to be enabled.
+	for _, tc := range []struct {
+		standaloneEnabled bool
+		kinds             []callbacks.Kind
+		expected          bool
+	}{
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus}, expected: false},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus, callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: false, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: false},
+	} {
+		s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+		s.config.StandaloneNexusOperationEnabledCallbackKinds = dc.GetTypedPropertyFnFilteredByNamespace(tc.kinds)
+		resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+			Namespace: "ns",
+		})
+		s.Require().NoError(err)
+		s.Equal(tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetStandaloneNexusOperationNexusHandlerCallbacks(),
+			"standaloneEnabled=%v kinds=%v", tc.standaloneEnabled, tc.kinds)
+	}
 
 	s.config.Activity.StartDelayEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	s.config.Activity.EnableStandaloneActivityOperatorCommands = dc.GetBoolPropertyFnFilteredByNamespace(true)
