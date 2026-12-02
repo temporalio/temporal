@@ -46,7 +46,6 @@ type priTaskMatcher struct {
 	fwdr                      *priForwarder
 	client                    matchingservice.MatchingServiceClient
 	validator                 taskValidator
-	rateLimitManager          *rateLimitManager
 	metricsHandler            metrics.Handler // namespace metric scope
 	logger                    log.Logger
 	markAlive                 func() // function to mark the physical task queue alive
@@ -112,15 +111,22 @@ func newPriTaskMatcher(
 	validator taskValidator,
 	logger log.Logger,
 	metricsHandler metrics.Handler,
-	rateLimitManager *rateLimitManager,
-	onRateLimited func(),
+	fcManager *fcManager,
+	onBlocked func(syncMatchOutcome),
 	markAlive func(),
 	isExclusiveWorkerAssigned func() bool,
 	assignExclusiveWorker func() error,
 ) *priTaskMatcher {
 	tm := &priTaskMatcher{
-		config:                    config,
-		data:                      newMatcherData(config, logger, clock.NewRealTimeSource(), fwdr != nil, rateLimitManager, onRateLimited),
+		config: config,
+		data: newMatcherData(
+			config,
+			logger,
+			clock.NewRealTimeSource(),
+			fwdr != nil,
+			fcManager,
+			onBlocked,
+		),
 		tqCtx:                     tqCtx,
 		logger:                    logger,
 		metricsHandler:            metricsHandler,
@@ -128,7 +134,6 @@ func newPriTaskMatcher(
 		fwdr:                      fwdr,
 		client:                    client,
 		validator:                 validator,
-		rateLimitManager:          rateLimitManager,
 		markAlive:                 markAlive,
 		isExclusiveWorkerAssigned: isExclusiveWorkerAssigned,
 		assignExclusiveWorker:     assignExclusiveWorker,
@@ -246,6 +251,12 @@ func (tm *priTaskMatcher) forwardTask(task *internalTask) (bool, error) {
 		defer cancel()
 	}
 
+	// Flow control Check was done on this partition when the task matched the forwarder. The
+	// parent does Reserve and Commit (if it dispatches the task), and returns hints so we can
+	// update our cache. If forwarding fails, we return our check tokens.
+	// TODO(fc): for query and nexus tasks, ForwardQueryTask/ForwardNexusTask should return hints
+	// from the trailer (and DispatchQueryTask/DispatchNexusTask on the parent should send them),
+	// and we should apply them here, as for workflow/activity tasks.
 	if task.isQuery() {
 		res, err := tm.fwdr.ForwardQueryTask(ctx, task)
 		task.finishForward(res, err)
