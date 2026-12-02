@@ -12,3 +12,4 @@ Collection of general-purpose Go test helpers.
 - `testcontext`: shared test contexts with deadlines and decorators.
 - `testhooks`: typed, scoped hooks enabled with `-tags test_dep`.
 - `testlogger`: backend-independent test logging with expectations, captures, and failure diagnostics.
+- [`testrunner`](testrunner/README.md): runs `go test` through gotestsum with retries, and writes crash reports and test summaries.

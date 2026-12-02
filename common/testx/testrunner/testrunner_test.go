@@ -124,6 +124,48 @@ func TestRunnerSanitizeAndParseArgs(t *testing.T) {
 		require.ErrorContains(t, err, `invalid argument "--max-attempts=": strconv.Atoi: parsing "invalid"`)
 	})
 
+	t.Run("FullRerunThreshold", func(t *testing.T) {
+		r := newRunner()
+		require.Equal(t, defaultFullRerunThreshold, r.fullRerunThreshold)
+		args, err := r.sanitizeAndParseArgs(testCommand, []string{
+			"--gotestsum-path=/bin/gotestsum",
+			"--junitfile=test.xml",
+			"--full-rerun-threshold=5",
+			"--",
+			"-coverprofile=test.cover.out",
+		})
+		require.NoError(t, err)
+		require.Equal(t, 5, r.fullRerunThreshold)
+		require.Equal(t, []string{"--junitfile=test.xml", "--", "-coverprofile=test.cover.out"}, args) // the flag is stripped
+	})
+
+	t.Run("FullRerunThresholdInvalid", func(t *testing.T) {
+		for _, tc := range []struct{ value, want string }{
+			{"invalid", `invalid argument "--full-rerun-threshold=": strconv.Atoi: parsing "invalid"`},
+			{"-1", `invalid argument "--full-rerun-threshold=": must not be negative`},
+		} {
+			r := newRunner()
+			_, err := r.sanitizeAndParseArgs(testCommand, []string{
+				"--gotestsum-path=/bin/gotestsum",
+				"--junitfile=test.xml",
+				"--full-rerun-threshold=" + tc.value,
+				"--",
+				"-coverprofile=test.cover.out",
+			})
+			require.ErrorContains(t, err, tc.want)
+		}
+	})
+
+	t.Run("FullRerunThresholdOnlyForTest", func(t *testing.T) {
+		r := newRunner()
+		_, err := r.sanitizeAndParseArgs(summaryCommand, []string{
+			"--junit-glob=*.xml",
+			"--summary-output-dir=out",
+			"--full-rerun-threshold=5",
+		})
+		require.ErrorContains(t, err, `argument "--full-rerun-threshold=" is only valid for command "test"`)
+	})
+
 	t.Run("JunitfileMissing", func(t *testing.T) {
 		r := newRunner()
 		_, err := r.sanitizeAndParseArgs(testCommand, []string{
