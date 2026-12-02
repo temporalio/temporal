@@ -80,6 +80,7 @@ func (h *handler) StartNexusOperation(
 		requestID := frontendReq.GetRequestId()
 		namespaceName := frontendReq.GetNamespace()
 		var result chasm.UpdateWithStartExecutionResult[any]
+		// BUG(https://github.com/temporalio/temporal/issues/13448): A failure in startFn prevents us from having execution starts be idempotent.
 		result, err = chasm.UpdateWithStartExecution(
 			ctx,
 			executionKey,
@@ -106,6 +107,7 @@ func (h *handler) StartNexusOperation(
 		resultKey, created = result.ExecutionKey, result.Created
 	} else {
 		var result chasm.StartExecutionResult
+		// BUG(https://github.com/temporalio/temporal/issues/13448): A failure in startFn prevents us from having execution starts be idempotent.
 		result, err = chasm.StartExecution(ctx, executionKey, startFn, req, startOpts...)
 		resultKey, created = result.ExecutionKey, result.Created
 	}
