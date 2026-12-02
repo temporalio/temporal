@@ -590,8 +590,8 @@ func (p *visibilityManagerImpl) convertToWorkflowExecutionInfo(
 			switch *state {
 			case sadefs.TimeSkippingStateDisabledUnused, sadefs.TimeSkippingStateDisabledUsed,
 				sadefs.TimeSkippingStateEnabledUnused, sadefs.TimeSkippingStateEnabledUsed:
-				customSAs.IndexedFields[sadefs.TimeSkippingEnabled] = sadefs.MustEncodeValue((*state)[0] == 'T', enumspb.INDEXED_VALUE_TYPE_BOOL)
-				customSAs.IndexedFields[sadefs.TimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue((*state)[1] == 'T', enumspb.INDEXED_VALUE_TYPE_BOOL)
+				customSAs.IndexedFields[sadefs.TemporalTimeSkippingEnabled] = sadefs.MustEncodeValue((*state)[0] == 'T', enumspb.INDEXED_VALUE_TYPE_BOOL)
+				customSAs.IndexedFields[sadefs.TemporalTimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue((*state)[1] == 'T', enumspb.INDEXED_VALUE_TYPE_BOOL)
 			default:
 				return nil, serviceerror.NewInternalf("invalid time-skipping visibility state: %s", *state)
 			}

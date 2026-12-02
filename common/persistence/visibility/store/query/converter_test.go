@@ -3146,12 +3146,12 @@ func TestEvalDatetimeExpr(t *testing.T) {
 func TestTimeSkippingHasSkippedDurationInvalidQueries(t *testing.T) {
 	t.Parallel()
 	for _, filter := range []string{
-		"TimeSkippingHasSkippedDuration = 1",
-		"TimeSkippingHasSkippedDuration = '01'",
-		"TimeSkippingHasSkippedDuration > true",
-		"TimeSkippingHasSkippedDuration BETWEEN false AND true",
-		"TimeSkippingHasSkippedDuration = (true, false)",
-		"TimeSkippingHasSkippedDuration IN ((true, false))",
+		"TemporalTimeSkippingHasSkippedDuration = 1",
+		"TemporalTimeSkippingHasSkippedDuration = '01'",
+		"TemporalTimeSkippingHasSkippedDuration > true",
+		"TemporalTimeSkippingHasSkippedDuration BETWEEN false AND true",
+		"TemporalTimeSkippingHasSkippedDuration = (true, false)",
+		"TemporalTimeSkippingHasSkippedDuration IN ((true, false))",
 	} {
 		t.Run(filter, func(t *testing.T) {
 			t.Parallel()

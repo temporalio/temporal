@@ -45,7 +45,7 @@ func (c *QueryConverter[ExprT]) convertTimeSkippingFlagComparison(
 		sadefs.TimeSkippingStateEnabledUsed,
 	}
 	flagIndex := 0
-	if col.FieldName == sadefs.TimeSkippingHasSkippedDuration {
+	if col.FieldName == sadefs.TemporalTimeSkippingHasSkippedDuration {
 		flagIndex = 1
 	}
 	values := make([]any, 0, len(states))

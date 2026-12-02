@@ -2392,9 +2392,9 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 		return result
 	}
 
-	visible := awaitVisible("TimeSkippingEnabled IS NULL AND TimeSkippingHasSkippedDuration IS NULL")
-	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TimeSkippingEnabled)
-	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TimeSkippingHasSkippedDuration)
+	visible := awaitVisible("TemporalTimeSkippingEnabled IS NULL AND TemporalTimeSkippingHasSkippedDuration IS NULL")
+	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TemporalTimeSkippingEnabled)
+	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TemporalTimeSkippingHasSkippedDuration)
 	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
 	for _, enabled := range []bool{true, false, true, false} {
 		_, err := env.FrontendClient().UpdateWorkflowExecutionOptions(ctx, &workflowservice.UpdateWorkflowExecutionOptionsRequest{
@@ -2403,12 +2403,12 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 			UpdateMask:               &fieldmaskpb.FieldMask{Paths: []string{"time_skipping_config"}},
 		})
 		s.NoError(err)
-		visible := awaitVisible(fmt.Sprintf("TimeSkippingEnabled = %t AND TimeSkippingHasSkippedDuration = false", enabled))
+		visible := awaitVisible(fmt.Sprintf("TemporalTimeSkippingEnabled = %t AND TemporalTimeSkippingHasSkippedDuration = false", enabled))
 		fields := visible.GetSearchAttributes().GetIndexedFields()
-		actual, err := sadefs.DecodeValue(fields[sadefs.TimeSkippingEnabled], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
+		actual, err := sadefs.DecodeValue(fields[sadefs.TemporalTimeSkippingEnabled], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
 		s.NoError(err)
 		s.Equal(enabled, actual)
-		skipped, err := sadefs.DecodeValue(fields[sadefs.TimeSkippingHasSkippedDuration], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
+		skipped, err := sadefs.DecodeValue(fields[sadefs.TemporalTimeSkippingHasSkippedDuration], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
 		s.NoError(err)
 		s.Equal(false, skipped)
 	}
@@ -2417,7 +2417,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 		Namespace: env.Namespace().String(), WorkflowExecution: execution, Reason: "test cleanup",
 	})
 	s.NoError(err)
-	awaitVisible("ExecutionStatus = 'Terminated' AND TimeSkippingEnabled = false")
+	awaitVisible("ExecutionStatus = 'Terminated' AND TemporalTimeSkippingEnabled = false")
 }
 
 // TestTimeSkipping_FirstSkippedDurationSearchAttribute verifies the first skip becomes visible
@@ -2430,7 +2430,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 	s.startWorkflowWithTimeSkipping(env, tv, 24*time.Hour)
 
 	awaitVisible := func(hasSkipped bool) {
-		query := fmt.Sprintf("WorkflowId = '%s' AND ExecutionStatus = 'Running' AND TimeSkippingEnabled = true AND TimeSkippingHasSkippedDuration = %t", tv.WorkflowID(), hasSkipped)
+		query := fmt.Sprintf("WorkflowId = '%s' AND ExecutionStatus = 'Running' AND TemporalTimeSkippingEnabled = true AND TemporalTimeSkippingHasSkippedDuration = %t", tv.WorkflowID(), hasSkipped)
 		s.Await(func(s *TimeSkippingTestSuite) {
 			resp, err := env.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
 				Namespace: env.Namespace().String(), Query: query,
@@ -2438,7 +2438,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 			s.NoError(err)
 			s.Len(resp.GetExecutions(), 1, query)
 			fields := resp.GetExecutions()[0].GetSearchAttributes().GetIndexedFields()
-			used, err := sadefs.DecodeValue(fields[sadefs.TimeSkippingHasSkippedDuration], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
+			used, err := sadefs.DecodeValue(fields[sadefs.TemporalTimeSkippingHasSkippedDuration], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
 			s.NoError(err)
 			s.Equal(hasSkipped, used)
 			count, err := env.FrontendClient().CountWorkflowExecutions(s.Context(), &workflowservice.CountWorkflowExecutionsRequest{
@@ -2460,7 +2460,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 	s.Await(func(s *TimeSkippingTestSuite) {
 		resp, err := env.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
 			Namespace: env.Namespace().String(),
-			Query:     fmt.Sprintf("WorkflowId = '%s' AND BuildIds = 'unversioned' AND TimeSkippingHasSkippedDuration = false", tv.WorkflowID()),
+			Query:     fmt.Sprintf("WorkflowId = '%s' AND BuildIds = 'unversioned' AND TemporalTimeSkippingHasSkippedDuration = false", tv.WorkflowID()),
 		})
 		s.NoError(err)
 		s.Len(resp.GetExecutions(), 1)
@@ -2506,7 +2506,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_HasSkippedDurationSearchAttribu
 			s.NoError(err)
 			s.Len(resp.GetExecutions(), 1, query)
 			fields := resp.GetExecutions()[0].GetSearchAttributes().GetIndexedFields()
-			used, err := sadefs.DecodeValue(fields[sadefs.TimeSkippingHasSkippedDuration], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
+			used, err := sadefs.DecodeValue(fields[sadefs.TemporalTimeSkippingHasSkippedDuration], enumspb.INDEXED_VALUE_TYPE_BOOL, false)
 			s.NoError(err)
 			s.Equal(true, used)
 			count, err := env.FrontendClient().CountWorkflowExecutions(s.Context(), &workflowservice.CountWorkflowExecutionsRequest{
@@ -2525,7 +2525,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_HasSkippedDurationSearchAttribu
 		}, nil
 	})
 	s.NoError(err)
-	awaitVisible("TimeSkippingEnabled = false AND TimeSkippingHasSkippedDuration = true")
+	awaitVisible("TemporalTimeSkippingEnabled = false AND TemporalTimeSkippingHasSkippedDuration = true")
 	firstSkip := s.getMutableState(env, tv.WorkflowID(), runID).State.ExecutionInfo.GetTimeSkippingInfo().GetAccumulatedSkippedDuration().AsDuration()
 
 	setSkipLimit(defaultMaxSkipPerSession)
@@ -2541,7 +2541,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_HasSkippedDurationSearchAttribu
 	s.NoError(err)
 	totalSkip := s.getMutableState(env, tv.WorkflowID(), runID).State.ExecutionInfo.GetTimeSkippingInfo().GetAccumulatedSkippedDuration().AsDuration()
 	s.Greater(totalSkip, firstSkip)
-	awaitVisible("ExecutionStatus = 'Completed' AND TimeSkippingHasSkippedDuration = true")
+	awaitVisible("ExecutionStatus = 'Completed' AND TemporalTimeSkippingHasSkippedDuration = true")
 }
 
 // assertTdbgTimeSkippingQuery verifies the admin CLI uses the same Boolean filters as the public API.
