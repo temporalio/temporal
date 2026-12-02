@@ -228,7 +228,7 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	)
 	EnableCancelActivityWorkerCommand = NewNamespaceBoolSetting(
 		"system.enableCancelActivityWorkerCommand",
-		false,
+		true,
 		`EnableCancelActivityWorkerCommand enables pushing activity cancellation to workers via Nexus worker commands`,
 	)
 	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
@@ -4111,7 +4111,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 
 	WorkerCommandsEnabled = NewNamespaceBoolSetting(
 		"frontend.WorkerCommandsEnabled",
-		false,
+		true,
 		`WorkerCommandsEnabled is a "feature enable" flag. It allows clients to send commands to the workers.`,
 	)
 
