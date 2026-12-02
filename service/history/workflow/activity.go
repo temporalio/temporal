@@ -115,6 +115,15 @@ func GetPendingActivityInfo(
 
 		if wf.HasActivity(ai.ScheduledEventId) {
 			info := wf.PendingActivityInfo(workflowContext, ai.ScheduledEventId, ai.ActivityId)
+			info.LastWorkerDeploymentVersion = ai.GetLastWorkerDeploymentVersion() //nolint:staticcheck // Preserve existing WFA Describe metadata.
+			info.LastDeploymentVersion = ai.GetLastDeploymentVersion()
+			if ai.GetUseWorkflowBuildIdInfo() != nil {
+				info.AssignedBuildId = &workflowpb.PendingActivityInfo_UseWorkflowBuildId{UseWorkflowBuildId: &emptypb.Empty{}} //nolint:staticcheck // Preserve existing WFA Describe metadata.
+			} else if ai.GetLastIndependentlyAssignedBuildId() != "" {
+				info.AssignedBuildId = &workflowpb.PendingActivityInfo_LastIndependentlyAssignedBuildId{
+					LastIndependentlyAssignedBuildId: ai.GetLastIndependentlyAssignedBuildId(), //nolint:staticcheck // Preserve existing WFA Describe metadata.
+				}
+			}
 			if info.GetPaused() && ai.GetPauseInfo() != nil {
 				info.PauseInfo = activityPauseInfo(mutableState, ai)
 			}
@@ -325,13 +334,54 @@ func ResetActivity(
 	resetOptions bool,
 	jitter time.Duration,
 ) error {
+	return ResetActivityWithMetadata(ctx, mutableState, activityId, resetHeartbeats, keepPaused, resetOptions, jitter, "", "")
+}
+
+//revive:disable-next-line:cyclomatic,cognitive-complexity
+func ResetActivityWithMetadata(
+	ctx context.Context,
+	mutableState historyi.MutableState,
+	activityID string,
+	resetHeartbeats bool,
+	keepPaused bool,
+	resetOptions bool,
+	jitter time.Duration,
+	identity, requestID string,
+) error {
 	if !mutableState.IsWorkflowExecutionRunning() {
 		return consts.ErrWorkflowCompleted
 	}
-	ai, activityFound := mutableState.GetActivityByActivityID(activityId)
+	ai, activityFound := mutableState.GetActivityByActivityID(activityID)
 
 	if !activityFound {
 		return consts.ErrActivityNotFound
+	}
+
+	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+	if err != nil {
+		return err
+	}
+	if wf != nil {
+		err := wf.ResetActivity(workflowContext, ai.GetScheduledEventId(), &workflowservice.ResetActivityExecutionRequest{
+			Namespace:              mutableState.GetNamespaceEntry().Name().String(),
+			ActivityId:             activityID,
+			Identity:               identity,
+			RequestId:              requestID,
+			KeepPaused:             keepPaused,
+			ResetHeartbeat:         resetHeartbeats,
+			RestoreOriginalOptions: resetOptions,
+			Jitter:                 durationpb.New(jitter),
+		})
+		if err != nil {
+			return err
+		}
+		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+			info.Paused = wf.IsActivityPaused(workflowContext, ai.GetScheduledEventId())
+			if !info.GetPaused() {
+				info.PauseInfo = nil
+			}
+			return nil
+		})
 	}
 
 	var originalOptions *historypb.ActivityTaskScheduledEventAttributes
@@ -352,6 +402,9 @@ func ResetActivity(
 		}
 
 		originalOptions = attrs.ActivityTaskScheduledEventAttributes
+		if originalOptions.GetHandoffOptions() != nil {
+			return serviceerror.NewInvalidArgument("cannot restore handoff options for a legacy activity")
+		}
 	}
 
 	return mutableState.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, ms historyi.MutableState) error {
@@ -442,6 +495,44 @@ func UnpauseActivity(
 	resetHeartbeat bool,
 	jitter time.Duration,
 ) error {
+	return UnpauseActivityWithMetadata(mutableState, ai, resetAttempts, resetHeartbeat, jitter, "", "", "")
+}
+
+func UnpauseActivityWithMetadata(
+	mutableState historyi.MutableState,
+	ai *persistencespb.ActivityInfo,
+	resetAttempts bool,
+	resetHeartbeat bool,
+	jitter time.Duration,
+	identity, reason, requestID string,
+) error {
+	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+	if err != nil {
+		return err
+	}
+	if wf != nil {
+		if resetAttempts || resetHeartbeat {
+			return serviceerror.NewInvalidArgument("reset attempts and reset heartbeat are not supported when unpausing a CHASM activity")
+		}
+		err := wf.UnpauseActivity(workflowContext, ai.GetScheduledEventId(), &workflowservice.UnpauseActivityExecutionRequest{
+			Namespace:  mutableState.GetNamespaceEntry().Name().String(),
+			ActivityId: ai.GetActivityId(),
+			Identity:   identity,
+			Reason:     reason,
+			RequestId:  requestID,
+			Jitter:     durationpb.New(jitter),
+		})
+		if err != nil {
+			return err
+		}
+		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+			info.Paused = wf.IsActivityPaused(workflowContext, ai.GetScheduledEventId())
+			if !info.GetPaused() {
+				info.PauseInfo = nil
+			}
+			return nil
+		})
+	}
 	if err := mutableState.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, ms historyi.MutableState) error {
 		unpauseActivityInfo(activityInfo)
 

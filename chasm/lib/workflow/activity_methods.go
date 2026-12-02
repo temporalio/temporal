@@ -98,6 +98,10 @@ func (w *Workflow) PrepareAddActivityTaskRequest(
 
 func (w *Workflow) CanDispatch(chasm.Context) bool { return !w.WorkflowPaused() }
 
+func (w *Workflow) HandoffEnabled(ctx chasm.Context) bool {
+	return activity.WorkflowHandoffEnabled(ctx)
+}
+
 func (w *Workflow) PrepareStart(ctx chasm.MutableContext, child *activity.Activity) (bool, error) {
 	if w.WorkflowPaused() {
 		return false, nil
@@ -324,6 +328,14 @@ func (w *Workflow) IsActivityPaused(ctx chasm.Context, scheduledEventID int64) b
 	return w.Activities[scheduledEventID].Get(ctx).IsPaused()
 }
 
+func (w *Workflow) InvalidateActivityDispatch(ctx chasm.MutableContext, scheduledEventID int64) error {
+	return w.Activities[scheduledEventID].Get(ctx).InvalidateScheduledDispatch(ctx)
+}
+
+func (w *Workflow) ResumeActivityDispatch(ctx chasm.MutableContext, scheduledEventID int64) {
+	w.Activities[scheduledEventID].Get(ctx).ResumeScheduledDispatch(ctx)
+}
+
 func (w *Workflow) PauseActivity(
 	ctx chasm.MutableContext,
 	scheduledEventID int64,
@@ -334,6 +346,45 @@ func (w *Workflow) PauseActivity(
 		&chasmactivitypb.PauseActivityExecutionRequest{FrontendRequest: request},
 	)
 	return err
+}
+
+func (w *Workflow) UnpauseActivity(
+	ctx chasm.MutableContext,
+	scheduledEventID int64,
+	request *workflowservice.UnpauseActivityExecutionRequest,
+) error {
+	_, err := w.Activities[scheduledEventID].Get(ctx).Unpause(
+		ctx,
+		&chasmactivitypb.UnpauseActivityExecutionRequest{FrontendRequest: request},
+	)
+	return err
+}
+
+func (w *Workflow) ResetActivity(
+	ctx chasm.MutableContext,
+	scheduledEventID int64,
+	request *workflowservice.ResetActivityExecutionRequest,
+) error {
+	_, err := w.Activities[scheduledEventID].Get(ctx).Reset(
+		ctx,
+		&chasmactivitypb.ResetActivityExecutionRequest{FrontendRequest: request},
+	)
+	return err
+}
+
+func (w *Workflow) UpdateActivityOptions(
+	ctx chasm.MutableContext,
+	scheduledEventID int64,
+	request *workflowservice.UpdateActivityExecutionOptionsRequest,
+) (*activitypb.ActivityOptions, error) {
+	response, err := w.Activities[scheduledEventID].Get(ctx).UpdateActivityExecutionOptions(
+		ctx,
+		&chasmactivitypb.UpdateActivityExecutionOptionsRequest{FrontendRequest: request},
+	)
+	if err != nil {
+		return nil, err
+	}
+	return response.GetFrontendResponse().GetActivityOptions(), nil
 }
 
 // RequestCancelActivity returns whether cancellation closed the activity immediately.

@@ -7515,12 +7515,6 @@ func (wh *WorkflowHandler) UpdateActivityOptions(
 		return nil, errActivityIDOrTypeNotSet
 	}
 
-	// Workflow activity updates do not yet persist handoff options, regardless of the feature flag.
-	if request.GetUpdateMask() != nil &&
-		util.FieldMaskHasPathOrSubPath(util.ParseFieldMask(request.GetUpdateMask()), "handoffOptions") {
-		return nil, serviceerror.NewInvalidArgument("handoff options are not supported for workflow activities")
-	}
-
 	if err := priorities.Validate(request.GetActivityOptions().GetPriority()); err != nil {
 		return nil, err
 	}

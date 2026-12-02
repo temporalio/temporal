@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -51,10 +50,9 @@ func TestCompletionMetricsWorkerDeploymentLabelKeyParity(t *testing.T) {
 		}),
 	}
 
-	baseHandler := activity.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
 	completionHandler := activity.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
 	activity.emitOnCompletedMetrics(ctx, completionHandler, true)
-	activity.emitOnFailedMetrics(ctx, baseHandler, completionHandler, &failurepb.Failure{})
+	activity.emitOnFailedMetrics(ctx, completionHandler)
 	activity.emitOnCanceledMetrics(ctx, completionHandler, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
 	activity.emitOnTimedOutMetrics(
 		completionHandler,

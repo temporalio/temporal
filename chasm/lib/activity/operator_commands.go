@@ -451,7 +451,7 @@ func (a *Activity) Reset(
 		}
 
 		if a.GetHandoffOptions() == nil && a.GetOriginalOptions().GetHandoffOptions() != nil &&
-			!activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+			!a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 			return nil, serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 		}
 	}
@@ -661,7 +661,7 @@ func (a *Activity) applyActivityOptionsUpdate(
 
 	// Check new opt-in admission before changing execution state.
 	willHaveHandoffOptions := options.GetHandoffOptions() != nil
-	if !hadHandoffOptions && willHaveHandoffOptions && !activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+	if !hadHandoffOptions && willHaveHandoffOptions && !a.StoreOrSelf(ctx).HandoffEnabled(ctx) {
 		return serviceerror.NewInvalidArgument("handoff is not enabled for this namespace")
 	}
 
