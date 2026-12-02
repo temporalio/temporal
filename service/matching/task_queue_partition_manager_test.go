@@ -39,6 +39,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/matching/simplelimiter"
 	"go.uber.org/mock/gomock"
@@ -79,8 +80,8 @@ func (s *PartitionManagerTestSuite) newEagerDispatchPartitionManagerWithMetrics(
 		true,
 		metrics.OperationTag(metrics.MatchingTaskQueuePartitionManagerScope),
 	)
-	partitionMgr.rateLimitManager = newRateLimitManager(nil, partitionMgr.config, partitionMgr.partition.TaskType())
-	partitionMgr.rateLimitManager.timeSource = clock.NewEventTimeSource().Update(time.Now())
+	partitionMgr.rateLimitManager = newRateLimitManager(partitionMgr.userDataManager, partitionMgr.config, partitionMgr.partition.TaskType())
+	partitionMgr.fcManager = s.newEagerDispatchFCManager(partitionMgr)
 	return partitionMgr, capture, func() { captureHandler.StopCapture(capture) }
 }
 
@@ -311,10 +312,11 @@ func (s *PartitionManagerTestSuite) TestGrantEagerDispatchReturnsPartialRateLimi
 func (s *PartitionManagerTestSuite) TestGrantEagerDispatchGrantsHigherPriorityFirst() {
 	partitionMgr := s.newEagerDispatchPartitionManager(0, nil)
 	partitionMgr.rateLimitManager = &rateLimitManager{
-		config:          partitionMgr.config,
-		timeSource:      clock.NewEventTimeSource().Update(time.Now()),
+		config: partitionMgr.config,
+
 		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
 	}
+	partitionMgr.fcManager = s.newEagerDispatchFCManager(partitionMgr)
 
 	items, err := partitionMgr.GrantEagerDispatch(context.Background(), []*matchingservice.GrantEagerDispatchRequest_Item{
 		{Count: 1, Priority: &commonpb.Priority{PriorityKey: 4}},
@@ -2474,7 +2476,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_RateLimited() {
 	defer cleanup()
 
 	// Set rate limit to zero RPS — this blocks all sync matches due to rate limiting.
-	pm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	pm.rateLimitManager.SetAPIConfigRPSForTesting(0)
 	pm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Set up a waiting poller so sync match would succeed if not rate-limited.
@@ -3297,6 +3299,7 @@ func (s *PartitionManagerTestSuite) newEagerDispatchPartitionManager(
 		throttledLogger:    s.partitionMgr.throttledLogger,
 		metricsHandler:     s.partitionMgr.metricsHandler,
 		rateLimitManager:   s.partitionMgr.rateLimitManager,
+		fcManager:          s.partitionMgr.fcManager,
 		defaultQueueFuture: defaultQueueFuture,
 	}
 }
@@ -3319,9 +3322,9 @@ func (s *PartitionManagerTestSuite) newEagerDispatchPhysicalQueue(backlogPriorit
 func (s *PartitionManagerTestSuite) newRateLimitedEagerDispatchPartitionManager() *taskQueuePartitionManagerImpl {
 	partitionMgr := s.newEagerDispatchPartitionManager(0, nil)
 	limiter := newRateLimitManager(partitionMgr.userDataManager, partitionMgr.config, partitionMgr.partition.TaskQueue().TaskType())
-	limiter.timeSource = clock.NewEventTimeSource().Update(time.Now())
 	limiter.wholeQueueLimit = simplelimiter.MakeParams(1, 0)
 	partitionMgr.rateLimitManager = limiter
+	partitionMgr.fcManager = s.newEagerDispatchFCManager(partitionMgr)
 	return partitionMgr
 }
 
@@ -3409,4 +3412,10 @@ func (s *PartitionManagerTestSuite) TestStickyBacklogNotificationBeforeQueueInit
 		pm.defaultQueueFuture.Set(queue, nil)
 		await.Rcv(t, done)
 	})
+}
+
+func (s *PartitionManagerTestSuite) newEagerDispatchFCManager(pm *taskQueuePartitionManagerImpl) *fcManager {
+	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	s.T().Cleanup(readiness.Stop)
+	return newFCManager(pm.partition, pm.rateLimitManager, readiness)
 }

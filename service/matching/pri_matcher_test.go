@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -29,6 +30,7 @@ import (
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching/fc"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -86,8 +88,13 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 			panic(err) // only fails for non-normal partitions
 		}
 	}
-	rateLimitManager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+	userDataManager := &mockUserDataManager{}
+	ts := clock.NewRealTimeSource()
+	rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	rateLimitManager.Start()
+	s.T().Cleanup(rateLimitManager.Stop)
+	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	s.T().Cleanup(readiness.Stop)
 	return newPriTaskMatcher(
 		ctx,
 		cfg,
@@ -97,9 +104,9 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.validator,
 		s.logger,
 		s.metricsHandler,
-		rateLimitManager,
-		func() {}, // onRateLimited
-		func() {}, // markAlive
+		newFCManager(partition, rateLimitManager, readiness),
+		func(syncMatchOutcome) {}, // onBlocked
+		func() {},                 // markAlive
 		func() bool { return true },
 		func() error { return nil },
 	)
@@ -920,11 +927,14 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		fwdr, err := newPriForwarder(&cfg.forwarderConfig, queue, mockClient, testhooks.TestHooks{})
 		require.NoError(t, err)
 
-		rateLimitManager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		userDataManager := &mockUserDataManager{}
+		ts := clock.NewRealTimeSource()
+		rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 		rateLimitManager.Start()
 		tm := newPriTaskMatcher(
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
-			s.logger, metrics.NoopMetricsHandler, rateLimitManager, func() {}, func() {},
+			s.logger, metrics.NoopMetricsHandler,
+			newFCManager(childPartition, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
 			func() bool { return true }, func() error { return nil },
 		)
 		tm.Start()
@@ -991,10 +1001,13 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		).Times(workers * 2)
 		fwdr, err := newPriForwarder(&cfg.forwarderConfig, UnversionedQueueKey(child), client, testhooks.TestHooks{})
 		require.NoError(t, err)
-		manager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		userDataManager := &mockUserDataManager{}
+		ts := clock.NewRealTimeSource()
+		manager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 		manager.Start()
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
-			s.logger, metrics.NoopMetricsHandler, manager, func() {}, func() {},
+			s.logger, metrics.NoopMetricsHandler,
+			newFCManager(child, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))), func(syncMatchOutcome) {}, func() {},
 			func() bool { return true }, func() error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)
@@ -1565,5 +1578,44 @@ func (s *PriMatcherSuite) TestSingleSessionWaitingPollContext() {
 				require.NoError(t, await.Rcv(t, owner))
 			})
 		})
+	}
+}
+
+func (s *PriMatcherSuite) TestValidatorBatchRunsAtZeroRate() {
+	s.testValidatorBatchBypassesFlowControl(0, false)
+}
+
+func (s *PriMatcherSuite) TestValidatorBatchPreservesRateTokens() {
+	s.testValidatorBatchBypassesFlowControl(1, true)
+}
+
+func (s *PriMatcherSuite) testValidatorBatchBypassesFlowControl(rate float64, valid bool) {
+	s.T().Helper()
+	mockValidator := NewMocktaskValidator(gomock.NewController(s.T()))
+	mockValidator.EXPECT().maybeValidate(gomock.Any(), gomock.Any()).Return(valid).Times(2)
+	tm := s.newTestMatcher(s.T().Context(), testMatcherOpts{
+		validator: mockValidator,
+		config:    func(cfg *taskQueueConfig) { cfg.ValidatorBatchSize = func() int { return 2 } },
+	})
+	defer tm.Stop()
+	tm.data.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(rate, enumspb.RATE_LIMIT_SOURCE_API)
+	tm.data.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	done := make(chan taskResponse, 2)
+	for id := int64(1); id <= 2; id++ {
+		s.Require().NoError(tm.AddTask(s.newBacklogTask(id, done)))
+	}
+	tm.Start()
+
+	for range 2 {
+		res := await.Rcv(s.T(), done)
+		if valid {
+			s.Require().ErrorIs(res.err(), errReprocessTask)
+		} else {
+			s.Equal(dropReasonInvalid, res.dropReason)
+		}
+	}
+	if valid {
+		s.Equal(int32(1), tm.data.fcManager.grantEagerTokens(nil, 1))
 	}
 }

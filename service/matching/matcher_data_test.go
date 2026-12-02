@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math/rand"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -33,6 +35,8 @@ type MatcherDataSuite struct {
 	suite.Suite
 	ts               *clock.EventTimeSource
 	md               matcherData
+	fcReadiness      *fc.Readiness
+	fcManager        *fcManager
 	rateLimitedCount atomic.Int32
 }
 
@@ -42,18 +46,29 @@ func TestMatcherDataSuite(t *testing.T) {
 }
 
 func (s *MatcherDataSuite) SetupTest() {
+	taskQueue := tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 	cfg := newTaskQueueConfig(
-		tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		taskQueue,
 		NewConfig(dynamicconfig.NewNoopCollection()),
 		"nsname",
 	)
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 	s.ts = clock.NewEventTimeSource().Update(time.Now())
 	s.ts.UseAsyncTimers(true)
-	rateLimitManager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	userDataManager := &mockUserDataManager{}
+	rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 	rateLimitManager.Start()
 	s.rateLimitedCount.Store(0)
-	s.md = newMatcherData(cfg, logger, s.ts, true, rateLimitManager, func() { s.rateLimitedCount.Add(1) })
+	s.fcReadiness = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	s.fcManager = newFCManager(taskQueue.RootPartition(), rateLimitManager, s.fcReadiness)
+	s.md = newMatcherData(
+		cfg,
+		logger,
+		s.ts,
+		true,
+		s.fcManager,
+		func(syncMatchOutcome) { s.rateLimitedCount.Add(1) },
+	)
 }
 
 func (s *MatcherDataSuite) now() time.Time {
@@ -216,8 +231,8 @@ func (s *MatcherDataSuite) TestMatchTaskImmediately() {
 
 func (s *MatcherDataSuite) TestMatchTaskImmediatelyRateLimited() {
 	// Set rate limit to zero — blocks all matches.
-	s.md.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Add a waiting poller.
 	go func() {
@@ -232,18 +247,21 @@ func (s *MatcherDataSuite) TestMatchTaskImmediatelyRateLimited() {
 }
 
 func (s *MatcherDataSuite) TestSyncMatchRateLimitedIncrementsStats() {
-	// Set a rate limit and consume a token so the limiter is blocking.
-	s.md.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
-	now := s.ts.Now().UnixNano()
-	s.md.rateLimitManager.mu.Lock()
-	s.md.rateLimitManager.wholeQueueReady = s.md.rateLimitManager.wholeQueueReady.Consume(
-		s.md.rateLimitManager.wholeQueueLimit, now, 1)
-	s.md.rateLimitManager.mu.Unlock()
+	// Set a rate limit (1 RPS, no burst) so that a single dispatch makes the limiter block.
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	// Consume the token with one successful sync match.
+	go func() {
+		poller := &waitingPoller{startTime: s.now()}
+		s.md.EnqueuePollerAndWait(nil, poller)
+	}()
+	s.waitForPollers(1)
+	s.Equal(syncMatchSuccess, s.md.MatchTaskImmediately(s.newSyncTask(nil)))
 
 	s.Equal(int32(0), s.rateLimitedCount.Load())
 
-	// Add a waiting poller.
+	// Add another waiting poller.
 	go func() {
 		poller := &waitingPoller{startTime: s.now()}
 		s.md.EnqueuePollerAndWait(nil, poller)
@@ -258,21 +276,24 @@ func (s *MatcherDataSuite) TestSyncMatchRateLimitedIncrementsStats() {
 }
 
 func (s *MatcherDataSuite) TestBacklogRateLimitedIncrementsStats() {
-	// Set a rate limit and consume a token so the limiter is blocking.
-	s.md.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
-	now := s.ts.Now().UnixNano()
-	s.md.rateLimitManager.mu.Lock()
-	s.md.rateLimitManager.wholeQueueReady = s.md.rateLimitManager.wholeQueueReady.Consume(
-		s.md.rateLimitManager.wholeQueueLimit, now, 1)
-	s.md.rateLimitManager.mu.Unlock()
+	// Set a rate limit (1 RPS, no burst) so that a single dispatch makes the limiter block.
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
-	// Enqueue a backlog task.
-	_ = s.md.EnqueueTaskNoWait(s.newBacklogTask(123, 0, nil))
+	// Consume the token by dispatching one backlog task.
+	t1 := s.newBacklogTask(1, 0, nil)
+	s.Require().NoError(s.md.EnqueueTaskNoWait(t1))
+	res := s.pollImmediately(nil)
+	s.Require().NotNil(res)
+	s.Equal(t1, res.task)
+
+	s.Equal(int32(0), s.rateLimitedCount.Load())
+
+	// Enqueue another backlog task.
+	s.Require().NoError(s.md.EnqueueTaskNoWait(s.newBacklogTask(2, 0, nil)))
 
 	// Poller arrives — findAndWakeMatches should hit the rate limiter.
-	poller := &waitingPoller{startTime: s.now()}
-	s.md.MatchPollerImmediately(poller)
+	s.Nil(s.pollImmediately(nil))
 
 	s.Positive(s.rateLimitedCount.Load())
 }
@@ -364,8 +385,10 @@ func (s *MatcherDataSuite) TestTaskForward() {
 		pres.task.finishForward(nil, someError)
 	}()
 	// two normal pollers
-	go s.pollFakeTime(time.Second)
-	go s.pollFakeTime(time.Second)
+	var pollers sync.WaitGroup
+	pollers.Go(func() { s.pollFakeTime(time.Second) })
+	pollers.Go(func() { s.pollFakeTime(time.Second) })
+	defer pollers.Wait()
 
 	s.waitForPollers(3)
 
@@ -392,9 +415,44 @@ func (s *MatcherDataSuite) TestTaskForward() {
 	s.ErrorIs(fres.forwardErr, someError)
 }
 
+func (s *MatcherDataSuite) TestForwardedTaskSkipsFlowControlCheck() {
+	// Set rate limit to zero — blocks all matches of local tasks.
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	pollDone := make(chan *matchResult)
+	go func() { pollDone <- s.pollFakeTime(time.Second) }()
+	s.waitForPollers(1)
+
+	s.Equal(syncMatchRateLimited, s.md.MatchTaskImmediately(s.newSyncTask(nil)))
+
+	// Forwarded task was already checked on the child, so it matches.
+	t := s.newSyncTask(&taskqueuespb.TaskForwardInfo{SourcePartition: "child"})
+	s.Equal(syncMatchSuccess, s.md.MatchTaskImmediately(t))
+	pres := <-pollDone
+	s.Equal(t, pres.task)
+	s.NotNil(t.fcTx, "forwarded task should still get a tx for reserve/commit")
+	pres.task.fcTx.Close()
+}
+
+func (s *MatcherDataSuite) TestValidatorSkipsFlowControl() {
+	// Set rate limit to zero — blocks all matches of local tasks.
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	t := s.newBacklogTask(1, 0, nil)
+	s.Require().NoError(s.md.EnqueueTaskNoWait(t))
+	s.Nil(s.pollImmediately(nil), "normal poll should be rate limited")
+
+	pres := s.md.MatchPollerImmediately(&waitingPoller{taskForwarderType: validatorTaskForwarder})
+	s.Require().NotNil(pres)
+	s.Equal(t, pres.task)
+	s.Nil(t.fcTx)
+}
+
 func (s *MatcherDataSuite) TestRateLimitedBacklog() {
-	s.md.rateLimitManager.SetEffectiveRPSAndSourceForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
 
 	// register some backlog with old tasks
 	for i := range 100 {
@@ -411,9 +469,11 @@ func (s *MatcherDataSuite) TestRateLimitedBacklog() {
 		go func() {
 			defer running.Add(-1)
 			for {
-				if pres := s.pollFakeTime(time.Second); pres.ctxErr != nil {
+				pres := s.pollFakeTime(time.Second)
+				if pres.ctxErr != nil {
 					return
 				}
+				pres.task.fcTx.Close()
 				lastTask.Store(s.now().UnixNano())
 			}
 		}()
@@ -432,8 +492,8 @@ func (s *MatcherDataSuite) TestRateLimitedBacklog() {
 }
 
 func (s *MatcherDataSuite) TestPerKeyRateLimit() {
-	s.md.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
+	s.fcManager.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
 	// register some backlog with three keys
 	keys := []string{"key1", "key2", "key3"}
 	for i := range 300 {
@@ -453,9 +513,11 @@ func (s *MatcherDataSuite) TestPerKeyRateLimit() {
 		go func() {
 			defer running.Add(-1)
 			for {
-				if pres := s.pollFakeTime(time.Second); pres.ctxErr != nil {
+				pres := s.pollFakeTime(time.Second)
+				if pres.ctxErr != nil {
 					return
 				}
+				pres.task.fcTx.Close()
 				lastTask.Store(s.now().UnixNano())
 			}
 		}()
@@ -477,8 +539,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimit() {
 // prevent a ready task for key2 from being dispatched, even when key2's task has lower priority.
 func (s *MatcherDataSuite) TestPerKeyRateLimitDoesNotBlockOtherKeys() {
 	// Set per-key limit low (1 RPS) so consuming one token puts key1 well into the future.
-	s.md.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+	s.fcManager.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
 
 	key1 := &commonpb.Priority{PriorityKey: 1, FairnessKey: "key1"}
 	key2 := &commonpb.Priority{PriorityKey: 2, FairnessKey: "key2"}
@@ -501,21 +563,25 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitDoesNotBlockOtherKeys() {
 	s.Equal(task2, res.task, "key2 task should dispatch; key1 is rate-limited")
 }
 
-// TestPerKeyRateLimitRecycleWakesBlockedMatch verifies that recycling a per-fairness-key
+// TestPerKeyRateLimitCancelWakesBlockedMatch verifies that canceling a per-fairness-key
 // rate-limit token immediately wakes a match that was blocked on that key's rate limit.
-func (s *MatcherDataSuite) TestPerKeyRateLimitRecycleWakesBlockedMatch() {
-	// Set per-key limit low (1 RPS, no burst) so consuming one token for a key puts its
+func (s *MatcherDataSuite) TestPerKeyRateLimitCancelWakesBlockedMatch() {
+	// Set low per-key limit (1 RPS, no burst) so consuming one token for a key puts its
 	// next allowed dispatch a full second into the future.
-	s.md.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.md.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+	s.fcManager.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
 
 	key1 := &commonpb.Priority{PriorityKey: 1, FairnessKey: "key1"}
 
-	// Dispatch one key1 task to consume the key's token. Don't finish it yet.
+	// Dispatch one key1 task to consume the key's token. For flow control, reserve but don't
+	// commit it yet.
 	task1a := s.newBacklogTaskWithPriority(1, 0, nil, key1)
 	s.Require().NoError(s.md.EnqueueTaskNoWait(task1a))
 	res := s.pollFakeTime(time.Second)
 	s.Require().Equal(task1a, res.task)
+
+	tx := res.task.fcTx
+	s.Require().NoError(tx.Reserve(context.Background()))
 
 	// Enqueue a second key1 task. key1 is now rate-limited, so it cannot match yet.
 	task1b := s.newBacklogTaskWithPriority(2, 0, nil, key1)
@@ -531,8 +597,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitRecycleWakesBlockedMatch() {
 	}()
 	s.waitForPollers(1)
 
-	// Drop task1a, which recycles the key1 token and should unblock task1b.
-	res.task.finish(dropReasonInvalid)
+	// Cancel the flow control reservation, which should return the token and unblock task1b.
+	tx.Rollback(context.Background())
 
 	// The parked poller should now match task1b without any fake-time advancement.
 	select {
@@ -541,6 +607,51 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitRecycleWakesBlockedMatch() {
 		s.Equal(task1b, pres.task, "recycled token should immediately dispatch the blocked key1 task")
 	case <-time.After(time.Second):
 		s.FailNow("recycling the per-key token did not wake the blocked match")
+	}
+}
+
+// TestRateLimitCancelWakesBlockedMatch verifies that canceling a local partition
+// rate-limit token immediately wakes a match that was blocked on the rate limit.
+func (s *MatcherDataSuite) TestRateLimitCancelWakesBlockedMatch() {
+	// Set low rate limit (1 RPS, no burst) so consuming one token for a key puts its
+	// next allowed dispatch a full second into the future.
+	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	// Dispatch one key1 task to consume the key's token. For flow control, reserve but don't
+	// commit it yet.
+	task1 := s.newBacklogTask(1, 0, nil)
+	s.Require().NoError(s.md.EnqueueTaskNoWait(task1))
+	res := s.pollFakeTime(time.Second)
+	s.Require().Equal(task1, res.task)
+
+	tx := res.task.fcTx
+	s.Require().NoError(tx.Reserve(context.Background()))
+
+	// Enqueue a second key1 task. The partition is now rate-limited, so it cannot match yet.
+	task2 := s.newBacklogTask(2, 0, nil)
+	s.Require().NoError(s.md.EnqueueTaskNoWait(task2))
+
+	// Start a poller in the background. It finds task1b but is blocked by key1's rate
+	// limit (a rate-limit timer is set), so it parks without matching. Use no contexts
+	// so it blocks indefinitely.
+	ch := make(chan *matchResult, 1)
+	go func() {
+		poller := &waitingPoller{startTime: s.now()}
+		ch <- s.md.EnqueuePollerAndWait(nil, poller)
+	}()
+	s.waitForPollers(1)
+
+	// Cancel the flow control reservation, which should return the token and unblock task2.
+	tx.Rollback(context.Background())
+
+	// The parked poller should now match task2 without any fake-time advancement.
+	select {
+	case pres := <-ch:
+		s.Require().NoError(pres.ctxErr)
+		s.Equal(task2, pres.task, "recycled token should immediately dispatch the blocked task")
+	case <-time.After(time.Second):
+		s.FailNow("recycling the token did not wake the blocked match")
 	}
 }
 
@@ -982,8 +1093,7 @@ func (s *MatcherDataSuite) TestFindMatch() {
 
 			// Call findMatch
 			s.md.lock.Lock()
-			now := s.ts.Now().UnixNano()
-			foundTask, foundPoller, _ := s.md.findMatch(tc.allowForwarding, now)
+			foundTask, foundPoller, _ := s.md.findMatch(tc.allowForwarding)
 			s.md.lock.Unlock()
 
 			if tc.shouldMatch {
@@ -1030,17 +1140,26 @@ func TestCheckConstants(t *testing.T) {
 
 func FuzzMatcherData(f *testing.F) {
 	f.Fuzz(func(t *testing.T, tape []byte) {
+		taskQueue := tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 		cfg := newTaskQueueConfig(
-			tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+			taskQueue,
 			NewConfig(dynamicconfig.NewNoopCollection()),
 			"nsname",
 		)
 		ts := clock.NewEventTimeSource()
 		ts.UseAsyncTimers(true)
 		logger := log.NewNoopLogger()
-		rateLimitManager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		userDataManager := &mockUserDataManager{}
+		rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 		rateLimitManager.Start()
-		md := newMatcherData(cfg, logger, ts, true, rateLimitManager, func() {})
+		md := newMatcherData(
+			cfg,
+			logger,
+			ts,
+			true,
+			newFCManager(taskQueue.RootPartition(), rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))),
+			func(syncMatchOutcome) {},
+		)
 
 		next := func() int {
 			if len(tape) == 0 {

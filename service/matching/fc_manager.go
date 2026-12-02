@@ -1,6 +1,7 @@
 package matching
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 
@@ -34,6 +35,29 @@ func newFCManager(
 	}
 	m.localKey = m.localLimiterKey()
 	return m
+}
+
+func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
+	tx := m.readiness.NewTx(namespace.ID(m.partition.NamespaceId()), task, cb)
+
+	var err error
+	if task.isForwarded() {
+		// The partition that forwarded this task already did Check, so we shouldn't Check
+		// again here. If we successfully match it, we Reserve and Commit here, and pass hints
+		// back to the forwarding partition.
+		err = tx.SkipCheck()
+	} else {
+		err = tx.Check()
+	}
+	if err != nil {
+		tx = nil // avoid holding reference to closed tx and limiter state
+	}
+	task.fcTx = tx // attach to task so we can use it in matching engine
+	return err
+}
+
+func (m *fcManager) CancelAllCallbacks(cb fc.ReadinessCallback) {
+	m.readiness.CancelAllCallbacks(namespace.ID(m.partition.NamespaceId()), cb)
 }
 
 func (m *fcManager) grantEagerTokens(priority *commonpb.Priority, requested int32) int32 {
@@ -155,4 +179,13 @@ func (m *fcManager) localLimiterKey() string {
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
 	return "fk" + m.localKey + "/" + fkey
+}
+
+func limiterErrorToSyncMatchOutcome(err error) syncMatchOutcome {
+	switch {
+	case errors.Is(err, fc.ErrLocalLimiterBlocked):
+		return syncMatchRateLimited
+	default:
+		return syncMatchUnspecified
+	}
 }
