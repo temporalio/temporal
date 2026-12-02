@@ -407,7 +407,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 			NamespaceId: transferTask.NamespaceID,
 			Execution:   &commonpb.WorkflowExecution{WorkflowId: transferTask.WorkflowID, RunId: transferTask.RunID},
 			WorkerQueue: taskQueue.GetName(),
-		}, t.shardContext, api.NewWorkflowConsistencyChecker(t.shardContext, t.cache))
+		}, t.shardContext, api.NewWorkflowConsistencyChecker(t.shardContext, t.cache), false)
 	default:
 		// sticky worker is unavailable, switch to original normal task queue.
 		taskQueue = &taskqueuepb.TaskQueue{

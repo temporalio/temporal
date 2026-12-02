@@ -130,7 +130,7 @@ func addActivityTask(
 				NamespaceId: request.GetNamespaceId(),
 				Execution:   request.GetExecution(),
 				WorkerQueue: request.GetTaskQueue().GetName(),
-			}, shardContext, api.NewWorkflowConsistencyChecker(shardContext, workflowCache))
+			}, shardContext, api.NewWorkflowConsistencyChecker(shardContext, workflowCache), false)
 	default:
 		// non-session based sticky tasks are redirected to the normal queue
 		request.TaskQueue = &taskqueuepb.TaskQueue{Name: request.GetTaskQueue().GetNormalName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}

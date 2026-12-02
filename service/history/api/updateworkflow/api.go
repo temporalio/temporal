@@ -421,7 +421,7 @@ func (u *Updater) OnSuccess(
 					NamespaceId: u.wfKey.NamespaceID,
 					Execution:   &commonpb.WorkflowExecution{WorkflowId: u.wfKey.WorkflowID, RunId: u.wfKey.RunID},
 					WorkerQueue: u.taskQueue.GetName(),
-				}, u.shardCtx, u.workflowConsistencyChecker)
+				}, u.shardCtx, u.workflowConsistencyChecker, false)
 				if err == nil {
 					err = u.addWorkflowTaskToNormalQueue(ctx)
 				}

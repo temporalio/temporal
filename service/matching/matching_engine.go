@@ -836,7 +836,6 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 	// Session context permits loading a sticky partition even if there are no pollers, since session workflow tasks
 	// should be spooled to the backlog
 	sessionDirective := addRequest.GetSessionDirective()
-	exclusiveSession := sessionDirective.GetIsExclusiveWorkerAssigned()
 	// TODO (Shivam): for a multi-session task, load with create=false first, run checkBoundWorker, and load with
 	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseTask)
@@ -844,18 +843,8 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 		return "", false, err
 	}
 	if sticky {
-		switch {
-		case sessionDirective == nil:
-			// An ordinary sticky task: its worker is gone if it has not polled recently.
-			if !stickyWorkerAvailable(pm) {
-				return "", false, serviceerrors.NewStickyWorkerUnavailable()
-			}
-		case !exclusiveSession:
-			if err := e.checkBoundWorker(ctx, pm); err != nil {
-				return "", false, err
-			}
-		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return "", false, err
 		}
 	}
 
@@ -915,18 +904,8 @@ func (e *matchingEngineImpl) AddActivityTask(
 		return "", false, err
 	}
 	if sticky {
-		switch {
-		case sessionDirective == nil:
-			// An ordinary sticky task: its worker is gone if it has not polled recently.
-			if !stickyWorkerAvailable(pm) {
-				return "", false, serviceerrors.NewStickyWorkerUnavailable()
-			}
-		case !sessionDirective.GetIsExclusiveWorkerAssigned():
-			if err := e.checkBoundWorker(ctx, pm); err != nil {
-				return "", false, err
-			}
-		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return "", false, err
 		}
 	}
 
@@ -1461,22 +1440,18 @@ func (e *matchingEngineImpl) QueryWorkflow(
 		"QueryWorkflow called with unexpected partition kind") {
 		return nil, serviceerror.NewInternal("QueryWorkflow called with unexpected partition kind")
 	}
-	// Assigned sessions accept queries even without recent pollers.
-	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky, loadCauseQuery)
+	// A bound workflow's query waits for its live worker, so its sticky partition is loaded even if there are no pollers.
+	sessionDirective := queryRequest.GetSessionDirective()
+	// TODO (Shivam): for a multi-session query, load with create=false first, run checkBoundWorker, and load with
+	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
+	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseQuery)
 	if err != nil {
 		return nil, err
 	}
-	if sticky && !stickyWorkerAvailable(pm) {
-		// Only a workflow bound to a single-session worker waits for it; other sticky queries are reported unavailable.
-		// TODO (Shivam): A query on a workflow bound to a multi-session worker fails here instead of waiting for a live worker (MTC-919).
-		if !queryRequest.GetSessionDirective().GetIsExclusiveWorkerAssigned() {
-			return nil, serviceerrors.NewStickyWorkerUnavailable()
-		}
-		if pm == nil {
-			pm, _, err = e.getTaskQueuePartitionManager(ctx, partition, true, loadCauseQuery)
-			if err != nil {
-				return nil, err
-			}
+	if sticky {
+		// History moves the workflow off a dead multi-session worker; a live one's query waits for it.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return nil, err
 		}
 	}
 
@@ -4290,21 +4265,34 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 	return pm != nil && pm.HasPollerAfter("", time.Now().Add(-stickyPollerUnavailableWindow))
 }
 
-// checkBoundWorker returns StickyWorkerUnavailable when the multi-session worker that owns this sticky queue is dead,
-// so History unbinds the workflow. The worker counts as alive if it polled the queue recently, or if it still appears
-// in the worker heartbeat registry.
-func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager) error {
-	if stickyWorkerAvailable(pm) {
+// checkBoundWorker returns StickyWorkerUnavailable when the worker that owns this sticky queue is gone, so History
+// sends the task or query elsewhere:
+//   - no session directive: an ordinary sticky worker is gone if it has not polled the queue recently.
+//   - multi-session binding: the worker is alive if it polled the queue recently, or if it still appears in the worker
+//     heartbeat registry; otherwise History unbinds the workflow.
+//   - exclusive binding: never checked; its tasks and queries wait for their worker.
+func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager, sessionDirective *taskqueuespb.TaskSessionDirective) error {
+	switch {
+	case sessionDirective == nil:
+		if !stickyWorkerAvailable(pm) {
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
+		return nil
+	case sessionDirective.GetIsExclusiveWorkerAssigned():
+		return nil
+	default:
+		if stickyWorkerAvailable(pm) {
+			return nil
+		}
+		available, err := e.boundWorkerAvailable(ctx, pm)
+		if err != nil {
+			return err
+		}
+		if !available {
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
 		return nil
 	}
-	available, err := e.boundWorkerAvailable(ctx, pm)
-	if err != nil {
-		return err
-	}
-	if !available {
-		return serviceerrors.NewStickyWorkerUnavailable()
-	}
-	return nil
 }
 
 // boundWorkerAvailable reports whether the worker that owns this sticky queue is alive according to its heartbeats.
@@ -4319,7 +4307,8 @@ func (e *matchingEngineImpl) boundWorkerAvailable(ctx context.Context, pm taskQu
 	// A multi-session worker's sticky queue is named after its instance key.
 	workerInstanceKey := pm.Partition().RpcName()
 
-	// TODO (Shivam): Cache worker heartbeat lookups to reduce # of RPC trips
+	// TODO (Shivam): Cache worker heartbeat lookups to reduce # of RPC trips; every query on a workflow whose worker
+	// hasn't polled recently also makes one.
 	_, err := e.matchingRawClient.DescribeWorker(ctx, &matchingservice.DescribeWorkerRequest{
 		NamespaceId: pm.Namespace().ID().String(),
 		Request: &workflowservice.DescribeWorkerRequest{

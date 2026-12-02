@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/resetstickytaskqueue"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -345,7 +346,12 @@ func queryDirectlyThroughMatching(
 ) (resp *historyservice.QueryWorkflowResponse, retError error) {
 
 	startTime := time.Now().UTC()
+	// A query that moved its workflow runs again, and that run records the query's metrics.
+	rerunRecordsMetrics := false
 	defer func() {
+		if rerunRecordsMetrics {
+			return
+		}
 		metrics.DirectQueryDispatchLatency.With(metricsHandler).Record(time.Since(startTime))
 		emitWorkflowQueryMetrics(
 			metricsHandler,
@@ -368,10 +374,18 @@ func queryDirectlyThroughMatching(
 		false,
 	)
 
-	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query does not fall
-	// back to the normal task queue: never for an exclusive worker, and for now not for a multi-session one (MTC-919).
+	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query waits for a
+	// live worker; only a dead multi-session worker's workflow is moved off it, and an exclusive binding never moves.
 	sessionBound := msResp.GetSessionState() != nil
-	if msResp.GetIsStickyTaskQueueEnabled() &&
+	sessionDirective := workflow.TaskSessionDirective(msResp.GetSessionState(), msResp.GetStickyTaskQueue())
+	multiSession := workflow.IsMultiSessionDirective(sessionDirective)
+	workflowID := queryRequest.GetExecution().GetWorkflowId()
+	// A standby cluster can't move the workflow off a dead multi-session worker, so its query goes to the normal queue.
+	standbyMultiSession := multiSession &&
+		nsEntry.ActiveClusterName(namespace.RoutingKey{ID: workflowID}) != shard.GetClusterMetadata().GetCurrentClusterName()
+
+	if !standbyMultiSession &&
+		msResp.GetIsStickyTaskQueueEnabled() &&
 		len(msResp.GetStickyTaskQueue().GetName()) != 0 &&
 		shard.GetConfig().EnableStickyQuery(queryRequest.GetNamespace()) {
 
@@ -381,7 +395,7 @@ func queryDirectlyThroughMatching(
 			TaskQueue:        msResp.GetStickyTaskQueue(),
 			VersionDirective: directive,
 			Priority:         priority,
-			SessionDirective: workflow.TaskSessionDirective(msResp.GetSessionState(), msResp.GetStickyTaskQueue()),
+			SessionDirective: sessionDirective,
 		}
 
 		// using a clean new context in case customer provide a context which has
@@ -408,19 +422,41 @@ func queryDirectlyThroughMatching(
 				}}, nil
 		}
 		if sessionBound {
-			// A query never moves a workflow off its bound worker, so its error is returned as is.
-			// TODO (Shivam): For a non-exclusive binding, Matching rejects the query at once when the bound worker has
-			// not polled recently, so the query fails even if the worker is alive, and an idle workflow of a dead worker
-			// stays unqueryable until something else moves it. Agreed approach (MTC-919): Matching checks the worker's
-			// heartbeats for queries as it does for tasks, so a live worker's query waits until the caller's deadline;
-			// only when the worker is dead does History unbind the workflow (unbindsession.UnbindFromDeadWorker)
-			// and retry the query on the normal queue.
+			if !common.IsStickyWorkerUnavailable(err) || !multiSession {
+				return nil, err
+			}
+			// The bound multi-session worker is dead. Unbinding schedules a workflow task on the normal queue, and the
+			// worker that starts it records its binding in history, as any binding is recorded; the query runs again and
+			// rides on that task, or on a task started since. If the workflow was bound to another dead worker meanwhile,
+			// that run moves it again; each move needs a worker to bind and die, so the caller's deadline bounds them.
+			// If the write fails, the query is answered from the normal queue.
+			// TODO (Shivam): a workflow task already pending on the dead worker makes the query wait on it, so the query
+			// does not move the workflow; the drain does once the worker's heartbeats expire.
+			unbindContext, cancel := rpc.ResetContextTimeout(ctx, 5*time.Second)
+			clearStickinessStartTime := time.Now().UTC()
+			err := unbindsession.UnbindFromDeadWorker(unbindContext, &historyservice.UnbindSessionRequest{
+				NamespaceId: namespaceID,
+				Execution:   queryRequest.GetExecution(),
+				WorkerQueue: msResp.GetStickyTaskQueue().GetName(),
+			}, shard, workflowConsistencyChecker, true)
+			metrics.DirectQueryDispatchClearStickinessLatency.With(metricsHandler).Record(time.Since(clearStickinessStartTime))
+			cancel()
+			if err == nil {
+				metrics.DirectQueryDispatchClearStickinessSuccessCount.With(metricsHandler).Record(1)
+				rerunRecordsMetrics = true
+				return Invoke(ctx, &historyservice.QueryWorkflowRequest{NamespaceId: namespaceID, Request: queryRequest},
+					shard, workflowConsistencyChecker, rawMatchingClient, matchingClient)
+			}
+			shard.GetLogger().Warn("Unable to move the workflow off its dead multi-session worker; querying the normal queue.",
+				tag.WorkflowNamespaceID(namespaceID),
+				tag.WorkflowID(workflowID),
+				tag.WorkflowRunID(queryRequest.GetExecution().GetRunId()),
+				tag.Error(err))
+		}
+		if !sessionBound && !common.IsContextDeadlineExceededErr(err) && !common.IsContextCanceledErr(err) && !common.IsStickyWorkerUnavailable(err) {
 			return nil, err
 		}
-		if !common.IsContextDeadlineExceededErr(err) && !common.IsContextCanceledErr(err) && !common.IsStickyWorkerUnavailable(err) {
-			return nil, err
-		}
-		if msResp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		if !sessionBound && msResp.GetWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 			resetContext, cancel := rpc.ResetContextTimeout(ctx, 5*time.Second)
 			clearStickinessStartTime := time.Now().UTC()
 			_, err := resetstickytaskqueue.Invoke(resetContext, &historyservice.ResetStickyTaskQueueRequest{
