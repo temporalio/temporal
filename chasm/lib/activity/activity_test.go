@@ -38,6 +38,24 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestWorkflowActivityAttemptUsesLatestFailure(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	a := NewEmbeddedActivity(ctx, &commonpb.ActivityType{Name: "activity"}, timestamppb.New(time.Unix(100, 0)), &apiactivitypb.ActivityOptions{})
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Count = 2
+	attempt.LastFailureDetails = &activitypb.ActivityAttemptState_LastFailureDetails{
+		Failure: &failurepb.Failure{Message: "first failure"},
+	}
+	require.Equal(t, "first failure", a.WorkflowActivityAttempt(ctx).LastFailure.GetMessage())
+	attempt.LastFailureDetails = &activitypb.ActivityAttemptState_LastFailureDetails{
+		Failure: &failurepb.Failure{Message: "latest failure"},
+	}
+	projected := a.WorkflowActivityAttempt(ctx)
+	require.Equal(t, int32(2), projected.Attempt)
+	require.Equal(t, "latest failure", projected.LastFailure.GetMessage())
+}
+
 func TestSearchAttributesIncludesExecutionTime(t *testing.T) {
 	testTime := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	testCases := []struct {
@@ -1626,6 +1644,107 @@ func TestReportedTimeoutDoesNotConvertToScheduleToClose(t *testing.T) {
 			require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, a.Outcome.Get(ctx).GetRetryState())
 			protorequire.ProtoEqual(t, failure, a.LastAttempt.Get(ctx).GetLastFailureDetails().GetFailure())
 			require.Empty(t, ctx.Tasks)
+		})
+	}
+}
+
+func TestRebaseWorkflowResetReissuesScheduledTasks(t *testing.T) {
+	t.Parallel()
+	resetTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return resetTime }}}
+	attempt := &activitypb.ActivityAttemptState{Count: 1, Stamp: 7, DispatchTime: timestamppb.New(resetTime.Add(-time.Hour))}
+	a := &Activity{
+		ActivityState: &activitypb.ActivityState{
+			Status: activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, ScheduleTime: timestamppb.New(resetTime.Add(-time.Hour)),
+			ScheduleToStartTimeout: durationpb.New(time.Minute), ScheduleToCloseTimeout: durationpb.New(10 * time.Minute),
+			ScheduleToCloseStamp: 4,
+		},
+		LastAttempt: chasm.NewDataField(ctx, attempt),
+	}
+
+	valid, err := a.IsDispatchTaskValid(ctx, 7)
+	require.NoError(t, err)
+	require.True(t, valid)
+	a.RebaseWorkflowReset(ctx, resetTime)
+	valid, err = a.IsDispatchTaskValid(ctx, 7)
+	require.NoError(t, err)
+	require.False(t, valid, "the pre-reset dispatch stamp must be obsolete")
+	valid, err = a.IsDispatchTaskValid(ctx, 8)
+	require.NoError(t, err)
+	require.True(t, valid, "the reissued dispatch stamp must remain valid")
+	require.Equal(t, resetTime, a.GetScheduleTime().AsTime())
+	require.Equal(t, int32(8), attempt.GetStamp())
+	require.Equal(t, int32(5), a.GetScheduleToCloseStamp())
+	var dispatches, startTimeouts, closeTimeouts int
+	for _, task := range ctx.Tasks {
+		switch payload := task.Payload.(type) {
+		case *activitypb.ActivityDispatchTask:
+			dispatches++
+			require.Equal(t, int32(8), payload.GetStamp())
+			require.Equal(t, resetTime, task.Attributes.ScheduledTime)
+		case *activitypb.ScheduleToStartTimeoutTask:
+			startTimeouts++
+			require.Equal(t, int32(8), payload.GetStamp())
+			require.Equal(t, resetTime.Add(time.Minute), task.Attributes.ScheduledTime)
+		case *activitypb.ScheduleToCloseTimeoutTask:
+			closeTimeouts++
+			require.Equal(t, int32(5), payload.GetStamp())
+			require.Equal(t, resetTime.Add(10*time.Minute), task.Attributes.ScheduledTime)
+		default:
+			t.Fatalf("unexpected task %T", task.Payload)
+		}
+	}
+	require.Equal(t, 1, dispatches)
+	require.Equal(t, 1, startTimeouts)
+	require.Equal(t, 1, closeTimeouts)
+}
+
+func TestParentPauseDispatchPreservesRetryAndActiveAttempts(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		status activitypb.ActivityExecutionStatus
+	}{
+		{"scheduled", activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED},
+		{"paused", activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED},
+		{"started", activitypb.ACTIVITY_EXECUTION_STATUS_STARTED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return now }}}
+			dispatchAt := now.Add(10 * time.Minute)
+			attempt := &activitypb.ActivityAttemptState{Count: 2, Stamp: 7, DispatchTime: timestamppb.New(dispatchAt)}
+			a := &Activity{
+				ActivityState: &activitypb.ActivityState{
+					Status: tc.status, ScheduleTime: timestamppb.New(now),
+					ScheduleToStartTimeout: durationpb.New(time.Minute),
+				},
+				LastAttempt: chasm.NewDataField(ctx, attempt),
+			}
+			require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+			a.ResumeScheduledDispatch(ctx)
+			if tc.status != activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED {
+				require.Equal(t, int32(7), attempt.GetStamp())
+				require.Empty(t, ctx.Tasks)
+				return
+			}
+			require.Equal(t, int32(8), attempt.GetStamp())
+			var dispatches, timeouts int
+			for _, task := range ctx.Tasks {
+				switch v := task.Payload.(type) {
+				case *activitypb.ActivityDispatchTask:
+					dispatches++
+					require.Equal(t, dispatchAt, task.Attributes.ScheduledTime)
+					require.Equal(t, int32(8), v.GetStamp())
+				case *activitypb.ScheduleToStartTimeoutTask:
+					timeouts++
+					require.Equal(t, dispatchAt.Add(time.Minute), task.Attributes.ScheduledTime)
+					require.Equal(t, int32(8), v.GetStamp())
+				default:
+					t.Fatalf("unexpected task %T", task.Payload)
+				}
+			}
+			require.Equal(t, 1, dispatches)
+			require.GreaterOrEqual(t, timeouts, 1)
 		})
 	}
 }
