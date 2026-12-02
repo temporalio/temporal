@@ -15,8 +15,6 @@ import (
 	testxlogger "go.temporal.io/testx/testlogger"
 )
 
-// compatibilitySuite holds all tests of this file. To run one, select it by its suite and
-// method name: go test -run '^TestCompatibilitySuite$/^TestFailureReportsCaller$'.
 type compatibilitySuite struct {
 	parallelsuite.Suite[*compatibilitySuite]
 }
