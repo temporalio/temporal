@@ -1367,6 +1367,9 @@ message UpdateActivityOptionsRequest {
   string namespace_id = 1;
 
   temporal.api.workflowservice.v1.UpdateActivityOptionsRequest update_request = 2;
+
+  // Request ID from the current activity execution API, for deduplication by the owner.
+  string request_id = 3;
 }
 
 message UpdateActivityOptionsResponse {
@@ -1392,6 +1395,10 @@ message UnpauseActivityRequest {
   string namespace_id = 1;
 
   temporal.api.workflowservice.v1.UnpauseActivityRequest frontend_request = 2;
+
+  // Metadata from the current activity execution API.
+  string request_id = 3;
+  string reason = 4;
 }
 
 message UnpauseActivityResponse {}
@@ -1403,6 +1410,9 @@ message ResetActivityRequest {
   string namespace_id = 1;
 
   temporal.api.workflowservice.v1.ResetActivityRequest frontend_request = 2;
+
+  // Request ID from the current activity execution API, for deduplication by the owner.
+  string request_id = 3;
 }
 
 message ResetActivityResponse {}

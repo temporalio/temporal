@@ -6,7 +6,6 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	failurepb "go.temporal.io/api/failure/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
@@ -146,9 +145,7 @@ func (a *Activity) emitOnCompletedMetrics(
 
 func (a *Activity) emitOnFailedMetrics(
 	ctx chasm.Context,
-	baseHandler metrics.Handler,
 	enrichedHandler metrics.Handler,
-	failure *failurepb.Failure,
 ) {
 	attempt := a.LastAttempt.Get(ctx)
 	startedTime := attempt.GetStartedTime().AsTime()
@@ -161,7 +158,6 @@ func (a *Activity) emitOnFailedMetrics(
 
 	metrics.ActivityTaskFail.With(enrichedHandler).Record(1)
 	metrics.ActivityFail.With(enrichedHandler).Record(1)
-	emitPayloadSizeMetric(baseHandler, failure.Size())
 }
 
 func (a *Activity) emitOnTerminatedMetrics(

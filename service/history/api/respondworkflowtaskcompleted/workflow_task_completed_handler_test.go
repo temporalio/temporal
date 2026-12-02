@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -1183,6 +1184,71 @@ func TestHandleCommandScheduleActivityCollectsEagerCandidate(t *testing.T) {
 	require.Len(t, handler.eagerActivityCandidates, 1)
 	require.Same(t, attr, handler.eagerActivityCandidates[0].attr)
 	require.Equal(t, event.GetEventId(), handler.eagerActivityCandidates[0].scheduledEventID)
+}
+
+func TestScheduleHandoffActivityRequiresStateReplicationForGlobalNamespace(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		namespace  *namespace.Namespace
+		stateBased bool
+		handoff    bool
+		allowed    bool
+	}{
+		{name: "global history-only handoff", namespace: tests.GlobalNamespaceEntry, handoff: true},
+		{name: "global state-based handoff", namespace: tests.GlobalNamespaceEntry, stateBased: true, handoff: true, allowed: true},
+		{name: "global history-only ordinary", namespace: tests.GlobalNamespaceEntry, allowed: true},
+		{name: "local history-only handoff", namespace: tests.LocalNamespaceEntry, handoff: true, allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			ms := historyi.NewMockMutableState(ctrl)
+			registry := namespace.NewMockRegistry(ctrl)
+			logger := log.NewNoopLogger()
+			configClient := dynamicconfig.NewMemoryClient()
+			configClient.OverrideSetting(dynamicconfig.WorkflowActivityHandoffEnabled, true)
+			config := configs.NewConfig(dynamicconfig.NewCollection(configClient, logger), 100)
+			info := &persistencespb.WorkflowExecutionInfo{NamespaceId: tc.namespace.ID().String(), WorkflowId: tests.WorkflowID, TaskQueue: "workflow-queue"}
+			state := &persistencespb.WorkflowExecutionState{RunId: tests.RunID, Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
+			attr := &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId: "activity", ActivityType: &commonpb.ActivityType{Name: "activity-type"},
+				TaskQueue: &taskqueuepb.TaskQueue{Name: "activity-queue"}, StartToCloseTimeout: durationpb.New(time.Minute),
+			}
+			if tc.handoff {
+				attr.HandoffOptions = &activitypb.HandoffOptions{}
+			}
+			ms.EXPECT().GetExecutionInfo().Return(info).AnyTimes()
+			ms.EXPECT().GetExecutionState().Return(state).AnyTimes()
+			ms.EXPECT().GetAssignedBuildId().Return("").AnyTimes()
+			ms.EXPECT().GetPendingActivityInfos().Return(nil).AnyTimes()
+			ms.EXPECT().GetWorkflowKey().Return(tests.WorkflowKey).AnyTimes()
+			ms.EXPECT().GetNamespaceEntry().Return(tc.namespace).AnyTimes()
+			ms.EXPECT().GetMostRecentWorkerVersionStamp().Return(nil).AnyTimes()
+			ms.EXPECT().GetEffectiveVersioningBehavior().Return(enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED).AnyTimes()
+			ms.EXPECT().IsTransitionHistoryEnabled().Return(tc.stateBased).AnyTimes()
+			registry.EXPECT().GetNamespaceByID(tc.namespace.ID()).Return(tc.namespace, nil)
+			if tc.allowed {
+				ms.EXPECT().AddActivityTaskScheduledEvent(int64(123), attr, false).Return(&historypb.HistoryEvent{EventId: 42}, nil, nil)
+			}
+			handler := &workflowTaskCompletedHandler{
+				workflowTaskCompletedID: 123, mutableState: ms,
+				attrValidator:    api.NewCommandAttrValidator(registry, config, nil),
+				sizeLimitChecker: newWorkflowSizeChecker(workflowSizeLimits{}, ms, nil, metrics.NoopMetricsHandler, logger),
+				metricsHandler:   metrics.NoopMetricsHandler, config: config,
+			}
+			event, _, err := handler.handleCommandScheduleActivity(context.Background(), attr)
+			require.NoError(t, err)
+			if tc.allowed {
+				require.NotNil(t, event)
+				require.False(t, handler.stopProcessing)
+			} else {
+				require.Nil(t, event)
+				require.True(t, handler.stopProcessing)
+				require.ErrorContains(t, handler.workflowTaskFailedCause.causeErr, "requires state-based replication")
+			}
+		})
+	}
 }
 
 func TestHandleCommandRequestCancelActivity_WorkerCommands(t *testing.T) {

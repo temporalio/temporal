@@ -1481,3 +1481,61 @@ func TestHandoffOptionsRestorationAdmission(t *testing.T) {
 		require.Empty(t, ctx.Tasks)
 	})
 }
+
+type workflowHandoffAdmissionTestStore struct {
+	*Activity
+	enabled bool
+}
+
+func (s *workflowHandoffAdmissionTestStore) HandoffEnabled(chasm.Context) bool {
+	return s.enabled
+}
+
+func TestWorkflowHandoffOptionsAdmissionUsesOwner(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name              string
+		standaloneEnabled bool
+		workflowEnabled   bool
+		reset             bool
+	}{
+		{name: "update rejects workflow when both are disabled"},
+		{name: "update allows workflow when standalone is disabled", workflowEnabled: true},
+		{name: "update rejects workflow when standalone is enabled", standaloneEnabled: true},
+		{name: "update allows workflow when both are enabled", standaloneEnabled: true, workflowEnabled: true},
+		{name: "reset rejects workflow when both are disabled", reset: true},
+		{name: "reset allows workflow when standalone is disabled", workflowEnabled: true, reset: true},
+		{name: "reset rejects workflow when standalone is enabled", standaloneEnabled: true, reset: true},
+		{name: "reset allows workflow when both are enabled", standaloneEnabled: true, workflowEnabled: true, reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, ctx := newHandoffRetryTestActivity(t)
+			a.OriginalOptions = &apiactivitypb.ActivityOptions{
+				TaskQueue:              common.CloneProto(a.GetTaskQueue()),
+				ScheduleToCloseTimeout: common.CloneProto(a.GetScheduleToCloseTimeout()),
+				StartToCloseTimeout:    common.CloneProto(a.GetStartToCloseTimeout()),
+				RetryPolicy:            common.CloneProto(a.GetRetryPolicy()),
+				HandoffOptions:         common.CloneProto(a.GetHandoffOptions()),
+			}
+			a.HandoffOptions = nil
+			a.LastAttempt.Get(ctx).HandoffState = nil
+			a.Store = chasm.NewMockParentPtr[ActivityStore](&workflowHandoffAdmissionTestStore{Activity: a, enabled: tc.workflowEnabled})
+			activityContextFromChasm(ctx).config.StandaloneHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+			before := common.CloneProto(a.ActivityState)
+			var err error
+			if tc.reset {
+				_, err = a.Reset(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{ActivityId: "activity", RestoreOriginalOptions: true}})
+			} else {
+				_, err = a.UpdateActivityExecutionOptions(ctx, &activitypb.UpdateActivityExecutionOptionsRequest{FrontendRequest: &workflowservice.UpdateActivityExecutionOptionsRequest{ActivityId: "activity", RestoreOriginal: true}})
+			}
+			if tc.workflowEnabled {
+				require.NoError(t, err)
+			} else {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				protorequire.ProtoEqual(t, before, a.ActivityState)
+			}
+		})
+	}
+}
