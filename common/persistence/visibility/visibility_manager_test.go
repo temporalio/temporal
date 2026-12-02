@@ -352,12 +352,12 @@ func TestTimeSkippingDecodedSearchAttributes(t *testing.T) {
 			require.NoError(t, err)
 			expected := map[string]*commonpb.Payload{}
 			if tc.name != "missing" && tc.name != "null" {
-				expected[sadefs.TimeSkippingEnabled] = sadefs.MustEncodeValue(tc.enabled, enumspb.INDEXED_VALUE_TYPE_BOOL)
-				expected[sadefs.TimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue(tc.hasDuration, enumspb.INDEXED_VALUE_TYPE_BOOL)
+				expected[sadefs.TemporalTimeSkippingEnabled] = sadefs.MustEncodeValue(tc.enabled, enumspb.INDEXED_VALUE_TYPE_BOOL)
+				expected[sadefs.TemporalTimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue(tc.hasDuration, enumspb.INDEXED_VALUE_TYPE_BOOL)
 			}
 			require.Equal(t, expected, info.GetSearchAttributes().GetIndexedFields())
-			require.NotContains(t, attributes.IndexedFields, sadefs.TimeSkippingHasSkippedDuration)
-			require.NotContains(t, attributes.IndexedFields, sadefs.TimeSkippingEnabled)
+			require.NotContains(t, attributes.IndexedFields, sadefs.TemporalTimeSkippingHasSkippedDuration)
+			require.NotContains(t, attributes.IndexedFields, sadefs.TemporalTimeSkippingEnabled)
 		})
 	}
 }

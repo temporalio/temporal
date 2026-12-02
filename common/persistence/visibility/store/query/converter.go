@@ -358,7 +358,7 @@ func (c *QueryConverter[ExprT]) convertSelectStmt(
 		if err != nil {
 			return nil, err
 		}
-		if colName.FieldName == sadefs.TimeSkippingEnabled || colName.FieldName == sadefs.TimeSkippingHasSkippedDuration {
+		if colName.FieldName == sadefs.TemporalTimeSkippingEnabled || colName.FieldName == sadefs.TemporalTimeSkippingHasSkippedDuration {
 			return nil, NewConverterError(
 				"%s: unable to sort by search attribute %s",
 				NotSupportedErrMessage,
@@ -467,7 +467,7 @@ func (c *QueryConverter[ExprT]) convertComparisonExpr(
 		return out, err
 	}
 
-	if colName.FieldName == sadefs.TimeSkippingEnabled || colName.FieldName == sadefs.TimeSkippingHasSkippedDuration {
+	if colName.FieldName == sadefs.TemporalTimeSkippingEnabled || colName.FieldName == sadefs.TemporalTimeSkippingHasSkippedDuration {
 		return c.convertTimeSkippingFlagComparison(expr.Operator, colName, values)
 	}
 
@@ -531,7 +531,7 @@ func (c *QueryConverter[ExprT]) convertIsExpr(expr *sqlparser.IsExpr) (ExprT, er
 		return out, err
 	}
 
-	if colName.FieldName == sadefs.TimeSkippingEnabled || colName.FieldName == sadefs.TimeSkippingHasSkippedDuration {
+	if colName.FieldName == sadefs.TemporalTimeSkippingEnabled || colName.FieldName == sadefs.TemporalTimeSkippingHasSkippedDuration {
 		colName = NewSAColumn(colName.Alias, sadefs.TemporalTimeSkippingState, enumspb.INDEXED_VALUE_TYPE_KEYWORD)
 	}
 

@@ -20,8 +20,8 @@ func TestTimeSkippingFlagNullSemantics(t *testing.T) {
 		name string
 		rows string
 	}{
-		{"TimeSkippingEnabled", "(null, null, null), (null, 'FF', false), (null, 'FT', false), (null, 'TF', true), (null, 'TT', true)"},
-		{"TimeSkippingHasSkippedDuration", "(null, null, null), (null, 'FF', false), (null, 'FT', true), (null, 'TF', false), (null, 'TT', true)"},
+		{"TemporalTimeSkippingEnabled", "(null, null, null), (null, 'FF', false), (null, 'FT', false), (null, 'TF', true), (null, 'TT', true)"},
+		{"TemporalTimeSkippingHasSkippedDuration", "(null, null, null), (null, 'FF', false), (null, 'FT', true), (null, 'TF', false), (null, 'TT', true)"},
 	} {
 		t.Run(flag.name, func(t *testing.T) {
 			t.Parallel()
