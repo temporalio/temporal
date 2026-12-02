@@ -15,8 +15,8 @@ type RulesSpec struct {
 	Rules []RuleSpec `json:"rules"`
 }
 
-// RuleSpec is Rule as data. Unlike in Rule, a probability cannot be left out: Resolve returns an
-// error for a rule without one, so a missing field is never read as a probability.
+// RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which
+// never fires, so Resolve returns an error for a rule that leaves one out instead of reading it as 0.
 type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
 	Key string `json:"key"`
