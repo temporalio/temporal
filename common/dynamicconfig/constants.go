@@ -10,8 +10,10 @@ import (
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -4131,5 +4133,27 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		"system.timeSkippingMaxAccumulatedDuration",
 		10*365*24*time.Hour,
 		"TimeSkippingMaxAccumulatedDuration caps the total time skipped by an execution.",
+	)
+
+	// TestingFailpointRules holds the chaos rules of the server, see failpoint.RulesSpec. Its
+	// conversion validates the value, so TestingFailpointRules.Validate does. The failpointrules
+	// module reads the raw value from Client directly, so it can fail startup on an invalid initial
+	// value and keep the previous rules on an invalid update.
+	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
+		"testing.failpointRules",
+		func(value any) (failpoint.RulesSpec, error) {
+			spec, err := failpoint.DecodeRules(value)
+			if err != nil {
+				return failpoint.RulesSpec{}, err
+			}
+			if _, err := spec.Resolve(failpointscope.RuleDimensions); err != nil {
+				return failpoint.RulesSpec{}, err
+			}
+			return spec, nil
+		},
+		failpoint.RulesSpec{},
+		`testing.failpointRules configures the chaos rules of servers with failpoints enabled: a seed and
+rules, each with a key or key pattern, an optional scope, an activationProbability and a probability.
+A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

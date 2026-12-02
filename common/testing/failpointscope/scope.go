@@ -13,6 +13,11 @@ var (
 	Namespace   = failpoint.NewDimension("namespace")
 )
 
+// RuleDimensions are the dimensions that the scope of a failpoint rule can name. "namespace" limits
+// a rule to the executions in the namespace with that name, which the call sites report by name
+// or, if they know only the ID, through the namespace cache.
+var RuleDimensions = map[string]failpoint.Dimension{"namespace": Namespace}
+
 // Scope returns the scope of an execution in a namespace. A call site that doesn't know the ID or
 // the name passes it empty, and the scope leaves it out.
 func Scope(id namespace.ID, name namespace.Name) failpoint.Scope {

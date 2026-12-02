@@ -1,0 +1,256 @@
+package failpoint_test
+
+import (
+	"testing"
+
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
+)
+
+var specKey = failpoint.NewSwitch("spec.test", "A key of the tests of RulesSpec.")
+
+type specSuite struct {
+	parallelsuite.Suite[*specSuite]
+}
+
+func TestSpecSuite(t *testing.T) {
+	parallelsuite.Run(t, &specSuite{})
+}
+
+func (s *specSuite) TestDecode() {
+	typed := failpoint.RulesSpec{Rules: []failpoint.RuleSpec{{Key: "undeclared.key"}}}
+	for _, tc := range []struct {
+		name string
+		raw  any
+		want failpoint.RulesSpec
+		// wantErr is whether DecodeRules rejects raw.
+		wantErr bool
+	}{
+		{
+			name: "nil",
+			raw:  nil,
+			want: failpoint.RulesSpec{},
+		},
+		{
+			name: "seed and rules",
+			raw: map[string]any{
+				"seed": 42,
+				"rules": []any{
+					map[string]any{"key": specKey.Name(), "activationProbability": 0.5, "probability": 1},
+					map[string]any{"key": "spec.*", "scope": map[string]any{"tenant": "a"}},
+				},
+			},
+			want: failpoint.RulesSpec{
+				Seed: new(uint64(42)),
+				Rules: []failpoint.RuleSpec{
+					{Key: specKey.Name(), ActivationProbability: new(0.5), Probability: new(1.0)},
+					{Key: "spec.*", Scope: map[string]string{"tenant": "a"}},
+				},
+			},
+		},
+		{
+			name: "names are case-insensitive",
+			raw: map[string]any{
+				"SEED":  1,
+				"Rules": []any{map[string]any{"KEY": "spec.*", "ActivationProbability": 0.5}},
+			},
+			want: failpoint.RulesSpec{
+				Seed:  new(uint64(1)),
+				Rules: []failpoint.RuleSpec{{Key: "spec.*", ActivationProbability: new(0.5)}},
+			},
+		},
+		{
+			name: "a RulesSpec passes through",
+			raw:  typed,
+			want: typed,
+		},
+		{
+			name: "a pointer to a RulesSpec passes through",
+			raw:  &typed,
+			want: typed,
+		},
+		{
+			name:    "unknown field",
+			raw:     map[string]any{"seeds": 1},
+			wantErr: true,
+		},
+		{
+			name:    "unknown rule field",
+			raw:     map[string]any{"rules": []any{map[string]any{"key": "a", "action": "Return"}}},
+			wantErr: true,
+		},
+		{
+			name:    "string probability",
+			raw:     map[string]any{"rules": []any{map[string]any{"key": "a", "probability": "high"}}},
+			wantErr: true,
+		},
+		{
+			name:    "fractional seed",
+			raw:     map[string]any{"seed": 0.5},
+			wantErr: true,
+		},
+		{
+			name:    "negative seed",
+			raw:     map[string]any{"seed": -1},
+			wantErr: true,
+		},
+		{
+			name:    "rules not a list",
+			raw:     map[string]any{"rules": "all"},
+			wantErr: true,
+		},
+		{
+			name:    "not a map",
+			raw:     []any{"rules"},
+			wantErr: true,
+		},
+		{
+			name:    "non-string key",
+			raw:     map[any]any{1: "a"},
+			wantErr: true,
+		},
+		{
+			name:    "nested non-string key",
+			raw:     map[string]any{"rules": []any{map[any]any{1: "a"}}},
+			wantErr: true,
+		},
+		{
+			name:    "scope not a map",
+			raw:     map[string]any{"rules": []any{map[string]any{"key": "a", "scope": "x"}}},
+			wantErr: true,
+		},
+		{
+			name:    "trailing garbage",
+			raw:     json2("{}"),
+			wantErr: true,
+		},
+	} {
+		s.Run(tc.name, func(s *specSuite) {
+			got, err := failpoint.DecodeRules(tc.raw)
+			if tc.wantErr {
+				s.ErrorContains(err, "invalid failpoint rules")
+				return
+			}
+			s.NoError(err)
+			s.Equal(tc.want, got)
+		})
+	}
+}
+
+// json2 is a value that marshals to a JSON document followed by garbage, which no decoder of data
+// should accept.
+type json2 string
+
+func (j json2) MarshalJSON() ([]byte, error) { return []byte(string(j) + " x"), nil }
+
+func (s *specSuite) TestResolve() {
+	tenant, region := failpoint.NewDimension("tenant"), failpoint.NewDimension("region")
+	dimensions := map[string]failpoint.Dimension{"tenant": tenant, "region": region}
+	for _, tc := range []struct {
+		name  string
+		rules []failpoint.RuleSpec
+		// dimensions are those of the test unless they are set; an empty map is no dimensions.
+		dimensions map[string]failpoint.Dimension
+		want       []failpoint.Rule
+		wantErr    string
+	}{
+		{
+			name:  "no scope",
+			rules: []failpoint.RuleSpec{{Key: "spec.*"}},
+			want: []failpoint.Rule{
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Probability: 1},
+			},
+		},
+		{
+			name:  "empty scope",
+			rules: []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{}}},
+			want: []failpoint.Rule{
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Probability: 1},
+			},
+		},
+		{
+			name:  "one dimension",
+			rules: []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"region": "eu"}}},
+			want: []failpoint.Rule{
+				{Key: "spec.*", Scope: region.Matches("eu"), ActivationProbability: 1, Probability: 1},
+			},
+		},
+		{
+			name: "probabilities are kept",
+			rules: []failpoint.RuleSpec{
+				{Key: "spec.*", ActivationProbability: new(0.5), Probability: new(0.25)},
+			},
+			want: []failpoint.Rule{
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 0.5, Probability: 0.25},
+			},
+		},
+		{
+			name:    "unknown dimension",
+			rules:   []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"zone": "z"}}},
+			wantErr: `unknown scope dimension "zone"; known dimensions: region, tenant`,
+		},
+		{
+			name:       "no dimensions",
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a"}}},
+			dimensions: map[string]failpoint.Dimension{},
+			wantErr:    `unknown scope dimension "tenant"`,
+		},
+		{
+			name:    "empty value",
+			rules:   []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": ""}}},
+			wantErr: "empty value",
+		},
+		{
+			name:    "two entries",
+			rules:   []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a", "region": "eu"}}},
+			wantErr: "at most one",
+		},
+		{
+			name: "names the rule that failed",
+			rules: []failpoint.RuleSpec{
+				{Key: "spec.*"},
+				{Key: "spec.*", Scope: map[string]string{"zone": "z"}},
+			},
+			wantErr: `invalid failpoint rule 1 ("spec.*")`,
+		},
+		{
+			name:    "undeclared key",
+			rules:   []failpoint.RuleSpec{{Key: "spec.undeclared"}},
+			wantErr: "invalid failpoint rules",
+		},
+		{
+			name:    "empty key",
+			rules:   []failpoint.RuleSpec{{}},
+			wantErr: "invalid failpoint rules",
+		},
+		{
+			name:    "probability above one",
+			rules:   []failpoint.RuleSpec{{Key: specKey.Name(), Probability: new(1.5)}},
+			wantErr: "invalid failpoint rules",
+		},
+		{
+			name:    "negative activation probability",
+			rules:   []failpoint.RuleSpec{{Key: specKey.Name(), ActivationProbability: new(-0.5)}},
+			wantErr: "invalid failpoint rules",
+		},
+		{
+			name:    "duplicate rule",
+			rules:   []failpoint.RuleSpec{{Key: specKey.Name()}, {Key: specKey.Name()}},
+			wantErr: "invalid failpoint rules",
+		},
+	} {
+		s.Run(tc.name, func(s *specSuite) {
+			dims := tc.dimensions
+			if dims == nil {
+				dims = dimensions
+			}
+			got, err := failpoint.RulesSpec{Rules: tc.rules}.Resolve(dims)
+			if tc.wantErr != "" {
+				s.ErrorContains(err, tc.wantErr)
+				return
+			}
+			s.NoError(err)
+			s.Equal(tc.want, got)
+		})
+	}
+}

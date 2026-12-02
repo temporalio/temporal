@@ -21,6 +21,11 @@ type Registry struct {
 	// mayFire is true while a failpoint is registered. It is updated under mu, and read without it
 	// by Get and lookup, so a lookup in an empty registry doesn't take the lock.
 	mayFire atomic.Bool
+
+	rulesMu sync.Mutex
+	// rules is the list of chaos rules, nil while there are none. Executions read it without a
+	// lock; SetRules replaces it as a whole.
+	rules atomic.Pointer[ruleList]
 }
 
 // NewRegistry creates a new failpoint registry for testing.

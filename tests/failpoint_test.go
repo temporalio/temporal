@@ -1,0 +1,57 @@
+package tests
+
+import (
+	"testing"
+	"time"
+
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/failpointscope"
+	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/service/matching"
+	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
+)
+
+type failpointSuite struct {
+	parallelsuite.Suite[*failpointSuite]
+}
+
+func TestFailpointSuite(t *testing.T) {
+	parallelsuite.Run(t, &failpointSuite{})
+}
+
+// TestChaosRules checks that the rules of testing.failpointRules reach the registry of a running
+// server, at startup and again after a change of the setting.
+func (s *failpointSuite) TestChaosRules() {
+	// The test runs on a dedicated cluster whose servers fire rules with the seed through the
+	// testing.failpointRules dynamic config setting, like a deployment would. The setting is global,
+	// so the test needs a dedicated cluster.
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
+			Seed:  new(uint64(42)),
+			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name()}},
+		}),
+	)
+	registry := testcore.FailpointRegistry(env.GetTestCluster())
+	scope := failpointscope.Scope(env.NamespaceID(), env.Namespace())
+	tripped := func() bool { return matching.SkipSyncMatch.Trip(registry, scope...) }
+
+	s.RunSequential("the rule that the server started with fires", func(s *failpointSuite) {
+		s.True(tripped(), "the rule has no probabilities")
+	})
+
+	s.RunSequential("a rule that never fires replaces it", func(s *failpointSuite) {
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
+			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), Probability: new(0.0)}},
+		})
+		s.AwaitTrue(func() bool { return !tripped() }, 10*time.Second, 50*time.Millisecond)
+	})
+
+	s.RunSequential("a rule for a key pattern replaces that", func(s *failpointSuite) {
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
+			Rules: []failpoint.RuleSpec{{Key: "matching.*"}},
+		})
+		s.AwaitTrue(tripped, 10*time.Second, 50*time.Millisecond)
+	})
+}
