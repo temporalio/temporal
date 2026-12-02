@@ -80,7 +80,6 @@ import (
 
 const (
 	getNamespaceReplicationMessageBatchSize = 100
-	defaultLastMessageID                    = -1
 	listClustersPageSize                    = 100
 )
 
@@ -1262,11 +1261,17 @@ func (adh *AdminHandler) GetNamespaceReplicationMessages(ctx context.Context, re
 	}
 
 	lastMessageID := request.GetLastRetrievedMessageId()
-	if request.GetLastRetrievedMessageId() == defaultLastMessageID {
-		if clusterAckLevels, err := adh.namespaceReplicationQueue.GetAckLevels(ctx); err == nil {
-			if ackLevel, ok := clusterAckLevels[request.GetClusterName()]; ok {
-				lastMessageID = ackLevel
-			}
+	if lastMessageID == persistence.EmptyQueueMessageID {
+		clusterAckLevels, err := adh.namespaceReplicationQueue.GetAckLevels(ctx)
+		if err != nil {
+			adh.logger.Warn("Failed to read namespace replication queue ack level",
+				tag.TargetCluster(request.GetClusterName()), tag.Error(err))
+			return nil, serviceerror.NewUnavailable("failed to read namespace replication queue ack level")
+		}
+		if ackLevel, ok := clusterAckLevels[request.GetClusterName()]; ok {
+			lastMessageID = ackLevel
+			adh.logger.Info("Resuming namespace replication from persisted ack level",
+				tag.TargetCluster(request.GetClusterName()), tag.AckLevel(ackLevel))
 		}
 	}
 
@@ -1279,7 +1284,7 @@ func (adh *AdminHandler) GetNamespaceReplicationMessages(ctx context.Context, re
 		return nil, err
 	}
 
-	if request.GetLastProcessedMessageId() != defaultLastMessageID {
+	if request.GetLastProcessedMessageId() != persistence.EmptyQueueMessageID {
 		if err := adh.namespaceReplicationQueue.UpdateAckLevel(
 			ctx,
 			request.GetLastProcessedMessageId(),
