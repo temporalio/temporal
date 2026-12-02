@@ -127,6 +127,20 @@ func (b *MutableStateRebuilderImpl) useChasmForWorkflowNexusOperations() bool {
 	)
 }
 
+func (b *MutableStateRebuilderImpl) removeClosedChasmActivity(ctx context.Context, chasmEnabled bool, scheduledEventID int64) error {
+	if !chasmEnabled {
+		return nil
+	}
+	wf, _, err := b.mutableState.ChasmWorkflowForActivity(ctx, scheduledEventID)
+	if err != nil {
+		return err
+	}
+	if wf != nil {
+		wf.RemoveActivity(scheduledEventID)
+	}
+	return nil
+}
+
 func (b *MutableStateRebuilderImpl) applyEvents(
 	ctx context.Context,
 	namespaceID namespace.ID,
@@ -362,6 +376,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			); err != nil {
 				return nil, err
 			}
+			if err := b.removeClosedChasmActivity(ctx, chasmEnabled, event.GetActivityTaskCompletedEventAttributes().GetScheduledEventId()); err != nil {
+				return nil, err
+			}
 
 		case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
 			if err := b.mutableState.ApplyActivityTaskFailedEvent(
@@ -369,11 +386,17 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			); err != nil {
 				return nil, err
 			}
+			if err := b.removeClosedChasmActivity(ctx, chasmEnabled, event.GetActivityTaskFailedEventAttributes().GetScheduledEventId()); err != nil {
+				return nil, err
+			}
 
 		case enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT:
 			if err := b.mutableState.ApplyActivityTaskTimedOutEvent(
 				event,
 			); err != nil {
+				return nil, err
+			}
+			if err := b.removeClosedChasmActivity(ctx, chasmEnabled, event.GetActivityTaskTimedOutEventAttributes().GetScheduledEventId()); err != nil {
 				return nil, err
 			}
 
@@ -388,6 +411,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := b.mutableState.ApplyActivityTaskCanceledEvent(
 				event,
 			); err != nil {
+				return nil, err
+			}
+			if err := b.removeClosedChasmActivity(ctx, chasmEnabled, event.GetActivityTaskCanceledEventAttributes().GetScheduledEventId()); err != nil {
 				return nil, err
 			}
 

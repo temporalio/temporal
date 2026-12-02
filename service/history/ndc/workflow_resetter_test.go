@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/collection"
@@ -659,9 +660,29 @@ func (s *workflowResetterSuite) TestFailInflightActivity() {
 	).Return(&historypb.HistoryEvent{}, nil)
 
 	mutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
+	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), activity2.GetScheduledEventId()).Return(nil, nil, nil)
+	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), activity1.GetScheduledEventId()).Return(nil, nil, nil)
 
-	err := s.workflowResetter.failInflightActivity(now, mutableState, terminateReason)
+	err := s.workflowResetter.failInflightActivity(context.Background(), now, mutableState, terminateReason)
 	s.NoError(err)
+}
+
+func (s *workflowResetterSuite) TestFailInflightChasmActivityRemovesChild() {
+	now := time.Now().UTC()
+	mutableState := historyi.NewMockMutableState(s.controller)
+	activityInfo := &persistencespb.ActivityInfo{ScheduledEventId: 123, StartedEventId: 124}
+	parent := &chasmworkflow.Workflow{
+		Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}},
+	}
+	mutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: activityInfo})
+	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), int64(123)).Return(parent, nil, nil)
+	mutableState.EXPECT().AddActivityTaskFailedEvent(
+		int64(123), int64(124), gomock.Any(), enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, "", nil,
+	).Return(&historypb.HistoryEvent{}, nil)
+
+	err := s.workflowResetter.failInflightActivity(context.Background(), now, mutableState, "reset")
+	s.NoError(err)
+	s.False(parent.HasActivity(123))
 }
 
 func (s *workflowResetterSuite) TestGenerateBranchToken() {
@@ -1365,6 +1386,24 @@ func (s *workflowResetterSuite) TestReapplyEvents_WithNoPendingChildren() {
 			})
 		}
 	}
+}
+
+func (s *workflowResetterSuite) TestReapplyEventsDoesNotCherryPickActivityHistory() {
+	ms := historyi.NewMockMutableState(s.controller)
+	var events []*historypb.HistoryEvent
+	for _, eventType := range []enumspb.EventType{
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+	} {
+		events = append(events, &historypb.HistoryEvent{EventType: eventType})
+	}
+	applied, err := reapplyEvents(context.Background(), ms, nil, hsm.NewRegistry(), chasmworkflow.NewRegistry(), events, nil, "", true, s.logger)
+	s.NoError(err)
+	s.Empty(applied)
 }
 
 func (s *workflowResetterSuite) TestReapplyEvents() {

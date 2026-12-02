@@ -1,6 +1,8 @@
 package workflow
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -8,6 +10,9 @@ import (
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/primitives/timestamp"
@@ -28,6 +33,9 @@ type (
 
 		workflowKey   definition.WorkflowKey
 		timerSequence *timerSequenceImpl
+		owner         *chasmworkflow.Workflow
+		ownerErr      error
+		ownerLookups  int
 	}
 )
 
@@ -49,6 +57,9 @@ func (s *timerSequenceSuite) SetupTest() {
 
 	s.controller = gomock.NewController(s.T())
 	s.mockMutableState = historyi.NewMockMutableState(s.controller)
+	s.owner = &chasmworkflow.Workflow{}
+	s.ownerErr = nil
+	s.ownerLookups = 0
 
 	s.workflowKey = definition.NewWorkflowKey(
 		tests.NamespaceID.String(),
@@ -56,6 +67,14 @@ func (s *timerSequenceSuite) SetupTest() {
 		tests.RunID,
 	)
 	s.mockMutableState.EXPECT().GetWorkflowKey().Return(s.workflowKey).AnyTimes()
+	s.mockMutableState.EXPECT().ChasmEnabled().Return(true).AnyTimes()
+	s.mockMutableState.EXPECT().IsWorkflow().Return(true).AnyTimes()
+	s.mockMutableState.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).DoAndReturn(
+		func(_ context.Context) (*chasmworkflow.Workflow, chasm.Context, error) {
+			s.ownerLookups++
+			return s.owner, nil, s.ownerErr
+		},
+	).AnyTimes()
 	s.timerSequence = NewTimerSequence(s.mockMutableState)
 }
 
@@ -603,8 +622,32 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_None() {
 	activityInfos := map[int64]*persistencespb.ActivityInfo{}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Empty(timerSequenceIDs)
+}
+
+func (s *timerSequenceSuite) TestCreateNextActivityTimerHonorsChasmOwnership() {
+	info := &persistencespb.ActivityInfo{
+		ScheduledEventId: 123, ScheduledTime: timestamppb.New(time.Now().UTC()),
+		ScheduleToCloseTimeout: timestamp.DurationFromSeconds(30),
+	}
+	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: info})
+	s.owner = &chasmworkflow.Workflow{Activities: chasm.Map[int64, *chasmactivity.Activity]{123: {}}}
+	created, err := s.timerSequence.CreateNextActivityTimer()
+	s.NoError(err)
+	s.False(created)
+	s.Equal(1, s.ownerLookups)
+}
+
+func (s *timerSequenceSuite) TestCreateNextActivityTimerPropagatesOwnershipError() {
+	info := &persistencespb.ActivityInfo{ScheduledEventId: 123}
+	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(map[int64]*persistencespb.ActivityInfo{123: info})
+	lookupErr := errors.New("ownership unavailable")
+	s.ownerErr = lookupErr
+	_, err := s.timerSequence.CreateNextActivityTimer()
+	s.ErrorIs(err, lookupErr)
+	s.Equal(1, s.ownerLookups)
 }
 
 func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_NotScheduled() {
@@ -625,7 +668,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_NotScheduled() {
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Empty(timerSequenceIDs)
 }
 
@@ -650,7 +694,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_Scheduled_NotStar
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo.ScheduledEventId,
@@ -690,7 +735,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_Scheduled_Started
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo.ScheduledEventId,
@@ -737,7 +783,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_Scheduled_Started
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo.ScheduledEventId,
@@ -777,7 +824,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_Scheduled_Started
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo.ScheduledEventId,
@@ -824,7 +872,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_One_Scheduled_Started
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo.ScheduledEventId,
@@ -883,7 +932,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_Multiple() {
 	}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo2.ScheduledEventId,
@@ -1587,7 +1637,8 @@ func (s *timerSequenceSuite) TestLoadAndSortActivityTimers_FirstScheduledTime() 
 	activityInfos := map[int64]*persistencespb.ActivityInfo{activityInfo.ScheduledEventId: activityInfo}
 	s.mockMutableState.EXPECT().GetPendingActivityInfos().Return(activityInfos)
 
-	timerSequenceIDs := s.timerSequence.LoadAndSortActivityTimers()
+	timerSequenceIDs, err := s.timerSequence.LoadAndSortActivityTimers()
+	s.NoError(err)
 	s.Equal([]TimerSequenceID{
 		{
 			EventID:      activityInfo.ScheduledEventId,

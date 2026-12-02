@@ -13,6 +13,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -339,6 +340,21 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTermination() {
 			s.NotNil(cancelCmd, "Expected CancelActivity command")
 			s.Equal(activityPollResp.TaskToken, cancelCmd.TaskToken,
 				"Cancel command task token must match the activity's original task token")
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: activityPollResp.GetTaskToken(),
+			})
+			s.ErrorAs(err, new(*serviceerror.NotFound), "a terminated workflow must reject the old activity token")
+			history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
+			})
+			s.Require().NoError(err)
+			s.Require().NotEmpty(history.GetHistory().GetEvents())
+			for _, event := range history.GetHistory().GetEvents() {
+				s.Require().NotContains([]enumspb.EventType{
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+				}, event.GetEventType(), "workflow closure must not synthesize an activity terminal event")
+			}
 			s.T().Log("SUCCESS: Received cancel command on control queue after workflow termination")
 		})
 	}
@@ -467,215 +483,363 @@ func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowReset() {
 	s.T().Log("SUCCESS: Received cancel command on control queue after workflow reset")
 }
 
-// TestDispatchCancelOnWorkflowTimeout tests that when a workflow times out,
-// cancel commands are dispatched for in-flight activities with a worker control queue.
-// The activity is given a long timeout to ensure it is still in-flight when the workflow times out.
-func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowTimeout() {
-	env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true))
-	tv := env.Tv()
-	poller := env.TaskPoller()
+// TestDispatchCancelOnWorkflowClosure checks active worker commands for several closure paths.
+func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnWorkflowClosure() {
+	for _, tc := range []struct {
+		name     string
+		handoff  bool
+		complete bool
+		cancel   bool
+		retry    bool
+	}{{name: "MutableStateTimeout"}, {name: "ChasmTimeout", handoff: true},
+		{name: "MutableStateCompletion", complete: true}, {name: "ChasmCompletion", handoff: true, complete: true},
+		{name: "MutableStateCancellation", cancel: true}, {name: "ChasmCancellation", handoff: true, cancel: true},
+		{name: "MutableStateRetry", retry: true}, {name: "ChasmRetry", handoff: true, retry: true}} {
+		s.Run(tc.name, func(s *WorkerCommandsTaskSuite) {
+			env := testcore.NewEnv(s.T(),
+				testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true),
+				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+			)
+			var handoffOptions *activitypb.HandoffOptions
+			if tc.handoff {
+				handoffOptions = &activitypb.HandoffOptions{}
+			}
+			tv := env.Tv()
+			poller := env.TaskPoller()
 
-	controlQueueName := tv.ControlQueueName(env.Namespace().String())
+			controlQueueName := tv.ControlQueueName(env.Namespace().String())
 
-	// Start the workflow with a short execution timeout
-	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
-		RequestId:                tv.Any().String(),
-		Namespace:                env.Namespace().String(),
-		WorkflowId:               tv.WorkflowID(),
-		WorkflowType:             tv.WorkflowType(),
-		TaskQueue:                tv.TaskQueue(),
-		WorkflowExecutionTimeout: durationpb.New(3 * time.Second),
-		WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
-	})
-	s.NoError(err)
+			var retryRunID string
+			workflowTimeout := 3 * time.Second
+			if tc.complete || tc.cancel || tc.retry {
+				workflowTimeout = time.Minute
+			}
+			var retryPolicy *commonpb.RetryPolicy
+			if tc.retry {
+				retryPolicy = &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 2}
+			}
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+				RequestId:                tv.Any().String(),
+				Namespace:                env.Namespace().String(),
+				WorkflowId:               tv.WorkflowID(),
+				WorkflowType:             tv.WorkflowType(),
+				TaskQueue:                tv.TaskQueue(),
+				WorkflowExecutionTimeout: durationpb.New(workflowTimeout),
+				WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
+				RetryPolicy:              retryPolicy,
+			})
+			s.NoError(err)
 
-	// Schedule the activity
-	_, err = poller.PollAndHandleWorkflowTask(tv,
-		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-			return &workflowservice.RespondWorkflowTaskCompletedRequest{
-				Commands: []*commandpb.Command{
-					{
-						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-							ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-								ActivityId:   tv.ActivityID(),
-								ActivityType: tv.ActivityType(),
-								TaskQueue:    tv.TaskQueue(),
-								// Long timeout to ensure the activity is still in-flight when the workflow times out.
-								ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
-								StartToCloseTimeout:    durationpb.New(5 * time.Minute),
+			// Schedule the activity
+			_, err = poller.PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						Commands: []*commandpb.Command{
+							{
+								CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+								Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+									ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+										ActivityId:   tv.ActivityID(),
+										ActivityType: tv.ActivityType(),
+										TaskQueue:    tv.TaskQueue(),
+										// Long timeout to ensure the activity is still in-flight when the workflow times out.
+										ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+										StartToCloseTimeout:    durationpb.New(5 * time.Minute),
+										HandoffOptions:         handoffOptions,
+									},
+								},
 							},
 						},
-					},
-				},
-			}, nil
+					}, nil
+				})
+			s.NoError(err)
+
+			// Poll for activity task and start it with a worker control queue
+			activityPollResp, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
+				Namespace:              env.Namespace().String(),
+				TaskQueue:              tv.TaskQueue(),
+				Identity:               tv.WorkerIdentity(),
+				WorkerInstanceKey:      tv.WorkerInstanceKey(),
+				WorkerControlTaskQueue: controlQueueName,
+			})
+			s.NoError(err)
+			s.NotNil(activityPollResp)
+			s.NotEmpty(activityPollResp.TaskToken)
+			if tc.complete {
+				_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), SignalName: "complete",
+				})
+				s.Require().NoError(err)
+				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+						Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
+					}}}, nil
+				})
+				s.Require().NoError(err)
+			}
+			if tc.cancel {
+				_, err = env.FrontendClient().RequestCancelWorkflowExecution(s.Context(), &workflowservice.RequestCancelWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), RequestId: tv.RequestID(),
+				})
+				s.Require().NoError(err)
+				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_CANCEL_WORKFLOW_EXECUTION,
+						Attributes:  &commandpb.Command_CancelWorkflowExecutionCommandAttributes{CancelWorkflowExecutionCommandAttributes: &commandpb.CancelWorkflowExecutionCommandAttributes{}},
+					}}}, nil
+				})
+				s.Require().NoError(err)
+			}
+			if tc.retry {
+				_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), WorkflowExecution: activityPollResp.GetWorkflowExecution(), SignalName: "retry",
+				})
+				s.Require().NoError(err)
+				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_FAIL_WORKFLOW_EXECUTION,
+						Attributes: &commandpb.Command_FailWorkflowExecutionCommandAttributes{FailWorkflowExecutionCommandAttributes: &commandpb.FailWorkflowExecutionCommandAttributes{
+							Failure: &failurepb.Failure{Message: "retry workflow", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{}}},
+						}},
+					}}}, nil
+				})
+				s.Require().NoError(err)
+				history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+					Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
+				})
+				s.Require().NoError(err)
+				var nextRunID string
+				for _, event := range history.GetHistory().GetEvents() {
+					if event.GetWorkflowExecutionFailedEventAttributes() != nil {
+						nextRunID = event.GetWorkflowExecutionFailedEventAttributes().GetNewExecutionRunId()
+					}
+				}
+				s.Require().NotEmpty(nextRunID, "workflow failure must produce a retry run")
+				retryRunID = nextRunID
+				_, err = poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{{
+						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+							ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+							StartToCloseTimeout: durationpb.New(time.Minute), HandoffOptions: handoffOptions,
+						}},
+					}}}, nil
+				})
+				s.Require().NoError(err)
+			}
+
+			// Both closure paths must dispatch a cancel command to the active worker.
+			var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
+			s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+				pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
+				defer pollCancel()
+				resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
+					Identity:  tv.WorkerIdentity(),
+				})
+				s.NoError(err)
+				s.NotNil(resp)
+				s.NotNil(resp.Request)
+				nexusPollResp = resp
+			}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after workflow timeout")
+
+			// Verify the cancel command
+			startOp := nexusPollResp.Request.GetStartOperation()
+			s.NotNil(startOp, "Expected StartOperation in Nexus request")
+			s.Equal("temporal.api.nexusservices.workerservice.v1.WorkerService", startOp.Service)
+			s.Equal("ExecuteCommands", startOp.Operation)
+
+			var executeReq workerservicepb.ExecuteCommandsRequest
+			err = payload.Decode(startOp.Payload, &executeReq)
+			s.NoError(err)
+			s.Len(executeReq.Commands, 1, "Expected exactly 1 command")
+			cancelCmd := executeReq.Commands[0].GetCancelActivity()
+			s.NotNil(cancelCmd, "Expected CancelActivity command")
+			s.Equal(activityPollResp.TaskToken, cancelCmd.TaskToken,
+				"Cancel command task token must match the activity's original task token")
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: activityPollResp.GetTaskToken(),
+			})
+			s.ErrorAs(err, new(*serviceerror.NotFound), "a closed workflow must reject the old activity token")
+			history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
+			})
+			s.Require().NoError(err)
+			s.Require().NotEmpty(history.GetHistory().GetEvents())
+			for _, event := range history.GetHistory().GetEvents() {
+				s.NotContains([]enumspb.EventType{
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+				}, event.GetEventType(), "workflow closure must not synthesize an activity terminal event")
+			}
+			if tc.retry {
+				description, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: retryRunID},
+				})
+				s.Require().NoError(err)
+				s.Require().Len(description.GetPendingActivities(), 1, "the old token must not complete the new run's activity")
+				s.Equal(tv.ActivityID(), description.GetPendingActivities()[0].GetActivityId())
+			}
 		})
-	s.NoError(err)
-
-	// Poll for activity task and start it with a worker control queue
-	activityPollResp, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
-		Namespace:              env.Namespace().String(),
-		TaskQueue:              tv.TaskQueue(),
-		Identity:               tv.WorkerIdentity(),
-		WorkerInstanceKey:      tv.WorkerInstanceKey(),
-		WorkerControlTaskQueue: controlQueueName,
-	})
-	s.NoError(err)
-	s.NotNil(activityPollResp)
-	s.NotEmpty(activityPollResp.TaskToken)
-
-	// Wait for the workflow to time out (3s timeout set above)
-	// Poll Nexus control queue - should receive cancel command after timeout
-	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
-		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
-		defer pollCancel()
-		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
-			Namespace: env.Namespace().String(),
-			TaskQueue: &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
-			Identity:  tv.WorkerIdentity(),
-		})
-		s.NoError(err)
-		s.NotNil(resp)
-		s.NotNil(resp.Request)
-		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after workflow timeout")
-
-	// Verify the cancel command
-	startOp := nexusPollResp.Request.GetStartOperation()
-	s.NotNil(startOp, "Expected StartOperation in Nexus request")
-	s.Equal("temporal.api.nexusservices.workerservice.v1.WorkerService", startOp.Service)
-	s.Equal("ExecuteCommands", startOp.Operation)
-
-	var executeReq workerservicepb.ExecuteCommandsRequest
-	err = payload.Decode(startOp.Payload, &executeReq)
-	s.NoError(err)
-	s.Len(executeReq.Commands, 1, "Expected exactly 1 command")
-	cancelCmd := executeReq.Commands[0].GetCancelActivity()
-	s.NotNil(cancelCmd, "Expected CancelActivity command")
-	s.Equal(activityPollResp.TaskToken, cancelCmd.TaskToken,
-		"Cancel command task token must match the activity's original task token")
-	s.T().Log("SUCCESS: Received cancel command on control queue after workflow timeout")
+	}
 }
 
 // TestDispatchCancelOnContinueAsNew tests that when a workflow continues-as-new,
 // cancel commands are dispatched for in-flight activities from the old run.
 // CaN creates a fresh mutable state — pending activities are abandoned, same as terminate.
 func (s *WorkerCommandsTaskSuite) TestDispatchCancelOnContinueAsNew() {
-	env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true))
-	tv := env.Tv()
-	poller := env.TaskPoller()
+	for _, tc := range []struct {
+		name    string
+		handoff bool
+	}{{name: "MutableState"}, {name: "Chasm", handoff: true}} {
+		s.Run(tc.name, func(s *WorkerCommandsTaskSuite) {
+			env := testcore.NewEnv(s.T(),
+				testcore.WithDynamicConfig(dynamicconfig.EnableCancelActivityWorkerCommand, true),
+				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+			)
+			var handoffOptions *activitypb.HandoffOptions
+			if tc.handoff {
+				handoffOptions = &activitypb.HandoffOptions{}
+			}
+			tv := env.Tv()
+			poller := env.TaskPoller()
 
-	controlQueueName := tv.ControlQueueName(env.Namespace().String())
+			controlQueueName := tv.ControlQueueName(env.Namespace().String())
 
-	// Start the workflow
-	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
-		RequestId:                tv.Any().String(),
-		Namespace:                env.Namespace().String(),
-		WorkflowId:               tv.WorkflowID(),
-		WorkflowType:             tv.WorkflowType(),
-		TaskQueue:                tv.TaskQueue(),
-		WorkflowExecutionTimeout: durationpb.New(60 * time.Second),
-		WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
-	})
-	s.NoError(err)
+			// Start the workflow
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+				RequestId:                tv.Any().String(),
+				Namespace:                env.Namespace().String(),
+				WorkflowId:               tv.WorkflowID(),
+				WorkflowType:             tv.WorkflowType(),
+				TaskQueue:                tv.TaskQueue(),
+				WorkflowExecutionTimeout: durationpb.New(60 * time.Second),
+				WorkflowTaskTimeout:      durationpb.New(10 * time.Second),
+			})
+			s.NoError(err)
 
-	// Schedule the activity
-	_, err = poller.PollAndHandleWorkflowTask(tv,
-		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-			return &workflowservice.RespondWorkflowTaskCompletedRequest{
-				Commands: []*commandpb.Command{
-					{
-						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-							ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-								ActivityId:   tv.ActivityID(),
-								ActivityType: tv.ActivityType(),
-								TaskQueue:    tv.TaskQueue(),
-								// Long timeout to ensure the activity is still in-flight when CaN happens.
-								ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
-								StartToCloseTimeout:    durationpb.New(5 * time.Minute),
+			// Schedule the activity
+			_, err = poller.PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						Commands: []*commandpb.Command{
+							{
+								CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+								Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+									ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+										ActivityId:   tv.ActivityID(),
+										ActivityType: tv.ActivityType(),
+										TaskQueue:    tv.TaskQueue(),
+										// Long timeout to ensure the activity is still in-flight when CaN happens.
+										ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+										StartToCloseTimeout:    durationpb.New(5 * time.Minute),
+										HandoffOptions:         handoffOptions,
+									},
+								},
 							},
 						},
-					},
-				},
-			}, nil
-		})
-	s.NoError(err)
+					}, nil
+				})
+			s.NoError(err)
 
-	// Poll for activity task and start it with a worker control queue
-	activityPollResp, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
-		Namespace:              env.Namespace().String(),
-		TaskQueue:              tv.TaskQueue(),
-		Identity:               tv.WorkerIdentity(),
-		WorkerInstanceKey:      tv.WorkerInstanceKey(),
-		WorkerControlTaskQueue: controlQueueName,
-	})
-	s.NoError(err)
-	s.NotNil(activityPollResp)
-	s.NotEmpty(activityPollResp.TaskToken)
+			// Poll for activity task and start it with a worker control queue
+			activityPollResp, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
+				Namespace:              env.Namespace().String(),
+				TaskQueue:              tv.TaskQueue(),
+				Identity:               tv.WorkerIdentity(),
+				WorkerInstanceKey:      tv.WorkerInstanceKey(),
+				WorkerControlTaskQueue: controlQueueName,
+			})
+			s.NoError(err)
+			s.NotNil(activityPollResp)
+			s.NotEmpty(activityPollResp.TaskToken)
 
-	// Signal the workflow to trigger a new workflow task
-	_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
-		Namespace:         env.Namespace().String(),
-		WorkflowExecution: activityPollResp.WorkflowExecution,
-		SignalName:        "trigger-can",
-		Identity:          tv.WorkerIdentity(),
-	})
-	s.NoError(err)
+			// Signal the workflow to trigger a new workflow task
+			_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+				Namespace:         env.Namespace().String(),
+				WorkflowExecution: activityPollResp.WorkflowExecution,
+				SignalName:        "trigger-can",
+				Identity:          tv.WorkerIdentity(),
+			})
+			s.NoError(err)
 
-	// Handle the workflow task by issuing ContinueAsNew
-	_, err = poller.PollAndHandleWorkflowTask(tv,
-		func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-			return &workflowservice.RespondWorkflowTaskCompletedRequest{
-				Commands: []*commandpb.Command{
-					{
-						CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
-						Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
-							ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
-								WorkflowType:        tv.WorkflowType(),
-								TaskQueue:           tv.TaskQueue(),
-								WorkflowTaskTimeout: durationpb.New(10 * time.Second),
-								WorkflowRunTimeout:  durationpb.New(60 * time.Second),
+			// Handle the workflow task by issuing ContinueAsNew
+			_, err = poller.PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						Commands: []*commandpb.Command{
+							{
+								CommandType: enumspb.COMMAND_TYPE_CONTINUE_AS_NEW_WORKFLOW_EXECUTION,
+								Attributes: &commandpb.Command_ContinueAsNewWorkflowExecutionCommandAttributes{
+									ContinueAsNewWorkflowExecutionCommandAttributes: &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+										WorkflowType:        tv.WorkflowType(),
+										TaskQueue:           tv.TaskQueue(),
+										WorkflowTaskTimeout: durationpb.New(10 * time.Second),
+										WorkflowRunTimeout:  durationpb.New(60 * time.Second),
+									},
+								},
 							},
 						},
-					},
-				},
-			}, nil
+					}, nil
+				})
+			s.NoError(err)
+
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(), TaskToken: activityPollResp.GetTaskToken(),
+			})
+			s.ErrorAs(err, new(*serviceerror.NotFound), "the old run's token must not complete an activity after continue-as-new")
+			history, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: env.Namespace().String(), Execution: activityPollResp.GetWorkflowExecution(),
+			})
+			s.Require().NoError(err)
+			s.Require().NotEmpty(history.GetHistory().GetEvents())
+			continuedAsNew := false
+			for _, event := range history.GetHistory().GetEvents() {
+				continuedAsNew = continuedAsNew || event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW
+				s.NotContains([]enumspb.EventType{
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+				}, event.GetEventType(), "workflow closure must not synthesize an activity terminal event")
+			}
+			s.True(continuedAsNew)
+
+			// Poll Nexus control queue - should receive cancel command for the in-flight activity
+			var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
+			s.Awaitf(func(s *WorkerCommandsTaskSuite) {
+				pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
+				defer pollCancel()
+				resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
+					Namespace: env.Namespace().String(),
+					TaskQueue: &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
+					Identity:  tv.WorkerIdentity(),
+				})
+				s.NoError(err)
+				s.NotNil(resp)
+				s.NotNil(resp.Request)
+				nexusPollResp = resp
+			}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after continue-as-new")
+
+			// Verify the cancel command
+			startOp := nexusPollResp.Request.GetStartOperation()
+			s.NotNil(startOp, "Expected StartOperation in Nexus request")
+			s.Equal("temporal.api.nexusservices.workerservice.v1.WorkerService", startOp.Service)
+			s.Equal("ExecuteCommands", startOp.Operation)
+
+			var executeReq workerservicepb.ExecuteCommandsRequest
+			err = payload.Decode(startOp.Payload, &executeReq)
+			s.NoError(err)
+			s.Len(executeReq.Commands, 1, "Expected exactly 1 command")
+			cancelCmd := executeReq.Commands[0].GetCancelActivity()
+			s.NotNil(cancelCmd, "Expected CancelActivity command")
+			s.Equal(activityPollResp.TaskToken, cancelCmd.TaskToken,
+				"Cancel command task token must match the activity's original task token")
+			s.T().Log("SUCCESS: Received cancel command on control queue after continue-as-new")
 		})
-	s.NoError(err)
-
-	// Poll Nexus control queue - should receive cancel command for the in-flight activity
-	var nexusPollResp *workflowservice.PollNexusTaskQueueResponse
-	s.Awaitf(func(s *WorkerCommandsTaskSuite) {
-		pollCtx, pollCancel := context.WithTimeout(s.Context(), 5*time.Second)
-		defer pollCancel()
-		resp, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
-			Namespace: env.Namespace().String(),
-			TaskQueue: &taskqueuepb.TaskQueue{Name: controlQueueName, Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS},
-			Identity:  tv.WorkerIdentity(),
-		})
-		s.NoError(err)
-		s.NotNil(resp)
-		s.NotNil(resp.Request)
-		nexusPollResp = resp
-	}, 120*time.Second, 100*time.Millisecond, "Timed out waiting for cancel command on control queue after continue-as-new")
-
-	// Verify the cancel command
-	startOp := nexusPollResp.Request.GetStartOperation()
-	s.NotNil(startOp, "Expected StartOperation in Nexus request")
-	s.Equal("temporal.api.nexusservices.workerservice.v1.WorkerService", startOp.Service)
-	s.Equal("ExecuteCommands", startOp.Operation)
-
-	var executeReq workerservicepb.ExecuteCommandsRequest
-	err = payload.Decode(startOp.Payload, &executeReq)
-	s.NoError(err)
-	s.Len(executeReq.Commands, 1, "Expected exactly 1 command")
-	cancelCmd := executeReq.Commands[0].GetCancelActivity()
-	s.NotNil(cancelCmd, "Expected CancelActivity command")
-	s.Equal(activityPollResp.TaskToken, cancelCmd.TaskToken,
-		"Cancel command task token must match the activity's original task token")
-	s.T().Log("SUCCESS: Received cancel command on control queue after continue-as-new")
+	}
 }
 
 // TestDispatchCancelToWorkerWithEagerActivity tests that worker commands work correctly
