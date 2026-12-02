@@ -5,41 +5,23 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // attrMap indexes a payload's emitted attributes by key for assertions.
-func attrMap(kvs []log.KeyValue) map[string]log.Value {
-	m := make(map[string]log.Value, len(kvs))
+func attrMap(kvs []attribute.KeyValue) map[string]attribute.Value {
+	m := make(map[string]attribute.Value, len(kvs))
 	for _, kv := range kvs {
-		m[kv.Key] = kv.Value
+		m[string(kv.Key)] = kv.Value
 	}
 	return m
 }
 
-// valueToAny decodes an OTEL log.Value into a comparable Go value for value-level assertions.
-func valueToAny(v log.Value) any {
-	switch v.Kind() {
-	case log.KindString:
-		return v.AsString()
-	case log.KindInt64:
-		return v.AsInt64()
-	case log.KindFloat64:
-		return v.AsFloat64()
-	case log.KindBool:
-		return v.AsBool()
-	case log.KindBytes:
-		return v.AsBytes()
-	default:
-		return v.String()
-	}
-}
-
 // valueMap decodes a payload's emitted attributes into a key -> Go value map.
-func valueMap(kvs []log.KeyValue) map[string]any {
+func valueMap(kvs []attribute.KeyValue) map[string]any {
 	m := make(map[string]any, len(kvs))
 	for _, kv := range kvs {
-		m[kv.Key] = valueToAny(kv.Value)
+		m[string(kv.Key)] = kv.Value.AsInterface()
 	}
 	return m
 }
