@@ -299,6 +299,9 @@ global:
         permissionsRegex: {{ default "" (env "TEMPORAL_JWT_PERMISSIONS_REGEX") }}
         authorizer: {{ default "" (env "TEMPORAL_AUTH_AUTHORIZER") }}
         claimMapper: {{ default "" (env "TEMPORAL_AUTH_CLAIM_MAPPER") }}
+    tokenSigning:
+        keyFile: "{{ default "" (env "TEMPORAL_TOKEN_SIGNING_KEY_FILE") }}"
+        refreshInterval: {{ default "1m" (env "TEMPORAL_TOKEN_SIGNING_KEY_REFRESH") }}
 
 {{- $temporalGrpcPort := default "7233" (env "FRONTEND_GRPC_PORT") }}
 {{- $temporalHTTPPort := default "7243" (env "FRONTEND_HTTP_PORT") }}

@@ -1,9 +1,12 @@
 package temporal_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
+	"os"
 	"path"
 	"strings"
 	"sync/atomic"
@@ -28,6 +31,7 @@ import (
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite" // needed to register the sqlite plugin
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testtelemetry"
+	"go.temporal.io/server/common/tokensign/localfile"
 	"go.temporal.io/server/service/frontend"
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/tests/testutils"
@@ -362,4 +366,30 @@ func TestErrorLogDetector(t *testing.T) {
 
 func SimpleWorkflow(ctx workflow.Context) (string, error) {
 	return "Hello World", nil
+}
+
+// TestNewServerWithTokenSigningKeyFile checks that the token signing key file named in the
+// server config is loaded when the server is built, and that a bad one stops startup rather
+// than run without signing.
+func TestNewServerWithTokenSigningKeyFile(t *testing.T) {
+	newServer := func(t *testing.T, keyFileContent string) error {
+		cfg := loadConfig(t)
+		keyFile := path.Join(t.TempDir(), "keys.yaml")
+		require.NoError(t, os.WriteFile(keyFile, []byte(keyFileContent), 0o600))
+		cfg.Global.TokenSigning = localfile.Config{KeyFile: keyFile}
+		_, err := temporal.NewServer(
+			temporal.ForServices(temporal.DefaultServices),
+			temporal.WithConfig(cfg),
+			temporal.WithLogger(log.NewTestLogger()),
+		)
+		return err
+	}
+
+	t.Run("valid key file", func(t *testing.T) {
+		secret := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))
+		require.NoError(t, newServer(t, "keys:\n  - id: k1\n    secret: "+secret+"\n    state: active\n"))
+	})
+	t.Run("invalid key file", func(t *testing.T) {
+		require.ErrorContains(t, newServer(t, "keys: ["), "tokensign/localfile")
+	})
 }

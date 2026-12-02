@@ -48,6 +48,8 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/tokensign"
+	"go.temporal.io/server/common/tokensign/localfile"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/frontend"
 	"go.temporal.io/server/service/history"
@@ -149,8 +151,18 @@ var (
 		TraceExportModule,
 		chasm.Module,
 		serialization.Module,
+		TokenSigningModule,
 		FxLogAdapter,
 		fx.Invoke(ServerLifetimeHooks),
+	)
+
+	// TokenSigningModule provides the OSS token signing key provider, which reads the key file
+	// named in the server config. It is in the top-level graph so that a process loads and
+	// rereads the key file once for all of its services. A server that assembles its own
+	// top-level graph can provide a different tokensign.KeyProvider, or none.
+	TokenSigningModule = fx.Options(
+		fx.Provide(func(cfg *config.Config) localfile.Config { return cfg.Global.TokenSigning }),
+		localfile.Module,
 	)
 )
 
@@ -379,6 +391,9 @@ type (
 		StaticServiceHosts              map[primitives.ServiceName]static.Hosts `optional:"true"`
 		TaskCategoryRegistry            tasks.TaskCategoryRegistry
 		TestHooks                       testhooks.TestHooks
+		// TokenSigningKeyProvider is nil when no key source is configured, and then nothing
+		// is signed.
+		TokenSigningKeyProvider tokensign.KeyProvider `optional:"true"`
 	}
 )
 
@@ -439,6 +454,9 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 			func() auth.TokenProvider {
 				return params.TokenProvider
 			},
+			func() tokensign.KeyProvider {
+				return params.TokenSigningKeyProvider
+			},
 			func() encryption.TLSConfigProvider {
 				return params.TlsConfigProvider
 			},
@@ -469,6 +487,7 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 		membershipModule,
 		FxLogAdapter,
 		chasm.Module,
+		tokensign.Module,
 		fx.Supply(params.AdditionalStreamInterceptors),
 	)
 }
