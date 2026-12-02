@@ -1,0 +1,16 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.collection.proto.v1;
+
+option go_package = "go.temporal.io/server/chasm/lib/collection/gen/collectionpb/v1;collectionpb";
+
+message CollectionState {
+  // Inclusive lower bound of the chunk.
+  int64 start_index = 1;
+  // Exclusive upper bound of the chunk.
+  int64 end_index = 2;
+  // First index whose outcome has not been durably reported.
+  int64 next_index = 3;
+  // Failed item indexes below next_index in ascending order.
+  repeated int64 failed_indexes = 4;
+}
