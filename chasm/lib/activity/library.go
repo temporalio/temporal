@@ -64,7 +64,9 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 			),
 			chasm.WithBusinessIDAlias("ActivityId"),
 			chasm.WithRecordPrincipals(),
-			chasm.WithPrincipalRecordingEnabled(l.principalPropagationEnabled),
+			chasm.WithPrincipalRecordingEnabled(func(ns *namespace.Namespace) bool {
+				return l.config.EnablePrincipalPropagation(ns.Name().String())
+			}),
 			chasm.WithContextValues(map[any]any{
 				ctxKeyActivityContext: &activityContext{
 					config: l.config,
@@ -72,10 +74,6 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 			}),
 		),
 	}
-}
-
-func (l *componentOnlyLibrary) principalPropagationEnabled(ns *namespace.Namespace) bool {
-	return l.config.EnablePrincipalPropagation(ns.Name().String())
 }
 
 // NewNilLibrary creates a Library with all nil handlers. Useful for
