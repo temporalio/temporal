@@ -2,6 +2,7 @@
 package failpointtest
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -57,7 +58,8 @@ func Inject(
 		// A failpoint with the wrong key or scope would otherwise make the test pass without
 		// testing anything.
 		if fp.TotalFires() == 0 {
-			missed := describeMissed(fp.MissedScopes())
+			scopes, truncated := fp.MissedScopes()
+			missed := describeMissed(options.matcher, scopes, truncated)
 			if options.mayNotFire {
 				t.Logf("failpoint %s was injected and never fired%s", key, missed)
 			} else {
@@ -68,11 +70,25 @@ func Inject(
 	return fp
 }
 
-// describeMissed says in which scopes the key was executed instead, to help find the reason that a
-// failpoint did not fire.
-func describeMissed(scopes []string) string {
+// describeMissed shows the scope that the failpoint was injected for next to the scopes that the key
+// ran in instead, in the shape of a failed assertion, to help find why the failpoint did not fire.
+func describeMissed(matcher failpoint.Matcher, scopes []string, truncated bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n  want  %s", matcher)
 	if len(scopes) == 0 {
-		return "; no execution of the key outside its scope was seen"
+		b.WriteString("\n  got   (no execution with another scope was seen)")
+		return b.String()
 	}
-	return "; the key was executed in these scopes instead: [" + strings.Join(scopes, ", ") + "]"
+	for i, scope := range scopes {
+		if i == 0 {
+			b.WriteString("\n  got   ")
+		} else {
+			b.WriteString("\n        ")
+		}
+		b.WriteString(scope)
+	}
+	if truncated {
+		fmt.Fprintf(&b, "\n        (only the first %d distinct scopes are shown)", len(scopes))
+	}
+	return b.String()
 }

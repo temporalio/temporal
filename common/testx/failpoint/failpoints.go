@@ -25,8 +25,10 @@ type Failpoint struct {
 	// recording is whether RecordMisses was called. It is read without mu, so an execution that no
 	// registration applies to costs a failpoint that did not ask to record one atomic load.
 	recording atomic.Bool
-	// missed holds the scopes of the executions that no registration applied to, if recording.
-	missed []string
+	// missed holds the first scopes of the executions that no registration applied to, if recording,
+	// and missedMore is whether there were more distinct ones than it keeps.
+	missed     []string
+	missedMore bool
 }
 
 // New creates a Failpoint with the given key.
@@ -43,12 +45,13 @@ func (f *Failpoint) RecordMisses() *Failpoint {
 }
 
 // MissedScopes returns the scopes that RecordMisses remembered, in the order that they were first
-// seen, each as space-separated name=value pairs, or "no scope" for an execution without one.
-func (f *Failpoint) MissedScopes() []string {
+// seen, each as space-separated name=value pairs, or "no scope" for an execution without one. It
+// keeps the first 8 distinct scopes, not the last, and truncated reports that there were more.
+func (f *Failpoint) MissedScopes() (scopes []string, truncated bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return slices.Clone(f.missed)
+	return slices.Clone(f.missed), f.missedMore
 }
 
 // noteMiss remembers the scope of an execution that no registration of the key applied to.
@@ -59,10 +62,12 @@ func (f *Failpoint) noteMiss(scope Scope) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if len(f.missed) >= maxMissedScopes {
-		return
-	}
-	if text := formatScope(scope); !slices.Contains(f.missed, text) {
+	text := formatScope(scope)
+	switch {
+	case slices.Contains(f.missed, text):
+	case len(f.missed) >= maxMissedScopes:
+		f.missedMore = true
+	default:
 		f.missed = append(f.missed, text)
 	}
 }

@@ -66,6 +66,14 @@ type Matcher struct {
 // AnyScope is the Matcher of a failpoint that applies to every execution.
 var AnyScope Matcher
 
+// String returns the dimension and the value as name=value, or "any scope" for the zero Matcher.
+func (m Matcher) String() string {
+	if m.any() {
+		return "any scope"
+	}
+	return m.dimension.name + "=" + m.value
+}
+
 func (m Matcher) any() bool {
 	return m.dimension == Dimension{}
 }

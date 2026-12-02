@@ -145,6 +145,10 @@ func (s *failpointSuite) TestRecordMisses() {
 		registry.Set(fp, tenant.Matches("t1"))
 		return registry, fp
 	}
+	missed := func(fp *failpoint.Failpoint) []string {
+		scopes, _ := fp.MissedScopes()
+		return scopes
+	}
 
 	s.Run("remembers the scopes that no registration applies to, once each, in order", func(s *failpointSuite) {
 		registry, fp := registerFor(true)
@@ -152,20 +156,22 @@ func (s *failpointSuite) TestRecordMisses() {
 			s.False(testSwitch.Trip(registry, tenant.Is(id)))
 		}
 		s.False(testSwitch.Trip(registry))
-		s.Equal([]string{"tenant=t2", "tenant=t3", "no scope"}, fp.MissedScopes())
+		scopes, truncated := fp.MissedScopes()
+		s.Equal([]string{"tenant=t2", "tenant=t3", "no scope"}, scopes)
+		s.False(truncated)
 	})
 
 	s.Run("an execution that a registration applies to is not a miss", func(s *failpointSuite) {
 		registry, fp := registerFor(true)
 		s.True(testSwitch.Trip(registry, tenant.Is("t1")))
-		s.Empty(fp.MissedScopes())
+		s.Empty(missed(fp))
 	})
 
 	s.Run("a registration without a matcher applies to every scope", func(s *failpointSuite) {
 		registry, fp := registerFor(true)
 		registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
 		s.True(testSwitch.Trip(registry, tenant.Is("t2")))
-		s.Empty(fp.MissedScopes())
+		s.Empty(missed(fp))
 	})
 
 	s.Run("keeps at most 8 scopes", func(s *failpointSuite) {
@@ -173,16 +179,27 @@ func (s *failpointSuite) TestRecordMisses() {
 		for i := range 20 {
 			testSwitch.Trip(registry, tenant.Is(fmt.Sprintf("other-%d", i)))
 		}
-		got := fp.MissedScopes()
+		got, truncated := fp.MissedScopes()
 		s.Len(got, 8)
 		s.Equal("tenant=other-0", got[0])
 		s.Equal("tenant=other-7", got[7])
+		s.True(truncated, "more distinct scopes than it keeps")
+	})
+
+	s.Run("is not truncated at exactly 8 distinct scopes", func(s *failpointSuite) {
+		registry, fp := registerFor(true)
+		for i := range 16 {
+			testSwitch.Trip(registry, tenant.Is(fmt.Sprintf("other-%d", i%8)))
+		}
+		got, truncated := fp.MissedScopes()
+		s.Len(got, 8)
+		s.False(truncated)
 	})
 
 	s.Run("records nothing unless asked", func(s *failpointSuite) {
 		registry, fp := registerFor(false)
 		s.False(testSwitch.Trip(registry, tenant.Is("t2")))
-		s.Empty(fp.MissedScopes())
+		s.Empty(missed(fp))
 	})
 }
 
