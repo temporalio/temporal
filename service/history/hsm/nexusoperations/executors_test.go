@@ -41,6 +41,7 @@ import (
 	"go.temporal.io/server/common/resource"
 	test "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm"
 	"go.temporal.io/server/service/history/hsm/hsmtest"
@@ -788,7 +789,7 @@ func TestProcessInvocationTask(t *testing.T) {
 					},
 					EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
 				},
-				CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+				CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil)),
 				NamespaceRegistry:      namespaceRegistry,
 				MetricsHandler:         metricsHandler,
 				Logger:                 log.NewNoopLogger(),
@@ -2138,7 +2139,7 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 					},
 					EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
 				},
-				CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+				CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil)),
 				NamespaceRegistry:      namespaceRegistry,
 				MetricsHandler:         metricsHandler,
 				Logger:                 log.NewNoopLogger(),
@@ -2248,7 +2249,7 @@ func TestCallerRPSLimitRetriesInQueue(t *testing.T) {
 						TaskThrottleControllerSettings:       dynamicconfig.GetTypedPropertyFn(dynamicconfig.TaskThrottleControllerSettings{Enabled: tc.controllerEnabled}),
 					},
 					NamespaceRegistry:      namespaces,
-					CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+					CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil)),
 					MetricsHandler:         metrics.NoopMetricsHandler,
 					Logger:                 log.NewNoopLogger(),
 					EndpointRegistry: nexustest.FakeEndpointRegistry{

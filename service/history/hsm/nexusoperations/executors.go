@@ -34,6 +34,7 @@ import (
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/tokensign"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
@@ -213,13 +214,17 @@ func (e taskExecutor) executeInvocationTask(ctx context.Context, env hsm.Environ
 	// Set ms VT to initial version because workflow may switch to a different branch.
 	smRef.MutableStateVersionedTransition = smRef.MachineInitialVersionedTransition
 
-	token, err := e.CallbackTokenGenerator.Tokenize(&tokenspb.NexusOperationCompletion{
+	token, err := e.CallbackTokenGenerator.Tokenize(ctx, &tokenspb.NexusOperationCompletion{
 		NamespaceId: ref.WorkflowKey.NamespaceID,
 		WorkflowId:  ref.WorkflowKey.WorkflowID,
 		RunId:       ref.WorkflowKey.RunID,
 		Ref:         smRef,
 		RequestId:   args.requestID,
 	})
+	if errors.Is(err, tokensign.ErrUnknownKey) {
+		// The signing key has not reached this process yet. Retry the task rather than drop it.
+		return fmt.Errorf("failed to sign a callback token: %w", err)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: %w", queueserrors.NewUnprocessableTaskError("failed to generate a callback token"), err)
 	}

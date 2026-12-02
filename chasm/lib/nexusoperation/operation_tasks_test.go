@@ -36,6 +36,7 @@ import (
 	"go.temporal.io/server/common/payloads"
 	test "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
@@ -102,7 +103,7 @@ func newInvocationTaskTestEnv(
 			endpointRegistry:  endpointReg,
 			linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 		},
-		callbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+		callbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil)),
 	}
 
 	// Set up CHASM tree with mock store as parent of the operation.
@@ -165,7 +166,13 @@ func (e *invocationTaskTestEnv) setupReadComponent() {
 				return e.timeSource.Now()
 			},
 			HandleRef: func(_ chasm.Component) ([]byte, error) {
-				return []byte{}, nil
+				// A serialized ref for this execution, like the one CHASM returns. The callback
+				// token is bound to its namespace.
+				return (&persistencespb.ChasmComponentRef{
+					NamespaceId: executionKey.NamespaceID,
+					BusinessId:  executionKey.BusinessID,
+					RunId:       executionKey.RunID,
+				}).Marshal()
 			},
 			HandleNamespaceEntry: func() *namespace.Namespace {
 				return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0)

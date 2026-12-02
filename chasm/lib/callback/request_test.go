@@ -1,6 +1,8 @@
 package callback
 
 import (
+	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,7 +18,9 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTestFrontendHTTPClient(ts *httptest.Server) *common.FrontendHTTPClient {
@@ -217,7 +221,7 @@ func TestRouteSystemCallbackRequest_InvalidTokenData(t *testing.T) {
 	require.NoError(t, err)
 	r.Header.Set(commonnexus.CallbackTokenHeader, `{"v":1,"d":"!!!invalid-base64"}`)
 
-	tokenGen := commonnexus.NewCallbackTokenGenerator()
+	tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
 
 	_, err = routeSystemCallbackRequest(
 		r,
@@ -238,8 +242,8 @@ func TestRouteSystemCallbackRequest_NamespaceNotFound(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	nsRegistry := namespace.NewMockRegistry(ctrl)
 
-	tokenGen := commonnexus.NewCallbackTokenGenerator()
-	tokenStr, err := tokenGen.Tokenize(&tokenspb.NexusOperationCompletion{
+	tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
+	tokenStr, err := tokenGen.Tokenize(t.Context(), &tokenspb.NexusOperationCompletion{
 		NamespaceId: "ns-id-1",
 		WorkflowId:  "wf-1",
 		RunId:       "run-1",
@@ -291,13 +295,21 @@ func TestRouteSystemCallbackRequest_InvalidChasmComponentRef(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tokenGen := commonnexus.NewCallbackTokenGenerator()
+			tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
 
 			ref, err := tc.ref.Marshal()
 			require.NoError(t, err)
 
-			tokenStr, err := tokenGen.Tokenize(&tokenspb.NexusOperationCompletion{ComponentRef: ref})
+			// Tokenize refuses a ref with no namespace, so encode the token by hand, as a
+			// client crafting one would.
+			completion, err := proto.Marshal(&tokenspb.NexusOperationCompletion{ComponentRef: ref})
 			require.NoError(t, err)
+			tokenJSON, err := json.Marshal(commonnexus.CallbackToken{
+				Version: commonnexus.TokenVersion,
+				Data:    base64.URLEncoding.EncodeToString(completion),
+			})
+			require.NoError(t, err)
+			tokenStr := string(tokenJSON)
 
 			r, err := http.NewRequest(http.MethodPost, commonnexus.SystemCallbackURL, nil)
 			require.NoError(t, err)
@@ -329,7 +341,7 @@ func TestRouteSystemCallbackRequest_Success(t *testing.T) {
 		{
 			name: "HSM",
 			completionToken: func(tokenGen *commonnexus.CallbackTokenGenerator) (string, error) {
-				return tokenGen.Tokenize(&tokenspb.NexusOperationCompletion{
+				return tokenGen.Tokenize(t.Context(), &tokenspb.NexusOperationCompletion{
 					// HSM sets the deprecated execution fields and ref.
 					NamespaceId: "ns-id-1",
 					WorkflowId:  "wf-1",
@@ -349,7 +361,7 @@ func TestRouteSystemCallbackRequest_Success(t *testing.T) {
 				if err != nil {
 					return "", err
 				}
-				return tokenGen.Tokenize(&tokenspb.NexusOperationCompletion{
+				return tokenGen.Tokenize(t.Context(), &tokenspb.NexusOperationCompletion{
 					// CHASM sets ComponentRef.
 					ComponentRef: ref,
 				})
@@ -368,7 +380,7 @@ func TestRouteSystemCallbackRequest_Success(t *testing.T) {
 			clusterMeta := cluster.NewMockMetadata(ctrl)
 			nsRegistry := namespace.NewMockRegistry(ctrl)
 
-			tokenGen := commonnexus.NewCallbackTokenGenerator()
+			tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
 			tokenStr, err := tc.completionToken(tokenGen)
 			require.NoError(t, err)
 

@@ -37,6 +37,7 @@ import (
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	"go.temporal.io/server/service/history/hsm/callbacks"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
@@ -1118,7 +1119,7 @@ func (s *NexusStateReplicationSuite) setupOperationForHSMFailoverTarget(chasmOnS
 	s.waitEvent(ctx, sdkClient1, run, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED)
 	decodedCallbackToken, err := commonnexus.DecodeCallbackToken(callbackToken)
 	s.NoError(err)
-	completionToken, err := (&commonnexus.CallbackTokenGenerator{}).DecodeCompletion(decodedCallbackToken)
+	completionToken, err := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(s.T(), nil, nil, nil)).DecodeCompletion(s.T().Context(), decodedCallbackToken)
 	s.NoError(err)
 	if chasmOnSource {
 		s.NotEmpty(completionToken.GetComponentRef())

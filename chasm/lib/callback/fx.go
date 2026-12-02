@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/httpfaultstest"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/tokensign"
 	queuescommon "go.temporal.io/server/service/history/queues/common"
 	"go.uber.org/fx"
 )
@@ -37,6 +38,7 @@ func httpCallerProviderProvider(
 	httpClientTransportInstrumenter telemetry.HTTPClientTransportInstrumenter,
 	testHooks testhooks.TestHooks,
 	config *Config,
+	signer tokensign.Signer,
 ) (HTTPCallerProvider, error) {
 	logger = log.With(logger, tag.NexusStageHandlerOutbound)
 	localClient, err := rpcFactory.CreateLocalFrontendHTTPClient()
@@ -52,7 +54,7 @@ func httpCallerProviderProvider(
 	externalClient := &http.Client{
 		Transport: roundTripper,
 	}
-	callbackTokenGenerator := commonnexus.NewCallbackTokenGenerator()
+	callbackTokenGenerator := commonnexus.NewCallbackTokenGenerator(signer)
 	httpFaultGenerator := httpfaultstest.NewGenerator(testHooks)
 
 	m := collection.NewOnceMap(func(key queuescommon.NamespaceIDAndDestination) HTTPCaller {

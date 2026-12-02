@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,9 +57,12 @@ import (
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/tokensign"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	"go.temporal.io/server/service/frontend/configs"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -1323,10 +1327,10 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletion(chasmEnabled 
 	s.Contains(handlerErr.Error(), "invalid callback token", "Response should indicate namespace mismatch")
 
 	// Manipulate the token to verify we get the expected errors in the API.
-	gen := &commonnexus.CallbackTokenGenerator{}
+	gen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(s.T(), nil, nil, nil))
 	decodedToken, err := commonnexus.DecodeCallbackToken(callbackToken)
 	s.NoError(err)
-	completionToken, err := gen.DecodeCompletion(decodedToken)
+	completionToken, err := gen.DecodeCompletion(s.T().Context(), decodedToken)
 	s.NoError(err)
 
 	assertInvalidCompletionTokenRejected := func(
@@ -1337,9 +1341,9 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletion(chasmEnabled 
 		s.T().Helper()
 		capture = env.StartNamespaceMetricCapture()
 
-		mutatedCompletionToken := mutate(common.CloneProto(completionToken))
-		mutatedCallbackToken, err := gen.Tokenize(mutatedCompletionToken)
-		s.NoError(err, caseName)
+		// Encode the mutated completion directly: Tokenize refuses some of these invalid
+		// completions, and these cases test the frontend's checks, not the minting server's.
+		mutatedCallbackToken := s.unsignedCallbackToken(mutate(common.CloneProto(completionToken)))
 		completion.Header = nexus.Header{commonnexus.CallbackTokenHeader: mutatedCallbackToken}
 
 		err = s.sendNexusCompletionRequest(ctx, publicCallbackURL, completion)
@@ -1412,7 +1416,7 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletion(chasmEnabled 
 		)
 	}
 
-	callbackToken, err = gen.Tokenize(completionToken)
+	callbackToken, err = gen.Tokenize(s.T().Context(), completionToken)
 	s.NoError(err)
 	completion.Header = nexus.Header{commonnexus.CallbackTokenHeader: callbackToken}
 
@@ -1528,6 +1532,111 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletion(chasmEnabled 
 	resetHist3 := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: resp.RunId})
 	s.RequireNoHistoryEvent(resetHist3, enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED)
 	s.RequireNoHistoryEvent(resetHist3, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED)
+}
+
+// TestNexusOperationAsyncCompletionSigningEnforced runs an async completion with callback token
+// signing enforced: the server mints a signed token, the frontend accepts it, and rejects an
+// unsigned or tampered token for the same operation.
+func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionSigningEnforced(chasmEnabled bool) {
+	env := s.newTestEnv(chasmEnabled, testcore.WithDynamicConfig(
+		tokensign.ModeSetting,
+		map[string]any{string(commonnexus.CallbackTokenKind): string(tokensign.ModeEnforce)},
+	))
+	ctx := s.Context()
+	taskQueue := testcore.RandomizeStr(s.T().Name())
+
+	tokenCh := make(chan string, 1)
+	var callbackURL string
+	h := nexustest.Handler{
+		OnStartOperation: func(
+			ctx context.Context,
+			service, operation string,
+			input *nexus.LazyValue,
+			options nexus.StartOperationOptions,
+		) (nexus.HandlerStartOperationResult[any], error) {
+			callbackURL = options.CallbackURL
+			tokenCh <- options.CallbackHeader.Get(commonnexus.CallbackTokenHeader)
+			return &nexus.HandlerStartOperationResultAsync{OperationToken: "test"}, nil
+		},
+	}
+	endpointName := env.createRandomExternalNexusServer(ctx, s.T(), h)
+
+	callerWF := func(ctx workflow.Context) (string, error) {
+		c := workflow.NewNexusClient(endpointName, "service")
+		fut := c.ExecuteOperation(ctx, "operation", "input", workflow.NexusOperationOptions{})
+		var result string
+		err := fut.Get(ctx, &result)
+		return result, err
+	}
+
+	w := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	w.RegisterWorkflow(callerWF)
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, callerWF)
+	s.NoError(err)
+
+	var callbackToken string
+	select {
+	case callbackToken = <-tokenCh:
+	case <-ctx.Done():
+		s.FailNow("nexus handler was not called")
+	}
+	s.EventuallyWithT(func(t *assert.CollectT) {
+		hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID()})
+		historyrequire.New(t).RequireHistoryEvent(hist, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED)
+	}, 10*time.Second, 200*time.Millisecond)
+
+	// The server minted a signed token. Unwrap it, without verifying, to forge the alternatives.
+	decoded, err := commonnexus.DecodeCallbackToken(callbackToken)
+	s.NoError(err)
+	s.Equal(commonnexus.TokenVersionSigned, decoded.Version)
+	signed, err := base64.URLEncoding.DecodeString(decoded.Data)
+	s.NoError(err)
+	s.True(tokensign.IsSigned(signed))
+	var envelope tokenspb.SignedToken
+	s.NoError(proto.Unmarshal(signed[1:], &envelope))
+	var body tokenspb.SignedToken_Body
+	s.NoError(proto.Unmarshal(envelope.GetBody(), &body))
+	var completionToken tokenspb.NexusOperationCompletion
+	s.NoError(proto.Unmarshal(body.GetPayload(), &completionToken))
+
+	completion := nexusrpc.CompleteOperationOptions{Result: testcore.MustToPayload(s.T(), "result")}
+	requireRejected := func(name, token string) {
+		completion.Header = nexus.Header{commonnexus.CallbackTokenHeader: token}
+		err := s.sendNexusCompletionRequest(ctx, callbackURL, completion)
+		var handlerErr *nexus.HandlerError
+		s.ErrorAs(err, &handlerErr, name)
+		s.Equal(nexus.HandlerErrorTypeBadRequest, handlerErr.Type, name)
+		s.Contains(handlerErr.Error(), "invalid callback token", name)
+	}
+
+	// An unsigned token carrying the same completion. The test signer is in ModeOff, so it mints
+	// the unsigned format.
+	unsigned, err := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(s.T(), nil, nil, nil)).
+		Tokenize(ctx, &completionToken)
+	s.NoError(err)
+	requireRejected("unsigned token", unsigned)
+
+	// The real token with one signature bit flipped.
+	envelope.Signature[0] ^= 1
+	tamperedEnvelope, err := proto.MarshalOptions{Deterministic: true}.Marshal(&envelope)
+	s.NoError(err)
+	tampered, err := json.Marshal(commonnexus.CallbackToken{
+		Version: commonnexus.TokenVersionSigned,
+		Data:    base64.URLEncoding.EncodeToString(append([]byte{signed[0]}, tamperedEnvelope...)),
+	})
+	s.NoError(err)
+	requireRejected("tampered token", string(tampered))
+
+	// The token the server minted completes the operation.
+	completion.Header = nexus.Header{commonnexus.CallbackTokenHeader: callbackToken}
+	s.NoError(s.sendNexusCompletionRequest(ctx, callbackURL, completion))
+
+	var result string
+	s.NoError(run.Get(ctx, &result))
+	s.Equal("result", result)
 }
 
 func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionBeforeStart(chasmEnabled bool) {
@@ -2021,15 +2130,15 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationAsyncCompletionErrors(chasmEn
 
 	s.Run("CallbackTokenWithoutRequestID", func(s *NexusWorkflowTestSuite) {
 		env := s.newTestEnv(chasmEnabled)
-		gen := &commonnexus.CallbackTokenGenerator{}
+		gen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(s.T(), nil, nil, nil))
 		validToken, err := s.generateValidCallbackToken(env.NamespaceID().String(), testcore.RandomizeStr("workflow"), uuid.NewString())
 		s.NoError(err)
 		decodedToken, err := commonnexus.DecodeCallbackToken(validToken)
 		s.NoError(err)
-		completionToken, err := gen.DecodeCompletion(decodedToken)
+		completionToken, err := gen.DecodeCompletion(s.T().Context(), decodedToken)
 		s.NoError(err)
 		completionToken.RequestId = ""
-		invalidToken, err := gen.Tokenize(completionToken)
+		invalidToken, err := gen.Tokenize(s.T().Context(), completionToken)
 		s.NoError(err)
 
 		completion := nexusrpc.CompleteOperationOptions{
@@ -3960,10 +4069,23 @@ func (s *NexusWorkflowTestSuite) TestNexusOperationStartToCloseTimeout(chasmEnab
 	s.NoError(run.Get(ctx, nil))
 }
 
+// unsignedCallbackToken encodes a completion as an unsigned (version 1) callback token without
+// validating it.
+func (s *NexusWorkflowTestSuite) unsignedCallbackToken(completion *tokenspb.NexusOperationCompletion) string {
+	b, err := proto.Marshal(completion)
+	s.NoError(err)
+	token, err := json.Marshal(commonnexus.CallbackToken{
+		Version: commonnexus.TokenVersion,
+		Data:    base64.URLEncoding.EncodeToString(b),
+	})
+	s.NoError(err)
+	return string(token)
+}
+
 // generateValidCallbackToken creates a valid callback token for testing with the given namespace, workflow, and run IDs
 func (s *NexusWorkflowTestSuite) generateValidCallbackToken(namespaceID, workflowID, runID string) (string, error) {
-	gen := &commonnexus.CallbackTokenGenerator{}
-	return gen.Tokenize(&tokenspb.NexusOperationCompletion{
+	gen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(s.T(), nil, nil, nil))
+	return gen.Tokenize(s.T().Context(), &tokenspb.NexusOperationCompletion{
 		NamespaceId: namespaceID,
 		WorkflowId:  workflowID,
 		RunId:       runID,

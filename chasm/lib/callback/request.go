@@ -37,10 +37,10 @@ func routeSystemCallbackRequest(
 			return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")
 		}
 
-		completion, err := callbackTokenGenerator.DecodeCompletion(token)
+		completion, err := callbackTokenGenerator.DecodeCompletion(r.Context(), token)
 		if err != nil {
 			logger.Error("failed to decode completion from token", tag.Error(err))
-			return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")
+			return nil, commonnexus.CallbackTokenHandlerError(err)
 		}
 
 		// Normalize to support two possible token shapes:

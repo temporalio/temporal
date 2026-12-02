@@ -36,10 +36,10 @@ func routeSystemCallbackRequest(
 			return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")
 		}
 
-		completion, err := callbackTokenGenerator.DecodeCompletion(token)
+		completion, err := callbackTokenGenerator.DecodeCompletion(r.Context(), token)
 		if err != nil {
 			logger.Error("failed to decode completion from token", tag.Error(err))
-			return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")
+			return nil, commonnexus.CallbackTokenHandlerError(err)
 		}
 		// Resolve the target namespace/workflow from the token. For CHASM completions (e.g.
 		// standalone Nexus operations) the namespace lives inside the ComponentRef, not the
