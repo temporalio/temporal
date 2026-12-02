@@ -261,6 +261,7 @@ func TestEmitWorkflowCompletionStats_WorkflowDuration(t *testing.T) {
 		metrics.StringTag("taskqueue", "test-task-queue"),
 		metrics.StringTag("otel_scope_name", "temporal"),
 		metrics.StringTag("otel_scope_version", ""),
+		metrics.StringTag("otel_scope_schema_url", ""),
 	)
 	require.NoError(t, err)
 	require.NotEmpty(t, buckets)

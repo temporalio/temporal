@@ -3,6 +3,7 @@ package metrics
 import (
 	"fmt"
 	"io"
+	"net/http"
 	"regexp"
 	"strings"
 	"testing"
@@ -158,7 +159,7 @@ func TestPrometheusReporterErrors(t *testing.T) {
 				{"outcome": "invalidated"},
 			},
 			wantLogLevel: testlogger.Error,
-			wantError:    `a previously registered descriptor with the same fully-qualified name as Desc{fqName: "test_counter", help: "test_counter counter", constLabels: {}, variableLabels: {outcome}} has different label names or a different help string`,
+			wantError:    `a previously registered descriptor with the same fully-qualified name as Desc{fqName: "test_counter", help: "test_counter counter", unit: "", constLabels: {}, variableLabels: {outcome}} has different label names or a different help string`,
 		},
 		{
 			name: "label collision on root scope",
@@ -167,7 +168,7 @@ func TestPrometheusReporterErrors(t *testing.T) {
 				nil,
 			},
 			wantLogLevel: testlogger.Error,
-			wantError:    `a previously registered descriptor with the same fully-qualified name as Desc{fqName: "test_counter", help: "test_counter counter", constLabels: {}, variableLabels: {}} has different label names or a different help string`,
+			wantError:    `a previously registered descriptor with the same fully-qualified name as Desc{fqName: "test_counter", help: "test_counter counter", unit: "", constLabels: {}, variableLabels: {}} has different label names or a different help string`,
 		},
 		{
 			name: "invalid label",
@@ -175,7 +176,7 @@ func TestPrometheusReporterErrors(t *testing.T) {
 				{"__reserved": "value"},
 			},
 			wantLogLevel: testlogger.Warn,
-			wantError:    `descriptor Desc{fqName: "test_counter", help: "test_counter counter", constLabels: {}, variableLabels: {__reserved}} is invalid: "__reserved" is not a valid label name for metric "test_counter"`,
+			wantError:    `descriptor Desc{fqName: "test_counter", help: "test_counter counter", unit: "", constLabels: {}, variableLabels: {__reserved}} is invalid: "__reserved" is not a valid label name for metric "test_counter"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,6 +213,44 @@ prometheus_metric_definition_conflicts %d
 			}, 5*time.Second, 10*time.Millisecond)
 		})
 	}
+}
+
+// TestPrometheusScrapeWithInvalidTagValue verifies that a tag value that cannot be translated to a Prometheus label
+// does not fail the whole scrape. The exporter reports the untranslatable metric as an error while the metrics that do
+// translate are still served.
+func TestPrometheusScrapeWithInvalidTagValue(t *testing.T) {
+	t.Parallel()
+
+	logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+	expected := logger.Expect(testlogger.Error, `^Prometheus metrics handler error\.$`)
+	address := fmt.Sprintf("127.0.0.1:%d", freeport.MustGetFreePort())
+	provider, err := NewOpenTelemetryProviderWithPrometheus(logger, &PrometheusConfig{
+		Framework:     FrameworkOpentelemetry,
+		ListenAddress: address,
+	}, &ClientConfig{}, false)
+	require.NoError(t, err)
+	t.Cleanup(func() { provider.Stop(logger) })
+
+	handler, err := NewOtelMetricsHandler(logger, provider, ClientConfig{}, false)
+	require.NoError(t, err)
+	handler.WithTags(StringTag("operation", "valid")).Counter("test_counter").Record(1)
+	handler.WithTags(StringTag("operation", "invalid\xff\xfe")).Counter("test_counter").Record(1)
+
+	await.Require(t.Context(), t, func(t *await.T) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+address+"/metrics", nil)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, resp.Body.Close()) }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Contains(t, string(body), `test_counter_total{operation="valid",`)
+		require.NotContains(t, string(body), `operation="invalid`)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.GreaterOrEqual(t, expected.MatchCount(), int64(1))
 }
 
 func TestMetricsHandlerFromConfig(t *testing.T) {
