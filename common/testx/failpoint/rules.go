@@ -32,6 +32,13 @@ func (r Rule) isPattern() bool {
 	return strings.Contains(r.Key, "*")
 }
 
+// shadows reports whether r decides every execution that later could, so later is never reached. It
+// is conservative: it compares key patterns as text, which finds a pattern before an exact name and
+// a pattern before a narrower one, and it does not find every case.
+func (r Rule) shadows(later Rule) bool {
+	return matchPattern(r.Key, later.Key) && (r.Scope.any() || r.Scope == later.Scope)
+}
+
 func (r Rule) matchesName(name string) bool {
 	return matchPattern(r.Key, name)
 }
@@ -39,7 +46,9 @@ func (r Rule) matchesName(name string) bool {
 // SetRules replaces the registry's rules. The registry consults them for a key only when no
 // failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
 // The first rule that matches the key and the scope decides, even if it did not activate the key. A
-// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
+// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it. SetRules
+// returns an error for a rule that an earlier rule always decides first, such as an exact key after
+// a pattern that matches it, since it could never fire.
 //
 // SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
 // outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
@@ -81,7 +90,7 @@ func validateRules(rules []Rule) error {
 		scope Matcher
 	}
 	seen := make(map[id]bool, len(rules))
-	for _, rule := range rules {
+	for n, rule := range rules {
 		if rule.Key == "" {
 			return errors.New("failpoint rule key must not be empty")
 		}
@@ -100,6 +109,12 @@ func validateRules(rules []Rule) error {
 			return fmt.Errorf("duplicate failpoint rule for key %q and scope", rule.Key)
 		}
 		seen[i] = true
+		for _, earlier := range rules[:n] {
+			if earlier.shadows(rule) {
+				return fmt.Errorf("failpoint rule for key %q and scope %s is never reached: the earlier rule for key %q and scope %s decides first",
+					rule.Key, rule.Scope, earlier.Key, earlier.Scope)
+			}
+		}
 	}
 	return nil
 }

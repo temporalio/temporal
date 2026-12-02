@@ -4149,7 +4149,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		},
 		failpoint.RulesSpec{},
 		`testing.failpointRules configures the chaos rules of servers with failpoints enabled: a seed and
-rules, each with a key or key pattern, an optional scope, an activationProbability and a probability.
+rules, each with a key or key pattern, an optional scope, and an activationProbability and a probability, which are both required.
 A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

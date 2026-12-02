@@ -14,10 +14,10 @@ import (
 var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
 
 func rulesValue(seed any, key string, probability any) map[string]any {
-	rule := map[string]any{"key": key}
-	if probability != nil {
-		rule["probability"] = probability
+	if probability == nil {
+		probability = 1
 	}
+	rule := map[string]any{"key": key, "activationProbability": 1, "probability": probability}
 	v := map[string]any{"rules": []any{rule}}
 	if seed != nil {
 		v["seed"] = seed
@@ -39,7 +39,7 @@ func newTestApplier(t *testing.T, value any) (*applier, *failpoint.Registry, *dy
 func TestApplier(t *testing.T) {
 	t.Parallel()
 
-	t.Run("a rule with only a key fires it", func(t *testing.T) {
+	t.Run("a rule fires its key", func(t *testing.T) {
 		t.Parallel()
 		a, registry, _ := newTestApplier(t, rulesValue(1, testKey.Name(), nil))
 		require.NoError(t, a.start(t.Context()))

@@ -15,8 +15,8 @@ type RulesSpec struct {
 	Rules []RuleSpec `json:"rules"`
 }
 
-// RuleSpec is Rule as data. Unlike in Rule, an absent probability is 1, so a rule with only a key
-// fires it.
+// RuleSpec is Rule as data. Unlike in Rule, a probability cannot be left out: Resolve returns an
+// error for a rule without one, so a missing field is never read as a probability.
 type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
 	Key string `json:"key"`
@@ -76,12 +76,15 @@ func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
-		rules[i] = Rule{
-			Key:                   rs.Key,
-			Scope:                 matcher,
-			ActivationProbability: probabilityOrOne(rs.ActivationProbability),
-			Probability:           probabilityOrOne(rs.Probability),
+		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
+		if err != nil {
+			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
+		probability, err := requiredProbability("probability", rs.Probability)
+		if err != nil {
+			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+		}
+		rules[i] = Rule{Key: rs.Key, Scope: matcher, ActivationProbability: activation, Probability: probability}
 	}
 	// A throwaway registry validates the rules as a real one will.
 	if err := NewRegistry().SetRules(0, rules); err != nil {
@@ -112,9 +115,9 @@ func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
 	return Matcher{}, nil
 }
 
-func probabilityOrOne(p *float64) float64 {
+func requiredProbability(name string, p *float64) (float64, error) {
 	if p == nil {
-		return 1
+		return 0, fmt.Errorf("%s is required", name)
 	}
-	return *p
+	return *p, nil
 }

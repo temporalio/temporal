@@ -79,7 +79,36 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*"}, {Key: "a.*"}})
 		s.ErrorContains(err, `duplicate failpoint rule for key "a.*"`)
 
-		s.NoError(failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*"}, {Key: "a.*", Scope: tenant.Matches("t1")}}))
+		s.NoError(failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*", Scope: tenant.Matches("t1")}, {Key: "a.*"}}))
+	})
+
+	s.Run("a rule that an earlier rule decides first is an error", func(s *rulesSuite) {
+		rule := func(key string, scope failpoint.Matcher) failpoint.Rule {
+			return failpoint.Rule{Key: key, Scope: scope, ActivationProbability: 1, Probability: 1}
+		}
+		for _, tc := range []struct {
+			name    string
+			rules   []failpoint.Rule
+			wantErr string
+		}{
+			{"exact key after pattern", []failpoint.Rule{rule("test.*", failpoint.AnyScope), rule("test.switch", failpoint.AnyScope)}, "never reached"},
+			{"pattern after broader pattern", []failpoint.Rule{rule("*", failpoint.AnyScope), rule("test.*", failpoint.AnyScope)}, "never reached"},
+			{"same scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", tenant.Matches("a"))}, "never reached"},
+			{"any scope before a scope", []failpoint.Rule{rule("test.*", failpoint.AnyScope), rule("test.switch", tenant.Matches("a"))}, "never reached"},
+			{"exact key before pattern", []failpoint.Rule{rule("test.switch", failpoint.AnyScope), rule("test.*", failpoint.AnyScope)}, ""},
+			{"scope before any scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", failpoint.AnyScope)}, ""},
+			{"other scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", tenant.Matches("b"))}, ""},
+			{"other keys", []failpoint.Rule{rule("other.*", failpoint.AnyScope), rule("test.switch", failpoint.AnyScope)}, ""},
+		} {
+			s.Run(tc.name, func(s *rulesSuite) {
+				err := failpoint.NewRegistry().SetRules(1, tc.rules)
+				if tc.wantErr == "" {
+					s.NoError(err)
+					return
+				}
+				s.ErrorContains(err, tc.wantErr)
+			})
+		}
 	})
 
 	s.Run("an invalid list changes nothing", func(s *rulesSuite) {

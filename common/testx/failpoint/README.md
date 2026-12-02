@@ -113,7 +113,9 @@ err := registry.SetRules(42, []failpoint.Rule{
   rule, until the rule or the seed changes.
 - `Probability` is the chance that an execution of an activated key fires.
 - The first rule that matches the key and the scope decides, even if it did not activate the key.
-  A rule with an activation probability of 0 keeps a key out of the rules after it.
+  A rule with an activation probability of 0 keeps a key out of the rules after it. A rule that an
+  earlier rule always decides first, such as `billing.charge` after `billing.*` with the same
+  scope, is an error, so put the specific rule first.
 
 Rules apply to a key only if no failpoint is registered for it and the scope, so a test's failpoint
 always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
@@ -138,6 +140,8 @@ rules:
     activationProbability: 0.5
     probability: 0.1
   - key: billing.charge
+    activationProbability: 1
+    probability: 1
     scope:
       tenant: acme
 ```
@@ -148,8 +152,9 @@ rules, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant})
 err = registry.SetRules(*spec.Seed, rules)
 ```
 
-- A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, an
-  absent probability is 1, so a rule with only a key fires it.
+- A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
+  probabilities are required and `Resolve` returns an error for a rule that leaves one out, so a
+  missing field is never read as a probability.
 - `scope` is a dimension name and a value. The package has no dimensions of its own: the caller
   supplies the dimensions a scope may name, and `Resolve` returns an error for any other. A scope
   has at most one entry.
