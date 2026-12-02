@@ -37,6 +37,7 @@ func newTestAdminVisibilityManager(
 	return newVisibilityManagerImpl(
 		visStore,
 		log.NewNoopLogger(),
+		metrics.NoopMetricsHandler,
 		searchattribute.NewTestMapperProvider(nil),
 		nsRegistry,
 		nil, // chasmRegistry

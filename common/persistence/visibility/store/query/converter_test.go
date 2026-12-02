@@ -3148,7 +3148,7 @@ func TestTimeSkippingHasSkippedDurationInvalidQueries(t *testing.T) {
 	for _, filter := range []string{
 		"TemporalTimeSkippingHasSkippedDuration = 1",
 		"TemporalTimeSkippingHasSkippedDuration = '01'",
-		"TemporalTimeSkippingHasSkippedDuration > true",
+		"TemporalTimeSkippingHasSkippedDuration > 0",
 		"TemporalTimeSkippingHasSkippedDuration BETWEEN false AND true",
 		"TemporalTimeSkippingHasSkippedDuration = (true, false)",
 		"TemporalTimeSkippingHasSkippedDuration IN ((true, false))",

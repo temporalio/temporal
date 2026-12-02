@@ -306,3 +306,47 @@ func TestReduceExpr(t *testing.T) {
 		})
 	}
 }
+
+func TestBooleanComparisonMatches(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		operator string
+		value    any
+		want     []bool
+	}{
+		{"equal false", "=", false, []bool{false}},
+		{"equal true", "=", true, []bool{true}},
+		{"not equal false", "!=", false, []bool{true}},
+		{"not equal true", "!=", true, []bool{false}},
+		{"greater than false", ">", false, []bool{true}},
+		{"greater than true", ">", true, nil},
+		{"less than false", "<", false, nil},
+		{"less than true", "<", true, []bool{false}},
+		{"at least false", ">=", false, []bool{false, true}},
+		{"at least true", ">=", true, []bool{true}},
+		{"at most false", "<=", false, []bool{false}},
+		{"at most true", "<=", true, []bool{false, true}},
+		{"in false", "in", []any{false}, []bool{false}},
+		{"in true", "in", []any{true}, []bool{true}},
+		{"in both", "in", []any{false, true}, []bool{false, true}},
+		{"not in false", "not in", []any{false}, []bool{true}},
+		{"not in true", "not in", []any{true}, []bool{false}},
+		{"not in both", "not in", []any{false, true}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			col := NewSAColumn("BooleanField", "Bool01", enumspb.INDEXED_VALUE_TYPE_BOOL)
+			matchesFalse, matchesTrue, err := booleanComparisonMatches(tc.operator, col, tc.value)
+			require.NoError(t, err)
+			var got []bool
+			if matchesFalse {
+				got = append(got, false)
+			}
+			if matchesTrue {
+				got = append(got, true)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

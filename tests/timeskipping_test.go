@@ -34,6 +34,7 @@ import (
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -2388,14 +2389,14 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 			s.Len(resp.GetExecutions(), 1, query)
 			result = resp.GetExecutions()[0]
 			s.assertTdbgTimeSkippingQuery(env, query, tv.WorkflowID())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 		return result
 	}
 
 	visible := awaitVisible("TemporalTimeSkippingEnabled IS NULL AND TemporalTimeSkippingHasSkippedDuration IS NULL")
 	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TemporalTimeSkippingEnabled)
 	s.NotContains(visible.GetSearchAttributes().GetIndexedFields(), sadefs.TemporalTimeSkippingHasSkippedDuration)
-	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingSearchAttributeEnabled, true)
 	for _, enabled := range []bool{true, false, true, false} {
 		_, err := env.FrontendClient().UpdateWorkflowExecutionOptions(ctx, &workflowservice.UpdateWorkflowExecutionOptionsRequest{
 			Namespace: env.Namespace().String(), WorkflowExecution: execution,
@@ -2420,11 +2421,51 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributes() {
 	awaitVisible("ExecutionStatus = 'Terminated' AND TemporalTimeSkippingEnabled = false")
 }
 
+// TestTimeSkipping_SearchAttributesDisabled verifies that visibility writes omit time-skipping
+// search attributes when the visibility flag is off, even after the workflow skips time.
+func (s *TimeSkippingTestSuite) TestTimeSkipping_SearchAttributesDisabled() {
+	env := testcore.NewEnv(s.T())
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
+	tv := testvars.New(s.T())
+	runID := s.startWorkflowWithTimeSkipping(env, tv, 24*time.Hour)
+
+	awaitVisibleWithoutTimeSkipping := func(status string) {
+		query := fmt.Sprintf("RunId = '%s' AND ExecutionStatus = '%s' AND "+
+			"TemporalTimeSkippingEnabled IS NULL AND TemporalTimeSkippingHasSkippedDuration IS NULL", runID, status)
+		s.Await(func(s *TimeSkippingTestSuite) {
+			resp, err := env.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+				Namespace: env.Namespace().String(), Query: query,
+			})
+			s.NoError(err)
+			s.Len(resp.GetExecutions(), 1, query)
+			fields := resp.GetExecutions()[0].GetSearchAttributes().GetIndexedFields()
+			s.NotContains(fields, sadefs.TemporalTimeSkippingEnabled)
+			s.NotContains(fields, sadefs.TemporalTimeSkippingHasSkippedDuration)
+		}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
+	}
+	awaitVisibleWithoutTimeSkipping("Running")
+
+	_, err := env.TaskPoller().PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{startTimerCmd(tv.TimerID(), time.Hour)},
+		}, nil
+	})
+	s.NoError(err)
+	_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{completeWorkflowCmd()}}, nil
+	})
+	s.NoError(err)
+
+	timeSkippingInfo := s.getMutableState(env, tv.WorkflowID(), runID).State.GetExecutionInfo().GetTimeSkippingInfo()
+	s.Positive(timeSkippingInfo.GetAccumulatedSkippedDuration().AsDuration())
+	awaitVisibleWithoutTimeSkipping("Completed")
+}
+
 // TestTimeSkipping_FirstSkippedDurationSearchAttribute verifies the first skip becomes visible
 // while the workflow is still running with time skipping enabled.
 func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttribute() {
 	env := testcore.NewEnv(s.T(), testcore.WithDedicatedCluster())
-	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingSearchAttributeEnabled, true)
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 	tv := testvars.New(s.T())
 	s.startWorkflowWithTimeSkipping(env, tv, 24*time.Hour)
@@ -2447,7 +2488,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 			s.NoError(err)
 			s.Equal(int64(1), count.GetCount())
 			s.assertTdbgTimeSkippingQuery(env, query, tv.WorkflowID())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 	}
 	// Finish the start and first-worker visibility writes before the first skip.
 	awaitVisible(false)
@@ -2464,7 +2505,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 		})
 		s.NoError(err)
 		s.Len(resp.GetExecutions(), 1)
-	}, 10*time.Second, 100*time.Millisecond)
+	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 	_, err = env.TaskPoller().PollAndHandleActivityTask(tv, taskpoller.CompleteActivityTask(tv))
 	s.NoError(err)
 	_, err = env.TaskPoller().PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -2480,7 +2521,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FirstSkippedDurationSearchAttri
 // disabling and remains visible at completion after another session.
 func (s *TimeSkippingTestSuite) TestTimeSkipping_HasSkippedDurationSearchAttribute() {
 	env := testcore.NewEnv(s.T(), testcore.WithDedicatedCluster())
-	env.OverrideDynamicConfig(dynamicconfig.TimeSkippingSearchAttributesEnabled, true)
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingSearchAttributeEnabled, true)
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true)
 	tv := testvars.New(s.T())
 	ctx := s.Context()
@@ -2515,7 +2556,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_HasSkippedDurationSearchAttribu
 			s.NoError(err)
 			s.Equal(int64(1), count.GetCount())
 			s.assertTdbgTimeSkippingQuery(env, query, tv.WorkflowID())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 	}
 
 	setSkipLimit(1)

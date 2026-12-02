@@ -85,6 +85,66 @@ func (tc *queryConverterTestCase) expected(dialect Dialect) (out string, errMsg 
 
 var queryConverterTestCases = []queryConverterTestCase{
 	{
+		name: "TemporalTimeSkippingEnabled > false",
+		in:   "TemporalTimeSkippingEnabled > false",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('TF', 'TT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["TF","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled < true",
+		in:   "TemporalTimeSkippingEnabled < true",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FF', 'FT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FF","FT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled >= true",
+		in:   "TemporalTimeSkippingEnabled >= true",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('TF', 'TT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["TF","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled <= false",
+		in:   "TemporalTimeSkippingEnabled <= false",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FF', 'FT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FF","FT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled >= false",
+		in:   "TemporalTimeSkippingEnabled >= false",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FF', 'FT', 'TF', 'TT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FF","FT","TF","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled <= true",
+		in:   "TemporalTimeSkippingEnabled <= true",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FF', 'FT', 'TF', 'TT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FF","FT","TF","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled > true",
+		in:   "TemporalTimeSkippingEnabled > true",
+		sql:  "TemporalNamespaceDivision is null and (TemporalTimeSkippingState = 'FF' and (not TemporalTimeSkippingState = 'FF'))",
+		es:   `{"bool":{"filter":{"term":{"TemporalTimeSkippingState":"FF"}},"must_not":[{"exists":{"field":"TemporalNamespaceDivision"}},{"term":{"TemporalTimeSkippingState":"FF"}}]}}`,
+	},
+	{
+		name: "TemporalTimeSkippingEnabled < false",
+		in:   "TemporalTimeSkippingEnabled < false",
+		sql:  "TemporalNamespaceDivision is null and (TemporalTimeSkippingState = 'FF' and (not TemporalTimeSkippingState = 'FF'))",
+		es:   `{"bool":{"filter":{"term":{"TemporalTimeSkippingState":"FF"}},"must_not":[{"exists":{"field":"TemporalNamespaceDivision"}},{"term":{"TemporalTimeSkippingState":"FF"}}]}}`,
+	},
+	{
+		name: "TemporalTimeSkippingHasSkippedDuration > false",
+		in:   "TemporalTimeSkippingHasSkippedDuration > false",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FT', 'TT')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FT","TT"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
+		name: "TemporalTimeSkippingHasSkippedDuration < true",
+		in:   "TemporalTimeSkippingHasSkippedDuration < true",
+		sql:  "TemporalNamespaceDivision is null and TemporalTimeSkippingState in ('FF', 'TF')",
+		es:   `{"bool":{"filter":{"terms":{"TemporalTimeSkippingState":["FF","TF"]}},"must_not":{"exists":{"field":"TemporalNamespaceDivision"}}}}`,
+	},
+	{
 		name: "reject sorting TemporalTimeSkippingEnabled ASC",
 		in:   "ORDER BY StartTime DESC, TemporalTimeSkippingEnabled ASC",
 		err:  "operation is not supported: unable to sort by search attribute TemporalTimeSkippingEnabled",

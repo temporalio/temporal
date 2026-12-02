@@ -626,7 +626,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution_PassesTime
 func (s *visibilityQueueTaskExecutorSuite) TestProcessExecution_InheritedTimeSkipping_SetsCreateTime() {
 	for _, enabled := range []bool{false, true} {
 		s.Run(strconv.FormatBool(enabled), func() {
-			s.mockShard.GetConfig().TimeSkippingSearchAttributesEnabled = dynamicconfig.GetBoolPropertyFn(enabled)
+			s.mockShard.GetConfig().WorkflowTimeSkippingSearchAttributeEnabled = dynamicconfig.GetBoolPropertyFn(enabled)
 			const initialSkip = 2 * time.Hour
 			taskQueueName := "some random task queue"
 

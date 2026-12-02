@@ -495,6 +495,65 @@ func (c *QueryConverter[ExprT]) convertComparisonExpr(
 	}
 }
 
+// convertTimeSkippingFlagComparison maps public booleans to the shared T/F keyword index.
+// Missing state retains the usual search-attribute NULL semantics.
+func (c *QueryConverter[ExprT]) convertTimeSkippingFlagComparison(
+	operator string,
+	col *SAColumn,
+	value any,
+) (out ExprT, err error) {
+	positiveOperator := operator
+	switch operator {
+	case sqlparser.NotEqualStr:
+		positiveOperator = sqlparser.EqualStr
+	case sqlparser.NotInStr:
+		positiveOperator = sqlparser.InStr
+	default:
+	}
+	matchesFalse, matchesTrue, err := booleanComparisonMatches(positiveOperator, col, value)
+	if err != nil {
+		return out, err
+	}
+	stateCol := NewSAColumn(col.Alias, sadefs.TemporalTimeSkippingState, enumspb.INDEXED_VALUE_TYPE_KEYWORD)
+	states := []string{
+		sadefs.TimeSkippingStateDisabledUnused,
+		sadefs.TimeSkippingStateDisabledUsed,
+		sadefs.TimeSkippingStateEnabledUnused,
+		sadefs.TimeSkippingStateEnabledUsed,
+	}
+	flagIndex := 0
+	if col.FieldName == sadefs.TemporalTimeSkippingHasSkippedDuration {
+		flagIndex = 1
+	}
+	values := make([]any, 0, len(states))
+	for _, state := range states {
+		flag := state[flagIndex]
+		if (flag == sadefs.TimeSkippingStateFalse && matchesFalse) || (flag == sadefs.TimeSkippingStateTrue && matchesTrue) {
+			values = append(values, state)
+		}
+	}
+	if len(values) == 0 {
+		// A contradiction preserves SQL NULL semantics, including under NOT.
+		equal, err := c.storeQC.ConvertKeywordComparisonExpr(sqlparser.EqualStr, stateCol, states[0])
+		if err != nil {
+			return out, err
+		}
+		notEqual, err := c.storeQC.BuildNotExpr(equal)
+		if err != nil {
+			return out, err
+		}
+		return c.storeQC.BuildAndExpr(equal, notEqual)
+	}
+	positive, err := c.storeQC.ConvertKeywordComparisonExpr(sqlparser.InStr, stateCol, values)
+	if err != nil {
+		return out, err
+	}
+	if operator == sqlparser.NotEqualStr || operator == sqlparser.NotInStr {
+		return c.storeQC.BuildNotExpr(positive)
+	}
+	return positive, nil
+}
+
 func (c *QueryConverter[ExprT]) convertRangeCond(expr *sqlparser.RangeCond) (ExprT, error) {
 	var out ExprT
 	colName, err := c.convertColName(expr.Left)

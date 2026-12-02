@@ -527,7 +527,7 @@ func (t *visibilityQueueTaskExecutor) getVisibilityRequestBase(
 		visibilityMemo   = getWorkflowMemo(copyMapPayload(memoMap))
 		searchAttributes = getSearchAttributes(copyMapPayload(searchAttributesMap))
 	)
-	if mutableState.IsWorkflow() && t.shardContext.GetConfig().TimeSkippingSearchAttributesEnabled() {
+	if mutableState.IsWorkflow() && t.shardContext.GetConfig().WorkflowTimeSkippingSearchAttributeEnabled() {
 		searchAttributes = withTimeSkippingSearchAttributes(searchAttributes, executionInfo.GetTimeSkippingInfo())
 	}
 
@@ -762,7 +762,7 @@ func withTimeSkippingSearchAttributes(
 		state = sadefs.TimeSkippingStateEnabledUnused
 	}
 	if tsi.GetAccumulatedSkippedDuration().AsDuration() > 0 {
-		state = state[:1] + "T"
+		state = state[:1] + string(sadefs.TimeSkippingStateTrue)
 	}
 	searchAttributes.IndexedFields[sadefs.TemporalTimeSkippingState] = sadefs.MustEncodeValue(
 		state, enumspb.INDEXED_VALUE_TYPE_KEYWORD)

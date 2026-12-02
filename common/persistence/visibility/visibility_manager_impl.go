@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/persistence/serialization"
@@ -39,6 +40,7 @@ type (
 	visibilityManagerImpl struct {
 		store                          store.VisibilityStore
 		logger                         log.Logger
+		metricsHandler                 metrics.Handler
 		searchAttributesMapperProvider searchattribute.MapperProvider
 		namespaceRegistry              namespace.Registry
 		chasmRegistry                  *chasm.Registry
@@ -56,6 +58,7 @@ var _ manager.AdminVisibilityManager = (*visibilityManagerImpl)(nil)
 func newVisibilityManagerImpl(
 	store store.VisibilityStore,
 	logger log.Logger,
+	metricsHandler metrics.Handler,
 	searchAttributesMapperProvider searchattribute.MapperProvider,
 	namespaceRegistry namespace.Registry,
 	chasmRegistry *chasm.Registry,
@@ -63,6 +66,7 @@ func newVisibilityManagerImpl(
 	return &visibilityManagerImpl{
 		store:                          store,
 		logger:                         logger,
+		metricsHandler:                 metricsHandler,
 		searchAttributesMapperProvider: searchAttributesMapperProvider,
 		namespaceRegistry:              namespaceRegistry,
 		chasmRegistry:                  chasmRegistry,
@@ -583,21 +587,31 @@ func (p *visibilityManagerImpl) convertToWorkflowExecutionInfo(
 	customSAs, _ := splitSearchAttributes(internalExecution.SearchAttributes)
 	if statePayload := customSAs.IndexedFields[sadefs.TemporalTimeSkippingState]; statePayload != nil {
 		var state *string
-		if err := payload.Decode(statePayload, &state); err != nil {
-			return nil, err
-		}
-		if state != nil {
+		err := payload.Decode(statePayload, &state)
+		if err == nil && state != nil {
 			switch *state {
 			case sadefs.TimeSkippingStateDisabledUnused, sadefs.TimeSkippingStateDisabledUsed,
 				sadefs.TimeSkippingStateEnabledUnused, sadefs.TimeSkippingStateEnabledUsed:
-				customSAs.IndexedFields[sadefs.TemporalTimeSkippingEnabled] = sadefs.MustEncodeValue((*state)[0] == 'T', enumspb.INDEXED_VALUE_TYPE_BOOL)
-				customSAs.IndexedFields[sadefs.TemporalTimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue((*state)[1] == 'T', enumspb.INDEXED_VALUE_TYPE_BOOL)
+				customSAs.IndexedFields[sadefs.TemporalTimeSkippingEnabled] = sadefs.MustEncodeValue((*state)[0] == sadefs.TimeSkippingStateTrue, enumspb.INDEXED_VALUE_TYPE_BOOL)
+				customSAs.IndexedFields[sadefs.TemporalTimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue((*state)[1] == sadefs.TimeSkippingStateTrue, enumspb.INDEXED_VALUE_TYPE_BOOL)
 			default:
-				return nil, serviceerror.NewInternalf("invalid time-skipping visibility state: %s", *state)
+				err = fmt.Errorf("invalid time-skipping visibility state: %q", *state)
 			}
 		}
-		delete(customSAs.IndexedFields, sadefs.TemporalTimeSkippingState)
+		if err != nil {
+			// Time skipping is experimental, so omit invalid state and continue serializing the list response.
+			// TODO@time-skipping: Remove this fallback when time skipping is no longer experimental.
+			delete(customSAs.IndexedFields, sadefs.TemporalTimeSkippingEnabled)
+			delete(customSAs.IndexedFields, sadefs.TemporalTimeSkippingHasSkippedDuration)
+			p.logger.Warn("Unable to decode time-skipping visibility state",
+				tag.WorkflowID(internalExecution.WorkflowID),
+				tag.WorkflowRunID(internalExecution.RunID),
+				tag.Error(err),
+			)
+			metrics.ExecutionTimeSkippingTransitionedErrorCounter.With(p.metricsHandler).Record(1, metrics.NamespaceTag(namespaceName.String()))
+		}
 	}
+	delete(customSAs.IndexedFields, sadefs.TemporalTimeSkippingState)
 	aliasedCustomSAs, err := searchattribute.AliasFields(p.searchAttributesMapperProvider, customSAs, namespaceName.String())
 	if err != nil {
 		return nil, err
