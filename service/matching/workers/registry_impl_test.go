@@ -9,7 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -985,7 +985,7 @@ func emittedMetricsWorkers(logger *captureEventLogger) []string {
 	for _, record := range logger.records {
 		if record.EventName() == "worker_metrics" {
 			var ns, key string
-			record.WalkAttributes(func(attr otellog.KeyValue) bool {
+			record.WalkAttributes(func(attr attribute.KeyValue) bool {
 				switch attr.Key {
 				case "namespace":
 					ns = attr.Value.AsString()

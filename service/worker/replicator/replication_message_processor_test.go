@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	commonpb "go.temporal.io/api/common/v1"
@@ -463,10 +464,10 @@ func replicationEventPhases(records []otellog.Record) []string {
 	return phases
 }
 
-func replicationEventValues(record otellog.Record) map[string]otellog.Value {
-	values := make(map[string]otellog.Value)
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
-		values[kv.Key] = kv.Value
+func replicationEventValues(record otellog.Record) map[string]attribute.Value {
+	values := make(map[string]attribute.Value)
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		values[string(kv.Key)] = kv.Value
 		return true
 	})
 	return values
