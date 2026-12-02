@@ -346,7 +346,10 @@ func (t *timerQueueStandbyTaskExecutor) executeActivityTimeoutTask(
 
 		timerSequence := t.getTimerSequence(mutableState)
 		updateMutableState := false
-		timerSequenceIDs := timerSequence.LoadAndSortActivityTimers()
+		timerSequenceIDs, err := timerSequence.LoadAndSortActivityTimers()
+		if err != nil {
+			return nil, err
+		}
 		if len(timerSequenceIDs) > 0 {
 			timerSequenceID := timerSequenceIDs[0]
 			_, ok := mutableState.GetActivityInfo(timerSequenceID.EventID)

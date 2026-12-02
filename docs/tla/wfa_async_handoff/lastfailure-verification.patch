@@ -1,0 +1,32 @@
+--- a/service/history/workflow/matcher/activity_evaluator.go
++++ b/service/history/workflow/matcher/activity_evaluator.go
+@@ -256,10 +256,14 @@
+ 	if m.ai.RetryLastFailure == nil || m.ai.RetryLastFailure.Message == "" {
+ 		return false, nil
+ 	}
+-	if operator != "contains" {
++	switch operator {
++	case "=":
++		return m.ai.RetryLastFailure.Message == val, nil
++	case "contains":
++		return strings.Contains(m.ai.RetryLastFailure.Message, val), nil
++	default:
+ 		return false, NewMatcherError("unsupported operator for LastFailure column: %s", operator)
+ 	}
+-	return strings.Contains(m.ai.RetryLastFailure.Message, val), nil
+ }
+ 
+ func (m *activityMatchEvaluator) compareStartTime(val string, operation string) (bool, error) {
+--- a/tests/activity_api_rules_test.go
++++ b/tests/activity_api_rules_test.go
+@@ -671,8 +671,8 @@
+ 			}
+ 			ruleID := "pause-chasm-on-start"
+ 			request := s.createPauseRuleRequest(env.Namespace().String(), env.Tv().ActivityType().GetName(), ruleID)
+-			if tc.retry {
+-				request.Spec.GetActivityStart().Predicate += " AND Attempts = 2"
++			if tc.retry || tc.handoffRetry {
++				request.Spec.GetActivityStart().Predicate += " AND LastFailure = 'retry'"
+ 			}
+ 			_, err := env.FrontendClient().CreateWorkflowRule(s.Context(), request)
+ 			require.NoError(t, err)
