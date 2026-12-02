@@ -279,9 +279,13 @@ func (b *readOnlyNodeBackend) AddTasks(...tasks.Task) {
 	b.unsupported("AddTasks")
 }
 
-func (b *readOnlyNodeBackend) AddMemoryWakeup(time.Time) (*tasks.ChasmMemoryWakeupTask, error) {
-	b.unsupported("AddMemoryWakeup")
-	return nil, nil
+func (b *readOnlyNodeBackend) ArmChasmMemoryTimer(time.Time) error {
+	b.unsupported("ArmChasmMemoryTimer")
+	return nil
+}
+
+func (b *readOnlyNodeBackend) CancelChasmMemoryTimers() {
+	b.unsupported("CancelChasmMemoryTimers")
 }
 
 func (b *readOnlyNodeBackend) DeletePhysicalCHASMPureTasks(time.Time) {

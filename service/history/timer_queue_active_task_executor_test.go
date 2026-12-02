@@ -2967,12 +2967,12 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessActivityTimeout_Heartbeat
 		"dedup branch must fire under accumulated skip via ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis); without it the executor would short-circuit with errNoTimerFired")
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) newChasmMemoryWakeupTest() (
+func (s *timerQueueActiveTaskExecutorSuite) newChasmMemoryTimerTest() (
 	*timerQueueActiveTaskExecutor,
 	*wcache.MockCache,
-	*tasks.ChasmMemoryWakeupTask,
+	*tasks.ChasmMemoryTimerTask,
 ) {
-	wakeup := &tasks.ChasmMemoryWakeupTask{
+	wakeup := &tasks.ChasmMemoryTimerTask{
 		WorkflowKey:         definition.NewWorkflowKey(s.namespaceID.String(), tests.WorkflowKey.WorkflowID, tests.WorkflowKey.RunID),
 		VisibilityTimestamp: s.now,
 		ArchetypeID:         tests.ArchetypeID,
@@ -2992,7 +2992,7 @@ func (s *timerQueueActiveTaskExecutorSuite) newChasmMemoryWakeupTest() (
 	return executor, mockCache, wakeup
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) expectChasmMemoryWakeupLoad(
+func (s *timerQueueActiveTaskExecutorSuite) expectChasmMemoryTimerLoad(
 	mockCache *wcache.MockCache,
 	wfCtx historyi.WorkflowContext,
 ) *gomock.Call {
@@ -3005,8 +3005,8 @@ func (s *timerQueueActiveTaskExecutorSuite) expectChasmMemoryWakeupLoad(
 	).Return(wfCtx, wcache.NoopReleaseFn, nil)
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryWakeup_NotCached() {
-	executor, mockCache, wakeup := s.newChasmMemoryWakeupTest()
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotCached() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
 	// A context with no mutable state means the execution is not cached; nothing is loaded.
 	wfCtx := workflow.NewContext(
 		s.config,
@@ -3018,15 +3018,15 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryWakeup_NotCached() {
 		nil,
 		testhooks.TestHooks{},
 	)
-	s.expectChasmMemoryWakeupLoad(mockCache, wfCtx).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
 
 	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
 	s.NoError(resp.ExecutionErr)
 	s.Nil(wfCtx.MutableState)
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryWakeup_NamespaceNotActive() {
-	executor, _, wakeup := s.newChasmMemoryWakeupTest()
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NamespaceNotActive() {
+	executor, _, wakeup := s.newChasmMemoryTimerTest()
 	// The mock cache has no expectations, so loading the execution fails the test.
 	registry := namespace.NewMockRegistry(s.controller)
 	registry.EXPECT().GetNamespaceByID(s.namespaceID).Return(tests.GlobalStandbyNamespaceEntry, nil).Times(1)
@@ -3036,18 +3036,19 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryWakeup_NamespaceNotAc
 	s.NoError(resp.ExecutionErr)
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryWakeup_RunsAndRearms() {
-	executor, mockCache, wakeup := s.newChasmMemoryWakeupTest()
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndRearms() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
 	chasmTree := historyi.NewMockChasmTree(s.controller)
 	ms := historyi.NewMockMutableState(s.controller)
 	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
 	ms.EXPECT().Now().Return(s.now).AnyTimes()
 	wfCtx := historyi.NewMockWorkflowContext(s.controller)
 	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
-	s.expectChasmMemoryWakeupLoad(mockCache, wfCtx).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
 
 	gomock.InOrder(
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), wakeup, s.now).Return(chasm.MemoryWakeupResult{}, nil),
+		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now).Return(chasm.MemoryWakeupResult{}, nil),
 		chasmTree.EXPECT().ArmMemoryWakeup().Return(nil),
 	)
 	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)

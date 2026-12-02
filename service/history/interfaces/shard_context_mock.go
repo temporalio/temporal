@@ -68,18 +68,18 @@ func (m *MockShardContext) EXPECT() *MockShardContextMockRecorder {
 	return m.recorder
 }
 
-// AddChasmMemoryWakeup mocks base method.
-func (m *MockShardContext) AddChasmMemoryWakeup(task *tasks.ChasmMemoryWakeupTask) error {
+// AddChasmMemoryTimer mocks base method.
+func (m *MockShardContext) AddChasmMemoryTimer(task *tasks.ChasmMemoryTimerTask) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddChasmMemoryWakeup", task)
+	ret := m.ctrl.Call(m, "AddChasmMemoryTimer", task)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// AddChasmMemoryWakeup indicates an expected call of AddChasmMemoryWakeup.
-func (mr *MockShardContextMockRecorder) AddChasmMemoryWakeup(task any) *gomock.Call {
+// AddChasmMemoryTimer indicates an expected call of AddChasmMemoryTimer.
+func (mr *MockShardContextMockRecorder) AddChasmMemoryTimer(task any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddChasmMemoryWakeup", reflect.TypeOf((*MockShardContext)(nil).AddChasmMemoryWakeup), task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddChasmMemoryTimer", reflect.TypeOf((*MockShardContext)(nil).AddChasmMemoryTimer), task)
 }
 
 // AddSpeculativeWorkflowTaskTimeoutTask mocks base method.
@@ -958,18 +958,18 @@ func (m *MockControllableContext) EXPECT() *MockControllableContextMockRecorder 
 	return m.recorder
 }
 
-// AddChasmMemoryWakeup mocks base method.
-func (m *MockControllableContext) AddChasmMemoryWakeup(task *tasks.ChasmMemoryWakeupTask) error {
+// AddChasmMemoryTimer mocks base method.
+func (m *MockControllableContext) AddChasmMemoryTimer(task *tasks.ChasmMemoryTimerTask) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddChasmMemoryWakeup", task)
+	ret := m.ctrl.Call(m, "AddChasmMemoryTimer", task)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// AddChasmMemoryWakeup indicates an expected call of AddChasmMemoryWakeup.
-func (mr *MockControllableContextMockRecorder) AddChasmMemoryWakeup(task any) *gomock.Call {
+// AddChasmMemoryTimer indicates an expected call of AddChasmMemoryTimer.
+func (mr *MockControllableContextMockRecorder) AddChasmMemoryTimer(task any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddChasmMemoryWakeup", reflect.TypeOf((*MockControllableContext)(nil).AddChasmMemoryWakeup), task)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddChasmMemoryTimer", reflect.TypeOf((*MockControllableContext)(nil).AddChasmMemoryTimer), task)
 }
 
 // AddSpeculativeWorkflowTaskTimeoutTask mocks base method.

@@ -37,11 +37,11 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 		return scheduler
 	}
 	workflowTaskTimeoutSubmitted := make(chan ctasks.Task, 1)
-	chasmWakeupSubmitted := make(chan ctasks.Task, 1)
+	chasmTimerSubmitted := make(chan ctasks.Task, 1)
 
 	queue := NewSpeculativeTaskQueue(
 		newScheduler(workflowTaskTimeoutSubmitted),
-		newScheduler(chasmWakeupSubmitted),
+		newScheduler(chasmTimerSubmitted),
 		NewNoopPriorityAssigner(),
 		nil,
 		namespaceRegistry,
@@ -60,7 +60,7 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 		VisibilityTimestamp: timeSource.Now(),
 		InMemory:            true,
 	}
-	wakeup := &tasks.ChasmMemoryWakeupTask{
+	wakeup := &tasks.ChasmMemoryTimerTask{
 		WorkflowKey:         tests.WorkflowKey,
 		VisibilityTimestamp: timeSource.Now(),
 	}
@@ -76,8 +76,8 @@ func TestSpeculativeTaskQueue_RoutesTasksToTheirSchedulers(t *testing.T) {
 	}
 
 	select {
-	case task := <-chasmWakeupSubmitted:
-		executable, ok := task.(*chasmMemoryWakeupExecutable)
+	case task := <-chasmTimerSubmitted:
+		executable, ok := task.(*chasmMemoryTimerExecutable)
 		require.True(t, ok)
 		require.Same(t, wakeup, executable.GetTask())
 

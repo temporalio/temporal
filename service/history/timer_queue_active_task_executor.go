@@ -129,8 +129,8 @@ func (t *timerQueueActiveTaskExecutor) Execute(
 		err = t.executeChasmSideEffectTimerTask(ctx, task)
 	case *tasks.TimeSkippingFastForwardTimerTask:
 		err = t.executeTimeSkippingTimerTask(ctx, task)
-	case *tasks.ChasmMemoryWakeupTask:
-		err = t.executeChasmMemoryWakeup(ctx, task)
+	case *tasks.ChasmMemoryTimerTask:
+		err = t.executeChasmMemoryTimerTask(ctx, task)
 	default:
 		err = queueserrors.NewUnprocessableTaskError("unknown task type")
 	}
@@ -1136,13 +1136,13 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSideEffectTimerTask(
 	)
 }
 
-// executeChasmMemoryWakeup runs the in-memory work of a cached CHASM execution. The queue never
+// executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. The queue never
 // retries it.
-func (t *timerQueueActiveTaskExecutor) executeChasmMemoryWakeup(
+func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	ctx context.Context,
-	task *tasks.ChasmMemoryWakeupTask,
+	task *tasks.ChasmMemoryTimerTask,
 ) (retErr error) {
-	// The memory queue runs tasks for every namespace, so the wake-up checks that this cluster is active.
+	// The memory queue runs tasks for every namespace, so the timer checks that this cluster is active.
 	nsEntry, err := t.registry.GetNamespaceByID(namespace.ID(task.NamespaceID))
 	if err != nil {
 		return err
@@ -1160,8 +1160,9 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryWakeup(
 	}
 	defer func() { release(retErr) }()
 
+	ms.RemoveDueChasmMemoryTimers(task)
 	tree := ms.ChasmTree()
-	if _, err := tree.RunMemoryWakeup(ctx, task, ms.Now()); err != nil {
+	if _, err := tree.RunMemoryWakeup(ctx, ms.Now()); err != nil {
 		return err
 	}
 	return tree.ArmMemoryWakeup()
@@ -1172,7 +1173,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryWakeup(
 // already released.
 func (t *timerQueueActiveTaskExecutor) loadCachedChasmExecution(
 	ctx context.Context,
-	task *tasks.ChasmMemoryWakeupTask,
+	task *tasks.ChasmMemoryTimerTask,
 ) (historyi.WorkflowContext, historyi.MutableState, historyi.ReleaseWorkflowContextFunc, error) {
 	wfCtx, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
 	if err != nil {

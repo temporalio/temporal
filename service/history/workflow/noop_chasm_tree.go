@@ -117,11 +117,7 @@ func (*noopChasmTree) ArmMemoryWakeup() error {
 	return nil
 }
 
-func (*noopChasmTree) RunMemoryWakeup(
-	context.Context,
-	*tasks.ChasmMemoryWakeupTask,
-	time.Time,
-) (chasm.MemoryWakeupResult, error) {
+func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryWakeupResult, error) {
 	return chasm.MemoryWakeupResult{}, nil
 }
 

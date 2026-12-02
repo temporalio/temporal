@@ -73,7 +73,7 @@ enum TaskType {
   TASK_TYPE_TRANSFER_RELEASE_LIMITER = 37;
 
   // An in-memory timer task that wakes up a cached CHASM execution.
-  TASK_TYPE_CHASM_MEMORY_WAKEUP = 38;
+  TASK_TYPE_CHASM_MEMORY_TIMER = 38;
 }
 
 // TaskPriority is only used for replication task as of May 2024

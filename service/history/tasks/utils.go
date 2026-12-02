@@ -156,7 +156,7 @@ func GetTimerTaskEventID(
 		return getChasmTaskEventID()
 	case *ChasmTask:
 		return getChasmTaskEventID()
-	case *ChasmMemoryWakeupTask:
+	case *ChasmMemoryTimerTask:
 		return getChasmTaskEventID()
 	case *FakeTask:
 		// no-op

@@ -14,10 +14,10 @@ import (
 
 type (
 	// SpeculativeTaskQueue runs in-memory timer tasks: speculative workflow task timeouts and CHASM
-	// wake-ups. Each kind has its own scheduler so CHASM wake-ups don't delay workflow task timeouts.
+	// memory timers. Each kind has its own scheduler so CHASM timers don't delay workflow task timeouts.
 	SpeculativeTaskQueue struct {
 		workflowTaskTimeoutQueue *memoryScheduledQueue
-		chasmWakeupQueue         *memoryScheduledQueue
+		chasmTimerQueue          *memoryScheduledQueue
 		executor                 Executor // *timerQueueActiveTaskExecutor
 		priorityAssigner         PriorityAssigner
 
@@ -33,7 +33,7 @@ type (
 
 func NewSpeculativeTaskQueue(
 	workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task],
-	chasmWakeupScheduler ctasks.Scheduler[ctasks.Task],
+	chasmTimerScheduler ctasks.Scheduler[ctasks.Task],
 	priorityAssigner PriorityAssigner,
 	executor Executor,
 	namespaceRegistry namespace.Registry,
@@ -51,8 +51,8 @@ func NewSpeculativeTaskQueue(
 			logger,
 			metricsHandler,
 		),
-		chasmWakeupQueue: newMemoryScheduledQueue(
-			chasmWakeupScheduler,
+		chasmTimerQueue: newMemoryScheduledQueue(
+			chasmTimerScheduler,
 			timeSource,
 			logger,
 			metricsHandler,
@@ -71,12 +71,12 @@ func NewSpeculativeTaskQueue(
 
 func (q SpeculativeTaskQueue) Start() {
 	q.workflowTaskTimeoutQueue.Start()
-	q.chasmWakeupQueue.Start()
+	q.chasmTimerQueue.Start()
 }
 
 func (q SpeculativeTaskQueue) Stop() {
 	q.workflowTaskTimeoutQueue.Stop()
-	q.chasmWakeupQueue.Stop()
+	q.chasmTimerQueue.Stop()
 }
 
 func (q SpeculativeTaskQueue) Category() tasks.Category {
@@ -88,8 +88,8 @@ func (q SpeculativeTaskQueue) NotifyNewTasks(ts []tasks.Task) {
 		switch t := task.(type) {
 		case *tasks.WorkflowTaskTimeoutTask:
 			q.workflowTaskTimeoutQueue.Add(newSpeculativeWorkflowTaskTimeoutExecutable(q.newExecutable(t), t))
-		case *tasks.ChasmMemoryWakeupTask:
-			q.chasmWakeupQueue.Add(newChasmMemoryWakeupExecutable(q.newExecutable(t), t))
+		case *tasks.ChasmMemoryTimerTask:
+			q.chasmTimerQueue.Add(newChasmMemoryTimerExecutable(q.newExecutable(t), t))
 		default:
 		}
 	}

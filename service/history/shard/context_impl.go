@@ -526,8 +526,8 @@ func (s *ContextImpl) AddSpeculativeWorkflowTaskTimeoutTask(
 	return nil
 }
 
-func (s *ContextImpl) AddChasmMemoryWakeup(
-	task *tasks.ChasmMemoryWakeupTask,
+func (s *ContextImpl) AddChasmMemoryTimer(
+	task *tasks.ChasmMemoryTimerTask,
 ) error {
 	// Use a cancelled context to avoid blocking if engineFuture is not ready.
 	cancelledCtx, cancel := context.WithCancel(context.Background())

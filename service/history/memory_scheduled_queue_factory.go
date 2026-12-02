@@ -37,7 +37,7 @@ type (
 
 	memoryScheduledQueueFactory struct {
 		workflowTaskTimeoutScheduler ctasks.Scheduler[ctasks.Task]
-		chasmWakeupScheduler         ctasks.Scheduler[ctasks.Task]
+		chasmTimerScheduler          ctasks.Scheduler[ctasks.Task]
 		priorityAssigner             queues.PriorityAssigner
 
 		namespaceRegistry namespace.Registry
@@ -67,17 +67,17 @@ func NewMemoryScheduledQueueFactory(
 		},
 		logger,
 	)
-	chasmWakeupScheduler := ctasks.NewFIFOScheduler[ctasks.Task](
+	chasmTimerScheduler := ctasks.NewFIFOScheduler[ctasks.Task](
 		&ctasks.FIFOSchedulerOptions{
 			QueueSize:   0,
-			WorkerCount: params.Config.MemoryTimerProcessorChasmWakeupSchedulerWorkerCount,
+			WorkerCount: params.Config.MemoryTimerProcessorChasmTimerSchedulerWorkerCount,
 		},
 		logger,
 	)
 
 	return &memoryScheduledQueueFactory{
 		workflowTaskTimeoutScheduler: workflowTaskTimeoutScheduler,
-		chasmWakeupScheduler:         chasmWakeupScheduler,
+		chasmTimerScheduler:          chasmTimerScheduler,
 		priorityAssigner: queues.NewPriorityAssigner(
 			params.NamespaceRegistry,
 			params.ClusterMetadata.GetCurrentClusterName(),
@@ -96,12 +96,12 @@ func NewMemoryScheduledQueueFactory(
 
 func (f *memoryScheduledQueueFactory) Start() {
 	f.workflowTaskTimeoutScheduler.Start()
-	f.chasmWakeupScheduler.Start()
+	f.chasmTimerScheduler.Start()
 }
 
 func (f *memoryScheduledQueueFactory) Stop() {
 	f.workflowTaskTimeoutScheduler.Stop()
-	f.chasmWakeupScheduler.Stop()
+	f.chasmTimerScheduler.Stop()
 }
 
 func (f *memoryScheduledQueueFactory) CreateQueue(
@@ -109,7 +109,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 ) queues.Queue {
 
 	// Reuse TimerQueueActiveTaskExecutor only for speculative workflow task timeouts and CHASM
-	// wake-ups. Unused dependencies are nil.
+	// memory timers. Unused dependencies are nil.
 	speculativeTaskExecutor := newTimerQueueActiveTaskExecutor(
 		shardCtx,
 		f.workflowCache,
@@ -126,7 +126,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 
 	return queues.NewSpeculativeTaskQueue(
 		f.workflowTaskTimeoutScheduler,
-		f.chasmWakeupScheduler,
+		f.chasmTimerScheduler,
 		f.priorityAssigner,
 		speculativeTaskExecutor,
 		f.namespaceRegistry,
