@@ -22,10 +22,14 @@ const (
 		`tasks(range_hash, task_queue_id, task_id, data, data_encoding) ` +
 		`VALUES(:range_hash, :task_queue_id, :task_id, :data, :data_encoding)`
 
+	// Rows are matched by ctid so that the delete is a TID lookup on at most $4
+	// rows under any plan. Task rows are only inserted and deleted, never updated,
+	// so a row's ctid cannot change between the subquery and the delete.
 	rangeDeleteTaskQry = `DELETE FROM tasks ` +
-		`WHERE range_hash = $1 AND task_queue_id = $2 AND task_id IN (SELECT task_id FROM
-		 tasks WHERE range_hash = $1 AND task_queue_id = $2 AND task_id < $3 ` +
-		`ORDER BY task_queue_id,task_id LIMIT $4 )`
+		`WHERE ctid = ANY(ARRAY(SELECT ctid FROM ` +
+		`tasks WHERE range_hash = $1 AND task_queue_id = $2 AND task_id < $3 ` +
+		`ORDER BY task_queue_id,task_id LIMIT $4 )) ` +
+		`AND range_hash = $1 AND task_queue_id = $2`
 )
 
 // InsertIntoTasks inserts one or more rows into tasks table
