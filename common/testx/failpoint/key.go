@@ -19,9 +19,9 @@ type keyInfo struct {
 // KeyOption changes how a key is declared.
 type KeyOption func(*keyInfo)
 
-// NoChaos declares a key that rules must not fire by pattern. Use it for a key whose firing
-// is not legal behavior of the production code, such as a test's synchronization point. A rule that
-// names the key exactly, and a failpoint that a test registers, still fire it.
+// NoChaos declares a key that rules never fire. Use it for a key whose firing is not legal
+// behavior of the production code, such as a test's synchronization point. A pattern skips the key
+// and a rule that names it is an error; a failpoint that a test registers still fires it.
 func NoChaos(info *keyInfo) {
 	info.noChaos = true
 }

@@ -158,8 +158,8 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 		s.False(noChaosSwitch.Trip(registry), "a pattern does not match a NoChaos key")
 		s.False(failpoint.Switch{}.Trip(registry), "a pattern does not match a zero key")
 
-		registry = s.newRulesRegistry(1, failpoint.Rule{Key: "test.only", ActivationProbability: 1, Probability: 1})
-		s.True(noChaosSwitch.Trip(registry), "an exact key does")
+		registry = failpoint.NewRegistry()
+		s.ErrorContains(registry.SetRules(1, []failpoint.Rule{{Key: "test.only", ActivationProbability: 1, Probability: 1}}), "NoChaos")
 	})
 }
 

@@ -17,7 +17,7 @@ import (
 type Rule struct {
 	// Key is a declared key name or a pattern. In a pattern, "*" matches any text, including none,
 	// anywhere in the name; there is no other syntax. Rules fire switches only. A pattern never
-	// matches a key declared NoChaos, but an exact name does.
+	// matches a key declared NoChaos, and a rule that names one is an error.
 	Key string
 	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
 	Scope Matcher
@@ -107,7 +107,10 @@ func validateRules(rules []Rule) error {
 func requireDeclared(name string) error {
 	keysMu.Lock()
 	defer keysMu.Unlock()
-	if _, ok := declaredKeys[name]; ok {
+	if info, ok := declaredKeys[name]; ok {
+		if info.noChaos {
+			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
+		}
 		return nil
 	}
 	return fmt.Errorf("failpoint rule key %q is not declared; declared keys: %s",
