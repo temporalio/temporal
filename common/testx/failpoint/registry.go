@@ -1,7 +1,6 @@
 package failpoint
 
 import (
-	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -142,31 +141,18 @@ func (r *Registry) Delete(key Switch, matcher Matcher) {
 // A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
 // Any other rule starts with fresh counters and fresh activation decisions.
 func (r *Registry) SetRules(set RuleSet) error {
-	seed, rules := set.Seed, set.Rules
-	if err := validateRules(rules); err != nil {
+	if err := set.validate(); err != nil {
 		return err
 	}
 	r.rulesMu.Lock()
 	defer r.rulesMu.Unlock()
 	prev := r.rules.Load()
-	if len(rules) == 0 {
+	switch {
+	case len(set.Rules) == 0:
 		r.rules.Store(nil)
-		return nil
+	case !prev.sameAs(set):
+		r.rules.Store(newRuleList(set, prev))
 	}
-	if prev != nil && prev.seed == seed && slices.EqualFunc(prev.rules, rules, func(a *ruleState, b Rule) bool { return a.Rule == b }) {
-		return nil
-	}
-	next := &ruleList{seed: seed, rules: make([]*ruleState, len(rules))}
-	for i, rule := range rules {
-		if prev != nil && prev.seed == seed {
-			if j := slices.IndexFunc(prev.rules, func(s *ruleState) bool { return s.Rule == rule }); j >= 0 {
-				next.rules[i] = prev.rules[j]
-				continue
-			}
-		}
-		next.rules[i] = &ruleState{Rule: rule}
-	}
-	r.rules.Store(next)
 	return nil
 }
 
@@ -177,7 +163,7 @@ func (r *Registry) fireRule(name string, scope Scope) bool {
 	if list == nil || name == "" {
 		return false
 	}
-	for _, c := range list.candidates(name) {
+	for _, c := range list.candidates(keyName(name)) {
 		if c.rule.Scope.matches(scope) {
 			return c.fire(list.seed, scope)
 		}

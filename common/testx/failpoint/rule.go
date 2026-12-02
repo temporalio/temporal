@@ -10,6 +10,10 @@ import (
 	"sync/atomic"
 )
 
+// keyName is the name of a declared key. It is distinct from a KeyPattern, which can select many
+// keys, so that the caches of the rules never take a pattern for a name.
+type keyName string
+
 // KeyPattern selects keys by name. "*" matches any text, including none, anywhere in the name;
 // there is no other syntax. A pattern without "*" names one key exactly. Key names cannot contain
 // "*", so every key name is also the pattern that selects only that key.
@@ -21,24 +25,25 @@ func (p KeyPattern) exact() bool {
 }
 
 // matches reports whether name matches the pattern, where "*" matches any text, including none.
-func (p KeyPattern) matches(name string) bool {
+func (p KeyPattern) matches(name keyName) bool {
 	parts := strings.Split(string(p), "*")
+	text := string(name)
 	if len(parts) == 1 {
-		return string(p) == name
+		return string(p) == text
 	}
-	if !strings.HasPrefix(name, parts[0]) {
+	if !strings.HasPrefix(text, parts[0]) {
 		return false
 	}
-	name = name[len(parts[0]):]
+	text = text[len(parts[0]):]
 	last := parts[len(parts)-1]
 	for _, part := range parts[1 : len(parts)-1] {
-		i := strings.Index(name, part)
+		i := strings.Index(text, part)
 		if i < 0 {
 			return false
 		}
-		name = name[i+len(part):]
+		text = text[i+len(part):]
 	}
-	return strings.HasSuffix(name, last)
+	return strings.HasSuffix(text, last)
 }
 
 // RuleSet is the rules of a registry and the seed of their draws. A seed only means something
@@ -68,7 +73,7 @@ type Rule struct {
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
 // a pattern before a narrower one, and it does not find every case.
 func (r Rule) shadows(later Rule) bool {
-	return r.Key.matches(string(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
+	return r.Key.matches(keyName(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
 }
 
 // ruleList is one version of the rules. Only its caches and counters change.
@@ -77,15 +82,46 @@ type ruleList struct {
 	rules []*ruleState
 	// byName caches the matching rules per key name. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
-	byName syncMap[string, []candidate]
+	byName syncMap[keyName, []candidate]
 }
 
-func (l *ruleList) candidates(name string) []candidate {
+// newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
+// seed changed, since the state holds draws of the seed.
+func newRuleList(set RuleSet, prev *ruleList) *ruleList {
+	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules))}
+	for i, rule := range set.Rules {
+		if kept := prev.find(set.Seed, rule); kept != nil {
+			next.rules[i] = kept
+			continue
+		}
+		next.rules[i] = &ruleState{Rule: rule}
+	}
+	return next
+}
+
+// sameAs reports whether the list is the one that newRuleList makes of set.
+func (l *ruleList) sameAs(set RuleSet) bool {
+	return l != nil && l.seed == set.Seed &&
+		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Rule == rule })
+}
+
+// find returns the state of the rule in the list, if the list has one and draws with seed.
+func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
+	if l == nil || l.seed != seed {
+		return nil
+	}
+	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.Rule == rule }); i >= 0 {
+		return l.rules[i]
+	}
+	return nil
+}
+
+func (l *ruleList) candidates(name keyName) []candidate {
 	if cs, ok := l.byName.load(name); ok {
 		return cs
 	}
 	keysMu.Lock()
-	noChaos := declaredKeys[name].noChaos
+	noChaos := declaredKeys[string(name)].noChaos
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
@@ -103,14 +139,14 @@ func (l *ruleList) candidates(name string) []candidate {
 type ruleState struct {
 	Rule
 	// keys holds the keyState per key name the rule applies to.
-	keys syncMap[string, *keyState]
+	keys syncMap[keyName, *keyState]
 }
 
-func (r *ruleState) keyState(seed uint64, name string) *keyState {
+func (r *ruleState) keyState(seed uint64, name keyName) *keyState {
 	if st, ok := r.keys.load(name); ok {
 		return st
 	}
-	mix := nameMix(name)
+	mix := nameMix(string(name))
 	st, _ := r.keys.loadOrStore(name, &keyState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
 	return st
 }
@@ -170,7 +206,9 @@ func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 	return c
 }
 
-func validateRules(rules []Rule) error {
+// validate returns an error if the rules are not valid for SetRules.
+func (s RuleSet) validate() error {
+	rules := s.Rules
 	type id struct {
 		key   KeyPattern
 		scope Matcher
