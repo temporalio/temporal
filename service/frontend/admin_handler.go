@@ -1266,7 +1266,7 @@ func (adh *AdminHandler) GetNamespaceReplicationMessages(ctx context.Context, re
 		if err != nil {
 			adh.logger.Warn("Failed to read namespace replication queue ack level",
 				tag.TargetCluster(request.GetClusterName()), tag.Error(err))
-			return nil, serviceerror.NewUnavailable("failed to read namespace replication queue ack level")
+			return nil, err
 		}
 		if ackLevel, ok := clusterAckLevels[request.GetClusterName()]; ok {
 			lastMessageID = ackLevel

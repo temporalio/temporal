@@ -269,9 +269,13 @@ func TestGetNamespaceReplicationMessagesResume(t *testing.T) {
 			readAfterID: persistence.EmptyQueueMessageID,
 		},
 		{
-			name:         "checkpoint lookup fails",
-			requestedID:  persistence.EmptyQueueMessageID,
-			ackLevelsErr: errors.New("queue metadata unavailable"),
+			name:        "checkpoint lookup fails",
+			requestedID: persistence.EmptyQueueMessageID,
+			ackLevelsErr: &serviceerror.ResourceExhausted{
+				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED,
+				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM,
+				Message: "queue metadata unavailable",
+			},
 		},
 		{
 			name:        "steady state uses request cursor",
@@ -302,8 +306,7 @@ func TestGetNamespaceReplicationMessagesResume(t *testing.T) {
 				LastProcessedMessageId: tc.requestedID,
 			})
 			if tc.ackLevelsErr != nil {
-				var unavailable *serviceerror.Unavailable
-				require.ErrorAs(t, err, &unavailable)
+				require.ErrorIs(t, err, tc.ackLevelsErr)
 				require.Nil(t, response)
 				return
 			}
