@@ -165,6 +165,8 @@ func ReduceExprs(
 }
 
 // booleanComparisonMatches returns which Boolean values satisfy the comparison.
+// It returns separate flags because a condition can match neither value, only false,
+// only true, or both values (for example, > true matches neither and >= false matches both).
 func booleanComparisonMatches(
 	operator string,
 	col *SAColumn,

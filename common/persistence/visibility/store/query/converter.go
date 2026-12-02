@@ -527,11 +527,8 @@ func (c *QueryConverter[ExprT]) convertTimeSkippingFlagComparison(
 	}
 	values := make([]any, 0, len(states))
 	for _, state := range states {
-		include := matchesFalse
-		if state[flagIndex] == 'T' {
-			include = matchesTrue
-		}
-		if include {
+		flag := state[flagIndex]
+		if (flag == 'F' && matchesFalse) || (flag == 'T' && matchesTrue) {
 			values = append(values, state)
 		}
 	}
