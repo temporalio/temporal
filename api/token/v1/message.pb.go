@@ -668,6 +668,158 @@ func (x *NexusOperationCompletion) GetComponentRef() []byte {
 	return nil
 }
 
+// SignedToken wraps a token minted by the server with a signature, so the server can tell
+// whether a token it receives back was edited. On the wire a signed token is the byte 0x00
+// followed by a serialized SignedToken; see go.temporal.io/server/common/tokensign.
+type SignedToken struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Serialized SignedToken.Body. The signature covers these exact bytes, never a
+	// re-serialization, because protobuf encoding is not canonical.
+	Body          []byte `protobuf:"bytes,1,opt,name=body,proto3" json:"body,omitempty"`
+	Signature     []byte `protobuf:"bytes,2,opt,name=signature,proto3" json:"signature,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignedToken) Reset() {
+	*x = SignedToken{}
+	mi := &file_temporal_server_api_token_v1_message_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignedToken) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignedToken) ProtoMessage() {}
+
+func (x *SignedToken) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_token_v1_message_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignedToken.ProtoReflect.Descriptor instead.
+func (*SignedToken) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_token_v1_message_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *SignedToken) GetBody() []byte {
+	if x != nil {
+		return x.Body
+	}
+	return nil
+}
+
+func (x *SignedToken) GetSignature() []byte {
+	if x != nil {
+		return x.Signature
+	}
+	return nil
+}
+
+type SignedToken_Body struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Format of this message. A verifier rejects any value it does not know.
+	// Bump it with every change to SignedToken or SignedToken.Body, including a new field,
+	// so a verifier can tell a field that did not exist yet from one left unset, and never
+	// silently ignores a field it was meant to enforce. See tokensign's formatVersion.
+	Version int32 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	// ID of the key that signed the token, never the key itself.
+	KeyId string `protobuf:"bytes,2,opt,name=key_id,json=keyId,proto3" json:"key_id,omitempty"`
+	// Earliest time the token is valid. Unset means valid now.
+	StartTime *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=start_time,json=startTime,proto3" json:"start_time,omitempty"`
+	// Time the token expires. Unset means it never expires.
+	// (-- api-linter: core::0214::resource-expiry=disabled
+	//     aip.dev/not-precedent: Only the server sets this, when it mints a token. --)
+	ExpireTime *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	// The token as it was before signing, unchanged.
+	Payload []byte `protobuf:"bytes,5,opt,name=payload,proto3" json:"payload,omitempty"`
+	// Namespace the token was minted for. Read unverified only to route the token.
+	NamespaceId   string `protobuf:"bytes,6,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SignedToken_Body) Reset() {
+	*x = SignedToken_Body{}
+	mi := &file_temporal_server_api_token_v1_message_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SignedToken_Body) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SignedToken_Body) ProtoMessage() {}
+
+func (x *SignedToken_Body) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_token_v1_message_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SignedToken_Body.ProtoReflect.Descriptor instead.
+func (*SignedToken_Body) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_token_v1_message_proto_rawDescGZIP(), []int{7, 0}
+}
+
+func (x *SignedToken_Body) GetVersion() int32 {
+	if x != nil {
+		return x.Version
+	}
+	return 0
+}
+
+func (x *SignedToken_Body) GetKeyId() string {
+	if x != nil {
+		return x.KeyId
+	}
+	return ""
+}
+
+func (x *SignedToken_Body) GetStartTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartTime
+	}
+	return nil
+}
+
+func (x *SignedToken_Body) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *SignedToken_Body) GetPayload() []byte {
+	if x != nil {
+		return x.Payload
+	}
+	return nil
+}
+
+func (x *SignedToken_Body) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
+}
+
 var File_temporal_server_api_token_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_api_token_v1_message_proto_rawDesc = "" +
@@ -738,7 +890,19 @@ const file_temporal_server_api_token_v1_message_proto_rawDesc = "" +
 	"\x03ref\x18\x04 \x01(\v23.temporal.server.api.persistence.v1.StateMachineRefR\x03ref\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x05 \x01(\tR\trequestId\x12#\n" +
-	"\rcomponent_ref\x18\x06 \x01(\fR\fcomponentRefB*Z(go.temporal.io/server/api/token/v1;tokenb\x06proto3"
+	"\rcomponent_ref\x18\x06 \x01(\fR\fcomponentRef\"\xae\x02\n" +
+	"\vSignedToken\x12\x12\n" +
+	"\x04body\x18\x01 \x01(\fR\x04body\x12\x1c\n" +
+	"\tsignature\x18\x02 \x01(\fR\tsignature\x1a\xec\x01\n" +
+	"\x04Body\x12\x18\n" +
+	"\aversion\x18\x01 \x01(\x05R\aversion\x12\x15\n" +
+	"\x06key_id\x18\x02 \x01(\tR\x05keyId\x129\n" +
+	"\n" +
+	"start_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\tstartTime\x12;\n" +
+	"\vexpire_time\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12\x18\n" +
+	"\apayload\x18\x05 \x01(\fR\apayload\x12!\n" +
+	"\fnamespace_id\x18\x06 \x01(\tR\vnamespaceIdB*Z(go.temporal.io/server/api/token/v1;tokenb\x06proto3"
 
 var (
 	file_temporal_server_api_token_v1_message_proto_rawDescOnce sync.Once
@@ -752,7 +916,7 @@ func file_temporal_server_api_token_v1_message_proto_rawDescGZIP() []byte {
 	return file_temporal_server_api_token_v1_message_proto_rawDescData
 }
 
-var file_temporal_server_api_token_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_temporal_server_api_token_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_temporal_server_api_token_v1_message_proto_goTypes = []any{
 	(*HistoryContinuation)(nil),      // 0: temporal.server.api.token.v1.HistoryContinuation
 	(*RawHistoryContinuation)(nil),   // 1: temporal.server.api.token.v1.RawHistoryContinuation
@@ -761,27 +925,31 @@ var file_temporal_server_api_token_v1_message_proto_goTypes = []any{
 	(*NexusTask)(nil),                // 4: temporal.server.api.token.v1.NexusTask
 	(*HistoryEventRef)(nil),          // 5: temporal.server.api.token.v1.HistoryEventRef
 	(*NexusOperationCompletion)(nil), // 6: temporal.server.api.token.v1.NexusOperationCompletion
-	(*v1.VersionHistoryItem)(nil),    // 7: temporal.server.api.history.v1.VersionHistoryItem
-	(*v11.VersionedTransition)(nil),  // 8: temporal.server.api.persistence.v1.VersionedTransition
-	(*v1.VersionHistories)(nil),      // 9: temporal.server.api.history.v1.VersionHistories
-	(*v12.VectorClock)(nil),          // 10: temporal.server.api.clock.v1.VectorClock
-	(*timestamppb.Timestamp)(nil),    // 11: google.protobuf.Timestamp
-	(v13.TaskQueueKind)(0),           // 12: temporal.api.enums.v1.TaskQueueKind
-	(*v11.StateMachineRef)(nil),      // 13: temporal.server.api.persistence.v1.StateMachineRef
+	(*SignedToken)(nil),              // 7: temporal.server.api.token.v1.SignedToken
+	(*SignedToken_Body)(nil),         // 8: temporal.server.api.token.v1.SignedToken.Body
+	(*v1.VersionHistoryItem)(nil),    // 9: temporal.server.api.history.v1.VersionHistoryItem
+	(*v11.VersionedTransition)(nil),  // 10: temporal.server.api.persistence.v1.VersionedTransition
+	(*v1.VersionHistories)(nil),      // 11: temporal.server.api.history.v1.VersionHistories
+	(*v12.VectorClock)(nil),          // 12: temporal.server.api.clock.v1.VectorClock
+	(*timestamppb.Timestamp)(nil),    // 13: google.protobuf.Timestamp
+	(v13.TaskQueueKind)(0),           // 14: temporal.api.enums.v1.TaskQueueKind
+	(*v11.StateMachineRef)(nil),      // 15: temporal.server.api.persistence.v1.StateMachineRef
 }
 var file_temporal_server_api_token_v1_message_proto_depIdxs = []int32{
-	7,  // 0: temporal.server.api.token.v1.HistoryContinuation.version_history_item:type_name -> temporal.server.api.history.v1.VersionHistoryItem
-	8,  // 1: temporal.server.api.token.v1.HistoryContinuation.versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
-	9,  // 2: temporal.server.api.token.v1.RawHistoryContinuation.version_histories:type_name -> temporal.server.api.history.v1.VersionHistories
-	10, // 3: temporal.server.api.token.v1.Task.clock:type_name -> temporal.server.api.clock.v1.VectorClock
-	11, // 4: temporal.server.api.token.v1.Task.started_time:type_name -> google.protobuf.Timestamp
-	12, // 5: temporal.server.api.token.v1.NexusTask.task_queue_kind:type_name -> temporal.api.enums.v1.TaskQueueKind
-	13, // 6: temporal.server.api.token.v1.NexusOperationCompletion.ref:type_name -> temporal.server.api.persistence.v1.StateMachineRef
-	7,  // [7:7] is the sub-list for method output_type
-	7,  // [7:7] is the sub-list for method input_type
-	7,  // [7:7] is the sub-list for extension type_name
-	7,  // [7:7] is the sub-list for extension extendee
-	0,  // [0:7] is the sub-list for field type_name
+	9,  // 0: temporal.server.api.token.v1.HistoryContinuation.version_history_item:type_name -> temporal.server.api.history.v1.VersionHistoryItem
+	10, // 1: temporal.server.api.token.v1.HistoryContinuation.versioned_transition:type_name -> temporal.server.api.persistence.v1.VersionedTransition
+	11, // 2: temporal.server.api.token.v1.RawHistoryContinuation.version_histories:type_name -> temporal.server.api.history.v1.VersionHistories
+	12, // 3: temporal.server.api.token.v1.Task.clock:type_name -> temporal.server.api.clock.v1.VectorClock
+	13, // 4: temporal.server.api.token.v1.Task.started_time:type_name -> google.protobuf.Timestamp
+	14, // 5: temporal.server.api.token.v1.NexusTask.task_queue_kind:type_name -> temporal.api.enums.v1.TaskQueueKind
+	15, // 6: temporal.server.api.token.v1.NexusOperationCompletion.ref:type_name -> temporal.server.api.persistence.v1.StateMachineRef
+	13, // 7: temporal.server.api.token.v1.SignedToken.Body.start_time:type_name -> google.protobuf.Timestamp
+	13, // 8: temporal.server.api.token.v1.SignedToken.Body.expire_time:type_name -> google.protobuf.Timestamp
+	9,  // [9:9] is the sub-list for method output_type
+	9,  // [9:9] is the sub-list for method input_type
+	9,  // [9:9] is the sub-list for extension type_name
+	9,  // [9:9] is the sub-list for extension extendee
+	0,  // [0:9] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_api_token_v1_message_proto_init() }
@@ -795,7 +963,7 @@ func file_temporal_server_api_token_v1_message_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_token_v1_message_proto_rawDesc), len(file_temporal_server_api_token_v1_message_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
