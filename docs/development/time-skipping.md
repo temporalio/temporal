@@ -2,6 +2,8 @@
 
 ## Visibility search attributes
 
+Writing these attributes requires a visibility schema that supports `TemporalTimeSkippingState` and `history.timeSkippingSearchAttributesEnabled` set to `true`. This setting defaults to `false`; enabling workflow time skipping alone does not populate these attributes.
+
 These predefined Boolean search attributes are available through both the Temporal CLI and tdbg:
 
 - `TemporalTimeSkippingEnabled`: whether time skipping is currently enabled for the workflow. If it was enabled and is later disabled, either manually or automatically, this value becomes `false`.
