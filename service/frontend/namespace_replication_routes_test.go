@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
@@ -50,8 +51,8 @@ func (l *syncEventLogger) phaseDetails(t *testing.T, phase string) map[string]an
 	var found []map[string]any
 	for _, record := range l.records {
 		attrs := map[string]string{}
-		record.WalkAttributes(func(kv otellog.KeyValue) bool {
-			attrs[kv.Key] = kv.Value.AsString()
+		record.WalkAttributes(func(kv attribute.KeyValue) bool {
+			attrs[string(kv.Key)] = kv.Value.AsString()
 			return true
 		})
 		if attrs["phase"] != phase {

@@ -5,7 +5,7 @@ import (
 	"maps"
 	"strings"
 
-	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/persistence"
@@ -32,7 +32,7 @@ func (e TaskQueueUserDataReplicationEvent) EventName() string {
 	return NamespaceLifecycleEventName
 }
 
-func (e TaskQueueUserDataReplicationEvent) Attributes() []log.KeyValue {
+func (e TaskQueueUserDataReplicationEvent) Attributes() []attribute.KeyValue {
 	details := make(map[string]any, len(e.Details)+9)
 	maps.Copy(details, e.Details)
 	details["task_queue"] = e.TaskQueue
