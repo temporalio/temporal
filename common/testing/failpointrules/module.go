@@ -60,6 +60,14 @@ func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logge
 	return a
 }
 
+// newApplierFromParams returns nil without a failpoint registry.
+func newApplierFromParams(p params) *applier {
+	if p.FailpointRegistry == nil {
+		return nil
+	}
+	return newApplier(p.FailpointRegistry, p.Client, p.Logger)
+}
+
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
 // without the rules it was asked to run.
 func (a *applier) start(context.Context) error {
@@ -128,14 +136,6 @@ func (a *applier) seedOf(spec failpoint.RuleSetSpec, needed bool) uint64 {
 		return 0
 	}
 	return *a.generated
-}
-
-// newApplierFromParams returns nil without a failpoint registry.
-func newApplierFromParams(p params) *applier {
-	if p.FailpointRegistry == nil {
-		return nil
-	}
-	return newApplier(p.FailpointRegistry, p.Client, p.Logger)
 }
 
 func invalidValueError(err error) error {
