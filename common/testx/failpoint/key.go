@@ -20,8 +20,8 @@ type keyInfo struct {
 type KeyOption func(*keyInfo)
 
 // NoChaos declares a key that chaos rules must not fire by pattern. Use it for a key whose firing
-// is not legal behavior of the code in production, such as a synchronization point of a test. A
-// rule that names the key exactly, and a failpoint that a test registers, still fire it.
+// is not legal behavior of the production code, such as a test's synchronization point. A rule that
+// names the key exactly, and a failpoint that a test registers, still fire it.
 func NoChaos(info *keyInfo) {
 	info.noChaos = true
 }
@@ -81,10 +81,10 @@ func (k Switch) String() string {
 	return k.name
 }
 
-// Trip reports whether the switch is on for the scope. Among the failpoints registered for the
-// key, the one with a matcher that matches the scope applies; one without a matcher applies when
-// no other matches. If a failpoint applies, it decides, even when it is off. Otherwise the first
-// rule that matches the key and the scope decides, see Registry.SetRules.
+// Trip reports whether the switch is on for the scope. Among the failpoints registered for the key,
+// the one whose matcher matches the scope applies; one without a matcher applies when no other
+// matches. A failpoint that applies decides, even when it is off. Otherwise the first rule that
+// matches the key and the scope decides; see Registry.SetRules.
 //
 // A nil Registry has no failpoints and no rules.
 func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {

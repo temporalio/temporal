@@ -23,8 +23,8 @@ type Registry struct {
 	mayFire atomic.Bool
 
 	rulesMu sync.Mutex
-	// rules is the list of chaos rules, nil while there are none. Executions read it without a
-	// lock; SetRules replaces it as a whole.
+	// rules holds the chaos rules, nil when there are none. Executions read it without a lock;
+	// SetRules replaces it whole.
 	rules atomic.Pointer[ruleList]
 }
 

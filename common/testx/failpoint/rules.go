@@ -11,20 +11,19 @@ import (
 	"sync/atomic"
 )
 
-// Rule fires the switches whose key it matches at random, in the executions that its scope
-// matches. A rule activates a key, for as long as the rule is set, with ActivationProbability, and each execution
-// of an activated key then fires with Probability. Both decisions are pure functions of the seed
-// of the rule list, the key name and the number of the execution, so the same seed activates and
-// fires the same keys and executions.
+// Rule makes matching switches fire at random. First a key is activated with ActivationProbability,
+// once per key and rule; then each execution of an activated key fires with Probability. Both draws
+// depend only on the seed, the key name and the execution number, so a seed replays the same
+// decisions.
 type Rule struct {
-	// Key is the name of one declared key, or a pattern for key names, in which "*" matches any
-	// text, including none, anywhere in the name. There is no other syntax. A pattern never
-	// matches a key declared NoChaos; an exact name does.
+	// Key is a declared key name or a pattern. In a pattern, "*" matches any text, including none,
+	// anywhere in the name; there is no other syntax. A pattern never matches a key declared NoChaos,
+	// but an exact name does.
 	Key string
-	// Scope selects the executions of the rule. The zero Matcher selects all of them.
+	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
 	Scope Matcher
-	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The
-	// decision is per key name and rule, and lasts until the rule or the seed changes.
+	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
+	// is per key name and rule, and holds until the rule or the seed changes.
 	ActivationProbability float64
 	// Probability is the probability, in [0, 1], that an execution of an activated key fires.
 	Probability float64
@@ -38,17 +37,17 @@ func (r Rule) matchesName(name string) bool {
 	return matchPattern(r.Key, name)
 }
 
-// SetRules replaces the chaos rules of the registry, which the registry consults for a key when no
-// failpoint is registered for the key and the scope. The first rule that matches the key and the
-// scope decides, even if it did not activate the key, so a rule with an ActivationProbability of 0
-// keeps a key out of the rules that follow it. A test's failpoint always wins over a rule.
+// SetRules replaces the registry's chaos rules. The registry consults them for a key only when no
+// failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
+// The first rule that matches the key and the scope decides, even if it did not activate the key. A
+// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
 //
-// It returns an error and changes nothing if a rule is invalid: it has an empty key, a
-// probability outside [0, 1], a key that is not a pattern and not declared, or the same key and
-// scope as another rule. A pattern that matches no key is valid. No rules clears the list.
+// SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
+// outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
+// another rule. A pattern that matches no key is valid. No rules clears the list.
 //
-// A rule that is equal to one of the previous list keeps its execution counters, unless the seed
-// changes; any other rule starts with fresh counters and fresh activation decisions.
+// A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
+// Any other rule starts with fresh counters and fresh activation decisions.
 func (r *Registry) SetRules(seed uint64, rules []Rule) error {
 	if err := validateRules(rules); err != nil {
 		return err
@@ -116,8 +115,8 @@ func requireDeclared(name string) error {
 		name, strings.Join(slices.Sorted(maps.Keys(declaredKeys)), ", "))
 }
 
-// syncMap is a sync.Map of one key and value type, which is lock-free on a hit and, unlike a map
-// guarded by a mutex, needs no lock for the executions of keys that it already holds.
+// syncMap is a typed sync.Map. A hit is lock-free, so executions of keys it already holds need no
+// lock, unlike with a map guarded by a mutex.
 type syncMap[K comparable, V any] struct {
 	m sync.Map
 }
@@ -149,53 +148,51 @@ func (r *Registry) fireRule(name string, scope Scope) bool {
 	return false
 }
 
-// ruleList is one version of the rules. It is immutable except for the caches and counters.
+// ruleList is one version of the rules. Only its caches and counters change.
 type ruleList struct {
 	seed  uint64
 	rules []*ruleState
-	// byName caches the candidates of each key name. The names are those of the keys
-	// that the code executes, which the call sites bound; they are not built from text that a
-	// caller chooses, such as the path of an HTTP request.
+	// byName caches the matching rules per key name. It is unbounded: key names come from code, never
+	// from request data such as an HTTP path.
 	byName syncMap[string, []candidate]
 }
 
-// ruleState is a rule with its state, which lasts until the rule or the seed changes. A list that
-// replaces the list of the rule keeps it if the rule is unchanged.
+// ruleState is a rule with its state. The state lasts until the rule or the seed changes: a new
+// list reuses the state of each unchanged rule.
 type ruleState struct {
 	Rule
-	// names holds the nameState of each key name that the rule applies to.
+	// names holds the nameState per key name the rule applies to.
 	names syncMap[string, *nameState]
 }
 
-// candidate is a rule that applies to a key name, with the state of the key under the rule.
+// candidate is a rule that applies to a key name, with the key's state under that rule.
 type candidate struct {
 	rule *ruleState
 	key  *nameState
 }
 
-// nameState is the state of a key name under a rule: its activation and the number of
-// its executions in each scope.
+// nameState is a key name's state under a rule: its activation and its execution count per scope.
 type nameState struct {
 	activated bool
 	nameMix   uint64
-	// counters holds the number of executions in each scope.
+	// counters holds the execution count per scope.
 	counters syncMap[scopeKey, *atomic.Uint64]
-	// scopes counts the entries of counters.
+	// scopes counts the entries in counters.
 	scopes atomic.Int64
-	// overflow counts the executions in the scopes that have no counter of their own.
+	// overflow counts the executions in scopes without a counter of their own.
 	overflow atomic.Uint64
 }
 
-// maxScopeValues is the number of pairs of a scope that select a counter; pairs past it are ignored.
-// maxScopes bounds the counters of a key under a rule; once it is reached, executions in further
-// scopes share one counter, so which of them fire depends on their order across those scopes.
+// maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.
+// maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
+// their executions fire depends on arrival order.
 const (
 	maxScopeValues = 4
 	maxScopes      = 1 << 14
 )
 
-// scopeKey identifies the counter of a scope. The scope is not hashed into a draw, so it does not
-// need to be the same across runs: it only has to tell the scopes apart within one.
+// scopeKey identifies a scope's counter. The scope is not hashed into a draw, so it needn't be the
+// same across runs; it only has to tell scopes apart within one run.
 type scopeKey [maxScopeValues]ScopeValue
 
 func (l *ruleList) candidates(name string) []candidate {

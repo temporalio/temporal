@@ -33,8 +33,8 @@ func InjectFailpointIn(
 	return failpointtest.Inject(t, cluster.host.failpointRegistry, key, scoped...)
 }
 
-// FailpointRegistry returns the failpoint registry of the cluster. On a shared cluster it holds the
-// failpoints of other tests too.
+// FailpointRegistry returns the cluster's failpoint registry. On a shared cluster it also holds
+// other tests' failpoints.
 func FailpointRegistry(cluster *TestCluster) *failpoint.Registry {
 	return cluster.host.failpointRegistry
 }

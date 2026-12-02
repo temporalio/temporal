@@ -15,28 +15,28 @@ type RulesSpec struct {
 	Rules []RuleSpec `json:"rules"`
 }
 
-// RuleSpec is Rule as data. Unlike Rule, an absent probability is 1, so a rule with only a key
+// RuleSpec is Rule as data. Unlike in Rule, an absent probability is 1, so a rule with only a key
 // fires it.
 type RuleSpec struct {
-	// Key is the name of a declared key, or a pattern in which "*" matches any text.
+	// Key is a declared key name or a pattern in which "*" matches any text.
 	Key string `json:"key"`
-	// Scope limits the rule to the executions that report these values of these dimensions:
-	// dimension name -> value. Empty: every execution. At most one entry for now, since a Matcher
-	// selects on one dimension. A value must not be empty.
+	// Scope limits the rule to executions that report these dimension values (dimension name ->
+	// value). Empty: every execution. For now it has at most one entry, since a Matcher selects on one
+	// dimension. A value must not be empty.
 	Scope                 map[string]string `json:"scope"`
 	ActivationProbability *float64          `json:"activationProbability"`
 	Probability           *float64          `json:"probability"`
 }
 
-// DecodeRules decodes raw, for example a value that was read from YAML, to a RulesSpec. Names are
-// case-insensitive. It returns an error for a field that is unknown or has the wrong type, such
-// as a fractional or negative seed. A nil raw is the zero RulesSpec, and a RulesSpec or a
-// *RulesSpec is returned as it is.
+// DecodeRules decodes raw, such as a value read from YAML, to a RulesSpec. Names are
+// case-insensitive. It returns an error for an unknown field or a field of the wrong type, such as
+// a fractional or negative seed. A nil raw gives the zero RulesSpec; a RulesSpec or a *RulesSpec is
+// returned as it is.
 //
-// It decodes with encoding/json/v2, whose names are case-sensitive unless told otherwise, so it
-// asks for case-insensitive names, and for an error on a name that no field has.
+// encoding/json/v2 matches names case-sensitively and ignores unknown names by default, so
+// DecodeRules asks for case-insensitive names and for an error on a name that no field has.
 func DecodeRules(raw any) (_ RulesSpec, err error) {
-	// Marshal of a value that is not data may panic, in a custom marshaler for example.
+	// Marshal may panic on a value that is not data, for example in a custom marshaler.
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("invalid failpoint rules: %v", r)
@@ -57,8 +57,8 @@ func DecodeRules(raw any) (_ RulesSpec, err error) {
 	if err != nil {
 		return RulesSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
-	// Unmarshal rejects data after the value, and duplicate names. A name that no field has is an
-	// error, and the names of the fields are case-insensitive.
+	// Unmarshal rejects trailing data and duplicate names. The options make an unknown name an error
+	// and field names case-insensitive.
 	var spec RulesSpec
 	if err := json.Unmarshal(data, &spec, json.RejectUnknownMembers(true), json.MatchCaseInsensitiveNames(true)); err != nil {
 		return RulesSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
@@ -66,9 +66,9 @@ func DecodeRules(raw any) (_ RulesSpec, err error) {
 	return spec, nil
 }
 
-// Resolve resolves the rules of the spec. dimensions maps the names that a Scope may use to the
-// dimensions that they stand for. It returns an error if a scope is not valid for them, or if the
-// list is not valid for Registry.SetRules, and says which rule it is.
+// Resolve turns the spec into rules. dimensions maps the names a Scope may use to their dimensions.
+// It returns an error if a scope is not valid for them or the list is not valid for
+// Registry.SetRules, and the error says which rule it is.
 func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
@@ -83,7 +83,7 @@ func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
 			Probability:           probabilityOrOne(rs.Probability),
 		}
 	}
-	// A registry that is thrown away validates the rules the way a real one will.
+	// A throwaway registry validates the rules as a real one will.
 	if err := NewRegistry().SetRules(0, rules); err != nil {
 		return nil, fmt.Errorf("invalid failpoint rules: %w", err)
 	}

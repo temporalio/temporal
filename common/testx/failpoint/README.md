@@ -17,9 +17,9 @@ var SkipCache = failpoint.NewSwitch("billing.skipCache",
 `NewSwitch` panics if the name is declared twice or the description is empty, so declare each key
 next to the code that checks it. The description is the key's documentation, so it needs no comment.
 
-A key can be fired at random by chaos rules (see below) unless it is declared `failpoint.NoChaos`.
-Declare a key `NoChaos` if firing it is not legal behavior of the code in production, such as a
-synchronization point of a test:
+Chaos rules (see below) can fire any key at random unless it is declared `failpoint.NoChaos`.
+Declare a key `NoChaos` if firing it is not legal behavior of the production code, such as a test's
+synchronization point:
 
 ```go
 var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.NoChaos)
@@ -96,9 +96,8 @@ failpoint off in the middle of a test. A failpoint is off until the test calls `
 
 ## Chaos
 
-Chaos fires switches at random, with a seed, so that a test or a cluster session can be repeated. It does not need a
-test to register a failpoint: a registry has a list of rules, set with `registry.SetRules(seed,
-rules)`.
+Chaos fires switches at random from a seed, so a test or a cluster session can be repeated. It needs
+no registered failpoint: a registry holds a list of rules, set with `registry.SetRules(seed, rules)`.
 
 ```go
 err := registry.SetRules(42, []failpoint.Rule{
@@ -106,29 +105,30 @@ err := registry.SetRules(42, []failpoint.Rule{
 })
 ```
 
-- `Key` is the name of a declared key, or a pattern in which `*` matches any text. A pattern
-  never matches a `NoChaos` key; an exact name does. A pattern that matches no key is valid.
-- `Scope` limits the rule to the executions that its `Matcher` matches.
-- `ActivationProbability` is the chance that a matching key is on, decided once per key and rule until the rule or the seed changes.
-  `Probability` is the chance that an execution of an activated key fires.
+- `Key` is a declared key name or a pattern in which `*` matches any text. A pattern never matches a
+  `NoChaos` key, but an exact name does. A pattern that matches no key is valid.
+- `Scope` limits the rule to the executions its `Matcher` matches.
+- `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
+  rule, until the rule or the seed changes.
+- `Probability` is the chance that an execution of an activated key fires.
 - The first rule that matches the key and the scope decides, even if it did not activate the key.
   A rule with an activation probability of 0 keeps a key out of the rules after it.
 
-The rules apply only to a key for which no failpoint is registered for the scope, so a test's
-failpoint always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
+Rules apply to a key only if no failpoint is registered for it and the scope, so a test's failpoint
+always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
 
-Every draw is a pure function of the seed, the key name and the number of the execution, so the same
-seed fires the same executions. Executions are numbered per scope, and the scope is not part of the
-draw: the scopes that select the same rule see the same sequence of fires. `failpoint.Pick` makes a seeded choice outside of
-the keys, such as the value of a setting, the same way.
+Every draw depends only on the seed, the key name and the execution number, so the same seed fires
+the same executions. Executions are numbered per scope and the scope is not part of the draw, so
+scopes that select the same rule see the same sequence of fires. `failpoint.Pick` makes a seeded
+choice outside the keys, such as a setting's value, the same way.
 
-`SetRules` replaces the list. A rule that is equal to one of the previous list keeps its counters,
-unless the seed changes. It rejects an invalid list and changes nothing.
+`SetRules` replaces the list. A rule equal to one in the previous list keeps its counters, unless
+the seed changes. An invalid list is rejected and nothing changes.
 
 ### Rules from data
 
-To load rules from a configuration file, decode them to a
-`failpoint.RulesSpec` with `failpoint.DecodeRules`, and resolve them with `Resolve`:
+To load rules from a configuration file, decode them to a `failpoint.RulesSpec` with
+`failpoint.DecodeRules`, then resolve them with `Resolve`:
 
 ```yaml
 seed: 42
@@ -147,9 +147,9 @@ rules, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant})
 err = registry.SetRules(*spec.Seed, rules)
 ```
 
-- A `failpoint.Rule` with an unset probability has a probability of 0. In the data form, `RuleSpec`,
-  an absent probability is 1, so a rule with only a key fires it.
+- A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, an
+  absent probability is 1, so a rule with only a key fires it.
 - `scope` is a dimension name and a value. The package has no dimensions of its own: the caller
-  supplies the ones that a scope may name, and `Resolve` returns an error for any other. A scope has
-  at most one entry.
-- `Resolve` validates the list like `SetRules` does. Without a `seed`, the caller picks one.
+  supplies the dimensions a scope may name, and `Resolve` returns an error for any other. A scope
+  has at most one entry.
+- `Resolve` validates the list as `SetRules` does. Without a `seed`, the caller picks one.
