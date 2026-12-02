@@ -46,28 +46,6 @@ func (t *outputT) Logf(format string, args ...any) {
 	t.logs = append(t.logs, fmt.Sprintf(format, args...))
 }
 
-func TestOutputPreservesServerConfiguration(t *testing.T) {
-	t.Setenv(log.TestLogFormatEnvVar, "json")
-	t.Setenv(log.TestLogLevelEnvVar, "info")
-	t.Setenv(log.TestLogFileEnvVar, "")
-	tb := &outputT{T: t}
-	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError,
-		testlogger.WithLogTags(tag.String("inherited", "value")),
-	)
-	logger.Debug("filtered")
-	_, file, line, _ := runtime.Caller(0)
-	logger.Info("visible", tag.Int("count", 7))
-
-	require.Len(t, tb.logs, 1)
-	var record map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tb.logs[0]), &record))
-	delete(record, "ts")
-	require.Equal(t, map[string]any{
-		"level": "info", "msg": "visible", "count": float64(7), "inherited": "value",
-		"logging-call-at": fmt.Sprintf("%s:%d", file, line+1),
-	}, record)
-}
-
 func TestFailureReportsCaller(t *testing.T) {
 	if level := os.Getenv("TESTLOGGER_FAILURE_PROBE"); level != "" {
 		logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
@@ -105,24 +83,6 @@ type customTag struct{}
 func (customTag) Key() string { return "custom" }
 func (customTag) Value() any  { return "value" }
 
-func TestCustomTagsSurviveAdapter(t *testing.T) {
-	t.Setenv(log.TestLogFormatEnvVar, "json")
-	t.Setenv(log.TestLogFileEnvVar, "")
-	tb := &outputT{T: t}
-	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError)
-	expected := logger.Expect(testlogger.Info, "message", customTag{})
-	capture := logger.StartCapture(customTag{})
-	logger.Info("message", customTag{})
-
-	require.Len(t, tb.logs, 1)
-	var record map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tb.logs[0]), &record))
-	require.Equal(t, "value", record["custom"])
-	require.True(t, expected.Matched())
-	require.Len(t, capture.Snapshot(), 1)
-	require.Equal(t, "value", capture.Snapshot()[0].Tags[0].Value())
-}
-
 func (s *compatibilitySuite) TestOptionsReceiveInitializedLogger() {
 	var expected *testlogger.Expectation
 	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError, func(logger *testlogger.TestLogger) {
@@ -134,18 +94,58 @@ func (s *compatibilitySuite) TestOptionsReceiveInitializedLogger() {
 	s.True(expected.Matched())
 }
 
-func TestExpectationOutputPreservesCaller(t *testing.T) {
-	t.Setenv(log.TestLogFormatEnvVar, "json")
-	t.Setenv(log.TestLogFileEnvVar, "")
-	tb := &outputT{T: t}
+func (s *compatibilitySuite) TestOutputPreservesServerConfiguration(parallelsuite.Sequential) {
+	s.T().Setenv(log.TestLogFormatEnvVar, "json")
+	s.T().Setenv(log.TestLogLevelEnvVar, "info")
+	s.T().Setenv(log.TestLogFileEnvVar, "")
+	tb := &outputT{T: s.T()}
+	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError,
+		testlogger.WithLogTags(tag.String("inherited", "value")),
+	)
+	logger.Debug("filtered")
+	_, file, line, _ := runtime.Caller(0)
+	logger.Info("visible", tag.Int("count", 7))
+
+	s.Len(tb.logs, 1)
+	var record map[string]any
+	s.NoError(json.Unmarshal([]byte(tb.logs[0]), &record))
+	delete(record, "ts")
+	s.Equal(map[string]any{
+		"level": "info", "msg": "visible", "count": float64(7), "inherited": "value",
+		"logging-call-at": fmt.Sprintf("%s:%d", file, line+1),
+	}, record)
+}
+
+func (s *compatibilitySuite) TestCustomTagsSurviveAdapter(parallelsuite.Sequential) {
+	s.T().Setenv(log.TestLogFormatEnvVar, "json")
+	s.T().Setenv(log.TestLogFileEnvVar, "")
+	tb := &outputT{T: s.T()}
+	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError)
+	expected := logger.Expect(testlogger.Info, "message", customTag{})
+	capture := logger.StartCapture(customTag{})
+	logger.Info("message", customTag{})
+
+	s.Len(tb.logs, 1)
+	var record map[string]any
+	s.NoError(json.Unmarshal([]byte(tb.logs[0]), &record))
+	s.Equal("value", record["custom"])
+	s.True(expected.Matched())
+	s.Len(capture.Snapshot(), 1)
+	s.Equal("value", capture.Snapshot()[0].Tags[0].Value())
+}
+
+func (s *compatibilitySuite) TestExpectationOutputPreservesCaller(parallelsuite.Sequential) {
+	s.T().Setenv(log.TestLogFormatEnvVar, "json")
+	s.T().Setenv(log.TestLogFileEnvVar, "")
+	tb := &outputT{T: s.T()}
 	logger := testlogger.NewTestLogger(tb, testlogger.FailOnAnyUnexpectedError, func(logger *testlogger.TestLogger) {
 		testxlogger.LogExpectations(logger.Engine)
 	})
 	_, file, line, _ := runtime.Caller(0)
 	logger.Expect(testlogger.Info, "expected")
-	require.Len(t, tb.logs, 1)
+	s.Len(tb.logs, 1)
 	var record map[string]any
-	require.NoError(t, json.Unmarshal([]byte(tb.logs[0]), &record))
-	require.Equal(t, fmt.Sprintf("%s:%d", file, line+1), record["logging-call-at"])
-	require.Contains(t, record["msg"], "TestLogger::Expecting")
+	s.NoError(json.Unmarshal([]byte(tb.logs[0]), &record))
+	s.Equal(fmt.Sprintf("%s:%d", file, line+1), record["logging-call-at"])
+	s.Contains(record["msg"], "TestLogger::Expecting")
 }
