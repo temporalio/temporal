@@ -7,12 +7,15 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apiactivitypb "go.temporal.io/api/activity/v1" //nolint:importas
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/historyservicemock/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	"go.temporal.io/server/chasm"
@@ -28,7 +31,89 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
+
+type workflowOperatorHistoryStub struct {
+	historyservice.UnimplementedHistoryServiceServer
+	mock *historyservicemock.MockHistoryServiceServer
+}
+
+func (s *workflowOperatorHistoryStub) PauseActivity(ctx context.Context, req *historyservice.PauseActivityRequest) (*historyservice.PauseActivityResponse, error) {
+	return s.mock.PauseActivity(ctx, req)
+}
+
+func (s *workflowOperatorHistoryStub) UnpauseActivity(ctx context.Context, req *historyservice.UnpauseActivityRequest) (*historyservice.UnpauseActivityResponse, error) {
+	return s.mock.UnpauseActivity(ctx, req)
+}
+
+func (s *workflowOperatorHistoryStub) ResetActivity(ctx context.Context, req *historyservice.ResetActivityRequest) (*historyservice.ResetActivityResponse, error) {
+	return s.mock.ResetActivity(ctx, req)
+}
+
+func (s *workflowOperatorHistoryStub) UpdateActivityOptions(ctx context.Context, req *historyservice.UpdateActivityOptionsRequest) (*historyservice.UpdateActivityOptionsResponse, error) {
+	return s.mock.UpdateActivityOptions(ctx, req)
+}
+
+func TestWorkflowOperatorRequestMetadata(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	history := historyservicemock.NewMockHistoryServiceServer(controller)
+	h := &handler{historyHandler: &workflowOperatorHistoryStub{mock: history}}
+	ctx := t.Context()
+
+	history.EXPECT().PauseActivity(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *historyservice.PauseActivityRequest) (*historyservice.PauseActivityResponse, error) {
+			frontend := req.GetFrontendRequest()
+			require.Equal(t, "identity", frontend.GetIdentity())
+			require.Equal(t, "reason", frontend.GetReason())
+			require.Equal(t, "pause-id", frontend.GetRequestId())
+			return &historyservice.PauseActivityResponse{}, nil
+		})
+	_, err := h.PauseActivityExecution(ctx, &activitypb.PauseActivityExecutionRequest{FrontendRequest: &workflowservice.PauseActivityExecutionRequest{
+		WorkflowId: "workflow", ActivityId: "activity", Identity: "identity", Reason: "reason", RequestId: "pause-id",
+	}})
+	require.NoError(t, err)
+
+	history.EXPECT().UnpauseActivity(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *historyservice.UnpauseActivityRequest) (*historyservice.UnpauseActivityResponse, error) {
+			require.Equal(t, "identity", req.GetFrontendRequest().GetIdentity())
+			require.Equal(t, "reason", req.GetReason())
+			require.Equal(t, "unpause-id", req.GetRequestId())
+			return &historyservice.UnpauseActivityResponse{}, nil
+		})
+	_, err = h.UnpauseActivityExecution(ctx, &activitypb.UnpauseActivityExecutionRequest{FrontendRequest: &workflowservice.UnpauseActivityExecutionRequest{
+		WorkflowId: "workflow", ActivityId: "activity", Identity: "identity", Reason: "reason", RequestId: "unpause-id",
+	}})
+	require.NoError(t, err)
+
+	history.EXPECT().ResetActivity(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *historyservice.ResetActivityRequest) (*historyservice.ResetActivityResponse, error) {
+			require.Equal(t, "identity", req.GetFrontendRequest().GetIdentity())
+			require.Equal(t, "reset-id", req.GetRequestId())
+			return &historyservice.ResetActivityResponse{}, nil
+		})
+	_, err = h.ResetActivityExecution(ctx, &activitypb.ResetActivityExecutionRequest{FrontendRequest: &workflowservice.ResetActivityExecutionRequest{
+		WorkflowId: "workflow", ActivityId: "activity", Identity: "identity", RequestId: "reset-id",
+	}})
+	require.NoError(t, err)
+
+	options := &apiactivitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 3}}
+	mask := &fieldmaskpb.FieldMask{Paths: []string{"priority"}}
+	history.EXPECT().UpdateActivityOptions(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *historyservice.UpdateActivityOptionsRequest) (*historyservice.UpdateActivityOptionsResponse, error) {
+			require.Equal(t, "identity", req.GetUpdateRequest().GetIdentity())
+			require.Equal(t, "update-id", req.GetRequestId())
+			require.True(t, proto.Equal(options, req.GetUpdateRequest().GetActivityOptions()))
+			require.True(t, proto.Equal(mask, req.GetUpdateRequest().GetUpdateMask()))
+			return &historyservice.UpdateActivityOptionsResponse{ActivityOptions: options}, nil
+		})
+	response, err := h.UpdateActivityExecutionOptions(ctx, &activitypb.UpdateActivityExecutionOptionsRequest{FrontendRequest: &workflowservice.UpdateActivityExecutionOptionsRequest{
+		WorkflowId: "workflow", ActivityId: "activity", Identity: "identity", RequestId: "update-id", ActivityOptions: options, UpdateMask: mask,
+	}})
+	require.NoError(t, err)
+	require.True(t, proto.Equal(options, response.GetFrontendResponse().GetActivityOptions()))
+}
 
 func TestGrantEagerActivityDispatch(t *testing.T) {
 	t.Parallel()

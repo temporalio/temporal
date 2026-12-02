@@ -526,6 +526,30 @@ func TestPauseUnpauseReplacesDispatch(t *testing.T) {
 	}
 }
 
+func TestUnpauseDispatchPreservesRetryDeadline(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{}
+	ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime }
+	completionTime := defaultTime.Add(-10 * time.Minute)
+	attempt := &activitypb.ActivityAttemptState{
+		Count: 2, Stamp: 7, CompleteTime: timestamppb.New(completionTime),
+		CurrentRetryInterval: durationpb.New(time.Hour),
+	}
+	a := &Activity{
+		ActivityState: &activitypb.ActivityState{
+			Status: activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED, ScheduleTime: timestamppb.New(completionTime),
+		},
+		LastAttempt: chasm.NewDataField(ctx, attempt),
+	}
+	err := TransitionUnpaused.Apply(a, ctx, unpauseEvent{req: &workflowservice.UnpauseActivityExecutionRequest{}})
+	require.NoError(t, err)
+	require.Len(t, ctx.Tasks, 1)
+	dispatch, ok := ctx.Tasks[0].Payload.(*activitypb.ActivityDispatchTask)
+	require.True(t, ok)
+	require.Equal(t, completionTime.Add(time.Hour), ctx.Tasks[0].Attributes.ScheduledTime)
+	require.Equal(t, attempt.GetStamp(), dispatch.GetStamp())
+}
+
 func TestTransitionStarted(t *testing.T) {
 	ctx := &chasm.MockMutableContext{}
 	ctx.HandleNow = func(chasm.Component) time.Time { return defaultTime }
@@ -972,6 +996,8 @@ func TestTransitionFailed(t *testing.T) {
 
 	controller := gomock.NewController(t)
 	baseHandler := metrics.NewMockHandler(controller)
+	ctx.HandleMetricsHandler = func() metrics.Handler { return baseHandler }
+	baseHandler.EXPECT().WithTags(metrics.OperationTag(metrics.HistoryRespondActivityTaskFailedScope)).Return(baseHandler)
 	enrichedHandler := metrics.NewMockHandler(controller)
 
 	timerStartToCloseLatency := metrics.NewMockTimerIface(controller)
@@ -1004,7 +1030,6 @@ func TestTransitionFailed(t *testing.T) {
 	err := TransitionFailed.Apply(activity, ctx, failedEvent{
 		req:             req,
 		retryState:      enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
-		baseHandler:     baseHandler,
 		enrichedHandler: enrichedHandler,
 	})
 

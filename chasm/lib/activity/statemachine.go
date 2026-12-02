@@ -59,7 +59,6 @@ type (
 	failedEvent struct {
 		req             *historyservice.RespondActivityTaskFailedRequest
 		retryState      enumspb.RetryState
-		baseHandler     metrics.Handler
 		enrichedHandler metrics.Handler
 	}
 
@@ -548,10 +547,10 @@ func (a *Activity) applyCompleted(ctx chasm.MutableContext, event completeEvent)
 // Not to be confused with applyFailedAttempt/recordFailedAttempt, which record the
 // failure of a single attempt that may still be retried.
 func (a *Activity) applyFailed(ctx chasm.MutableContext, event failedEvent) error {
+	req := event.req.GetFailedRequest()
 	return a.applyClose(ctx, CloseEvent{
-		Type: enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, Identity: event.req.GetFailedRequest().GetIdentity(),
+		Type: enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, Identity: req.GetIdentity(), Failure: req.GetFailure(),
 	}, func(ctx chasm.MutableContext) error {
-		req := event.req.GetFailedRequest()
 		a.Outcome.Get(ctx).RetryState = event.retryState
 
 		// A worker may respond failed without a Failure. Synthesize a generic terminal failure so
@@ -569,7 +568,7 @@ func (a *Activity) applyFailed(ctx chasm.MutableContext, event failedEvent) erro
 			return err
 		}
 
-		a.emitOnFailedMetrics(ctx, event.baseHandler, event.enrichedHandler, req.GetFailure())
+		a.emitOnFailedMetrics(ctx, event.enrichedHandler)
 
 		return nil
 	})

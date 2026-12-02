@@ -361,6 +361,36 @@ func (a *Activity) newActivityDispatchTask(ctx chasm.Context) *activitypb.Activi
 	}
 }
 
+// InvalidateScheduledDispatch rejects queued pickups while the parent workflow is paused.
+// Active worker attempts retain their token and timers.
+func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
+	if !TransitionStarted.Possible(a) {
+		return nil
+	}
+	attempt := a.LastAttempt.Get(ctx)
+	attempt.Stamp++
+	if err := a.reissueRunningAttemptTimers(ctx, attempt); err != nil {
+		return err
+	}
+	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
+		dispatchTime := a.firstDispatchTime()
+		if attempt.GetDispatchTime() != nil {
+			dispatchTime = attempt.GetDispatchTime().AsTime()
+		} else if retryTime := dispatchTimeForRetry(attempt); retryTime != nil {
+			dispatchTime = retryTime.AsTime()
+		}
+		ctx.AddTask(a, chasm.TaskAttributes{ScheduledTime: dispatchTime.Add(timeout)}, &activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()})
+	}
+	return nil
+}
+
+// ResumeScheduledDispatch recreates a dispatch that may have been discarded during parent pause.
+func (a *Activity) ResumeScheduledDispatch(ctx chasm.MutableContext) {
+	if TransitionStarted.Possible(a) {
+		a.reissueDispatchAndScheduleToStart(ctx, a.LastAttempt.Get(ctx))
+	}
+}
+
 func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 	switch {
 	case delay <= 0:

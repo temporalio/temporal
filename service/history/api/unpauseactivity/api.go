@@ -109,19 +109,26 @@ func processUnpauseActivityRequest(
 			return nil, nil, consts.ErrActivityNotFound
 		}
 
-		if !ai.Paused {
+		wf, _, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ai.GetPaused() && (wf == nil || request.GetRequestId() == "") {
 			// do nothing
 			continue
 		}
 
-		if err := workflow.UnpauseActivity(
+		err = workflow.UnpauseActivityWithMetadata(
 			mutableState, ai,
 			frontendRequest.GetResetAttempts(),
 			frontendRequest.GetResetHeartbeat(),
-			frontendRequest.GetJitter().AsDuration()); err != nil {
+			frontendRequest.GetJitter().AsDuration(), frontendRequest.GetIdentity(), request.GetReason(), request.GetRequestId())
+		if err != nil {
 			return nil, nil, err
 		}
-		activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
+		if wf == nil {
+			activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, ai))
+		}
 	}
 
 	return &historyservice.UnpauseActivityResponse{}, activityMetrics, nil

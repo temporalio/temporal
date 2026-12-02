@@ -277,6 +277,37 @@ func TestActivityDispatchTaskHook(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, hookCalls)
 	})
+
+	t.Run("workflow-owned standby discard", func(t *testing.T) {
+		controller := gomock.NewController(t)
+		engine := chasm.NewMockEngine(controller)
+		matchingClient := matchingservicemock.NewMockMatchingServiceClient(controller)
+		activityRef := chasm.NewComponentRef[*Activity](chasm.ExecutionKey{NamespaceID: "namespace-id"})
+		chasmCtx := &chasm.MockMutableContext{MockContext: chasm.MockContext{
+			HandleRef: func(chasm.Component) ([]byte, error) { return []byte("component-ref"), nil },
+		}}
+		activity := &Activity{
+			ActivityState: &activitypb.ActivityState{TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"}},
+			LastAttempt:   chasm.NewDataField(chasmCtx, &activitypb.ActivityAttemptState{Stamp: 7}),
+		}
+		activity.Store = chasm.NewMockParentPtr[ActivityStore](&workflowActivityDispatchTestStore{Activity: activity})
+		engine.EXPECT().ReadComponent(gomock.Any(), activityRef, gomock.Any()).DoAndReturn(
+			func(_ context.Context, _ chasm.ComponentRef, readFn func(chasm.Context, chasm.Component) error, _ ...chasm.TransitionOption) error {
+				return readFn(chasmCtx, activity)
+			},
+		)
+		expected := &matchingservice.AddActivityTaskRequest{
+			NamespaceId: "namespace-id", Execution: &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"},
+			ScheduledEventId: 42, TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"}, ComponentRef: []byte("component-ref"), Stamp: 7,
+		}
+		matchingClient.EXPECT().AddActivityTask(gomock.Any(), gomock.Cond(func(request *matchingservice.AddActivityTaskRequest) bool {
+			protorequire.ProtoEqual(t, expected, request)
+			return true
+		})).Return(nil, nil)
+		handler := newActivityDispatchTaskHandler(activityDispatchTaskHandlerOptions{MatchingClient: matchingClient})
+		err := handler.Discard(chasm.NewEngineContext(context.Background(), engine), activityRef, chasm.TaskAttributes{}, &activitypb.ActivityDispatchTask{})
+		require.NoError(t, err)
+	})
 }
 
 func TestActivityIsDispatchTaskValid(t *testing.T) {
