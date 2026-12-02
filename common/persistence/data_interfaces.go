@@ -575,6 +575,9 @@ type (
 		// conflicting, because persistence implementations may only be able to identify the
 		// first conflict in a set.
 		Conflicting *bool
+		// ConflictVersion is an optional output set to the conflicting row's version when known.
+		// A negative value indicates that no version was reported.
+		ConflictVersion *int64
 	}
 
 	ListTaskQueueUserDataEntriesRequest struct {
