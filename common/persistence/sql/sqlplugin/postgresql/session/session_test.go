@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/auth"
 	"go.temporal.io/server/common/config"
@@ -163,6 +164,29 @@ func TestBuildDSN_PasswordEscaping(t *testing.T) {
 	require.NoError(t, err)
 	password, _ := parsed.User.Password()
 	require.Equal(t, "p@ss:w/rd&special", password, "password should be properly escaped and parsed")
+}
+
+func TestBuildDSNPreservesPGXConnectAttributes(t *testing.T) {
+	t.Parallel()
+
+	const options = "-c statement_timeout=5000"
+	const applicationName = "Temporal + PostgreSQL"
+	cfg := &config.SQL{
+		User:         "testuser",
+		DatabaseName: "testdb",
+		ConnectAddr:  "localhost:5432",
+		ConnectAttributes: map[string]string{
+			"application_name": applicationName,
+			"options":          options,
+		},
+	}
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.NoError(t, err)
+
+	parsed, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.Equal(t, options, parsed.RuntimeParams["options"])
+	require.Equal(t, applicationName, parsed.RuntimeParams["application_name"])
 }
 
 func TestBuildDSNAttr_TLSKeyFileWithoutCertFile_ReturnsError(t *testing.T) {
