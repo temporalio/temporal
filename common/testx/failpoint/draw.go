@@ -6,19 +6,6 @@ import (
 	"math/rand/v2"
 )
 
-// Pick makes a seeded choice outside the failpoints, such as a test harness's configuration value.
-// The same seed repeats the choice. Pick activates name with probability activation, using the draw
-// a rule makes for a key name, and returns one of the alternatives. Without alternatives, or if
-// name is not activated, it returns the zero value and false. A zero seed is a seed like any other.
-func Pick[T any](seed uint64, name string, activation float64, alternatives ...T) (value T, activated bool) {
-	mix := nameMix(name)
-	// The comparison is positive, so a NaN activation activates nothing.
-	if len(alternatives) > 0 && draw(seed, mix, 0) < activation {
-		return alternatives[min(int(draw(seed, mix, 1)*float64(len(alternatives))), len(alternatives)-1)], true
-	}
-	return value, false
-}
-
 // nameMix returns the hash of a key name for the draws. Callers that draw repeatedly for one name
 // compute it once.
 func nameMix(name string) uint64 {

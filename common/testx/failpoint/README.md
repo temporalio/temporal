@@ -126,8 +126,7 @@ always wins, even one that is off. A rule never makes `failpointtest.Inject` fai
 
 Every draw depends only on the seed, the key name and the execution number, so the same seed fires
 the same executions. Executions are numbered per scope and the scope is not part of the draw, so
-scopes that select the same rule see the same sequence of fires. `failpoint.Pick` makes a seeded
-choice outside the keys, such as a setting's value, the same way.
+scopes that select the same rule see the same sequence of fires.
 
 `SetRules` replaces the list. A rule equal to one in the previous list keeps its counters, unless
 the seed changes. An invalid list is rejected and nothing changes.
