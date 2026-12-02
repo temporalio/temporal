@@ -3,7 +3,9 @@ package metrics
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -133,7 +135,12 @@ func initPrometheusListener(
 	}
 
 	handler := http.NewServeMux()
-	handler.HandleFunc(handlerPath, promhttp.HandlerFor(reg, promhttp.HandlerOpts{Registry: reg}).ServeHTTP)
+	// Serve valid metrics and log errors when an individual metric cannot be translated.
+	handler.HandleFunc(handlerPath, promhttp.HandlerFor(reg, promhttp.HandlerOpts{
+		Registry:      reg,
+		ErrorHandling: promhttp.ContinueOnError,
+		ErrorLog:      &prometheusErrorLog{logger: logger},
+	}).ServeHTTP)
 
 	if config.ListenAddress == "" {
 		logger.Fatal("Listen address must be specified.", tag.Address(config.ListenAddress))
@@ -161,6 +168,15 @@ func initPrometheusListener(
 
 func (r *openTelemetryProviderImpl) GetMeter() metric.Meter {
 	return r.meter
+}
+
+// prometheusErrorLog routes errors reported by the Prometheus HTTP handler to the logger of the metrics framework.
+type prometheusErrorLog struct {
+	logger log.Logger
+}
+
+func (l *prometheusErrorLog) Println(v ...any) {
+	l.logger.Error("Prometheus metrics handler error.", tag.Error(errors.New(strings.TrimSuffix(fmt.Sprintln(v...), "\n"))))
 }
 
 func (r *openTelemetryProviderImpl) Stop(logger log.Logger) {
