@@ -13,6 +13,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -37,6 +38,43 @@ import (
 	"go.temporal.io/server/service/history/workflow/update"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+// StickyClearReason is why a caller clears the workflow's sticky queue. It decides whether a binding to a multi-session
+// worker is released. A workflow not bound to a session worker is always cleared, and a binding to a single-session
+// worker is never cleared.
+type StickyClearReason int
+
+const (
+	// StickyClearForWorkflowTaskFailure means the workflow task on the sticky worker failed or timed out, including a
+	// speculative task. The bound worker is still the right one, so its binding is kept.
+	StickyClearForWorkflowTaskFailure StickyClearReason = iota
+	// StickyClearForCacheDisabled means the worker completed a task without sticky attributes. It has no cache, but it
+	// is still the bound worker, so its binding is kept.
+	StickyClearForCacheDisabled
+	// StickyClearForStateRebuild means this cluster's copy of the workflow was rebuilt from history or replicated from
+	// the active cluster. Stickiness is local to the cluster that recorded it, so it is dropped here, but the binding is
+	// part of the workflow's state and is kept.
+	StickyClearForStateRebuild
+	// StickyClearForStartedOffStickyQueue means a worker started the task from a queue other than the sticky queue, so
+	// the sticky worker did not take it. A workflow bound to a session worker never gets here: such a start is
+	// rejected, since a dead bound worker unbinds the workflow first.
+	StickyClearForStartedOffStickyQueue
+	// StickyClearForBoundWorkerLost means the workflow's bound multi-session worker no longer serves it: a worker
+	// without sessions started one of its tasks, or the bound worker is gone. The binding is released; the caller
+	// reschedules the pending work.
+	StickyClearForBoundWorkerLost
+	// StickyClearForVersioning means the workflow moves to another deployment version or build ID; the bound worker may
+	// be on the old one, so the binding is released.
+	// TODO (Shivam): Multi-session workers do not support worker versioning yet; revisit how a versioning change
+	// releases and reschedules a multi-session binding in public preview (MTC-934).
+	StickyClearForVersioning
+	// StickyClearForResetStickyTaskQueue means the ResetStickyTaskQueue API was called. The API refuses a workflow bound
+	// to a session worker, so this clear only touches ordinary stickiness.
+	StickyClearForResetStickyTaskQueue
+	// StickyClearForWorkflowClose means the workflow closed. A multi-session binding is released; a single-session binding
+	// is kept, so queries still reach its worker.
+	StickyClearForWorkflowClose
 )
 
 type (
@@ -82,7 +120,8 @@ type (
 		AddFirstWorkflowTaskScheduled(parentClock *clockspb.VectorClock, event *historypb.HistoryEvent, bypassTaskGeneration bool) (int64, error)
 		AddWorkflowTaskScheduledEvent(bypassTaskGeneration bool, workflowTaskType enumsspb.WorkflowTaskType) (*WorkflowTaskInfo, error)
 		AddWorkflowTaskScheduledEventAsHeartbeat(bypassTaskGeneration bool, originalScheduledTimestamp *timestamppb.Timestamp, workflowTaskType enumsspb.WorkflowTaskType) (*WorkflowTaskInfo, error)
-		AddWorkflowTaskStartedEvent(int64, string, *taskqueuepb.TaskQueue, string, *commonpb.WorkerVersionStamp, *taskqueuespb.BuildIdRedirectInfo, update.Registry, bool, *deploymentpb.WorkerDeploymentVersion, int64) (*historypb.HistoryEvent, *WorkflowTaskInfo, error)
+		// AddWorkflowTaskStartedEvent records sessionInfo, the workflow's binding once this task started, on the event.
+		AddWorkflowTaskStartedEvent(int64, string, *taskqueuepb.TaskQueue, string, *commonpb.WorkerVersionStamp, *taskqueuespb.BuildIdRedirectInfo, update.Registry, bool, *deploymentpb.WorkerDeploymentVersion, int64, string, *sessionpb.SessionInfo) (*historypb.HistoryEvent, *WorkflowTaskInfo, error)
 		AddWorkflowTaskTimedOutEvent(workflowTask *WorkflowTaskInfo) (*historypb.HistoryEvent, error)
 		AddExternalWorkflowExecutionCancelRequested(int64, namespace.Name, namespace.ID, string, string) (*historypb.HistoryEvent, error)
 		AddExternalWorkflowExecutionSignaled(int64, namespace.Name, namespace.ID, string, string, string) (*historypb.HistoryEvent, error)
@@ -238,9 +277,21 @@ type (
 		GetApproximatePersistedSize() int
 
 		CurrentTaskQueue() *taskqueuepb.TaskQueue
-		SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration)
-		ClearStickyTaskQueue()
+		BindExclusiveWorker(stableIdentity string) error
+		SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) error
+		// ClearStickyTaskQueue clears the workflow's sticky queue for reason and reports whether it did.
+		ClearStickyTaskQueue(reason StickyClearReason) bool
 		IsStickyTaskQueueSet() bool
+		SessionWorkerQueue() string
+		// HasPendingSessionActivities reports whether any pending activity follows the workflow's session.
+		HasPendingSessionActivities() bool
+		// HasExclusiveBinding reports whether the workflow is bound to a single-session worker.
+		HasExclusiveBinding() bool
+		// SessionInfo returns the workflow's binding in the shape recorded on history events, or nil if it is not bound.
+		SessionInfo() *sessionpb.SessionInfo
+		// ApplySessionInfo sets the workflow's binding from a replayed history event.
+		ApplySessionInfo(info *sessionpb.SessionInfo) error
+		UpdateNonExclusiveWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
 		TaskQueueScheduleToStartTimeout(name string) (*taskqueuepb.TaskQueue, *durationpb.Duration)
 
 		IsWorkflowExecutionRunning() bool
@@ -363,6 +414,12 @@ type (
 		// CloseTransactionAsMutation closes the mutable state transaction (different from DB transaction) and prepares the whole state mutation to be persisted and bumps the DBRecordVersion.
 		// You should ideally not make any changes to the mutable state after this call.
 		CloseTransactionAsMutation(ctx context.Context, transactionPolicy TransactionPolicy) (*persistence.WorkflowMutation, []*persistence.WorkflowEvents, error)
+		// CloseTransactionIfClean closes the transaction of a non-workflow execution without anything to persist, if it
+		// only changed ephemeral CHASM components or didn't change anything. It returns false, leaving the transaction
+		// open, if anything has to be persisted, in which case the transaction must be closed and persisted as usual.
+		// With verifyOnly, it always returns false, and closing a transaction it judged clean reports a failed assertion
+		// if the close persists anything that skipping the transaction would have dropped.
+		CloseTransactionIfClean(verifyOnly bool) (bool, error)
 		// CloseTransactionAsSnapshot closes the mutable state transaction (different from DB transaction) and prepares the current snapshot of the state to be persisted and bumps the DBRecordVersion.
 		// You should ideally not make any changes to the mutable state after this call.
 		CloseTransactionAsSnapshot(ctx context.Context, transactionPolicy TransactionPolicy) (*persistence.WorkflowSnapshot, []*persistence.WorkflowEvents, error)
