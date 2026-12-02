@@ -10,9 +10,9 @@ import (
 // maxMissedScopes bounds the scopes that RecordMisses remembers.
 const maxMissedScopes = 8
 
-// Failpoint switches an alternate branch on at a named key in code under test. A new failpoint
+// SwitchFailpoint switches an alternate branch on at a named key in code under test. A new failpoint
 // starts off and is configured with On. Call Disable to turn it off.
-type Failpoint struct {
+type SwitchFailpoint struct {
 	// mu guards all fields in this struct.
 	mu sync.Mutex
 
@@ -31,15 +31,15 @@ type Failpoint struct {
 	missedMore bool
 }
 
-// New creates a Failpoint with the given key.
-func New(key Switch) *Failpoint {
-	return &Failpoint{key: key}
+// New creates a SwitchFailpoint with the given key.
+func New(key Switch) *SwitchFailpoint {
+	return &SwitchFailpoint{key: key}
 }
 
 // RecordMisses makes the failpoint remember up to 8 distinct scopes of executions of its key that no
 // registration applied to, for MissedScopes: a test reads them to see why a failpoint never fired.
 // Without this call the failpoint records nothing. It returns the failpoint, so it chains.
-func (f *Failpoint) RecordMisses() *Failpoint {
+func (f *SwitchFailpoint) RecordMisses() *SwitchFailpoint {
 	f.recording.Store(true)
 	return f
 }
@@ -47,7 +47,7 @@ func (f *Failpoint) RecordMisses() *Failpoint {
 // MissedScopes returns the scopes that RecordMisses remembered, in the order that they were first
 // seen, each as space-separated name=value pairs, or "no scope" for an execution without one. It
 // keeps the first 8 distinct scopes, not the last, and truncated reports that there were more.
-func (f *Failpoint) MissedScopes() (scopes []string, truncated bool) {
+func (f *SwitchFailpoint) MissedScopes() (scopes []string, truncated bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -55,7 +55,7 @@ func (f *Failpoint) MissedScopes() (scopes []string, truncated bool) {
 }
 
 // noteMiss remembers the scope of an execution that no registration of the key applied to.
-func (f *Failpoint) noteMiss(scope Scope) {
+func (f *SwitchFailpoint) noteMiss(scope Scope) {
 	if !f.recording.Load() {
 		return
 	}
@@ -73,7 +73,7 @@ func (f *Failpoint) noteMiss(scope Scope) {
 }
 
 // Disable turns the failpoint off.
-func (f *Failpoint) Disable() {
+func (f *SwitchFailpoint) Disable() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -82,7 +82,7 @@ func (f *Failpoint) Disable() {
 
 // On turns the failpoint on: Trip returns true. It returns the failpoint, so a test can inject
 // and turn it on in one line and keep the handle.
-func (f *Failpoint) On() *Failpoint {
+func (f *SwitchFailpoint) On() *SwitchFailpoint {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -92,7 +92,7 @@ func (f *Failpoint) On() *Failpoint {
 
 // fire reports whether the failpoint fires, which it does if it is configured with On, and
 // counts the fire if it does.
-func (f *Failpoint) fire() bool {
+func (f *SwitchFailpoint) fire() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -104,7 +104,7 @@ func (f *Failpoint) fire() bool {
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.
-func (f *Failpoint) TotalFires() int64 {
+func (f *SwitchFailpoint) TotalFires() int64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 

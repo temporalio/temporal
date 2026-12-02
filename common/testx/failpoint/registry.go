@@ -8,7 +8,7 @@ import (
 // registration is a failpoint and the executions that it applies to.
 type registration struct {
 	matcher   Matcher
-	failpoint *Failpoint
+	failpoint *SwitchFailpoint
 }
 
 // Registry manages failpoint instances.
@@ -32,7 +32,7 @@ func NewRegistry() *Registry {
 
 // Get retrieves the failpoint that is registered for key with exactly matcher. Returns nil if
 // not found.
-func (r *Registry) Get(key Switch, matcher Matcher) *Failpoint {
+func (r *Registry) Get(key Switch, matcher Matcher) *SwitchFailpoint {
 	if !r.mayFire.Load() {
 		return nil
 	}
@@ -49,14 +49,14 @@ func (r *Registry) Get(key Switch, matcher Matcher) *Failpoint {
 // lookup returns the failpoint that applies to the execution of name in scope. It takes a
 // registration whose matcher matches the scope before one that matches any scope, even if the
 // failpoint of the first is off.
-func (r *Registry) lookup(name string, scope Scope) *Failpoint {
+func (r *Registry) lookup(name string, scope Scope) *SwitchFailpoint {
 	if !r.mayFire.Load() {
 		return nil
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	regs := r.failpoints[name]
-	var fallback *Failpoint
+	var fallback *SwitchFailpoint
 	for _, reg := range regs {
 		switch {
 		case reg.matcher.any():
@@ -77,7 +77,7 @@ func (r *Registry) lookup(name string, scope Scope) *Failpoint {
 
 // Set registers fp for its key and matcher, replacing the failpoint registered for the same key
 // and matcher, if any. It panics if fp is nil or its key has an empty name.
-func (r *Registry) Set(fp *Failpoint, matcher Matcher) {
+func (r *Registry) Set(fp *SwitchFailpoint, matcher Matcher) {
 	if fp == nil {
 		//nolint:forbidigo // registering a nil failpoint is a programming error
 		panic("failpoint: nil failpoint")

@@ -47,7 +47,7 @@ func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
 	registry.Set(fp, failpoint.AnyScope)
 
 	s.Panics(func() { registry.Set(nil, failpoint.AnyScope) })
-	s.Panics(func() { registry.Set(new(failpoint.Failpoint), failpoint.AnyScope) })
+	s.Panics(func() { registry.Set(new(failpoint.SwitchFailpoint), failpoint.AnyScope) })
 
 	// A zero key cannot affect a valid registration.
 	registry.Delete(failpoint.Switch{}, failpoint.AnyScope)

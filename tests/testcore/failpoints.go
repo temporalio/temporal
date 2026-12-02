@@ -13,7 +13,7 @@ import (
 // InjectFailpoint registers a failpoint for key in the registry of the test cluster, limited to the
 // namespace of env, and returns it for the test to configure. The test's cleanup removes and
 // disables it, and the test fails if the failpoint never fired, unless it has the MayNotFire option.
-func (e *TestEnv) InjectFailpoint(key failpoint.Switch, opts ...failpointtest.Option) *failpoint.Failpoint {
+func (e *TestEnv) InjectFailpoint(key failpoint.Switch, opts ...failpointtest.Option) *failpoint.SwitchFailpoint {
 	return InjectFailpointIn(e.t, e.cluster, e.nsID, key, opts...)
 }
 
@@ -26,7 +26,7 @@ func InjectFailpointIn(
 	nsID namespace.ID,
 	key failpoint.Switch,
 	opts ...failpointtest.Option,
-) *failpoint.Failpoint {
+) *failpoint.SwitchFailpoint {
 	t.Helper()
 	// Build a new slice, so that the append can't write into the caller's backing array.
 	scoped := append(slices.Clip(opts), failpointtest.Scoped(failpointscope.NamespaceID.Matches(nsID)))

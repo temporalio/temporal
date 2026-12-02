@@ -38,7 +38,7 @@ func Inject(
 	registry *failpoint.Registry,
 	key failpoint.Switch,
 	opts ...Option,
-) *failpoint.Failpoint {
+) *failpoint.SwitchFailpoint {
 	t.Helper()
 	var options options
 	for _, opt := range opts {

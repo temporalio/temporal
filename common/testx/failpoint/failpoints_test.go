@@ -136,7 +136,7 @@ func (s *failpointSuite) TestNewDimensionPanicsOnEmptyName() {
 
 func (s *failpointSuite) TestRecordMisses() {
 	// registerFor returns a failpoint that applies to tenant t1 only, in a new registry.
-	registerFor := func(record bool) (*failpoint.Registry, *failpoint.Failpoint) {
+	registerFor := func(record bool) (*failpoint.Registry, *failpoint.SwitchFailpoint) {
 		registry := failpoint.NewRegistry()
 		fp := failpoint.New(testSwitch).On()
 		if record {
@@ -145,7 +145,7 @@ func (s *failpointSuite) TestRecordMisses() {
 		registry.Set(fp, tenant.Matches("t1"))
 		return registry, fp
 	}
-	missed := func(fp *failpoint.Failpoint) []string {
+	missed := func(fp *failpoint.SwitchFailpoint) []string {
 		scopes, _ := fp.MissedScopes()
 		return scopes
 	}
