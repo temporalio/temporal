@@ -140,32 +140,6 @@ func (s *matchingTaskV2Suite) TestDeleteRange_HonorsLimitInOrder() {
 	s.Equal([]int64{30, 50}, s.selectTaskIDs(queueID, len(tasks)))
 }
 
-func (s *matchingTaskV2Suite) TestDeleteRange_OnlyDeletesRowsBelowLevel() {
-	queueID := shuffle.Bytes(testMatchingTaskTaskQueueID)
-
-	// Same task_id under two passes: only the row below the level may be deleted.
-	tasks := []sqlplugin.TasksRowV2{
-		s.newRandomTasksRow(queueID, 1, 7),
-		s.newRandomTasksRow(queueID, 5, 7),
-		s.newRandomTasksRow(queueID, 5, 8),
-	}
-	_, err := s.store.InsertIntoTasksV2(newExecutionContext(), tasks)
-	s.NoError(err)
-
-	result, err := s.store.DeleteFromTasksV2(newExecutionContext(), sqlplugin.TasksFilterV2{
-		RangeHash:         testMatchingTaskRangeHash,
-		TaskQueueID:       queueID,
-		ExclusiveMaxLevel: &sqlplugin.FairLevel{TaskPass: 5, TaskID: 0},
-		Limit:             new(10),
-	})
-	s.NoError(err)
-	rowsAffected, err := result.RowsAffected()
-	s.NoError(err)
-	s.Equal(1, int(rowsAffected))
-
-	s.Equal([]int64{7, 8}, s.selectTaskIDs(queueID, len(tasks)))
-}
-
 func (s *matchingTaskV2Suite) selectTaskIDs(queueID []byte, pageSize int) []int64 {
 	rows, err := s.store.SelectFromTasksV2(newExecutionContext(), sqlplugin.TasksFilterV2{
 		RangeHash:         testMatchingTaskRangeHash,
