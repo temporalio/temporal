@@ -6,43 +6,12 @@ import "temporal/server/api/common/v1/dlq.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/historydlq/gen/historydlqpb;historydlqpb";
 
-// Resolution identifies the operation that removes a DLQ entry.
-enum Resolution {
-  RESOLUTION_UNSPECIFIED = 0; // No resolution was specified.
-  RESOLUTION_MERGED = 1; // The task was accepted back into processing, but may still fail during execution.
-  RESOLUTION_PURGED = 2; // The operator discarded the task without re-enqueueing it.
-}
-
 // SegmentState contains the identity and storage budget of one DLQ segment.
 message SegmentState {
   // Queue whose entries are stored in this segment.
   temporal.server.api.common.v1.HistoryDLQKey queue = 1;
   // Conservative retained-byte budget, including metadata and framework reserves.
-  int64 retained_bytes = 4;
-  // Smallest pending message ID, or -1 when the segment is empty.
-  int64 min_message_id = 6;
-}
-
-// EntryTaskIdentity identifies an original persisted task.
-message EntryTaskIdentity {
-  // ID assigned when the original task was persisted.
-  int64 task_id = 1;
-  // Shard that persisted the original task. Task IDs are only unique within a shard.
-  int32 source_shard_id = 2;
-}
-
-// EntryState contains metadata for one task in a DLQ segment.
-message EntryState {
-  // Identity of the persisted task that this entry represents.
-  EntryTaskIdentity source_task_identity = 1;
-  // Server-assigned numeric bound for operator requests; collisions are allowed.
-  int64 message_id = 2;
-}
-
-// Entry stores one task in a DLQ segment.
-message Entry {
-  // Metadata for the task.
-  EntryState state = 1;
-  // Task that failed processing.
-  temporal.server.api.common.v1.HistoryTask task = 2;
+  int64 retained_bytes = 2;
+  // Message ID assigned to the next entry.
+  int64 next_message_id = 3;
 }
