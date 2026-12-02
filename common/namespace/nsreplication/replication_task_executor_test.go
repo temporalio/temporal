@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -270,9 +271,9 @@ func (s *namespaceReplicationTaskExecutorSuite) processedPersistenceRequest(
 	outcome wideevents.NamespaceReplicationOutcome,
 ) map[string]any {
 	s.Require().Len(s.eventLogger.records, 1)
-	values := make(map[string]otellog.Value)
-	s.eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		values[kv.Key] = kv.Value
+	values := make(map[string]attribute.Value)
+	s.eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		values[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal("processed", values["phase"].AsString())
@@ -293,9 +294,9 @@ func (s *namespaceReplicationTaskExecutorSuite) processedPersistenceRequest(
 
 func (s *namespaceReplicationTaskExecutorSuite) processedLocalNamespacePreMutation() map[string]any {
 	s.Require().Len(s.eventLogger.records, 1)
-	values := make(map[string]otellog.Value)
-	s.eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		values[kv.Key] = kv.Value
+	values := make(map[string]attribute.Value)
+	s.eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		values[string(kv.Key)] = kv.Value
 		return true
 	})
 	var details map[string]any
@@ -376,9 +377,9 @@ func (s *namespaceReplicationTaskExecutorSuite) TestEmitProcessedCarriesCHASMCor
 	)
 
 	s.Require().Len(s.eventLogger.records, 1)
-	values := make(map[string]otellog.Value)
-	s.eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		values[kv.Key] = kv.Value
+	values := make(map[string]attribute.Value)
+	s.eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		values[string(kv.Key)] = kv.Value
 		return true
 	})
 	var details map[string]any

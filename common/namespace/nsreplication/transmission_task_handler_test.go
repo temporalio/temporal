@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -184,9 +185,9 @@ func (s *transmissionTaskSuite) TestHandleTransmissionTask_RegisterNamespaceTask
 	s.Require().NoError(err)
 	s.Require().Len(eventLogger.records, 1)
 	s.Equal(wideevents.NamespaceLifecycleEventName, eventLogger.records[0].EventName())
-	attrs := make(map[string]otellog.Value)
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := make(map[string]attribute.Value)
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal("created", attrs["phase"].AsString())
