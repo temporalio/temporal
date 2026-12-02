@@ -2,6 +2,7 @@ package matching
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -20,6 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
+	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/log/embedded"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -67,6 +70,7 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/searchattribute"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protoassert"
@@ -75,6 +79,7 @@ import (
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
@@ -84,6 +89,203 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+type userDataReplicationEventLogger struct {
+	embedded.Logger
+	records chan otellog.Record
+}
+
+func (l *userDataReplicationEventLogger) Emit(_ context.Context, record otellog.Record) {
+	l.records <- record
+}
+
+func (l *userDataReplicationEventLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
+	return true
+}
+
+func readUserDataReplicationEvent(t *testing.T, logger *userDataReplicationEventLogger, phase string) map[string]any {
+	t.Helper()
+	record := await.Rcv(t, logger.records)
+	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
+	fields := make(map[string]string)
+	record.WalkAttributes(func(attr otellog.KeyValue) bool {
+		fields[attr.Key] = attr.Value.AsString()
+		return true
+	})
+	require.Equal(t, phase, fields["phase"])
+	var details map[string]any
+	decoder := json.NewDecoder(strings.NewReader(fields["details"]))
+	decoder.UseNumber()
+	require.NoError(t, decoder.Decode(&details))
+	return details
+}
+
+func TestTaskQueueUserDataReplicationWriteAfterCallerCancellation(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	store := persistence.NewMockTaskManager(controller)
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 2)}
+	engine := &matchingEngineImpl{
+		taskManager: store,
+		eventLogger: logger,
+		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
+	}
+	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+		engine.applyUserDataUpdateBatch,
+		streambatcher.BatcherOptions{MaxItems: 1, MinDelay: time.Millisecond, MaxDelay: time.Millisecond, IdleTime: time.Millisecond},
+		clock.NewRealTimeSource(),
+	)
+	started, release := make(chan struct{}), make(chan struct{})
+	finishWrite := sync.OnceFunc(func() { close(release) })
+	defer finishWrite()
+	gomock.InOrder(
+		store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
+				close(started)
+				<-release
+				*request.Updates["queue"].Applied = true
+				return nil
+			}),
+		store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
+				update := request.Updates["queue"]
+				*update.Conflicting = true
+				*update.ConflictVersion = 393
+				return &persistence.ConditionFailedError{Msg: "version 392 != 393"}
+			}),
+	)
+	update := func(ctx context.Context, callID string) error {
+		_, err := engine.UpdateTaskQueueUserData(ctx, &matchingservice.UpdateTaskQueueUserDataRequest{
+			NamespaceId: "namespace-id",
+			TaskQueue:   "queue",
+			UserData:    &persistencespb.VersionedTaskQueueUserData{Version: 392},
+			ReplicationInfo: &matchingservice.TaskQueueUserDataReplicationInfo{
+				Namespace: "payments", SourceCluster: "source", TargetCluster: "target",
+				SourceTaskId: 42, DeliveryId: "delivery", WorkerAttempt: 1, CallId: callID,
+			},
+		})
+		return err
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	callerResult := make(chan error, 1)
+	go func() { callerResult <- update(ctx, "earlier") }()
+	await.Rcv(t, started)
+	cancel()
+	require.ErrorIs(t, await.Rcv(t, callerResult), context.Canceled)
+	finishWrite()
+
+	committed := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "committed", committed["outcome"])
+	require.Equal(t, "earlier", committed["call_id"])
+	require.Equal(t, json.Number("393"), committed["committed_storage_version"])
+
+	_, invalidArgument := errors.AsType[*serviceerror.InvalidArgument](update(t.Context(), "later"))
+	require.True(t, invalidArgument)
+	conflict := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "conditional_write_conflict", conflict["outcome"])
+	require.Equal(t, "later", conflict["call_id"])
+	require.Equal(t, json.Number("392"), conflict["expected_storage_version"])
+	require.Equal(t, json.Number("393"), conflict["observed_storage_version"])
+	require.Equal(t, committed["delivery_id"], conflict["delivery_id"])
+	require.Equal(t, committed["source_task_id"], conflict["source_task_id"])
+}
+
+func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
+	t.Parallel()
+
+	store := persistence.NewMockTaskManager(gomock.NewController(t))
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 4)}
+	engine := &matchingEngineImpl{
+		taskManager: store,
+		eventLogger: logger,
+		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
+	}
+	input := func(queue, callID string) *userDataUpdate {
+		var applied, conflicting bool
+		conflictVersion := int64(-1)
+		return &userDataUpdate{
+			taskQueue:       queue,
+			replicationInfo: &matchingservice.TaskQueueUserDataReplicationInfo{CallId: callID},
+			update: persistence.SingleTaskQueueUserDataUpdate{
+				UserData: &persistencespb.VersionedTaskQueueUserData{Version: 392},
+				Applied:  &applied, Conflicting: &conflicting, ConflictVersion: &conflictVersion,
+			},
+		}
+	}
+	overwritten := input("queue", "overwritten")
+	conflicting := input("queue", "conflict")
+	unknown := input("other-queue", "unknown")
+	committed := input("committed-queue", "committed")
+	batchErr := &persistence.ConditionFailedError{Msg: "version 392 != 393"}
+	store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
+			*request.Updates["queue"].Conflicting = true
+			*request.Updates["queue"].ConflictVersion = 393
+			*request.Updates["committed-queue"].Applied = true
+			return batchErr
+		})
+
+	require.ErrorIs(t, engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed}), batchErr)
+	details := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "overwritten_in_batch", details["outcome"])
+	require.Equal(t, "overwritten", details["call_id"])
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "conditional_write_conflict", details["outcome"])
+	require.Equal(t, "conflict", details["call_id"])
+	require.Equal(t, json.Number("393"), details["observed_storage_version"])
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "unknown", details["outcome"])
+	require.Equal(t, "unknown", details["call_id"])
+	require.NotContains(t, details, "observed_storage_version")
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "committed", details["outcome"])
+	require.Equal(t, "committed", details["call_id"])
+	require.Equal(t, json.Number("393"), details["committed_storage_version"])
+}
+
+func TestTaskQueueUserDataReplicationRootCallCorrelation(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	host := membership.NewMockHostInfoProvider(controller)
+	host.EXPECT().HostInfo().Return(membership.NewHostInfoFromAddress("root")).Times(2)
+	registry := namespace.NewMockRegistry(controller)
+	lookupErr := serviceerror.NewUnavailable("namespace lookup failed")
+	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(nil, lookupErr).Times(2)
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 2)}
+	engine := &matchingEngineImpl{
+		eventLogger:       logger,
+		hostInfoProvider:  host,
+		namespaceRegistry: registry,
+		config:            &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
+	}
+	request := &matchingservice.ApplyTaskQueueUserDataReplicationEventRequest{
+		NamespaceId: "namespace-id",
+		TaskQueue:   "queue",
+		ReplicationInfo: &matchingservice.TaskQueueUserDataReplicationInfo{
+			SourceCluster: "source", TargetCluster: "target", SourceTaskId: 42,
+			DeliveryId: "delivery", WorkerAttempt: 1,
+		},
+	}
+	for range 2 {
+		_, err := engine.ApplyTaskQueueUserDataReplicationEvent(t.Context(), request)
+		require.ErrorIs(t, err, lookupErr)
+	}
+
+	first := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataRootApply)
+	second := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataRootApply)
+	require.NotEqual(t, first["call_id"], second["call_id"])
+	for _, event := range []map[string]any{first, second} {
+		require.Equal(t, "delivery", event["delivery_id"])
+		require.Equal(t, json.Number("1"), event["worker_attempt"])
+		require.Equal(t, "namespace_lookup", event["failure_stage"])
+		require.Equal(t, "Unavailable", event["error_code"])
+		require.NotContains(t, event, "owner_rpc_outcome")
+		require.NotContains(t, event, "deployment_merge")
+	}
+}
 
 type (
 	matchingEngineSuite struct {
@@ -2892,6 +3094,37 @@ func (s *matchingEngineSuite) seedTaskQueueUserData(taskQueue string, data *pers
 			taskQueue: {UserData: &persistencespb.VersionedTaskQueueUserData{Data: data}},
 		},
 	}))
+}
+
+func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventEmitsDeploymentMerge() {
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 1)}
+	s.matchingEngine.eventLogger = logger
+	s.matchingEngine.config.TaskQueueUserDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
+	taskQueue := testvars.New(s.T()).TaskQueue().GetName()
+	s.seedTaskQueueUserData(taskQueue, deploymentMergeTestSnapshot(10, &persistencespb.WorkerDeploymentData{
+		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"cached-only": {RevisionNumber: 1}},
+	}))
+	incoming := deploymentMergeTestSnapshot(20, &persistencespb.WorkerDeploymentData{
+		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"incoming-only": {RevisionNumber: 2}},
+	})
+
+	result := s.applyTaskQueueUserDataReplicationEvent(taskQueue, incoming)
+	protorequire.ProtoEqual(s.T(), incoming, result)
+	details := readUserDataReplicationEvent(s.T(), logger, wideevents.TaskQueueUserDataRootApply)
+	s.Equal(map[string]any{
+		"counts": map[string]any{"added_from_incoming": json.Number("1"), "cached_only_dropped": json.Number("1")},
+		"entries": []any{
+			map[string]any{
+				"task_queue_type": "TASK_QUEUE_TYPE_WORKFLOW", "kind": "version", "deployment": "payments",
+				"build_id": "cached-only", "cached_revision": json.Number("1"), "outcome": "cached_only_dropped",
+			},
+			map[string]any{
+				"task_queue_type": "TASK_QUEUE_TYPE_WORKFLOW", "kind": "version", "deployment": "payments",
+				"build_id": "incoming-only", "incoming_revision": json.Number("2"), "result_revision": json.Number("2"), "outcome": "added_from_incoming",
+			},
+		},
+		"truncated": false,
+	}, details["deployment_merge"])
 }
 
 func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventAcceptsClocklessData() {
