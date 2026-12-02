@@ -1,8 +1,8 @@
 package matching
 
 import (
-	"fmt"
 	"slices"
+	"strconv"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -147,13 +147,12 @@ func (m *fcManager) localLimiterKey() string {
 	if normal, ok := m.partition.(*tqid.NormalPartition); ok {
 		partition = normal.PartitionId()
 	}
-	return fmt.Sprintf("lim/%s/%d/%d", m.partition.TaskQueue().Name(), partition, m.partition.TaskType())
+	name := m.partition.TaskQueue().Name()
+	// Prefix the queue name with its length so slashes in queue names and fairness keys cannot collide.
+	return "lim/" + strconv.Itoa(int(m.partition.TaskType())) + "/" + strconv.Itoa(partition) + "/" +
+		strconv.Itoa(len(name)) + "/" + name
 }
 
 func (m *fcManager) localLimiterFairnessKey(fkey string) string {
-	partition := 0
-	if normal, ok := m.partition.(*tqid.NormalPartition); ok {
-		partition = normal.PartitionId()
-	}
-	return fmt.Sprintf("fklim/%s/%d/%d/%s", m.partition.TaskQueue().Name(), partition, m.partition.TaskType(), fkey)
+	return "fk" + m.localKey + "/" + fkey
 }
