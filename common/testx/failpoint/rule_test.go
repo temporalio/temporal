@@ -24,7 +24,7 @@ func TestRulesSuite(t *testing.T) {
 // newRulesRegistry returns a registry with the rules set.
 func (s *rulesSuite) newRulesRegistry(seed uint64, rules ...failpoint.Rule) *failpoint.Registry {
 	registry := failpoint.NewRegistry()
-	s.NoError(registry.SetRules(seed, rules))
+	s.NoError(registry.SetRules(failpoint.RuleSet{Seed: seed, Rules: rules}))
 	return registry
 }
 
@@ -48,7 +48,7 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		},
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
-			err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{tc.rule})
+			err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{tc.rule}})
 			if tc.wantErr == "" {
 				s.NoError(err)
 				return
@@ -58,15 +58,15 @@ func (s *rulesSuite) TestSetRulesValidates() {
 	}
 
 	s.Run("the error names the declared keys", func(s *rulesSuite) {
-		err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "unknown"}})
+		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "unknown"}}})
 		s.ErrorContains(err, "test.only, test.switch")
 	})
 
 	s.Run("duplicate key and scope", func(s *rulesSuite) {
-		err := failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*"}, {Key: "a.*"}})
+		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*"}, {Key: "a.*"}}})
 		s.ErrorContains(err, `duplicate failpoint rule for key "a.*"`)
 
-		s.NoError(failpoint.NewRegistry().SetRules(1, []failpoint.Rule{{Key: "a.*", Scope: tenant.Matches("t1")}, {Key: "a.*"}}))
+		s.NoError(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*", Scope: tenant.Matches("t1")}, {Key: "a.*"}}}))
 	})
 
 	s.Run("a rule that an earlier rule decides first is an error", func(s *rulesSuite) {
@@ -88,7 +88,7 @@ func (s *rulesSuite) TestSetRulesValidates() {
 			{"other keys", []failpoint.Rule{rule("other.*", failpoint.AnyScope), rule("test.switch", failpoint.AnyScope)}, ""},
 		} {
 			s.Run(tc.name, func(s *rulesSuite) {
-				err := failpoint.NewRegistry().SetRules(1, tc.rules)
+				err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: tc.rules})
 				if tc.wantErr == "" {
 					s.NoError(err)
 					return
@@ -100,7 +100,7 @@ func (s *rulesSuite) TestSetRulesValidates() {
 
 	s.Run("an invalid list changes nothing", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(1, failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Probability: 1})
-		s.Error(registry.SetRules(1, []failpoint.Rule{{Key: "test.swich"}}))
+		s.Error(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.swich"}}}))
 		s.True(testSwitch.Trip(registry))
 	})
 }
@@ -175,7 +175,7 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 		s.False(failpoint.Switch{}.Trip(registry), "a pattern does not match a zero key")
 
 		registry = failpoint.NewRegistry()
-		s.ErrorContains(registry.SetRules(1, []failpoint.Rule{{Key: "test.only", ActivationProbability: 1, Probability: 1}}), "NoChaos")
+		s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.only", ActivationProbability: 1, Probability: 1}}}), "NoChaos")
 	})
 }
 
@@ -228,7 +228,7 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 	s.Run("a list with the rule unchanged continues the sequence", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(9, rule)
 		first := sequence(registry, key, 10)
-		s.NoError(registry.SetRules(9, []failpoint.Rule{other, rule}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{other, rule}}))
 		s.Equal(whole, first+sequence(registry, key, 14))
 	})
 
@@ -237,24 +237,24 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		sequence(registry, key, 10)
 		changed := rule
 		changed.Probability = 0.75
-		s.NoError(registry.SetRules(9, []failpoint.Rule{changed}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{changed}}))
 		s.Equal(sequence(s.newRulesRegistry(9, changed), key, 14), sequence(registry, key, 14))
 	})
 
 	s.Run("a new seed starts over", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(9, rule)
 		sequence(registry, key, 10)
-		s.NoError(registry.SetRules(10, []failpoint.Rule{rule}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 10, Rules: []failpoint.Rule{rule}}))
 		s.Equal(sequence(s.newRulesRegistry(10, rule), key, 14), sequence(registry, key, 14))
 	})
 
 	s.Run("setting the same list again changes nothing, and no rules clears the list", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(9, rule)
 		first := sequence(registry, key, 10)
-		s.NoError(registry.SetRules(9, []failpoint.Rule{rule}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{rule}}))
 		s.Equal(whole, first+sequence(registry, key, 14))
 
-		s.NoError(registry.SetRules(9, nil))
+		s.NoError(registry.SetRules(failpoint.RuleSet{}))
 		s.Equal(strings.Repeat("0", 8), sequence(registry, key, 8))
 	})
 }
@@ -295,7 +295,7 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 			if i%2 == 0 {
 				rules = []failpoint.Rule{other, rule}
 			}
-			if err := registry.SetRules(3, rules); err != nil {
+			if err := registry.SetRules(failpoint.RuleSet{Seed: 3, Rules: rules}); err != nil {
 				setErr <- err
 				return
 			}
@@ -323,9 +323,9 @@ func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope .
 // Not in rulesSuite because testing.AllocsPerRun cannot run in parallel with other tests.
 func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	registry := failpoint.NewRegistry()
-	require.NoError(t, registry.SetRules(1, []failpoint.Rule{
+	require.NoError(t, registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{
 		{Key: "alloc.hit.*", ActivationProbability: 1, Probability: 0.5},
-	}))
+	}}))
 	hit := failpoint.UndeclaredSwitch("alloc.hit.a")
 	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
 	for _, key := range []failpoint.Switch{hit, miss} {

@@ -41,6 +41,13 @@ func (p KeyPattern) matches(name string) bool {
 	return strings.HasSuffix(name, last)
 }
 
+// RuleSet is the rules of a registry and the seed of their draws. A seed only means something
+// together with its rules.
+type RuleSet struct {
+	Seed  uint64
+	Rules []Rule
+}
+
 // Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
 // key and rule; then each execution of an activated key fires with Probability. Both draws depend
 // only on the seed, the key name and the execution number, so a seed replays the same decisions.

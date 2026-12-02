@@ -4137,17 +4137,17 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 
 	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
 		"testing.failpointRules",
-		func(value any) (failpoint.RulesSpec, error) {
+		func(value any) (failpoint.RuleSetSpec, error) {
 			spec, err := failpoint.DecodeRules(value)
 			if err != nil {
-				return failpoint.RulesSpec{}, err
+				return failpoint.RuleSetSpec{}, err
 			}
-			if _, err := spec.Resolve(failpointscope.RuleDimensions); err != nil {
-				return failpoint.RulesSpec{}, err
+			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
+				return failpoint.RuleSetSpec{}, err
 			}
 			return spec, nil
 		},
-		failpoint.RulesSpec{},
+		failpoint.RuleSetSpec{},
 		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
 A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)

@@ -27,7 +27,7 @@ func (s *failpointSuite) TestChaosRules() {
 	// the setting, as a deployment's servers do.
 	env := testcore.NewEnv(s.T(),
 		testcore.WithDedicatedCluster(),
-		testcore.WithDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
+		testcore.WithDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
 			Seed:  new(uint64(42)),
 			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), ActivationProbability: new(1.0), Probability: new(1.0)}},
 		}),
@@ -41,14 +41,14 @@ func (s *failpointSuite) TestChaosRules() {
 	})
 
 	s.RunSequential("a rule that never fires replaces it", func(s *failpointSuite) {
-		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
 			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), ActivationProbability: new(1.0), Probability: new(0.0)}},
 		})
 		s.AwaitTrue(func() bool { return !tripped() }, 10*time.Second, 50*time.Millisecond)
 	})
 
 	s.RunSequential("a rule for a key pattern replaces that", func(s *failpointSuite) {
-		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
 			Rules: []failpoint.RuleSpec{{Key: "matching.*", ActivationProbability: new(1.0), Probability: new(1.0)}},
 		})
 		s.AwaitTrue(tripped, 10*time.Second, 50*time.Millisecond)

@@ -8,38 +8,43 @@ import (
 	"strings"
 )
 
-// RulesSpec is a list of rules as data, for a configuration file.
-type RulesSpec struct {
-	// Seed makes the decisions repeatable. Nil: the caller picks one.
+// RuleSetSpec is a RuleSet as data, for a configuration file.
+type RuleSetSpec struct {
+	// Seed makes the decisions repeatable. Nil: Resolve uses its fallback seed.
 	Seed  *uint64    `json:"seed"`
 	Rules []RuleSpec `json:"rules"`
 }
 
-// Resolve turns the spec into rules. dimensions maps the names a Scope may use to their dimensions.
-// It returns an error if a scope is not valid for them or the list is not valid for
+// Resolve turns the spec into a RuleSet. dimensions maps the names a Scope may use to their
+// dimensions. The set has the spec's seed, or fallbackSeed if the spec has none. Resolve returns an
+// error if a scope is not valid for the dimensions or the rules are not valid for
 // Registry.SetRules, and the error says which rule it is.
-func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
+func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64) (RuleSet, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
 		matcher, err := rs.matcher(dimensions)
 		if err != nil {
-			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
 		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
 		if err != nil {
-			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
 		probability, err := requiredProbability("probability", rs.Probability)
 		if err != nil {
-			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
 		rules[i] = Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}
 	}
 	// A throwaway registry validates the rules as a real one will.
-	if err := NewRegistry().SetRules(0, rules); err != nil {
-		return nil, fmt.Errorf("invalid failpoint rules: %w", err)
+	set := RuleSet{Seed: fallbackSeed, Rules: rules}
+	if s.Seed != nil {
+		set.Seed = *s.Seed
 	}
-	return rules, nil
+	if err := NewRegistry().SetRules(set); err != nil {
+		return RuleSet{}, fmt.Errorf("invalid failpoint rules: %w", err)
+	}
+	return set, nil
 }
 
 // RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which
@@ -77,14 +82,14 @@ func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
 	return Matcher{}, nil
 }
 
-// DecodeRules decodes raw, such as a value read from YAML, to a RulesSpec. Names are
+// DecodeRules decodes raw, such as a value read from YAML, to a RuleSetSpec. Names are
 // case-insensitive. It returns an error for an unknown field or a field of the wrong type, such as
-// a fractional or negative seed. A nil raw gives the zero RulesSpec; a RulesSpec or a *RulesSpec is
-// returned as it is.
+// a fractional or negative seed. A nil raw gives the zero RuleSetSpec; a RuleSetSpec or a
+// *RuleSetSpec is returned as it is.
 //
 // encoding/json/v2 matches names case-sensitively and ignores unknown names by default, so
 // DecodeRules asks for case-insensitive names and for an error on a name that no field has.
-func DecodeRules(raw any) (_ RulesSpec, err error) {
+func DecodeRules(raw any) (_ RuleSetSpec, err error) {
 	// Marshal may panic on a value that is not data, for example in a custom marshaler.
 	defer func() {
 		if r := recover(); r != nil {
@@ -93,24 +98,24 @@ func DecodeRules(raw any) (_ RulesSpec, err error) {
 	}()
 	switch v := raw.(type) {
 	case nil:
-		return RulesSpec{}, nil
-	case RulesSpec:
+		return RuleSetSpec{}, nil
+	case RuleSetSpec:
 		return v, nil
-	case *RulesSpec:
+	case *RuleSetSpec:
 		if v == nil {
-			return RulesSpec{}, nil
+			return RuleSetSpec{}, nil
 		}
 		return *v, nil
 	}
 	data, err := json.Marshal(raw)
 	if err != nil {
-		return RulesSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
+		return RuleSetSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
 	// Unmarshal rejects trailing data and duplicate names. The options make an unknown name an error
 	// and field names case-insensitive.
-	var spec RulesSpec
+	var spec RuleSetSpec
 	if err := json.Unmarshal(data, &spec, json.RejectUnknownMembers(true), json.MatchCaseInsensitiveNames(true)); err != nil {
-		return RulesSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
+		return RuleSetSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
 	return spec, nil
 }

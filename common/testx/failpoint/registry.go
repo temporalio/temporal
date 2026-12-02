@@ -125,8 +125,9 @@ func (r *Registry) Delete(key Switch, matcher Matcher) {
 	r.mayFire.Store(len(r.failpoints) > 0)
 }
 
-// SetRules replaces the registry's rules. The registry consults them for a key only when no
-// failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
+// SetRules replaces the registry's rules and their seed. The registry consults the rules for a key
+// only when no failpoint is registered for that key and scope, so a test's failpoint always wins
+// over a rule.
 //
 // The first rule that matches the key and the scope decides, even if it did not activate the key. A
 // rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
@@ -136,11 +137,12 @@ func (r *Registry) Delete(key Switch, matcher Matcher) {
 //
 // SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
 // outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
-// another rule. A pattern that matches no key is valid. No rules clears the list.
+// another rule. A pattern that matches no key is valid. An empty RuleSet clears the rules.
 //
 // A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
 // Any other rule starts with fresh counters and fresh activation decisions.
-func (r *Registry) SetRules(seed uint64, rules []Rule) error {
+func (r *Registry) SetRules(set RuleSet) error {
+	seed, rules := set.Seed, set.Rules
 	if err := validateRules(rules); err != nil {
 		return err
 	}

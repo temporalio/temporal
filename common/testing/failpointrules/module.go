@@ -81,7 +81,7 @@ func (a *applier) stop(context.Context) error {
 	if len(a.rules) == 0 {
 		return nil
 	}
-	return a.registry.SetRules(0, nil)
+	return a.registry.SetRules(failpoint.RuleSet{})
 }
 
 func (a *applier) applyValue(raw any) error {
@@ -89,17 +89,17 @@ func (a *applier) applyValue(raw any) error {
 	if err != nil {
 		return err
 	}
-	rules, err := spec.Resolve(failpointscope.RuleDimensions)
+	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0))
 	if err != nil {
 		return err
 	}
-	seed := a.seedOf(spec, len(rules) > 0)
+	seed, rules := set.Seed, set.Rules
 	// Without rules to install or remove, the registry is not ours to change: a test can pass one that
 	// already has rules.
 	if len(rules) == 0 && len(a.rules) == 0 {
 		return nil
 	}
-	if err := a.registry.SetRules(seed, rules); err != nil {
+	if err := a.registry.SetRules(set); err != nil {
 		return err
 	}
 	switch {
@@ -116,7 +116,7 @@ func (a *applier) applyValue(raw any) error {
 
 // seedOf returns the setting's seed. Without one, it returns a seed the server picks the first time
 // rules need one.
-func (a *applier) seedOf(spec failpoint.RulesSpec, needed bool) uint64 {
+func (a *applier) seedOf(spec failpoint.RuleSetSpec, needed bool) uint64 {
 	if spec.Seed != nil {
 		return *spec.Seed
 	}

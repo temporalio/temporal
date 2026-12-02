@@ -97,11 +97,15 @@ failpoint off in the middle of a test. A failpoint is off until the test calls `
 ## Chaos
 
 Chaos fires keys at random from a seed, so a test or a cluster session can be repeated. It needs
-no registered failpoint: a registry holds a list of rules, set with `registry.SetRules(seed, rules)`.
+no registered failpoint: a registry holds a list of rules and the seed of their draws, set together
+with `registry.SetRules`.
 
 ```go
-err := registry.SetRules(42, []failpoint.Rule{
-	{Key: "billing.*", ActivationProbability: 0.5, Probability: 0.1},
+err := registry.SetRules(failpoint.RuleSet{
+	Seed: 42,
+	Rules: []failpoint.Rule{
+		{Key: "billing.*", ActivationProbability: 0.5, Probability: 0.1},
+	},
 })
 ```
 
@@ -130,8 +134,8 @@ the seed changes. An invalid list is rejected and nothing changes.
 
 ### Rules from data
 
-To load rules from a configuration file, decode them to a `failpoint.RulesSpec` with
-`failpoint.DecodeRules`, then resolve them with `Resolve`:
+To load rules from a configuration file, decode them to a `failpoint.RuleSetSpec` with
+`failpoint.DecodeRules`, then resolve them with `Resolve`, which returns a `RuleSet`:
 
 ```yaml
 seed: 42
@@ -148,8 +152,8 @@ rules:
 
 ```go
 spec, err := failpoint.DecodeRules(raw) // an unknown field or a wrong type is an error
-rules, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant})
-err = registry.SetRules(*spec.Seed, rules)
+set, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant}, 0)
+err = registry.SetRules(set)
 ```
 
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
@@ -158,4 +162,5 @@ err = registry.SetRules(*spec.Seed, rules)
 - `scope` is a dimension name and a value. The package has no dimensions of its own: the caller
   supplies the dimensions a scope may name, and `Resolve` returns an error for any other. A scope
   has at most one entry.
-- `Resolve` validates the list as `SetRules` does. Without a `seed`, the caller picks one.
+- `Resolve` validates the list as `SetRules` does. Without a `seed`, the set has the
+  fallback seed that is the second argument of `Resolve`.

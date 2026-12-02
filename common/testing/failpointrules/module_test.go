@@ -85,7 +85,7 @@ func TestApplier(t *testing.T) {
 	t.Run("an absent setting leaves the rules of the registry", func(t *testing.T) {
 		t.Parallel()
 		a, registry, _ := newTestApplier(t, nil)
-		require.NoError(t, registry.SetRules(1, []failpoint.Rule{{Key: failpoint.KeyPattern(testKey.Name()), ActivationProbability: 1, Probability: 1}}))
+		require.NoError(t, registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: failpoint.KeyPattern(testKey.Name()), ActivationProbability: 1, Probability: 1}}}))
 		require.NoError(t, a.start(t.Context()))
 		require.True(t, testKey.Trip(registry))
 		require.NoError(t, a.stop(t.Context()))
