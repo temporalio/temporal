@@ -1,7 +1,6 @@
 package matching
 
 import (
-	"cmp"
 	"context"
 	"sync/atomic"
 	"time"
@@ -287,7 +286,7 @@ func (task *internalTask) Limiters() []fc.Limiter {
 
 // PriorityAndAge implements fc.fcTask interface.
 func (task *internalTask) PriorityAndAge() (int32, time.Time) {
-	pri := cmp.Or(task.getPriority().GetPriorityKey(), int32(task.effectivePriority/effectivePriorityFactor))
+	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
 }
