@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"testing"
 
@@ -387,6 +388,58 @@ func RunQueueV2TestSuiteForSQL(t *testing.T, factory *sql.Factory) {
 		require.NoError(t, err)
 		tests.RunSQLQueueV2TestSuite(t, db)
 	})
+}
+
+// RunListQueuesAfterUpdateTest checks that paging through ListQueues returns every queue exactly once when a
+// queue's metadata row is updated between pages. refreshStats, when set, updates the table statistics the query planner uses.
+// Run it on its own database: queues created by concurrent tests would shift the pages.
+func RunListQueuesAfterUpdateTest(t *testing.T, queue persistence.QueueV2, refreshStats func() error) {
+	ctx := context.Background()
+	queueType := persistence.QueueTypeHistoryDLQ
+	const queueCount = 6
+	var expected []string
+	for i := range queueCount {
+		queueName := fmt.Sprintf("list-after-update-%03d", i)
+		expected = append(expected, queueName)
+		_, err := queue.CreateQueue(ctx, &persistence.InternalCreateQueueRequest{
+			QueueType: queueType,
+			QueueName: queueName,
+		})
+		require.NoError(t, err)
+	}
+	persistencetest.EnqueueMessagesForDelete(t, queue, expected[0], queueType)
+	if refreshStats != nil {
+		require.NoError(t, refreshStats())
+	}
+
+	var listed []string
+	var nextPageToken []byte
+	for page := 0; ; page++ {
+		if page == 1 {
+			// Deleting messages updates the queue's metadata row, which can move it within the table. A page read
+			// after that must still continue where the previous one stopped.
+			_, err := queue.RangeDeleteMessages(ctx, &persistence.InternalRangeDeleteMessagesRequest{
+				QueueType:                   queueType,
+				QueueName:                   expected[0],
+				InclusiveMaxMessageMetadata: persistence.MessageMetadata{ID: persistence.FirstQueueMessageID},
+			})
+			require.NoError(t, err)
+		}
+		response, err := queue.ListQueues(ctx, &persistence.InternalListQueuesRequest{
+			QueueType:     queueType,
+			PageSize:      queueCount / 2,
+			NextPageToken: nextPageToken,
+		})
+		require.NoError(t, err)
+		for _, q := range response.Queues {
+			listed = append(listed, q.QueueName)
+		}
+		nextPageToken = response.NextPageToken
+		if len(nextPageToken) == 0 {
+			break
+		}
+	}
+	require.Equal(t, expected, listed)
 }
 
 func testListQueues(ctx context.Context, t *testing.T, queue persistence.QueueV2) {

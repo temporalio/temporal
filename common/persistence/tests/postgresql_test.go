@@ -727,6 +727,24 @@ func (p *PostgreSQLSuite) TestPGQueueV2() {
 	RunQueueV2TestSuiteForSQL(p.T(), testData.Factory)
 }
 
+func (p *PostgreSQLSuite) TestPGQueueV2ListQueuesAfterUpdate() {
+	testData, tearDown := setUpPostgreSQLTest(p.T(), p.pluginName, p.connectAttrs)
+	p.T().Cleanup(tearDown)
+	queue, err := testData.Factory.NewQueueV2()
+	p.Require().NoError(err)
+	adminDB, err := sql.NewSQLAdminDB(
+		sqlplugin.DbKindUnknown,
+		testData.Cfg,
+		resolver.NewNoopResolver(),
+		testData.Logger,
+		metrics.NoopMetricsHandler,
+	)
+	p.Require().NoError(err)
+	defer func() { p.Require().NoError(adminDB.Close()) }()
+	// With fresh statistics Postgres reads small tables in storage order rather than key order.
+	RunListQueuesAfterUpdateTest(p.T(), queue, func() error { return adminDB.Exec("ANALYZE queues") })
+}
+
 func (p *PostgreSQLSuite) TestPostgreSQLNexusEndpointPersistence() {
 	testData, tearDown := setUpPostgreSQLTest(p.T(), p.pluginName, p.connectAttrs)
 	p.T().Cleanup(tearDown)
