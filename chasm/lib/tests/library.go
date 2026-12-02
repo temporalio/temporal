@@ -16,6 +16,8 @@ type (
 		// retention is nil on the shared Library, so only test clusters, which register their own
 		// library instance (see Module), set a PayloadStore retention.
 		retention dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		// autoPersist is nil on the shared Library, so it uses DefaultAutoPersist.
+		autoPersist dynamicconfig.TypedPropertyFnWithNamespaceFilter[chasm.AutoPersistOptions]
 	}
 )
 
@@ -30,6 +32,9 @@ var (
 )
 
 var Library = &library{}
+
+// DefaultAutoPersist is the PayloadStore auto persist options.
+var DefaultAutoPersist = chasm.AutoPersistOptions{MaxUnpersistedDuration: time.Second}
 
 func (l *library) Name() string {
 	return libraryName
@@ -47,8 +52,12 @@ func (l *library) Components() []*chasm.RegistrableComponent {
 	opts := []chasm.RegistrableComponentOption{
 		chasm.WithBusinessIDAlias("PayloadStoreId"),
 		chasm.WithRecordPrincipals(),
-		chasm.WithSpeculativeOptions(chasm.SpeculativeOptions{
-			AutoPersist: &chasm.AutoPersistOptions{MaxUnpersistedDuration: time.Second},
+		chasm.WithSpeculativeOptions(func(ns *namespace.Namespace) chasm.SpeculativeOptions {
+			autoPersist := DefaultAutoPersist
+			if l.autoPersist != nil {
+				autoPersist = l.autoPersist(ns.Name().String())
+			}
+			return chasm.SpeculativeOptions{AutoPersist: autoPersist}
 		}),
 		chasm.WithSearchAttributes(
 			PayloadTotalCountSearchAttribute,

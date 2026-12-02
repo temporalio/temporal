@@ -4530,6 +4530,31 @@ func (s *nodeSuite) TestAutoPersist_Disabled() {
 	s.False(decision.PersistNow)
 }
 
+func (s *nodeSuite) TestAutoPersist_OffForNamespace() {
+	root, _ := s.cleanTestComponentTree()
+	var namespaces []string
+	s.setSpeculativeOptions(func(ns *namespace.Namespace) SpeculativeOptions {
+		namespaces = append(namespaces, ns.Name().String())
+		return SpeculativeOptions{}
+	})
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(time.Hour))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+	// The first speculative transition reads the options; the change stays pending after it.
+	s.Equal([]string{"test-namespace"}, namespaces)
+}
+
 func (s *nodeSuite) TestAutoPersist_FirstTransitionSetsDeadline() {
 	root, _ := s.cleanTestComponentTree()
 	s.enableAutoPersist(5 * time.Second)
@@ -4615,9 +4640,18 @@ func (s *nodeSuite) TestAutoPersist_CloseStartsNewWindow() {
 
 // enableAutoPersist sets AutoPersist on the test library's root component for this test's registry.
 func (s *nodeSuite) enableAutoPersist(maxUnpersistedDuration time.Duration) {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{AutoPersist: AutoPersistOptions{MaxUnpersistedDuration: maxUnpersistedDuration}}
+	})
+}
+
+func (s *nodeSuite) setSpeculativeOptions(speculativeOptions func(*namespace.Namespace) SpeculativeOptions) {
 	rc, ok := s.registry.ComponentFor(&TestComponent{})
 	s.Require().True(ok)
-	rc.speculativeOptions.AutoPersist = &AutoPersistOptions{MaxUnpersistedDuration: maxUnpersistedDuration}
+	rc.speculativeOptions = speculativeOptions
+	s.nodeBackend.HandleGetNamespaceEntry = func() *namespace.Namespace {
+		return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, false, nil, 0)
+	}
 }
 
 func (s *nodeSuite) applySpeculativeChange(root *Node, requestID string) {

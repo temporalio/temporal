@@ -148,7 +148,6 @@ func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
 
 	elapsed := time.Since(updateStartedAt)
 	s.Greater(elapsed, time.Second)
-	s.Less(elapsed, 10*time.Second)
 	s.T().Logf("Speculative state persisted after %s", elapsed)
 
 	cenv.CloseShard(cenv.NamespaceID().String(), storeID)

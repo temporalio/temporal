@@ -1953,8 +1953,14 @@ func (s *chasmEngineSuite) readActivityInfo(ref chasm.ComponentRef) *persistence
 
 const testMaxUnpersistedDuration = 5 * time.Second
 
+func testAutoPersist(*namespace.Namespace) chasm.SpeculativeOptions {
+	return chasm.SpeculativeOptions{
+		AutoPersist: chasm.AutoPersistOptions{MaxUnpersistedDuration: testMaxUnpersistedDuration},
+	}
+}
+
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistOnTransition() {
-	s.registerLibrary(&testChasmLibrary{autoPersist: &chasm.AutoPersistOptions{MaxUnpersistedDuration: testMaxUnpersistedDuration}})
+	s.registerLibrary(&testChasmLibrary{speculativeOptions: testAutoPersist})
 	ref := s.loadRunningTestExecution(1)
 
 	start := s.timeSource.Now()
@@ -1979,7 +1985,7 @@ func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistOnTransiti
 }
 
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistByWakeup() {
-	s.registerLibrary(&testChasmLibrary{autoPersist: &chasm.AutoPersistOptions{MaxUnpersistedDuration: testMaxUnpersistedDuration}})
+	s.registerLibrary(&testChasmLibrary{speculativeOptions: testAutoPersist})
 	//nolint:revive // unchecked-type-assertion
 	executor := newTimerQueueActiveTaskExecutor(
 		s.mockShard, s.executionCache, nil, s.mockShard.GetLogger(), metrics.NoopMetricsHandler, s.config, nil, nil,
@@ -4260,7 +4266,7 @@ func newTestComponentStateBlob(info *persistencespb.ActivityInfo) *commonpb.Data
 type testChasmLibrary struct {
 	chasm.UnimplementedLibrary
 
-	autoPersist *chasm.AutoPersistOptions
+	speculativeOptions func(*namespace.Namespace) chasm.SpeculativeOptions
 }
 
 func (l *testChasmLibrary) Name() string {
@@ -4272,7 +4278,7 @@ func (l *testChasmLibrary) Components() []*chasm.RegistrableComponent {
 		chasm.NewRegistrableComponent[*testComponent]("test_component",
 			chasm.WithSearchAttributes(testComponentPausedSearchAttribute),
 			chasm.WithRecordPrincipals(),
-			chasm.WithSpeculativeOptions(chasm.SpeculativeOptions{AutoPersist: l.autoPersist})),
+			chasm.WithSpeculativeOptions(l.speculativeOptions)),
 		chasm.NewRegistrableComponent[*testComponentNoMetadata]("test_component_no_metadata"),
 	}
 }

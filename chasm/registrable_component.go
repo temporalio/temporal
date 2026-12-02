@@ -33,21 +33,22 @@ type (
 
 		contextValues map[any]any
 
-		speculativeOptions SpeculativeOptions
+		speculativeOptions func(*namespace.Namespace) SpeculativeOptions
 	}
 
 	// SpeculativeOptions configures how executions of an archetype handle [WithSpeculative]
 	// transitions.
 	SpeculativeOptions struct {
-		// AutoPersist persists a pending speculative transition after a while. Nil leaves it
-		// pending until the next normal transition.
-		AutoPersist *AutoPersistOptions
+		// AutoPersist persists a pending speculative transition after a while. It is read when a
+		// speculative transition starts a new unpersisted window.
+		AutoPersist AutoPersistOptions
 	}
 
 	// AutoPersistOptions configures [SpeculativeOptions.AutoPersist].
 	AutoPersistOptions struct {
 		// MaxUnpersistedDuration is how long a speculative transition may stay unpersisted before it is
-		// persisted. It is a soft max: persisting can take slightly longer. Must be positive.
+		// persisted. It is a soft max: persisting can take slightly longer. Zero or less turns auto
+		// persist off, leaving the transition pending until the next normal transition.
 		MaxUnpersistedDuration time.Duration
 	}
 
@@ -108,10 +109,13 @@ func WithRecordPrincipals() RegistrableComponentOption {
 }
 
 // WithSpeculativeOptions sets how executions of this archetype handle [WithSpeculative] transitions.
-// It only has an effect on a component registered as the root of an execution.
-func WithSpeculativeOptions(options SpeculativeOptions) RegistrableComponentOption {
+// Each field documents when it is read. It only has an effect on a component registered as the root
+// of an execution.
+func WithSpeculativeOptions(
+	speculativeOptions func(*namespace.Namespace) SpeculativeOptions,
+) RegistrableComponentOption {
 	return func(rc *RegistrableComponent) {
-		rc.speculativeOptions = options
+		rc.speculativeOptions = speculativeOptions
 	}
 }
 
@@ -141,6 +145,15 @@ func WithRetention(
 	return func(rc *RegistrableComponent) {
 		rc.retention = retention
 	}
+}
+
+// SpeculativeOptions returns the speculative options registered via WithSpeculativeOptions for the
+// given namespace. It returns the zero value when none are registered.
+func (rc *RegistrableComponent) SpeculativeOptions(ns *namespace.Namespace) SpeculativeOptions {
+	if rc.speculativeOptions == nil {
+		return SpeculativeOptions{}
+	}
+	return rc.speculativeOptions(ns)
 }
 
 // Retention returns the retention registered via WithRetention for the given namespace, and
