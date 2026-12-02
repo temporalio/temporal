@@ -4,6 +4,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/common/namespace"
 	"google.golang.org/grpc"
 )
 
@@ -63,6 +64,7 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 			),
 			chasm.WithBusinessIDAlias("ActivityId"),
 			chasm.WithRecordPrincipals(),
+			chasm.WithPrincipalRecordingEnabled(l.principalPropagationEnabled),
 			chasm.WithContextValues(map[any]any{
 				ctxKeyActivityContext: &activityContext{
 					config: l.config,
@@ -70,6 +72,10 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 			}),
 		),
 	}
+}
+
+func (l *componentOnlyLibrary) principalPropagationEnabled(ns *namespace.Namespace) bool {
+	return ns != nil && l.config.principalPropagationEnabled(ns.Name().String())
 }
 
 // NewNilLibrary creates a Library with all nil handlers. Useful for

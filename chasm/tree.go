@@ -1771,7 +1771,7 @@ func (n *Node) closeTransactionRecordPrincipals(
 		return nil
 	}
 	principal := headers.GetPrincipal(ctx)
-	if principal == nil {
+	if principal == nil || !n.principalRecordingEnabled() {
 		return nil
 	}
 	root := n.root()
@@ -1806,6 +1806,11 @@ func (n *Node) recordsPrincipals() bool {
 	}
 	rc, ok := n.registry.ComponentByID(archetypeID)
 	return ok && rc.recordPrincipals
+}
+
+func (n *Node) principalRecordingEnabled() bool {
+	rc, ok := n.registry.ComponentByID(n.ArchetypeID())
+	return ok && (rc.principalRecordingEnabled == nil || rc.principalRecordingEnabled(n.backend.GetNamespaceEntry()))
 }
 
 // applyPendingComponentMetadata writes staged per-component framework metadata

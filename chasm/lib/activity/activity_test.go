@@ -284,6 +284,7 @@ func TestHandleStarted(t *testing.T) {
 						config: &Config{
 							BreakdownMetricsByTaskQueue:       dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(true),
 							EnableCancelActivityWorkerCommand: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+							EnablePrincipalPropagation:        dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 						},
 					}),
 				},
@@ -857,6 +858,7 @@ func newWorkerResponseTestActivity(
 	}
 	ctx.GoCtx = context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{config: &Config{
 		BreakdownMetricsByTaskQueue:               dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(true),
+		EnablePrincipalPropagation:                dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 		MutableStateActivityFailureSizeLimitError: dynamicconfig.GetIntPropertyFnFilteredByNamespace(defaultFailureSizeLimit),
 	}})
 

@@ -478,6 +478,9 @@ func (a *Activity) recordLastWorker(
 ) {
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.LastWorkerIdentity = identity
+	if !activityContextFromChasm(ctx).config.principalPropagationEnabled(ctx.NamespaceEntry().Name().String()) {
+		return
+	}
 	principalType := ctx.RequestHeader(headers.PrincipalTypeHeaderName)
 	principalName := ctx.RequestHeader(headers.PrincipalNameHeaderName)
 	if principalType != "" || principalName != "" {

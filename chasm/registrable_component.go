@@ -22,12 +22,13 @@ type (
 		componentID uint32
 		fqn         string
 
-		ephemeral        bool
-		singleCluster    bool
-		detached         bool
-		recordPrincipals bool
-		executionType    enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
-		retention        func(*namespace.Namespace) time.Duration
+		ephemeral                 bool
+		singleCluster             bool
+		detached                  bool
+		recordPrincipals          bool
+		principalRecordingEnabled func(*namespace.Namespace) bool
+		executionType             enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
+		retention                 func(*namespace.Namespace) time.Duration
 
 		searchAttributesMapper *VisibilitySearchAttributesMapper
 
@@ -116,6 +117,16 @@ func WithSpeculativeOptions(
 ) RegistrableComponentOption {
 	return func(rc *RegistrableComponent) {
 		rc.speculativeOptions = speculativeOptions
+	}
+}
+
+// WithPrincipalRecordingEnabled controls whether a component registered with
+// WithRecordPrincipals records the caller principal for an execution.
+func WithPrincipalRecordingEnabled(
+	enabled func(*namespace.Namespace) bool,
+) RegistrableComponentOption {
+	return func(rc *RegistrableComponent) {
+		rc.principalRecordingEnabled = enabled
 	}
 }
 
