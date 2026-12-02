@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -122,4 +123,62 @@ func (r *Registry) Delete(key Switch, matcher Matcher) {
 		r.failpoints[key.name] = regs
 	}
 	r.mayFire.Store(len(r.failpoints) > 0)
+}
+
+// SetRules replaces the registry's rules. The registry consults them for a key only when no
+// failpoint is registered for that key and scope, so a test's failpoint always wins over a rule.
+//
+// The first rule that matches the key and the scope decides, even if it did not activate the key. A
+// rule with an ActivationProbability of 0 therefore keeps a key out of the rules after it.
+//
+// SetRules returns an error for a rule that an earlier rule always decides first, such as an exact
+// key after a pattern that matches it, since it could never fire.
+//
+// SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
+// outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
+// another rule. A pattern that matches no key is valid. No rules clears the list.
+//
+// A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
+// Any other rule starts with fresh counters and fresh activation decisions.
+func (r *Registry) SetRules(seed uint64, rules []Rule) error {
+	if err := validateRules(rules); err != nil {
+		return err
+	}
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	prev := r.rules.Load()
+	if len(rules) == 0 {
+		r.rules.Store(nil)
+		return nil
+	}
+	if prev != nil && prev.seed == seed && slices.EqualFunc(prev.rules, rules, func(a *ruleState, b Rule) bool { return a.Rule == b }) {
+		return nil
+	}
+	next := &ruleList{seed: seed, rules: make([]*ruleState, len(rules))}
+	for i, rule := range rules {
+		if prev != nil && prev.seed == seed {
+			if j := slices.IndexFunc(prev.rules, func(s *ruleState) bool { return s.Rule == rule }); j >= 0 {
+				next.rules[i] = prev.rules[j]
+				continue
+			}
+		}
+		next.rules[i] = &ruleState{Rule: rule}
+	}
+	r.rules.Store(next)
+	return nil
+}
+
+// fireRule reports whether the first rule that matches the key name and the scope fires.
+func (r *Registry) fireRule(name string, scope Scope) bool {
+	list := r.rules.Load()
+	// A zero Switch has no name, which a pattern would otherwise match.
+	if list == nil || name == "" {
+		return false
+	}
+	for _, c := range list.candidates(name) {
+		if c.rule.Scope.matches(scope) {
+			return c.fire(list.seed, scope)
+		}
+	}
+	return false
 }
