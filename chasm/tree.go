@@ -2011,6 +2011,9 @@ func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
 	}
 	n.speculativeTransitionPending = true
 	n.speculativeTransitionFailoverVersion = n.backend.GetCurrentVersion()
+	if n.autoPersistDue(n.backend.Now()) {
+		return nil
+	}
 	return n.ScheduleMemoryWakeup()
 }
 

@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -3034,6 +3035,29 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NamespaceNo
 
 	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
 	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_LockErrorIsPreLock() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	mockCache.EXPECT().GetOrCreateChasmExecution(
+		gomock.Any(), s.mockShard, gomock.Any(), gomock.Any(), tests.ArchetypeID, locks.PriorityLow,
+	).Return(nil, nil, consts.ErrResourceExhaustedBusyWorkflow).Times(1)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.ErrorAs(resp.ExecutionErr, new(*queues.ChasmMemoryTimerPreLockError))
+	s.ErrorIs(resp.ExecutionErr, consts.ErrResourceExhaustedBusyWorkflow)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_LoadErrorIsNotPreLock() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	loadErr := errors.New("load failed")
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(nil, loadErr).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.ErrorIs(resp.ExecutionErr, loadErr)
+	s.NotErrorAs(resp.ExecutionErr, new(*queues.ChasmMemoryTimerPreLockError))
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndReschedules() {

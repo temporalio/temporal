@@ -4556,6 +4556,7 @@ func (s *nodeSuite) TestAutoPersist_FirstTransitionSetsDeadline() {
 func (s *nodeSuite) TestAutoPersist_TransitionAfterDeadlinePersists() {
 	root, _ := s.cleanTestComponentTree()
 	s.enableAutoPersist(5 * time.Second)
+	armed := s.recordMemoryTimers()
 	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
 	s.timeSource.Update(start)
 	s.applySpeculativeChange(root, "a")
@@ -4565,6 +4566,8 @@ func (s *nodeSuite) TestAutoPersist_TransitionAfterDeadlinePersists() {
 	decision, err := root.SpeculativeTransitionDecision(context.Background())
 	s.NoError(err)
 	s.True(decision.PersistNow)
+	// The due transition persists now, so only the first transition arms a timer.
+	s.Len(*armed, 1)
 }
 
 func (s *nodeSuite) TestAutoPersist_WakeupPersistsWhenDue() {

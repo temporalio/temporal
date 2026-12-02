@@ -590,9 +590,6 @@ func (e *ChasmEngine) applyUpdateWithLease(
 		if err := mutableState.ValidateChasmSpeculativeTransition(); err != nil {
 			return nil, err
 		}
-		if err := chasmTree.ScheduleMemoryWakeup(); err != nil {
-			return nil, err
-		}
 		if decision.NotifyPollers {
 			workflowKey := mutableState.GetWorkflowKey()
 			e.NotifyExecution(chasm.ExecutionKey{
