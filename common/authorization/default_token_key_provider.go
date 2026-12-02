@@ -34,17 +34,9 @@ type defaultTokenKeyProvider struct {
 
 var _ TokenKeyProvider = (*defaultTokenKeyProvider)(nil)
 
-// jwksHTTPClient bounds how long a single JWKS retrieval may take. openURI previously used the
-// package-level http.Get, which has no overall timeout, so an endpoint that accepted the
-// connection and never responded blocked updateKeys indefinitely - including the synchronous
-// call from initialize, which runs inside NewDefaultTokenKeyProvider.
-//
-// No Transport is set, so this uses http.DefaultTransport, whose dial timeout is 30s and TLS
-// handshake budget 10s; 30s overall therefore does not cut off a legitimately slow connection
-// mid-handshake. Client.Timeout also covers reading the response body, which openURI returns to
-// updateKeysFromURI, so a slow-trickling body is bounded too. The refresh goroutine fetches
-// sequentially, so a slow fetch delays the next tick rather than overlapping with it. A var
-// rather than a const so tests can shorten it.
+// jwksHTTPClient bounds each JWKS fetch at 30s, covering the connection, any redirects and
+// reading the response body, so an unresponsive endpoint cannot block startup or a key refresh.
+// It is a var so tests can shorten the timeout.
 var jwksHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 func NewDefaultTokenKeyProvider(cfg *config.Authorization, logger log.Logger) *defaultTokenKeyProvider {
