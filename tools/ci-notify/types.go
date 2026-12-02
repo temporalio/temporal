@@ -4,7 +4,7 @@ import (
 	"sort"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 // FailureReport aggregates all failure information.

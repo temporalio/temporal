@@ -64,6 +64,17 @@ func (s *RateLimitManagerSuite) TestUpdatePerKeySimpleRateLimitLocked_WhenFairne
 	rateLimitManager.mu.Unlock()
 }
 
+func TestRateLimitManagerWholeQueueLimitSnapshot(t *testing.T) {
+	t.Parallel()
+	manager := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(1, time.Second)}
+	initial := manager.GetWholeQueueLimit()
+	require.Same(t, initial, manager.GetWholeQueueLimit())
+
+	manager.wholeQueueLimit = simplelimiter.MakeParams(2, time.Second)
+	require.Equal(t, manager.wholeQueueLimit, *manager.GetWholeQueueLimit())
+	require.Equal(t, simplelimiter.MakeParams(1, time.Second), *initial)
+}
+
 func TestRateLimitManagerInitialGrants(t *testing.T) {
 	t.Parallel()
 
