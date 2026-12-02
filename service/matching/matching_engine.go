@@ -1514,7 +1514,7 @@ func (e *matchingEngineImpl) CancelOutstandingWorkerPolls(
 		// fully rolled out. This check is only needed during the transition since the legacy
 		// frontend fan-out path may send non-root partitions to this handler.
 		if partition.IsRoot() && partition.Kind() != enumspb.TASK_QUEUE_KIND_STICKY {
-			return e.cancelOutstandingWorkerPollsForAllPartitions(ctx, request, partition, ns)
+			return e.cancelOutstandingWorkerPollsForAllPartitions(ctx, request, partition)
 		}
 	}
 	// TODO: Delete this code path after EnableMatchingFanOutForPollCancellation is rolled out.
@@ -1530,24 +1530,15 @@ func (e *matchingEngineImpl) cancelOutstandingWorkerPollsForAllPartitions(
 	ctx context.Context,
 	request *matchingservice.CancelOutstandingWorkerPollsRequest,
 	rootPartition tqid.Partition,
-	ns namespace.Name,
 ) (*matchingservice.CancelOutstandingWorkerPollsResponse, error) {
-	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, false, loadCauseOtherWrite)
+	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, true, loadCauseOtherWrite)
 	if err != nil {
 		return nil, err
 	}
-	var numPartitions int
-	if rootPM == nil {
-		numPartitions, err = e.readPersistedPartitionCount(ctx, rootPartition, ns)
-		if _, notFound := errors.AsType[*serviceerror.NotFound](err); err != nil && !notFound {
-			return nil, fmt.Errorf("could not read partition count: %w", err)
-		}
-	} else {
-		numPartitions = int(rootPM.GetUserDataManager().PartitionScale().GetRead())
-	}
-	tq := rootPartition.TaskQueue()
+	// Ephemeral data carries the real read partition count once dynamic partitioning is active.
+	numPartitions := int(rootPM.GetUserDataManager().PartitionScale().GetRead())
 	if numPartitions <= 0 {
-		numPartitions = max(1, e.config.NumTaskqueueReadPartitions(ns.String(), tq.Name(), tq.TaskType()))
+		numPartitions = rootPM.GetConfig().NumReadPartitions()
 	}
 
 	e.logger.Debug("Initiating fan-out for worker poll cancellation",
@@ -1567,6 +1558,7 @@ func (e *matchingEngineImpl) cancelOutstandingWorkerPollsForAllPartitions(
 	// unroutable partition gets a synthetic key so it's sent as an individual RPC.
 	routingClient, _ := e.matchingRawClient.(matching.RoutingClient) //nolint:revive // unchecked-type-assertion: nil is the desired zero value
 	self := e.hostInfoProvider.HostInfo().Identity()
+	tq := rootPartition.TaskQueue()
 	partitionsByTarget := make(map[string][]*tqid.NormalPartition, numPartitions)
 
 	for i := range numPartitions {
@@ -1635,32 +1627,6 @@ func (e *matchingEngineImpl) cancelOutstandingWorkerPollsForAllPartitions(
 	return &matchingservice.CancelOutstandingWorkerPollsResponse{
 		CancelledCount: totalCancelled.Load(),
 	}, nil
-}
-
-// readPersistedPartitionCount returns the saved read count without loading the queue.
-func (e *matchingEngineImpl) readPersistedPartitionCount(
-	ctx context.Context,
-	rootPartition tqid.Partition,
-	ns namespace.Name,
-) (int, error) {
-	queue := UnversionedQueueKey(rootPartition)
-	queueName := queue.PersistenceName()
-	taskType := queue.TaskType()
-	taskManager := e.taskManager
-	fairness := e.config.EnableFairness(ns.String(), queueName, taskType)
-	if rootPartition.SupportsFairness() && fairness.Value(rootPartition.GradualChangeKey(), e.timeSource.Now()) {
-		taskManager = e.fairTaskManager
-	}
-
-	response, err := taskManager.GetTaskQueue(ctx, &persistence.GetTaskQueueRequest{
-		NamespaceID: queue.NamespaceId(),
-		TaskQueue:   queueName,
-		TaskType:    taskType,
-	})
-	if err != nil {
-		return 0, err
-	}
-	return int(scaleStateToReadCount(response.TaskQueueInfo.GetPartitionScaleState())), nil
 }
 
 // CancelOutstandingWorkerPollsPartition cancels outstanding polls for workers on the
