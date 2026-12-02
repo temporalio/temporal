@@ -16,14 +16,16 @@ func NewDimension(name string) Dimension {
 	return Dimension{name: name}
 }
 
-// Is returns the value that a call site reports for the dimension.
-func (d Dimension) Is(value string) ScopeValue {
-	return ScopeValue{dimension: d, value: value}
+// Is returns the value that a call site reports for the dimension. The value can be of any
+// string-based type, such as a namespace ID, and is compared as a string.
+func (d Dimension) Is[V ~string](value V) ScopeValue {
+	return ScopeValue{dimension: d, value: string(value)}
 }
 
-// Matches returns a Matcher for executions that report value for the dimension.
-func (d Dimension) Matches(value string) Matcher {
-	return Matcher{dimension: d, value: value}
+// Matches returns a Matcher for executions that report value for the dimension. The value can be
+// of any string-based type, and is compared as a string.
+func (d Dimension) Matches[V ~string](value V) Matcher {
+	return Matcher{dimension: d, value: string(value)}
 }
 
 // ScopeValue is a value of one dimension.

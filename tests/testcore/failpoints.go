@@ -29,6 +29,6 @@ func InjectFailpointIn(
 ) *failpoint.Failpoint {
 	t.Helper()
 	// Build a new slice, so that the append can't write into the caller's backing array.
-	scoped := append(slices.Clip(opts), failpointtest.Scoped(failpointscope.NamespaceID.Matches(nsID.String())))
+	scoped := append(slices.Clip(opts), failpointtest.Scoped(failpointscope.NamespaceID.Matches(nsID)))
 	return failpointtest.Inject(t, cluster.host.failpointRegistry, key, scoped...)
 }

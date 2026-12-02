@@ -16,6 +16,6 @@ func TestInjectFailpointIsLimitedToTheNamespace(t *testing.T) {
 
 	fp := env.InjectFailpoint(matching.SkipSyncMatch, failpointtest.MayNotFire())
 
-	require.Same(t, fp, registry.Get(matching.SkipSyncMatch, failpointscope.NamespaceID.Matches(env.NamespaceID().String())))
+	require.Same(t, fp, registry.Get(matching.SkipSyncMatch, failpointscope.NamespaceID.Matches(env.NamespaceID())))
 	require.Nil(t, registry.Get(matching.SkipSyncMatch, failpoint.AnyScope))
 }

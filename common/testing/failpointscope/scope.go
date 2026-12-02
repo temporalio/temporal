@@ -18,10 +18,10 @@ var (
 func Scope(id namespace.ID, name namespace.Name) failpoint.Scope {
 	scope := make(failpoint.Scope, 0, 2)
 	if id != "" {
-		scope = append(scope, NamespaceID.Is(id.String()))
+		scope = append(scope, NamespaceID.Is(id))
 	}
 	if name != "" {
-		scope = append(scope, Namespace.Is(name.String()))
+		scope = append(scope, Namespace.Is(name))
 	}
 	return scope
 }
