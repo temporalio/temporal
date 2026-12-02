@@ -404,6 +404,9 @@ func (s *WorkflowHandlerSuite) getWorkflowHandler(config *Config) *WorkflowHandl
 func (s *WorkflowHandlerSuite) TestRespondNexusTaskCompleted_PreservesTaskQueueKindFromToken() {
 	config := s.newConfig()
 	wh := s.getWorkflowHandler(config)
+	serializationContext := &nexuspb.PropagatedSerializationContext{
+		Endpoint: "payments", Service: "checkout", Operation: "charge",
+	}
 
 	testCases := []struct {
 		name         string
@@ -443,12 +446,14 @@ func (s *WorkflowHandlerSuite) TestRespondNexusTaskCompleted_PreservesTaskQueueK
 					s.Require().Equal(s.testNamespaceID.String(), req.GetNamespaceId())
 					s.Require().Equal("test-task-id", req.GetTaskId())
 					s.Equal(tc.expectedKind, req.GetTaskQueue().GetKind())
+					s.ProtoEqual(serializationContext, req.GetRequest().GetPropagatedNexusSerializationContext())
 					return &matchingservice.RespondNexusTaskCompletedResponse{}, nil
 				})
 
 			_, err = wh.RespondNexusTaskCompleted(context.Background(), &workflowservice.RespondNexusTaskCompletedRequest{
-				Namespace: s.testNamespace.String(),
-				TaskToken: token,
+				Namespace:                           s.testNamespace.String(),
+				TaskToken:                           token,
+				PropagatedNexusSerializationContext: serializationContext,
 			})
 			s.NoError(err)
 		})
@@ -458,6 +463,9 @@ func (s *WorkflowHandlerSuite) TestRespondNexusTaskCompleted_PreservesTaskQueueK
 func (s *WorkflowHandlerSuite) TestRespondNexusTaskFailed_PreservesTaskQueueKindFromToken() {
 	config := s.newConfig()
 	wh := s.getWorkflowHandler(config)
+	serializationContext := &nexuspb.PropagatedSerializationContext{
+		Endpoint: "payments", Service: "checkout", Operation: "charge",
+	}
 
 	testCases := []struct {
 		name         string
@@ -497,12 +505,14 @@ func (s *WorkflowHandlerSuite) TestRespondNexusTaskFailed_PreservesTaskQueueKind
 					s.Require().Equal(s.testNamespaceID.String(), req.GetNamespaceId())
 					s.Require().Equal("test-task-id", req.GetTaskId())
 					s.Equal(tc.expectedKind, req.GetTaskQueue().GetKind())
+					s.ProtoEqual(serializationContext, req.GetRequest().GetPropagatedNexusSerializationContext())
 					return &matchingservice.RespondNexusTaskFailedResponse{}, nil
 				})
 
 			_, err = wh.RespondNexusTaskFailed(context.Background(), &workflowservice.RespondNexusTaskFailedRequest{
-				Namespace: s.testNamespace.String(),
-				TaskToken: token,
+				Namespace:                           s.testNamespace.String(),
+				TaskToken:                           token,
+				PropagatedNexusSerializationContext: serializationContext,
 				Failure: &failurepb.Failure{
 					Message: "test failure",
 					FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
