@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -67,6 +68,7 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/matching/hooks"
@@ -136,8 +138,17 @@ type (
 	}
 
 	userDataUpdate struct {
-		taskQueue string
-		update    persistence.SingleTaskQueueUserDataUpdate
+		taskQueue       string
+		update          persistence.SingleTaskQueueUserDataUpdate
+		replicationInfo *matchingservice.TaskQueueUserDataReplicationInfo
+	}
+
+	userDataReplicationApplyObservation struct {
+		info           *matchingservice.TaskQueueUserDataReplicationInfo
+		details        map[string]any
+		stage          string
+		cachedUserData *persistencespb.TaskQueueUserData
+		mergedUserData *persistencespb.TaskQueueUserData
 	}
 
 	// routeCheck is a time at which ownership of a loaded partition, or of the Nexus endpoints
@@ -175,6 +186,7 @@ type (
 		tokenSerializer               *tasktoken.Serializer
 		historySerializer             serialization.Serializer
 		logger                        log.Logger
+		eventLogger                   otellog.Logger
 		throttledLogger               log.ThrottledLogger
 		namespaceRegistry             namespace.Registry
 		hostInfoProvider              membership.HostInfoProvider
@@ -319,6 +331,7 @@ func NewEngine(
 	historySerializer serialization.Serializer,
 	taskHookFactories []hooks.TaskHookFactory,
 	partitionScalerFactory PartitionScalerFactory,
+	eventLogger otellog.Logger,
 ) Engine {
 	scopedMetricsHandler := metricsHandler.WithTags(metrics.OperationTag(metrics.MatchingEngineScope))
 	e := &matchingEngineImpl{
@@ -331,6 +344,7 @@ func NewEngine(
 		workerDeploymentClient: workerDeploymentClient,
 		historySerializer:      historySerializer,
 		logger:                 log.With(logger, tag.ComponentMatchingEngine),
+		eventLogger:            eventLogger,
 		throttledLogger:        log.With(throttledLogger, tag.ComponentMatchingEngine),
 		namespaceRegistry:      namespaceRegistry,
 		hostInfoProvider:       hostInfoProvider,
@@ -2793,11 +2807,24 @@ func (e *matchingEngineImpl) SyncDeploymentUserData(
 func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 	ctx context.Context,
 	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
-) (*matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, error) {
+) (response *matchingservice.ApplyTaskQueueUserDataReplicationEventResponse, retErr error) {
+	observation := e.newUserDataReplicationApplyObservation(req)
+	if observation != nil {
+		defer func() {
+			// A panic leaves both return values unset and is handled by the caller.
+			if response != nil || retErr != nil {
+				e.emitUserDataReplicationRootApply(req, observation, retErr)
+			}
+		}()
+	}
 	namespaceID := namespace.ID(req.GetNamespaceId())
 	ns, err := e.namespaceRegistry.GetNamespaceByID(namespaceID)
 	if err != nil {
 		return nil, err
+	}
+	if observation != nil {
+		observation.info.Namespace = ns.Name().String()
+		observation.stage = "partition_load"
 	}
 	taskQueueFamily, err := tqid.NewTaskQueueFamily(req.NamespaceId, req.GetTaskQueue())
 	if err != nil {
@@ -2811,11 +2838,21 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 		// Avoid setting a limit to allow the replication event to always be applied
 		TaskQueueLimitPerBuildId: 0,
 		Source:                   "ApplyTaskQueueUserDataReplicationEvent",
+		replicationObservation:   observation,
 	}
 	_, err = pm.GetUserDataManager().UpdateUserData(ctx, updateOptions, func(current *persistencespb.TaskQueueUserData) (*persistencespb.TaskQueueUserData, bool, error) {
 		incoming := req.GetUserData()
 		currentVersioningData := current.GetVersioningData()
 		incomingVersioningData := incoming.GetVersioningData()
+		if observation != nil {
+			observation.stage = "build_id_revival_visibility_check"
+			if incomingClock := incoming.GetClock(); incomingClock != nil {
+				observation.details["incoming_hlc"] = taskQueueUserDataClockDetails(incomingClock)
+			}
+			if currentClock := current.GetClock(); currentClock != nil {
+				observation.details["current_hlc"] = taskQueueUserDataClockDetails(currentClock)
+			}
+		}
 		_, buildIdsRemoved := GetBuildIdDeltas(currentVersioningData, incomingVersioningData)
 		var buildIdsToRevive []string
 		for _, buildId := range buildIdsRemoved {
@@ -2856,6 +2893,12 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			otherUserData = nil
 		}
 		mergedUserData, mergeConflicts := mergeTaskQueueUserDataDeployments(baseUserData, otherUserData)
+		if observation != nil {
+			observation.details["base_selection_reason"] = string(selectionReason)
+			observation.details["revision_merge_enabled"] = revisionMergeEnabled
+			observation.details["merge_deployment_data"] = shouldMergeDeploymentData
+			observation.details["merge_conflict_count"] = len(mergeConflicts)
+		}
 
 		// Merge V1 sets.
 		mergedVersioningData := MergeVersioningData(currentVersioningData, incomingVersioningData)
@@ -2874,6 +2917,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			incoming.GetClock(),
 		)
 
+		revivedBuildIDs := 0
 		for _, buildId := range buildIdsToRevive {
 			setIdx, buildIDIdx := worker_versioning.FindBuildId(mergedVersioningData, buildId)
 			if setIdx == -1 {
@@ -2881,6 +2925,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			}
 			set := mergedVersioningData.VersionSets[setIdx]
 			set.BuildIds[buildIDIdx] = e.reviveBuildId(ns, req.GetTaskQueue(), set.GetBuildIds()[buildIDIdx])
+			revivedBuildIDs++
 			mergedUserData.Clock = hlc.Max(mergedUserData.Clock, set.BuildIds[buildIDIdx].StateUpdateTimestamp)
 
 			setDefault := set.BuildIds[len(set.BuildIds)-1]
@@ -2889,6 +2934,7 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 				// x. We discovered we're still using the other one, so we revive it. now we also have to revive the default
 				// for set x, or it will be left with the wrong default.
 				set.BuildIds[len(set.BuildIds)-1] = e.reviveBuildId(ns, req.GetTaskQueue(), setDefault)
+				revivedBuildIDs++
 				mergedUserData.Clock = hlc.Max(mergedUserData.Clock, setDefault.StateUpdateTimestamp)
 			}
 		}
@@ -2897,9 +2943,75 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 			// No need to keep the v1 tombstones around after replication.
 			mergedUserData.VersioningData = ClearTombstones(mergedVersioningData)
 		}
+		if observation != nil {
+			observation.details["revived_build_id_count"] = revivedBuildIDs
+			// Capture immutable snapshots while the cache is locked. Compare them when emitting the event.
+			observation.cachedUserData = current
+			observation.mergedUserData = mergedUserData
+		}
 		return mergedUserData, len(buildIdsToRevive) > 0, nil
 	})
 	return &matchingservice.ApplyTaskQueueUserDataReplicationEventResponse{}, err
+}
+
+func (e *matchingEngineImpl) userDataReplicationEventsEnabled() bool {
+	return e.eventLogger != nil && e.config.TaskQueueUserDataReplicationEvents != nil &&
+		e.config.TaskQueueUserDataReplicationEvents()
+}
+
+func (e *matchingEngineImpl) newUserDataReplicationApplyObservation(
+	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
+) *userDataReplicationApplyObservation {
+	if !e.userDataReplicationEventsEnabled() {
+		return nil
+	}
+	info := common.CloneProto(req.GetReplicationInfo())
+	if info == nil {
+		info = &matchingservice.TaskQueueUserDataReplicationInfo{
+			TargetCluster: e.clusterMeta.GetCurrentClusterName(),
+		}
+	}
+	info.CallId = uuid.NewString()
+	info.RootHost = e.hostInfoProvider.HostInfo().Identity()
+	return &userDataReplicationApplyObservation{
+		info:    info,
+		stage:   "namespace_lookup",
+		details: make(map[string]any),
+	}
+}
+
+func (e *matchingEngineImpl) emitUserDataReplicationRootApply(
+	req *matchingservice.ApplyTaskQueueUserDataReplicationEventRequest,
+	observation *userDataReplicationApplyObservation,
+	err error,
+) {
+	if observation.mergedUserData != nil {
+		if summary := summarizeDeploymentMerge(req.GetUserData(), observation.cachedUserData, observation.mergedUserData); summary != nil {
+			observation.details["deployment_merge"] = summary
+		}
+	}
+	if err != nil {
+		observation.details["outcome"] = "failed"
+		observation.details["failure_stage"] = observation.stage
+	} else {
+		observation.details["outcome"] = "acknowledged"
+	}
+	wideevents.Emit(e.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
+		Phase:       wideevents.TaskQueueUserDataRootApply,
+		NamespaceID: req.GetNamespaceId(),
+		TaskQueue:   req.GetTaskQueue(),
+		Info:        observation.info,
+		Details:     observation.details,
+		Error:       err,
+	})
+}
+
+func taskQueueUserDataClockDetails(snapshot *clockspb.HybridLogicalClock) map[string]any {
+	return map[string]any{
+		"wall_clock": snapshot.GetWallClock(),
+		"version":    snapshot.GetVersion(),
+		"cluster_id": snapshot.GetClusterId(),
+	}
 }
 
 func (e *matchingEngineImpl) recordTaskQueueUserDataMergeConflicts(
@@ -3072,7 +3184,7 @@ func recordSessionWorkerQueueDrain(handler metrics.Handler, namespaceName string
 func (e *matchingEngineImpl) UpdateTaskQueueUserData(ctx context.Context, request *matchingservice.UpdateTaskQueueUserDataRequest) (*matchingservice.UpdateTaskQueueUserDataResponse, error) {
 	namespaceId := namespace.ID(request.NamespaceId)
 	var applied, conflicting bool
-	persistenceErr, ctxErr := e.userDataUpdateBatcher.Add(ctx, namespaceId, &userDataUpdate{
+	update := &userDataUpdate{
 		taskQueue: request.GetTaskQueue(),
 		update: persistence.SingleTaskQueueUserDataUpdate{
 			UserData:        request.UserData,
@@ -3081,7 +3193,13 @@ func (e *matchingEngineImpl) UpdateTaskQueueUserData(ctx context.Context, reques
 			Applied:         &applied,
 			Conflicting:     &conflicting,
 		},
-	})
+	}
+	if info := request.GetReplicationInfo(); info.GetCallId() != "" && e.userDataReplicationEventsEnabled() {
+		conflictVersion := int64(-1)
+		update.replicationInfo = info
+		update.update.ConflictVersion = &conflictVersion
+	}
+	persistenceErr, ctxErr := e.userDataUpdateBatcher.Add(ctx, namespaceId, update)
 	if ctxErr != nil {
 		// Return context errors as-is.
 		return nil, ctxErr
@@ -3482,10 +3600,53 @@ func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, 
 		updatesMap[update.taskQueue] = &update.update
 	}
 
-	// now apply the batch of updates
-	return e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
+	err := e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
 		NamespaceID: namespaceId.String(),
 		Updates:     updatesMap,
+	})
+	for _, update := range batch {
+		if update.replicationInfo != nil {
+			e.emitUserDataReplicationTargetWrite(namespaceId, update, updatesMap[update.taskQueue] == &update.update, err)
+		}
+	}
+	return err
+}
+
+func (e *matchingEngineImpl) emitUserDataReplicationTargetWrite(
+	namespaceID namespace.ID,
+	input *userDataUpdate,
+	submitted bool,
+	batchErr error,
+) {
+	if !e.userDataReplicationEventsEnabled() {
+		return
+	}
+	update := &input.update
+	expectedVersion := update.UserData.GetVersion()
+	details := map[string]any{"expected_storage_version": expectedVersion}
+	switch {
+	case !submitted:
+		details["outcome"] = "overwritten_in_batch"
+	case *update.Applied:
+		details["outcome"] = "committed"
+		details["committed_storage_version"] = expectedVersion + 1
+	case *update.Conflicting:
+		details["outcome"] = "conditional_write_conflict"
+		if version := *update.ConflictVersion; version >= 0 {
+			details["observed_storage_version"] = version
+		}
+	default:
+		details["outcome"] = "unknown"
+		if batchErr != nil {
+			details["batch_error_code"] = wideevents.TaskQueueUserDataReplicationErrorCode(batchErr).String()
+		}
+	}
+	wideevents.Emit(e.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
+		Phase:       wideevents.TaskQueueUserDataTargetWrite,
+		NamespaceID: namespaceID.String(),
+		TaskQueue:   input.taskQueue,
+		Info:        input.replicationInfo,
+		Details:     details,
 	})
 }
 
