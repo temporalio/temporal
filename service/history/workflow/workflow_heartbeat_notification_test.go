@@ -78,7 +78,7 @@ func TestIsWorkflowHeartbeatNotificationEnabled(t *testing.T) {
 			t.Parallel()
 			shard := historyi.NewMockShardContext(gomock.NewController(t))
 			shard.EXPECT().GetConfig().Return(&configs.Config{
-				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return tc.percent },
+				WorkflowHeartbeatNotificationRolloutPercent: func() int { return tc.percent },
 			})
 			require.Equal(t, tc.want, isWorkflowHeartbeatNotificationEnabled(shard, "namespace", "workflow"))
 		})
@@ -89,7 +89,7 @@ func TestWorkflowHeartbeatNotificationRolloutIsSticky(t *testing.T) {
 	t.Parallel()
 	shard := historyi.NewMockShardContext(gomock.NewController(t))
 	shard.EXPECT().GetConfig().Return(&configs.Config{
-		WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 50 },
+		WorkflowHeartbeatNotificationRolloutPercent: func() int { return 50 },
 	}).AnyTimes()
 
 	selected := 0
@@ -210,7 +210,7 @@ func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 			shard := historyi.NewMockShardContext(controller)
 			if tc.firstType != "" {
 				shard.EXPECT().GetConfig().Return(&configs.Config{
-					WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 0 },
+					WorkflowHeartbeatNotificationRolloutPercent: func() int { return 0 },
 				})
 			}
 			workflowContext.handleWorkflowHeartbeatNotification(shard, newEvents)

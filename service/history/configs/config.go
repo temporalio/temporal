@@ -425,7 +425,7 @@ type Config struct {
 	EnableWorkflowEagerDispatchCheck  dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	NamespaceCacheRefreshInterval     dynamicconfig.DurationPropertyFn
 
-	WorkflowHeartbeatNotificationRolloutPercent dynamicconfig.IntPropertyFnWithNamespaceFilter
+	WorkflowHeartbeatNotificationRolloutPercent dynamicconfig.IntPropertyFn
 
 	// ArchivalQueueProcessor settings
 	ArchivalProcessorSchedulerWorkerCount               dynamicconfig.TypedSubscribable[int]

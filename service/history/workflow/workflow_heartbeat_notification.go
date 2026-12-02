@@ -16,7 +16,7 @@ const WorkflowHeartbeatNotificationUpdateAdmittedMetricTag = "UpdateAdmitted"
 func isWorkflowHeartbeatNotificationEnabled(
 	shardCtx historyi.ShardContext, namespaceName, workflowID string) bool {
 	config := shardCtx.GetConfig()
-	rolloutPercent := config.WorkflowHeartbeatNotificationRolloutPercent(namespaceName)
+	rolloutPercent := config.WorkflowHeartbeatNotificationRolloutPercent()
 	return dynamicconfig.RolloutAccepts(
 		[]byte(namespaceName+"\x00"+workflowID),
 		rolloutPercent,
