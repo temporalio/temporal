@@ -1,6 +1,7 @@
 package failpointrules
 
 import (
+	"fmt"
 	"sync"
 
 	"go.temporal.io/server/common/dynamicconfig"
@@ -44,7 +45,10 @@ func (w *configWatcher) Start() error {
 			}
 		})
 	}
-	err := w.apply(w.read())
+	raw, err := w.read()
+	if err == nil {
+		err = w.apply(raw)
+	}
 	var cancel func()
 	if err != nil {
 		// Stopped before the lock is released, so no queued update applies after a failed start.
@@ -80,7 +84,11 @@ func (w *configWatcher) Update() error {
 	if w.stopped {
 		return nil
 	}
-	return w.apply(w.read())
+	raw, err := w.read()
+	if err != nil {
+		return err
+	}
+	return w.apply(raw)
 }
 
 func (w *configWatcher) notified() {
@@ -89,11 +97,17 @@ func (w *configWatcher) notified() {
 	}
 }
 
-func (w *configWatcher) read() any {
-	for _, cv := range w.client.GetValue(w.key) {
+// read returns the value that has no constraints, nil if the setting has no values. A setting that
+// has only constrained values is an error: the apply would read it as absent.
+func (w *configWatcher) read() (any, error) {
+	cvs := w.client.GetValue(w.key)
+	for _, cv := range cvs {
 		if cv.Constraints == (dynamicconfig.Constraints{}) {
-			return cv.Value
+			return cv.Value, nil
 		}
 	}
-	return nil
+	if len(cvs) > 0 {
+		return nil, fmt.Errorf("%s takes no constraints, but only constrained values are set; limit a rule to a namespace with its scope", w.key)
+	}
+	return nil, nil
 }

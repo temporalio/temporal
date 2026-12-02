@@ -36,6 +36,13 @@ func newTestApplier(t *testing.T, value any) (*applier, *failpoint.Registry, *dy
 	return newApplier(registry, struct{ dynamicconfig.Client }{client}, log.NewNoopLogger()), registry, client
 }
 
+// constrainedClient has only a namespace-constrained value for every setting.
+type constrainedClient struct{ value any }
+
+func (c constrainedClient) GetValue(dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+	return []dynamicconfig.ConstrainedValue{{Value: c.value, Constraints: dynamicconfig.Constraints{Namespace: "ns"}}}
+}
+
 func TestApplier(t *testing.T) {
 	t.Parallel()
 
@@ -65,6 +72,24 @@ func TestApplier(t *testing.T) {
 		client.OverrideSetting(dynamicconfig.TestingFailpointRules, rulesValue(1, testKey.Name(), 0))
 		require.NoError(t, a.watcher.Update())
 		require.False(t, testKey.Trip(registry))
+	})
+
+	t.Run("refuses a setting that has only constrained values", func(t *testing.T) {
+		t.Parallel()
+		registry := failpoint.NewRegistry()
+		a := newApplier(registry, constrainedClient{value: rulesValue(1, testKey.Name(), nil)}, log.NewNoopLogger())
+		require.ErrorContains(t, a.start(t.Context()), "takes no constraints")
+		require.False(t, testKey.Trip(registry))
+	})
+
+	t.Run("keeps the previous rules when an update has only constrained values", func(t *testing.T) {
+		t.Parallel()
+		a, registry, _ := newTestApplier(t, rulesValue(1, testKey.Name(), nil))
+		require.NoError(t, a.start(t.Context()))
+
+		a.watcher.client = constrainedClient{value: rulesValue(1, testKey.Name(), 0)}
+		require.ErrorContains(t, a.watcher.Update(), "takes no constraints")
+		require.True(t, testKey.Trip(registry))
 	})
 
 	t.Run("picks one seed for a setting without one", func(t *testing.T) {

@@ -124,6 +124,26 @@ func TestWatcher(t *testing.T) {
 		require.Equal(t, "set", got)
 	})
 
+	t.Run("only constrained values fail the start", func(t *testing.T) {
+		c := &client{values: []dynamicconfig.ConstrainedValue{{Value: "x", Constraints: dynamicconfig.Constraints{Namespace: "ns"}}}}
+		w := newConfigWatcher(c, key, func(any) error { t.Error("applied"); return nil }, func(error) {})
+		err := w.Start()
+		require.ErrorContains(t, err, "takes no constraints")
+		require.ErrorContains(t, err, "scope")
+		require.Zero(t, c.subscribers())
+	})
+
+	t.Run("only constrained values are an update error", func(t *testing.T) {
+		c := &client{values: []dynamicconfig.ConstrainedValue{{Value: "a"}}}
+		var applied atomic.Int32
+		w := newConfigWatcher(c, key, func(any) error { applied.Add(1); return nil }, func(error) {})
+		require.NoError(t, w.Start())
+		c.values = []dynamicconfig.ConstrainedValue{{Value: "x", Constraints: dynamicconfig.Constraints{Namespace: "ns"}}}
+		require.ErrorContains(t, w.Update(), "takes no constraints")
+		require.Equal(t, int32(1), applied.Load())
+		w.Stop()
+	})
+
 	t.Run("an invalid value at start fails it and unsubscribes", func(t *testing.T) {
 		c := &client{values: []dynamicconfig.ConstrainedValue{{Value: "bad"}}}
 		var applied atomic.Int32

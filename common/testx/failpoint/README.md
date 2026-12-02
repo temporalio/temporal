@@ -140,14 +140,14 @@ To load rules from a configuration file, decode them to a `failpoint.RuleSetSpec
 ```yaml
 seed: 42
 rules:
-  - key: billing.*
-    activationProbability: 0.5
-    probability: 0.1
   - key: billing.charge
     activationProbability: 1
     probability: 1
     scope:
       tenant: acme
+  - key: billing.*
+    activationProbability: 0.5
+    probability: 0.1
 ```
 
 ```go
