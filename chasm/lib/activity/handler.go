@@ -128,7 +128,7 @@ func (h *handler) StartActivityExecution(ctx context.Context, req *activitypb.St
 		// start usually creates a new activity, so try the create before looking up an existing one.
 		requestID := frontendReq.GetRequestId()
 		var result chasm.UpdateWithStartExecutionResult[any]
-		// BUG(https://github.com/temporalio/temporal/issues/13448): A failure in startFn prevents us from having execution starts be idempotent.
+		// BUG(https://github.com/temporalio/temporal/issues/13448): startFn runs before request-ID dedup, so a retried start can fail validation in startFn even though the original start succeeded.
 		result, err = chasm.UpdateWithStartExecution(
 			ctx,
 			executionKey,
@@ -162,7 +162,7 @@ func (h *handler) StartActivityExecution(ctx context.Context, req *activitypb.St
 		resultKey, resultRef, created = result.ExecutionKey, result.ExecutionRef, result.Created
 	} else {
 		var result chasm.StartExecutionResult
-		// BUG(https://github.com/temporalio/temporal/issues/13448): A failure in startFn prevents us from having execution starts be idempotent.
+		// BUG(https://github.com/temporalio/temporal/issues/13448): startFn runs before request-ID dedup, so a retried start can fail validation in startFn even though the original start succeeded.
 		result, err = chasm.StartExecution(ctx, executionKey, startFn, frontendReq, startOpts...)
 		resultKey, resultRef, created = result.ExecutionKey, result.ExecutionRef, result.Created
 	}
