@@ -3,6 +3,7 @@ package parallelsuite
 import (
 	"context"
 	"flag"
+	"os"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -245,4 +246,32 @@ func TestGuardSeal(t *testing.T) {
 	t.Run("assertion after Run", func(t *testing.T) {
 		Run(t, &sealAfterRunSuite{})
 	})
+}
+
+type sequentialSuite struct{ Suite[*sequentialSuite] }
+
+func (s *sequentialSuite) TestEnv(_ Sequential, name string) {
+	s.T().Setenv(name, "set")
+	s.Equal("set", os.Getenv(name))
+}
+
+// TestParallel runs after the sequential method, so its Setenv has been undone.
+func (s *sequentialSuite) TestParallel(name string) {
+	s.Empty(os.Getenv(name))
+}
+
+func TestSequentialMethods(t *testing.T) {
+	Run(t, &sequentialSuite{}, "PARALLELSUITE_SEQUENTIAL")
+}
+
+type misplacedSequentialSuite struct {
+	Suite[*misplacedSequentialSuite]
+}
+
+func (s *misplacedSequentialSuite) TestBad(_ string, _ Sequential) {} //nolint:unused
+
+func TestRun_RejectsMisplacedSequential(t *testing.T) {
+	require.PanicsWithValue(t,
+		"parallelsuite.Run: method misplacedSequentialSuite.TestBad has wrong number of parameters: expected 1, got 3 (func(*parallelsuite.misplacedSequentialSuite, string, parallelsuite.Sequential))",
+		func() { Run(t, &misplacedSequentialSuite{}) })
 }

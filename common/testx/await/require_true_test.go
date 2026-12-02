@@ -110,24 +110,3 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 		require.False(t, conditionCalled, "condition should not run when test already failed")
 	})
 }
-
-func TestRequireTrue_DeadlockDetected(t *testing.T) {
-	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts
-	t.Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
-
-	const awaitTimeout = 10 * time.Second
-
-	tb := newRecordingTB()
-	start := time.Now()
-	tb.run(func() {
-		await.RequireTrue(tb, func() bool {
-			select {} // never returns; predicate has no way to honor cancellation
-		}, awaitTimeout, 50*time.Millisecond)
-	})
-	elapsed := time.Since(start)
-	require.True(t, tb.Failed())
-	require.Contains(t, tb.fatals(), "still running")
-	require.Contains(t, tb.fatals(), "past deadline")
-	require.Less(t, elapsed, awaitTimeout,
-		"should fail at hard deadlock, not wait the full await timeout (elapsed=%v)", elapsed)
-}

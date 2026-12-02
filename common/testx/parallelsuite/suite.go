@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -204,6 +205,24 @@ func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 	run(t, s, false, args...)
 }
 
+// Sequential is a marker parameter. Declared as the first parameter of a Test
+// method, it runs that method without t.Parallel(), so the method can use
+// t.Setenv, t.Chdir, and other things that Go forbids in parallel tests:
+//
+//	func (s *envSuite) TestFromEnv(parallelsuite.Sequential) {
+//		s.T().Setenv("NAME", "value")
+//	}
+//
+// Go also forbids those under a parallel ancestor, so a suite with a Sequential
+// method runs its own test sequentially too. Sequential methods run in order,
+// before the suite's parallel methods resume.
+type Sequential struct{}
+
+// sequentialMethod reports whether method declares the [Sequential] marker.
+func sequentialMethod(method reflect.Method) bool {
+	return method.Type.NumIn() > 1 && method.Type.In(1) == reflect.TypeFor[Sequential]()
+}
+
 func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 	t.Helper()
 
@@ -232,16 +251,21 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 		argVals[i] = reflect.ValueOf(a)
 	}
 
-	s.initSuite(t, true, nil, nil)
+	rootParallel := !slices.ContainsFunc(methods, sequentialMethod)
+	s.initSuite(t, rootParallel, nil, nil)
 	if initializer, ok := any(s).(AssertionsInitializer); ok {
 		initializer.InitAssertions()
 	}
 
 	for _, method := range methods {
 		t.Run(method.Name, func(t *testing.T) {
-			cpS := s.copySuite(t, methodsParallel, nil, nil)
-			callArgs := append([]reflect.Value{reflect.ValueOf(cpS)}, argVals...)
-			method.Func.Call(callArgs)
+			sequential := sequentialMethod(method)
+			cpS := s.copySuite(t, methodsParallel && !sequential, nil, nil)
+			callArgs := []reflect.Value{reflect.ValueOf(cpS)}
+			if sequential {
+				callArgs = append(callArgs, reflect.ValueOf(Sequential{}))
+			}
+			method.Func.Call(append(callArgs, argVals...))
 		})
 	}
 }
@@ -299,7 +323,6 @@ func applyTestifyMFilter(methods []reflect.Method) []reflect.Method {
 }
 
 func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect.Method {
-	expectedNumIn := 1 + len(args)
 	inheritedType := embeddedSuiteType(structType)
 
 	for method := range ptrType.Methods() {
@@ -322,6 +345,13 @@ func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect
 		}
 
 		mt := method.Type
+		// The receiver is followed by the optional Sequential marker, then the Run args.
+		argOffset := 1
+		expectedNumIn := 1 + len(args)
+		if sequentialMethod(method) {
+			argOffset++
+			expectedNumIn++
+		}
 		if mt.NumOut() != 0 {
 			//nolint:forbidigo // Panics are fine in testing code.
 			panic(fmt.Sprintf(
@@ -338,7 +368,7 @@ func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect
 		}
 
 		for j, a := range args {
-			paramType := mt.In(1 + j)
+			paramType := mt.In(argOffset + j)
 			argType := reflect.TypeOf(a)
 			if !argType.AssignableTo(paramType) {
 				//nolint:forbidigo // Panics are fine in testing code.
