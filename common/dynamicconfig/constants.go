@@ -4148,7 +4148,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 			return spec, nil
 		},
 		failpoint.RulesSpec{},
-		`testing.failpointRules configures the chaos rules of servers with failpoints enabled.
+		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
 A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

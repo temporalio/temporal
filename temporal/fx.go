@@ -153,7 +153,7 @@ var (
 		chasm.Module,
 		serialization.Module,
 		FxLogAdapter,
-		// The chaos rules start before the services.
+		// The failpoint rules start before the services.
 		failpointrules.Module,
 		fx.Invoke(ServerLifetimeHooks),
 	)

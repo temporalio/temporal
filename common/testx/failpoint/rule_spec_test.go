@@ -121,7 +121,7 @@ func (s *specSuite) TestDecode() {
 		},
 		{
 			name:    "trailing garbage",
-			raw:     json2("{}"),
+			raw:     trailingText("{}"),
 			wantErr: true,
 		},
 	} {
@@ -136,12 +136,6 @@ func (s *specSuite) TestDecode() {
 		})
 	}
 }
-
-// json2 is a value that marshals to a JSON document followed by garbage, which no decoder of data
-// should accept.
-type json2 string
-
-func (j json2) MarshalJSON() ([]byte, error) { return []byte(string(j) + " x"), nil }
 
 func (s *specSuite) TestResolve() {
 	tenant, region := failpoint.NewDimension("tenant"), failpoint.NewDimension("region")
@@ -265,3 +259,9 @@ func (s *specSuite) TestResolve() {
 		})
 	}
 }
+
+// trailingText is a value that marshals to a JSON document followed by garbage, which no
+// decoder of data should accept.
+type trailingText string
+
+func (j trailingText) MarshalJSON() ([]byte, error) { return []byte(string(j) + " x"), nil }

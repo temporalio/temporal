@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 )
 
@@ -41,6 +40,105 @@ func (r Rule) shadows(later Rule) bool {
 
 func (r Rule) matchesName(name string) bool {
 	return matchPattern(r.Key, name)
+}
+
+// ruleList is one version of the rules. Only its caches and counters change.
+type ruleList struct {
+	seed  uint64
+	rules []*ruleState
+	// byName caches the matching rules per key name. It is unbounded: key names come from code, never
+	// from request data such as an HTTP path.
+	byName syncMap[string, []candidate]
+}
+
+func (l *ruleList) candidates(name string) []candidate {
+	if cs, ok := l.byName.load(name); ok {
+		return cs
+	}
+	keysMu.Lock()
+	noChaos := declaredKeys[name].noChaos
+	keysMu.Unlock()
+	var cs []candidate
+	for _, rule := range l.rules {
+		if !rule.matchesName(name) || (noChaos && rule.isPattern()) {
+			continue
+		}
+		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
+	}
+	cs, _ = l.byName.loadOrStore(name, cs)
+	return cs
+}
+
+// ruleState is a rule with its state. The state lasts until the rule or the seed changes: a new
+// list reuses the state of each unchanged rule.
+type ruleState struct {
+	Rule
+	// keys holds the keyState per key name the rule applies to.
+	keys syncMap[string, *keyState]
+}
+
+func (r *ruleState) keyState(seed uint64, name string) *keyState {
+	if st, ok := r.keys.load(name); ok {
+		return st
+	}
+	mix := nameMix(name)
+	st, _ := r.keys.loadOrStore(name, &keyState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
+	return st
+}
+
+// candidate is a rule that applies to a key name, with the key's state under that rule.
+type candidate struct {
+	rule *ruleState
+	key  *keyState
+}
+
+// fire numbers an execution in the scope and reports whether it fires.
+func (c candidate) fire(seed uint64, scope Scope) bool {
+	if !c.key.activated {
+		return false
+	}
+	n := c.key.counter(scope).Add(1)
+	return draw(seed, c.key.nameMix, n) < c.rule.Probability
+}
+
+// maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.
+// maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
+// their executions fire depends on arrival order.
+const (
+	maxScopeValues = 4
+	maxScopes      = 1 << 14
+)
+
+// scopeKey identifies a scope's counter. The scope is not hashed into a draw, so it needn't be the
+// same across runs; it only has to tell scopes apart within one run.
+type scopeKey [maxScopeValues]ScopeValue
+
+// keyState is a key name's state under a rule: its activation and its execution count per scope.
+type keyState struct {
+	activated bool
+	nameMix   uint64
+	// counters holds the execution count per scope.
+	counters syncMap[scopeKey, *atomic.Uint64]
+	// scopes counts the entries in counters.
+	scopes atomic.Int64
+	// overflow counts the executions in scopes without a counter of their own.
+	overflow atomic.Uint64
+}
+
+func (k *keyState) counter(scope Scope) *atomic.Uint64 {
+	var key scopeKey
+	copy(key[:], scope)
+	if c, ok := k.counters.load(key); ok {
+		return c
+	}
+	if k.scopes.Load() >= maxScopes {
+		return &k.overflow
+	}
+	c, loaded := k.counters.loadOrStore(key, new(atomic.Uint64))
+	if !loaded {
+		k.scopes.Add(1)
+	}
+	return c
 }
 
 // matchPattern reports whether name matches pattern, where "*" matches any text, including none.
@@ -110,121 +208,4 @@ func requireDeclared(name string) error {
 	}
 	return fmt.Errorf("failpoint rule key %q is not declared; declared keys: %s",
 		name, strings.Join(slices.Sorted(maps.Keys(declaredKeys)), ", "))
-}
-
-// syncMap is a typed sync.Map. A hit is lock-free, so executions of keys it already holds need no
-// lock, unlike with a map guarded by a mutex.
-type syncMap[K comparable, V any] struct {
-	m sync.Map
-}
-
-func (s *syncMap[K, V]) load(key K) (V, bool) {
-	v, ok := s.m.Load(key)
-	typed, isV := v.(V)
-	return typed, ok && isV
-}
-
-func (s *syncMap[K, V]) loadOrStore(key K, value V) (V, bool) {
-	v, loaded := s.m.LoadOrStore(key, value)
-	typed, isV := v.(V)
-	return typed, loaded && isV
-}
-
-// ruleList is one version of the rules. Only its caches and counters change.
-type ruleList struct {
-	seed  uint64
-	rules []*ruleState
-	// byName caches the matching rules per key name. It is unbounded: key names come from code, never
-	// from request data such as an HTTP path.
-	byName syncMap[string, []candidate]
-}
-
-// ruleState is a rule with its state. The state lasts until the rule or the seed changes: a new
-// list reuses the state of each unchanged rule.
-type ruleState struct {
-	Rule
-	// names holds the nameState per key name the rule applies to.
-	names syncMap[string, *nameState]
-}
-
-// candidate is a rule that applies to a key name, with the key's state under that rule.
-type candidate struct {
-	rule *ruleState
-	key  *nameState
-}
-
-// nameState is a key name's state under a rule: its activation and its execution count per scope.
-type nameState struct {
-	activated bool
-	nameMix   uint64
-	// counters holds the execution count per scope.
-	counters syncMap[scopeKey, *atomic.Uint64]
-	// scopes counts the entries in counters.
-	scopes atomic.Int64
-	// overflow counts the executions in scopes without a counter of their own.
-	overflow atomic.Uint64
-}
-
-// maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.
-// maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
-// their executions fire depends on arrival order.
-const (
-	maxScopeValues = 4
-	maxScopes      = 1 << 14
-)
-
-// scopeKey identifies a scope's counter. The scope is not hashed into a draw, so it needn't be the
-// same across runs; it only has to tell scopes apart within one run.
-type scopeKey [maxScopeValues]ScopeValue
-
-func (l *ruleList) candidates(name string) []candidate {
-	if cs, ok := l.byName.load(name); ok {
-		return cs
-	}
-	keysMu.Lock()
-	noChaos := declaredKeys[name].noChaos
-	keysMu.Unlock()
-	var cs []candidate
-	for _, rule := range l.rules {
-		if !rule.matchesName(name) || (noChaos && rule.isPattern()) {
-			continue
-		}
-		cs = append(cs, candidate{rule: rule, key: rule.state(l.seed, name)})
-	}
-	cs, _ = l.byName.loadOrStore(name, cs)
-	return cs
-}
-
-func (r *ruleState) state(seed uint64, name string) *nameState {
-	if st, ok := r.names.load(name); ok {
-		return st
-	}
-	mix := nameMix(name)
-	st, _ := r.names.loadOrStore(name, &nameState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
-	return st
-}
-
-// fire numbers an execution in the scope and reports whether it fires.
-func (c candidate) fire(seed uint64, scope Scope) bool {
-	if !c.key.activated {
-		return false
-	}
-	n := c.key.counter(scope).Add(1)
-	return draw(seed, c.key.nameMix, n) < c.rule.Probability
-}
-
-func (k *nameState) counter(scope Scope) *atomic.Uint64 {
-	var key scopeKey
-	copy(key[:], scope)
-	if c, ok := k.counters.load(key); ok {
-		return c
-	}
-	if k.scopes.Load() >= maxScopes {
-		return &k.overflow
-	}
-	c, loaded := k.counters.loadOrStore(key, new(atomic.Uint64))
-	if !loaded {
-		k.scopes.Add(1)
-	}
-	return c
 }

@@ -15,6 +15,33 @@ type RulesSpec struct {
 	Rules []RuleSpec `json:"rules"`
 }
 
+// Resolve turns the spec into rules. dimensions maps the names a Scope may use to their dimensions.
+// It returns an error if a scope is not valid for them or the list is not valid for
+// Registry.SetRules, and the error says which rule it is.
+func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
+	rules := make([]Rule, len(s.Rules))
+	for i, rs := range s.Rules {
+		matcher, err := rs.matcher(dimensions)
+		if err != nil {
+			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+		}
+		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
+		if err != nil {
+			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+		}
+		probability, err := requiredProbability("probability", rs.Probability)
+		if err != nil {
+			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
+		}
+		rules[i] = Rule{Key: rs.Key, Scope: matcher, ActivationProbability: activation, Probability: probability}
+	}
+	// A throwaway registry validates the rules as a real one will.
+	if err := NewRegistry().SetRules(0, rules); err != nil {
+		return nil, fmt.Errorf("invalid failpoint rules: %w", err)
+	}
+	return rules, nil
+}
+
 // RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which
 // never fires, so Resolve returns an error for a rule that leaves one out instead of reading it as 0.
 type RuleSpec struct {
@@ -26,6 +53,28 @@ type RuleSpec struct {
 	Scope                 map[string]string `json:"scope"`
 	ActivationProbability *float64          `json:"activationProbability"`
 	Probability           *float64          `json:"probability"`
+}
+
+func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
+	switch len(rs.Scope) {
+	case 0:
+		return AnyScope, nil
+	case 1:
+	default:
+		return Matcher{}, fmt.Errorf("scope has %d entries, at most one is supported", len(rs.Scope))
+	}
+	for name, value := range rs.Scope {
+		dimension, ok := dimensions[name]
+		if !ok {
+			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
+				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
+		}
+		if value == "" {
+			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
+		}
+		return dimension.Matches(value), nil
+	}
+	return Matcher{}, nil
 }
 
 // DecodeRules decodes raw, such as a value read from YAML, to a RulesSpec. Names are
@@ -64,55 +113,6 @@ func DecodeRules(raw any) (_ RulesSpec, err error) {
 		return RulesSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
 	return spec, nil
-}
-
-// Resolve turns the spec into rules. dimensions maps the names a Scope may use to their dimensions.
-// It returns an error if a scope is not valid for them or the list is not valid for
-// Registry.SetRules, and the error says which rule it is.
-func (s RulesSpec) Resolve(dimensions map[string]Dimension) ([]Rule, error) {
-	rules := make([]Rule, len(s.Rules))
-	for i, rs := range s.Rules {
-		matcher, err := rs.matcher(dimensions)
-		if err != nil {
-			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
-		if err != nil {
-			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		probability, err := requiredProbability("probability", rs.Probability)
-		if err != nil {
-			return nil, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		rules[i] = Rule{Key: rs.Key, Scope: matcher, ActivationProbability: activation, Probability: probability}
-	}
-	// A throwaway registry validates the rules as a real one will.
-	if err := NewRegistry().SetRules(0, rules); err != nil {
-		return nil, fmt.Errorf("invalid failpoint rules: %w", err)
-	}
-	return rules, nil
-}
-
-func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
-	switch len(rs.Scope) {
-	case 0:
-		return AnyScope, nil
-	case 1:
-	default:
-		return Matcher{}, fmt.Errorf("scope has %d entries, at most one is supported", len(rs.Scope))
-	}
-	for name, value := range rs.Scope {
-		dimension, ok := dimensions[name]
-		if !ok {
-			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
-				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
-		}
-		if value == "" {
-			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
-		}
-		return dimension.Matches(value), nil
-	}
-	return Matcher{}, nil
 }
 
 func requiredProbability(name string, p *float64) (float64, error) {

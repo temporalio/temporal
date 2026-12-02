@@ -17,7 +17,7 @@ var SkipCache = failpoint.NewSwitch("billing.skipCache",
 `NewSwitch` panics if the name is declared twice or the description is empty, so declare each key
 next to the code that checks it. The description is the key's documentation, so it needs no comment.
 
-Chaos rules (see below) can fire any key at random unless it is declared `failpoint.NoChaos`, which
+Rules (see below) can fire any key at random unless it is declared `failpoint.NoChaos`, which
 no rule can fire. Declare a key `NoChaos` if firing it is not legal behavior of the production
 code, such as a test's synchronization point:
 

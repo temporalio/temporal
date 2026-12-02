@@ -1,5 +1,5 @@
-// Package failpointrules sets a server's chaos rules from the testing.failpointRules dynamic config
-// setting, if the startup switch enabled failpoints.
+// Package failpointrules sets a server's failpoint rules from the testing.failpointRules dynamic
+// config setting, if the startup switch enabled failpoints.
 package failpointrules
 
 import (
@@ -16,7 +16,7 @@ import (
 	"go.uber.org/fx"
 )
 
-// Module applies dynamicconfig.TestingFailpointRules as chaos rules on the process's failpoint
+// Module applies dynamicconfig.TestingFailpointRules as rules on the process's failpoint
 // registry, if the startup switch enabled failpoints. Without them it installs nothing, subscribes
 // to nothing and does not read the setting. Put it in the server process's graph, before the
 // server's lifecycle hook, so the rules are in place before the services start.
@@ -34,14 +34,6 @@ type params struct {
 	FailpointRegistry *failpoint.Registry
 	Client            dynamicconfig.Client
 	Logger            log.Logger
-}
-
-// newApplierFromParams returns nil without a failpoint registry.
-func newApplierFromParams(p params) *applier {
-	if p.FailpointRegistry == nil {
-		return nil
-	}
-	return newApplier(p.FailpointRegistry, p.Client, p.Logger)
 }
 
 type applier struct {
@@ -112,9 +104,9 @@ func (a *applier) applyValue(raw any) error {
 	}
 	switch {
 	case len(rules) == 0 && len(a.rules) > 0:
-		a.logger.Info("Removed the failpoint chaos rules")
+		a.logger.Info("Removed the failpoint rules")
 	case len(rules) > 0 && (seed != a.seed || !slices.Equal(rules, a.rules)):
-		a.logger.Info("Applied the failpoint chaos rules",
+		a.logger.Info("Applied the failpoint rules",
 			tag.NewUInt64("failpoint-seed", seed), tag.NewBoolTag("failpoint-seed-generated", spec.Seed == nil), tag.NewInt("failpoint-rules", len(rules)))
 	default:
 	}
@@ -136,6 +128,14 @@ func (a *applier) seedOf(spec failpoint.RulesSpec, needed bool) uint64 {
 		return 0
 	}
 	return *a.generated
+}
+
+// newApplierFromParams returns nil without a failpoint registry.
+func newApplierFromParams(p params) *applier {
+	if p.FailpointRegistry == nil {
+		return nil
+	}
+	return newApplier(p.FailpointRegistry, p.Client, p.Logger)
 }
 
 func invalidValueError(err error) error {

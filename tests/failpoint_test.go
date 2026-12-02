@@ -23,9 +23,8 @@ func TestFailpointSuite(t *testing.T) {
 // TestChaosRules checks that the rules of testing.failpointRules reach the registry of a running
 // server, at startup and again after a change of the setting.
 func (s *failpointSuite) TestChaosRules() {
-	// The test runs on a dedicated cluster whose servers fire rules with the seed through the
-	// testing.failpointRules dynamic config setting, like a deployment would. The setting is global,
-	// so the test needs a dedicated cluster.
+	// The setting is global, so the test needs a dedicated cluster. Its servers read the rules from
+	// the setting, as a deployment's servers do.
 	env := testcore.NewEnv(s.T(),
 		testcore.WithDedicatedCluster(),
 		testcore.WithDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RulesSpec{
