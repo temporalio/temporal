@@ -91,10 +91,11 @@ var DefaultDynamicRateLimitingParams = DynamicRateLimitingParams{
 	RateMultiMax:         1.0,
 }
 
-// TaskThrottleControllerSettings tunes the host level pacing of history task retries that
-// were refused by a namespace APS or persistence rate limiter. One budget is kept per
-// (cause, namespace); its admitted rate moves multiplicatively, down by Beta when a control
-// window loses more than LossThreshold and up by IncreaseRatio when it does not.
+// TaskThrottleControllerSettings tunes host level pacing for history task retries
+// refused by namespace APS, persistence, or remote Nexus caller limits.
+// One budget is kept per (cause, namespace), with the destination added for remote
+// Nexus caller limits. Its admitted rate moves multiplicatively, down by Beta when
+// a control window loses more than LossThreshold and up by IncreaseRatio otherwise.
 type TaskThrottleControllerSettings struct {
 	// Enabled toggles the controller.
 	Enabled bool
@@ -351,4 +352,23 @@ func convertHistoryReplicationRateLimiterSettings(v any) (HistoryReplicationRate
 	default:
 		return HistoryReplicationRateLimiterSettings{}, fmt.Errorf("unknown history replication rate limiter scope: %q", settings.Scope)
 	}
+}
+
+// PeerHealthCheckSettings configures the frontend peer health checker.
+// Probe timeouts and routing errors count as failures. Any reply means the host is reachable.
+type PeerHealthCheckSettings struct {
+	Interval         time.Duration // time between rounds
+	ProbeTimeout     time.Duration // timeout for an individual probe after it acquires a slot
+	SamplePercentage float64       // fraction of each role's hosts probed per round, in (0, 1]
+	FailureThreshold float64       // share of a role's probes that must time out or encounter routing errors for the role to fail, in (0, 1]
+	MinFailedHosts   int           // minimum failed probes for a role to fail. Sample at least one more host when available
+}
+
+// DefaultPeerHealthCheckSettings is the default for frontend.peerHealthCheckSettings. The checker also falls back to it for out-of-range values.
+var DefaultPeerHealthCheckSettings = PeerHealthCheckSettings{
+	Interval:         30 * time.Second,
+	ProbeTimeout:     5 * time.Second,
+	SamplePercentage: 0.5,
+	FailureThreshold: 0.5,
+	MinFailedHosts:   2,
 }

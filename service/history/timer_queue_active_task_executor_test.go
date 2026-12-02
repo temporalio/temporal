@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
@@ -33,9 +34,11 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives/timestamp"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/telemetry"
 	pm "go.temporal.io/server/common/testing/protomock"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/configs"
@@ -55,6 +58,7 @@ import (
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1094,59 +1098,89 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessActivityTimeout_Heartbeat
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Fire() {
-	execution := &commonpb.WorkflowExecution{
-		WorkflowId: "some random workflow ID",
-		RunId:      uuid.NewString(),
+	for _, bound := range []bool{false, true} {
+		name := "ordinary start-to-close"
+		if bound {
+			name = "single-session start-to-close"
+		}
+		s.Run(name, func() {
+			s.Assertions = require.New(s.T())
+			execution := &commonpb.WorkflowExecution{
+				WorkflowId: "some random workflow ID",
+				RunId:      uuid.NewString(),
+			}
+			workflowKey := definition.NewWorkflowKey(
+				s.namespaceID.String(),
+				execution.GetWorkflowId(),
+				execution.GetRunId(),
+			)
+			workflowType := "some random workflow type"
+			taskQueueName := "some random task queue"
+
+			mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
+			_, err := mutableState.AddWorkflowExecutionStartedEvent(
+				execution,
+				&historyservice.StartWorkflowExecutionRequest{
+					Attempt:     1,
+					NamespaceId: s.namespaceID.String(),
+					StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+						WorkflowType:        &commonpb.WorkflowType{Name: workflowType},
+						TaskQueue:           &taskqueuepb.TaskQueue{Name: taskQueueName},
+						WorkflowRunTimeout:  durationpb.New(200 * time.Second),
+						WorkflowTaskTimeout: durationpb.New(1 * time.Second),
+					},
+				},
+			)
+			s.NoError(err)
+
+			if bound {
+				s.Require().NoError(mutableState.SetStickyTaskQueue("S", nil))
+				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: true}
+			}
+			wt := addWorkflowTaskScheduledEvent(mutableState)
+			startedEvent := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, mutableState.CurrentTaskQueue().GetName(), uuid.NewString())
+
+			timerTask := &tasks.WorkflowTaskTimeoutTask{
+				WorkflowKey:         workflowKey,
+				ScheduleAttempt:     1,
+				Version:             s.version,
+				TaskID:              s.mustGenerateTaskID(),
+				TimeoutType:         enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+				VisibilityTimestamp: s.now,
+				EventID:             wt.ScheduledEventID,
+			}
+
+			persistenceMutableState := s.createPersistenceMutableState(mutableState, startedEvent.GetEventId(), startedEvent.GetVersion())
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					if bound {
+						info := request.UpdateWorkflowMutation.ExecutionInfo
+						s.True(info.GetSessionState().GetExclusiveWorker())
+						s.Equal("S", info.GetStickyTaskQueue())
+						s.Equal(int32(1), info.GetWorkflowTaskAttemptsSinceLastSuccess())
+						s.Equal(taskQueueName, info.GetTaskQueue())
+					}
+					return tests.UpdateWorkflowExecutionResponse, nil
+				})
+
+			s.timeSource.Update(timerTask.VisibilityTimestamp)
+			resp := s.timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
+			s.Require().NoError(resp.ExecutionErr)
+
+			state := s.getMutableStateFromCache(workflowKey)
+			workflowTask := state.GetPendingWorkflowTask()
+			s.Require().NotNil(workflowTask)
+			s.Greater(workflowTask.ScheduledEventID, timerTask.EventID)
+			s.Equal(common.EmptyEventID, workflowTask.StartedEventID)
+			s.Equal(int32(2), workflowTask.Attempt)
+			if bound {
+				s.Equal("S", workflowTask.TaskQueue.GetName())
+				s.Equal(enumspb.TASK_QUEUE_KIND_STICKY, workflowTask.TaskQueue.GetKind())
+				s.Nil(workflowTask.ScheduleToStartTimeoutTask)
+			}
+		})
 	}
-	workflowKey := definition.NewWorkflowKey(
-		s.namespaceID.String(),
-		execution.GetWorkflowId(),
-		execution.GetRunId(),
-	)
-	workflowType := "some random workflow type"
-	taskQueueName := "some random task queue"
-
-	mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
-	_, err := mutableState.AddWorkflowExecutionStartedEvent(
-		execution,
-		&historyservice.StartWorkflowExecutionRequest{
-			Attempt:     1,
-			NamespaceId: s.namespaceID.String(),
-			StartRequest: &workflowservice.StartWorkflowExecutionRequest{
-				WorkflowType:        &commonpb.WorkflowType{Name: workflowType},
-				TaskQueue:           &taskqueuepb.TaskQueue{Name: taskQueueName},
-				WorkflowRunTimeout:  durationpb.New(200 * time.Second),
-				WorkflowTaskTimeout: durationpb.New(1 * time.Second),
-			},
-		},
-	)
-	s.NoError(err)
-
-	wt := addWorkflowTaskScheduledEvent(mutableState)
-	startedEvent := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
-
-	timerTask := &tasks.WorkflowTaskTimeoutTask{
-		WorkflowKey:         workflowKey,
-		ScheduleAttempt:     1,
-		Version:             s.version,
-		TaskID:              s.mustGenerateTaskID(),
-		TimeoutType:         enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
-		VisibilityTimestamp: s.now,
-		EventID:             wt.ScheduledEventID,
-	}
-
-	persistenceMutableState := s.createPersistenceMutableState(mutableState, startedEvent.GetEventId(), startedEvent.GetVersion())
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
-	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(tests.UpdateWorkflowExecutionResponse, nil)
-
-	resp := s.timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
-	s.NoError(resp.ExecutionErr)
-
-	workflowTask := s.getMutableStateFromCache(workflowKey).GetPendingWorkflowTask()
-	s.NotNil(workflowTask)
-	s.True(workflowTask.ScheduledEventID != common.EmptyEventID)
-	s.Equal(common.EmptyEventID, workflowTask.StartedEventID)
-	s.Equal(int32(2), workflowTask.Attempt)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Noop() {
@@ -1350,95 +1384,152 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowBackoffTimer_Noop() {
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestActivityRetryTimer_Fire() {
-	execution := &commonpb.WorkflowExecution{
-		WorkflowId: "some random workflow ID",
-		RunId:      uuid.NewString(),
-	}
-	workflowType := "some random workflow type"
-	taskQueueName := "some random task queue"
+	for _, tc := range []struct {
+		name           string
+		session        bool
+		droppedSession bool
+		workerGone     bool
+	}{
+		{name: "regular activity with sticky workflow"},
+		{name: "workflow-session activity", session: true},
+		{name: "workflow-session activity after the session was dropped", session: true, droppedSession: true},
+		{name: "workflow-session activity whose bound worker is gone", session: true, workerGone: true},
+	} {
+		s.Run(tc.name, func() {
+			execution := &commonpb.WorkflowExecution{
+				WorkflowId: "some random workflow ID",
+				RunId:      uuid.NewString(),
+			}
+			workflowType := "some random workflow type"
+			taskQueueName := "some random task queue"
 
-	mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
-	_, err := mutableState.AddWorkflowExecutionStartedEvent(
-		execution,
-		&historyservice.StartWorkflowExecutionRequest{
-			Attempt:     1,
-			NamespaceId: s.namespaceID.String(),
-			StartRequest: &workflowservice.StartWorkflowExecutionRequest{
-				WorkflowType: &commonpb.WorkflowType{Name: workflowType},
-				TaskQueue: &taskqueuepb.TaskQueue{
-					Name: taskQueueName,
-					Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+			mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
+			_, err := mutableState.AddWorkflowExecutionStartedEvent(
+				execution,
+				&historyservice.StartWorkflowExecutionRequest{
+					Attempt:     1,
+					NamespaceId: s.namespaceID.String(),
+					StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+						WorkflowType: &commonpb.WorkflowType{Name: workflowType},
+						TaskQueue: &taskqueuepb.TaskQueue{
+							Name: taskQueueName,
+							Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
+						},
+						WorkflowRunTimeout:  durationpb.New(200 * time.Second),
+						WorkflowTaskTimeout: durationpb.New(1 * time.Second),
+					},
 				},
-				WorkflowRunTimeout:  durationpb.New(200 * time.Second),
-				WorkflowTaskTimeout: durationpb.New(1 * time.Second),
-			},
-		},
-	)
-	s.NoError(err)
+			)
+			s.NoError(err)
 
-	wt := addWorkflowTaskScheduledEvent(mutableState)
-	event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
-	wt.StartedEventID = event.GetEventId()
-	event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
+			wt := addWorkflowTaskScheduledEvent(mutableState)
+			event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
+			wt.StartedEventID = event.GetEventId()
+			event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
 
-	activityID := "activity"
-	activityType := "activity type"
-	timerTimeout := 2 * time.Second
-	scheduledEvent, activityInfo := addActivityTaskScheduledEventWithRetry(
-		mutableState,
-		event.GetEventId(),
-		activityID,
-		activityType,
-		taskQueueName,
-		nil,
-		timerTimeout,
-		timerTimeout,
-		timerTimeout,
-		timerTimeout,
-		&commonpb.RetryPolicy{
-			InitialInterval:        durationpb.New(1 * time.Second),
-			BackoffCoefficient:     1.2,
-			MaximumInterval:        durationpb.New(5 * time.Second),
-			MaximumAttempts:        5,
-			NonRetryableErrorTypes: []string{"（╯' - ')╯ ┻━┻ "},
-		},
-	)
-	activityInfo.Attempt = 1
+			activityID := "activity"
+			activityType := "activity type"
+			timerTimeout := 2 * time.Second
+			scheduledEvent, activityInfo := addActivityTaskScheduledEventWithRetry(
+				mutableState,
+				event.GetEventId(),
+				activityID,
+				activityType,
+				taskQueueName,
+				nil,
+				timerTimeout,
+				timerTimeout,
+				timerTimeout,
+				timerTimeout,
+				&commonpb.RetryPolicy{
+					InitialInterval:        durationpb.New(1 * time.Second),
+					BackoffCoefficient:     1.2,
+					MaximumInterval:        durationpb.New(5 * time.Second),
+					MaximumAttempts:        5,
+					NonRetryableErrorTypes: []string{"（╯' - ')╯ ┻━┻ "},
+				},
+			)
+			if tc.session {
+				activityInfo.SessionState = &persistencespb.ActivitySessionState{Placement: &persistencespb.ActivitySessionState_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
+			}
+			if tc.droppedSession {
+				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
+			} else {
+				s.Require().NoError(mutableState.SetStickyTaskQueue("sticky-worker", durationpb.New(time.Second)))
+			}
+			if tc.session && !tc.droppedSession {
+				mutableState.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
+			}
 
-	timerTask := &tasks.ActivityRetryTimerTask{
-		WorkflowKey: definition.NewWorkflowKey(
-			s.namespaceID.String(),
-			execution.GetWorkflowId(),
-			execution.GetRunId(),
-		),
-		Version:             s.version,
-		TaskID:              s.mustGenerateTaskID(),
-		VisibilityTimestamp: s.now,
-		EventID:             activityInfo.ScheduledEventId,
-		Attempt:             activityInfo.Attempt,
+			activityInfo.Attempt = 1
+
+			timerTask := &tasks.ActivityRetryTimerTask{
+				WorkflowKey: definition.NewWorkflowKey(
+					s.namespaceID.String(),
+					execution.GetWorkflowId(),
+					execution.GetRunId(),
+				),
+				Version:             s.version,
+				TaskID:              s.mustGenerateTaskID(),
+				VisibilityTimestamp: s.now,
+				EventID:             activityInfo.ScheduledEventId,
+				Attempt:             activityInfo.Attempt,
+			}
+
+			persistenceMutableState := s.createPersistenceMutableState(mutableState, scheduledEvent.GetEventId(), scheduledEvent.GetVersion())
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
+			normalTaskQueue := &taskqueuepb.TaskQueue{Name: activityInfo.TaskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+			expectedTaskQueue := normalTaskQueue
+			if tc.session && !tc.droppedSession {
+				expectedTaskQueue = &taskqueuepb.TaskQueue{Name: "sticky-worker", Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: taskQueueName}
+			}
+			expectedRequest := func(taskQueue *taskqueuepb.TaskQueue) *matchingservice.AddActivityTaskRequest {
+				var sessionDirective *taskqueuespb.TaskSessionDirective
+				if taskQueue.GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
+					sessionDirective = &taskqueuespb.TaskSessionDirective{}
+				}
+				return &matchingservice.AddActivityTaskRequest{
+					NamespaceId:            s.namespaceID.String(),
+					Execution:              execution,
+					TaskQueue:              taskQueue,
+					SessionDirective:       sessionDirective,
+					ScheduledEventId:       activityInfo.ScheduledEventId,
+					ScheduleToStartTimeout: activityInfo.ScheduleToStartTimeout,
+					Clock:                  vclock.NewVectorClock(s.mockClusterMetadata.GetClusterID(), s.mockShard.GetShardID(), timerTask.TaskID),
+					VersionDirective:       worker_versioning.MakeUseAssignmentRulesDirective(),
+				}
+			}
+			var mutation *persistence.WorkflowMutation
+			switch {
+			case tc.droppedSession:
+				// An unbound workflow's session activity waits for the next binding: nothing goes to Matching.
+			case tc.workerGone:
+				// The dead worker is reported, so the workflow is unbound in place instead of redirecting the activity.
+				s.mockMatchingClient.EXPECT().AddActivityTask(gomock.Any(), pm.Eq(expectedRequest(expectedTaskQueue)), gomock.Any()).
+					Return(nil, &serviceerrors.StickyWorkerUnavailable{})
+				s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+						mutation = &request.UpdateWorkflowMutation
+						return tests.UpdateWorkflowExecutionResponse, nil
+					})
+			default:
+				s.mockMatchingClient.EXPECT().AddActivityTask(gomock.Any(), pm.Eq(expectedRequest(expectedTaskQueue)), gomock.Any()).
+					Return(&matchingservice.AddActivityTaskResponse{}, nil)
+			}
+
+			resp := s.timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
+			if tc.droppedSession {
+				s.ErrorIs(resp.ExecutionErr, consts.ErrActivityTaskNotFound)
+				return
+			}
+			s.Require().NoError(resp.ExecutionErr)
+			if tc.workerGone {
+				s.Require().NotNil(mutation)
+				s.Nil(mutation.ExecutionInfo.GetSessionState())
+				s.Empty(mutation.ExecutionInfo.GetStickyTaskQueue())
+			}
+		})
 	}
-
-	persistenceMutableState := s.createPersistenceMutableState(mutableState, scheduledEvent.GetEventId(), scheduledEvent.GetVersion())
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
-	s.mockMatchingClient.EXPECT().AddActivityTask(
-		gomock.Any(),
-		pm.Eq(&matchingservice.AddActivityTaskRequest{
-			NamespaceId: s.namespaceID.String(),
-			Execution:   execution,
-			TaskQueue: &taskqueuepb.TaskQueue{
-				Name: activityInfo.TaskQueue,
-				Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
-			},
-			ScheduledEventId:       activityInfo.ScheduledEventId,
-			ScheduleToStartTimeout: activityInfo.ScheduleToStartTimeout,
-			Clock:                  vclock.NewVectorClock(s.mockClusterMetadata.GetClusterID(), s.mockShard.GetShardID(), timerTask.TaskID),
-			VersionDirective:       worker_versioning.MakeUseAssignmentRulesDirective(),
-		}),
-		gomock.Any(),
-	).Return(&matchingservice.AddActivityTaskResponse{}, nil)
-
-	resp := s.timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
-	s.NoError(resp.ExecutionErr)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestActivityRetryTimer_Noop() {
@@ -1635,10 +1726,18 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowRunTimeout_Retry() {
 		VisibilityTimestamp: s.now,
 	}
 
+	executionInfo.SessionState = &persistencespb.SessionState{}
+	executionInfo.StickyTaskQueue = "X"
+	executionInfo.StickyScheduleToStartTimeout = durationpb.New(7 * time.Second)
 	persistenceMutableState := s.createPersistenceMutableState(mutableState, completionEvent.GetEventId(), completionEvent.GetVersion())
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
 	// one for current workflow, one for new
-	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(tests.UpdateWorkflowExecutionResponse, nil)
+	var update *persistence.UpdateWorkflowExecutionRequest
+	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+			update = request
+			return tests.UpdateWorkflowExecutionResponse, nil
+		})
 
 	// move
 	s.timeSource.Advance(workflowRunTimeout + 1*time.Second)
@@ -1648,6 +1747,11 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowRunTimeout_Retry() {
 	state, status := s.getMutableStateFromCache(workflowKey).GetWorkflowStateStatus()
 	s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, state)
 	s.EqualValues(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, status)
+	newExecutionInfo := update.NewWorkflowSnapshot.ExecutionInfo
+	protorequire.ProtoEqual(s.T(), &persistencespb.SessionState{},
+		newExecutionInfo.GetSessionState())
+	s.Equal("X", newExecutionInfo.GetStickyTaskQueue())
+	s.Nil(newExecutionInfo.GetStickyScheduleToStartTimeout())
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowRunTimeout_Cron() {
@@ -2078,6 +2182,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Execut
 	).AnyTimes()
 	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
 	ms.EXPECT().Now().Return(virtualNow).AnyTimes()
+	ms.EXPECT().ToLogicalTimeWithCurrentTimeSkippingOffset(gomock.Any()).DoAndReturn(func(t time.Time) time.Time { return t }).AnyTimes()
 
 	// Add a valid timer task.
 	timerTask := &tasks.ChasmTaskPure{
@@ -2158,6 +2263,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Closes
 	).AnyTimes()
 	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
 	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().ToLogicalTimeWithCurrentTimeSkippingOffset(gomock.Any()).DoAndReturn(func(t time.Time) time.Time { return t }).AnyTimes()
 
 	timerTask := &tasks.ChasmTaskPure{
 		WorkflowKey: definition.NewWorkflowKey(
@@ -2242,7 +2348,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteStateMachineTimerTask_Exe
 	).AnyTimes()
 	ms.EXPECT().HSM().Return(root).AnyTimes()
 	ms.EXPECT().Now().Return(s.now).AnyTimes()
-	ms.EXPECT().ToRealTimeWithCurrentOffset(gomock.Any()).DoAndReturn(func(t time.Time) time.Time { return t }).AnyTimes()
+	ms.EXPECT().ToPhysicalTimeWithCurrentTimeSkippingOffset(gomock.Any()).DoAndReturn(func(t time.Time) time.Time { return t }).AnyTimes()
 
 	_, err = dummy.MachineCollection(root).Add("dummy", dummy.NewDummy())
 	s.NoError(err)
@@ -2825,15 +2931,15 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessActivityTimeout_Heartbeat
 	s.Equal(enumspb.TIMEOUT_TYPE_HEARTBEAT, createdTask.(*tasks.ActivityTimeoutTask).TimeoutType)
 
 	persistenceMutableState := s.createPersistenceMutableState(mutableState, scheduledEvent.GetEventId(), scheduledEvent.GetVersion())
-	// Attach time-skipping state to the persisted MS so ToRealTimeWithCurrentOffset sees a 1h offset
+	// Attach time-skipping state to the persisted MS so ToPhysicalTimeWithCurrentTimeSkippingOffset sees a 1h offset
 	// on reload. After load, pendingActivityTimerHeartbeats[id] is reset to the
-	// year-2000 sentinel by NewMutableStateFromDB, and ToRealTimeWithCurrentOffset(year 2000) = 1999-12-31 23:00.
+	// year-2000 sentinel by NewMutableStateFromDB, and ToPhysicalTimeWithCurrentTimeSkippingOffset(year 2000) = 1999-12-31 23:00.
 	persistenceMutableState.ExecutionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
 		Config:                     &commonpb.TimeSkippingConfig{Enabled: true},
 		AccumulatedSkippedDuration: durationpb.New(time.Hour),
 	}
 
-	// 1999-12-31 23:30 — strictly between ToRealTimeWithCurrentOffset(year 2000) and year 2000.
+	// 1999-12-31 23:30 — strictly between ToPhysicalTimeWithCurrentTimeSkippingOffset(year 2000) and year 2000.
 	// Lands in the 1h window where the fix and the bug diverge.
 	heartbeatYear2000Reset := time.Unix(946684800, 0).UTC()
 	timerTask := &tasks.ActivityTimeoutTask{
@@ -2851,12 +2957,12 @@ func (s *timerQueueActiveTaskExecutorSuite) TestProcessActivityTimeout_Heartbeat
 
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
 		Return(&persistence.GetWorkflowExecutionResponse{State: persistenceMutableState}, nil)
-	// Dedup fires only with the ToRealTimeWithCurrentOffset fix; that's what makes
+	// Dedup fires only with the ToPhysicalTimeWithCurrentTimeSkippingOffset fix; that's what makes
 	// updateMutableState=true and forces an UpdateWorkflowExecution call.
 	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).
 		Return(tests.UpdateWorkflowExecutionResponse, nil)
 
 	resp := s.timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
 	s.NoError(resp.ExecutionErr,
-		"dedup branch must fire under accumulated skip via ToRealTimeWithCurrentOffset(heartbeatTimeoutVis); without it the executor would short-circuit with errNoTimerFired")
+		"dedup branch must fire under accumulated skip via ToPhysicalTimeWithCurrentTimeSkippingOffset(heartbeatTimeoutVis); without it the executor would short-circuit with errNoTimerFired")
 }

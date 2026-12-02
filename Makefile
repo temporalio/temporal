@@ -119,7 +119,7 @@ ALL_SCRIPTS     := $(shell find . -name "*.sh")
 MAIN_BRANCH    := main
 
 # If you update these dirs, please also update in CategoryDirs find_altered_tests.go
-TEST_DIRS       			  := $(filter-out ./common/testx/%,$(sort $(dir $(filter %_test.go,$(ALL_SRC)))))
+TEST_DIRS       			  := $(filter-out ./common/testx/% ./tests/mixedbrain/%,$(sort $(dir $(filter %_test.go,$(ALL_SRC)))))
 FUNCTIONAL_TEST_ROOT          := ./tests
 FUNCTIONAL_TEST_XDC_ROOT      := ./tests/xdc
 FUNCTIONAL_TEST_NDC_ROOT      := ./tests/ndc
@@ -180,10 +180,13 @@ mise-tool = $(or \
 		mise exec go $(2) -c 'command -v $(1)'), \
 	$(error Cannot resolve $(1); check mise.toml and run mise install))
 
-GOLANGCI_LINT = $(call mise-tool,golangci-lint,go:github.com/golangci/golangci-lint/v2/cmd/golangci-lint)
+GOLANGCI_LINT_BOOTSTRAP = $(call mise-tool,golangci-lint,go:github.com/golangci/golangci-lint/v2/cmd/golangci-lint)
+GOLANGCI_LINT := $(ROOT)/.bin/golangci-lint
 # Don't get confused, there is a single linter called gci, which is a part of the mega linter we use is called golangci-lint.
 GCI = $(call mise-tool,gci,go:github.com/daixiang0/gci)
 GOTESTSUM = $(call mise-tool,gotestsum,go:gotest.tools/gotestsum)
+# The test runner lives in the testx module, which the root module only reaches through a replace directive.
+TEST_RUNNER := $(ROOT)/.bin/test-runner
 API_LINTER = $(call mise-tool,api-linter,go:github.com/googleapis/api-linter/cmd/api-linter)
 BUF = $(call mise-tool,buf,go:github.com/bufbuild/buf/cmd/buf)
 PROTOGEN = $(shell go tool -n protogen)
@@ -330,11 +333,16 @@ define lint-go
 	@go vet -tags $(1) -vettool="$(ERRORTYPE)" -style-check=false $(2)
 endef
 
-lint-code:
+lint-code: $(GOLANGCI_LINT)
 	@printf $(COLOR) "Linting code..."
 	$(call lint-go,$(ALL_TEST_TAGS),$(LINT_CODE_TARGETS))
 	@printf $(COLOR) "Linting code with temporal_minimal..."
 	$(call lint-go,$(MINIMAL_TEST_TAGS),$(MINIMAL_VARIANT_DIRS))
+
+$(GOLANGCI_LINT): .github/.custom-gcl.yml \
+		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
+		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
+	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
 lint-yaml:
 	@printf $(COLOR) "Checking YAML formatting..."
@@ -430,6 +438,7 @@ comma := ,
 EXCLUDED_PACKAGES_temporal_with_gstorage := cloud.google.com/go/storage
 EXCLUDED_PACKAGES_temporal_with_elasticsearch := github.com/olivere/elastic/v7
 EXCLUDED_PACKAGES_temporal_with_s3store := github.com/aws/aws-sdk-go-v2/service/s3
+EXCLUDED_PACKAGES_temporal_with_cassandra := github.com/gocql/gocql
 
 # $(call server-deps,<tags>): the packages the server depends on when built with <tags>.
 server-deps = $(shell CGO_ENABLED=$(CGO_ENABLED) go list -tags $(ALL_BUILD_TAGS),$(1) -deps ./cmd/server)
@@ -526,11 +535,15 @@ test: unit-test integration-test functional-test
 $(TEST_OUTPUT_ROOT):
 	@mkdir -p $(TEST_OUTPUT_ROOT)
 
-prepare-coverage-test: $(TEST_OUTPUT_ROOT)
+.PHONY: $(TEST_RUNNER)
+$(TEST_RUNNER):
+	@cd common/testx && go build -o $@ ./testrunner/cmd/test-runner
+
+prepare-coverage-test: $(TEST_OUTPUT_ROOT) $(TEST_RUNNER)
 
 unit-test-coverage: prepare-coverage-test
 	@printf $(COLOR) "Run unit tests with coverage..."
-	CGO_ENABLED=$(TEST_CGO_ENABLED) go run ./cmd/tools/test-runner test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
+	CGO_ENABLED=$(TEST_CGO_ENABLED) $(TEST_RUNNER) test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
 		$(COMPILED_TEST_ARGS) -coverprofile=$(NEW_COVER_PROFILE) $(UNIT_TEST_DIRS)
 
 # Runs the unit tests of MINIMAL_VARIANT_UNIT_TEST_DIRS with temporal_minimal.
@@ -540,7 +553,7 @@ unit-test-build-tags:
 
 integration-test-coverage: prepare-coverage-test
 	@printf $(COLOR) "Run integration tests with coverage..."
-	CGO_ENABLED=$(TEST_CGO_ENABLED) go run ./cmd/tools/test-runner test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
+	CGO_ENABLED=$(TEST_CGO_ENABLED) $(TEST_RUNNER) test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
 		$(COMPILED_TEST_ARGS) -coverprofile=$(NEW_COVER_PROFILE) $(INTEGRATION_TEST_DIRS)
 
 # MUST use the same build flags as functional-test-coverage and functional-test-{xdc,ndc}-coverage for best build caching.
@@ -549,30 +562,30 @@ pre-build-functional-test-coverage: prepare-coverage-test
 
 functional-test-coverage: prepare-coverage-test
 	@printf $(COLOR) "Run functional tests with coverage with $(PERSISTENCE_DRIVER) driver..."
-	CGO_ENABLED=$(TEST_CGO_ENABLED) go run ./cmd/tools/test-runner test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
+	CGO_ENABLED=$(TEST_CGO_ENABLED) $(TEST_RUNNER) test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
 		$(COMPILED_TEST_ARGS) -coverprofile=$(NEW_COVER_PROFILE) $(COVERPKG_FLAG) $(FUNCTIONAL_TEST_ROOT) \
 		-args -persistenceType=$(PERSISTENCE_TYPE) -persistenceDriver=$(PERSISTENCE_DRIVER)
 
 functional-test-xdc-coverage: prepare-coverage-test
 	@printf $(COLOR) "Run functional test for cross DC with coverage with $(PERSISTENCE_DRIVER) driver..."
-	CGO_ENABLED=$(TEST_CGO_ENABLED) go run ./cmd/tools/test-runner test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
+	CGO_ENABLED=$(TEST_CGO_ENABLED) $(TEST_RUNNER) test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
 		$(COMPILED_TEST_ARGS) -coverprofile=$(NEW_COVER_PROFILE) $(COVERPKG_FLAG) $(FUNCTIONAL_TEST_XDC_ROOT) \
 		-args -persistenceType=$(PERSISTENCE_TYPE) -persistenceDriver=$(PERSISTENCE_DRIVER)
 
 functional-test-ndc-coverage: prepare-coverage-test
 	@printf $(COLOR) "Run functional test for NDC with coverage with $(PERSISTENCE_DRIVER) driver..."
-	CGO_ENABLED=$(TEST_CGO_ENABLED) go run ./cmd/tools/test-runner test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
+	CGO_ENABLED=$(TEST_CGO_ENABLED) $(TEST_RUNNER) test --gotestsum-path=$(GOTESTSUM) --max-attempts=$(MAX_TEST_ATTEMPTS) $(TEST_RUNNER_TIMEOUT_ARG) --junitfile=$(NEW_REPORT) -- \
 		$(COMPILED_TEST_ARGS) -coverprofile=$(NEW_COVER_PROFILE) $(COVERPKG_FLAG) $(FUNCTIONAL_TEST_NDC_ROOT) \
 		-args -persistenceType=$(PERSISTENCE_TYPE) -persistenceDriver=$(PERSISTENCE_DRIVER)
 
-report-test-crash: $(TEST_OUTPUT_ROOT)
+report-test-crash: $(TEST_OUTPUT_ROOT) $(TEST_RUNNER)
 	@printf $(COLOR) "Generate test crash junit report..."
-	@go run ./cmd/tools/test-runner report-crash --gotestsum=report-crash \
+	@$(TEST_RUNNER) report-crash --gotestsum=report-crash \
 		--junitfile=$(TEST_OUTPUT_ROOT)/junit.crash.xml \
 		--crashreportname=$(CRASH_REPORT_NAME)
 
-generate-test-summary: $(TEST_OUTPUT_ROOT)
-	@go run ./cmd/tools/test-runner generate-summary \
+generate-test-summary: $(TEST_OUTPUT_ROOT) $(TEST_RUNNER)
+	@$(TEST_RUNNER) generate-summary \
 		--junit-glob=$(TEST_OUTPUT_ROOT)/junit.*.xml \
 		--summary-output-dir=$(TEST_OUTPUT_ROOT)
 

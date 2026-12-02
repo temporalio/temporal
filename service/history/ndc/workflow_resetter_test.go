@@ -546,6 +546,7 @@ func (s *workflowResetterSuite) TestFailWorkflowTask_WorkflowTaskScheduled() {
 		TaskQueue:        workflowTaskSchedule.TaskQueue,
 	}
 	mutableState.EXPECT().GetPendingWorkflowTask().Return(workflowTaskSchedule).AnyTimes()
+	mutableState.EXPECT().SessionInfo().Return(nil).AnyTimes()
 	mutableState.EXPECT().AddWorkflowTaskStartedEvent(
 		workflowTaskSchedule.ScheduledEventID,
 		workflowTaskSchedule.RequestID,
@@ -557,6 +558,8 @@ func (s *workflowResetterSuite) TestFailWorkflowTask_WorkflowTaskScheduled() {
 		true,
 		nil,
 		gomock.Any(),
+		"",
+		nil,
 	).Return(&historypb.HistoryEvent{}, workflowTaskStart, nil)
 	mutableState.EXPECT().AddWorkflowTaskFailedEvent(
 		workflowTaskStart,
@@ -1879,6 +1882,7 @@ func (s *workflowResetterSuite) TestWorkflowRestartAfterExecutionTimeout() {
 		RequestID:        workflowTaskSchedule.RequestID,
 		TaskQueue:        workflowTaskSchedule.TaskQueue,
 	}
+	resetMutableState.EXPECT().SessionInfo().Return(nil).AnyTimes()
 	resetMutableState.EXPECT().AddWorkflowTaskStartedEvent(
 		workflowTaskSchedule.ScheduledEventID,
 		workflowTaskSchedule.RequestID,
@@ -1890,6 +1894,8 @@ func (s *workflowResetterSuite) TestWorkflowRestartAfterExecutionTimeout() {
 		true,
 		nil,
 		gomock.Any(),
+		"",
+		nil,
 	).Return(&historypb.HistoryEvent{}, workflowTaskStart, nil)
 
 	resetMutableState.EXPECT().AddWorkflowTaskFailedEvent(
@@ -2492,7 +2498,7 @@ func TestCanReapplyOnReset(t *testing.T) {
 	} {
 		t.Run(eventType.String(), func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, expected, canReapplyOnReset(smReg, &historypb.HistoryEvent{EventType: eventType}))
+			require.Equal(t, expected, CanReapplyOnReset(smReg, &historypb.HistoryEvent{EventType: eventType}))
 		})
 	}
 }

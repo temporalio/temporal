@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/wideevents"
@@ -125,6 +126,7 @@ func (s *namespaceHandlerCommonSuite) SetupTest() {
 		s.config,
 		nil,
 		metrics.NoopMetricsHandler,
+		namespace.NewDefaultReplicationResolverFactory(),
 	)
 }
 
@@ -406,6 +408,27 @@ func (s *namespaceHandlerCommonSuite) TestDeprecateNamespaceEventUsesPersistedAf
 	s.Require().True(ok)
 	s.Require().Equal(persistedAfter.FailoverEndTime, after["failover_end_time"])
 	s.Require().NotEqual(failoverEndTime.AsTime().Format(time.RFC3339), after["failover_end_time"])
+}
+
+func (s *namespaceHandlerCommonSuite) TestDeprecateNamespace_SoftDeleted_Rejected() {
+	s.mockClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(false)
+	s.mockMetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{NotificationVersion: 7}, nil)
+	s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{Name: "namespace"}).Return(
+		&persistence.GetNamespaceResponse{Namespace: &persistencespb.NamespaceDetail{
+			Info: &persistencespb.NamespaceInfo{
+				Id:    "namespace-id",
+				Name:  "namespace",
+				State: enumspb.NAMESPACE_STATE_SOFT_DELETED,
+			},
+			Config:            &persistencespb.NamespaceConfig{},
+			ReplicationConfig: &persistencespb.NamespaceReplicationConfig{},
+		}},
+		nil,
+	)
+	s.mockMetadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).Times(0)
+
+	_, err := s.handler.DeprecateNamespace(context.Background(), &workflowservice.DeprecateNamespaceRequest{Namespace: "namespace"})
+	s.ErrorIs(err, errInvalidNamespaceStateUpdate)
 }
 
 func (s *namespaceHandlerCommonSuite) TestMergeNamespaceData_Overriding() {
@@ -697,7 +720,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityOperatorCommands)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowPause)
-	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
+	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
 	s.False(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
@@ -716,7 +739,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.config.WorkflowPauseEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.Activity.Enabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(true)
-	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	s.config.BlobSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(1024)
 	s.config.MemoSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(512)
 	s.config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(false)
@@ -736,7 +759,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.WorkerHeartbeats)
 	s.True(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivities)
-	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
 	s.False(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
@@ -2506,6 +2529,280 @@ func (s *namespaceHandlerCommonSuite) TestUpsertCustomSearchAttributesAliases() 
 				s.Require().NoError(err)
 				s.Equal(tc.expected, result)
 			}
+		})
+	}
+}
+
+func (s *namespaceHandlerCommonSuite) softDeletedNamespaceResponse(nid string, name string) *persistence.GetNamespaceResponse {
+	return &persistence.GetNamespaceResponse{
+		Namespace: &persistencespb.NamespaceDetail{
+			Info: &persistencespb.NamespaceInfo{
+				Id:    nid,
+				Name:  name,
+				State: enumspb.NAMESPACE_STATE_SOFT_DELETED,
+			},
+			Config: &persistencespb.NamespaceConfig{},
+			ReplicationConfig: &persistencespb.NamespaceReplicationConfig{
+				ActiveClusterName: "cluster1",
+				Clusters:          []string{"cluster1", "cluster2"},
+			},
+			ConfigVersion: 5,
+		},
+		IsGlobalNamespace: true,
+	}
+}
+
+func (s *namespaceHandlerCommonSuite) TestUpdateNamespace_SoftDeleted_StaysSoftDeleted() {
+	testCases := []struct {
+		name    string
+		request *workflowservice.UpdateNamespaceRequest
+		verify  func(*persistence.UpdateNamespaceRequest)
+	}{
+		{
+			name: "failover",
+			request: &workflowservice.UpdateNamespaceRequest{
+				ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: "cluster2"},
+			},
+			verify: func(request *persistence.UpdateNamespaceRequest) {
+				s.Equal("cluster2", request.Namespace.ReplicationConfig.ActiveClusterName)
+			},
+		},
+		{
+			name: "info",
+			request: &workflowservice.UpdateNamespaceRequest{
+				UpdateInfo: &namespacepb.UpdateNamespaceInfo{Description: "new"},
+			},
+			verify: func(request *persistence.UpdateNamespaceRequest) {
+				s.Equal("new", request.Namespace.Info.Description)
+			},
+		},
+	}
+	for _, testCase := range testCases {
+		s.Run(testCase.name, func() {
+			name := "soft-deleted-ns"
+			s.mockMetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{
+				NotificationVersion: 100,
+			}, nil)
+			s.mockClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
+			s.mockClusterMetadata.EXPECT().IsMasterCluster().Return(true).AnyTimes()
+			s.mockClusterMetadata.EXPECT().GetAllClusterInfo().Return(map[string]cluster.ClusterInformation{
+				"cluster1": {Enabled: true, InitialFailoverVersion: 1},
+				"cluster2": {Enabled: true, InitialFailoverVersion: 2},
+			}).AnyTimes()
+			s.mockClusterMetadata.EXPECT().GetCurrentClusterName().Return("cluster1").AnyTimes()
+			s.mockClusterMetadata.EXPECT().GetNextFailoverVersion("cluster2", int64(0)).Return(int64(2)).AnyTimes()
+			s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), gomock.Any()).Return(
+				s.softDeletedNamespaceResponse(uuid.NewString(), name), nil)
+			s.mockMetadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateNamespaceRequest) error {
+					s.Equal(enumspb.NAMESPACE_STATE_SOFT_DELETED, request.Namespace.Info.State)
+					testCase.verify(request)
+					return nil
+				})
+			s.mockProducer.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, task *replicationspb.ReplicationTask) error {
+					s.Equal(enumspb.NAMESPACE_STATE_SOFT_DELETED, task.GetNamespaceTaskAttributes().GetInfo().GetState())
+					return nil
+				})
+
+			testCase.request.Namespace = name
+			_, err := s.handler.UpdateNamespace(s.T().Context(), testCase.request)
+			s.NoError(err)
+		})
+	}
+}
+
+func (s *namespaceHandlerCommonSuite) TestUpdateNamespace_SoftDeleted_RejectsStateChange() {
+	name := "soft-deleted-ns"
+	s.mockMetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{}, nil)
+	s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), gomock.Any()).Return(
+		s.softDeletedNamespaceResponse(uuid.NewString(), name), nil)
+	s.mockMetadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).Times(0)
+	s.mockProducer.EXPECT().Publish(gomock.Any(), gomock.Any()).Times(0)
+
+	_, err := s.handler.UpdateNamespace(s.T().Context(), &workflowservice.UpdateNamespaceRequest{
+		Namespace:  name,
+		UpdateInfo: &namespacepb.UpdateNamespaceInfo{State: enumspb.NAMESPACE_STATE_REGISTERED},
+	})
+	s.ErrorIs(err, errInvalidNamespaceStateUpdate)
+}
+
+func (s *namespaceHandlerCommonSuite) TestValidateReplicationStateUpdate_NamespaceState() {
+	testCases := []struct {
+		nsState  enumspb.NamespaceState
+		oldState enumspb.ReplicationState
+		newState enumspb.ReplicationState
+		allowed  bool
+	}{
+		{nsState: enumspb.NAMESPACE_STATE_REGISTERED, oldState: enumspb.REPLICATION_STATE_NORMAL, newState: enumspb.REPLICATION_STATE_HANDOVER, allowed: true},
+		{nsState: enumspb.NAMESPACE_STATE_SOFT_DELETED, oldState: enumspb.REPLICATION_STATE_NORMAL, newState: enumspb.REPLICATION_STATE_HANDOVER, allowed: true},
+		{nsState: enumspb.NAMESPACE_STATE_SOFT_DELETED, oldState: enumspb.REPLICATION_STATE_HANDOVER, newState: enumspb.REPLICATION_STATE_NORMAL, allowed: true},
+		{nsState: enumspb.NAMESPACE_STATE_DEPRECATED, oldState: enumspb.REPLICATION_STATE_NORMAL, newState: enumspb.REPLICATION_STATE_HANDOVER, allowed: false},
+	}
+	for _, tc := range testCases {
+		err := validateReplicationStateUpdate(
+			&persistence.GetNamespaceResponse{
+				Namespace: &persistencespb.NamespaceDetail{
+					Info: &persistencespb.NamespaceInfo{State: tc.nsState},
+					ReplicationConfig: &persistencespb.NamespaceReplicationConfig{
+						State:    tc.oldState,
+						Clusters: []string{cluster.TestCurrentClusterName, cluster.TestAlternativeClusterName},
+					},
+				},
+				IsGlobalNamespace: true,
+			},
+			&workflowservice.UpdateNamespaceRequest{
+				ReplicationConfig: &replicationpb.NamespaceReplicationConfig{State: tc.newState},
+			},
+		)
+		if tc.allowed {
+			s.NoError(err, "%v: %v -> %v", tc.nsState, tc.oldState, tc.newState)
+		} else {
+			var invalidArg *serviceerror.InvalidArgument
+			s.ErrorAs(err, &invalidArg, "%v: %v -> %v", tc.nsState, tc.oldState, tc.newState)
+		}
+	}
+}
+
+func (s *namespaceHandlerCommonSuite) TestValidateStateUpdate_SoftDeleted() {
+	testCases := []struct {
+		name            string
+		id              string
+		oldState        enumspb.NamespaceState
+		newState        enumspb.NamespaceState
+		handover        bool
+		allowSoftDelete bool
+		allowRestore    bool
+		expectedErr     error
+	}{
+		{name: "soft delete", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowSoftDelete: true},
+		{name: "public update can't soft delete", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "deprecated", oldState: enumspb.NAMESPACE_STATE_DEPRECATED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowSoftDelete: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "deleted", oldState: enumspb.NAMESPACE_STATE_DELETED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowSoftDelete: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "system namespace", id: primitives.SystemNamespaceID, oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowSoftDelete: true, expectedErr: errSoftDeleteSystemNamespace},
+		{name: "handover", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, handover: true, allowSoftDelete: true},
+		{name: "out of soft deleted", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_REGISTERED, allowSoftDelete: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "restore", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_REGISTERED, allowRestore: true},
+		{name: "restore can't soft delete", oldState: enumspb.NAMESPACE_STATE_REGISTERED, newState: enumspb.NAMESPACE_STATE_SOFT_DELETED, allowRestore: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "restore can't delete", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_DELETED, allowRestore: true, expectedErr: errInvalidNamespaceStateUpdate},
+		{name: "soft deleted to deleted", oldState: enumspb.NAMESPACE_STATE_SOFT_DELETED, newState: enumspb.NAMESPACE_STATE_DELETED, expectedErr: errInvalidNamespaceStateUpdate},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			replicationState := enumspb.REPLICATION_STATE_NORMAL
+			if tc.handover {
+				replicationState = enumspb.REPLICATION_STATE_HANDOVER
+			}
+			err := validateStateUpdate(
+				&persistence.GetNamespaceResponse{Namespace: &persistencespb.NamespaceDetail{
+					Info:              &persistencespb.NamespaceInfo{Id: tc.id, State: tc.oldState},
+					ReplicationConfig: &persistencespb.NamespaceReplicationConfig{State: replicationState},
+				}},
+				&workflowservice.UpdateNamespaceRequest{
+					UpdateInfo: &namespacepb.UpdateNamespaceInfo{State: tc.newState},
+				},
+				internalUpdateOptions{allowSoftDelete: tc.allowSoftDelete, allowRestore: tc.allowRestore},
+			)
+			switch {
+			case tc.handover:
+				var invalidArgument *serviceerror.InvalidArgument
+				s.Require().ErrorAs(err, &invalidArgument)
+			case tc.expectedErr != nil:
+				s.Require().ErrorIs(err, tc.expectedErr)
+			default:
+				s.NoError(err)
+			}
+		})
+	}
+}
+
+func (s *namespaceHandlerCommonSuite) registeredNamespaceResponse(nid string, name string) *persistence.GetNamespaceResponse {
+	response := s.softDeletedNamespaceResponse(nid, name)
+	response.Namespace.Info.State = enumspb.NAMESPACE_STATE_REGISTERED
+	return response
+}
+
+// expectSoftDeleteClusterMetadata stubs the cluster metadata that UpdateNamespace's validation reads.
+func (s *namespaceHandlerCommonSuite) expectSoftDeleteClusterMetadata() {
+	s.mockClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
+	s.mockClusterMetadata.EXPECT().GetAllClusterInfo().Return(map[string]cluster.ClusterInformation{
+		"cluster1": {Enabled: true, InitialFailoverVersion: 1},
+		"cluster2": {Enabled: true, InitialFailoverVersion: 2},
+	}).AnyTimes()
+	s.mockClusterMetadata.EXPECT().GetCurrentClusterName().Return("cluster1").AnyTimes()
+}
+
+func (s *namespaceHandlerCommonSuite) TestSoftDeleteNamespace_Registered() {
+	nid := uuid.NewString()
+	s.expectSoftDeleteClusterMetadata()
+	s.mockMetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{NotificationVersion: 7}, nil)
+	s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{ID: nid}).Return(
+		s.registeredNamespaceResponse(nid, "ns"), nil)
+	s.mockMetadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.UpdateNamespaceRequest) error {
+			s.Equal(enumspb.NAMESPACE_STATE_SOFT_DELETED, request.Namespace.Info.State)
+			s.Equal(int64(6), request.Namespace.ConfigVersion)
+			s.Equal(int64(7), request.NotificationVersion)
+			s.True(request.IsGlobalNamespace)
+			return nil
+		})
+	s.mockProducer.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, task *replicationspb.ReplicationTask) error {
+			attributes := task.GetNamespaceTaskAttributes()
+			s.Equal(enumspb.NAMESPACE_STATE_SOFT_DELETED, attributes.GetInfo().GetState())
+			s.Equal(int64(6), attributes.GetConfigVersion())
+			return nil
+		})
+
+	s.NoError(s.handler.SoftDeleteNamespace(s.T().Context(), "", namespace.ID(nid)))
+}
+
+func (s *namespaceHandlerCommonSuite) TestSoftDeleteNamespace_AlreadySoftDeleted() {
+	s.expectSoftDeleteClusterMetadata()
+	s.mockMetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{NotificationVersion: 7}, nil)
+	s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{Name: "ns"}).Return(
+		s.softDeletedNamespaceResponse(uuid.NewString(), "ns"), nil)
+	s.mockMetadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).Times(0)
+	s.mockProducer.EXPECT().Publish(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, task *replicationspb.ReplicationTask) error {
+			attributes := task.GetNamespaceTaskAttributes()
+			s.Equal(enumspb.NAMESPACE_STATE_SOFT_DELETED, attributes.GetInfo().GetState())
+			s.Equal(int64(5), attributes.GetConfigVersion())
+			return nil
+		})
+
+	s.NoError(s.handler.SoftDeleteNamespace(s.T().Context(), "ns", ""))
+}
+
+func (s *namespaceHandlerCommonSuite) TestSoftDeleteNamespace_Rejected() {
+	testCases := []struct {
+		name     string
+		id       string
+		state    enumspb.NamespaceState
+		handover bool
+		check    func(error)
+	}{
+		{name: "deprecated", id: uuid.NewString(), state: enumspb.NAMESPACE_STATE_DEPRECATED, check: func(err error) { s.ErrorIs(err, errInvalidNamespaceStateUpdate) }},
+		{name: "deleted", id: uuid.NewString(), state: enumspb.NAMESPACE_STATE_DELETED, check: func(err error) { s.ErrorIs(err, errInvalidNamespaceStateUpdate) }},
+		{name: "system namespace", id: primitives.SystemNamespaceID, state: enumspb.NAMESPACE_STATE_REGISTERED, check: func(err error) { s.ErrorIs(err, errSoftDeleteSystemNamespace) }},
+		{name: "handover", id: uuid.NewString(), state: enumspb.NAMESPACE_STATE_REGISTERED, handover: true, check: func(err error) {
+			var invalidArgument *serviceerror.InvalidArgument
+			s.ErrorAs(err, &invalidArgument)
+		}},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			response := s.registeredNamespaceResponse(tc.id, "ns")
+			response.Namespace.Info.State = tc.state
+			if tc.handover {
+				response.Namespace.ReplicationConfig.State = enumspb.REPLICATION_STATE_HANDOVER
+			}
+			s.mockMetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{}, nil)
+			s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), gomock.Any()).Return(response, nil)
+			s.mockMetadataMgr.EXPECT().UpdateNamespace(gomock.Any(), gomock.Any()).Times(0)
+			s.mockProducer.EXPECT().Publish(gomock.Any(), gomock.Any()).Times(0)
+
+			tc.check(s.handler.SoftDeleteNamespace(s.T().Context(), "ns", ""))
 		})
 	}
 }
