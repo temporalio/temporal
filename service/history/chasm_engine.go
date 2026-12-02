@@ -1257,7 +1257,7 @@ func conflictPolicyAllowsUpdate(
 	case chasm.BusinessIDConflictPolicyFail:
 		return newConflictPolicyFailErr(businessID, currentRunInfo, conflictPolicy)
 	case chasm.BusinessIDConflictPolicyTerminateExisting:
-		return serviceerror.NewUnimplemented("ID Conflict Policy Terminate Existing is not supported for UpdateWithStartExecution")
+		return serviceerror.NewUnimplemented("Business ID Conflict Policy Terminate Existing is not supported for UpdateWithStartExecution")
 	}
 	return serviceerror.NewInternalf("unknown business ID conflict policy: %v", conflictPolicy)
 }
@@ -1287,7 +1287,7 @@ func (e *ChasmEngine) handleConflictPolicy(
 		// and we may have a chain of runs all created via TerminateExisting policy, meaning
 		// replication has to replicated all of them transactionally.
 		// We need a way to break this chain into consistent pieces and replicate them one by one.
-		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("ID Conflict Policy Terminate Existing is not yet supported")
+		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("Business ID Conflict Policy Terminate Existing is not yet supported")
 	case chasm.BusinessIDConflictPolicyUseExisting:
 		existingExecutionRef := newExecutionParams.executionRef
 		existingExecutionRef.RunID = currentRunInfo.RunID

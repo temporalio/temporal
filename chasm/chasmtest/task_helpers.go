@@ -84,6 +84,8 @@ func (e *Engine) FirePureTasks(ref chasm.ComponentRef, referenceTime time.Time) 
 	if err != nil {
 		return 0, err
 	}
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
 
 	engineCtx := chasm.NewEngineContext(context.Background(), e)
 	if err := exec.node.EachPureTask(

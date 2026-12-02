@@ -4,8 +4,10 @@ package chasmtest_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -417,6 +419,76 @@ func TestPollComponentWakesOnTransition(t *testing.T) {
 		}, nil)
 	require.NoError(t, err)
 	require.NoError(t, <-pollErr)
+}
+
+// TestPollComponentConcurrentWithUpdates: a poller woken by one update evaluates its predicate while
+// the next update runs. The engine serializes them, as the production engine's execution lock does,
+// so this is free of data races.
+func TestPollComponentConcurrentWithUpdates(t *testing.T) {
+	const updates = 20
+	e, ref := startStore(t, 0)
+	ctx, cancel := context.WithTimeout(engineContext(e), 10*time.Second)
+	defer cancel()
+
+	pollErr := make(chan error, 1)
+	go func() {
+		_, _, err := chasm.PollComponent(ctx, ref,
+			func(s *tests.PayloadStore, _ chasm.Context, _ any) (any, bool, error) {
+				_, ok := s.Payloads[fmt.Sprintf("key-%d", updates-1)]
+				return nil, ok, nil
+			}, nil)
+		pollErr <- err
+	}()
+
+	for i := range updates {
+		_, _, err := chasm.UpdateComponent(engineContext(e), ref,
+			func(s *tests.PayloadStore, mc chasm.MutableContext, _ any) (any, error) {
+				return nil, addPayload(s, mc, fmt.Sprintf("key-%d", i), 0)
+			}, nil)
+		require.NoError(t, err)
+	}
+	require.NoError(t, <-pollErr)
+}
+
+// TestConcurrentStartsCreateOneRun: like the production engine's current-execution lock, the engine
+// serializes starts for a business ID, so concurrent starts create exactly one run.
+func TestConcurrentStartsCreateOneRun(t *testing.T) {
+	const starts = 10
+	registry := chasm.NewRegistry(log.NewNoopLogger())
+	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+	require.NoError(t, registry.Register(tests.Library))
+	e := chasmtest.NewEngine(t, registry)
+	key := chasm.ExecutionKey{NamespaceID: "test-ns", BusinessID: "store"}
+
+	type startResult struct {
+		created bool
+		err     error
+	}
+	var wg sync.WaitGroup
+	results := make(chan startResult, starts)
+	for range starts {
+		wg.Go(func() {
+			result, err := chasm.StartExecution(engineContext(e), key,
+				func(mc chasm.MutableContext, _ any) (*tests.PayloadStore, error) {
+					return tests.NewPayloadStore(mc)
+				}, nil)
+			results <- startResult{created: result.Created, err: err}
+		})
+	}
+	wg.Wait()
+	close(results)
+
+	var runs int
+	for r := range results {
+		if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](r.err); ok {
+			continue
+		}
+		require.NoError(t, r.err)
+		if r.created {
+			runs++
+		}
+	}
+	require.Equal(t, 1, runs)
 }
 
 // TestStartExecutionGeneratesRunID: like the production engine, each new run gets its own RunID, so

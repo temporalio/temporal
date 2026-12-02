@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -39,12 +40,26 @@ type (
 	// engine, as well as blocking [PollComponent], which is woken by every transition that
 	// changes the tree and by [NotifyExecution]. It matches the behavior of the production
 	// engine as closely as possible without persistence or shard logic.
+	//
+	// Like the production engine, it is safe for concurrent use: calls on an execution are
+	// serialized by a per-execution lock, the equivalent of the production engine's execution
+	// lock, and starts for a business ID are serialized by a per-business-ID lock, the equivalent
+	// of its current-execution lock. Callbacks passed to the engine run with their execution's
+	// lock held, so they must not call back into the engine for the same execution, which would
+	// deadlock in production too.
 	Engine struct {
 		t          *testing.T
 		registry   *chasm.Registry
 		logger     log.Logger
 		metrics    metrics.Handler
 		timeSource clock.TimeSource
+
+		// mu guards currentExecutions, allExecutions, and startLocks. It is never held while
+		// acquiring another lock, so it is the last in the lock order: a business ID's start lock,
+		// then an execution's mu, then this.
+		mu sync.Mutex
+		// startLocks serializes StartExecution and UpdateWithStartExecution per business ID.
+		startLocks map[businessKey]*sync.Mutex
 		// currentExecutions maps (namespaceID, businessID) to the latest run (running or closed).
 		currentExecutions map[businessKey]*execution
 		// allExecutions maps (namespaceID, businessID, runID) to any run, for lookups by specific RunID.
@@ -54,6 +69,8 @@ type (
 	}
 
 	execution struct {
+		// mu serializes access to the execution's tree, root, request IDs, and committed nodes.
+		mu              sync.Mutex
 		key             chasm.ExecutionKey
 		node            *chasm.Node
 		backend         *chasm.MockNodeBackend
@@ -129,6 +146,7 @@ func NewEngine(
 		logger:            testlogger.NewTestLogger(t, testlogger.FailOnExpectedErrorOnly),
 		metrics:           metrics.NoopMetricsHandler,
 		timeSource:        ts,
+		startLocks:        make(map[businessKey]*sync.Mutex),
 		currentExecutions: make(map[businessKey]*execution),
 		allExecutions:     make(map[runKey]*execution),
 		notifier:          newExecutionNotifier(),
@@ -150,6 +168,8 @@ func (e *Engine) Tasks(ref chasm.ComponentRef) (map[tasks.Category][]tasks.Task,
 	if err != nil {
 		return nil, err
 	}
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
 	// Return a shallow copy so callers cannot mutate the internal task lists.
 	result := make(map[tasks.Category][]tasks.Task, len(exec.backend.TasksByCategory))
 	maps.Copy(result, exec.backend.TasksByCategory)
@@ -164,9 +184,15 @@ func (e *Engine) StartExecution(
 ) (chasm.StartExecutionResult, error) {
 	options := constructTransitionOptions(opts...)
 	bKey := newBusinessKey(ref.ExecutionKey)
+	unlock := e.lockBusinessID(bKey)
+	defer unlock()
 
-	current, hasCurrent := e.currentExecutions[bKey]
+	current, hasCurrent := e.currentExecution(bKey)
 	if hasCurrent {
+		// Like the production engine, hold the current run's lock while deciding what to do with
+		// it, including while starting a new run to replace it.
+		current.mu.Lock()
+		defer current.mu.Unlock()
 		if _, ok := current.requestIDs[options.RequestID]; options.RequestID != "" && ok {
 			serializedRef, err := current.node.Ref(current.root)
 			if err != nil {
@@ -203,9 +229,13 @@ func (e *Engine) UpdateWithStartExecution(
 ) (chasm.EngineUpdateWithStartExecutionResult, error) {
 	options := constructTransitionOptions(opts...)
 	bKey := newBusinessKey(ref.ExecutionKey)
+	unlock := e.lockBusinessID(bKey)
+	defer unlock()
 
-	current, hasCurrent := e.currentExecutions[bKey]
+	current, hasCurrent := e.currentExecution(bKey)
 	if hasCurrent {
+		current.mu.Lock()
+		defer current.mu.Unlock()
 		if _, ok := current.requestIDs[options.RequestID]; options.RequestID != "" && ok {
 			serializedRef, err := current.node.Ref(current.root)
 			if err != nil {
@@ -225,7 +255,7 @@ func (e *Engine) UpdateWithStartExecution(
 			if err := conflictPolicyAllowsUpdate(ref, current, options.ConflictPolicy); err != nil {
 				return chasm.EngineUpdateWithStartExecutionResult{}, err
 			}
-			serializedRef, err := e.updateComponentInExecution(ctx, current, ref, updateFn, options.RequestID)
+			serializedRef, err := e.updateComponentLocked(ctx, current, ref, updateFn, options.RequestID)
 			if err != nil {
 				return chasm.EngineUpdateWithStartExecutionResult{}, err
 			}
@@ -283,6 +313,9 @@ func (e *Engine) UpdateComponent(
 		return nil, err
 	}
 
+	execution.mu.Lock()
+	defer execution.mu.Unlock()
+
 	options := constructTransitionOptions(opts...)
 	if options.RequestID != "" {
 		if _, ok := execution.requestIDs[options.RequestID]; ok {
@@ -290,7 +323,7 @@ func (e *Engine) UpdateComponent(
 		}
 	}
 
-	return e.updateComponentInExecution(ctx, execution, ref, updateFn, options.RequestID)
+	return e.updateComponentLocked(ctx, execution, ref, updateFn, options.RequestID)
 }
 
 func (e *Engine) ReadComponent(
@@ -303,6 +336,8 @@ func (e *Engine) ReadComponent(
 	if err != nil {
 		return err
 	}
+	execution.mu.Lock()
+	defer execution.mu.Unlock()
 
 	chasmCtx := chasm.NewContext(ctx, execution.node)
 	component, err := execution.node.Component(chasmCtx, ref)
@@ -316,9 +351,8 @@ func (e *Engine) ReadComponent(
 // PollComponent waits until the supplied predicate is satisfied when evaluated against the
 // component identified by ref. If the predicate is true immediately it returns without blocking.
 // Otherwise it subscribes to [NotifyExecution] signals and re evaluates after each one, just
-// like the production engine. Returns ctx.Err() if ctx is done before the predicate is
-// satisfied, matching the production engine. Handlers that treat a long-poll timeout as an
-// invitation to re-poll are expected to check ctx.Err() themselves.
+// like the production engine. Like the production engine, it returns ctx.Err() (context.DeadlineExceeded
+// or context.Canceled) if ctx is done before the predicate is satisfied; see [chasm.PollComponent].
 func (e *Engine) PollComponent(
 	ctx context.Context,
 	ref chasm.ComponentRef,
@@ -336,6 +370,10 @@ func (e *Engine) PollComponent(
 			return nil, false, err
 		}
 		executionKey = exec.key
+		// Like the production engine, evaluate the predicate with the execution locked, so it
+		// never runs concurrently with a transition.
+		exec.mu.Lock()
+		defer exec.mu.Unlock()
 		chasmCtx := chasm.NewContext(ctx, exec.node)
 		component, err := exec.node.Component(chasmCtx, ref)
 		if err != nil {
@@ -397,6 +435,8 @@ func (e *Engine) DeleteExecution(
 	}
 	rKey := newRunKey(exec.key)
 	bKey := newBusinessKey(exec.key)
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	delete(e.allExecutions, rKey)
 	// Only evict from current if this is still the current run for the businessID.
 	if cur, ok := e.currentExecutions[bKey]; ok && cur == exec {
@@ -436,7 +476,7 @@ func conflictPolicyAllowsUpdate(
 	case chasm.BusinessIDConflictPolicyFail:
 		return newConflictPolicyFailErr(ref, current, conflictPolicy)
 	case chasm.BusinessIDConflictPolicyTerminateExisting:
-		return serviceerror.NewUnimplemented("ID Conflict Policy Terminate Existing is not supported for UpdateWithStartExecution")
+		return serviceerror.NewUnimplemented("Business ID Conflict Policy Terminate Existing is not supported for UpdateWithStartExecution")
 	}
 	return serviceerror.NewInternal(fmt.Sprintf("unknown business ID conflict policy: %v", conflictPolicy))
 }
@@ -454,7 +494,7 @@ func (e *Engine) handleConflictPolicy(
 	case chasm.BusinessIDConflictPolicyTerminateExisting:
 		// Matches the production engine, which can't yet replicate terminating the current run and
 		// starting a new one in a single transaction.
-		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("ID Conflict Policy Terminate Existing is not yet supported")
+		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("Business ID Conflict Policy Terminate Existing is not yet supported")
 	case chasm.BusinessIDConflictPolicyUseExisting:
 		serializedRef, err := current.node.Ref(current.root)
 		if err != nil {
@@ -521,6 +561,9 @@ func (e *Engine) startNew(
 	// Like the production engine, every new run gets a fresh RunID.
 	key.RunID = primitives.NewUUID().String()
 	exec := e.newExecution(key)
+	// Hold the new run's lock until the start is done, since registering it makes it reachable.
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
 	exec.createRequestID = requestID
 	exec.recordRequestID(requestID)
 
@@ -537,8 +580,7 @@ func (e *Engine) startNew(
 		return chasm.StartExecutionResult{}, err
 	}
 
-	e.currentExecutions[newBusinessKey(exec.key)] = exec
-	e.allExecutions[newRunKey(exec.key)] = exec
+	e.register(exec)
 
 	serializedRef, err := exec.node.Ref(root)
 	if err != nil {
@@ -564,6 +606,9 @@ func (e *Engine) startAndUpdateNew(
 	// Like the production engine, every new run gets a fresh RunID.
 	key.RunID = primitives.NewUUID().String()
 	exec := e.newExecution(key)
+	// Hold the new run's lock until the start is done, since registering it makes it reachable.
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
 	exec.createRequestID = requestID
 	exec.recordRequestID(requestID)
 
@@ -583,8 +628,7 @@ func (e *Engine) startAndUpdateNew(
 		return chasm.EngineUpdateWithStartExecutionResult{}, err
 	}
 
-	e.currentExecutions[newBusinessKey(exec.key)] = exec
-	e.allExecutions[newRunKey(exec.key)] = exec
+	e.register(exec)
 
 	serializedRef, err := exec.node.Ref(root)
 	if err != nil {
@@ -741,11 +785,15 @@ func (x *execution) recordRequestID(requestID string) {
 // NodeForRef returns the CHASM tree node backing the execution identified by ref.
 // It is intended for test drivers that dispatch tasks at the node level
 // ([chasm.Node.ExecuteSideEffectTask]), which the [Engine] API does not expose.
+// The engine does not synchronize access through the returned node, so callers must not
+// use it concurrently with other calls on the execution.
 func (e *Engine) NodeForRef(ref chasm.ComponentRef) (*chasm.Node, error) {
 	exec, err := e.executionForRef(ref)
 	if err != nil {
 		return nil, err
 	}
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
 	return exec.node, nil
 }
 
@@ -769,6 +817,8 @@ func (e *Engine) CloseTransaction(ctx context.Context, ref chasm.ComponentRef) e
 	if err != nil {
 		return err
 	}
+	exec.mu.Lock()
+	defer exec.mu.Unlock()
 	changed, err := e.closeTransaction(ctx, exec)
 	if err != nil {
 		return e.rollback(exec, err)
@@ -782,6 +832,8 @@ func (e *Engine) CloseTransaction(ctx context.Context, ref chasm.ComponentRef) e
 // executionForRef looks up an execution by the ref's RunID when present, or falls back
 // to the current run for the business ID when RunID is empty.
 func (e *Engine) executionForRef(ref chasm.ComponentRef) (*execution, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if ref.RunID != "" {
 		exec, ok := e.allExecutions[newRunKey(ref.ExecutionKey)]
 		if !ok {
@@ -800,7 +852,38 @@ func (e *Engine) executionForRef(ref chasm.ComponentRef) (*execution, error) {
 	return exec, nil
 }
 
-func (e *Engine) updateComponentInExecution(
+// currentExecution returns the current run for the business ID, if any.
+func (e *Engine) currentExecution(key businessKey) (*execution, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	exec, ok := e.currentExecutions[key]
+	return exec, ok
+}
+
+// register makes exec the current run for its business ID and addressable by its RunID.
+func (e *Engine) register(exec *execution) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.currentExecutions[newBusinessKey(exec.key)] = exec
+	e.allExecutions[newRunKey(exec.key)] = exec
+}
+
+// lockBusinessID locks the business ID for a start and returns the function that unlocks it.
+func (e *Engine) lockBusinessID(key businessKey) func() {
+	e.mu.Lock()
+	lock, ok := e.startLocks[key]
+	if !ok {
+		lock = &sync.Mutex{}
+		e.startLocks[key] = lock
+	}
+	e.mu.Unlock()
+	lock.Lock()
+	return lock.Unlock
+}
+
+// updateComponentLocked applies updateFn to the component ref identifies and commits the
+// transition. The caller must hold execution.mu.
+func (e *Engine) updateComponentLocked(
 	ctx context.Context,
 	execution *execution,
 	ref chasm.ComponentRef,
@@ -824,8 +907,7 @@ func (e *Engine) updateComponentInExecution(
 	execution.recordRequestID(requestID)
 
 	serializedRef, err := mutableCtx.Ref(component)
-	// Wake pollers only after the last access to the tree, since they evaluate their predicates
-	// against it from other goroutines.
+	// Woken pollers wait for execution.mu before evaluating their predicates against the new state.
 	if changed {
 		e.NotifyExecution(execution.key)
 	}
@@ -840,8 +922,13 @@ func (e *Engine) updateComponentInExecution(
 // runs syncSubComponents, which populates the node's valueToNode map for all
 // subcomponents. Returns an error if the component is not found in any execution.
 func (e *Engine) refForComponent(component chasm.Component) (chasm.ComponentRef, error) {
-	for _, exec := range e.allExecutions {
+	e.mu.Lock()
+	executions := slices.Collect(maps.Values(e.allExecutions))
+	e.mu.Unlock()
+	for _, exec := range executions {
+		exec.mu.Lock()
 		serialized, err := exec.node.Ref(component)
+		exec.mu.Unlock()
 		if err != nil {
 			if errors.As(err, new(*serviceerror.NotFound)) {
 				continue // component not registered in this execution's node
