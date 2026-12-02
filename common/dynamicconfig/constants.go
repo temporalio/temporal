@@ -4173,6 +4173,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		false,
 		`WorkflowTimeSkippingEnabled is a "feature enable" flag. When enabled it allows clients to skip time in executions.`,
 	)
+	// TODO: Remove this flag once the time-skipping visibility schema rollout is complete.
 	TimeSkippingSearchAttributesEnabled = NewGlobalBoolSetting(
 		"history.timeSkippingSearchAttributesEnabled",
 		false,
