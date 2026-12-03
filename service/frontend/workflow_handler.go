@@ -3744,9 +3744,11 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 		sentinelResp, err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId)
 		// RequestId must be non-empty: older history returns "" here.
 		if request.RequestId != "" && sentinelResp.GetCurrentRequestId() == request.RequestId {
-			// A retry of this request already created the real CHASM scheduler.
-			// Re-issue the CHASM create (it dedups on the request ID) for its
-			// canonical response.
+			// An earlier attempt of this request already created the real CHASM
+			// scheduler (its response was lost). Return success, but not
+			// initialV1CreateScheduleResponse: V2 serializes conflict tokens with a
+			// different byte order. Re-issuing the CHASM create dedups on the request
+			// ID, so it creates nothing and returns the V2-encoded response.
 			res, err := wh.schedulerClient.CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
 				NamespaceId:     namespaceID.String(),
 				FrontendRequest: request,
