@@ -280,8 +280,8 @@ func TestHandleStarted(t *testing.T) {
 					HandleMetricsHandler: func() metrics.Handler { return metricsHandler },
 					GoCtx: context.WithValue(context.Background(), ctxKeyActivityContext, &activityContext{
 						config: &Config{
-							BreakdownMetricsByTaskQueue:       dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(true),
-							EnablePrincipalPropagation:        dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+							BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(true),
+							EnablePrincipalPropagation:  dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 						},
 					}),
 				},
