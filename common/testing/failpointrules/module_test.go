@@ -5,12 +5,11 @@ import (
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
-	"go.uber.org/zap"
-	"go.uber.org/zap/zaptest/observer"
 )
 
 var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
@@ -63,14 +62,19 @@ func (s *applierSuite) TestApplier() {
 			{name: "a client that does not", client: struct{ dynamicconfig.Client }{dynamicconfig.NewMemoryClient()}},
 		} {
 			s.Run(tc.name, func(s *applierSuite) {
-				core, recorded := observer.New(zap.InfoLevel)
-				a := newApplier(failpoint.NewRegistry(), tc.client, log.NewZapLogger(zap.New(core)))
+				logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+				logs := logger.StartCapture()
+				a := newApplier(failpoint.NewRegistry(), tc.client, logger)
 				s.NoError(a.start(s.Context()))
 
-				entries := recorded.FilterMessage("Watching the failpoint rules setting").All()
-				s.Len(entries, 1)
-				s.Equal(dynamicconfig.TestingFailpointRules.Key().String(), entries[0].ContextMap()["key"])
-				s.Equal(tc.notifying, entries[0].ContextMap()["notifying-client"])
+				logs.RequireContains(s.T(), testlogger.CapturedLogPattern{
+					Level:   testlogger.Info,
+					Message: "Watching the failpoint rules setting",
+					Tags: map[string]any{
+						"key":              dynamicconfig.TestingFailpointRules.Key().String(),
+						"notifying-client": tc.notifying,
+					},
+				})
 			})
 		}
 	})
