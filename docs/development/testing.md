@@ -404,7 +404,7 @@ to see code coverage directly in GitHub PRs.
 
 ## Mutation testing
 
-Use [cmd/tools/mutationtest](../../cmd/tools/mutationtest) to initiate a mutation-testing run.
+Use [mutationtest](../../common/testx/mutationtest) to initiate a mutation-testing run.
 
 List the explicitly supported mutation operators without supplying run arguments:
 
@@ -446,6 +446,6 @@ make .bin/mutationtest
   -run-timeout 30m
 ```
 
-Normal runs print the resolved operators and write them in canonical order to `operators.txt`. Temporal-owned operators live under [`tools/mutationtest/operators/custom`](../../tools/mutationtest/operators/custom); each implementation requires focused tests and an explicit catalog entry. `boolean/literal` is an opt-in example and is not part of `default`.
+Normal runs print the resolved operators and write them in canonical order to `operators.txt`. The package's own operators live under [`operators/custom`](../../common/testx/mutationtest/operators/custom); each implementation requires focused tests and an explicit catalog entry. `boolean/literal` is an opt-in example and is not part of `default`.
 
 The binary returns `0` when all covered mutants are killed, `1` for survivors or uncovered target blocks, and `2` for an incomplete run or infrastructure failure.

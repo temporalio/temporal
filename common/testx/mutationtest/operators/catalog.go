@@ -10,7 +10,7 @@ import (
 	"unicode"
 
 	"github.com/avito-tech/go-mutesting/mutator"
-	"go.temporal.io/server/tools/mutationtest/operators/custom"
+	"go.temporal.io/testx/mutationtest/operators/custom"
 )
 
 const (

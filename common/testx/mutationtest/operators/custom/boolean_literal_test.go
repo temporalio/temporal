@@ -8,11 +8,18 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestBooleanLiteralMutatesAndRestoresUniverseConstants(t *testing.T) {
-	t.Parallel()
+type customSuite struct {
+	parallelsuite.Suite[*customSuite]
+}
 
+func TestCustomOperators(t *testing.T) {
+	parallelsuite.Run(t, &customSuite{})
+}
+
+func (s *customSuite) TestBooleanLiteralMutatesAndRestoresUniverseConstants() {
 	testCases := []struct {
 		name    string
 		source  string
@@ -24,24 +31,21 @@ func TestBooleanLiteralMutatesAndRestoresUniverseConstants(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *customSuite) {
 
-			pkg, info, ident := typeCheckedIdent(t, tc.source, tc.literal)
+			pkg, info, ident := typeCheckedIdent(s.T(), tc.source, tc.literal)
 			mutations := BooleanLiteral(pkg, info, ident)
-			require.Len(t, mutations, 1)
+			s.Len(mutations, 1)
 
 			mutations[0].Change()
-			require.Equal(t, tc.want, ident.Name)
+			s.Equal(tc.want, ident.Name)
 			mutations[0].Reset()
-			require.Equal(t, tc.literal, ident.Name, "reset must restore the original boolean identifier")
+			s.Equal(tc.literal, ident.Name, "reset must restore the original boolean identifier")
 		})
 	}
 }
 
-func TestBooleanLiteralIgnoresNonUniverseIdentifiers(t *testing.T) {
-	t.Parallel()
-
+func (s *customSuite) TestBooleanLiteralIgnoresNonUniverseIdentifiers() {
 	testCases := []struct {
 		name    string
 		source  string
@@ -53,11 +57,10 @@ func TestBooleanLiteralIgnoresNonUniverseIdentifiers(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *customSuite) {
 
-			pkg, info, ident := typeCheckedIdent(t, tc.source, tc.literal)
-			require.Empty(t, BooleanLiteral(pkg, info, ident))
+			pkg, info, ident := typeCheckedIdent(s.T(), tc.source, tc.literal)
+			s.Empty(BooleanLiteral(pkg, info, ident))
 		})
 	}
 }

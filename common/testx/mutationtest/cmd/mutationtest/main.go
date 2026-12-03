@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"go.temporal.io/server/tools/mutationtest"
+	"go.temporal.io/testx/mutationtest"
 )
 
 func main() {

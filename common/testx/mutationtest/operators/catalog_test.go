@@ -6,15 +6,21 @@ import (
 	"testing"
 
 	"github.com/avito-tech/go-mutesting/mutator"
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestResolveDefaultsPreservesCuratedOperators(t *testing.T) {
-	t.Parallel()
+type operatorsSuite struct {
+	parallelsuite.Suite[*operatorsSuite]
+}
 
+func TestOperators(t *testing.T) {
+	parallelsuite.Run(t, &operatorsSuite{})
+}
+
+func (s *operatorsSuite) TestResolveDefaultsPreservesCuratedOperators() {
 	resolved, err := Resolve("", "")
-	require.NoError(t, err)
-	require.Equal(t, []string{
+	s.NoError(err)
+	s.Equal([]string{
 		"arithmetic/assign_invert",
 		"arithmetic/assignment",
 		"arithmetic/base",
@@ -29,12 +35,11 @@ func TestResolveDefaultsPreservesCuratedOperators(t *testing.T) {
 		"loop/range_break",
 		"numbers/decrementer",
 		"numbers/incrementer",
+		"statement/remove",
 	}, operatorNames(resolved))
 }
 
-func TestResolveExpandsSelectors(t *testing.T) {
-	t.Parallel()
-
+func (s *operatorsSuite) TestResolveExpandsSelectors() {
 	testCases := []struct {
 		name    string
 		include string
@@ -70,6 +75,7 @@ func TestResolveExpandsSelectors(t *testing.T) {
 				"loop/range_break",
 				"numbers/decrementer",
 				"numbers/incrementer",
+				"statement/remove",
 			},
 		},
 		{
@@ -91,6 +97,7 @@ func TestResolveExpandsSelectors(t *testing.T) {
 				"loop/range_break",
 				"numbers/decrementer",
 				"numbers/incrementer",
+				"statement/remove",
 			},
 		},
 		{
@@ -102,31 +109,28 @@ func TestResolveExpandsSelectors(t *testing.T) {
 		{
 			name:    "category exclusion wins",
 			include: "all",
-			exclude: "arithmetic boolean conditional expression loop numbers",
+			exclude: "arithmetic boolean conditional expression loop numbers statement",
 			want:    []string{"branch/case", "branch/else", "branch/if"},
 		},
 		{
 			name:    "overlap deduplicates canonically",
 			include: "branch/if branch default branch/if",
-			exclude: "arithmetic conditional expression loop numbers",
+			exclude: "arithmetic conditional expression loop numbers statement",
 			want:    []string{"branch/case", "branch/else", "branch/if"},
 		},
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *operatorsSuite) {
 
 			resolved, err := Resolve(tc.include, tc.exclude)
-			require.NoError(t, err)
-			require.Equal(t, tc.want, operatorNames(resolved))
+			s.NoError(err)
+			s.Equal(tc.want, operatorNames(resolved))
 		})
 	}
 }
 
-func TestResolveRejectsInvalidSelections(t *testing.T) {
-	t.Parallel()
-
+func (s *operatorsSuite) TestResolveRejectsInvalidSelections() {
 	testCases := []struct {
 		name    string
 		include string
@@ -140,18 +144,15 @@ func TestResolveRejectsInvalidSelections(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *operatorsSuite) {
 
 			_, err := Resolve(tc.include, tc.exclude)
-			require.EqualError(t, err, tc.wantErr)
+			s.EqualError(err, tc.wantErr)
 		})
 	}
 }
 
-func TestNewCatalogRejectsInvalidDefinitions(t *testing.T) {
-	t.Parallel()
-
+func (s *operatorsSuite) TestNewCatalogRejectsInvalidDefinitions() {
 	noop := func(*types.Package, *types.Info, ast.Node) []mutator.Mutation { return nil }
 	testCases := []struct {
 		name        string
@@ -194,22 +195,19 @@ func TestNewCatalogRejectsInvalidDefinitions(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *operatorsSuite) {
 
 			_, err := newCatalog(tc.definitions)
-			require.EqualError(t, err, tc.wantErr)
+			s.EqualError(err, tc.wantErr)
 		})
 	}
 }
 
-func TestListReturnsCanonicalDiscoveryMetadata(t *testing.T) {
-	t.Parallel()
-
+func (s *operatorsSuite) TestListReturnsCanonicalDiscoveryMetadata() {
 	descriptors, err := List()
-	require.NoError(t, err)
-	require.Len(t, descriptors, 15)
-	require.Equal(t, Descriptor{
+	s.NoError(err)
+	s.Len(descriptors, 16)
+	s.Equal(Descriptor{
 		Name:           "boolean/literal",
 		Category:       "boolean",
 		Default:        false,

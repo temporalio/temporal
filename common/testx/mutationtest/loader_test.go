@@ -10,22 +10,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestLoadTargetsReturnsTypedCanonicalFiles(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestLoadTargetsReturnsTypedCanonicalFiles() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copySmokeFixture(t)
+	repoDir := copySmokeFixture(s.T())
 
 	targets, err := loadTargets(ctx, repoDir, []string{"value.go"}, "test_dep")
-	require.NoError(t, err)
-	require.Len(t, targets, 1)
-	require.Equal(t, "example.com/smoke", targets[0].packagePath)
-	require.Equal(t, "value.go", targets[0].relativePath)
-	require.Equal(t, "example.com/smoke/value.go", targets[0].coveragePath)
-	require.NotNil(t, targets[0].syntax)
-	require.NotNil(t, targets[0].types)
-	require.NotNil(t, targets[0].typesInfo)
+	s.NoError(err)
+	s.Len(targets, 1)
+	s.Equal("example.com/smoke", targets[0].packagePath)
+	s.Equal("value.go", targets[0].relativePath)
+	s.Equal("example.com/smoke/value.go", targets[0].coveragePath)
+	s.NotNil(targets[0].syntax)
+	s.NotNil(targets[0].types)
+	s.NotNil(targets[0].typesInfo)
 }
 
 func copySmokeFixture(t *testing.T) string {

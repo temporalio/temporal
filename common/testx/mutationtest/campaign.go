@@ -7,7 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"go.temporal.io/server/tools/mutationtest/operators"
+	"go.temporal.io/testx/mutationtest/operators"
 )
 
 type mutationCampaignVerdict string

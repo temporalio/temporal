@@ -10,7 +10,7 @@ import (
 	"go/format"
 	"go/token"
 
-	"go.temporal.io/server/tools/mutationtest/operators"
+	"go.temporal.io/testx/mutationtest/operators"
 )
 
 type mutantRecord struct {

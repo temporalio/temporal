@@ -129,7 +129,7 @@ DB_TOOL_INTEGRATION_TEST_ROOT := ./tools/tests
 INTEGRATION_TEST_DIRS := $(DB_INTEGRATION_TEST_ROOT) $(DB_TOOL_INTEGRATION_TEST_ROOT) ./temporaltest
 TESTCORE_UNITTESTS := ./tests/testcore
 ifeq ($(UNIT_TEST_DIRS),)
-UNIT_TEST_DIRS := $(filter-out $(FUNCTIONAL_TEST_ROOT)% $(FUNCTIONAL_TEST_XDC_ROOT)% $(FUNCTIONAL_TEST_NDC_ROOT)% $(MIXED_BRAIN_TEST_ROOT)% $(DB_INTEGRATION_TEST_ROOT)% $(DB_TOOL_INTEGRATION_TEST_ROOT)% ./temporaltest% ./tools/mutationtest/testdata/%,$(TEST_DIRS))
+UNIT_TEST_DIRS := $(filter-out $(FUNCTIONAL_TEST_ROOT)% $(FUNCTIONAL_TEST_XDC_ROOT)% $(FUNCTIONAL_TEST_NDC_ROOT)% $(MIXED_BRAIN_TEST_ROOT)% $(DB_INTEGRATION_TEST_ROOT)% $(DB_TOOL_INTEGRATION_TEST_ROOT)% ./temporaltest% ./common/testx/mutationtest/testdata/%,$(TEST_DIRS))
 
 # Testcore unit tests are filtered out by the FUNCTIONAL_TEST_ROOT pattern, need to add them back manually.
 UNIT_TEST_DIRS += $(TESTCORE_UNITTESTS)
@@ -531,10 +531,11 @@ test: unit-test integration-test functional-test
 
 MUTATION_TIMEOUT ?= 3m
 MUTATION_RUN_TIMEOUT ?= 0
-MUTATIONTEST := $(LOCALBIN)/mutationtest
-MUTATIONTEST_SOURCES := $(wildcard cmd/tools/mutationtest/*.go tools/mutationtest/*.go tools/mutationtest/operators/*.go tools/mutationtest/operators/custom/*.go)
-$(MUTATIONTEST): $(MUTATIONTEST_SOURCES) go.mod go.sum | $(LOCALBIN)
-	@go build -o $@ ./cmd/tools/mutationtest
+MUTATIONTEST := .bin/mutationtest
+MUTATIONTEST_SOURCES := $(wildcard common/testx/mutationtest/*.go common/testx/mutationtest/cmd/mutationtest/*.go common/testx/mutationtest/operators/*.go common/testx/mutationtest/operators/custom/*.go)
+$(MUTATIONTEST): $(MUTATIONTEST_SOURCES) common/testx/go.mod common/testx/go.sum
+	@mkdir -p $(dir $@)
+	@cd common/testx && go build -o $(CURDIR)/$@ ./mutationtest/cmd/mutationtest
 
 .PHONY: mutation-test
 mutation-test: $(MUTATIONTEST)

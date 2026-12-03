@@ -12,3 +12,4 @@ loop/condition
 loop/range_break
 numbers/decrementer
 numbers/incrementer
+statement/remove

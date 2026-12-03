@@ -1,14 +1,6 @@
 package mutationtest
 
-import (
-	"testing"
-
-	"github.com/stretchr/testify/require"
-)
-
-func TestCampaignVerdictPrecedence(t *testing.T) {
-	t.Parallel()
-
+func (s *mutationSuite) TestCampaignVerdictPrecedence() {
 	testCases := []struct {
 		name         string
 		stats        mutationRunStats
@@ -21,11 +13,10 @@ func TestCampaignVerdictPrecedence(t *testing.T) {
 		{name: "skipped precedes findings", stats: mutationRunStats{skipped: 1, survived: 1, uncovered: 1}, wantVerdict: campaignIncomplete, wantExitCode: exitMutationSkipped},
 	}
 	for _, testCase := range testCases {
-		t.Run(testCase.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(testCase.name, func(s *mutationSuite) {
 			verdict := campaignVerdictForStats(testCase.stats)
-			require.Equal(t, testCase.wantVerdict, verdict)
-			require.Equal(t, testCase.wantExitCode, campaignExitCode(verdict))
+			s.Equal(testCase.wantVerdict, verdict)
+			s.Equal(testCase.wantExitCode, campaignExitCode(verdict))
 		})
 	}
 }

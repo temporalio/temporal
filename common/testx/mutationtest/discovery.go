@@ -5,7 +5,7 @@ import (
 	"errors"
 	"os"
 
-	"go.temporal.io/server/tools/mutationtest/operators"
+	"go.temporal.io/testx/mutationtest/operators"
 )
 
 type mutationDiscovery struct {

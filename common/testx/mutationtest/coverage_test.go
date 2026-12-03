@@ -4,28 +4,23 @@ import (
 	"context"
 	"go/ast"
 	"path/filepath"
-	"testing"
 	"time"
-
-	"github.com/stretchr/testify/require"
 )
 
-func TestCollectCoverageMapsCoveredNodesAndReportsUncoveredBlocks(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestCollectCoverageMapsCoveredNodesAndReportsUncoveredBlocks() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copySmokeFixture(t)
+	repoDir := copySmokeFixture(s.T())
 	targets, err := loadTargets(ctx, repoDir, []string{"value.go"}, "test_dep")
-	require.NoError(t, err)
+	s.NoError(err)
 
 	coverage, uncovered, err := collectCoverage(ctx, repoDir, targets, config{
 		testTags: "test_dep",
 		timeout:  5 * time.Second,
-	}, filepath.Join(t.TempDir(), "coverage.out"))
-	require.NoError(t, err)
-	require.NotEmpty(t, uncovered)
-	require.Equal(t, "value.go", uncovered[0].file)
+	}, filepath.Join(s.T().TempDir(), "coverage.out"))
+	s.NoError(err)
+	s.NotEmpty(uncovered)
+	s.Equal("value.go", uncovered[0].file)
 
 	var valueReturn, untestedReturn ast.Node
 	ast.Inspect(targets[0].syntax, func(node ast.Node) bool {
@@ -42,22 +37,20 @@ func TestCollectCoverageMapsCoveredNodesAndReportsUncoveredBlocks(t *testing.T) 
 		}
 		return true
 	})
-	require.True(t, coverage.covers(targets[0], valueReturn.Pos()))
-	require.False(t, coverage.covers(targets[0], untestedReturn.Pos()))
+	s.True(coverage.covers(targets[0], valueReturn.Pos()))
+	s.False(coverage.covers(targets[0], untestedReturn.Pos()))
 }
 
-func TestCollectCoverageRejectsFailingBaseline(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestCollectCoverageRejectsFailingBaseline() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copyFixture(t, "baseline-failure")
+	repoDir := copyFixture(s.T(), "baseline-failure")
 	targets, err := loadTargets(ctx, repoDir, []string{"value.go"}, "test_dep")
-	require.NoError(t, err)
+	s.NoError(err)
 
 	_, _, err = collectCoverage(ctx, repoDir, targets, config{
 		testTags: "test_dep",
 		timeout:  5 * time.Second,
-	}, filepath.Join(t.TempDir(), "coverage.out"))
-	require.ErrorContains(t, err, "baseline failed")
+	}, filepath.Join(s.T().TempDir(), "coverage.out"))
+	s.ErrorContains(err, "baseline failed")
 }

@@ -65,7 +65,7 @@ make .bin/mutationtest
 
 `-mutations` accepts space-separated exact `category/name` operators, categories, `default`, or `all`. A nonempty selection replaces the defaults. `-exclude-mutations` accepts the same grammar and always wins. Omit both flags to retain the curated defaults. Use `-list-mutations` to inspect the supported catalog and its default/local markers.
 
-Temporal-owned operators live in `tools/mutationtest/operators/custom`. Each needs focused tests and one explicit catalog entry; `boolean/literal` is the opt-in reference implementation.
+The package's own operators live in `common/testx/mutationtest/operators/custom`. Each needs focused tests and one explicit catalog entry; `boolean/literal` is the opt-in reference implementation.
 
 Use `-ref '<ref>'` only when the user wants a ref other than `HEAD`. Increase `-shard-level` when the machine can handle more concurrent test processes. `-timeout` limits each mutant's tests; `-run-timeout` limits the whole run and defaults to unlimited (`0`). `make mutation-test` remains available as a convenience, but Make collapses the binary's distinct nonzero statuses.
 

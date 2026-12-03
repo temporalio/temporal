@@ -12,7 +12,7 @@ import (
 	"sync"
 	"syscall"
 
-	"go.temporal.io/server/tools/mutationtest/operators"
+	"go.temporal.io/testx/mutationtest/operators"
 )
 
 const (

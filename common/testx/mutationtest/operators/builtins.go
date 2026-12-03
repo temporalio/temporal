@@ -10,6 +10,7 @@ import (
 	_ "github.com/avito-tech/go-mutesting/mutator/expression"  // Register expression operators.
 	_ "github.com/avito-tech/go-mutesting/mutator/loop"        // Register loop operators.
 	_ "github.com/avito-tech/go-mutesting/mutator/numbers"     // Register number operators.
+	_ "github.com/avito-tech/go-mutesting/mutator/statement"   // Register statement operators.
 )
 
 var builtinOperatorNames = []string{
@@ -27,6 +28,7 @@ var builtinOperatorNames = []string{
 	"loop/range_break",
 	"numbers/decrementer",
 	"numbers/incrementer",
+	"statement/remove",
 }
 
 func builtinDefinitions() ([]definition, error) {

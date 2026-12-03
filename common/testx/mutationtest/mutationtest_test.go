@@ -12,65 +12,65 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestParseConfigAcceptsUnlimitedOrPositiveRunTimeout(t *testing.T) {
-	t.Parallel()
+type mutationSuite struct {
+	parallelsuite.Suite[*mutationSuite]
+}
 
+func TestMutationTest(t *testing.T) {
+	parallelsuite.Run(t, &mutationSuite{})
+}
+
+func (s *mutationSuite) TestParseConfigAcceptsUnlimitedOrPositiveRunTimeout() {
 	baseArgs := []string{
-		"-output-root", t.TempDir(),
+		"-output-root", s.T().TempDir(),
 		"-include-files", "value.go",
 		"-test-files", "value_test.go",
 	}
 	for _, value := range []string{"0", "30s", "20m"} {
-		t.Run(value, func(t *testing.T) {
-			t.Parallel()
+		s.Run(value, func(s *mutationSuite) {
 			cfg, _, ok := parseConfig(append(slices.Clone(baseArgs), "-run-timeout", value))
-			require.True(t, ok)
+			s.True(ok)
 			expected, err := time.ParseDuration(value)
-			require.NoError(t, err)
-			require.Equal(t, expected, cfg.runTimeout)
+			s.NoError(err)
+			s.Equal(expected, cfg.runTimeout)
 		})
 	}
 }
 
-func TestParseConfigRejectsNegativeRunTimeout(t *testing.T) {
-	t.Parallel()
-
+func (s *mutationSuite) TestParseConfigRejectsNegativeRunTimeout() {
 	_, exitCode, ok := parseConfig([]string{
-		"-output-root", t.TempDir(),
+		"-output-root", s.T().TempDir(),
 		"-include-files", "value.go",
 		"-test-files", "value_test.go",
 		"-run-timeout", "-1s",
 	})
-	require.False(t, ok)
-	require.Equal(t, exitMutationSkipped, exitCode)
+	s.False(ok)
+	s.Equal(exitMutationSkipped, exitCode)
 }
 
-func TestParseConfigAcceptsListMutationsWithoutRunArguments(t *testing.T) {
-	t.Parallel()
-
+func (s *mutationSuite) TestParseConfigAcceptsListMutationsWithoutRunArguments() {
 	cfg, exitCode, ok := parseConfig([]string{"-list-mutations"})
-	require.True(t, ok)
-	require.Zero(t, exitCode)
-	require.True(t, cfg.listMutations)
+	s.True(ok)
+	s.Zero(exitCode)
+	s.True(cfg.listMutations)
 }
 
-func TestMainListsMutationsWithoutRunArguments(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestMainListsMutationsWithoutRunArguments() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainFixtureHelper$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMutationTest$/^TestMainFixtureHelper$")
 	cmd.Env = append(os.Environ(),
 		"MUTATION_TEST_MAIN_HELPER=true",
 		"MUTATION_TEST_LIST=true",
 		"MUTATION_TEST_EXPECTED_EXIT=0",
 	)
 	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	s.NoError(err, string(output))
 	output = []byte(strings.TrimSuffix(string(output), "PASS\n"))
-	require.Equal(t, `Mutation Operators
+	s.Equal(`Mutation Operators
 arithmetic
   arithmetic/assign_invert [default]
   arithmetic/assignment [default]
@@ -93,12 +93,12 @@ loop
 numbers
   numbers/decrementer [default]
   numbers/incrementer [default]
+statement
+  statement/remove [default]
 `, string(output))
 }
 
-func TestMainRejectsMutationSelectionBeforeSideEffects(t *testing.T) {
-	t.Parallel()
-
+func (s *mutationSuite) TestMainRejectsMutationSelectionBeforeSideEffects() {
 	testCases := []struct {
 		name       string
 		mutations  string
@@ -110,13 +110,12 @@ func TestMainRejectsMutationSelectionBeforeSideEffects(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *mutationSuite) {
 
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 			defer cancel()
-			repoDir := t.TempDir()
-			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainFixtureHelper$")
+			repoDir := s.T().TempDir()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMutationTest$/^TestMainFixtureHelper$")
 			cmd.Dir = repoDir
 			cmd.Env = append(os.Environ(),
 				"MUTATION_TEST_MAIN_HELPER=true",
@@ -125,97 +124,89 @@ func TestMainRejectsMutationSelectionBeforeSideEffects(t *testing.T) {
 				"MUTATION_TEST_EXPECTED_EXIT=2",
 			)
 			output, err := cmd.CombinedOutput()
-			require.NoError(t, err, string(output))
-			require.Contains(t, string(output), tc.wantErr)
+			s.NoError(err, string(output))
+			s.Contains(string(output), tc.wantErr)
 			_, err = os.Stat(filepath.Join(repoDir, "output"))
-			require.ErrorIs(t, err, os.ErrNotExist)
+			s.ErrorIs(err, os.ErrNotExist)
 		})
 	}
 }
 
-func TestMainRunsDeterministicMutationSuite(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestMainRunsDeterministicMutationSuite() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copySmokeFixture(t)
-	runGitCommand(t, repoDir, "init", "--quiet")
-	runGitCommand(t, repoDir, "add", ".")
-	runGitCommand(t, repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
+	repoDir := copySmokeFixture(s.T())
+	runGitCommand(s.T(), repoDir, "init", "--quiet")
+	runGitCommand(s.T(), repoDir, "add", ".")
+	runGitCommand(s.T(), repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
 
-	first := runMainFixture(ctx, t, repoDir)
-	second := runMainFixture(ctx, t, repoDir)
-	require.Equal(t, first, second)
-	require.Equal(t, 4, strings.Count(first["shard-01.log"], "diff --git"))
-	require.Equal(t, 3, strings.Count(first["shard-02.log"], "diff --git"))
-	require.Equal(t, 2, strings.Count(first["survivors.diff"], "diff --git"))
+	first := runMainFixture(ctx, s.T(), repoDir)
+	second := runMainFixture(ctx, s.T(), repoDir)
+	s.Equal(first, second)
+	s.Equal(4, strings.Count(first["shard-01.log"], "diff --git"))
+	s.Equal(3, strings.Count(first["shard-02.log"], "diff --git"))
+	s.Equal(2, strings.Count(first["survivors.diff"], "diff --git"))
 	for _, name := range []string{"operators.txt", "summary.txt", "uncovered.txt"} {
 		want, err := os.ReadFile(filepath.Join("testdata", "want", name))
-		require.NoError(t, err)
-		require.Equal(t, string(want), first[name], "unexpected %s", name)
+		s.NoError(err)
+		s.Equal(string(want), first[name], "unexpected %s", name)
 	}
 }
 
-func TestMainRunsBooleanLiteralOperatorDeterministically(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestMainRunsBooleanLiteralOperatorDeterministically() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copySmokeFixture(t)
-	runGitCommand(t, repoDir, "init", "--quiet")
-	runGitCommand(t, repoDir, "add", ".")
-	runGitCommand(t, repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
+	repoDir := copySmokeFixture(s.T())
+	runGitCommand(s.T(), repoDir, "init", "--quiet")
+	runGitCommand(s.T(), repoDir, "add", ".")
+	runGitCommand(s.T(), repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
 
 	env := []string{
 		"MUTATION_TEST_MUTATIONS=boolean/literal",
 		"MUTATION_TEST_INCLUDE_FILES=boolean.go",
 		"MUTATION_TEST_EXPECTED_EXIT=0",
 	}
-	first := runMainFixture(ctx, t, repoDir, env...)
-	second := runMainFixture(ctx, t, repoDir, env...)
-	require.Equal(t, first, second)
-	require.Equal(t, "boolean/literal\n", first["operators.txt"])
+	first := runMainFixture(ctx, s.T(), repoDir, env...)
+	second := runMainFixture(ctx, s.T(), repoDir, env...)
+	s.Equal(first, second)
+	s.Equal("boolean/literal\n", first["operators.txt"])
 	logs := first["shard-01.log"] + first["shard-02.log"]
-	require.Equal(t, 1, strings.Count(logs, "diff --git"))
-	require.Contains(t, logs, "operator: boolean/literal")
+	s.Equal(1, strings.Count(logs, "diff --git"))
+	s.Contains(logs, "operator: boolean/literal")
 }
 
-func TestMainUsesRequestedShardsForSingleSourceFile(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestMainUsesRequestedShardsForSingleSourceFile() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copySmokeFixture(t)
-	runGitCommand(t, repoDir, "init", "--quiet")
-	runGitCommand(t, repoDir, "add", ".")
-	runGitCommand(t, repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
+	repoDir := copySmokeFixture(s.T())
+	runGitCommand(s.T(), repoDir, "init", "--quiet")
+	runGitCommand(s.T(), repoDir, "add", ".")
+	runGitCommand(s.T(), repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
 
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainFixtureHelper$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMutationTest$/^TestMainFixtureHelper$")
 	cmd.Dir = repoDir
 	cmd.Env = append(os.Environ(),
 		"MUTATION_TEST_MAIN_HELPER=true",
 		"MUTATION_TEST_INCLUDE_FILES=value.go",
 	)
 	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	s.NoError(err, string(output))
 	for _, name := range []string{"shard-01.log", "shard-02.log"} {
 		contents, err := os.ReadFile(filepath.Join(repoDir, "output", name))
-		require.NoError(t, err)
-		require.Contains(t, string(contents), "diff --git", "%s did not execute any mutants", name)
+		s.NoError(err)
+		s.Contains(string(contents), "diff --git", "%s did not execute any mutants", name)
 	}
 }
 
-func TestMainHonorsWholeRunTimeout(t *testing.T) {
-	t.Parallel()
-
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+func (s *mutationSuite) TestMainHonorsWholeRunTimeout() {
+	ctx, cancel := context.WithTimeout(s.T().Context(), 30*time.Second)
 	defer cancel()
-	repoDir := copySmokeFixture(t)
-	runGitCommand(t, repoDir, "init", "--quiet")
-	runGitCommand(t, repoDir, "add", ".")
-	runGitCommand(t, repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
+	repoDir := copySmokeFixture(s.T())
+	runGitCommand(s.T(), repoDir, "init", "--quiet")
+	runGitCommand(s.T(), repoDir, "add", ".")
+	runGitCommand(s.T(), repoDir, "-c", "user.name=Mutation Test", "-c", "user.email=mutation@example.com", "commit", "--quiet", "-m", "fixture")
 
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainFixtureHelper$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMutationTest$/^TestMainFixtureHelper$")
 	cmd.Dir = repoDir
 	cmd.Env = append(os.Environ(),
 		"MUTATION_TEST_MAIN_HELPER=true",
@@ -223,12 +214,12 @@ func TestMainHonorsWholeRunTimeout(t *testing.T) {
 		"MUTATION_TEST_EXPECTED_EXIT=2",
 	)
 	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	s.NoError(err, string(output))
 	_, err = os.Stat(filepath.Join(repoDir, "output", "worktree-01"))
-	require.ErrorIs(t, err, os.ErrNotExist)
+	s.ErrorIs(err, os.ErrNotExist)
 }
 
-func TestMainFixtureHelper(t *testing.T) {
+func (s *mutationSuite) TestMainFixtureHelper() {
 	if os.Getenv("MUTATION_TEST_MAIN_HELPER") == "" {
 		return
 	}
@@ -264,14 +255,14 @@ func TestMainFixtureHelper(t *testing.T) {
 	if configured := os.Getenv("MUTATION_TEST_EXPECTED_EXIT"); configured != "" {
 		var err error
 		expectedExit, err = strconv.Atoi(configured)
-		require.NoError(t, err)
+		s.NoError(err)
 	}
-	require.Equal(t, expectedExit, Main())
+	s.Equal(expectedExit, Main())
 }
 
 func runMainFixture(ctx context.Context, t *testing.T, repoDir string, env ...string) map[string]string {
 	t.Helper()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainFixtureHelper$")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMutationTest$/^TestMainFixtureHelper$")
 	cmd.Dir = repoDir
 	cmd.Env = append(os.Environ(), "MUTATION_TEST_MAIN_HELPER=true")
 	cmd.Env = append(cmd.Env, env...)
