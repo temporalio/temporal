@@ -25,37 +25,37 @@ func TestHTTPHeaderToNexusHeader(t *testing.T) {
 		},
 		{
 			name:   "server encoded user header",
-			header: http.Header{"Temporal-User-Header-782d7472616365": {"aGVsbG8"}},
+			header: http.Header{"Temporal-User-Header-x-trace": {"aGVsbG8"}},
 			want:   nexus.Header{"x-trace": "hello"},
 		},
 		{
 			name: "encoded header cannot replace a plain header",
 			header: http.Header{
-				"X-Trace":                             {"plain"},
-				"Temporal-User-Header-782d7472616365": {"aGVsbG8"},
+				"X-Trace":                      {"plain"},
+				"Temporal-User-Header-x-trace": {"aGVsbG8"},
 			},
 			wantErr: "conflicts with HTTP header",
 		},
 		{
-			name:    "malformed key",
-			header:  http.Header{"Temporal-User-Header-not-hex": {"aGVsbG8"}},
+			name:    "empty key",
+			header:  http.Header{"Temporal-User-Header-": {"aGVsbG8"}},
 			wantErr: "invalid encoded user header key",
 		},
 		{
 			name:    "malformed value",
-			header:  http.Header{"Temporal-User-Header-782d7472616365": {"!"}},
+			header:  http.Header{"Temporal-User-Header-x-trace": {"!"}},
 			wantErr: "invalid encoded user header value",
 		},
 		{
 			name:    "invalid decoded key",
-			header:  http.Header{"Temporal-User-Header-0a": {"aGVsbG8"}},
-			wantErr: "invalid encoded user header",
+			header:  http.Header{"Temporal-User-Header-bad name": {"aGVsbG8"}},
+			wantErr: "invalid encoded user header key",
 		},
 		{
 			name: "duplicate decoded key",
 			header: http.Header{
-				"Temporal-User-Header-782d7472616365": {"aGVsbG8"},
-				"temporal-user-header-782d7472616365": {"d29ybGQ"},
+				"Temporal-User-Header-x-trace": {"aGVsbG8"},
+				"temporal-user-header-X-Trace": {"d29ybGQ"},
 			},
 			wantErr: "duplicate encoded user header",
 		},
