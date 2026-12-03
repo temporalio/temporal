@@ -171,6 +171,25 @@ func (s *reportsSuite) TestLeafSecondsMatchesBruteForce() {
 	}
 }
 
+func (s *reportsSuite) TestCombineVariantsWeighsTheSlowestOrTheAverageVariant() {
+	const pkg = "example.com/one"
+	variants := map[string]map[testUnit]float64{
+		"cass_es":    {{pkg, "TestSlowOnCassandra"}: 10, {pkg, "TestEverywhere"}: 4},
+		"postgres12": {{pkg, "TestSlowOnCassandra"}: 2, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6},
+	}
+
+	got, err := combineVariants(variants, weightMax)
+	s.NoError(err)
+	s.Equal(map[testUnit]float64{{pkg, "TestSlowOnCassandra"}: 10, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6}, got)
+
+	got, err = combineVariants(variants, weightMean)
+	s.NoError(err)
+	s.Equal(map[testUnit]float64{{pkg, "TestSlowOnCassandra"}: 6, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6}, got)
+
+	_, err = combineVariants(variants, "median")
+	s.ErrorContains(err, `unknown variant weight "median"`)
+}
+
 func (s *reportsSuite) TestGroupByVariantSeparatesDatabasesButNotShardsOrJobs() {
 	artifacts := []github.Artifact{
 		{Name: "junit-xml--10--11--1--cass_es--shard0--functional-test"},

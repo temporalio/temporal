@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"slices"
 
@@ -70,4 +71,38 @@ func median(values []float64) float64 {
 		return (sorted[middle-1] + sorted[middle]) / 2
 	}
 	return sorted[middle]
+}
+
+// balanceRatio returns how much busier the busiest shard is than the average one, when the units
+// with the given durations in seconds are assigned by the timings. A ratio of 1 is a perfect
+// balance. It reports false when there are no timings or no durations to judge.
+func balanceRatio(shards int, timings testshard.Timings, units map[testUnit]float64) (float64, bool) {
+	if len(timings) == 0 || len(units) == 0 || shards < 1 {
+		return 0, false
+	}
+	observed := make(testshard.Timings)
+	for unit, seconds := range units {
+		if observed[unit.pkg] == nil {
+			observed[unit.pkg] = make(map[string]int64)
+		}
+		observed[unit.pkg][unit.name] = max(1, int64(math.Round(seconds*1000)))
+	}
+	loads := testshard.NewAssigner(shards, timings).Loads(observed)
+	var sum int64
+	for _, load := range loads {
+		sum += load
+	}
+	if sum == 0 {
+		return 0, false
+	}
+	return float64(slices.Max(loads)) * float64(shards) / float64(sum), true
+}
+
+// logBalance reports, for each variant, how well the timings in force balance its shards: the
+// median across the sampled runs of the busiest shard's load over the mean.
+func logBalance(lane string, ratios map[string][]float64) {
+	for _, variant := range slices.Sorted(maps.Keys(ratios)) {
+		log.Printf("%s: variant %s: the busiest shard is %.2f times the mean (median of %d runs)",
+			lane, variant, median(ratios[variant]), len(ratios[variant]))
+	}
 }

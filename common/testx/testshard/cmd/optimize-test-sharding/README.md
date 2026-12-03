@@ -5,6 +5,12 @@ using recent successful runs of a workflow. It writes `test-shard.gen.yml` next 
 the lane manifest. The runtime assigns units to shards from that table, so the
 optimizer only updates the file when the busiest shard improves by at least 5%.
 
+Runs can have variants, such as one set of shards per database. Each variant is read on its
+own, and a unit's weight is its longest duration across variants (`-variant-weight=max`), so the
+table balances the slowest variant, which sets the pace of the workflow. `-variant-weight=mean`
+balances the average variant instead. On every run the optimizer logs, for each variant, how
+much busier the busiest shard is than the mean under the table in force.
+
 The shard count comes from the skip messages, so the optimizer does not read it from any
 configuration.
 

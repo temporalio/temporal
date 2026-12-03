@@ -39,6 +39,7 @@ func run(ctx context.Context, args []string) error {
 	event := flags.String("event", "push", "Workflow event to sample")
 	requireAllShards := flags.Bool("require-all-shards", false, "Require one matching artifact per shard in each sampled run")
 	skipEmptyRuns := flags.Bool("skip-empty-runs", false, "Skip runs with no matching artifacts")
+	variantWeight := flags.String("variant-weight", weightMax, "How to combine the durations of a unit across variants such as databases: max balances the slowest variant, mean the average one")
 	days := flags.Int("days", 7, "Age limit for successful runs")
 	runs := flags.Int("runs", 200, "Maximum number of successful runs")
 	if err := flags.Parse(args); err != nil {
@@ -47,6 +48,9 @@ func run(ctx context.Context, args []string) error {
 
 	if *days < 1 || *runs < 1 {
 		return errors.New("-days and -runs must be positive")
+	}
+	if _, err := combineVariants(nil, *variantWeight); err != nil {
+		return err
 	}
 	if *workflow == "" {
 		return errors.New("-workflow is required")
@@ -94,6 +98,7 @@ func run(ctx context.Context, args []string) error {
 			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
 			requireAllShards: *requireAllShards,
 			skipEmptyRuns:    *skipEmptyRuns,
+			variantWeight:    *variantWeight,
 		})
 		if err != nil {
 			return fmt.Errorf("lane %q: %w", name, err)
@@ -142,6 +147,7 @@ type laneOptions struct {
 	pattern          string
 	requireAllShards bool
 	skipEmptyRuns    bool
+	variantWeight    string
 }
 
 func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane testshard.Lane, current testshard.Timings, opts laneOptions) (testshard.Timings, bool, error) {
@@ -150,10 +156,11 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 	}
 	samples := make(map[testUnit][]float64)
 	shards := 0
+	ratios := make(map[string][]float64)
 	for _, run := range runs {
 		id := run.DatabaseID
 		log.Printf("Loading workflow run %d for lane %q", id, name)
-		durations, runShards, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards)
+		result, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards, opts.variantWeight)
 		if opts.skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue
@@ -162,12 +169,18 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 			return nil, false, fmt.Errorf("loading workflow run %d: %w", id, err)
 		}
 		if shards == 0 {
-			shards = runShards // The newest run decides, because the runs come newest first.
+			shards = result.shards // The newest run decides, because the runs come newest first.
 		}
-		for unit, seconds := range durations {
+		for unit, seconds := range result.units {
 			samples[unit] = append(samples[unit], seconds)
 		}
+		for variant, units := range result.variants {
+			if ratio, ok := balanceRatio(result.shards, current, units); ok {
+				ratios[variant] = append(ratios[variant], ratio)
+			}
+		}
 	}
+	logBalance(name, ratios)
 	return updateTimings(name, lane, shards, current, samples, minImprovement)
 }
 

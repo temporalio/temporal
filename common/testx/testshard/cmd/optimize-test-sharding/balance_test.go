@@ -91,3 +91,22 @@ func (s *balanceSuite) TestUpdateTimingsDropsUnitsNestedInAnotherUnit() {
 	s.NoError(err)
 	s.Equal(testshard.Timings{pkg: {"TestSuite/TestMethod": 10000, "TestSuite/TestOther": 3000}}, got)
 }
+
+func (s *balanceSuite) TestBalanceRatioIsTheBusiestShardOverTheMean() {
+	const pkg = "example.com/one"
+	timings := testshard.Timings{pkg: {"A": 10, "B": 10, "C": 10}}
+	// With two shards, A→0, B→1, C→0. A variant where C is cheap and A is dear loads shard 0 more.
+	units := map[testUnit]float64{{pkg, "A"}: 6, {pkg, "B"}: 1, {pkg, "C"}: 1}
+
+	ratio, ok := balanceRatio(2, timings, units)
+	s.True(ok)
+	s.InDelta(7.0*2/8.0, ratio, 1e-9)
+
+	even := map[testUnit]float64{{pkg, "A"}: 2, {pkg, "B"}: 2, {pkg, "C"}: 2}
+	ratio, ok = balanceRatio(3, timings, even)
+	s.True(ok)
+	s.InDelta(1.0, ratio, 1e-9)
+
+	_, ok = balanceRatio(2, nil, units)
+	s.False(ok, "there is nothing to judge without timings")
+}
