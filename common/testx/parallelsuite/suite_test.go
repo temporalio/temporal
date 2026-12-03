@@ -269,6 +269,17 @@ func TestSequentialMethods(t *testing.T) {
 	Run(t, &sequentialSuite{}, name, &done, os.Getenv(name))
 }
 
+// TestSequentialMethodSubtests checks that subtests of a Sequential method are sequential
+// too, whether they come from Run or RunSequential, so they can use t.Setenv.
+func (s *sequentialSuite) TestSequentialSubtests(_ Sequential, name string, _ *atomic.Bool, _ string) {
+	s.Run("Run", func(s *sequentialSuite) {
+		s.T().Setenv(name+"_RUN", "set")
+	})
+	s.RunSequential("RunSequential", func(s *sequentialSuite) {
+		s.T().Setenv(name+"_RUN_SEQUENTIAL", "set")
+	})
+}
+
 type misplacedSequentialSuite struct {
 	Suite[*misplacedSequentialSuite]
 }
