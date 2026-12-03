@@ -47,8 +47,5 @@ Pass options to `NewObjectLeakCheck` for the cases you accept:
 - `WithPruneType(pattern)` stops `Track` from descending into a type.
 - `WithGCSettleTimeout(d)` sets how long `Check` waits for collection to settle.
 
-[`tests/leakcheck`](../../../tests/leakcheck/leak_test.go) is a complete example: it
-builds and stops test clusters in a loop and checks that none of them stay reachable.
-
 `WriteHeapDiagnostics(dir)` writes a raw heap dump, `heap.dump`, for a closer look at a
 failure. It can contain sensitive data, so do not upload it from CI without checking.
