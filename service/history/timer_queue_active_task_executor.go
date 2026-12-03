@@ -1169,6 +1169,16 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	if result.PersistNow {
 		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
 	}
+	if result.NotifyPollers {
+		if err := ms.ValidateChasmSpeculativeTransition(); err != nil {
+			return err
+		}
+		t.chasmEngine.NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: task.NamespaceID,
+			BusinessID:  task.WorkflowID,
+			RunID:       task.RunID,
+		})
+	}
 	return tree.ScheduleMemoryWakeup()
 }
 

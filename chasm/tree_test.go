@@ -4626,6 +4626,119 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
 }
 
+func (s *nodeSuite) TestRunMemoryWakeup_RunsScheduledPureAndKeepsSideEffects() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(now)
+	scheduled := s.recordMemoryTimers()
+	due := now.Add(time.Minute)
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: due}, &TestPureTask{Data: []byte("pure")})
+	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{Data: []byte("side-effect")})
+
+	// A scheduled pure task is validated when its transition is applied, before it runs, and after,
+	// to check it invalidated itself.
+	gomock.InOrder(
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil),
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil),
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ MutableContext, c any, _ TaskAttributes, _ *TestPureTask) error {
+				c.(*TestComponent).ComponentData = &protoMessageType{CreateRequestId: "pure-ran"}
+				return nil
+			}),
+		s.testLibrary.mockPureTaskHandler.EXPECT().
+			Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, nil),
+	)
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+	s.Equal([]time.Time{due}, *scheduled)
+
+	result, err := root.RunMemoryWakeup(context.Background(), now)
+	s.NoError(err)
+	s.Equal(MemoryWakeupResult{}, result)
+
+	s.timeSource.Update(due)
+	result, err = root.RunMemoryWakeup(context.Background(), due)
+	s.NoError(err)
+	s.True(result.NotifyPollers)
+	s.False(result.PersistNow)
+	s.Equal("pure-ran", component.(*TestComponent).ComponentData.GetCreateRequestId())
+	_, hasWakeup := root.nextMemoryWakeupTime()
+	s.False(hasWakeup)
+
+	// The normal close validates and persists the pending side-effect task.
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
+}
+
+func (s *nodeSuite) TestTakeDueSpeculativePureTasks_DropsReplacedComponentTasks() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	testComponent := component.(*TestComponent)
+	oldSubComponent1 := testComponent.SubComponent1.Get(mutableContext)
+	now := s.timeSource.Now()
+	mutableContext.AddTask(oldSubComponent1, TaskAttributes{ScheduledTime: now.Add(time.Minute)}, &TestPureTask{Data: []byte("old")})
+	// Replacing the component in place detaches the old one, so its tasks must not run.
+	testComponent.SubComponent1 = NewComponentField(mutableContext, &TestSubComponent1{
+		SubComponent1Data: &protoMessageType{CreateRequestId: "new"},
+	})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	_, ok := root.nextSpeculativePureTaskTime()
+	s.False(ok)
+	due, err := root.takeDueSpeculativePureTasks(now.Add(time.Hour))
+	s.NoError(err)
+	s.Empty(due)
+	s.Empty(root.newTasks)
+}
+
+func (s *nodeSuite) enableSpeculativePureTasks() {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{EnableTasks: true}
+	})
+}
+
+func (s *nodeSuite) TestMemoryWakeup_SpeculativeTasksAndAutoPersist() {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{
+			EnableTasks: true,
+			AutoPersist: AutoPersistOptions{MaxUnpersistedDuration: time.Minute},
+		}
+	})
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	scheduled := s.recordMemoryTimers()
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: start.Add(time.Hour)}, &TestPureTask{})
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+
+	persistAt := start.Add(time.Minute + autoPersistWakeupBuffer)
+	s.Equal([]time.Time{persistAt}, *scheduled)
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour))
+	s.NoError(err)
+	s.True(result.PersistNow)
+	s.Len(root.newTasks[component], 1)
+}
+
 func (s *nodeSuite) TestScheduleMemoryWakeup_NothingToRun() {
 	root, _ := s.cleanTestComponentTree()
 	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {

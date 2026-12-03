@@ -2988,7 +2988,7 @@ func (s *timerQueueActiveTaskExecutorSuite) newChasmMemoryTimerTest() (
 		metrics.NoopMetricsHandler,
 		s.config,
 		nil,
-		nil,
+		s.mockChasmEngine,
 	).(*timerQueueActiveTaskExecutor)
 	return executor, mockCache, wakeup
 }
@@ -3098,6 +3098,36 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PersistNow(
 	)
 	// The write leaves nothing pending, so nothing is scheduled.
 	chasmTree.EXPECT().ScheduleMemoryWakeup().Times(0)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPollersAfterPureTask() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	gomock.InOrder(
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now).Return(chasm.MemoryWakeupResult{
+			NotifyPollers: true,
+		}, nil),
+		ms.EXPECT().ValidateChasmSpeculativeTransition().Return(nil),
+		s.mockChasmEngine.EXPECT().NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: wakeup.NamespaceID,
+			BusinessID:  wakeup.WorkflowID,
+			RunID:       wakeup.RunID,
+		}),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
+	)
+	// The pure task's changes stay in memory.
+	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
 
 	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
 	s.NoError(resp.ExecutionErr)
