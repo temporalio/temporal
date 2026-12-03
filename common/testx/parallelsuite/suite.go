@@ -214,8 +214,8 @@ func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 //	}
 //
 // Go also forbids those under a parallel ancestor. So the suite-level test stays
-// non-parallel while the Sequential methods run, one after another, and only then
-// becomes parallel, so the suite's other methods run alongside other tests and the
+// non-parallel while the Sequential methods run, one after another. If the suite has
+// other methods, it then becomes parallel, so they run alongside other tests and the
 // suite does not hold them back. The test passed to [Run] and its ancestors must
 // not be parallel either, or the method's t.Setenv still panics.
 //
