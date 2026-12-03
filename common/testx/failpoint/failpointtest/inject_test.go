@@ -49,6 +49,7 @@ func (r *recordingTB) finish() {
 var (
 	injectKey = failpoint.NewSwitch("failpointtest.inject", "test key")
 	otherKey  = failpoint.NewSwitch("failpointtest.other", "test key")
+	valueKey  = failpoint.NewKey[int]("failpointtest.value", "test key")
 	tenant    = failpoint.NewDimension("tenant")
 )
 
@@ -72,6 +73,28 @@ func (s *injectSuite) TestInject() {
 		rec.finish()
 		s.Nil(registry.Get(injectKey, failpoint.AnyScope))
 		s.False(injectKey.Trip(registry))
+		s.False(rec.failed)
+	})
+
+	s.Run("injects a value key and releases a held execution when the test ends", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		fp := failpointtest.Inject(rec, registry, valueKey)
+		fp.Return(7)
+		got, ok := valueKey.Execute(registry)
+		s.True(ok)
+		s.Equal(7, got)
+
+		fp.Block()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = valueKey.Execute(registry)
+		}()
+		s.NoError(fp.Wait(s.Context()))
+
+		rec.finish()
+		s.Rcv(done)
 		s.False(rec.failed)
 	})
 
@@ -202,5 +225,20 @@ func (s *injectSuite) TestInject() {
 				s.Equal(tc.wantMsg, rec.errors[0])
 			})
 		}
+	})
+
+	s.Run("the error of a value key that never fired names the scopes that the key ran in", func(s *injectSuite) {
+		registry := failpoint.NewRegistry()
+		rec := &recordingTB{TB: s.T()}
+		failpointtest.Inject(rec, registry, valueKey, failpointtest.Scoped(tenant.Matches("t1"))).Return(7)
+		_, ok := valueKey.Execute(registry, tenant.Is("t2"))
+		s.False(ok)
+
+		rec.finish()
+		s.True(rec.failed)
+		s.Require().Len(rec.errors, 1)
+		s.Equal("failpoint failpointtest.value was injected but never fired; check its key and scope\n"+
+			"  want  tenant=t1\n"+
+			"  got   tenant=t2", rec.errors[0])
 	})
 }

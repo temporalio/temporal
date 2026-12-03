@@ -4,21 +4,28 @@ package failpoint
 
 // State is the observable configuration of a failpoint.
 type State struct {
-	Key    Switch
+	Name   string
 	Action Action
 }
 
 // State returns the configuration of the failpoint.
-func (f *SwitchFailpoint) State() State {
+func (f *Failpoint[T]) State() State {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return State{
-		Key:    f.key,
-		Action: f.action,
-	}
+	return State{Name: f.name, Action: f.action}
+}
+
+// State returns the configuration of the failpoint.
+func (f *SwitchFailpoint) State() State {
+	return f.engine.State()
 }
 
 // UndeclaredSwitch returns a key that no NewSwitch declared, for tests of the failpoint mechanics.
 func UndeclaredSwitch(name string) Switch {
-	return Switch{name: name}
+	return Switch{key: Key[bool]{name: name}}
+}
+
+// UndeclaredKey is UndeclaredSwitch for a value key.
+func UndeclaredKey[T any](name string) Key[T] {
+	return Key[T]{name: name}
 }

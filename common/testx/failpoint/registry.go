@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"reflect"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -8,8 +9,10 @@ import (
 
 // registration is a failpoint and the executions that it applies to.
 type registration struct {
-	matcher   Matcher
-	failpoint *SwitchFailpoint
+	matcher Matcher
+	entry   entry
+	// facade is the failpoint as the test sees it, which Get returns.
+	facade any
 }
 
 // Registry manages failpoint instances.
@@ -43,18 +46,24 @@ func NewRegistry() *Registry {
 
 // Get retrieves the failpoint that is registered for key with exactly matcher. Returns nil if
 // not found.
-func (r *Registry) Get(key Switch, matcher Matcher) *SwitchFailpoint {
+func (r *Registry) Get[F failpointFacade](key KeyOf[F], matcher Matcher) F {
+	var none F
 	if !r.mayFire.Load() {
-		return nil
+		return none
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for _, reg := range r.failpoints[key.name] {
+	for _, reg := range r.failpoints[key.Name()] {
 		if reg.matcher == matcher {
-			return reg.failpoint
+			// A failpoint of another type, registered under the name of the key, is not the
+			// key's.
+			if typed, ok := reg.facade.(F); ok {
+				return typed
+			}
+			return none
 		}
 	}
-	return nil
+	return none
 }
 
 // deriver is a hook of addDeriver. It is a pointer so that removing it finds it again.
@@ -145,20 +154,19 @@ func (r *Registry) deriveFunc() func(Scope) Scope {
 // failpoint of the first is off. If canDerive, it also reports whether a registration that
 // precedes the result has a matcher on a dimension that the scope lacks, so deriving the scope
 // could change the result.
-func (r *Registry) lookup(name string, scope Scope, canDerive bool) (_ *SwitchFailpoint, incomplete bool) {
+func (r *Registry) lookup(name string, scope Scope, canDerive bool) (_ entry, incomplete bool) {
 	if !r.mayFire.Load() {
 		return nil, false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	regs := r.failpoints[name]
-	var fallback *SwitchFailpoint
-	for _, reg := range regs {
+	var fallback entry
+	for _, reg := range r.failpoints[name] {
 		switch {
 		case reg.matcher.any():
-			fallback = reg.failpoint
+			fallback = reg.entry
 		case reg.matcher.matches(scope):
-			return reg.failpoint, incomplete
+			return reg.entry, incomplete
 		default:
 			incomplete = incomplete || (canDerive && reg.matcher.missingFrom(scope))
 		}
@@ -175,12 +183,14 @@ func (r *Registry) noteMisses(name string, scope Scope) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, reg := range r.failpoints[name] {
-		reg.failpoint.noteMiss(scope)
+		reg.entry.misses().noteMiss(scope)
 	}
 }
 
-// trip reports whether the switch name fires in the execution with scope.
-func (r *Registry) trip(name string, scope Scope) bool {
+// resolve returns the failpoint that applies to the execution of name in scope, which the caller
+// executes. If none applies and rules is true, the first rule that matches decides instead, and
+// ruleFired reports whether it fires.
+func (r *Registry) resolve(name string, scope Scope, rules bool) (fp entry, ruleFired bool) {
 	derive := r.deriveFunc()
 	matchScope, derived := scope, false
 	fp, incomplete := r.lookup(name, matchScope, derive != nil)
@@ -191,56 +201,80 @@ func (r *Registry) trip(name string, scope Scope) bool {
 		fp, _ = r.lookup(name, matchScope, false)
 	}
 	if fp != nil {
-		return fp.fire()
+		return fp, false
 	}
 	// No registration applies, even after the scope was derived: tell the ones that record why
 	// they did not fire.
 	r.noteMisses(name, scope)
-	return r.fireRule(name, scope, matchScope, derived, derive)
+	if !rules {
+		return nil, false
+	}
+	return nil, r.fireRule(name, scope, matchScope, derived, derive)
 }
 
 // Set registers fp for its key and matcher, replacing the failpoint registered for the same key
-// and matcher, if any. It panics if fp is nil or its key has an empty name.
-func (r *Registry) Set(fp *SwitchFailpoint, matcher Matcher) {
-	if fp == nil {
+// and matcher, if any. A replaced failpoint is disabled, which releases the executions that it
+// blocks or pauses. It panics if fp is nil or its key has an empty name.
+func (r *Registry) Set[F failpointFacade](fp F, matcher Matcher) {
+	// A typed nil pointer is a nil failpoint too.
+	if v := reflect.ValueOf(fp); !v.IsValid() || v.IsNil() {
 		//nolint:forbidigo // registering a nil failpoint is a programming error
 		panic("failpoint: nil failpoint")
 	}
-	name := fp.key.name
+	e := engineOf(fp)
+	if e == nil {
+		//nolint:forbidigo // registering a nil failpoint is a programming error
+		panic("failpoint: nil failpoint")
+	}
+	name := e.keyName()
 	if name == "" {
 		//nolint:forbidigo // registering a failpoint with an empty key name is a programming error
 		panic("failpoint: empty key name")
 	}
+	var replaced entry
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	regs := r.failpoints[name]
+	replacing := false
 	for i := range regs {
 		if regs[i].matcher == matcher {
-			regs[i].failpoint = fp
-			return
+			replaced, regs[i].entry, regs[i].facade = regs[i].entry, e, fp
+			replacing = true
+			break
 		}
 	}
-	r.failpoints[name] = append(regs, registration{matcher: matcher, failpoint: fp})
-	r.mayFire.Store(true)
+	if !replacing {
+		r.failpoints[name] = append(regs, registration{matcher: matcher, entry: e, facade: fp})
+		r.mayFire.Store(true)
+	}
+	r.mu.Unlock()
+	if replaced != nil && replaced != e {
+		replaced.Disable()
+	}
 }
 
-// Delete removes the failpoint registered for key and matcher.
-func (r *Registry) Delete(key Switch, matcher Matcher) {
+// Delete removes the failpoint registered for key and matcher, if any, and disables it, which
+// releases the executions that it blocks or pauses.
+func (r *Registry) Delete(key AnyKey, matcher Matcher) {
+	var removed entry
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	regs := r.failpoints[key.name]
+	regs := r.failpoints[key.Name()]
 	for i := range regs {
 		if regs[i].matcher == matcher {
+			removed = regs[i].entry
 			regs = append(regs[:i:i], regs[i+1:]...)
 			break
 		}
 	}
 	if len(regs) == 0 {
-		delete(r.failpoints, key.name)
+		delete(r.failpoints, key.Name())
 	} else {
-		r.failpoints[key.name] = regs
+		r.failpoints[key.Name()] = regs
 	}
 	r.mayFire.Store(len(r.failpoints) > 0)
+	r.mu.Unlock()
+	if removed != nil {
+		removed.Disable()
+	}
 }
 
 // SetRules replaces the registry's rules and their seed. The registry consults the rules for a key

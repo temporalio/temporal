@@ -1,31 +1,42 @@
 # failpoint
 
-A failpoint lets a test change what code does at a named point: take another branch. Code under
-test asks a `*failpoint.Registry` whether a failpoint is on there. Without a registry, which is how
-production runs, the question costs one nil check.
+A failpoint lets a test change what code does at a named point: take another branch, fail with an
+error, take a value, wait for the test, or run test code. Code under test asks a
+`*failpoint.Registry` what the failpoint there does. Without a registry, which is how production
+runs, the question costs one nil check.
 
 ## Declare a key
 
 Every failpoint has a key: a unique name and a description of where it fires and what tests use it
-for. A switch is either on or off and carries no value.
+for. There are two kinds. A switch is a boolean key: it is either on or off, and the code asks it
+with `Trip`. A value key, `failpoint.NewKey[T]`, gives the call site a value of type `T`, such as an
+error to return, and the code asks it with `Execute`.
 
 ```go
 var SkipCache = failpoint.NewSwitch("billing.skipCache",
 	"Fires before Load reads the cache. Tests turn it on to force the uncached path.")
 ```
 
-`NewSwitch` panics if the name is declared twice or the description is empty, so declare each key
-next to the code that checks it. The description is the key's documentation, so it needs no comment.
+```go
+var ChargeCard = failpoint.NewKey[error]("billing.chargeCard",
+	"Fires before the card is charged. Tests use Return to fail the charge.")
+```
 
-Rules (see below) can fire any key at random unless it is declared `failpoint.NoChaos`, which
-no rule can fire. Declare a key `NoChaos` if firing it is not legal behavior of the production
-code, such as a test's synchronization point:
+`NewSwitch` and `NewKey` panic if the name is declared twice or the description is empty, so declare
+each key next to the code that checks it. The description documents the key, so it needs no comment.
+
+Rules (see below) can fire any switch at random unless it is declared `failpoint.NoChaos`, which no
+rule can fire. Rules never fire value keys. Declare a switch `NoChaos` if firing it is not legal
+behavior of the production code, such as a test's synchronization point:
 
 ```go
 var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.NoChaos)
 ```
 
 ## Check it in your code
+
+There are two operations at a call site, one per kind of key. Both take the scope of the execution
+after the registry, which can be left out (see below).
 
 ```go
 func (s *Service) Load(ctx context.Context) error {
@@ -35,10 +46,24 @@ func (s *Service) Load(ctx context.Context) error {
 	}
 	// ...
 }
+
+func (s *Service) Charge(ctx context.Context) error {
+	if s.failpoints != nil {
+		if err, ok := ChargeCard.Execute(s.failpoints); ok && err != nil {
+			return err
+		}
+	}
+	// ...
+}
 ```
 
-The `s.failpoints != nil` guard is the idiom. With failpoints off the registry is nil, so the call
-and the work of preparing its arguments, such as the scope, are skipped.
+`Trip` reports whether the code takes its alternate branch: only `On` makes it true, and it reports
+`false` after a switch's `Call`, `Pause` or `Block`, once they ran. `Execute` returns the value that
+a failpoint sets and whether it set one: `Return` and a value key's `Call` set it (`Call` returns
+the callback's value and true), and `Pause` and `Block` do not, so it reports `false` after them.
+
+Every call site checks `s.failpoints != nil` first: with failpoints off the registry is nil, so the
+call and the work of preparing its arguments, such as the scope, are skipped.
 
 ## Scope a failpoint
 
@@ -98,11 +123,60 @@ fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.M
 // svc.Load now takes the uncached path for tenant t1.
 ```
 
+`Inject` returns the failpoint of the key's kind: a `*failpoint.SwitchFailpoint` for a switch, which has
+`On`, and a `*failpoint.Failpoint[T]` for a value key, which has `Return`. To fail a charge:
+
+```go
+fp := failpointtest.Inject(t, registry, ChargeCard)
+fp.Return(errors.New("card declined"))
+
+require.EqualError(t, svc.Charge(ctx), "card declined")
+```
+
 `failpointtest.Inject` removes the failpoint when the test ends, and fails the test if the failpoint
 never fired, so a wrong key or scope can't make a test pass without testing anything. The error lists
 the scopes that the key was executed in instead, to show what the call site reported. Pass
 `failpointtest.MayNotFire()` if the test may legitimately never reach it. `fp.Disable()` turns the
-failpoint off in the middle of a test. A failpoint is off until the test calls `On`.
+failpoint off in the middle of a test. A failpoint is off until the test configures it.
+
+`Inject` makes the failpoint remember the scopes that it missed. For a failpoint that is created
+with `failpoint.New(key)` instead, call `RecordMisses()` on it, which both kinds have, and read the
+scopes with `MissedScopes()`.
+
+## Actions
+
+| Action | Switch | Value key | The execution |
+| --- | --- | --- | --- |
+| `On()` | yes | no | `Trip` returns true |
+| `Return(v)` | no | yes | `Execute` returns `v` and true |
+| `Call(fn)` | `fn()`; `Trip` returns false | `fn() T`; `Execute` returns its result and true | runs `fn` |
+| `Block()` | yes | yes | waits until `Disable` or reconfiguration |
+| `Pause(d)` | yes | yes | waits `d`, or until `Disable` or reconfiguration |
+
+`Trip` and `On` exist only on a switch, and `Execute` and `Return` only on a value key. A key of type
+`error` cannot be switched on or tripped, and a switch has no value to misread, because the types do
+not have the other kind's operations. Configuring an action replaces the previous one
+and releases the executions that it held.
+
+To check what the code does while it is at a point, hold it there:
+
+```go
+fp := failpointtest.Inject(t, registry, BeforeCommit)
+fp.Block()
+
+go svc.Commit(ctx)
+require.NoError(t, fp.Wait(ctx)) // Commit has reached the failpoint and is held.
+// ... assert on the state ...
+fp.Disable() // Releases it.
+```
+
+`Wait` returns `failpoint.ErrNotBlocking` if the failpoint is disabled or reconfigured before an
+execution arrives. A held execution does not hold a lock of the failpoint, so the test can keep
+using it. The registry disables a failpoint that it removes (`Delete`) or replaces (`Set`), and the
+cleanup of `failpointtest.Inject` does too, so a test that ends cannot strand an execution.
+
+`Call` runs `fn` on the goroutine of the execution without a lock; concurrent executions call it
+in parallel, and `fn` can call the failpoint, for example to `Disable` it.
 
 ## Chaos
 
@@ -119,9 +193,9 @@ err := registry.SetRules(failpoint.RuleSet{
 })
 ```
 
-- `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only.
-  A pattern never matches a `NoChaos` key, and a rule that names one is an error. A pattern that
-  matches no key is valid.
+- `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only:
+  a pattern never matches a value key, and naming one is an error. A pattern never matches a
+  `NoChaos` key, and a rule that names one is an error. A pattern that matches no key is valid.
 - `Scope` limits the rule to the executions its `Matcher` matches.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.
