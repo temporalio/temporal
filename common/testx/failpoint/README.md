@@ -77,6 +77,16 @@ failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches
 | `SkipCache.Trip(registry, Tenant.Is("t2"))` | the general one | true |
 | `SkipCache.Trip(registry)` | the general one | true |
 
+A call site often knows less than a test names: it has a tenant ID, and the test names the tenant
+by its name. A `failpoint.Deriver` bridges the two. It gives the value of `To` for a value of
+`From`, and `registry.AddScopeDerivers` registers one per pair of dimensions.
+
+The registry runs a deriver only when a failpoint or rule for the key has a matcher on a dimension
+that the scope lacks. It runs on the goroutine of the execution, so `Lookup` must be fast and must
+not block.
+
+A rule counts an execution in the scope that the call site gave, not the derived one.
+
 ## Trip it in a test
 
 ```go

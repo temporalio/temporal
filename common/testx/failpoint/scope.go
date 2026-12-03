@@ -1,6 +1,9 @@
 package failpoint
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Dimension names one aspect that a call site can tell about an execution, such as the tenant it
 // runs for. The package gives dimensions no meaning; the code that declares one does.
@@ -39,6 +42,16 @@ type ScopeValue struct {
 // String returns the dimension and the value as name=value.
 func (v ScopeValue) String() string {
 	return v.dimension.name + "=" + v.value
+}
+
+// Dimension returns the dimension that the value belongs to.
+func (v ScopeValue) Dimension() Dimension {
+	return v.dimension
+}
+
+// Value returns the value of the dimension.
+func (v ScopeValue) Value() string {
+	return v.value
 }
 
 // Scope is what a call site knows about an execution.
@@ -88,4 +101,42 @@ func (m Matcher) matches(scope Scope) bool {
 		}
 	}
 	return false
+}
+
+// missingFrom reports whether the matcher is on a dimension that the scope has no value for.
+func (m Matcher) missingFrom(scope Scope) bool {
+	return !m.any() && !slices.ContainsFunc(scope, func(v ScopeValue) bool { return v.dimension == m.dimension })
+}
+
+// Deriver adds the pair of one dimension to a scope that has the pair of another, for two
+// dimensions that describe the same thing, such as a namespace by its ID and by its name. Lookup
+// gives the value of To for a value of From, and reports false if it has none. Lookup runs on the
+// goroutine of the execution, so it must be fast, must not block, and should read from memory.
+type Deriver struct {
+	From, To Dimension
+	Lookup   func(from string) (to string, ok bool)
+}
+
+// Derive returns the scope with the pair of To added, if the scope has a pair of From and none of
+// To and Lookup knows the value. Otherwise it returns the scope as it is. It may append to scope,
+// so the caller passes a copy it can give away.
+func (d Deriver) Derive(scope Scope) Scope {
+	var from string
+	var hasFrom bool
+	for _, v := range scope {
+		switch v.dimension {
+		case d.To:
+			return scope
+		case d.From:
+			from, hasFrom = v.value, true
+		default:
+		}
+	}
+	if !hasFrom {
+		return scope
+	}
+	if to, ok := d.Lookup(from); ok {
+		scope = append(scope, ScopeValue{dimension: d.To, value: to})
+	}
+	return scope
 }
