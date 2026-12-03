@@ -1,9 +1,8 @@
 # protorequire
 
-Packages protorequire and protoassert compare protobuf messages in tests by their content,
-not by Go struct equality. protorequire stops the test on a mismatch, like testify's
-`require`. protoassert reports it and continues, like `assert`. Package protodiff holds the
-comparison both use.
+Package protorequire compares protobuf messages in tests by their content, not by Go struct
+equality, and stops the test on a mismatch, like testify's `require`. Package protodiff holds
+the comparison it uses.
 
 ## Compare messages
 
