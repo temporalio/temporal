@@ -109,3 +109,4 @@
 
 # This generated file has no code owner to allow automated updates by CI.
 /.github/test-shard.yml
+/.github/test-shard-timings.yml

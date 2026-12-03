@@ -1,8 +1,13 @@
 # optimize-test-sharding
 
-The optimizer balances the median test durations of a lane's packages across its
-shards, using recent successful runs of a workflow. It rewrites only `salt` and
-keeps comments.
+The optimizer records the median duration of each sharding unit of a lane's packages,
+using recent successful runs of a workflow. It writes `test-shard-timings.yml` next to
+the lane manifest. The runtime assigns units to shards from that table, so the
+optimizer only updates the file when the busiest shard improves by at least 5%.
+
+A sharding unit is a test that some shard reports skipping (`Skipping X in test shard
+i/n`). Its duration comes from the shard that ran it. Tests that run on every shard
+are not units.
 
 ## Command line
 
@@ -14,7 +19,7 @@ go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding -workflow run-t
 
 It expects:
 
-- JUnit reports that name the package by its Go import path in the suite name or
+- JUnit reports that keep skipped tests and their skip messages, and that name the package by its Go import path in the suite name or
   testcase classname. Suffixes such as ` (retry 1)` and ` (final)` on test names
   are ignored.
 - Artifact names of the form `<type>--<run>--<job>--<attempt>--<suffix>`, by default

@@ -1,4 +1,4 @@
-// Package testshard distributes tests across CI shards using full test names and a salt.
+// Package testshard distributes tests across CI shards using full test names, a timing table and a salt.
 package testshard
 
 import (
@@ -18,24 +18,34 @@ var selectedTests sync.Map
 
 // Shard selects tests for one shard. Its zero value selects every test.
 type Shard struct {
-	index int
-	total int
-	salt  string
+	index    int
+	total    int
+	pkg      string
+	assigner *Assigner
 }
 
 // FromEnv reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
 // Sharding is disabled when either variable is empty.
 // A non-empty salt is required when sharding is enabled.
 // The salt is appended to the full test name before hashing with 32-bit FNV-1a.
+// FromEnv has no timings, so every test is placed by that hash.
 func FromEnv(salt string) (Shard, error) {
-	return fromEnv(func() (string, error) { return salt, nil })
+	return fromEnv(func(total int) (string, *Assigner, error) { return salt, NewAssigner(salt, total, nil), nil }, "")
 }
 
-// FromEnvForPackage uses the salt configured for pkg, its exact Go import path.
+// FromEnvForPackage uses the settings configured for pkg, its exact Go import path.
+// Tests with a timing in the lane's [TimingsFile] get the shard that [Assigner] gives them,
+// and the others are placed by a hash of their name and the lane's salt.
 // It searches parent directories for [DefaultConfigFile] unless [ConfigFileEnv] is set.
 // When sharding is disabled, it does not read a manifest.
 func FromEnvForPackage(pkg string) (Shard, error) {
-	return fromEnv(func() (string, error) { return packageSalt(pkg) })
+	return fromEnv(func(total int) (string, *Assigner, error) {
+		assigner, err := packageAssigner(pkg, total)
+		if err != nil {
+			return "", nil, err
+		}
+		return assigner.salt, assigner, nil
+	}, pkg)
 }
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
@@ -62,17 +72,14 @@ func fromTestEnv() (Shard, error) {
 	if !ok || pkg == "" {
 		return Shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
 	}
-	salt, err := packageSalt(pkg)
+	shard, err := FromEnvForPackage(pkg)
 	if errors.Is(err, errPackageNotConfigured) || (errors.Is(err, os.ErrNotExist) && os.Getenv(ConfigFileEnv) == "") {
 		return Shard{}, nil
 	}
-	if err != nil {
-		return Shard{}, err
-	}
-	return FromEnv(salt)
+	return shard, err
 }
 
-func fromEnv(resolveSalt func() (string, error)) (Shard, error) {
+func fromEnv(resolve func(total int) (string, *Assigner, error), pkg string) (Shard, error) {
 	totalStr := os.Getenv(shardCountEnv)
 	indexStr := os.Getenv(shardIndexEnv)
 	if totalStr == "" || indexStr == "" {
@@ -85,6 +92,10 @@ func fromEnv(resolveSalt func() (string, error)) (Shard, error) {
 	if total < 1 {
 		return Shard{}, fmt.Errorf("%s must be positive: %d", shardCountEnv, total)
 	}
+	salt, assigner, err := resolve(total)
+	if err != nil {
+		return Shard{}, err
+	}
 	index, err := strconv.Atoi(indexStr)
 	if err != nil {
 		return Shard{}, fmt.Errorf("parsing %s: %w", shardIndexEnv, err)
@@ -92,14 +103,10 @@ func fromEnv(resolveSalt func() (string, error)) (Shard, error) {
 	if index < 0 || index >= total {
 		return Shard{}, fmt.Errorf("%s out of bounds: %d must be in [0, %d)", shardIndexEnv, index, total)
 	}
-	salt, err := resolveSalt()
-	if err != nil {
-		return Shard{}, err
-	}
 	if salt == "" {
 		return Shard{}, errors.New("sharding salt is required")
 	}
-	return Shard{index: index, total: total, salt: salt}, nil
+	return Shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
 }
 
 // SkipUnlessInShard reads shard configuration and skips t if it belongs to another shard.
@@ -146,10 +153,10 @@ func (s Shard) SkipUnlessInShard(t *testing.T) {
 }
 
 func (s Shard) testIndex(name string) int {
-	return Index(name, s.salt, s.total)
+	return s.assigner.Shard(s.pkg, name)
 }
 
-// Index returns the zero-based shard for a test name. Count must be positive.
+// Index returns the zero-based shard that a hash of the test name and the salt assigns. Count must be positive.
 //
 // It maps the hash to a shard with its high bits. The low bits of FNV-1a only
 // depend on the low bits of the input, so a plain modulo would assign tests to

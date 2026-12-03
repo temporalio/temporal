@@ -15,44 +15,65 @@ func TestBalance(t *testing.T) {
 	parallelsuite.Run(t, &balanceSuite{})
 }
 
-func (s *balanceSuite) TestUpdateSaltUsesPackageMedians() {
-	const pkg, other = "example.com/one", "example.com/two"
-	salt := "old"
-	first, second := "TestOne", "TestTwo"
-	for testshard.Index(first, salt, 2) != testshard.Index(second, salt, 2) {
-		salt += "x"
-	}
-	lane := testshard.Lane{Shards: 2, Salt: salt, Packages: []string{pkg}}
+func (s *balanceSuite) TestUpdateTimingsUsesMedianMilliseconds() {
+	const pkg = "example.com/one"
+	lane := testshard.Lane{Shards: 2, Salt: "salt", Packages: []string{pkg}}
 	samples := map[testUnit][]float64{
-		{pkg, first}:   {1, 1000, 1},
-		{pkg, second}:  {2, 2, 2},
-		{other, first}: {10},
+		{pkg, "TestOne"}:     {1, 1000, 2},
+		{pkg, "TestTwo"}:     {2, 4},
+		{"other", "TestOne"}: {10},
 	}
-	got, changed, err := updateSalt("functional", lane, samples, 100, 0.1)
+
+	got, changed, err := updateTimings("functional", lane, nil, samples, 0.1)
 	s.NoError(err)
 	s.True(changed)
-	s.NotEqual(testshard.Index(first, got.Salt, 2), testshard.Index(second, got.Salt, 2))
-	s.Equal(lane.Packages, got.Packages)
+	s.Equal(testshard.Timings{pkg: {"TestOne": 2000, "TestTwo": 3000}}, got)
 }
 
-func (s *balanceSuite) TestUpdateSaltBalancesLaneAcrossPackages() {
+func (s *balanceSuite) TestUpdateTimingsBalancesTheLaneAcrossPackages() {
 	const one, two = "example.com/one", "example.com/two"
-	const first, second = "TestOne", "TestTwo"
-	salt := "old"
-	for testshard.Index(first, salt, 2) != testshard.Index(second, salt, 2) {
-		salt += "x"
-	}
-	lane := testshard.Lane{Shards: 2, Salt: salt, Packages: []string{one, two}}
-	samples := map[testUnit][]float64{{one, first}: {10}, {two, second}: {11}}
+	lane := testshard.Lane{Shards: 2, Salt: "salt", Packages: []string{one, two}}
+	samples := map[testUnit][]float64{{one, "TestOne"}: {10}, {two, "TestTwo"}: {11}}
 
-	got, changed, err := updateSalt("integration", lane, samples, 100, 0.1)
+	got, changed, err := updateTimings("integration", lane, nil, samples, 0.1)
 	s.NoError(err)
 	s.True(changed)
-	s.NotEqual(testshard.Index(first, got.Salt, 2), testshard.Index(second, got.Salt, 2))
+	assigner := testshard.NewAssigner(lane.Salt, lane.Shards, got)
+	s.NotEqual(assigner.Shard(one, "TestOne"), assigner.Shard(two, "TestTwo"))
 }
 
-func (s *balanceSuite) TestUpdateSaltRequiresDurationsForEveryPackage() {
-	lane := testshard.Lane{Shards: 2, Salt: "old", Packages: []string{"example.com/one", "example.com/two"}}
-	_, _, err := updateSalt("functional", lane, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 10, 0.1)
+func (s *balanceSuite) TestUpdateTimingsKeepsTimingsThatStillBalance() {
+	const pkg = "example.com/one"
+	lane := testshard.Lane{Shards: 2, Salt: "salt", Packages: []string{pkg}}
+	current := testshard.Timings{pkg: {"TestOne": 10000, "TestTwo": 10000}}
+	samples := map[testUnit][]float64{{pkg, "TestOne"}: {10.1}, {pkg, "TestTwo"}: {9.9}}
+
+	got, changed, err := updateTimings("functional", lane, current, samples, 0.05)
+	s.NoError(err)
+	s.False(changed)
+	s.Equal(current, got)
+}
+
+func (s *balanceSuite) TestUpdateTimingsReplacesTimingsThatNoLongerBalance() {
+	const pkg = "example.com/one"
+	lane := testshard.Lane{Shards: 2, Salt: "salt", Packages: []string{pkg}}
+	// The old table put the two heaviest tests of today on the same shard.
+	current := testshard.Timings{pkg: {"TestOne": 1000, "TestTwo": 1000, "TestThree": 1000, "TestFour": 1000}}
+	samples := map[testUnit][]float64{
+		{pkg, "TestOne"}: {1}, {pkg, "TestTwo"}: {1}, {pkg, "TestThree"}: {50}, {pkg, "TestFour"}: {50},
+	}
+	assigner := testshard.NewAssigner(lane.Salt, lane.Shards, current)
+	s.Equal(assigner.Shard(pkg, "TestThree"), assigner.Shard(pkg, "TestFour"), "the fixture needs the heavy tests on one shard")
+
+	got, changed, err := updateTimings("functional", lane, current, samples, 0.05)
+	s.NoError(err)
+	s.True(changed)
+	updated := testshard.NewAssigner(lane.Salt, lane.Shards, got)
+	s.NotEqual(updated.Shard(pkg, "TestThree"), updated.Shard(pkg, "TestFour"))
+}
+
+func (s *balanceSuite) TestUpdateTimingsRequiresDurationsForEveryPackage() {
+	lane := testshard.Lane{Shards: 2, Salt: "salt", Packages: []string{"example.com/one", "example.com/two"}}
+	_, _, err := updateTimings("functional", lane, nil, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 0.1)
 	s.ErrorContains(err, `no test durations for package "example.com/two"`)
 }

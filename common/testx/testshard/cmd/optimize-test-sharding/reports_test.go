@@ -24,39 +24,57 @@ func (s *reportsSuite) writeReport(content string) string {
 	return path
 }
 
-func (s *reportsSuite) TestReportDurationsByPackage() {
-	path := s.writeReport(`<testsuites>
+func (s *reportsSuite) TestReportDurationsAreTheTestsThatShardsSkip() {
+	// One run, two shards. Each shard skips the units that the other one owns, and says so.
+	shardOne := s.writeReport(`<testsuites>
 	  <testsuite name="example.com/one">
-	    <testcase name="TestSuite" time="20" />
 	    <testcase name="TestSuite/TestMethod" time="15" />
-	    <testcase name="TestSuite/TestMethod/nested (retry 1)" time="4" />
-	    <testcase name="TestSuite/TestMethod/nested (final)" time="3" />
-	    <testcase name="TestSuite/TestMethod/skip" time="30"><skipped/></testcase>
+	    <testcase name="TestSuite/TestOther" time="0"><skipped message="x.go:1: Skipping TestSuite/TestOther in test shard 1/2 (it runs in 2)"/></testcase>
+	    <testcase name="TestParent" time="0"><skipped message="x.go:1: Skipping TestParent in test shard 1/2 (it runs in 2)"/></testcase>
+	    <testcase name="TestEverywhere" time="9" />
 	  </testsuite>
 	  <testsuite name="other">
 	    <testcase classname="example.com/two" name="TestSuite/TestMethod" time="7" />
-	    <testcase classname="unconfigured" name="TestIgnored" time="60" />
+	    <testcase classname="unconfigured" name="TestIgnored" time="60"><skipped message="Skipping TestIgnored in test shard 1/2 (it runs in 2)"/></testcase>
+	  </testsuite>
+	</testsuites>`)
+	shardTwo := s.writeReport(`<testsuites>
+	  <testsuite name="example.com/one">
+	    <testcase name="TestSuite/TestMethod" time="0"><skipped message="x.go:1: Skipping TestSuite/TestMethod in test shard 2/2 (it runs in 1)"/></testcase>
+	    <testcase name="TestSuite/TestOther (retry 1)" time="4" />
+	    <testcase name="TestSuite/TestOther (final)" time="5" />
+	    <testcase name="TestParent" time="20" />
+	    <testcase name="TestParent/child" time="4" />
+	    <testcase name="TestEverywhere" time="8" />
+	  </testsuite>
+	  <testsuite name="other">
+	    <testcase classname="example.com/two" name="TestSuite/TestMethod" time="0"><skipped message="Skipping TestSuite/TestMethod in test shard 2/2 (it runs in 1)"/></testcase>
 	  </testsuite>
 	</testsuites>`)
 
-	durations, err := reportDurations([]string{path}, []string{"example.com/one", "example.com/two"}, 2)
+	durations, err := reportDurations([]string{shardOne, shardTwo}, []string{"example.com/one", "example.com/two"})
 	s.NoError(err)
 	s.Equal(map[testUnit]float64{
-		{"example.com/one", "TestSuite/TestMethod"}: 4,
+		{"example.com/one", "TestSuite/TestMethod"}: 15, // A suite method that a shard skips is a unit.
+		{"example.com/one", "TestSuite/TestOther"}:  5,  // The longest run of the final attempt and its retries.
+		{"example.com/one", "TestParent"}:           20, // A parent that shards as a whole is one unit; its children are not.
 		{"example.com/two", "TestSuite/TestMethod"}: 7,
+		// TestEverywhere runs on every shard, and the unconfigured package is not in the lane.
 	}, durations)
 }
 
-func (s *reportsSuite) TestReadSingleSuite() {
-	path := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="2"/></testsuite>`)
+func (s *reportsSuite) TestReportDurationsDropUnitsThatNoShardRan() {
+	path := s.writeReport(`<testsuite name="example.com/one">
+	  <testcase name="TestOnlySkipped" time="0"><skipped message="Skipping TestOnlySkipped in test shard 1/2 (it runs in 2)"/></testcase>
+	</testsuite>`)
 
-	durations, err := reportDurations([]string{path}, []string{"example.com/one"}, 2)
+	durations, err := reportDurations([]string{path}, []string{"example.com/one"})
 	s.NoError(err)
-	s.Equal(map[testUnit]float64{{"example.com/one", "TestOne"}: 2}, durations)
+	s.Empty(durations)
 }
 
 func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
-	_, err := reportDurations(nil, []string{"example.com/one"}, 2)
+	_, err := reportDurations(nil, []string{"example.com/one"})
 	s.ErrorContains(err, "no JUnit XML files")
 }
 

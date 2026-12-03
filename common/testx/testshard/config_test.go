@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPackageSalt(t *testing.T) {
+func TestPackageSettings(t *testing.T) {
 	const one, two = "example.com/project/one", "example.com/project/two"
 	root := t.TempDir()
 	path := filepath.Join(root, ".github", "test-shard.yml")
@@ -26,16 +26,16 @@ func TestPackageSalt(t *testing.T) {
 
 	shard, err := FromEnvForPackage(one)
 	require.NoError(t, err)
-	require.Equal(t, Shard{index: 1, total: 5, salt: "first"}, shard)
+	require.Equal(t, shardOf(1, 5, one, "first"), shard)
 
 	override := filepath.Join(root, "override.yml")
 	require.NoError(t, os.WriteFile(override, []byte("lanes:\n  other: {shards: 5, salt: override, packages: [example.com/project/two]}\n"), 0600))
 	t.Setenv("TESTSHARD_CONFIG_FILE", override)
 	shard, err = FromEnvForPackage(two)
 	require.NoError(t, err)
-	require.Equal(t, Shard{index: 1, total: 5, salt: "override"}, shard)
+	require.Equal(t, shardOf(1, 5, two, "override"), shard)
 	_, err = FromEnvForPackage(one)
-	require.ErrorContains(t, err, "no sharding salt for package")
+	require.ErrorContains(t, err, "no sharding settings for package")
 
 	t.Setenv("TESTSHARD_COUNT", "")
 	t.Setenv("TESTSHARD_CONFIG_FILE", "missing.yml")
@@ -59,7 +59,7 @@ func TestLanePackagesShareSalt(t *testing.T) {
 	for _, pkg := range []string{"example.com/one", "example.com/two"} {
 		shard, err := FromEnvForPackage(pkg)
 		require.NoError(t, err)
-		require.Equal(t, Shard{index: 1, total: 5, salt: "shared"}, shard)
+		require.Equal(t, shardOf(1, 5, pkg, "shared"), shard)
 	}
 }
 
@@ -82,33 +82,6 @@ func TestReadConfigRejectsInvalidLanes(t *testing.T) {
 	}
 }
 
-func TestWriteSaltsKeepsCommentsAndOtherFields(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "test-shard.yml")
-	require.NoError(t, os.WriteFile(path, []byte(`# Sharded CI lanes.
-lanes:
-  functional:
-    shards: 5 # matches the CI job count
-    salt: old
-    packages: [example.com/one]
-  xdc:
-    shards: 3
-    salt: keep
-    packages: [example.com/two]
-`), 0600))
-	require.NoError(t, WriteSalts(path, map[string]string{"functional": "new"}))
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Contains(t, string(data), "# Sharded CI lanes.")
-	require.Contains(t, string(data), "# matches the CI job count")
-	config, err := ReadConfig(path)
-	require.NoError(t, err)
-	require.Equal(t, Config{Lanes: map[string]Lane{
-		"functional": {Shards: 5, Salt: "new", Packages: []string{"example.com/one"}},
-		"xdc":        {Shards: 3, Salt: "keep", Packages: []string{"example.com/two"}},
-	}}, config)
-}
-
 func TestTestBinaryShardUsesManifestPackage(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test-shard.yml")
 	t.Setenv(ConfigFileEnv, path)
@@ -118,7 +91,7 @@ func TestTestBinaryShardUsesManifestPackage(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {shards: 5, salt: matched, packages: [go.temporal.io/testx/testshard]}}"), 0600))
 	shard, err := fromTestEnv()
 	require.NoError(t, err)
-	require.Equal(t, Shard{index: 1, total: 5, salt: "matched"}, shard)
+	require.Equal(t, shardOf(1, 5, "go.temporal.io/testx/testshard", "matched"), shard)
 
 	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {shards: 5, salt: other, packages: [go.temporal.io/testx/testshard/subpackage]}}"), 0600))
 	shard, err = fromTestEnv()

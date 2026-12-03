@@ -18,12 +18,8 @@ import (
 	"go.temporal.io/testx/testshard"
 )
 
-const (
-	// saltTries is the number of salts to try per lane.
-	saltTries = 10000
-	// minImprovement is the minimum relative improvement required to replace a salt.
-	minImprovement = 0.05
-)
+// minImprovement is the minimum relative improvement of the busiest shard that replaces the timings.
+const minImprovement = 0.05
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -43,15 +39,14 @@ func run(ctx context.Context, args []string) error {
 	event := flags.String("event", "push", "Workflow event to sample")
 	requireAllShards := flags.Bool("require-all-shards", false, "Require one matching artifact per shard in each sampled run")
 	skipEmptyRuns := flags.Bool("skip-empty-runs", false, "Skip runs with no matching artifacts")
-	depth := flags.Int("depth", 2, "Maximum test name depth (1 for top-level tests, 2 for suite methods)")
 	days := flags.Int("days", 7, "Age limit for successful runs")
 	runs := flags.Int("runs", 200, "Maximum number of successful runs")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 
-	if *depth < 1 || *days < 1 || *runs < 1 {
-		return errors.New("-depth, -days, and -runs must be positive")
+	if *days < 1 || *runs < 1 {
+		return errors.New("-days and -runs must be positive")
 	}
 	if *workflow == "" {
 		return errors.New("-workflow is required")
@@ -84,12 +79,19 @@ func run(ctx context.Context, args []string) error {
 	if len(sampled) == 0 {
 		return errors.New("no successful workflow runs in the sampling window")
 	}
-	salts := make(map[string]string)
+	timingsFile := testshard.TimingsPath(*file)
+	current, err := testshard.ReadTimings(timingsFile)
+	if err != nil {
+		return err
+	}
+	updated := make(map[string]testshard.Timings, len(current))
+	for name, timings := range current {
+		updated[name] = timings
+	}
+	changed := false
 	for _, name := range lanes {
-		lane := config.Lanes[name]
-		laneChanged, err := optimizeLane(ctx, repo, sampled, name, &lane, laneOptions{
+		timings, laneChanged, err := optimizeLane(ctx, repo, sampled, name, config.Lanes[name], current[name], laneOptions{
 			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
-			depth:            *depth,
 			requireAllShards: *requireAllShards,
 			skipEmptyRuns:    *skipEmptyRuns,
 		})
@@ -97,18 +99,19 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("lane %q: %w", name, err)
 		}
 		if laneChanged {
-			salts[name] = lane.Salt
+			updated[name] = timings
+			changed = true
 		}
 	}
-	if len(salts) > 0 {
-		if err := testshard.WriteSalts(*file, salts); err != nil {
+	if changed {
+		if err := testshard.WriteTimings(timingsFile, updated); err != nil {
 			return err
 		}
 	}
-	return writeGitHubOutputs(*file, len(salts) > 0)
+	return writeGitHubOutputs(timingsFile, changed)
 }
 
-// writeGitHubOutputs reports the configuration file and whether it changed as
+// writeGitHubOutputs reports the timings file and whether it changed as
 // step outputs. It does nothing outside GitHub Actions.
 func writeGitHubOutputs(file string, changed bool) error {
 	name := os.Getenv("GITHUB_OUTPUT")
@@ -137,14 +140,13 @@ func laneArtifactPattern(lane string) string {
 
 type laneOptions struct {
 	pattern          string
-	depth            int
 	requireAllShards bool
 	skipEmptyRuns    bool
 }
 
-func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane *testshard.Lane, opts laneOptions) (bool, error) {
+func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane testshard.Lane, current testshard.Timings, opts laneOptions) (testshard.Timings, bool, error) {
 	if _, err := path.Match(opts.pattern, ""); err != nil {
-		return false, fmt.Errorf("invalid artifact pattern: %w", err)
+		return nil, false, fmt.Errorf("invalid artifact pattern: %w", err)
 	}
 	expectedShards := 0
 	if opts.requireAllShards {
@@ -154,21 +156,19 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 	for _, run := range runs {
 		id := run.DatabaseID
 		log.Printf("Loading workflow run %d for lane %q", id, name)
-		durations, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.depth, expectedShards)
+		durations, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, expectedShards)
 		if opts.skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue
 		}
 		if err != nil {
-			return false, fmt.Errorf("loading workflow run %d: %w", id, err)
+			return nil, false, fmt.Errorf("loading workflow run %d: %w", id, err)
 		}
 		for unit, seconds := range durations {
 			samples[unit] = append(samples[unit], seconds)
 		}
 	}
-	updated, changed, err := updateSalt(name, *lane, samples, saltTries, minImprovement)
-	*lane = updated
-	return changed, err
+	return updateTimings(name, lane, current, samples, minImprovement)
 }
 
 func selectLanes(config testshard.Config, name string) ([]string, error) {

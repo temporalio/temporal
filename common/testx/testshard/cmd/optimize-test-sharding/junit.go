@@ -6,7 +6,6 @@ import (
 	"math"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -15,10 +14,19 @@ import (
 
 var retrySuffix = regexp.MustCompile(` \(retry \d+\)$`)
 
-func reportDurations(paths []string, packages []string, depth int) (map[testUnit]float64, error) {
-	observed := make(map[string]map[string]float64)
+// skipMessage is what testshard logs when a shard skips a test that another shard owns.
+var skipMessage = regexp.MustCompile(`Skipping (\S+) in test shard \d+/\d+ \(it runs in \d+\)`)
+
+// reportDurations returns the duration of every sharding unit that the reports show.
+// A sharding unit is a test that some shard reports skipping, so a test that shards at its
+// parent is one unit, and a test that runs on every shard is not a unit. The duration is the
+// longest that a shard took to run it.
+func reportDurations(paths []string, packages []string) (map[testUnit]float64, error) {
+	durations := make(map[string]map[string]float64)
+	skipped := make(map[string]map[string]bool)
 	for _, pkg := range packages {
-		observed[pkg] = make(map[string]float64)
+		durations[pkg] = make(map[string]float64)
+		skipped[pkg] = make(map[string]bool)
 	}
 	if len(paths) == 0 {
 		return nil, errors.New("artifact contains no JUnit XML files")
@@ -30,23 +38,37 @@ func reportDurations(paths []string, packages []string, depth int) (map[testUnit
 		}
 		for _, suite := range report.Suites {
 			for _, tc := range suite.Testcases {
-				if err := recordDuration(observed, suite.Name, tc); err != nil {
+				pkg := tc.Classname
+				if _, ok := durations[pkg]; !ok {
+					pkg = suite.Name
+				}
+				if _, ok := durations[pkg]; !ok {
+					continue
+				}
+				if tc.Skipped != nil {
+					for _, match := range skipMessage.FindAllStringSubmatch(tc.Skipped.Message, -1) {
+						skipped[pkg][match[1]] = true
+					}
+					continue
+				}
+				if err := recordDuration(durations[pkg], tc); err != nil {
 					return nil, err
 				}
 			}
 		}
 	}
-	return shardingUnits(observed, depth), nil
+	units := make(map[testUnit]float64)
+	for pkg, names := range skipped {
+		for name := range names {
+			if seconds, ok := durations[pkg][name]; ok {
+				units[testUnit{pkg: pkg, name: name}] = seconds
+			}
+		}
+	}
+	return units, nil
 }
 
-func recordDuration(observed map[string]map[string]float64, suite string, tc junit.Testcase) error {
-	times := observed[tc.Classname]
-	if times == nil {
-		times = observed[suite]
-	}
-	if tc.Skipped != nil || times == nil {
-		return nil
-	}
+func recordDuration(times map[string]float64, tc junit.Testcase) error {
 	name := retrySuffix.ReplaceAllString(strings.TrimSuffix(tc.Name, " (final)"), "")
 	if name == "" {
 		return nil
@@ -61,26 +83,4 @@ func recordDuration(observed map[string]map[string]float64, suite string, tc jun
 	}
 	times[name] = max(times[name], seconds)
 	return nil
-}
-
-// Nested subtests share their owning test’s sharding unit.
-// Parent durations already include their subtests, so aggregate leaf durations.
-func shardingUnits(observed map[string]map[string]float64, depth int) map[testUnit]float64 {
-	units := make(map[testUnit]float64)
-	for pkg, times := range observed {
-		names := make([]string, 0, len(times))
-		for name := range times {
-			names = append(names, name)
-		}
-		slices.Sort(names)
-		for i, name := range names {
-			if j, _ := slices.BinarySearch(names[i+1:], name+"/"); i+1+j < len(names) && strings.HasPrefix(names[i+1+j], name+"/") {
-				continue
-			}
-			parts := strings.Split(name, "/")
-			unit := strings.Join(parts[:min(len(parts), depth)], "/")
-			units[testUnit{pkg: pkg, name: unit}] += times[name]
-		}
-	}
-	return units
 }

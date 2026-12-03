@@ -1,7 +1,6 @@
 package testshard
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -71,106 +70,45 @@ func ReadConfig(path string) (Config, error) {
 	return config, nil
 }
 
-// WriteSalts atomically replaces the salts of the named lanes and keeps the
-// file's comments and permissions.
-func WriteSalts(path string, salts map[string]string) error {
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var doc yaml.Node
-	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parsing %s: %w", path, err)
-	}
-	if len(doc.Content) == 0 {
-		return fmt.Errorf("%s is empty", path)
-	}
-	lanes := mappingValue(doc.Content[0], "lanes")
-	for name, salt := range salts {
-		node := mappingValue(mappingValue(lanes, name), "salt")
-		if node == nil {
-			return fmt.Errorf("%s has no salt for lane %q", path, name)
-		}
-		node.Value = salt
-	}
-	var buf bytes.Buffer
-	encoder := yaml.NewEncoder(&buf)
-	encoder.SetIndent(2)
-	if err := encoder.Encode(&doc); err != nil {
-		return err
-	}
-	if err := encoder.Close(); err != nil {
-		return err
-	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".test-shard-*")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = os.Remove(file.Name()) }()
-	if err := file.Chmod(info.Mode().Perm()); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if _, err := file.Write(buf.Bytes()); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
-}
+var errPackageNotConfigured = errors.New("no sharding settings for package")
 
-// mappingValue returns the value stored under key in a YAML mapping node, or nil.
-func mappingValue(node *yaml.Node, key string) *yaml.Node {
-	if node == nil || node.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(node.Content); i += 2 {
-		if node.Content[i].Value == key {
-			return node.Content[i+1]
-		}
-	}
-	return nil
-}
-
-var errPackageNotConfigured = errors.New("no sharding salt for package")
-
-func packageSalt(pkg string) (string, error) {
+// packageAssigner returns the assigner of the lane that owns pkg, for the given shard count.
+func packageAssigner(pkg string, total int) (*Assigner, error) {
 	if path := os.Getenv(ConfigFileEnv); path != "" {
-		return readPackageSalt(path, pkg)
+		return readPackageAssigner(path, pkg, total)
 	}
 	dir, err := os.Getwd()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	for {
 		path := filepath.Join(dir, DefaultConfigFile)
-		salt, err := readPackageSalt(path, pkg)
+		assigner, err := readPackageAssigner(path, pkg, total)
 		if !errors.Is(err, os.ErrNotExist) {
-			return salt, err
+			return assigner, err
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("cannot find %s for package %q: %w", DefaultConfigFile, pkg, os.ErrNotExist)
+			return nil, fmt.Errorf("cannot find %s for package %q: %w", DefaultConfigFile, pkg, os.ErrNotExist)
 		}
 		dir = parent
 	}
 }
 
-func readPackageSalt(path, pkg string) (string, error) {
+func readPackageAssigner(path, pkg string, total int) (*Assigner, error) {
 	config, err := ReadConfig(path)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	for _, lane := range config.Lanes {
-		if slices.Contains(lane.Packages, pkg) {
-			return lane.Salt, nil
+	for name, lane := range config.Lanes {
+		if !slices.Contains(lane.Packages, pkg) {
+			continue
 		}
+		lanes, err := ReadTimings(TimingsPath(path))
+		if err != nil {
+			return nil, err
+		}
+		return NewAssigner(lane.Salt, total, lanes[name]), nil
 	}
-	return "", fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
+	return nil, fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
 }
