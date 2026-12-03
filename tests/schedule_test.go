@@ -532,7 +532,7 @@ func (s *ScheduleCHASMSuite) TestTimeSkippingFastForwardPropagatedToWorkflows() 
 	for _, action := range desc.GetInfo().GetRecentActions() {
 		workflowID := action.GetStartWorkflowResult().GetWorkflowId()
 		workflowIDs = append(workflowIDs, workflowID)
-		polls = append(polls, pollFastForwardAsync(ctx, env, workflowID, ffID))
+		polls = append(polls, pollFastForwardAsync(ctx, env.TestEnv, workflowID, ffID))
 	}
 	require.NotEqual(t, workflowIDs[0], workflowIDs[1])
 	for i, poll := range polls {
