@@ -81,6 +81,10 @@ const (
 	physicalTaskStatusCreated
 )
 
+// autoPersistWakeupBuffer delays the auto persist wake-up past the deadline, so a busy execution's
+// next speculative transition persists before the wake-up competes for the execution lock.
+const autoPersistWakeupBuffer = 200 * time.Millisecond
+
 type (
 	// Node is the in-memory representation of a persisted CHASM node.
 	//
@@ -204,6 +208,16 @@ type (
 		// speculativeTransitionFailoverVersion is the namespace failover version of the pending
 		// speculative transition. It is only read while speculativeTransitionPending is set.
 		speculativeTransitionFailoverVersion int64
+		// autoPersistDeadline is when the pending speculative transition must be persisted, in the
+		// execution's logical time. Zero when nothing is pending or the archetype has no
+		// [SpeculativeOptions.AutoPersist].
+		autoPersistDeadline time.Time
+	}
+
+	// MemoryWakeupResult is what [Node.RunMemoryWakeup] leaves for the caller to do.
+	MemoryWakeupResult struct {
+		// PersistNow requires the caller to persist the pending speculative transition.
+		PersistNow bool
 	}
 
 	taskWithAttributes struct {
@@ -246,6 +260,11 @@ type (
 		CurrentVersionedTransition() *persistencespb.VersionedTransition
 		GetWorkflowKey() definition.WorkflowKey
 		AddTasks(...tasks.Task)
+		// ScheduleChasmMemoryTimer schedules an in-memory timer for the execution at fireTime, in the
+		// execution's logical time, unless a scheduled timer fires at or before it.
+		ScheduleChasmMemoryTimer(fireTime time.Time) error
+		// CancelChasmMemoryTimers cancels every scheduled in-memory timer of the execution.
+		CancelChasmMemoryTimers()
 		AddHistoryEvent(t enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent
 		GenerateEventLoadToken(event *historypb.HistoryEvent) ([]byte, error)
 		LoadHistoryEvent(ctx context.Context, token []byte) (*historypb.HistoryEvent, error)
@@ -1985,15 +2004,69 @@ func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
 		}
 	}
 
+	if !n.speculativeTransitionPending {
+		if autoPersist, ok := n.autoPersistOptions(); ok {
+			n.autoPersistDeadline = n.backend.Now().Add(autoPersist.MaxUnpersistedDuration)
+		}
+	}
 	n.speculativeTransitionPending = true
 	n.speculativeTransitionFailoverVersion = n.backend.GetCurrentVersion()
-	return nil
+	if n.autoPersistDue(n.backend.Now()) {
+		return nil
+	}
+	return n.ScheduleMemoryWakeup()
+}
+
+// autoPersistOptions returns the [SpeculativeOptions.AutoPersist] of the execution's archetype for its
+// namespace. The bool is false when auto persist is off.
+func (n *Node) autoPersistOptions() (AutoPersistOptions, bool) {
+	archetypeID := n.ArchetypeID()
+	if archetypeID == UnspecifiedArchetypeID {
+		return AutoPersistOptions{}, false
+	}
+	rc, ok := n.registry.ComponentByID(archetypeID)
+	if !ok {
+		return AutoPersistOptions{}, false
+	}
+	autoPersist := rc.SpeculativeOptions(n.backend.GetNamespaceEntry()).AutoPersist
+	return autoPersist, autoPersist.MaxUnpersistedDuration > 0
+}
+
+// autoPersistDue reports whether the pending speculative transition has reached its auto persist
+// deadline.
+func (n *Node) autoPersistDue(now time.Time) bool {
+	deadline := n.autoPersistDeadline
+	return n.speculativeTransitionPending && !deadline.IsZero() && !deadline.After(now)
 }
 
 // SpeculativeTransitionFailoverVersion returns the namespace failover version of the pending speculative
 // transition. The bool is false when none is pending.
 func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
+}
+
+// ScheduleMemoryWakeup asks the backend for an in-memory timer at the execution's next in-memory work.
+func (n *Node) ScheduleMemoryWakeup() error {
+	fireTime, ok := n.nextMemoryWakeupTime()
+	if !ok {
+		return nil
+	}
+	return n.backend.ScheduleChasmMemoryTimer(fireTime)
+}
+
+// RunMemoryWakeup runs the in-memory work due by now. The caller does what the result asks. When it
+// doesn't persist, the caller then calls [Node.ScheduleMemoryWakeup].
+func (n *Node) RunMemoryWakeup(_ context.Context, now time.Time) (MemoryWakeupResult, error) {
+	return MemoryWakeupResult{PersistNow: n.autoPersistDue(now)}, nil
+}
+
+// nextMemoryWakeupTime returns when the execution next has in-memory work. The bool is false when
+// it has none.
+func (n *Node) nextMemoryWakeupTime() (time.Time, bool) {
+	if !n.speculativeTransitionPending || n.autoPersistDeadline.IsZero() {
+		return time.Time{}, false
+	}
+	return n.autoPersistDeadline.Add(autoPersistWakeupBuffer), true
 }
 
 // TransitionDecision describes the engine's actions for a transition.
@@ -2011,7 +2084,10 @@ func (n *Node) SpeculativeTransitionDecision(ctx context.Context) (TransitionDec
 	if err != nil {
 		return TransitionDecision{}, err
 	}
-	return TransitionDecision{PersistNow: closes, NotifyPollers: true}, nil
+	return TransitionDecision{
+		PersistNow:    closes || n.autoPersistDue(n.backend.Now()),
+		NotifyPollers: true,
+	}, nil
 }
 
 // speculativeTransitionClosesExecution reports whether the root is closed in memory while the
@@ -2995,6 +3071,9 @@ func (n *Node) andAllChildren() iter.Seq2[[]string, *Node] {
 
 func (n *Node) cleanupTransaction() {
 	n.clearTransactionState()
+	// A persisted transaction leaves no in-memory work, and scheduled fire times may use an old
+	// time-skipping offset.
+	n.backend.CancelChasmMemoryTimers()
 
 	// Reset per-node transaction state on all nodes in the tree.
 	for _, node := range n.andAllChildren() {
@@ -3050,6 +3129,7 @@ func (s *transactionState) clearTransactionState() {
 	s.totalTimeSkippedUpdatedInPassive = false
 	s.speculativeTransitionPending = false
 	s.speculativeTransitionFailoverVersion = 0
+	s.autoPersistDeadline = time.Time{}
 }
 
 // hasPendingWrites reports whether the transaction has anything to persist other than changed node values.

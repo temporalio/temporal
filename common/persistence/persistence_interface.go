@@ -290,6 +290,7 @@ type (
 		BuildIdsRemoved []string `json:",omitempty"`
 		Applied         *bool
 		Conflicting     *bool
+		ConflictVersion *int64
 	}
 
 	InternalTaskQueueUserDataEntry struct {
