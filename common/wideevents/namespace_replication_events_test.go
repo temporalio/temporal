@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
@@ -320,12 +321,12 @@ func namespaceReplicationTaskForTest() *replicationspb.NamespaceTaskAttributes {
 
 func namespaceReplicationRecordValues(record log.Record) map[string]any {
 	values := make(map[string]any)
-	record.WalkAttributes(func(kv log.KeyValue) bool {
-		switch kv.Value.Kind() {
-		case log.KindString:
-			values[kv.Key] = kv.Value.AsString()
-		case log.KindInt64:
-			values[kv.Key] = kv.Value.AsInt64()
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		switch kv.Value.Type() {
+		case attribute.STRING:
+			values[string(kv.Key)] = kv.Value.AsString()
+		case attribute.INT64:
+			values[string(kv.Key)] = kv.Value.AsInt64()
 		default:
 		}
 		return true

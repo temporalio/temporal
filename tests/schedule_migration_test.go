@@ -952,33 +952,19 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV1ToV2ToV1RoundTrip() 
 	s.Equal(beforeToken, v2Token)
 	s.Equal(beforeToken, afterToken)
 
-	// TODO: This is likely a migration bug. Preserve a running action's original
-	// timestamps by joining V1 RunningWorkflows with its matching RecentActions
-	// entry. Today that entry is deduplicated and the timestamps are replaced with
-	// migration time. Characterize that known loss until it is fixed.
+	// Migration preserves a running action's original timestamps by joining V1
+	// RunningWorkflows with its matching RecentActions entry.
 	s.Len(before.GetInfo().GetRecentActions(), 1)
 	s.Len(after.GetInfo().GetRecentActions(), 1)
-	s.NotEqual(
-		before.GetInfo().GetRecentActions()[0].GetScheduleTime().AsTime(),
-		after.GetInfo().GetRecentActions()[0].GetScheduleTime().AsTime(),
-	)
-	s.NotEqual(
-		before.GetInfo().GetRecentActions()[0].GetActualTime().AsTime(),
-		after.GetInfo().GetRecentActions()[0].GetActualTime().AsTime(),
-	)
 
-	// FutureActionTimes is regenerated. Exclude it and the known timestamp loss
-	// above from the otherwise complete state comparison.
+	// FutureActionTimes is regenerated. Exclude it from the otherwise complete
+	// state comparison.
 	want := common.CloneProto(before)
 	got := common.CloneProto(after)
 	want.ConflictToken = nil
 	got.ConflictToken = nil
 	want.Info.FutureActionTimes = nil
 	got.Info.FutureActionTimes = nil
-	want.Info.RecentActions[0].ScheduleTime = nil
-	got.Info.RecentActions[0].ScheduleTime = nil
-	want.Info.RecentActions[0].ActualTime = nil
-	got.Info.RecentActions[0].ActualTime = nil
 	s.ProtoEqual(want, got)
 }
 

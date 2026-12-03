@@ -4176,16 +4176,8 @@ func (s *nodeSuite) nodeBase() *nodeBase {
 		backend:     s.nodeBackend,
 		pathEncoder: s.nodePathEncoder,
 
-		mutation: NodesMutation{
-			UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
-			DeletedNodes: make(map[string]struct{}),
-		},
-		systemMutation: NodesMutation{
-			UpdatedNodes: make(map[string]*persistencespb.ChasmNode),
-			DeletedNodes: make(map[string]struct{}),
-		},
-		newTasks:       make(map[any][]taskWithAttributes),
-		taskValueCache: make(map[*commonpb.DataBlob]reflect.Value),
+		taskValueCache:   make(map[*commonpb.DataBlob]reflect.Value),
+		transactionState: newTransactionState(),
 	}
 }
 
@@ -4498,6 +4490,186 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 	_, err = root.CloseTransaction(context.Background(), true)
 	s.NoError(err)
 	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
+}
+
+func (s *nodeSuite) TestScheduleMemoryWakeup_NothingToRun() {
+	root, _ := s.cleanTestComponentTree()
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	s.NoError(root.ScheduleMemoryWakeup())
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+func (s *nodeSuite) TestCloseTransaction_CancelsMemoryTimers() {
+	root, _ := s.cleanTestComponentTree()
+	cancelled := 0
+	s.nodeBackend.HandleCancelChasmMemoryTimers = func() { cancelled++ }
+
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Equal(1, cancelled)
+}
+
+func (s *nodeSuite) TestAutoPersist_Disabled() {
+	root, _ := s.cleanTestComponentTree()
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(time.Hour))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_OffForNamespace() {
+	root, _ := s.cleanTestComponentTree()
+	var namespaces []string
+	s.setSpeculativeOptions(func(ns *namespace.Namespace) SpeculativeOptions {
+		namespaces = append(namespaces, ns.Name().String())
+		return SpeculativeOptions{}
+	})
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(time.Hour))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+	// The first speculative transition reads the options; the change stays pending after it.
+	s.Equal([]string{"test-namespace"}, namespaces)
+}
+
+func (s *nodeSuite) TestAutoPersist_FirstTransitionSetsDeadline() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	scheduled := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+
+	// A later transition before the deadline keeps the deadline.
+	s.timeSource.Update(start.Add(2 * time.Second))
+	s.applySpeculativeChange(root, "b")
+	decision, err = root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+
+	fireTime := start.Add(5*time.Second + autoPersistWakeupBuffer)
+	s.Equal([]time.Time{fireTime, fireTime}, *scheduled)
+}
+
+func (s *nodeSuite) TestAutoPersist_TransitionAfterDeadlinePersists() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	armed := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(5 * time.Second))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.True(decision.PersistNow)
+	// The due transition persists now, so only the first transition arms a timer.
+	s.Len(*armed, 1)
+}
+
+func (s *nodeSuite) TestAutoPersist_WakeupPersistsWhenDue() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Second))
+	s.NoError(err)
+	s.False(result.PersistNow)
+
+	result, err = root.RunMemoryWakeup(context.Background(), start.Add(5*time.Second))
+	s.NoError(err)
+	s.True(result.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_CloseStartsNewWindow() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	scheduled := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	_, ok := root.nextMemoryWakeupTime()
+	s.False(ok)
+
+	// A stale timer finds nothing to persist.
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour))
+	s.NoError(err)
+	s.False(result.PersistNow)
+
+	next := start.Add(3 * time.Second)
+	s.timeSource.Update(next)
+	s.applySpeculativeChange(root, "b")
+	s.Equal([]time.Time{
+		start.Add(5*time.Second + autoPersistWakeupBuffer),
+		next.Add(5*time.Second + autoPersistWakeupBuffer),
+	}, *scheduled)
+}
+
+// enableAutoPersist sets AutoPersist on the test library's root component for this test's registry.
+func (s *nodeSuite) enableAutoPersist(maxUnpersistedDuration time.Duration) {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{AutoPersist: AutoPersistOptions{MaxUnpersistedDuration: maxUnpersistedDuration}}
+	})
+}
+
+func (s *nodeSuite) setSpeculativeOptions(speculativeOptions func(*namespace.Namespace) SpeculativeOptions) {
+	rc, ok := s.registry.ComponentFor(&TestComponent{})
+	s.Require().True(ok)
+	rc.speculativeOptions = speculativeOptions
+	s.nodeBackend.HandleGetNamespaceEntry = func() *namespace.Namespace {
+		return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, false, nil, 0)
+	}
+}
+
+func (s *nodeSuite) applySpeculativeChange(root *Node, requestID string) {
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	component.(*TestComponent).ComponentData = &protoMessageType{CreateRequestId: requestID}
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+// recordMemoryTimers records the fire times the tree asks the backend to arm.
+func (s *nodeSuite) recordMemoryTimers() *[]time.Time {
+	var scheduled []time.Time
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(fireTime time.Time) error {
+		scheduled = append(scheduled, fireTime)
+		return nil
+	}
+	return &scheduled
 }
 
 func (s *nodeSuite) TestImmediatePureTaskNowStableWithinTaskOnly() {
@@ -6280,6 +6452,229 @@ func (s *nodeSuite) TestApplyMutation_ReplacesEphemeralNode() {
 	s.Equal("ephemeral-other", subComponents["other"].Get(readCtx).SubComponent1Data.GetRunId())
 }
 
+func (s *nodeSuite) TestCloseTransactionIfClean() {
+	root := s.testComponentTree()
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
+
+	update := func(fn func(MutableContext, *TestComponent)) (bool, error) {
+		ctx := NewMutableContext(context.Background(), root)
+		c, err := root.Component(ctx, ComponentRef{})
+		s.NoError(err)
+		fn(ctx, c.(*TestComponent))
+		s.True(root.IsDirty())
+		return root.CloseTransactionIfClean(false)
+	}
+
+	// Loading a component for update without changing it.
+	clean, err := update(func(MutableContext, *TestComponent) {})
+	s.NoError(err)
+	s.True(clean)
+	s.False(root.IsDirty())
+
+	// Adding and updating an ephemeral component.
+	clean, err = update(func(ctx MutableContext, tc *TestComponent) {
+		tc.SubComponents = Map[string, *TestSubComponent1]{
+			"ephemeral": NewComponentField(ctx, &TestSubComponent1{
+				SubComponent1Data: &protoMessageType{RunId: "ephemeral"},
+			}, ComponentFieldEphemeral()),
+		}
+	})
+	s.NoError(err)
+	s.True(clean)
+	s.False(root.IsDirty())
+	clean, err = update(func(ctx MutableContext, tc *TestComponent) {
+		tc.SubComponents["ephemeral"].Get(ctx).SubComponent1Data.RunId = "ephemeral-updated"
+	})
+	s.NoError(err)
+	s.True(clean)
+	readCtx := NewContext(context.Background(), root)
+	c, err := root.Component(readCtx, ComponentRef{})
+	s.NoError(err)
+	s.Equal("ephemeral-updated", c.(*TestComponent).SubComponents["ephemeral"].Get(readCtx).SubComponent1Data.GetRunId())
+
+	// Durable changes and tasks leave the transaction open for CloseTransaction.
+	clean, err = update(func(_ MutableContext, tc *TestComponent) {
+		tc.ComponentData.RunId = "durable-change"
+	})
+	s.NoError(err)
+	s.False(clean)
+	s.True(root.IsDirty())
+	mutation, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Equal([]string{""}, slices.Collect(maps.Keys(mutation.UpdatedNodes)))
+
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 3 }
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().Validate(
+		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+	).Return(true, nil).AnyTimes()
+	clean, err = update(func(ctx MutableContext, tc *TestComponent) {
+		ctx.AddTask(tc, TaskAttributes{}, &TestSideEffectTask{Data: []byte("task")})
+	})
+	s.NoError(err)
+	s.False(clean)
+	_, err = root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+
+	// Removing the ephemeral component.
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 4 }
+	clean, err = update(func(_ MutableContext, tc *TestComponent) {
+		tc.SubComponents = nil
+	})
+	s.NoError(err)
+	s.True(clean)
+	_, ok := root.findNode([]string{"SubComponents"})
+	s.False(ok)
+}
+
+func (s *nodeSuite) TestCloseTransactionIfClean_NotClean() {
+	testCases := []struct {
+		name   string
+		update func(MutableContext, *TestComponent)
+		verify func(root *Node, encodedRoot *commonpb.DataBlob, mutation NodesMutation)
+	}{
+		{
+			name: "durable change",
+			update: func(_ MutableContext, tc *TestComponent) {
+				tc.ComponentData.RunId = "durable-change"
+			},
+			verify: func(_ *Node, encodedRoot *commonpb.DataBlob, mutation NodesMutation) {
+				// CloseTransaction persists the value encoded by CloseTransactionIfClean.
+				s.NotNil(encodedRoot)
+				s.Same(encodedRoot, mutation.UpdatedNodes[""].GetData())
+			},
+		},
+		{
+			name: "durable component added",
+			update: func(ctx MutableContext, tc *TestComponent) {
+				tc.SubComponents = Map[string, *TestSubComponent1]{
+					"durable": NewComponentField(ctx, &TestSubComponent1{
+						SubComponent1Data: &protoMessageType{RunId: "durable"},
+					}),
+				}
+			},
+			verify: func(root *Node, _ *commonpb.DataBlob, mutation NodesMutation) {
+				node, ok := root.findNode([]string{"SubComponents", "durable"})
+				s.True(ok)
+				encodedPath, err := node.getEncodedPath()
+				s.NoError(err)
+				s.Contains(mutation.UpdatedNodes, encodedPath)
+			},
+		},
+		{
+			name: "durable component removed",
+			update: func(_ MutableContext, tc *TestComponent) {
+				tc.SubComponent1 = NewEmptyField[*TestSubComponent1]()
+			},
+			verify: func(_ *Node, _ *commonpb.DataBlob, mutation NodesMutation) {
+				s.NotEmpty(mutation.DeletedNodes)
+			},
+		},
+		{
+			// CloseTransaction runs the task after the update, so it must persist the task's change rather than any
+			// value encoded before it.
+			name: "immediate pure task changes the component",
+			update: func(ctx MutableContext, tc *TestComponent) {
+				tc.ComponentData.RunId = "update"
+				ctx.AddTask(tc, TaskAttributes{ScheduledTime: TaskScheduledTimeImmediate}, &TestPureTask{})
+				s.testLibrary.mockPureTaskHandler.EXPECT().
+					Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+					Return(true, nil).AnyTimes()
+				s.testLibrary.mockPureTaskHandler.EXPECT().
+					Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+					DoAndReturn(func(_ MutableContext, component any, _ TaskAttributes, _ *TestPureTask) error {
+						component.(*TestComponent).ComponentData.RunId = "task"
+						return nil
+					}).Times(1)
+			},
+			verify: func(_ *Node, _ *commonpb.DataBlob, mutation NodesMutation) {
+				s.Contains(mutation.UpdatedNodes, "")
+				var persisted protoMessageType
+				s.NoError(proto.Unmarshal(mutation.UpdatedNodes[""].GetData().GetData(), &persisted))
+				s.Equal("task", persisted.GetRunId())
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			root := s.testComponentTree()
+			_, err := root.CloseTransaction(context.Background(), true)
+			s.NoError(err)
+			s.nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
+
+			ctx := NewMutableContext(context.Background(), root)
+			c, err := root.Component(ctx, ComponentRef{})
+			s.NoError(err)
+			tc.update(ctx, c.(*TestComponent))
+
+			clean, err := root.CloseTransactionIfClean(false)
+			s.NoError(err)
+			s.False(clean)
+			s.True(root.IsDirty())
+
+			encodedRoot := root.encodedNodeValue
+			mutation, err := root.CloseTransaction(context.Background(), true)
+			s.NoError(err)
+			if tc.verify != nil {
+				tc.verify(root, encodedRoot, mutation)
+			}
+			s.False(root.IsDirty())
+		})
+	}
+}
+
+func (s *nodeSuite) TestCloseTransactionIfClean_VerifyOnly() {
+	update := func(root *Node) {
+		ctx := NewMutableContext(context.Background(), root)
+		_, err := root.Component(ctx, ComponentRef{})
+		s.NoError(err)
+	}
+
+	s.Run("clean transaction writes nothing", func() {
+		root := s.testComponentTree()
+		_, err := root.CloseTransaction(context.Background(), true)
+		s.NoError(err)
+		s.nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
+
+		update(root)
+		clean, err := root.CloseTransactionIfClean(true)
+		s.NoError(err)
+		s.True(clean)
+		s.True(root.IsDirty())
+
+		// Verified nodes aren't written even without skip-persistence, just as skipping the transaction wouldn't.
+		s.nodeBackend.HandleChasmSkipPersistenceEnabled = func() bool { return false }
+		mutation, err := root.CloseTransaction(context.Background(), true)
+		s.NoError(err)
+		s.Empty(mutation.UpdatedNodes)
+		s.Empty(mutation.DeletedNodes)
+		s.False(root.IsDirty())
+	})
+
+	s.Run("change after the check is written", func() {
+		root := s.testComponentTree()
+		_, err := root.CloseTransaction(context.Background(), true)
+		s.NoError(err)
+		s.nodeBackend.HandleNextTransitionCount = func() int64 { return 2 }
+
+		update(root)
+		clean, err := root.CloseTransactionIfClean(true)
+		s.NoError(err)
+		s.True(clean)
+
+		// A change made after the check, e.g. by a step of CloseTransaction, shows up in the mutation.
+		ctx := NewMutableContext(context.Background(), root)
+		c, err := root.Component(ctx, ComponentRef{})
+		s.NoError(err)
+		c.(*TestComponent).ComponentData.RunId = "changed-after-check"
+		mutation, err := root.CloseTransaction(context.Background(), true)
+		s.NoError(err)
+		s.Contains(mutation.UpdatedNodes, "")
+	})
+}
+
 func (s *nodeSuite) assertNoSubComponentsPaths(nodes any) {
 	var paths []string
 	switch nodes := nodes.(type) {
@@ -7419,4 +7814,80 @@ func (s *nodeSuite) TestCloseTransaction_MarkTotalTimeSkippedUpdatedInPassive() 
 		s.False(root.totalTimeSkippedUpdatedInPassive,
 			"the flag is reset after the transaction closes")
 	})
+}
+
+func TestTransactionState_EveryFieldCovered(t *testing.T) {
+	t.Parallel()
+
+	testCases := []struct {
+		name   string
+		field  string
+		change func(*transactionState)
+		// ignored is set for fields that hasPendingWrites intentionally ignores.
+		ignored bool
+	}{
+		{name: "mutation updated", field: "mutation", change: func(s *transactionState) {
+			s.mutation.UpdatedNodes["path"] = &persistencespb.ChasmNode{}
+		}},
+		{name: "mutation deleted", field: "mutation", change: func(s *transactionState) {
+			s.mutation.DeletedNodes["path"] = struct{}{}
+		}},
+		{name: "system mutation updated", field: "systemMutation", change: func(s *transactionState) {
+			s.systemMutation.UpdatedNodes["path"] = &persistencespb.ChasmNode{}
+		}},
+		{name: "system mutation deleted", field: "systemMutation", change: func(s *transactionState) {
+			s.systemMutation.DeletedNodes["path"] = struct{}{}
+		}},
+		{name: "new tasks", field: "newTasks", change: func(s *transactionState) {
+			s.newTasks["component"] = []taskWithAttributes{{}}
+		}},
+		{name: "immediate pure tasks", field: "immediatePureTasks", change: func(s *transactionState) {
+			s.immediatePureTasks["component"] = []taskWithAttributes{{}}
+		}},
+		{name: "pending request links", field: "pendingRequestLinks", change: func(s *transactionState) {
+			s.pendingRequestLinks["component"] = map[string][]*commonpb.Link{"request-id": nil}
+		}},
+		{name: "pending user metadata", field: "pendingUserMetadata", change: func(s *transactionState) {
+			s.pendingUserMetadata["component"] = &sdkpb.UserMetadata{}
+		}},
+		{name: "needs pointer resolution", field: "needsPointerResolution", change: func(s *transactionState) {
+			s.needsPointerResolution = true
+		}},
+		{name: "total time skipped updated in passive", field: "totalTimeSkippedUpdatedInPassive", change: func(s *transactionState) {
+			s.totalTimeSkippedUpdatedInPassive = true
+		}},
+		{name: "speculative transition pending", field: "speculativeTransitionPending", change: func(s *transactionState) {
+			s.speculativeTransitionPending = true
+		}},
+		{name: "speculative transition failover version", field: "speculativeTransitionFailoverVersion", change: func(s *transactionState) {
+			// Only read while speculativeTransitionPending is set, which hasPendingWrites checks.
+			s.speculativeTransitionFailoverVersion = 7
+		}, ignored: true},
+		{name: "auto persist deadline", field: "autoPersistDeadline", change: func(s *transactionState) {
+			// Only read while speculativeTransitionPending is set, which hasPendingWrites checks.
+			s.autoPersistDeadline = time.Unix(1, 0)
+		}, ignored: true},
+	}
+
+	covered := make(map[string]bool)
+	for _, tc := range testCases {
+		covered[tc.field] = true
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := newTransactionState()
+			require.False(t, s.hasPendingWrites())
+
+			tc.change(&s)
+			require.Equal(t, !tc.ignored, s.hasPendingWrites())
+
+			s.clearTransactionState()
+			require.Equal(t, newTransactionState(), s)
+		})
+	}
+
+	stateType := reflect.TypeFor[transactionState]()
+	for field := range stateType.Fields() {
+		name := field.Name
+		require.True(t, covered[name], "transactionState.%s has no test case; handle it in clearTransactionState and hasPendingWrites, then add one", name)
+	}
 }

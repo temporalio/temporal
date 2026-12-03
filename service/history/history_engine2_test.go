@@ -19,6 +19,7 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -84,6 +85,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -586,99 +588,119 @@ func (s *engine2Suite) TestRecordWorkflowTaskStarted_NoMessages() {
 }
 
 func (s *engine2Suite) TestRecordWorkflowTaskStarted_DirtySpeculativeWorkflowTask() {
-	// Verify that RecordWorkflowTaskStarted persists and converts a speculative Workflow Task when
-	// starting it makes mutable state dirty. Here, assigning the initial Build ID creates persistent
-	// visibility work, so History must not return Noop.
-	const (
-		taskQueue = "testTaskQueue"
-		identity  = "testIdentity"
-		updateID  = "update-id"
-		buildID   = "1.0.0"
-	)
-	workflowExecution := &commonpb.WorkflowExecution{
-		WorkflowId: "wId",
-		RunId:      tests.RunID,
-	}
+	for _, tc := range []struct {
+		name          string
+		singleSession bool
+	}{
+		{name: "initial build ID"},
+		{name: "initial session binding", singleSession: true},
+	} {
+		s.Run(tc.name, func() {
+			const (
+				taskQueue = "testTaskQueue"
+				identity  = "testIdentity"
+				updateID  = "update-id"
+				buildID   = "1.0.0"
+			)
+			workflowExecution := &commonpb.WorkflowExecution{
+				WorkflowId: "wId",
+				RunId:      tests.RunID,
+			}
 
-	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(false, tests.Version).
-		Return(cluster.TestCurrentClusterName).AnyTimes()
-	ms := s.createExecutionStartedState(workflowExecution, taskQueue, identity, false, false)
-	// Keep the workflow at the active failover version so failover does not independently convert
-	// the speculative Workflow Task before the Build ID assignment is applied.
-	err := ms.UpdateCurrentVersion(tests.GlobalNamespaceEntry.FailoverVersion(workflowExecution.GetWorkflowId()), true)
-	s.NoError(err)
+			s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(false, tests.Version).
+				Return(cluster.TestCurrentClusterName).AnyTimes()
+			ms := s.createExecutionStartedState(workflowExecution, taskQueue, identity, false, false)
+			// Failover must not independently force persistence of the speculative task.
+			err := ms.UpdateCurrentVersion(tests.GlobalNamespaceEntry.FailoverVersion(workflowExecution.GetWorkflowId()), true)
+			s.NoError(err)
 
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
-		&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(context.Background(), ms)},
-		nil,
-	)
-	// Capture the write made by RecordWorkflowTaskStarted. If the handler incorrectly returns Noop,
-	// this expected persistence call is never made and the test fails.
-	var persistedExecutionInfo *persistencespb.WorkflowExecutionInfo
-	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
-		func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
-			persistedExecutionInfo = request.UpdateWorkflowMutation.ExecutionInfo
-			return tests.UpdateWorkflowExecutionResponse, nil
-		},
-	)
-	s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(
-		&persistence.ReadHistoryBranchResponse{},
-		nil,
-	)
-	s.mockShard.Resource.SearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).
-		Return(searchattribute.TestNameTypeMap(), nil)
-	s.mockShard.Resource.SearchAttributesMapperProvider.EXPECT().GetMapper(tests.Namespace).
-		Return(&searchattribute.TestMapper{Namespace: tests.Namespace.String()}, nil).AnyTimes()
-
-	// Admit an Update and schedule the speculative Workflow Task that will carry it to the worker.
-	wfCtx, release, err := s.workflowCache.GetOrCreateWorkflowExecution(
-		metrics.AddMetricsContext(context.Background()),
-		s.mockShard,
-		tests.NamespaceID,
-		workflowExecution,
-		locks.PriorityHigh,
-	)
-	s.NoError(err)
-	loadedMS, err := wfCtx.LoadMutableState(context.Background(), s.mockShard)
-	s.NoError(err)
-	upd, _, err := wfCtx.UpdateRegistry(context.Background()).FindOrCreate(context.Background(), updateID)
-	s.NoError(err)
-	s.NoError(upd.Admit(
-		&updatepb.Request{
-			Meta:  &updatepb.Meta{UpdateId: updateID},
-			Input: &updatepb.Input{Name: "update"},
-		},
-		workflow.WithEffects(effect.Immediate(context.Background()), loadedMS),
-	))
-	wft, err := loadedMS.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
-	s.NoError(err)
-	release(nil)
-
-	// Matching starts the speculative task with an initial Build ID assignment, which generates a
-	// visibility task and makes mutable state dirty.
-	response, err := s.historyEngine.RecordWorkflowTaskStarted(
-		metrics.AddMetricsContext(context.Background()),
-		&historyservice.RecordWorkflowTaskStartedRequest{
-			NamespaceId:       tests.NamespaceID.String(),
-			WorkflowExecution: workflowExecution,
-			ScheduledEventId:  wft.ScheduledEventID,
-			RequestId:         "request-id",
-			PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
-				TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue},
-				Identity:  identity,
-				WorkerVersionCapabilities: &commonpb.WorkerVersionCapabilities{ //nolint:staticcheck // SA1019: required to exercise old Build ID-based versioning.
-					UseVersioning: true,
-					BuildId:       buildID,
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+				&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(context.Background(), ms)},
+				nil,
+			)
+			// Capture the write made by RecordWorkflowTaskStarted. If the handler incorrectly returns Noop,
+			// this expected persistence call is never made and the test fails.
+			var persistedExecutionInfo *persistencespb.WorkflowExecutionInfo
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					persistedExecutionInfo = request.UpdateWorkflowMutation.ExecutionInfo
+					return tests.UpdateWorkflowExecutionResponse, nil
 				},
-			},
-		},
-	)
-	s.NoError(err)
-	s.NotNil(response)
-	// Transaction close must use the existing conversion path and persist the task as normal.
-	s.Require().NotNil(persistedExecutionInfo)
-	s.Equal(enumsspb.WORKFLOW_TASK_TYPE_NORMAL, persistedExecutionInfo.GetWorkflowTaskType())
-	s.Equal(buildID, persistedExecutionInfo.GetAssignedBuildId())
+			)
+			s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(
+				&persistence.ReadHistoryBranchResponse{},
+				nil,
+			)
+			s.mockShard.Resource.SearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).
+				Return(searchattribute.TestNameTypeMap(), nil)
+			s.mockShard.Resource.SearchAttributesMapperProvider.EXPECT().GetMapper(tests.Namespace).
+				Return(&searchattribute.TestMapper{Namespace: tests.Namespace.String()}, nil).AnyTimes()
+
+			// Admit an Update and schedule the speculative Workflow Task that will carry it to the worker.
+			wfCtx, release, err := s.workflowCache.GetOrCreateWorkflowExecution(
+				metrics.AddMetricsContext(context.Background()),
+				s.mockShard,
+				tests.NamespaceID,
+				workflowExecution,
+				locks.PriorityHigh,
+			)
+			s.NoError(err)
+			loadedMS, err := wfCtx.LoadMutableState(context.Background(), s.mockShard)
+			s.NoError(err)
+			upd, _, err := wfCtx.UpdateRegistry(context.Background()).FindOrCreate(context.Background(), updateID)
+			s.NoError(err)
+			s.NoError(upd.Admit(
+				&updatepb.Request{
+					Meta:  &updatepb.Meta{UpdateId: updateID},
+					Input: &updatepb.Input{Name: "update"},
+				},
+				workflow.WithEffects(effect.Immediate(context.Background()), loadedMS),
+			))
+			wft, err := loadedMS.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+			s.NoError(err)
+			s.False(loadedMS.IsDirty())
+			release(nil)
+
+			pollRequest := &workflowservice.PollWorkflowTaskQueueRequest{
+				TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue}, Identity: identity,
+			}
+			if tc.singleSession {
+				pollRequest.SessionOptions = &sessionpb.WorkerSessionOptions{
+					Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+						SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
+					},
+				}
+				pollRequest.WorkerInstanceKey = "worker-s-instance"
+			} else {
+				//nolint:staticcheck // SA1019: required to exercise old Build ID-based versioning.
+				pollRequest.WorkerVersionCapabilities = &commonpb.WorkerVersionCapabilities{UseVersioning: true, BuildId: buildID}
+			}
+			response, err := s.historyEngine.RecordWorkflowTaskStarted(
+				metrics.AddMetricsContext(context.Background()),
+				&historyservice.RecordWorkflowTaskStartedRequest{
+					NamespaceId:       tests.NamespaceID.String(),
+					WorkflowExecution: workflowExecution,
+					ScheduledEventId:  wft.ScheduledEventID,
+					RequestId:         "request-id",
+					PollRequest:       pollRequest,
+				},
+			)
+			s.NoError(err)
+			s.NotNil(response)
+			// Transaction close must use the existing conversion path and persist the task as normal.
+			s.Require().NotNil(persistedExecutionInfo)
+			s.Equal(enumsspb.WORKFLOW_TASK_TYPE_NORMAL, persistedExecutionInfo.GetWorkflowTaskType())
+			s.Equal(taskQueue, persistedExecutionInfo.GetTaskQueue())
+			s.Equal(response.GetStartedEventId(), persistedExecutionInfo.GetWorkflowTaskStartedEventId())
+			if tc.singleSession {
+				s.True(persistedExecutionInfo.GetSessionState().GetExclusiveWorker())
+				s.Equal("S", persistedExecutionInfo.GetStickyTaskQueue())
+				s.Empty(persistedExecutionInfo.GetAssignedBuildId())
+			} else {
+				s.Equal(buildID, persistedExecutionInfo.GetAssignedBuildId())
+			}
+		})
+	}
 }
 
 func (s *engine2Suite) TestRecordWorkflowTaskStartedIfGetExecutionFailed() {
@@ -815,98 +837,140 @@ func (s *engine2Suite) TestRecordWorkflowTaskStartedConflictOnUpdate() {
 }
 
 func (s *engine2Suite) TestRecordWorkflowTaskStartedSuccess() {
-	fakeHistory := []*historypb.HistoryEvent{
-		{
-			EventId:   int64(1),
-			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
-		},
-		{
-			EventId:   int64(2),
-			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-			Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
-				WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
-					SearchAttributes: &commonpb.SearchAttributes{
-						IndexedFields: map[string]*commonpb.Payload{
-							"Keyword01":             sadefs.MustEncodeValue("random-keyword", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
-							"TemporalChangeVersion": sadefs.MustEncodeValue("random-data", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+	for _, name := range []string{"ordinary", "acquire", "replacement"} {
+		exclusiveWorker := name != "ordinary"
+		s.Run(name, func() {
+			fakeHistory := []*historypb.HistoryEvent{
+				{
+					EventId:   int64(1),
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED,
+				},
+				{
+					EventId:   int64(2),
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+					Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+						WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+							SearchAttributes: &commonpb.SearchAttributes{
+								IndexedFields: map[string]*commonpb.Payload{
+									"Keyword01":             sadefs.MustEncodeValue("random-keyword", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+									"TemporalChangeVersion": sadefs.MustEncodeValue("random-data", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+								},
+							},
 						},
 					},
 				},
-			},
-		},
-		{
-			EventId:   int64(3),
-			EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
-		},
+				{
+					EventId:   int64(3),
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED,
+				},
+			}
+
+			historyReads := 1
+			if exclusiveWorker {
+				historyReads++
+			}
+			s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(&persistence.ReadHistoryBranchResponse{
+				HistoryEvents: fakeHistory,
+				NextPageToken: []byte{},
+				Size:          1,
+			}, nil).Times(historyReads)
+			s.mockShard.Resource.SearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).Return(searchattribute.TestNameTypeMap(), nil).Times(historyReads)
+			s.mockShard.Resource.SearchAttributesMapperProvider.EXPECT().GetMapper(tests.Namespace).
+				Return(&searchattribute.TestMapper{Namespace: tests.Namespace.String()}, nil).AnyTimes()
+
+			namespaceID := tests.NamespaceID
+			workflowExecution := &commonpb.WorkflowExecution{
+				WorkflowId: "wId",
+				RunId:      tests.RunID,
+			}
+
+			tl := "testTaskQueue"
+			identity := "testIdentity"
+
+			ms := s.createExecutionStartedState(workflowExecution, tl, identity, true, false)
+			if name == "replacement" {
+				s.Require().NoError(ms.BindExclusiveWorker("S"))
+			}
+			wfMs := workflow.TestCloneToProto(context.Background(), ms)
+			gwmsResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse, nil)
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+				info := request.UpdateWorkflowMutation.ExecutionInfo
+				s.Equal(exclusiveWorker, info.GetSessionState().GetExclusiveWorker())
+				s.Equal(tl, info.GetTaskQueue())
+				s.Equal(int64(3), info.GetWorkflowTaskStartedEventId())
+				if exclusiveWorker {
+					s.Equal("S", info.GetStickyTaskQueue())
+				}
+				return tests.UpdateWorkflowExecutionResponse, nil
+			})
+
+			// load mutable state such that it already exists in memory when respond workflow task is called
+			// this enables us to set query registry on it
+			ctx, release, err := s.workflowCache.GetOrCreateWorkflowExecution(
+				metrics.AddMetricsContext(context.Background()),
+				s.mockShard,
+				tests.NamespaceID,
+				workflowExecution,
+				locks.PriorityHigh,
+			)
+			s.NoError(err)
+			loadedMS, err := ctx.LoadMutableState(context.Background(), s.mockShard)
+			s.NoError(err)
+			qr := workflow.NewQueryRegistry()
+			id1, _ := qr.BufferQuery(&querypb.WorkflowQuery{})
+			id2, _ := qr.BufferQuery(&querypb.WorkflowQuery{})
+			id3, _ := qr.BufferQuery(&querypb.WorkflowQuery{})
+			loadedMS.(*workflow.MutableStateImpl).QueryRegistry = qr
+			release(nil)
+
+			var sessionOptions *sessionpb.WorkerSessionOptions
+			if exclusiveWorker {
+				sessionOptions = &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"}}}
+			}
+			request := &historyservice.RecordWorkflowTaskStartedRequest{
+				NamespaceId:       namespaceID.String(),
+				WorkflowExecution: workflowExecution,
+				ScheduledEventId:  2,
+				RequestId:         "reqId",
+				PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
+					TaskQueue: &taskqueuepb.TaskQueue{
+						Name: tl,
+					},
+					Identity:       identity,
+					SessionOptions: sessionOptions,
+				},
+			}
+			if name == "replacement" {
+				request.PollRequest.TaskQueue = &taskqueuepb.TaskQueue{Name: "S", Kind: enumspb.TASK_QUEUE_KIND_STICKY}
+				request.PollRequest.Identity = "replacement-process"
+			}
+			response, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), request)
+
+			s.NoError(err)
+			s.NotNil(response)
+			s.Equal("wType", response.GetWorkflowType().GetName())
+			s.Zero(response.GetPreviousStartedEventId())
+			s.Equal(int64(3), response.GetStartedEventId())
+			expectedQueryMap := map[string]*querypb.WorkflowQuery{
+				id1: {},
+				id2: {},
+				id3: {},
+			}
+			s.Equal(expectedQueryMap, response.GetQueries())
+			if exclusiveWorker {
+				s.True(response.GetStickyExecutionEnabled())
+				s.True(loadedMS.GetExecutionInfo().GetSessionState().GetExclusiveWorker())
+				s.Equal("S", loadedMS.CurrentTaskQueue().GetName())
+				retry := common.CloneProto(request)
+				retry.PollRequest.Identity = "retry-process"
+				retryResponse, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), retry)
+				s.Require().NoError(err)
+				s.Equal(response.GetStartedEventId(), retryResponse.GetStartedEventId())
+				s.True(retryResponse.GetStickyExecutionEnabled())
+			}
+		})
 	}
-
-	s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(&persistence.ReadHistoryBranchResponse{
-		HistoryEvents: fakeHistory,
-		NextPageToken: []byte{},
-		Size:          1,
-	}, nil)
-	s.mockShard.Resource.SearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).Return(searchattribute.TestNameTypeMap(), nil)
-	s.mockShard.Resource.SearchAttributesMapperProvider.EXPECT().GetMapper(tests.Namespace).
-		Return(&searchattribute.TestMapper{Namespace: tests.Namespace.String()}, nil).AnyTimes()
-
-	namespaceID := tests.NamespaceID
-	workflowExecution := &commonpb.WorkflowExecution{
-		WorkflowId: "wId",
-		RunId:      tests.RunID,
-	}
-
-	tl := "testTaskQueue"
-	identity := "testIdentity"
-
-	ms := s.createExecutionStartedState(workflowExecution, tl, identity, true, false)
-	wfMs := workflow.TestCloneToProto(context.Background(), ms)
-	gwmsResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse, nil)
-	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(tests.UpdateWorkflowExecutionResponse, nil)
-
-	// load mutable state such that it already exists in memory when respond workflow task is called
-	// this enables us to set query registry on it
-	ctx, release, err := s.workflowCache.GetOrCreateWorkflowExecution(
-		metrics.AddMetricsContext(context.Background()),
-		s.mockShard,
-		tests.NamespaceID,
-		workflowExecution,
-		locks.PriorityHigh,
-	)
-	s.NoError(err)
-	loadedMS, err := ctx.LoadMutableState(context.Background(), s.mockShard)
-	s.NoError(err)
-	qr := workflow.NewQueryRegistry()
-	id1, _ := qr.BufferQuery(&querypb.WorkflowQuery{})
-	id2, _ := qr.BufferQuery(&querypb.WorkflowQuery{})
-	id3, _ := qr.BufferQuery(&querypb.WorkflowQuery{})
-	loadedMS.(*workflow.MutableStateImpl).QueryRegistry = qr
-	release(nil)
-
-	response, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), &historyservice.RecordWorkflowTaskStartedRequest{
-		NamespaceId:       namespaceID.String(),
-		WorkflowExecution: workflowExecution,
-		ScheduledEventId:  2,
-		RequestId:         "reqId",
-		PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
-			TaskQueue: &taskqueuepb.TaskQueue{
-				Name: tl,
-			},
-			Identity: identity,
-		},
-	})
-
-	s.Nil(err)
-	s.NotNil(response)
-	s.Equal("wType", response.WorkflowType.Name)
-	s.True(response.PreviousStartedEventId == 0)
-	s.Equal(int64(3), response.StartedEventId)
-	expectedQueryMap := map[string]*querypb.WorkflowQuery{
-		id1: {},
-		id2: {},
-		id3: {},
-	}
-	s.Equal(expectedQueryMap, response.Queries)
 }
 
 func (s *engine2Suite) TestRecordWorkflowTaskStartedSuccessWithInternalRawHistory() {
@@ -1109,6 +1173,92 @@ func (s *engine2Suite) TestRecordActivityTaskStartedSuccess() {
 	s.Equal(scheduledEvent, response.ScheduledEvent)
 	s.NotNil(response.Clock, "Clock must be set for shard staleness check")
 	s.ProtoElementsMatch(limiters, updatedWorkflowMutation.UpsertActivityInfos[scheduledEvent.GetEventId()].Limiters)
+}
+
+/*
+TestRecordActivityTaskStartedKeepsSessionBinding tests that an activity start never changes a workflow's binding:
+ 1. The workflow is bound to worker X and has a pending workflow task and a second pending session activity.
+ 2. A worker starts the first activity from some queue.
+ 3. A session activity starts only from X's sticky queue; started anywhere else it is rejected as obsolete, so
+    Matching drops that copy. Either way the binding stays on X and nothing is rescheduled.
+*/
+func (s *engine2Suite) TestRecordActivityTaskStartedKeepsSessionBinding() {
+	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
+		MultiSession: &sessionpb.MultiSessionOptions{},
+	}}
+	for _, tc := range []struct {
+		name            string
+		sessionActivity bool
+		pollQueue       string
+		options         *sessionpb.WorkerSessionOptions
+		instanceKey     string
+		wantRejected    bool
+	}{
+		{name: "bound worker starts it from its sticky queue", sessionActivity: true, pollQueue: "worker-x-sticky",
+			options: multiSession, instanceKey: "worker-x-sticky"},
+		// Backstop: only an older server version puts a session activity on the normal queue.
+		{name: "copy on the normal queue is rejected for a multi-session worker", sessionActivity: true, pollQueue: "testTaskQueue",
+			options: multiSession, instanceKey: "worker-y-sticky", wantRejected: true},
+		{name: "copy on the normal queue is rejected for a worker without session options", sessionActivity: true, pollQueue: "testTaskQueue",
+			wantRejected: true},
+		{name: "non-session activity starts anywhere", pollQueue: "testTaskQueue", options: multiSession,
+			instanceKey: "worker-y-sticky"},
+	} {
+		s.Run(tc.name, func() {
+			we := &commonpb.WorkflowExecution{WorkflowId: "wId-" + tc.name, RunId: tests.RunID}
+			tl := "testTaskQueue"
+			ms := s.createExecutionStartedState(we, tl, "identity", true, true)
+			completedEvent := addWorkflowTaskCompletedEvent(&s.Suite, ms, int64(2), int64(3), "identity")
+			scheduledEvent, started := addActivityTaskScheduledEvent(ms, completedEvent.EventId, "started-activity", "activity_type", tl, payloads.EncodeString("input"), 100*time.Second, 10*time.Second, 1*time.Second, 5*time.Second)
+			_, pending := addActivityTaskScheduledEvent(ms, completedEvent.EventId, "pending-activity", "activity_type", tl, payloads.EncodeString("input"), 100*time.Second, 10*time.Second, 1*time.Second, 5*time.Second)
+			inSession := &persistencespb.ActivitySessionState{Placement: &persistencespb.ActivitySessionState_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
+			if tc.sessionActivity {
+				started.SessionState = inSession
+			}
+			pending.SessionState = inSession
+			ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
+			ms.GetExecutionInfo().StickyTaskQueue = "worker-x-sticky"
+			addWorkflowTaskScheduledEvent(ms)
+
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+				&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(context.Background(), ms)}, nil)
+			s.mockEventsCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(scheduledEvent, nil).AnyTimes()
+			var mutation *persistence.WorkflowMutation
+			if !tc.wantRejected {
+				s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+						mutation = &request.UpdateWorkflowMutation
+						return tests.UpdateWorkflowExecutionResponse, nil
+					})
+			}
+
+			_, err := s.historyEngine.RecordActivityTaskStarted(metrics.AddMetricsContext(context.Background()), &historyservice.RecordActivityTaskStartedRequest{
+				NamespaceId:       tests.NamespaceID.String(),
+				WorkflowExecution: we,
+				ScheduledEventId:  scheduledEvent.GetEventId(),
+				RequestId:         "reqId",
+				PollRequest: &workflowservice.PollActivityTaskQueueRequest{
+					TaskQueue: &taskqueuepb.TaskQueue{Name: tc.pollQueue}, Identity: "worker", SessionOptions: tc.options, WorkerInstanceKey: tc.instanceKey,
+				},
+			})
+
+			if tc.wantRejected {
+				s.Require().ErrorAs(err, new(*serviceerrors.ObsoleteMatchingTask))
+				return
+			}
+			s.Require().NoError(err)
+			s.Require().NotNil(mutation)
+			s.Equal("worker-x-sticky", mutation.ExecutionInfo.GetStickyTaskQueue())
+			s.NotNil(mutation.ExecutionInfo.GetSessionState())
+			for _, task := range mutation.Tasks[tasks.CategoryTransfer] {
+				switch task.(type) {
+				case *tasks.WorkflowTask, *tasks.ActivityTask:
+					s.Failf("unexpected reschedule", "%T", task)
+				default:
+				}
+			}
+		})
+	}
 }
 
 func (s *engine2Suite) TestRecordActivityTaskStartedDuplicateRequest() {
@@ -2104,6 +2254,42 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup_Running_SameAttachedRequ
 	s.NoError(err)
 	s.False(resp.Started)
 	s.Equal(s.tv.RunID(), resp.GetRunId())
+}
+
+// startWithNewerExistingVersion starts a workflow that conflicts with a run written at a version
+// newer than this host's namespace cache. owner is the cluster that version belongs to.
+func (s *engine2Suite) startWithNewerExistingVersion(owner string) error {
+	now := s.historyEngine.shardContext.GetTimeSource().Now()
+	conflictErr := makeCurrentWorkflowConditionFailedError(s.tv, timestamppb.New(now))
+	conflictErr.LastWriteVersion = tests.Version + 1
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, tests.Version+1).Return(owner).AnyTimes()
+	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), mock.MatchedBy(func(request *persistence.CreateWorkflowExecutionRequest) bool {
+		return request.Mode == persistence.CreateWorkflowModeBrandNew
+	})).Return(nil, conflictErr)
+
+	startRequest := makeMockStartRequest(s.tv, enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL)
+	resp, err := s.historyEngine.StartWorkflowExecution(metrics.AddMetricsContext(context.Background()), startRequest)
+	s.Nil(resp)
+	return err
+}
+
+func (s *engine2Suite) TestStartWorkflowExecution_NewerExistingVersion_OtherCluster() {
+	err := s.startWithNewerExistingVersion(cluster.TestAlternativeClusterName)
+
+	s.Equal(serviceerror.NewNamespaceNotActive(
+		tests.GlobalNamespaceEntry.Name().String(),
+		cluster.TestCurrentClusterName,
+		cluster.TestAlternativeClusterName,
+	), err)
+}
+
+func (s *engine2Suite) TestStartWorkflowExecution_NewerExistingVersion_StaleNamespaceCache() {
+	err := s.startWithNewerExistingVersion(cluster.TestCurrentClusterName)
+
+	s.Equal(serviceerror.NewUnavailablef(
+		"namespace %s information on this host is out of date, retry later",
+		tests.GlobalNamespaceEntry.Name().String(),
+	), err)
 }
 
 func (s *engine2Suite) TestStartWorkflowExecution_Dedup_Running_PolicyFail() {
@@ -5212,4 +5398,133 @@ func (m *createWorkflowExecutionRequestMatcher) Matches(x any) bool {
 
 func (m *createWorkflowExecutionRequestMatcher) String() string {
 	return "CreateWorkflowExecutionRequest match condition"
+}
+
+/*
+TestRecordWorkflowTaskStartedBindsMultiSessionWorker tests a workflow task start by a session worker, after one
+completed workflow task. Every case runs for a multi-session worker; the single-session cases repeat them for a
+single-session worker whose stable identity is the same queue name:
+ 1. Start from the normal queue for an unbound workflow, or for one bound to worker X; or start from the worker's own
+    sticky queue for a workflow bound to it.
+ 2. An unbound workflow: the worker gets full history, since a worker coming from the normal queue has nothing cached,
+    and the persisted state binds the workflow to it, with no sticky schedule-to-start timeout. The same holds when
+    Matching retries that start.
+ 3. A workflow bound to the polling worker, polled on its sticky queue: the worker gets only the events after its last
+    completed workflow task, and the binding is unchanged, also when an older client leaves the poll's kind unset or
+    Matching retries the start.
+ 4. A workflow bound to X: the start is rejected as obsolete and nothing is persisted, since X takes the original.
+*/
+func (s *engine2Suite) TestRecordWorkflowTaskStartedBindsMultiSessionWorker() {
+	const workerQueue = "worker-y-sticky"
+	for _, tc := range []struct {
+		name         string
+		boundTo      string
+		pollSticky   bool
+		unsetKind    bool
+		retry        bool
+		single       bool
+		wantPartial  bool
+		wantRejected bool
+	}{
+		{name: "first bind from the normal queue"},
+		{name: "retried first bind from the normal queue", retry: true},
+		{name: "single-session acquisition", single: true},
+		{name: "retried single-session acquisition", single: true, retry: true},
+		{name: "bound worker on its sticky queue", boundTo: workerQueue, pollSticky: true, wantPartial: true},
+		{name: "retried start of the bound worker on its sticky queue", boundTo: workerQueue, pollSticky: true, retry: true, wantPartial: true},
+		{name: "single-session worker on its sticky queue", single: true, boundTo: workerQueue, pollSticky: true, wantPartial: true},
+		{name: "older client polling its sticky queue without a kind", boundTo: workerQueue, pollSticky: true, unsetKind: true, wantPartial: true},
+		{name: "bound to another worker is rejected", boundTo: "worker-x-sticky", wantRejected: true},
+	} {
+		s.Run(tc.name, func() {
+			var readFrom int64
+			s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchResponse, error) {
+					readFrom = request.MinEventID
+					var events []*historypb.HistoryEvent
+					for id := request.MinEventID; id < request.MaxEventID; id++ {
+						events = append(events, &historypb.HistoryEvent{EventId: id, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED})
+					}
+					return &persistence.ReadHistoryBranchResponse{HistoryEvents: events, NextPageToken: []byte{}, Size: len(events)}, nil
+				}).AnyTimes()
+			s.mockShard.Resource.SearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).Return(searchattribute.TestNameTypeMap(), nil).AnyTimes()
+			s.mockShard.Resource.SearchAttributesMapperProvider.EXPECT().GetMapper(tests.Namespace).
+				Return(&searchattribute.TestMapper{Namespace: tests.Namespace.String()}, nil).AnyTimes()
+
+			we := &commonpb.WorkflowExecution{WorkflowId: "wId-" + tc.name, RunId: tests.RunID}
+			tl := "testTaskQueue"
+			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.mockEventsCache, tests.LocalNamespaceEntry,
+				we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, we, "wType", tl, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, "identity")
+			first := addWorkflowTaskScheduledEvent(ms)
+			started := addWorkflowTaskStartedEvent(ms, first.ScheduledEventID, tl, "identity")
+			addWorkflowTaskCompletedEvent(&s.Suite, ms, first.ScheduledEventID, started.GetEventId(), "identity")
+			if tc.boundTo != "" {
+				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: tc.single}
+				ms.GetExecutionInfo().StickyTaskQueue = tc.boundTo
+			}
+			wt := addWorkflowTaskScheduledEvent(ms)
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+				&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(context.Background(), ms)}, nil)
+			var persisted *persistencespb.WorkflowExecutionInfo
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).MaxTimes(1).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					persisted = request.UpdateWorkflowMutation.ExecutionInfo
+					return tests.UpdateWorkflowExecutionResponse, nil
+				})
+			sessionOptions := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
+				MultiSession: &sessionpb.MultiSessionOptions{},
+			}}
+			if tc.single {
+				sessionOptions = &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+					SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: workerQueue},
+				}}
+			}
+			pollQueue := &taskqueuepb.TaskQueue{Name: tl, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+			if tc.pollSticky {
+				pollQueue = &taskqueuepb.TaskQueue{Name: workerQueue, Kind: enumspb.TASK_QUEUE_KIND_STICKY, NormalName: tl}
+				if tc.unsetKind {
+					pollQueue.Kind = enumspb.TASK_QUEUE_KIND_UNSPECIFIED
+				}
+			}
+
+			request := &historyservice.RecordWorkflowTaskStartedRequest{
+				NamespaceId:       tests.NamespaceID.String(),
+				WorkflowExecution: we,
+				ScheduledEventId:  wt.ScheduledEventID,
+				RequestId:         "reqId",
+				PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
+					TaskQueue:         pollQueue,
+					Identity:          "worker-y",
+					SessionOptions:    sessionOptions,
+					WorkerInstanceKey: workerQueue,
+				},
+			}
+			_, err := s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), request)
+			if tc.retry {
+				// Matching retries the same start after it was recorded: the worker still has nothing cached.
+				s.Require().NoError(err)
+				readFrom = 0
+				_, err = s.historyEngine.RecordWorkflowTaskStarted(metrics.AddMetricsContext(context.Background()), request)
+			}
+
+			if tc.wantRejected {
+				var obsolete *serviceerrors.ObsoleteMatchingTask
+				s.Require().ErrorAs(err, &obsolete)
+				s.Nil(persisted)
+				return
+			}
+			s.Require().NoError(err)
+			if tc.wantPartial {
+				s.Equal(started.GetEventId()+1, readFrom, "a worker on its sticky queue gets only the new events")
+			} else {
+				s.Equal(common.FirstEventID, readFrom, "a worker coming from the normal queue needs full history")
+			}
+			s.Require().NotNil(persisted)
+			s.Equal(workerQueue, persisted.GetStickyTaskQueue())
+			s.Require().NotNil(persisted.GetSessionState())
+			s.Equal(tc.single, persisted.GetSessionState().GetExclusiveWorker())
+			s.Nil(persisted.GetStickyScheduleToStartTimeout())
+		})
+	}
 }
