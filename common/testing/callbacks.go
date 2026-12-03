@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/callbacks"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 )
 
@@ -27,6 +28,7 @@ func NewCallbacksValidatorConfig() callbacks.ValidatorConfig {
 		EndpointRules:                    func(string) callbacks.AddressMatchRules { return allowAllAddresses },
 		RejectNexusHeaders:               func(string) bool { return false },
 		MetricsHandler:                   metrics.NoopMetricsHandler,
+		Logger:                           log.NewNoopLogger(),
 		MaxServiceNameLength:             func(string) int { return 100 },
 		MaxOperationNameLength:           func(string) int { return 100 },
 		NexusHandlerSourceContextMaxSize: func(string) int { return 1000 },
