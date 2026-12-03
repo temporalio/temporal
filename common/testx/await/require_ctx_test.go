@@ -9,11 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testcontext"
 )
 
@@ -393,17 +393,24 @@ func TestRequire_FailureScenarios(t *testing.T) {
 	})
 }
 
-func TestRequire_RetriesAfterSoftCancellation(t *testing.T) {
-	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts
-	t.Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
+type requireSuite struct {
+	parallelsuite.Suite[*requireSuite]
+}
 
-	synctest.Test(t, func(t *testing.T) {
+func TestRequireSuite(t *testing.T) {
+	parallelsuite.Run(t, &requireSuite{})
+}
+
+func (s *requireSuite) TestRequire_RetriesAfterSoftCancellation(parallelsuite.Sequential) {
+	s.T().Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
+
+	s.Synctest(func(s *requireSuite) {
 		tb := newRecordingTB()
 		attempts := 0
 
 		tb.run(func() {
 			// Await timeout is long so parent-cancel doesn't beat the soft timer.
-			await.Require(t.Context(), tb, func(t *await.T) {
+			await.Require(s.T().Context(), tb, func(t *await.T) {
 				attempts++
 				if attempts == 1 {
 					<-t.Context().Done() // exits as soon as soft cancel fires
@@ -411,22 +418,21 @@ func TestRequire_RetriesAfterSoftCancellation(t *testing.T) {
 			}, 5*time.Millisecond, time.Millisecond)
 		})
 
-		require.Equal(t, 2, attempts)
-		require.False(t, tb.Failed())
-		require.Contains(t, tb.logs(), "soft deadlock")
+		s.Equal(2, attempts)
+		s.False(tb.Failed())
+		s.Contains(tb.logs(), "soft deadlock")
 	})
 }
 
-func TestRequire_DeadlockDetected(t *testing.T) {
-	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts.
+func (s *requireSuite) TestRequire_DeadlockDetected(parallelsuite.Sequential) {
 	// Await timeout is long enough that the soft timer fires before parent cancellation,
 	// so the path is: soft fires → log + cancel → condition still running → hard fires.
-	t.Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "50ms")
-	t.Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
+	s.T().Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "50ms")
+	s.T().Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
 
 	const awaitTimeout = 10 * time.Second
 
-	ctx := testcontext.For(t)
+	ctx := testcontext.For(s.T())
 	tb := newRecordingTB()
 	start := time.Now()
 	tb.run(func() {
@@ -435,11 +441,11 @@ func TestRequire_DeadlockDetected(t *testing.T) {
 		}, awaitTimeout, 50*time.Millisecond)
 	})
 	elapsed := time.Since(start)
-	require.True(t, tb.Failed())
-	require.Contains(t, tb.logs(), "soft deadlock")
-	require.Contains(t, tb.fatals(), "still running")
-	require.Contains(t, tb.fatals(), "does it honor t.Context()")
-	require.Less(t, elapsed, awaitTimeout,
+	s.True(tb.Failed())
+	s.Contains(tb.logs(), "soft deadlock")
+	s.Contains(tb.fatals(), "still running")
+	s.Contains(tb.fatals(), "does it honor t.Context()")
+	s.Less(elapsed, awaitTimeout,
 		"should fail at hard deadlock, not wait the full await timeout (elapsed=%v)", elapsed)
 }
 

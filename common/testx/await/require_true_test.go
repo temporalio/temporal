@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/parallelsuite"
 )
 
 // RequireTrue is a thin bool-predicate adapter over the same polling runner
@@ -111,9 +112,8 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 	})
 }
 
-func TestRequireTrue_DeadlockDetected(t *testing.T) {
-	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts
-	t.Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
+func (s *requireSuite) TestRequireTrue_DeadlockDetected(parallelsuite.Sequential) {
+	s.T().Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
 
 	const awaitTimeout = 10 * time.Second
 
@@ -125,9 +125,9 @@ func TestRequireTrue_DeadlockDetected(t *testing.T) {
 		}, awaitTimeout, 50*time.Millisecond)
 	})
 	elapsed := time.Since(start)
-	require.True(t, tb.Failed())
-	require.Contains(t, tb.fatals(), "still running")
-	require.Contains(t, tb.fatals(), "past deadline")
-	require.Less(t, elapsed, awaitTimeout,
+	s.True(tb.Failed())
+	s.Contains(tb.fatals(), "still running")
+	s.Contains(tb.fatals(), "past deadline")
+	s.Less(elapsed, awaitTimeout,
 		"should fail at hard deadlock, not wait the full await timeout (elapsed=%v)", elapsed)
 }
