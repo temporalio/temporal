@@ -72,7 +72,7 @@ func NewFailpointInjector(registry *failpoint.Registry) config.FaultInjector {
 			nsID, nsName = ns.RequestNamespaceID(), ns.RequestNamespaceName()
 		}
 		scope := failpointscope.Scope(namespace.ID(nsID), namespace.Name(nsName))
-		err, _ := key.Execute(registry, scope...)
+		err, _ := key.ExecuteWith(registry, target.Request, scope...)
 		return err
 	}
 }

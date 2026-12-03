@@ -48,6 +48,7 @@ import (
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/temporal"
+	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/softassert"
 )
 
@@ -98,7 +99,6 @@ type (
 		DynamicConfigOverrides    map[dynamicconfig.Key]any
 		EnableMTLS                bool
 		EnableWorkerService       bool
-		FaultInjectionConfig      *config.FaultInjection
 		NumHistoryShards          int32
 		Logger                    log.Logger
 		SharedCluster             bool
@@ -107,6 +107,8 @@ type (
 		EnableArchival            bool
 		SpanExporter              sdktrace.SpanExporter
 		AdditionalServerOptions   []temporal.ServerOption
+		FaultInjectionConfig      *config.FaultInjection
+		StartupFailpoints         []func(*failpoint.Registry)
 	}
 	TestClusterOption func(params *testClusterParams)
 )
@@ -320,6 +322,7 @@ func (s *functionalTestBase) setupCluster(options ...TestClusterOption) {
 		EnableReplicationRecorder: params.EnableReplicationRecorder,
 		EnableArchival:            params.EnableArchival,
 		AdditionalServerOptions:   params.AdditionalServerOptions,
+		StartupFailpoints:         params.StartupFailpoints,
 		WorkerConfig:              WorkerConfig{DisableWorker: !params.EnableWorkerService},
 	}
 	if params.SpanExporter != nil {

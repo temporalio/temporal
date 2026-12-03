@@ -38,7 +38,8 @@ func NewFaultInjectionDatastoreFactory(
 	return &FaultInjectionDataStoreFactory{
 		baseFactory: baseFactory,
 		fiConfig:    fiConfig,
-		injectors:   append([]config.FaultInjector{fiConfig.Injector}, injectors...),
+		//nolint:staticcheck // SA1019: the deprecated injector keeps working until failpoints replace it
+		injectors: append([]config.FaultInjector{fiConfig.Injector}, injectors...),
 	}
 }
 

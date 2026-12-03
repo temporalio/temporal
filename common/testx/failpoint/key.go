@@ -196,7 +196,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	if !ok {
 		return false
 	}
-	on, _ := typed.execute(registry, scope)
+	on, _ := typed.execute(registry, scope, nil)
 	return on
 }
 
@@ -245,6 +245,12 @@ func (k Key[T]) NewFailpoint() *Failpoint[T] {
 // A nil Registry has no failpoints. A registry records that the key was executed, see
 // Registry.NeverExecuted.
 func (k Key[T]) Execute(registry *Registry, scope ...ScopeValue) (value T, ok bool) {
+	return k.ExecuteWith(registry, nil, scope...)
+}
+
+// ExecuteWith is Execute for a call site that hands the failpoint an argument, such as the request
+// that it is about to run. A callback set with CallWith gets arg if it has the callback's type.
+func (k Key[T]) ExecuteWith(registry *Registry, arg any, scope ...ScopeValue) (value T, ok bool) {
 	if registry == nil {
 		return value, false
 	}
@@ -257,5 +263,5 @@ func (k Key[T]) Execute(registry *Registry, scope ...ScopeValue) (value T, ok bo
 	if !isTyped {
 		return value, false
 	}
-	return typed.execute(registry, scope)
+	return typed.execute(registry, scope, arg)
 }

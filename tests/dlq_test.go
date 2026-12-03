@@ -27,6 +27,7 @@ import (
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/await"
@@ -37,6 +38,7 @@ import (
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
@@ -89,16 +91,16 @@ func (s *DLQSuite) startTestEnv(failDoomedWorkflows bool, opts ...testcore.TestO
 
 	if failDoomedWorkflows {
 		// Return a terminal error that will cause workflow task to be added to the DLQ.
-		opts = append(opts, testcore.InjectPersistenceFault(
-			func(target config.FaultInjectionTarget) error {
-				request, ok := target.Request.(*persistence.GetWorkflowExecutionRequest)
-				if !ok || !strings.HasPrefix(request.WorkflowID, *w.failingWorkflowIDPrefix.Load()) {
-					return nil
-				}
-				return serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, errors.New("test error"))
+		opts = append(opts, testcore.WithFailpoint(
+			faultinjection.FailpointKey(config.ExecutionStoreName, "GetWorkflowExecution"),
+			func(fp *failpoint.Failpoint[error]) {
+				fp.CallWith(func(request *persistence.GetWorkflowExecutionRequest) error {
+					if request == nil || !strings.HasPrefix(request.WorkflowID, *w.failingWorkflowIDPrefix.Load()) {
+						return nil
+					}
+					return serialization.NewDeserializationError(enumspb.ENCODING_TYPE_PROTO3, errors.New("test error"))
+				})
 			},
-			testcore.WithStore(config.ExecutionStoreName),
-			testcore.WithMethod("GetWorkflowExecution"),
 		))
 	}
 	w.TestEnv = testcore.NewEnv(s.T(), opts...)

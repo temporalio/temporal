@@ -35,6 +35,29 @@ func InjectFailpointIn[F failpointtest.Injectable[F]](
 	return failpointtest.Inject(t, cluster.host.failpointRegistry, key, scoped...)
 }
 
+// WithFailpoint is InjectFailpoint for a cluster that has not started. It registers a failpoint for
+// key in the registry of the test's cluster before its services start, and passes it to configure,
+// so that a test can fail a call that only happens at startup, such as the shard acquisition. The
+// failpoint is not limited to a namespace, since none exists yet, so the test gets a dedicated
+// cluster. As with InjectFailpoint, the test's cleanup removes and disables the failpoint, and the
+// test fails if it never fired, unless it has the MayNotFire option.
+func WithFailpoint[F failpointtest.Injectable[F]](
+	key failpoint.KeyOf[F],
+	configure func(F),
+	opts ...failpointtest.Option,
+) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.dedicatedReason = "failpoint injected at startup"
+		t := o.t
+		o.clusterOptions = append(o.clusterOptions, func(params *testClusterParams) {
+			params.StartupFailpoints = append(params.StartupFailpoints, func(registry *failpoint.Registry) {
+				configure(failpointtest.Inject(t, registry, key, opts...))
+			})
+		})
+	}
+}
+
 // FailpointRegistry returns the cluster's failpoint registry. On a shared cluster it also holds
 // other tests' failpoints.
 func FailpointRegistry(cluster *TestCluster) *failpoint.Registry {

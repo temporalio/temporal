@@ -178,6 +178,10 @@ cleanup of `failpointtest.Inject` does too, so a test that ends cannot strand an
 `Call` runs `fn` on the goroutine of the execution without a lock; concurrent executions call it
 in parallel, and `fn` can call the failpoint, for example to `Disable` it.
 
+`CallWith(fn)` is `Call` for a call site that passes an argument, such as the request that it is
+about to run, with `ExecuteWith(registry, arg, scope...)`; `Execute` passes none. `fn` gets the
+argument if it has the type of its parameter, and that type's zero value otherwise.
+
 ## Chaos
 
 Chaos fires keys at random from a seed, so a test or a cluster session can be repeated. It needs

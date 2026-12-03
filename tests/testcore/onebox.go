@@ -117,6 +117,7 @@ type (
 		EnableHistoryTaskRecorder bool
 		EnableReplicationRecorder bool
 		AdditionalServerOptions   []temporal.ServerOption
+		StartupFailpoints         []func(*failpoint.Registry)
 	}
 )
 
@@ -137,6 +138,10 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 		hostsByProtocolByService:  params.HostsByProtocolByService,
 		workerConfig:              params.WorkerConfig,
 		replicationStreamRecorder: NewReplicationStreamRecorder(),
+	}
+	// Services call the persistence stores while they start, so a startup failpoint must exist by then.
+	for _, register := range params.StartupFailpoints {
+		register(impl.failpointRegistry)
 	}
 	impl.grpcFaultGenerator = grpcfaultstest.NewCallbackGenerator(impl.testHooks)
 	impl.httpFaultGenerator = httpfaultstest.NewCallbackGenerator(impl.testHooks)
@@ -448,6 +453,7 @@ func copyPersistenceConfig(cfg config.Persistence) config.Persistence {
 		if newDataStore.FaultInjection == nil {
 			newDataStore.FaultInjection = &config.FaultInjection{}
 		}
+		//nolint:staticcheck // SA1019: the deprecated injector keeps working until failpoints replace it
 		newDataStore.FaultInjection.Injector = dataStore.FaultInjection.Injector
 		newCfg.DataStores[name] = newDataStore
 	}

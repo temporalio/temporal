@@ -50,7 +50,7 @@ type Failpoint[T any] struct {
 
 	// value and callback are the typed part of the configuration, set by the action that needs them.
 	value    T
-	callback func() T
+	callback func(arg any) T
 }
 
 // entry is what the registry needs of a failpoint, whatever the type of its key's value.
@@ -279,12 +279,23 @@ func (f *Failpoint[T]) Return(value T) {
 // parallel and must synchronize their own state, and fn can call into the failpoint. Disable and
 // reconfiguration don't wait for callbacks that already started. It replaces any configured action.
 func (f *Failpoint[T]) Call(fn func() T) {
-	f.install(ActionCall, 0, func() { f.callback = fn })
+	f.install(ActionCall, 0, func() { f.callback = func(any) T { return fn() } })
+}
+
+// CallWith is Call for a callback that takes the argument of the execution, see Key.ExecuteWith: fn
+// gets it if it has type A, and the zero A otherwise, such as when the call site passes no argument.
+func (f *Failpoint[T]) CallWith[A any](fn func(A) T) {
+	f.install(ActionCall, 0, func() {
+		f.callback = func(arg any) T {
+			a, _ := arg.(A)
+			return fn(a)
+		}
+	})
 }
 
 // execute returns the value that the failpoint sets, and whether it set one. A Pause or Block
 // holds the execution and then reports false.
-func (f *Failpoint[T]) execute(r *Registry, scope Scope) (value T, ok bool) {
+func (f *Failpoint[T]) execute(r *Registry, scope Scope, arg any) (value T, ok bool) {
 	f.mu.Lock()
 	c, fired := f.claimLocked()
 	configured, callback := f.value, f.callback
@@ -297,7 +308,7 @@ func (f *Failpoint[T]) execute(r *Registry, scope Scope) (value T, ok bool) {
 	case ActionReturn, ActionOn:
 		return configured, true
 	case ActionCall:
-		return callback(), true
+		return callback(arg), true
 	default:
 		c.hold()
 	}

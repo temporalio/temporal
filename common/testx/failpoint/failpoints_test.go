@@ -72,6 +72,27 @@ func (s *failpointSuite) TestOnAndDisable() {
 	s.Equal(failpoint.State{Name: "test.switch", Action: failpoint.ActionNone}, fp.State())
 }
 
+func (s *failpointSuite) TestCallWith() {
+	registry, fp := register(intKey)
+	fp.CallWith(func(n int) int { return n * 2 })
+
+	got, ok := intKey.ExecuteWith(registry, 21)
+	s.True(ok)
+	s.Equal(42, got)
+
+	got, ok = intKey.ExecuteWith(registry, "not an int")
+	s.True(ok)
+	s.Equal(0, got, "the callback gets the zero value of a different type")
+
+	got, ok = intKey.Execute(registry)
+	s.True(ok)
+	s.Equal(0, got, "Execute passes no argument")
+
+	fp.Call(func() int { return 7 })
+	got, _ = intKey.ExecuteWith(registry, 21)
+	s.Equal(7, got, "Call ignores the argument")
+}
+
 func (s *failpointSuite) TestTotalFires() {
 	registry, fp := register(testSwitch)
 
