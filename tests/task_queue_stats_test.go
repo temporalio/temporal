@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/await"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -969,7 +970,7 @@ func (s *TaskQueueStatsVersionSuite) pollWorkflowTasksAndScheduleActivitiesParal
 		})
 	}
 
-	wg.Wait()
+	await.WaitGroup(s.T(), &wg)
 	close(errCh)
 	for err := range errCh {
 		s.NoError(err)
