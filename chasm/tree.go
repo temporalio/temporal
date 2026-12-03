@@ -1797,20 +1797,19 @@ func (n *Node) closeTransactionRecordPrincipals(
 	return n.markMetadataUpdated(root)
 }
 
-// recordsPrincipals reports whether the execution's archetype was registered with
-// WithRecordPrincipals.
+// recordsPrincipals reports whether the execution's archetype should record principals.
 func (n *Node) recordsPrincipals() bool {
 	archetypeID := n.ArchetypeID()
 	if archetypeID == UnspecifiedArchetypeID {
 		return false
 	}
 	rc, ok := n.registry.ComponentByID(archetypeID)
-	return ok && rc.recordPrincipals
+	return ok && rc.recordPrincipals != nil
 }
 
 func (n *Node) principalRecordingEnabled() bool {
 	rc, ok := n.registry.ComponentByID(n.ArchetypeID())
-	return ok && (rc.principalRecordingEnabled == nil || rc.principalRecordingEnabled(n.backend.GetNamespaceEntry()))
+	return ok && rc.recordPrincipals != nil && rc.recordPrincipals(n.backend.GetNamespaceEntry())
 }
 
 // applyPendingComponentMetadata writes staged per-component framework metadata

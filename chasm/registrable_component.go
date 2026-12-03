@@ -22,13 +22,12 @@ type (
 		componentID uint32
 		fqn         string
 
-		ephemeral                 bool
-		singleCluster             bool
-		detached                  bool
-		recordPrincipals          bool
-		principalRecordingEnabled func(*namespace.Namespace) bool
-		executionType             enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
-		retention                 func(*namespace.Namespace) time.Duration
+		ephemeral        bool
+		singleCluster    bool
+		detached         bool
+		recordPrincipals func(*namespace.Namespace) bool
+		executionType    enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
+		retention        func(*namespace.Namespace) time.Duration
 
 		searchAttributesMapper *VisibilitySearchAttributesMapper
 
@@ -103,9 +102,11 @@ func (rc *RegistrableComponent) IsDetached() bool {
 // creates an execution and of the caller that closes it. It only has an effect on a component
 // registered as the root of an execution. Archetypes opt in because the principals are stored
 // on every execution; workflows record principals on their history events instead.
-func WithRecordPrincipals() RegistrableComponentOption {
+func WithRecordPrincipals(
+	enabled func(*namespace.Namespace) bool,
+) RegistrableComponentOption {
 	return func(rc *RegistrableComponent) {
-		rc.recordPrincipals = true
+		rc.recordPrincipals = enabled
 	}
 }
 
@@ -117,16 +118,6 @@ func WithSpeculativeOptions(
 ) RegistrableComponentOption {
 	return func(rc *RegistrableComponent) {
 		rc.speculativeOptions = speculativeOptions
-	}
-}
-
-// WithPrincipalRecordingEnabled controls whether a component registered with
-// WithRecordPrincipals records the caller principal for an execution.
-func WithPrincipalRecordingEnabled(
-	enabled func(*namespace.Namespace) bool,
-) RegistrableComponentOption {
-	return func(rc *RegistrableComponent) {
-		rc.principalRecordingEnabled = enabled
 	}
 }
 

@@ -63,8 +63,7 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 				chasm.SearchAttributeExecutionTime,
 			),
 			chasm.WithBusinessIDAlias("ActivityId"),
-			chasm.WithRecordPrincipals(),
-			chasm.WithPrincipalRecordingEnabled(func(ns *namespace.Namespace) bool {
+			chasm.WithRecordPrincipals(func(ns *namespace.Namespace) bool {
 				return l.config.EnablePrincipalPropagation(ns.Name().String())
 			}),
 			chasm.WithContextValues(map[any]any{
