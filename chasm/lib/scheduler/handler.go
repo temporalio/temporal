@@ -77,8 +77,10 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 	var ownSentinelErr *chasm.ExecutionAlreadyStartedError
 	if errors.As(err, &ownSentinelErr) &&
 		requestID != "" && ownSentinelErr.CurrentRequestID == SentinelRequestID(requestID) {
-		h.logger.Info("CreateSchedule replacing sentinel written by the same request",
-			tag.ScheduleID(req.FrontendRequest.ScheduleId))
+		h.logger.Info("CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
+			tag.ScheduleID(req.FrontendRequest.ScheduleId),
+			tag.WorkflowNamespaceID(req.NamespaceId),
+			tag.RequestID(requestID))
 		if err = replaceOwnSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, ownSentinelErr.CurrentRunID); err == nil {
 			err = start()
 		}
