@@ -44,7 +44,8 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	if err := validateOrderedOffsets(request); err != nil {
 		return nil, err
 	}
-	if err := handler.validateCompletionStream(items, request.GetPendingActivities()); err != nil {
+	speculativeActivitySchedules, err := handler.validateCompletionStream(items, request.GetPendingActivities())
+	if err != nil {
 		return nil, err
 	}
 
@@ -109,7 +110,8 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			// Workflow Task. The same completed task owns every command block in
 			// this replay log until an explicit task lifecycle event appears.
 			phase = completionCommands
-			response, err := handler.handleCommand(ctx, command, msgs)
+			_, activityRunsSpeculatively := speculativeActivitySchedules[position]
+			response, err := handler.handleCommand(ctx, command, msgs, activityRunsSpeculatively)
 			if err != nil || handler.stopProcessing {
 				return nil, err
 			}
@@ -275,24 +277,25 @@ func validateOrderedOffsets(request *workflowservice.RespondWorkflowTaskComplete
 	return nil
 }
 
-func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*workflowservice.WorkflowTaskCommandOrEvent, pending []*workflowservice.PendingActivityHandoff) error {
-	generatedActivityIDs := make(map[int64]string)
+// validateCompletionStream returns the positions of Activity schedules executed speculatively.
+// A later command can reuse the ID of an Activity that has already completed.
+func (handler *workflowTaskCompletedHandler) validateCompletionStream(
+	items []*workflowservice.WorkflowTaskCommandOrEvent,
+	pending []*workflowservice.PendingActivityHandoff,
+) (map[int64]struct{}, error) {
+	isActivitySchedule := func(position int64) bool {
+		return position > 0 && position <= int64(len(items)) &&
+			items[position-1].GetCommand().GetScheduleActivityTaskCommandAttributes() != nil
+	}
+	speculativeActivitySchedules := make(map[int64]struct{})
 	startedPositions := make(map[int64]struct{})
 	completedStarts := make(map[int64]struct{})
-	for i, item := range items {
-		if command := item.GetCommand(); command != nil {
-			if attrs := command.GetScheduleActivityTaskCommandAttributes(); attrs != nil {
-				generatedActivityIDs[int64(i+1)] = attrs.GetActivityId()
-			}
-		}
-	}
-	handler.localActivityIDs = make(map[string]struct{})
 	for _, activity := range pending {
-		id, ok := generatedActivityIDs[activity.GetScheduledCommandPosition()]
-		if !ok {
-			return serviceerror.NewInvalidArgument("pending local activity must reference a scheduled activity command")
+		position := activity.GetScheduledCommandPosition()
+		if !isActivitySchedule(position) {
+			return nil, serviceerror.NewInvalidArgument("pending local activity must reference a scheduled activity command")
 		}
-		handler.localActivityIDs[id] = struct{}{}
+		speculativeActivitySchedules[position] = struct{}{}
 	}
 	var commands []*commandpb.Command
 	for _, item := range items {
@@ -301,7 +304,7 @@ func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*w
 			continue
 		}
 		if err := handler.attrValidator.ValidateCommandSequence(commands); err != nil {
-			return err
+			return nil, err
 		}
 		commands = nil
 		if event := item.GetEvent(); event != nil {
@@ -325,18 +328,18 @@ func (handler *workflowTaskCompletedHandler) validateCompletionStream(items []*w
 			}
 			if started != 0 {
 				completedStarts[started] = struct{}{}
-				if id, ok := generatedActivityIDs[scheduled]; ok {
-					handler.localActivityIDs[id] = struct{}{}
+				if isActivitySchedule(scheduled) {
+					speculativeActivitySchedules[scheduled] = struct{}{}
 				}
 			}
 		}
 	}
 	for position := range startedPositions {
 		if _, completed := completedStarts[position]; !completed {
-			return serviceerror.NewInvalidArgument("unfinished local activity start must be reported in pending_activities without a history event")
+			return nil, serviceerror.NewInvalidArgument("unfinished local activity start must be reported in pending_activities without a history event")
 		}
 	}
-	return handler.attrValidator.ValidateCommandSequence(commands)
+	return speculativeActivitySchedules, handler.attrValidator.ValidateCommandSequence(commands)
 }
 
 func resolveWorkerEventReferences(event *historypb.HistoryEvent, generatedIDs map[int64]int64) error {

@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/historyrequire"
+	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -197,4 +198,81 @@ func TestParallelSpeculativeActivities(t *testing.T) {
 			historyrequire.New(t).EqualHistoryEvents(tc.wantHistory, resp.GetHistory().GetEvents())
 		})
 	}
+}
+
+func TestSpeculativeActivityIDReuseDispatchesRegularActivity(t *testing.T) {
+	t.Parallel()
+	env := testcore.NewEnv(t)
+	tv := env.Tv()
+	client := env.FrontendClient()
+	ctx := env.Context()
+	start, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace:    env.Namespace().String(),
+		WorkflowId:   tv.WorkflowID(),
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+		RequestId:    tv.RequestID(),
+	})
+	require.NoError(t, err)
+
+	schedule := func(elapsed time.Duration) *workflowservice.WorkflowTaskCommandOrEvent {
+		return &workflowservice.WorkflowTaskCommandOrEvent{
+			ElapsedSinceTaskDelivery: durationpb.New(elapsed),
+			Value: &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId: tv.ActivityID(), ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+						StartToCloseTimeout: durationpb.New(time.Minute),
+					},
+				},
+			}},
+		}
+	}
+	poller := env.TaskPoller()
+	_, err = poller.PollAndHandleWorkflowTask(tv,
+		func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{
+				WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS,
+				ElapsedSinceTaskDeliveryAtSend: durationpb.New(time.Millisecond),
+				CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{
+					schedule(0),
+					{
+						ElapsedSinceTaskDelivery: durationpb.New(0),
+						Value: &workflowservice.WorkflowTaskCommandOrEvent_Event{Event: &historypb.HistoryEvent{
+							EventId: 2, EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+							Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
+								ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: 1, Attempt: 1},
+							},
+						}},
+					},
+					{
+						ElapsedSinceTaskDelivery: durationpb.New(time.Millisecond),
+						Value: &workflowservice.WorkflowTaskCommandOrEvent_Event{Event: &historypb.HistoryEvent{
+							EventId: 3, EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+							Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
+								ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 1, StartedEventId: 2},
+							},
+						}},
+					},
+					schedule(time.Millisecond),
+				},
+			}, nil
+		})
+	require.NoError(t, err)
+	_, err = poller.PollAndHandleActivityTask(tv, taskpoller.CompleteActivityTask(tv))
+	require.NoError(t, err)
+
+	resp, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+		Namespace: env.Namespace().String(), Execution: tv.WithRunID(start.GetRunId()).WorkflowExecution(),
+	})
+	require.NoError(t, err)
+	historyrequire.New(t).ContainsHistoryEvents(`
+ 4 ActivityTaskScheduled
+ 5 ActivityTaskStarted {"ScheduledEventId":4}
+ 6 ActivityTaskCompleted {"ScheduledEventId":4,"StartedEventId":5}
+ 7 WorkflowTaskCompleted
+ 8 ActivityTaskScheduled
+ 9 ActivityTaskStarted {"ScheduledEventId":8}
+10 ActivityTaskCompleted {"ScheduledEventId":8,"StartedEventId":9}`, resp.GetHistory().GetEvents())
 }

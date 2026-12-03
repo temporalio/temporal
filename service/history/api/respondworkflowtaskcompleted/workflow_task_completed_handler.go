@@ -72,7 +72,6 @@ type (
 		mutableState                        historyi.MutableState
 		effects                             effect.Controller
 		initiatedChildExecutionsInBatch     map[string]struct{} // Set of initiated child executions in the workflow task
-		localActivityIDs                    map[string]struct{}
 		updateRegistry                      update.Registry
 		pendingWorkerCommandsByControlQueue map[string][]*workerpb.WorkerCommand // Batched worker commands by control queue
 		eagerActivityCandidates             []eagerActivityCandidate
@@ -190,7 +189,7 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 
 	var mutations []workflowTaskResponseMutation
 	for _, command := range commands {
-		response, err := handler.handleCommand(ctx, command, msgs)
+		response, err := handler.handleCommand(ctx, command, msgs, false)
 		if err != nil || handler.stopProcessing {
 			return nil, err
 		}
@@ -280,6 +279,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	ctx context.Context,
 	command *commandpb.Command,
 	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
+	activityRunsSpeculatively bool,
 ) (*handleCommandResponse, error) {
 
 	metrics.CommandCounter.With(handler.metricsHandler).
@@ -292,7 +292,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	// all the way down but it requires a bigger refactor of the mutable state interface.
 	switch command.GetCommandType() {
 	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
-		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes())
+		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), activityRunsSpeculatively)
 
 	case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 		historyEvent, err = handler.handleCommandCompleteWorkflow(ctx, command.GetCompleteWorkflowExecutionCommandAttributes())
@@ -473,6 +473,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandProtocolMessage(
 func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	ctx context.Context,
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
+	runsSpeculatively bool,
 ) (*historypb.HistoryEvent, *handleCommandResponse, error) {
 	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceID := namespace.ID(executionInfo.NamespaceId)
@@ -545,12 +546,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	// newer "default" compatible version).
 	// Note that if `UseWorkflowBuildId` is false, it implies that the activity should run on the "default" version
 	// for the task queue.
-	_, localActivity := handler.localActivityIDs[attr.GetActivityId()]
-	eagerStartActivity := !localActivity && attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
+	eagerStartActivity := !runsSpeculatively && attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
-	bypassActivityTaskGeneration := eagerStartActivity || localActivity
+	bypassActivityTaskGeneration := eagerStartActivity || runsSpeculatively
 	if handler.mutableState.GetExecutionState().Status == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED {
 		bypassActivityTaskGeneration = true
 		eagerStartActivity = false

@@ -160,7 +160,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -197,7 +197,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		event := &historypb.HistoryEvent{}
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.NoError(t, err)
 
 		// Verify that the user metadata is populated properly in the event object
@@ -242,7 +242,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		event := &historypb.HistoryEvent{}
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.NoError(t, err)
 
 		require.Equal(t, command.EventGroupMarkers, event.EventGroupMarkers)
@@ -266,7 +266,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		event := &historypb.HistoryEvent{}
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.NoError(t, err)
 
 		require.Nil(t, event.EventGroupMarkers)
@@ -300,7 +300,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().IsWorkflowExecutionRunning().AnyTimes().Return(true)
 		tc.ms.EXPECT().GetCronBackoffDuration().AnyTimes().Return(backoff.NoBackoff)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.Error(t, err)
 
 		// Verify that the event is discarded anduser metadata is not attached to the event.
@@ -316,7 +316,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -341,7 +341,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().GetExecutionState().AnyTimes().Return(&persistencespb.WorkflowExecutionState{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg))
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -366,7 +366,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().GetExecutionState().AnyTimes().Return(&persistencespb.WorkflowExecutionState{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg))
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -394,7 +394,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().GetExecutionState().AnyTimes().Return(&persistencespb.WorkflowExecutionState{})
 		tc.ms.EXPECT().GetCompletedUpdate(gomock.Any(), "will not be found").Return(nil, serviceerror.NewNotFound(""))
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg))
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -427,7 +427,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		require.NoError(t, err)
 
 		t.Log("delivering an acceptance message to an update in the admitted state should cause a protocol error")
-		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(msg))
+		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -472,7 +472,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		require.NoError(t, err)
 		_ = upd.Send(true, &protocolpb.Message_EventId{EventId: 2208})
 
-		_, err = tc.handler.handleCommand(context.Background(), command, msgs)
+		_, err = tc.handler.handleCommand(context.Background(), command, msgs, false)
 		require.NoError(t, err,
 			"delivering a acceptance message to an update in the sent state should succeed")
 		require.Nil(t, tc.handler.workflowTaskFailedCause)
@@ -504,7 +504,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 			},
 		}
 
-		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList())
+		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
 		require.ErrorIs(t, err, sentinelErr)
 	})
 }
@@ -1176,7 +1176,7 @@ func TestHandleCommandScheduleActivityCollectsEagerCandidate(t *testing.T) {
 		config:         config,
 	}
 
-	actualEvent, response, err := handler.handleCommandScheduleActivity(context.Background(), attr)
+	actualEvent, response, err := handler.handleCommandScheduleActivity(context.Background(), attr, false)
 	require.NoError(t, err)
 	require.Same(t, event, actualEvent)
 	require.NotNil(t, response)
