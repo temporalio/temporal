@@ -4,7 +4,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/matching"
@@ -80,4 +88,30 @@ func (s *failpointSuite) TestChaosRules() {
 		})
 		s.AwaitTrue(tripped, 10*time.Second, 50*time.Millisecond)
 	})
+}
+
+// TestPersistenceFailpoint checks that a failpoint on a persistence store method fails the requests
+// of one namespace, and that the requests of another namespace on the same cluster still succeed.
+func (s *failpointSuite) TestPersistenceFailpoint() {
+	env := testcore.NewEnv(s.T())
+	other := testcore.NewEnv(s.T())
+	start := func(e *testcore.TestEnv) error {
+		_, err := e.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:    uuid.NewString(),
+			Namespace:    e.Namespace().String(),
+			WorkflowId:   e.Tv().WorkflowID(),
+			WorkflowType: &commonpb.WorkflowType{Name: "failpoint-test"},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: e.Tv().TaskQueue().Name, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		})
+		return err
+	}
+
+	failpointtest.Inject(s.T(), testcore.FailpointRegistry(env.GetTestCluster()),
+		faultinjection.FailpointKey(config.ExecutionStoreName, "CreateWorkflowExecution"),
+		failpointtest.Scoped(failpointscope.Namespace.Matches(env.Namespace().String()))).
+		Return(serviceerror.NewUnavailable("injected persistence failure"))
+
+	var unavailable *serviceerror.Unavailable
+	s.ErrorAs(start(env), &unavailable)
+	s.NoError(start(other))
 }

@@ -31,6 +31,17 @@ func newFaultInjectionMetadataStore(
 	}
 }
 
+// MetadataStoreMethods are the methods of MetadataStore that fault injection wraps, by name.
+var MetadataStoreMethods = []string{
+	"CreateNamespace",
+	"DeleteNamespace",
+	"DeleteNamespaceByName",
+	"GetNamespace",
+	"ListNamespaces",
+	"RenameNamespace",
+	"UpdateNamespace",
+}
+
 // CreateNamespace wraps MetadataStore.CreateNamespace.
 func (d faultInjectionMetadataStore) CreateNamespace(ctx context.Context, request *_sourcePersistence.InternalCreateNamespaceRequest) (cp1 *_sourcePersistence.CreateNamespaceResponse, err error) {
 	err = d.generator.generate("CreateNamespace", request).inject(func() error {

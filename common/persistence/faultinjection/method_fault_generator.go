@@ -4,6 +4,8 @@ import (
 	"math/rand"
 	"sync"
 	"time"
+
+	"go.temporal.io/server/common/persistence"
 )
 
 type (
@@ -43,7 +45,7 @@ func newMethodFaultGenerator(faults []fault, seed int64) *methodFaultGenerator {
 	}
 }
 
-func (p *methodFaultGenerator) generate(_ string, _ ...any) *fault {
+func (p *methodFaultGenerator) generate(_ string, _ persistence.RequestNamespace) *fault {
 	if p.rate <= 0 {
 		return nil
 	}

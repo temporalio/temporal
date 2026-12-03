@@ -31,6 +31,14 @@ func newFaultInjectionNexusEndpointStore(
 	}
 }
 
+// NexusEndpointStoreMethods are the methods of NexusEndpointStore that fault injection wraps, by name.
+var NexusEndpointStoreMethods = []string{
+	"CreateOrUpdateNexusEndpoint",
+	"DeleteNexusEndpoint",
+	"GetNexusEndpoint",
+	"ListNexusEndpoints",
+}
+
 // CreateOrUpdateNexusEndpoint wraps NexusEndpointStore.CreateOrUpdateNexusEndpoint.
 func (d faultInjectionNexusEndpointStore) CreateOrUpdateNexusEndpoint(ctx context.Context, request *_sourcePersistence.InternalCreateOrUpdateNexusEndpointRequest) (err error) {
 	err = d.generator.generate("CreateOrUpdateNexusEndpoint", request).inject(func() error {

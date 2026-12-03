@@ -31,6 +31,15 @@ func newFaultInjectionQueueV2(
 	}
 }
 
+// QueueV2Methods are the methods of QueueV2 that fault injection wraps, by name.
+var QueueV2Methods = []string{
+	"CreateQueue",
+	"EnqueueMessage",
+	"ListQueues",
+	"RangeDeleteMessages",
+	"ReadMessages",
+}
+
 // CreateQueue wraps QueueV2.CreateQueue.
 func (d faultInjectionQueueV2) CreateQueue(ctx context.Context, request *_sourcePersistence.InternalCreateQueueRequest) (ip1 *_sourcePersistence.InternalCreateQueueResponse, err error) {
 	err = d.generator.generate("CreateQueue", request).inject(func() error {

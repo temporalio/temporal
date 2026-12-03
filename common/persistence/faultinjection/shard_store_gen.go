@@ -31,6 +31,13 @@ func newFaultInjectionShardStore(
 	}
 }
 
+// ShardStoreMethods are the methods of ShardStore that fault injection wraps, by name.
+var ShardStoreMethods = []string{
+	"AssertShardOwnership",
+	"GetOrCreateShard",
+	"UpdateShard",
+}
+
 // AssertShardOwnership wraps ShardStore.AssertShardOwnership.
 func (d faultInjectionShardStore) AssertShardOwnership(ctx context.Context, request *_sourcePersistence.AssertShardOwnershipRequest) (err error) {
 	err = d.generator.generate("AssertShardOwnership", request).inject(func() error {

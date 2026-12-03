@@ -31,6 +31,17 @@ func newFaultInjectionClusterMetadataStore(
 	}
 }
 
+// ClusterMetadataStoreMethods are the methods of ClusterMetadataStore that fault injection wraps, by name.
+var ClusterMetadataStoreMethods = []string{
+	"DeleteClusterMetadata",
+	"GetClusterMembers",
+	"GetClusterMetadata",
+	"ListClusterMetadata",
+	"PruneClusterMembership",
+	"SaveClusterMetadata",
+	"UpsertClusterMembership",
+}
+
 // DeleteClusterMetadata wraps ClusterMetadataStore.DeleteClusterMetadata.
 func (d faultInjectionClusterMetadataStore) DeleteClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalDeleteClusterMetadataRequest) (err error) {
 	err = d.generator.generate("DeleteClusterMetadata", request).inject(func() error {

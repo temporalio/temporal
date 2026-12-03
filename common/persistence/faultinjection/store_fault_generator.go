@@ -2,6 +2,7 @@ package faultinjection
 
 import (
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/persistence"
 )
 
 type (
@@ -20,11 +21,13 @@ type (
 func newStoreFaultInjector(
 	storeName config.DataStoreName,
 	cfg *config.FaultInjectionDataStoreConfig,
-	injector config.FaultInjector,
+	runtimeInjectors ...config.FaultInjector,
 ) (*storeFaultInjector, bool) {
 	var injectors []faultInjector
-	if injector != nil {
-		injectors = append(injectors, runtimeFaultInjector(injector))
+	for _, injector := range runtimeInjectors {
+		if injector != nil {
+			injectors = append(injectors, runtimeFaultInjector(injector))
+		}
 	}
 	if len(cfg.Methods) > 0 {
 		injectors = append(injectors, configuredFaultInjector(cfg))
@@ -63,19 +66,19 @@ func configuredFaultInjector(cfg *config.FaultInjectionDataStoreConfig) faultInj
 		if !ok {
 			return nil
 		}
-		return methodGenerator.generate(target.Method)
+		return methodGenerator.generate(target.Method, nil)
 	}
 }
 
 // generate returns a fault from the first injector that chooses to inject one.
 // When this method returns nil, the persistence layer uses the real implementation.
-func (d *storeFaultInjector) generate(methodName string, requests ...any) *fault {
+func (d *storeFaultInjector) generate(methodName string, request persistence.RequestNamespace) *fault {
 	target := config.FaultInjectionTarget{
 		Store:  d.storeName,
 		Method: methodName,
 	}
-	if len(requests) > 0 {
-		target.Request = requests[0]
+	if request != nil {
+		target.Request = request
 	}
 	for _, injector := range d.injectors {
 		if f := injector(target); f != nil {

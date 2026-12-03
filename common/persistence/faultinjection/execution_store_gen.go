@@ -31,6 +31,35 @@ func newFaultInjectionExecutionStore(
 	}
 }
 
+// ExecutionStoreMethods are the methods of ExecutionStore that fault injection wraps, by name.
+var ExecutionStoreMethods = []string{
+	"AddHistoryTasks",
+	"AppendHistoryNodes",
+	"CompleteHistoryTask",
+	"ConflictResolveWorkflowExecution",
+	"CreateWorkflowExecution",
+	"DeleteCurrentWorkflowExecution",
+	"DeleteHistoryBranch",
+	"DeleteHistoryNodes",
+	"DeleteReplicationTaskFromDLQ",
+	"DeleteWorkflowExecution",
+	"ForkHistoryBranch",
+	"GetAllHistoryTreeBranches",
+	"GetCurrentExecution",
+	"GetHistoryTasks",
+	"GetHistoryTreeContainingBranch",
+	"GetReplicationTasksFromDLQ",
+	"GetWorkflowExecution",
+	"IsReplicationDLQEmpty",
+	"ListConcreteExecutions",
+	"PutReplicationTaskToDLQ",
+	"RangeCompleteHistoryTasks",
+	"RangeDeleteReplicationTaskFromDLQ",
+	"ReadHistoryBranch",
+	"SetWorkflowExecution",
+	"UpdateWorkflowExecution",
+}
+
 // AddHistoryTasks wraps ExecutionStore.AddHistoryTasks.
 func (d faultInjectionExecutionStore) AddHistoryTasks(ctx context.Context, request *_sourcePersistence.InternalAddHistoryTasksRequest) (err error) {
 	err = d.generator.generate("AddHistoryTasks", request).inject(func() error {

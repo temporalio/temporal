@@ -31,6 +31,23 @@ func newFaultInjectionTaskStore(
 	}
 }
 
+// TaskStoreMethods are the methods of TaskStore that fault injection wraps, by name.
+var TaskStoreMethods = []string{
+	"CompleteTasksLessThan",
+	"CountTaskQueuesByBuildId",
+	"CreateTaskQueue",
+	"CreateTasks",
+	"DeleteTaskQueue",
+	"GetTaskQueue",
+	"GetTaskQueueUserData",
+	"GetTaskQueuesByBuildId",
+	"GetTasks",
+	"ListTaskQueue",
+	"ListTaskQueueUserDataEntries",
+	"UpdateTaskQueue",
+	"UpdateTaskQueueUserData",
+}
+
 // CompleteTasksLessThan wraps TaskStore.CompleteTasksLessThan.
 func (d faultInjectionTaskStore) CompleteTasksLessThan(ctx context.Context, request *_sourcePersistence.CompleteTasksLessThanRequest) (i1 int, err error) {
 	err = d.generator.generate("CompleteTasksLessThan", request).inject(func() error {
