@@ -164,7 +164,7 @@ func TestHandleNexusCompletion_InvalidOutcome(t *testing.T) {
 }
 
 func TestHandleNexusCompletion_FailureRetainsSuccessfulPayload(t *testing.T) {
-	sched, ctx, node := setupSchedulerForTest(t)
+	sched, ctx, env := setupSchedulerForTest(t)
 	sched.LastCompletionResult = chasm.NewDataField(ctx, &schedulerpb.LastCompletionResult{
 		Success: &commonpb.Payload{Data: []byte("success")},
 	})
@@ -180,10 +180,10 @@ func TestHandleNexusCompletion_FailureRetainsSuccessfulPayload(t *testing.T) {
 		CloseTime: timestamppb.Now(),
 	})
 	require.NoError(t, err)
-	_, err = node.CloseTransaction(context.Background(), true)
+	err = env.CloseTransaction()
 	require.NoError(t, err)
 
-	lastCompletion := sched.LastCompletionResult.Get(chasm.NewContext(context.Background(), node))
+	lastCompletion := sched.LastCompletionResult.Get(env.ReadContext())
 	require.Equal(t, []byte("success"), lastCompletion.Success.Data)
 	require.Equal(t, "failed", lastCompletion.Failure.Message)
 }
