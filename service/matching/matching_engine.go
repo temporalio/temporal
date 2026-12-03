@@ -2969,6 +2969,8 @@ func (e *matchingEngineImpl) ApplyTaskQueueUserDataReplicationEvent(
 		TaskQueueLimitPerBuildId: 0,
 		Source:                   "ApplyTaskQueueUserDataReplicationEvent",
 		replicationObservation:   observation,
+		// The merge recomputes from current data, so a conflict just means our copy was stale.
+		RetryOnConflict: true,
 	}
 	_, err = pm.GetUserDataManager().UpdateUserData(ctx, updateOptions, func(current *persistencespb.TaskQueueUserData) (*persistencespb.TaskQueueUserData, bool, error) {
 		incoming := req.GetUserData()

@@ -2,6 +2,7 @@ package replicator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
@@ -211,6 +212,10 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 	// TODO: specify a timeout for processing namespace replication tasks
 	taskCtx := headers.SetCallerInfo(context.TODO(), headers.SystemPreemptableCallerInfo)
 	for taskIndex := range response.Messages.ReplicationTasks {
+		if p.isStopped() {
+			// Don't ack; the next owner reprocesses from the last acked message.
+			return
+		}
 		task := response.Messages.ReplicationTasks[taskIndex]
 		taskMetricsCtx := nsreplication.WithTaskMetricsContext(taskCtx, nsreplication.TaskMetricsContext{
 			SourceCluster:  p.sourceCluster,
@@ -256,7 +261,7 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 				userDataDelivery.firstError = attemptErr
 			}
 			return attemptErr
-		}, policy, isTransientRetryableError)
+		}, policy, p.isRetryable)
 
 		if userDataDelivery != nil {
 			p.emitTaskQueueUserDataApplyResult(userDataDelivery, err)
@@ -264,6 +269,14 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 		if err != nil {
 			metrics.ReplicatorFailures.With(p.metricsHandler).Record(1, metrics.ReplicationTaskTypeTag(task.TaskType))
 			p.logger.Error("Failed to apply replication tasks", tag.Error(err))
+
+			if p.shouldAbandon() {
+				// Failures here are often caused by the handoff itself (e.g. our clients shutting down), and
+				// the new owner reprocesses the task, so neither DLQ it nor ack it.
+				p.logger.Info("Abandoning namespace replication task: processor stopping or no longer owns source cluster",
+					tag.SourceCluster(p.sourceCluster), tag.TaskID(sourceTaskID))
+				return
+			}
 
 			dlqErr := p.writeNamespaceReplicationDLQ(
 				taskCtx, task, policy, userDataDelivery, len(response.Messages.ReplicationTasks)-taskIndex-1,
@@ -403,7 +416,7 @@ func (p *replicationMessageProcessor) writeNamespaceReplicationDLQ(
 		unknown = observation != nil && observation.Stage == persistence.NamespaceReplicationDLQStageEnqueue &&
 			wideevents.TaskQueueUserDataReplicationOutcomeUnknown(err)
 		return err
-	}, policy, isTransientRetryableError)
+	}, policy, p.isRetryable)
 	if delivery == nil {
 		return err
 	}
@@ -625,15 +638,34 @@ func (p *replicationMessageProcessor) Stop() {
 	close(p.done)
 }
 
+func (p *replicationMessageProcessor) isStopped() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// isRetryable stops retries once the processor is stopping, so a handoff doesn't wait out the retry policy.
+func (p *replicationMessageProcessor) isRetryable(err error) bool {
+	return !p.isStopped() && isTransientRetryableError(err)
+}
+
+// shouldAbandon reports whether this processor is stopping or another worker now owns the source cluster.
+func (p *replicationMessageProcessor) shouldAbandon() bool {
+	if p.isStopped() {
+		return true
+	}
+	info, err := p.serviceResolver.Lookup(p.sourceCluster)
+	return err != nil || info.Identity() != p.hostInfo.Identity()
+}
+
 func getWaitDuration() time.Duration {
 	return backoff.Jitter(time.Duration(pollIntervalSecs)*time.Second, pollTimerJitterCoefficient)
 }
 
 func isTransientRetryableError(err error) bool {
-	switch err.(type) {
-	case *serviceerror.InvalidArgument:
-		return false
-	default:
-		return true
-	}
+	var invalidArgument *serviceerror.InvalidArgument
+	return !errors.As(err, &invalidArgument)
 }

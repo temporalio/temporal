@@ -1111,6 +1111,141 @@ func TestUserData_CheckPropagation(t *testing.T) {
 	}, 100*time.Millisecond, 5*time.Millisecond, "CheckTaskQueueUserDataPropagation did not return fast enough")
 }
 
+// startCASUserDataManager starts a root user data manager whose remote writes CAS against the test db, like the
+// owning node does. failWrite, if set, can fail a write before or after it commits.
+func startCASUserDataManager(
+	t *testing.T,
+	failWrite func(call int) (commit bool, err error),
+) (*userDataManagerImpl, *testTaskManager, *atomic.Int32) {
+	controller := gomock.NewController(t)
+	opts := defaultTqmTestOpts(controller)
+	opts.dbq = newTestUnversionedPhysicalQueueKey(defaultNamespaceId, defaultRootTqID, enumspb.TASK_QUEUE_TYPE_WORKFLOW, 0)
+	m := createUserDataManager(t, controller, opts)
+	tm := m.store.(*testTaskManager)
+
+	var calls atomic.Int32
+	opts.matchingClientMock.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *matchingservice.UpdateTaskQueueUserDataRequest, _ ...grpc.CallOption) (*matchingservice.UpdateTaskQueueUserDataResponse, error) {
+			call := int(calls.Add(1))
+			commit, failErr := true, error(nil)
+			if failWrite != nil {
+				commit, failErr = failWrite(call)
+			}
+			if commit {
+				cur, err := tm.GetTaskQueueUserData(ctx, &persistence.GetTaskQueueUserDataRequest{
+					NamespaceID: req.NamespaceId,
+					TaskQueue:   req.TaskQueue,
+				})
+				if err != nil {
+					return nil, err
+				}
+				if cur.UserData.GetVersion() != req.UserData.GetVersion() {
+					return nil, serviceerror.NewInvalidArgumentf("version %d != %d", cur.UserData.GetVersion(), req.UserData.GetVersion())
+				}
+				err = tm.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
+					NamespaceID: req.NamespaceId,
+					Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+						req.TaskQueue: {UserData: req.UserData},
+					},
+				})
+				if err != nil {
+					return nil, err
+				}
+			}
+			if failErr != nil {
+				return nil, failErr
+			}
+			return &matchingservice.UpdateTaskQueueUserDataResponse{}, nil
+		},
+	).AnyTimes()
+
+	m.Start()
+	t.Cleanup(func() {
+		m.Stop()
+		m.goroGroup.Wait()
+	})
+	require.NoError(t, m.WaitUntilInitialized(context.Background()))
+	return m, tm, &calls
+}
+
+func identityUserDataUpdate(data *persistencespb.TaskQueueUserData) (*persistencespb.TaskQueueUserData, bool, error) {
+	return data, false, nil
+}
+
+func TestUserData_UpdateReloadsAfterAmbiguousWrite(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	// First write commits but the caller sees a ctx error (e.g. the caller went away mid-RPC).
+	m, _, calls := startCASUserDataManager(t, func(call int) (bool, error) {
+		if call == 1 {
+			return true, context.Canceled
+		}
+		return true, nil
+	})
+
+	_, err := m.UpdateUserData(ctx, UserDataUpdateOptions{}, identityUserDataUpdate)
+	require.ErrorIs(t, err, context.Canceled)
+
+	// Without a reload this would CAS against the stale version and conflict.
+	version, err := m.UpdateUserData(ctx, UserDataUpdateOptions{}, identityUserDataUpdate)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), version)
+	require.Equal(t, int32(2), calls.Load())
+}
+
+func TestUserData_UpdateConflict(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	writeBehindOurBack := func(t *testing.T, tm *testTaskManager) {
+		require.NoError(t, tm.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
+			NamespaceID: defaultNamespaceId,
+			Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+				defaultRootTqID: {UserData: &persistencespb.VersionedTaskQueueUserData{Version: 0, Data: mkUserData(1)}},
+			},
+		}))
+	}
+
+	t.Run("RetryOnConflict reloads and retries", func(t *testing.T) {
+		t.Parallel()
+		m, tm, calls := startCASUserDataManager(t, nil)
+		writeBehindOurBack(t, tm)
+
+		version, err := m.UpdateUserData(ctx, UserDataUpdateOptions{RetryOnConflict: true}, identityUserDataUpdate)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), version)
+		require.Equal(t, int32(2), calls.Load())
+	})
+
+	t.Run("no retry returns conflict, next update reloads", func(t *testing.T) {
+		t.Parallel()
+		m, tm, calls := startCASUserDataManager(t, nil)
+		writeBehindOurBack(t, tm)
+
+		_, err := m.UpdateUserData(ctx, UserDataUpdateOptions{}, identityUserDataUpdate)
+		var invalidArgument *serviceerror.InvalidArgument
+		require.ErrorAs(t, err, &invalidArgument)
+
+		version, err := m.UpdateUserData(ctx, UserDataUpdateOptions{}, identityUserDataUpdate)
+		require.NoError(t, err)
+		require.Equal(t, int64(2), version)
+		require.Equal(t, int32(2), calls.Load())
+	})
+
+	t.Run("RetryOnConflict gives up after max attempts", func(t *testing.T) {
+		t.Parallel()
+		m, _, calls := startCASUserDataManager(t, func(int) (bool, error) {
+			return false, serviceerror.NewUnavailable("conflict")
+		})
+
+		_, err := m.UpdateUserData(ctx, UserDataUpdateOptions{RetryOnConflict: true}, identityUserDataUpdate)
+		var unavailable *serviceerror.Unavailable
+		require.ErrorAs(t, err, &unavailable)
+		require.Equal(t, int32(maxUserDataConflictAttempts), calls.Load())
+	})
+}
+
 func defaultTqmTestOpts(controller *gomock.Controller) *tqmTestOpts {
 	return &tqmTestOpts{
 		config:             defaultTestConfig(),

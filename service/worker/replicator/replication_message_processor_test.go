@@ -3,6 +3,7 @@ package replicator
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -481,6 +482,41 @@ func TestCustomNamespaceReplicationTaskUsesEventDataProvider(t *testing.T) {
 	require.Equal(t, []byte("custom-task"), eventData.TaskFingerprintData)
 }
 
+func TestHandleReplicationTasksAbandonsFailedTaskWhenOwnershipLost(t *testing.T) {
+	p, task, executor, _, _ := newReplicationEventTestProcessor(t, false, 1)
+	resolver := membership.NewMockServiceResolver(gomock.NewController(t))
+	gomock.InOrder(
+		resolver.EXPECT().Lookup("cluster-a").Return(p.hostInfo, nil),
+		resolver.EXPECT().Lookup("cluster-a").Return(membership.NewHostInfoFromAddress("other-worker"), nil),
+	)
+	p.serviceResolver = resolver
+	executor.EXPECT().Execute(gomock.Any(), task.GetNamespaceTaskAttributes()).Return(serviceerror.NewInvalidArgument("stale"))
+	// No PublishToDLQ expected.
+
+	p.handleReplicationTasks()
+	require.Equal(t, int64(-1), p.lastProcessedMessageID)
+}
+
+func TestHandleReplicationTasksStopsRetryingWhenStopped(t *testing.T) {
+	p, task, executor, _, _ := newReplicationEventTestProcessor(t, false, 5)
+	p.done = make(chan struct{})
+	executor.EXPECT().Execute(gomock.Any(), task.GetNamespaceTaskAttributes()).Times(1).DoAndReturn(
+		func(context.Context, *replicationspb.NamespaceTaskAttributes) error {
+			p.Stop()
+			return serviceerror.NewUnavailable("client connection is closing")
+		},
+	)
+	// No PublishToDLQ expected.
+
+	p.handleReplicationTasks()
+	require.Equal(t, int64(-1), p.lastProcessedMessageID)
+}
+
+func TestIsTransientRetryableErrorUnwraps(t *testing.T) {
+	require.False(t, isTransientRetryableError(fmt.Errorf("wrapped: %w", serviceerror.NewInvalidArgument("bad"))))
+	require.True(t, isTransientRetryableError(fmt.Errorf("wrapped: %w", serviceerror.NewUnavailable("retry"))))
+}
+
 func newReplicationEventTestProcessor(
 	t *testing.T,
 	enabled bool,
@@ -496,7 +532,7 @@ func newReplicationEventTestProcessor(
 	eventLogger := &replicationEventCaptureLogger{}
 	task := namespaceReplicationTaskForProcessorTest()
 	policy := backoff.NewExponentialRetryPolicy(time.Millisecond).WithMaximumAttempts(maximumAttempts)
-	serviceResolver.EXPECT().Lookup("cluster-a").Return(hostInfo, nil)
+	serviceResolver.EXPECT().Lookup("cluster-a").Return(hostInfo, nil).AnyTimes()
 	remotePeer.EXPECT().GetNamespaceReplicationMessages(gomock.Any(), gomock.Any()).Return(
 		&adminservice.GetNamespaceReplicationMessagesResponse{
 			Messages: &replicationspb.ReplicationMessages{

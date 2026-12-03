@@ -43,6 +43,9 @@ const (
 
 const maxFastUserDataFetches = 5
 
+// maxUserDataConflictAttempts bounds UpdateUserData attempts when RetryOnConflict is set.
+const maxUserDataConflictAttempts = 3
+
 // noEphemeralDataVersion as a value for LastKnownEphemeralDataVersion means
 // the caller does not want to receive ephemeral data.
 const noEphemeralDataVersion = -1
@@ -74,6 +77,9 @@ type (
 		// 0 is unset.
 		KnownVersion int64
 		Source       string // informative source for logging
+		// Retry after reloading from db when the write fails with a version conflict. Only safe for update
+		// functions that recompute from the current data and don't set KnownVersion.
+		RetryOnConflict bool
 
 		replicationObservation *userDataReplicationApplyObservation
 	}
@@ -108,6 +114,9 @@ type (
 		userData               *persistencespb.VersionedTaskQueueUserData
 		userDataChanged        chan struct{}
 		userDataState          userDataState
+		// userDataStale is set when a write failed with an unknown outcome (conflict, ctx error), so the in-memory
+		// copy may be behind the db. The next update reloads from db first.
+		userDataStale bool
 		// only set if this partition owns user data of its task queue
 		store             persistence.TaskManager
 		config            *taskQueueConfig
@@ -424,7 +433,10 @@ func (m *userDataManagerImpl) refreshUserDataFromDB(ctx context.Context) error {
 	// think the db has old data if we update between read and verify.
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	return m.refreshUserDataFromDBLocked(ctx)
+}
 
+func (m *userDataManagerImpl) refreshUserDataFromDBLocked(ctx context.Context) error {
 	response, err := m.store.GetTaskQueueUserData(ctx, &persistence.GetTaskQueueUserDataRequest{
 		NamespaceID: m.partition.NamespaceId(),
 		TaskQueue:   m.partition.TaskQueue().Name(),
@@ -437,6 +449,7 @@ func (m *userDataManagerImpl) refreshUserDataFromDB(ctx context.Context) error {
 	}
 
 	if response.UserData.GetVersion() == m.userData.GetVersion() {
+		m.userDataStale = false
 		return nil
 	}
 
@@ -456,6 +469,7 @@ func (m *userDataManagerImpl) refreshUserDataFromDB(ctx context.Context) error {
 
 	// The db has newer data. We can just update to it.
 	m.setUserDataLocked(response.UserData)
+	m.userDataStale = false
 	m.logger.Warn("user data version mismatch: db had newer data; reloading", tags...)
 
 	return nil
@@ -474,7 +488,20 @@ func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDa
 	if err := m.WaitUntilInitialized(ctx); err != nil {
 		return 0, err
 	}
-	newData, shouldReplicate, err := m.updateUserData(ctx, updateFn, options)
+	var newData *persistencespb.VersionedTaskQueueUserData
+	var shouldReplicate bool
+	var err error
+	for attempt := 1; ; attempt++ {
+		var writeFailed bool
+		newData, shouldReplicate, writeFailed, err = m.updateUserData(ctx, updateFn, options)
+		if !writeFailed || !options.RetryOnConflict || !isUserDataWriteConflict(err) ||
+			attempt >= maxUserDataConflictAttempts || ctx.Err() != nil {
+			break
+		}
+		// The failed write marked our copy stale, so the next attempt reloads from db first.
+		m.logger.Info("retrying user data update after write conflict",
+			tag.Error(err), tag.Attempt(int32(attempt)), tag.String("user-data-update-source", options.Source))
+	}
 	if errors.Is(err, errUserDataUnmodified) {
 		return newData.GetVersion(), nil
 	} else if err != nil {
@@ -523,22 +550,30 @@ func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDa
 // The DB write is performed remotely on an owning node for all user data updates in the namespace.
 //
 // On success returns a pointer to the updated data, which must *not* be mutated, and a boolean indicating whether the
-// data should be replicated.
+// data should be replicated. writeFailed reports whether the error came from the remote db write.
 func (m *userDataManagerImpl) updateUserData(
 	ctx context.Context,
 	updateFn UserDataUpdateFunc,
 	options UserDataUpdateOptions,
-) (*persistencespb.VersionedTaskQueueUserData, bool, error) {
+) (_ *persistencespb.VersionedTaskQueueUserData, shouldReplicate bool, writeFailed bool, _ error) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
 	observation := options.replicationObservation
+	if m.userDataStale {
+		if observation != nil {
+			observation.stage = "reload_user_data"
+		}
+		if err := m.refreshUserDataFromDBLocked(ctx); err != nil {
+			return nil, false, false, err
+		}
+	}
 	if observation != nil {
 		observation.stage = "cached_user_data"
 	}
 	userData, _, err := m.getUserDataLocked()
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	preUpdateData := userData.GetData()
@@ -550,15 +585,15 @@ func (m *userDataManagerImpl) updateUserData(
 		preUpdateData = &persistencespb.TaskQueueUserData{}
 	}
 	if options.KnownVersion > 0 && preUpdateVersion != options.KnownVersion {
-		return nil, false, serviceerror.NewFailedPreconditionf("user data version mismatch: requested: %d, current: %d", options.KnownVersion, preUpdateVersion)
+		return nil, false, false, serviceerror.NewFailedPreconditionf("user data version mismatch: requested: %d, current: %d", options.KnownVersion, preUpdateVersion)
 	}
 	updatedUserData, shouldReplicate, err := updateFn(preUpdateData)
 	if err == errUserDataUnmodified || err == errFairnessOverridesUpdateRejected {
-		return userData, false, err
+		return userData, false, false, err
 	}
 	if err != nil {
 		m.logger.Error("user data update function failed", tag.Error(err), tag.String("user-data-update-source", options.Source))
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	added, removed := GetBuildIdDeltas(preUpdateData.GetVersioningData(), updatedUserData.GetVersioningData())
@@ -571,10 +606,10 @@ func (m *userDataManagerImpl) updateUserData(
 				BuildID:     buildId,
 			})
 			if err != nil {
-				return nil, false, err
+				return nil, false, false, err
 			}
 			if numTaskQueues >= options.TaskQueueLimitPerBuildId {
-				return nil, false, serviceerror.NewFailedPreconditionf("Exceeded max task queues allowed to be mapped to a single build ID: %d", options.TaskQueueLimitPerBuildId)
+				return nil, false, false, serviceerror.NewFailedPreconditionf("Exceeded max task queues allowed to be mapped to a single build ID: %d", options.TaskQueueLimitPerBuildId)
 			}
 		}
 	}
@@ -603,15 +638,25 @@ func (m *userDataManagerImpl) updateUserData(
 		}
 	}
 	if err != nil {
+		// The write may have committed (e.g. ctx canceled after the db write) or lost a version race; either
+		// way our copy may be behind the db.
+		m.userDataStale = true
 		m.logger.Error("failed to push new user data to owning matching node for namespace", tag.Error(err))
-		return nil, false, err
+		return nil, false, true, err
 	}
 
 	updatedVersionedData := &persistencespb.VersionedTaskQueueUserData{Version: preUpdateVersion + 1, Data: updatedUserData}
 	m.logNewUserData("modified user data", updatedVersionedData, tag.String("user-data-update-source", options.Source))
 	m.setUserDataLocked(updatedVersionedData)
 
-	return updatedVersionedData, shouldReplicate, err
+	return updatedVersionedData, shouldReplicate, false, nil
+}
+
+// isUserDataWriteConflict matches the errors UpdateTaskQueueUserData maps version conflicts to.
+func isUserDataWriteConflict(err error) bool {
+	var invalidArgument *serviceerror.InvalidArgument
+	var unavailable *serviceerror.Unavailable
+	return errors.As(err, &invalidArgument) || errors.As(err, &unavailable)
 }
 
 func (m *userDataManagerImpl) HandleGetUserDataRequest(
