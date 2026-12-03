@@ -1766,12 +1766,12 @@ func (n *Node) closeTransactionRecordPrincipals(
 	rootCreated bool,
 	rootClosed bool,
 ) error {
-	if !isActive || (!rootCreated && !rootClosed) {
+	if !isActive || (!rootCreated && !rootClosed) || !n.recordsPrincipals() {
 		// Standby clusters receive the principals through replication.
 		return nil
 	}
 	principal := headers.GetPrincipal(ctx)
-	if principal == nil || !n.recordsPrincipals() {
+	if principal == nil || !n.principalRecordingEnabled() {
 		return nil
 	}
 	root := n.root()
@@ -1804,6 +1804,11 @@ func (n *Node) recordsPrincipals() bool {
 		return false
 	}
 	rc, ok := n.registry.ComponentByID(archetypeID)
+	return ok && rc.recordPrincipals != nil
+}
+
+func (n *Node) principalRecordingEnabled() bool {
+	rc, ok := n.registry.ComponentByID(n.ArchetypeID())
 	return ok && rc.recordPrincipals != nil && rc.recordPrincipals(n.backend.GetNamespaceEntry())
 }
 
