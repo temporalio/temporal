@@ -240,6 +240,63 @@ func (s *standaloneActivityTestSuite) TestPrincipalAttributionIsPersistedAndDesc
 	}, info.GetLastWorkerPrincipal())
 }
 
+func (s *standaloneActivityTestSuite) TestPrincipalAttributionIsNotPersistedWhenDisabled() {
+	const (
+		principalType   = "jwt"
+		principalName   = "worker-subject"
+		respondIdentity = "respond-worker-identity"
+	)
+
+	env := s.newTestEnv(
+		testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalHeader, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, false),
+	)
+	t := s.T()
+
+	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
+		return &authorization.Claims{
+			Subject:  "test-subject",
+			AuthType: principalType,
+			System:   authorization.RoleAdmin,
+		}, nil
+	})
+	env.SetOnAuthorize(func(context.Context, *authorization.Claims, *authorization.CallTarget) (authorization.Result, error) {
+		return authorization.Result{
+			Decision: authorization.DecisionAllow,
+			Principal: &commonpb.Principal{
+				Type: principalType,
+				Name: principalName,
+			},
+		}, nil
+	})
+
+	activityID := testcore.RandomizeStr(t.Name())
+	taskQueue := testcore.RandomizeStr(t.Name())
+	startResp := env.startAndValidateActivity(s.Context(), t, activityID, taskQueue)
+	pollTaskResp := env.pollActivityTaskAndValidate(s.Context(), t, activityID, taskQueue, startResp.RunId)
+
+	_, err := env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: pollTaskResp.TaskToken,
+		Result:    defaultResult,
+		Identity:  respondIdentity,
+	})
+	require.NoError(t, err)
+
+	describeResp, err := env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		ActivityId: activityID,
+		RunId:      startResp.RunId,
+	})
+	require.NoError(t, err)
+	info := describeResp.GetInfo()
+	require.Equal(t, respondIdentity, info.GetLastWorkerIdentity())
+	require.Nil(t, info.GetStartedByPrincipal())
+	require.Nil(t, info.GetClosedByPrincipal())
+	require.Nil(t, info.GetLastWorkerPrincipal())
+}
+
 func (s *standaloneActivityTestSuite) TestLastWorkerAttributionSurvivesTerminationAndTimeout() {
 	const (
 		principalType           = "jwt"

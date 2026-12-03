@@ -51,7 +51,7 @@ func (l *library) NexusServiceProcessors() []*chasm.NexusServiceProcessor {
 func (l *library) Components() []*chasm.RegistrableComponent {
 	opts := []chasm.RegistrableComponentOption{
 		chasm.WithBusinessIDAlias("PayloadStoreId"),
-		chasm.WithRecordPrincipals(),
+		chasm.WithRecordPrincipals(func(*namespace.Namespace) bool { return true }),
 		chasm.WithSpeculativeOptions(func(ns *namespace.Namespace) chasm.SpeculativeOptions {
 			autoPersist := DefaultAutoPersist
 			if l.autoPersist != nil {
