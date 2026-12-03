@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -128,6 +129,13 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	t := s.T()
 	t.Helper()
 	await.Snd(t, ch, value)
+}
+
+// WaitGroup waits for wg to finish or fails the test when its context ends.
+func (s *Suite[T]) WaitGroup(wg *sync.WaitGroup) {
+	t := s.T()
+	t.Helper()
+	await.WaitGroup(t, wg)
 }
 
 // Run creates a parallel subtest. The callback receives a fresh copy of the
