@@ -247,3 +247,29 @@ err = registry.SetRules(set)
   has at most one entry.
 - `Resolve` validates the list as `SetRules` does. Without a `seed`, the set has the
   fallback seed that is the second argument of `Resolve`.
+
+## Observe decisions
+
+`registry.Observe(fn)` calls `fn` for every activation and fire decision, of rules and of
+registered failpoints. `failpoint.TraceTo(w)` is an observer function that writes the chaos
+decisions as lines that start with `CHAOS `, for a harness to parse and for repeating a test or a cluster session:
+
+```go
+stop := registry.Observe(failpoint.TraceTo(os.Stderr))
+defer stop(ctx) // delivers what is queued
+```
+
+```
+CHAOS event=activation key="billing.skipCache" rule="billing.*" active=true
+CHAOS event=fire key="billing.skipCache" scope="tenant=t1" execution=1 action=On rule="billing.*"
+```
+
+Without an observer a fire costs one atomic load. With one, executions never wait for it: events go
+through a bounded queue, and what does not fit is dropped, counted, and reported to the observer as
+an `EventDropped` (`CHAOS event=dropped count=n`) that counts every dropped event, including fires of
+registered failpoints, which the trace does not print. `fn` runs on one goroutine, never concurrently
+with itself. The events that a goroutine causes arrive in its order. Across goroutines they arrive
+in the order they were queued, which can differ from the order of the decisions; the `execution`
+number gives that order for a key and scope under one rule; each rule numbers on its own. The activation of a key name arrives before its fires, as long as `SetRules` does not replace the
+rules.
+An observer sees only what is decided after it was added, so add it before the first execution.

@@ -292,6 +292,7 @@ func (f *Failpoint[T]) execute(r *Registry, scope Scope) (value T, ok bool) {
 	if !fired {
 		return value, false
 	}
+	r.emitFire(f.name, scope, 0, nil, c.action)
 	switch c.action {
 	case ActionReturn, ActionOn:
 		return configured, true

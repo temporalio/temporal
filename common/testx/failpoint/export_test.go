@@ -29,3 +29,6 @@ func UndeclaredSwitch(name string) Switch {
 func UndeclaredKey[T any](name string) Key[T] {
 	return Key[T]{name: name}
 }
+
+// ObserverQueueSize is the number of events that an observer can hold.
+const ObserverQueueSize = observerQueueSize
