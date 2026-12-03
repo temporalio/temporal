@@ -337,6 +337,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewRunExecutionTimeout() {
 	}
 
 	testCompleted := make(chan struct{})
+	defer close(testCompleted)
 	go func() {
 		for {
 			select {
@@ -352,26 +353,20 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewRunExecutionTimeout() {
 		}
 	}()
 
-	s.Eventually(
-		func() bool {
-			descResp, err := env.FrontendClient().DescribeWorkflowExecution(
-				s.Context(),
-				&workflowservice.DescribeWorkflowExecutionRequest{
-					Namespace: env.Namespace().String(),
-					Execution: &commonpb.WorkflowExecution{
-						WorkflowId: id,
-					},
+	s.Await(func(s *ContinueAsNewTestSuite) {
+		descResp, err := env.FrontendClient().DescribeWorkflowExecution(
+			s.Context(),
+			&workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{
+					WorkflowId: id,
 				},
-			)
-			s.NoError(err)
-			return descResp.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT &&
-				descResp.GetWorkflowExecutionInfo().Execution.GetRunId() != we.RunId // validate that workflow did continue as new
-		},
-		time.Second*10,
-		time.Millisecond*50,
-	)
-
-	close(testCompleted)
+			},
+		)
+		s.NoError(err)
+		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, descResp.GetWorkflowExecutionInfo().GetStatus())
+		s.NotEqual(we.GetRunId(), descResp.GetWorkflowExecutionInfo().GetExecution().GetRunId())
+	}, 10*time.Second, 50*time.Millisecond)
 }
 
 func (s *ContinueAsNewTestSuite) TestWorkflowContinueAsNewTaskID() {
