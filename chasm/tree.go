@@ -2040,7 +2040,7 @@ func (n *Node) applySpeculativeTransition() error {
 func (n *Node) pruneSpeculativePureTasks() error {
 	validateContext := NewContext(NewContextWithOperationIntent(context.Background(), OperationIntentProgress), n)
 	for component, componentTasks := range n.newTasks {
-		node, ok := n.attachedNode(component)
+		node, ok := n.findAttachedNode(component)
 		if !ok {
 			delete(n.newTasks, component)
 			continue
@@ -2091,9 +2091,9 @@ func (n *Node) filterSpeculativePureTasks(validateContext Context, componentTask
 	return kept, nil
 }
 
-// attachedNode returns the node of a component that is still in the tree. Replacing a component in
-// place leaves the old value in valueToNode.
-func (n *Node) attachedNode(component any) (*Node, bool) {
+// findAttachedNode looks up a component that is still in the tree.
+// Replacing a component in place leaves the old value in valueToNode.
+func (n *Node) findAttachedNode(component any) (*Node, bool) {
 	node, ok := n.valueToNode[component]
 	if !ok {
 		return nil, false
@@ -2142,7 +2142,7 @@ func (n *Node) takeDueSpeculativePureTasks(now time.Time) ([]speculativePureTask
 	}
 	var due []speculativePureTask
 	for component, componentTasks := range n.newTasks {
-		node, ok := n.attachedNode(component)
+		node, ok := n.findAttachedNode(component)
 		if !ok {
 			delete(n.newTasks, component)
 			continue
@@ -2219,7 +2219,7 @@ func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time) (MemoryWakeup
 			}
 		}
 		// Skip tasks whose component was removed or replaced.
-		if node, ok := n.attachedNode(task.node.value); !ok || node != task.node {
+		if node, ok := n.findAttachedNode(task.node.value); !ok || node != task.node {
 			continue
 		}
 		executed, err := task.node.ExecutePureTask(ctx, task.attributes, task.task)
