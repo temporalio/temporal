@@ -222,13 +222,23 @@ type ClientStartOperationResponse[T any] struct {
 //     [OperationError].
 //
 //  4. Any other error.
-//
-// nolint:revive // (cyclomatic complexity) Containing the entire implementation inline is clearer here.
 func (c *HTTPClient) StartOperation(
 	ctx context.Context,
 	operation string,
 	input any,
 	options nexus.StartOperationOptions,
+) (*ClientStartOperationResponse[*nexus.LazyValue], error) {
+	return c.StartOperationWithUserHeaders(ctx, operation, input, options, nil)
+}
+
+// StartOperationWithUserHeaders sends user headers separately from protocol headers in options.Header.
+// nolint:revive // (cyclomatic complexity) Containing the entire implementation inline is clearer here.
+func (c *HTTPClient) StartOperationWithUserHeaders(
+	ctx context.Context,
+	operation string,
+	input any,
+	options nexus.StartOperationOptions,
+	userHeaders nexus.Header,
 ) (*ClientStartOperationResponse[*nexus.LazyValue], error) {
 	var reader *nexus.Reader
 	var contentLength *int64
@@ -287,10 +297,13 @@ func (c *HTTPClient) StartOperation(
 	}
 	addContextTimeoutToHTTPHeader(ctx, request.Header)
 	if c.encodeUserHeaders {
-		addEncodedUserHeaderToHTTPHeader(options.Header, request.Header)
+		if err := addEncodedUserHeaderToHTTPHeader(userHeaders, request.Header); err != nil {
+			return nil, err
+		}
 	} else {
-		addNexusHeaderToHTTPHeader(options.Header, request.Header)
+		addNexusHeaderToHTTPHeader(userHeaders, request.Header)
 	}
+	addNexusHeaderToHTTPHeader(options.Header, request.Header)
 
 	response, err := c.httpCaller(request)
 	if err != nil {

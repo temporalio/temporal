@@ -141,11 +141,18 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			_, err = client.StartOperation(
+			_, err = client.StartOperationWithUserHeaders(
 				context.Background(),
 				"operation",
 				nil,
-				nexus.StartOperationOptions{Header: nexus.Header{"x-trace": "hello"}},
+				nexus.StartOperationOptions{},
+				nexus.Header{"x-trace": "hello"},
+			)
+			require.ErrorIs(t, err, test.expected)
+			handle, err := client.NewOperationHandle("operation", "operation-token")
+			require.NoError(t, err)
+			err = handle.CancelWithUserHeaders(
+				context.Background(), nexus.CancelOperationOptions{}, nexus.Header{"x-trace": "hello"},
 			)
 			require.ErrorIs(t, err, test.expected)
 		})
