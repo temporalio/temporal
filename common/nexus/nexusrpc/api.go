@@ -6,7 +6,6 @@ package nexusrpc
 import (
 	"context"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"mime"
@@ -131,12 +130,11 @@ headerLoop:
 		if !strings.HasPrefix(lowerK, temporalUserHeaderPrefix) {
 			continue
 		}
-		keyBytes, err := hex.DecodeString(lowerK[len(temporalUserHeaderPrefix):])
-		if err != nil || len(keyBytes) == 0 {
+		key := lowerK[len(temporalUserHeaderPrefix):]
+		if !httpguts.ValidHeaderFieldName(key) {
 			return nil, fmt.Errorf("invalid encoded user header key %q", k)
 		}
-		key := strings.ToLower(string(keyBytes))
-		if !httpguts.ValidHeaderFieldName(key) || len(v) == 0 {
+		if len(v) == 0 {
 			return nil, fmt.Errorf("invalid encoded user header %q", k)
 		}
 		if _, exists := seenEncoded[key]; exists {
