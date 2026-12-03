@@ -156,6 +156,18 @@ func (r *Registry) SetRules(set RuleSet) error {
 	return nil
 }
 
+// ClearRules removes the rules if they are still those of set, and reports whether it did. An owner
+// of rules uses it to remove its own, and leaves the rules that someone replaced them with.
+func (r *Registry) ClearRules(set RuleSet) bool {
+	r.rulesMu.Lock()
+	defer r.rulesMu.Unlock()
+	if !r.rules.Load().sameAs(set) {
+		return false
+	}
+	r.rules.Store(nil)
+	return true
+}
+
 // fireRule reports whether the first rule that matches the key name and the scope fires.
 func (r *Registry) fireRule(name string, scope Scope) bool {
 	list := r.rules.Load()
