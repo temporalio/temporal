@@ -187,7 +187,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 	t.Run("retries after attempt timeout until await timeout", func(t *testing.T) {
 		attemptTimeout := 50 * time.Millisecond
 		pollInterval := 100 * time.Millisecond
-		t.Setenv("TEMPORAL_AWAIT_ATTEMPT_TIMEOUT", attemptTimeout.String())
+		t.Setenv("AWAIT_ATTEMPT_TIMEOUT", attemptTimeout.String())
 
 		ctx := testcontext.For(t)
 		var attempts atomic.Int32
@@ -395,7 +395,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 
 func TestRequire_RetriesAfterSoftCancellation(t *testing.T) {
 	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts
-	t.Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
+	t.Setenv("AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
 
 	synctest.Test(t, func(t *testing.T) {
 		tb := newRecordingTB()
@@ -421,8 +421,8 @@ func TestRequire_DeadlockDetected(t *testing.T) {
 	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts.
 	// Await timeout is long enough that the soft timer fires before parent cancellation,
 	// so the path is: soft fires → log + cancel → condition still running → hard fires.
-	t.Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "50ms")
-	t.Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
+	t.Setenv("AWAIT_SOFT_DEADLOCK_TIMEOUT", "50ms")
+	t.Setenv("AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
 
 	const awaitTimeout = 10 * time.Second
 
@@ -560,4 +560,24 @@ func (r *recordingTB) logs() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return strings.Join(r.logMessages, "\n")
+}
+
+func TestRequire_RejectsInvalidEnv(t *testing.T) { //nolint:parallelsuitelint // t.Setenv forbids parallel tests
+	for _, name := range []string{"AWAIT_ATTEMPT_TIMEOUT", "AWAIT_SOFT_DEADLOCK_TIMEOUT", "AWAIT_HARD_DEADLOCK_TIMEOUT"} {
+		for _, value := range []string{"nope", "50", "0s", "-1s"} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				t.Setenv(name, value)
+
+				called := false
+				tb := newRecordingTB()
+				tb.run(func() {
+					await.RequireTruef(tb, func() bool { called = true; return true }, time.Second, time.Millisecond, "waiting")
+				})
+
+				require.True(t, tb.Failed())
+				require.Contains(t, tb.fatals(), "invalid "+name)
+				require.False(t, called)
+			})
+		}
+	}
 }

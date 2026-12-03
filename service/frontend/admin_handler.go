@@ -1767,7 +1767,6 @@ func createDelegatedBatchRequest(
 		Reason:          adminRequest.GetReason(),
 		VisibilityQuery: adminRequest.GetVisibilityQuery(),
 	}
-	targetExecutionType := enumspb.EXECUTION_TYPE_WORKFLOW
 	// Only delegate destructive operations whose fields can be derived from the admin envelope.
 	switch batchType {
 	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW:
@@ -1781,7 +1780,6 @@ func createDelegatedBatchRequest(
 				Reason:   adminRequest.GetReason(),
 			},
 		}
-		targetExecutionType = enumspb.EXECUTION_TYPE_ACTIVITY
 	case enumspb.BATCH_OPERATION_TYPE_DELETE_WORKFLOW:
 		delegatedBatchRequest.Operation = &workflowservice.StartBatchOperationRequest_DeletionOperation{
 			DeletionOperation: &batchpb.BatchOperationDeletion{Identity: adminRequest.GetIdentity()},
@@ -1790,11 +1788,22 @@ func createDelegatedBatchRequest(
 		delegatedBatchRequest.Operation = &workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation{
 			DeleteActivitiesOperation: &batchpb.BatchOperationDeleteActivities{},
 		}
-		targetExecutionType = enumspb.EXECUTION_TYPE_ACTIVITY
+	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION:
+		delegatedBatchRequest.Operation = &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{
+			TerminateNexusOperationsOperation: &batchpb.BatchOperationTerminateNexusOperations{
+				Identity: adminRequest.GetIdentity(),
+				Reason:   adminRequest.GetReason(),
+			},
+		}
+	case enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION:
+		delegatedBatchRequest.Operation = &workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation{
+			DeleteNexusOperationsOperation: &batchpb.BatchOperationDeleteNexusOperations{},
+		}
 	default:
 		return nil, serviceerror.NewInvalidArgumentf(
 			"batch operation type %v cannot be delegated to the admin API", batchType)
 	}
+	targetExecutionType := batcher.TargetExecutionTypeForRequest(delegatedBatchRequest)
 	for _, execution := range adminRequest.GetExecutions() {
 		delegatedBatchRequest.TargetExecutions = append(delegatedBatchRequest.TargetExecutions, &commonpb.Execution{
 			Type:       targetExecutionType,

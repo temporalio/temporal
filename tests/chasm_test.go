@@ -23,14 +23,16 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/tests"
 	testspb "go.temporal.io/server/chasm/lib/tests/gen/testspb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/debug"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/searchattribute/sadefs"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
 	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
@@ -96,6 +98,72 @@ func (s *ChasmSuite) TestNewPayloadStore() {
 		},
 	)
 	s.NoError(err)
+}
+
+func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+	storeID := tv.WorkflowID()
+	startResp, err := tests.NewPayloadStoreHandler(cenv.chasmCtx, tests.NewPayloadStoreRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     storeID,
+	})
+	s.NoError(err)
+
+	wantPayload := payload.EncodeString("speculative-value")
+	updateStartedAt := time.Now()
+	_, _, err = chasm.UpdateComponent(
+		cenv.chasmCtx,
+		chasm.NewComponentRef[*tests.PayloadStore](chasm.ExecutionKey{
+			NamespaceID: cenv.NamespaceID().String(),
+			BusinessID:  storeID,
+			RunID:       startResp.RunID,
+		}),
+		(*tests.PayloadStore).AddPayload,
+		tests.AddPayloadRequest{PayloadKey: "speculative", Payload: wantPayload},
+		chasm.WithSpeculative(),
+	)
+	s.NoError(err)
+
+	// Poll persistence directly so no foreground operation can flush the cached transition.
+	shardID := common.WorkflowIDToHistoryShard(
+		cenv.NamespaceID().String(), storeID, cenv.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+	)
+	s.Await(func(s *ChasmSuite) {
+		persisted, err := cenv.GetTestCluster().ExecutionManager().GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: cenv.NamespaceID().String(),
+			WorkflowID:  storeID,
+			RunID:       startResp.RunID,
+			ArchetypeID: tests.ArchetypeID,
+		})
+		s.NoError(err)
+		payloadNode := persisted.State.ChasmNodes["Payloads#speculative"]
+		s.NotNil(payloadNode)
+		persistedPayload := &commonpb.Payload{}
+		s.NoError(serialization.Decode(payloadNode.GetData(), persistedPayload))
+		protorequire.ProtoEqual(s.T(), wantPayload, persistedPayload)
+	}, chasmTestTimeout, 50*time.Millisecond)
+
+	elapsed := time.Since(updateStartedAt)
+	s.Greater(elapsed, time.Second)
+	s.T().Logf("Speculative state persisted after %s", elapsed)
+
+	cenv.CloseShard(cenv.NamespaceID().String(), storeID)
+	got, err := tests.GetPayloadHandler(cenv.chasmCtx, tests.GetPayloadRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     storeID,
+		PayloadKey:  "speculative",
+	})
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), wantPayload, got.Payload)
+	desc, err := tests.DescribePayloadStoreHandler(cenv.chasmCtx, tests.DescribePayloadStoreRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     storeID,
+	})
+	s.NoError(err)
+	s.Equal(int64(1), desc.State.TotalCount)
+	s.Equal(int64(len(wantPayload.Data)), desc.State.TotalSize)
 }
 
 func (s *ChasmSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
@@ -1365,14 +1433,14 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 
 	// Wait for visibility records to appear.
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d'", tests.ArchetypeID)
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		resp, err := cenv.FrontendClient().ListWorkflowExecutions(t.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+	s.Await(func(s *ChasmSuite) {
+		resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
 			Namespace: namespaceName,
 			PageSize:  10,
 			Query:     visQuery,
 		})
-		require.NoError(t, err)
-		require.Len(t, resp.Executions, numExecutions)
+		s.NoError(err)
+		s.Len(resp.Executions, numExecutions)
 	}, testcore.WaitForESToSettle, 100*time.Millisecond)
 
 	// Delete the namespace, which should trigger DeleteExecution for all CHASM executions.
@@ -1382,8 +1450,8 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 	s.NoError(err)
 
 	// Verify all CHASM executions are cleaned up from visibility.
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		resp, err := cenv.FrontendClient().ListWorkflowExecutions(t.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+	s.Await(func(s *ChasmSuite) {
+		resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
 			Namespace: namespaceName,
 			PageSize:  10,
 			Query:     visQuery,
@@ -1391,8 +1459,8 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 		if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
 			return // namespace fully deleted is also acceptable
 		}
-		require.NoError(t, err)
-		require.Empty(t, resp.Executions)
+		s.NoError(err)
+		s.Empty(resp.Executions)
 	}, 20*time.Second*debug.TimeoutMultiplier, time.Second)
 }
 
@@ -1469,7 +1537,7 @@ func (s *ChasmSuite) TestArchetypeRetention() {
 			afterClose := time.Now()
 
 			var deleteTask *historytasks.DeleteHistoryEventTask
-			await.Require(s.Context(), s.T(), func(t *await.T) {
+			s.Await(func(s *ChasmSuite) {
 				recorded := recorder.GetRecordedTasksByCategoryFiltered(historytasks.CategoryTimer, testcore.TaskFilter{
 					NamespaceID: env.NamespaceID().String(),
 					WorkflowID:  storeID,
@@ -1480,7 +1548,7 @@ func (s *ChasmSuite) TestArchetypeRetention() {
 						deleteTask = task
 					}
 				}
-				require.NotNil(t, deleteTask, "expected a DeleteHistoryEventTask for retention")
+				s.NotNil(deleteTask, "expected a DeleteHistoryEventTask for retention")
 			}, 5*time.Second, 50*time.Millisecond)
 
 			s.Equal(tests.ArchetypeID, deleteTask.ArchetypeID)
