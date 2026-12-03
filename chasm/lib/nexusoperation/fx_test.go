@@ -86,7 +86,7 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			checkHeaders := func(r *http.Request) {
-				require.Equal(t, test.wantEncoded, r.Header.Get("Temporal-User-Header-782d7472616365") != "")
+				require.Equal(t, test.wantEncoded, r.Header.Get("Temporal-User-Header-x-trace") != "")
 				require.Equal(t, !test.wantEncoded, r.Header.Get("x-trace") != "")
 			}
 			endpointTransport := testRoundTripper(func(r *http.Request) (*http.Response, error) {
@@ -142,11 +142,18 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			_, err = client.StartOperation(
+			_, err = client.StartOperationWithUserHeaders(
 				context.Background(),
 				"operation",
 				nil,
-				nexus.StartOperationOptions{Header: nexus.Header{"x-trace": "hello"}},
+				nexus.StartOperationOptions{},
+				nexus.Header{"x-trace": "hello"},
+			)
+			require.ErrorIs(t, err, test.expected)
+			handle, err := client.NewOperationHandle("operation", "operation-token")
+			require.NoError(t, err)
+			err = handle.CancelWithUserHeaders(
+				context.Background(), nexus.CancelOperationOptions{}, nexus.Header{"x-trace": "hello"},
 			)
 			require.ErrorIs(t, err, test.expected)
 		})

@@ -160,16 +160,14 @@ func addNexusHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header
 	return httpHeader
 }
 
-func addEncodedUserHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header) http.Header {
+func addEncodedUserHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header) error {
 	for k, v := range nexusHeader {
-		// These values are interpreted by the Nexus HTTP handler before user headers are decoded.
-		if strings.EqualFold(k, nexus.HeaderOperationTimeout) || strings.EqualFold(k, HeaderTemporalNexusFailureSupport) {
-			httpHeader.Set(k, v)
-			continue
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Errorf("invalid user header key %q", k)
 		}
-		httpHeader.Set(temporalUserHeaderPrefix+hex.EncodeToString([]byte(strings.ToLower(k))), base64.RawURLEncoding.EncodeToString([]byte(v)))
+		httpHeader.Set(temporalUserHeaderPrefix+strings.ToLower(k), base64.RawURLEncoding.EncodeToString([]byte(v)))
 	}
-	return httpHeader
+	return nil
 }
 
 func addContextTimeoutToHTTPHeader(ctx context.Context, httpHeader http.Header) http.Header {
