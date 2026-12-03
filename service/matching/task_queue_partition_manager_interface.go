@@ -19,6 +19,10 @@ type (
 		Stop(unloadCause)
 		Namespace() *namespace.Namespace
 		WaitUntilInitialized(context.Context) error
+		// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running.
+		StartSessionWorkerQueueDrain()
+		// ExclusiveWorkerAssigned reports whether this sticky partition is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		// AddTask adds a task to the task queue. This method will first attempt a synchronous
 		// match with a poller. When that fails, task will be written to database and later
 		// asynchronously matched with a poller

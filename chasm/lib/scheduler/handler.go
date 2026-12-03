@@ -92,8 +92,10 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 	err = start()
 	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok &&
 		requestID != "" && alreadyStarted.CurrentRequestID == SentinelRequestID(requestID) {
-		h.logger.Info("CreateSchedule replacing sentinel written by the same request",
-			tag.ScheduleID(req.FrontendRequest.ScheduleId))
+		h.logger.Info("CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
+			tag.ScheduleID(req.FrontendRequest.ScheduleId),
+			tag.WorkflowNamespaceID(req.NamespaceId),
+			tag.RequestID(requestID))
 		if err = replaceOwnSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID); err == nil {
 			err = start()
 		}
@@ -176,7 +178,7 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 		// A real scheduler created by this same CreateSchedule request means an
 		// earlier attempt already succeeded on the CHASM path.
 		if req.RequestId != "" && alreadyStarted.CurrentRequestID == req.RequestId {
-			return &schedulerpb.CreateSentinelResponse{CreatedByRequest: true}, nil
+			return &schedulerpb.CreateSentinelResponse{CurrentRequestId: alreadyStarted.CurrentRequestID}, nil
 		}
 		// If a sentinel already exists, succeed idempotently.
 		// If a real scheduler exists, fail.
@@ -196,13 +198,16 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 			},
 			(*struct{})(nil),
 		)
-		return &schedulerpb.CreateSentinelResponse{}, readErr
+		if readErr != nil {
+			return nil, readErr
+		}
+		return &schedulerpb.CreateSentinelResponse{CurrentRequestId: alreadyStarted.CurrentRequestID}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	return &schedulerpb.CreateSentinelResponse{}, nil
+	return &schedulerpb.CreateSentinelResponse{CurrentRequestId: SentinelRequestID(req.RequestId)}, nil
 }
 
 func (h *handler) UpdateSchedule(ctx context.Context, req *schedulerpb.UpdateScheduleRequest) (resp *schedulerpb.UpdateScheduleResponse, err error) {

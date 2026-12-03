@@ -12,12 +12,14 @@ import (
 	"unicode"
 
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	activitypb "go.temporal.io/api/activity/v1"
 	batchpb "go.temporal.io/api/batch/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -27,6 +29,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/adminservicemock/v1"
 	batchspb "go.temporal.io/server/api/batch/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
@@ -39,7 +42,9 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/mockapi/workflowservicemock/v1"
+	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.uber.org/mock/gomock"
 )
@@ -533,6 +538,24 @@ func (s *activitiesSuite) TestAdjustQueryBatchTypeEnum() {
 			expectedResult: "ActivityType='foo'",
 			batchType:      enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY,
 		},
+		{
+			name:           "Terminate nexus operation is filtered to running and paused",
+			query:          "Endpoint='foo'",
+			expectedResult: "(Endpoint='foo') AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')",
+			batchType:      enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+		},
+		{
+			name:           "Cancel nexus operation is filtered to running and paused",
+			query:          "Endpoint='foo'",
+			expectedResult: "(Endpoint='foo') AND (ExecutionStatus='Running' OR ExecutionStatus='Paused')",
+			batchType:      enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION,
+		},
+		{
+			name:           "Delete nexus operation is not filtered",
+			query:          "Endpoint='foo'",
+			expectedResult: "Endpoint='foo'",
+			batchType:      enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION,
+		},
 	}
 	for _, testRun := range tests {
 		s.Run(testRun.name, func() {
@@ -786,6 +809,24 @@ func (s *activitiesSuite) TestIsNonRetryableError() {
 			want:      false,
 		},
 		{
+			name:      "terminal state error for TERMINATE_NEXUS_OPERATION returns true",
+			err:       serviceerror.NewFailedPrecondition("operation already completed"),
+			batchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			want:      true,
+		},
+		{
+			name:      "terminal state error for CANCEL_NEXUS_OPERATION returns true",
+			err:       serviceerror.NewFailedPrecondition("operation already completed"),
+			batchType: enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION,
+			want:      true,
+		},
+		{
+			name:      "terminal state error for DELETE_NEXUS_OPERATION returns false",
+			err:       serviceerror.NewFailedPrecondition("operation already completed"),
+			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION,
+			want:      false,
+		},
+		{
 			// Wrapped errors must still be classified, since the task layer may
 			// annotate before processTaskWithRetries sees the error.
 			name:      "wrapped FailedPrecondition for CANCEL_ACTIVITY returns true",
@@ -1014,8 +1055,8 @@ func (s *activitiesSuite) TestStartTaskProcessor_SignalForwardsRequestFields() {
 func (s *activitiesSuite) TestStartTaskProcessor_AdminBatchRouting() {
 	targetNamespace := "target-namespace"
 
-	testTask := func(batchType enumspb.BatchOperationType) task {
-		if isActivityBatchType(batchType) {
+	testTask := func(executionType enumspb.ExecutionType) task {
+		if executionType == enumspb.EXECUTION_TYPE_ACTIVITY {
 			testPage := &page{
 				targetExecutionInfo: []*commonpb.Execution{{
 					Type:       enumspb.EXECUTION_TYPE_ACTIVITY,
@@ -1054,7 +1095,7 @@ func (s *activitiesSuite) TestStartTaskProcessor_AdminBatchRouting() {
 		taskCh := make(chan task, 1)
 		respCh := make(chan taskResponse, 1)
 		limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 100 }))
-		taskCh <- testTask(batchOperation.GetBatchType())
+		taskCh <- testTask(TargetExecutionTypeForRequest(batchOperation.GetRequest()))
 
 		go a.startTaskProcessor(ctx, batchOperation, targetNamespace, taskCh, respCh, limiter, s.mockFrontendClient, metrics.NoopMetricsHandler, log.NewTestLogger())
 
@@ -1226,6 +1267,22 @@ func (s *activitiesSuite) TestProcessTaskWithRetriesRecordsMetrics() {
 			batchType:          enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY,
 			wantFailureRecords: 1,
 		},
+		{
+			name:      "expected Nexus operation cancel precondition does not record processor error",
+			err:       serviceerror.NewFailedPrecondition("operation is already terminal"),
+			batchType: enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION,
+		},
+		{
+			name:      "expected Nexus operation terminate precondition does not record processor error",
+			err:       serviceerror.NewFailedPrecondition("operation is already terminal"),
+			batchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+		},
+		{
+			name:               "transient Nexus operation terminate failure records processor error",
+			err:                serviceerror.NewUnavailable("history service is unavailable"),
+			batchType:          enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			wantFailureRecords: 1,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1252,6 +1309,20 @@ func (s *activitiesSuite) TestProcessTaskWithRetriesRecordsMetrics() {
 				}
 				s.mockFrontendClient.EXPECT().
 					TerminateActivityExecution(gomock.Any(), gomock.Any()).
+					Return(nil, tt.err)
+			case enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION:
+				batchOperation.Request.Operation = &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{
+					CancelNexusOperationsOperation: &batchpb.BatchOperationCancelNexusOperations{},
+				}
+				s.mockFrontendClient.EXPECT().
+					RequestCancelNexusOperationExecution(gomock.Any(), gomock.Any()).
+					Return(nil, tt.err)
+			case enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION:
+				batchOperation.Request.Operation = &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{
+					TerminateNexusOperationsOperation: &batchpb.BatchOperationTerminateNexusOperations{},
+				}
+				s.mockFrontendClient.EXPECT().
+					TerminateNexusOperationExecution(gomock.Any(), gomock.Any()).
 					Return(nil, tt.err)
 			default:
 				s.FailNow("unsupported batch type", "batch type: %v", tt.batchType)
@@ -1286,73 +1357,193 @@ func (s *activitiesSuite) TestProcessTaskWithRetriesRecordsMetrics() {
 	}
 }
 
-// TestStartTaskProcessor_ActivityTerminalStateIsNotRetried verifies that a
-// FailedPrecondition from an activity cancel is attempted exactly once. A
-// terminal activity never leaves its terminal state, so retrying can never
-// succeed; because processTaskWithRetries retries in place with no backoff, a
-// misclassification here spends all AttemptsOnRetryableError attempts hammering
-// history within milliseconds.
-func (s *activitiesSuite) TestStartTaskProcessor_ActivityTerminalStateIsNotRetried() {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	a := &activities{
-		activityDeps: activityDeps{
-			FrontendClient: s.mockFrontendClient,
-			Logger:         log.NewTestLogger(),
-			MetricsHandler: metrics.NoopMetricsHandler,
+// TestStartTaskProcessor_TerminalStateIsNotRetried verifies that a
+// FailedPrecondition from an activity or Nexus operation terminate/cancel is
+// attempted exactly once. A terminal target never leaves its terminal state, so
+// retrying can never succeed; because processTaskWithRetries retries in place
+// with no backoff, a misclassification here spends all AttemptsOnRetryableError
+// attempts hammering history within milliseconds.
+func (s *activitiesSuite) TestStartTaskProcessor_TerminalStateIsNotRetried() {
+	failedPrecondition := serviceerror.NewFailedPreconditionf("target is in terminal state %v", "Completed")
+	tests := []struct {
+		name          string
+		batchType     enumspb.BatchOperationType
+		operation     func(*workflowservice.StartBatchOperationRequest)
+		executionType enumspb.ExecutionType
+		expect        func(*workflowservicemock.MockWorkflowServiceClient, *atomic.Int32)
+	}{
+		{
+			name:      "activity cancel",
+			batchType: enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY,
+			operation: func(req *workflowservice.StartBatchOperationRequest) {
+				req.Operation = &workflowservice.StartBatchOperationRequest_CancelActivitiesOperation{
+					CancelActivitiesOperation: &batchpb.BatchOperationCancelActivities{Identity: "batch-canceler", Reason: "test"},
+				}
+			},
+			executionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+			expect: func(client *workflowservicemock.MockWorkflowServiceClient, calls *atomic.Int32) {
+				client.EXPECT().
+					RequestCancelActivityExecution(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(context.Context, *workflowservice.RequestCancelActivityExecutionRequest, ...any) (*workflowservice.RequestCancelActivityExecutionResponse, error) {
+						calls.Add(1)
+						return nil, failedPrecondition
+					}).
+					AnyTimes()
+			},
 		},
-	}
-
-	batchOperation := &batchspb.BatchOperationInput{
-		NamespaceId: "some-namespace-id",
-		BatchType:   enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY,
-		// Generous retry budget: the point is that none of it gets used.
-		AttemptsOnRetryableError: 50,
-		Request: &workflowservice.StartBatchOperationRequest{
-			Namespace: "ns",
-			Operation: &workflowservice.StartBatchOperationRequest_CancelActivitiesOperation{
-				CancelActivitiesOperation: &batchpb.BatchOperationCancelActivities{
-					Identity: "batch-canceler",
-					Reason:   "test",
-				},
+		{
+			name:      "Nexus operation cancel",
+			batchType: enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION,
+			operation: func(req *workflowservice.StartBatchOperationRequest) {
+				req.Operation = &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{
+					CancelNexusOperationsOperation: &batchpb.BatchOperationCancelNexusOperations{Identity: "batch-canceler", Reason: "test"},
+				}
+			},
+			executionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
+			expect: func(client *workflowservicemock.MockWorkflowServiceClient, calls *atomic.Int32) {
+				client.EXPECT().
+					RequestCancelNexusOperationExecution(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(context.Context, *workflowservice.RequestCancelNexusOperationExecutionRequest, ...any) (*workflowservice.RequestCancelNexusOperationExecutionResponse, error) {
+						calls.Add(1)
+						return nil, failedPrecondition
+					}).
+					AnyTimes()
+			},
+		},
+		{
+			name:      "Nexus operation terminate",
+			batchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			operation: func(req *workflowservice.StartBatchOperationRequest) {
+				req.Operation = &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{
+					TerminateNexusOperationsOperation: &batchpb.BatchOperationTerminateNexusOperations{Identity: "batch-terminator", Reason: "test"},
+				}
+			},
+			executionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
+			expect: func(client *workflowservicemock.MockWorkflowServiceClient, calls *atomic.Int32) {
+				client.EXPECT().
+					TerminateNexusOperationExecution(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(context.Context, *workflowservice.TerminateNexusOperationExecutionRequest, ...any) (*workflowservice.TerminateNexusOperationExecutionResponse, error) {
+						calls.Add(1)
+						return nil, failedPrecondition
+					}).
+					AnyTimes()
 			},
 		},
 	}
 
-	// The activity completed before the batch reached it -- exactly what a stale
-	// ExecutionStatus='Running' visibility record produces.
-	var calls atomic.Int32
-	s.mockFrontendClient.EXPECT().
-		RequestCancelActivityExecution(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(context.Context, *workflowservice.RequestCancelActivityExecutionRequest, ...any) (*workflowservice.RequestCancelActivityExecutionResponse, error) {
-			calls.Add(1)
-			return nil, serviceerror.NewFailedPreconditionf("activity is in terminal state %v", "Completed")
-		}).
-		AnyTimes()
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
-	testPage := &page{
-		targetExecutionInfo: []*commonpb.Execution{
-			{Type: enumspb.EXECUTION_TYPE_ACTIVITY, BusinessId: "activity-id", RunId: "run-id"},
+			frontendClient := workflowservicemock.NewMockWorkflowServiceClient(gomock.NewController(s.T()))
+			a := &activities{
+				activityDeps: activityDeps{
+					FrontendClient: frontendClient,
+					Logger:         log.NewTestLogger(),
+					MetricsHandler: metrics.NoopMetricsHandler,
+				},
+			}
+
+			request := &workflowservice.StartBatchOperationRequest{Namespace: "ns"}
+			tt.operation(request)
+			batchOperation := &batchspb.BatchOperationInput{
+				NamespaceId: "some-namespace-id",
+				BatchType:   tt.batchType,
+				// Generous retry budget: the point is that none of it gets used.
+				AttemptsOnRetryableError: 50,
+				Request:                  request,
+			}
+
+			// The target completed before the batch reached it -- exactly what a stale
+			// ExecutionStatus='Running' visibility record produces.
+			var calls atomic.Int32
+			tt.expect(frontendClient, &calls)
+
+			testPage := &page{
+				targetExecutionInfo: []*commonpb.Execution{
+					{Type: tt.executionType, BusinessId: "target-id", RunId: "run-id"},
+				},
+			}
+
+			taskCh := make(chan task, 1)
+			respCh := make(chan taskResponse, 1)
+			limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 1000 }))
+
+			go a.startTaskProcessor(ctx, batchOperation, "ns", taskCh, respCh, limiter, frontendClient, metrics.NoopMetricsHandler, log.NewTestLogger())
+
+			taskCh <- task{targetExecution: testPage.targetExecutionInfo[0], attempts: 1, page: testPage}
+
+			select {
+			case resp := <-respCh:
+				s.Require().Error(resp.err)
+			case <-time.After(10 * time.Second):
+				s.FailNow("timed out waiting for task response")
+			}
+
+			s.Equal(int32(1), calls.Load(), "terminal-state failure must not be retried")
+		})
+	}
+}
+
+// TestProcessSingleTask_NexusOperationForwardsRequestFields verifies each Nexus
+// operation batch type calls its RPC against the worker's namespace with the
+// target's IDs and, for terminate/cancel, the requester's identity and reason
+// plus a request ID derived from the job and target. NotFound counts as success.
+func (s *activitiesSuite) TestProcessSingleTask_NexusOperationForwardsRequestFields() {
+	target := &commonpb.Execution{Type: enumspb.EXECUTION_TYPE_NEXUS_OPERATION, BusinessId: "op-id", RunId: "run-id"}
+	tests := []struct {
+		name    string
+		request *workflowservice.StartBatchOperationRequest
+		expect  func()
+	}{
+		{
+			name: "terminate",
+			request: &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{
+				TerminateNexusOperationsOperation: &batchpb.BatchOperationTerminateNexusOperations{Identity: "id", Reason: "why"},
+			}},
+			expect: func() {
+				s.mockFrontendClient.EXPECT().TerminateNexusOperationExecution(gomock.Any(), protomock.Eq(&workflowservice.TerminateNexusOperationExecutionRequest{
+					Namespace: "ns", OperationId: "op-id", RunId: "run-id", Identity: "id", Reason: "why",
+					RequestId: deterministicRequestID("job-id", "terminate-nexus-operation", "op-id", "run-id"),
+				})).Return(&workflowservice.TerminateNexusOperationExecutionResponse{}, nil)
+			},
+		},
+		{
+			name: "cancel",
+			request: &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{
+				CancelNexusOperationsOperation: &batchpb.BatchOperationCancelNexusOperations{Identity: "id", Reason: "why"},
+			}},
+			expect: func() {
+				s.mockFrontendClient.EXPECT().RequestCancelNexusOperationExecution(gomock.Any(), protomock.Eq(&workflowservice.RequestCancelNexusOperationExecutionRequest{
+					Namespace: "ns", OperationId: "op-id", RunId: "run-id", Identity: "id", Reason: "why",
+					RequestId: deterministicRequestID("job-id", "cancel-nexus-operation", "op-id", "run-id"),
+				})).Return(&workflowservice.RequestCancelNexusOperationExecutionResponse{}, nil)
+			},
+		},
+		{
+			// An already-deleted operation returns NotFound, which counts as success.
+			name: "delete",
+			request: &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation{
+				DeleteNexusOperationsOperation: &batchpb.BatchOperationDeleteNexusOperations{},
+			}},
+			expect: func() {
+				s.mockFrontendClient.EXPECT().DeleteNexusOperationExecution(gomock.Any(), protomock.Eq(&workflowservice.DeleteNexusOperationExecutionRequest{
+					Namespace: "ns", OperationId: "op-id", RunId: "run-id",
+				})).Return(nil, serviceerror.NewNotFound("operation not found"))
+			},
 		},
 	}
-
-	taskCh := make(chan task, 1)
-	respCh := make(chan taskResponse, 1)
-	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 1000 }))
-
-	go a.startTaskProcessor(ctx, batchOperation, "ns", taskCh, respCh, limiter, s.mockFrontendClient, metrics.NoopMetricsHandler, log.NewTestLogger())
-
-	taskCh <- task{targetExecution: testPage.targetExecutionInfo[0], attempts: 1, page: testPage}
-
-	select {
-	case resp := <-respCh:
-		s.Require().Error(resp.err)
-	case <-time.After(10 * time.Second):
-		s.FailNow("timed out waiting for task response")
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			tt.expect()
+			// Intentionally different from the worker's bound namespace "ns".
+			tt.request.Namespace = "untrusted-namespace"
+			tt.request.JobId = "job-id"
+			batchOperation := &batchspb.BatchOperationInput{Request: tt.request}
+			s.Require().NoError(s.processSingleTaskForTest(batchOperation, task{targetExecution: target, attempts: 1}))
+		})
 	}
-
-	s.Equal(int32(1), calls.Load(), "terminal-state failure must not be retried")
 }
 
 // TestStartTaskProcessor_InvalidArgumentIsNotRetried verifies that an
@@ -1360,8 +1551,8 @@ func (s *activitiesSuite) TestStartTaskProcessor_ActivityTerminalStateIsNotRetri
 // same arguments fail the same way every time, and processTaskWithRetries retries
 // in place paced only by the batch's rate limiter, so retrying spends the whole
 // AttemptsOnRetryableError budget -- and the batch's request budget -- to arrive
-// at the same failure. Unlike the activity FailedPrecondition case, this holds
-// for every batch type.
+// at the same failure. Unlike the terminate/cancel FailedPrecondition case, this
+// holds for every batch type.
 func (s *activitiesSuite) TestStartTaskProcessor_InvalidArgumentIsNotRetried() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1686,8 +1877,9 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_ProcessesAll
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		adjustedQuery: "ExecutionStatus = 'Completed'",
-		concurrency:   3,
+		adjustedQuery:       "ExecutionStatus = 'Completed'",
+		targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+		concurrency:         3,
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
 
@@ -1779,10 +1971,10 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_ProcessesAll
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		targetNamespace: "test-namespace",
-		adjustedQuery:   "ActivityType = 'test-activity'",
-		batchType:       enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		concurrency:     3,
+		targetNamespace:     "test-namespace",
+		adjustedQuery:       "ActivityType = 'test-activity'",
+		targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+		concurrency:         3,
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
 
@@ -1807,27 +1999,32 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_ProcessesAll
 }
 
 // TestProcessWorkflowsWithProactiveFetching_InitialTargetExecutions verifies
-// that config.initialTargetExecutions builds tasks with the field the batch
-// type's processor actually reads: executionInfo for workflow batch types,
-// targetExecution for activity batch types. Regression test for a panic
+// that config.initialTargetExecutions builds tasks with the field the
+// target's processor actually reads: executionInfo for workflow targets,
+// targetExecution for other targets. Regression test for a panic
 // where a workflow-targeted TargetExecutions batch always populated
 // targetExecution (leaving executionInfo nil), causing a nil pointer
 // dereference in the workflow-op processors (e.g. TerminationOperation).
 func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_InitialTargetExecutions() {
 	tests := []struct {
-		name              string
-		batchType         enumspb.BatchOperationType
-		wantExecutionInfo bool
+		name                string
+		targetExecutionType enumspb.ExecutionType
+		wantExecutionInfo   bool
 	}{
 		{
-			name:              "workflow batch type uses executionInfo",
-			batchType:         enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
-			wantExecutionInfo: true,
+			name:                "workflow target uses executionInfo",
+			targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+			wantExecutionInfo:   true,
 		},
 		{
-			name:              "activity batch type uses targetExecution",
-			batchType:         enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-			wantExecutionInfo: false,
+			name:                "activity target uses targetExecution",
+			targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+			wantExecutionInfo:   false,
+		},
+		{
+			name:                "nexus operation target uses targetExecution",
+			targetExecutionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
+			wantExecutionInfo:   false,
 		},
 	}
 	for _, tt := range tests {
@@ -1867,7 +2064,7 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_InitialTarge
 
 			a := &activities{}
 			config := batchProcessorConfig{
-				batchType:               tt.batchType,
+				targetExecutionType:     tt.targetExecutionType,
 				concurrency:             1,
 				initialTargetExecutions: targetExecutions,
 			}
@@ -1930,9 +2127,9 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_LegacyActivi
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		batchType:         enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		concurrency:       1,
-		initialExecutions: legacyExecutions,
+		targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+		concurrency:         1,
+		initialExecutions:   legacyExecutions,
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
 
@@ -1997,6 +2194,119 @@ func (s *activitiesSuite) TestDeterministicRequestID_ScopedToJob() {
 
 	s.NotEqual(deterministicRequestID(jobA, parts...), deterministicRequestID(jobB, parts...))
 	s.NotEqual(deterministicRequestID(jobA, "signal", "workflow-id", "run-id", "other-signal"), deterministicRequestID(jobA, parts...))
+}
+
+func (s *activitiesSuite) TestFetchPage_ListErrors() {
+	invalidArgument := serviceerror.NewInvalidArgument("bad query")
+	unavailable := serviceerror.NewUnavailable("try again")
+	for _, tc := range []struct {
+		name                string
+		targetExecutionType enumspb.ExecutionType
+		listErr             error
+		expectNonRetrying   bool
+	}{
+		{"workflow invalid argument is non-retryable", enumspb.EXECUTION_TYPE_WORKFLOW, invalidArgument, true},
+		{"activity invalid argument is non-retryable", enumspb.EXECUTION_TYPE_ACTIVITY, invalidArgument, true},
+		{"nexus invalid argument is non-retryable", enumspb.EXECUTION_TYPE_NEXUS_OPERATION, invalidArgument, true},
+		{"workflow other error passes through", enumspb.EXECUTION_TYPE_WORKFLOW, unavailable, false},
+		{"activity other error passes through", enumspb.EXECUTION_TYPE_ACTIVITY, unavailable, false},
+		{"nexus other error passes through", enumspb.EXECUTION_TYPE_NEXUS_OPERATION, unavailable, false},
+	} {
+		s.Run(tc.name, func() {
+			mockSdk := &mocks.Client{}
+			switch tc.targetExecutionType {
+			case enumspb.EXECUTION_TYPE_ACTIVITY:
+				mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
+				s.mockFrontendClient.EXPECT().ListActivityExecutions(gomock.Any(), gomock.Any()).Return(nil, tc.listErr)
+			case enumspb.EXECUTION_TYPE_NEXUS_OPERATION:
+				mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
+				s.mockFrontendClient.EXPECT().ListNexusOperationExecutions(gomock.Any(), gomock.Any()).Return(nil, tc.listErr)
+			default:
+				mockSdk.On("ListWorkflow", mock.Anything, mock.Anything).Return(nil, tc.listErr).Once()
+			}
+			defer mockSdk.AssertExpectations(s.T())
+			config := batchProcessorConfig{
+				targetNamespace:     "test-namespace",
+				adjustedQuery:       "A=B",
+				targetExecutionType: tc.targetExecutionType,
+			}
+
+			_, err := fetchPage(context.Background(), mockSdk, config, nil, 0)
+
+			if !tc.expectNonRetrying {
+				s.Require().ErrorIs(err, tc.listErr)
+				_, isAppErr := errors.AsType[*temporal.ApplicationError](err)
+				s.False(isAppErr)
+				return
+			}
+			appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+			s.Require().True(ok)
+			s.True(appErr.NonRetryable())
+			s.Equal("InvalidArgument", appErr.Type())
+		})
+	}
+}
+
+func (s *activitiesSuite) TestFetchPage_TargetExecutions() {
+	for _, tc := range []struct {
+		name                string
+		targetExecutionType enumspb.ExecutionType
+		expectList          func()
+		expected            []*commonpb.Execution
+	}{
+		{
+			name:                "activity",
+			targetExecutionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+			expectList: func() {
+				s.mockFrontendClient.EXPECT().ListActivityExecutions(gomock.Any(), protomock.Eq(&workflowservice.ListActivityExecutionsRequest{
+					Namespace:     "test-namespace",
+					PageSize:      int32(pageSize),
+					NextPageToken: []byte("token"),
+					Query:         "A=B",
+				})).Return(&workflowservice.ListActivityExecutionsResponse{
+					Executions:    []*activitypb.ActivityExecutionListInfo{{ActivityId: "activity-id", RunId: "run-id"}},
+					NextPageToken: []byte("next-token"),
+				}, nil)
+			},
+			expected: []*commonpb.Execution{{Type: enumspb.EXECUTION_TYPE_ACTIVITY, BusinessId: "activity-id", RunId: "run-id"}},
+		},
+		{
+			name:                "nexus operation",
+			targetExecutionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
+			expectList: func() {
+				s.mockFrontendClient.EXPECT().ListNexusOperationExecutions(gomock.Any(), protomock.Eq(&workflowservice.ListNexusOperationExecutionsRequest{
+					Namespace:     "test-namespace",
+					PageSize:      int32(pageSize),
+					NextPageToken: []byte("token"),
+					Query:         "A=B",
+				})).Return(&workflowservice.ListNexusOperationExecutionsResponse{
+					Operations:    []*nexuspb.NexusOperationExecutionListInfo{{OperationId: "operation-id", RunId: "run-id"}},
+					NextPageToken: []byte("next-token"),
+				}, nil)
+			},
+			expected: []*commonpb.Execution{{Type: enumspb.EXECUTION_TYPE_NEXUS_OPERATION, BusinessId: "operation-id", RunId: "run-id"}},
+		},
+	} {
+		s.Run(tc.name, func() {
+			mockSdk := &mocks.Client{}
+			mockSdk.On("WorkflowService").Return(s.mockFrontendClient)
+			defer mockSdk.AssertExpectations(s.T())
+			tc.expectList()
+			config := batchProcessorConfig{
+				targetNamespace:     "test-namespace",
+				adjustedQuery:       "A=B",
+				targetExecutionType: tc.targetExecutionType,
+			}
+
+			p, err := fetchPage(context.Background(), mockSdk, config, []byte("token"), 3)
+
+			s.Require().NoError(err)
+			protorequire.ProtoSliceEqual(s.T(), tc.expected, p.targetExecutionInfo)
+			s.Equal([]byte("next-token"), p.nextPageToken)
+			s.Equal(3, p.pageNumber)
+			s.Empty(p.executionInfos)
+		})
+	}
 }
 
 func (s *activitiesSuite) TestGetOperationRPS() {
@@ -2097,9 +2407,9 @@ func (s *activitiesSuite) TestProcessWorkflowsWithProactiveFetching_HeartbeatsWi
 
 	a := &activities{}
 	config := batchProcessorConfig{
-		batchType:        enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
-		concurrency:      1,
-		heartbeatTimeout: heartbeatTimeout,
+		targetExecutionType: enumspb.EXECUTION_TYPE_WORKFLOW,
+		concurrency:         1,
+		heartbeatTimeout:    heartbeatTimeout,
 		initialExecutions: []*commonpb.WorkflowExecution{
 			{WorkflowId: "wf-1", RunId: "run-1"},
 		},
@@ -2219,4 +2529,191 @@ func (s *activitiesSuite) processSingleTaskForTest(batchOperation *batchspb.Batc
 	}
 	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 1000 }))
 	return a.processSingleTask(context.Background(), batchOperation, "ns", t, limiter, s.mockFrontendClient, log.NewTestLogger())
+}
+
+func (s *activitiesSuite) TestFetchAllNamespacesPage() {
+	ctx := context.Background()
+	config := batchProcessorConfig{adjustedQuery: "WorkflowType='MyWorkflow'"}
+	listRequest := func(pageToken []byte) *adminservice.ListExecutionsRequest {
+		return &adminservice.ListExecutionsRequest{Query: config.adjustedQuery, PageSize: pageSize, NextPageToken: pageToken}
+	}
+
+	s.Run("lists executions across all namespaces", func() {
+		mockAdminClient := adminservicemock.NewMockAdminServiceClient(s.controller)
+		executions := []*adminservice.VisibilityExecutionInfo{
+			{NamespaceId: "ns-1-id", BusinessId: "wf-1"},
+			{NamespaceId: "ns-2-id", BusinessId: "wf-2"},
+		}
+		mockAdminClient.EXPECT().ListExecutions(gomock.Any(), listRequest([]byte("page-2"))).Return(
+			&adminservice.ListExecutionsResponse{Executions: executions, NextPageToken: []byte("page-3")}, nil)
+
+		p, err := fetchAllNamespacesPage(ctx, mockAdminClient, config, []byte("page-2"), 1)
+		s.Require().NoError(err)
+		s.Equal(executions, p.crossNamespaceExecutionInfos)
+		s.Equal([]byte("page-3"), p.nextPageToken)
+		s.Equal(1, p.pageNumber)
+	})
+
+	s.Run("invalid query is not retryable", func() {
+		mockAdminClient := adminservicemock.NewMockAdminServiceClient(s.controller)
+		mockAdminClient.EXPECT().ListExecutions(gomock.Any(), listRequest(nil)).Return(
+			nil, serviceerror.NewInvalidArgument("invalid search attribute: CustomerId"))
+
+		_, err := fetchAllNamespacesPage(ctx, mockAdminClient, config, nil, 0)
+		var appErr *temporal.ApplicationError
+		s.Require().ErrorAs(err, &appErr)
+		s.True(appErr.NonRetryable())
+	})
+}
+
+func (s *activitiesSuite) TestProcessAdminTask_RefreshWorkflowTasks_AllNamespaces() {
+	mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(s.controller)
+	a := &activities{activityDeps: activityDeps{HistoryClient: mockHistoryClient}}
+	batchOperation := &batchspb.BatchOperationInput{
+		AdminRequest: &adminservice.StartAdminBatchOperationRequest{
+			AllNamespaces: true,
+			Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+				RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+			},
+		},
+	}
+	testTask := task{crossNamespaceExecutionInfo: &adminservice.VisibilityExecutionInfo{
+		NamespaceId: "ns-2-id",
+		ArchetypeId: 7,
+		BusinessId:  "wf-id",
+		RunId:       "run-id",
+	}}
+	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 100 }))
+
+	mockHistoryClient.EXPECT().RefreshWorkflowTasks(gomock.Any(), &historyservice.RefreshWorkflowTasksRequest{
+		NamespaceId: "ns-2-id",
+		ArchetypeId: 7,
+		Request: &adminservice.RefreshWorkflowTasksRequest{
+			NamespaceId: "ns-2-id",
+			Execution:   &commonpb.WorkflowExecution{WorkflowId: "wf-id", RunId: "run-id"},
+		},
+	}).Return(&historyservice.RefreshWorkflowTasksResponse{}, nil)
+
+	s.NoError(a.processAdminTask(context.Background(), batchOperation, testTask, limiter))
+}
+
+func TestProcessWorkflowsWithProactiveFetchingAllNamespaces(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	adminClient := adminservicemock.NewMockAdminServiceClient(controller)
+	historyClient := historyservicemock.NewMockHistoryServiceClient(controller)
+	a := &activities{activityDeps: activityDeps{AdminClient: adminClient, HistoryClient: historyClient}}
+	config := batchProcessorConfig{
+		allNamespaces:    true,
+		adjustedQuery:    "WorkflowType='MyWorkflow'",
+		concurrency:      1,
+		heartbeatTimeout: 40 * time.Millisecond,
+	}
+	batchOperation := &batchspb.BatchOperationInput{
+		AdminRequest: &adminservice.StartAdminBatchOperationRequest{
+			AllNamespaces: true,
+			Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+				RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+			},
+		},
+	}
+	pages := []struct {
+		token     []byte
+		nextToken []byte
+		execution *adminservice.VisibilityExecutionInfo
+	}{
+		{nextToken: []byte("page-2"), execution: &adminservice.VisibilityExecutionInfo{
+			NamespaceId: "ns-1", BusinessId: "wf-1", RunId: "run-1", ArchetypeId: 1,
+		}},
+		{token: []byte("page-2"), execution: &adminservice.VisibilityExecutionInfo{
+			NamespaceId: "ns-2", BusinessId: "wf-2", RunId: "run-2", ArchetypeId: 2,
+		}},
+	}
+	releaseLastPage := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(releaseLastPage) })
+	defer unblock()
+	for i, pg := range pages {
+		adminClient.EXPECT().ListExecutions(gomock.Any(), &adminservice.ListExecutionsRequest{
+			Query: config.adjustedQuery, PageSize: pageSize, NextPageToken: pg.token,
+		}).Return(&adminservice.ListExecutionsResponse{
+			Executions: []*adminservice.VisibilityExecutionInfo{pg.execution}, NextPageToken: pg.nextToken,
+		}, nil)
+		refresh := historyClient.EXPECT().RefreshWorkflowTasks(gomock.Any(), &historyservice.RefreshWorkflowTasksRequest{
+			NamespaceId: pg.execution.GetNamespaceId(),
+			ArchetypeId: pg.execution.GetArchetypeId(),
+			Request: &adminservice.RefreshWorkflowTasksRequest{
+				NamespaceId: pg.execution.GetNamespaceId(),
+				Execution: &commonpb.WorkflowExecution{
+					WorkflowId: pg.execution.GetBusinessId(), RunId: pg.execution.GetRunId(),
+				},
+			},
+		})
+		if i == len(pages)-1 {
+			refresh.DoAndReturn(func(ctx context.Context, _ *historyservice.RefreshWorkflowTasksRequest, _ ...any) (*historyservice.RefreshWorkflowTasksResponse, error) {
+				select {
+				case <-releaseLastPage:
+					return &historyservice.RefreshWorkflowTasksResponse{}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			})
+		} else {
+			refresh.Return(&historyservice.RefreshWorkflowTasksResponse{}, nil)
+		}
+	}
+
+	var testSuite testsuite.WorkflowTestSuite
+	env := testSuite.NewTestActivityEnvironment()
+	heartbeats := make(chan converter.EncodedValues, 1)
+	env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+		select {
+		case heartbeats <- details:
+		default:
+		}
+	})
+	processor := func(ctx context.Context, tasks chan task, responses chan taskResponse, limiter quotas.RequestRateLimiter,
+		frontend workflowservice.WorkflowServiceClient, metricsHandler metrics.Handler, logger log.Logger,
+	) {
+		a.startTaskProcessor(ctx, batchOperation, "", tasks, responses, limiter, frontend, metricsHandler, logger)
+	}
+	limiter := quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 { return 10000 }))
+	runner := func(ctx context.Context) (HeartBeatDetails, error) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		return a.processWorkflowsWithProactiveFetching(ctx, config, processor, limiter, nil,
+			metrics.NoopMetricsHandler, log.NewTestLogger(), HeartBeatDetails{TotalEstimate: 2})
+	}
+	env.RegisterActivity(runner)
+	type result struct {
+		details HeartBeatDetails
+		err     error
+	}
+	results := make(chan result, 1)
+	go func() {
+		encoded, err := env.ExecuteActivity(runner)
+		var details HeartBeatDetails
+		if err == nil {
+			err = encoded.Get(&details)
+		}
+		results <- result{details: details, err: err}
+	}()
+
+	// Keep the last page in flight until the first page's resume token is recorded.
+	await.Require(t.Context(), t, func(t *await.T) {
+		var details HeartBeatDetails
+		select {
+		case encoded := <-heartbeats:
+			require.NoError(t, encoded.Get(&details))
+		case <-t.Context().Done():
+			require.NoError(t, t.Context().Err())
+		}
+		require.Equal(t, HeartBeatDetails{
+			PageToken: []byte("page-2"), CurrentPage: 1, TotalEstimate: 2, SuccessCount: 1,
+		}, details)
+	}, 5*time.Second, time.Millisecond)
+	unblock()
+	completed := await.Rcv(t, results)
+	require.NoError(t, completed.err)
+	require.Equal(t, HeartBeatDetails{CurrentPage: 2, TotalEstimate: 2, SuccessCount: 2}, completed.details)
 }

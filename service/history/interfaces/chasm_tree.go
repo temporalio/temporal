@@ -18,6 +18,7 @@ var _ ChasmTree = (*chasm.Node)(nil)
 // when chasm/tree.go implementation completes.
 type ChasmTree interface {
 	CloseTransaction(ctx context.Context, isActive bool) (chasm.NodesMutation, error)
+	CloseTransactionIfClean(verifyOnly bool) (bool, error)
 	Snapshot(*persistencespb.VersionedTransition) chasm.NodesSnapshot
 	PartitionedSnapshot(*persistencespb.VersionedTransition) (chasm.NodesSnapshot, *persistencespb.ChasmLocalState)
 	ApplySystemMutation(chasm.NodesMutation) error
@@ -52,6 +53,8 @@ type ChasmTree interface {
 		task *tasks.ChasmTask,
 	) (isTaskInTree bool, isValidByComponent bool, err error)
 	IsStale(chasm.ComponentRef) error
+	ScheduleMemoryWakeup() error
+	RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error)
 	Component(chasm.Context, chasm.ComponentRef) (chasm.Component, error)
 	ComponentByPath(chasm.Context, []string) (chasm.Component, error)
 }
