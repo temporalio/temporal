@@ -23,7 +23,7 @@ require.NoError(t, err, report)
 collection and reports what is still alive. `Check` returns a report in all cases, and an
 error when something unexpected is retained.
 
-## Ignore what was there before
+## Exclude existing objects with a baseline
 
 Some objects live for the whole process, such as registries and caches that are filled on
 first use. Warm the code up, then call `IgnoreCurrent` to remember what is still alive and
