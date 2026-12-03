@@ -143,6 +143,7 @@ func newStartTestHandler(t *testing.T) (*handler, context.Context, *metricstest.
 	config := &Config{
 		DisableVisibility:                dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 		EnableActivityEagerDispatchCheck: func(string) bool { return false },
+		EnableDeferredTaskStarted:        dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 		BreakdownMetricsByTaskQueue:      func(string, string, enumspb.TaskQueueType) bool { return true },
 	}
 	registry := chasm.NewRegistry(log.NewTestLogger())

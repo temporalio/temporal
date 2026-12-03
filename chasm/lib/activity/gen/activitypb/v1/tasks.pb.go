@@ -336,6 +336,51 @@ func (x *ScheduleToCloseTimeoutTask) GetStamp() int32 {
 	return 0
 }
 
+type DeferredStartTask struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Dispatch stamp of the attempt that armed the recovery timer.
+	Stamp         int32 `protobuf:"varint,1,opt,name=stamp,proto3" json:"stamp,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeferredStartTask) Reset() {
+	*x = DeferredStartTask{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeferredStartTask) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeferredStartTask) ProtoMessage() {}
+
+func (x *DeferredStartTask) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeferredStartTask.ProtoReflect.Descriptor instead.
+func (*DeferredStartTask) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *DeferredStartTask) GetStamp() int32 {
+	if x != nil {
+		return x.Stamp
+	}
+	return 0
+}
+
 type StartToCloseTimeoutTask struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The current stamp for this activity execution. Used for task validation. See also [ActivityAttemptState].
@@ -346,7 +391,7 @@ type StartToCloseTimeoutTask struct {
 
 func (x *StartToCloseTimeoutTask) Reset() {
 	*x = StartToCloseTimeoutTask{}
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -358,7 +403,7 @@ func (x *StartToCloseTimeoutTask) String() string {
 func (*StartToCloseTimeoutTask) ProtoMessage() {}
 
 func (x *StartToCloseTimeoutTask) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -371,7 +416,7 @@ func (x *StartToCloseTimeoutTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StartToCloseTimeoutTask.ProtoReflect.Descriptor instead.
 func (*StartToCloseTimeoutTask) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{3}
+	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *StartToCloseTimeoutTask) GetStamp() int32 {
@@ -392,7 +437,7 @@ type HeartbeatTimeoutTask struct {
 
 func (x *HeartbeatTimeoutTask) Reset() {
 	*x = HeartbeatTimeoutTask{}
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[4]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -404,7 +449,7 @@ func (x *HeartbeatTimeoutTask) String() string {
 func (*HeartbeatTimeoutTask) ProtoMessage() {}
 
 func (x *HeartbeatTimeoutTask) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[4]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -417,7 +462,7 @@ func (x *HeartbeatTimeoutTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatTimeoutTask.ProtoReflect.Descriptor instead.
 func (*HeartbeatTimeoutTask) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{4}
+	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *HeartbeatTimeoutTask) GetStamp() int32 {
@@ -441,7 +486,7 @@ type WorkerCommandDispatchTask struct {
 
 func (x *WorkerCommandDispatchTask) Reset() {
 	*x = WorkerCommandDispatchTask{}
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[5]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -453,7 +498,7 @@ func (x *WorkerCommandDispatchTask) String() string {
 func (*WorkerCommandDispatchTask) ProtoMessage() {}
 
 func (x *WorkerCommandDispatchTask) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[5]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -466,7 +511,7 @@ func (x *WorkerCommandDispatchTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkerCommandDispatchTask.ProtoReflect.Descriptor instead.
 func (*WorkerCommandDispatchTask) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{5}
+	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *WorkerCommandDispatchTask) GetCommand() isWorkerCommandDispatchTask_Command {
@@ -504,7 +549,7 @@ type CancelCommand struct {
 
 func (x *CancelCommand) Reset() {
 	*x = CancelCommand{}
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[6]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -516,7 +561,7 @@ func (x *CancelCommand) String() string {
 func (*CancelCommand) ProtoMessage() {}
 
 func (x *CancelCommand) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[6]
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -529,7 +574,7 @@ func (x *CancelCommand) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CancelCommand.ProtoReflect.Descriptor instead.
 func (*CancelCommand) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{6}
+	return file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP(), []int{7}
 }
 
 var File_temporal_server_chasm_lib_activity_proto_v1_tasks_proto protoreflect.FileDescriptor
@@ -544,6 +589,8 @@ const file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDesc = "" 
 	"\x1aScheduleToStartTimeoutTask\x12\x14\n" +
 	"\x05stamp\x18\x01 \x01(\x05R\x05stamp\"2\n" +
 	"\x1aScheduleToCloseTimeoutTask\x12\x14\n" +
+	"\x05stamp\x18\x01 \x01(\x05R\x05stamp\")\n" +
+	"\x11DeferredStartTask\x12\x14\n" +
 	"\x05stamp\x18\x01 \x01(\x05R\x05stamp\"/\n" +
 	"\x17StartToCloseTimeoutTask\x12\x14\n" +
 	"\x05stamp\x18\x01 \x01(\x05R\x05stamp\",\n" +
@@ -583,22 +630,23 @@ func file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDescGZIP() 
 }
 
 var file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_goTypes = []any{
 	(DispatchReason)(0),                // 0: temporal.server.chasm.lib.activity.proto.v1.DispatchReason
 	(StartDelayBucket)(0),              // 1: temporal.server.chasm.lib.activity.proto.v1.StartDelayBucket
 	(*ActivityDispatchTask)(nil),       // 2: temporal.server.chasm.lib.activity.proto.v1.ActivityDispatchTask
 	(*ScheduleToStartTimeoutTask)(nil), // 3: temporal.server.chasm.lib.activity.proto.v1.ScheduleToStartTimeoutTask
 	(*ScheduleToCloseTimeoutTask)(nil), // 4: temporal.server.chasm.lib.activity.proto.v1.ScheduleToCloseTimeoutTask
-	(*StartToCloseTimeoutTask)(nil),    // 5: temporal.server.chasm.lib.activity.proto.v1.StartToCloseTimeoutTask
-	(*HeartbeatTimeoutTask)(nil),       // 6: temporal.server.chasm.lib.activity.proto.v1.HeartbeatTimeoutTask
-	(*WorkerCommandDispatchTask)(nil),  // 7: temporal.server.chasm.lib.activity.proto.v1.WorkerCommandDispatchTask
-	(*CancelCommand)(nil),              // 8: temporal.server.chasm.lib.activity.proto.v1.CancelCommand
+	(*DeferredStartTask)(nil),          // 5: temporal.server.chasm.lib.activity.proto.v1.DeferredStartTask
+	(*StartToCloseTimeoutTask)(nil),    // 6: temporal.server.chasm.lib.activity.proto.v1.StartToCloseTimeoutTask
+	(*HeartbeatTimeoutTask)(nil),       // 7: temporal.server.chasm.lib.activity.proto.v1.HeartbeatTimeoutTask
+	(*WorkerCommandDispatchTask)(nil),  // 8: temporal.server.chasm.lib.activity.proto.v1.WorkerCommandDispatchTask
+	(*CancelCommand)(nil),              // 9: temporal.server.chasm.lib.activity.proto.v1.CancelCommand
 }
 var file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_depIdxs = []int32{
 	0, // 0: temporal.server.chasm.lib.activity.proto.v1.ActivityDispatchTask.dispatch_reason:type_name -> temporal.server.chasm.lib.activity.proto.v1.DispatchReason
 	1, // 1: temporal.server.chasm.lib.activity.proto.v1.ActivityDispatchTask.start_delay_bucket:type_name -> temporal.server.chasm.lib.activity.proto.v1.StartDelayBucket
-	8, // 2: temporal.server.chasm.lib.activity.proto.v1.WorkerCommandDispatchTask.cancel:type_name -> temporal.server.chasm.lib.activity.proto.v1.CancelCommand
+	9, // 2: temporal.server.chasm.lib.activity.proto.v1.WorkerCommandDispatchTask.cancel:type_name -> temporal.server.chasm.lib.activity.proto.v1.CancelCommand
 	3, // [3:3] is the sub-list for method output_type
 	3, // [3:3] is the sub-list for method input_type
 	3, // [3:3] is the sub-list for extension type_name
@@ -611,7 +659,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_init() {
 	if File_temporal_server_chasm_lib_activity_proto_v1_tasks_proto != nil {
 		return
 	}
-	file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[5].OneofWrappers = []any{
+	file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_msgTypes[6].OneofWrappers = []any{
 		(*WorkerCommandDispatchTask_Cancel)(nil),
 	}
 	type x struct{}
@@ -620,7 +668,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDesc), len(file_temporal_server_chasm_lib_activity_proto_v1_tasks_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   7,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

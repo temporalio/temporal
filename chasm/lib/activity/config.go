@@ -20,6 +20,12 @@ var (
 		`Disables visibility indexing for newly started standalone activities.`,
 	)
 
+	EnableDeferredTaskStarted = dynamicconfig.NewNamespaceBoolSetting(
+		"activity.enableDeferredTaskStarted",
+		false,
+		`Defers persisting worker pickup for eligible standalone activities during the PoC's 10-second recovery window.`,
+	)
+
 	LongPollTimeout = dynamicconfig.NewNamespaceDurationSetting(
 		"activity.longPollTimeout",
 		common.DefaultLongPollTimeout,
@@ -75,6 +81,7 @@ type Config struct {
 	EnableCallbacks                           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableActivityEagerDispatchCheck          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCancelActivityWorkerCommand         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableDeferredTaskStarted                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnabledCallbackKinds                      dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]callbacks.Kind]
 	Enabled                                   dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableEagerStart                          dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -100,6 +107,7 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		EnableActivityEagerDispatchCheck:          dynamicconfig.EnableActivityEagerDispatchCheck.Get(dc),
 		EnableCallbacks:                           EnableCallbacks.Get(dc),
 		EnableCancelActivityWorkerCommand:         dynamicconfig.EnableCancelActivityWorkerCommand.Get(dc),
+		EnableDeferredTaskStarted:                 EnableDeferredTaskStarted.Get(dc),
 		EnabledCallbackKinds:                      EnabledCallbackKinds.Get(dc),
 		Enabled:                                   Enabled.Get(dc),
 		EnableEagerStart:                          EnableEagerStart.Get(dc),

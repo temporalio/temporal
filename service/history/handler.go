@@ -338,16 +338,33 @@ func (h *Handler) RecordActivityTaskHeartbeat(ctx context.Context, request *hist
 func (h *Handler) RecordActivityTaskStarted(ctx context.Context, request *historyservice.RecordActivityTaskStartedRequest) (*historyservice.RecordActivityTaskStartedResponse, error) {
 	// Handle as standalone activity if request has component ref.
 	if activityRefProto := request.GetComponentRef(); len(activityRefProto) > 0 {
+		var keepInMemory bool
+		var rejection error
 		response, _, err := chasm.UpdateComponent(
 			ctx,
 			activityRefProto,
-			(*activity.Activity).HandleStarted,
+			func(
+				a *activity.Activity,
+				mutableCtx chasm.MutableContext,
+				request *historyservice.RecordActivityTaskStartedRequest,
+			) (*historyservice.RecordActivityTaskStartedResponse, error) {
+				response, err := a.HandleStarted(mutableCtx, request)
+				if _, obsolete := errors.AsType[*serviceerrors.ObsoleteMatchingTask](err); obsolete && a.HasDeferredPickup(mutableCtx) {
+					// The rejected request did not alter the attempt. Keep the cached pickup.
+					keepInMemory = true
+					rejection = err
+					return nil, nil
+				}
+				keepInMemory = len(response.GetDeferredStartReceipt()) > 0 && a.HasDeferredPickup(mutableCtx)
+				return response, err
+			},
 			request,
+			chasm.WithSpeculativeIf(func() bool { return keepInMemory }),
 		)
 		if err != nil {
 			return nil, err
 		}
-		return response, nil
+		return response, rejection
 	}
 
 	// Handle worklow activity (mutable state backed implementation).

@@ -47,6 +47,11 @@ message ScheduleToCloseTimeoutTask {
   int32 stamp = 1;
 }
 
+message DeferredStartTask {
+  // Dispatch stamp of the attempt that armed the recovery timer.
+  int32 stamp = 1;
+}
+
 message StartToCloseTimeoutTask {
   // The current stamp for this activity execution. Used for task validation. See also [ActivityAttemptState].
   int32 stamp = 1;

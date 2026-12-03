@@ -253,6 +253,8 @@ type Task struct {
 	// Reference to the associated Chasm component, if provided.
 	ComponentRef         []byte `protobuf:"bytes,14,opt,name=component_ref,json=componentRef,proto3" json:"component_ref,omitempty"`
 	ActivityAttemptStamp int32  `protobuf:"varint,15,opt,name=activity_attempt_stamp,json=activityAttemptStamp,proto3" json:"activity_attempt_stamp,omitempty"`
+	// Authenticated pickup metadata for a standalone activity with a deferred start.
+	DeferredStartReceipt []byte `protobuf:"bytes,16,opt,name=deferred_start_receipt,json=deferredStartReceipt,proto3" json:"deferred_start_receipt,omitempty"`
 	unknownFields        protoimpl.UnknownFields
 	sizeCache            protoimpl.SizeCache
 }
@@ -390,6 +392,13 @@ func (x *Task) GetActivityAttemptStamp() int32 {
 		return x.ActivityAttemptStamp
 	}
 	return 0
+}
+
+func (x *Task) GetDeferredStartReceipt() []byte {
+	if x != nil {
+		return x.DeferredStartReceipt
+	}
+	return nil
 }
 
 type QueryTask struct {
@@ -696,7 +705,7 @@ const file_temporal_server_api_token_v1_message_proto_rawDesc = "" +
 	"endEventId\x12*\n" +
 	"\x11end_event_version\x18\a \x01(\x03R\x0fendEventVersion\x12+\n" +
 	"\x11persistence_token\x18\b \x01(\fR\x10persistenceToken\x12]\n" +
-	"\x11version_histories\x18\t \x01(\v20.temporal.server.api.history.v1.VersionHistoriesR\x10versionHistoriesJ\x04\b\x01\x10\x02\"\xd8\x04\n" +
+	"\x11version_histories\x18\t \x01(\v20.temporal.server.api.history.v1.VersionHistoriesR\x10versionHistoriesJ\x04\b\x01\x10\x02\"\x8e\x05\n" +
 	"\x04Task\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -715,7 +724,8 @@ const file_temporal_server_api_token_v1_message_proto_rawDesc = "" +
 	"\fstarted_time\x18\f \x01(\v2\x1a.google.protobuf.TimestampR\vstartedTime\x12#\n" +
 	"\rstart_version\x18\r \x01(\x03R\fstartVersion\x12#\n" +
 	"\rcomponent_ref\x18\x0e \x01(\fR\fcomponentRef\x124\n" +
-	"\x16activity_attempt_stamp\x18\x0f \x01(\x05R\x14activityAttemptStamp\"f\n" +
+	"\x16activity_attempt_stamp\x18\x0f \x01(\x05R\x14activityAttemptStamp\x124\n" +
+	"\x16deferred_start_receipt\x18\x10 \x01(\fR\x14deferredStartReceipt\"f\n" +
 	"\tQueryTask\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1d\n" +
 	"\n" +

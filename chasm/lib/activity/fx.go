@@ -15,6 +15,7 @@ var HistoryModule = fx.Module(
 		newWorkerCommandDispatchTaskHandler,
 		newScheduleToStartTimeoutTaskHandler,
 		newScheduleToCloseTimeoutTaskHandler,
+		newDeferredStartTaskHandler,
 		newStartToCloseTimeoutTaskHandler,
 		newHeartbeatTimeoutTaskHandler,
 		newHandler,

@@ -424,6 +424,8 @@ message RecordActivityTaskStartedResponse {
   string activity_run_id = 13;
   // Nexus operation context for this activity, used by workers to select payload serialization.
   temporal.api.nexus.v1.PropagatedSerializationContext nexus_serialization_context = 14;
+  // Authenticated pickup metadata for matching to include in the worker task token.
+  bytes deferred_start_receipt = 15;
 }
 
 message RespondWorkflowTaskCompletedRequest {

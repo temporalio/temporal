@@ -2063,8 +2063,10 @@ type RecordActivityTaskStartedResponse struct {
 	ActivityRunId string `protobuf:"bytes,13,opt,name=activity_run_id,json=activityRunId,proto3" json:"activity_run_id,omitempty"`
 	// Nexus operation context for this activity, used by workers to select payload serialization.
 	NexusSerializationContext *v114.PropagatedSerializationContext `protobuf:"bytes,14,opt,name=nexus_serialization_context,json=nexusSerializationContext,proto3" json:"nexus_serialization_context,omitempty"`
-	unknownFields             protoimpl.UnknownFields
-	sizeCache                 protoimpl.SizeCache
+	// Authenticated pickup metadata for matching to include in the worker task token.
+	DeferredStartReceipt []byte `protobuf:"bytes,15,opt,name=deferred_start_receipt,json=deferredStartReceipt,proto3" json:"deferred_start_receipt,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *RecordActivityTaskStartedResponse) Reset() {
@@ -2191,6 +2193,13 @@ func (x *RecordActivityTaskStartedResponse) GetActivityRunId() string {
 func (x *RecordActivityTaskStartedResponse) GetNexusSerializationContext() *v114.PropagatedSerializationContext {
 	if x != nil {
 		return x.NexusSerializationContext
+	}
+	return nil
+}
+
+func (x *RecordActivityTaskStartedResponse) GetDeferredStartReceipt() []byte {
+	if x != nil {
+		return x.DeferredStartReceipt
 	}
 	return nil
 }
@@ -11162,7 +11171,7 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x11version_directive\x18\f \x01(\v26.temporal.server.api.taskqueue.v1.TaskVersionDirectiveR\x10versionDirective\x12A\n" +
 	"\x1dtask_dispatch_revision_number\x18\r \x01(\x03R\x1ataskDispatchRevisionNumber\x12#\n" +
 	"\rcomponent_ref\x18\x0e \x01(\fR\fcomponentRef\x12H\n" +
-	"\blimiters\x18\x0f \x03(\v2,.temporal.server.api.taskqueue.v1.LimiterRefR\blimiters:\x06\x92\xc4\x03\x02\b\x01J\x04\b\x04\x10\x05J\x04\b\v\x10\f\"\x9b\a\n" +
+	"\blimiters\x18\x0f \x03(\v2,.temporal.server.api.taskqueue.v1.LimiterRefR\blimiters:\x06\x92\xc4\x03\x02\b\x01J\x04\b\x04\x10\x05J\x04\b\v\x10\f\"\xd1\a\n" +
 	"!RecordActivityTaskStartedResponse\x12N\n" +
 	"\x0fscheduled_event\x18\x01 \x01(\v2%.temporal.api.history.v1.HistoryEventR\x0escheduledEvent\x12=\n" +
 	"\fstarted_time\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\vstartedTime\x12\x18\n" +
@@ -11178,7 +11187,8 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\fretry_policy\x18\v \x01(\v2#.temporal.api.common.v1.RetryPolicyR\vretryPolicy\x12#\n" +
 	"\rstart_version\x18\f \x01(\x03R\fstartVersion\x12&\n" +
 	"\x0factivity_run_id\x18\r \x01(\tR\ractivityRunId\x12u\n" +
-	"\x1bnexus_serialization_context\x18\x0e \x01(\v25.temporal.api.nexus.v1.PropagatedSerializationContextR\x19nexusSerializationContext\"\xdc\x01\n" +
+	"\x1bnexus_serialization_context\x18\x0e \x01(\v25.temporal.api.nexus.v1.PropagatedSerializationContextR\x19nexusSerializationContext\x124\n" +
+	"\x16deferred_start_receipt\x18\x0f \x01(\fR\x14deferredStartReceipt\"\xdc\x01\n" +
 	"#RespondWorkflowTaskCompletedRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12o\n" +
 	"\x10complete_request\x18\x02 \x01(\v2D.temporal.api.workflowservice.v1.RespondWorkflowTaskCompletedRequestR\x0fcompleteRequest:!\x92\xc4\x03\x1d2\x1bcomplete_request.task_token\"\xa7\x03\n" +

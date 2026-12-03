@@ -220,7 +220,7 @@ func (e *ChasmEngine) startExecution(
 		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("setting runID is not supported for StartExecution")
 	}
 
-	if options.Speculative {
+	if options.Speculative || options.SpeculativeIf != nil {
 		return chasm.StartExecutionResult{}, chasm.ErrSpeculativeStartExecution
 	}
 
@@ -526,7 +526,7 @@ func (e *ChasmEngine) applyUpdateWithLease(
 	e.setContextMetadata(ctx, chasmTree)
 
 	decision := chasm.TransitionDecision{PersistNow: true}
-	if transitionOptions.Speculative {
+	if transitionOptions.Speculative || (transitionOptions.SpeculativeIf != nil && transitionOptions.SpeculativeIf()) {
 		if err := chasmTree.ApplySpeculativeTransition(ctx); err != nil {
 			return nil, err
 		}

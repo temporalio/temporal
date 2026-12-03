@@ -68,7 +68,7 @@ func (h *activityDispatchTaskHandler) Execute(
 	task *activitypb.ActivityDispatchTask,
 ) error {
 	request, err := h.createMatchingRequest(ctx, activityRef)
-	if err != nil {
+	if err != nil || request == nil {
 		return err
 	}
 
@@ -101,7 +101,7 @@ func (h *activityDispatchTaskHandler) Discard(
 	_ *activitypb.ActivityDispatchTask,
 ) error {
 	request, err := h.createMatchingRequest(ctx, activityRef)
-	if err != nil {
+	if err != nil || request == nil {
 		return err
 	}
 
@@ -203,6 +203,67 @@ func (h *scheduleToCloseTimeoutTaskHandler) Execute(
 	}
 
 	return TransitionTimedOut.Apply(activity, ctx, event)
+}
+
+type deferredStartTaskHandler struct{ chasm.PureTaskHandlerBase }
+
+func newDeferredStartTaskHandler() *deferredStartTaskHandler {
+	return &deferredStartTaskHandler{}
+}
+
+func (h *deferredStartTaskHandler) Validate(
+	ctx chasm.Context,
+	activity *Activity,
+	_ chasm.TaskInvocation,
+	task *activitypb.DeferredStartTask,
+) (bool, error) {
+	if activity.isTerminal() {
+		return false, nil
+	}
+	attempt := activity.LastAttempt.Get(ctx)
+	return attempt.GetDeferredStart().GetDeadline() != nil &&
+		attempt.GetStamp() == task.GetStamp() &&
+		(activity.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED || activity.hasAttemptInProgress()), nil
+}
+
+func (h *deferredStartTaskHandler) Execute(
+	ctx chasm.MutableContext,
+	activity *Activity,
+	_ chasm.TaskAttributes,
+	_ *activitypb.DeferredStartTask,
+) error {
+	attempt := activity.LastAttempt.Get(ctx)
+	if activity.hasAttemptInProgress() {
+		// The timer transaction persists the cached pickup and its pending timeout tasks.
+		attempt.DeferredStart.Deadline = nil
+		metrics.ActivityDeferredTaskStarted.With(ctx.MetricsHandler()).Record(1, metrics.ReasonTag("promoted"))
+		return nil
+	}
+
+	attempt.DeferredStart = nil
+	now := ctx.Now(activity)
+	dispatchTime := attempt.GetDispatchTime().AsTime()
+	scheduleToStart := activity.GetScheduleToStartTimeout().AsDuration()
+	scheduleToStartDeadline := dispatchTime.Add(scheduleToStart)
+	if !now.Before(activity.scheduleToCloseDeadline()) ||
+		(scheduleToStart > 0 && !now.Before(scheduleToStartDeadline)) {
+		// Existing timers can enforce the original deadlines without redispatch.
+		return nil
+	}
+
+	// Fence a potentially lost pickup and give the same attempt one durable dispatch.
+	attempt.Stamp++
+	attempt.DeferredStart = &activitypb.DeferredActivityStart{Stamp: attempt.GetStamp()}
+	if scheduleToStart > 0 {
+		ctx.AddTask(
+			activity,
+			chasm.TaskAttributes{ScheduledTime: scheduleToStartDeadline},
+			&activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()},
+		)
+	}
+	ctx.AddTask(activity, chasm.TaskAttributes{}, activity.newActivityDispatchTask(ctx))
+	metrics.ActivityDeferredTaskStarted.With(ctx.MetricsHandler()).Record(1, metrics.ReasonTag("redispatched"))
+	return nil
 }
 
 type startToCloseTimeoutTaskHandler struct{ chasm.PureTaskHandlerBase }

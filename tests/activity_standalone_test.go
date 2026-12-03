@@ -24,6 +24,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
+	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/chasm/lib/activity"
 	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/chasm/lib/callback"
@@ -2232,6 +2233,79 @@ func (s *standaloneActivityTestSuite) TestVisibilityDisabled() {
 	require.NoError(t, err)
 	require.NotContains(t, persisted.State.GetChasmNodes(), "Visibility")
 	require.True(t, persisted.State.GetExecutionInfo().GetVisibilityNeverQueued())
+}
+
+func (s *standaloneActivityTestSuite) TestDeferredTaskStarted() {
+	env := s.newTestEnv()
+	ctx := s.Context()
+	t := s.T()
+	env.OverrideDynamicConfig(activity.EnableDeferredTaskStarted, true)
+
+	activityID := env.Tv().ActivityID()
+	taskQueue := env.Tv().TaskQueue()
+	start, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+		Namespace:              env.Namespace().String(),
+		ActivityId:             activityID,
+		ActivityType:           env.Tv().ActivityType(),
+		TaskQueue:              taskQueue,
+		RequestId:              env.Tv().RequestID(),
+		ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+	})
+	require.NoError(t, err)
+
+	namespaceID := env.NamespaceID().String()
+	shardID := common.WorkflowIDToHistoryShard(
+		namespaceID,
+		activityID,
+		env.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+	)
+	getRecordVersion := func() int64 {
+		persisted, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: namespaceID,
+			WorkflowID:  activityID,
+			RunID:       start.GetRunId(),
+			ArchetypeID: activity.ArchetypeID,
+		})
+		require.NoError(t, err)
+		return persisted.DBRecordVersion
+	}
+	scheduledVersion := getRecordVersion()
+
+	task, err := env.pollActivityTaskQueue(ctx, taskQueue.GetName())
+	require.NoError(t, err)
+	require.NotEmpty(t, task.GetTaskToken())
+	require.NotNil(t, task.GetStartedTime())
+	require.Equal(t, scheduledVersion, getRecordVersion(), "worker pickup should leave the persisted record unchanged")
+
+	// Drop the cached pickup and reload the exact run before the worker reports completion.
+	_, err = env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace: env.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{
+			WorkflowId: activityID,
+			RunId:      start.GetRunId(),
+		},
+		ArchetypeId: activity.ArchetypeID,
+	})
+	require.NoError(t, err)
+
+	_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: task.GetTaskToken(),
+		Result:    defaultResult,
+	})
+	require.NoError(t, err)
+	require.Equal(t, scheduledVersion+1, getRecordVersion())
+
+	description, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+		Namespace:      env.Namespace().String(),
+		ActivityId:     activityID,
+		RunId:          start.GetRunId(),
+		IncludeOutcome: true,
+	})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, defaultResult, description.GetOutcome().GetResult())
+	protorequire.ProtoEqual(t, task.GetStartedTime(), description.GetInfo().GetLastStartedTime())
 }
 
 func (s *standaloneActivityTestSuite) TestFail() {

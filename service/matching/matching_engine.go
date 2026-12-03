@@ -3921,6 +3921,7 @@ func (e *matchingEngineImpl) createPollActivityTaskQueueResponse(
 		componentRef,
 		activityAttemptStamp,
 	)
+	taskToken.DeferredStartReceipt = historyResponse.GetDeferredStartReceipt()
 	serializedToken, _ := e.tokenSerializer.Serialize(taskToken)
 
 	// This is here to ensure that this field is never nil as expected by the TS SDK.

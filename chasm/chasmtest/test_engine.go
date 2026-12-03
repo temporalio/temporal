@@ -166,7 +166,7 @@ func (e *Engine) StartExecution(
 	opts ...chasm.TransitionOption,
 ) (chasm.StartExecutionResult, error) {
 	options := constructTransitionOptions(opts...)
-	if options.Speculative {
+	if options.Speculative || options.SpeculativeIf != nil {
 		return chasm.StartExecutionResult{}, chasm.ErrSpeculativeStartExecution
 	}
 	bKey := newBusinessKey(ref.ExecutionKey)
@@ -231,7 +231,7 @@ func (e *Engine) UpdateWithStartExecution(
 			if err := conflictPolicyAllowsUpdate(ref, current, options.ConflictPolicy); err != nil {
 				return chasm.EngineUpdateWithStartExecutionResult{}, err
 			}
-			serializedRef, err := e.updateComponentInExecution(ctx, current, ref, updateFn, options.RequestID, options.Speculative)
+			serializedRef, err := e.updateComponentInExecution(ctx, current, ref, updateFn, options)
 			if err != nil {
 				return chasm.EngineUpdateWithStartExecutionResult{}, err
 			}
@@ -296,7 +296,7 @@ func (e *Engine) UpdateComponent(
 		}
 	}
 
-	return e.updateComponentInExecution(ctx, execution, ref, updateFn, options.RequestID, options.Speculative)
+	return e.updateComponentInExecution(ctx, execution, ref, updateFn, options)
 }
 
 func (e *Engine) ReadComponent(
@@ -768,8 +768,7 @@ func (e *Engine) updateComponentInExecution(
 	execution *execution,
 	ref chasm.ComponentRef,
 	updateFn func(chasm.MutableContext, chasm.Component) error,
-	requestID string,
-	speculative bool,
+	options chasm.TransitionOptions,
 ) ([]byte, error) {
 	mutableCtx := chasm.NewMutableContext(ctx, execution.node)
 	component, err := execution.node.Component(mutableCtx, ref)
@@ -782,7 +781,7 @@ func (e *Engine) updateComponentInExecution(
 	}
 
 	decision := chasm.TransitionDecision{PersistNow: true}
-	if speculative {
+	if options.Speculative || (options.SpeculativeIf != nil && options.SpeculativeIf()) {
 		if err = execution.node.ApplySpeculativeTransition(ctx); err != nil {
 			return nil, err
 		}
@@ -797,7 +796,7 @@ func (e *Engine) updateComponentInExecution(
 			return nil, err
 		}
 	}
-	execution.recordRequestID(requestID)
+	execution.recordRequestID(options.RequestID)
 
 	serializedRef, err := mutableCtx.Ref(component)
 	if errors.As(err, new(*serviceerror.NotFound)) {

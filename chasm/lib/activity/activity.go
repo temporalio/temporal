@@ -255,6 +255,11 @@ func (a *Activity) buildWorkerCommandTaskToken(ctx chasm.Context, _ chasm.NoValu
 		attempt.GetComponentRef(),
 		attempt.GetStartedStamp(),
 	)
+	receipt, err := deferredStartReceipt(attempt)
+	if err != nil {
+		return nil, err
+	}
+	token.DeferredStartReceipt = receipt
 
 	return token.Marshal()
 }
@@ -266,11 +271,15 @@ func (a *Activity) HandleStarted(ctx chasm.MutableContext, request *historyservi
 	lastAttempt := a.LastAttempt.Get(ctx)
 	// Return the existing response for a matching retry while the attempt is still in progress.
 	if a.hasAttemptInProgress() && request.GetRequestId() == lastAttempt.GetStartRequestId() {
-		return a.GenerateRecordActivityTaskStartedResponse(ctx, request.GetPollRequest().GetNamespace())
+		return a.startedResponse(ctx, request.GetPollRequest().GetNamespace())
 	}
 	if lastAttempt.GetStamp() != request.GetStamp() {
 		return nil, serviceerrors.NewObsoleteMatchingTask("activity attempt stamp mismatch")
 	}
+	if deadline := a.redispatchDeadline(lastAttempt); !deadline.IsZero() && !ctx.Now(a).Before(deadline) {
+		return nil, serviceerrors.NewObsoleteMatchingTask("activity redispatch deadline expired")
+	}
+	deferStart := lastAttempt.GetDeferredStart()
 	if err := TransitionStarted.Apply(a, ctx, request); err != nil {
 		if errors.Is(err, chasm.ErrInvalidTransition) {
 			return nil, serviceerrors.NewObsoleteMatchingTask(err.Error())
@@ -278,12 +287,28 @@ func (a *Activity) HandleStarted(ctx chasm.MutableContext, request *historyservi
 		return nil, err
 	}
 	a.recordLastWorker(ctx, request.GetPollRequest().GetIdentity())
+	deferPickup := deferStart.GetDeadline() != nil &&
+		deferStart.GetStamp() == request.GetStamp() &&
+		lastAttempt.GetStartedTime().AsTime().Before(deferStart.GetDeadline().AsTime())
+	if deferStart != nil && deferStart.GetStamp() != lastAttempt.GetStamp() {
+		lastAttempt.DeferredStart = nil
+	} else if deferStart != nil {
+		// A pickup after the cutoff can share a stamp with one lost from cache.
+		// Issue a receipt for the new pickup so its request ID is checked too.
+		deferStart.IssuedReceipt = len(deferStart.GetReceiptKey()) > 0
+		if !deferPickup {
+			deferStart.Deadline = nil
+		}
+	}
+	if deferPickup {
+		metrics.ActivityDeferredTaskStarted.With(ctx.MetricsHandler()).Record(1, metrics.ReasonTag("deferred"))
+	}
 	if dispatchTime := a.dispatchTimeForAttempt(lastAttempt); dispatchTime != nil {
 		metrics.TaskScheduleToStartLatency.With(a.taskScheduleToStartMetricsHandler(ctx)).Record(
 			lastAttempt.GetStartedTime().AsTime().Sub(dispatchTime.AsTime()),
 		)
 	}
-	return a.GenerateRecordActivityTaskStartedResponse(ctx, request.GetPollRequest().GetNamespace())
+	return a.startedResponse(ctx, request.GetPollRequest().GetNamespace())
 }
 
 // GenerateRecordActivityTaskStartedResponse generates the response for HandleStarted.
@@ -333,6 +358,9 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 func (a *Activity) RecordCompleted(ctx chasm.MutableContext, applyFn func(ctx chasm.MutableContext) error) error {
 	if err := applyFn(ctx); err != nil {
 		return err
+	}
+	if attempt, ok := a.LastAttempt.TryGet(ctx); ok && attempt.GetDeferredStart() != nil {
+		attempt.DeferredStart = nil
 	}
 	return callback.ScheduleCompletionCallbacks(ctx, a)
 }
@@ -619,27 +647,33 @@ func (a *Activity) StoreOrSelf(ctx chasm.Context) ActivityStore {
 
 // validateActivityTaskToken validates a task token against the current activity state.
 //
-// allowForceCompleteWithNoAttempt permits a by-ID token to pass even though the activity has no
-// attempt in progress (Scheduled or Paused). Only HandleCompleted sets this, mirroring the
-// workflow-activity behavior of letting RespondActivityTaskCompletedById force-complete an
-// activity before any worker has started it.
+// allowCompletionWithoutPickup lets HandleCompleted restore a deferred pickup
+// or complete an activity by ID when no attempt is in progress.
 func (a *Activity) validateActivityTaskToken(
-	ctx chasm.Context,
+	ctx chasm.MutableContext,
 	token *tokenspb.Task,
 	requestNamespaceID string,
-	allowForceCompleteWithNoAttempt bool,
+	allowCompletionWithoutPickup bool,
 ) error {
-	forceCompleteWithNoAttempt := allowForceCompleteWithNoAttempt &&
+	attempt := a.LastAttempt.Get(ctx)
+	if len(token.GetDeferredStartReceipt()) > 0 {
+		if err := a.verifyDeferredPickup(ctx, token, requestNamespaceID, allowCompletionWithoutPickup); err != nil {
+			return err
+		}
+	} else if token.GetAttempt() != ByIDTokenAttempt && attempt.GetDeferredStart().GetIssuedReceipt() {
+		return serviceerror.NewNotFound("activity task not found")
+	}
+	forceCompleteWithNoAttempt := allowCompletionWithoutPickup &&
 		token.Attempt == ByIDTokenAttempt &&
 		!a.hasAttemptInProgress()
 	if !a.hasAttemptInProgress() && !forceCompleteWithNoAttempt {
 		return serviceerror.NewNotFound("activity task not found")
 	}
-	if token.Attempt != ByIDTokenAttempt && token.Attempt != a.LastAttempt.Get(ctx).GetCount() {
+	if token.GetAttempt() != ByIDTokenAttempt && token.GetAttempt() != attempt.GetCount() {
 		return serviceerror.NewNotFound("activity task not found")
 	}
 	tokenStamp := token.GetActivityAttemptStamp()
-	startedStamp := a.LastAttempt.Get(ctx).GetStartedStamp()
+	startedStamp := attempt.GetStartedStamp()
 	// Matching versions without stamped tokens leave tokenStamp zero;
 	// History versions without StartedStamp persistence leave startedStamp zero.
 	requiresLegacyStampCompatibility := tokenStamp == 0 || startedStamp == 0
