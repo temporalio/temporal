@@ -17,6 +17,14 @@ func (s *suite) TestMarked(parallelsuite.Sequential) {
 	})
 }
 
+func (s *suite) TestMarkedWithRun(parallelsuite.Sequential) {
+	s.Run("sub", func(s *suite) {}) // want "use RunSequential in a method that declares parallelsuite.Sequential"
+}
+
+func (s *suite) TestUnmarkedWithRun() {
+	s.Run("sub", func(s *suite) {})
+}
+
 func (s *suite) TestMarkedWithArgument(_ parallelsuite.Sequential, name string) {
 	s.T().Setenv(name, "V")
 }
