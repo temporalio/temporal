@@ -1,6 +1,6 @@
 # Building the local activity handoff branch
 
-Use the [`codex/local-activity-handoff` API branch](https://github.com/Quinn-With-Two-Ns/api/tree/codex/local-activity-handoff) alongside the server branch of the same name. The API worktree contains protobuf sources, not the `go.temporal.io/api` Go module. Until generated bindings are published, build a local Go workspace from the API worktree:
+Use the [`klassenq/local-activity-handoff` API branch](https://github.com/temporalio/api/tree/klassenq/local-activity-handoff) alongside the server branch of the same name. The API worktree contains protobuf sources, not the `go.temporal.io/api` Go module. Until generated bindings are published, build a local Go workspace from the API worktree:
 
 ```sh
 workspace=$(sh cmd/tools/getproto/local-activity-handoff.sh /path/to/temporal-api)
