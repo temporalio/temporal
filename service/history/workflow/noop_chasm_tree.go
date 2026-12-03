@@ -113,6 +113,14 @@ func (*noopChasmTree) ExecuteSideEffectDiscardTask(
 	return nil
 }
 
+func (*noopChasmTree) ScheduleMemoryWakeup() error {
+	return nil
+}
+
+func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryWakeupResult, error) {
+	return chasm.MemoryWakeupResult{}, nil
+}
+
 func (*noopChasmTree) ValidateSideEffectTask(
 	ctx context.Context,
 	task *tasks.ChasmTask,

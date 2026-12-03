@@ -3601,6 +3601,18 @@ func (mr *MockMutableStateMockRecorder) RejectWorkflowExecutionUpdate(updateID, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RejectWorkflowExecutionUpdate", reflect.TypeOf((*MockMutableState)(nil).RejectWorkflowExecutionUpdate), updateID, arg1)
 }
 
+// RemoveDueChasmMemoryTimers mocks base method.
+func (m *MockMutableState) RemoveDueChasmMemoryTimers(fired *tasks.ChasmMemoryTimerTask) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RemoveDueChasmMemoryTimers", fired)
+}
+
+// RemoveDueChasmMemoryTimers indicates an expected call of RemoveDueChasmMemoryTimers.
+func (mr *MockMutableStateMockRecorder) RemoveDueChasmMemoryTimers(fired any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveDueChasmMemoryTimers", reflect.TypeOf((*MockMutableState)(nil).RemoveDueChasmMemoryTimers), fired)
+}
+
 // RemoveSpeculativeWorkflowTaskTimeoutTask mocks base method.
 func (m *MockMutableState) RemoveSpeculativeWorkflowTaskTimeoutTask() {
 	m.ctrl.T.Helper()

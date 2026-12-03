@@ -72,3 +72,24 @@ func TestNamespaceReplicationQueuePublishVisibilityTime(t *testing.T) {
 		})
 	}
 }
+
+func TestNamespaceReplicationQueueObservesReturnedDLQID(t *testing.T) {
+	t.Parallel()
+
+	store := mock.NewMockQueue(gomock.NewController(t))
+	store.EXPECT().Init(gomock.Any(), gomock.Any()).Return(nil)
+	queue, err := persistence.NewNamespaceReplicationQueue(
+		store, serialization.NewSerializer(), "cluster-a", metrics.NoopMetricsHandler, log.NewNoopLogger(),
+	)
+	require.NoError(t, err)
+	store.EXPECT().EnqueueMessageToDLQ(gomock.Any(), gomock.Any()).Return(int64(0), nil)
+
+	var observed persistence.NamespaceReplicationDLQWriteObservation
+	ctx := persistence.WithNamespaceReplicationDLQWriteObservation(t.Context(), &observed)
+	require.NoError(t, queue.PublishToDLQ(ctx, &replicationspb.ReplicationTask{
+		TaskType: enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA,
+	}))
+	require.Equal(t, persistence.NamespaceReplicationDLQStageEnqueue, observed.Stage)
+	require.NotNil(t, observed.MessageID)
+	require.Zero(t, *observed.MessageID)
+}
