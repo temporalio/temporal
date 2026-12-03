@@ -66,7 +66,7 @@ func updateWorkflowRequest(
 }
 
 func sendUpdateNoErrorInternal(s testcore.Env, tv *testvars.TestVars, waitPolicy *updatepb.WaitPolicy) <-chan *workflowservice.UpdateWorkflowExecutionResponse {
-	t := s.T()
+	t := s.T() //nolint:staticcheck // SA1019: callers provide the owning test handle through Env.
 	t.Helper()
 	updateResultCh := sendUpdateInternal(testcore.NewContext(t.Context()), s, tv, waitPolicy, true)
 
@@ -84,7 +84,7 @@ func sendUpdateInternal(
 	waitPolicy *updatepb.WaitPolicy,
 	requireNoError bool,
 ) <-chan updateResponseErr {
-	t := s.T()
+	t := s.T() //nolint:staticcheck // SA1019: callers provide the owning test handle through Env.
 	t.Helper()
 
 	updateResultCh := make(chan updateResponseErr, 1)
