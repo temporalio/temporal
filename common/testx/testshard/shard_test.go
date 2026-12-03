@@ -21,9 +21,9 @@ func TestFromEnv(t *testing.T) {
 		{name: "unset"},
 		{name: "total missing", index: "1"},
 		{name: "index missing", total: "4"},
-		{name: "one shard", total: "1", index: "0", salt: "my-suite", want: Shard{total: 1, salt: "my-suite"}},
-		{name: "first shard", total: "4", index: "0", salt: "my-suite", want: Shard{total: 4, salt: "my-suite"}},
-		{name: "last shard", total: "4", index: "3", salt: "my-suite", want: Shard{index: 3, total: 4, salt: "my-suite"}},
+		{name: "one shard", total: "1", index: "0", salt: "my-suite", want: shardOf(0, 1, "", "my-suite")},
+		{name: "first shard", total: "4", index: "0", salt: "my-suite", want: shardOf(0, 4, "", "my-suite")},
+		{name: "last shard", total: "4", index: "3", salt: "my-suite", want: shardOf(3, 4, "", "my-suite")},
 		{name: "missing salt", total: "4", index: "0", wantErr: "sharding salt is required"},
 		{name: "malformed total", total: "four", index: "0", wantErr: `parsing TESTSHARD_COUNT: strconv.Atoi: parsing "four": invalid syntax`},
 		{name: "zero total", total: "0", index: "0", wantErr: "TESTSHARD_COUNT must be positive: 0"},
@@ -70,8 +70,8 @@ func TestShouldRunTestOwner(t *testing.T) {
 
 func TestSkipUnlessInShardInheritsSelection(t *testing.T) {
 	t.Parallel()
-	selected := Shard{total: 1, salt: "selected-salt"}
-	other := Shard{total: 4, index: 0, salt: "other-salt"}
+	selected := shardOf(0, 1, "", "selected-salt")
+	other := shardOf(0, 4, "", "other-salt")
 	t.Run("suite", func(t *testing.T) {
 		selected.SkipUnlessInShard(t)
 		t.Run("nested", func(t *testing.T) {
@@ -143,4 +143,9 @@ func TestSkipUnlessInShard(t *testing.T) {
 			}
 		})
 	}
+}
+
+// shardOf returns the shard that FromEnv builds for a package without timings.
+func shardOf(index, total int, pkg, salt string) Shard {
+	return Shard{index: index, total: total, pkg: pkg, assigner: NewAssigner(salt, total, nil)}
 }

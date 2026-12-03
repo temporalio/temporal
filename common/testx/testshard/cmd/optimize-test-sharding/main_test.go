@@ -18,8 +18,8 @@ func TestOutputs(t *testing.T) {
 
 func (s *outputsSuite) TestAppendOutputs() {
 	path := filepath.Join(s.T().TempDir(), "output")
-	s.NoError(appendOutputs(path, ".github/test-shard.yml", true))
+	s.NoError(appendOutputs(path, ".github/test-shard-timings.yml", true))
 	data, err := os.ReadFile(path)
 	s.NoError(err)
-	s.Equal("file=.github/test-shard.yml\nchanged=true\n", string(data))
+	s.Equal("file=.github/test-shard-timings.yml\nchanged=true\n", string(data))
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -15,7 +16,7 @@ import (
 
 var errNoMatchingArtifacts = errors.New("no matching artifacts")
 
-func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, depth, expectedShards int) (map[testUnit]float64, error) {
+func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, expectedShards int) (map[testUnit]float64, error) {
 	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
 	if err != nil {
 		return nil, err
@@ -30,18 +31,34 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 		}
 	}
 
-	units := make(map[testUnit]float64)
+	dir, err := os.MkdirTemp("", "testshard-run-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	// A unit is skipped by the shards that do not own it and timed by the one that does, so
+	// the reports of all shards have to be read together.
+	var paths []string
 	for _, artifact := range artifacts {
 		if artifact.Expired {
 			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
 		}
-		durations, err := artifactDurations(ctx, repo, artifact.ID, packages, depth)
+		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
+		if err := os.Mkdir(artifactDir, 0o755); err != nil {
+			return nil, err
+		}
+		files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
+			return strings.EqualFold(path.Ext(name), ".xml")
+		})
 		if err != nil {
 			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
 		}
-		for unit, seconds := range durations {
-			units[unit] += seconds
-		}
+		paths = append(paths, files...)
+	}
+	units, err := reportDurations(paths, packages)
+	if err != nil {
+		return nil, err
 	}
 	if len(units) == 0 {
 		return nil, errors.New("artifacts contain no durations for the configured packages")
@@ -77,20 +94,4 @@ func validateShardArtifacts(artifacts []github.Artifact, count int) error {
 		seen[index] = artifact.Name
 	}
 	return nil
-}
-
-func artifactDurations(ctx context.Context, repo string, id int64, packages []string, depth int) (map[testUnit]float64, error) {
-	dir, err := os.MkdirTemp("", "testshard-artifact-*")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = os.RemoveAll(dir) }()
-
-	paths, err := github.FetchArtifactFiles(ctx, repo, id, dir, func(name string) bool {
-		return strings.EqualFold(path.Ext(name), ".xml")
-	})
-	if err != nil {
-		return nil, err
-	}
-	return reportDurations(paths, packages, depth)
 }
