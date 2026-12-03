@@ -4492,6 +4492,26 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
 }
 
+func (s *nodeSuite) TestScheduleMemoryWakeup_NothingToRun() {
+	root, _ := s.cleanTestComponentTree()
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	s.NoError(root.ScheduleMemoryWakeup())
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+func (s *nodeSuite) TestCloseTransaction_CancelsMemoryTimers() {
+	root, _ := s.cleanTestComponentTree()
+	cancelled := 0
+	s.nodeBackend.HandleCancelChasmMemoryTimers = func() { cancelled++ }
+
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Equal(1, cancelled)
+}
+
 func (s *nodeSuite) TestImmediatePureTaskNowStableWithinTaskOnly() {
 	root := s.testComponentTree()
 
