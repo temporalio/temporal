@@ -4,6 +4,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	"go.temporal.io/server/chasm/lib/collection"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -35,7 +37,13 @@ func TestCollectionHelloCost(t *testing.T) {
 	if os.Getenv("TEMPORAL_COLLECTION_COST") != "1" {
 		t.Skip("set TEMPORAL_COLLECTION_COST=1 to run the local Collection comparison")
 	}
-	const count = 100
+	var items []string
+	for _, name := range []string{"Ada", "Ravi", "Maya", "Zoë", "Kaito", "Amara", "Lina", "Mateo", "Nora", "Samir"} {
+		for _, city := range []string{"Lima", "Oslo", "São Paulo", "Nairobi", "Tokyo", "Seoul", "Pune", "Accra", "Montréal", "Lisbon"} {
+			items = append(items, name+" in "+city)
+		}
+	}
+	count := len(items)
 	for _, mode := range []string{"saa", "collection"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Parallel()
@@ -52,14 +60,17 @@ func TestCollectionHelloCost(t *testing.T) {
 			ns := env.Namespace().String()
 			nsID := env.NamespaceID().String()
 			var sink sync.Map
-			hello := func(i int64) { sink.Store(i, fmt.Sprintf("Hello, World-%03d!", i)) }
+			hello := func(i int64, item string) { sink.Store(i, "Hello, "+item+"!") }
 			sdk := env.SdkClient()
 			w := worker.New(sdk, queue, worker.Options{})
-			w.RegisterActivityWithOptions(func(i int64) error {
-				hello(i)
+			w.RegisterActivityWithOptions(func(i int64, item string) error {
+				hello(i, item)
 				return nil
 			}, sdkactivity.RegisterOptions{Name: "Hello"})
-			w.RegisterActivityWithOptions(func(ctx context.Context, start, end int64) error {
+			w.RegisterActivityWithOptions(func(ctx context.Context, start, end int64, inputs []string) error {
+				if int64(len(inputs)) != end-start {
+					return errors.New("greeting inputs must cover the collection range")
+				}
 				info := sdkactivity.GetInfo(ctx)
 				key := chasm.ExecutionKey{NamespaceID: nsID, BusinessID: info.ActivityID, RunID: info.ActivityRunID}
 				engineCtx, err := host.ChasmContext(ctx)
@@ -72,7 +83,7 @@ func TestCollectionHelloCost(t *testing.T) {
 				}
 				next := progress.Chunk.GetNextIndex()
 				for i := next; i < end; i++ {
-					hello(i)
+					hello(i, inputs[i-start])
 				}
 				return collection.ReportProgress(engineCtx, key, next, end, nil)
 			}, sdkactivity.RegisterOptions{Name: "HelloRange"})
@@ -83,7 +94,7 @@ func TestCollectionHelloCost(t *testing.T) {
 			// Warm up the worker and SQLite before capturing the measurement window.
 			warmup, err := sdk.ExecuteActivity(ctx, sdkclient.StartActivityOptions{
 				ID: "warmup", TaskQueue: queue, ScheduleToCloseTimeout: 30 * time.Second,
-			}, "Hello", int64(-1))
+			}, "Hello", int64(-1), "warmup")
 			require.NoError(t, err)
 			require.NoError(t, warmup.Get(ctx, nil))
 			awaitHelloVisibility[*activity.Activity](ctx, t, query, 1)
@@ -95,17 +106,19 @@ func TestCollectionHelloCost(t *testing.T) {
 			capture := env.StartGlobalMetricCapture()
 			start := time.Now()
 			if mode == "saa" {
-				for i := range int64(count) {
+				for i, item := range items {
 					_, err := sdk.ExecuteActivity(ctx, sdkclient.StartActivityOptions{
 						ID:                     fmt.Sprintf("hello-%d", i),
 						TaskQueue:              queue,
 						ScheduleToCloseTimeout: 30 * time.Second,
 						RetryPolicy:            &temporal.RetryPolicy{MaximumAttempts: 1},
-					}, "Hello", i)
+					}, "Hello", int64(i), item)
 					require.NoError(t, err)
 				}
 			} else {
-				_, err := collection.Start(ctx, collection.StartRequest{
+				input, err := payloads.Encode(items)
+				require.NoError(t, err)
+				_, err = collection.Start(ctx, collection.StartRequest{
 					NamespaceID:            nsID,
 					CollectionID:           tv.Any().String(),
 					RequestID:              tv.RequestID(),
@@ -113,7 +126,8 @@ func TestCollectionHelloCost(t *testing.T) {
 					TaskQueue:              queue,
 					ScheduleToCloseTimeout: 30 * time.Second,
 					RetryPolicy:            &commonpb.RetryPolicy{MaximumAttempts: 1},
-					EndIndex:               count,
+					EndIndex:               int64(count),
+					Input:                  input,
 				})
 				require.NoError(t, err)
 			}
@@ -126,10 +140,10 @@ func TestCollectionHelloCost(t *testing.T) {
 			elapsed := time.Since(start)
 			require.NoError(t, unix.Getrusage(unix.RUSAGE_SELF, &cpuAfter))
 			runtime.ReadMemStats(&heapAfter)
-			for i := range int64(count) {
-				got, ok := sink.Load(i)
+			for i, item := range items {
+				got, ok := sink.Load(int64(i))
 				require.True(t, ok)
-				require.Equal(t, fmt.Sprintf("Hello, World-%03d!", i), got)
+				require.Equal(t, "Hello, "+item+"!", got)
 			}
 
 			cpu := time.Duration(cpuAfter.Utime.Nano() - cpuBefore.Utime.Nano() + cpuAfter.Stime.Nano() - cpuBefore.Stime.Nano())

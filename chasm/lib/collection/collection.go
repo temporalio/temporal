@@ -67,10 +67,12 @@ type StartRequest struct {
 	RetryPolicy            *commonpb.RetryPolicy
 	StartIndex             int64
 	EndIndex               int64
+	// Input contains optional Activity arguments that follow the range bounds.
+	Input *commonpb.Payloads
 }
 
 // Start creates a single-chunk Collection. The worker receives the inclusive
-// start index and exclusive end index as separate arguments.
+// start index and exclusive end index, followed by any caller-supplied arguments.
 func Start(ctx context.Context, req StartRequest) (chasm.StartExecutionResult, error) {
 	if req.NamespaceID == "" || req.CollectionID == "" || req.RequestID == "" || req.ActivityType == "" || req.TaskQueue == "" {
 		return chasm.StartExecutionResult{}, serviceerror.NewInvalidArgument("namespace ID, collection ID, request ID, activity type, and task queue are required")
@@ -89,6 +91,7 @@ func Start(ctx context.Context, req StartRequest) (chasm.StartExecutionResult, e
 	if err != nil {
 		return chasm.StartExecutionResult{}, err
 	}
+	input.Payloads = append(input.Payloads, common.CloneProto(req.Input).GetPayloads()...)
 	key := chasm.ExecutionKey{NamespaceID: req.NamespaceID, BusinessID: req.CollectionID}
 	return chasm.StartExecution(ctx, key, func(ctx chasm.MutableContext, _ chasm.NoValue) (*Collection, error) {
 		a, err := activity.NewStandaloneActivity(ctx, &workflowservice.StartActivityExecutionRequest{
