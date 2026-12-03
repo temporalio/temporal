@@ -4701,6 +4701,39 @@ func (s *nodeSuite) TestSpeculativeSingletonReplacesPersistedTasks() {
 	s.Equal(nextPureTime, s.nodeBackend.TasksByCategory[tasks.CategoryTimer][0].GetVisibilityTime())
 }
 
+func (s *nodeSuite) TestInvalidSpeculativeSingletonReplacementKeepsPersistedTask() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	ctx := context.Background()
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{Data: []byte("old")})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	persisted := root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()
+	s.Require().Len(persisted, 1)
+	oldTask := common.CloneProto(persisted[0])
+
+	tl, ok := s.logger.(*testlogger.TestLogger)
+	s.Require().True(ok)
+	tl.Expect(testlogger.Error, "task attributes cannot have both destination and scheduled specified")
+	mutableCtx = NewMutableContext(ctx, root)
+	component, err = root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{
+		ScheduledTime: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Destination:   "outbound",
+	}, &TestSingletonReplaceSideEffectTask{Data: []byte("replacement")})
+	var internalErr *serviceerror.Internal
+	s.ErrorAs(root.ApplySpeculativeTransition(ctx), &internalErr)
+
+	persisted = root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()
+	s.Require().Len(persisted, 1)
+	s.ProtoEqual(oldTask, persisted[0])
+}
+
 func (s *nodeSuite) TestSpeculativeSingletonIgnoresNewTaskWhilePersistedTaskIsValid() {
 	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()

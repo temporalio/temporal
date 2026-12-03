@@ -2068,6 +2068,9 @@ func (n *Node) pruneSpeculativeTasks() error {
 
 		var validTasks []taskWithAttributes
 		for _, t := range componentTasks {
+			if err := node.validateTaskAttributes(t.attributes); err != nil {
+				return err
+			}
 			valid, err := node.validateTask(
 				validateContext,
 				TaskInvocation{TaskAttributes: t.attributes},
@@ -3234,6 +3237,16 @@ func (n *Node) removeLogicalTask(taskList *[]*persistencespb.ChasmComponentAttri
 	*taskList = slices.Delete(*taskList, index, index+1)
 }
 
+func (n *Node) validateTaskAttributes(attributes TaskAttributes) error {
+	if attributes.IsValid() {
+		return nil
+	}
+	return softassert.UnexpectedInternalErr(
+		n.logger,
+		"task attributes cannot have both destination and scheduled specified",
+		fmt.Errorf("attributes: %v", attributes))
+}
+
 func (n *Node) closeTransactionHandleNewTasks(
 	nextVersionedTransition *persistencespb.VersionedTransition,
 	validateContext Context,
@@ -3248,11 +3261,8 @@ func (n *Node) closeTransactionHandleNewTasks(
 	sortPureTasks := false
 
 	for _, newTask := range newTasks {
-		if !newTask.attributes.IsValid() {
-			return softassert.UnexpectedInternalErr(
-				n.logger,
-				"task attributes cannot have both destination and scheduled specified",
-				fmt.Errorf("attributes: %v", newTask.attributes))
+		if err := n.validateTaskAttributes(newTask.attributes); err != nil {
+			return err
 		}
 
 		valid, err := n.validateTask(
