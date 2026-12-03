@@ -13,8 +13,6 @@ import (
 	"sync/atomic"
 )
 
-// keyName is the name of a declared key. It is distinct from a KeyPattern, which can select many
-// keys, so that the caches of the rules never take a pattern for a name.
 type keyName string
 
 // KeyPattern selects keys by name. "*" matches any text, including none, anywhere in the name;
@@ -22,12 +20,10 @@ type keyName string
 // "*", so every key name is also the pattern that selects only that key.
 type KeyPattern string
 
-// exact reports whether the pattern names one key, so it has no "*".
 func (p KeyPattern) exact() bool {
 	return !strings.Contains(string(p), "*")
 }
 
-// matches reports whether name matches the pattern, where "*" matches any text, including none.
 func (p KeyPattern) matches(name keyName) bool {
 	parts := strings.Split(string(p), "*")
 	text := string(name)
@@ -102,13 +98,11 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 	return next
 }
 
-// sameAs reports whether the list is the one that newRuleList makes of set.
 func (l *ruleList) sameAs(set RuleSet) bool {
 	return l != nil && l.seed == set.Seed &&
 		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Rule == rule })
 }
 
-// find returns the state of the rule in the list, if the list has one and draws with seed.
 func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 	if l == nil || l.seed != seed {
 		return nil
@@ -154,8 +148,6 @@ func (r *ruleState) keyState(seed uint64, name keyName) *keyState {
 	return st
 }
 
-// nameMix returns the hash of a key name for the draws. Callers that draw repeatedly for one name
-// compute it once.
 func nameMix(name string) uint64 {
 	h := fnv.New64a()
 	_, _ = io.WriteString(h, name)
@@ -172,13 +164,11 @@ func draw(seed, mix, n uint64) float64 {
 	return float64(pcg.Uint64()>>11) / (1 << 53)
 }
 
-// candidate is a rule that applies to a key name, with the key's state under that rule.
 type candidate struct {
 	rule *ruleState
 	key  *keyState
 }
 
-// fire numbers an execution in the scope and reports whether it fires.
 func (c candidate) fire(seed uint64, scope Scope) bool {
 	if !c.key.activated {
 		return false
@@ -199,16 +189,12 @@ const (
 // same across runs; it only has to tell scopes apart within one run.
 type scopeKey [maxScopeValues]ScopeValue
 
-// keyState is a key name's state under a rule: its activation and its execution count per scope.
 type keyState struct {
 	activated bool
 	nameMix   uint64
-	// counters holds the execution count per scope.
-	counters syncMap[scopeKey, *atomic.Uint64]
-	// scopes counts the entries in counters.
-	scopes atomic.Int64
-	// overflow counts the executions in scopes without a counter of their own.
-	overflow atomic.Uint64
+	counters  syncMap[scopeKey, *atomic.Uint64]
+	scopes    atomic.Int64
+	overflow  atomic.Uint64
 }
 
 func (k *keyState) counter(scope Scope) *atomic.Uint64 {
@@ -227,7 +213,6 @@ func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 	return c
 }
 
-// validate returns an error if the rules are not valid for SetRules.
 func (s RuleSet) validate() error {
 	rules := s.Rules
 	type id struct {
