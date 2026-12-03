@@ -70,6 +70,7 @@ func run(
 	cancellable bool,
 ) {
 	tb.Helper()
+	checkEnv(tb)
 
 	// Skip if the test already failed — no point polling.
 	if tb.Failed() {
