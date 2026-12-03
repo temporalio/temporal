@@ -3,6 +3,7 @@ package suiteconventions
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +56,11 @@ func awaiting(s, other *testSuite, t *testing.T, ctx context.Context, ch chan in
 	s.Await(func(s *testSuite) {}, time.Second, time.Millisecond)
 	s.AwaitTrue(ready, time.Second, time.Millisecond)
 	s.Rcv(ch)
+}
+
+func waitingForGroup(s *testSuite, t *testing.T, wg *sync.WaitGroup) {
+	await.WaitGroup(s.T(), wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	await.WaitGroup(t, wg)
 }
 
 func assertions(s *testSuite) {

@@ -20,6 +20,15 @@ func matchesAwaitSignature(fn *types.Func, awaitType *types.Named) bool {
 	switch fn.Name() {
 	case "Rcv", "Snd":
 		return matchesAwaitChannelSignature(fn)
+	case "WaitGroup":
+		sig := fn.Signature()
+		params := sig.Params()
+		if params.Len() != 2 || sig.Results().Len() != 0 || sig.TypeParams().Len() != 0 || sig.Variadic() ||
+			!isNamedType(params.At(0).Type(), "testing", "TB") {
+			return false
+		}
+		group, ok := types.Unalias(params.At(1).Type()).(*types.Pointer)
+		return ok && isNamedType(group.Elem(), "sync", "WaitGroup")
 	case "Require", "Requiref", "RequireTrue", "RequireTruef":
 		return matchesAwaitPollingSignature(fn, awaitType)
 	default:

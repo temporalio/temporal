@@ -57,6 +57,7 @@ func (s *awaitSignatureSuite) wrapper(source string) *types.Package {
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -67,6 +68,7 @@ type T = await.T
 
 var (
 	_ context.Context
+	_ sync.WaitGroup
 	_ testing.TB
 	_ time.Duration
 )
@@ -82,8 +84,9 @@ func RequireTrue(testing.TB, func() bool, time.Duration, time.Duration)         
 func RequireTruef(testing.TB, func() bool, time.Duration, time.Duration, string, ...any)           {}
 func Rcv[V any](testing.TB, <-chan V) V                                                            { var zero V; return zero }
 func Snd[V any](testing.TB, chan<- V, V)                                                           {}
+func WaitGroup(testing.TB, *sync.WaitGroup)                                                       {}
 `)
-	for _, name := range []string{"Require", "Requiref", "RequireTrue", "RequireTruef", "Rcv", "Snd"} {
+	for _, name := range []string{"Require", "Requiref", "RequireTrue", "RequireTruef", "Rcv", "Snd", "WaitGroup"} {
 		s.Run(name, func(s *awaitSignatureSuite) {
 			fn, ok := pkg.Scope().Lookup(name).(*types.Func)
 			s.True(ok)
@@ -106,6 +109,7 @@ func (s *awaitSignatureSuite) TestMismatchedWrappersAreRejected() {
 		{"receive from the wrong direction", `func Rcv[V any](testing.TB, chan<- V) V { var zero V; return zero }`},
 		{"send with a result", `func Snd[V any](testing.TB, chan<- V, V) error { return nil }`},
 		{"variadic channel function", `func Snd[V any](testing.TB, chan<- V, ...V) {}`},
+		{"wait group passed by value", `func WaitGroup(testing.TB, sync.WaitGroup) {}`},
 	} {
 		s.Run(tc.name, func(s *awaitSignatureSuite) {
 			pkg := s.wrapper(tc.source)
