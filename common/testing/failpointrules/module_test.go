@@ -113,6 +113,15 @@ func (s *applierSuite) TestApplier() {
 		s.False(testKey.Trip(registry))
 	})
 
+	s.Run("stop leaves rules that someone else set after the applier", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		s.NoError(a.start(s.Context()))
+		other := failpoint.Rule{Key: failpoint.KeyPattern(testKey.Name()), ActivationProbability: 1, Probability: 1}
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{other}}))
+		s.NoError(a.stop(s.Context()))
+		s.True(testKey.Trip(registry))
+	})
+
 	s.Run("stop removes the rules and ignores later updates", func(s *applierSuite) {
 		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))

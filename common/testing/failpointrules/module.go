@@ -86,10 +86,10 @@ func (a *applier) start(context.Context) error {
 // after the removal.
 func (a *applier) stop(context.Context) error {
 	a.watcher.Stop()
-	if len(a.rules) == 0 {
-		return nil
+	if len(a.rules) > 0 {
+		a.registry.ClearRules(failpoint.RuleSet{Seed: a.seed, Rules: a.rules})
 	}
-	return a.registry.SetRules(failpoint.RuleSet{})
+	return nil
 }
 
 func (a *applier) applyValue(raw any) error {

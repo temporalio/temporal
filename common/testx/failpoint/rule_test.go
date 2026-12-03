@@ -28,6 +28,34 @@ func (s *rulesSuite) newRulesRegistry(seed uint64, rules ...failpoint.Rule) *fai
 	return registry
 }
 
+func (s *rulesSuite) TestClearRules() {
+	always := failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Probability: 1}
+	set := failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{always}}
+
+	s.Run("clears the rules that it is given", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(1, always)
+		s.True(testSwitch.Trip(registry))
+		s.True(registry.ClearRules(set))
+		s.False(testSwitch.Trip(registry))
+		s.False(registry.ClearRules(set), "nothing is left to clear")
+	})
+
+	s.Run("leaves rules that replaced them", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(1, always)
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{always}}))
+		s.False(registry.ClearRules(set), "the seed differs")
+		s.True(testSwitch.Trip(registry))
+
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "*", ActivationProbability: 1, Probability: 1}}}))
+		s.False(registry.ClearRules(set), "the rules differ")
+		s.True(testSwitch.Trip(registry))
+	})
+
+	s.Run("does nothing for a registry without rules", func(s *rulesSuite) {
+		s.False(failpoint.NewRegistry().ClearRules(set))
+	})
+}
+
 func (s *rulesSuite) TestSetRulesValidates() {
 	for _, tc := range []struct {
 		name    string
