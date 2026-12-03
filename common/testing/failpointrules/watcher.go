@@ -33,8 +33,8 @@ func newConfigWatcher(client dynamicconfig.Client, key dynamicconfig.Key, apply 
 // configWatcher and returns the error, so nothing applies later.
 func (w *configWatcher) Start() error {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.stopped {
-		w.mu.Unlock()
 		return nil
 	}
 	if notifying, ok := w.client.(dynamicconfig.NotifyingClient); ok {
@@ -45,19 +45,10 @@ func (w *configWatcher) Start() error {
 			}
 		})
 	}
-	raw, err := w.read()
-	if err == nil {
-		err = w.apply(raw)
-	}
-	var cancel func()
+	err := w.applyCurrent()
 	if err != nil {
 		// Stopped before the lock is released, so no queued update applies after a failed start.
-		w.stopped = true
-		cancel, w.cancel = w.cancel, nil
-	}
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
+		w.stopLocked()
 	}
 	return err
 }
@@ -66,12 +57,15 @@ func (w *configWatcher) Start() error {
 // is harmless.
 func (w *configWatcher) Stop() {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.stopLocked()
+}
+
+func (w *configWatcher) stopLocked() {
 	w.stopped = true
-	cancel := w.cancel
-	w.cancel = nil
-	w.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	if w.cancel != nil {
+		w.cancel()
+		w.cancel = nil
 	}
 }
 
@@ -84,6 +78,10 @@ func (w *configWatcher) Update() error {
 	if w.stopped {
 		return nil
 	}
+	return w.applyCurrent()
+}
+
+func (w *configWatcher) applyCurrent() error {
 	raw, err := w.read()
 	if err != nil {
 		return err

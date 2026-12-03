@@ -115,7 +115,10 @@ func (a *applier) applyValue(raw any) error {
 		a.logger.Info("Removed the failpoint rules")
 	case len(rules) > 0 && (seed != a.seed || !slices.Equal(rules, a.rules)):
 		a.logger.Info("Applied the failpoint rules",
-			tag.NewUInt64("failpoint-seed", seed), tag.NewBoolTag("failpoint-seed-generated", spec.Seed == nil), tag.NewInt("failpoint-rules", len(rules)))
+			tag.NewUInt64("failpoint-seed", seed),
+			tag.NewBoolTag("failpoint-seed-generated", spec.Seed == nil),
+			tag.NewInt("failpoint-rules", len(rules)),
+		)
 	default:
 	}
 	a.seed, a.rules = seed, rules
