@@ -12,6 +12,8 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
@@ -59,6 +61,7 @@ type ValidatorConfig struct {
 	EndpointRules      dynamicconfig.TypedPropertyFnWithNamespaceFilter[AddressMatchRules]
 	RejectNexusHeaders dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	MetricsHandler     metrics.Handler
+	Logger             log.Logger
 
 	// NexusHandler-variant limits.
 	MaxServiceNameLength             dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -90,6 +93,9 @@ func (vc *ValidatorConfig) Validate() error {
 	}
 	if vc.MetricsHandler == nil {
 		missingFields = append(missingFields, "MetricsHandler")
+	}
+	if vc.Logger == nil {
+		missingFields = append(missingFields, "Logger")
 	}
 
 	assertGetterIsSet("MaxServiceNameLength", vc.MaxServiceNameLength)
@@ -225,23 +231,36 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 	}
 	cb.Header = lowerCaseHeaders
 	internal := rawURL == chasm.NexusCompletionHandlerURL
-	rejected := !internal && v.config.RejectNexusHeaders(namespaceName)
-	if len(lowerCaseHeaders) > 0 {
+	if internal {
+		return v.validateInternalCallback(namespaceName, cb)
+	}
+	userHeaderCount := len(lowerCaseHeaders)
+	if rawURL == commonnexus.SystemCallbackURL {
+		if _, ok := lowerCaseHeaders[strings.ToLower(commonnexus.CallbackTokenHeader)]; ok {
+			userHeaderCount--
+		}
+	}
+	if userHeaderCount > 0 {
+		rejected := v.config.RejectNexusHeaders(namespaceName)
 		deliveryPath := "outbound"
-		if internal {
-			deliveryPath = "chasm_internal"
+		if rawURL == commonnexus.SystemCallbackURL {
+			deliveryPath = "system"
 		}
 		NexusHeaderUsageCounter.With(v.config.MetricsHandler).Record(1,
 			metrics.NamespaceTag(namespaceName),
 			metrics.StringTag("delivery_path", deliveryPath),
 			metrics.StringTag("rejected", fmt.Sprint(rejected)),
 		)
+		v.config.Logger.Info("Nexus callback with user headers attached",
+			tag.WorkflowNamespace(namespaceName),
+			tag.NexusStageHandlerInbound,
+			tag.String("delivery_path", deliveryPath),
+			tag.Int("header_count", userHeaderCount),
+			tag.Bool("rejected", rejected),
+		)
 		if rejected {
 			return serviceerror.NewInvalidArgument("nexus callback headers are not allowed")
 		}
-	}
-	if internal {
-		return v.validateInternalCallback(namespaceName, cb)
 	}
 	return nil
 }

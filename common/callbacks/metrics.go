@@ -4,5 +4,5 @@ import "go.temporal.io/server/common/metrics"
 
 var NexusHeaderUsageCounter = metrics.NewCounterDef(
 	"nexus_callback_header_usage",
-	metrics.WithDescription("Nexus callbacks submitted with headers, tagged by delivery path and whether they were rejected."),
+	metrics.WithDescription("Nexus callbacks submitted with user headers, tagged by delivery path and whether they were rejected."),
 )

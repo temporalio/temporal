@@ -1205,7 +1205,7 @@ token and are checked again by the receiving cluster.`,
 	FrontendRejectNexusCallbackHeaders = NewNamespaceBoolSetting(
 		"frontend.rejectNexusCallbackHeaders",
 		false,
-		`Reject new Nexus completion callbacks with user-supplied headers. Internal CHASM callbacks remain supported.
+		`Reject new Nexus completion callbacks with user-supplied headers. The standard token header on system callbacks and internal CHASM callbacks remain supported.
 Enable only after clients have migrated away from Nexus callback headers. Existing callbacks are unaffected.`,
 	)
 	MaxCallbacksPerWorkflow = NewNamespaceIntSetting(
