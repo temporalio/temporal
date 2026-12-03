@@ -992,6 +992,16 @@ See PeerHealthCheckSettings comments for details.`,
 		false,
 		`SendRawWorkflowHistory is whether to enable raw history retrieving`,
 	)
+	EnableElasticsearchNamespaceSearchAttributeAliases = NewGlobalBoolSetting(
+		"frontend.enableElasticsearchNamespaceSearchAttributeAliases",
+		false,
+		`EnableElasticsearchNamespaceSearchAttributeAliases makes AddSearchAttributes register custom search
+attributes of an Elasticsearch visibility store as namespace aliases of pre-allocated fields (eg: Keyword01),
+like SQL visibility stores, instead of adding them to the index mapping and cluster metadata. Namespace aliases
+are replicated, so only enable it once every cluster sharing global namespaces with this one runs a version that
+supports namespace aliases, and its history service has added the pre-allocated fields to the Elasticsearch index
+mapping at startup.`,
+	)
 	SearchAttributesNumberOfKeysLimit = NewNamespaceIntSetting(
 		"frontend.searchAttributesNumberOfKeysLimit",
 		100,
@@ -1275,6 +1285,11 @@ Links embedded in completion callbacks are not included; they count toward callb
 		"frontend.enableBatchOperationsForStandaloneActivities",
 		false,
 		`FrontendEnableBatchOperationsForStandaloneActivities controls whether the frontend accepts the batch cancel, terminate, and delete standalone activity operation fields`,
+	)
+	FrontendEnableBatchOperationsForStandaloneNexusOperations = NewNamespaceBoolSetting(
+		"frontend.enableBatchOperationsForStandaloneNexusOperations",
+		false,
+		`FrontendEnableBatchOperationsForStandaloneNexusOperations controls whether the frontend accepts the batch cancel, terminate, and delete standalone Nexus operation fields`,
 	)
 
 	FrontendEnableUpdateWorkflowExecution = NewNamespaceBoolSetting(
