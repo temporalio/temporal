@@ -276,3 +276,173 @@ func TestSpeculativeActivityIDReuseDispatchesRegularActivity(t *testing.T) {
  9 ActivityTaskStarted {"ScheduledEventId":8}
 10 ActivityTaskCompleted {"ScheduledEventId":8,"StartedEventId":9}`, resp.GetHistory().GetEvents())
 }
+
+func TestCancelSpeculativeActivityAfterWinnerCompletes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		outcome     enumspb.EventType
+		wantHistory string
+	}{
+		{
+			name:    "loser acknowledges cancellation in the same task",
+			outcome: enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+			wantHistory: `
+  4 ActivityTaskScheduled
+  5 ActivityTaskScheduled
+  6 ActivityTaskStarted {"ScheduledEventId":4}
+  7 ActivityTaskStarted {"ScheduledEventId":5}
+  8 ActivityTaskCompleted {"ScheduledEventId":4,"StartedEventId":6}
+  9 ActivityTaskCancelRequested {"ScheduledEventId":5,"WorkflowTaskCompletedEventId":11}
+ 10 ActivityTaskCanceled {"ScheduledEventId":5,"StartedEventId":7,"LatestCancelRequestedEventId":9}
+ 11 WorkflowTaskCompleted
+ 12 WorkflowTaskScheduled`,
+		},
+		{
+			name:    "loser completes before acknowledging cancellation",
+			outcome: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+			wantHistory: `
+  4 ActivityTaskScheduled
+  5 ActivityTaskScheduled
+  6 ActivityTaskStarted {"ScheduledEventId":4}
+  7 ActivityTaskStarted {"ScheduledEventId":5}
+  8 ActivityTaskCompleted {"ScheduledEventId":4,"StartedEventId":6}
+  9 ActivityTaskCancelRequested {"ScheduledEventId":5,"WorkflowTaskCompletedEventId":11}
+ 10 ActivityTaskCompleted {"ScheduledEventId":5,"StartedEventId":7}
+ 11 WorkflowTaskCompleted
+ 12 WorkflowTaskScheduled`,
+		},
+		{
+			name: "running loser hands off with cancellation pending",
+			wantHistory: `
+  4 ActivityTaskScheduled
+  5 ActivityTaskScheduled
+  6 ActivityTaskStarted {"ScheduledEventId":4}
+  7 ActivityTaskCompleted {"ScheduledEventId":4,"StartedEventId":6}
+  8 WorkflowTaskCompleted
+  9 ActivityTaskCancelRequested {"ScheduledEventId":5,"WorkflowTaskCompletedEventId":8}
+ 10 ActivityTaskStarted {"ScheduledEventId":5,"Attempt":1}
+ 11 ActivityTaskCanceled {"ScheduledEventId":5,"StartedEventId":10,"LatestCancelRequestedEventId":9}
+ 12 WorkflowTaskScheduled`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := testcore.NewEnv(t)
+			tv := env.Tv()
+			ctx, client, namespace := env.Context(), env.FrontendClient(), env.Namespace().String()
+			start, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: namespace, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+				TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+			})
+			require.NoError(t, err)
+
+			var stream []*workflowservice.WorkflowTaskCommandOrEvent
+			addCommand := func(command *commandpb.Command, elapsed time.Duration) *workflowservice.WorkflowTaskCommandOrEvent {
+				item := &workflowservice.WorkflowTaskCommandOrEvent{
+					Value:                    &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: command},
+					ElapsedSinceTaskDelivery: durationpb.New(elapsed),
+				}
+				stream = append(stream, item)
+				return item
+			}
+			addEvent := func(event *historypb.HistoryEvent, elapsed time.Duration) {
+				event.EventId = int64(len(stream) + 1)
+				stream = append(stream, &workflowservice.WorkflowTaskCommandOrEvent{
+					Value:                    &workflowservice.WorkflowTaskCommandOrEvent_Event{Event: event},
+					ElapsedSinceTaskDelivery: durationpb.New(elapsed),
+				})
+			}
+			for i := 1; i <= 2; i++ {
+				addCommand(&commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+						ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+							ActivityId: tv.WithActivityIDNumber(i).ActivityID(), ActivityType: tv.ActivityType(),
+							TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Minute),
+						},
+					},
+				}, 0)
+			}
+			for position := int64(1); position <= 2; position++ {
+				if position == 2 && tc.outcome == enumspb.EVENT_TYPE_UNSPECIFIED {
+					// A running handoff carries the start instead of a start event.
+					break
+				}
+				addEvent(&historypb.HistoryEvent{
+					EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+					Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{
+						ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{ScheduledEventId: position, Attempt: 1},
+					},
+				}, 0)
+			}
+			addEvent(&historypb.HistoryEvent{
+				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+				Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
+					ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 1, StartedEventId: 3},
+				},
+			}, time.Millisecond)
+			cancel := addCommand(&commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+					RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{},
+				},
+			}, time.Millisecond)
+			cancel.CancelActivityScheduledCommandPosition = 2
+
+			var pending []*workflowservice.PendingActivityHandoff
+			elapsed := 2 * time.Millisecond
+			switch tc.outcome {
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+				addEvent(&historypb.HistoryEvent{
+					EventType: tc.outcome,
+					Attributes: &historypb.HistoryEvent_ActivityTaskCanceledEventAttributes{
+						ActivityTaskCanceledEventAttributes: &historypb.ActivityTaskCanceledEventAttributes{
+							ScheduledEventId: 2, StartedEventId: 4, LatestCancelRequestedEventId: 6,
+						},
+					},
+				}, elapsed)
+			case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
+				addEvent(&historypb.HistoryEvent{
+					EventType: tc.outcome,
+					Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
+						ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{ScheduledEventId: 2, StartedEventId: 4},
+					},
+				}, elapsed)
+			default:
+				pending = []*workflowservice.PendingActivityHandoff{{
+					ScheduledCommandPosition: 2, Attempt: 1, RunningLocally: true, StartedOffset: durationpb.New(0),
+				}}
+			}
+			response, err := env.TaskPoller().PollAndHandleWorkflowTask(tv,
+				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS,
+						ElapsedSinceTaskDeliveryAtSend: durationpb.New(elapsed),
+						CommandsAndEvents:              stream,
+						PendingActivities:              pending,
+					}, nil
+				})
+			require.NoError(t, err)
+			require.Len(t, response.GetActivityTasks(), len(pending))
+			if len(pending) != 0 {
+				activity := response.GetActivityTasks()[0]
+				require.Equal(t, tv.WithActivityIDNumber(2).ActivityID(), activity.GetActivityId())
+				heartbeat, err := client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+					Namespace: namespace, Identity: tv.WorkerIdentity(), TaskToken: activity.GetTaskToken(),
+				})
+				require.NoError(t, err)
+				require.True(t, heartbeat.GetCancelRequested())
+				_, err = client.RespondActivityTaskCanceled(ctx, &workflowservice.RespondActivityTaskCanceledRequest{
+					Namespace: namespace, Identity: tv.WorkerIdentity(), TaskToken: activity.GetTaskToken(),
+				})
+				require.NoError(t, err)
+			}
+			responseHistory, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: namespace, Execution: tv.WithRunID(start.GetRunId()).WorkflowExecution(),
+			})
+			require.NoError(t, err)
+			historyrequire.New(t).ContainsHistoryEvents(tc.wantHistory, responseHistory.GetHistory().GetEvents())
+		})
+	}
+}

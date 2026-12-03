@@ -44,6 +44,9 @@ func (ms *MutableStateImpl) AdoptPendingActivity(
 	if !ok || ai.StartedEventId != common.EmptyEventID {
 		return serviceerror.NewInvalidArgument("pending local activity is not awaiting handoff")
 	}
+	if ai.CancelRequested && !pending.GetRunningLocally() {
+		return serviceerror.NewInvalidArgument("idle local activity cannot be handed off with cancellation pending")
+	}
 	attempt := pending.GetAttempt()
 	if attempt < 1 || attempt < ai.Attempt || (attempt > 1 && !ai.HasRetryPolicy) ||
 		(ai.RetryMaximumAttempts > 0 && attempt > ai.RetryMaximumAttempts) {

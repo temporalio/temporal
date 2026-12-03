@@ -85,6 +85,8 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			switch attrs := commandEvent.GetAttributes().(type) {
 			case *historypb.HistoryEvent_ActivityTaskScheduledEventAttributes:
 				attrs.ActivityTaskScheduledEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			case *historypb.HistoryEvent_ActivityTaskCancelRequestedEventAttributes:
+				attrs.ActivityTaskCancelRequestedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			case *historypb.HistoryEvent_TimerStartedEventAttributes:
 				attrs.TimerStartedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			}
@@ -101,16 +103,30 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 		position := int64(i + 1)
 		itemTime := taskStarted.Add(item.GetElapsedSinceTaskDelivery().AsDuration())
 		workerState.SetWorkflowTaskEventTime(&itemTime)
-		if command := item.GetCommand(); command != nil {
+		command := item.GetCommand()
+		_, activityRunsSpeculatively := speculativeActivitySchedules[position]
+		cancelPosition := item.GetCancelActivityScheduledCommandPosition()
+		if cancelPosition != 0 {
+			attrs := command.GetRequestCancelActivityTaskCommandAttributes()
+			scheduledID, generated := generatedIDs[cancelPosition]
+			_, speculative := speculativeActivitySchedules[cancelPosition]
+			if command.GetCommandType() != enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK ||
+				attrs == nil || attrs.GetScheduledEventId() != 0 || !generated || !speculative {
+				return nil, serviceerror.NewInvalidArgument("activity cancellation must reference a preceding speculative activity schedule position instead of a history event ID")
+			}
+			command = proto.CloneOf(command)
+			command.GetRequestCancelActivityTaskCommandAttributes().ScheduledEventId = scheduledID
+			activityRunsSpeculatively = true
+		}
+		if command != nil {
 			if i < completionBoundary && command.GetCommandType() != enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK &&
-				command.GetCommandType() != enumspb.COMMAND_TYPE_START_TIMER {
+				command.GetCommandType() != enumspb.COMMAND_TYPE_START_TIMER && cancelPosition == 0 {
 				return nil, serviceerror.NewInvalidArgument("unsupported command before ordered workflow task completion")
 			}
 			// A local result can wake workflow code again without a new server
 			// Workflow Task. The same completed task owns every command block in
 			// this replay log until an explicit task lifecycle event appears.
 			phase = completionCommands
-			_, activityRunsSpeculatively := speculativeActivitySchedules[position]
 			response, err := handler.handleCommand(ctx, command, msgs, activityRunsSpeculatively)
 			if err != nil || handler.stopProcessing {
 				return nil, err

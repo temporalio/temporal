@@ -307,7 +307,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent, err = handler.handleCommandStartTimer(ctx, command.GetStartTimerCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
-		historyEvent, err = handler.handleCommandRequestCancelActivity(ctx, command.GetRequestCancelActivityTaskCommandAttributes())
+		historyEvent, err = handler.handleCommandRequestCancelActivity(ctx, command.GetRequestCancelActivityTaskCommandAttributes(), activityRunsSpeculatively)
 
 	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
 		historyEvent, err = handler.handleCommandCancelTimer(ctx, command.GetCancelTimerCommandAttributes())
@@ -800,6 +800,7 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 	_ context.Context,
 	attr *commandpb.RequestCancelActivityTaskCommandAttributes,
+	runsSpeculatively bool,
 ) (*historypb.HistoryEvent, error) {
 	if err := handler.validateCommandAttr(
 		func() (enumspb.WorkflowTaskFailedCause, error) {
@@ -817,6 +818,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 	)
 	if err != nil {
 		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, err)
+	}
+	// The worker has already requested cancellation locally. A running handoff has no
+	// ActivityTaskStarted event yet, so the normal not-started path would cancel it prematurely.
+	if runsSpeculatively {
+		return actCancelReqEvent, nil
 	}
 	if ai != nil {
 		// If ai is nil, the activity has already been canceled/completed/timedout. The cancel request
