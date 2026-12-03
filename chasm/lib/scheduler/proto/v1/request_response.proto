@@ -97,10 +97,11 @@ message CreateSentinelRequest {
 }
 
 message CreateSentinelResponse {
-  // True when the key already holds a real scheduler created by the same
-  // CreateSchedule request (request_id): a retry that already succeeded on the
-  // CHASM path.
-  bool created_by_request = 1;
+  // Request ID of the execution occupying the key: an existing sentinel, a real
+  // scheduler created by this same request (equal to request_id, i.e. a retry
+  // that already succeeded on the CHASM path), or the sentinel just written.
+  // Empty from servers that predate this field.
+  string current_request_id = 1;
 }
 
 message MigrateToWorkflowRequest {
