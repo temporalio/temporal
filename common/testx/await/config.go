@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-const attemptTimeoutEnvVar = "TEMPORAL_AWAIT_ATTEMPT_TIMEOUT"
+const attemptTimeoutEnvVar = "AWAIT_ATTEMPT_TIMEOUT"
 
 type config struct {
 	totalTimeout   time.Duration

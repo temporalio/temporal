@@ -187,7 +187,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 	t.Run("retries after attempt timeout until await timeout", func(t *testing.T) {
 		attemptTimeout := 50 * time.Millisecond
 		pollInterval := 100 * time.Millisecond
-		t.Setenv("TEMPORAL_AWAIT_ATTEMPT_TIMEOUT", attemptTimeout.String())
+		t.Setenv("AWAIT_ATTEMPT_TIMEOUT", attemptTimeout.String())
 
 		ctx := testcontext.For(t)
 		var attempts atomic.Int32
@@ -395,7 +395,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 
 func TestRequire_RetriesAfterSoftCancellation(t *testing.T) {
 	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts
-	t.Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
+	t.Setenv("AWAIT_SOFT_DEADLOCK_TIMEOUT", "1ms")
 
 	synctest.Test(t, func(t *testing.T) {
 		tb := newRecordingTB()
@@ -421,8 +421,8 @@ func TestRequire_DeadlockDetected(t *testing.T) {
 	// not using T.Parallel() so it can use t.Setenv to override the deadlock timeouts.
 	// Await timeout is long enough that the soft timer fires before parent cancellation,
 	// so the path is: soft fires → log + cancel → condition still running → hard fires.
-	t.Setenv("TEMPORAL_AWAIT_SOFT_DEADLOCK_TIMEOUT", "50ms")
-	t.Setenv("TEMPORAL_AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
+	t.Setenv("AWAIT_SOFT_DEADLOCK_TIMEOUT", "50ms")
+	t.Setenv("AWAIT_HARD_DEADLOCK_TIMEOUT", "100ms")
 
 	const awaitTimeout = 10 * time.Second
 
