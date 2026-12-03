@@ -283,6 +283,20 @@ message ActivityAttemptState {
   // The serialized ComponentRef that matching embedded in the task token sent to the worker.
   // Set when the attempt starts. Used to build the task token for worker commands.
   bytes component_ref = 17;
+
+  // Recovery state for an attempt whose pickup can be kept in memory.
+  DeferredActivityStart deferred_start = 18;
+}
+
+message DeferredActivityStart {
+  // Dispatch stamp of the attempt that armed the recovery timer.
+  int32 stamp = 1;
+  // Time to persist the pickup or redispatch the task. Unset after promotion or redispatch.
+  google.protobuf.Timestamp deadline = 2;
+  // Server-only key used to authenticate the pickup metadata returned to the worker. Unset on redispatch.
+  bytes receipt_key = 3;
+  // Whether the current pickup returned a receipt in its task token.
+  bool issued_receipt = 4;
 }
 
 message ActivityHeartbeatState {

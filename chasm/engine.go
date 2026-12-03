@@ -114,6 +114,7 @@ type TransitionOptions struct {
 	ConsistencyLevel      RefConsistencyLevel
 	RequestID             string
 	Speculative           bool
+	SpeculativeIf         func() bool
 	AssumeNew             bool
 	VisibilityNeverQueued bool
 }
@@ -187,6 +188,14 @@ type EngineUpdateWithStartExecutionResult = UpdateWithStartExecutionResult[struc
 func WithSpeculative() TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.Speculative = true
+	}
+}
+
+// WithSpeculativeIf evaluates whether to keep an update in memory after the update
+// callback succeeds, while the execution is still locked.
+func WithSpeculativeIf(shouldDefer func() bool) TransitionOption {
+	return func(opts *TransitionOptions) {
+		opts.SpeculativeIf = shouldDefer
 	}
 }
 

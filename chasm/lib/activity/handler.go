@@ -277,6 +277,9 @@ func (h *handler) newActivityForStartExecution(
 		return nil, nil, err
 	}
 	if !eager {
+		if h.config.EnableDeferredTaskStarted(request.GetNamespace()) {
+			newActivity.armDeferredStart(mutableContext)
+		}
 		return newActivity, nil, nil
 	}
 

@@ -53,6 +53,8 @@ message Task {
   // Reference to the associated Chasm component, if provided.
   bytes component_ref = 14;
   int32 activity_attempt_stamp = 15;
+  // Authenticated pickup metadata for a standalone activity with a deferred start.
+  bytes deferred_start_receipt = 16;
 }
 
 message QueryTask {

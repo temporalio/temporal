@@ -734,6 +734,7 @@ func (a *Activity) applyFailedAttempt(ctx chasm.MutableContext, event reschedule
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.Count++
 	attempt.Stamp++
+	attempt.DeferredStart = nil
 	return a.recordFailedAttempt(ctx, event.retryInterval, event.retryIntervalSource, event.failure, ctx.Now(a), false)
 }
 

@@ -1101,7 +1101,11 @@ var (
 	SpeculativeWorkflowTaskRollbacks                 = NewCounterDef("speculative_workflow_task_rollbacks")
 
 	ActivityEagerExecutionCounter = NewCounterDef("activity_eager_execution")
-	EagerDispatchRequestsSent     = NewCounterDef(
+	ActivityDeferredTaskStarted   = NewCounterDef(
+		"activity_deferred_task_started",
+		WithDescription("Standalone activity pickup deferrals and their recovery outcomes."),
+	)
+	EagerDispatchRequestsSent = NewCounterDef(
 		"eager_dispatch_requests_sent",
 		WithDescription("Number of task grants sent by History through GrantEagerDispatch, summed from the request item counts."),
 	)

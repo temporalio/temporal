@@ -88,6 +88,7 @@ type library struct {
 	workerCommandDispatchTaskHandler  *workerCommandDispatchTaskHandler
 	scheduleToStartTimeoutTaskHandler *scheduleToStartTimeoutTaskHandler
 	scheduleToCloseTimeoutTaskHandler *scheduleToCloseTimeoutTaskHandler
+	deferredStartTaskHandler          *deferredStartTaskHandler
 	startToCloseTimeoutTaskHandler    *startToCloseTimeoutTaskHandler
 	heartbeatTimeoutTaskHandler       *heartbeatTimeoutTaskHandler
 }
@@ -98,6 +99,7 @@ func newLibrary(
 	workerCommandDispatchTaskHandler *workerCommandDispatchTaskHandler,
 	scheduleToStartTimeoutTaskHandler *scheduleToStartTimeoutTaskHandler,
 	scheduleToCloseTimeoutTaskHandler *scheduleToCloseTimeoutTaskHandler,
+	deferredStartTaskHandler *deferredStartTaskHandler,
 	startToCloseTimeoutTaskHandler *startToCloseTimeoutTaskHandler,
 	heartbeatTimeoutTaskHandler *heartbeatTimeoutTaskHandler,
 	config *Config,
@@ -109,6 +111,7 @@ func newLibrary(
 		workerCommandDispatchTaskHandler:  workerCommandDispatchTaskHandler,
 		scheduleToStartTimeoutTaskHandler: scheduleToStartTimeoutTaskHandler,
 		scheduleToCloseTimeoutTaskHandler: scheduleToCloseTimeoutTaskHandler,
+		deferredStartTaskHandler:          deferredStartTaskHandler,
 		startToCloseTimeoutTaskHandler:    startToCloseTimeoutTaskHandler,
 		heartbeatTimeoutTaskHandler:       heartbeatTimeoutTaskHandler,
 	}
@@ -131,6 +134,10 @@ func (l *library) Tasks() []*chasm.RegistrableTask {
 		chasm.NewRegistrablePureTask(
 			"scheduleToCloseTimer",
 			l.scheduleToCloseTimeoutTaskHandler,
+		),
+		chasm.NewRegistrablePureTask(
+			"deferredStartTimer",
+			l.deferredStartTaskHandler,
 		),
 		chasm.NewRegistrablePureTask(
 			"startToCloseTimer",
