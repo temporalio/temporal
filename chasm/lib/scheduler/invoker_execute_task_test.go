@@ -833,14 +833,13 @@ func TestExecuteTask_AlreadyStarted(t *testing.T) {
 	})
 }
 
-func TestExecuteTask_BusyWorkflowActionErrorMetric(t *testing.T) {
+func TestExecuteTask_BusyWorkflowNotCountedAsActionError(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		manual         bool
-		expectedErrors int
+		name   string
+		manual bool
 	}{
-		{name: "Manual", manual: true, expectedErrors: 0},
-		{name: "Automatic", manual: false, expectedErrors: 1},
+		{name: "Manual", manual: true},
+		{name: "Automatic", manual: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newInvokerExecuteTestEnv(t)
@@ -885,7 +884,7 @@ func TestExecuteTask_BusyWorkflowActionErrorMetric(t *testing.T) {
 				},
 			})
 
-			require.Len(t, capture.Snapshot()[metrics.ScheduleActionErrors.Name()], tc.expectedErrors)
+			require.Empty(t, capture.Snapshot()[metrics.ScheduleActionErrors.Name()])
 		})
 	}
 }
