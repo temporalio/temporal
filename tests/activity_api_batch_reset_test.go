@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/tests/testcore"
@@ -346,7 +347,7 @@ func (s *ActivityAPIBatchResetClientTestSuite) TestActivityBatchReset_RunningWor
 			s.Len(description.PendingActivities, 1)
 			s.Greater(description.PendingActivities[0].Attempt, int32(3))
 		}
-	}, 15*time.Second, 100*time.Millisecond)
+	}, 15*time.Second)
 
 	env.SdkWorker().Stop()
 
@@ -358,7 +359,7 @@ func (s *ActivityAPIBatchResetClientTestSuite) TestActivityBatchReset_RunningWor
 			s.Len(description.PendingActivities, 1)
 			s.Equal(enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, description.PendingActivities[0].State)
 		}
-	}, activityTimeoutWaitTimeout, 100*time.Millisecond)
+	}, activityTimeoutWaitTimeout)
 
 	query := fmt.Sprintf("WorkflowType='%s' AND ExecutionStatus = 'Running'", workflowTypeName)
 	s.Await(func(s *ActivityAPIBatchResetClientTestSuite) {
@@ -369,7 +370,7 @@ func (s *ActivityAPIBatchResetClientTestSuite) TestActivityBatchReset_RunningWor
 		})
 		s.NoError(err)
 		s.Len(listResp.GetExecutions(), workflowCount)
-	}, 5*time.Second, 500*time.Millisecond)
+	}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
 
 	jobID := uuid.NewString()
 	_, err := env.SdkClient().WorkflowService().StartBatchOperation(s.Context(), &workflowservice.StartBatchOperationRequest{
@@ -394,7 +395,7 @@ func (s *ActivityAPIBatchResetClientTestSuite) TestActivityBatchReset_RunningWor
 		})
 		s.NoError(err)
 		s.Equal(enumspb.BATCH_OPERATION_STATE_COMPLETED, descResp.GetState())
-	}, 15*time.Second, 100*time.Millisecond)
+	}, 15*time.Second)
 
 	for _, workflowRun := range workflowRuns {
 		description, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowRun.GetID(), workflowRun.GetRunID())

@@ -761,7 +761,7 @@ func TestCache_UnusedExpiry(t *testing.T) {
 	await.Require(t.Context(), t, func(t *await.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 0, cache.Size())
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second, await.PollFixed(100*time.Millisecond))
 
 	cache.Put(2, 2)
 	timeSource.Advance(ttl / 2)
@@ -773,14 +773,14 @@ func TestCache_UnusedExpiry(t *testing.T) {
 		require.Equal(t, 1, cache.Size())
 		require.Nil(t, cache.Get(2))
 		require.Equal(t, 3, cache.Get(3))
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second, await.PollFixed(100*time.Millisecond))
 
 	await.Require(t.Context(), t, func(t *await.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 0, cache.Size())
 		require.Nil(t, cache.Get(2))
 		require.Nil(t, cache.Get(3))
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second, await.PollFixed(100*time.Millisecond))
 
 	// Stop the background goroutine, confirm no active expiration.
 	cache.Put(4, 4)
@@ -835,12 +835,12 @@ func TestCache_UnusedExpiryPin(t *testing.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 1, cache.Size())
 		require.Nil(t, cache.Get(1))
-	}, 1*time.Second, 100*time.Millisecond)
+	}, 1*time.Second, await.PollFixed(100*time.Millisecond))
 
 	cache.Release(2)
 
 	await.Require(t.Context(), t, func(t *await.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 0, cache.Size())
-	}, 1*time.Second, 100*time.Millisecond)
+	}, 1*time.Second, await.PollFixed(100*time.Millisecond))
 }

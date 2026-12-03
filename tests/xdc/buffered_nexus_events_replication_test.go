@@ -53,14 +53,14 @@ func (s *NexusStateReplicationSuite) TestBufferedNexusEventsReapplySharedOperati
 			sharedOperationScheduledEventID := findNexusScheduledEventID(history, "shared-operation")
 			require.Positive(t, sharedOperationScheduledEventID)
 			require.True(t, hasNexusEventForScheduledID(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED, sharedOperationScheduledEventID))
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 		sharedOperationScheduledEventID := findNexusScheduledEventID(s.getWorkflowHistory(ctx, s.T(), 0, ns, execution), "shared-operation")
 		s.Require().Positive(sharedOperationScheduledEventID)
 		s.waitForClusterSynced()
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 			require.True(t, hasNexusEventForScheduledID(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED, sharedOperationScheduledEventID))
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 		replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
@@ -139,14 +139,14 @@ func (s *NexusStateReplicationSuite) TestBufferedNexusEventsReapplySharedOperati
 			})
 			require.NoError(t, describeErr)
 			require.Empty(t, describeResponse.PendingNexusOperations)
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		for attempt := 0; attempt < 10 && !s.bufferedEventsHistoriesEqual(ctx, ns, execution); attempt++ {
 			s.releaseReplicationTask(ctx, replicationToOldActive)
 		}
 		await.Require(ctx, s.T(), func(t *await.T) {
 			require.True(t, s.bufferedEventsHistoriesEqual(t.Context(), ns, execution))
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 	})
 }
 
@@ -220,7 +220,7 @@ func (s *NexusStateReplicationSuite) TestNaturallyBufferedNexusOutcomesFlushedAn
 				require.Positive(t, scheduledID)
 				require.True(t, hasNexusEventForScheduledID(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED, scheduledID))
 			}
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 		s.waitForClusterSynced()
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
@@ -229,7 +229,7 @@ func (s *NexusStateReplicationSuite) TestNaturallyBufferedNexusOutcomesFlushedAn
 				require.Positive(t, scheduledID)
 				require.True(t, hasNexusEventForScheduledID(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED, scheduledID))
 			}
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 		await.Require(ctx, s.T(), func(t *await.T) {
 			response, describeErr := s.clusters[1].FrontendClient().DescribeWorkflowExecution(t.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 				Namespace: ns,
@@ -237,7 +237,7 @@ func (s *NexusStateReplicationSuite) TestNaturallyBufferedNexusOutcomesFlushedAn
 			})
 			require.NoError(t, describeErr)
 			require.Len(t, response.PendingNexusOperations, len(operations))
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 		replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 		replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
 
@@ -478,7 +478,7 @@ func (s *NexusStateReplicationSuite) TestNaturallyBufferedNexusCancelRequestOutc
 				await.Require(ctx, s.T(), func(t *await.T) {
 					history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 					require.True(t, hasNexusEventForScheduledID(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED, scheduledID))
-				}, replicationWaitTime, replicationCheckInterval)
+				}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 				replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 				replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
@@ -517,7 +517,7 @@ func (s *NexusStateReplicationSuite) TestNaturallyBufferedNexusCancelRequestOutc
 					cancellationInfo := describeResponse.PendingNexusOperations[0].CancellationInfo
 					require.NotNil(t, cancellationInfo)
 					require.Equal(t, tc.cancellationState, cancellationInfo.State)
-				}, replicationWaitTime, replicationCheckInterval)
+				}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 			})
 		}
 	})

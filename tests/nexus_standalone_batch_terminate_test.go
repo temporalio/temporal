@@ -106,7 +106,7 @@ func (env *NexusTestEnv) startRunningAndClosedBatchTargets(s parallelsuite.Scope
 			running.operationID: enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING,
 			closed.operationID:  enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED,
 		}, statuses)
-	}, testcore.WaitForESToSettle, 100*time.Millisecond)
+	}, testcore.WaitForESToSettle)
 	return running, closed
 }
 
@@ -121,7 +121,7 @@ func (env *NexusTestEnv) awaitBatchCompleted(s parallelsuite.Scope, jobID string
 		s.Equal(enumspb.BATCH_OPERATION_STATE_COMPLETED, desc.GetState())
 		s.Equal(wantTargets, desc.GetTotalOperationCount())
 		s.Equal(wantTargets, desc.GetCompleteOperationCount())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 // requireUntouchedByBatch verifies op still reflects only its pre-batch termination.
@@ -164,7 +164,7 @@ func nexusBatchTargetSelectors() []nexusBatchTargetSelector {
 					})
 					s.NoError(err)
 					s.Require().Len(resp.GetOperations(), len(ops))
-				}, testcore.WaitForESToSettle, 100*time.Millisecond)
+				}, testcore.WaitForESToSettle)
 				req.VisibilityQuery = query
 				return query, nil
 			},
@@ -206,7 +206,7 @@ func (env *NexusTestEnv) awaitBatchTerminated(s parallelsuite.Scope, op startedN
 		s.Equal(enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED, resp.GetInfo().GetStatus())
 		s.Equal(nexusBatchReason, resp.GetFailure().GetMessage())
 		s.Equal(nexusBatchIdentity, resp.GetFailure().GetTerminatedFailureInfo().GetIdentity())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 func (s *NexusStandaloneBatchTerminateTestSuite) TestNexusOperationBatchTerminate_Success() {
