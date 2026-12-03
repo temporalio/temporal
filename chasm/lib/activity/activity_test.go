@@ -282,6 +282,7 @@ func TestHandleStarted(t *testing.T) {
 						config: &Config{
 							BreakdownMetricsByTaskQueue:       dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(true),
 							EnableCancelActivityWorkerCommand: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+							EnablePrincipalPropagation:        dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 						},
 					}),
 				},
@@ -855,6 +856,7 @@ func newWorkerResponseTestActivity(
 	}
 	ctx.GoCtx = context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{config: &Config{
 		BreakdownMetricsByTaskQueue:               dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(true),
+		EnablePrincipalPropagation:                dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 		MutableStateActivityFailureSizeLimitError: dynamicconfig.GetIntPropertyFnFilteredByNamespace(defaultFailureSizeLimit),
 	}})
 
@@ -914,6 +916,23 @@ func TestHandleFailedRetryRecordsLastWorker(t *testing.T) {
 }
 
 func TestWorkerResponsesRecordLastWorker(t *testing.T) {
+	t.Run("completed with principal propagation disabled clears previous principal", func(t *testing.T) {
+		ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
+		activity.LastAttempt.Get(ctx).LastWorkerPrincipal = &commonpb.Principal{Type: "jwt", Name: "previous-worker"}
+		activityContextFromChasm(ctx).config.EnablePrincipalPropagation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
+		ctx.GoCtx = headers.SetPrincipal(ctx.GoCtx, &commonpb.Principal{Type: "jwt", Name: "completion-worker"})
+		_, err := activity.HandleCompleted(ctx, RespondCompletedEvent{
+			Token: token,
+			Request: &historyservice.RespondActivityTaskCompletedRequest{
+				NamespaceId:     token.GetNamespaceId(),
+				CompleteRequest: &workflowservice.RespondActivityTaskCompletedRequest{Identity: "completion-worker-identity"},
+			},
+		})
+		require.NoError(t, err)
+		require.Equal(t, "completion-worker-identity", activity.LastAttempt.Get(ctx).GetLastWorkerIdentity())
+		require.Nil(t, activity.LastAttempt.Get(ctx).GetLastWorkerPrincipal())
+	})
+
 	t.Run("completed without principal clears previous principal", func(t *testing.T) {
 		ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
 		activity.LastAttempt.Get(ctx).LastWorkerPrincipal = &commonpb.Principal{Type: "jwt", Name: "previous-worker"}

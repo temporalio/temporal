@@ -25,7 +25,7 @@ type (
 		ephemeral        bool
 		singleCluster    bool
 		detached         bool
-		recordPrincipals bool
+		recordPrincipals func(*namespace.Namespace) bool
 		executionType    enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
 		retention        func(*namespace.Namespace) time.Duration
 
@@ -84,9 +84,11 @@ func (rc *RegistrableComponent) IsDetached() bool {
 // creates an execution and of the caller that closes it. It only has an effect on a component
 // registered as the root of an execution. Archetypes opt in because the principals are stored
 // on every execution; workflows record principals on their history events instead.
-func WithRecordPrincipals() RegistrableComponentOption {
+func WithRecordPrincipals(
+	enabled func(*namespace.Namespace) bool,
+) RegistrableComponentOption {
 	return func(rc *RegistrableComponent) {
-		rc.recordPrincipals = true
+		rc.recordPrincipals = enabled
 	}
 }
 
