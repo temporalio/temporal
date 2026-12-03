@@ -90,19 +90,19 @@ func (s *namespaceSoftDeleteSuite) TestRestoreNamespace_TimerFires() {
 	})
 	s.NoError(err)
 
-	await.Require(s.Context(), s.T(), func(t *await.T) {
+	s.Await(func(s *namespaceSoftDeleteSuite) {
 		resp, err := env.OperatorClient().DescribeNamespaceRestore(s.Context(), &operatorservice.DescribeNamespaceRestoreRequest{
 			Namespace: env.Namespace().String(),
 		})
-		require.NoError(t, err)
-		require.Equal(t, enumspb.NAMESPACE_RESTORE_STATE_COMPLETED, resp.GetState())
-		require.NotEmpty(t, resp.GetRunId())
-		require.NotNil(t, resp.GetCloseTime())
-		require.GreaterOrEqual(t, resp.GetProcessedExecutionCount(), int64(1))
+		s.NoError(err)
+		s.Equal(enumspb.NAMESPACE_RESTORE_STATE_COMPLETED, resp.GetState())
+		s.NotEmpty(resp.GetRunId())
+		s.NotNil(resp.GetCloseTime())
+		s.GreaterOrEqual(resp.GetProcessedExecutionCount(), int64(1))
 	}, 30*time.Second, 200*time.Millisecond)
 	// The refresh regenerated the timer task, so the timer fires.
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		require.False(t, timerPending(s, env, tv, runID))
+	s.Await(func(s *namespaceSoftDeleteSuite) {
+		s.False(timerPending(s, env, tv, runID))
 	}, 10*time.Second, 200*time.Millisecond)
 
 	descResp, err := env.FrontendClient().DescribeNamespace(s.Context(), &workflowservice.DescribeNamespaceRequest{
@@ -139,13 +139,13 @@ func (s *namespaceSoftDeleteSuite) TestSoftDeleteNamespace_AbandonsRestore() {
 		Namespace: env.Namespace().String(),
 	})
 	s.NoError(err)
-	await.Require(s.Context(), s.T(), func(t *await.T) {
+	s.Await(func(s *namespaceSoftDeleteSuite) {
 		resp, err := env.OperatorClient().DescribeNamespaceRestore(s.Context(), &operatorservice.DescribeNamespaceRestoreRequest{
 			Namespace: env.Namespace().String(),
 		})
-		require.NoError(t, err)
-		require.Contains(t, []enumspb.NamespaceRestoreState{enumspb.NAMESPACE_RESTORE_STATE_FAILED, enumspb.NAMESPACE_RESTORE_STATE_COMPLETED}, resp.GetState())
-		require.NotNil(t, resp.GetCloseTime())
+		s.NoError(err)
+		s.Contains([]enumspb.NamespaceRestoreState{enumspb.NAMESPACE_RESTORE_STATE_FAILED, enumspb.NAMESPACE_RESTORE_STATE_COMPLETED}, resp.GetState())
+		s.NotNil(resp.GetCloseTime())
 	}, 30*time.Second, 200*time.Millisecond)
 
 	descResp, err := env.FrontendClient().DescribeNamespace(s.Context(), &workflowservice.DescribeNamespaceRequest{

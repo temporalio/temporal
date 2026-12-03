@@ -129,20 +129,20 @@ func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
 	shardID := common.WorkflowIDToHistoryShard(
 		cenv.NamespaceID().String(), storeID, cenv.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
 	)
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		persisted, err := cenv.GetTestCluster().ExecutionManager().GetWorkflowExecution(t.Context(), &persistence.GetWorkflowExecutionRequest{
+	s.Await(func(s *ChasmSuite) {
+		persisted, err := cenv.GetTestCluster().ExecutionManager().GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{
 			ShardID:     shardID,
 			NamespaceID: cenv.NamespaceID().String(),
 			WorkflowID:  storeID,
 			RunID:       startResp.RunID,
 			ArchetypeID: tests.ArchetypeID,
 		})
-		require.NoError(t, err)
+		s.NoError(err)
 		payloadNode := persisted.State.ChasmNodes["Payloads#speculative"]
-		require.NotNil(t, payloadNode)
+		s.NotNil(payloadNode)
 		persistedPayload := &commonpb.Payload{}
-		require.NoError(t, serialization.Decode(payloadNode.GetData(), persistedPayload))
-		protorequire.ProtoEqual(t, wantPayload, persistedPayload)
+		s.NoError(serialization.Decode(payloadNode.GetData(), persistedPayload))
+		protorequire.ProtoEqual(s.T(), wantPayload, persistedPayload)
 	}, chasmTestTimeout, 50*time.Millisecond)
 
 	elapsed := time.Since(updateStartedAt)
