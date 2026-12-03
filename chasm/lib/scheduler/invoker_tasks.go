@@ -433,8 +433,10 @@ func (h *InvokerExecuteTaskHandler) startWorkflows(
 				logger.Info("failed to start workflow", tag.Error(err))
 
 				// Don't count "already started" for the error metric or retry, as it is most likely
-				// due to misconfiguration.
-				if !isAlreadyStartedError(err) {
+				// due to misconfiguration. Don't count "busy workflow" on ID-reusing (manual) starts
+				// either, as it is usually caused by the user's overlapping backfills or triggers.
+				if !isAlreadyStartedError(err) && (!isBusyWorkflowError(err) ||
+					workflowIDReusePolicy(start) != enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE) {
 					metricsWithTag.Counter(metrics.ScheduleActionErrors.Name()).Record(1)
 				}
 
@@ -697,10 +699,7 @@ func (h *InvokerExecuteTaskHandler) startWorkflow(
 		}
 	}
 
-	reusePolicy := enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
-	if start.Manual {
-		reusePolicy = enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
-	}
+	reusePolicy := workflowIDReusePolicy(start)
 
 	tracksCompletionResult := internal.TracksCompletionResult(start.GetOverlapPolicy())
 	// Nil unless there is a result: SDKs treat any non-nil Payloads as present (V1 parity).
@@ -829,6 +828,18 @@ func (h *InvokerExecuteTaskHandler) getRateLimiterPermission() (delay time.Durat
 func isAlreadyStartedError(err error) bool {
 	var expectedErr *serviceerror.WorkflowExecutionAlreadyStarted
 	return errors.As(err, &expectedErr)
+}
+
+func workflowIDReusePolicy(start *schedulespb.BufferedStart) enumspb.WorkflowIdReusePolicy {
+	if start.GetManual() {
+		return enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE
+	}
+	return enumspb.WORKFLOW_ID_REUSE_POLICY_REJECT_DUPLICATE
+}
+
+func isBusyWorkflowError(err error) bool {
+	expectedErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err)
+	return ok && expectedErr.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW
 }
 
 func isRateLimitedError(err error) (time.Duration, bool) {

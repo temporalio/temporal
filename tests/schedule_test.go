@@ -34,6 +34,7 @@ import (
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payload"
@@ -6750,6 +6751,58 @@ type ScheduleCHASMSuite struct {
 
 func TestScheduleCHASMSuite(t *testing.T) {
 	parallelsuite.Run(t, &ScheduleCHASMSuite{})
+}
+
+// Backfills of the same time share a workflow ID, so the second start gets "Too many starts".
+func TestScheduleCHASMOverlappingBackfillsNotCountedAsActionErrors(t *testing.T) {
+	t.Parallel()
+	env := newScheduleEnv(t, append(scheduleCommonOpts(t),
+		// Required for history to return "Too many starts".
+		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowIdReuseStartTimeValidation, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 5*time.Second),
+	)...)
+	ctx := chasmContextFactory(testcore.NewContext())
+	capture := env.StartNamespaceMetricCapture()
+	logs := env.StartNamespaceLogCapture()
+	sid, wid, wt := testcore.RandomizeStr("overlapping-backfills"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
+	var runs atomic.Int32
+	registerCountingWorkflow(env, wt, &runs)
+	createSchedule(ctx, t, env, sid, &schedulepb.Schedule{
+		Spec:   intervalSpec(noOpInterval),
+		Action: startWorkflowAction(env, wid, wt),
+		State:  &schedulepb.ScheduleState{Paused: true},
+	})
+	describe := func(t require.TestingT) *workflowservice.DescribeScheduleResponse {
+		response, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
+			Namespace: env.Namespace().String(), ScheduleId: sid,
+		})
+		require.NoError(t, err)
+		return response
+	}
+
+	backfillTime := time.Now().UTC().Truncate(noOpInterval).Add(-noOpInterval)
+	patchSchedule(ctx, t, env, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+	var first *commonpb.WorkflowExecution
+	await.Require(ctx, t, func(t *await.T) {
+		actions := describe(t).GetInfo().GetRecentActions()
+		require.Len(t, actions, 1)
+		first = actions[0].GetStartWorkflowResult()
+	}, awaitTimeout, pollInterval)
+	require.NoError(t, env.SdkClient().GetWorkflow(ctx, first.GetWorkflowId(), first.GetRunId()).Get(ctx, nil))
+
+	patchSchedule(ctx, t, env, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+	await.Require(ctx, t, func(t *await.T) {
+		require.Equal(t, int64(2), describe(t).GetInfo().GetActionCount())
+		require.Equal(t, int32(2), runs.Load())
+	}, awaitTimeout, pollInterval)
+
+	require.True(t, slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
+		return record.Message == "failed to start workflow" && slices.ContainsFunc(record.Tags, func(field tag.Tag) bool {
+			return field.Key() == "error" && strings.Contains(fmt.Sprint(field.Value()), "Too many starts")
+		})
+	}), "expected the second backfill to be rejected with Too many starts")
+	tags := map[string]string{metrics.ScheduleBackendTag: metrics.ScheduleBackendChasm, metrics.ScheduleActionTypeTag: metrics.ScheduleActionStartWorkflow}
+	require.Zero(t, countMetric(capture, metrics.ScheduleActionErrors.Name(), tags))
 }
 
 func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
