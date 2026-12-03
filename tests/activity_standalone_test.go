@@ -12013,16 +12013,16 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 		require.NoError(t, err)
 
 		// After fail, activity should be PAUSED (SCHEDULED + paused) at attempt=2 with a recorded failure.
-		await.Require(s.Context(), s.T(), func(c *await.T) {
+		s.Await(func(s *standaloneActivityTestSuite) {
 			dr, dErr := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
 				Namespace:          env.Namespace().String(),
 				ActivityId:         activityID,
 				IncludeLastFailure: true,
 			})
-			require.NoError(c, dErr)
-			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
-			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-			require.NotNil(c, dr.GetInfo().GetLastFailure())
+			s.NoError(dErr)
+			s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
+			s.EqualValues(2, dr.GetInfo().GetAttempt())
+			s.NotNil(dr.GetInfo().GetLastFailure())
 		}, 10*time.Second, 200*time.Millisecond)
 
 		// Unpause – activity should be dispatched.

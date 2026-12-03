@@ -50,7 +50,6 @@ import (
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/rpc/httpfaults"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -3422,7 +3421,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 	first := poll()
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: first.TaskToken, Identity: "test", Commands: []*commandpb.Command{schedule(4 * time.Second)}})
 	s.NoError(err)
-	cb := await.Rcv(s.T(), callbacks)
+	cb := s.Rcv(callbacks)
 	started := poll()
 	var id int64
 	for _, event := range started.History.Events {
@@ -3434,14 +3433,14 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 	cancel := &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &commandpb.Command_RequestCancelNexusOperationCommandAttributes{RequestCancelNexusOperationCommandAttributes: &commandpb.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: id}}}
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: started.TaskToken, Identity: "test", Commands: []*commandpb.Command{cancel}})
 	s.NoError(err)
-	s.Equal(http.StatusAccepted, await.Rcv(s.T(), responseHeld))
+	s.Equal(http.StatusAccepted, s.Rcv(responseHeld))
 	timedout := poll()
 	s.RequireHistoryEvent(timedout.History.Events, enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT)
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: timedout.TaskToken, Identity: "test", Commands: []*commandpb.Command{schedule(time.Minute)}})
 	s.NoError(err)
 	capture := env.StartNamespaceMetricCapture()
 	close(releaseCancel)
-	await.Rcv(s.T(), responseReleased)
+	s.Rcv(responseReleased)
 	s.Await(func(s *NexusWorkflowTestSuite) {
 		found := false
 		for _, recording := range capture.Metric(metrics.TaskSkipped.Name()) {
