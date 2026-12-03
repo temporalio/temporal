@@ -395,7 +395,7 @@ func (s *ScheduleCHASMSuite) TestTimeSkippingFastForwardPropagatedToWorkflows() 
 				Interval: durationpb.New(week),
 				Phase:    durationpb.New(time.Duration(firstTick.UnixNano() % week.Nanoseconds())),
 			}}},
-			Action:   startWorkflowAction(env, testcore.RandomizeStr("sched-ff-propagation-wf"), wt),
+			Action:   env.startWorkflowAction(testcore.RandomizeStr("sched-ff-propagation-wf"), wt),
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
 		},
 		InitialPatch: &schedulepb.SchedulePatch{TimeSkippingConfig: &commonpb.TimeSkippingConfig{
@@ -428,7 +428,7 @@ func (s *ScheduleCHASMSuite) TestTimeSkippingFastForwardPropagatedToWorkflows() 
 	for _, action := range desc.GetInfo().GetRecentActions() {
 		workflowID := action.GetStartWorkflowResult().GetWorkflowId()
 		workflowIDs = append(workflowIDs, workflowID)
-		polls = append(polls, pollFastForwardAsync(ctx, env, workflowID, ffID))
+		polls = append(polls, pollFastForwardAsync(ctx, env.TestEnv, workflowID, ffID))
 	}
 	require.NotEqual(t, workflowIDs[0], workflowIDs[1])
 	for i, poll := range polls {
