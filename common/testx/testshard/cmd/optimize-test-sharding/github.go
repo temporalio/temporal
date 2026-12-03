@@ -39,7 +39,6 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 	if len(artifacts) == 0 {
 		return runResult{}, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
 	}
-	variants := groupByVariant(artifacts)
 	dir, err := os.MkdirTemp("", "testshard-run-*")
 	if err != nil {
 		return runResult{}, err
@@ -51,38 +50,21 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 	// same tests with the same assignment, and each gets its own sample of a unit's duration.
 	shards := 0
 	perVariant := make(map[string]map[testUnit]float64)
+	variants := groupByVariant(artifacts)
 	for _, variant := range slices.Sorted(maps.Keys(variants)) {
-		var paths []string
-		for _, artifact := range variants[variant] {
-			if artifact.Expired {
-				return runResult{}, fmt.Errorf("artifact %q expired", artifact.Name)
-			}
-			artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
-			if err := os.Mkdir(artifactDir, 0o755); err != nil {
-				return runResult{}, err
-			}
-			files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
-				return strings.EqualFold(path.Ext(name), ".xml")
-			})
-			if err != nil {
-				return runResult{}, fmt.Errorf("artifact %q: %w", artifact.Name, err)
-			}
-			paths = append(paths, files...)
+		paths, err := fetchReports(ctx, repo, dir, variants[variant])
+		if err != nil {
+			return runResult{}, err
 		}
 		durations, variantShards, err := reportDurations(paths, packages)
+		if err == nil && requireAllShards && variantShards != 0 {
+			err = validateShardArtifacts(variants[variant], variantShards)
+		}
+		if err == nil {
+			shards, err = agreeOnShards(shards, variantShards)
+		}
 		if err != nil {
 			return runResult{}, fmt.Errorf("variant %q: %w", variant, err)
-		}
-		if requireAllShards && variantShards != 0 {
-			if err := validateShardArtifacts(variants[variant], variantShards); err != nil {
-				return runResult{}, fmt.Errorf("variant %q: %w", variant, err)
-			}
-		}
-		if variantShards != 0 {
-			if shards != 0 && shards != variantShards {
-				return runResult{}, fmt.Errorf("variants disagree on the shard count: %d and %d", shards, variantShards)
-			}
-			shards = variantShards
 		}
 		perVariant[variant] = durations
 	}
@@ -94,6 +76,40 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 		return runResult{}, errors.New("artifacts contain no durations for the configured packages")
 	}
 	return runResult{units: units, shards: shards, variants: perVariant}, nil
+}
+
+// agreeOnShards returns the shard count of the variants so far, once a variant with the next
+// count joins them. A count of zero means that the variant did not say.
+func agreeOnShards(current, next int) (int, error) {
+	if next == 0 {
+		return current, nil
+	}
+	if current != 0 && current != next {
+		return 0, fmt.Errorf("variants disagree on the shard count: %d and %d", current, next)
+	}
+	return next, nil
+}
+
+// fetchReports downloads the JUnit reports of the artifacts into directories under dir.
+func fetchReports(ctx context.Context, repo, dir string, artifacts []github.Artifact) ([]string, error) {
+	var paths []string
+	for _, artifact := range artifacts {
+		if artifact.Expired {
+			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+		}
+		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
+		if err := os.Mkdir(artifactDir, 0o755); err != nil {
+			return nil, err
+		}
+		files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
+			return strings.EqualFold(path.Ext(name), ".xml")
+		})
+		if err != nil {
+			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+		}
+		paths = append(paths, files...)
+	}
+	return paths, nil
 }
 
 // Ways to combine the durations that the variants of a run report for the same unit.

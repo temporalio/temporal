@@ -1,4 +1,4 @@
-package testshard
+package testshard_test
 
 import (
 	"fmt"
@@ -8,98 +8,102 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
+	"go.temporal.io/testx/testshard"
 )
 
-func TestAssignerPlacesTimedUnitsByLongestProcessingTime(t *testing.T) {
-	t.Parallel()
-	timings := Timings{"example.com/one": {"A": 9, "B": 7, "C": 6, "D": 5, "E": 5}, "example.com/two": {"F": 4}}
-	a := NewAssigner(2, timings)
+type timingsSuite struct {
+	parallelsuite.Suite[*timingsSuite]
+}
+
+func TestTimings(t *testing.T) {
+	parallelsuite.Run(t, &timingsSuite{})
+}
+
+func (s *timingsSuite) TestAssignerPlacesTimedUnitsByLongestProcessingTime() {
+	timings := testshard.Timings{"example.com/one": {"A": 9, "B": 7, "C": 6, "D": 5, "E": 5}, "example.com/two": {"F": 4}}
+	a := testshard.NewAssigner(2, timings)
 
 	// Heaviest first, each onto the least loaded shard: A→0, B→1, C→1 (loads 9, 13), D→0 (14, 13),
 	// E→1 (14, 18), F→0 (18, 18).
-	require.Equal(t, 0, a.Shard("example.com/one", "A"))
-	require.Equal(t, 1, a.Shard("example.com/one", "B"))
-	require.Equal(t, 1, a.Shard("example.com/one", "C"))
-	require.Equal(t, 0, a.Shard("example.com/one", "D"))
-	require.Equal(t, 1, a.Shard("example.com/one", "E"))
-	require.Equal(t, 0, a.Shard("example.com/two", "F"))
-	require.Equal(t, []int64{18, 18}, a.Loads(timings))
+	s.Equal(0, a.Shard("example.com/one", "A"))
+	s.Equal(1, a.Shard("example.com/one", "B"))
+	s.Equal(1, a.Shard("example.com/one", "C"))
+	s.Equal(0, a.Shard("example.com/one", "D"))
+	s.Equal(1, a.Shard("example.com/one", "E"))
+	s.Equal(0, a.Shard("example.com/two", "F"))
+	s.Equal([]int64{18, 18}, a.Loads(timings))
 }
 
-func TestAssignerIsDeterministic(t *testing.T) {
-	t.Parallel()
-	timings := Timings{"p": {}}
+func (s *timingsSuite) TestAssignerIsDeterministic() {
+	timings := testshard.Timings{"p": {}}
 	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		timings["p"][name] = 10 // Equal weights: only the tie-breaking rules decide.
 	}
-	want := NewAssigner(3, timings).assigned
+	want := testshard.NewAssigner(3, timings).Assigned()
 	for range 20 {
-		require.Equal(t, want, NewAssigner(3, timings).assigned)
+		s.Equal(want, testshard.NewAssigner(3, timings).Assigned())
 	}
 }
 
-func TestAssignerHashesUnitsWithoutATiming(t *testing.T) {
-	t.Parallel()
-	a := NewAssigner(5, Timings{"p": {"timed": 100}})
-	require.Equal(t, Index("new", 5), a.Shard("p", "new"))
-	require.Equal(t, Index("timed", 5), NewAssigner(5, nil).Shard("p", "timed"))
-	require.Equal(t, Index("new", 5), a.Shard("other", "new"))
+func (s *timingsSuite) TestAssignerHashesUnitsWithoutATiming() {
+	a := testshard.NewAssigner(5, testshard.Timings{"p": {"timed": 100}})
+	s.Equal(testshard.Index("new", 5), a.Shard("p", "new"))
+	s.Equal(testshard.Index("timed", 5), testshard.NewAssigner(5, nil).Shard("p", "timed"))
+	s.Equal(testshard.Index("new", 5), a.Shard("other", "new"))
 }
 
-func TestTimingsRoundTripAndAreDeterministic(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), TimingsFile)
-	lanes := map[string]Timings{
+func (s *timingsSuite) TestTimingsRoundTripAndAreDeterministic() {
+	path := filepath.Join(s.T().TempDir(), testshard.TimingsFile)
+	lanes := map[string]testshard.Timings{
 		"functional": {"example.com/one": {"Suite/TestB": 2000, "Suite/TestA": 1500}},
 		"xdc":        {"example.com/two": {"TestC": 30}},
 	}
-	require.NoError(t, WriteTimings(path, lanes))
+	s.NoError(testshard.WriteTimings(path, lanes))
 	first, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Contains(t, string(first), "DO NOT EDIT")
+	s.NoError(err)
+	s.Contains(string(first), "DO NOT EDIT")
 
-	got, err := ReadTimings(path)
-	require.NoError(t, err)
-	require.Equal(t, lanes, got)
+	got, err := testshard.ReadTimings(path)
+	s.NoError(err)
+	s.Equal(lanes, got)
 
-	require.NoError(t, WriteTimings(path, got))
+	s.NoError(testshard.WriteTimings(path, got))
 	second, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, string(first), string(second))
+	s.NoError(err)
+	s.Equal(string(first), string(second))
 }
 
-func TestReadTimingsMissingFileHasNoTimings(t *testing.T) {
-	t.Parallel()
-	lanes, err := ReadTimings(filepath.Join(t.TempDir(), TimingsFile))
-	require.NoError(t, err)
-	require.Empty(t, lanes)
+func (s *timingsSuite) TestReadTimingsMissingFileHasNoTimings() {
+	lanes, err := testshard.ReadTimings(filepath.Join(s.T().TempDir(), testshard.TimingsFile))
+	s.NoError(err)
+	s.Empty(lanes)
 }
 
-func TestFromEnvForPackageUsesTheLaneTimings(t *testing.T) {
+func (s *timingsSuite) TestFromEnvForPackageUsesTheLaneTimings(parallelsuite.Sequential) {
 	const one, two = "example.com/one", "example.com/two"
-	dir := t.TempDir()
+	dir := s.T().TempDir()
 	config := filepath.Join(dir, "test-shard.yml")
-	require.NoError(t, os.WriteFile(config, []byte("lanes: {a: {packages: [example.com/one, example.com/two]}}"), 0600))
-	timings := Timings{one: {"Heavy": 100, "Light": 1}, two: {"Middle": 60}}
-	require.NoError(t, WriteTimings(TimingsPath(config), map[string]Timings{"a": timings}))
-	t.Setenv(ConfigFileEnv, config)
-	t.Setenv("TESTSHARD_COUNT", "2")
+	s.NoError(os.WriteFile(config, []byte("lanes: {a: {packages: [example.com/one, example.com/two]}}"), 0600))
+	timings := testshard.Timings{one: {"Heavy": 100, "Light": 1}, two: {"Middle": 60}}
+	s.NoError(testshard.WriteTimings(testshard.TimingsPath(config), map[string]testshard.Timings{"a": timings}))
+	s.T().Setenv(testshard.ConfigFileEnv, config)
+	s.T().Setenv("TESTSHARD_COUNT", "2")
 
 	// The lane's packages share the shards: Heavy→0, Middle→1, Light→1.
 	for index, owns := range map[string]struct{ one, two []string }{
 		"0": {one: []string{"Heavy"}},
 		"1": {one: []string{"Light"}, two: []string{"Middle"}},
 	} {
-		t.Setenv("TESTSHARD_INDEX", index)
-		first, err := FromEnvForPackage(one)
-		require.NoError(t, err)
-		second, err := FromEnvForPackage(two)
-		require.NoError(t, err)
+		s.T().Setenv("TESTSHARD_INDEX", index)
+		first, err := testshard.FromEnvForPackage(one)
+		s.NoError(err)
+		second, err := testshard.FromEnvForPackage(two)
+		s.NoError(err)
 		for _, name := range []string{"Heavy", "Light"} {
-			require.Equal(t, contains(owns.one, name), first.ShouldRunTest(name), "%s on shard %s", name, index)
+			s.Equal(contains(owns.one, name), first.ShouldRunTest(name), "%s on shard %s", name, index)
 		}
-		require.Equal(t, contains(owns.two, "Middle"), second.ShouldRunTest("Middle"), "Middle on shard %s", index)
+		s.Equal(contains(owns.two, "Middle"), second.ShouldRunTest("Middle"), "Middle on shard %s", index)
 	}
 }
 
@@ -113,8 +117,8 @@ func contains(names []string, name string) bool {
 }
 
 // randomTimings returns a table of up to 60 units over a few packages, with weights in [1, 1e6].
-func randomTimings(r *rand.Rand) Timings {
-	timings := make(Timings)
+func randomTimings(r *rand.Rand) testshard.Timings {
+	timings := make(testshard.Timings)
 	for range r.IntN(61) {
 		pkg := fmt.Sprintf("example.com/p%d", r.IntN(3))
 		if timings[pkg] == nil {
@@ -125,32 +129,30 @@ func randomTimings(r *rand.Rand) Timings {
 	return timings
 }
 
-func TestAssignPlacesEveryTimedUnitOnExactlyOneShard(t *testing.T) {
-	t.Parallel()
+func (s *timingsSuite) TestAssignPlacesEveryTimedUnitOnExactlyOneShard() {
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 200 {
 		timings, shards := randomTimings(r), 1+r.IntN(20)
-		assigned := assign(timings, shards)
-		require.Len(t, assigned, len(timings))
+		assigned := testshard.Assign(timings, shards)
+		s.Len(assigned, len(timings))
 		for pkg, units := range timings {
-			require.Len(t, assigned[pkg], len(units))
+			s.Len(assigned[pkg], len(units))
 			for name := range units {
 				shard, ok := assigned[pkg][name]
-				require.True(t, ok, "%s %s", pkg, name)
-				require.True(t, shard >= 0 && shard < shards, "%s %s got shard %d of %d", pkg, name, shard, shards)
+				s.True(ok, "%s %s", pkg, name)
+				s.True(shard >= 0 && shard < shards, "%s %s got shard %d of %d", pkg, name, shard, shards)
 			}
 		}
 	}
 }
 
-func TestAssignIgnoresTheOrderThatUnitsWereInserted(t *testing.T) {
-	t.Parallel()
+func (s *timingsSuite) TestAssignIgnoresTheOrderThatUnitsWereInserted() {
 	r := rand.New(rand.NewPCG(3, 4))
 	for range 100 {
 		timings, shards := randomTimings(r), 1+r.IntN(20)
-		want := assign(timings, shards)
+		want := testshard.Assign(timings, shards)
 
-		reordered := make(Timings)
+		reordered := make(testshard.Timings)
 		pkgs := make([]string, 0, len(timings))
 		for pkg := range timings {
 			pkgs = append(pkgs, pkg)
@@ -167,13 +169,12 @@ func TestAssignIgnoresTheOrderThatUnitsWereInserted(t *testing.T) {
 				reordered[pkg][name] = timings[pkg][name]
 			}
 		}
-		require.Equal(t, want, assign(reordered, shards))
+		s.Equal(want, testshard.Assign(reordered, shards))
 	}
 }
 
 // The busiest shard of any list schedule is at most the mean load plus the heaviest unit.
-func TestAssignKeepsTheBusiestShardWithinTheListSchedulingBound(t *testing.T) {
-	t.Parallel()
+func (s *timingsSuite) TestAssignKeepsTheBusiestShardWithinTheListSchedulingBound() {
 	r := rand.New(rand.NewPCG(5, 6))
 	for range 200 {
 		timings, shards := randomTimings(r), 1+r.IntN(20)
@@ -184,9 +185,9 @@ func TestAssignKeepsTheBusiestShardWithinTheListSchedulingBound(t *testing.T) {
 				heaviest = max(heaviest, weight)
 			}
 		}
-		loads := NewAssigner(shards, timings).Loads(timings)
-		require.Len(t, loads, shards)
+		loads := testshard.NewAssigner(shards, timings).Loads(timings)
+		s.Len(loads, shards)
 		// busiest <= sum/shards + heaviest, multiplied through by shards to stay in integers.
-		require.LessOrEqual(t, slices.Max(loads)*int64(shards), sum+heaviest*int64(shards))
+		s.LessOrEqual(slices.Max(loads)*int64(shards), sum+heaviest*int64(shards))
 	}
 }

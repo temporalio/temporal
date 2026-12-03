@@ -17,89 +17,130 @@ import (
 // test cases. The first attempt has none.
 var attemptSuffix = regexp.MustCompile(`^(.*?)(?: \(retry (\d+)\))?(?: \(final\))?$`)
 
-// splitAttempt returns name without its attempt suffix, and the attempt it belongs to.
-func splitAttempt(name string) (string, string) {
+// attemptName is the name of a suite or test case without its attempt suffix, and the attempt it
+// belongs to.
+type attemptName struct{ name, attempt string }
+
+func splitAttempt(name string) attemptName {
 	match := attemptSuffix.FindStringSubmatch(name)
-	return match[1], match[2]
+	return attemptName{name: match[1], attempt: match[2]}
 }
 
 // skipMessage is what testshard logs when a shard skips a test that another shard owns.
 var skipMessage = regexp.MustCompile(`Skipping (\S+) in test shard \d+/(\d+) \(it runs in \d+\)`)
 
-// reportDurations returns the duration of every sharding unit that the reports show, and the
-// number of shards that the reports say the run had. A run that never skipped for sharding
-// reports zero.
-// A sharding unit is a test that some shard reports skipping, so a test that shards at its
-// parent is one unit, and a test that runs on every shard is not a unit. The duration is how
-// long the shard that ran it took, and the longest attempt stands for a retried test. A passing
-// parent has no case of its own in the reports, so its duration is the sum of its leaf subtests
-// in the same attempt. A unit nested under another unit is dropped, because its time is already
-// part of the outer one.
-func reportDurations(paths []string, packages []string) (map[testUnit]float64, int, error) {
+// reports collects what the JUnit reports of one run say about the tests of some packages.
+type reports struct {
 	// ran maps package, then attempt, then test name to the duration.
-	ran := make(map[string]map[string]map[string]float64)
-	skipped := make(map[string]map[string]bool)
+	ran map[string]map[string]map[string]float64
+	// skipped holds, by package, the names that a shard skipped because another shard owns them.
+	skipped map[string]map[string]bool
+	shards  int
+}
+
+func newReports(packages []string) *reports {
+	r := &reports{
+		ran:     make(map[string]map[string]map[string]float64),
+		skipped: make(map[string]map[string]bool),
+	}
 	for _, pkg := range packages {
-		ran[pkg] = make(map[string]map[string]float64)
-		skipped[pkg] = make(map[string]bool)
+		r.ran[pkg] = make(map[string]map[string]float64)
+		r.skipped[pkg] = make(map[string]bool)
 	}
-	if len(paths) == 0 {
-		return nil, 0, errors.New("artifact contains no JUnit XML files")
+	return r
+}
+
+func (r *reports) addFile(path string) error {
+	report, err := junit.Read(path)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", filepath.Base(path), err)
 	}
-	shards := 0
-	for _, path := range paths {
-		report, err := junit.Read(path)
-		if err != nil {
-			return nil, 0, fmt.Errorf("reading %s: %w", filepath.Base(path), err)
-		}
-		for _, suite := range report.Suites {
-			suiteName, _ := splitAttempt(suite.Name)
-			for _, tc := range suite.Testcases {
-				pkg := tc.Classname
-				if _, ok := ran[pkg]; !ok {
-					pkg = suiteName
-				}
-				if _, ok := ran[pkg]; !ok {
-					continue
-				}
-				if tc.Skipped != nil {
-					for _, match := range skipMessage.FindAllStringSubmatch(tc.Skipped.Message, -1) {
-						skipped[pkg][match[1]] = true
-						total, err := strconv.Atoi(match[2])
-						if err != nil || total < 2 || (shards != 0 && shards != total) {
-							return nil, 0, fmt.Errorf("reports disagree on the shard count: %d and %q", shards, match[2])
-						}
-						shards = total
-					}
-					continue
-				}
-				if err := recordDuration(ran[pkg], tc); err != nil {
-					return nil, 0, err
-				}
+	for _, suite := range report.Suites {
+		suiteName := splitAttempt(suite.Name).name
+		for _, tc := range suite.Testcases {
+			pkg := tc.Classname
+			if _, ok := r.ran[pkg]; !ok {
+				pkg = suiteName
+			}
+			if _, ok := r.ran[pkg]; !ok {
+				continue
+			}
+			if err := r.addCase(pkg, tc); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+func (r *reports) addCase(pkg string, tc junit.Testcase) error {
+	if tc.Skipped == nil {
+		return recordDuration(r.ran[pkg], tc)
+	}
+	for _, match := range skipMessage.FindAllStringSubmatch(tc.Skipped.Message, -1) {
+		total, err := strconv.Atoi(match[2])
+		if err != nil || total < 2 || (r.shards != 0 && r.shards != total) {
+			return fmt.Errorf("reports disagree on the shard count: %d and %q", r.shards, match[2])
+		}
+		r.shards = total
+		r.skipped[pkg][match[1]] = true
+	}
+	return nil
+}
+
+// units returns the sharding units and their durations. A unit nested under another unit is
+// dropped, because its time is already part of the outer one.
+func (r *reports) units() map[testUnit]float64 {
 	units := make(map[testUnit]float64)
-	for pkg, names := range skipped {
+	for pkg, names := range r.skipped {
 		for name := range names {
-			for _, attempt := range ran[pkg] {
-				seconds, ok := attempt[name]
-				if !ok {
-					seconds, ok = leafSeconds(attempt)[name]
-				}
-				if ok {
-					unit := testUnit{pkg: pkg, name: name}
-					units[unit] = max(units[unit], seconds)
-				}
+			if seconds, ok := r.duration(pkg, name); ok {
+				units[testUnit{pkg: pkg, name: name}] = seconds
 			}
 		}
 	}
 	for unit := range units {
-		if nestedUnit(unit.name, func(outer string) bool { _, ok := units[testUnit{pkg: unit.pkg, name: outer}]; return ok }) {
+		outer := func(name string) bool { _, ok := units[testUnit{pkg: unit.pkg, name: name}]; return ok }
+		if nestedUnit(unit.name, outer) {
 			delete(units, unit)
 		}
 	}
-	return units, shards, nil
+	return units
+}
+
+// duration returns the longest that any attempt took to run the test. A passing parent has no
+// case of its own, so its duration within an attempt is the sum of its leaf subtests.
+func (r *reports) duration(pkg, name string) (float64, bool) {
+	longest, found := 0.0, false
+	for _, attempt := range r.ran[pkg] {
+		seconds, ok := attempt[name]
+		if !ok {
+			seconds, ok = leafSeconds(attempt)[name]
+		}
+		if ok {
+			longest, found = max(longest, seconds), true
+		}
+	}
+	return longest, found
+}
+
+// reportDurations returns the duration of every sharding unit that the reports show, and the
+// number of shards that the reports say the run had. A run that never skipped for sharding
+// reports zero. A sharding unit is a test that some shard reports skipping, so a test that
+// shards at its parent is one unit, and a test that runs on every shard is not a unit. The
+// duration is how long the shard that ran it took, and the longest attempt stands for a retried
+// test.
+func reportDurations(paths []string, packages []string) (map[testUnit]float64, int, error) {
+	if len(paths) == 0 {
+		return nil, 0, errors.New("artifact contains no JUnit XML files")
+	}
+	r := newReports(packages)
+	for _, path := range paths {
+		if err := r.addFile(path); err != nil {
+			return nil, 0, err
+		}
+	}
+	return r.units(), r.shards, nil
 }
 
 // nestedUnit reports whether a proper ancestor of name is a unit.
@@ -137,7 +178,8 @@ func leafSeconds(ran map[string]float64) map[string]float64 {
 }
 
 func recordDuration(attempts map[string]map[string]float64, tc junit.Testcase) error {
-	name, attempt := splitAttempt(tc.Name)
+	split := splitAttempt(tc.Name)
+	name, attempt := split.name, split.attempt
 	if name == "" {
 		return nil
 	}

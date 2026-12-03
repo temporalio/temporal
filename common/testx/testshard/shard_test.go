@@ -1,4 +1,4 @@
-package testshard
+package testshard_test
 
 import (
 	"os"
@@ -6,15 +6,24 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
+	"go.temporal.io/testx/testshard"
 )
 
-func TestFromEnv(t *testing.T) {
+type shardSuite struct {
+	parallelsuite.Suite[*shardSuite]
+}
+
+func TestShard(t *testing.T) {
+	parallelsuite.Run(t, &shardSuite{})
+}
+
+func (s *shardSuite) TestFromEnv(parallelsuite.Sequential) {
 	for _, tc := range []struct {
 		name    string
 		total   string
 		index   string
-		want    Shard
+		want    testshard.Shard
 		wantErr string
 	}{
 		{name: "unset"},
@@ -30,21 +39,21 @@ func TestFromEnv(t *testing.T) {
 		{name: "negative index", total: "4", index: "-1", wantErr: "TESTSHARD_INDEX out of bounds: -1 must be in [0, 4)"},
 		{name: "index equal to total", total: "4", index: "4", wantErr: "TESTSHARD_INDEX out of bounds: 4 must be in [0, 4)"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("TESTSHARD_COUNT", tc.total)
-			t.Setenv("TESTSHARD_INDEX", tc.index)
-			shard, err := FromEnv()
+		s.RunSequential(tc.name, func(s *shardSuite) {
+			s.T().Setenv("TESTSHARD_COUNT", tc.total)
+			s.T().Setenv("TESTSHARD_INDEX", tc.index)
+			shard, err := testshard.FromEnv()
 			if tc.wantErr != "" {
-				require.EqualError(t, err, tc.wantErr)
+				s.EqualError(err, tc.wantErr)
 				return
 			}
-			require.NoError(t, err)
-			require.Equal(t, tc.want, shard)
+			s.NoError(err)
+			s.Equal(tc.want, shard)
 		})
 	}
 }
 
-func TestShouldRunTestOwner(t *testing.T) {
+func (s *shardSuite) TestShouldRunTestOwner(parallelsuite.Sequential) {
 	for _, tc := range []struct {
 		name  string
 		owner string
@@ -52,48 +61,59 @@ func TestShouldRunTestOwner(t *testing.T) {
 		{name: "TestSuite/TestMethod", owner: "3"},
 		{name: "TestSkipUnlessInShardProcess", owner: "2"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("TESTSHARD_COUNT", "4")
+		s.RunSequential(tc.name, func(s *shardSuite) {
+			s.T().Setenv("TESTSHARD_COUNT", "4")
 			for _, index := range []string{"0", "1", "2", "3"} {
-				t.Setenv("TESTSHARD_INDEX", index)
-				shard, err := FromEnv()
-				require.NoError(t, err)
-				require.Equal(t, index == tc.owner, shard.ShouldRunTest(tc.name))
+				s.T().Setenv("TESTSHARD_INDEX", index)
+				shard, err := testshard.FromEnv()
+				s.NoError(err)
+				s.Equal(index == tc.owner, shard.ShouldRunTest(tc.name))
 			}
 		})
 	}
 }
 
-func TestSkipUnlessInShardInheritsSelection(t *testing.T) {
-	t.Parallel()
+func (s *shardSuite) TestSkipUnlessInShardInheritsSelection() {
 	selected := shardOf(0, 1, "")
 	other := shardOf(0, 4, "")
-	t.Run("suite", func(t *testing.T) {
+	name := s.T().Name()
+	s.RunSequential("suite", func(s *shardSuite) {
+		t := s.T() // Not usable after the nested Run.
 		selected.SkipUnlessInShard(t)
-		t.Run("nested", func(t *testing.T) {
-			t.Cleanup(func() { require.False(t, t.Skipped(), "a selected parent's descendants must stay on its shard") })
+		s.RunSequential("nested", func(s *shardSuite) {
+			t := s.T()
+			t.Cleanup(func() {
+				if t.Skipped() {
+					t.Error("a selected parent's descendants must stay on its shard")
+				}
+			})
 			other.SkipUnlessInShard(t)
 		})
-		t.Cleanup(func() { require.False(t, t.Skipped(), "the first sharding decision must be retained") })
+		t.Cleanup(func() {
+			if t.Skipped() {
+				t.Error("the first sharding decision must be retained")
+			}
+		})
 		other.SkipUnlessInShard(t)
 	})
-	require.False(t, alreadySelected(t.Name()+"/suite"), "selection must be removed when its test finishes")
+	s.RunSequential("selection is removed", func(s *shardSuite) {
+		s.False(testshard.AlreadySelected(name+"/suite"), "selection must be removed when its test finishes")
+	})
 }
 
-func TestSkipUnlessInShardProcess(t *testing.T) {
+func (s *shardSuite) TestSkipUnlessInShardProcess() {
 	if os.Getenv("TESTX_SKIP_PROCESS") == "" {
 		return
 	}
-	if os.Getenv(ConfigFileEnv) != "" {
-		SkipUnlessInTestShard(t)
+	if os.Getenv(testshard.ConfigFileEnv) != "" {
+		testshard.SkipUnlessInTestShard(s.T())
 	} else {
-		SkipUnlessInShard(t)
+		testshard.SkipUnlessInShard(s.T())
 	}
-	t.Log("test body ran")
+	s.T().Log("test body ran")
 }
 
-func TestSkipUnlessInShard(t *testing.T) {
-	t.Parallel()
+func (s *shardSuite) TestSkipUnlessInShard() {
 	for _, tc := range []struct {
 		name     string
 		total    string
@@ -109,42 +129,36 @@ func TestSkipUnlessInShard(t *testing.T) {
 		{name: "manifest assigns another shard", total: "4", index: "1", manifest: true},
 		{name: "misconfigured", total: "0", index: "0", wantErr: "TESTSHARD_COUNT must be positive: 0"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *shardSuite) {
 			executable, err := os.Executable()
-			require.NoError(t, err)
-			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestSkipUnlessInShardProcess$", "-test.v")
+			s.NoError(err)
+			cmd := exec.CommandContext(s.T().Context(), executable, "-test.run=^TestShard$/^TestSkipUnlessInShardProcess$", "-test.v")
 			configFile := ""
 			if tc.manifest {
-				configFile = filepath.Join(t.TempDir(), "test-shard.yml")
-				require.NoError(t, os.WriteFile(configFile, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard]}}"), 0600))
-				require.NoError(t, WriteTimings(TimingsPath(configFile), map[string]Timings{"a": {"go.temporal.io/testx/testshard": {"Other": 1}}}))
+				configFile = filepath.Join(s.T().TempDir(), "test-shard.yml")
+				s.NoError(os.WriteFile(configFile, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard]}}"), 0600))
+				s.NoError(testshard.WriteTimings(testshard.TimingsPath(configFile), map[string]testshard.Timings{"a": {"go.temporal.io/testx/testshard": {"Other": 1}}}))
 			}
 			cmd.Env = append(os.Environ(), "TESTX_SKIP_PROCESS=1",
-				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index, ConfigFileEnv+"="+configFile)
+				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index, testshard.ConfigFileEnv+"="+configFile)
 			output, err := cmd.CombinedOutput()
 			if tc.wantErr != "" {
-				require.Error(t, err, "%s", output)
-				require.Contains(t, string(output), tc.wantErr)
-				require.NotContains(t, string(output), "panic:")
+				s.Error(err, "%s", output)
+				s.Contains(string(output), tc.wantErr)
+				s.NotContains(string(output), "panic:")
 				return
 			}
-			require.NoError(t, err, "%s", output)
+			s.NoError(err, "%s", output)
 			if tc.wantRun {
-				require.Contains(t, string(output), "test body ran")
+				s.Contains(string(output), "test body ran")
 			} else {
-				require.NotContains(t, string(output), "test body ran")
+				s.NotContains(string(output), "test body ran")
 			}
 		})
 	}
 }
 
 // shardOf returns the shard that FromEnv builds for a package without timings.
-func shardOf(index, total int, pkg string) Shard {
-	return shardWith(index, total, pkg, nil)
-}
-
-// shardWith returns the shard that FromEnvForPackage builds for a lane with the timings.
-func shardWith(index, total int, pkg string, timings Timings) Shard {
-	return Shard{index: index, total: total, pkg: pkg, assigner: NewAssigner(total, timings)}
+func shardOf(index, total int, pkg string) testshard.Shard {
+	return testshard.ShardWith(index, total, pkg, nil)
 }

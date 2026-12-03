@@ -1,107 +1,114 @@
-package testshard
+package testshard_test
 
 import (
 	"os"
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
+	"go.temporal.io/testx/testshard"
 )
 
-func TestPackageSettings(t *testing.T) {
+type configSuite struct {
+	parallelsuite.Suite[*configSuite]
+}
+
+func TestConfig(t *testing.T) {
+	parallelsuite.Run(t, &configSuite{})
+}
+
+func (s *configSuite) TestPackageSettings(parallelsuite.Sequential) {
 	const one, two = "example.com/project/one", "example.com/project/two"
-	root := t.TempDir()
+	root := s.T().TempDir()
 	path := filepath.Join(root, ".github", "test-shard.yml")
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
-	require.NoError(t, os.WriteFile(path, []byte(`lanes:
+	s.NoError(os.MkdirAll(filepath.Dir(path), 0755))
+	s.NoError(os.WriteFile(path, []byte(`lanes:
   first: {packages: [example.com/project/one]}
   second: {packages: [example.com/project/two]}
 `), 0600))
-	require.NoError(t, WriteTimings(TimingsPath(path), map[string]Timings{"first": {one: {"TestOne": 1}}, "second": {two: {"TestTwo": 1}}}))
+	s.NoError(testshard.WriteTimings(testshard.TimingsPath(path), map[string]testshard.Timings{"first": {one: {"TestOne": 1}}, "second": {two: {"TestTwo": 1}}}))
 	work := filepath.Join(root, "one")
-	require.NoError(t, os.Mkdir(work, 0755))
-	t.Chdir(work)
-	t.Setenv("TESTSHARD_CONFIG_FILE", "")
-	t.Setenv("TESTSHARD_COUNT", "5")
-	t.Setenv("TESTSHARD_INDEX", "1")
+	s.NoError(os.Mkdir(work, 0755))
+	s.T().Chdir(work)
+	s.T().Setenv("TESTSHARD_CONFIG_FILE", "")
+	s.T().Setenv("TESTSHARD_COUNT", "5")
+	s.T().Setenv("TESTSHARD_INDEX", "1")
 
-	shard, err := FromEnvForPackage(one)
-	require.NoError(t, err)
-	require.Equal(t, shardWith(1, 5, one, Timings{one: {"TestOne": 1}}), shard)
+	shard, err := testshard.FromEnvForPackage(one)
+	s.NoError(err)
+	s.Equal(testshard.ShardWith(1, 5, one, testshard.Timings{one: {"TestOne": 1}}), shard)
 
 	override := filepath.Join(root, "override.yml")
-	require.NoError(t, os.WriteFile(override, []byte("lanes:\n  other: {packages: [example.com/project/two]}\n"), 0600))
-	overrideTimings := filepath.Join(root, TimingsFile)
-	require.NoError(t, WriteTimings(overrideTimings, map[string]Timings{"other": {two: {"TestOverride": 1}}}))
-	t.Setenv("TESTSHARD_CONFIG_FILE", override)
-	shard, err = FromEnvForPackage(two)
-	require.NoError(t, err)
-	require.Equal(t, shardWith(1, 5, two, Timings{two: {"TestOverride": 1}}), shard)
+	s.NoError(os.WriteFile(override, []byte("lanes:\n  other: {packages: [example.com/project/two]}\n"), 0600))
+	overrideTimings := filepath.Join(root, testshard.TimingsFile)
+	s.NoError(testshard.WriteTimings(overrideTimings, map[string]testshard.Timings{"other": {two: {"TestOverride": 1}}}))
+	s.T().Setenv("TESTSHARD_CONFIG_FILE", override)
+	shard, err = testshard.FromEnvForPackage(two)
+	s.NoError(err)
+	s.Equal(testshard.ShardWith(1, 5, two, testshard.Timings{two: {"TestOverride": 1}}), shard)
 
-	require.NoError(t, os.Remove(overrideTimings))
-	_, err = FromEnvForPackage(two)
-	require.ErrorContains(t, err, "no timings for lane")
-	_, err = FromEnvForPackage(one)
-	require.ErrorContains(t, err, "no sharding settings for package")
+	s.NoError(os.Remove(overrideTimings))
+	_, err = testshard.FromEnvForPackage(two)
+	s.ErrorContains(err, "no timings for lane")
+	_, err = testshard.FromEnvForPackage(one)
+	s.ErrorContains(err, "no sharding settings for package")
 
-	t.Setenv("TESTSHARD_COUNT", "")
-	t.Setenv("TESTSHARD_CONFIG_FILE", "missing.yml")
-	shard, err = FromEnvForPackage(one)
-	require.NoError(t, err)
-	require.Equal(t, Shard{}, shard)
+	s.T().Setenv("TESTSHARD_COUNT", "")
+	s.T().Setenv("TESTSHARD_CONFIG_FILE", "missing.yml")
+	shard, err = testshard.FromEnvForPackage(one)
+	s.NoError(err)
+	s.Equal(testshard.Shard{}, shard)
 }
 
-func TestLanePackagesShareShards(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test-shard.yml")
-	require.NoError(t, os.WriteFile(path, []byte(`lanes:
+func (s *configSuite) TestLanePackagesShareShards(parallelsuite.Sequential) {
+	path := filepath.Join(s.T().TempDir(), "test-shard.yml")
+	s.NoError(os.WriteFile(path, []byte(`lanes:
   integration:
     packages: [example.com/one, example.com/two]
 `), 0600))
-	timings := Timings{"example.com/one": {"TestOne": 1}, "example.com/two": {"TestTwo": 1}}
-	require.NoError(t, WriteTimings(TimingsPath(path), map[string]Timings{"integration": timings}))
-	t.Setenv("TESTSHARD_CONFIG_FILE", path)
-	t.Setenv("TESTSHARD_COUNT", "5")
-	t.Setenv("TESTSHARD_INDEX", "1")
+	timings := testshard.Timings{"example.com/one": {"TestOne": 1}, "example.com/two": {"TestTwo": 1}}
+	s.NoError(testshard.WriteTimings(testshard.TimingsPath(path), map[string]testshard.Timings{"integration": timings}))
+	s.T().Setenv("TESTSHARD_CONFIG_FILE", path)
+	s.T().Setenv("TESTSHARD_COUNT", "5")
+	s.T().Setenv("TESTSHARD_INDEX", "1")
 
 	for _, pkg := range []string{"example.com/one", "example.com/two"} {
-		shard, err := FromEnvForPackage(pkg)
-		require.NoError(t, err)
-		require.Equal(t, shardWith(1, 5, pkg, timings), shard)
+		shard, err := testshard.FromEnvForPackage(pkg)
+		s.NoError(err)
+		s.Equal(testshard.ShardWith(1, 5, pkg, timings), shard)
 	}
 }
 
-func TestReadConfigRejectsInvalidLanes(t *testing.T) {
-	t.Parallel()
+func (s *configSuite) TestReadConfigRejectsInvalidLanes() {
 	for name, tc := range map[string]struct{ yaml, want string }{
 		"no lanes":           {"lanes: {}", "at least one lane"},
 		"no packages":        {"lanes: {a: {shards: 2}}", "at least one package"},
 		"package in 2 lanes": {"lanes: {a: {shards: 2, packages: [p]}, b: {shards: 2, packages: [p]}}", "is in lanes"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			path := filepath.Join(t.TempDir(), "test-shard.yml")
-			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0600))
-			_, err := ReadConfig(path)
-			require.ErrorContains(t, err, tc.want)
+		s.Run(name, func(s *configSuite) {
+			path := filepath.Join(s.T().TempDir(), "test-shard.yml")
+			s.NoError(os.WriteFile(path, []byte(tc.yaml), 0600))
+			_, err := testshard.ReadConfig(path)
+			s.ErrorContains(err, tc.want)
 		})
 	}
 }
 
-func TestTestBinaryShardUsesManifestPackage(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "test-shard.yml")
-	t.Setenv(ConfigFileEnv, path)
-	t.Setenv("TESTSHARD_COUNT", "5")
-	t.Setenv("TESTSHARD_INDEX", "1")
+func (s *configSuite) TestTestBinaryShardUsesManifestPackage(parallelsuite.Sequential) {
+	path := filepath.Join(s.T().TempDir(), "test-shard.yml")
+	s.T().Setenv(testshard.ConfigFileEnv, path)
+	s.T().Setenv("TESTSHARD_COUNT", "5")
+	s.T().Setenv("TESTSHARD_INDEX", "1")
 
-	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard]}}"), 0600))
-	timings := Timings{"go.temporal.io/testx/testshard": {"TestOne": 1}}
-	require.NoError(t, WriteTimings(TimingsPath(path), map[string]Timings{"a": timings}))
-	shard, err := fromTestEnv()
-	require.NoError(t, err)
-	require.Equal(t, shardWith(1, 5, "go.temporal.io/testx/testshard", timings), shard)
+	s.NoError(os.WriteFile(path, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard]}}"), 0600))
+	timings := testshard.Timings{"go.temporal.io/testx/testshard": {"TestOne": 1}}
+	s.NoError(testshard.WriteTimings(testshard.TimingsPath(path), map[string]testshard.Timings{"a": timings}))
+	shard, err := testshard.FromTestEnvUncached()
+	s.NoError(err)
+	s.Equal(testshard.ShardWith(1, 5, "go.temporal.io/testx/testshard", timings), shard)
 
-	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard/subpackage]}}"), 0600))
-	shard, err = fromTestEnv()
-	require.NoError(t, err)
-	require.Equal(t, Shard{}, shard)
+	s.NoError(os.WriteFile(path, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard/subpackage]}}"), 0600))
+	shard, err = testshard.FromTestEnvUncached()
+	s.NoError(err)
+	s.Equal(testshard.Shard{}, shard)
 }
