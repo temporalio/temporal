@@ -6,36 +6,37 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testcontext"
 )
 
-func TestRcv(t *testing.T) {
-	t.Parallel()
+type BlockingSuite struct {
+	parallelsuite.Suite[*BlockingSuite]
+}
 
-	t.Run("receives value", func(t *testing.T) {
-		t.Parallel()
+func TestBlockingSuite(t *testing.T) {
+	parallelsuite.Run(t, &BlockingSuite{})
+}
 
+func (s *BlockingSuite) TestRcv() {
+	s.Run("receives value", func(s *BlockingSuite) {
 		ch := make(chan string, 1)
 		ch <- "value"
 
-		require.Equal(t, "value", await.Rcv(t, ch))
+		value := await.Rcv(s.T(), ch) //nolint:parallelsuitelint // exercise the standalone helper directly
+		s.Equal("value", value)
 	})
 
-	t.Run("returns zero value when channel closes", func(t *testing.T) {
-		t.Parallel()
-
+	s.Run("returns zero value when channel closes", func(s *BlockingSuite) {
 		ch := make(chan string)
 		close(ch)
 
-		require.Empty(t, await.Rcv(t, ch))
+		value := await.Rcv(s.T(), ch) //nolint:parallelsuitelint // exercise the standalone helper directly
+		s.Empty(value)
 	})
 
-	t.Run("fails when context ends", func(t *testing.T) {
-		t.Parallel()
-
+	s.Run("fails when context ends", func(s *BlockingSuite) {
 		ch := make(chan string)
 		tb := newRecordingTB()
 
@@ -44,25 +45,19 @@ func TestRcv(t *testing.T) {
 			await.Rcv(tb, ch)
 		})
 
-		require.Contains(t, tb.fatals(), "context canceled")
+		s.Contains(tb.fatals(), "context canceled")
 	})
 }
 
-func TestSnd(t *testing.T) {
-	t.Parallel()
-
-	t.Run("sends value", func(t *testing.T) {
-		t.Parallel()
-
+func (s *BlockingSuite) TestSnd() {
+	s.Run("sends value", func(s *BlockingSuite) {
 		ch := make(chan string, 1)
-		await.Snd(t, ch, "value")
+		await.Snd(s.T(), ch, "value") //nolint:parallelsuitelint // exercise the standalone helper directly
 
-		require.Equal(t, "value", <-ch)
+		s.Equal("value", <-ch)
 	})
 
-	t.Run("fails instead of panicking when channel closes", func(t *testing.T) {
-		t.Parallel()
-
+	s.Run("fails instead of panicking when channel closes", func(s *BlockingSuite) {
 		ch := make(chan string)
 		close(ch)
 		tb := newRecordingTB()
@@ -71,12 +66,10 @@ func TestSnd(t *testing.T) {
 			await.Snd(tb, ch, "value")
 		})
 
-		require.Contains(t, tb.fatals(), "channel closed before sending a value")
+		s.Contains(tb.fatals(), "channel closed before sending a value")
 	})
 
-	t.Run("fails when context ends", func(t *testing.T) {
-		t.Parallel()
-
+	s.Run("fails when context ends", func(s *BlockingSuite) {
 		ch := make(chan string)
 		tb := newRecordingTB()
 
@@ -85,51 +78,45 @@ func TestSnd(t *testing.T) {
 			await.Snd(tb, ch, "value")
 		})
 
-		require.Contains(t, tb.fatals(), "context canceled")
+		s.Contains(tb.fatals(), "context canceled")
 	})
 }
 
-type WaitGroupSuite struct {
-	parallelsuite.Suite[*WaitGroupSuite]
-}
+func (s *BlockingSuite) TestWaitGroup() {
+	s.Run("waits until the group completes", func(s *BlockingSuite) {
+		s.Synctest(func(s *BlockingSuite) {
+			finished := make(chan struct{})
+			var group sync.WaitGroup
+			group.Add(1)
+			time.AfterFunc(time.Second, func() {
+				close(finished)
+				group.Done()
+			})
+			defer group.Wait()
 
-func TestWaitGroupSuite(t *testing.T) {
-	parallelsuite.Run(t, &WaitGroupSuite{})
-}
+			await.WaitGroup(s.T(), &group) //nolint:parallelsuitelint // exercise the standalone helper directly
 
-func (s *WaitGroupSuite) TestWaitsUntilGroupCompletes() {
-	s.Synctest(func(s *WaitGroupSuite) {
-		finished := make(chan struct{})
+			select {
+			case <-finished:
+			default:
+				s.FailNow("returned before the wait group completed")
+			}
+		})
+	})
+
+	s.Run("fails when context ends", func(s *BlockingSuite) {
 		var group sync.WaitGroup
 		group.Add(1)
-		time.AfterFunc(time.Second, func() {
-			close(finished)
-			group.Done()
+		defer group.Done()
+
+		tb := newRecordingTB()
+		tb.run(func() {
+			cancelTestContext(tb)
+			await.WaitGroup(tb, &group)
 		})
-		defer group.Wait()
 
-		await.WaitGroup(s.T(), &group)
-
-		select {
-		case <-finished:
-		default:
-			s.FailNow("returned before the wait group completed")
-		}
+		s.Contains(tb.fatals(), "context canceled")
 	})
-}
-
-func (s *WaitGroupSuite) TestFailsWhenContextEnds() {
-	var group sync.WaitGroup
-	group.Add(1)
-	defer group.Done()
-
-	tb := newRecordingTB()
-	tb.run(func() {
-		cancelTestContext(tb)
-		await.WaitGroup(tb, &group)
-	})
-
-	s.Contains(tb.fatals(), "context canceled")
 }
 
 func cancelTestContext(tb testing.TB) {

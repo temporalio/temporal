@@ -31,6 +31,7 @@ import (
 type suiteScopeChecker struct {
 	pass         *analysis.Pass
 	aliases      map[types.Object]types.Object
+	handleOwners map[types.Object]types.Object
 	writes       map[types.Object]int
 	reported     map[token.Pos]bool
 	awaitParents map[types.Object]bool
@@ -54,6 +55,11 @@ func (c *suiteScopeChecker) alias(lhs ast.Expr, rhs []ast.Expr, i int) {
 	}
 	if source, ok := ast.Unparen(rhs[i]).(*ast.Ident); ok {
 		c.aliases[obj] = c.pass.TypesInfo.ObjectOf(source)
+	}
+	if handle := suiteAccessor(c.pass, rhs[i]); handle != nil && testHandles[handle.Sel.Name] {
+		if owner, ok := ast.Unparen(handle.X).(*ast.Ident); ok {
+			c.handleOwners[obj] = c.pass.TypesInfo.ObjectOf(owner)
+		}
 	}
 }
 
@@ -98,7 +104,7 @@ func (c *suiteScopeChecker) root(expr ast.Expr) types.Object {
 //		return
 //	}
 //	s.T() // not reported: that path returned before this call
-func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]bool) {
+func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]bool, suite types.Object) {
 	graph := cfg.New(body, func(*ast.CallExpr) bool { return true })
 	states := make(map[*cfg.Block]map[types.Object]bool)
 	states[graph.Blocks[0]] = maps.Clone(initial)
@@ -108,7 +114,7 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 		queue = queue[1:]
 		state := maps.Clone(states[block])
 		for _, node := range block.Nodes {
-			c.node(node, state)
+			c.node(node, state, suite)
 		}
 		for _, next := range block.Succs {
 			previous, visited := states[next]
@@ -133,7 +139,7 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 // node applies the effects of one statement to state in evaluation order. Function
 // literals, defer and go statements are skipped here: a literal passed to Run or Await
 // is walked by call, and the others run at another time.
-func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool) {
+func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool, suite types.Object) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
 		case *ast.AssignStmt:
@@ -154,7 +160,7 @@ func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool) {
 		if !ok {
 			return true
 		}
-		c.call(call, state)
+		c.call(call, state, suite)
 		return false
 	})
 }
@@ -188,16 +194,22 @@ func (c *suiteScopeChecker) reset(expr ast.Expr, state map[types.Object]bool) {
 //
 //	s.Run("child", func(s *suite) {}); s.T()            // sealed by Run; use the child callback suite
 //	s.Await(func(a *suite) { s.Equal(1, 1) }, d, i)     // use the callback suite inside Await
-func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool) {
-	c.node(call.Fun, state)
+func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool, suite types.Object) {
+	c.node(call.Fun, state, suite)
 	for _, arg := range call.Args {
-		c.node(arg, state)
+		c.node(arg, state, suite)
 	}
 	sel, method := selectedFunction(c.pass, call)
 	if method == nil || method.Pkg() == nil {
 		return
 	}
 	selection := c.pass.TypesInfo.Selections[sel]
+	if suite != nil && !state[suite] && !c.reported[call.Pos()] {
+		if replacement := c.waitGroupCall(call, method, selection, suite); replacement != "" {
+			c.reported[call.Pos()] = true
+			c.pass.Reportf(call.Pos(), "use suite WaitGroup instead of %s", replacement)
+		}
+	}
 	if selection == nil || selection.Kind() != types.MethodVal {
 		return
 	}
@@ -210,7 +222,7 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		state[obj] = true
 		for _, arg := range call.Args {
 			if fn, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
-				c.body(fn.Body, maps.Clone(state))
+				c.body(fn.Body, maps.Clone(state), suiteBinding(c.pass, fn.Type.Params))
 			}
 		}
 		return
@@ -233,6 +245,55 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 	}
 }
 
+func (c *suiteScopeChecker) waitGroupCall(call *ast.CallExpr, method *types.Func, selection *types.Selection, suite types.Object) string {
+	switch method.Name() {
+	case "Wait":
+		if selection == nil || selection.Kind() != types.MethodVal || method.Pkg().Path() != "sync" {
+			return ""
+		}
+		receiver := types.Unalias(selection.Recv())
+		if ptr, ok := receiver.(*types.Pointer); ok {
+			receiver = ptr.Elem()
+		}
+		if !isNamedType(receiver, "sync", "WaitGroup") {
+			return ""
+		}
+	case "WaitGroup":
+		if len(call.Args) != 2 || c.writes[suite] != 0 || c.handleOwners[c.root(call.Args[0])] != suite ||
+			!isAwaitFunction(method) {
+			return ""
+		}
+	default:
+		return ""
+	}
+
+	scope := suite.Parent().Innermost(call.Pos())
+	if scope == nil {
+		return ""
+	}
+	if _, visible := scope.LookupParent(suite.Name(), call.Pos()); visible != suite {
+		return ""
+	}
+	if method.Name() == "Wait" {
+		return "sync.WaitGroup.Wait"
+	}
+	return "await.WaitGroup"
+}
+
+func suiteBinding(pass *analysis.Pass, fields *ast.FieldList) types.Object {
+	if fields == nil {
+		return nil
+	}
+	for _, field := range fields.List {
+		for _, name := range field.Names {
+			if name.Name == "s" && suiteExpression(pass, field.Type) {
+				return pass.TypesInfo.Defs[name]
+			}
+		}
+	}
+	return nil
+}
+
 // awaitCallbacks walks each callback of an Await call with the parent receiver sealed,
 // because an attempt has its own assertion target and context.
 //
@@ -249,7 +310,7 @@ func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Obje
 		childState[parent] = true
 		previous := c.awaitParents[parent]
 		c.awaitParents[parent] = true
-		c.body(callback.Body, childState)
+		c.body(callback.Body, childState, suiteBinding(c.pass, callback.Type.Params))
 		c.awaitParents[parent] = previous
 	}
 }
@@ -293,6 +354,7 @@ func checkSuiteScope(pass *analysis.Pass) {
 	c := &suiteScopeChecker{
 		pass:         pass,
 		aliases:      make(map[types.Object]types.Object),
+		handleOwners: make(map[types.Object]types.Object),
 		writes:       make(map[types.Object]int),
 		reported:     make(map[token.Pos]bool),
 		awaitParents: make(map[types.Object]bool),
@@ -303,7 +365,11 @@ func checkSuiteScope(pass *analysis.Pass) {
 	for _, file := range pass.Files {
 		for _, decl := range file.Decls {
 			if fn, ok := decl.(*ast.FuncDecl); ok && fn.Body != nil {
-				c.body(fn.Body, make(map[types.Object]bool))
+				suite := suiteBinding(pass, fn.Recv)
+				if suite == nil {
+					suite = suiteBinding(pass, fn.Type.Params)
+				}
+				c.body(fn.Body, make(map[types.Object]bool), suite)
 			}
 		}
 	}
