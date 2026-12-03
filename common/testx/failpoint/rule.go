@@ -75,6 +75,55 @@ func (r Rule) shadows(later Rule) bool {
 	return r.Key.matches(keyName(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
 }
 
+func (s RuleSet) validate() error {
+	rules := s.Rules
+	type id struct {
+		key   KeyPattern
+		scope Matcher
+	}
+	seen := make(map[id]bool, len(rules))
+	for n, rule := range rules {
+		if rule.Key == "" {
+			return errors.New("failpoint rule key must not be empty")
+		}
+		if rule.Key.exact() {
+			if err := requireDeclared(string(rule.Key)); err != nil {
+				return err
+			}
+		}
+		for _, p := range []float64{rule.ActivationProbability, rule.Probability} {
+			if math.IsNaN(p) || p < 0 || p > 1 {
+				return fmt.Errorf("failpoint rule probability %v for key %q is not in [0, 1]", p, rule.Key)
+			}
+		}
+		i := id{rule.Key, rule.Scope}
+		if seen[i] {
+			return fmt.Errorf("duplicate failpoint rule for key %q and scope", rule.Key)
+		}
+		seen[i] = true
+		for _, earlier := range rules[:n] {
+			if earlier.shadows(rule) {
+				return fmt.Errorf("failpoint rule for key %q and scope %s is never reached: the earlier rule for key %q and scope %s decides first",
+					rule.Key, rule.Scope, earlier.Key, earlier.Scope)
+			}
+		}
+	}
+	return nil
+}
+
+func requireDeclared(name string) error {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	if info, ok := declaredKeys[name]; ok {
+		if info.noChaos {
+			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
+		}
+		return nil
+	}
+	return fmt.Errorf("failpoint rule key %q is not declared; declared keys: %s",
+		name, strings.Join(slices.Sorted(maps.Keys(declaredKeys)), ", "))
+}
+
 // ruleList is one version of the rules. Only its caches and counters change.
 type ruleList struct {
 	seed  uint64
@@ -211,53 +260,4 @@ func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 		k.scopes.Add(1)
 	}
 	return c
-}
-
-func (s RuleSet) validate() error {
-	rules := s.Rules
-	type id struct {
-		key   KeyPattern
-		scope Matcher
-	}
-	seen := make(map[id]bool, len(rules))
-	for n, rule := range rules {
-		if rule.Key == "" {
-			return errors.New("failpoint rule key must not be empty")
-		}
-		if rule.Key.exact() {
-			if err := requireDeclared(string(rule.Key)); err != nil {
-				return err
-			}
-		}
-		for _, p := range []float64{rule.ActivationProbability, rule.Probability} {
-			if math.IsNaN(p) || p < 0 || p > 1 {
-				return fmt.Errorf("failpoint rule probability %v for key %q is not in [0, 1]", p, rule.Key)
-			}
-		}
-		i := id{rule.Key, rule.Scope}
-		if seen[i] {
-			return fmt.Errorf("duplicate failpoint rule for key %q and scope", rule.Key)
-		}
-		seen[i] = true
-		for _, earlier := range rules[:n] {
-			if earlier.shadows(rule) {
-				return fmt.Errorf("failpoint rule for key %q and scope %s is never reached: the earlier rule for key %q and scope %s decides first",
-					rule.Key, rule.Scope, earlier.Key, earlier.Scope)
-			}
-		}
-	}
-	return nil
-}
-
-func requireDeclared(name string) error {
-	keysMu.Lock()
-	defer keysMu.Unlock()
-	if info, ok := declaredKeys[name]; ok {
-		if info.noChaos {
-			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
-		}
-		return nil
-	}
-	return fmt.Errorf("failpoint rule key %q is not declared; declared keys: %s",
-		name, strings.Join(slices.Sorted(maps.Keys(declaredKeys)), ", "))
 }
