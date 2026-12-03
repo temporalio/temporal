@@ -190,21 +190,21 @@ func (b *bucket) filterWorkers(
 	return out
 }
 
-func (b *bucket) getWorkerHeartbeat(nsID namespace.ID, workerInstanceKey string) (*workerpb.WorkerHeartbeat, error) {
+func (b *bucket) getWorkerHeartbeat(nsID namespace.ID, workerInstanceKey string) (*workerpb.WorkerHeartbeat, time.Time, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	ns, ok := b.namespaces[nsID]
 	if !ok {
-		return nil, serviceerror.NewNamespaceNotFound(nsID.String())
+		return nil, time.Time{}, serviceerror.NewNamespaceNotFound(nsID.String())
 	}
 
 	e, exists := ns.workers[workerInstanceKey]
 	if !exists {
-		return nil, serviceerror.NewNotFoundf("Worker %s not found", workerInstanceKey)
+		return nil, time.Time{}, serviceerror.NewNotFoundf("Worker %s not found", workerInstanceKey)
 	}
 
-	return e.hb, nil
+	return e.hb, e.lastSeen, nil
 }
 
 // evictByTTL removes entries older than expireBefore from this bucket.
@@ -556,12 +556,16 @@ func paginateWorkers(workers []*workerpb.WorkerHeartbeat, pageSize int, nextPage
 	}, nil
 }
 
-func (m *registryImpl) DescribeWorker(nsID namespace.ID, workerInstanceKey string) (*workerpb.WorkerHeartbeat, error) {
+func (m *registryImpl) DescribeWorker(nsID namespace.ID, workerInstanceKey string) (*workerpb.WorkerHeartbeat, time.Time, error) {
 	b := m.getBucket(nsID)
 	if b == nil {
-		return nil, serviceerror.NewNotFoundf("namespace not found: %s", nsID.String())
+		return nil, time.Time{}, serviceerror.NewNotFoundf("namespace not found: %s", nsID.String())
 	}
-	return b.getWorkerHeartbeat(nsID, workerInstanceKey)
+	hb, receivedAt, err := b.getWorkerHeartbeat(nsID, workerInstanceKey)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return hb, receivedAt.Add(m.ttlFn()), nil
 }
 
 // isSystemWorker determines if a worker is a system worker.

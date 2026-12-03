@@ -161,7 +161,15 @@ func Invoke(
 			}
 
 			var workerControlQueue string
-			if req.PollRequest.GetCapabilities().GetSupportsWorkflowHeartbeatNotification() {
+			capabilities := req.PollRequest.GetCapabilities()
+			executionInfo := mutableState.GetExecutionInfo()
+			if capabilities.GetSupportsWorkflowTaskLeases() && executionInfo.GetUseWorkflowTaskLease() &&
+				req.PollRequest.GetWorkerControlTaskQueue() != "" {
+				if err := workflow.BindWorkflowTaskLease(shardContext, executionInfo, req.PollRequest.GetWorkerInstanceKey()); err != nil {
+					return nil, err
+				}
+			}
+			if capabilities.GetSupportsWorkflowHeartbeatNotification() || executionInfo.GetWorkflowTaskLeaseWorkerInstanceKey() != "" {
 				workerControlQueue = req.PollRequest.GetWorkerControlTaskQueue()
 			}
 			_, workflowTask, err = mutableState.AddWorkflowTaskStartedEvent(
@@ -411,6 +419,7 @@ func CreateRecordWorkflowTaskStartedResponse(
 		Version:                    rawResp.Version,
 		NextPageToken:              rawResp.NextPageToken,
 		WorkflowHistoryFormat:      rawResp.WorkflowHistoryFormat,
+		WorkflowTaskLeaseEnabled:   rawResp.WorkflowTaskLeaseEnabled,
 	}, nil
 }
 
@@ -444,6 +453,8 @@ func CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 	response.StartedTime = timestamppb.New(workflowTask.StartedTime)
 	response.Version = workflowTask.Version
 	response.WorkflowHistoryFormat = executionInfo.GetWorkflowHistoryFormat()
+	response.WorkflowTaskLeaseEnabled = executionInfo.GetWorkflowTaskLeaseWorkerInstanceKey() != ""
+	response.Clock = common.CloneProto(executionInfo.GetWorkflowTaskLeaseClock())
 	if response.WorkflowHistoryFormat == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED &&
 		executionInfo.GetLastCompletedWorkflowTaskStartedEventId() != common.EmptyEventID {
 		response.WorkflowHistoryFormat = enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY

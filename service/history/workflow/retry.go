@@ -262,6 +262,7 @@ func SetupNewWorkflowForRetryOrCron(
 		Priority:                            startAttr.Priority,
 		VersioningOverride:                  pinnedOverride,
 		PropagatedNexusSerializationContext: startAttr.GetPropagatedNexusSerializationContext(),
+		UseWorkflowTaskLease:                previousExecutionInfo.GetUseWorkflowTaskLease(),
 	}
 
 	tsc, stateProp := propagateTimeSkippingToNextRun(previousExecutionInfo.GetTimeSkippingInfo())

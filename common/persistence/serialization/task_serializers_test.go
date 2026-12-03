@@ -239,13 +239,14 @@ func (s *taskSerializerSuite) TestOutboundWorkerCommandsTask() {
 
 func (s *taskSerializerSuite) TestTimerWorkflowTask() {
 	workflowTaskTimer := &tasks.WorkflowTaskTimeoutTask{
-		WorkflowKey:         s.workflowKey,
-		VisibilityTimestamp: time.Unix(0, rand.Int63()).UTC(),
-		TaskID:              rand.Int63(),
-		EventID:             rand.Int63(),
-		ScheduleAttempt:     rand.Int31(),
-		TimeoutType:         enumspb.TimeoutType(rand.Int31n(int32(len(enumspb.TimeoutType_name)))),
-		Version:             rand.Int63(),
+		WorkflowKey:            s.workflowKey,
+		VisibilityTimestamp:    time.Unix(0, rand.Int63()).UTC(),
+		TaskID:                 rand.Int63(),
+		EventID:                rand.Int63(),
+		ScheduleAttempt:        rand.Int31(),
+		TimeoutType:            enumspb.TimeoutType(rand.Int31n(int32(len(enumspb.TimeoutType_name)))),
+		Version:                rand.Int63(),
+		LeaseWorkerInstanceKey: "worker-instance",
 	}
 
 	s.assertEqualTasks(workflowTaskTimer)

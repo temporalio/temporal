@@ -550,6 +550,7 @@ func CreateMatchingPollWorkflowTaskQueueResponse(historyResponse *historyservice
 		NextPageToken:              historyResponse.NextPageToken,
 		RawHistory:                 historyResponse.RawHistoryBytes,
 		WorkflowHistoryFormat:      historyResponse.WorkflowHistoryFormat,
+		WorkflowTaskLeaseEnabled:   historyResponse.WorkflowTaskLeaseEnabled,
 	}
 
 	return matchingResp

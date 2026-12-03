@@ -31,6 +31,7 @@ import (
 	"go.uber.org/fx"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 type (
@@ -722,7 +723,7 @@ func (h *Handler) DescribeWorker(
 ) (_ *matchingservice.DescribeWorkerResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
 	nsID := namespace.ID(request.GetNamespaceId())
-	hb, err := h.workersRegistry.DescribeWorker(
+	hb, expiresAt, err := h.workersRegistry.DescribeWorker(
 		nsID, request.Request.GetWorkerInstanceKey())
 	if err != nil {
 		return nil, err
@@ -731,5 +732,6 @@ func (h *Handler) DescribeWorker(
 		WorkerInfo: &workerpb.WorkerInfo{
 			WorkerHeartbeat: hb,
 		},
+		WorkerLeaseExpiration: timestamppb.New(expiresAt),
 	}, nil
 }

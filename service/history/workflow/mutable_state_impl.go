@@ -2931,6 +2931,7 @@ func (ms *MutableStateImpl) addWorkflowExecutionStartedEventForContinueAsNew(
 		Priority:                            previousExecutionInfo.Priority,
 		TimeSkippingConfig:                  tsc,
 		PropagatedNexusSerializationContext: previousExecutionInfo.GetPropagatedNexusSerializationContext(),
+		UseWorkflowTaskLease:                previousExecutionInfo.GetUseWorkflowTaskLease(),
 	}
 
 	enums.SetDefaultContinueAsNewInitiator(&command.Initiator)
@@ -3388,6 +3389,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionStartedEvent(
 
 	ms.executionInfo.MostRecentWorkerVersionStamp = event.SourceVersionStamp
 	ms.executionInfo.Priority = event.Priority
+	ms.executionInfo.UseWorkflowTaskLease = event.GetUseWorkflowTaskLease()
 
 	if tsc, stateProp := event.GetTimeSkippingConfig(), event.GetTimeSkippingStatePropagation(); tsc != nil || stateProp.GetInitialSkippedDuration().AsDuration() > 0 {
 		ms.initTimeSkippingInfo(tsc, stateProp)
@@ -4365,6 +4367,9 @@ func (ms *MutableStateImpl) AddWorkflowTaskTimedOutEvent(
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, err
 	}
+	if err := AddWorkflowTaskLeaseNotification(ms, workerpb.WorkflowTaskNotification_REASON_TASK_INVALIDATED); err != nil {
+		return nil, err
+	}
 	return ms.workflowTaskManager.AddWorkflowTaskTimedOutEvent(workflowTask)
 }
 
@@ -4395,6 +4400,9 @@ func (ms *MutableStateImpl) AddWorkflowTaskFailedEvent(
 ) (*historypb.HistoryEvent, error) {
 	opTag := tag.WorkflowActionWorkflowTaskFailed
 	if err := ms.checkMutability(opTag); err != nil {
+		return nil, err
+	}
+	if err := AddWorkflowTaskLeaseNotification(ms, workerpb.WorkflowTaskNotification_REASON_TASK_INVALIDATED); err != nil {
 		return nil, err
 	}
 	return ms.workflowTaskManager.AddWorkflowTaskFailedEvent(
@@ -8081,6 +8089,16 @@ func (ms *MutableStateImpl) closeTransaction(
 	// were already stamped by the active side, and we must not overwrite those principals.
 	if transactionPolicy == historyi.TransactionPolicyActive {
 		ms.closeTransactionStampPrincipal(ctx, workflowEventsSeq, bufferEvents)
+		if ms.executionInfo.GetWorkflowTaskLeaseWorkerInstanceKey() != "" {
+			for _, event := range bufferEvents {
+				if IsWorkflowHeartbeatNotificationInputType(event.GetEventType()) {
+					if err := AddWorkflowTaskLeaseNotification(ms, workerpb.WorkflowTaskNotification_REASON_EXTERNAL_WORK_PENDING); err != nil {
+						return closeTransactionResult{}, err
+					}
+					break
+				}
+			}
+		}
 	}
 
 	if err := ms.closeTransactionInvalidateChasmTasksOnClose(ctx, transactionPolicy); err != nil {

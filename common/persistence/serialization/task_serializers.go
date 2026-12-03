@@ -769,18 +769,19 @@ func timerWorkflowTaskToProto(
 	workflowTimer *tasks.WorkflowTaskTimeoutTask,
 ) *persistencespb.TimerTaskInfo {
 	return &persistencespb.TimerTaskInfo{
-		NamespaceId:         workflowTimer.NamespaceID,
-		WorkflowId:          workflowTimer.WorkflowID,
-		RunId:               workflowTimer.RunID,
-		TaskType:            enumsspb.TASK_TYPE_WORKFLOW_TASK_TIMEOUT,
-		TimeoutType:         workflowTimer.TimeoutType,
-		WorkflowBackoffType: enumsspb.WORKFLOW_BACKOFF_TYPE_UNSPECIFIED,
-		Version:             workflowTimer.Version,
-		ScheduleAttempt:     workflowTimer.ScheduleAttempt,
-		EventId:             workflowTimer.EventID,
-		TaskId:              workflowTimer.TaskID,
-		VisibilityTime:      timestamppb.New(workflowTimer.VisibilityTimestamp),
-		Stamp:               workflowTimer.Stamp,
+		NamespaceId:                        workflowTimer.NamespaceID,
+		WorkflowId:                         workflowTimer.WorkflowID,
+		RunId:                              workflowTimer.RunID,
+		TaskType:                           enumsspb.TASK_TYPE_WORKFLOW_TASK_TIMEOUT,
+		TimeoutType:                        workflowTimer.TimeoutType,
+		WorkflowBackoffType:                enumsspb.WORKFLOW_BACKOFF_TYPE_UNSPECIFIED,
+		Version:                            workflowTimer.Version,
+		ScheduleAttempt:                    workflowTimer.ScheduleAttempt,
+		EventId:                            workflowTimer.EventID,
+		TaskId:                             workflowTimer.TaskID,
+		VisibilityTime:                     timestamppb.New(workflowTimer.VisibilityTimestamp),
+		Stamp:                              workflowTimer.Stamp,
+		WorkflowTaskLeaseWorkerInstanceKey: workflowTimer.LeaseWorkerInstanceKey,
 	}
 }
 
@@ -793,13 +794,14 @@ func timerWorkflowTaskFromProto(
 			workflowTimer.WorkflowId,
 			workflowTimer.RunId,
 		),
-		VisibilityTimestamp: workflowTimer.VisibilityTime.AsTime(),
-		TaskID:              workflowTimer.TaskId,
-		EventID:             workflowTimer.EventId,
-		ScheduleAttempt:     workflowTimer.ScheduleAttempt,
-		TimeoutType:         workflowTimer.TimeoutType,
-		Version:             workflowTimer.Version,
-		Stamp:               workflowTimer.Stamp,
+		VisibilityTimestamp:    workflowTimer.VisibilityTime.AsTime(),
+		TaskID:                 workflowTimer.TaskId,
+		EventID:                workflowTimer.EventId,
+		ScheduleAttempt:        workflowTimer.ScheduleAttempt,
+		TimeoutType:            workflowTimer.TimeoutType,
+		Version:                workflowTimer.Version,
+		Stamp:                  workflowTimer.Stamp,
+		LeaseWorkerInstanceKey: workflowTimer.GetWorkflowTaskLeaseWorkerInstanceKey(),
 	}
 }
 

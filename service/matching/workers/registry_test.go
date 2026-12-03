@@ -417,7 +417,7 @@ func TestRegistryImpl_DescribeWorker(t *testing.T) {
 			r := newRegistryImpl(testDefaultRegistryParams(metrics.NoopMetricsHandler))
 			tt.setup(r)
 
-			result, err := r.DescribeWorker(tt.nsID, tt.workerInstanceKey)
+			result, _, err := r.DescribeWorker(tt.nsID, tt.workerInstanceKey)
 			if tt.expectError {
 				require.Error(t, err, "expected an error for non-existent namespace")
 				assert.Nil(t, result, "result should be nil when an error occurs")

@@ -1151,6 +1151,9 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 	childCtx := wh.registerOutstandingPollContext(ctx, pollerID, namespaceID.String())
 	defer wh.unregisterOutstandingPollContext(pollerID, namespaceID.String())
 
+	if request.GetCapabilities().GetSupportsWorkflowTaskLeases() && !wh.config.WorkerHeartbeatsEnabled(request.GetNamespace()) {
+		request.Capabilities.SupportsWorkflowTaskLeases = false
+	}
 	matchingResp, err := wh.matchingClient.PollWorkflowTaskQueue(childCtx, &matchingservice.PollWorkflowTaskQueueRequest{
 		NamespaceId: namespaceID.String(),
 		PollerId:    pollerID,
@@ -1225,6 +1228,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		Messages:                   matchingResp.Messages,
 		PollerScalingDecision:      matchingResp.PollerScalingDecision,
 		WorkflowHistoryFormat:      matchingResp.WorkflowHistoryFormat,
+		WorkflowTaskLeaseEnabled:   matchingResp.WorkflowTaskLeaseEnabled,
 	}, nil
 }
 

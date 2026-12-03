@@ -10,6 +10,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -387,6 +388,9 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
+	// Query Matching outside the workflow lock. Revalidate the timer and its lease owner below.
+	expiration, leaseErr := t.workflowTaskLeaseExpiration(ctx, task)
+
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
 	if err != nil {
 		return err
@@ -441,6 +445,33 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	scheduleWorkflowTask := false
 	switch task.TimeoutType {
 	case enumspb.TIMEOUT_TYPE_START_TO_CLOSE:
+		// Do not keep external work blocked indefinitely if its notification was not delivered.
+		if task.LeaseWorkerInstanceKey != "" &&
+			task.LeaseWorkerInstanceKey == mutableState.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey() &&
+			!mutableState.HasBufferedEvents() &&
+			!weContext.UpdateRegistry(ctx).HasOutgoingMessages(false) {
+			if leaseErr != nil {
+				return leaseErr
+			}
+			if remaining := expiration.Sub(t.shardContext.GetTimeSource().Now()); remaining > 0 {
+				next := &tasks.WorkflowTaskTimeoutTask{
+					WorkflowKey:            task.WorkflowKey,
+					VisibilityTimestamp:    mutableState.Now().Add(remaining),
+					EventID:                task.EventID,
+					ScheduleAttempt:        task.ScheduleAttempt,
+					TimeoutType:            task.TimeoutType,
+					Version:                task.Version,
+					Stamp:                  task.Stamp,
+					InMemory:               task.InMemory,
+					LeaseWorkerInstanceKey: task.LeaseWorkerInstanceKey,
+				}
+				if next.InMemory {
+					return mutableState.SetSpeculativeWorkflowTaskTimeoutTask(next)
+				}
+				mutableState.AddTasks(next)
+				return t.updateWorkflowExecution(ctx, weContext, mutableState, false)
+			}
+		}
 		t.emitTimeoutMetricScopeWithNamespaceTag(
 			namespace.ID(mutableState.GetExecutionInfo().NamespaceId),
 			operationMetricsTag,
@@ -476,6 +507,24 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	}
 
 	return t.updateWorkflowExecution(ctx, weContext, mutableState, scheduleWorkflowTask)
+}
+
+func (t *timerQueueActiveTaskExecutor) workflowTaskLeaseExpiration(ctx context.Context, task *tasks.WorkflowTaskTimeoutTask) (time.Time, error) {
+	if task.LeaseWorkerInstanceKey == "" || task.TimeoutType != enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
+		return time.Time{}, nil
+	}
+	response, err := t.matchingRawClient.DescribeWorker(ctx, &matchingservice.DescribeWorkerRequest{
+		NamespaceId: task.NamespaceID,
+		Request:     &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: task.LeaseWorkerInstanceKey},
+	})
+	switch err.(type) {
+	case *serviceerror.NotFound, *serviceerror.NamespaceNotFound:
+		return time.Time{}, nil
+	case nil:
+		return timestamp.TimeValue(response.GetWorkerLeaseExpiration()), nil
+	default:
+		return time.Time{}, err
+	}
 }
 
 func (t *timerQueueActiveTaskExecutor) executeWorkflowBackoffTimerTask(

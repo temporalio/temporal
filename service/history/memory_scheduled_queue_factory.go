@@ -9,6 +9,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/resource"
 	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/service/history/configs"
@@ -31,6 +32,7 @@ type (
 		MetricsHandler    metrics.Handler
 		TracerProvider    trace.TracerProvider
 		Logger            log.SnTaggedLogger
+		MatchingClient    resource.MatchingRawClient
 
 		ExecutorWrapper queues.ExecutorWrapper `optional:"true"`
 	}
@@ -47,6 +49,7 @@ type (
 		metricsHandler    metrics.Handler
 		tracer            trace.Tracer
 		logger            log.SnTaggedLogger
+		matchingClient    resource.MatchingRawClient
 
 		executorWrapper queues.ExecutorWrapper
 	}
@@ -80,6 +83,7 @@ func NewMemoryScheduledQueueFactory(
 		metricsHandler:    metricsHandler,
 		tracer:            params.TracerProvider.Tracer(telemetry.ComponentQueueMemory),
 		logger:            logger,
+		matchingClient:    params.MatchingClient,
 		executorWrapper:   params.ExecutorWrapper,
 	}
 }
@@ -105,7 +109,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		f.logger,
 		f.metricsHandler,
 		shardCtx.GetConfig(),
-		nil,
+		f.matchingClient,
 		nil,
 	)
 	if f.executorWrapper != nil {

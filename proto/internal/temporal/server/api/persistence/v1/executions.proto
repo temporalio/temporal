@@ -337,6 +337,15 @@ message WorkflowExecutionInfo {
   // The history format selected by the first successful Workflow Task completion.
   // Unspecified with an earlier completion means legacy history.
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 120;
+
+  // Whether this execution opted in to worker heartbeat leases for Workflow Tasks.
+  bool use_workflow_task_lease = 121;
+
+  // The lease owner for the currently started Workflow Task, if leasing is enabled for it.
+  string workflow_task_lease_worker_instance_key = 122;
+
+  // The clock in the leased Workflow Task's token, used to reconstruct it for notifications.
+  temporal.server.api.clock.v1.VectorClock workflow_task_lease_clock = 123;
 }
 
 message TimeSkippingInfo {
@@ -586,6 +595,9 @@ message TimerTaskInfo {
   // VersionedTransition provides a unified solution for both intra-cluster and inter-cluster
   // task verification. Task types can opt in to use it.
   VersionedTransition versioned_transition = 18;
+
+  // The worker lease to check before timing out a leased Workflow Task.
+  string workflow_task_lease_worker_instance_key = 19;
 }
 
 message ArchivalTaskInfo {

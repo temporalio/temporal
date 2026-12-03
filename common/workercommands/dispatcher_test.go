@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -18,9 +19,11 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 )
 
 func testWorkerCommandsTask() *tasks.WorkerCommandsTask {
@@ -71,6 +74,39 @@ func TestExecute_EmptyCommands_DropsTask(t *testing.T) {
 	task.Commands = nil
 	err := d.Execute(context.Background(), task, "test-namespace")
 	require.NoError(t, err, "task with no commands should be dropped")
+}
+
+func TestExecuteWorkflowTaskNotificationWithActivityCancellationDisabled(t *testing.T) {
+	t.Parallel()
+	client := matchingservicemock.NewMockMatchingServiceClient(gomock.NewController(t))
+	dispatcher := &Dispatcher{
+		matchingClient: client,
+		config: &configs.Config{
+			EnableCancelActivityWorkerCommand: func(string) bool { return false },
+			WorkerCommandsDispatchTimeout:     func() time.Duration { return time.Second },
+		},
+		metricsHandler: metrics.NoopMetricsHandler,
+		logger:         log.NewNoopLogger(),
+	}
+	notification := &workerpb.WorkerCommand{
+		Type: &workerpb.WorkerCommand_WorkflowTaskNotification{
+			WorkflowTaskNotification: &workerpb.WorkflowTaskNotification{
+				TaskToken: []byte("workflow task"),
+				Reason:    workerpb.WorkflowTaskNotification_REASON_EXTERNAL_WORK_PENDING,
+			},
+		},
+	}
+	task := testWorkerCommandsTask()
+	task.Commands = append(task.Commands, notification)
+	client.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *matchingservice.DispatchNexusTaskRequest, _ ...any) (*matchingservice.DispatchNexusTaskResponse, error) {
+			var message workerservicepb.ExecuteCommandsRequest
+			require.NoError(t, proto.Unmarshal(req.GetRequest().GetStartOperation().GetPayload().GetData(), &message))
+			protorequire.ProtoEqual(t, &workerservicepb.ExecuteCommandsRequest{Commands: []*workerpb.WorkerCommand{notification}}, &message)
+			return nil, errors.New("test dispatch failure")
+		},
+	)
+	require.ErrorContains(t, dispatcher.Execute(t.Context(), task, "test-namespace"), "test dispatch failure")
 }
 
 func TestExecute_DispatchSuccess(t *testing.T) {

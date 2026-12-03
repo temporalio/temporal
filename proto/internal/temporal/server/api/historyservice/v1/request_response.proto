@@ -312,6 +312,8 @@ message RecordWorkflowTaskStartedResponse {
   temporal.api.history.v1.History raw_history = 20 [deprecated = true];
   repeated bytes raw_history_bytes = 21;
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 22;
+  // Whether this attempt uses a worker heartbeat lease.
+  bool workflow_task_lease_enabled = 23;
 }
 
 // RecordWorkflowTaskStartedResponseWithRawHistory is wire-compatible with RecordWorkflowTaskStartedResponse.
@@ -357,6 +359,8 @@ message RecordWorkflowTaskStartedResponseWithRawHistory {
   repeated bytes raw_history = 20 [deprecated = true];
   repeated bytes raw_history_bytes = 21;
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 22;
+  // Whether this attempt uses a worker heartbeat lease.
+  bool workflow_task_lease_enabled = 23;
 }
 
 message RecordActivityTaskStartedRequest {

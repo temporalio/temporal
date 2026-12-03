@@ -19,7 +19,26 @@ import (
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/testvars"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestWorkerLeaseUsesServerHeartbeatReceipt(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		registry := newRegistryImpl(testDefaultRegistryParams(metrics.NoopMetricsHandler))
+		hb := &workerpb.WorkerHeartbeat{
+			WorkerInstanceKey: "worker",
+			HeartbeatTime:     timestamppb.New(time.Now().Add(time.Hour)),
+		}
+		for range 2 {
+			registry.RecordWorkerHeartbeats("ns", "namespace", nil, []*workerpb.WorkerHeartbeat{hb})
+			_, expiresAt, err := registry.DescribeWorker("ns", hb.GetWorkerInstanceKey())
+			require.NoError(t, err)
+			require.Equal(t, time.Now().Add(registry.ttlFn()), expiresAt)
+			time.Sleep(time.Second) // Advance the synctest clock between heartbeats.
+		}
+	})
+}
 
 // alwaysTrue predicate for convenience
 func alwaysTrue(_ *workerpb.WorkerHeartbeat) bool { return true }
@@ -1026,7 +1045,7 @@ func TestWorkerMetricsEventInterval(t *testing.T) {
 		<-time.After(5 * time.Second)
 		latest := record(2)
 		require.Len(t, emittedMetricsWorkers(logger), 1)
-		description, err := registry.DescribeWorker("ns", "worker")
+		description, _, err := registry.DescribeWorker("ns", "worker")
 		require.NoError(t, err)
 		require.Same(t, latest, description, "throttling must not skip registry updates")
 

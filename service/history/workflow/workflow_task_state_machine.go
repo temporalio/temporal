@@ -1211,6 +1211,10 @@ func (m *workflowTaskStateMachine) UpdateWorkflowTask(
 		m.ms.executionInfo.WorkflowTaskStartedTime = timestamppb.New(workflowTask.StartedTime)
 	}
 	m.ms.executionInfo.WorkflowTaskWorkerControlQueue = workflowTask.WorkerControlQueue
+	if workflowTask.StartedEventID == common.EmptyEventID {
+		m.ms.executionInfo.WorkflowTaskLeaseWorkerInstanceKey = ""
+		m.ms.executionInfo.WorkflowTaskLeaseClock = nil
+	}
 	if !workflowTask.ScheduledTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskScheduledTime = timestamppb.New(workflowTask.ScheduledTime)
 	}

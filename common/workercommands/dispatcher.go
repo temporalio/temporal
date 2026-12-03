@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	commonpb "go.temporal.io/api/common/v1"
@@ -74,14 +75,14 @@ func (d *Dispatcher) Execute(
 	namespaceName string,
 ) error {
 	if !d.config.EnableCancelActivityWorkerCommand(namespaceName) {
-		d.logger.Info("Worker commands feature disabled, dropping task",
-			tag.WorkflowNamespace(namespaceName),
-			tag.WorkflowID(task.WorkflowID),
-			tag.WorkflowRunID(task.RunID),
-			tag.NewStringTag("control_queue", task.Destination),
-			tag.NewInt("command_count", len(task.Commands)),
-		)
-		return nil
+		commands := slices.DeleteFunc(slices.Clone(task.Commands), func(command *workerpb.WorkerCommand) bool {
+			return command.GetWorkflowTaskNotification() == nil
+		})
+		if len(commands) != len(task.Commands) {
+			copyTask := *task
+			copyTask.Commands = commands
+			task = &copyTask
+		}
 	}
 
 	if len(task.Commands) == 0 {
@@ -213,6 +214,8 @@ func CommandTypeName(cmd *workerpb.WorkerCommand) string {
 	switch cmd.GetType().(type) {
 	case *workerpb.WorkerCommand_CancelActivity:
 		return "cancel_activity"
+	case *workerpb.WorkerCommand_WorkflowTaskNotification:
+		return "workflow_task_notification"
 	default:
 		return "unknown"
 	}

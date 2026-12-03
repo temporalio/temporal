@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
+	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -233,15 +234,20 @@ func (u *Updater) applyRequest(
 	if err != nil {
 		return nil, err
 	}
+	notifyLeasedTask := startedWorkflowTask && !alreadyExisted && ms.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey() != ""
+	if notifyLeasedTask {
+		if err := workflow.AddWorkflowTaskLeaseNotification(ms, workerpb.WorkflowTaskNotification_REASON_EXTERNAL_WORK_PENDING); err != nil {
+			return nil, err
+		}
+	}
 
 	// If WT is scheduled, but not started, updates will be attached to it, when WT is started.
 	// If WT has already started, new speculative WT will be created when started WT completes.
 	// If update is duplicate, then WT for this update was already created.
 	if alreadyExisted || ms.HasPendingWorkflowTask() {
 		return &api.UpdateWorkflowAction{
-			// Persist only the event written by AttachCallbacks, if any. Persisting mutable state
-			// otherwise would convert a speculative workflow task to a normal one.
-			Noop:               !eventWritten,
+			// Persist only when there is an event or a worker notification to deliver.
+			Noop:               !eventWritten && !notifyLeasedTask,
 			CreateWorkflowTask: false,
 		}, nil
 	}

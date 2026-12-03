@@ -94,6 +94,7 @@ func (b *EventFactory) CreateWorkflowExecutionStartedEvent(
 		TimeSkippingConfig:                  req.GetTimeSkippingConfig(),
 		TimeSkippingStatePropagation:        request.GetTimeSkippingStatePropagation(),
 		PropagatedNexusSerializationContext: req.GetPropagatedNexusSerializationContext(),
+		UseWorkflowTaskLease:                req.GetUseWorkflowTaskLease(),
 	}
 
 	parentInfo := request.ParentExecutionInfo

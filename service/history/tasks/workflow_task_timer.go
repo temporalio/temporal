@@ -31,6 +31,9 @@ type (
 		Version             int64
 		Stamp               int32
 
+		// LeaseWorkerInstanceKey is set on start-to-close timers for leased Workflow Tasks.
+		LeaseWorkerInstanceKey string
+
 		// InMemory field is not persisted in the database.
 		InMemory bool
 

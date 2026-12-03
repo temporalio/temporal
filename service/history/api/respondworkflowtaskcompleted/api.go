@@ -169,6 +169,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	weContext := workflowLease.GetContext()
 	ms := workflowLease.GetMutableState()
 	currentWorkflowTask := ms.GetWorkflowTaskByID(token.GetScheduledEventId())
+	leaseWorkerInstanceKey := ms.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey()
 
 	if len(request.Commands) == 0 && len(request.GetCommandsAndEvents()) == 0 {
 		// Context metadata is automatically set during mutable state transaction close. For RespondWorkflowTaskCompleted
@@ -668,6 +669,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 		// skip transfer task for workflow task if request asking to return new workflow task
 		if bypassTaskGeneration {
+			if err := workflow.BindWorkflowTaskLease(handler.shardContext, ms.GetExecutionInfo(), leaseWorkerInstanceKey); err != nil {
+				return nil, err
+			}
 			// start the new workflow task if request asked to do so
 			// TODO: replace the poll request
 			_, newWorkflowTask, err = ms.AddWorkflowTaskStartedEvent(
@@ -800,6 +804,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// workflow will start using new versioning which may surprise users.
 			// TODO: remove this block when deleting old wv [cleanup-old-wv]
 			versioningStamp = nil
+		}
+		if err := workflow.BindWorkflowTaskLease(handler.shardContext, ms.GetExecutionInfo(), leaseWorkerInstanceKey); err != nil {
+			return nil, err
 		}
 		_, newWorkflowTask, err = ms.AddWorkflowTaskStartedEvent(
 			newWorkflowTask.ScheduledEventID,
@@ -1008,7 +1015,8 @@ func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse
 	}
 
 	resp := &workflowservice.PollWorkflowTaskQueueResponse{
-		WorkflowHistoryFormat: matchingResp.WorkflowHistoryFormat,
+		WorkflowHistoryFormat:      matchingResp.WorkflowHistoryFormat,
+		WorkflowTaskLeaseEnabled:   matchingResp.WorkflowTaskLeaseEnabled,
 		TaskToken:                  matchingResp.TaskToken,
 		WorkflowExecution:          matchingResp.WorkflowExecution,
 		WorkflowType:               matchingResp.WorkflowType,

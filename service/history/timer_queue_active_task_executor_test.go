@@ -13,6 +13,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -37,6 +38,7 @@ import (
 	"go.temporal.io/server/common/telemetry"
 	pm "go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
@@ -1147,6 +1149,92 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Fire() {
 	s.True(workflowTask.ScheduledEventID != common.EmptyEventID)
 	s.Equal(common.EmptyEventID, workflowTask.StartedEventID)
 	s.Equal(int32(2), workflowTask.Attempt)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseExtendsUntilWorkerExpires() {
+	tv := testvars.New(s.T())
+	tv = tv.WithRunID(tv.Any().RunID())
+	execution := tv.WorkflowExecution()
+	ms := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
+	_, err := ms.AddWorkflowExecutionStartedEvent(execution, &historyservice.StartWorkflowExecutionRequest{
+		Attempt:     1,
+		NamespaceId: s.namespaceID.String(),
+		StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+			WorkflowType:         tv.WorkflowType(),
+			TaskQueue:            tv.TaskQueue(),
+			WorkflowTaskTimeout:  durationpb.New(time.Second),
+			UseWorkflowTaskLease: true,
+		},
+	})
+	s.NoError(err)
+	s.True(ms.GetExecutionInfo().GetUseWorkflowTaskLease())
+	workerKey := tv.Any().String()
+	controlQueue := tv.StickyTaskQueue().GetName()
+	scheduled := addWorkflowTaskScheduledEvent(ms)
+	s.NoError(workflow.BindWorkflowTaskLease(s.mockShard, ms.GetExecutionInfo(), workerKey))
+	started, task, err := ms.AddWorkflowTaskStartedEvent(
+		scheduled.ScheduledEventID, tv.RequestID(), tv.TaskQueue(), tv.Any().String(),
+		nil, nil, nil, false, nil, 0, controlQueue,
+	)
+	s.NoError(err)
+	token, err := tasktoken.NewSerializer().Serialize(tasktoken.NewWorkflowTaskToken(
+		s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId(), task.ScheduledEventID,
+		task.StartedEventID, timestamppb.New(task.StartedTime), task.Attempt, ms.GetExecutionInfo().GetWorkflowTaskLeaseClock(), s.version,
+	))
+	s.NoError(err)
+
+	state := s.createPersistenceMutableState(ms, started.GetEventId(), started.GetVersion())
+	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil)
+	describe := pm.Eq(&matchingservice.DescribeWorkerRequest{
+		NamespaceId: s.namespaceID.String(),
+		Request:     &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: workerKey},
+	})
+
+	firstTimer := ms.GetWorkflowTaskStartToCloseTimeoutTask()
+	for _, expiration := range []time.Time{s.now.Truncate(time.Second).Add(time.Minute), s.now.Truncate(time.Second).Add(2 * time.Minute)} {
+		s.timeSource.Update(firstTimer.VisibilityTimestamp)
+		s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
+			WorkerLeaseExpiration: timestamppb.New(expiration),
+		}, nil)
+		var nextTimer *tasks.WorkflowTaskTimeoutTask
+		s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+				s.Empty(request.UpdateWorkflowEvents)
+				timers := request.UpdateWorkflowMutation.Tasks[tasks.CategoryTimer]
+				s.Require().Len(timers, 1)
+				nextTimer = timers[0].(*tasks.WorkflowTaskTimeoutTask)
+				s.WithinDuration(expiration, nextTimer.VisibilityTimestamp, time.Millisecond)
+				return tests.UpdateWorkflowExecutionResponse, nil
+			},
+		)
+		resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), s.newTaskExecutable(firstTimer))
+		s.NoError(resp.ExecutionErr)
+		current := s.getMutableStateFromCache(ms.GetWorkflowKey()).GetStartedWorkflowTask()
+		s.Require().NotNil(current)
+		s.Equal(task.StartedEventID, current.StartedEventID)
+		s.Equal(task.Attempt, current.Attempt)
+		firstTimer = nextTimer
+	}
+
+	s.timeSource.Update(firstTimer.VisibilityTimestamp)
+	s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
+		WorkerLeaseExpiration: timestamppb.New(firstTimer.VisibilityTimestamp),
+	}, nil)
+	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+			outbound := request.UpdateWorkflowMutation.Tasks[tasks.CategoryOutbound]
+			s.Require().Len(outbound, 1)
+			command := outbound[0].(*tasks.WorkerCommandsTask).Commands[0].GetWorkflowTaskNotification()
+			s.Equal(token, command.GetTaskToken())
+			s.Equal(workerpb.WorkflowTaskNotification_REASON_TASK_INVALIDATED, command.GetReason())
+			return tests.UpdateWorkflowExecutionResponse, nil
+		},
+	)
+	resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), s.newTaskExecutable(firstTimer))
+	s.NoError(resp.ExecutionErr)
+	pending := s.getMutableStateFromCache(ms.GetWorkflowKey()).GetPendingWorkflowTask()
+	s.Equal(int32(2), pending.Attempt)
+	s.Zero(pending.StartedEventID)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Noop() {

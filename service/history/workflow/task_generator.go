@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -555,14 +556,15 @@ func (r *TaskGeneratorImpl) GenerateStartWorkflowTaskTasks(
 	isSpeculative := workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE
 	wttt := &tasks.WorkflowTaskTimeoutTask{
 		// TaskID is set by shard
-		WorkflowKey:         r.mutableState.GetWorkflowKey(),
-		VisibilityTimestamp: workflowTask.StartedTime.Add(workflowTask.WorkflowTaskTimeout),
-		TimeoutType:         enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
-		EventID:             workflowTask.ScheduledEventID,
-		ScheduleAttempt:     workflowTask.Attempt,
-		Version:             workflowTask.Version,
-		Stamp:               workflowTask.Stamp,
-		InMemory:            isSpeculative,
+		WorkflowKey:            r.mutableState.GetWorkflowKey(),
+		VisibilityTimestamp:    workflowTask.StartedTime.Add(workflowTask.WorkflowTaskTimeout),
+		TimeoutType:            enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+		EventID:                workflowTask.ScheduledEventID,
+		ScheduleAttempt:        workflowTask.Attempt,
+		Version:                workflowTask.Version,
+		Stamp:                  workflowTask.Stamp,
+		InMemory:               isSpeculative,
+		LeaseWorkerInstanceKey: r.mutableState.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey(),
 	}
 
 	if isSpeculative {
@@ -609,11 +611,12 @@ func (r *TaskGeneratorImpl) GenerateActivityRetryTasks(activityInfo *persistence
 }
 
 func (r *TaskGeneratorImpl) GenerateWorkerCommandsTasks(commands []*workerpb.WorkerCommand, controlQueue string) error {
-	if !r.config.EnableCancelActivityWorkerCommand(r.mutableState.GetNamespaceEntry().Name().String()) {
+	if len(commands) == 0 || controlQueue == "" {
 		return nil
 	}
-
-	if len(commands) == 0 || controlQueue == "" {
+	if !slices.ContainsFunc(commands, func(command *workerpb.WorkerCommand) bool {
+		return command.GetWorkflowTaskNotification() != nil
+	}) && !r.config.EnableCancelActivityWorkerCommand(r.mutableState.GetNamespaceEntry().Name().String()) {
 		return nil
 	}
 

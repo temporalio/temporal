@@ -64,6 +64,8 @@ message PollWorkflowTaskQueueResponse {
   // Matching client will deserialize this to History when it receives the response.
   temporal.api.history.v1.History raw_history = 22;
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 23;
+  // Whether this attempt uses a worker heartbeat lease.
+  bool workflow_task_lease_enabled = 24;
 }
 
 // PollWorkflowTaskQueueResponseWithRawHistory is wire-compatible with PollWorkflowTaskQueueResponse.
@@ -115,6 +117,8 @@ message PollWorkflowTaskQueueResponseWithRawHistory {
   // will be automatically deserialized to the raw_history field as History.
   repeated bytes raw_history = 22;
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 23;
+  // Whether this attempt uses a worker heartbeat lease.
+  bool workflow_task_lease_enabled = 24;
 }
 
 message PollActivityTaskQueueRequest {
@@ -798,6 +802,8 @@ message DescribeWorkerRequest {
 
 message DescribeWorkerResponse {
   temporal.api.worker.v1.WorkerInfo worker_info = 1;
+  // Expiration of the worker lease, based on the last heartbeat receipt time in Matching.
+  google.protobuf.Timestamp worker_lease_expiration = 2;
 }
 
 // Deprecated. Fairness selection is controlled by dynamic configuration.
