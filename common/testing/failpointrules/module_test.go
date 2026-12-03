@@ -9,6 +9,8 @@ import (
 	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/fx"
 	"go.uber.org/fx/fxtest"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
@@ -51,6 +53,28 @@ func TestApplierSuite(t *testing.T) {
 }
 
 func (s *applierSuite) TestApplier() {
+	s.Run("logs that it watches the setting, and whether the client notifies", func(s *applierSuite) {
+		for _, tc := range []struct {
+			name      string
+			client    dynamicconfig.Client
+			notifying bool
+		}{
+			{name: "a client that notifies", client: dynamicconfig.NewMemoryClient(), notifying: true},
+			{name: "a client that does not", client: struct{ dynamicconfig.Client }{dynamicconfig.NewMemoryClient()}},
+		} {
+			s.Run(tc.name, func(s *applierSuite) {
+				core, recorded := observer.New(zap.InfoLevel)
+				a := newApplier(failpoint.NewRegistry(), tc.client, log.NewZapLogger(zap.New(core)))
+				s.NoError(a.start(s.Context()))
+
+				entries := recorded.FilterMessage("Watching the failpoint rules setting").All()
+				s.Len(entries, 1)
+				s.Equal(dynamicconfig.TestingFailpointRules.Key().String(), entries[0].ContextMap()["key"])
+				s.Equal(tc.notifying, entries[0].ContextMap()["notifying-client"])
+			})
+		}
+	})
+
 	s.Run("a rule fires its key", func(s *applierSuite) {
 		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))

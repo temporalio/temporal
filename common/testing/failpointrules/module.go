@@ -71,7 +71,11 @@ func newApplierFromParams(p params) *applier {
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
 // without the rules it was asked to run.
 func (a *applier) start(context.Context) error {
-	if _, ok := a.client.(dynamicconfig.NotifyingClient); !ok {
+	_, notifying := a.client.(dynamicconfig.NotifyingClient)
+	a.logger.Info("Watching the failpoint rules setting",
+		tag.Key(dynamicconfig.TestingFailpointRules.Key().String()),
+		tag.NewBoolTag("notifying-client", notifying))
+	if !notifying {
 		a.logger.Warn("The dynamic config client does not notify of changes; changes to the failpoint rules need a restart",
 			tag.Key(dynamicconfig.TestingFailpointRules.Key().String()))
 	}
