@@ -131,8 +131,21 @@ func (*noopChasmTree) ScheduleMemoryWakeup() error {
 	return nil
 }
 
-func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryWakeupResult, error) {
+func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time, int) (chasm.MemoryWakeupResult, error) {
 	return chasm.MemoryWakeupResult{}, nil
+}
+
+func (*noopChasmTree) ExecuteSpeculativeSideEffectTask(
+	context.Context,
+	chasm.ExecutionKey,
+	chasm.SpeculativeTask,
+	func(chasm.NodeBackend, chasm.Context, chasm.Component) error,
+) error {
+	return nil
+}
+
+func (*noopChasmTree) RequeueSpeculativeTask(chasm.SpeculativeTask, time.Time) bool {
+	return false
 }
 
 func (*noopChasmTree) ValidateSideEffectTask(
