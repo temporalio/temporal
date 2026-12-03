@@ -1115,6 +1115,11 @@ func (b *EventFactory) CreateWorkflowExecutionTimeSkippingTransitionedEvent(
 		DisabledAfterFastForward: triggeredDisable,
 	}
 	if !targetTime.IsZero() {
+		// The selected target may become due before the event is created.
+		// Clamp it to the event time so applying the event cannot subtract skipped time.
+		if targetTime.Before(event.GetEventTime().AsTime()) {
+			targetTime = event.GetEventTime().AsTime()
+		}
 		transitionedAttr.TargetTime = timestamppb.New(targetTime.UTC())
 	}
 	event.Attributes = &historypb.HistoryEvent_WorkflowExecutionTimeSkippingTransitionedEventAttributes{

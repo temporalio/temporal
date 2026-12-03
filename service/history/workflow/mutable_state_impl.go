@@ -262,6 +262,9 @@ type (
 
 		speculativeWorkflowTaskTimeoutTask *tasks.WorkflowTaskTimeoutTask
 
+		// chasmMemoryTimers are the scheduled in-memory CHASM timers, latest fire time first.
+		chasmMemoryTimers []chasmMemoryTimer
+
 		// In-memory storage for workflow task timeout tasks. These are set when timeout tasks are
 		// generated and used to delete them when the workflow task completes. Not persisted to storage.
 		wftScheduleToStartTimeoutTask *tasks.WorkflowTaskTimeoutTask
@@ -7855,6 +7858,74 @@ func (ms *MutableStateImpl) SetSpeculativeWorkflowTaskTimeoutTask(
 	task.SetVisibilityTime(ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(task.GetVisibilityTime()))
 	ms.speculativeWorkflowTaskTimeoutTask = task
 	return ms.shard.AddSpeculativeWorkflowTaskTimeoutTask(task)
+}
+
+// chasmMemoryTimerGracePeriod is how long past its fire time a scheduled CHASM memory timer is still
+// expected to run. Older ones may have been lost, so they no longer block scheduling.
+const chasmMemoryTimerGracePeriod = time.Second
+
+type chasmMemoryTimer struct {
+	fireTime time.Time // In the execution's logical time.
+	task     *tasks.ChasmMemoryTimerTask
+}
+
+// ScheduleChasmMemoryTimer implements chasm.NodeBackend. A fire time in the past fires now.
+func (ms *MutableStateImpl) ScheduleChasmMemoryTimer(fireTime time.Time) error {
+	now := ms.Now()
+	if fireTime.Before(now) {
+		fireTime = now
+	}
+
+	// Timers are latest first, so lost ones are at the end. A lost timer is only forgotten; it may
+	// still be running.
+	lostBefore := now.Add(-chasmMemoryTimerGracePeriod)
+	for last := len(ms.chasmMemoryTimers) - 1; last >= 0 && ms.chasmMemoryTimers[last].fireTime.Before(lostBefore); last-- {
+		ms.chasmMemoryTimers = ms.chasmMemoryTimers[:last]
+	}
+	if last := len(ms.chasmMemoryTimers) - 1; last >= 0 && !fireTime.Before(ms.chasmMemoryTimers[last].fireTime) {
+		return nil
+	}
+
+	taskID, err := ms.shard.GenerateTaskID()
+	if err != nil {
+		return err
+	}
+	task := &tasks.ChasmMemoryTimerTask{
+		WorkflowKey: ms.GetWorkflowKey(),
+		// fireTime is in the execution's logical time; the in-memory queue runs on wall-clock.
+		VisibilityTimestamp: ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(fireTime),
+		TaskID:              taskID,
+		ArchetypeID:         ms.ChasmTree().ArchetypeID(),
+	}
+	if err := ms.shard.AddChasmMemoryTimer(task); err != nil {
+		return err
+	}
+	ms.chasmMemoryTimers = append(ms.chasmMemoryTimers, chasmMemoryTimer{fireTime: fireTime, task: task})
+	return nil
+}
+
+// CancelChasmMemoryTimers implements chasm.NodeBackend.
+func (ms *MutableStateImpl) CancelChasmMemoryTimers() {
+	for _, timer := range ms.chasmMemoryTimers {
+		timer.task.Cancel()
+	}
+	ms.chasmMemoryTimers = nil
+}
+
+// RemoveDueChasmMemoryTimers forgets the fired timer and cancels the other scheduled timers due by now,
+// since the run that follows handles everything due.
+func (ms *MutableStateImpl) RemoveDueChasmMemoryTimers(fired *tasks.ChasmMemoryTimerTask) {
+	now := ms.Now()
+	ms.chasmMemoryTimers = slices.DeleteFunc(ms.chasmMemoryTimers, func(timer chasmMemoryTimer) bool {
+		if timer.task == fired {
+			return true
+		}
+		if timer.fireTime.After(now) {
+			return false
+		}
+		timer.task.Cancel()
+		return true
+	})
 }
 
 func (ms *MutableStateImpl) CheckSpeculativeWorkflowTaskTimeoutTask(

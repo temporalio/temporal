@@ -61,7 +61,8 @@ var (
 		"WorkerCommands":                     35,
 		"TimeskippingTimer":                  36,
 		"TransferReleaseLimiter":             37,
-		"DeferredChildCompletionTimer":       38,
+		"ChasmMemoryTimer":                   38,
+		"DeferredChildCompletionTimer":       39,
 	}
 )
 
