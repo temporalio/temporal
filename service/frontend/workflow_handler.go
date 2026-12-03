@@ -3688,6 +3688,10 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 			// scheduler started by this same request means a retry that already
 			// succeeded on a V1-path frontend.
 			if alreadyStarted.StartRequestId == request.RequestId {
+				wh.logger.Info("CreateSchedule cross-path retry: V1 scheduler already created by this request, returning success",
+					tag.ScheduleID(request.ScheduleId),
+					tag.WorkflowNamespace(request.Namespace),
+					tag.RequestID(request.RequestId))
 				return initialV1CreateScheduleResponse(), nil
 			}
 			// V1 key is occupied. Check if it's a sentinel (proceed) or real scheduler (fail).
@@ -3749,6 +3753,10 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 			// initialV1CreateScheduleResponse: V2 serializes conflict tokens with a
 			// different byte order. Re-issuing the CHASM create dedups on the request
 			// ID, so it creates nothing and returns the V2-encoded response.
+			wh.logger.Info("CreateSchedule cross-path retry: CHASM scheduler already created by this request, returning success",
+				tag.ScheduleID(request.ScheduleId),
+				tag.WorkflowNamespace(request.Namespace),
+				tag.RequestID(request.RequestId))
 			res, err := wh.schedulerClient.CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
 				NamespaceId:     namespaceID.String(),
 				FrontendRequest: request,
@@ -3850,8 +3858,10 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 			// owns the create (it replaces our CHASM sentinel). Defer with a
 			// retryable error rather than reporting a conflict or success.
 			if alreadyStarted.StartRequestId == chasmscheduler.SentinelRequestID(request.RequestId) {
-				wh.logger.Info("CreateSchedule deferring to in-flight CHASM create from the same request",
-					tag.ScheduleID(request.ScheduleId))
+				wh.logger.Info("CreateSchedule cross-path retry: V1 key holds this request's CHASM-path sentinel, deferring with Unavailable",
+					tag.ScheduleID(request.ScheduleId),
+					tag.WorkflowNamespace(request.Namespace),
+					tag.RequestID(request.RequestId))
 				return nil, serviceerror.NewUnavailablef(
 					"schedule %q: creation by this request is in progress, retry", request.ScheduleId)
 			}
