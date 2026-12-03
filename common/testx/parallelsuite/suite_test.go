@@ -3,6 +3,7 @@ package parallelsuite
 import (
 	"context"
 	"flag"
+	"os"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -245,4 +246,113 @@ func TestGuardSeal(t *testing.T) {
 	t.Run("assertion after Run", func(t *testing.T) {
 		Run(t, &sealAfterRunSuite{})
 	})
+}
+
+type sequentialSuite struct{ Suite[*sequentialSuite] }
+
+// TestParallel sorts before TestSequentialEnv, so it would run first if the methods were
+// serialized. It runs only after the sequential method has finished and undone its Setenv.
+func (s *sequentialSuite) TestParallel(name string, done *atomic.Bool, baseline string) {
+	s.True(done.Load(), "the sequential method has finished")
+	s.Equal(baseline, os.Getenv(name), "its Setenv has been undone")
+}
+
+func (s *sequentialSuite) TestSequentialEnv(_ Sequential, name string, done *atomic.Bool, _ string) {
+	s.T().Setenv(name, "set")
+	s.Equal("set", os.Getenv(name))
+	done.Store(true)
+}
+
+func TestSequentialMethods(t *testing.T) {
+	const name = "PARALLELSUITE_SEQUENTIAL"
+	var done atomic.Bool
+	Run(t, &sequentialSuite{}, name, &done, os.Getenv(name))
+}
+
+// TestSequentialMethodSubtests checks that subtests of a Sequential method are sequential
+// too, whether they come from Run or RunSequential, so they can use t.Setenv.
+func (s *sequentialSuite) TestSequentialSubtests(_ Sequential, name string, _ *atomic.Bool, _ string) {
+	s.Run("Run", func(s *sequentialSuite) {
+		s.T().Setenv(name+"_RUN", "set")
+	})
+	s.RunSequential("RunSequential", func(s *sequentialSuite) {
+		s.T().Setenv(name+"_RUN_SEQUENTIAL", "set")
+	})
+}
+
+type misplacedSequentialSuite struct {
+	Suite[*misplacedSequentialSuite]
+}
+
+func (s *misplacedSequentialSuite) TestBad(_ string, _ Sequential) {} //nolint:unused
+
+func TestRun_RejectsMisplacedSequential(t *testing.T) {
+	const want = "parallelsuite.Run: method misplacedSequentialSuite.TestBad declares parallelsuite.Sequential as parameter 2; " +
+		"it must be the first parameter (func(*parallelsuite.misplacedSequentialSuite, string, parallelsuite.Sequential))"
+	require.PanicsWithValue(t, want, func() { Run(t, &misplacedSequentialSuite{}) })
+	require.PanicsWithValue(t, want, func() { Run(t, &misplacedSequentialSuite{}, "name", Sequential{}) })
+}
+
+type markedSuite struct{ Suite[*markedSuite] }
+
+func (s *markedSuite) TestMarked(_ Sequential, name string, count int) {} //nolint:unused
+func (s *markedSuite) TestUnmarked(name string, count int)             {} //nolint:unused
+
+type plainSuite struct{ Suite[*plainSuite] }
+
+func (s *plainSuite) TestUnmarked(name string, count int) {} //nolint:unused
+
+func TestDiscoverSequentialMethods(t *testing.T) {
+	discover := func(suite any, args ...any) []reflect.Method {
+		typ := reflect.TypeOf(suite)
+		return discoverTestMethods(typ, typ.Elem(), args)
+	}
+
+	t.Run("the marker is not an argument", func(t *testing.T) {
+		methods := discover(&markedSuite{}, "name", 1)
+		require.Len(t, methods, 2)
+		marked := map[string]bool{}
+		for _, method := range methods {
+			marked[method.Name] = sequentialMethod(method)
+		}
+		require.Equal(t, map[string]bool{"TestMarked": true, "TestUnmarked": false}, marked)
+	})
+
+	t.Run("arguments after the marker are checked", func(t *testing.T) {
+		require.PanicsWithValue(t,
+			"parallelsuite.Run: method markedSuite.TestMarked parameter 3 has type int but Run arg has type string",
+			func() { discover(&markedSuite{}, "name", "not a count") })
+	})
+
+	t.Run("the marker is counted in the number of parameters", func(t *testing.T) {
+		require.PanicsWithValue(t,
+			"parallelsuite.Run: method markedSuite.TestMarked has wrong number of parameters: expected 5, got 4 (func(*parallelsuite.markedSuite, parallelsuite.Sequential, string, int))",
+			func() { discover(&markedSuite{}, "name", 1, "extra") })
+	})
+
+	t.Run("the marker cannot be a Run argument", func(t *testing.T) {
+		require.Panics(t, func() { discover(&markedSuite{}, Sequential{}, 1) })
+	})
+
+}
+
+type overlapSuite struct{ Suite[*overlapSuite] }
+
+func (s *overlapSuite) TestSequential(_ Sequential, _, _ chan struct{}) {}
+
+// TestParallel waits for the other suite's parallel method, so it only passes if the two
+// suites run alongside each other.
+func (s *overlapSuite) TestParallel(mine, theirs chan struct{}) {
+	close(mine)
+	select {
+	case <-theirs:
+	case <-time.After(10 * time.Second):
+		s.Fail("the other suite's parallel method never ran alongside this one")
+	}
+}
+
+func TestSequentialMethodsDoNotHoldBackOtherSuites(t *testing.T) {
+	a, b := make(chan struct{}), make(chan struct{})
+	t.Run("A", func(t *testing.T) { Run(t, &overlapSuite{}, a, b) })
+	t.Run("B", func(t *testing.T) { Run(t, &overlapSuite{}, b, a) })
 }
