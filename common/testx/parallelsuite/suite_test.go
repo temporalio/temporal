@@ -323,7 +323,7 @@ func TestRunSharding(t *testing.T) {
 			// The shard configuration comes from a manifest, as it does in CI.
 			manifestPackage := cmp.Or(tc.manifestPackage, "go.temporal.io/testx/parallelsuite")
 			configFile := filepath.Join(t.TempDir(), "test-shard.yml")
-			config := fmt.Sprintf("lanes: {a: {shards: 4, packages: [%s]}}", manifestPackage)
+			config := fmt.Sprintf("lanes: {a: {packages: [%s]}}", manifestPackage)
 			require.NoError(t, os.WriteFile(configFile, []byte(config), 0600))
 			units := "TestRunShardingProcess/suite/TestA: 30, TestRunShardingProcess/suite/TestB: 20, TestRunShardingProcess/suite/TestC: 10"
 			if tc.duplicateName {

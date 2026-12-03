@@ -11,7 +11,7 @@ permissions:
   pull-requests: write
 
 env:
-  TIMINGS_FILE: .github/test-shard-timings.yml
+  TIMINGS_FILE: .github/test-shard.gen.yml
   BRANCH: auto/optimize-test-sharding
 
 jobs:

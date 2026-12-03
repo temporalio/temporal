@@ -55,8 +55,9 @@ func (s *reportsSuite) TestReportDurationsAreTheTestsThatShardsSkip() {
 	  </testsuite>
 	</testsuites>`)
 
-	durations, err := reportDurations([]string{shardOne, shardTwo}, []string{"example.com/one", "example.com/two"})
+	durations, shards, err := reportDurations([]string{shardOne, shardTwo}, []string{"example.com/one", "example.com/two"})
 	s.NoError(err)
+	s.Equal(2, shards)
 	s.Equal(map[testUnit]float64{
 		{"example.com/one", "TestSuite/TestMethod"}: 15, // A suite method that a shard skips is a unit.
 		{"example.com/one", "TestSuite/TestOther"}:  5,  // The longest run of the final attempt and its retries.
@@ -79,7 +80,7 @@ func (s *reportsSuite) TestReportDurationsSumTheLeavesOfAParentWithoutACase() {
 	  <testcase name="TestSuite/TestMethod/inner/c" time="2" />
 	</testsuite>`)
 
-	durations, err := reportDurations([]string{shardOne, shardTwo}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{shardOne, shardTwo}, []string{"example.com/one"})
 	s.NoError(err)
 	// TestMethod/inner is a unit too, but its time is inside TestMethod.
 	s.Equal(map[testUnit]float64{{"example.com/one", "TestSuite/TestMethod"}: 9}, durations)
@@ -93,7 +94,7 @@ func (s *reportsSuite) TestReportDurationsOfARetriedTestAreThoseOfItsLongestAtte
 	</testsuite>`)
 	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestFlaky" time="0">` + skipping + `</testcase></testsuite>`)
 
-	durations, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
 	s.NoError(err)
 	s.Equal(map[testUnit]float64{{"example.com/one", "TestFlaky"}: 7}, durations)
 }
@@ -109,7 +110,7 @@ func (s *reportsSuite) TestReportDurationsSumLeavesWithinOneAttempt() {
 	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestSuite/TestMethod" time="0">` +
 		`<skipped message="Skipping TestSuite/TestMethod in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
 
-	durations, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
 	s.NoError(err)
 	s.Equal(map[testUnit]float64{{"example.com/one", "TestSuite/TestMethod"}: 60}, durations)
 }
@@ -122,7 +123,7 @@ func (s *reportsSuite) TestReportDurationsFindThePackageOfARetriedSuite() {
 	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
 		`<skipped message="Skipping TestOne in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
 
-	durations, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
 	s.NoError(err)
 	s.Equal(map[testUnit]float64{{"example.com/one", "TestOne"}: 4}, durations)
 }
@@ -133,7 +134,7 @@ func (s *reportsSuite) TestReportDurationsIgnoreSkipsThatAreNotSharding() {
 	  <testcase name="TestOther" time="5" />
 	</testsuite>`)
 
-	durations, err := reportDurations([]string{path}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{path}, []string{"example.com/one"})
 	s.NoError(err)
 	s.Empty(durations)
 }
@@ -190,13 +191,23 @@ func (s *reportsSuite) TestReportDurationsDropUnitsThatNoShardRan() {
 	  <testcase name="TestOnlySkipped" time="0"><skipped message="Skipping TestOnlySkipped in test shard 1/2 (it runs in 2)"/></testcase>
 	</testsuite>`)
 
-	durations, err := reportDurations([]string{path}, []string{"example.com/one"})
+	durations, _, err := reportDurations([]string{path}, []string{"example.com/one"})
 	s.NoError(err)
 	s.Empty(durations)
 }
 
+func (s *reportsSuite) TestReportDurationsRejectReportsThatDisagreeOnTheShardCount() {
+	one := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
+		`<skipped message="Skipping TestOne in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
+	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
+		`<skipped message="Skipping TestOne in test shard 1/3 (it runs in 2)"/></testcase></testsuite>`)
+
+	_, _, err := reportDurations([]string{one, other}, []string{"example.com/one"})
+	s.ErrorContains(err, "disagree on the shard count")
+}
+
 func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
-	_, err := reportDurations(nil, []string{"example.com/one"})
+	_, _, err := reportDurations(nil, []string{"example.com/one"})
 	s.ErrorContains(err, "no JUnit XML files")
 }
 

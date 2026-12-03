@@ -148,19 +148,12 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 	if _, err := path.Match(opts.pattern, ""); err != nil {
 		return nil, false, fmt.Errorf("invalid artifact pattern: %w", err)
 	}
-	if lane.Shards == 1 {
-		log.Printf("%s: has one shard, so there is nothing to balance", name)
-		return current, false, nil
-	}
-	expectedShards := 0
-	if opts.requireAllShards {
-		expectedShards = lane.Shards
-	}
 	samples := make(map[testUnit][]float64)
+	shards := 0
 	for _, run := range runs {
 		id := run.DatabaseID
 		log.Printf("Loading workflow run %d for lane %q", id, name)
-		durations, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, expectedShards)
+		durations, runShards, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards)
 		if opts.skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue
@@ -168,11 +161,14 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 		if err != nil {
 			return nil, false, fmt.Errorf("loading workflow run %d: %w", id, err)
 		}
+		if shards == 0 {
+			shards = runShards // The newest run decides, because the runs come newest first.
+		}
 		for unit, seconds := range durations {
 			samples[unit] = append(samples[unit], seconds)
 		}
 	}
-	return updateTimings(name, lane, current, samples, minImprovement)
+	return updateTimings(name, lane, shards, current, samples, minImprovement)
 }
 
 func selectLanes(config testshard.Config, name string) ([]string, error) {

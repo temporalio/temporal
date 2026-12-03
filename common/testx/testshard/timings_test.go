@@ -80,7 +80,7 @@ func TestFromEnvForPackageUsesTheLaneTimings(t *testing.T) {
 	const one, two = "example.com/one", "example.com/two"
 	dir := t.TempDir()
 	config := filepath.Join(dir, "test-shard.yml")
-	require.NoError(t, os.WriteFile(config, []byte("lanes: {a: {shards: 2, packages: [example.com/one, example.com/two]}}"), 0600))
+	require.NoError(t, os.WriteFile(config, []byte("lanes: {a: {packages: [example.com/one, example.com/two]}}"), 0600))
 	timings := Timings{one: {"Heavy": 100, "Light": 1}, two: {"Middle": 60}}
 	require.NoError(t, WriteTimings(TimingsPath(config), map[string]Timings{"a": timings}))
 	t.Setenv(ConfigFileEnv, config)

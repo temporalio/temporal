@@ -13,7 +13,7 @@ import (
 
 // TimingsFile is the name of the file that holds the timings of every lane. It sits next to
 // the configuration file.
-const TimingsFile = "test-shard-timings.yml"
+const TimingsFile = "test-shard.gen.yml"
 
 // TimingsPath returns the timings file that belongs to a configuration file.
 func TimingsPath(configPath string) string {
@@ -60,7 +60,7 @@ func WriteTimings(path string, lanes map[string]Timings) error {
 	if err := encoder.Close(); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".test-shard-timings-*")
+	file, err := os.CreateTemp(filepath.Dir(path), ".test-shard.gen-*")
 	if err != nil {
 		return err
 	}

@@ -18,56 +18,62 @@ import (
 
 var errNoMatchingArtifacts = errors.New("no matching artifacts")
 
-func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, expectedShards int) (map[testUnit]float64, error) {
+// runDurations returns the durations of a run's sharding units, and the number of shards that
+// the run had. With requireAllShards, each variant of the run must have one artifact per shard.
+func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, requireAllShards bool) (map[testUnit]float64, int, error) {
 	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	artifacts = github.LatestAttemptArtifacts(artifacts, pattern)
 	if len(artifacts) == 0 {
-		return nil, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
+		return nil, 0, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
 	}
 	variants := groupByVariant(artifacts)
-	if expectedShards > 0 {
-		for _, variant := range slices.Sorted(maps.Keys(variants)) {
-			if err := validateShardArtifacts(variants[variant], expectedShards); err != nil {
-				return nil, fmt.Errorf("variant %q: %w", variant, err)
-			}
-		}
-	}
-
 	dir, err := os.MkdirTemp("", "testshard-run-*")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
 	// A unit is skipped by the shards that do not own it and timed by the one that does, so the
 	// reports of all shards of a variant are read together. Variants, such as databases, run the
 	// same tests with the same assignment, and each gets its own sample of a unit's duration.
+	shards := 0
 	sums := make(map[testUnit]float64)
 	counts := make(map[testUnit]int)
 	for _, variant := range slices.Sorted(maps.Keys(variants)) {
 		var paths []string
 		for _, artifact := range variants[variant] {
 			if artifact.Expired {
-				return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+				return nil, 0, fmt.Errorf("artifact %q expired", artifact.Name)
 			}
 			artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
 			if err := os.Mkdir(artifactDir, 0o755); err != nil {
-				return nil, err
+				return nil, 0, err
 			}
 			files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
 				return strings.EqualFold(path.Ext(name), ".xml")
 			})
 			if err != nil {
-				return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+				return nil, 0, fmt.Errorf("artifact %q: %w", artifact.Name, err)
 			}
 			paths = append(paths, files...)
 		}
-		durations, err := reportDurations(paths, packages)
+		durations, variantShards, err := reportDurations(paths, packages)
 		if err != nil {
-			return nil, fmt.Errorf("variant %q: %w", variant, err)
+			return nil, 0, fmt.Errorf("variant %q: %w", variant, err)
+		}
+		if requireAllShards && variantShards != 0 {
+			if err := validateShardArtifacts(variants[variant], variantShards); err != nil {
+				return nil, 0, fmt.Errorf("variant %q: %w", variant, err)
+			}
+		}
+		if variantShards != 0 {
+			if shards != 0 && shards != variantShards {
+				return nil, 0, fmt.Errorf("variants disagree on the shard count: %d and %d", shards, variantShards)
+			}
+			shards = variantShards
 		}
 		for unit, seconds := range durations {
 			sums[unit] += seconds
@@ -75,13 +81,13 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 		}
 	}
 	if len(sums) == 0 {
-		return nil, errors.New("artifacts contain no durations for the configured packages")
+		return nil, 0, errors.New("artifacts contain no durations for the configured packages")
 	}
 	units := make(map[testUnit]float64, len(sums))
 	for unit, sum := range sums {
 		units[unit] = sum / float64(counts[unit])
 	}
-	return units, nil
+	return units, shards, nil
 }
 
 // groupByVariant groups the artifacts of one run by what they share besides the shard index and

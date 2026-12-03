@@ -23,9 +23,8 @@ type Config struct {
 }
 
 // Lane is a set of Go packages that run in the same shard jobs. The packages
-// share the shard count.
+// share the timings and the shard count, which the CI workflow decides.
 type Lane struct {
-	Shards   int      `yaml:"shards"`
 	Packages []string `yaml:"packages"`
 }
 
@@ -46,9 +45,6 @@ func ReadConfig(path string) (Config, error) {
 	for name, lane := range config.Lanes {
 		if strings.TrimSpace(name) == "" {
 			return Config{}, fmt.Errorf("%s has an empty lane name", path)
-		}
-		if lane.Shards < 1 {
-			return Config{}, fmt.Errorf("%s: lane %q requires a positive shard count", path, name)
 		}
 		if len(lane.Packages) == 0 {
 			return Config{}, fmt.Errorf("%s: lane %q requires at least one package", path, name)

@@ -141,7 +141,7 @@ jobs:
               cmd: make functional-test-coverage
               test_timeout: 35m
               github_timeout: 40
-              shard_lane: functional
+              shards: 5 # Number of shard jobs; each gets TESTSHARD_COUNT and TESTSHARD_INDEX.
             smoke:
               cmd: make functional-test-coverage
               test_timeout: 5m
@@ -159,14 +159,12 @@ jobs:
           # Convert YAML inputs to JSON for jq.
           DBS_JSON=$(yq -o=json <<< "$DB_CONFIGS")
           JOBS_JSON=$(yq -o=json <<< "$JOB_TYPES")
-          LANES_JSON=$(yq -o=json '.lanes' .github/test-shard.yml)
 
           # Build the job matrix as a JSON array.
           MATRIX=$(
             jq -c -n \
               --argjson dbs "$DBS_JSON" \
               --argjson jobs "$JOBS_JSON" \
-              --argjson lanes "$LANES_JSON" \
               --arg full_test_reason "$FULL_TEST_REASON" \
             '
             [
@@ -180,14 +178,14 @@ jobs:
               end) as $job |
 
               # Base entry: merge db config + job config + name
-              ($db.value + ($job.value | del(.shard_lane)) + {name: $db.key}) as $base |
+              ($db.value + ($job.value | del(.shards)) + {name: $db.key}) as $base |
 
-              # If sharded, emit one entry per shard of the lane; otherwise emit one entry
-              if $job.value.shard_lane then
-                $lanes[$job.value.shard_lane].shards as $shard_count |
-                (if ($shard_count | type) == "number" and $shard_count >= 1 and $shard_count == ($shard_count | floor)
+              # If sharded, emit one entry per shard; otherwise emit one entry
+              if $job.value.shards then
+                $job.value.shards as $shard_count |
+                (if ($shard_count | type) == "number" and $shard_count >= 2 and $shard_count == ($shard_count | floor)
                   then $shard_count
-                  else error("lane \($job.value.shard_lane) needs a positive integer shard count in .github/test-shard.yml, got \($shard_count)")
+                  else error("job \($job.key) needs an integer shards of at least 2, got \($shard_count)")
                 end) as $shard_count |
                 range($shard_count) as $i |
                 $base + {

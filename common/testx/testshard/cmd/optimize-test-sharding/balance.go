@@ -18,7 +18,7 @@ type testUnit struct {
 // than the current timings do, or the lane has none. The current timings are scored on the new
 // durations, with the hash placing tests that they do not know, so that a table that has
 // only fallen a little behind the tests is left alone.
-func updateTimings(name string, lane testshard.Lane, current testshard.Timings, samples map[testUnit][]float64, threshold float64) (testshard.Timings, bool, error) {
+func updateTimings(name string, lane testshard.Lane, shards int, current testshard.Timings, samples map[testUnit][]float64, threshold float64) (testshard.Timings, bool, error) {
 	pkgs := make(map[string]bool)
 	for _, pkg := range lane.Packages {
 		pkgs[pkg] = true
@@ -49,12 +49,12 @@ func updateTimings(name string, lane testshard.Lane, current testshard.Timings, 
 			return current, false, fmt.Errorf("no test durations for package %q", pkg)
 		}
 	}
-	newMax := slices.Max(testshard.NewAssigner(lane.Shards, timings).Loads(timings))
+	newMax := slices.Max(testshard.NewAssigner(shards, timings).Loads(timings))
 	if len(current) == 0 {
 		log.Printf("%s: new timings (busiest shard %.1fs)", name, float64(newMax)/1000)
 		return timings, true, nil
 	}
-	oldMax := slices.Max(testshard.NewAssigner(lane.Shards, current).Loads(timings))
+	oldMax := slices.Max(testshard.NewAssigner(shards, current).Loads(timings))
 	if oldMax == 0 || newMax >= oldMax || float64(oldMax-newMax)/float64(oldMax) < threshold {
 		log.Printf("%s: keeping the timings (busiest shard %.1fs)", name, float64(oldMax)/1000)
 		return current, false, nil

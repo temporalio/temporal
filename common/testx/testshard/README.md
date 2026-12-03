@@ -10,7 +10,7 @@ balances the shards. Other tests are spread by hashing their name.
 ### Shard a test
 
 Call `SkipUnlessInTestShard` at the start of a test, before expensive setup. It uses the
-timings and shard count of the lane that owns the test's package:
+timings of the lane that owns the test's package:
 
 ```go
 testshard.SkipUnlessInTestShard(t)
@@ -34,13 +34,12 @@ Parallel suites need no call; see [the parallelsuite package](#parallelsuite-pac
 ### Lane configuration
 
 Describe sharded CI lanes in `.github/test-shard.yml`. A lane is a set of
-packages that run in the same shard jobs, so they share a shard count.
-A package belongs to at most one lane:
+packages that share one timings table. A package belongs to at most one lane. The CI
+workflow decides how many shard jobs run and sets `TESTSHARD_COUNT` for each:
 
 ```yaml
 lanes:
   functional:
-    shards: 5 # CI workflows read the shard count from here.
     packages:
       - example.com/project/tests
 ```
@@ -50,7 +49,7 @@ Tests find the manifest by searching upward from their working directory, or at
 
 ### Timings
 
-The sibling file `.github/test-shard-timings.yml` maps each package to the typical
+The sibling file `.github/test-shard.gen.yml` maps each package to the typical
 duration in milliseconds of its sharding units. It is generated; do not edit it:
 
 ```yaml

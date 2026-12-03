@@ -24,16 +24,18 @@ func splitAttempt(name string) (string, string) {
 }
 
 // skipMessage is what testshard logs when a shard skips a test that another shard owns.
-var skipMessage = regexp.MustCompile(`Skipping (\S+) in test shard \d+/\d+ \(it runs in \d+\)`)
+var skipMessage = regexp.MustCompile(`Skipping (\S+) in test shard \d+/(\d+) \(it runs in \d+\)`)
 
-// reportDurations returns the duration of every sharding unit that the reports show.
+// reportDurations returns the duration of every sharding unit that the reports show, and the
+// number of shards that the reports say the run had. A run that never skipped for sharding
+// reports zero.
 // A sharding unit is a test that some shard reports skipping, so a test that shards at its
 // parent is one unit, and a test that runs on every shard is not a unit. The duration is how
 // long the shard that ran it took, and the longest attempt stands for a retried test. A passing
 // parent has no case of its own in the reports, so its duration is the sum of its leaf subtests
 // in the same attempt. A unit nested under another unit is dropped, because its time is already
 // part of the outer one.
-func reportDurations(paths []string, packages []string) (map[testUnit]float64, error) {
+func reportDurations(paths []string, packages []string) (map[testUnit]float64, int, error) {
 	// ran maps package, then attempt, then test name to the duration.
 	ran := make(map[string]map[string]map[string]float64)
 	skipped := make(map[string]map[string]bool)
@@ -42,12 +44,13 @@ func reportDurations(paths []string, packages []string) (map[testUnit]float64, e
 		skipped[pkg] = make(map[string]bool)
 	}
 	if len(paths) == 0 {
-		return nil, errors.New("artifact contains no JUnit XML files")
+		return nil, 0, errors.New("artifact contains no JUnit XML files")
 	}
+	shards := 0
 	for _, path := range paths {
 		report, err := junit.Read(path)
 		if err != nil {
-			return nil, fmt.Errorf("reading %s: %w", filepath.Base(path), err)
+			return nil, 0, fmt.Errorf("reading %s: %w", filepath.Base(path), err)
 		}
 		for _, suite := range report.Suites {
 			suiteName, _ := splitAttempt(suite.Name)
@@ -62,11 +65,16 @@ func reportDurations(paths []string, packages []string) (map[testUnit]float64, e
 				if tc.Skipped != nil {
 					for _, match := range skipMessage.FindAllStringSubmatch(tc.Skipped.Message, -1) {
 						skipped[pkg][match[1]] = true
+						total, err := strconv.Atoi(match[2])
+						if err != nil || total < 2 || (shards != 0 && shards != total) {
+							return nil, 0, fmt.Errorf("reports disagree on the shard count: %d and %q", shards, match[2])
+						}
+						shards = total
 					}
 					continue
 				}
 				if err := recordDuration(ran[pkg], tc); err != nil {
-					return nil, err
+					return nil, 0, err
 				}
 			}
 		}
@@ -91,7 +99,7 @@ func reportDurations(paths []string, packages []string) (map[testUnit]float64, e
 			delete(units, unit)
 		}
 	}
-	return units, nil
+	return units, shards, nil
 }
 
 // nestedUnit reports whether a proper ancestor of name is a unit.

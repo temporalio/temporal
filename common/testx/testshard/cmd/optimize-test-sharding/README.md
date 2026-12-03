@@ -1,9 +1,12 @@
 # optimize-test-sharding
 
 The optimizer records the median duration of each sharding unit of a lane's packages,
-using recent successful runs of a workflow. It writes `test-shard-timings.yml` next to
+using recent successful runs of a workflow. It writes `test-shard.gen.yml` next to
 the lane manifest. The runtime assigns units to shards from that table, so the
 optimizer only updates the file when the busiest shard improves by at least 5%.
+
+The shard count comes from the skip messages, so the optimizer does not read it from any
+configuration.
 
 A sharding unit is a test that some shard reports skipping (`Skipping X in test shard
 i/n`). Its duration comes from the shard that ran it. Tests that run on every shard
