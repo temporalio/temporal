@@ -407,9 +407,7 @@ func (s *QueryWorkflowSuite) TestQueryWorkflow_QueryWhileBackoff() {
 				StartDelay: tc.startDelay,
 			}
 
-			// contextTimeout is not going to be the provided timeout.
-			// It is going to be timeout / 2. See newGRPCContext implementation.
-			ctx, cancel := context.WithTimeout(context.Background(), 2*tc.contextTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), tc.contextTimeout)
 			defer cancel()
 
 			env.Logger.Info(fmt.Sprintf("Start workflow with delay %v", tc.startDelay))
