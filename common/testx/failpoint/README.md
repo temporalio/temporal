@@ -273,3 +273,16 @@ in the order they were queued, which can differ from the order of the decisions;
 number gives that order for a key and scope under one rule; each rule numbers on its own. The activation of a key name arrives before its fires, as long as `SetRules` does not replace the
 rules.
 An observer sees only what is decided after it was added, so add it before the first execution.
+
+## Inventory and coverage
+
+`failpoint.Keys()` lists the declared keys with their description, class (`KeyClassChaos`, or
+`KeyClassNoChaos` for a key declared `NoChaos`; a pattern fires only a switch, so check `ValueType`
+too) and, for a value key, its value type, sorted by name.
+
+`registry.NeverExecuted()` lists the declared keys that no `Trip` or `Execute` call reached on the registry,
+whether they fired or not, so a harness can report the sites that were never reached.
+`registry.Configured()` says whether a failpoint or a rule was ever set, which a harness can use to
+report only for registries that used them. Recording an execution reads a lock-free map and writes only
+the first time a key is executed, so it costs a lookup and no allocation, and a nil registry
+costs nothing.

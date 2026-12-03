@@ -531,6 +531,14 @@ func (s *failpointSuite) TestExecute() {
 		s.False(ok)
 		s.NoError(got)
 	})
+
+	s.Run("is recorded as executed", func(s *failpointSuite) {
+		registry := failpoint.NewRegistry()
+		_, _ = errorKey.Execute(registry)
+		for _, k := range registry.NeverExecuted() {
+			s.NotEqual(errorKey.Name(), k.Name)
+		}
+	})
 }
 
 func (s *failpointSuite) TestTrip() {

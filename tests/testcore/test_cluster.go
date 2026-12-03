@@ -383,6 +383,7 @@ func enableArchivalConfig(cfg *config.Config) {
 // TearDownCluster tears down the test cluster
 func (tc *TestCluster) TearDownCluster() error {
 	errs := tc.host.Stop()
+	tc.host.logNeverExecutedFailpoints()
 	tc.testBase.TearDownWorkflowStore()
 	if !UseSQLVisibility() {
 		if esConfig := tc.host.serverConfig.Persistence.DataStores[tc.host.serverConfig.Persistence.VisibilityStore].Elasticsearch; esConfig != nil {

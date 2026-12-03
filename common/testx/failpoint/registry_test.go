@@ -87,3 +87,42 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 	}
 	wg.Wait()
 }
+
+func (s *registrySuite) TestNeverExecuted() {
+	names := func(registry *failpoint.Registry) []string {
+		var out []string
+		for _, k := range registry.NeverExecuted() {
+			out = append(out, k.Name)
+		}
+		return out
+	}
+
+	s.Run("executions of a registry without failpoints or rules count", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		s.False(registry.Configured())
+		testSwitch.Trip(registry)
+		s.NotContains(names(registry), "test.switch")
+		s.Contains(names(registry), "scope.a")
+	})
+
+	s.Run("executions count whether or not they fire", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.*"}}}))
+		s.True(registry.Configured())
+		s.Contains(names(registry), "test.switch")
+		s.Contains(names(registry), "scope.a")
+
+		testSwitch.Trip(registry)
+		s.NotContains(names(registry), "test.switch")
+		s.Contains(names(registry), "scope.a")
+	})
+
+	s.Run("a failpoint configures the registry", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		registry.Set(failpoint.New(scopeSwitch), failpoint.AnyScope)
+		s.True(registry.Configured())
+		scopeSwitch.Trip(registry, tenant.Is("t1"))
+		s.NotContains(names(registry), "scope.a")
+		s.Contains(names(registry), "test.switch")
+	})
+}
