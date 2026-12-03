@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.temporal.io/server/tests/testcore"
@@ -97,7 +99,7 @@ func TestCreateSchedule_CrossPathRetry(t *testing.T) {
 	}
 
 	// Mirrors createScheduleWorkflow's real start (V1 path, phase 2).
-	plantV1Real := func(ctx context.Context, t *testing.T, sid, reqID string) {
+	startV1Real := func(ctx context.Context, t *testing.T, sid, reqID string) error {
 		input, err := sdk.PreferProtoDataConverter.ToPayloads(&schedulespb.StartScheduleArgs{
 			Schedule: newSchedule(),
 			State: &schedulespb.InternalState{
@@ -123,7 +125,10 @@ func TestCreateSchedule_CrossPathRetry(t *testing.T) {
 			},
 			nil, nil, time.Now().UTC(),
 		))
-		require.NoError(t, err)
+		return err
+	}
+	plantV1Real := func(ctx context.Context, t *testing.T, sid, reqID string) {
+		require.NoError(t, startV1Real(ctx, t, sid, reqID))
 	}
 
 	// Mirrors createScheduleCHASM's real create (V2 path, phase 2).
@@ -249,8 +254,15 @@ func TestCreateSchedule_CrossPathRetry(t *testing.T) {
 
 		// Guards: a different request's reservations are still conflicts.
 		{
-			name:         "foreign CHASM sentinel; create V2",
-			prior:        []plantFn{foreign(plantCHASMSentinel)},
+			// A V1-path create of another request is in flight (or died) after
+			// its phase 1. The V2 create takes the V1 key, so it wins.
+			name:     "foreign CHASM sentinel; create V2 holds the V1 key and wins",
+			prior:    []plantFn{foreign(plantCHASMSentinel)},
+			attempts: []attempt{v2Attempt},
+		},
+		{
+			name:         "foreign V1-key and CHASM sentinels; create V2",
+			prior:        []plantFn{foreign(plantV1KeySentinel), foreign(plantCHASMSentinel)},
 			attempts:     []attempt{v2Attempt},
 			wantConflict: true,
 		},
@@ -305,6 +317,97 @@ func TestCreateSchedule_CrossPathRetry(t *testing.T) {
 				"expected exactly one real scheduler after a successful create; V1 real=%v, V2 real=%v", v1, v2)
 		})
 	}
+
+	// Two different requests racing for one ID across paths. The V1 key
+	// decides: whoever holds it wins, so exactly one create succeeds. Before
+	// the V1-key holder could replace a foreign CHASM sentinel, both lost.
+	createVia := func(ctx context.Context, viaV2 bool, sid, reqID string) error {
+		if viaV2 {
+			ctx = chasmContextFactory(ctx)
+		}
+		_, err := env.FrontendClient().CreateSchedule(ctx, &workflowservice.CreateScheduleRequest{
+			Namespace:  nsName,
+			ScheduleId: sid,
+			Schedule:   newSchedule(),
+			Identity:   "test",
+			RequestId:  reqID,
+		})
+		return err
+	}
+	requireConflict := func(t *testing.T, err error, msgAndArgs ...any) {
+		var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+		require.ErrorAs(t, err, &alreadyStarted, msgAndArgs...)
+	}
+	requireOnlyV2 := func(ctx context.Context, t *testing.T, sid string) {
+		v1, v2 := isV1Real(ctx, t, sid), isV2Real(ctx, t, sid)
+		require.True(t, v2 && !v1, "want only a V2 scheduler; V1 real=%v, V2 real=%v", v1, v2)
+	}
+
+	t.Run("race/V1 phase 1, V2 create, V1 phase 2", func(t *testing.T) {
+		ctx := testcore.NewContext()
+		sid := testcore.RandomizeStr("sched-cross-path-race")
+		r1, r2 := uuid.NewString(), uuid.NewString()
+
+		plantCHASMSentinel(ctx, t, sid, r1)
+		require.NoError(t, createVia(ctx, true, sid, r2), "V2 create holds the V1 key and must win")
+		requireConflict(t, startV1Real(ctx, t, sid, r1), "V1 phase 2 must lose to the V1-key holder")
+		requireOnlyV2(ctx, t, sid)
+	})
+
+	t.Run("race/V2 phase 1, V1 create, V2 retry", func(t *testing.T) {
+		// The interleaving the rolling-upgrade E2E hit: both requests lost.
+		ctx := testcore.NewContext()
+		sid := testcore.RandomizeStr("sched-cross-path-race")
+		r1, r2 := uuid.NewString(), uuid.NewString()
+
+		plantV1KeySentinel(ctx, t, sid, r2)
+		requireConflict(t, createVia(ctx, false, sid, r1), "V1 create must lose: the V2 request holds the V1 key")
+		require.NoError(t, createVia(ctx, true, sid, r2), "V2 retry holds the V1 key and must replace the V1 request's sentinel")
+		requireOnlyV2(ctx, t, sid)
+	})
+
+	t.Run("race/concurrent creates on both paths", func(t *testing.T) {
+		for i := range 10 {
+			ctx := testcore.NewContext()
+			sid := testcore.RandomizeStr("sched-cross-path-race-concurrent")
+			errs := make([]error, 2)
+			var wg sync.WaitGroup
+			for j, viaV2 := range []bool{false, true} {
+				wg.Go(func() { errs[j] = createVia(ctx, viaV2, sid, uuid.NewString()) })
+			}
+			wg.Wait()
+
+			wins := 0
+			for j, err := range errs {
+				if err == nil {
+					wins++
+					continue
+				}
+				requireConflict(t, err, "iteration %d, attempt %d", i, j)
+			}
+			require.Equal(t, 1, wins, "iteration %d: exactly one of two different requests must win; errs=%v", i, errs)
+			v1, v2 := isV1Real(ctx, t, sid), isV2Real(ctx, t, sid)
+			require.NotEqual(t, v1, v2, "iteration %d: want exactly one real scheduler; V1 real=%v, V2 real=%v", i, v1, v2)
+		}
+	})
+
+	t.Run("race/delete V1 schedule then recreate via V2", func(t *testing.T) {
+		// The V1 create's CHASM sentinel outlives the schedule.
+		ctx := testcore.NewContext()
+		sid := testcore.RandomizeStr("sched-cross-path-recreate")
+
+		require.NoError(t, createVia(ctx, false, sid, uuid.NewString()))
+		_, err := env.FrontendClient().DeleteSchedule(ctx, &workflowservice.DeleteScheduleRequest{
+			Namespace:  nsName,
+			ScheduleId: sid,
+			Identity:   "test",
+		})
+		require.NoError(t, err)
+		await.RequireTrue(t, func() bool { return !isV1Real(ctx, t, sid) }, 10*time.Second, 100*time.Millisecond)
+
+		require.NoError(t, createVia(ctx, true, sid, uuid.NewString()))
+		requireOnlyV2(ctx, t, sid)
+	})
 
 	// The frontend decides ownership from CreateSentinel's current_request_id.
 	createSentinel := func(ctx context.Context, sid, reqID string) (*schedulerpb.CreateSentinelResponse, error) {

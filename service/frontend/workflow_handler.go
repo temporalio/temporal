@@ -3678,8 +3678,13 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 
 	// Phase 1: Write sentinel to V1 key space (dummy workflow) to prevent a
 	// concurrent V1 CreateSchedule from succeeding for the same schedule ID.
+	var v1KeyRequestID string
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		if err := wh.writeSchedulerWorkflowSentinel(ctx, namespaceID.String(), request); err != nil {
+		if err := wh.writeSchedulerWorkflowSentinel(ctx, namespaceID.String(), request); err == nil {
+			// This request holds the V1 key, so no V1-path create can win; phase 2
+			// may displace a CHASM sentinel left by a racing V1-path request.
+			v1KeyRequestID = chasmscheduler.SentinelRequestID(request.RequestId)
+		} else {
 			alreadyStarted, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err)
 			if !ok {
 				return nil, err
@@ -3710,6 +3715,7 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 	res, err := wh.schedulerClient.CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
 		NamespaceId:     namespaceID.String(),
 		FrontendRequest: request,
+		V1KeyRequestId:  v1KeyRequestID,
 	})
 	if err != nil {
 		// The CHASM handler returns NotFound when the key is occupied by a

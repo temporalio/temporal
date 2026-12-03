@@ -44,11 +44,10 @@ func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (b
 	)
 }
 
-// replaceOwnSentinel closes a sentinel that was written on behalf of the same
-// CreateSchedule request (by a V1-path frontend during a mixed-version window),
-// so the real scheduler can take the key. The CHASM path wins this tiebreak;
-// the V1 path defers (see the frontend's createScheduleWorkflow).
-func replaceOwnSentinel(ctx context.Context, namespaceID, scheduleID, runID string) error {
+// replaceSentinel closes a sentinel so the real scheduler can take the key.
+// Callers must hold the create: the sentinel is either this request's own, or
+// this request holds the V1 key, so the sentinel's V1-path writer cannot win.
+func replaceSentinel(ctx context.Context, namespaceID, scheduleID, runID, reason string) error {
 	_, _, err := chasm.UpdateComponent(
 		ctx,
 		chasm.NewComponentRef[*Scheduler](chasm.ExecutionKey{
@@ -61,7 +60,7 @@ func replaceOwnSentinel(ctx context.Context, namespaceID, scheduleID, runID stri
 				return struct{}{}, serviceerror.NewAlreadyExistsf("schedule %q is already registered", scheduleID)
 			}
 			if !s.Closed {
-				s.getOrCreateEventLog(ctx).LogEvent(ctx, "sentinel closed: replaced by CHASM create from the same request")
+				s.getOrCreateEventLog(ctx).LogEvent(ctx, "sentinel closed: "+reason)
 				s.Closed = true
 			}
 			return struct{}{}, nil
@@ -90,14 +89,24 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 	}
 
 	err = start()
-	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok &&
-		requestID != "" && alreadyStarted.CurrentRequestID == SentinelRequestID(requestID) {
-		h.logger.Info("CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
-			tag.ScheduleID(req.FrontendRequest.ScheduleId),
-			tag.WorkflowNamespaceID(req.NamespaceId),
-			tag.RequestID(requestID))
-		if err = replaceOwnSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID); err == nil {
-			err = start()
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok && requestID != "" {
+		ownSentinel := alreadyStarted.CurrentRequestID == SentinelRequestID(requestID)
+		holdsV1Key := req.GetV1KeyRequestId() == SentinelRequestID(requestID)
+		if ownSentinel || holdsV1Key {
+			msg, reason := "CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
+				"replaced by CHASM create from the same request"
+			if !ownSentinel {
+				msg, reason = "CreateSchedule cross-path race: this request holds the V1 key, replacing another request's CHASM sentinel",
+					"replaced by CHASM create holding the V1 key"
+			}
+			h.logger.Info(msg,
+				tag.ScheduleID(req.FrontendRequest.ScheduleId),
+				tag.WorkflowNamespaceID(req.NamespaceId),
+				tag.RequestID(requestID))
+			// Fails with AlreadyExists if the key holds a real scheduler.
+			if err = replaceSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID, reason); err == nil {
+				err = start()
+			}
 		}
 	}
 

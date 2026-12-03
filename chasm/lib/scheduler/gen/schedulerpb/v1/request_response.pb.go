@@ -28,8 +28,14 @@ type CreateScheduleRequest struct {
 	// Internal namespace ID (UUID).
 	NamespaceId     string                    `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	FrontendRequest *v1.CreateScheduleRequest `protobuf:"bytes,2,opt,name=frontend_request,json=frontendRequest,proto3" json:"frontend_request,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Request ID of this create's reservation at the V1 key (its dummy
+	// workflow), set by a V2-path frontend once that reservation is held. Only
+	// the V1-key holder can win a create, so when this equals the sentinel request
+	// ID derived from frontend_request.request_id, a CHASM sentinel left by any
+	// other request is replaced rather than treated as a conflict.
+	V1KeyRequestId string `protobuf:"bytes,3,opt,name=v1_key_request_id,json=v1KeyRequestId,proto3" json:"v1_key_request_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CreateScheduleRequest) Reset() {
@@ -74,6 +80,13 @@ func (x *CreateScheduleRequest) GetFrontendRequest() *v1.CreateScheduleRequest {
 		return x.FrontendRequest
 	}
 	return nil
+}
+
+func (x *CreateScheduleRequest) GetV1KeyRequestId() string {
+	if x != nil {
+		return x.V1KeyRequestId
+	}
+	return ""
 }
 
 type CreateScheduleResponse struct {
@@ -926,10 +939,11 @@ var File_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto pro
 
 const file_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto_rawDesc = "" +
 	"\n" +
-	"Ctemporal/server/chasm/lib/scheduler/proto/v1/request_response.proto\x12,temporal.server.chasm.lib.scheduler.proto.v1\x1a:temporal/server/chasm/lib/scheduler/proto/v1/message.proto\x1a6temporal/api/workflowservice/v1/request_response.proto\"\x9d\x01\n" +
+	"Ctemporal/server/chasm/lib/scheduler/proto/v1/request_response.proto\x12,temporal.server.chasm.lib.scheduler.proto.v1\x1a:temporal/server/chasm/lib/scheduler/proto/v1/message.proto\x1a6temporal/api/workflowservice/v1/request_response.proto\"\xc8\x01\n" +
 	"\x15CreateScheduleRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12a\n" +
-	"\x10frontend_request\x18\x02 \x01(\v26.temporal.api.workflowservice.v1.CreateScheduleRequestR\x0ffrontendRequest\"~\n" +
+	"\x10frontend_request\x18\x02 \x01(\v26.temporal.api.workflowservice.v1.CreateScheduleRequestR\x0ffrontendRequest\x12)\n" +
+	"\x11v1_key_request_id\x18\x03 \x01(\tR\x0ev1KeyRequestId\"~\n" +
 	"\x16CreateScheduleResponse\x12d\n" +
 	"\x11frontend_response\x18\x01 \x01(\v27.temporal.api.workflowservice.v1.CreateScheduleResponseR\x10frontendResponse\"\x9d\x01\n" +
 	"\x15UpdateScheduleRequest\x12!\n" +
