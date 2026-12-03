@@ -218,8 +218,10 @@ func (ti *TelemetryInterceptor) RecordLatencyMetrics(ctx context.Context, startT
 // noUserLatency subtracts workflow lock/cache acquisition time accumulated in ctx from latency.
 //
 // The "user" naming is confusing, think of it as "latency excluding workflow lock contention".
-// Lock waits are mostly driven by the user's workload (e.g. many concurrent requests on one hot
-// workflow), so removing them leaves a better signal of the server's own performance.
+// Lock waits are mostly driven by the user's workload, so removing them leaves a better signal of
+// the server's own performance. Contention is common for workflows that receive many concurrent
+// requests, such as signals (SignalWorkflowExecution, SignalWithStartWorkflowExecution), updates,
+// or starts and completions from many parallel activities.
 //
 // Returns:
 //   - noUser: latency minus time spent waiting on workflow locks (never below 0)
