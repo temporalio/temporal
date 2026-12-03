@@ -1358,8 +1358,8 @@ func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(
 		return err
 	}
 
-	// Commit changes only if we processed any timers.
-	if processedTimers == 0 {
+	// Closing also re-arms the next pure timer after a speculative task removal.
+	if processedTimers == 0 && !ms.ChasmTree().HasPendingPureTaskRemoval() {
 		return nil
 	}
 
