@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
-	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -190,8 +189,8 @@ func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, m
 //
 // Each method gets its own fresh suite instance initialized for the subtest's
 // *testing.T. Both the suite-level test and each method subtest are marked as
-// parallel, except in a suite with a [Sequential] method. Any sequential setup
-// must happen before calling Run.
+// parallel. The [Sequential] methods of a suite run first, before the suite-level test
+// becomes parallel. Any sequential setup must happen before calling Run.
 //
 // The suite must embed [Suite] and have no other fields.
 func Run[T TestingSuite](t *testing.T, s T, args ...any) {
@@ -214,10 +213,11 @@ func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 //		s.T().Setenv("NAME", "value")
 //	}
 //
-// Go also forbids those under a parallel ancestor, so a suite with a Sequential
-// method runs its own test sequentially too. The test passed to [Run] and its
-// ancestors must not be parallel either, or the method's t.Setenv still panics.
-// Sequential methods run in order, before the suite's parallel methods resume.
+// Go also forbids those under a parallel ancestor. So the suite-level test stays
+// non-parallel while the Sequential methods run, one after another, and only then
+// becomes parallel, so the suite's other methods run alongside other tests and the
+// suite does not hold them back. The test passed to [Run] and its ancestors must
+// not be parallel either, or the method's t.Setenv still panics.
 //
 // It must be the first parameter. A Sequential parameter anywhere else is rejected.
 type Sequential struct{}
@@ -225,12 +225,6 @@ type Sequential struct{}
 // sequentialMethod reports whether method declares the [Sequential] marker.
 func sequentialMethod(method reflect.Method) bool {
 	return method.Type.NumIn() > 1 && method.Type.In(1) == reflect.TypeFor[Sequential]()
-}
-
-// rootParallel reports whether the suite's own test may run in parallel. It may not
-// if a method is [Sequential], because Go forbids t.Setenv under a parallel ancestor.
-func rootParallel(methods []reflect.Method) bool {
-	return !slices.ContainsFunc(methods, sequentialMethod)
 }
 
 func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
@@ -261,22 +255,40 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 		argVals[i] = reflect.ValueOf(a)
 	}
 
-	s.initSuite(t, rootParallel(methods), nil, nil)
+	var sequential, rest []reflect.Method
+	for _, method := range methods {
+		if sequentialMethod(method) {
+			sequential = append(sequential, method)
+		} else {
+			rest = append(rest, method)
+		}
+	}
+
+	// A suite with Sequential methods starts non-parallel, because Go forbids t.Setenv
+	// under a parallel ancestor, and becomes parallel after they have run.
+	s.initSuite(t, len(sequential) == 0, nil, nil)
 	if initializer, ok := any(s).(AssertionsInitializer); ok {
 		initializer.InitAssertions()
 	}
 
-	for _, method := range methods {
-		t.Run(method.Name, func(t *testing.T) {
-			sequential := sequentialMethod(method)
-			cpS := s.copySuite(t, methodsParallel && !sequential, nil, nil)
-			callArgs := []reflect.Value{reflect.ValueOf(cpS)}
-			if sequential {
-				callArgs = append(callArgs, reflect.ValueOf(Sequential{}))
-			}
-			method.Func.Call(append(callArgs, argVals...))
-		})
+	runMethods := func(methods []reflect.Method, isParallel bool) {
+		for _, method := range methods {
+			t.Run(method.Name, func(t *testing.T) {
+				cpS := s.copySuite(t, isParallel, nil, nil)
+				callArgs := []reflect.Value{reflect.ValueOf(cpS)}
+				if sequentialMethod(method) {
+					callArgs = append(callArgs, reflect.ValueOf(Sequential{}))
+				}
+				method.Func.Call(append(callArgs, argVals...))
+			})
+		}
 	}
+
+	runMethods(sequential, false)
+	if len(sequential) > 0 && len(rest) > 0 {
+		t.Parallel() //nolint:testifylint // parallelsuite intentionally supports parallel tests
+	}
+	runMethods(rest, methodsParallel)
 }
 
 func validateSuiteStruct(structType reflect.Type) {
