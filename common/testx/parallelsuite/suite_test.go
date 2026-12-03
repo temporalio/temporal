@@ -323,8 +323,25 @@ func TestDiscoverSequentialMethods(t *testing.T) {
 		require.Panics(t, func() { discover(&markedSuite{}, Sequential{}, 1) })
 	})
 
-	t.Run("only a suite with a marked method runs its own test sequentially", func(t *testing.T) {
-		require.False(t, rootParallel(discover(&markedSuite{}, "name", 1)))
-		require.True(t, rootParallel(discover(&plainSuite{}, "name", 1)))
-	})
+}
+
+type overlapSuite struct{ Suite[*overlapSuite] }
+
+func (s *overlapSuite) TestSequential(_ Sequential, _, _ chan struct{}) {}
+
+// TestParallel waits for the other suite's parallel method, so it only passes if the two
+// suites run alongside each other.
+func (s *overlapSuite) TestParallel(mine, theirs chan struct{}) {
+	close(mine)
+	select {
+	case <-theirs:
+	case <-time.After(10 * time.Second):
+		s.Fail("the other suite's parallel method never ran alongside this one")
+	}
+}
+
+func TestSequentialMethodsDoNotHoldBackOtherSuites(t *testing.T) {
+	a, b := make(chan struct{}), make(chan struct{})
+	t.Run("A", func(t *testing.T) { Run(t, &overlapSuite{}, a, b) })
+	t.Run("B", func(t *testing.T) { Run(t, &overlapSuite{}, b, a) })
 }
