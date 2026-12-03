@@ -3625,7 +3625,8 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
 		sentinelResp, err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId)
-		if sentinelResp.GetCreatedByRequest() {
+		// RequestId must be non-empty: older history returns "" here.
+		if request.RequestId != "" && sentinelResp.GetCurrentRequestId() == request.RequestId {
 			// A retry of this request already created the real CHASM scheduler.
 			// Re-issue the CHASM create (it dedups on the request ID) for its
 			// canonical response.

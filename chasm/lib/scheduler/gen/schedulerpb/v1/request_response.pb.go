@@ -768,10 +768,11 @@ func (x *CreateSentinelRequest) GetRequestId() string {
 
 type CreateSentinelResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// True when the key already holds a real scheduler created by the same
-	// CreateSchedule request (request_id): a retry that already succeeded on the
-	// CHASM path.
-	CreatedByRequest bool `protobuf:"varint,1,opt,name=created_by_request,json=createdByRequest,proto3" json:"created_by_request,omitempty"`
+	// Request ID of the execution occupying the key: an existing sentinel, a real
+	// scheduler created by this same request (equal to request_id, i.e. a retry
+	// that already succeeded on the CHASM path), or the sentinel just written.
+	// Empty from servers that predate this field.
+	CurrentRequestId string `protobuf:"bytes,1,opt,name=current_request_id,json=currentRequestId,proto3" json:"current_request_id,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -806,11 +807,11 @@ func (*CreateSentinelResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto_rawDescGZIP(), []int{15}
 }
 
-func (x *CreateSentinelResponse) GetCreatedByRequest() bool {
+func (x *CreateSentinelResponse) GetCurrentRequestId() string {
 	if x != nil {
-		return x.CreatedByRequest
+		return x.CurrentRequestId
 	}
-	return false
+	return ""
 }
 
 type MigrateToWorkflowRequest struct {
@@ -968,7 +969,7 @@ const file_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto_r
 	"\n" +
 	"request_id\x18\x04 \x01(\tR\trequestId\"F\n" +
 	"\x16CreateSentinelResponse\x12,\n" +
-	"\x12created_by_request\x18\x01 \x01(\bR\x10createdByRequest\"\x99\x01\n" +
+	"\x12current_request_id\x18\x01 \x01(\tR\x10currentRequestId\"\x99\x01\n" +
 	"\x18MigrateToWorkflowRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vschedule_id\x18\x02 \x01(\tR\n" +

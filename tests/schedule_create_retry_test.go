@@ -305,4 +305,66 @@ func TestCreateSchedule_CrossPathRetry(t *testing.T) {
 				"expected exactly one real scheduler after a successful create; V1 real=%v, V2 real=%v", v1, v2)
 		})
 	}
+
+	// The frontend decides ownership from CreateSentinel's current_request_id.
+	createSentinel := func(ctx context.Context, sid, reqID string) (*schedulerpb.CreateSentinelResponse, error) {
+		return env.GetTestCluster().SchedulerClient().CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
+			NamespaceId: nsID,
+			Namespace:   nsName,
+			ScheduleId:  sid,
+			RequestId:   reqID,
+		})
+	}
+	sentinelTests := []struct {
+		name  string
+		prior []plantFn
+		// Maps the request's ID to the expected current_request_id.
+		want func(reqID string) string
+	}{
+		{name: "empty key", want: chasmscheduler.SentinelRequestID},
+		{name: "own sentinel", prior: []plantFn{plantCHASMSentinel}, want: chasmscheduler.SentinelRequestID},
+		{name: "own real scheduler", prior: []plantFn{plantV2Real}, want: func(r string) string { return r }},
+	}
+	for _, tt := range sentinelTests {
+		t.Run("CreateSentinel/"+tt.name, func(t *testing.T) {
+			ctx := testcore.NewContext()
+			sid := testcore.RandomizeStr("sched-sentinel-reqid")
+			reqID := uuid.NewString()
+			for _, plant := range tt.prior {
+				plant(ctx, t, sid, reqID)
+			}
+			resp, err := createSentinel(ctx, sid, reqID)
+			require.NoError(t, err)
+			require.Equal(t, tt.want(reqID), resp.GetCurrentRequestId())
+		})
+	}
+
+	t.Run("CreateSentinel/foreign sentinel", func(t *testing.T) {
+		ctx := testcore.NewContext()
+		sid := testcore.RandomizeStr("sched-sentinel-reqid")
+		otherReqID := uuid.NewString()
+		plantCHASMSentinel(ctx, t, sid, otherReqID)
+
+		resp, err := createSentinel(ctx, sid, uuid.NewString())
+		require.NoError(t, err)
+		require.Equal(t, chasmscheduler.SentinelRequestID(otherReqID), resp.GetCurrentRequestId())
+	})
+
+	t.Run("CreateSentinel/foreign real scheduler", func(t *testing.T) {
+		ctx := testcore.NewContext()
+		sid := testcore.RandomizeStr("sched-sentinel-reqid")
+		plantV2Real(ctx, t, sid, uuid.NewString())
+
+		_, err := createSentinel(ctx, sid, uuid.NewString())
+		var alreadyExists *serviceerror.AlreadyExists
+		require.ErrorAs(t, err, &alreadyExists)
+	})
+
+	t.Run("CreateSentinel/no request ID", func(t *testing.T) {
+		// The frontend must never read "" == "" as ownership.
+		ctx := testcore.NewContext()
+		resp, err := createSentinel(ctx, testcore.RandomizeStr("sched-sentinel-reqid"), "")
+		require.NoError(t, err)
+		require.Empty(t, resp.GetCurrentRequestId())
+	})
 }
