@@ -16,6 +16,7 @@ func New() *analysis.Analyzer {
 		Run: func(pass *analysis.Pass) (any, error) {
 			checkSuiteScope(pass)
 			checkSuiteConventions(pass)
+			checkSuiteSequential(pass)
 			checkRequiredSuites(pass, allowedPackages)
 			return nil, nil //nolint:nilnil // Analysis reports diagnostics and has no result value.
 		},

@@ -10,6 +10,9 @@ import (
 
 type Suite[T any] struct{ *require.Assertions }
 
+// Sequential marks a suite method that runs without t.Parallel().
+type Sequential struct{}
+
 func Run[T any](*testing.T, T, ...any)                 {}
 func RunLegacySequential[T any](*testing.T, T, ...any) {}
 
