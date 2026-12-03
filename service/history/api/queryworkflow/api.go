@@ -8,6 +8,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
+	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -20,10 +21,12 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/rpc"
 	"go.temporal.io/server/common/worker_versioning"
+	"go.temporal.io/server/common/workercommands"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/resetstickytaskqueue"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 )
 
@@ -221,7 +224,28 @@ func Invoke(
 		return nil, err
 	}
 
+	var notification *tasks.WorkerCommandsTask
+	if mutableState.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey() != "" &&
+		nsEntry.ActiveClusterName(namespace.RoutingKey{ID: workflowKey.WorkflowID}) == shardContext.GetClusterMetadata().GetCurrentClusterName() {
+		notification, err = workflow.NewWorkflowTaskLeaseNotification(mutableState, workerpb.WorkflowTaskNotification_REASON_EXTERNAL_WORK_PENDING)
+		if err != nil {
+			shardContext.GetLogger().Warn("Failed to build Workflow Task notification for buffered query",
+				tag.Error(err), tag.WorkflowID(workflowKey.WorkflowID), tag.WorkflowRunID(workflowKey.RunID))
+		}
+	}
 	workflowLease.GetReleaseFn()(nil) // release the lock - no access to mutable state beyond this point!
+	if notification != nil {
+		// Keep Queries read-only. Dispatch without holding the workflow lock or delaying a ready Query result.
+		notifyCtx, cancelNotify := context.WithCancel(ctx)
+		defer cancelNotify()
+		dispatcher := workercommands.NewDispatcher(matchingClient, shardContext.GetConfig(), shardContext.GetMetricsHandler(), shardContext.GetLogger())
+		go func() {
+			if err := dispatcher.Execute(notifyCtx, notification, nsEntry.Name().String()); err != nil && notifyCtx.Err() == nil {
+				shardContext.GetLogger().Debug("Failed to dispatch Workflow Task notification for buffered query",
+					tag.Error(err), tag.WorkflowID(workflowKey.WorkflowID), tag.WorkflowRunID(workflowKey.RunID))
+			}
+		}()
+	}
 	select {
 	case <-completionCh:
 		completionState, err := queryReg.GetCompletionState(queryID)

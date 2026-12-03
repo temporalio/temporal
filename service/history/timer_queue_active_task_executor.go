@@ -449,6 +449,7 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 		if task.LeaseWorkerInstanceKey != "" &&
 			task.LeaseWorkerInstanceKey == mutableState.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey() &&
 			!mutableState.HasBufferedEvents() &&
+			!mutableState.GetQueryRegistry().HasBufferedQuery() &&
 			!weContext.UpdateRegistry(ctx).HasOutgoingMessages(false) {
 			if leaseErr != nil {
 				return leaseErr

@@ -12,6 +12,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	querypb "go.temporal.io/api/query/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -1152,6 +1153,14 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Fire() {
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseExtendsUntilWorkerExpires() {
+	s.testWorkflowTaskLease(false)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseStopsExtendingForBufferedQuery() {
+	s.testWorkflowTaskLease(true)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bool) {
 	tv := testvars.New(s.T())
 	tv = tv.WithRunID(tv.Any().RunID())
 	execution := tv.WorkflowExecution()
@@ -1217,8 +1226,15 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseExtendsUntilWor
 	}
 
 	s.timeSource.Update(firstTimer.VisibilityTimestamp)
+	expiration := firstTimer.VisibilityTimestamp
+	if bufferQuery {
+		s.getMutableStateFromCache(ms.GetWorkflowKey()).GetQueryRegistry().BufferQuery(
+			&querypb.WorkflowQuery{QueryType: tv.QueryType()},
+		)
+		expiration = expiration.Add(time.Minute)
+	}
 	s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
-		WorkerLeaseExpiration: timestamppb.New(firstTimer.VisibilityTimestamp),
+		WorkerLeaseExpiration: timestamppb.New(expiration),
 	}, nil)
 	s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
