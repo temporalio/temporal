@@ -23,7 +23,7 @@ require.ProtoElementsMatch(wantList, gotList) // Same elements in any order.
 ## Ignore fields
 
 Pass `IgnoreFields` with the protobuf names of top-level fields to leave out, such as
-generated timestamps:
+generated timestamps. A name that the message does not have causes a panic:
 
 ```go
 protorequire.ProtoEqual(t, want, got, protorequire.IgnoreFields("create_time", "run_id"))
