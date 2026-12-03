@@ -328,7 +328,7 @@ func (s *readinessSuite) TestAsynchronousNotifications() {
 	s.NoError(s.Rcv(returned))
 	select {
 	case <-finished:
-		s.T().Fatal("update should return while the callback is still blocked")
+		s.Fail("update should return while the callback is still blocked")
 	default:
 	}
 	unblock()

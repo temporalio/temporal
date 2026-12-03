@@ -31,7 +31,6 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/searchattribute/sadefs"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -1434,14 +1433,14 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 
 	// Wait for visibility records to appear.
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d'", tests.ArchetypeID)
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		resp, err := cenv.FrontendClient().ListWorkflowExecutions(t.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+	s.Await(func(s *ChasmSuite) {
+		resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
 			Namespace: namespaceName,
 			PageSize:  10,
 			Query:     visQuery,
 		})
-		require.NoError(t, err)
-		require.Len(t, resp.Executions, numExecutions)
+		s.NoError(err)
+		s.Len(resp.Executions, numExecutions)
 	}, testcore.WaitForESToSettle, 100*time.Millisecond)
 
 	// Delete the namespace, which should trigger DeleteExecution for all CHASM executions.
@@ -1451,8 +1450,8 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 	s.NoError(err)
 
 	// Verify all CHASM executions are cleaned up from visibility.
-	await.Require(s.Context(), s.T(), func(t *await.T) {
-		resp, err := cenv.FrontendClient().ListWorkflowExecutions(t.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+	s.Await(func(s *ChasmSuite) {
+		resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
 			Namespace: namespaceName,
 			PageSize:  10,
 			Query:     visQuery,
@@ -1460,8 +1459,8 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 		if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
 			return // namespace fully deleted is also acceptable
 		}
-		require.NoError(t, err)
-		require.Empty(t, resp.Executions)
+		s.NoError(err)
+		s.Empty(resp.Executions)
 	}, 20*time.Second*debug.TimeoutMultiplier, time.Second)
 }
 
@@ -1538,7 +1537,7 @@ func (s *ChasmSuite) TestArchetypeRetention() {
 			afterClose := time.Now()
 
 			var deleteTask *historytasks.DeleteHistoryEventTask
-			await.Require(s.Context(), s.T(), func(t *await.T) {
+			s.Await(func(s *ChasmSuite) {
 				recorded := recorder.GetRecordedTasksByCategoryFiltered(historytasks.CategoryTimer, testcore.TaskFilter{
 					NamespaceID: env.NamespaceID().String(),
 					WorkflowID:  storeID,
@@ -1549,7 +1548,7 @@ func (s *ChasmSuite) TestArchetypeRetention() {
 						deleteTask = task
 					}
 				}
-				require.NotNil(t, deleteTask, "expected a DeleteHistoryEventTask for retention")
+				s.NotNil(deleteTask, "expected a DeleteHistoryEventTask for retention")
 			}, 5*time.Second, 50*time.Millisecond)
 
 			s.Equal(tests.ArchetypeID, deleteTask.ArchetypeID)

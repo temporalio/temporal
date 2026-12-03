@@ -7503,9 +7503,8 @@ func (s *ScheduleCHASMSuite) TestScheduleCountsVisibility() {
 // the same metric name with different label keys. A single-process server shares
 // one Prometheus registry across history (V2) and worker (V1), and Prometheus
 // drops a metric whose label set differs from the one first registered.
-func TestScheduleMetricLabelsMatchAcrossBackends(t *testing.T) {
-	t.Parallel()
-	env := newScheduleEnv(t, testcore.WithWorkerService("V1 scheduler"))
+func (s *ScheduleV1Suite) TestScheduleMetricLabelsMatchAcrossBackends() {
+	env := newScheduleEnv(s.T(), testcore.WithWorkerService("V1 scheduler"))
 	metricCapture := env.StartNamespaceMetricCapture()
 
 	wt := testcore.RandomizeStr("sched-labels-wt")
@@ -7523,17 +7522,17 @@ func TestScheduleMetricLabelsMatchAcrossBackends(t *testing.T) {
 		sids[backend] = sid
 		// The gated workflow never completes, so every tick after the first is
 		// skipped by the SKIP overlap policy.
-		createSchedule(ctx, t, env, sid, &schedulepb.Schedule{
+		createSchedule(ctx, s.T(), env, sid, &schedulepb.Schedule{
 			Spec:     intervalSpec(fastInterval),
 			Action:   startWorkflowAction(env, testcore.RandomizeStr("sched-labels-wf-"+backend), wt),
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP},
 		})
 		cancel()
 	}
-	t.Cleanup(func() {
+	s.T().Cleanup(func() {
 		for backend, sid := range sids {
 			ctx, cancel := context.WithTimeout(backends[backend](testcore.NewContext()), awaitTimeout)
-			completeRunningWorkflows(ctx, t, env, sid)
+			completeRunningWorkflows(ctx, s.T(), env, sid)
 			cancel()
 		}
 	})
@@ -7556,12 +7555,12 @@ func TestScheduleMetricLabelsMatchAcrossBackends(t *testing.T) {
 		metrics.ScheduleGenerateLatency.Name(),
 	}
 	for _, name := range shared {
-		await.RequireTruef(t, func() bool {
+		s.AwaitTruef(func() bool {
 			keys := labelKeysByBackend(name)
 			return len(keys[metrics.ScheduleBackendLegacy]) > 0 && len(keys[metrics.ScheduleBackendChasm]) > 0
 		}, awaitTimeout, pollInterval, "%s should be emitted by both backends", name)
 		keys := labelKeysByBackend(name)
-		require.Equal(t, keys[metrics.ScheduleBackendLegacy], keys[metrics.ScheduleBackendChasm],
+		s.Equal(keys[metrics.ScheduleBackendLegacy], keys[metrics.ScheduleBackendChasm],
 			"%s label keys differ between V1 and V2", name)
 	}
 }
