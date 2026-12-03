@@ -1136,8 +1136,8 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSideEffectTimerTask(
 	)
 }
 
-// executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. The queue never
-// retries it.
+// executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. Errors before the
+// execution lock are wrapped in [queues.ChasmMemoryTimerPreLockError].
 func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	ctx context.Context,
 	task *tasks.ChasmMemoryTimerTask,
@@ -1145,7 +1145,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	// The memory queue runs tasks for every namespace, so the timer checks that this cluster is active.
 	nsEntry, err := t.registry.GetNamespaceByID(namespace.ID(task.NamespaceID))
 	if err != nil {
-		return err
+		return queues.NewChasmMemoryTimerPreLockError(err)
 	}
 	if nsEntry.ActiveClusterName(namespace.RoutingKey{ID: task.WorkflowID}) != t.currentClusterName {
 		return nil
@@ -1154,7 +1154,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
-	_, ms, release, err := t.loadCachedChasmExecution(ctx, task)
+	wfCtx, ms, release, err := t.loadCachedChasmExecution(ctx, task)
 	if err != nil || ms == nil {
 		return err
 	}
@@ -1162,8 +1162,12 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 
 	ms.RemoveDueChasmMemoryTimers(task)
 	tree := ms.ChasmTree()
-	if _, err := tree.RunMemoryWakeup(ctx, ms.Now()); err != nil {
+	result, err := tree.RunMemoryWakeup(ctx, ms.Now())
+	if err != nil {
 		return err
+	}
+	if result.PersistNow {
+		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
 	}
 	return tree.ScheduleMemoryWakeup()
 }
@@ -1177,7 +1181,7 @@ func (t *timerQueueActiveTaskExecutor) loadCachedChasmExecution(
 ) (historyi.WorkflowContext, historyi.MutableState, historyi.ReleaseWorkflowContextFunc, error) {
 	wfCtx, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, queues.NewChasmMemoryTimerPreLockError(err)
 	}
 	if wfCtxImpl, ok := wfCtx.(*workflow.ContextImpl); ok && wfCtxImpl.MutableState == nil {
 		release(nil)

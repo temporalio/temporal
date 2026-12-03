@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -3036,6 +3037,29 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NamespaceNo
 	s.NoError(resp.ExecutionErr)
 }
 
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_LockErrorIsPreLock() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	mockCache.EXPECT().GetOrCreateChasmExecution(
+		gomock.Any(), s.mockShard, gomock.Any(), gomock.Any(), tests.ArchetypeID, locks.PriorityLow,
+	).Return(nil, nil, consts.ErrResourceExhaustedBusyWorkflow).Times(1)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.ErrorAs(resp.ExecutionErr, new(*queues.ChasmMemoryTimerPreLockError))
+	s.ErrorIs(resp.ExecutionErr, consts.ErrResourceExhaustedBusyWorkflow)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_LoadErrorIsNotPreLock() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	loadErr := errors.New("load failed")
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(nil, loadErr).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.ErrorIs(resp.ExecutionErr, loadErr)
+	s.NotErrorAs(resp.ExecutionErr, new(*queues.ChasmMemoryTimerPreLockError))
+}
+
 func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndReschedules() {
 	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
 	chasmTree := historyi.NewMockChasmTree(s.controller)
@@ -3052,6 +3076,28 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndResc
 		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
 	)
 	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PersistNow() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	gomock.InOrder(
+		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now).Return(chasm.MemoryWakeupResult{PersistNow: true}, nil),
+		wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil),
+	)
+	// The write leaves nothing pending, so nothing is scheduled.
+	chasmTree.EXPECT().ScheduleMemoryWakeup().Times(0)
 
 	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
 	s.NoError(resp.ExecutionErr)

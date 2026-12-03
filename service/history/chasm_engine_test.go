@@ -19,6 +19,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/convert"
@@ -30,6 +31,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -68,6 +70,10 @@ type chasmEngineSuite struct {
 	archetypeID    chasm.ArchetypeID
 
 	engine *ChasmEngine
+
+	timeSource *clock.EventTimeSource
+	// sentMemoryTimers records every CHASM memory timer sent to the shard.
+	sentMemoryTimers []*tasks.ChasmMemoryTimerTask
 }
 
 func TestChasmEngineSuite(t *testing.T) {
@@ -85,13 +91,15 @@ func (s *chasmEngineSuite) SetupTest() {
 	s.config.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.EnableChasmRequestIDDataNode = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 
-	s.mockShard = shard.NewTestContext(
+	s.timeSource = clock.NewEventTimeSource().Update(time.Now())
+	s.mockShard = shard.NewTestContextWithTimeSource(
 		s.controller,
 		&persistencespb.ShardInfo{
 			ShardId: 1,
 			RangeId: 1,
 		},
 		s.config,
+		s.timeSource,
 	)
 	s.executionCache = wcache.NewHostLevelCache(
 		s.mockShard.GetConfig(),
@@ -119,18 +127,29 @@ func (s *chasmEngineSuite) SetupTest() {
 	s.NoError(err)
 	s.mockShard.SetStateMachineRegistry(reg)
 
+	s.mockShard.SetEngineForTesting(s.mockEngine)
+	s.sentMemoryTimers = nil
+	s.mockEngine.EXPECT().NotifyNewTasks(gomock.Any()).Do(func(byCategory map[tasks.Category][]tasks.Task) {
+		for _, task := range byCategory[tasks.CategoryMemoryTimer] {
+			if wakeup, ok := task.(*tasks.ChasmMemoryTimerTask); ok {
+				s.sentMemoryTimers = append(s.sentMemoryTimers, wakeup)
+			}
+		}
+	}).AnyTimes()
+	s.mockEngine.EXPECT().NotifyNewHistoryEvent(gomock.Any()).AnyTimes()
+
+	s.registerLibrary(&testChasmLibrary{})
+}
+
+// registerLibrary replaces the registry with one holding lib and creates a new engine on it.
+func (s *chasmEngineSuite) registerLibrary(lib *testChasmLibrary) {
 	s.registry = chasm.NewRegistry(s.mockShard.GetLogger())
-	err = s.registry.Register(&testChasmLibrary{})
-	s.NoError(err)
+	s.NoError(s.registry.Register(lib))
 	s.mockShard.SetChasmRegistry(s.registry)
 
 	var ok bool
 	s.archetypeID, ok = s.registry.ComponentIDFor(&testComponent{})
 	s.True(ok)
-
-	s.mockShard.SetEngineForTesting(s.mockEngine)
-	s.mockEngine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
-	s.mockEngine.EXPECT().NotifyNewHistoryEvent(gomock.Any()).AnyTimes()
 
 	s.engine = newChasmEngine(
 		s.executionCache,
@@ -1930,6 +1949,71 @@ func (s *chasmEngineSuite) readActivityInfo(ref chasm.ComponentRef) *persistence
 		return nil
 	}))
 	return info
+}
+
+const testMaxUnpersistedDuration = 5 * time.Second
+
+func testAutoPersist(*namespace.Namespace) chasm.SpeculativeOptions {
+	return chasm.SpeculativeOptions{
+		AutoPersist: chasm.AutoPersistOptions{MaxUnpersistedDuration: testMaxUnpersistedDuration},
+	}
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistOnTransition() {
+	s.registerLibrary(&testChasmLibrary{speculativeOptions: testAutoPersist})
+	ref := s.loadRunningTestExecution(1)
+
+	start := s.timeSource.Now()
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "a" }), chasm.WithSpeculative())
+	s.NoError(err)
+	s.Require().Len(s.sentMemoryTimers, 1)
+	s.Equal(start.Add(testMaxUnpersistedDuration+200*time.Millisecond), s.sentMemoryTimers[0].VisibilityTimestamp)
+
+	// The first speculative transition after the deadline persists everything pending.
+	s.timeSource.Update(start.Add(testMaxUnpersistedDuration))
+	persisted := &persistencespb.ActivityInfo{}
+	s.expectPersistedActivityInfo(ref, persisted)
+	_, err = s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.TaskQueue = "b" }), chasm.WithSpeculative())
+	s.NoError(err)
+
+	s.Equal("a", persisted.ActivityId)
+	s.Equal("b", persisted.TaskQueue)
+	s.Equal(ctasks.TaskStateCancelled, s.sentMemoryTimers[0].State())
+	s.Len(s.sentMemoryTimers, 1)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistByWakeup() {
+	s.registerLibrary(&testChasmLibrary{speculativeOptions: testAutoPersist})
+	//nolint:revive // unchecked-type-assertion
+	executor := newTimerQueueActiveTaskExecutor(
+		s.mockShard, s.executionCache, nil, s.mockShard.GetLogger(), metrics.NoopMetricsHandler, s.config, nil, nil,
+	).(*timerQueueActiveTaskExecutor)
+	ref := s.loadRunningTestExecution(1)
+
+	for _, id := range []string{"a", "b"} {
+		_, err := s.engine.UpdateComponent(context.Background(), ref,
+			s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = id }), chasm.WithSpeculative())
+		s.NoError(err)
+	}
+	// The first speculative transition sets the deadline; the second joins it.
+	s.Require().Len(s.sentMemoryTimers, 1)
+
+	// Fired early: nothing is persisted and the timer is scheduled again for the same time.
+	s.NoError(executor.executeChasmMemoryTimerTask(context.Background(), s.sentMemoryTimers[0]))
+	s.Require().Len(s.sentMemoryTimers, 2)
+	s.Equal(s.sentMemoryTimers[0].VisibilityTimestamp, s.sentMemoryTimers[1].VisibilityTimestamp)
+
+	s.timeSource.Update(s.sentMemoryTimers[1].VisibilityTimestamp)
+	persisted := &persistencespb.ActivityInfo{}
+	s.expectPersistedActivityInfo(ref, persisted)
+	s.NoError(executor.executeChasmMemoryTimerTask(context.Background(), s.sentMemoryTimers[1]))
+	s.Equal("b", persisted.ActivityId)
+
+	// A stale timer after the write finds nothing pending and arms no new timer.
+	s.NoError(executor.executeChasmMemoryTimerTask(context.Background(), s.sentMemoryTimers[0]))
+	s.Len(s.sentMemoryTimers, 2)
 }
 
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_NoPersistence() {
@@ -4181,6 +4265,8 @@ func newTestComponentStateBlob(info *persistencespb.ActivityInfo) *commonpb.Data
 
 type testChasmLibrary struct {
 	chasm.UnimplementedLibrary
+
+	speculativeOptions func(*namespace.Namespace) chasm.SpeculativeOptions
 }
 
 func (l *testChasmLibrary) Name() string {
@@ -4191,7 +4277,8 @@ func (l *testChasmLibrary) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*testComponent]("test_component",
 			chasm.WithSearchAttributes(testComponentPausedSearchAttribute),
-			chasm.WithRecordPrincipals()),
+			chasm.WithRecordPrincipals(),
+			chasm.WithSpeculativeOptions(l.speculativeOptions)),
 		chasm.NewRegistrableComponent[*testComponentNoMetadata]("test_component_no_metadata"),
 	}
 }
