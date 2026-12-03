@@ -478,7 +478,7 @@ func (s *Versioning3Suite) TestUnpinnedWorkflow_SuccessfulUpdate_TransitionsToNe
 			}, nil
 		})
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("success-result-of-"+tv2.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 
 	// Verify that events from the speculative task are written to the history since the update was accepted
@@ -571,7 +571,7 @@ func (s *Versioning3Suite) TestUnpinnedWorkflow_FailedUpdate_DoesNotTransitionTo
 			}, nil
 		})
 
-	updateResult := <-updateResultCh
+	updateResult := s.Rcv(updateResultCh)
 	s.Equal("rejection-of-"+tv2.UpdateID(), updateResult.GetOutcome().GetFailure().GetMessage())
 
 	// Verify events from the speculative task are *not* written to the workflow history since the update was rejected
@@ -2503,7 +2503,7 @@ func (s *Versioning3Suite) testPinnedCaNUpgradeOnCaN(normalTask, speculativeTask
 
 		// For speculative mode, wait for and verify the update result
 		if speculativeTask {
-			updateResult := <-updateResultCh
+			updateResult := s.Rcv(updateResultCh)
 			s.Equal("success-result-of-"+tv1.UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 		}
 
@@ -6215,7 +6215,7 @@ func (s *Versioning3Suite) TestVersioning3_NoWorkerVersionOnStartedEvents() {
 				},
 			}, nil
 		})
-	<-updateResultCh
+	s.Rcv(updateResultCh)
 
 	// Send second update.
 	updateResultCh2 := sendUpdate(s.Context(), env, tvUpd2)
