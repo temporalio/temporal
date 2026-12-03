@@ -3561,7 +3561,7 @@ func (l *testChasmLibrary) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*testComponent]("test_component",
 			chasm.WithSearchAttributes(testComponentPausedSearchAttribute),
-			chasm.WithRecordPrincipals()),
+			chasm.WithRecordPrincipals(func(*namespace.Namespace) bool { return true })),
 		chasm.NewRegistrableComponent[*testComponentNoMetadata]("test_component_no_metadata"),
 	}
 }
