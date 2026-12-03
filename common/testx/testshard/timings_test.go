@@ -108,12 +108,7 @@ func (s *timingsSuite) TestFromEnvForPackageUsesTheLaneTimings(parallelsuite.Seq
 }
 
 func contains(names []string, name string) bool {
-	for _, n := range names {
-		if n == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(names, name)
 }
 
 // randomTimings returns a table of up to 60 units over a few packages, with weights in [1, 1e6].

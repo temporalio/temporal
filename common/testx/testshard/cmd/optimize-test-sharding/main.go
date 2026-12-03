@@ -89,9 +89,7 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	updated := make(map[string]testshard.Timings, len(current))
-	for name, timings := range current {
-		updated[name] = timings
-	}
+	maps.Copy(updated, current)
 	changed := false
 	for _, name := range lanes {
 		timings, laneChanged, err := optimizeLane(ctx, repo, sampled, name, config.Lanes[name], current[name], laneOptions{
