@@ -185,6 +185,10 @@ jobs:
               # If sharded, emit one entry per shard of the lane; otherwise emit one entry
               if $job.value.shard_lane then
                 $lanes[$job.value.shard_lane].shards as $shard_count |
+                (if ($shard_count | type) == "number" and $shard_count >= 1 and $shard_count == ($shard_count | floor)
+                  then $shard_count
+                  else error("lane \($job.value.shard_lane) needs a positive integer shard count in .github/test-shard.yml, got \($shard_count)")
+                end) as $shard_count |
                 range($shard_count) as $i |
                 $base + {
                   display_name: "shard\($i)",

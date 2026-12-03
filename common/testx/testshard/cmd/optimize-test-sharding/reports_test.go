@@ -1,8 +1,11 @@
 package main
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.temporal.io/testx/github"
@@ -61,6 +64,125 @@ func (s *reportsSuite) TestReportDurationsAreTheTestsThatShardsSkip() {
 		{"example.com/two", "TestSuite/TestMethod"}: 7,
 		// TestEverywhere runs on every shard, and the unconfigured package is not in the lane.
 	}, durations)
+}
+
+func (s *reportsSuite) TestReportDurationsSumTheLeavesOfAParentWithoutACase() {
+	skipping := `<skipped message="Skipping %s in test shard 1/2 (it runs in 2)"/>`
+	shardOne := s.writeReport(`<testsuite name="example.com/one">
+	  <testcase name="TestSuite/TestMethod" time="0">` + fmt.Sprintf(skipping, "TestSuite/TestMethod") + `</testcase>
+	  <testcase name="TestSuite/TestMethod/inner" time="0">` + fmt.Sprintf(skipping, "TestSuite/TestMethod/inner") + `</testcase>
+	</testsuite>`)
+	// The passing parent has no case of its own, only its leaves do.
+	shardTwo := s.writeReport(`<testsuite name="example.com/one">
+	  <testcase name="TestSuite/TestMethod/a" time="3" />
+	  <testcase name="TestSuite/TestMethod/b" time="4" />
+	  <testcase name="TestSuite/TestMethod/inner/c" time="2" />
+	</testsuite>`)
+
+	durations, err := reportDurations([]string{shardOne, shardTwo}, []string{"example.com/one"})
+	s.NoError(err)
+	// TestMethod/inner is a unit too, but its time is inside TestMethod.
+	s.Equal(map[testUnit]float64{{"example.com/one", "TestSuite/TestMethod"}: 9}, durations)
+}
+
+func (s *reportsSuite) TestReportDurationsOfARetriedTestAreThoseOfItsLongestAttempt() {
+	skipping := `<skipped message="Skipping TestFlaky in test shard 1/2 (it runs in 2)"/>`
+	owner := s.writeReport(`<testsuite name="example.com/one">
+	  <testcase name="TestFlaky" time="3" />
+	  <testcase name="TestFlaky (retry 1) (final)" time="7" />
+	</testsuite>`)
+	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestFlaky" time="0">` + skipping + `</testcase></testsuite>`)
+
+	durations, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
+	s.NoError(err)
+	s.Equal(map[testUnit]float64{{"example.com/one", "TestFlaky"}: 7}, durations)
+}
+
+func (s *reportsSuite) TestReportDurationsSumLeavesWithinOneAttempt() {
+	// The first attempt fails after a second without any subtests, so its parent keeps a case. The
+	// retry passes, so only its leaves have cases. The unit weighs what the retry took.
+	owner := s.writeReport(`<testsuite name="example.com/one">
+	  <testcase name="TestSuite/TestMethod" time="1"><failure message="boom"/></testcase>
+	  <testcase name="TestSuite/TestMethod/a (retry 1) (final)" time="30" />
+	  <testcase name="TestSuite/TestMethod/b (retry 1) (final)" time="30" />
+	</testsuite>`)
+	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestSuite/TestMethod" time="0">` +
+		`<skipped message="Skipping TestSuite/TestMethod in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
+
+	durations, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
+	s.NoError(err)
+	s.Equal(map[testUnit]float64{{"example.com/one", "TestSuite/TestMethod"}: 60}, durations)
+}
+
+func (s *reportsSuite) TestReportDurationsFindThePackageOfARetriedSuite() {
+	// Without a classname, the package comes from the suite, which carries the attempt too.
+	owner := s.writeReport(`<testsuite name="example.com/one (retry 1) (final)">
+	  <testcase name="TestOne (retry 1) (final)" time="4" />
+	</testsuite>`)
+	other := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
+		`<skipped message="Skipping TestOne in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
+
+	durations, err := reportDurations([]string{owner, other}, []string{"example.com/one"})
+	s.NoError(err)
+	s.Equal(map[testUnit]float64{{"example.com/one", "TestOne"}: 4}, durations)
+}
+
+func (s *reportsSuite) TestReportDurationsIgnoreSkipsThatAreNotSharding() {
+	path := s.writeReport(`<testsuite name="example.com/one">
+	  <testcase name="TestPlain" time="0"><skipped message="requires a database"/></testcase>
+	  <testcase name="TestOther" time="5" />
+	</testsuite>`)
+
+	durations, err := reportDurations([]string{path}, []string{"example.com/one"})
+	s.NoError(err)
+	s.Empty(durations)
+}
+
+func (s *reportsSuite) TestLeafSecondsMatchesBruteForce() {
+	r := rand.New(rand.NewPCG(7, 8))
+	for range 100 {
+		ran := make(map[string]float64)
+		for range r.IntN(30) {
+			name := fmt.Sprintf("T%d", r.IntN(4))
+			for range r.IntN(3) {
+				name += fmt.Sprintf("/s%d", r.IntN(3))
+			}
+			ran[name] = float64(r.IntN(100))
+		}
+		want := make(map[string]float64)
+		for name, seconds := range ran {
+			leaf := true
+			for other := range ran {
+				if strings.HasPrefix(other, name+"/") {
+					leaf = false
+				}
+			}
+			if !leaf {
+				continue
+			}
+			for i := range len(name) {
+				if name[i] == '/' {
+					want[name[:i]] += seconds
+				}
+			}
+		}
+		s.Equal(want, leafSeconds(ran), "durations %v", ran)
+	}
+}
+
+func (s *reportsSuite) TestGroupByVariantSeparatesDatabasesButNotShardsOrJobs() {
+	artifacts := []github.Artifact{
+		{Name: "junit-xml--10--11--1--cass_es--shard0--functional-test"},
+		{Name: "junit-xml--10--12--1--cass_es--shard1--functional-test"},
+		{Name: "junit-xml--10--13--1--sqlite--shard0--functional-test"},
+		{Name: "junit-xml--10--14--1--sqlite--shard1--functional-test"},
+	}
+	groups := groupByVariant(artifacts)
+	s.Len(groups, 2)
+	for _, group := range groups {
+		s.Len(group, 2)
+		s.NoError(validateShardArtifacts(group, 2))
+	}
 }
 
 func (s *reportsSuite) TestReportDurationsDropUnitsThatNoShardRan() {

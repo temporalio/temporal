@@ -1,6 +1,5 @@
 lanes:
   functional:
     shards: 5 # run-tests.yml creates this many shard jobs.
-    salt: -salt-6191
     packages:
       - go.temporal.io/server/tests

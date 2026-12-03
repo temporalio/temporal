@@ -23,10 +23,9 @@ type Config struct {
 }
 
 // Lane is a set of Go packages that run in the same shard jobs. The packages
-// share the shard count and salt.
+// share the shard count.
 type Lane struct {
 	Shards   int      `yaml:"shards"`
-	Salt     string   `yaml:"salt"`
 	Packages []string `yaml:"packages"`
 }
 
@@ -50,9 +49,6 @@ func ReadConfig(path string) (Config, error) {
 		}
 		if lane.Shards < 1 {
 			return Config{}, fmt.Errorf("%s: lane %q requires a positive shard count", path, name)
-		}
-		if strings.TrimSpace(lane.Salt) == "" {
-			return Config{}, fmt.Errorf("%s: lane %q requires a salt", path, name)
 		}
 		if len(lane.Packages) == 0 {
 			return Config{}, fmt.Errorf("%s: lane %q requires at least one package", path, name)
@@ -108,7 +104,10 @@ func readPackageAssigner(path, pkg string, total int) (*Assigner, error) {
 		if err != nil {
 			return nil, err
 		}
-		return NewAssigner(lane.Salt, total, lanes[name]), nil
+		if total > 1 && len(lanes[name]) == 0 {
+			return nil, fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, TimingsPath(path))
+		}
+		return NewAssigner(total, lanes[name]), nil
 	}
 	return nil, fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
 }

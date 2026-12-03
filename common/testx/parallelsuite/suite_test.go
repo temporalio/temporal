@@ -310,12 +310,12 @@ func TestRunSharding(t *testing.T) {
 		{name: "unlisted package ignores environment", total: "4", index: "invalid", manifestPackage: "example.com/other", want: "TestA TestB TestC nested"},
 		{name: "disabled", want: "TestA TestB TestC nested"},
 		{name: "one shard", total: "1", index: "0", want: "TestA TestB TestC nested"},
-		{name: "owns nested test", total: "4", index: "3", want: "TestA nested"},
-		{name: "shard with two tests", total: "4", index: "0", want: "TestB TestC"},
-		{name: "empty shard", total: "4", index: "1"},
-		{name: "legacy", total: "4", index: "3", legacy: true, want: "TestA nested"},
-		{name: "duplicate subtest name", total: "4", index: "0", duplicateName: true, filter: "^TestB$", want: "TestB"},
-		{name: "method filter", total: "4", index: "0", filter: "^TestB$", want: "TestB"},
+		{name: "owns nested test", total: "4", index: "0", want: "TestA nested"},
+		{name: "shard with two tests", total: "2", index: "1", want: "TestB TestC"},
+		{name: "empty shard", total: "4", index: "3"},
+		{name: "legacy", total: "4", index: "0", legacy: true, want: "TestA nested"},
+		{name: "duplicate subtest name", total: "4", index: "2", duplicateName: true, filter: "^TestB$", want: "TestB"},
+		{name: "method filter", total: "4", index: "1", filter: "^TestB$", want: "TestB"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -323,8 +323,16 @@ func TestRunSharding(t *testing.T) {
 			// The shard configuration comes from a manifest, as it does in CI.
 			manifestPackage := cmp.Or(tc.manifestPackage, "go.temporal.io/testx/parallelsuite")
 			configFile := filepath.Join(t.TempDir(), "test-shard.yml")
-			config := fmt.Sprintf("lanes: {a: {shards: 4, salt: -test-salt, packages: [%s]}}", manifestPackage)
+			config := fmt.Sprintf("lanes: {a: {shards: 4, packages: [%s]}}", manifestPackage)
 			require.NoError(t, os.WriteFile(configFile, []byte(config), 0600))
+			units := "TestRunShardingProcess/suite/TestA: 30, TestRunShardingProcess/suite/TestB: 20, TestRunShardingProcess/suite/TestC: 10"
+			if tc.duplicateName {
+				// The second sibling named TestB is TestB#01. Timing it apart from TestB means that
+				// the suite has to look it up by that name.
+				units += ", TestRunShardingProcess/suite/TestB#01: 15"
+			}
+			timings := fmt.Sprintf("lanes: {a: {%s: {%s}}}", manifestPackage, units)
+			require.NoError(t, os.WriteFile(testshard.TimingsPath(configFile), []byte(timings), 0600))
 
 			// Run the suite in a child process so each case sees its own environment.
 			executable, err := os.Executable()

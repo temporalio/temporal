@@ -1,4 +1,4 @@
-// Package testshard distributes tests across CI shards using full test names, a timing table and a salt.
+// Package testshard distributes tests across CI shards using full test names and a timing table.
 package testshard
 
 import (
@@ -26,31 +26,24 @@ type Shard struct {
 
 // FromEnv reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
 // Sharding is disabled when either variable is empty.
-// A non-empty salt is required when sharding is enabled.
-// The salt is appended to the full test name before hashing with 32-bit FNV-1a.
+// The full test name is hashed with 32-bit FNV-1a.
 // FromEnv has no timings, so every test is placed by that hash.
-func FromEnv(salt string) (Shard, error) {
-	return fromEnv(func(total int) (string, *Assigner, error) { return salt, NewAssigner(salt, total, nil), nil }, "")
+func FromEnv() (Shard, error) {
+	return fromEnv(func(total int) (*Assigner, error) { return NewAssigner(total, nil), nil }, "")
 }
 
 // FromEnvForPackage uses the settings configured for pkg, its exact Go import path.
 // Tests with a timing in the lane's [TimingsFile] get the shard that [Assigner] gives them,
-// and the others are placed by a hash of their name and the lane's salt.
+// and the others are placed by a hash of their name.
 // It searches parent directories for [DefaultConfigFile] unless [ConfigFileEnv] is set.
 // When sharding is disabled, it does not read a manifest.
 func FromEnvForPackage(pkg string) (Shard, error) {
-	return fromEnv(func(total int) (string, *Assigner, error) {
-		assigner, err := packageAssigner(pkg, total)
-		if err != nil {
-			return "", nil, err
-		}
-		return assigner.salt, assigner, nil
-	}, pkg)
+	return fromEnv(func(total int) (*Assigner, error) { return packageAssigner(pkg, total) }, pkg)
 }
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
 
-// FromTestEnv uses the current Go test binary's import path to select its salt.
+// FromTestEnv uses the current Go test binary's import path to select its lane.
 // Test binaries outside the configuration run unsharded. It caches the result
 // for the lifetime of the test binary.
 func FromTestEnv() (Shard, error) {
@@ -79,7 +72,7 @@ func fromTestEnv() (Shard, error) {
 	return shard, err
 }
 
-func fromEnv(resolve func(total int) (string, *Assigner, error), pkg string) (Shard, error) {
+func fromEnv(resolve func(total int) (*Assigner, error), pkg string) (Shard, error) {
 	totalStr := os.Getenv(shardCountEnv)
 	indexStr := os.Getenv(shardIndexEnv)
 	if totalStr == "" || indexStr == "" {
@@ -92,7 +85,7 @@ func fromEnv(resolve func(total int) (string, *Assigner, error), pkg string) (Sh
 	if total < 1 {
 		return Shard{}, fmt.Errorf("%s must be positive: %d", shardCountEnv, total)
 	}
-	salt, assigner, err := resolve(total)
+	assigner, err := resolve(total)
 	if err != nil {
 		return Shard{}, err
 	}
@@ -103,17 +96,14 @@ func fromEnv(resolve func(total int) (string, *Assigner, error), pkg string) (Sh
 	if index < 0 || index >= total {
 		return Shard{}, fmt.Errorf("%s out of bounds: %d must be in [0, %d)", shardIndexEnv, index, total)
 	}
-	if salt == "" {
-		return Shard{}, errors.New("sharding salt is required")
-	}
 	return Shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
 }
 
 // SkipUnlessInShard reads shard configuration and skips t if it belongs to another shard.
 // Invalid configuration fails the test.
-func SkipUnlessInShard(t *testing.T, salt string) {
+func SkipUnlessInShard(t *testing.T) {
 	t.Helper()
-	shard, err := FromEnv(salt)
+	shard, err := FromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,14 +146,14 @@ func (s Shard) testIndex(name string) int {
 	return s.assigner.Shard(s.pkg, name)
 }
 
-// Index returns the zero-based shard that a hash of the test name and the salt assigns. Count must be positive.
+// Index returns the zero-based shard that a hash of the test name assigns. Count must be positive.
 //
-// It maps the hash to a shard with its high bits. The low bits of FNV-1a only
-// depend on the low bits of the input, so a plain modulo would assign tests to
-// shards the same way for every salt when the count is a power of two.
-func Index(name, salt string, count int) int {
+// It maps the hash to a shard with its high bits, because the low bits of FNV-1a only
+// depend on the low bits of the input and a plain modulo would spread similar names poorly
+// when the count is a power of two.
+func Index(name string, count int) int {
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(name + salt))
+	_, _ = h.Write([]byte(name))
 	return int(uint64(h.Sum32()) * uint64(count) >> 32)
 }
 

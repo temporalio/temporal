@@ -141,6 +141,7 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 	}()
 
 	var extractedFiles []string
+	extracted := make(map[string]string)
 
 	for _, f := range r.File {
 		// Skip directories
@@ -154,6 +155,10 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 
 		// Create extraction path
 		extractPath := filepath.Join(outputDir, filepath.Base(f.Name))
+		if other, ok := extracted[extractPath]; ok {
+			return nil, fmt.Errorf("files %s and %s in %s have the same base name", other, f.Name, zipPath)
+		}
+		extracted[extractPath] = f.Name
 
 		// Open file from zip
 		rc, err := f.Open()

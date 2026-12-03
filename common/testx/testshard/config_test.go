@@ -14,9 +14,10 @@ func TestPackageSettings(t *testing.T) {
 	path := filepath.Join(root, ".github", "test-shard.yml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0755))
 	require.NoError(t, os.WriteFile(path, []byte(`lanes:
-  first: {shards: 5, salt: first, packages: [example.com/project/one]}
-  second: {shards: 5, salt: second, packages: [example.com/project/two]}
+  first: {shards: 5, packages: [example.com/project/one]}
+  second: {shards: 5, packages: [example.com/project/two]}
 `), 0600))
+	require.NoError(t, WriteTimings(TimingsPath(path), map[string]Timings{"first": {one: {"TestOne": 1}}, "second": {two: {"TestTwo": 1}}}))
 	work := filepath.Join(root, "one")
 	require.NoError(t, os.Mkdir(work, 0755))
 	t.Chdir(work)
@@ -26,14 +27,20 @@ func TestPackageSettings(t *testing.T) {
 
 	shard, err := FromEnvForPackage(one)
 	require.NoError(t, err)
-	require.Equal(t, shardOf(1, 5, one, "first"), shard)
+	require.Equal(t, shardWith(1, 5, one, Timings{one: {"TestOne": 1}}), shard)
 
 	override := filepath.Join(root, "override.yml")
-	require.NoError(t, os.WriteFile(override, []byte("lanes:\n  other: {shards: 5, salt: override, packages: [example.com/project/two]}\n"), 0600))
+	require.NoError(t, os.WriteFile(override, []byte("lanes:\n  other: {shards: 5, packages: [example.com/project/two]}\n"), 0600))
+	overrideTimings := filepath.Join(root, TimingsFile)
+	require.NoError(t, WriteTimings(overrideTimings, map[string]Timings{"other": {two: {"TestOverride": 1}}}))
 	t.Setenv("TESTSHARD_CONFIG_FILE", override)
 	shard, err = FromEnvForPackage(two)
 	require.NoError(t, err)
-	require.Equal(t, shardOf(1, 5, two, "override"), shard)
+	require.Equal(t, shardWith(1, 5, two, Timings{two: {"TestOverride": 1}}), shard)
+
+	require.NoError(t, os.Remove(overrideTimings))
+	_, err = FromEnvForPackage(two)
+	require.ErrorContains(t, err, "no timings for lane")
 	_, err = FromEnvForPackage(one)
 	require.ErrorContains(t, err, "no sharding settings for package")
 
@@ -44,14 +51,15 @@ func TestPackageSettings(t *testing.T) {
 	require.Equal(t, Shard{}, shard)
 }
 
-func TestLanePackagesShareSalt(t *testing.T) {
+func TestLanePackagesShareShards(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test-shard.yml")
 	require.NoError(t, os.WriteFile(path, []byte(`lanes:
   integration:
     shards: 5
-    salt: shared
     packages: [example.com/one, example.com/two]
 `), 0600))
+	timings := Timings{"example.com/one": {"TestOne": 1}, "example.com/two": {"TestTwo": 1}}
+	require.NoError(t, WriteTimings(TimingsPath(path), map[string]Timings{"integration": timings}))
 	t.Setenv("TESTSHARD_CONFIG_FILE", path)
 	t.Setenv("TESTSHARD_COUNT", "5")
 	t.Setenv("TESTSHARD_INDEX", "1")
@@ -59,7 +67,7 @@ func TestLanePackagesShareSalt(t *testing.T) {
 	for _, pkg := range []string{"example.com/one", "example.com/two"} {
 		shard, err := FromEnvForPackage(pkg)
 		require.NoError(t, err)
-		require.Equal(t, shardOf(1, 5, pkg, "shared"), shard)
+		require.Equal(t, shardWith(1, 5, pkg, timings), shard)
 	}
 }
 
@@ -67,10 +75,9 @@ func TestReadConfigRejectsInvalidLanes(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct{ yaml, want string }{
 		"no lanes":           {"lanes: {}", "at least one lane"},
-		"no shards":          {"lanes: {a: {salt: s, packages: [p]}}", "positive shard count"},
-		"no salt":            {"lanes: {a: {shards: 2, packages: [p]}}", "requires a salt"},
-		"no packages":        {"lanes: {a: {shards: 2, salt: s}}", "at least one package"},
-		"package in 2 lanes": {"lanes: {a: {shards: 2, salt: s, packages: [p]}, b: {shards: 2, salt: s, packages: [p]}}", "is in lanes"},
+		"no shards":          {"lanes: {a: {packages: [p]}}", "positive shard count"},
+		"no packages":        {"lanes: {a: {shards: 2}}", "at least one package"},
+		"package in 2 lanes": {"lanes: {a: {shards: 2, packages: [p]}, b: {shards: 2, packages: [p]}}", "is in lanes"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -88,12 +95,14 @@ func TestTestBinaryShardUsesManifestPackage(t *testing.T) {
 	t.Setenv("TESTSHARD_COUNT", "5")
 	t.Setenv("TESTSHARD_INDEX", "1")
 
-	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {shards: 5, salt: matched, packages: [go.temporal.io/testx/testshard]}}"), 0600))
+	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {shards: 5, packages: [go.temporal.io/testx/testshard]}}"), 0600))
+	timings := Timings{"go.temporal.io/testx/testshard": {"TestOne": 1}}
+	require.NoError(t, WriteTimings(TimingsPath(path), map[string]Timings{"a": timings}))
 	shard, err := fromTestEnv()
 	require.NoError(t, err)
-	require.Equal(t, shardOf(1, 5, "go.temporal.io/testx/testshard", "matched"), shard)
+	require.Equal(t, shardWith(1, 5, "go.temporal.io/testx/testshard", timings), shard)
 
-	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {shards: 5, salt: other, packages: [go.temporal.io/testx/testshard/subpackage]}}"), 0600))
+	require.NoError(t, os.WriteFile(path, []byte("lanes: {a: {shards: 5, packages: [go.temporal.io/testx/testshard/subpackage]}}"), 0600))
 	shard, err = fromTestEnv()
 	require.NoError(t, err)
 	require.Equal(t, Shard{}, shard)

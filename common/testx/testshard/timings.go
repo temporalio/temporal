@@ -83,16 +83,15 @@ func WriteTimings(path string, lanes map[string]Timings) error {
 // shard that longest-processing-time scheduling gives them: heaviest first, each onto the
 // least-loaded shard. Every shard process computes the same assignment from the same timings,
 // so they agree without coordinating. Other units, such as tests added since the timings were
-// written, are spread by a hash of their name and the salt.
+// written, are spread by a hash of their name.
 type Assigner struct {
-	salt     string
 	shards   int
 	assigned map[string]map[string]int
 }
 
 // NewAssigner returns the assigner of a lane with the given number of shards.
-func NewAssigner(salt string, shards int, timings Timings) *Assigner {
-	return &Assigner{salt: salt, shards: shards, assigned: assign(timings, shards)}
+func NewAssigner(shards int, timings Timings) *Assigner {
+	return &Assigner{shards: shards, assigned: assign(timings, shards)}
 }
 
 // Shard returns the zero-based shard that owns the unit.
@@ -100,7 +99,7 @@ func (a *Assigner) Shard(pkg, name string) int {
 	if shard, ok := a.assigned[pkg][name]; ok {
 		return shard
 	}
-	return Index(name, a.salt, a.shards)
+	return Index(name, a.shards)
 }
 
 // Loads returns the total duration, in milliseconds, that each shard gets from the given

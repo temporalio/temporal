@@ -148,6 +148,10 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 	if _, err := path.Match(opts.pattern, ""); err != nil {
 		return nil, false, fmt.Errorf("invalid artifact pattern: %w", err)
 	}
+	if lane.Shards == 1 {
+		log.Printf("%s: has one shard, so there is nothing to balance", name)
+		return current, false, nil
+	}
 	expectedShards := 0
 	if opts.requireAllShards {
 		expectedShards = lane.Shards

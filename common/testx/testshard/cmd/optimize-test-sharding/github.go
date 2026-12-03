@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,9 +27,12 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 	if len(artifacts) == 0 {
 		return nil, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
 	}
+	variants := groupByVariant(artifacts)
 	if expectedShards > 0 {
-		if err := validateShardArtifacts(artifacts, expectedShards); err != nil {
-			return nil, err
+		for _, variant := range slices.Sorted(maps.Keys(variants)) {
+			if err := validateShardArtifacts(variants[variant], expectedShards); err != nil {
+				return nil, fmt.Errorf("variant %q: %w", variant, err)
+			}
 		}
 	}
 
@@ -37,33 +42,61 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 	}
 	defer func() { _ = os.RemoveAll(dir) }()
 
-	// A unit is skipped by the shards that do not own it and timed by the one that does, so
-	// the reports of all shards have to be read together.
-	var paths []string
-	for _, artifact := range artifacts {
-		if artifact.Expired {
-			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+	// A unit is skipped by the shards that do not own it and timed by the one that does, so the
+	// reports of all shards of a variant are read together. Variants, such as databases, run the
+	// same tests with the same assignment, and each gets its own sample of a unit's duration.
+	sums := make(map[testUnit]float64)
+	counts := make(map[testUnit]int)
+	for _, variant := range slices.Sorted(maps.Keys(variants)) {
+		var paths []string
+		for _, artifact := range variants[variant] {
+			if artifact.Expired {
+				return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+			}
+			artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
+			if err := os.Mkdir(artifactDir, 0o755); err != nil {
+				return nil, err
+			}
+			files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
+				return strings.EqualFold(path.Ext(name), ".xml")
+			})
+			if err != nil {
+				return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+			}
+			paths = append(paths, files...)
 		}
-		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
-		if err := os.Mkdir(artifactDir, 0o755); err != nil {
-			return nil, err
-		}
-		files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
-			return strings.EqualFold(path.Ext(name), ".xml")
-		})
+		durations, err := reportDurations(paths, packages)
 		if err != nil {
-			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+			return nil, fmt.Errorf("variant %q: %w", variant, err)
 		}
-		paths = append(paths, files...)
+		for unit, seconds := range durations {
+			sums[unit] += seconds
+			counts[unit]++
+		}
 	}
-	units, err := reportDurations(paths, packages)
-	if err != nil {
-		return nil, err
-	}
-	if len(units) == 0 {
+	if len(sums) == 0 {
 		return nil, errors.New("artifacts contain no durations for the configured packages")
 	}
+	units := make(map[testUnit]float64, len(sums))
+	for unit, sum := range sums {
+		units[unit] = sum / float64(counts[unit])
+	}
 	return units, nil
+}
+
+// groupByVariant groups the artifacts of one run by what they share besides the shard index and
+// the job: for example the database that the shards ran against.
+func groupByVariant(artifacts []github.Artifact) map[string][]github.Artifact {
+	variants := make(map[string][]github.Artifact)
+	for _, artifact := range artifacts {
+		name := artifact.Name
+		if parts := strings.Split(name, "--"); len(parts) >= 5 {
+			name = strings.Join(parts[4:], "--")
+		}
+		name = labeledShardIndex.ReplaceAllString(name, "-")
+		variants[name] = append(variants[name], artifact)
+	}
+	return variants
 }
 
 var (

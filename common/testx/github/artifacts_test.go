@@ -52,6 +52,24 @@ func (s *artifactsSuite) TestExtractArtifactFiles() {
 	s.ErrorIs(err, os.ErrNotExist)
 }
 
+func (s *artifactsSuite) TestExtractArtifactFilesRejectsFilesWithTheSameBaseName() {
+	zipPath := filepath.Join(s.T().TempDir(), "artifact.zip")
+	zipFile, err := os.Create(zipPath)
+	s.NoError(err)
+	writer := zip.NewWriter(zipFile)
+	for _, name := range []string{"pkg-one/junit.xml", "pkg-two/junit.xml"} {
+		file, err := writer.Create(name)
+		s.NoError(err)
+		_, err = file.Write([]byte(name))
+		s.NoError(err)
+	}
+	s.NoError(writer.Close())
+	s.NoError(zipFile.Close())
+
+	_, err = ExtractArtifactFiles(zipPath, s.T().TempDir(), func(string) bool { return true })
+	s.ErrorContains(err, "have the same base name")
+}
+
 func (s *artifactsSuite) TestParseArtifactName() {
 	parsed, ok := ParseArtifactName("junit-xml--22373551837--64609560060--2--integration-0--Integration--functional-test")
 	s.True(ok)
