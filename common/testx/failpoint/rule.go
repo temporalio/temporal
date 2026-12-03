@@ -52,29 +52,6 @@ type RuleSet struct {
 	Rules []Rule
 }
 
-// Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
-// key and rule; then each execution of an activated key fires with Probability. Both draws depend
-// only on the seed, the key name and the execution number, so a seed replays the same decisions.
-type Rule struct {
-	// Key selects the keys the rule applies to. Rules fire switches only. A pattern never matches a
-	// key declared NoChaos, and a rule that names one is an error.
-	Key KeyPattern
-	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
-	Scope Matcher
-	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
-	// is per key name and rule, and holds until the rule or the seed changes.
-	ActivationProbability float64
-	// Probability is the probability, in [0, 1], that an execution of an activated key fires.
-	Probability float64
-}
-
-// shadows reports whether r decides every execution that later could, so later is never reached. It
-// is conservative: it compares key patterns as text, which finds a pattern before an exact name and
-// a pattern before a narrower one, and it does not find every case.
-func (r Rule) shadows(later Rule) bool {
-	return r.Key.matches(keyName(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
-}
-
 func (s RuleSet) validate() error {
 	rules := s.Rules
 	type id struct {
@@ -122,6 +99,29 @@ func requireDeclared(name string) error {
 	}
 	return fmt.Errorf("failpoint rule key %q is not declared; declared keys: %s",
 		name, strings.Join(slices.Sorted(maps.Keys(declaredKeys)), ", "))
+}
+
+// Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
+// key and rule; then each execution of an activated key fires with Probability. Both draws depend
+// only on the seed, the key name and the execution number, so a seed replays the same decisions.
+type Rule struct {
+	// Key selects the keys the rule applies to. Rules fire switches only. A pattern never matches a
+	// key declared NoChaos, and a rule that names one is an error.
+	Key KeyPattern
+	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
+	Scope Matcher
+	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
+	// is per key name and rule, and holds until the rule or the seed changes.
+	ActivationProbability float64
+	// Probability is the probability, in [0, 1], that an execution of an activated key fires.
+	Probability float64
+}
+
+// shadows reports whether r decides every execution that later could, so later is never reached. It
+// is conservative: it compares key patterns as text, which finds a pattern before an exact name and
+// a pattern before a narrower one, and it does not find every case.
+func (r Rule) shadows(later Rule) bool {
+	return r.Key.matches(keyName(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
 }
 
 // ruleList is one version of the rules. Only its caches and counters change.
