@@ -43,13 +43,4 @@ runOnce(check)
 report, err := check.Check(baseline)
 ```
 
-## Options
-
-- `WithExpected(pattern)` accepts retained objects whose field path or type name matches the
-  pattern. A trailing `*` matches any suffix.
-- `WithPruneType(pattern)` stops `Track` from descending into the matching type.
-- `WithGCSettleTimeout(d)` sets how long `Check` waits for the collector.
-
-`Check` fails if an expected pattern or a prune rule matches nothing.
-
 `WriteHeapDiagnostics(dir)` writes a raw heap dump that can contain sensitive data.
