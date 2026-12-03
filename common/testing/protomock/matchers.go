@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	"github.com/google/go-cmp/cmp"
-	"go.temporal.io/testx/protodiff"
+	"go.temporal.io/server/common/testing/protodiff"
 	"go.uber.org/mock/gomock"
 )
 

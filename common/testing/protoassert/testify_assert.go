@@ -7,7 +7,7 @@ import (
 	"reflect"
 
 	"github.com/stretchr/testify/assert"
-	"go.temporal.io/testx/protodiff"
+	"go.temporal.io/server/common/testing/protodiff"
 )
 
 func formatListDiff(listA, listB any, extraA, extraB any) string {

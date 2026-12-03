@@ -8,7 +8,7 @@ Collection of general-purpose Go test helpers.
 - `junit`: read and write JUnit XML reports.
 - `parallelsuite`: isolated parallel test suites with fail-fast assertions.
 - `parallelsuitelint`: checks Go tests for correct `parallelsuite` usage. Run it directly or as a `golangci-lint` plugin.
-- [`protorequire`](protorequire/README.md) and `protodiff`: compare protobuf messages in tests by content, with readable diffs.
+- [`protorequire`](protorequire/README.md): compare protobuf messages in tests by content, with readable diffs.
 - `softassert`: log failed invariants without stopping execution.
 - `testcontext`: shared test contexts with deadlines and decorators.
 - `testhooks`: typed, scoped hooks enabled with `-tags test_dep`.
