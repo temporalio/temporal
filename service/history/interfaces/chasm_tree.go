@@ -53,7 +53,7 @@ type ChasmTree interface {
 		task *tasks.ChasmTask,
 	) (isTaskInTree bool, isValidByComponent bool, err error)
 	IsStale(chasm.ComponentRef) error
-	ArmMemoryWakeup() error
+	ScheduleMemoryWakeup() error
 	RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error)
 	Component(chasm.Context, chasm.ComponentRef) (chasm.Component, error)
 	ComponentByPath(chasm.Context, []string) (chasm.Component, error)

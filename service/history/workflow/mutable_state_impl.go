@@ -262,7 +262,7 @@ type (
 
 		speculativeWorkflowTaskTimeoutTask *tasks.WorkflowTaskTimeoutTask
 
-		// chasmMemoryTimers are the armed in-memory CHASM timers, latest fire time first.
+		// chasmMemoryTimers are the scheduled in-memory CHASM timers, latest fire time first.
 		chasmMemoryTimers []chasmMemoryTimer
 
 		// In-memory storage for workflow task timeout tasks. These are set when timeout tasks are
@@ -7860,8 +7860,8 @@ func (ms *MutableStateImpl) SetSpeculativeWorkflowTaskTimeoutTask(
 	return ms.shard.AddSpeculativeWorkflowTaskTimeoutTask(task)
 }
 
-// chasmMemoryTimerGracePeriod is how long past its fire time an armed CHASM memory timer is still
-// expected to run. Older ones may have been lost, so they no longer block arming.
+// chasmMemoryTimerGracePeriod is how long past its fire time a scheduled CHASM memory timer is still
+// expected to run. Older ones may have been lost, so they no longer block scheduling.
 const chasmMemoryTimerGracePeriod = time.Second
 
 type chasmMemoryTimer struct {
@@ -7869,8 +7869,8 @@ type chasmMemoryTimer struct {
 	task     *tasks.ChasmMemoryTimerTask
 }
 
-// ArmChasmMemoryTimer implements chasm.NodeBackend. A fire time in the past fires now.
-func (ms *MutableStateImpl) ArmChasmMemoryTimer(fireTime time.Time) error {
+// ScheduleChasmMemoryTimer implements chasm.NodeBackend. A fire time in the past fires now.
+func (ms *MutableStateImpl) ScheduleChasmMemoryTimer(fireTime time.Time) error {
 	now := ms.Now()
 	if fireTime.Before(now) {
 		fireTime = now
@@ -7912,7 +7912,7 @@ func (ms *MutableStateImpl) CancelChasmMemoryTimers() {
 	ms.chasmMemoryTimers = nil
 }
 
-// RemoveDueChasmMemoryTimers forgets the fired timer and cancels the other armed timers due by now,
+// RemoveDueChasmMemoryTimers forgets the fired timer and cancels the other scheduled timers due by now,
 // since the run that follows handles everything due.
 func (ms *MutableStateImpl) RemoveDueChasmMemoryTimers(fired *tasks.ChasmMemoryTimerTask) {
 	now := ms.Now()

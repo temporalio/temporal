@@ -113,7 +113,7 @@ func (*noopChasmTree) ExecuteSideEffectDiscardTask(
 	return nil
 }
 
-func (*noopChasmTree) ArmMemoryWakeup() error {
+func (*noopChasmTree) ScheduleMemoryWakeup() error {
 	return nil
 }
 

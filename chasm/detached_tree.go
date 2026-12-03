@@ -279,8 +279,8 @@ func (b *readOnlyNodeBackend) AddTasks(...tasks.Task) {
 	b.unsupported("AddTasks")
 }
 
-func (b *readOnlyNodeBackend) ArmChasmMemoryTimer(time.Time) error {
-	b.unsupported("ArmChasmMemoryTimer")
+func (b *readOnlyNodeBackend) ScheduleChasmMemoryTimer(time.Time) error {
+	b.unsupported("ScheduleChasmMemoryTimer")
 	return nil
 }
 

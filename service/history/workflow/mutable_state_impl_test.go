@@ -9491,7 +9491,7 @@ func (s *mutableStateSuite) expectChasmMemoryTimers() *[]*tasks.ChasmMemoryTimer
 	return &captured
 }
 
-func (s *mutableStateSuite) TestArmChasmMemoryTimer_SubtractsSkip() {
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_SubtractsSkip() {
 	skipped := 30 * time.Minute
 	virtualTime := s.mockShard.GetTimeSource().Now().Add(2 * time.Hour)
 
@@ -9500,7 +9500,7 @@ func (s *mutableStateSuite) TestArmChasmMemoryTimer_SubtractsSkip() {
 	}
 	captured := s.expectChasmMemoryTimers()
 
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(virtualTime))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(virtualTime))
 
 	s.Require().Len(*captured, 1)
 	task := (*captured)[0]
@@ -9509,17 +9509,17 @@ func (s *mutableStateSuite) TestArmChasmMemoryTimer_SubtractsSkip() {
 	s.NotZero(task.TaskID)
 }
 
-func (s *mutableStateSuite) TestArmChasmMemoryTimer_OnlyEarlier() {
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_OnlyEarlier() {
 	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
 	s.mutableState.timeSource = clock.NewEventTimeSource().Update(now)
 	captured := s.expectChasmMemoryTimers()
 
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(now.Add(2 * time.Minute)))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(now.Add(time.Minute)))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(now.Add(3 * time.Minute)))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(now.Add(time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(2 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(3 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(time.Minute)))
 	// A fire time in the past fires now.
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(now.Add(-time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(-time.Minute)))
 
 	var fireTimes []time.Time
 	for _, task := range *captured {
@@ -9528,27 +9528,27 @@ func (s *mutableStateSuite) TestArmChasmMemoryTimer_OnlyEarlier() {
 	s.Equal([]time.Time{now.Add(2 * time.Minute), now.Add(time.Minute), now}, fireTimes)
 }
 
-func (s *mutableStateSuite) TestArmChasmMemoryTimer_DropsLostTimer() {
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_DropsLostTimer() {
 	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
 	timeSource := clock.NewEventTimeSource().Update(start)
 	s.mutableState.timeSource = timeSource
 	captured := s.expectChasmMemoryTimers()
 
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(start.Add(5 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(5 * time.Minute)))
 	// This timer is lost: it never runs.
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(start))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start))
 	s.Require().Len(*captured, 2)
 	future, lost := (*captured)[0], (*captured)[1]
 
 	// Within the grace period the lost timer may still be queued.
 	timeSource.Update(start.Add(chasmMemoryTimerGracePeriod))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(timeSource.Now()))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(timeSource.Now()))
 	s.Len(*captured, 2)
 
 	timeSource.Update(start.Add(chasmMemoryTimerGracePeriod + time.Millisecond))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(timeSource.Now()))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(timeSource.Now()))
 	s.Require().Len(*captured, 3)
-	s.Equal([]*tasks.ChasmMemoryTimerTask{future, (*captured)[2]}, s.armedChasmMemoryTimers())
+	s.Equal([]*tasks.ChasmMemoryTimerTask{future, (*captured)[2]}, s.scheduledChasmMemoryTimers())
 	// A lost timer is only forgotten; it may still be running.
 	s.NotEqual(ctasks.TaskStateCancelled, lost.State())
 }
@@ -9559,17 +9559,17 @@ func (s *mutableStateSuite) TestRemoveDueChasmMemoryTimers() {
 	s.mutableState.timeSource = timeSource
 	captured := s.expectChasmMemoryTimers()
 
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(start.Add(3 * time.Minute)))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(start.Add(2 * time.Minute)))
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(start.Add(time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(3 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(2 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(time.Minute)))
 	s.Require().Len(*captured, 3)
 	later, due, fired := (*captured)[0], (*captured)[1], (*captured)[2]
 
-	// The timer armed for +1m runs late, after the +2m one is also due.
+	// The timer scheduled for +1m runs late, after the +2m one is also due.
 	timeSource.Update(start.Add(2 * time.Minute))
 	s.mutableState.RemoveDueChasmMemoryTimers(fired)
 
-	s.Equal([]*tasks.ChasmMemoryTimerTask{later}, s.armedChasmMemoryTimers())
+	s.Equal([]*tasks.ChasmMemoryTimerTask{later}, s.scheduledChasmMemoryTimers())
 	s.Equal(ctasks.TaskStateCancelled, due.State())
 	s.NotEqual(ctasks.TaskStateCancelled, fired.State())
 	s.NotEqual(ctasks.TaskStateCancelled, later.State())
@@ -9577,21 +9577,21 @@ func (s *mutableStateSuite) TestRemoveDueChasmMemoryTimers() {
 
 func (s *mutableStateSuite) TestCancelChasmMemoryTimers() {
 	captured := s.expectChasmMemoryTimers()
-	s.NoError(s.mutableState.ArmChasmMemoryTimer(s.mutableState.Now().Add(time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(s.mutableState.Now().Add(time.Minute)))
 	s.Require().Len(*captured, 1)
 
 	s.mutableState.CancelChasmMemoryTimers()
 
-	s.Empty(s.armedChasmMemoryTimers())
+	s.Empty(s.scheduledChasmMemoryTimers())
 	s.Equal(ctasks.TaskStateCancelled, (*captured)[0].State())
 }
 
-func (s *mutableStateSuite) armedChasmMemoryTimers() []*tasks.ChasmMemoryTimerTask {
-	var armed []*tasks.ChasmMemoryTimerTask
+func (s *mutableStateSuite) scheduledChasmMemoryTimers() []*tasks.ChasmMemoryTimerTask {
+	var scheduled []*tasks.ChasmMemoryTimerTask
 	for _, timer := range s.mutableState.chasmMemoryTimers {
-		armed = append(armed, timer.task)
+		scheduled = append(scheduled, timer.task)
 	}
-	return armed
+	return scheduled
 }
 
 // TestAccumulatedSkippedDuration_NilSafety pins the contract that the unexported

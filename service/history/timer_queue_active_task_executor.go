@@ -1165,7 +1165,7 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	if _, err := tree.RunMemoryWakeup(ctx, ms.Now()); err != nil {
 		return err
 	}
-	return tree.ArmMemoryWakeup()
+	return tree.ScheduleMemoryWakeup()
 }
 
 // loadCachedChasmExecution locks the execution and returns its mutable state only if it is already

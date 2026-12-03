@@ -4492,13 +4492,13 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
 }
 
-func (s *nodeSuite) TestArmMemoryWakeup_NothingToRun() {
+func (s *nodeSuite) TestScheduleMemoryWakeup_NothingToRun() {
 	root, _ := s.cleanTestComponentTree()
-	s.nodeBackend.HandleArmChasmMemoryTimer = func(time.Time) error {
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
 		s.FailNow("no timer expected")
 		return nil
 	}
-	s.NoError(root.ArmMemoryWakeup())
+	s.NoError(root.ScheduleMemoryWakeup())
 	s.NoError(root.ApplySpeculativeTransition(context.Background()))
 }
 

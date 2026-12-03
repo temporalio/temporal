@@ -47,7 +47,7 @@ type MockNodeBackend struct {
 	HandleTimeSkippingMaxAccumulatedDuration  func() time.Duration
 	HandleNow                                 func() time.Time
 	HandleRecordTimeSkippingTransition        func(transition *TimeSkippingTransition)
-	HandleArmChasmMemoryTimer                 func(fireTime time.Time) error
+	HandleScheduleChasmMemoryTimer            func(fireTime time.Time) error
 	HandleCancelChasmMemoryTimers             func()
 
 	HandleChasmDLQScheduledPureTaskOnValidationEnabled func() bool
@@ -158,9 +158,9 @@ func (m *MockNodeBackend) AddTasks(ts ...tasks.Task) {
 	}
 }
 
-func (m *MockNodeBackend) ArmChasmMemoryTimer(fireTime time.Time) error {
-	if m.HandleArmChasmMemoryTimer != nil {
-		return m.HandleArmChasmMemoryTimer(fireTime)
+func (m *MockNodeBackend) ScheduleChasmMemoryTimer(fireTime time.Time) error {
+	if m.HandleScheduleChasmMemoryTimer != nil {
+		return m.HandleScheduleChasmMemoryTimer(fireTime)
 	}
 	return nil
 }

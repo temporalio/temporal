@@ -249,10 +249,10 @@ type (
 		CurrentVersionedTransition() *persistencespb.VersionedTransition
 		GetWorkflowKey() definition.WorkflowKey
 		AddTasks(...tasks.Task)
-		// ArmChasmMemoryTimer schedules an in-memory timer for the execution at fireTime, in the
-		// execution's logical time, unless an armed timer fires at or before it.
-		ArmChasmMemoryTimer(fireTime time.Time) error
-		// CancelChasmMemoryTimers cancels every armed in-memory timer of the execution.
+		// ScheduleChasmMemoryTimer schedules an in-memory timer for the execution at fireTime, in the
+		// execution's logical time, unless a scheduled timer fires at or before it.
+		ScheduleChasmMemoryTimer(fireTime time.Time) error
+		// CancelChasmMemoryTimers cancels every scheduled in-memory timer of the execution.
 		CancelChasmMemoryTimers()
 		AddHistoryEvent(t enumspb.EventType, setAttributes func(*historypb.HistoryEvent)) *historypb.HistoryEvent
 		GenerateEventLoadToken(event *historypb.HistoryEvent) ([]byte, error)
@@ -1995,7 +1995,7 @@ func (n *Node) ApplySpeculativeTransition(_ context.Context) error {
 
 	n.speculativeTransitionPending = true
 	n.speculativeTransitionFailoverVersion = n.backend.GetCurrentVersion()
-	return n.ArmMemoryWakeup()
+	return n.ScheduleMemoryWakeup()
 }
 
 // SpeculativeTransitionFailoverVersion returns the namespace failover version of the pending speculative
@@ -2004,17 +2004,17 @@ func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
 }
 
-// ArmMemoryWakeup asks the backend for an in-memory timer at the execution's next in-memory work.
-func (n *Node) ArmMemoryWakeup() error {
+// ScheduleMemoryWakeup asks the backend for an in-memory timer at the execution's next in-memory work.
+func (n *Node) ScheduleMemoryWakeup() error {
 	fireTime, ok := n.nextMemoryWakeupTime()
 	if !ok {
 		return nil
 	}
-	return n.backend.ArmChasmMemoryTimer(fireTime)
+	return n.backend.ScheduleChasmMemoryTimer(fireTime)
 }
 
 // RunMemoryWakeup runs the in-memory work due by now. The caller does what the result asks, then
-// calls [Node.ArmMemoryWakeup].
+// calls [Node.ScheduleMemoryWakeup].
 func (n *Node) RunMemoryWakeup(_ context.Context, _ time.Time) (MemoryWakeupResult, error) {
 	return MemoryWakeupResult{}, nil
 }
@@ -3025,7 +3025,7 @@ func (n *Node) andAllChildren() iter.Seq2[[]string, *Node] {
 
 func (n *Node) cleanupTransaction() {
 	n.clearTransactionState()
-	// A persisted transaction leaves no in-memory work, and armed fire times may use an old
+	// A persisted transaction leaves no in-memory work, and scheduled fire times may use an old
 	// time-skipping offset.
 	n.backend.CancelChasmMemoryTimers()
 

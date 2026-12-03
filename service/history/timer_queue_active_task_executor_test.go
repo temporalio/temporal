@@ -3036,7 +3036,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NamespaceNo
 	s.NoError(resp.ExecutionErr)
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndRearms() {
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndReschedules() {
 	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
 	chasmTree := historyi.NewMockChasmTree(s.controller)
 	ms := historyi.NewMockMutableState(s.controller)
@@ -3049,7 +3049,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndRear
 	gomock.InOrder(
 		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
 		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now).Return(chasm.MemoryWakeupResult{}, nil),
-		chasmTree.EXPECT().ArmMemoryWakeup().Return(nil),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
 	)
 	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
 
