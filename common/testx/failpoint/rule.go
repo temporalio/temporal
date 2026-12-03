@@ -3,8 +3,11 @@ package failpoint
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"io"
 	"maps"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -149,6 +152,24 @@ func (r *ruleState) keyState(seed uint64, name keyName) *keyState {
 	mix := nameMix(string(name))
 	st, _ := r.keys.loadOrStore(name, &keyState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
 	return st
+}
+
+// nameMix returns the hash of a key name for the draws. Callers that draw repeatedly for one name
+// compute it once.
+func nameMix(name string) uint64 {
+	h := fnv.New64a()
+	_, _ = io.WriteString(h, name)
+	return h.Sum64()
+}
+
+// draw returns a number in [0, 1) that depends only on the seed, a key name's hash and n. Draw 0
+// decides whether a rule activates the key. Draw n >= 1 decides whether the n-th execution of the
+// key fires. The scope selects an execution's counter but is not hashed, so the same seed fires the
+// same execution numbers in every scope.
+func draw(seed, mix, n uint64) float64 {
+	var pcg rand.PCG
+	pcg.Seed(seed^mix, n)
+	return float64(pcg.Uint64()>>11) / (1 << 53)
 }
 
 // candidate is a rule that applies to a key name, with the key's state under that rule.
