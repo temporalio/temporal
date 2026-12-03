@@ -135,7 +135,7 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 func (s *Suite[T]) WaitGroup(wg *sync.WaitGroup) {
 	t := s.T()
 	t.Helper()
-	await.WaitGroup(t, wg)
+	await.WaitGroup(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
 }
 
 // Run creates a parallel subtest. The callback receives a fresh copy of the
