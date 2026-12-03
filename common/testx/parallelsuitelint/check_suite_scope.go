@@ -204,12 +204,7 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		return
 	}
 	selection := c.pass.TypesInfo.Selections[sel]
-	if suite != nil && !state[suite] && !c.reported[call.Pos()] {
-		if replacement := c.waitGroupCall(call, method, selection, suite); replacement != "" {
-			c.reported[call.Pos()] = true
-			c.pass.Reportf(call.Pos(), "use suite WaitGroup instead of %s", replacement)
-		}
-	}
+	c.reportWaitGroup(call, method, selection, state, suite)
 	if selection == nil || selection.Kind() != types.MethodVal {
 		return
 	}
@@ -231,6 +226,19 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		c.awaitCallbacks(call, obj, state)
 		return
 	}
+	c.reportSealed(call, selection, state, obj)
+}
+
+func (c *suiteScopeChecker) reportWaitGroup(call *ast.CallExpr, method *types.Func, selection *types.Selection, state map[types.Object]bool, suite types.Object) {
+	if suite != nil && !state[suite] && !c.reported[call.Pos()] {
+		if replacement := c.waitGroupCall(call, method, selection, suite); replacement != "" {
+			c.reported[call.Pos()] = true
+			c.pass.Reportf(call.Pos(), "use suite WaitGroup instead of %s", replacement)
+		}
+	}
+}
+
+func (c *suiteScopeChecker) reportSealed(call *ast.CallExpr, selection *types.Selection, state map[types.Object]bool, obj types.Object) {
 	if !state[obj] {
 		return
 	}
