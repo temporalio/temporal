@@ -6907,57 +6907,100 @@ func TestCancelOutstandingWorkerPolls(t *testing.T) {
 		require.NotNil(t, engine.shutdownWorkers.Get(workerKey), "worker should be in shutdown cache")
 	})
 
-	t.Run("fan-out: refuses a poll that arrives after shutdown of an unloaded task queue", func(t *testing.T) {
+	t.Run("fan-out: loads the root and refuses a late poll on a remote host", func(t *testing.T) {
 		t.Parallel()
 		ctrl := gomock.NewController(t)
-		ns, mockNsRegistry := createMockNamespaceCache(ctrl, matchingTestNamespace)
+		ns, registry := createMockNamespaceCache(ctrl, matchingTestNamespace)
 
 		config := defaultTestConfig()
-		config.EnableMatchingFanOutForPollCancellation = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+		config.NumTaskqueueReadPartitions = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(2)
+		rawClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+		rawClient.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).
+			Return(&matchingservice.GetTaskQueueUserDataResponse{}, nil).AnyTimes()
+		rawClient.EXPECT().ForceLoadTaskQueuePartition(gomock.Any(), gomock.Any()).
+			Return(&matchingservice.ForceLoadTaskQueuePartitionResponse{}, nil).AnyTimes()
+		rootEngine := createTestMatchingEngine(log.NewNoopLogger(), ctrl, config, &routingMatchingClient{
+			MockMatchingServiceClient: rawClient,
+			routeFn: func(partition tqid.Partition) (string, error) {
+				if partition.IsRoot() {
+					return "self", nil
+				}
+				return "child-host", nil
+			},
+		}, registry)
+		rootEngine.shutdownWorkers = cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL})
+		rootEngine.Start()
+		t.Cleanup(rootEngine.Stop)
 
-		engine := &matchingEngineImpl{
-			config:                config,
-			namespaceRegistry:     mockNsRegistry,
+		taskQueue := testvars.New(t).TaskQueue()
+		taskType := enumspb.TASK_QUEUE_TYPE_NEXUS
+		tq := tqid.UnsafeTaskQueueFamily(ns.ID().String(), taskQueue.GetName()).TaskQueue(taskType)
+		child := tq.NormalPartition(1)
+		childPM := NewMocktaskQueuePartitionManager(ctrl)
+		childPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
+		childPM.EXPECT().LongPollExpirationInterval().Return(time.Minute)
+		childEngine := &matchingEngineImpl{
+			namespaceRegistry:     registry,
 			logger:                log.NewNoopLogger(),
 			timeSource:            clock.NewRealTimeSource(),
 			workerInstancePollers: workerPollerTracker{pollers: make(map[string]map[string]context.CancelFunc)},
 			shutdownWorkers:       cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
-			partitions:            make(map[tqid.PartitionKey]taskQueuePartitionManager),
+			partitions:            map[tqid.PartitionKey]taskQueuePartitionManager{child.Key(): childPM},
+		}
+
+		rawClient.EXPECT().CancelOutstandingWorkerPollsPartition(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *matchingservice.CancelOutstandingWorkerPollsPartitionRequest, _ ...grpc.CallOption) (*matchingservice.CancelOutstandingWorkerPollsPartitionResponse, error) {
+				return childEngine.CancelOutstandingWorkerPollsPartition(ctx, req)
+			})
+
+		require.Empty(t, rootEngine.getTaskQueuePartitions(1))
+		workerKey := "test-worker"
+		_, err := rootEngine.CancelOutstandingWorkerPolls(t.Context(), &matchingservice.CancelOutstandingWorkerPollsRequest{
+			NamespaceId:       ns.ID().String(),
+			TaskQueue:         taskQueue,
+			TaskQueueType:     taskType,
+			WorkerInstanceKey: workerKey,
+		})
+		require.NoError(t, err)
+		rootPM, _, err := rootEngine.getTaskQueuePartitionManager(t.Context(), tq.RootPartition(), false, loadCauseOtherRead)
+		require.NoError(t, err)
+		require.NotNil(t, rootPM)
+
+		resp, err := childEngine.PollNexusTaskQueue(t.Context(), &matchingservice.PollNexusTaskQueueRequest{
+			NamespaceId: ns.ID().String(),
+			Request: &workflowservice.PollNexusTaskQueueRequest{
+				Namespace:         ns.Name().String(),
+				TaskQueue:         &taskqueuepb.TaskQueue{Name: child.RpcName(), Kind: taskQueue.GetKind()},
+				WorkerInstanceKey: workerKey,
+			},
+		}, metrics.NoopMetricsHandler)
+		require.NoError(t, err)
+		protorequire.ProtoEqual(t, &matchingservice.PollNexusTaskQueueResponse{}, resp)
+	})
+
+	t.Run("fan-out: records shutdown even if loading the root fails", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		registry := namespace.NewMockRegistry(ctrl)
+		nsID := namespace.ID("test-namespace-id")
+		loadErr := errors.New("could not load namespace")
+		registry.EXPECT().GetNamespaceName(nsID).Return(namespace.Name("test-namespace"), nil)
+		registry.EXPECT().GetNamespaceByID(nsID).Return(nil, loadErr)
+		engine := &matchingEngineImpl{
+			config:            defaultTestConfig(),
+			namespaceRegistry: registry,
+			shutdownWorkers:   cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
 		}
 
 		workerKey := "test-worker"
-		taskQueue := &taskqueuepb.TaskQueue{Name: "test-queue", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-
-		_, err := engine.CancelOutstandingWorkerPolls(context.Background(),
-			&matchingservice.CancelOutstandingWorkerPollsRequest{
-				NamespaceId:       ns.ID().String(),
-				TaskQueue:         taskQueue,
-				TaskQueueType:     enumspb.TASK_QUEUE_TYPE_NEXUS,
-				WorkerInstanceKey: workerKey,
-			})
-		require.NoError(t, err)
-
-		// The poll loads the partition that the shutdown found unloaded.
-		partition := tqid.UnsafeTaskQueueFamily(ns.ID().String(), taskQueue.GetName()).TaskQueue(enumspb.TASK_QUEUE_TYPE_NEXUS).RootPartition()
-		mockPM := NewMocktaskQueuePartitionManager(ctrl)
-		mockPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
-		mockPM.EXPECT().LongPollExpirationInterval().Return(time.Minute)
-		mockPM.EXPECT().PollTask(gomock.Any(), gomock.Any()).Times(0)
-		engine.partitions[partition.Key()] = mockPM
-
-		resp, err := engine.PollNexusTaskQueue(context.Background(),
-			&matchingservice.PollNexusTaskQueueRequest{
-				NamespaceId: ns.ID().String(),
-				Request: &workflowservice.PollNexusTaskQueueRequest{
-					Namespace:         ns.Name().String(),
-					TaskQueue:         taskQueue,
-					WorkerInstanceKey: workerKey,
-				},
-			},
-			metrics.NoopMetricsHandler,
-		)
-		require.NoError(t, err)
-		protorequire.ProtoEqual(t, &matchingservice.PollNexusTaskQueueResponse{}, resp)
+		_, err := engine.CancelOutstandingWorkerPolls(t.Context(), &matchingservice.CancelOutstandingWorkerPollsRequest{
+			NamespaceId:       nsID.String(),
+			TaskQueue:         testvars.New(t).TaskQueue(),
+			TaskQueueType:     enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			WorkerInstanceKey: workerKey,
+		})
+		require.ErrorIs(t, err, loadErr)
+		require.NotNil(t, engine.shutdownWorkers.Get(workerKey))
 	})
 
 	t.Run("partition API adds worker to shutdown cache", func(t *testing.T) {
