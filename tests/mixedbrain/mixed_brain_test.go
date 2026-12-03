@@ -111,6 +111,7 @@ func TestMixedBrain(t *testing.T) {
 		return
 	}
 
+	releaseBuild := devserver.Options{Ref: releaseTag}
 	persistenceDriver := cmp.Or(os.Getenv("PERSISTENCE_DRIVER"), "sqlite")
 	switch persistenceDriver {
 	case "sqlite":
@@ -169,14 +170,11 @@ func TestMixedBrain(t *testing.T) {
 			"nexusoperation.enableStandalone": true,
 		}
 		maps.Copy(releaseDynamicConfig, pollShutdownConfig)
-		releaseSrv, releaseLogFile = startDevServer(t, "release", releaseLog, devserver.Options{
-			Ref:         releaseTag,
-			Persistence: persistence,
-			ClusterEndpoint: devserver.ClusterEndpoint{
-				RPCAddress: currentSrv.FrontendHostPort(),
-			},
-			DynamicConfigValues: releaseDynamicConfig,
-		})
+		opts := releaseBuild
+		opts.Persistence = persistence
+		opts.ClusterEndpoint.RPCAddress = currentSrv.FrontendHostPort()
+		opts.DynamicConfigValues = releaseDynamicConfig
+		releaseSrv, releaseLogFile = startDevServer(t, "release", releaseLog, opts)
 	})
 	if t.Failed() {
 		return
@@ -236,6 +234,10 @@ func TestMixedBrain(t *testing.T) {
 		for _, p := range problems {
 			st.Error(p)
 		}
+	})
+
+	t.Run("update callback handoff", func(st *testing.T) {
+		testUpdateCallbackMixedVersionHandoff(st, releaseBuild)
 	})
 }
 
