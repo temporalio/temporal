@@ -2171,7 +2171,7 @@ func (n *Node) filterSpeculativeTasks(ctx Context, componentTasks []taskWithAttr
 		}
 		index, exists := singletons[rt.taskTypeID]
 		if !exists {
-			skip, err := n.resolveSpeculativePureSingleton(ctx, rt)
+			skip, err := n.resolveSpeculativeSingleton(ctx, rt)
 			if err != nil {
 				return nil, err
 			}
@@ -2193,13 +2193,13 @@ func (t SpeculativeTask) Destination() string {
 	return t.attributes.Destination
 }
 
-// resolveSpeculativePureSingleton applies a valid scheduled singleton to the cached pure task list.
-func (n *Node) resolveSpeculativePureSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
-	if !rt.isPureTask {
-		return false, nil
-	}
+// resolveSpeculativeSingleton applies a valid singleton to the component's cached logical task list.
+func (n *Node) resolveSpeculativeSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
 	componentAttr := n.serializedNode.GetMetadata().GetComponentAttributes()
-	taskList := &componentAttr.PureTasks
+	taskList := &componentAttr.SideEffectTasks
+	if rt.isPureTask {
+		taskList = &componentAttr.PureTasks
+	}
 	index := singletonTaskIndex(*taskList, rt)
 	if index < 0 {
 		return false, nil
