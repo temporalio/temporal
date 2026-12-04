@@ -1,6 +1,7 @@
 package ndc
 
 import (
+	"bytes"
 	"context"
 
 	enumspb "go.temporal.io/api/enums/v1"
@@ -99,12 +100,13 @@ func (e *conflictEvents) add(
 	e.payloads = append(e.payloads, payload)
 }
 
-// addBranchCreatedEvent records a new history branch forked after forkItem. The branch holds
-// incoming events that diverge from the local history; it is not current yet.
+// addBranchCreatedEvent records a new history branch forked from the base branch after forkItem.
+// The branch holds incoming events that diverge from the local history; it is not current yet.
 func addBranchCreatedEvent(
 	ctx context.Context,
 	shardContext historyi.ShardContext,
 	mutableState historyi.MutableState,
+	baseBranchToken []byte,
 	forkItem *historyspb.VersionHistoryItem,
 	branchIndex int32,
 ) {
@@ -113,6 +115,16 @@ func addBranchCreatedEvent(
 		return
 	}
 	versionHistories := mutableState.GetExecutionInfo().GetVersionHistories()
+	// A fork at the base branch's tip only extends it, as backfill does when catching up a
+	// lagging cluster, so nothing diverged.
+	for _, history := range versionHistories.GetHistories() {
+		if !bytes.Equal(history.GetBranchToken(), baseBranchToken) {
+			continue
+		}
+		if lastItem, err := versionhistory.GetLastVersionHistoryItem(history); err == nil && lastItem.Equal(forkItem) {
+			return
+		}
+	}
 	details := map[string]any{
 		"fork_event_id": forkItem.GetEventId(),
 		"fork_version":  forkItem.GetVersion(),
@@ -142,6 +154,12 @@ func addBranchSwitchedEvent(
 ) {
 	events := conflictEventsFor(ctx)
 	if events == nil {
+		return
+	}
+	// Moving onto a branch that contains the whole previous branch, such as one backfilled while
+	// catching up, drops no local events.
+	if fromLastItem, err := versionhistory.GetLastVersionHistoryItem(from); err == nil &&
+		versionhistory.ContainsVersionHistoryItem(to, fromLastItem) {
 		return
 	}
 	details := map[string]any{

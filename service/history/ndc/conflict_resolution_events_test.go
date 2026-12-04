@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -107,9 +108,9 @@ func TestConflictEvents_EmittedOnlyOnCommit(t *testing.T) {
 	require.Len(t, capture.records, 1)
 	require.Empty(t, events.payloads)
 
-	fields := make(map[string]otellog.Value)
-	capture.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := make(map[string]attribute.Value)
+	capture.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, wideevents.ReplicationLifecycleEventName, capture.records[0].EventName())

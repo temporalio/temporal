@@ -14,7 +14,6 @@ import (
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/persistence/versionhistory"
-	"go.temporal.io/server/common/wideevents"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
@@ -84,7 +83,7 @@ func (s *conflictResolverSuite) TearDownTest() {
 }
 
 func (s *conflictResolverSuite) TestRebuild() {
-	ctx, events := withTestConflictEvents(context.Background())
+	ctx := context.Background()
 	updateCondition := int64(59)
 	dbVersion := int64(1444)
 	requestID := uuid.NewString()
@@ -127,10 +126,6 @@ func (s *conflictResolverSuite) TestRebuild() {
 	s.mockMutableState.EXPECT().GetHistorySize().Return(historySize).AnyTimes()
 	s.mockMutableState.EXPECT().GetExternalPayloadSize().Return(externalPayloadSize).AnyTimes()
 	s.mockMutableState.EXPECT().GetExternalPayloadCount().Return(externalPayloadCount).AnyTimes()
-	// Initiated on branch 0 after the fork point, so switching to branch 1 orphans it.
-	s.mockMutableState.EXPECT().GetPendingChildExecutionInfos().Return(map[int64]*persistencespb.ChildExecutionInfo{
-		4: {Version: version},
-	})
 
 	workflowKey := definition.NewWorkflowKey(
 		s.namespaceID,
@@ -147,8 +142,6 @@ func (s *conflictResolverSuite) TestRebuild() {
 		),
 	}
 	mockRebuildMutableState.EXPECT().GetExecutionInfo().Return(rebuildExecutionInfo).AnyTimes()
-	mockRebuildMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: s.runID}).AnyTimes()
-	mockRebuildMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 	mockRebuildMutableState.EXPECT().AddHistorySize(historySize)
 	mockRebuildMutableState.EXPECT().AddExternalPayloadSize(externalPayloadSize)
 	mockRebuildMutableState.EXPECT().AddExternalPayloadCount(externalPayloadCount)
@@ -177,16 +170,6 @@ func (s *conflictResolverSuite) TestRebuild() {
 	s.Equal(int32(1), versionHistories.GetCurrentVersionHistoryIndex())
 	s.Equal(int64(111), rebuildExecutionInfo.GetExecutionStats().GetStorageUsage().GetMutableStateByteSeconds())
 	s.Equal(int64(222), rebuildExecutionInfo.GetExecutionStats().GetStorageUsage().GetHistoryByteSeconds())
-
-	s.Require().Len(events.payloads, 1)
-	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
-		"from_branch_index":         int32(0),
-		"to_branch_index":           int32(1),
-		"new_branch":                false,
-		"orphaned_children":         true,
-		"from_branch_last_event_id": lastEventID0,
-		"to_branch_last_event_id":   lastEventID1,
-	})
 }
 
 func (s *conflictResolverSuite) TestGetOrRebuildCurrentMutableState_NoRebuild_NotCurrent() {

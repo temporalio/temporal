@@ -2333,6 +2333,56 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 	})
 }
 
+// A lagging cluster backfills the source's events onto a branch extending its current one, then
+// moves onto it. No local events are dropped, so no conflict event is recorded.
+func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_SwitchToBackfilledBranch_NoEvent() {
+	namespaceID := uuid.NewString()
+	sourceVersionHistories := &historyspb.VersionHistories{
+		CurrentVersionHistoryIndex: 0,
+		Histories: []*historyspb.VersionHistory{
+			{BranchToken: []byte("source-branchToken"), Items: []*historyspb.VersionHistoryItem{{EventId: 40, Version: 1}}},
+		},
+	}
+	backfilledBranchToken := []byte("backfilled-branchToken")
+	localVersionHistories := &historyspb.VersionHistories{
+		CurrentVersionHistoryIndex: 0,
+		Histories: []*historyspb.VersionHistory{
+			{BranchToken: []byte("local-branchToken"), Items: []*historyspb.VersionHistoryItem{{EventId: 30, Version: 1}}},
+			{BranchToken: backfilledBranchToken, Items: []*historyspb.VersionHistoryItem{{EventId: 40, Version: 1}}},
+		},
+	}
+	executionInfo := &persistencespb.WorkflowExecutionInfo{
+		NamespaceId:      namespaceID,
+		WorkflowId:       s.workflowID,
+		VersionHistories: localVersionHistories,
+		ExecutionStats:   &persistencespb.ExecutionStats{HistorySize: 100},
+	}
+	mockMutableState := historyi.NewMockMutableState(s.controller)
+	mockMutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
+	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: s.runID}).AnyTimes()
+	mockMutableState.EXPECT().SetHistoryBuilder(gomock.Any()).AnyTimes()
+	s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name("test-namespace"), nil).AnyTimes()
+	s.mockExecutionManager.EXPECT().ReadHistoryBranchByBatch(gomock.Any(), gomock.Any()).Return(&persistence.ReadHistoryBranchByBatchResponse{
+		TransactionIDs: []int64{12, 17},
+	}, nil).AnyTimes()
+
+	ctx, events := withTestConflictEvents(context.Background())
+	_, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
+		ctx,
+		namespace.ID(namespaceID),
+		s.workflowID,
+		s.runID,
+		"test-cluster",
+		historyi.NewMockWorkflowContext(s.controller),
+		mockMutableState,
+		sourceVersionHistories,
+		nil,
+		false)
+	s.NoError(err)
+	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
+	s.Empty(events.payloads)
+}
+
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_CreateNewBranch_LinksToForkPoint() {
 	// Local diverged after event 30, so 31-32 go on a new branch that should chain onto event 30's node.
 	localVersionHistories := &historyspb.VersionHistories{
