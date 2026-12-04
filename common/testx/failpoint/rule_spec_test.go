@@ -277,6 +277,11 @@ func (s *specSuite) TestResolve() {
 			wantErr: "probability is required",
 		},
 		{
+			name:    "empty errors map",
+			rules:   []failpoint.RuleSpec{{Key: specKey.Name(), ActivationProbability: one, Probability: one, Errors: map[string]*float64{}}},
+			wantErr: "errors must not be empty",
+		},
+		{
 			name:    "duplicate rule",
 			rules:   []failpoint.RuleSpec{{Key: specKey.Name(), ActivationProbability: one, Probability: one}, {Key: specKey.Name(), ActivationProbability: one, Probability: one}},
 			wantErr: "invalid failpoint rules",
@@ -287,7 +292,7 @@ func (s *specSuite) TestResolve() {
 			if dims == nil {
 				dims = dimensions
 			}
-			got, err := failpoint.RuleSetSpec{Seed: tc.seed, Rules: tc.rules}.Resolve(dims, fallbackSeed)
+			got, err := failpoint.RuleSetSpec{Seed: tc.seed, Rules: tc.rules}.Resolve(dims, fallbackSeed, nil)
 			if tc.wantErr != "" {
 				s.ErrorContains(err, tc.wantErr)
 				return
@@ -296,6 +301,15 @@ func (s *specSuite) TestResolve() {
 			s.Equal(tc.want, got)
 		})
 	}
+}
+
+func (s *specSuite) TestResolveDecodedEmptyErrors() {
+	spec, err := failpoint.DecodeRules(map[string]any{"rules": []any{map[string]any{
+		"key": specKey.Name(), "activationProbability": 1, "probability": 1, "errors": map[string]any{},
+	}}})
+	s.NoError(err)
+	_, err = spec.Resolve(nil, 0, nil)
+	s.ErrorContains(err, "errors must not be empty")
 }
 
 // trailingText is a value that marshals to a JSON document followed by garbage, which no

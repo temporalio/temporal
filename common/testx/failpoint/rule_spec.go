@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"maps"
@@ -17,9 +18,8 @@ type RuleSetSpec struct {
 
 // Resolve turns the spec into a RuleSet. dimensions maps the names a Scope may use to their
 // dimensions. The set has the spec's seed, or fallbackSeed if the spec has none. Resolve returns an
-// error if a scope is not valid for the dimensions or the rules are not valid for
-// Registry.SetRules, and the error says which rule it is.
-func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64) (RuleSet, error) {
+// error for invalid rules. errors maps configured error names to their values.
+func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64, errors map[string]error) (RuleSet, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
 		matcher, err := rs.matcher(dimensions)
@@ -30,11 +30,22 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 		if err != nil {
 			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
-		probability, err := requiredProbability("probability", rs.Probability)
+		rule := Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation}
+		if rs.Errors != nil {
+			if len(rs.Errors) == 0 {
+				return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): errors must not be empty", i, rs.Key)
+			}
+			if rs.Probability != nil || rs.probabilityIsNull {
+				return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): probability is not allowed with errors", i, rs.Key)
+			}
+			rule.Errors, err = rs.errorChoices(errors)
+		} else {
+			rule.Probability, err = requiredProbability("probability", rs.Probability)
+		}
 		if err != nil {
 			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
-		rules[i] = Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}
+		rules[i] = rule
 	}
 	// A throwaway registry validates the rules as a real one will.
 	set := RuleSet{Seed: fallbackSeed, Rules: rules}
@@ -47,7 +58,7 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 	return set, nil
 }
 
-// RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which
+// RuleSpec is the configuration form of Rule. A switch with an omitted probability
 // never fires, so Resolve returns an error for a rule that leaves one out instead of reading it as 0.
 type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
@@ -56,7 +67,47 @@ type RuleSpec struct {
 	// value). An empty scope matches every execution. Values must be nonempty.
 	Scope                 map[string]string `json:"scope"`
 	ActivationProbability *float64          `json:"activationProbability"`
-	Probability           *float64          `json:"probability"`
+	Probability           *float64          `json:"probability,omitzero"`
+	// Errors maps catalog names to required probabilities. Omit Probability when Errors is set.
+	Errors map[string]*float64 `json:"errors,omitzero"`
+
+	probabilityIsNull bool
+}
+
+func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	type ruleSpecFields RuleSpec
+	fields := struct {
+		*ruleSpecFields
+		Probability jsontext.Value `json:"probability"`
+	}{ruleSpecFields: (*ruleSpecFields)(rs)}
+	if err := json.UnmarshalDecode(dec, &fields); err != nil {
+		return err
+	}
+	if len(fields.Probability) == 0 {
+		return nil
+	}
+	rs.probabilityIsNull = fields.Probability.Kind() == 'n'
+	if err := json.Unmarshal(fields.Probability, &rs.Probability, dec.Options()); err != nil {
+		return fmt.Errorf("probability: %w", err)
+	}
+	return nil
+}
+
+func (rs RuleSpec) errorChoices(catalog map[string]error) ([]ErrorChoice, error) {
+	choices := make([]ErrorChoice, 0, len(rs.Errors))
+	// Sorted names make the draws independent of the map order.
+	for _, name := range slices.Sorted(maps.Keys(rs.Errors)) {
+		err, ok := catalog[name]
+		if !ok {
+			return nil, fmt.Errorf("unknown error %q; known errors: %s", name, strings.Join(slices.Sorted(maps.Keys(catalog)), ", "))
+		}
+		weight := rs.Errors[name]
+		if weight == nil {
+			return nil, fmt.Errorf("error %q requires a numeric probability", name)
+		}
+		choices = append(choices, ErrorChoice{Err: err, Probability: *weight})
+	}
+	return choices, nil
 }
 
 func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {

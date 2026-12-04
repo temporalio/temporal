@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -55,8 +56,9 @@ type RuleSet struct {
 func (s RuleSet) validate() error {
 	rules := s.Rules
 	type id struct {
-		key   KeyPattern
-		scope Matcher
+		key     KeyPattern
+		scope   Matcher
+		isError bool
 	}
 	seen := make(map[id]bool, len(rules))
 	for n, rule := range rules {
@@ -64,7 +66,7 @@ func (s RuleSet) validate() error {
 			return errors.New("failpoint rule key must not be empty")
 		}
 		if rule.Key.exact() {
-			if err := requireDeclared(string(rule.Key)); err != nil {
+			if err := requireDeclared(string(rule.Key), rule.isError()); err != nil {
 				return err
 			}
 		}
@@ -73,9 +75,12 @@ func (s RuleSet) validate() error {
 				return fmt.Errorf("failpoint rule probability %v for key %q is not in [0, 1]", p, rule.Key)
 			}
 		}
-		i := id{rule.Key, rule.Scope}
+		if err := rule.validateErrors(); err != nil {
+			return err
+		}
+		i := id{rule.Key, rule.Scope, rule.isError()}
 		if seen[i] {
-			return fmt.Errorf("duplicate failpoint rule for key %q and scope", rule.Key)
+			return fmt.Errorf("duplicate failpoint rule for key %q with scope %s and the same kind", rule.Key, rule.Scope)
 		}
 		seen[i] = true
 		for _, earlier := range rules[:n] {
@@ -88,12 +93,17 @@ func (s RuleSet) validate() error {
 	return nil
 }
 
-func requireDeclared(name string) error {
+func requireDeclared(name string, errorRule bool) error {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	if info, ok := declaredKeys[name]; ok {
-		if info.valueType != nil {
-			return fmt.Errorf("failpoint rule key %q is not a switch; rules fire only switches", name)
+		switch {
+		case info.valueType != nil && info.valueType != errorType:
+			return fmt.Errorf("failpoint rule key %q is not a switch or an error key; rules fire only those", name)
+		case info.valueType == nil && errorRule:
+			return fmt.Errorf("failpoint rule key %q is a switch; a rule with Errors fires only error keys", name)
+		case info.valueType == errorType && !errorRule:
+			return fmt.Errorf("failpoint rule key %q is an error key; a rule without Errors fires only switches", name)
 		}
 		if info.noChaos {
 			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
@@ -104,27 +114,125 @@ func requireDeclared(name string) error {
 		name, strings.Join(slices.Sorted(maps.Keys(declaredKeys)), ", "))
 }
 
+// ErrorChoice is an error that a rule can return, and how likely it is.
+type ErrorChoice struct {
+	// Err is returned as it is. It must be non-nil and comparable, and a rule must not list it twice.
+	Err error
+	// Probability is the chance of returning Err when an activated key executes.
+	Probability float64
+}
+
 // Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
 // key and rule; then each execution of an activated key fires with Probability. Both draws depend
 // only on the seed, the key name and the execution number, so a seed replays the same decisions.
+//
+// Rules with Errors fire error keys. Other rules fire switches.
 type Rule struct {
-	// Key selects the keys the rule applies to. Rules fire switches only. A pattern never matches a
-	// key declared NoChaos, and a rule that names one is an error.
+	// Key patterns skip NoChaos keys. Naming one explicitly is an error.
 	Key KeyPattern
 	// Scope matches executions reporting every pair. Its zero value matches every execution.
 	Scope Matcher
 	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
 	// is per key name and rule, and holds until the rule or the seed changes.
 	ActivationProbability float64
-	// Probability is the probability, in [0, 1], that an execution of an activated key fires.
+	// Probability is the per-execution fire chance for an activated switch. It must be zero when Errors
+	// is set.
 	Probability float64
+	// Errors lists choices in draw order. Each execution draws once against their cumulative
+	// probabilities. Unassigned probability yields no error.
+	Errors []ErrorChoice
+}
+
+func (r Rule) isError() bool {
+	return len(r.Errors) > 0
+}
+
+// maxErrorSum tolerates the rounding of probabilities that add up to 1.
+const maxErrorSum = 1 + 1e-9
+
+func (r Rule) validateErrors() error {
+	if !r.isError() {
+		return nil
+	}
+	if r.Probability != 0 {
+		return fmt.Errorf("failpoint rule for key %q has Errors, so its Probability must be 0", r.Key)
+	}
+	sum := 0.0
+	for i, c := range r.Errors {
+		if c.Err == nil {
+			return fmt.Errorf("failpoint rule for key %q has a nil error", r.Key)
+		}
+		value := reflect.ValueOf(c.Err)
+		switch value.Kind() {
+		case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
+			if value.IsNil() {
+				return fmt.Errorf("failpoint rule for key %q has a typed-nil error of type %T", r.Key, c.Err)
+			}
+		default:
+		}
+		// An interface field can make the error value incomparable even if its type is comparable.
+		if !isComparableValue(value) {
+			return fmt.Errorf("failpoint rule for key %q has an error of type %T with a value that is not comparable", r.Key, c.Err)
+		}
+		if math.IsNaN(c.Probability) || c.Probability < 0 || c.Probability > 1 {
+			return fmt.Errorf("failpoint rule error probability %v for key %q is not in [0, 1]", c.Probability, r.Key)
+		}
+		for _, earlier := range r.Errors[:i] {
+			if earlier.Err == c.Err {
+				return fmt.Errorf("failpoint rule for key %q has a duplicate error %q", r.Key, c.Err)
+			}
+		}
+		sum += c.Probability
+	}
+	if sum > maxErrorSum {
+		return fmt.Errorf("failpoint rule error probabilities for key %q add up to %v, more than 1", r.Key, sum)
+	}
+	return nil
+}
+
+func isComparableValue(value reflect.Value) bool {
+	if !value.IsValid() {
+		return true
+	}
+	if !value.Type().Comparable() {
+		return false
+	}
+	switch value.Kind() {
+	case reflect.Interface:
+		return isComparableValue(value.Elem())
+	case reflect.Array:
+		for i := range value.Len() {
+			if !isComparableValue(value.Index(i)) {
+				return false
+			}
+		}
+	case reflect.Struct:
+		for _, field := range value.Fields() {
+			if !isComparableValue(field) {
+				return false
+			}
+		}
+	default:
+	}
+	return true
+}
+
+// Equal reports whether r and o are the same rule. Errors are the same if they are the same value,
+// which for the usual pointer errors means the same error, not an equal message. Non-comparable
+// errors are considered unequal.
+func (r Rule) Equal(o Rule) bool {
+	return r.Key == o.Key && r.Scope == o.Scope &&
+		r.ActivationProbability == o.ActivationProbability && r.Probability == o.Probability &&
+		slices.EqualFunc(r.Errors, o.Errors, func(a, b ErrorChoice) bool {
+			return isComparableValue(reflect.ValueOf(a.Err)) && isComparableValue(reflect.ValueOf(b.Err)) && a == b
+		})
 }
 
 // shadows reports whether r decides every execution that later could, so later is never reached. It
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
-// a pattern before a narrower one, and it does not find every case. A scope shadows another that has all its pairs.
+// some narrower patterns. Shadowing requires the same rule kind and a scope that covers the later rule.
 func (r Rule) shadows(later Rule) bool {
-	return r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
+	return r.isError() == later.isError() && r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
 }
 
 // ruleList is one version of the rules. Only its caches and counters change.
@@ -145,6 +253,7 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 			next.rules[i] = kept
 			continue
 		}
+		rule.Errors = slices.Clone(rule.Errors)
 		next.rules[i] = &ruleState{Rule: rule}
 	}
 	return next
@@ -152,14 +261,14 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 
 func (l *ruleList) sameAs(set RuleSet) bool {
 	return l != nil && l.seed == set.Seed &&
-		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Rule == rule })
+		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Equal(rule) })
 }
 
 func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 	if l == nil || l.seed != seed {
 		return nil
 	}
-	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.Rule == rule }); i >= 0 {
+	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.Equal(rule) }); i >= 0 {
 		return l.rules[i]
 	}
 	return nil
@@ -174,7 +283,8 @@ func (l *ruleList) candidates(name keyName) []candidate {
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
-		if !rule.Key.matches(name) || info.valueType != nil || (info.noChaos && !rule.Key.exact()) {
+		kindOK := (info.valueType == nil && !rule.isError()) || (info.valueType == errorType && rule.isError())
+		if !rule.Key.matches(name) || !kindOK || (info.noChaos && !rule.Key.exact()) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
@@ -221,12 +331,23 @@ type candidate struct {
 	key  *keyState
 }
 
-func (c candidate) fire(seed uint64, scope Scope) bool {
+func (c candidate) fire(seed uint64, scope Scope) (fired bool, err error) {
 	if !c.key.activated {
-		return false
+		return false, nil
 	}
 	n := c.key.counter(scope).Add(1)
-	return draw(seed, c.key.nameMix, n) < c.rule.Probability
+	d := draw(seed, c.key.nameMix, n)
+	if !c.rule.isError() {
+		return d < c.rule.Probability, nil
+	}
+	sum := 0.0
+	for _, choice := range c.rule.Errors {
+		sum += choice.Probability
+		if d < sum {
+			return true, choice.Err
+		}
+	}
+	return false, nil
 }
 
 // maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.

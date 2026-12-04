@@ -26,7 +26,7 @@ var ChargeCard = failpoint.NewKey[error]("billing.chargeCard",
 each key next to the code that checks it. The description documents the key, so it needs no comment.
 
 Rules (see below) can fire any switch at random unless it is declared `failpoint.NoChaos`, which no
-rule can fire. Rules never fire value keys. Declare a switch `NoChaos` if firing it is not legal
+rule can fire. Rules fire switches and error keys (`Key[error]`), never other keys. Declare a switch `NoChaos` if firing it is not legal
 behavior of the production code, such as a test's synchronization point:
 
 ```go
@@ -185,19 +185,26 @@ err := registry.SetRules(failpoint.RuleSet{
 })
 ```
 
-- `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only:
-  a pattern never matches a value key, and naming one is an error. A pattern never matches a
+- `Key` is a declared key name or a pattern in which `*` matches any text. A rule without `Errors`
+  fires switches only, and a rule with `Errors` fires error keys only, so a pattern selects the keys of
+  the rule's kind. A pattern never matches a key that is neither a switch nor an error key, and naming one is an error. A pattern never matches a
   `NoChaos` key, and a rule that names one is an error. A pattern that matches no key is valid.
-- `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule
-  when it covers the later rule's keys and all its scope pairs are among the later rule's pairs.
-  An unscoped rule shadows any later rule whose keys it covers.
+- `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule of
+  the same kind when it covers the later rule's keys and all its scope pairs are among the later
+  rule's pairs. An unscoped rule covers all scopes.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.
 - `Probability` is the chance that an execution of an activated key fires.
+- `Errors` makes it an error rule: a list of `ErrorChoice{Err, Probability}`. `Probability` must then
+  be 0. Each execution of an activated key draws one number and returns the error whose cumulative
+  probability, in list order, it falls below, or runs normally if it falls beyond the sum, which must
+  not exceed 1. Each error must be non-nil and comparable, and can appear only once. This excludes
+  typed nil values such as nil error pointers. Errors are compared by value, so the same pointer is
+  the same error.
 - The first rule that matches the key and the scope decides, even if it did not activate the key.
   A rule with an activation probability of 0 keeps a key out of the rules after it. A rule that an
-  earlier rule always decides first, such as `billing.charge` after `billing.*` with the same
-  scope, is an error, so put the specific rule first.
+  earlier rule of the same kind always decides first, such as `billing.charge` after `billing.*`
+  with the same scope, is an error, so put the specific rule first.
 
 Rules apply to a key only if no failpoint is registered for it and the scope, so a test's failpoint
 always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
@@ -206,8 +213,9 @@ Every draw depends only on the seed, the key name and the execution number, so t
 the same executions. Executions are numbered per scope and the scope is not part of the draw, so
 scopes that select the same rule see the same sequence of fires.
 
-`SetRules` replaces the list. A rule equal to one in the previous list keeps its counters, unless
-the seed changes. An invalid list is rejected and nothing changes.
+`SetRules` replaces the list and copies installed rules' `Errors` slices. A rule equal to one in
+the previous list keeps its counters, unless the seed changes. An invalid list is rejected and
+nothing changes.
 
 ### Rules from data
 
@@ -225,17 +233,27 @@ rules:
   - key: billing.*
     activationProbability: 0.5
     probability: 0.1
+  - key: persistence.*
+    activationProbability: 1
+    errors:
+      Unavailable: 0.05
+      Timeout: 0.05
 ```
 
 ```go
 spec, err := failpoint.DecodeRules(raw) // an unknown field or a wrong type is an error
-set, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant}, 0)
+set, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant}, 0, map[string]error{"Unavailable": errUnavailable, "Timeout": errTimeout})
 err = registry.SetRules(set)
 ```
 
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
-  probabilities are required and `Resolve` returns an error for a rule that leaves one out, so a
-  missing field is never read as a probability.
+  probabilities of a switch rule are required and `Resolve` returns an error for a rule that leaves
+  one out, so a missing field is never read as a probability.
+- `errors` is a non-empty map from error name to probability. Omit `probability` on rules with
+  `errors`. An explicit `null` for `probability` is rejected. The third argument of `Resolve` is
+  the catalog of names to errors, and `Resolve` returns an error for a name it lacks.
+  Each entry must specify a numeric probability. An explicit `0` is valid.
+  The entries are taken in sorted name order, so the draws do not depend on the map order.
 - `scope` maps dimension names to values. The caller supplies the dimensions a scope may name.
   `Resolve` rejects unknown names and names mapped to the zero dimension. A scope can have up to
   four entries, and the rule applies to the executions that report all of them.

@@ -219,7 +219,7 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 
 	s.Run("a rule cannot name another key", func(s *rulesSuite) {
 		registry := failpoint.NewRegistry()
-		s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.error", Probability: 1}}}), "not a switch")
+		s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.int", Probability: 1}}}), "not a switch")
 	})
 }
 
