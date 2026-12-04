@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -273,12 +274,12 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_PauseLifecycle(
 	// Wait for the fast-forward TimeSkippingFastForwardTimerTask to fire while paused. The executor
 	// writes the disable event regardless of pause status: HasReached becomes true
 	// and Config.Enabled becomes false.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		ms := s.getMutableState(env, tv.WorkflowID(), runID)
 		tsi := ms.State.ExecutionInfo.GetTimeSkippingInfo()
 		ff := tsi.GetFastForwardInfo()
 		return ff != nil && ff.GetHasReached()
-	}, 30*time.Second, 200*time.Millisecond, "expected fastForward timer task to fire while paused")
+	}, await.Timeout(30*time.Second), await.Messagef("expected fastForward timer task to fire while paused"))
 
 	// Snapshot history while still paused: exactly two transitions — skip-to-timer1
 	// (from WT1 close-tx) and fast-forward-disable (from the timer task that just fired).
@@ -898,10 +899,10 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestEventsOrderOfFastForwardTim
 	// expected to be rejected (UnhandledCommand) because the buffered transition invalidated the WT.
 	_, _ = env.TaskPoller().PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{}).
 		HandleTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-			s.AwaitTruef(func() bool {
+			s.AwaitTrue(func() bool {
 				ms := s.getMutableState(env, tv.WorkflowID(), runID)
 				return ms.State.ExecutionInfo.GetTimeSkippingInfo().GetFastForwardInfo().GetHasReached()
-			}, 75*time.Second, 200*time.Millisecond, "fast-forward disable did not fire while the workflow task was started")
+			}, await.Timeout(75*time.Second), await.Messagef("fast-forward disable did not fire while the workflow task was started"))
 
 			// The disable transition mutates state synchronously in the close-transaction,
 			// even though its history event is still buffered while this WT is in flight:

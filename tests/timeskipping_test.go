@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -800,7 +801,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_RetentionClearsSkippedWorkflowI
 
 	// Both mutable state and history events go away: DeleteHistoryEventTask drives the full
 	// execution deletion, so Describe stops resolving and the history read fails too.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		_, describeErr := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: ns.String(),
 			Execution: execution,
@@ -810,7 +811,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_RetentionClearsSkippedWorkflowI
 		}
 		var notFound *serviceerror.NotFound
 		return errors.As(describeErr, &notFound)
-	}, 60*time.Second, 500*time.Millisecond, "mutable state was not deleted at real close time")
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("mutable state was not deleted at real close time"))
 
 	_, err = env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
 		Namespace: ns.String(),
@@ -1253,9 +1254,9 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_HSMNexusRetryUsesWorkflowTime()
 		return nil
 	}
 
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		return findRetryTimer() != nil
-	}, maximumRetryDelay, 100*time.Millisecond, "Nexus retry timer was not generated")
+	}, await.Timeout(maximumRetryDelay), await.Messagef("Nexus retry timer was not generated"))
 	retryTimer := findRetryTimer()
 	s.NotNil(retryTimer)
 
@@ -2274,9 +2275,9 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 	// executeTimeSkippingTimerTask gates only on IsWorkflowExecutionRunning (a paused workflow
 	// is still RUNNING), so once 2s of real time pass it fires through pause and turns time
 	// skipping off. What it must NOT do is advance the clock of a paused workflow.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		return timeSkippingInfo().GetFastForwardInfo().GetHasReached()
-	}, fastForwardWait, 500*time.Millisecond, "the fast-forward timer task must fire through pause once its wall-clock target passes")
+	}, await.Timeout(fastForwardWait), await.PollBackoff(500*time.Millisecond), await.Messagef("the fast-forward timer task must fire through pause once its wall-clock target passes"))
 
 	tsi = timeSkippingInfo()
 	s.False(tsi.GetConfig().GetEnabled(), "the fast-forward must turn time skipping off even though the workflow is paused")
