@@ -45,6 +45,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 const (
@@ -3310,4 +3311,47 @@ func (s *PartitionManagerTestSuite) newEagerDispatchFCManager(pm *taskQueueParti
 	readiness := fc.NewReadiness(clock.NewEventTimeSource().Update(time.Now()), nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	s.T().Cleanup(readiness.Stop)
 	return newFCManager(pm.partition, pm.rateLimitManager, readiness)
+}
+
+func (s *PartitionManagerTestSuite) TestWorkerRateChangeNotifiesQueue() {
+	const rps = 20
+	pm, _ := s.newPartitionManagerExpectingRateChange(rps)
+
+	pm.rateLimitManager.InjectWorkerRPS(&pollMetadata{
+		taskQueueMetadata: &taskqueuepb.TaskQueueMetadata{MaxTasksPerSecond: wrapperspb.Double(rps)},
+	})
+}
+
+func (s *PartitionManagerTestSuite) TestAPIRateChangeNotifiesQueue() {
+	const rps = 20
+	pm, userData := s.newPartitionManagerExpectingRateChange(rps)
+
+	userData.data = &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {Config: &taskqueuepb.TaskQueueConfig{
+				QueueRateLimit: &taskqueuepb.RateLimitConfig{RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: rps}},
+			}},
+		},
+	}}
+	pm.userDataChanged(userData.data)
+}
+
+func (s *PartitionManagerTestSuite) newPartitionManagerExpectingRateChange(rps float64) (*taskQueuePartitionManagerImpl, *mockUserDataManager) {
+	fixture := s.partitionMgr
+	userData := fixture.userDataManager.(*mockUserDataManager)
+	pm, err := newTaskQueuePartitionManager(fixture.engine, fixture.ns, fixture.partition,
+		fixture.config, fixture.logger, fixture.throttledLogger, fixture.metricsHandler, userData)
+	s.Require().NoError(err)
+	s.T().Cleanup(pm.initCancel)
+
+	rate := pm.rateLimitManager
+	rate.Start()
+	s.T().Cleanup(rate.Stop)
+	want := simplelimiter.MakeParams(rps/float64(rate.GetNumReadPartitionsForTesting()), defaultBurstDuration)
+	queue := NewMockphysicalTaskQueueManager(s.controller)
+	queue.EXPECT().UserDataChanged().Do(func() {
+		s.Equal(want, *rate.GetWholeQueueLimit())
+	}).Times(1)
+	pm.defaultQueueFuture.Set(queue, nil)
+	return pm, userData
 }
