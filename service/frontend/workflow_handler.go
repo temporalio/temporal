@@ -3995,8 +3995,11 @@ func (wh *WorkflowHandler) CreateSchedule(
 // chasmSchedulerCreationEnabled returns true when CreateSchedule should create on
 // the CHASM scheduler. The binary EnableCHASMSchedulerCreation flag is gated by a
 // per-namespace percentage rollout keyed on scheduleID; the experiment header path
-// is unconditional.
+// is unconditional. Nothing is created on CHASM when EnableChasm is off.
 func (wh *WorkflowHandler) chasmSchedulerCreationEnabled(ctx context.Context, namespaceName, scheduleID string) bool {
+	if !wh.config.EnableChasm(namespaceName) {
+		return false
+	}
 	if headers.IsExperimentRequested(ctx, ChasmSchedulerExperiment) &&
 		wh.config.IsExperimentAllowed(ChasmSchedulerExperiment, namespaceName) {
 		return true
@@ -4012,8 +4015,12 @@ func (wh *WorkflowHandler) chasmSchedulerCreationEnabled(ctx context.Context, na
 // first. Handlers must be capable of falling back to V1 codepaths for schedules
 // that haven't been migrated to CHASM. Routing follows the binary creation flag
 // (without the percentage gate) because schedules already created on CHASM at any
-// rollout percent must be looked up there.
+// rollout percent must be looked up there. Nothing routes to CHASM when
+// EnableChasm is off.
 func (wh *WorkflowHandler) chasmSchedulerEnabled(ctx context.Context, namespaceName string) bool {
+	if !wh.config.EnableChasm(namespaceName) {
+		return false
+	}
 	if headers.IsExperimentRequested(ctx, ChasmSchedulerExperiment) &&
 		wh.config.IsExperimentAllowed(ChasmSchedulerExperiment, namespaceName) {
 		return true

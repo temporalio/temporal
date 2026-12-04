@@ -29,6 +29,7 @@ func TestCHASMSchedulerRoutingAndCreationGates(t *testing.T) {
 
 	tests := []struct {
 		name              string
+		disableChasm      bool
 		enableCreation    bool
 		enableRouting     bool
 		allowedExp        []string
@@ -59,6 +60,16 @@ func TestCHASMSchedulerRoutingAndCreationGates(t *testing.T) {
 			expectCreation:    true,
 			expectRouting:     true,
 		},
+		{
+			name:              "chasm disabled overrides creation, routing, and experiment",
+			disableChasm:      true,
+			enableCreation:    true,
+			enableRouting:     true,
+			allowedExp:        []string{ChasmSchedulerExperiment},
+			requestExperiment: true,
+			expectCreation:    false,
+			expectRouting:     false,
+		},
 	}
 
 	for _, tc := range tests {
@@ -66,6 +77,7 @@ func TestCHASMSchedulerRoutingAndCreationGates(t *testing.T) {
 			t.Parallel()
 
 			config := NewConfig(dc.NewNoopCollection(), 1)
+			config.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(!tc.disableChasm)
 			config.EnableCHASMSchedulerCreation = dc.GetBoolPropertyFnFilteredByNamespace(tc.enableCreation)
 			config.CHASMSchedulerCreationRolloutPercent = dc.GetIntPropertyFnFilteredByNamespace(100)
 			config.EnableCHASMSchedulerRouting = dc.GetBoolPropertyFnFilteredByNamespace(tc.enableRouting)
