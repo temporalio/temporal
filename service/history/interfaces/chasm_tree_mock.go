@@ -247,6 +247,20 @@ func (mr *MockChasmTreeMockRecorder) FinishCloseTransaction(ctx, isActive any) *
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FinishCloseTransaction", reflect.TypeOf((*MockChasmTree)(nil).FinishCloseTransaction), ctx, isActive)
 }
 
+// HasPendingPureTaskRemoval mocks base method.
+func (m *MockChasmTree) HasPendingPureTaskRemoval() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasPendingPureTaskRemoval")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// HasPendingPureTaskRemoval indicates an expected call of HasPendingPureTaskRemoval.
+func (mr *MockChasmTreeMockRecorder) HasPendingPureTaskRemoval() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasPendingPureTaskRemoval", reflect.TypeOf((*MockChasmTree)(nil).HasPendingPureTaskRemoval))
+}
+
 // IsDirty mocks base method.
 func (m *MockChasmTree) IsDirty() bool {
 	m.ctrl.T.Helper()

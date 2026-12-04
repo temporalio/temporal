@@ -191,6 +191,8 @@ type (
 
 		newTasks           map[any][]taskWithAttributes // component value -> task & attributes
 		immediatePureTasks map[any][]taskWithAttributes // similar to newTasks, but will be executed at the end of the transaction
+		// The value reports whether a removed pure task had a physical timer.
+		speculativeTaskRemovals map[*Node]bool
 
 		// Pending framework metadata writes keyed by component value. Applied to
 		// each component's ChasmComponentAttributes during CloseTransaction so
@@ -2108,7 +2110,11 @@ func (n *Node) pruneSpeculativePureTasks() error {
 			continue
 		}
 
-		kept, err := node.filterSpeculativePureTasks(validateContext, componentTasks)
+		validTasks, err := node.validateSpeculativePureTasks(validateContext, componentTasks)
+		if err != nil {
+			return err
+		}
+		kept, err := node.filterSpeculativePureTasks(validateContext, validTasks)
 		if err != nil {
 			return err
 		}
@@ -2121,36 +2127,89 @@ func (n *Node) pruneSpeculativePureTasks() error {
 	return nil
 }
 
-func (n *Node) filterSpeculativePureTasks(validateContext Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
-	kept := componentTasks[:0]
-	singletons := make(map[uint32]int)
+func (n *Node) validateSpeculativePureTasks(ctx Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
+	validTasks := componentTasks[:0]
 	for _, task := range componentTasks {
 		registeredTask, ok := n.registry.taskFor(task.task)
 		if !ok || !registeredTask.isPureTask {
-			kept = append(kept, task)
+			validTasks = append(validTasks, task)
 			continue
 		}
-
-		valid, err := n.validateTask(validateContext, TaskInvocation{TaskAttributes: task.attributes}, task.task)
+		valid, err := n.validateNewTask(ctx, task)
 		if err != nil {
 			return nil, err
 		}
-		if !valid {
+		if valid {
+			validTasks = append(validTasks, task)
+		}
+	}
+	clear(componentTasks[len(validTasks):])
+	return validTasks, nil
+}
+
+func (n *Node) filterSpeculativePureTasks(ctx Context, componentTasks []taskWithAttributes) ([]taskWithAttributes, error) {
+	kept := componentTasks[:0]
+	singletons := make(map[uint32]int)
+	for _, task := range componentTasks {
+		rt, ok := n.registry.taskFor(task.task)
+		if !ok || !rt.isPureTask || rt.singletonMode == 0 {
+			kept = append(kept, task)
 			continue
 		}
-		if registeredTask.singletonMode != 0 {
-			if index, exists := singletons[registeredTask.taskTypeID]; exists {
-				if registeredTask.singletonMode == SingletonTaskModeReplace {
-					kept[index] = task
-				}
+		index, exists := singletons[rt.taskTypeID]
+		if !exists {
+			skip, err := n.resolveSpeculativePureSingleton(ctx, rt)
+			if err != nil {
+				return nil, err
+			}
+			if skip {
 				continue
 			}
-			singletons[registeredTask.taskTypeID] = len(kept)
+			singletons[rt.taskTypeID] = len(kept)
+			kept = append(kept, task)
+		} else if rt.singletonMode == SingletonTaskModeReplace {
+			kept[index] = task
 		}
-		kept = append(kept, task)
 	}
 	clear(componentTasks[len(kept):])
 	return kept, nil
+}
+
+// resolveSpeculativePureSingleton applies a valid scheduled singleton to the cached pure task list.
+func (n *Node) resolveSpeculativePureSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
+	componentAttr := n.serializedNode.GetMetadata().GetComponentAttributes()
+	taskList := &componentAttr.PureTasks
+	index := singletonTaskIndex(*taskList, rt)
+	if index < 0 {
+		return false, nil
+	}
+
+	existingTask := (*taskList)[index]
+	if rt.singletonMode == SingletonTaskModeIgnore {
+		valid, err := n.validatePersistedTask(ctx, existingTask)
+		if err != nil || valid {
+			return valid, err
+		}
+	}
+
+	n.removeLogicalTask(taskList, index)
+	if n.speculativeTaskRemovals == nil {
+		n.speculativeTaskRemovals = make(map[*Node]bool)
+	}
+	n.speculativeTaskRemovals[n] = n.speculativeTaskRemovals[n] ||
+		existingTask.GetPhysicalTaskStatus() == physicalTaskStatusCreated
+	n.markSubtreeDirty()
+	return false, nil
+}
+
+// HasPendingPureTaskRemoval reports whether to close on a pure timer after removing its logical task.
+func (n *Node) HasPendingPureTaskRemoval() bool {
+	for _, hasPhysicalPureTimer := range n.speculativeTaskRemovals {
+		if hasPhysicalPureTimer {
+			return true
+		}
+	}
+	return false
 }
 
 // findAttachedNode looks up a component that is still in the tree.
@@ -2799,18 +2858,9 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 				return err
 			}
 
-			if cleanedUp {
-				// add the current node to UpdatedNodes map if it's not already there
-				encodedPath, err := node.getEncodedPath()
-				if err != nil {
+			if _, removedSpeculatively := n.speculativeTaskRemovals[node]; cleanedUp || removedSpeculatively {
+				if err := n.markMetadataUpdated(node); err != nil {
 					return err
-				}
-				if _, exists := n.mutation.UpdatedNodes[encodedPath]; !exists {
-					// Mark the node as updated so changes will get replicated.
-					node.updateLastUpdateVersionedTransition()
-
-					n.mutation.UpdatedNodes[encodedPath] = node.serializedNode
-					delete(n.mutation.DeletedNodes, encodedPath)
 				}
 			}
 		}
@@ -3024,29 +3074,23 @@ func (n *Node) validateTask(
 	)
 }
 
-func (n *Node) closeTransactionCleanupInvalidTasks(
-	validateContext Context,
-) (bool, error) {
+func (n *Node) validatePersistedTask(ctx Context, task *persistencespb.ChasmComponentAttributes_Task) (bool, error) {
+	instance, err := n.deserializeComponentTask(task)
+	if err != nil {
+		return false, err
+	}
+	return n.validateTask(ctx, TaskInvocation{TaskAttributes: TaskAttributes{
+		ScheduledTime: task.GetScheduledTime().AsTime(),
+		Destination:   task.GetDestination(),
+	}}, instance)
+}
+
+func (n *Node) closeTransactionCleanupInvalidTasks(validateContext Context) (bool, error) {
 	// Validate existing tasks and remove invalid ones.
 	var validationErr error
 	cleanedUp := false
 	deleteFunc := func(existingTask *persistencespb.ChasmComponentAttributes_Task) bool {
-		existingTaskInstance, err := n.deserializeComponentTask(existingTask)
-		if err != nil {
-			validationErr = err
-			return false
-		}
-
-		valid, err := n.validateTask(
-			validateContext,
-			TaskInvocation{
-				TaskAttributes: TaskAttributes{
-					ScheduledTime: existingTask.GetScheduledTime().AsTime(),
-					Destination:   existingTask.GetDestination(),
-				},
-			},
-			existingTaskInstance,
-		)
+		valid, err := n.validatePersistedTask(validateContext, existingTask)
 		if err != nil {
 			validationErr = err
 			return false
@@ -3081,23 +3125,41 @@ func (n *Node) applySingletonMode(
 		return false
 	}
 
-	idx := slices.IndexFunc(*taskList, func(t *persistencespb.ChasmComponentAttributes_Task) bool {
-		return t.TypeId == rt.taskTypeID
-	})
+	idx := singletonTaskIndex(*taskList, rt)
 	if idx == -1 {
 		return false
 	}
 
 	switch rt.singletonMode {
 	case SingletonTaskModeReplace:
-		delete(n.taskValueCache, (*taskList)[idx].Data)
-		*taskList = slices.Delete(*taskList, idx, idx+1)
+		n.removeLogicalTask(taskList, idx)
 		return false
 	case SingletonTaskModeIgnore:
 		return true
 	default:
 		return false
 	}
+}
+
+func singletonTaskIndex(taskList []*persistencespb.ChasmComponentAttributes_Task, rt *RegistrableTask) int {
+	return slices.IndexFunc(taskList, func(task *persistencespb.ChasmComponentAttributes_Task) bool {
+		return task.GetTypeId() == rt.taskTypeID
+	})
+}
+
+func (n *Node) removeLogicalTask(taskList *[]*persistencespb.ChasmComponentAttributes_Task, index int) {
+	delete(n.taskValueCache, (*taskList)[index].GetData())
+	*taskList = slices.Delete(*taskList, index, index+1)
+}
+
+func (n *Node) validateNewTask(ctx Context, task taskWithAttributes) (bool, error) {
+	if !task.attributes.IsValid() {
+		return false, softassert.UnexpectedInternalErr(
+			n.logger,
+			"task attributes cannot have both destination and scheduled specified",
+			fmt.Errorf("attributes: %v", task.attributes))
+	}
+	return n.validateTask(ctx, TaskInvocation{TaskAttributes: task.attributes}, task.task)
 }
 
 func (n *Node) closeTransactionHandleNewTasks(
@@ -3114,18 +3176,7 @@ func (n *Node) closeTransactionHandleNewTasks(
 	sortPureTasks := false
 
 	for _, newTask := range newTasks {
-		if !newTask.attributes.IsValid() {
-			return softassert.UnexpectedInternalErr(
-				n.logger,
-				"task attributes cannot have both destination and scheduled specified",
-				fmt.Errorf("attributes: %v", newTask.attributes))
-		}
-
-		valid, err := n.validateTask(
-			validateContext,
-			TaskInvocation{TaskAttributes: newTask.attributes},
-			newTask.task,
-		)
+		valid, err := n.validateNewTask(validateContext, newTask)
 		if err != nil {
 			return err
 		}
@@ -3384,6 +3435,7 @@ func (s *transactionState) clearTransactionState() {
 	}
 
 	s.newTasks = make(map[any][]taskWithAttributes)
+	s.speculativeTaskRemovals = nil
 	if len(s.immediatePureTasks) != 0 {
 		// immediatePureTasks should already be empty after executeImmediatePureTasks() unless there's an error.
 		s.immediatePureTasks = make(map[any][]taskWithAttributes)
@@ -3411,6 +3463,7 @@ func (s *transactionState) hasPendingWrites() bool {
 		len(s.systemMutation.UpdatedNodes) != 0 ||
 		len(s.systemMutation.DeletedNodes) != 0 ||
 		len(s.newTasks) != 0 ||
+		len(s.speculativeTaskRemovals) != 0 ||
 		len(s.immediatePureTasks) != 0 ||
 		len(s.pendingRequestLinks) != 0 ||
 		len(s.pendingUserMetadata) != 0 ||
