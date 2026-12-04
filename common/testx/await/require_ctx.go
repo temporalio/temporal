@@ -43,16 +43,17 @@ func hardDeadlockTimeout() time.Duration {
 const postAwaitTimeoutReserve = 10 * time.Second
 
 // Require polls condition until it returns without assertion failures, or
-// until ctx is canceled or timeout expires (whichever is earliest).
+// until ctx is canceled or the timeout expires (whichever is earliest). Pass
+// [Timeout] to set the timeout; the default is 10s.
 //
 // Pass the *await.T to require.*/assert.* — failures cause a retry, not a
 // test failure. Use t.Context() inside the callback to honor the timeout.
 //
 // Polling backs off from 100ms to 2s. Pass [PollBackoff] to change where it starts, or
 // [PollFixed] for a constant interval.
-func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout time.Duration, opts ...Option) {
+func Require(ctx context.Context, tb testing.TB, condition func(*T), opts ...Option) {
 	tb.Helper()
-	run(ctx, tb, condition, legacyConfig(timeout, 0, "").with(opts), "Require", requireMisuseHint, true)
+	run(ctx, tb, condition, newConfig().with(opts), "Require", requireMisuseHint, true)
 }
 
 // Requiref is like [Require] but adds a formatted message to the timeout
