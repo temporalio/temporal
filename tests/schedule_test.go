@@ -33,6 +33,7 @@ import (
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payload"
@@ -6477,6 +6478,58 @@ func TestScheduleCHASMSuite(t *testing.T) {
 	parallelsuite.Run(t, &ScheduleCHASMSuite{})
 }
 
+// Backfills of the same time share a workflow ID, so the second start gets "Too many starts".
+func TestScheduleCHASMOverlappingBackfillsNotCountedAsActionErrors(t *testing.T) {
+	t.Parallel()
+	env := newScheduleEnv(t, append(scheduleCommonOpts(t),
+		// Required for history to return "Too many starts".
+		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowIdReuseStartTimeValidation, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 5*time.Second),
+	)...)
+	ctx := chasmContextFactory(testcore.NewContext())
+	capture := env.StartNamespaceMetricCapture()
+	logs := env.StartNamespaceLogCapture()
+	sid, wid, wt := testcore.RandomizeStr("overlapping-backfills"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
+	var runs atomic.Int32
+	env.registerCountingWorkflow(wt, &runs)
+	env.createSchedule(ctx, t, sid, &schedulepb.Schedule{
+		Spec:   intervalSpec(noOpInterval),
+		Action: env.startWorkflowAction(wid, wt),
+		State:  &schedulepb.ScheduleState{Paused: true},
+	})
+	describe := func(t require.TestingT) *workflowservice.DescribeScheduleResponse {
+		response, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
+			Namespace: env.Namespace().String(), ScheduleId: sid,
+		})
+		require.NoError(t, err)
+		return response
+	}
+
+	backfillTime := time.Now().UTC().Truncate(noOpInterval).Add(-noOpInterval)
+	env.patchSchedule(ctx, t, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+	var first *commonpb.WorkflowExecution
+	await.Require(ctx, t, func(t *await.T) {
+		actions := describe(t).GetInfo().GetRecentActions()
+		require.Len(t, actions, 1)
+		first = actions[0].GetStartWorkflowResult()
+	}, awaitTimeout, pollInterval)
+	require.NoError(t, env.SdkClient().GetWorkflow(ctx, first.GetWorkflowId(), first.GetRunId()).Get(ctx, nil))
+
+	env.patchSchedule(ctx, t, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+	await.Require(ctx, t, func(t *await.T) {
+		require.Equal(t, int64(2), describe(t).GetInfo().GetActionCount())
+		require.Equal(t, int32(2), runs.Load())
+	}, awaitTimeout, pollInterval)
+
+	require.True(t, slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
+		return record.Message == "failed to start workflow" && slices.ContainsFunc(record.Tags, func(field tag.Tag) bool {
+			return field.Key() == "error" && strings.Contains(fmt.Sprint(field.Value()), "Too many starts")
+		})
+	}), "expected the second backfill to be rejected with Too many starts")
+	tags := map[string]string{metrics.ScheduleBackendTag: metrics.ScheduleBackendChasm, metrics.ScheduleActionTypeTag: metrics.ScheduleActionStartWorkflow}
+	require.Zero(t, countMetric(capture, metrics.ScheduleActionErrors.Name(), tags))
+}
+
 func TestScheduleCHASMStartsAfterAPSRetryExhaustion(t *testing.T) {
 	t.Parallel()
 	for _, policy := range []enumspb.ScheduleOverlapPolicy{
@@ -7228,9 +7281,8 @@ func (s *ScheduleCHASMSuite) TestScheduleCountsVisibility() {
 // the same metric name with different label keys. A single-process server shares
 // one Prometheus registry across history (V2) and worker (V1), and Prometheus
 // drops a metric whose label set differs from the one first registered.
-func TestScheduleMetricLabelsMatchAcrossBackends(t *testing.T) {
-	t.Parallel()
-	env := newScheduleEnv(t, testcore.WithWorkerService("V1 scheduler"))
+func (s *ScheduleV1Suite) TestScheduleMetricLabelsMatchAcrossBackends() {
+	env := newScheduleEnv(s.T(), testcore.WithWorkerService("V1 scheduler"))
 	metricCapture := env.StartNamespaceMetricCapture()
 
 	wt := testcore.RandomizeStr("sched-labels-wt")
@@ -7248,17 +7300,17 @@ func TestScheduleMetricLabelsMatchAcrossBackends(t *testing.T) {
 		sids[backend] = sid
 		// The gated workflow never completes, so every tick after the first is
 		// skipped by the SKIP overlap policy.
-		env.createSchedule(ctx, t, sid, &schedulepb.Schedule{
+		env.createSchedule(ctx, s.T(), sid, &schedulepb.Schedule{
 			Spec:     intervalSpec(fastInterval),
 			Action:   env.startWorkflowAction(testcore.RandomizeStr("sched-labels-wf-"+backend), wt),
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP},
 		})
 		cancel()
 	}
-	t.Cleanup(func() {
+	s.T().Cleanup(func() {
 		for backend, sid := range sids {
 			ctx, cancel := context.WithTimeout(backends[backend](testcore.NewContext()), awaitTimeout)
-			env.completeRunningWorkflows(ctx, t, sid)
+			env.completeRunningWorkflows(ctx, s.T(), sid)
 			cancel()
 		}
 	})
@@ -7281,12 +7333,12 @@ func TestScheduleMetricLabelsMatchAcrossBackends(t *testing.T) {
 		metrics.ScheduleGenerateLatency.Name(),
 	}
 	for _, name := range shared {
-		await.RequireTruef(t, func() bool {
+		s.AwaitTruef(func() bool {
 			keys := labelKeysByBackend(name)
 			return len(keys[metrics.ScheduleBackendLegacy]) > 0 && len(keys[metrics.ScheduleBackendChasm]) > 0
 		}, awaitTimeout, pollInterval, "%s should be emitted by both backends", name)
 		keys := labelKeysByBackend(name)
-		require.Equal(t, keys[metrics.ScheduleBackendLegacy], keys[metrics.ScheduleBackendChasm],
+		s.Equal(keys[metrics.ScheduleBackendLegacy], keys[metrics.ScheduleBackendChasm],
 			"%s label keys differ between V1 and V2", name)
 	}
 }
