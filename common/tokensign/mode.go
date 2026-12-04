@@ -51,7 +51,7 @@ var ModeSetting = dynamicconfig.NewNamespaceTypedSettingWithConverter(
 	convertModes,
 	map[Kind]Mode(nil),
 	`Maps each token kind to its signing rollout mode for a namespace: off, verify,
-sign, or enforce. A kind that is not listed is off. Every mode verifies signed tokens, so moving a
+sign, or enforce. A kind that is not listed is considered "off". Every mode verifies signed tokens, so moving a
 kind back to an earlier mode is always safe; moving forward is safe only once every cluster the
 namespace can reach is ready for the next mode. An invalid mode name makes the whole value invalid,
 and every kind falls back to off. Example: {"nexus-callback": "verify"}.`,

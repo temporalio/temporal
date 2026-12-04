@@ -25,7 +25,7 @@ type providerParams struct {
 //
 // Running without a key file is logged at Info, not Warn: signing is off by default, so
 // nothing is less protected than before. The warning that matters comes from the Signer,
-// which logs an error and counts token_signing_key_missing once a token kind is moved to a
+// which logs an error and counts tokensign_signing_key_missing once a token kind is moved to a
 // mode that needs keys.
 func KeyProviderProvider(p providerParams) (tokensign.KeyProvider, error) {
 	if p.Config.KeyFile == "" {

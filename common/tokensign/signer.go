@@ -61,20 +61,23 @@ func NewSigner(
 
 func (s *signer) Sign(ctx context.Context, kind Kind, namespaceID string, payload []byte, life Lifetime) ([]byte, error) {
 	if kind == "" {
-		return nil, errors.New("tokensign: kind is empty")
+		return nil, errors.New("tokensign: token kind is required")
 	}
 	if namespaceID == "" {
-		return nil, errors.New("tokensign: namespace ID is empty")
+		return nil, errors.New("tokensign: namespace ID is required")
 	}
-	if !life.NotBefore.IsZero() && !life.ExpiresAt.IsZero() && !life.ExpiresAt.After(life.NotBefore) {
-		return nil, fmt.Errorf("tokensign: lifetime expires at %v, not after its start %v", life.ExpiresAt, life.NotBefore)
+	// Verify ExpiresAt is after NotBefore, if both are set.
+	if !life.NotBefore.IsZero() && !life.ExpiresAt.IsZero() {
+		if !life.ExpiresAt.After(life.NotBefore) {
+			return nil, fmt.Errorf("tokensign: lifetime expires at %v, not after its start %v", life.ExpiresAt, life.NotBefore)
+		}
 	}
 	nsName, err := s.namespaces.GetNamespaceName(namespace.ID(namespaceID))
 	if err != nil {
 		return nil, err
 	}
 	mode := s.mode(kind, nsName)
-	record := func(outcome string) {
+	recordOutcome := func(outcome string) {
 		metricSignRequests.With(s.metricsHandler).Record(1, s.tags(kind, nsName, mode, outcome)...)
 	}
 
@@ -85,7 +88,7 @@ func (s *signer) Sign(ctx context.Context, kind Kind, namespaceID string, payloa
 				s.reportMissingKey(kind, nsName, mode, err)
 			}
 		}
-		record(outcomeUnsigned)
+		recordOutcome(outcomeUnsigned)
 		return payload, nil
 	}
 
@@ -94,18 +97,18 @@ func (s *signer) Sign(ctx context.Context, kind Kind, namespaceID string, payloa
 		s.reportMissingKey(kind, nsName, mode, err)
 		if mode == ModeSign && errors.Is(err, ErrUnknownKey) {
 			// Keys come before tokens: with no active key, ModeSign mints unsigned.
-			record(outcomeUnsigned)
+			recordOutcome(outcomeUnsigned)
 			return payload, nil
 		}
-		record(outcomeError)
+		recordOutcome(outcomeError)
 		return nil, err
 	}
 	token, err := encode(key, kind, namespaceID, payload, life)
 	if err != nil {
-		record(outcomeError)
+		recordOutcome(outcomeError)
 		return nil, err
 	}
-	record(outcomeSigned)
+	recordOutcome(outcomeSigned)
 	return token, nil
 }
 

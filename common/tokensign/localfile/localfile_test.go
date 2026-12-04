@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/tokensign"
 	"go.temporal.io/server/common/tokensign/tokensigntest"
@@ -148,7 +149,7 @@ func TestReload(t *testing.T) {
 
 	// A bad edit keeps the keys already loaded.
 	writeFile(t, path, "keys: [")
-	require.Error(t, p.reload())
+	require.ErrorContains(t, p.reload(), "key file is not valid YAML")
 	require.Equal(t, k2.ID, activeID())
 
 	// Revoke K1.
@@ -157,6 +158,13 @@ func TestReload(t *testing.T) {
 	require.NoError(t, p.reload())
 	_, err = p.VerifyingKey(t.Context(), "kind", "ns", k1.ID)
 	require.ErrorIs(t, err, tokensign.ErrKeyRevoked)
+
+	// Dropping K1 from the file is allowed: its tokens now fail as unknown-key, not revoked.
+	writeKeyFile(t, path, []tokensigntest.KeySpec{k2})
+	require.NoError(t, p.reload())
+	_, err = p.VerifyingKey(t.Context(), "kind", "ns", k1.ID)
+	require.ErrorIs(t, err, tokensign.ErrUnknownKey)
+	require.Equal(t, k2.ID, activeID())
 }
 
 func TestStartStop(t *testing.T) {
@@ -170,8 +178,10 @@ func TestStartStop(t *testing.T) {
 	p.Stop()
 	p.Stop()
 
-	// Stop without Start must not block.
+	// Stop without Start must not block, and Start after Stop must not start the loop.
 	p, err = New(Config{KeyFile: path}, log.NewTestLogger())
 	require.NoError(t, err)
 	p.Stop()
+	p.Start()
+	require.Equal(t, common.DaemonStatusStopped, p.status.Load())
 }

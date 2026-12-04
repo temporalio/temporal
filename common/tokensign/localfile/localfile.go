@@ -15,6 +15,10 @@
 // old key once nothing it signed is still in use. To revoke a key, mark it revoked and keep it
 // in the file: removing it would turn a permanent rejection into a retryable one.
 //
+// Each reread replaces the whole keyring. A key missing from the new file is forgotten, and
+// tokens it signed fail as signed by an unknown key, which is retryable, until the key comes
+// back. A reread that drops keys logs a warning naming them.
+//
 // The secrets are plaintext at rest, like TLS private keys. The file must be a regular local
 // file that neither group nor others can read (for example mode 0600; for a Kubernetes secret
 // volume, set defaultMode to 0400).
@@ -29,10 +33,11 @@ import (
 	"maps"
 	"os"
 	"runtime"
-	"sync"
+	"slices"
 	"sync/atomic"
 	"time"
 
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/tokensign"
@@ -40,8 +45,9 @@ import (
 )
 
 // DefaultRefreshInterval is how often the key file is reread when [Config.RefreshInterval] is
-// unset. A revoked key stops verifying within one interval.
-const DefaultRefreshInterval = time.Minute
+// unset. A revoked key stops verifying within one interval. Rotation does not depend on it
+// beyond waiting one interval between steps.
+const DefaultRefreshInterval = 5 * time.Minute
 
 // Config configures the key file.
 type Config struct {
@@ -51,19 +57,18 @@ type Config struct {
 	RefreshInterval time.Duration `yaml:"refreshInterval"`
 }
 
-type (
-	fileFormat struct {
-		Keys []fileKey `yaml:"keys"`
-	}
-	fileKey struct {
-		ID     string `yaml:"id"`
-		Secret string `yaml:"secret"`
-		State  string `yaml:"state"`
-	}
-)
+type fileFormat struct {
+	Keys []fileKey `yaml:"keys"`
+}
+
+type fileKey struct {
+	ID     string `yaml:"id"`
+	Secret string `yaml:"secret"`
+	State  string `yaml:"state"`
+}
 
 // Provider is a [tokensign.KeyProvider] backed by a key file. It holds one keyring for every
-// kind and namespace.
+// token kind and namespace.
 type Provider struct {
 	path     string
 	interval time.Duration
@@ -71,10 +76,11 @@ type Provider struct {
 
 	keyring atomic.Pointer[tokensign.Keyring]
 
-	startOnce sync.Once
-	stopOnce  sync.Once
-	stopCh    chan struct{}
-	doneCh    chan struct{}
+	// status is a common.DaemonStatus value. It moves only forward, so Start runs the reread
+	// loop at most once and never after Stop.
+	status atomic.Int32
+	stopCh chan struct{} // closed by Stop to end the reread loop
+	doneCh chan struct{} // closed by the reread loop when it returns
 }
 
 var _ tokensign.KeyProvider = (*Provider)(nil)
@@ -105,21 +111,25 @@ func New(cfg Config, logger log.Logger) (*Provider, error) {
 	return p, nil
 }
 
-// Start rereads the key file every refresh interval until Stop.
+// Start rereads the key file every refresh interval until Stop. Calls after the first, or
+// after Stop, do nothing.
 func (p *Provider) Start() {
-	p.startOnce.Do(func() { go p.refreshLoop() })
+	if p.status.CompareAndSwap(common.DaemonStatusInitialized, common.DaemonStatusStarted) {
+		go p.refreshLoop()
+	}
 }
 
-// Stop ends the reread loop. The keys already loaded stay in use.
+// Stop ends the reread loop and waits for it to return. The keys already loaded stay in use.
+// Calls after the first do nothing.
 func (p *Provider) Stop() {
-	p.stopOnce.Do(func() {
-		close(p.stopCh)
-		started := true
-		p.startOnce.Do(func() { started = false })
-		if started {
-			<-p.doneCh
-		}
-	})
+	prev := p.status.Swap(common.DaemonStatusStopped)
+	if prev == common.DaemonStatusStopped {
+		return
+	}
+	close(p.stopCh)
+	if prev == common.DaemonStatusStarted {
+		<-p.doneCh
+	}
 }
 
 func (p *Provider) refreshLoop() {
@@ -138,6 +148,11 @@ func (p *Provider) refreshLoop() {
 
 // reload rereads the file. On failure it keeps the keys it has, so a bad edit never removes
 // keys from a running process.
+//
+// A valid file replaces the keyring outright, including when it drops keys the old one had.
+// That is how a fully retired key is removed, so it is allowed, but it is the sharp edge of
+// this provider: a key dropped while tokens it signed are still in use makes those tokens fail
+// as unknown-key (retryable) until the key returns. Such a reload logs a warning.
 func (p *Provider) reload() error {
 	kr, err := load(p.path)
 	if err != nil {
@@ -146,9 +161,22 @@ func (p *Provider) reload() error {
 		return err
 	}
 	old := p.keyring.Swap(kr)
-	if !maps.Equal(old.States(), kr.States()) {
-		p.logger.Info("Token signing keys changed", tag.String("key-file", p.path), tag.Value(stateNames(kr)))
+	oldStates, newStates := old.States(), kr.States()
+	if maps.Equal(oldStates, newStates) {
+		return nil
 	}
+	var removed []string
+	for id := range oldStates {
+		if _, ok := newStates[id]; !ok {
+			removed = append(removed, id)
+		}
+	}
+	if len(removed) > 0 {
+		slices.Sort(removed)
+		p.logger.Warn("Token signing keys removed from the key file; tokens they signed no longer verify",
+			tag.String("key-file", p.path), tag.Strings("removed-key-ids", removed))
+	}
+	p.logger.Info("Token signing keys changed", tag.String("key-file", p.path), tag.Value(stateNames(kr)))
 	return nil
 }
 

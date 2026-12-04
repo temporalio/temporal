@@ -332,22 +332,8 @@ func TestMetrics(t *testing.T) {
 		}
 		return out
 	}
-	require.Equal(t, []string{"signed"}, outcomes("token_sign_requests"))
-	require.Equal(t, []string{"signed", "unsigned"}, outcomes("token_verify_requests"))
-}
-
-func TestRoutingNamespace(t *testing.T) {
-	keys, _ := tokensigntest.NewKeys(t)
-	s := tokensigntest.NewSigner(t, keys, modes(tokensign.ModeSign), nil)
-	token, err := s.Sign(t.Context(), testKind, testNS, testPayload, tokensign.Lifetime{})
-	require.NoError(t, err)
-
-	ns, err := tokensign.RoutingNamespace(token)
-	require.NoError(t, err)
-	require.Equal(t, testNS, ns)
-
-	_, err = tokensign.RoutingNamespace(testPayload)
-	require.ErrorIs(t, err, tokensign.ErrInvalidToken)
+	require.Equal(t, []string{"signed"}, outcomes("tokensign_sign_requests"))
+	require.Equal(t, []string{"signed", "unsigned"}, outcomes("tokensign_verify_requests"))
 }
 
 func TestToServiceError(t *testing.T) {

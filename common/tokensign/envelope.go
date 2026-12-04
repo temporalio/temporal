@@ -40,19 +40,6 @@ func IsSigned(token []byte) bool {
 	return len(token) > 0 && token[0] == signedMarker
 }
 
-// RoutingNamespace returns the namespace ID a signed token claims, unverified, so a caller can
-// route the token to the process that holds its key. It returns nothing else. [Signer.Verify]
-// checks the same field against the namespace it is given.
-//
-// It returns [ErrInvalidToken] for an unsigned or malformed token.
-func RoutingNamespace(token []byte) (namespaceID string, err error) {
-	_, body, err := decode(token)
-	if err != nil {
-		return "", err
-	}
-	return body.GetNamespaceId(), nil
-}
-
 // encode builds a signed token. key signs the body bytes together with kind and namespaceID.
 func encode(key SigningKey, kind Kind, namespaceID string, payload []byte, life Lifetime) ([]byte, error) {
 	body := &tokenspb.SignedToken_Body{

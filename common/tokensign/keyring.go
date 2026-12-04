@@ -10,8 +10,11 @@ import (
 type KeyState int
 
 const (
+	// KeyStateUnknown is the zero value: a state that was never set or could not be parsed. A
+	// keyring rejects it, so a key can never end up in a state by accident.
+	KeyStateUnknown KeyState = iota
 	// KeyStateActive keys sign and verify. A keyring has at most one.
-	KeyStateActive KeyState = iota + 1
+	KeyStateActive
 	// KeyStateVerifyOnly keys only verify: a key being delivered before it signs, or one being
 	// retired while the tokens it signed are still in use.
 	KeyStateVerifyOnly
@@ -23,6 +26,12 @@ var keyStateNames = map[KeyState]string{
 	KeyStateActive:     "active",
 	KeyStateVerifyOnly: "verify-only",
 	KeyStateRevoked:    "revoked",
+}
+
+// valid reports whether s is one of the named states. [KeyStateUnknown] is not.
+func (s KeyState) valid() bool {
+	_, ok := keyStateNames[s]
+	return ok
 }
 
 func (s KeyState) String() string {
@@ -39,7 +48,7 @@ func ParseKeyState(s string) (KeyState, error) {
 			return state, nil
 		}
 	}
-	return 0, fmt.Errorf("tokensign: unknown key state %q, want active, verify-only, or revoked", s)
+	return KeyStateUnknown, fmt.Errorf("tokensign: unknown key state %q, want active, verify-only, or revoked", s)
 }
 
 // KeyringEntry is one key in a [Keyring].
@@ -64,7 +73,7 @@ func NewKeyring(entries ...KeyringEntry) (*Keyring, error) {
 			return nil, errors.New("tokensign: keyring entry has no key")
 		}
 		id := e.Key.ID()
-		if _, ok := keyStateNames[e.State]; !ok {
+		if !e.State.valid() {
 			return nil, fmt.Errorf("tokensign: key %q has invalid state %v", id, e.State)
 		}
 		if _, dup := kr.entries[id]; dup {

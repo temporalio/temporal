@@ -54,8 +54,10 @@ func TestNewKeyring_Validation(t *testing.T) {
 		tokensign.KeyringEntry{Key: hmacKey(t, "a"), State: tokensign.KeyStateRevoked})
 	require.ErrorContains(t, err, "duplicate")
 
-	_, err = tokensign.NewKeyring(tokensign.KeyringEntry{Key: a})
-	require.ErrorContains(t, err, "invalid state")
+	for _, state := range []tokensign.KeyState{tokensign.KeyStateUnknown, tokensign.KeyState(99)} {
+		_, err = tokensign.NewKeyring(tokensign.KeyringEntry{Key: a, State: state})
+		require.ErrorContains(t, err, "invalid state", "state %v", state)
+	}
 
 	_, err = tokensign.NewKeyring(tokensign.KeyringEntry{State: tokensign.KeyStateActive})
 	require.Error(t, err)
@@ -75,6 +77,9 @@ func TestParseKeyState(t *testing.T) {
 	got, err := tokensign.ParseKeyState("Verify-Only")
 	require.NoError(t, err)
 	require.Equal(t, tokensign.KeyStateVerifyOnly, got)
-	_, err = tokensign.ParseKeyState("retired")
-	require.Error(t, err)
+	for _, bad := range []string{"retired", "", tokensign.KeyStateUnknown.String()} {
+		got, err = tokensign.ParseKeyState(bad)
+		require.ErrorContains(t, err, "unknown key state", "input %q", bad)
+		require.Equal(t, tokensign.KeyStateUnknown, got)
+	}
 }
