@@ -3676,40 +3676,32 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 		return nil, err
 	}
 
-	// Phase 1: Write sentinel to V1 key space (dummy workflow) to prevent a
-	// concurrent V1 CreateSchedule from succeeding for the same schedule ID.
-	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		if err := wh.writeSchedulerWorkflowSentinel(ctx, namespaceID.String(), request); err != nil {
-			if _, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); !ok {
-				return nil, err
-			}
-			// V1 key is occupied. Check if it's a sentinel (proceed) or real scheduler (fail).
-			isReal, checkErr := wh.isRealSchedulerInV1KeySpace(ctx, namespaceID.String(), request.Namespace, request.ScheduleId)
-			if checkErr != nil {
-				return nil, checkErr
-			}
-			if isReal {
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("schedule %q is already registered", request.ScheduleId), "", "")
-			}
+	// Reserve the workflow key before creating the CHASM scheduler.
+	if wh.scheduleSentinelsEnabled(request.GetNamespace()) {
+		alreadyCreated, err := wh.writeSchedulerWorkflowSentinel(ctx, namespaceID.String(), request)
+		if err != nil {
+			return nil, err
+		}
+		if alreadyCreated {
+			return initialV1CreateScheduleResponse(), nil
 		}
 	}
+	return wh.startScheduleCHASM(ctx, namespaceID.String(), request)
+}
 
+func (wh *WorkflowHandler) startScheduleCHASM(
+	ctx context.Context,
+	namespaceID string,
+	request *workflowservice.CreateScheduleRequest,
+) (*workflowservice.CreateScheduleResponse, error) {
 	// Phase 2: Write real CHASM scheduler.
 	res, err := wh.schedulerClient.CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
-		NamespaceId:     namespaceID.String(),
+		NamespaceId:     namespaceID,
 		FrontendRequest: request,
 	})
 	if err != nil {
-		// The CHASM handler returns NotFound when the key is occupied by a
-		// sentinel (written by a V1-path node that raced us). Translate to
-		// WorkflowExecutionAlreadyStarted so the SDK can map it to
-		// ErrScheduleAlreadyRunning.
 		if isSchedulerErrorLegacyRoutable(err) {
-			wh.logger.Warn("CreateSchedule race detected: sentinel found at CHASM key",
-				tag.ScheduleID(request.ScheduleId))
-			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-				fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+			return nil, serviceerror.NewUnavailablef("schedule %q: creation is in progress, retry", request.GetScheduleId())
 		}
 		if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyExistsErr.Message, "", "")
@@ -3735,10 +3727,16 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
 		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId); err != nil {
-			// Translate AlreadyExists (from CHASM handler) to
-			// WorkflowExecutionAlreadyStarted for SDK compatibility.
-			if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyExistsErr.Message, "", "")
+			if _, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
+				// The CHASM create verifies the exact deduplicated run and returns
+				// its backend's conflict token. A different request remains a conflict.
+				if _, err := wh.validator.UnaliasedSearchAttributesFrom(request.GetSearchAttributes(), request.GetNamespace()); err != nil {
+					return nil, err
+				}
+				if err := wh.validateSchedulePayloadSize(ctx, request.GetNamespace(), request.GetScheduleId(), request.GetSchedule(), request.GetMemo(), "CreateSchedule"); err != nil {
+					return nil, err
+				}
+				return wh.startScheduleCHASM(ctx, namespaceID.String(), request)
 			}
 			// Ignore unimplemented to avoid issues with mixed brain testing.
 			//
@@ -3809,7 +3807,7 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 		SearchAttributes:         sa,
 		Priority:                 &commonpb.Priority{}, // ie default priority
 	}
-	_, err = wh.historyClient.StartWorkflowExecution(
+	startResp, err := wh.historyClient.StartWorkflowExecution(
 		ctx,
 		common.CreateHistoryStartWorkflowRequest(
 			namespaceID.String(),
@@ -3820,47 +3818,55 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 		),
 	)
 
+	runID := startResp.GetRunId()
 	if err != nil {
-		if _, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); ok {
-			// V1 key is occupied. Check if it's a sentinel (race) or real scheduler.
-			isReal, checkErr := wh.isRealSchedulerInV1KeySpace(ctx, namespaceID.String(), request.Namespace, request.ScheduleId)
-			if checkErr != nil {
-				return nil, checkErr
-			}
-			if !isReal {
-				// A dummy workflow exists — a CHASM-path node raced us.
-				wh.logger.Warn("CreateSchedule race detected: sentinel found at V1 key",
-					tag.ScheduleID(request.ScheduleId))
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
-			}
-			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-				fmt.Sprintf("schedule %q is already registered", request.ScheduleId), "", "")
+		alreadyStarted, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err)
+		if !ok {
+			return nil, err
 		}
+		runID = alreadyStarted.RunId
+	}
+	desc, readErr := wh.describeScheduleWorkflowRun(ctx, namespaceID.String(), request, runID)
+	if readErr != nil {
+		return nil, readErr
+	}
+	info := desc.GetWorkflowExecutionInfo()
+	if info.GetType().GetName() == dummy.DummyWFTypeName {
+		return nil, serviceerror.NewUnavailablef("schedule %q: creation is in progress, retry", request.GetScheduleId())
+	}
+	if err != nil {
 		return nil, err
 	}
+	if info.GetType().GetName() != scheduler.WorkflowType || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return nil, serviceerror.NewUnavailablef("schedule %q: scheduler is not running, retry", request.GetScheduleId())
+	}
+	return initialV1CreateScheduleResponse(), nil
+}
+
+func initialV1CreateScheduleResponse() *workflowservice.CreateScheduleResponse {
 	token := make([]byte, 8)
 	binary.BigEndian.PutUint64(token, scheduler.InitialConflictToken)
 	return &workflowservice.CreateScheduleResponse{
 		ConflictToken: token,
-	}, nil
+	}
 }
 
 // writeSchedulerWorkflowSentinel starts a dummy workflow to reserve the V1
 // workflow ID space for the given schedule ID. The dummy workflow sleeps for a
-// fixed duration and then completes, releasing the reservation.
+// fixed duration and then completes, releasing the reservation. It returns true
+// when the same request already created a real V1 scheduler.
 func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 	ctx context.Context,
 	namespaceID string,
 	request *workflowservice.CreateScheduleRequest,
-) error {
+) (alreadyCreated bool, err error) {
 	startReq := &workflowservice.StartWorkflowExecutionRequest{
 		Namespace:                request.Namespace,
 		WorkflowId:               scheduler.WorkflowIDPrefix + request.ScheduleId,
 		WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
 		TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
 		Identity:                 request.Identity,
-		RequestId:                request.RequestId,
+		RequestId:                uuid.NewString(),
 		WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		// Set TemporalNamespaceDivision so the dummy is hidden from
@@ -3872,11 +3878,37 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 			},
 		},
 	}
-	_, err := wh.historyClient.StartWorkflowExecution(
+	resp, err := wh.historyClient.StartWorkflowExecution(
 		ctx,
 		common.CreateHistoryStartWorkflowRequest(namespaceID, startReq, nil, nil, time.Now().UTC()),
 	)
-	return err
+	runID := resp.GetRunId()
+	var conflictingRequestID string
+	if err != nil {
+		alreadyStarted, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err)
+		if !ok {
+			return false, err
+		}
+		runID, conflictingRequestID = alreadyStarted.RunId, alreadyStarted.StartRequestId
+	}
+	desc, err := wh.describeScheduleWorkflowRun(ctx, namespaceID, request, runID)
+	if err != nil {
+		return false, err
+	}
+	info := desc.GetWorkflowExecutionInfo()
+	if info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		return false, serviceerror.NewUnavailablef("schedule %q: reservation is no longer running, retry", request.GetScheduleId())
+	}
+	if info.GetType().GetName() == dummy.DummyWFTypeName {
+		return false, nil
+	}
+	requestInfo := desc.GetWorkflowExtendedInfo().GetRequestIdInfos()[request.GetRequestId()]
+	if info.GetType().GetName() == scheduler.WorkflowType &&
+		(conflictingRequestID == request.GetRequestId() || requestInfo.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED) {
+		return true, nil
+	}
+	return false, serviceerror.NewWorkflowExecutionAlreadyStarted(
+		fmt.Sprintf("schedule %q is already registered", request.GetScheduleId()), conflictingRequestID, runID)
 }
 
 // writeSchedulerCHASMSentinel creates a CHASM sentinel to reserve the CHASM key
@@ -3894,32 +3926,23 @@ func (wh *WorkflowHandler) writeSchedulerCHASMSentinel(
 	return err
 }
 
-// isRealSchedulerInV1KeySpace checks if a running V1 scheduler workflow (not a
-// dummy sentinel) exists for the given schedule ID.
-func (wh *WorkflowHandler) isRealSchedulerInV1KeySpace(
+// describeScheduleWorkflowRun reads the exact run returned by the start or conflict.
+func (wh *WorkflowHandler) describeScheduleWorkflowRun(
 	ctx context.Context,
-	namespaceID, namespaceName, scheduleID string,
-) (bool, error) {
-	workflowID := scheduler.WorkflowIDPrefix + scheduleID
-	descResp, err := wh.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+	namespaceID string,
+	request *workflowservice.CreateScheduleRequest,
+	runID string,
+) (*historyservice.DescribeWorkflowExecutionResponse, error) {
+	if runID == "" {
+		return nil, serviceerror.NewUnavailable("schedule create returned no run ID, retry")
+	}
+	return wh.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
 		NamespaceId: namespaceID,
 		Request: &workflowservice.DescribeWorkflowExecutionRequest{
-			Namespace: namespaceName,
-			Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
+			Namespace: request.GetNamespace(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + request.GetScheduleId(), RunId: runID},
 		},
 	})
-	if err != nil {
-		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			return false, nil
-		}
-		return false, err
-	}
-
-	info := descResp.GetWorkflowExecutionInfo()
-	if info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
-		return false, nil
-	}
-	return info.GetType().GetName() != dummy.DummyWFTypeName, nil
 }
 
 func (wh *WorkflowHandler) CreateSchedule(

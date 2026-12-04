@@ -28,13 +28,14 @@ func newHandler(logger log.Logger, specBuilder *legacyscheduler.SpecBuilder) *ha
 	}
 }
 
-func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (bool, error) {
+func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID, runID string) (bool, error) {
 	return chasm.ReadComponent(
 		ctx,
 		chasm.NewComponentRef[*Scheduler](
 			chasm.ExecutionKey{
 				NamespaceID: namespaceID,
 				BusinessID:  scheduleID,
+				RunID:       runID,
 			},
 		),
 		func(s *Scheduler, _ chasm.Context, _ *struct{}) (bool, error) {
@@ -47,7 +48,7 @@ func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (b
 func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateScheduleRequest) (resp *schedulerpb.CreateScheduleResponse, err error) {
 	defer log.CapturePanic(h.logger, &err)
 
-	_, err = chasm.StartExecution(
+	result, err := chasm.StartExecution(
 		ctx,
 		chasm.ExecutionKey{
 			NamespaceID: req.NamespaceId,
@@ -58,19 +59,35 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 		chasm.WithRequestID(req.FrontendRequest.RequestId),
 	)
 
-	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
-		// Check if the existing schedule is a sentinel.
-		//
-		// TODO lina@ - this can be removed (as well as all other sentinel business)
-		// after fully migrated to CHASM schedulers.
-		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId)
+	alreadyStarted, conflict := errors.AsType[*chasm.ExecutionAlreadyStartedError](err)
+	if conflict || (err == nil && !result.Created) {
+		runID := result.ExecutionKey.RunID
+		if conflict {
+			runID = alreadyStarted.CurrentRunID
+		}
+		// History deduplication can return a sentinel, including a closed one.
+		// Verify the exact run before treating the start as a completed create.
+		_, readErr := chasm.ReadComponent(ctx,
+			chasm.NewComponentRef[*Scheduler](chasm.ExecutionKey{
+				NamespaceID: req.GetNamespaceId(),
+				BusinessID:  req.GetFrontendRequest().GetScheduleId(),
+				RunID:       runID,
+			}),
+			func(s *Scheduler, _ chasm.Context, _ *struct{}) (struct{}, error) {
+				if s.IsSentinel() {
+					return struct{}{}, ErrSentinel
+				}
+				if s.Closed {
+					return struct{}{}, ErrClosed
+				}
+				return struct{}{}, nil
+			}, (*struct{})(nil))
 		if readErr != nil {
 			return nil, readErr
 		}
-		if isSentinel {
-			return nil, ErrSentinel
+		if conflict {
+			return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", req.GetFrontendRequest().GetScheduleId())
 		}
-		return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", req.FrontendRequest.ScheduleId)
 	}
 
 	return &schedulerpb.CreateScheduleResponse{
@@ -96,11 +113,11 @@ func (h *handler) CreateFromMigrationState(ctx context.Context, req *schedulerpb
 		req,
 	)
 
-	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// Check if the existing schedule is a sentinel. Sentinels are
 		// auto-deleted SentinelIdleTime after schedule creation; the
 		// V1 schedule will keep retrying migration until it expires.
-		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, scheduleID)
+		isSentinel, readErr := isSchedulerSentinel(ctx, req.NamespaceId, scheduleID, alreadyStarted.CurrentRunID)
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -130,7 +147,7 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 		req,
 	)
 
-	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// If a sentinel already exists, succeed idempotently.
 		// If a real scheduler exists, fail.
 		_, readErr := chasm.ReadComponent(
@@ -139,6 +156,7 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 				chasm.ExecutionKey{
 					NamespaceID: req.NamespaceId,
 					BusinessID:  req.ScheduleId,
+					RunID:       alreadyStarted.CurrentRunID,
 				},
 			),
 			func(s *Scheduler, ctx chasm.Context, _ *struct{}) (*struct{}, error) {
