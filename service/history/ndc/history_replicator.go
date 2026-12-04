@@ -359,6 +359,8 @@ func (r *HistoryReplicatorImpl) applyBackfillEventsWithNew(
 ) (retError error) {
 	wfContext.Clear()
 	releaseFn(nil)
+	// The cleared state is applied again below; its events must not be emitted by the new run's commit.
+	conflictEventsFor(ctx).discard()
 
 	task, newTask, err := task.splitTask()
 	if err != nil {

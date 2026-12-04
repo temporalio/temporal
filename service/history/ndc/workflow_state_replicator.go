@@ -1484,10 +1484,11 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 			return newBranchToken, err
 		}
 		if index != originalIndex {
-			// Pending children are still those of the branch being moved off.
+			// The branch is brought up to the source's history, so describe it as committed. Pending
+			// children are still those of the branch being moved off.
 			addBranchSwitchedEvent(
 				ctx, r.shardContext, localMutableState, localVersionHistories.Histories[originalIndex], originalIndex,
-				versionHistoryToAppend, index, isNewBranch, localMutableState, sourceVersionHistory,
+				sourceVersionHistory, index, isNewBranch, localMutableState,
 			)
 		}
 		// LastFirstEventTxnId still points at the branch we moved off. Chain onto this branch instead.
