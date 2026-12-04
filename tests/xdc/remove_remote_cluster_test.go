@@ -116,7 +116,7 @@ func (s *RemoveRemoteClusterTestSuite) TestRemoveRemoteCluster_OrphanedNamespace
 		require.ElementsMatch(t,
 			[]string{s.clusters[1].ClusterName(), s.clusters[2].ClusterName()},
 			s.namespaceClusterNames(resp))
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 	s.waitForNamespaceCacheRefresh()
 
 	// cluster0 is not a member of the orphaned namespace, so removing cluster2

@@ -39,6 +39,9 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// awaitQuickly polls in-memory state every 10ms for up to 5s.
+var awaitQuickly = await.Options(await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
+
 type BacklogManagerTestSuite struct {
 	suite.Suite
 
@@ -720,12 +723,12 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 		CreateTime: timestamp.TimeNowPtrUtc(),
 		ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
 	}))
-	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, awaitQuickly)
 	task1 := s.capturedTasks()[0]
 
 	task1.finish(errors.New("failed to start"))
 
-	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, awaitQuickly)
 	task2 := s.capturedTasks()[1]
 	protorequire.ProtoEqual(s.T(), task1.event.Data, task2.event.Data)
 	s.NotEqual(task1.event.TaskId, task2.event.TaskId)
@@ -733,7 +736,7 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 
 	// the original task gets acked and deleted, leaving only the respooled copy
 	queue := s.blm.getDB().queue
-	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, awaitQuickly)
 
 	task2.finish(nil)
 	s.Zero(totalApproximateBacklogCount(s.blm))
@@ -757,7 +760,7 @@ func (s *BacklogManagerTestSuite) TestTaskGC_BatchSize() {
 			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
 		}))
 	}
-	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == taskCount }, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == taskCount }, awaitQuickly)
 	tasks := s.capturedTasks()
 	slices.SortFunc(tasks, func(a, b *internalTask) int {
 		if a.fairLevel().less(b.fairLevel()) {
@@ -778,7 +781,7 @@ func (s *BacklogManagerTestSuite) TestTaskGC_BatchSize() {
 
 		// The third one reaches the batch size.
 		tasks[3*batch+2].finish(nil)
-		await.RequireTrue(s.T(), func() bool { return dbTaskCount() == taskCount-3*(batch+1) }, 5*time.Second, await.PollFixed(10*time.Millisecond))
+		await.RequireTrue(s.T(), func() bool { return dbTaskCount() == taskCount-3*(batch+1) }, awaitQuickly)
 	}
 }
 
@@ -952,7 +955,7 @@ func (s *BacklogManagerTestSuite) TestExpiredTasksOnRead_EmitTasksDropped() {
 	// Wait for the expired tasks to be read and dropped.
 	await.RequireTrue(s.T(), func() bool {
 		return len(droppedReasons()) == numExpired
-	}, 2*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond))
 
 	for _, reason := range droppedReasons() {
 		s.Equal(dropReasonExpiredRead.tag().Value, reason)

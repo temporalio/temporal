@@ -1017,7 +1017,7 @@ func (s *ScaleManagerSuite) TestNoChangeDecisionSkipsWrite() {
 
 	// Start pushes ephemeral data once (Read/Write change 0 → 3).
 	await.RequireTrue(s.T(), func() bool { return scalePushes.Load() >= 1 },
-		time.Second, await.PollFixed(time.Millisecond))
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	baseline := scalePushes.Load()
 
 	s.sm.AddedTasks(3)

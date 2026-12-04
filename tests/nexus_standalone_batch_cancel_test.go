@@ -9,6 +9,7 @@ import (
 	batchpb "go.temporal.io/api/batch/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 )
@@ -38,7 +39,7 @@ func (env *NexusTestEnv) awaitBatchCancelRequested(s parallelsuite.Scope, op sta
 		info := env.describeNexusOperation(s.Context(), s.AssertionT(), op.operationID).GetInfo()
 		s.Equal(enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING, info.GetStatus())
 		s.Equal(nexusBatchReason, info.GetCancellationInfo().GetReason())
-	}, 10*time.Second)
+	}, await.Timeout(10*time.Second))
 }
 
 // terminateOnCleanup terminates op when the test ends. A cancellation is only

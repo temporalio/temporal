@@ -283,7 +283,7 @@ func (s *AdminTestSuite) TestAdminRebuildMutableStateRealignsMultipleNexusOperat
 		s.Equal(operationCount, scheduled)
 		s.Equal(operationCount-1, started)
 		assertPendingStates(s, operationCount-1, 1)
-	}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.PollFixed(50*time.Millisecond))
 	s.Len(s.assertAdminRebuildNexusOperationTrees(ctx, env, execution, false), operationCount)
 
 	s.rebuildAdminNexusOperationToHSM(ctx, env, execution)
@@ -292,7 +292,7 @@ func (s *AdminTestSuite) TestAdminRebuildMutableStateRealignsMultipleNexusOperat
 	close(releaseStart)
 	s.Await(func(s *AdminTestSuite) {
 		assertPendingStates(s, operationCount, 0)
-	}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.PollFixed(50*time.Millisecond))
 	for _, callback := range callbacks {
 		s.sendAdminRebuildNexusCompletion(ctx, callback, nexusrpc.CompleteOperationOptions{
 			Result: testcore.MustToPayload(s.T(), "result"),
@@ -421,7 +421,7 @@ func (s *AdminTestSuite) testAdminRebuildMutableStateRealignsNexusCancellation(c
 			history := env.RequireHistory(s, execution)
 			s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED)
 			s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED)
-		}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+		}, await.PollFixed(50*time.Millisecond))
 	}
 	s.assertAdminRebuildNexusOperationTree(ctx, env, execution, false)
 
@@ -432,7 +432,7 @@ func (s *AdminTestSuite) testAdminRebuildMutableStateRealignsNexusCancellation(c
 		s.Await(func(s *AdminTestSuite) {
 			history := env.RequireHistory(s, execution)
 			s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED)
-		}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+		}, await.PollFixed(50*time.Millisecond))
 	} else {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
 		s.NoError(err)
@@ -450,7 +450,7 @@ func (s *AdminTestSuite) testAdminRebuildMutableStateRealignsNexusCancellation(c
 	s.Await(func(s *AdminTestSuite) {
 		history := env.RequireHistory(s, execution)
 		s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCELED)
-	}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.PollFixed(50*time.Millisecond))
 
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "finish", nil))
 	s.NoError(run.Get(ctx, nil))
@@ -624,7 +624,7 @@ func (s *AdminTestSuite) TestAdminRebuildMutableStateExecutionTimeout(testWithCh
 		s.NoError(err)
 		s.NotEqual(firstRunID, desc.GetWorkflowExecutionInfo().GetExecution().GetRunId(),
 			"workflow should continue as new")
-	}, 20*time.Second)
+	}, await.Timeout(20*time.Second))
 
 	before := s.awaitRebuildableMutableState(ctx, env, workflowID)
 	originalExecutionExpiration := timestamp.TimeValue(before.ExecutionInfo.WorkflowExecutionExpirationTime)
@@ -685,7 +685,7 @@ func (s *AdminTestSuite) awaitRebuildableMutableState(
 		mutableState = s.describeMutableState(ctx, env, workflowID)
 		s.Positive(mutableState.ExecutionInfo.LastCompletedWorkflowTaskStartedEventId,
 			"workflow should complete its first workflow task")
-	}, 20*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.Timeout(20*time.Second), await.PollFixed(50*time.Millisecond))
 	return mutableState
 }
 
@@ -718,5 +718,5 @@ func (s *AdminTestSuite) assertTimesOutAt(
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, desc.GetWorkflowExecutionInfo().GetStatus(),
 			"workflow did not time out at its deadline")
-	}, time.Until(deadline)+5*time.Second)
+	}, await.Timeout(time.Until(deadline)+5*time.Second))
 }
