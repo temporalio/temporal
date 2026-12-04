@@ -349,6 +349,8 @@ func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope .
 }
 
 // Not in rulesSuite because testing.AllocsPerRun cannot run in parallel with other tests.
+//
+//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
 func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	registry := failpoint.NewRegistry()
 	require.NoError(t, registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{

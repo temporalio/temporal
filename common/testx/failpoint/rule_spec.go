@@ -1,12 +1,11 @@
 package failpoint
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
-
-	"encoding/json/v2"
 )
 
 // RuleSetSpec is a RuleSet as data, for a configuration file.

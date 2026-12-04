@@ -152,6 +152,7 @@ func (r *Registry) SetRules(set RuleSet) error {
 		r.rules.Store(nil)
 	case !prev.sameAs(set):
 		r.rules.Store(newRuleList(set, prev))
+	default:
 	}
 	return nil
 }
