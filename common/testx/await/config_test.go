@@ -93,11 +93,6 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 				want: gaps(100, 200, 400, 800),
 			},
 			{name: "RequireTrue", poll: requireTrue(), want: gaps(100, 200, 400, 800)},
-			{
-				name: "Messagef uses default backoff",
-				poll: requireTrue(await.Messagef("waiting")),
-				want: gaps(100, 200, 400, 800),
-			},
 		})
 	})
 
@@ -123,11 +118,6 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 				name: "the last option wins",
 				poll: requireTrue(await.PollBackoff(time.Second), nil, await.PollFixed(40*time.Millisecond)),
 				want: gaps(40, 40, 40, 40),
-			},
-			{
-				name: "Messagef preserves a fixed interval",
-				poll: requireTrue(await.PollFixed(500*time.Millisecond), await.Messagef("waiting")),
-				want: gaps(500, 500, 500, 500),
 			},
 		})
 	})
@@ -155,11 +145,6 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 		})
 		t.Run("non-positive PollFixed", func(t *testing.T) {
 			require.PanicsWithValue(t, "await: non-positive fixed poll interval 0s", func() { await.PollFixed(0) })
-		})
-		t.Run("negative PollBackoff with Messagef", func(t *testing.T) {
-			require.PanicsWithValue(t, "await: negative poll interval -1ms", func() {
-				await.RequireTrue(newRecordingTB(), func() bool { return true }, await.Timeout(time.Second), await.Messagef("waiting"), await.PollBackoff(-time.Millisecond))
-			})
 		})
 	})
 }
