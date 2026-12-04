@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"reflect"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -165,6 +166,9 @@ func (s *sealAfterRunSuite) TestAssertionAfterRun() {
 	ch := make(chan int, 1)
 	require.Panics(t, func() { s.Snd(ch, 42) })
 	require.Panics(t, func() { s.Rcv(ch) })
+
+	var wg sync.WaitGroup
+	require.Panics(t, func() { s.WaitGroup(&wg) })
 }
 
 func TestRun_AcceptsSuite(t *testing.T) {
