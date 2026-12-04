@@ -2417,7 +2417,7 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_FirstExecutionRunId_After
 		retryRunID = desc.WorkflowExecutionInfo.Execution.GetRunId()
 		s.NotEqual(originalRunID, retryRunID)
 		s.NotEmpty(retryRunID)
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 
 	// FAIL policy: error must surface the original run id as the first execution run id.
 	failReq := proto.Clone(startReq).(*workflowservice.StartWorkflowExecutionRequest)

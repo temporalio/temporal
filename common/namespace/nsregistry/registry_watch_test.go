@@ -234,7 +234,7 @@ func (s *registryWatchSuite) waitForRefreshLatencyMetrics(expectedCount int) {
 	// Refresh latency is recorded after state change callbacks return.
 	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		require.Len(t, s.capture.SnapshotMetric(metrics.NamespaceRegistryRefreshLatency.Name()), expectedCount)
-	}, 30*time.Second, time.Millisecond)
+	}, 30*time.Second, await.PollFixed(time.Millisecond))
 }
 
 // TestWatchEvents verifies the registry can start with a watch-enabled persistence

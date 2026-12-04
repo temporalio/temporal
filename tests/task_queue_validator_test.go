@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -123,7 +124,7 @@ func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType
 		s.AwaitTrue(func() bool {
 			loaded, _, ok := queueCounts()
 			return ok && loaded == int64(i+1)
-		}, 10*time.Second, 25*time.Millisecond)
+		}, 10*time.Second, await.PollFixed(25*time.Millisecond))
 	}
 	for _, i := range invalidPositions {
 		_, err := env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
@@ -141,7 +142,7 @@ func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType
 		return len(capture.CollectMetric(metrics.ServiceRequests.Name(), func(rec *metricstest.CapturedRecording) bool {
 			return rec.Tags["operation"] == validationOperation
 		})) > 0
-	}, 15*time.Second, 25*time.Millisecond)
+	}, 15*time.Second, await.PollFixed(25*time.Millisecond))
 	for _, execution := range executions {
 		if _, valid := validWorkflows[execution.GetWorkflowId()]; !valid {
 			continue
@@ -199,7 +200,7 @@ func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType
 		})
 		loaded, _, ok := queueCounts()
 		return len(dropped) == len(invalidPositions) && ok && loaded == int64(len(validWorkflows)-len(dispatched))
-	}, 30*time.Second, 25*time.Millisecond)
+	}, 30*time.Second, await.PollFixed(25*time.Millisecond))
 
 	for len(dispatched) < len(validWorkflows) {
 		pollValidTask()
@@ -214,7 +215,7 @@ func (s *TaskQueueSuite) testTaskValidatorBacklog(taskType enumspb.TaskQueueType
 	s.AwaitTrue(func() bool {
 		loaded, approximate, ok := queueCounts()
 		return ok && loaded == 0 && approximate == 0
-	}, 10*time.Second, 25*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(25*time.Millisecond))
 	for _, execution := range executions {
 		resp, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: env.Namespace().String(),

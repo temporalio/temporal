@@ -799,7 +799,7 @@ func (s *matchingEngineSuite) testFailAddTaskWithHistoryError(
 		}
 		return false
 	}
-	await.RequireTrue(s.T(), pollerReady, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), pollerReady, 5*time.Second, await.PollFixed(10*time.Millisecond))
 
 	recordWorkflowTaskStartedResponse := &historyservice.RecordWorkflowTaskStartedResponse{
 		PreviousStartedEventId:     scheduledEventID,
@@ -1581,7 +1581,7 @@ func (s *matchingEngineSuite) TestQueryWorkflowAssignedStickyWithoutPollers() {
 				data.lock.Lock()
 				defer data.lock.Unlock()
 				require.Equal(t, 1, data.tasks.Len())
-			}, 5*time.Second, 10*time.Millisecond)
+			}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 			require.False(t, queryResult.Ready())
 
 			pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
@@ -1645,7 +1645,7 @@ func (s *matchingEngineSuite) TestRespondQueryTaskCompleted_RejectsOtherNamespac
 		}, metrics.NoopMetricsHandler)
 		require.NoError(t, err)
 		require.NotNil(t, pollResp.GetQuery())
-	}, 5*time.Second, 10*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 
 	queryToken, err := s.matchingEngine.tokenSerializer.DeserializeQueryTaskToken(pollResp.GetTaskToken())
 	s.NoError(err)
@@ -1709,7 +1709,7 @@ func (s *matchingEngineSuite) TestRespondNexusTask_RejectsOtherNamespace() {
 					}, metrics.NoopMetricsHandler)
 					require.NoError(t, err)
 					require.NotNil(t, pollResp.GetResponse())
-				}, 5*time.Second, 10*time.Millisecond)
+				}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 
 				nexusToken, err := s.matchingEngine.tokenSerializer.DeserializeNexusTaskToken(pollResp.GetResponse().GetTaskToken())
 				s.NoError(err)
@@ -3427,13 +3427,13 @@ func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_FromNoth
 			},
 		})
 		require.NoError(t, err)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 
 	await.Require(ctx, s.T(), func(t *await.T) {
 		res, err := pollFuture.Get(t.Context())
 		require.NoError(t, err)
 		require.NotNil(t, res.UserData.Data.VersioningData)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_From2to3() {
@@ -3487,14 +3487,14 @@ func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_From2to3
 			},
 		})
 		require.NoError(t, err)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 
 	await.Require(ctx, s.T(), func(t *await.T) {
 		res, err := pollFuture.Get(t.Context())
 		require.NoError(t, err)
 		require.True(t, hlc.Greater(res.UserData.Data.Clock, userData.Data.Clock))
 		require.NotNil(t, res.UserData.Data.VersioningData)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_Closes() {
@@ -3866,7 +3866,7 @@ func (s *matchingEngineSuite) TestUnloadDuringGradualMembershipChange() {
 	// one event for the start of the gradual change, which finds p2's switch time
 	gradual.Store(true)
 	e.membershipChangedCh <- nil
-	await.RequireTrue(s.T(), func() bool { return p1Lookups.Load() > 0 }, time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return p1Lookups.Load() > 0 }, time.Second, await.PollFixed(10*time.Millisecond))
 
 	// p3 is loaded after that, so it's found by the load path
 	load(p3)
@@ -4285,7 +4285,7 @@ func (s *matchingEngineSuite) expectEmptyBacklog(ptq *PhysicalTaskQueueKey) {
 	pqMgr := s.getPhysicalTaskQueueManagerImplFromKey(ptq)
 	await.Require(context.Background(), s.T(), func(t *await.T) {
 		t.Require().Zero(totalApproximateBacklogCount(pqMgr.backlogMgr))
-	}, 5*time.Second, 10*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) addConsumeAllWorkflowTasksNonConcurrently(taskCount int) {
@@ -8144,7 +8144,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
 
 			close(release)
-			await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, 10*time.Second, 50*time.Millisecond)
+			await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, 10*time.Second, await.PollFixed(50*time.Millisecond))
 			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
 			require.Len(t, recordings, 1, "a completed drain is counted once")
 			require.Equal(t, sessionWorkerQueueDrainCompleted, recordings[0].Tags["outcome"])
@@ -8160,7 +8160,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
 		})
 		require.NoError(t, err)
-		await.RequireTrue(t, func() bool { return loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, 10*time.Second, 50*time.Millisecond)
+		await.RequireTrue(t, func() bool { return loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, 10*time.Second, await.PollFixed(50*time.Millisecond))
 	})
 
 	for _, tc := range []struct {
@@ -8191,7 +8191,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 
 			await.RequireTrue(t, func() bool {
 				return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
-			}, 10*time.Second, 50*time.Millisecond)
+			}, 10*time.Second, await.PollFixed(50*time.Millisecond))
 			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
 			require.Len(t, recordings, 1)
 			require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
@@ -8227,7 +8227,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 
 		await.RequireTrue(t, func() bool {
 			return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
-		}, 10*time.Second, 50*time.Millisecond)
+		}, 10*time.Second, await.PollFixed(50*time.Millisecond))
 		recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
 		require.Len(t, recordings, 1)
 		require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
