@@ -35,6 +35,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/primitives/timestamp"
+	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/telemetry"
 	pm "go.temporal.io/server/common/testing/protomock"
@@ -195,7 +196,7 @@ func (s *timerQueueActiveTaskExecutorSuite) SetupTest() {
 		s.config,
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
-	).(*timerQueueActiveTaskExecutor)
+	)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TearDownTest() {
@@ -1211,44 +1212,40 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 	})
 
 	firstTimer := ms.GetWorkflowTaskStartToCloseTimeoutTask()
+	executable := s.newTaskExecutable(firstTimer)
+	firstKey := firstTimer.GetKey()
 	deadline := task.StartedTime.Add(s.config.WorkflowTaskMaxLeaseDuration(ms.GetNamespaceEntry().Name().String()))
 	s.WithinDuration(task.StartedTime.Add(min(time.Second, deadline.Sub(task.StartedTime))), firstTimer.VisibilityTimestamp, time.Millisecond)
+	checkAt := firstTimer.VisibilityTimestamp
 	for _, expiration := range []time.Time{s.now.Truncate(time.Second).Add(time.Minute), s.now.Truncate(time.Second).Add(2 * time.Minute)} {
-		if !firstTimer.VisibilityTimestamp.Before(deadline) {
+		if !checkAt.Before(deadline) {
 			break
 		}
-		s.timeSource.Update(firstTimer.VisibilityTimestamp)
+		s.timeSource.Update(checkAt)
 		s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
 			WorkerLeaseExpiration: timestamppb.New(expiration),
 		}, nil)
-		var nextTimer *tasks.WorkflowTaskTimeoutTask
-		s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
-				s.Empty(request.UpdateWorkflowEvents)
-				timers := request.UpdateWorkflowMutation.Tasks[tasks.CategoryTimer]
-				s.Require().Len(timers, 1)
-				nextTimer = timers[0].(*tasks.WorkflowTaskTimeoutTask)
-				want := expiration
-				if deadline.Before(want) {
-					want = deadline
-				}
-				s.WithinDuration(want, nextTimer.VisibilityTimestamp, time.Millisecond)
-				return tests.UpdateWorkflowExecutionResponse, nil
-			},
-		)
-		resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), s.newTaskExecutable(firstTimer))
-		s.NoError(resp.ExecutionErr)
+		// No persistence update is expected when the worker still owns the task.
+		resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), executable)
+		var deferred *ctasks.TaskDeferredError
+		s.ErrorAs(resp.ExecutionErr, &deferred)
+		want := expiration
+		if deadline.Before(want) {
+			want = deadline
+		}
+		s.WithinDuration(want, deferred.RetryAt, time.Millisecond)
+		s.Equal(firstKey, firstTimer.GetKey())
 		current := s.getMutableStateFromCache(ms.GetWorkflowKey()).GetStartedWorkflowTask()
 		s.Require().NotNil(current)
 		s.Equal(task.StartedEventID, current.StartedEventID)
 		s.Equal(task.Attempt, current.Attempt)
-		firstTimer = nextTimer
+		checkAt = deferred.RetryAt
 	}
 
-	s.timeSource.Update(firstTimer.VisibilityTimestamp)
-	expiration := firstTimer.VisibilityTimestamp
+	s.timeSource.Update(checkAt)
+	expiration := checkAt
 	if maxLease != 0 {
-		s.WithinDuration(deadline, firstTimer.VisibilityTimestamp, time.Millisecond)
+		s.WithinDuration(deadline, checkAt, time.Millisecond)
 		expiration = expiration.Add(time.Minute)
 	}
 	if bufferQuery {
@@ -1270,11 +1267,17 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 			return tests.UpdateWorkflowExecutionResponse, nil
 		},
 	)
-	resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), s.newTaskExecutable(firstTimer))
+	resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), executable)
 	s.NoError(resp.ExecutionErr)
 	pending := s.getMutableStateFromCache(ms.GetWorkflowKey()).GetPendingWorkflowTask()
 	s.Equal(int32(2), pending.Attempt)
 	s.Zero(pending.StartedEventID)
+
+	s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
+		WorkerLeaseExpiration: timestamppb.New(expiration),
+	}, nil)
+	resp = s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), executable)
+	s.ErrorIs(resp.ExecutionErr, consts.ErrWorkflowTaskNotFound)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Noop() {
@@ -2154,7 +2157,6 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmSideEffectTimerTask_
 		gomock.Any(), s.mockShard, gomock.Any(), execution, tests.ArchetypeID, locks.PriorityLow,
 	).Return(wfCtx, wcache.NoopReleaseFn, nil)
 
-	//nolint:revive // unchecked-type-assertion
 	timerQueueActiveTaskExecutor := newTimerQueueActiveTaskExecutor(
 		s.mockShard,
 		mockCache,
@@ -2164,7 +2166,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmSideEffectTimerTask_
 		s.config,
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
-	).(*timerQueueActiveTaskExecutor)
+	)
 
 	// Execution should succeed.
 	resp := timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
@@ -2229,7 +2231,6 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Execut
 		gomock.Any(), s.mockShard, gomock.Any(), execution, tests.ArchetypeID, locks.PriorityLow,
 	).Return(wfCtx, wcache.NoopReleaseFn, nil)
 
-	//nolint:revive // unchecked-type-assertion
 	timerQueueActiveTaskExecutor := newTimerQueueActiveTaskExecutor(
 		s.mockShard,
 		mockCache,
@@ -2239,7 +2240,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Execut
 		s.config,
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
-	).(*timerQueueActiveTaskExecutor)
+	)
 
 	// Execution should succeed.
 	resp := timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
@@ -2312,7 +2313,6 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Closes
 		gomock.Any(), s.mockShard, gomock.Any(), execution, tests.ArchetypeID, locks.PriorityLow,
 	).Return(wfCtx, wcache.NoopReleaseFn, nil)
 
-	//nolint:revive // unchecked-type-assertion
 	timerQueueActiveTaskExecutor := newTimerQueueActiveTaskExecutor(
 		s.mockShard,
 		mockCache,
@@ -2322,7 +2322,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Closes
 		s.config,
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
-	).(*timerQueueActiveTaskExecutor)
+	)
 
 	resp := timerQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(timerTask))
 	s.NotNil(resp)
@@ -2432,7 +2432,6 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteStateMachineTimerTask_Exe
 	// change now to a value earilier than task's visibility timestamp to test the case where system wall clock go backwards.
 	s.timeSource.Update(s.now.Add(-30 * time.Minute))
 
-	//nolint:revive // unchecked-type-assertion
 	timerQueueActiveTaskExecutor := newTimerQueueActiveTaskExecutor(
 		s.mockShard,
 		mockCache,
@@ -2442,7 +2441,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteStateMachineTimerTask_Exe
 		s.config,
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
-	).(*timerQueueActiveTaskExecutor)
+	)
 
 	err = timerQueueActiveTaskExecutor.executeStateMachineTimerTask(context.Background(), task)
 	s.NoError(err)
@@ -2726,7 +2725,6 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteTimeSkippingTimerTask_Cha
 		gomock.Any(), s.mockShard, gomock.Any(), execution, tests.ArchetypeID, locks.PriorityLow,
 	).Return(wfCtx, wcache.NoopReleaseFn, nil)
 
-	//nolint:revive // unchecked-type-assertion
 	executor := newTimerQueueActiveTaskExecutor(
 		s.mockShard,
 		mockCache,
@@ -2736,7 +2734,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteTimeSkippingTimerTask_Cha
 		s.config,
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
-	).(*timerQueueActiveTaskExecutor)
+	)
 
 	timerTask := &tasks.TimeSkippingFastForwardTimerTask{
 		WorkflowKey:         workflowKey,

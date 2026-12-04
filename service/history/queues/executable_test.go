@@ -116,6 +116,34 @@ func (s *executableSuite) TestExecute_TaskExecuted() {
 	s.NoError(executable.Execute())
 }
 
+func (s *executableSuite) TestTaskDeferredUntilRequestedTime() {
+	executable := s.newTestExecutable(func(p *params) {
+		p.dlqErrorPattern = func() string { return ".*" }
+	})
+	key := executable.GetKey()
+	retryAt := s.timeSource.Now().Add(time.Minute)
+	deferred := &ctasks.TaskDeferredError{RetryAt: retryAt}
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutedAsActive: true,
+		ExecutionErr:     deferred,
+	})
+	err := executable.HandleErr(executable.Execute())
+	s.ErrorIs(err, deferred)
+	s.Equal(1, executable.Attempt())
+	s.mockRescheduler.EXPECT().Add(executable, retryAt, queues.ThrottleKey{})
+	executable.Nack(err)
+	s.Equal(ctasks.TaskStatePending, executable.State())
+	s.Equal(key, executable.GetKey())
+
+	s.mockExecutor.EXPECT().Execute(gomock.Any(), executable).Return(queues.ExecuteResponse{
+		ExecutedAsActive: true,
+	})
+	s.timeSource.Update(retryAt)
+	s.NoError(executable.Execute())
+	executable.Ack()
+	s.Equal(ctasks.TaskStateAcked, executable.State())
+}
+
 func (s *executableSuite) TestExecute_InMemoryNoUserLatency_SingleAttempt() {
 	scheduleLatency := 100 * time.Millisecond
 	userLatency := 500 * time.Millisecond

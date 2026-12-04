@@ -244,6 +244,7 @@ func (t *TransactionImpl) SetWorkflowExecution(
 	if err != nil {
 		return err
 	}
+	notifyWorkflowTaskState(engine, workflowSnapshot.ExecutionInfo, workflowSnapshot.ExecutionState)
 
 	return nil
 }
@@ -656,6 +657,16 @@ func notifyFastForwardUpdate(
 	})
 }
 
+func notifyWorkflowTaskState(
+	engine historyi.Engine,
+	info *persistencespb.WorkflowExecutionInfo,
+	state *persistencespb.WorkflowExecutionState,
+) {
+	if notifier, ok := engine.(historyi.WorkflowTaskStateNotifier); ok {
+		notifier.NotifyWorkflowTaskState(info, state)
+	}
+}
+
 func NotifyNewHistorySnapshotEvent(
 	engine historyi.Engine,
 	workflowSnapshot *persistence.WorkflowSnapshot,
@@ -667,6 +678,7 @@ func NotifyNewHistorySnapshotEvent(
 
 	executionInfo := workflowSnapshot.ExecutionInfo
 	executionState := workflowSnapshot.ExecutionState
+	notifyWorkflowTaskState(engine, executionInfo, executionState)
 
 	namespaceID := executionInfo.NamespaceId
 	workflowID := executionInfo.WorkflowId
@@ -707,6 +719,7 @@ func NotifyNewHistoryMutationEvent(
 
 	executionInfo := workflowMutation.ExecutionInfo
 	executionState := workflowMutation.ExecutionState
+	notifyWorkflowTaskState(engine, executionInfo, executionState)
 
 	namespaceID := executionInfo.NamespaceId
 	workflowID := executionInfo.WorkflowId

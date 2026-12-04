@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"time"
 
 	"go.temporal.io/server/common/backoff"
 )
@@ -39,3 +40,13 @@ type (
 		State() State
 	}
 )
+
+// TaskDeferredError asks the scheduler to keep a task pending until the specified time.
+// Deferring a task is not a failed attempt.
+type TaskDeferredError struct {
+	RetryAt time.Time
+}
+
+func (*TaskDeferredError) Error() string {
+	return "task execution deferred"
+}

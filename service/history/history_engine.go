@@ -11,6 +11,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
@@ -940,6 +941,13 @@ func (e *historyEngineImpl) NotifyNewHistoryEvent(
 ) {
 
 	e.eventNotifier.NotifyNewHistoryEvent(notification)
+}
+
+// NotifyWorkflowTaskState is called only after the workflow state has been committed.
+func (e *historyEngineImpl) NotifyWorkflowTaskState(info *persistencespb.WorkflowExecutionInfo, state *persistencespb.WorkflowExecutionState) {
+	if queue, ok := e.queueProcessors[tasks.CategoryTimer].(historyi.WorkflowTaskStateNotifier); ok {
+		queue.NotifyWorkflowTaskState(info, state)
+	}
 }
 
 func (e *historyEngineImpl) NotifyFastForwardUpdate(

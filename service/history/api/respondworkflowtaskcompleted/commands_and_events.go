@@ -21,7 +21,7 @@ import (
 type workerEventAppender interface {
 	PrepareOrderedWorkflowTask(*historyi.WorkflowTaskInfo, *workflowservice.RespondWorkflowTaskCompletedRequest)
 	AddWorkflowTaskWorkerEvent(*historypb.HistoryEvent, string) (*historypb.HistoryEvent, error)
-	AdoptPendingActivity(int64, *workflowservice.PendingActivityHandoff, time.Time, string, *clockspb.VectorClock) error
+	AdoptPendingActivity(int64, *workflowservice.PendingActivityHandoff, time.Time, string, string, *clockspb.VectorClock) error
 	SetWorkflowTaskEventTime(*time.Time)
 }
 
@@ -69,9 +69,12 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 		}
 	}
 	// A leading Timer start may already have an event ID in the worker even if
-	// it has not fired. Preserve it in place without moving past other commands.
+	// it has not fired. After speculative work, metadata may also have an event
+	// ID in the worker. Keep these events in place without crossing a command
+	// that needs the Workflow Task to complete first.
 	for i := completionBoundary; i < len(items) && canPrecedeOrderedCompletion(items[i]); i++ {
-		if items[i].GetCommand().GetCommandType() == enumspb.COMMAND_TYPE_START_TIMER {
+		if command := items[i].GetCommand(); command.GetCommandType() == enumspb.COMMAND_TYPE_START_TIMER ||
+			(completionBoundary > 0 && i == completionBoundary && isOrderedMetadataCommand(command)) {
 			completionBoundary = i + 1
 		}
 	}
@@ -98,6 +101,12 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 				attrs.ActivityTaskCancelRequestedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			case *historypb.HistoryEvent_TimerStartedEventAttributes:
 				attrs.TimerStartedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			case *historypb.HistoryEvent_MarkerRecordedEventAttributes:
+				attrs.MarkerRecordedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			case *historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes:
+				attrs.UpsertWorkflowSearchAttributesEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			case *historypb.HistoryEvent_WorkflowPropertiesModifiedEventAttributes:
+				attrs.WorkflowPropertiesModifiedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			}
 		}
 		return nil
@@ -200,8 +209,13 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	if phase == completionResults {
 		handler.hasBufferedEventsOrMessages = true
 	}
-	seenPending := make(map[int64]struct{}, len(request.GetPendingActivities()))
-	for _, pending := range request.GetPendingActivities() {
+	pendingActivities := request.GetPendingActivities()
+	if !handler.mutableState.IsWorkflowExecutionRunning() {
+		// Keep the speculative history, but do not hand off unfinished work to a closed run.
+		pendingActivities = nil
+	}
+	seenPending := make(map[int64]struct{}, len(pendingActivities))
+	for _, pending := range pendingActivities {
 		position := pending.GetScheduledCommandPosition()
 		if _, duplicate := seenPending[position]; duplicate {
 			return nil, serviceerror.NewInvalidArgument("duplicate pending local activity")
@@ -219,7 +233,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 				return nil, err
 			}
 		}
-		if err := workerState.AdoptPendingActivity(id, pending, taskStarted, handler.identity, startedClock); err != nil {
+		if err := workerState.AdoptPendingActivity(id, pending, taskStarted, handler.identity, handler.workerControlTaskQueue, startedClock); err != nil {
 			return nil, err
 		}
 		if pending.GetRunningLocally() {
@@ -258,6 +272,22 @@ func canPrecedeOrderedCompletion(item *workflowservice.WorkflowTaskCommandOrEven
 		return true
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
 		return item.GetCancelActivityScheduledCommandPosition() != 0
+	default:
+		return isOrderedMetadataCommand(item.GetCommand())
+	}
+}
+
+func isOrderedMetadataCommand(command *commandpb.Command) bool {
+	switch command.GetCommandType() {
+	case enumspb.COMMAND_TYPE_RECORD_MARKER:
+		switch command.GetRecordMarkerCommandAttributes().GetMarkerName() {
+		case "core_patch", "core_local_activity":
+			return true
+		default:
+			return false
+		}
+	case enumspb.COMMAND_TYPE_UPSERT_WORKFLOW_SEARCH_ATTRIBUTES, enumspb.COMMAND_TYPE_MODIFY_WORKFLOW_PROPERTIES:
+		return true
 	default:
 		return false
 	}

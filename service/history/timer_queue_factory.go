@@ -134,6 +134,7 @@ func (f *timerQueueFactory) CreateQueue(
 		f.MatchingRawClient,
 		f.ChasmEngine,
 	)
+	activeExecutor.deferWorkflowTaskTimeout = rescheduler.DeferWorkflowTaskTimeout
 
 	standbyExecutor := newTimerQueueStandbyTaskExecutor(
 		shardContext,

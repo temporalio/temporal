@@ -12,6 +12,7 @@ Below we give a high-level overview of how Temporal works; other pages provide m
 **Workflow lifecycle**
 
 - [Sequence diagrams](./workflow-lifecycle.md)
+- [Workflow Task lease renewal](./workflow-task-lease-renewal.md)
 - [SDK Workers](https://github.com/temporalio/sdk-core/blob/master/ARCHITECTURE.md)
 
 A Temporal cluster executes units of application logic called Workflows in a durable manner that automatically handles intermittent failures, and retries failed operations.

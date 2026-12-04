@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/collection"
@@ -170,6 +171,16 @@ func (p *scheduledQueue) NotifyNewTasks(tasks []tasks.Task) {
 	}
 
 	p.notify(newTime)
+}
+
+// NotifyWorkflowTaskState retires timeout checks superseded by a durable workflow update.
+func (p *scheduledQueue) NotifyWorkflowTaskState(
+	info *persistencespb.WorkflowExecutionInfo,
+	state *persistencespb.WorkflowExecutionState,
+) {
+	if r, ok := p.rescheduler.(*reschedulerImpl); ok {
+		r.retireWorkflowTaskTimeouts(info, state)
+	}
 }
 
 func (p *scheduledQueue) processEventLoop() {

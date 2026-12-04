@@ -102,7 +102,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 
 	// Reuse TimerQueueActiveTaskExecutor only to executeWorkflowTaskTimeoutTask.
 	// Unused dependencies are nil.
-	speculativeWorkflowTaskTimeoutExecutor := newTimerQueueActiveTaskExecutor(
+	var speculativeWorkflowTaskTimeoutExecutor queues.Executor = newTimerQueueActiveTaskExecutor(
 		shardCtx,
 		f.workflowCache,
 		nil,

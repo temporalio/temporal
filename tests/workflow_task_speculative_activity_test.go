@@ -23,10 +23,12 @@ func TestParallelSpeculativeActivities(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		pending     int
+		close       bool
 		wantHistory string
 	}{
 		{
-			name: "all complete in the workflow task",
+			name:  "all complete in the workflow task",
+			close: true,
 			wantHistory: `
   1 WorkflowExecutionStarted
   2 WorkflowTaskScheduled
@@ -70,6 +72,25 @@ func TestParallelSpeculativeActivities(t *testing.T) {
  18 WorkflowTaskStarted
  19 WorkflowTaskCompleted
  20 WorkflowExecutionCompleted`,
+		},
+		{
+			name:    "workflow closes without handing off unfinished activities",
+			pending: 2,
+			close:   true,
+			wantHistory: `
+  1 WorkflowExecutionStarted
+  2 WorkflowTaskScheduled
+  3 WorkflowTaskStarted
+  4 ActivityTaskScheduled {"ActivityId":"activity-1","WorkflowTaskCompletedEventId":12}
+  5 ActivityTaskScheduled {"ActivityId":"activity-2","WorkflowTaskCompletedEventId":12}
+  6 ActivityTaskScheduled {"ActivityId":"activity-3","WorkflowTaskCompletedEventId":12}
+  7 ActivityTaskScheduled {"ActivityId":"activity-4","WorkflowTaskCompletedEventId":12}
+  8 ActivityTaskStarted {"ScheduledEventId":6}
+  9 ActivityTaskStarted {"ScheduledEventId":7}
+ 10 ActivityTaskCompleted {"ScheduledEventId":7,"StartedEventId":9}
+ 11 ActivityTaskCompleted {"ScheduledEventId":6,"StartedEventId":8}
+ 12 WorkflowTaskCompleted
+ 13 WorkflowExecutionCompleted`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,7 +171,7 @@ func TestParallelSpeculativeActivities(t *testing.T) {
 					ScheduledCommandPosition: int64(i), Attempt: 1, RunningLocally: true, StartedOffset: durationpb.New(0),
 				})
 			}
-			if tc.pending == 0 {
+			if tc.close {
 				command(completeWorkflow, elapsed)
 			}
 			response, err := env.TaskPoller().PollAndHandleWorkflowTask(tv,
@@ -163,8 +184,10 @@ func TestParallelSpeculativeActivities(t *testing.T) {
 					}, nil
 				})
 			require.NoError(t, err)
-			require.Len(t, response.GetActivityTasks(), tc.pending)
-			if tc.pending > 0 {
+			if tc.close {
+				require.Empty(t, response.GetActivityTasks())
+			} else {
+				require.Len(t, response.GetActivityTasks(), tc.pending)
 				tokens := make(map[string][]byte, tc.pending)
 				for _, activity := range response.GetActivityTasks() {
 					tokens[activity.GetActivityId()] = activity.GetTaskToken()
@@ -203,9 +226,9 @@ func TestParallelSpeculativeActivities(t *testing.T) {
 func TestOrderedWorkflowTaskHandsPendingTimerToServer(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name         string
-		markerBefore bool
-		wantHistory  string
+		name        string
+		markerName  string
+		wantHistory string
 	}{
 		{
 			name: "leading timer",
@@ -215,13 +238,31 @@ func TestOrderedWorkflowTaskHandsPendingTimerToServer(t *testing.T) {
 6 TimerFired {"StartedEventId":4}`,
 		},
 		{
-			name:         "timer after ordinary command",
-			markerBefore: true,
+			name:       "timer after ordinary command",
+			markerName: "before-timer",
 			wantHistory: `
 4 WorkflowTaskCompleted
 5 MarkerRecorded
 6 TimerStarted {"WorkflowTaskCompletedEventId":4}
 7 TimerFired {"StartedEventId":6}`,
+		},
+		{
+			name:       "timer after patch marker",
+			markerName: "core_patch",
+			wantHistory: `
+4 MarkerRecorded {"WorkflowTaskCompletedEventId":6}
+5 TimerStarted {"WorkflowTaskCompletedEventId":6}
+6 WorkflowTaskCompleted
+7 TimerFired {"StartedEventId":5}`,
+		},
+		{
+			name:       "timer after local activity marker",
+			markerName: "core_local_activity",
+			wantHistory: `
+4 MarkerRecorded {"WorkflowTaskCompletedEventId":6}
+5 TimerStarted {"WorkflowTaskCompletedEventId":6}
+6 WorkflowTaskCompleted
+7 TimerFired {"StartedEventId":5}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -242,11 +283,11 @@ func TestOrderedWorkflowTaskHandsPendingTimerToServer(t *testing.T) {
 				}
 			}
 			var stream []*workflowservice.WorkflowTaskCommandOrEvent
-			if tc.markerBefore {
+			if tc.markerName != "" {
 				stream = append(stream, wrap(&commandpb.Command{
 					CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER,
 					Attributes: &commandpb.Command_RecordMarkerCommandAttributes{
-						RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "before-timer"},
+						RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: tc.markerName},
 					},
 				}))
 			}

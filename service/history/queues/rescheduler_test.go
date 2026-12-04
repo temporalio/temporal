@@ -8,7 +8,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	ctasks "go.temporal.io/server/common/tasks"
@@ -57,6 +60,97 @@ func (s *rescheudulerSuite) SetupTest() {
 
 func (s *rescheudulerSuite) TearDownTest() {
 	s.controller.Finish()
+}
+
+func TestDeferredWorkflowTaskTimeoutRetiresAfterCommit(t *testing.T) {
+	t.Parallel()
+	for _, parkBeforeCommit := range []struct {
+		name string
+		park bool
+	}{{"once parked", true}, {"before parking", false}} {
+		t.Run(parkBeforeCommit.name, func(t *testing.T) {
+			t.Parallel()
+			controller := gomock.NewController(t)
+			scheduler := NewMockScheduler(controller)
+			scheduler.EXPECT().TaskChannelKeyFn().Return(func(Executable) TaskChannelKey { return TaskChannelKey{} })
+			now := time.Unix(1000, 0).UTC()
+			r := NewRescheduler(scheduler, clock.NewEventTimeSource().Update(now), log.NewTestLogger(), metrics.NoopMetricsHandler, nil)
+			r.Start()
+			t.Cleanup(r.Stop)
+
+			const count = 128
+			type pending struct {
+				deferral   *workflowTaskTimeoutDeferral
+				executable *MockExecutable
+			}
+			key := definition.NewWorkflowKey("namespace", "workflow", "run")
+			state := &persistencespb.WorkflowExecutionState{RunId: key.RunID, State: enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING}
+			info := &persistencespb.WorkflowExecutionInfo{
+				NamespaceId: key.NamespaceID, WorkflowId: key.WorkflowID,
+				WorkflowTaskScheduledEventId: 2, WorkflowTaskStartedEventId: 3, WorkflowTaskAttempt: 1,
+			}
+			waiting := make([]pending, 0, count)
+			for i := range count {
+				task := &tasks.WorkflowTaskTimeoutTask{WorkflowKey: key, EventID: 2, ScheduleAttempt: 1}
+				var deferral *workflowTaskTimeoutDeferral
+				require.ErrorAs(t, r.DeferWorkflowTaskTimeout(task, 3, now.Add(time.Minute+time.Duration(i)*time.Second)), &deferral)
+				e := NewMockExecutable(controller)
+				if parkBeforeCommit.park {
+					e.EXPECT().State().Return(ctasks.TaskStatePending)
+					deferral.park(e)
+				}
+				waiting = append(waiting, pending{deferral, e})
+			}
+			wantParked := 0
+			if parkBeforeCommit.park {
+				wantParked = count
+			}
+			r.retireWorkflowTaskTimeouts(info, state)
+			require.Equal(t, wantParked, r.Len(), "an unrelated commit must not retire the live attempt")
+
+			for _, p := range waiting {
+				p.executable.EXPECT().Ack()
+			}
+			info.WorkflowTaskStartedEventId = 0
+			r.retireWorkflowTaskTimeouts(info, state)
+			if !parkBeforeCommit.park {
+				for _, p := range waiting {
+					p.deferral.park(p.executable)
+				}
+			}
+			require.Zero(t, r.Len())
+		})
+	}
+}
+
+func (s *rescheudulerSuite) TestDeferredWorkflowTaskTimeoutDoesNotDelayOtherTasks() {
+	r := s.rescheduler
+	defer r.timerGate.Close()
+	now := time.Unix(1000, 0).UTC()
+	s.timeSource.Update(now)
+
+	timeout := &tasks.WorkflowTaskTimeoutTask{WorkflowKey: definition.NewWorkflowKey("namespace", "leased", "run")}
+	var deferred *workflowTaskTimeoutDeferral
+	s.ErrorAs(r.DeferWorkflowTaskTimeout(timeout, 3, now.Add(time.Minute)), &deferred)
+	leased := NewMockExecutable(s.controller)
+	leased.EXPECT().State().Return(ctasks.TaskStatePending)
+	deferred.park(leased)
+
+	unrelated := NewMockExecutable(s.controller)
+	unrelated.EXPECT().State().Return(ctasks.TaskStatePending)
+	unrelated.EXPECT().SetScheduledTime(now)
+	s.mockScheduler.EXPECT().TrySubmit(unrelated).Return(true)
+	r.Add(unrelated, now, ThrottleKey{})
+	r.reschedule()
+	s.Equal(1, r.Len())
+
+	now = now.Add(time.Minute)
+	s.timeSource.Update(now)
+	leased.EXPECT().State().Return(ctasks.TaskStatePending).Times(2)
+	leased.EXPECT().SetScheduledTime(now)
+	s.mockScheduler.EXPECT().TrySubmit(leased).Return(true)
+	r.reschedule()
+	s.Zero(r.Len())
 }
 
 func (s *rescheudulerSuite) TestStartStop() {

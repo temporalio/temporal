@@ -342,7 +342,7 @@ func (e *executableImpl) Execute() (retErr error) {
 		}
 
 		defer func() {
-			if retErr != nil {
+			if _, deferred := errors.AsType[*ctasks.TaskDeferredError](retErr); retErr != nil && !deferred {
 				span.RecordError(retErr)
 			}
 			span.End()
@@ -604,6 +604,12 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 		}
 	}()
 
+	if _, deferred := errors.AsType[*ctasks.TaskDeferredError](err); deferred {
+		e.resourceExhaustedCount = 0
+		e.clearThrottle()
+		return err
+	}
+
 	if matchedErr := e.matchDLQErrorPattern(err); matchedErr != nil {
 		e.clearThrottle()
 		e.incAttempt()
@@ -781,8 +787,17 @@ func (e *executableImpl) Ack() {
 }
 
 func (e *executableImpl) Nack(err error) {
-	state := e.State()
-	if state != ctasks.TaskStatePending {
+	if deferred, ok := errors.AsType[*workflowTaskTimeoutDeferral](err); ok {
+		deferred.park(e)
+		return
+	}
+
+	if e.State() != ctasks.TaskStatePending {
+		return
+	}
+
+	if deferred, ok := errors.AsType[*ctasks.TaskDeferredError](err); ok {
+		e.rescheduler.Add(e, deferred.RetryAt, e.throttleKey)
 		return
 	}
 

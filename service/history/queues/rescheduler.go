@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/collection"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -75,8 +76,11 @@ type (
 		taskChannelKeyFn TaskChannelKeyFn
 
 		sync.Mutex
-		pqMap          map[reschedulerKey]collection.Queue[rescheduledExecuable]
-		numExecutables int
+		pqMap                    map[reschedulerKey]collection.Queue[rescheduledExecuable]
+		numExecutables           int
+		hasDeferredWorkflowTasks atomic.Bool
+		workflowTaskTimeouts     map[definition.WorkflowKey]map[*workflowTaskTimeoutDeferral]struct{}
+		workflowTaskTimeoutHeap  workflowTaskTimeoutHeap
 	}
 )
 
@@ -100,7 +104,8 @@ func NewRescheduler(
 		timerGate:        timer.NewLocalGate(timeSource),
 		taskChannelKeyFn: scheduler.TaskChannelKeyFn(),
 
-		pqMap: make(map[reschedulerKey]collection.Queue[rescheduledExecuable]),
+		pqMap:                make(map[reschedulerKey]collection.Queue[rescheduledExecuable]),
+		workflowTaskTimeouts: make(map[definition.WorkflowKey]map[*workflowTaskTimeoutDeferral]struct{}),
 	}
 }
 
@@ -135,9 +140,17 @@ func (r *reschedulerImpl) Add(
 	rescheduleTime time.Time,
 	throttleKey ThrottleKey,
 ) {
-	key := reschedulerKey{TaskChannelKey: r.taskChannelKeyFn(executable), Throttle: throttleKey}
-
 	r.Lock()
+	r.addLocked(executable, rescheduleTime, throttleKey)
+	r.Unlock()
+
+	if r.isStopped() {
+		r.drain()
+	}
+}
+
+func (r *reschedulerImpl) addLocked(executable Executable, rescheduleTime time.Time, throttleKey ThrottleKey) {
+	key := reschedulerKey{TaskChannelKey: r.taskChannelKeyFn(executable), Throttle: throttleKey}
 	pq := r.getOrCreateClassLocked(key)
 	pq.Add(rescheduledExecuable{
 		executable:     executable,
@@ -145,11 +158,6 @@ func (r *reschedulerImpl) Add(
 	})
 	r.numExecutables++
 	r.timerGate.Update(rescheduleTime)
-	r.Unlock()
-
-	if r.isStopped() {
-		r.drain()
-	}
 }
 
 func (r *reschedulerImpl) Reschedule(
@@ -184,6 +192,14 @@ func (r *reschedulerImpl) Reschedule(
 	// then update timer gate to trigger the actual reschedule
 	if updatedRescheduleTime {
 		r.timerGate.Update(now)
+	}
+	for key, waiting := range r.workflowTaskTimeouts {
+		if key.NamespaceID == namespaceID {
+			for d := range waiting {
+				d.RetryAt = now
+				r.wakeWorkflowTaskTimeout(d, now)
+			}
+		}
 	}
 }
 
@@ -227,6 +243,7 @@ func (r *reschedulerImpl) reschedule() {
 
 	metrics.TaskReschedulerPendingTasks.With(r.metricsHandler).Record(int64(r.numExecutables))
 	now := r.timeSource.Now()
+	r.wakeDueWorkflowTaskTimeouts(now)
 
 	if !r.throttleState.Enabled() {
 		// Use random order when the throttle controller is disabled.
@@ -325,6 +342,11 @@ func (r *reschedulerImpl) drain() {
 			pq.Remove()
 		}
 		delete(r.pqMap, key)
+	}
+	for _, waiting := range r.workflowTaskTimeouts {
+		for d := range waiting {
+			r.removeWorkflowTaskTimeout(d)
+		}
 	}
 	r.numExecutables = 0
 }

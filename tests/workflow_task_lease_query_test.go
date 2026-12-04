@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -12,13 +13,21 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	historyspb "go.temporal.io/server/api/history/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {
@@ -127,4 +136,131 @@ func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {
  2 WorkflowTaskScheduled
  3 WorkflowTaskStarted
  4 WorkflowTaskCompleted`, response.GetHistory().GetEvents())
+}
+
+func TestLeasedWorkflowTaskTimeoutSurvivesShardReload(t *testing.T) {
+	t.Parallel()
+	testDeferredWorkflowTaskTimeout(t, true)
+}
+
+func TestCompletedLeasedWorkflowTaskDoesNotHoldTimerQueue(t *testing.T) {
+	t.Parallel()
+	testDeferredWorkflowTaskTimeout(t, false)
+}
+
+func testDeferredWorkflowTaskTimeout(t *testing.T, reloadShard bool) {
+	t.Helper()
+	maxLease := time.Minute
+	if reloadShard {
+		maxLease = 6 * time.Second
+	}
+	env := testcore.NewEnv(t,
+		testcore.WithDedicatedCluster(),
+		testcore.WithDynamicConfig(dynamicconfig.AcquireShardInterval, time.Second),
+		testcore.WithDynamicConfig(dynamicconfig.AdminEnableListHistoryTasks, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableBestEffortDeleteTasksOnWorkflowUpdate, false),
+		testcore.WithDynamicConfig(dynamicconfig.TimerProcessorUpdateAckInterval, time.Second),
+		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowTaskMaxLeaseDuration, maxLease),
+	)
+	tv := env.Tv()
+	ctx, client := env.Context(), env.FrontendClient()
+	ns := env.Namespace().String()
+	_, err := client.RecordWorkerHeartbeat(ctx, &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace: ns,
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
+			WorkerInstanceKey: tv.WorkerInstanceKey(),
+			TaskQueue:         tv.TaskQueue().GetName(),
+		}},
+	})
+	require.NoError(t, err)
+	capture := env.StartNamespaceMetricCapture()
+	_, err = client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace:            ns,
+		WorkflowId:           tv.WorkflowID(),
+		WorkflowType:         tv.WorkflowType(),
+		TaskQueue:            tv.TaskQueue(),
+		RequestId:            tv.RequestID(),
+		UseWorkflowTaskLease: true,
+		WorkflowTaskTimeout:  durationpb.New(time.Second),
+	})
+	require.NoError(t, err)
+	poll := &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace:              ns,
+		TaskQueue:              tv.TaskQueue(),
+		Identity:               tv.WorkerIdentity(),
+		WorkerInstanceKey:      tv.WorkerInstanceKey(),
+		WorkerControlTaskQueue: tv.ControlQueueName(ns),
+		Capabilities:           &workflowservice.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowTaskLeases: true},
+	}
+	task, err := client.PollWorkflowTaskQueue(ctx, poll)
+	require.NoError(t, err)
+	require.True(t, task.GetWorkflowTaskLeaseEnabled())
+
+	shardID := common.WorkflowIDToHistoryShard(env.NamespaceID().String(), tv.WorkflowID(), env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+	timerRange := &historyspb.TaskRange{
+		InclusiveMinTaskKey: &historyspb.TaskKey{FireTime: timestamppb.New(task.GetStartedTime().AsTime().Truncate(time.Second))},
+		ExclusiveMaxTaskKey: &historyspb.TaskKey{FireTime: timestamppb.New(task.GetStartedTime().AsTime().Add(10 * time.Minute))},
+	}
+	timerIDs := func(ctx context.Context) ([]int64, error) {
+		var ids []int64
+		req := &adminservice.ListHistoryTasksRequest{
+			ShardId: shardID, Category: int32(tasks.CategoryIDTimer), TaskRange: timerRange, BatchSize: 100,
+		}
+		for {
+			resp, err := env.AdminClient().ListHistoryTasks(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			for _, timer := range resp.GetTasks() {
+				if timer.GetWorkflowId() == tv.WorkflowID() && timer.GetTaskType() == enumsspb.TASK_TYPE_WORKFLOW_TASK_TIMEOUT {
+					ids = append(ids, timer.GetTaskId())
+				}
+			}
+			req.NextPageToken = resp.GetNextPageToken()
+			if len(req.NextPageToken) == 0 {
+				return ids, nil
+			}
+		}
+	}
+	original, err := timerIDs(ctx)
+	require.NoError(t, err)
+	require.Len(t, original, 1)
+
+	// The task-request metric is emitted after the timeout executor checks the lease.
+	await.RequireTrue(t, func() bool {
+		for _, recording := range capture.Metric(metrics.TaskRequests.Name()) {
+			if recording.Tags[metrics.OperationTagName] == metrics.TaskTypeTimerActiveTaskWorkflowTaskTimeout {
+				return true
+			}
+		}
+		return false
+	}, 4*time.Second, 20*time.Millisecond)
+	afterCheck, err := timerIDs(ctx)
+	require.NoError(t, err)
+	require.Equal(t, original, afterCheck)
+
+	if !reloadShard {
+		_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: ns, TaskToken: task.GetTaskToken(), Identity: tv.WorkerIdentity(),
+		})
+		require.NoError(t, err)
+		// The queue must reclaim the original row well before its deferred deadline.
+		await.Require(ctx, t, func(t *await.T) {
+			ids, err := timerIDs(t.Context())
+			require.NoError(t, err)
+			require.Empty(t, ids)
+		}, 8*time.Second, 50*time.Millisecond)
+		return
+	}
+	env.CloseShard(env.NamespaceID().String(), tv.WorkflowID())
+
+	pollCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	retry, err := client.PollWorkflowTaskQueue(pollCtx, poll)
+	require.NoError(t, err)
+	require.NotEmpty(t, retry.GetTaskToken())
+	timedOut := historyrequire.New(t).RequireHistoryEvent(retry.GetHistory().GetEvents(), enumspb.EVENT_TYPE_WORKFLOW_TASK_TIMED_OUT)
+	require.Equal(t, task.GetStartedEventId(), timedOut.GetWorkflowTaskTimedOutEventAttributes().GetStartedEventId())
+	require.GreaterOrEqual(t, timedOut.GetEventTime().AsTime().Sub(task.GetStartedTime().AsTime()), maxLease)
 }

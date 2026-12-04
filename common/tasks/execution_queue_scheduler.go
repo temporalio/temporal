@@ -1,6 +1,7 @@
 package tasks
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -268,7 +269,9 @@ func (s *executionQueueScheduler[T]) executeTask(task T, submitTime time.Time) {
 			return
 		}
 
-		metrics.ExecutionQueueSchedulerTasksFailed.With(s.metricsHandler).Record(1)
+		if _, deferred := errors.AsType[*TaskDeferredError](err); !deferred {
+			metrics.ExecutionQueueSchedulerTasksFailed.With(s.metricsHandler).Record(1)
+		}
 		task.Nack(err)
 		return
 	}

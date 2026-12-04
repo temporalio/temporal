@@ -27,7 +27,7 @@ func (ms *MutableStateImpl) SetWorkflowTaskEventTime(eventTime *time.Time) {
 	ms.hBuilder.SetEventTimeOverride(eventTime)
 }
 
-// AdoptPendingLocalActivity saves the latest worker attempt snapshot without
+// AdoptPendingActivity saves the latest worker attempt snapshot without
 // adding an intermediate ActivityTaskStarted event to history. A running local
 // attempt remains transient; an idle one gets a server dispatch/retry task.
 func (ms *MutableStateImpl) AdoptPendingActivity(
@@ -35,6 +35,7 @@ func (ms *MutableStateImpl) AdoptPendingActivity(
 	pending *workflowservice.PendingActivityHandoff,
 	taskStarted time.Time,
 	identity string,
+	workerControlTaskQueue string,
 	startedClock *clockspb.VectorClock,
 ) error {
 	if err := ms.checkMutability(tag.WorkflowActionWorkflowTaskCompleted); err != nil {
@@ -101,6 +102,7 @@ func (ms *MutableStateImpl) AdoptPendingActivity(
 			info.RequestId = uuid.NewString()
 			info.StartedTime = startedTime
 			info.StartedIdentity = identity
+			info.WorkerControlTaskQueue = workerControlTaskQueue
 		}
 		return nil
 	}); err != nil {

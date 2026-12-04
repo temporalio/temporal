@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/priorities"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/softassert"
+	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
@@ -47,6 +48,7 @@ import (
 type (
 	timerQueueActiveTaskExecutor struct {
 		*timerQueueTaskExecutorBase
+		deferWorkflowTaskTimeout func(*tasks.WorkflowTaskTimeoutTask, int64, time.Time) error
 	}
 )
 
@@ -59,7 +61,7 @@ func newTimerQueueActiveTaskExecutor(
 	config *configs.Config,
 	matchingRawClient resource.MatchingRawClient,
 	chasmEngine chasm.Engine,
-) queues.Executor {
+) *timerQueueActiveTaskExecutor {
 	return &timerQueueActiveTaskExecutor{
 		timerQueueTaskExecutorBase: newTimerQueueTaskExecutorBase(
 			shard,
@@ -458,7 +460,19 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 			if leaseErr != nil {
 				return leaseErr
 			}
-			if remaining := min(leaseRemaining, expiration.Sub(t.shardContext.GetTimeSource().Now())); remaining > 0 {
+			now := t.shardContext.GetTimeSource().Now()
+			if remaining := min(leaseRemaining, expiration.Sub(now)); remaining > 0 {
+				if !task.InMemory {
+					// Keep the original task pending so a new shard owner can reload it.
+					retryAt := now.Add(remaining)
+					if t.deferWorkflowTaskTimeout != nil {
+						err := t.deferWorkflowTaskTimeout(task, workflowTask.StartedEventID, retryAt)
+						release(nil)
+						return err
+					}
+					release(nil)
+					return &ctasks.TaskDeferredError{RetryAt: retryAt}
+				}
 				next := &tasks.WorkflowTaskTimeoutTask{
 					WorkflowKey:            task.WorkflowKey,
 					VisibilityTimestamp:    mutableState.Now().Add(remaining),
@@ -467,14 +481,10 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 					TimeoutType:            task.TimeoutType,
 					Version:                task.Version,
 					Stamp:                  task.Stamp,
-					InMemory:               task.InMemory,
+					InMemory:               true,
 					LeaseWorkerInstanceKey: task.LeaseWorkerInstanceKey,
 				}
-				if next.InMemory {
-					return mutableState.SetSpeculativeWorkflowTaskTimeoutTask(next)
-				}
-				mutableState.AddTasks(next)
-				return t.updateWorkflowExecution(ctx, weContext, mutableState, false)
+				return mutableState.SetSpeculativeWorkflowTaskTimeoutTask(next)
 			}
 		}
 		t.emitTimeoutMetricScopeWithNamespaceTag(
