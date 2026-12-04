@@ -176,8 +176,9 @@ type Config struct {
 	NamespaceMinRetentionGlobal                      dynamicconfig.DurationPropertyFn
 	NamespaceMinRetentionLocal                       dynamicconfig.DurationPropertyFn
 
-	MemoryTimerProcessorSchedulerWorkerCount           dynamicconfig.TypedSubscribable[int]
-	MemoryTimerProcessorChasmTimerSchedulerWorkerCount dynamicconfig.TypedSubscribable[int]
+	MemoryTimerProcessorSchedulerWorkerCount                    dynamicconfig.TypedSubscribable[int]
+	MemoryTimerProcessorChasmTimerSchedulerWorkerCount          dynamicconfig.TypedSubscribable[int]
+	MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize dynamicconfig.IntPropertyFn
 
 	// TransferQueueProcessor settings
 	TransferTaskBatchSize                               dynamicconfig.IntPropertyFn
@@ -658,8 +659,9 @@ func NewConfig(
 		NamespaceMinRetentionGlobal:                      dynamicconfig.NamespaceMinRetentionGlobal.Get(dc),
 		NamespaceMinRetentionLocal:                       dynamicconfig.NamespaceMinRetentionLocal.Get(dc),
 
-		MemoryTimerProcessorSchedulerWorkerCount:           dynamicconfig.MemoryTimerProcessorSchedulerWorkerCount.Subscribe(dc),
-		MemoryTimerProcessorChasmTimerSchedulerWorkerCount: dynamicconfig.MemoryTimerProcessorChasmTimerSchedulerWorkerCount.Subscribe(dc),
+		MemoryTimerProcessorSchedulerWorkerCount:                    dynamicconfig.MemoryTimerProcessorSchedulerWorkerCount.Subscribe(dc),
+		MemoryTimerProcessorChasmTimerSchedulerWorkerCount:          dynamicconfig.MemoryTimerProcessorChasmTimerSchedulerWorkerCount.Subscribe(dc),
+		MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize: dynamicconfig.MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize.Get(dc),
 
 		TransferTaskBatchSize:                               dynamicconfig.TransferTaskBatchSize.Get(dc),
 		TransferProcessorSchedulerWorkerCount:               dynamicconfig.TransferProcessorSchedulerWorkerCount.Subscribe(dc),

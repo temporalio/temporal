@@ -218,6 +218,34 @@ func (mr *MockChasmTreeMockRecorder) ExecuteSideEffectTask(ctx, executionKey, ta
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteSideEffectTask", reflect.TypeOf((*MockChasmTree)(nil).ExecuteSideEffectTask), ctx, executionKey, task, validate)
 }
 
+// ExecuteSpeculativeSideEffectTask mocks base method.
+func (m *MockChasmTree) ExecuteSpeculativeSideEffectTask(ctx context.Context, executionKey chasm.ExecutionKey, task chasm.SpeculativeTask, validate func(chasm.NodeBackend, chasm.Context, chasm.Component) error) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExecuteSpeculativeSideEffectTask", ctx, executionKey, task, validate)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ExecuteSpeculativeSideEffectTask indicates an expected call of ExecuteSpeculativeSideEffectTask.
+func (mr *MockChasmTreeMockRecorder) ExecuteSpeculativeSideEffectTask(ctx, executionKey, task, validate any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteSpeculativeSideEffectTask", reflect.TypeOf((*MockChasmTree)(nil).ExecuteSpeculativeSideEffectTask), ctx, executionKey, task, validate)
+}
+
+// HasPendingPureTaskRemoval mocks base method.
+func (m *MockChasmTree) HasPendingPureTaskRemoval() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasPendingPureTaskRemoval")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// HasPendingPureTaskRemoval indicates an expected call of HasPendingPureTaskRemoval.
+func (mr *MockChasmTreeMockRecorder) HasPendingPureTaskRemoval() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasPendingPureTaskRemoval", reflect.TypeOf((*MockChasmTree)(nil).HasPendingPureTaskRemoval))
+}
+
 // IsDirty mocks base method.
 func (m *MockChasmTree) IsDirty() bool {
 	m.ctrl.T.Helper()
@@ -301,19 +329,33 @@ func (mr *MockChasmTreeMockRecorder) RefreshTasks() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshTasks", reflect.TypeOf((*MockChasmTree)(nil).RefreshTasks))
 }
 
-// RunMemoryWakeup mocks base method.
-func (m *MockChasmTree) RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error) {
+// RequeueSpeculativeTask mocks base method.
+func (m *MockChasmTree) RequeueSpeculativeTask(task chasm.SpeculativeTask, at time.Time) bool {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "RunMemoryWakeup", ctx, now)
+	ret := m.ctrl.Call(m, "RequeueSpeculativeTask", task, at)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// RequeueSpeculativeTask indicates an expected call of RequeueSpeculativeTask.
+func (mr *MockChasmTreeMockRecorder) RequeueSpeculativeTask(task, at any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RequeueSpeculativeTask", reflect.TypeOf((*MockChasmTree)(nil).RequeueSpeculativeTask), task, at)
+}
+
+// RunMemoryWakeup mocks base method.
+func (m *MockChasmTree) RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffectTasks int) (chasm.MemoryWakeupResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RunMemoryWakeup", ctx, now, maxSideEffectTasks)
 	ret0, _ := ret[0].(chasm.MemoryWakeupResult)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // RunMemoryWakeup indicates an expected call of RunMemoryWakeup.
-func (mr *MockChasmTreeMockRecorder) RunMemoryWakeup(ctx, now any) *gomock.Call {
+func (mr *MockChasmTreeMockRecorder) RunMemoryWakeup(ctx, now, maxSideEffectTasks any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunMemoryWakeup", reflect.TypeOf((*MockChasmTree)(nil).RunMemoryWakeup), ctx, now)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunMemoryWakeup", reflect.TypeOf((*MockChasmTree)(nil).RunMemoryWakeup), ctx, now, maxSideEffectTasks)
 }
 
 // ScheduleMemoryWakeup mocks base method.
