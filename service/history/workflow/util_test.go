@@ -167,25 +167,30 @@ func TestHasCallbackAttachmentWithoutCHASMRoot(t *testing.T) {
 
 	readErr := serviceerror.NewUnavailable("CHASM unavailable")
 	for _, tc := range []struct {
-		name                string
-		registrationEnabled bool
-		rootErr             error
-		legacyHit           bool
-		wantErr             error
+		name                         string
+		storesUpdateCallbacksInChasm bool
+		treeEnabled                  bool
+		rootErr                      error
+		legacyHit                    bool
+		wantErr                      error
 	}{
 		{name: "CHASMDisabledUsesLegacy", legacyHit: true},
-		{name: "MissingRootUsesLegacy", registrationEnabled: true, rootErr: serviceerror.NewNotFound("component not found"), legacyHit: true},
-		{name: "MissingRootWithoutLegacyIsAMiss", registrationEnabled: true, rootErr: serviceerror.NewNotFound("component not found")},
-		{name: "ReadFailureIsAnError", registrationEnabled: true, rootErr: readErr, wantErr: readErr},
+		{name: "CHASMDisabledWithoutLegacyIsAMiss"},
+		{name: "UpdateCallbacksDisabledWithoutRootIsAMiss", treeEnabled: true, rootErr: serviceerror.NewNotFound("component not found")},
+		{name: "MissingRootUsesLegacy", storesUpdateCallbacksInChasm: true, treeEnabled: true, rootErr: serviceerror.NewNotFound("component not found"), legacyHit: true},
+		{name: "MissingRootWithoutLegacyIsAMiss", storesUpdateCallbacksInChasm: true, treeEnabled: true, rootErr: serviceerror.NewNotFound("component not found")},
+		{name: "ReadFailureIsAnError", storesUpdateCallbacksInChasm: true, treeEnabled: true, rootErr: readErr, wantErr: readErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			ms := historyi.NewMockMutableState(gomock.NewController(t))
-			ms.EXPECT().StoresUpdateCallbacksInChasm().Return(tc.registrationEnabled)
-			if tc.registrationEnabled {
-				ms.EXPECT().ChasmEnabled().Return(true)
-				ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(nil, nil, tc.rootErr)
+			ms.EXPECT().StoresUpdateCallbacksInChasm().Return(tc.storesUpdateCallbacksInChasm)
+			if tc.storesUpdateCallbacksInChasm || !tc.legacyHit {
+				ms.EXPECT().ChasmEnabled().Return(tc.treeEnabled)
+				if tc.treeEnabled {
+					ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(nil, nil, tc.rootErr)
+				}
 			}
 			if tc.wantErr == nil {
 				ms.EXPECT().HasRequestID("request-id").Return(tc.legacyHit)

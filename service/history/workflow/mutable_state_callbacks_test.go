@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	chasmcallback "go.temporal.io/server/chasm/lib/callback"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -294,6 +295,81 @@ func (s *mutableStateSuite) TestFlushBufferedCallbackReferencesWithSharedRequest
 		s.NotEqual(duplicate.GetEventId(), reference.EventID)
 		s.NotEqual(signal.GetEventId(), reference.EventID)
 	}
+}
+
+func (s *mutableStateSuite) TestReloadAndFlushBufferedUpdateCallbacksAfterDisablingMirroring() {
+	ctx := s.T().Context()
+	ms := s.enableChasmCallbacks(10)
+	s.Require().NoError(s.mockShard.ChasmRegistry().Register(chasmcallback.NewNilLibrary()))
+	s.startWithCompletionCallbacks(ms, 0)
+	wft, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.Require().NoError(err)
+	_, _, err = ms.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "", &taskqueuepb.TaskQueue{Name: "test-task-queue"}, "", nil, nil, nil, false, nil, 0, "", nil)
+	s.Require().NoError(err)
+
+	const eventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED
+	addAttachment := func(updateID, requestID string) {
+		event, err := ms.AddWorkflowExecutionOptionsUpdatedEvent(nil, false, "", nil, nil, "", nil, nil, false,
+			[]*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate{{
+				UpdateId:                    updateID,
+				AttachedRequestId:           requestID,
+				AttachedCompletionCallbacks: testCompletionCallbacks(1),
+			}},
+		)
+		s.Require().NoError(err)
+		s.Equal(common.BufferedEventID, event.GetEventId())
+	}
+	const mirroredUpdateID, mirroredRequestID = "mirrored-update", "mirrored-request"
+	const chasmOnlyUpdateID, chasmOnlyRequestID = "chasm-only-update", "chasm-only-request"
+	const reusedRequestUpdateID = "reused-request-update"
+	s.mockConfig.EnableUpdateCallbackRequestIDMirroring = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	addAttachment(mirroredUpdateID, mirroredRequestID)
+	s.mockConfig.EnableUpdateCallbackRequestIDMirroring = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
+	addAttachment(chasmOnlyUpdateID, chasmOnlyRequestID)
+	addAttachment(reusedRequestUpdateID, mirroredRequestID)
+
+	mutation, _, err := ms.CloseTransactionAsMutation(ctx, historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Require().Len(mutation.NewBufferedEvents, 3)
+	serialized, err := proto.Marshal(ms.CloneToProto())
+	s.Require().NoError(err)
+	var dbState persistencespb.WorkflowMutableState
+	s.Require().NoError(proto.Unmarshal(serialized, &dbState))
+	reloaded, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, &dbState, 1)
+	s.Require().NoError(err)
+
+	wf, chasmCtx, err := reloaded.ChasmWorkflowComponentReadOnly(ctx)
+	s.Require().NoError(err)
+	mirroredKey := historybuilder.UpdateCallbackRequestKey{UpdateID: mirroredUpdateID, RequestID: mirroredRequestID, EventType: eventType}
+	keys := []historybuilder.UpdateCallbackRequestKey{
+		mirroredKey,
+		{UpdateID: chasmOnlyUpdateID, RequestID: chasmOnlyRequestID, EventType: eventType},
+		{UpdateID: reusedRequestUpdateID, RequestID: mirroredRequestID, EventType: eventType},
+	}
+	for _, key := range keys {
+		ref, found := wf.CallbackAttachmentEventReference(chasmCtx, key.UpdateID, key.RequestID)
+		s.Require().True(found)
+		s.Equal(chasmworkflow.CallbackAttachmentEventReference{EventType: eventType, EventID: common.BufferedEventID}, ref)
+	}
+	s.Equal(int32(1), reloaded.GetExecutionState().GetRequestIds()[mirroredRequestID].GetBufferedEventPosition())
+	s.NotContains(reloaded.GetExecutionState().GetRequestIds(), chasmOnlyRequestID)
+
+	ids := reloaded.hBuilder.FlushBufferToCurrentBatch()
+	s.Require().NoError(reloaded.updatePendingEventIDs(ids))
+	wf, chasmCtx, err = reloaded.ChasmWorkflowComponentReadOnly(ctx)
+	s.Require().NoError(err)
+	for _, key := range keys {
+		eventID := ids.UpdateCallbackEventIDs[key]
+		s.Positive(eventID)
+		ref, found := wf.CallbackAttachmentEventReference(chasmCtx, key.UpdateID, key.RequestID)
+		s.Require().True(found)
+		s.Equal(chasmworkflow.CallbackAttachmentEventReference{EventType: eventType, EventID: eventID}, ref)
+	}
+	legacy := reloaded.GetExecutionState().GetRequestIds()[mirroredRequestID]
+	s.Equal(eventType, legacy.GetEventType())
+	s.Equal(ids.UpdateCallbackEventIDs[mirroredKey], legacy.GetEventId())
+	s.Zero(legacy.GetBufferedEventPosition())
+	s.NotContains(reloaded.GetExecutionState().GetRequestIds(), chasmOnlyRequestID)
 }
 
 func (s *mutableStateSuite) TestFlushBufferedAdmittedCallbackReferenceReplacesFrameworkPlaceholder() {
