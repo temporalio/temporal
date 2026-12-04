@@ -2,6 +2,8 @@ package session
 
 import (
 	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -150,20 +152,51 @@ func TestBuildDSN(t *testing.T) {
 	require.Equal(t, "disable", u.Query().Get("sslmode"))
 }
 
-func TestBuildDSN_PasswordEscaping(t *testing.T) {
+func TestBuildDSNPreservesPGXPassword(t *testing.T) {
+	t.Parallel()
+
+	const password = "p@ss:w/rd& +special"
 	cfg := &config.SQL{
 		User:         "testuser",
-		Password:     "p@ss:w/rd&special",
+		Password:     password,
 		ConnectAddr:  "localhost:5432",
 		DatabaseName: "testdb",
 	}
-	mockResolver := &mockServiceResolver{addr: "localhost:5432"}
-	result, err := buildDSN(cfg, mockResolver)
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
 	require.NoError(t, err)
-	parsed, err := url.Parse(result)
+
+	parsed, err := pgx.ParseConfig(dsn)
 	require.NoError(t, err)
-	password, _ := parsed.User.Password()
-	require.Equal(t, "p@ss:w/rd&special", password, "password should be properly escaped and parsed")
+	require.Equal(t, password, parsed.Password)
+}
+
+func TestBuildDSNPreservesPGXDatabaseName(t *testing.T) {
+	t.Parallel()
+
+	const databaseName = " temporal db "
+	for _, tc := range []struct {
+		name  string
+		input string
+	}{
+		{name: "LiteralSpaces", input: databaseName},
+		{name: "PercentEncodedSpaces", input: "%20temporal%20db%20"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &config.SQL{
+				User:         "testuser",
+				ConnectAddr:  "localhost:5432",
+				DatabaseName: tc.input,
+			}
+			dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+			require.NoError(t, err)
+
+			parsed, err := pgx.ParseConfig(dsn)
+			require.NoError(t, err)
+			require.Equal(t, databaseName, parsed.Database)
+		})
+	}
 }
 
 func TestBuildDSNPreservesPGXConnectAttributes(t *testing.T) {
@@ -187,6 +220,33 @@ func TestBuildDSNPreservesPGXConnectAttributes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, options, parsed.RuntimeParams["options"])
 	require.Equal(t, applicationName, parsed.RuntimeParams["application_name"])
+}
+
+func TestBuildDSNPreservesPGXTLSCAFile(t *testing.T) {
+	t.Parallel()
+
+	ca, err := os.ReadFile("../../../../../auth/testdata/ca.crt")
+	require.NoError(t, err)
+	caFile := filepath.Join(t.TempDir(), "root + ca.crt")
+	require.NoError(t, os.WriteFile(caFile, ca, 0600))
+
+	cfg := &config.SQL{
+		User:         "testuser",
+		ConnectAddr:  "localhost:5432",
+		DatabaseName: "testdb",
+		TLS: &auth.TLS{
+			Enabled:                true,
+			EnableHostVerification: true,
+			CaFile:                 caFile,
+		},
+	}
+	dsn, err := buildDSN(cfg, &mockServiceResolver{addr: cfg.ConnectAddr})
+	require.NoError(t, err)
+
+	parsed, err := pgx.ParseConfig(dsn)
+	require.NoError(t, err)
+	require.NotNil(t, parsed.TLSConfig)
+	require.NotNil(t, parsed.TLSConfig.RootCAs)
 }
 
 func TestBuildDSNAttr_TLSKeyFileWithoutCertFile_ReturnsError(t *testing.T) {
