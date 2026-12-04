@@ -6679,8 +6679,8 @@ func TestScheduleCHASMSuite(t *testing.T) {
 }
 
 // Backfills of the same time share a workflow ID, so the second start gets "Too many starts".
-func TestScheduleCHASMOverlappingBackfillsNotCountedAsActionErrors(t *testing.T) {
-	t.Parallel()
+func (s *ScheduleCHASMSuite) TestOverlappingBackfillsNotCountedAsActionErrors() {
+	t := s.T()
 	env := newScheduleEnv(t, append(scheduleCommonOpts(t),
 		// Required for history to return "Too many starts".
 		testcore.WithDynamicConfig(dynamicconfig.EnableWorkflowIdReuseStartTimeValidation, true),
