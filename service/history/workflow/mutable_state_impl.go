@@ -3563,7 +3563,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionStartedEvent(
 		ms.executionInfo.VersioningInfo.ContinueAsNewInitialVersioningBehavior = event.GetInheritedAutoUpgradeInfo().GetContinueAsNewInitialVersioningBehavior()
 	}
 
-	// A new run of a bound workflow (continue-as-new or retry) stays on the previous run's worker.
+	// A new run that inherits the binding (continue-as-new or retry) stays on the previous run's worker.
 	if inheritedSessionInfo := event.GetInheritedSessionInfo(); inheritedSessionInfo != nil {
 		if err := ms.ApplySessionInfo(inheritedSessionInfo); err != nil {
 			return err

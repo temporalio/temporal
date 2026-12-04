@@ -86,7 +86,6 @@ func Invoke(
 			if err != nil {
 				return nil, err
 			}
-			wasBound := mutableState.SessionWorkerQueue() != ""
 			mergedOpts, hasChanges, err := MergeAndApply(mutableState, requestedOptions, req.GetUpdateMask(), req.GetIdentity())
 			if err != nil {
 				return nil, err
@@ -108,11 +107,12 @@ func Invoke(
 			versioningOverrideForReactivation = mergedOpts.GetVersioningOverride()
 
 			// TODO (carly) part 2: handle safe deployment change --> CreateWorkflowTask=true
+			//
+			// Session activities wait until a worker binds the workflow, and only a new workflow task can bind it. A
+			// version change releases a multi-session binding, so a worker on the new version binds the workflow.
 			return &api.UpdateWorkflowAction{
-				Noop: false,
-				// A version change releases a multi-session binding. Session activities wait while the workflow is unbound;
-				// a workflow task lets a worker on the new version bind it.
-				CreateWorkflowTask: wasBound && mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities(),
+				Noop:               false,
+				CreateWorkflowTask: mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities(),
 			}, nil
 		},
 		nil,

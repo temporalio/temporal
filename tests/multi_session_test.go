@@ -108,6 +108,17 @@ func (e *sessionMoveEnv) stickyAttributes(worker string, scheduleToStart time.Du
 	return &taskqueuepb.StickyExecutionAttributes{WorkerTaskQueue: e.stickyQueue(worker), ScheduleToStartTimeout: durationpb.New(scheduleToStart)}
 }
 
+// workflowPollRequest polls queue as a session worker (worker != "") or as a worker without session options.
+func (e *sessionMoveEnv) workflowPollRequest(worker string, queue *taskqueuepb.TaskQueue) *workflowservice.PollWorkflowTaskQueueRequest {
+	request := &workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: queue, Identity: "worker-" + worker}
+	if worker != "" {
+		request.SessionOptions = multiSessionWorkerOptions()
+		request.WorkerInstanceKey = e.instanceKey(worker)
+		request.DeploymentOptions = e.deploymentOptions[worker]
+	}
+	return request
+}
+
 // pollWorkflowTask polls as a session worker (worker != "") or as a worker without session options.
 func (e *sessionMoveEnv) pollWorkflowTask(
 	worker string,
@@ -115,13 +126,7 @@ func (e *sessionMoveEnv) pollWorkflowTask(
 	timeout time.Duration,
 	handler func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
 ) error {
-	request := &workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: queue, Identity: "worker-" + worker}
-	if worker != "" {
-		request.SessionOptions = multiSessionWorkerOptions()
-		request.WorkerInstanceKey = e.instanceKey(worker)
-		request.DeploymentOptions = e.deploymentOptions[worker]
-	}
-	_, err := e.poller.PollWorkflowTask(request).HandleTask(e.tv, handler, taskpoller.WithTimeout(timeout))
+	_, err := e.poller.PollWorkflowTask(e.workflowPollRequest(worker, queue)).HandleTask(e.tv, handler, taskpoller.WithTimeout(timeout))
 	return err
 }
 

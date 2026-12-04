@@ -360,7 +360,7 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 	}
 	if workflowTask.StartedEventID != common.EmptyEventID {
 		// A duplicate push, as when this task is retried after Matching took it. If Matching refused this push, a session
-		// workflow would be unbound while its worker runs the task, with no workflow task left to bind it again.
+		// workflow would be unbound while its worker runs the task and moved to another worker for no reason.
 		release(nil) // release(nil) so that the mutable state is not unloaded from cache
 		return nil
 	}

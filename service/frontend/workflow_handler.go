@@ -8156,8 +8156,8 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		// Sent on both normal and sticky polls. Only Worker Deployment versioning is supported, as for single-session
 		// workers.
 		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
-			// TODO (Shivam): Bindings of multi-session workers do not follow build-ID or deployment-series versioning
-			// (MTC-934).
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
 			return serviceerror.NewInvalidArgument("multi-session workers do not support this worker versioning mode yet")
 		}
 	case *sessionpb.WorkerSessionOptions_SingleSession:
@@ -8174,8 +8174,8 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		// Only Worker Deployment versioning is supported. Go SDK workers using it also set the old use_versioning bit,
 		// so they are told apart by their versioning mode.
 		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
-			// TODO (Shivam): Bindings of single-session workers do not follow build-ID or deployment-series versioning
-			// (MTC-934).
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
 			return serviceerror.NewInvalidArgument("single-session workers do not support this worker versioning mode yet")
 		}
 	default:

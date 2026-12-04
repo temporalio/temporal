@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
@@ -359,7 +360,6 @@ func (s *updateWorkflowOptionsSuite) SetupTest() {
 
 	// mock a mutable state with an existing versioning override
 	s.currentMutableState = historyi.NewMockMutableState(s.controller)
-	s.currentMutableState.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
 	s.currentMutableState.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
 	s.currentMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 		WorkflowId: tests.WorkflowID,
@@ -394,7 +394,22 @@ func (s *updateWorkflowOptionsSuite) TearDownTest() {
 }
 
 func (s *updateWorkflowOptionsSuite) TestInvoke_Success() {
+	s.testInvoke("", false, false)
+}
 
+// TestInvoke_UnboundWithPendingSessionActivities tests that an update schedules a workflow task when the workflow is
+// not bound to a worker and has pending session activities, so a worker binds the workflow and runs them.
+func (s *updateWorkflowOptionsSuite) TestInvoke_UnboundWithPendingSessionActivities() {
+	s.testInvoke("", true, true)
+}
+
+// TestInvoke_BoundWithPendingSessionActivities tests that an update does not schedule a workflow task for a workflow
+// that is still bound to a worker: that worker runs its session activities.
+func (s *updateWorkflowOptionsSuite) TestInvoke_BoundWithPendingSessionActivities() {
+	s.testInvoke("worker-queue", true, false)
+}
+
+func (s *updateWorkflowOptionsSuite) testInvoke(sessionWorkerQueue string, hasPendingSessionActivities, schedulesWorkflowTask bool) {
 	expectedOverrideOptions := &workflowpb.WorkflowExecutionOptions{
 		VersioningOverride: &workflowpb.VersioningOverride{
 			Override: &workflowpb.VersioningOverride_Pinned{
@@ -419,6 +434,13 @@ func (s *updateWorkflowOptionsSuite) TestInvoke_Success() {
 		expectedOverrideOptions.VersioningOverride, false, "", nil, nil, "",
 		expectedOverrideOptions.Priority, expectedOverrideOptions.TimeSkippingConfig, false, nil).Return(&historypb.HistoryEvent{}, nil)
 	s.currentMutableState.EXPECT().Now().Return(time.Time{})
+	s.currentMutableState.EXPECT().SessionWorkerQueue().Return(sessionWorkerQueue).AnyTimes()
+	s.currentMutableState.EXPECT().HasPendingSessionActivities().Return(hasPendingSessionActivities).AnyTimes()
+	if schedulesWorkflowTask {
+		s.currentMutableState.EXPECT().HasPendingWorkflowTask().Return(false)
+		s.currentMutableState.EXPECT().IsWorkflowExecutionStatusPaused().Return(false)
+		s.currentMutableState.EXPECT().AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	}
 	s.currentContext.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.shardContext).Return(nil)
 
 	updateReq := &historyservice.UpdateWorkflowExecutionOptionsRequest{

@@ -341,14 +341,22 @@ func (tr *priTaskReader) addErrorBehavior(task *internalTask, err error) dropRea
 	}
 	if _, ok := errors.AsType[*serviceerrors.StickyWorkerUnavailable](err); ok {
 		sessionDirective := task.event.GetData().GetSessionDirective()
-		if sessionDirective == nil || sessionDirective.GetIsExclusiveWorkerAssigned() {
+		if sessionDirective == nil {
 			return dropReasonStickyWorkerUnavailable // drop the task
 		}
-		// The workflow's target version changed while this task waited on its bound multi-session worker's queue.
-		// Unbind the workflow before dropping the task, so History sends its tasks to the normal queue, where a worker
-		// on the target version binds it. A bound workflow task has no schedule-to-start timeout, so a task dropped
-		// while the workflow stays bound is never scheduled again. The task is dropped only once History has unbound
-		// the workflow, or will not (as when draining); on any other error it is retried.
+		if sessionDirective.GetIsExclusiveWorkerAssigned() {
+			// A pinned single-session workflow's task is never refused, and auto-upgrade is not supported on single-session
+			// workers. An unversioned single-session workflow's task is refused once its task queue gets a Current version.
+			// TODO (Shivam): such a task is dropped, and the workflow waits until its run times out; handle exclusive
+			// bindings on versioned task queues (MTC-934).
+			tr.throttledLogger.Warn("dropping a spooled task of a workflow bound to a single-session worker that the sticky queue refused")
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		// The workflow's target version changed while this task waited on its previously bound multi-session worker's
+		// queue. Unbind the workflow before dropping the task, so History sends its tasks to the normal queue, where a
+		// worker on the target version binds it. A bound workflow's task has no schedule-to-start timeout, so a task
+		// dropped while the workflow stays bound is never scheduled again. The task is dropped once History has unbound
+		// the workflow, or will not unbind it here (a standby cluster); on any other error it is retried.
 		// TODO (Shivam): This calls History inline and holds up the tasks behind this one; move it off the reader.
 		unbindErr := tr.backlogMgr.unbindSession(task.event.AllocatedTaskInfo)
 		if unbindDropsTask(unbindErr) || unbindStopsDrain(unbindErr) {
