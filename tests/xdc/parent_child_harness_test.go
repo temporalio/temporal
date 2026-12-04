@@ -98,13 +98,13 @@ func TestParentChildReplicationGate(t *testing.T) {
 			newParentChildHistoryReplicationTask("namespace", "child", 1),
 			func() error { return nil },
 		)
-		await.RequireTrue(t, func() bool { return len(gate.pending) == 1 }, time.Second, await.PollFixed(time.Millisecond))
+		await.RequireTrue(t, func() bool { return len(gate.pending) == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 		parentResult := interceptParentChildTask(
 			gate,
 			newParentChildHistoryReplicationTask("namespace", "parent", 2),
 			func() error { return nil },
 		)
-		await.RequireTrue(t, func() bool { return len(gate.pending) == 2 }, time.Second, await.PollFixed(time.Millisecond))
+		await.RequireTrue(t, func() bool { return len(gate.pending) == 2 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		parentTask, err := gate.nextForWorkflow(ctx, "parent")
@@ -141,7 +141,7 @@ func TestParentChildReplicationGate(t *testing.T) {
 			newParentChildHistoryReplicationTask("namespace", "child", 2),
 			func() error { return nil },
 		)
-		await.RequireTrue(t, func() bool { return len(gate.pending) == 1 }, time.Second, await.PollFixed(time.Millisecond))
+		await.RequireTrue(t, func() bool { return len(gate.pending) == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 		gate.close()
 		gate.close()
@@ -218,7 +218,7 @@ func TestParentChildHarnessVersionedTransitionApplyThrough(t *testing.T) {
 			return nil
 		},
 	)
-	await.RequireTrue(t, func() bool { return len(gate.pending) == 1 }, time.Second, await.PollFixed(time.Millisecond))
+	await.RequireTrue(t, func() bool { return len(gate.pending) == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 	events := []*historypb.HistoryEvent{
 		{EventId: 3, EventType: enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED},
@@ -235,7 +235,7 @@ func TestParentChildHarnessVersionedTransitionApplyThrough(t *testing.T) {
 			return nil
 		},
 	)
-	await.RequireTrue(t, func() bool { return len(gate.pending) == 2 }, time.Second, await.PollFixed(time.Millisecond))
+	await.RequireTrue(t, func() bool { return len(gate.pending) == 2 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 	runtime := &parentChildScenarioRuntime{
 		parentID:     "parent",

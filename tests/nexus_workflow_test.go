@@ -50,6 +50,7 @@ import (
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/rpc/httpfaults"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -3356,7 +3357,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithBufferedCancellation(chas
 			}
 		}
 		s.True(found)
-	}, 10*time.Second)
+	})
 	cancel := &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &commandpb.Command_RequestCancelNexusOperationCommandAttributes{RequestCancelNexusOperationCommandAttributes: &commandpb.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: id}}}
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: held.TaskToken, Identity: "test", Commands: []*commandpb.Command{schedule(time.Minute), cancel}})
 	s.NoError(err)
@@ -3449,7 +3450,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 			}
 		}
 		s.True(found, "the cancellation task must be discarded after its operation is deleted")
-	}, 10*time.Second)
+	})
 	err = s.sendNexusCompletionRequest(ctx, cb.url, nexusrpc.CompleteOperationOptions{Result: testcore.MustToPayload(s.T(), "late"), Header: nexus.Header{commonnexus.CallbackTokenHeader: cb.token}})
 	var handlerErr *nexus.HandlerError
 	s.ErrorAs(err, &handlerErr)
@@ -3622,7 +3623,7 @@ func (s *NexusWorkflowTestSuite) TestResetRemovesRetainedTimedOutOperations(chas
 			}
 		}
 		s.Equal(3, count)
-	}, 15*time.Second)
+	}, await.Timeout(15*time.Second))
 	desc, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
 		Namespace: env.Namespace().String(), Execution: execution, Archetype: chasm.WorkflowArchetype,
 	})

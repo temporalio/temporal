@@ -168,7 +168,7 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestTdbgRefreshTasks_StartsBat
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(resp.GetCount(), int64(2))
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 
 	jobID := uuid.NewString()
 	s.NoError(s.runTdbg(env,
@@ -214,7 +214,7 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestTdbgRefreshTasks_StartsBat
 			workflowIDs = append(workflowIDs, execution.GetExecution().GetWorkflowId())
 		}
 		s.Contains(workflowIDs, batchWorkflowID)
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 }
 
 func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestStartAdminBatchOperation_InvalidArgument_NoOperation() {
@@ -379,7 +379,7 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestTdbgRefreshTasksAllNamespa
 			resp, err := env.AdminClient().CountExecutions(s.Context(), &adminservice.CountExecutionsRequest{Namespace: ns, Query: query})
 			s.NoError(err)
 			s.Equal(int64(count), resp.GetCount())
-		}, 20*time.Second, await.PollBackoff(500*time.Millisecond))
+		}, await.Timeout(20*time.Second), await.PollBackoff(500*time.Millisecond))
 	}
 	ns, externalNS := env.Namespace().String(), env.ExternalNamespace().String()
 	startWorkflows(ns, 2)
@@ -406,7 +406,7 @@ func (s *AdminBatchRefreshWorkflowTasksTestSuite) TestTdbgRefreshTasksAllNamespa
 		var stats batcher.BatchOperationStats
 		s.NoError(payload.Decode(resp.GetWorkflowExecutionInfo().GetMemo().GetFields()[batcher.BatchOperationStatsMemo], &stats))
 		s.Equal(batcher.BatchOperationStats{NumSuccess: 4}, stats)
-	}, 60*time.Second, await.PollBackoff(time.Second))
+	}, await.Timeout(60*time.Second), await.PollBackoff(time.Second))
 
 	for _, execution := range executions {
 		state, err := env.AdminClient().DescribeMutableState(s.Context(), execution.request)

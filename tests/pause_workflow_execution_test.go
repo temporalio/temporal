@@ -204,14 +204,14 @@ func (s *PauseWorkflowExecutionSuite) TestPauseUnpauseWorkflowExecution() {
 	// ensure that the workflow is paused
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Send signal to the workflow to complete the workflow. Since the workflow is paused, it should stay paused.
 	err = env.SdkClient().SignalWorkflow(s.Context(), workflowID, runID, env.testEndSignal, "signal to complete the workflow")
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Unpause the workflow.
 	unpauseRequest := &workflowservice.UnpauseWorkflowExecutionRequest{
@@ -302,7 +302,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseUnpauseWorkflowExecution_PendingW
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, runID)
 		s.NoError(err)
 		s.NotNil(desc.GetPendingWorkflowTask(), "expected an undelivered workflow task before pausing")
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	pauseRequest := &workflowservice.PauseWorkflowExecutionRequest{
 		Namespace:  env.Namespace().String(),
@@ -318,7 +318,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseUnpauseWorkflowExecution_PendingW
 
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	unpauseRequest := &workflowservice.UnpauseWorkflowExecutionRequest{
 		Namespace:  env.Namespace().String(),
@@ -351,7 +351,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseUnpauseWorkflowExecution_PendingW
   4 WorkflowExecutionPaused
   5 WorkflowExecutionUnpaused
   6 WorkflowTaskScheduled`, events)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Only now start a worker for the task queue. Without the fix, the stale
 	// pre-pause task blocks a fresh one from ever being scheduled, and the
@@ -429,7 +429,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowExecution_StartedWorkflow
 
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// The task that was already started before pause must still be completable,
 	// even with no commands to process.
@@ -503,7 +503,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowExecution_StartedWorkflow
 
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// The task's own start-to-close timeout must still fire normally - it must
 	// not be silently dropped as stale - and the buffered paused event flushes
@@ -519,7 +519,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowExecution_StartedWorkflow
   3 WorkflowTaskStarted
   4 WorkflowTaskTimedOut
   5 WorkflowExecutionPaused`, events)
-	}, 15*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// No new workflow task was scheduled as a result of the timeout, since the
 	// workflow is still paused.
@@ -597,7 +597,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowExecution_StartedWorkflow
 
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// The worker now reports a failure (e.g. a workflow panic) for the task
 	// that was already started before pause. This must still be accepted.
@@ -674,7 +674,7 @@ func (s *PauseWorkflowExecutionSuite) TestListWorkflowExecutionsPausedHasNoClose
 		s.NotNil(info)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, info.GetStatus())
 		s.NotEmpty(desc.PendingActivities)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	pauseResp, err := env.FrontendClient().PauseWorkflowExecution(s.Context(), &workflowservice.PauseWorkflowExecutionRequest{
 		Namespace:  env.Namespace().String(),
@@ -689,7 +689,7 @@ func (s *PauseWorkflowExecutionSuite) TestListWorkflowExecutionsPausedHasNoClose
 
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// List the workflow via visibility and assert that the paused execution is
 	// reported as open: paused status but no CloseTime / ExecutionDuration.
@@ -708,7 +708,7 @@ func (s *PauseWorkflowExecutionSuite) TestListWorkflowExecutionsPausedHasNoClose
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED, execution.GetStatus())
 		s.Nil(execution.GetCloseTime())
 		s.Nil(execution.GetExecutionDuration())
-	}, 10*time.Second)
+	})
 }
 
 // TestPauseWorkflowAndActivity tests the coexistence of workflow and activity pause entries in TemporalPauseInfo.
@@ -796,7 +796,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowAndActivity() {
 
 		// Additionally verify TemporalPauseInfo contains activity pause entry
 		s.True(env.hasActivityPauseEntries(desc), "Should contain at least one activity pause entry")
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Unblock the failing activity so it can succeed
 	env.activityShouldSucceed.Store(true)
@@ -842,7 +842,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowAndActivity() {
 
 		// Additionally verify TemporalPauseInfo no longer contains activity pause entries
 		s.False(env.hasActivityPauseEntries(desc), "Should not contain activity pause entries")
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Unpause the workflow
 	unpauseWorkflowRequest := &workflowservice.UnpauseWorkflowExecutionRequest{
@@ -940,7 +940,7 @@ func (s *PauseWorkflowExecutionSuite) TestUnpauseWorkflowKeepsActivityPaused() {
 
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Unpause the workflow only
 	_, err = env.FrontendClient().UnpauseWorkflowExecution(s.Context(), &workflowservice.UnpauseWorkflowExecutionRequest{
@@ -1022,7 +1022,7 @@ func (s *PauseWorkflowExecutionSuite) TestQueryWorkflowWhenPaused() {
 	// Wait until paused.
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Issue a query to the paused workflow. It should return QueryRejected with WORKFLOW_EXECUTION_STATUS_PAUSED status.
 	queryReq := &workflowservice.QueryWorkflowRequest{
@@ -1245,7 +1245,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseWorkflowExecutionAlreadyPaused() 
 	// Wait until paused.
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// 2nd pause request should fail with failed precondition error.
 	pauseRequest.RequestId = uuid.NewString()
@@ -1485,7 +1485,7 @@ func (s *PauseWorkflowExecutionSuite) TestUpdateWorkflowWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// An update sent while paused is rejected with FailedPrecondition.
 	_, err = env.SdkClient().UpdateWorkflow(s.Context(), sdkclient.UpdateWorkflowOptions{
@@ -1532,7 +1532,7 @@ func (s *PauseWorkflowExecutionSuite) TestUpdateWorkflowWhilePaused() {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, runID)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 // TestSignalWithStartWhilePaused asserts that a SignalWithStart targeting an
@@ -1565,7 +1565,7 @@ func (s *PauseWorkflowExecutionSuite) TestSignalWithStartWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// SignalWithStart against the existing (paused) run. The workflow is already
 	// running, so this only delivers the signal; it must not start a new run.
@@ -1655,7 +1655,7 @@ func (s *PauseWorkflowExecutionSuite) TestSignalBufferingOrderWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Send all signals while paused; they should be buffered.
 	expected := make([]string, 0, signalCount)
@@ -1755,7 +1755,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseIdempotentSameRequestId() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Re-issuing the pause with the SAME request id is a no-op.
 	pauseResp, err := env.FrontendClient().PauseWorkflowExecution(s.Context(), pauseRequest)
@@ -1793,7 +1793,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseIdempotentSameRequestId() {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, runID)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second)
+	})
 }
 
 // TestTerminateWhilePaused asserts that a paused workflow can still be terminated
@@ -1824,7 +1824,7 @@ func (s *PauseWorkflowExecutionSuite) TestTerminateWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Terminate succeeds on a paused workflow.
 	_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
@@ -1841,7 +1841,7 @@ func (s *PauseWorkflowExecutionSuite) TestTerminateWhilePaused() {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, runID)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 // TestPauseLatestRunEmptyRunId asserts that a pause request with an empty RunId
@@ -1886,7 +1886,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseLatestRunEmptyRunId() {
 		s.NotEqual(originalRunID, info.GetExecution().GetRunId(), "expected continue-as-new to a new run")
 		s.GreaterOrEqual(info.GetHistoryLength(), int64(4), "latest run has not completed its first workflow task")
 		latestRunID = info.GetExecution().GetRunId()
-	}, 10*time.Second)
+	})
 
 	// Pause with an empty RunId; it should target the latest run.
 	_, err = env.FrontendClient().PauseWorkflowExecution(s.Context(), &workflowservice.PauseWorkflowExecutionRequest{
@@ -1900,7 +1900,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseLatestRunEmptyRunId() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, latestRunID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Only the latest run is paused: the original run remains closed as
 	// CONTINUED_AS_NEW.
@@ -1924,7 +1924,7 @@ func (s *PauseWorkflowExecutionSuite) TestPauseLatestRunEmptyRunId() {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, latestRunID)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second)
+	})
 }
 
 // TestRunTimeoutWhilePaused asserts that a workflow's run timeout is not
@@ -1991,7 +1991,7 @@ func (s *PauseWorkflowExecutionSuite) TestCancelWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// RequestCancel while paused succeeds.
 	_, err = env.FrontendClient().RequestCancelWorkflowExecution(s.Context(), &workflowservice.RequestCancelWorkflowExecutionRequest{
@@ -2028,7 +2028,7 @@ func (s *PauseWorkflowExecutionSuite) TestCancelWhilePaused() {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, runID)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_CANCELED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second)
+	})
 }
 
 // TestResetWhilePaused is a regression test documenting that resetting a paused
@@ -2061,7 +2061,7 @@ func (s *PauseWorkflowExecutionSuite) TestResetWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Find the last completed workflow task to reset to (before the pause event).
 	var resetEventID int64
@@ -2101,7 +2101,7 @@ func (s *PauseWorkflowExecutionSuite) TestResetWhilePaused() {
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, info.GetStatus(),
 			"reset run should be RUNNING, not paused")
 		s.Nil(desc.GetWorkflowExtendedInfo().GetPauseInfo(), "reset run should not inherit pause info")
-	}, 10*time.Second)
+	})
 
 	// The original run is terminated by the reset (no longer paused).
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
@@ -2109,7 +2109,7 @@ func (s *PauseWorkflowExecutionSuite) TestResetWhilePaused() {
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, desc.GetWorkflowExecutionInfo().GetStatus(),
 			"original run should be terminated by the reset")
-	}, 10*time.Second)
+	})
 
 	// Cleanup: terminate the reset run so it doesn't linger.
 	_, _ = env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
@@ -2149,7 +2149,7 @@ func (s *PauseWorkflowExecutionSuite) TestActivityRetryDeferredWhilePaused() {
 		s.Len(desc.PendingActivities, 1)
 		s.NotNil(desc.PendingActivities[0].LastFailure)
 		s.GreaterOrEqual(desc.PendingActivities[0].Attempt, int32(2))
-	}, 15*time.Second)
+	}, await.Timeout(15*time.Second))
 
 	// Pause the workflow.
 	_, err = env.FrontendClient().PauseWorkflowExecution(s.Context(), &workflowservice.PauseWorkflowExecutionRequest{
@@ -2163,7 +2163,7 @@ func (s *PauseWorkflowExecutionSuite) TestActivityRetryDeferredWhilePaused() {
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Let any in-flight retry settle after the pause, then sample the attempt count.
 	s.NoError(util.InterruptibleSleep(s.Context(), 3*time.Second))
@@ -2201,7 +2201,7 @@ func (s *PauseWorkflowExecutionSuite) TestActivityRetryDeferredWhilePaused() {
 		desc, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), workflowID, runID)
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 15*time.Second)
+	}, await.Timeout(15*time.Second))
 }
 
 // assertPausedWorkflowTimesOut starts env.workflowFn (which blocks on its
@@ -2227,7 +2227,7 @@ func (s *PauseWorkflowExecutionSuite) assertPausedWorkflowTimesOut(env *pauseWor
 	s.NoError(err)
 	s.Await(func(s *PauseWorkflowExecutionSuite) {
 		s.assertWorkflowIsPaused(env, workflowID, runID)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	// Without unpausing, the wall-clock timeout still fires and times out the
 	// workflow.
@@ -2236,7 +2236,7 @@ func (s *PauseWorkflowExecutionSuite) assertPausedWorkflowTimesOut(env *pauseWor
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, desc.GetWorkflowExecutionInfo().GetStatus(),
 			"paused workflow should still time out on wall-clock")
-	}, 25*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(25*time.Second), await.PollBackoff(500*time.Millisecond))
 }
 
 // waitUntilRunningWithPendingActivity waits until the workflow is RUNNING and has
@@ -2250,7 +2250,7 @@ func (s *PauseWorkflowExecutionSuite) waitUntilRunningWithPendingActivity(env *p
 		s.NotNil(info)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, info.GetStatus())
 		s.NotEmpty(desc.PendingActivities)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 // waitUntilFirstWorkflowTaskCompleted waits until the workflow is RUNNING and has
@@ -2264,7 +2264,7 @@ func (s *PauseWorkflowExecutionSuite) waitUntilFirstWorkflowTaskCompleted(env *p
 		s.NotNil(info)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, info.GetStatus())
 		s.GreaterOrEqual(info.GetHistoryLength(), int64(4), "first workflow task has not completed yet")
-	}, 10*time.Second)
+	})
 }
 
 // historyHasEventType reports whether the workflow's history contains at least

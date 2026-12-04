@@ -48,7 +48,7 @@ func (s *FunctionalClustersTestSuite) TestStorageUsagePerCluster() {
 		expected := nextEventID(s.T(), 0)
 		await.Require(s.T().Context(), s.T(), func(t *await.T) {
 			require.Equal(t, expected, nextEventID(t, 1))
-		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+		}, replicationAwait)
 	}
 	signal := func(clusterIdx int, runID string) {
 		_, err := s.clusters[clusterIdx].FrontendClient().SignalWorkflowExecution(testcore.NewContext(), &workflowservice.SignalWorkflowExecutionRequest{
@@ -81,7 +81,7 @@ func (s *FunctionalClustersTestSuite) TestStorageUsagePerCluster() {
 			usage := describe(t, clusterIdx, runID)
 			require.Positive(t, usage.GetMutableStateByteSeconds())
 			require.Positive(t, usage.GetHistoryByteSeconds())
-		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+		}, replicationAwait)
 	}
 	activeUsage := describe(s.T(), 0, runID)
 	passiveUsage := describe(s.T(), 1, runID)

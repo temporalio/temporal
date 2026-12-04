@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 )
@@ -106,7 +107,7 @@ func (env *NexusTestEnv) startRunningAndClosedBatchTargets(s parallelsuite.Scope
 			running.operationID: enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING,
 			closed.operationID:  enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED,
 		}, statuses)
-	}, testcore.WaitForESToSettle)
+	}, testcore.AwaitESToSettle)
 	return running, closed
 }
 
@@ -121,7 +122,7 @@ func (env *NexusTestEnv) awaitBatchCompleted(s parallelsuite.Scope, jobID string
 		s.Equal(enumspb.BATCH_OPERATION_STATE_COMPLETED, desc.GetState())
 		s.Equal(wantTargets, desc.GetTotalOperationCount())
 		s.Equal(wantTargets, desc.GetCompleteOperationCount())
-	}, 10*time.Second)
+	}, await.Timeout(10*time.Second))
 }
 
 // requireUntouchedByBatch verifies op still reflects only its pre-batch termination.
@@ -164,7 +165,7 @@ func nexusBatchTargetSelectors() []nexusBatchTargetSelector {
 					})
 					s.NoError(err)
 					s.Require().Len(resp.GetOperations(), len(ops))
-				}, testcore.WaitForESToSettle)
+				}, testcore.AwaitESToSettle)
 				req.VisibilityQuery = query
 				return query, nil
 			},
@@ -206,7 +207,7 @@ func (env *NexusTestEnv) awaitBatchTerminated(s parallelsuite.Scope, op startedN
 		s.Equal(enumspb.NEXUS_OPERATION_EXECUTION_STATUS_TERMINATED, resp.GetInfo().GetStatus())
 		s.Equal(nexusBatchReason, resp.GetFailure().GetMessage())
 		s.Equal(nexusBatchIdentity, resp.GetFailure().GetTerminatedFailureInfo().GetIdentity())
-	}, 10*time.Second)
+	}, await.Timeout(10*time.Second))
 }
 
 func (s *NexusStandaloneBatchTerminateTestSuite) TestNexusOperationBatchTerminate_Success() {

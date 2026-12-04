@@ -94,7 +94,7 @@ func (env *VersioningTestEnv) waitForTaskQueueVersioningInfo(
 		s.Equal(expectedCurrentVersion, resp.GetVersioningInfo().GetCurrentVersion()) //nolint:staticcheck // SA1019: old worker versioning
 		s.Equal(expectedRampingVersion, resp.GetVersioningInfo().GetRampingVersion()) //nolint:staticcheck // SA1019: old worker versioning
 		s.Require().InDelta(rampingPercentage, resp.GetVersioningInfo().GetRampingVersionPercentage(), 0.001)
-	}, 10*time.Second)
+	})
 }
 
 func (env *VersioningTestEnv) findVersionTaskQueue(
@@ -371,7 +371,7 @@ func (env *VersioningTestEnv) setCurrentDeployment(s parallelsuite.Scope, tv *te
 			return
 		}
 		s.NoError(err)
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Wait for propagation to complete since we have tests using async entity workflows to set the current version
 	env.waitForDeploymentDataPropagationQueryWorkerDeployment(s, tv)
@@ -424,7 +424,7 @@ func (env *VersioningTestEnv) pollUntilRegistered(s parallelsuite.Scope, tv *tes
 			}
 			s.True(found)
 		}
-	}, 30*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 	cancel()
 }
 
@@ -440,7 +440,7 @@ func (env *VersioningTestEnv) unsetCurrentDeployment(s parallelsuite.Scope, tv *
 			return
 		}
 		s.NoError(err)
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Wait for propagation to complete since we have tests using async entity workflows to set the current version
 	env.waitForDeploymentDataPropagationQueryWorkerDeployment(s, tv)
@@ -472,7 +472,7 @@ func (env *VersioningTestEnv) setRampingDeployment(
 			return
 		}
 		s.NoError(err)
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	// Wait for propagation to complete since we have tests using async entity workflows to set the current version
 	env.waitForDeploymentDataPropagationQueryWorkerDeployment(s, tv)
@@ -491,7 +491,7 @@ func (env *VersioningTestEnv) waitForDeploymentDataPropagationQueryWorkerDeploym
 			}
 			s.NoError(err)
 			s.Equal(enumspb.ROUTING_CONFIG_UPDATE_STATE_COMPLETED, resp.GetWorkerDeploymentInfo().GetRoutingConfigUpdateState())
-		}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+		}, await.PollBackoff(500*time.Millisecond))
 	}
 }
 
@@ -641,7 +641,7 @@ func (env *VersioningTestEnv) rollbackTaskQueueToVersion(
 		current, currentRevisionNumber, _, _, _, _, _, _ := worker_versioning.CalculateTaskQueueVersioningInfo(ms.GetUserData().GetData().GetPerType()[int32(tqTypeWf)].GetDeploymentData())
 		s.Equal(tv.DeploymentVersion().GetBuildId(), current.GetBuildId())
 		s.Equal(int64(0), currentRevisionNumber)
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 }
 
 func (env *VersioningTestEnv) syncTaskQueueDeploymentData(
@@ -1212,7 +1212,7 @@ func (env *VersioningTestEnv) waitForDeploymentDataPropagation(
 			}
 		}
 		s.Require().Empty(remaining)
-	}, 30*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond))
 }
 
 func (env *VersioningTestEnv) validateBacklogCount(
@@ -1236,7 +1236,7 @@ func (env *VersioningTestEnv) validateBacklogCount(
 		priorityStats, ok := resp.GetStatsByPriorityKey()[3]
 		s.True(ok)
 		s.Equal(expectedCount, priorityStats.GetApproximateBacklogCount())
-	}, 6*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(6*time.Second), await.PollBackoff(500*time.Millisecond))
 }
 
 func (env *VersioningTestEnv) verifyVersioningSAs(
@@ -1294,7 +1294,7 @@ func (env *VersioningTestEnv) verifyVersioningSAs(
 
 			fmt.Println(resp.GetExecutions()[0])
 		}
-	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 // validatePinnedVersionExistsInTaskQueue validates that the version, to be pinned, exists in the task queue.
@@ -1309,7 +1309,7 @@ func (env *VersioningTestEnv) validatePinnedVersionExistsInTaskQueue(s parallels
 		})
 		s.NoError(err)
 		s.True(resp.GetIsMember())
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 }
 
 func (env *VersioningTestEnv) startChildWorkflowCommand(tv *testvars.TestVars) *commandpb.Command {

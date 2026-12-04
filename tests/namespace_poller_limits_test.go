@@ -103,7 +103,7 @@ func (s *NamespaceInterceptorTestSuite) TestInternalPerNamespacePollerLimits() {
 						identities = append(identities, poller.GetIdentity())
 					}
 					require.Contains(t, identities, identity)
-				}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+				}, await.PollFixed(50*time.Millisecond))
 			}
 			assertLimitExceeded := func(tq *taskqueuepb.TaskQueue) {
 				ctx, cancel := context.WithTimeout(s.Context(), 5*time.Second)

@@ -121,7 +121,7 @@ func TestBoundedWorkflowSchedulerDeduplicatesAndReleasesWorkflow(t *testing.T) {
 			testJobTimeout,
 			func(context.Context) { close(resubmittedWorkflowRan) },
 		) == SubmitResultAccepted
-	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	requireSignal(t, resubmittedWorkflowRan)
 	require.Zero(t, duplicateRuns.Load())
 }
@@ -175,7 +175,7 @@ func TestBoundedWorkflowSchedulerSharedConcurrencyRejectsAndReleasesWorkflow(t *
 			testJobTimeout,
 			func(context.Context) { close(resubmittedWorkflowRan) },
 		) == SubmitResultAccepted
-	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	requireSignal(t, resubmittedWorkflowRan)
 }
 
@@ -272,7 +272,7 @@ func TestBoundedWorkflowSchedulerTimeoutReleasesWorkflow(t *testing.T) {
 			testJobTimeout,
 			func(context.Context) { close(resubmittedWorkflowRan) },
 		) == SubmitResultAccepted
-	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	requireSignal(t, resubmittedWorkflowRan)
 }
 
@@ -299,7 +299,7 @@ func TestBoundedWorkflowSchedulerTaskPanicFailsOpen(t *testing.T) {
 			testJobTimeout,
 			func(context.Context) { close(resubmittedWorkflowRan) },
 		) == SubmitResultAccepted
-	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	requireSignal(t, resubmittedWorkflowRan)
 }
 
