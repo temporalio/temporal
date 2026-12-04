@@ -1374,7 +1374,7 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 
 	// Exactly one workflow runs with exactly one start buffered behind it (BUFFER_ONE caps the buffer at one).
 	s.Awaitf(func(s *ScheduleSuite) {
-		desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
+		desc, err := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
 		})
@@ -3470,7 +3470,7 @@ func testScheduledWorkflowDoubleReset(s *ScheduleCHASMSuite, enableCHASMCallback
 	}
 
 	s.Await(func(s *ScheduleCHASMSuite) {
-		resetDesc, err := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		resetDesc, err := env.FrontendClient().DescribeWorkflowExecution(newContext(s.Context()), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: env.Namespace().String(),
 			Execution: resetRun1,
 		})
@@ -3500,7 +3500,7 @@ func testScheduledWorkflowDoubleReset(s *ScheduleCHASMSuite, enableCHASMCallback
 	}
 
 	s.Await(func(s *ScheduleCHASMSuite) {
-		resetDesc, err := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		resetDesc, err := env.FrontendClient().DescribeWorkflowExecution(newContext(s.Context()), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: env.Namespace().String(),
 			Execution: resetRun2,
 		})
@@ -3795,7 +3795,7 @@ func testResetWithAdditionalCallback(s *ScheduleCHASMSuite, enableCHASMCallbacks
 
 	var startRequestID string
 	s.Await(func(s *ScheduleCHASMSuite) {
-		descResp, err := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		descResp, err := env.FrontendClient().DescribeWorkflowExecution(newContext(s.Context()), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: env.Namespace().String(),
 			Execution: resetRun,
 		})
@@ -5391,8 +5391,7 @@ func (s *ScheduleSuite) TestPausedScheduleNeverIdles(chasmEnabled bool) {
 		Action: env.startWorkflowAction(wid, wt),
 	})
 
-	await.RequireTruef(t,
-		func() bool { return runs.Load() >= 1 },
+	s.AwaitTruef(func() bool { return runs.Load() >= 1 },
 		awaitTimeout, pollInterval,
 		"schedule should have fired at least once before pause",
 	)
@@ -5416,8 +5415,7 @@ func (s *ScheduleSuite) TestPausedScheduleNeverIdles(chasmEnabled bool) {
 	// Also verify by unpausing and seeing actions resume.
 	runsBeforeUnpause := runs.Load()
 	env.patchSchedule(ctx, t, sid, &schedulepb.SchedulePatch{Unpause: "never-idles-test-resume"})
-	await.RequireTruef(t,
-		func() bool { return runs.Load() > runsBeforeUnpause },
+	s.AwaitTruef(func() bool { return runs.Load() > runsBeforeUnpause },
 		awaitTimeout, pollInterval,
 		"paused-then-unpaused schedule should resume firing (it should not have closed)",
 	)
@@ -5468,8 +5466,7 @@ func (s *ScheduleSuite) TestPausedEmptySpecStaysOpen(chasmEnabled bool) {
 		TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{},
 	})
 
-	await.RequireTruef(t,
-		func() bool { return runs.Load() == 1 },
+	s.AwaitTruef(func() bool { return runs.Load() == 1 },
 		awaitTimeout, pollInterval,
 		"manual trigger after unpause should fire exactly one action",
 	)
