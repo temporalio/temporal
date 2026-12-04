@@ -2973,6 +2973,11 @@ the number of children greater than or equal to this threshold`,
 		time.Minute*30,
 		`WorkflowTaskHeartbeatTimeout for workflow task heartbeat`,
 	)
+	WorkflowTaskMaxLeaseDuration = NewNamespaceDurationSetting(
+		"history.workflowTaskMaxLeaseDuration",
+		10*time.Minute,
+		`Maximum age of a leased Workflow Task attempt, even while its worker is heartbeating. Nonpositive values expire leased attempts immediately.`,
+	)
 	WorkflowTaskCriticalAttempts = NewGlobalIntSetting(
 		"history.workflowTaskCriticalAttempt",
 		10,

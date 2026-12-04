@@ -1,13 +1,24 @@
 package workflow
 
 import (
+	"time"
+
 	workerpb "go.temporal.io/api/worker/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// WorkflowTaskLeaseDeadline returns the hard deadline in workflow time, or zero for an unleased attempt.
+func WorkflowTaskLeaseDeadline(ms historyi.MutableState, task *historyi.WorkflowTaskInfo, config *configs.Config) time.Time {
+	if ms.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey() == "" {
+		return time.Time{}
+	}
+	return task.StartedTime.Add(max(0, config.WorkflowTaskMaxLeaseDuration(ms.GetNamespaceEntry().Name().String())))
+}
 
 // BindWorkflowTaskLease binds a task about to start to the worker's heartbeat lease.
 func BindWorkflowTaskLease(shard historyi.ShardContext, info *persistencespb.WorkflowExecutionInfo, workerInstanceKey string) error {

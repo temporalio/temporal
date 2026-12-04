@@ -388,8 +388,10 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
-	// Query Matching outside the workflow lock. Revalidate the timer and its lease owner below.
-	expiration, leaseErr := t.workflowTaskLeaseExpiration(ctx, task)
+	// Query Matching outside the workflow lock, leaving time to enforce the deadline if Matching stalls.
+	leaseCtx, cancelLeaseCheck := context.WithTimeout(ctx, taskTimeout/2)
+	expiration, leaseErr := t.workflowTaskLeaseExpiration(leaseCtx, task)
+	cancelLeaseCheck()
 
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
 	if err != nil {
@@ -445,16 +447,18 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	scheduleWorkflowTask := false
 	switch task.TimeoutType {
 	case enumspb.TIMEOUT_TYPE_START_TO_CLOSE:
+		leaseRemaining := workflow.WorkflowTaskLeaseDeadline(mutableState, workflowTask, t.config).Sub(mutableState.Now())
 		// Do not keep external work blocked indefinitely if its notification was not delivered.
 		if task.LeaseWorkerInstanceKey != "" &&
 			task.LeaseWorkerInstanceKey == mutableState.GetExecutionInfo().GetWorkflowTaskLeaseWorkerInstanceKey() &&
+			leaseRemaining > 0 &&
 			!mutableState.HasBufferedEvents() &&
 			!mutableState.GetQueryRegistry().HasBufferedQuery() &&
 			!weContext.UpdateRegistry(ctx).HasOutgoingMessages(false) {
 			if leaseErr != nil {
 				return leaseErr
 			}
-			if remaining := expiration.Sub(t.shardContext.GetTimeSource().Now()); remaining > 0 {
+			if remaining := min(leaseRemaining, expiration.Sub(t.shardContext.GetTimeSource().Now())); remaining > 0 {
 				next := &tasks.WorkflowTaskTimeoutTask{
 					WorkflowKey:            task.WorkflowKey,
 					VisibilityTimestamp:    mutableState.Now().Add(remaining),

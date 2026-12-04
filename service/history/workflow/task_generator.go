@@ -554,10 +554,14 @@ func (r *TaskGeneratorImpl) GenerateStartWorkflowTaskTasks(
 	}
 
 	isSpeculative := workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE
+	deadline := workflowTask.StartedTime.Add(workflowTask.WorkflowTaskTimeout)
+	if leaseDeadline := WorkflowTaskLeaseDeadline(r.mutableState, workflowTask, r.config); !leaseDeadline.IsZero() && leaseDeadline.Before(deadline) {
+		deadline = leaseDeadline
+	}
 	wttt := &tasks.WorkflowTaskTimeoutTask{
 		// TaskID is set by shard
 		WorkflowKey:            r.mutableState.GetWorkflowKey(),
-		VisibilityTimestamp:    workflowTask.StartedTime.Add(workflowTask.WorkflowTaskTimeout),
+		VisibilityTimestamp:    deadline,
 		TimeoutType:            enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
 		EventID:                workflowTask.ScheduledEventID,
 		ScheduleAttempt:        workflowTask.Attempt,

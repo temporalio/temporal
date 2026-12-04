@@ -225,6 +225,11 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		releaseLeaseWithError = false
 		return nil, serviceerror.NewNotFound("Workflow task not found.")
 	}
+	if deadline := workflow.WorkflowTaskLeaseDeadline(ms, currentWorkflowTask, handler.config); !deadline.IsZero() && !ms.Now().Before(deadline) {
+		// Leave the attempt in place for the timeout task to record and retry it.
+		releaseLeaseWithError = false
+		return nil, serviceerror.NewNotFound("workflow task lease expired")
+	}
 
 	// We don't accept the request to create a new workflow task if the workflow is paused.
 	if ms.IsWorkflowExecutionStatusPaused() && request.GetForceCreateNewWorkflowTask() {

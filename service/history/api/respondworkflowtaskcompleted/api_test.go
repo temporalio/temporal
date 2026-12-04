@@ -1040,6 +1040,40 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsTimer() {
 	s.Run("local timer and second workflow task", s.testCommandsAndEventsTimer)
 }
 
+func (s *WorkflowTaskCompletedHandlerSuite) TestRejectCompletionAfterMaximumLeaseDuration() {
+	t := s.T()
+	ctx := t.Context()
+	tv := testvars.New(t)
+	tv = tv.WithRunID(tv.Any().RunID())
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+
+	wfContext := s.createStartedWorkflow(tv)
+	ms, err := wfContext.LoadMutableState(ctx, s.mockShard)
+	require.NoError(t, err)
+	scheduled, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+	require.NoError(t, err)
+	require.NoError(t, workflow.BindWorkflowTaskLease(s.mockShard, ms.GetExecutionInfo(), tv.Any().String()))
+	_, started, err := ms.AddWorkflowTaskStartedEvent(
+		scheduled.ScheduledEventID, tv.RequestID(), tv.TaskQueue(), tv.WorkerIdentity(),
+		nil, nil, nil, false, nil, 0, "",
+	)
+	require.NoError(t, err)
+	s.mockShard.GetConfig().WorkflowTaskMaxLeaseDuration = func(string) time.Duration { return 0 }
+	token, err := (&tokenspb.Task{
+		Attempt: started.Attempt, NamespaceId: tv.NamespaceID().String(), WorkflowId: tv.WorkflowID(),
+		RunId: tv.RunID(), ScheduledEventId: started.ScheduledEventID, StartedEventId: started.StartedEventID,
+	}).Marshal()
+	require.NoError(t, err)
+
+	_, err = s.workflowTaskCompletedHandler.Invoke(ctx, &historyservice.RespondWorkflowTaskCompletedRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+			TaskToken: token,
+		},
+	})
+	require.ErrorContains(t, err, "workflow task lease expired")
+}
+
 func (s *WorkflowTaskCompletedHandlerSuite) TestHeartbeatCommitsMultipleLocalCycles() {
 	s.Run("heartbeat replay log", s.testHeartbeatCommitsMultipleLocalCycles)
 }

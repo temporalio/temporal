@@ -1153,14 +1153,25 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Fire() {
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseExtendsUntilWorkerExpires() {
-	s.testWorkflowTaskLease(false)
+	s.testWorkflowTaskLease(false, 0)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseStopsExtendingForBufferedQuery() {
-	s.testWorkflowTaskLease(true)
+	s.testWorkflowTaskLease(true, 0)
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bool) {
+func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseStopsExtendingAtMaximumDuration() {
+	s.testWorkflowTaskLease(false, 90*time.Second)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseMaximumShorterThanOriginalTimeout() {
+	s.testWorkflowTaskLease(false, 500*time.Millisecond)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bool, maxLease time.Duration) {
+	if maxLease != 0 {
+		s.config.WorkflowTaskMaxLeaseDuration = func(string) time.Duration { return maxLease }
+	}
 	tv := testvars.New(s.T())
 	tv = tv.WithRunID(tv.Any().RunID())
 	execution := tv.WorkflowExecution()
@@ -1200,7 +1211,12 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 	})
 
 	firstTimer := ms.GetWorkflowTaskStartToCloseTimeoutTask()
+	deadline := task.StartedTime.Add(s.config.WorkflowTaskMaxLeaseDuration(ms.GetNamespaceEntry().Name().String()))
+	s.WithinDuration(task.StartedTime.Add(min(time.Second, deadline.Sub(task.StartedTime))), firstTimer.VisibilityTimestamp, time.Millisecond)
 	for _, expiration := range []time.Time{s.now.Truncate(time.Second).Add(time.Minute), s.now.Truncate(time.Second).Add(2 * time.Minute)} {
+		if !firstTimer.VisibilityTimestamp.Before(deadline) {
+			break
+		}
 		s.timeSource.Update(firstTimer.VisibilityTimestamp)
 		s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
 			WorkerLeaseExpiration: timestamppb.New(expiration),
@@ -1212,7 +1228,11 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 				timers := request.UpdateWorkflowMutation.Tasks[tasks.CategoryTimer]
 				s.Require().Len(timers, 1)
 				nextTimer = timers[0].(*tasks.WorkflowTaskTimeoutTask)
-				s.WithinDuration(expiration, nextTimer.VisibilityTimestamp, time.Millisecond)
+				want := expiration
+				if deadline.Before(want) {
+					want = deadline
+				}
+				s.WithinDuration(want, nextTimer.VisibilityTimestamp, time.Millisecond)
 				return tests.UpdateWorkflowExecutionResponse, nil
 			},
 		)
@@ -1227,6 +1247,10 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 
 	s.timeSource.Update(firstTimer.VisibilityTimestamp)
 	expiration := firstTimer.VisibilityTimestamp
+	if maxLease != 0 {
+		s.WithinDuration(deadline, firstTimer.VisibilityTimestamp, time.Millisecond)
+		expiration = expiration.Add(time.Minute)
+	}
 	if bufferQuery {
 		s.getMutableStateFromCache(ms.GetWorkflowKey()).GetQueryRegistry().BufferQuery(
 			&querypb.WorkflowQuery{QueryType: tv.QueryType()},
