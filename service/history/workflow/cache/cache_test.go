@@ -709,7 +709,7 @@ func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitSimple() {
 	// MockMS1 should fill the entire cache. The total size of the context object will be the size of MutableState
 	// plus the size of commonpb.WorkflowExecution in this case. Even though we are returning a size 900 from
 	// MutableState, the size of workflow.Context object in the cache will be slightly higher (~972bytes).
-	mockMS1.EXPECT().GetApproximatePersistedSize().Return(900).Times(1)
+	mockMS1.EXPECT().GetApproximateInMemorySize().Return(900).Times(1)
 	release1(nil)
 	ctx, _, err = s.cache.GetOrCreateWorkflowExecution(
 		context.Background(),
@@ -777,7 +777,7 @@ func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitMultiple() {
 	ctx.(*workflow.ContextImpl).MutableState = mockMS1
 
 	// Make mockMS1's size 400.
-	mockMS1.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+	mockMS1.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 	release1(nil)
 	ctx, release1, err = s.cache.GetOrCreateWorkflowExecution(
 		context.Background(),
@@ -807,7 +807,7 @@ func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitMultiple() {
 	)
 	s.NoError(err)
 	ctx.(*workflow.ContextImpl).MutableState = mockMS2
-	mockMS2.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+	mockMS2.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 	release2(nil)
 	ctx, release2, err = s.cache.GetOrCreateWorkflowExecution(
 		context.Background(),
@@ -841,7 +841,7 @@ func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitMultiple() {
 	// Now there are two entries pinned in the cache. Their total size is 800bytes.
 	// Make mockMS1 grow to 1000 bytes. Cache should be able to handle this. Now the cache size will be more than its
 	// limit. Cache will evict this entry and make more space.
-	mockMS1.EXPECT().GetApproximatePersistedSize().Return(1000).Times(1)
+	mockMS1.EXPECT().GetApproximateInMemorySize().Return(1000).Times(1)
 	release1(nil)
 	ctx, release1, err = s.cache.GetOrCreateWorkflowExecution(
 		context.Background(),
@@ -866,7 +866,7 @@ func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitMultiple() {
 	s.NoError(err)
 	ctx.(*workflow.ContextImpl).MutableState = mockMS3
 
-	mockMS3.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+	mockMS3.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 	release3(nil)
 	ctx, release3, err = s.cache.GetOrCreateWorkflowExecution(
 		context.Background(),
@@ -879,9 +879,9 @@ func (s *workflowCacheSuite) TestCacheImpl_RejectsRequestWhenAtLimitMultiple() {
 	s.Equal(mockMS3, ctx.(*workflow.ContextImpl).MutableState)
 
 	// Release all remaining entries.
-	mockMS2.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+	mockMS2.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 	release2(nil)
-	mockMS3.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+	mockMS3.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 	release3(nil)
 }
 
@@ -916,8 +916,8 @@ func (s *workflowCacheSuite) TestCacheImpl_CheckCacheLimitSizeBasedFlag() {
 	)
 	s.NoError(err)
 	ctx.(*workflow.ContextImpl).MutableState = mockMS1
-	// GetApproximatePersistedSize() should not be called, since we disabled HistoryHostLevelCacheMaxSize flag.
-	mockMS1.EXPECT().GetApproximatePersistedSize().Times(0)
+	// GetApproximateInMemorySize() should not be called, since we disabled HistoryHostLevelCacheMaxSize flag.
+	mockMS1.EXPECT().GetApproximateInMemorySize().Times(0)
 	release1(nil)
 	ctx, release1, err = s.cache.GetOrCreateWorkflowExecution(
 		context.Background(),
@@ -969,7 +969,7 @@ func (s *workflowCacheSuite) TestCacheImpl_SizeBasedReleaseMeasuresContextUnderL
 	mockMS.EXPECT().IsDirty().Return(false).AnyTimes()
 	// Another request may change the mutable state as soon as the workflow lock is released,
 	// so the size must be measured while the lock is still held.
-	mockMS.EXPECT().GetApproximatePersistedSize().DoAndReturn(func() int {
+	mockMS.EXPECT().GetApproximateInMemorySize().DoAndReturn(func() int {
 		if ctx.TryLock(locks.PriorityLow) {
 			ctx.Unlock()
 			s.Fail("workflow context was measured without its lock")
@@ -1024,7 +1024,7 @@ func (s *workflowCacheSuite) TestCacheImpl_SizeBasedReleaseAfterClearUpdatesSize
 			require.NoError(t, err)
 			mockMS := historyi.NewMockMutableState(ctrl)
 			mockMS.EXPECT().IsDirty().Return(false).AnyTimes()
-			mockMS.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+			mockMS.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 			mockMS.EXPECT().GetQueryRegistry().Return(workflow.NewQueryRegistry()).Times(1)
 			mockMS.EXPECT().RemoveSpeculativeWorkflowTaskTimeoutTask().Times(1)
 			ctx.(*workflow.ContextImpl).MutableState = mockMS
@@ -1064,7 +1064,7 @@ func (s *workflowCacheSuite) TestCacheImpl_SizeBasedReleaseUnlocksWhenMeasuremen
 	s.NoError(err)
 	mockMS := historyi.NewMockMutableState(s.controller)
 	mockMS.EXPECT().IsDirty().Return(false).AnyTimes()
-	mockMS.EXPECT().GetApproximatePersistedSize().DoAndReturn(func() int {
+	mockMS.EXPECT().GetApproximateInMemorySize().DoAndReturn(func() int {
 		panic("test panic")
 	}).Times(1)
 	ctx.(*workflow.ContextImpl).MutableState = mockMS
@@ -1108,7 +1108,7 @@ func (s *workflowCacheSuite) TestCacheImpl_SizeBasedLockFailureDoesNotMeasureCon
 	)
 	s.ErrorIs(err, consts.ErrResourceExhaustedBusyWorkflow)
 
-	mockMS.EXPECT().GetApproximatePersistedSize().Return(400).Times(1)
+	mockMS.EXPECT().GetApproximateInMemorySize().Return(400).Times(1)
 	release(nil)
 }
 
