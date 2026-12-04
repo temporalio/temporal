@@ -360,6 +360,7 @@ func (s *updateWorkflowOptionsSuite) SetupTest() {
 	// mock a mutable state with an existing versioning override
 	s.currentMutableState = historyi.NewMockMutableState(s.controller)
 	s.currentMutableState.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
+	s.currentMutableState.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
 	s.currentMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 		WorkflowId: tests.WorkflowID,
 		VersioningInfo: &workflowpb.WorkflowExecutionVersioningInfo{
@@ -579,7 +580,7 @@ func TestMergeAndApply(t *testing.T) {
 			ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 				TimeSkippingInfo: &persistencespb.TimeSkippingInfo{Config: tc.initialConfig},
 			}).AnyTimes()
-			ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
+			ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
 
 			if tc.expectChanges {
 				ms.EXPECT().AddWorkflowExecutionOptionsUpdatedEvent(
@@ -610,9 +611,9 @@ func TestMergeAndApply(t *testing.T) {
 	}
 }
 
-// TestMergeAndApplyRejectsVersioningOverrideForSessionBinding tests that a workflow bound to a worker servicing
-// sessions accepts a versioning override only when its effective version and behavior stay the same, while its other
-// options can still be updated.
+// TestMergeAndApplyRejectsVersioningOverrideForSessionBinding tests that a workflow bound to a single-session worker
+// accepts a versioning override only when its effective version and behavior stay the same, while its other options can
+// still be updated. A multi-session binding accepts any override: the override releases it.
 func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
 	pinnedTo := func(buildID string) *workflowpb.VersioningOverride {
 		return &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_Pinned{Pinned: &workflowpb.VersioningOverride_PinnedOverride{
@@ -657,7 +658,9 @@ func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
 			},
 			options: &workflowpb.WorkflowExecutionOptions{}, mask: versioningMask, rejected: true},
 		{name: "unversioned multi-session binding, pin", sessionState: multi,
-			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b1")}, mask: versioningMask, rejected: true},
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b1")}, mask: versioningMask},
+		{name: "multi-session binding, pin to another version", sessionState: multi, current: pinnedOnB1,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b2")}, mask: versioningMask},
 		{name: "unversioned multi-session binding, remove a missing override", sessionState: multi,
 			options: &workflowpb.WorkflowExecutionOptions{}, mask: versioningMask, noChange: true},
 		{name: "binding, priority only", sessionState: single, current: pinnedOnB1,
@@ -672,11 +675,7 @@ func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
 				SessionState:   tc.sessionState,
 				VersioningInfo: tc.current,
 			}).AnyTimes()
-			workerQueue := ""
-			if tc.sessionState != nil {
-				workerQueue = "worker-queue"
-			}
-			ms.EXPECT().SessionWorkerQueue().Return(workerQueue).AnyTimes()
+			ms.EXPECT().HasExclusiveBinding().Return(tc.sessionState.GetExclusiveWorker()).AnyTimes()
 			if !tc.rejected && !tc.noChange {
 				ms.EXPECT().AddWorkflowExecutionOptionsUpdatedEvent(
 					gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
@@ -688,6 +687,7 @@ func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
 			if tc.rejected {
 				var invalidArgument *serviceerror.InvalidArgument
 				require.ErrorAs(t, err, &invalidArgument)
+				require.ErrorContains(t, err, "bound to a single-session worker")
 				return
 			}
 			require.NoError(t, err)

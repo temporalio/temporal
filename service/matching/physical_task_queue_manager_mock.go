@@ -408,6 +408,20 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) TrySyncMatch(ctx, task any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TrySyncMatch", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).TrySyncMatch), ctx, task)
 }
 
+// UnbindSession mocks base method.
+func (m *MockphysicalTaskQueueManager) UnbindSession(ctx context.Context, task *persistence.AllocatedTaskInfo) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnbindSession", ctx, task)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) UnbindSession(ctx, task any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).UnbindSession), ctx, task)
+}
+
 // UnloadFromPartitionManager mocks base method.
 func (m *MockphysicalTaskQueueManager) UnloadFromPartitionManager(arg0 unloadCause) {
 	m.ctrl.T.Helper()

@@ -3146,8 +3146,10 @@ func (ms *MutableStateImpl) addWorkflowExecutionStartedEventForContinueAsNew(
 
 	var inheritedSessionInfo *sessionpb.SessionInfo
 	// The new run keeps the binding only if it stays on the same task queue: the bound worker polls this task queue,
-	// not the one the new run moved to. A cron run starts unbound.
-	if taskQueue == previousExecutionInfo.GetTaskQueue() && command.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE {
+	// not the one the new run moved to. A cron run starts unbound, and so does a run that upgrades on continue-as-new,
+	// so that a worker on the version it upgrades to starts and binds it.
+	if taskQueue == previousExecutionInfo.GetTaskQueue() && command.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE &&
+		!nonEmptyContinueAsNewInitialBehavior {
 		inheritedSessionInfo = previousExecutionState.SessionInfo()
 	}
 	req := &historyservice.StartWorkflowExecutionRequest{

@@ -7760,52 +7760,19 @@ func TestFairnessConfigOverridesPersistedV0(t *testing.T) {
 }
 
 func (s *matchingEngineSuite) TestStickyActivityBacklogSurvivesUnload() {
-	s.testStickyActivityRouting(false, false)
+	s.testStickyActivityRouting(false)
 }
 
 func (s *matchingEngineSuite) TestStickyActivityVersionedBacklogSurvivesUnload() {
-	s.testStickyActivityRouting(true, false)
+	s.testStickyActivityRouting(true)
 }
 
-func (s *matchingEngineSuite) TestStickyActivityRejectsMismatchedDeployment() {
-	s.testStickyActivityRouting(true, true)
-}
-
-func (s *matchingEngineSuite) testStickyActivityRouting(versioned, mismatchedDeployment bool) {
+func (s *matchingEngineSuite) testStickyActivityRouting(versioned bool) {
 	s.T().Helper()
 	tv := testvars.New(s.T()).WithNamespaceID(s.ns.ID()).WithBuildIDNumber(1)
-	current := tv
 	var directive *taskqueuespb.TaskVersionDirective
 	if versioned {
-		if mismatchedDeployment {
-			current = tv.WithBuildIDNumber(2)
-		}
-		userData := &persistencespb.VersionedTaskQueueUserData{Version: 1, Data: &persistencespb.TaskQueueUserData{
-			PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
-				int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
-					DeploymentData: &persistencespb.DeploymentData{
-						DeploymentsData: map[string]*persistencespb.WorkerDeploymentData{
-							tv.DeploymentSeries(): {
-								RoutingConfig: &deploymentpb.RoutingConfig{
-									CurrentDeploymentVersion:  current.ExternalDeploymentVersion(),
-									CurrentVersionChangedTime: timestamppb.Now(), RevisionNumber: 1,
-								},
-								Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{
-									current.BuildID(): {RevisionNumber: 1, UpdateTime: timestamppb.Now()},
-								},
-							},
-						},
-					},
-				},
-			},
-		}}
-		matchingClient := matchingservicemock.NewMockMatchingServiceClient(s.controller)
-		matchingClient.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).
-			Return(&matchingservice.GetTaskQueueUserDataResponse{UserData: userData}, nil).AnyTimes()
-		s.matchingEngine.Stop()
-		s.mockMatchingClient = matchingClient
-		s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
-		s.matchingEngine.Start()
+		s.startEngineWithCurrentVersion(tv, tv)
 		directive = &taskqueuespb.TaskVersionDirective{
 			Behavior:          enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE,
 			DeploymentVersion: tv.DeploymentVersion(),
@@ -7838,14 +7805,7 @@ func (s *matchingEngineSuite) testStickyActivityRouting(versioned, mismatchedDep
 		currentVersion, _, _, _, _, _, _, _ := worker_versioning.CalculateTaskQueueVersioningInfo(
 			userData.GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)].GetDeploymentData(),
 		)
-		protorequire.ProtoEqual(s.T(), current.DeploymentVersion(), currentVersion)
-	}
-	if mismatchedDeployment {
-		s.Require().ErrorAs(err, new(*serviceerrors.StickyWorkerUnavailable))
-		s.Require().False(syncMatch)
-		s.Require().Zero(s.v1TaskManager.getTaskCount(key))
-		s.Require().Zero(s.v1TaskManager.getTaskCount(newUnversionedRootQueueKey(tv.NamespaceID().String(), queue.NormalName, enumspb.TASK_QUEUE_TYPE_ACTIVITY)))
-		return
+		protorequire.ProtoEqual(s.T(), tv.DeploymentVersion(), currentVersion)
 	}
 	s.Require().NoError(err)
 	s.Require().False(syncMatch)
@@ -7878,6 +7838,252 @@ func (s *matchingEngineSuite) testStickyActivityRouting(versioned, mismatchedDep
 	s.Require().NotNil(response)
 	s.Require().Equal("session-activity", response.GetActivityId())
 	s.Require().NotEmpty(response.GetTaskToken())
+}
+
+// startEngineWithCurrentVersion restarts the engine so that queues of tv's task queue read user data whose Current
+// version is current's, or unversioned when current is nil. Builds 1 and 2 of tv's deployment are registered. The
+// returned function moves Current, as a routing config change propagated from the root partition does.
+func (s *matchingEngineSuite) startEngineWithCurrentVersion(tv, current *testvars.TestVars) (setCurrent func(*testvars.TestVars)) {
+	userDataWithCurrent := func(version int64, current *testvars.TestVars) *persistencespb.VersionedTaskQueueUserData {
+		routingConfig := &deploymentpb.RoutingConfig{CurrentVersionChangedTime: timestamppb.Now(), RevisionNumber: version}
+		if current != nil {
+			routingConfig.CurrentDeploymentVersion = current.ExternalDeploymentVersion()
+		}
+		deploymentData := &persistencespb.DeploymentData{DeploymentsData: map[string]*persistencespb.WorkerDeploymentData{
+			tv.DeploymentSeries(): {
+				RoutingConfig: routingConfig,
+				Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{
+					tv.WithBuildIDNumber(1).BuildID(): {RevisionNumber: 1, UpdateTime: timestamppb.Now()},
+					tv.WithBuildIDNumber(2).BuildID(): {RevisionNumber: 1, UpdateTime: timestamppb.Now()},
+				},
+			},
+		}}
+		return &persistencespb.VersionedTaskQueueUserData{Version: version, Data: &persistencespb.TaskQueueUserData{
+			PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+				int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW): {DeploymentData: deploymentData},
+				int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {DeploymentData: deploymentData},
+			},
+		}}
+	}
+	var userData atomic.Pointer[persistencespb.VersionedTaskQueueUserData]
+	userData.Store(userDataWithCurrent(1, current))
+	changed := make(chan struct{})
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+	// A long poll: it returns at once only when the caller's user data is out of date.
+	matchingClient.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, req *matchingservice.GetTaskQueueUserDataRequest, _ ...grpc.CallOption) (*matchingservice.GetTaskQueueUserDataResponse, error) {
+			if data := userData.Load(); req.GetLastKnownUserDataVersion() < data.GetVersion() {
+				return &matchingservice.GetTaskQueueUserDataResponse{UserData: data}, nil
+			}
+			select {
+			case <-changed:
+				if data := userData.Load(); req.GetLastKnownUserDataVersion() < data.GetVersion() {
+					return &matchingservice.GetTaskQueueUserDataResponse{UserData: data}, nil
+				}
+				<-ctx.Done()
+			case <-ctx.Done():
+			}
+			return &matchingservice.GetTaskQueueUserDataResponse{}, nil
+		}).AnyTimes()
+	s.matchingEngine.Stop()
+	s.mockMatchingClient = matchingClient
+	s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+	s.matchingEngine.Start()
+	return func(current *testvars.TestVars) {
+		userData.Store(userDataWithCurrent(2, current))
+		close(changed)
+	}
+}
+
+/*
+TestStickyTaskFollowsTargetVersion tests that a workflow task on a sticky queue is refused once its workflow's version
+is not the task queue's target version, including when the target is unversioned:
+ 1. Set the task queue's Current version, or leave it unversioned, and keep a recent poller on the sticky queue.
+ 2. Add an auto-upgrade task on build 1, or an unversioned task, to the sticky queue.
+ 3. A workflow task is queued on the sticky queue when its version is the target, and refused with
+    StickyWorkerUnavailable otherwise, so History sends it to the normal queue and the workflow moves to the target.
+    An activity task is always queued: it stays on the bound worker until the next workflow task moves the binding.
+*/
+func (s *matchingEngineSuite) TestStickyTaskFollowsTargetVersion() {
+	for _, tc := range []struct {
+		name             string
+		taskVersioned    bool
+		currentBuild     int // 0 leaves Current unversioned
+		workflowAdmitted bool
+	}{
+		{name: "versioned task, Current is its version", taskVersioned: true, currentBuild: 1, workflowAdmitted: true},
+		{name: "versioned task, Current is another version", taskVersioned: true, currentBuild: 2},
+		{name: "versioned task, Current rolled back to unversioned", taskVersioned: true},
+		{name: "unversioned task, Current unversioned", workflowAdmitted: true},
+		{name: "unversioned task, Current versioned", currentBuild: 1},
+	} {
+		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			s.Run(taskType.String()+"/"+tc.name, func() {
+				t := s.T()
+				ctx := t.Context()
+				tv := testvars.New(t).WithNamespaceID(s.ns.ID()).WithBuildIDNumber(1)
+				var current *testvars.TestVars
+				if tc.currentBuild != 0 {
+					current = tv.WithBuildIDNumber(tc.currentBuild)
+				}
+				s.startEngineWithCurrentVersion(tv, current)
+				var directive *taskqueuespb.TaskVersionDirective
+				if tc.taskVersioned {
+					directive = &taskqueuespb.TaskVersionDirective{
+						Behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, DeploymentVersion: tv.DeploymentVersion(), RevisionNumber: 1,
+					}
+				}
+				partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+				pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.NoError(t, pm.WaitUntilInitialized(ctx))
+				// A recent poll keeps the sticky worker available, so only the version decides admission.
+				_, _, err = pm.PollTask(context.WithValue(ctx, identityKey, tv.WorkerIdentity()), &pollMetadata{
+					conditions: &matchingservice.PollConditions{NoWait: true},
+				})
+				require.ErrorIs(t, err, errNoTasks)
+
+				if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+					_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+						NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+						ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), VersionDirective: directive,
+					})
+				} else {
+					_, _, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+						NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+						ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), VersionDirective: directive,
+					})
+				}
+				queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+				if tc.workflowAdmitted || taskType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+					require.NoError(t, err)
+					require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+					return
+				}
+				require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+				require.Zero(t, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+			})
+		}
+	}
+}
+
+/*
+TestStickyBacklogUnbindsWhenTargetVersionChanges tests a task waiting on a sticky queue when the task queue's Current
+version moves away from its workflow's version:
+ 1. Keep a recent poller on the sticky queue, and queue an auto-upgrade task on Current build 1. A session task carries
+    the non-exclusive session directive of a workflow bound to a multi-session worker; an ordinary sticky task none.
+ 2. Move Current to build 2, so the task is read back against the new target.
+ 3. For a session workflow task, ask History to unbind the workflow from the worker's queue, then drop the task. The
+    task is dropped also when History will not unbind (FailedPrecondition), and retried when History is unavailable.
+ 4. An ordinary sticky workflow task is dropped without asking History.
+ 5. A session activity is not refused: it stays on the bound worker's queue, and History is not asked to unbind.
+*/
+func (s *matchingEngineSuite) TestStickyBacklogUnbindsWhenTargetVersionChanges() {
+	for _, tc := range []struct {
+		name       string
+		taskType   enumspb.TaskQueueType
+		session    bool
+		unbindErrs []error // History's answer to each unbind, in order
+	}{
+		{name: "session task unbound", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, session: true, unbindErrs: []error{nil}},
+		{name: "session task, History will not unbind", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, session: true, unbindErrs: []error{serviceerror.NewFailedPrecondition("single-session")}},
+		{name: "session task, History unavailable", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, session: true, unbindErrs: []error{serviceerror.NewUnavailable("history"), nil}},
+		{name: "ordinary sticky task", taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+		{name: "session activity stays", taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, session: true},
+	} {
+		taskType := tc.taskType
+		s.Run(taskType.String()+"/"+tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID()).WithBuildIDNumber(1)
+			setCurrent := s.startEngineWithCurrentVersion(tv, tv)
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NoError(t, pm.WaitUntilInitialized(ctx))
+			metadata := &pollMetadata{conditions: &matchingservice.PollConditions{NoWait: true}}
+			var sessionDirective *taskqueuespb.TaskSessionDirective
+			if tc.session {
+				metadata.workerInstanceKey = tv.WorkerInstanceKey()
+				metadata.sessionOptions = multiSessionOptions()
+				sessionDirective = &taskqueuespb.TaskSessionDirective{}
+			}
+			_, _, err = pm.PollTask(context.WithValue(ctx, identityKey, tv.WorkerIdentity()), metadata)
+			require.ErrorIs(t, err, errNoTasks)
+
+			directive := &taskqueuespb.TaskVersionDirective{
+				Behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, DeploymentVersion: tv.DeploymentVersion(), RevisionNumber: 1,
+			}
+			if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+				_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+					NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+					ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), VersionDirective: directive,
+					SessionDirective: sessionDirective,
+				})
+			} else {
+				_, _, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+					NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+					ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), VersionDirective: directive,
+					SessionDirective: sessionDirective,
+				})
+			}
+			require.NoError(t, err)
+			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+			// Sticky queues never use fairness, so the task is in the classic task manager.
+			queued := s.v1TaskManager.getQueueDataByKey(queue.queue)
+			queued.Lock()
+			require.Equal(t, 1, queued.tasks.Size())
+			it := queued.tasks.Iterator()
+			require.True(t, it.Next())
+			// The spooled task keeps the directive, so the reader knows whether its workflow is bound.
+			protorequire.ProtoEqual(t, sessionDirective, it.Value().(*persistencespb.AllocatedTaskInfo).GetData().GetSessionDirective())
+			queued.Unlock()
+
+			unbindRequest := &historyservice.UnbindSessionRequest{
+				NamespaceId: tv.NamespaceID().String(), Execution: tv.WorkflowExecution(), WorkerQueue: tv.StickyTaskQueue().GetName(),
+			}
+			var unbinds atomic.Int32
+			for _, unbindErr := range tc.unbindErrs {
+				s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), protomock.Eq(unbindRequest)).DoAndReturn(
+					func(context.Context, *historyservice.UnbindSessionRequest, ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+						unbinds.Add(1)
+						if unbindErr != nil {
+							return nil, unbindErr
+						}
+						return &historyservice.UnbindSessionResponse{}, nil
+					})
+			}
+			if len(tc.unbindErrs) == 0 {
+				s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+			}
+			if len(tc.unbindErrs) > 1 {
+				s.logger.Expect(testlogger.Error, "retryable error unbinding the workflow of a spooled session task")
+			}
+
+			setCurrent(tv.WithBuildIDNumber(2))
+			if taskType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+				await.RequireTrue(t, func() bool {
+					userData, _, err := pm.GetUserDataManager().GetUserData()
+					return err == nil && userData.GetVersion() == 2
+				}, 10*time.Second, 50*time.Millisecond)
+				// The change re-reads the backlog in another goroutine; doing it here as well makes sure the activity
+				// was read back against build 2 before the poll, so a refusal would leave nothing to poll.
+				queue.UserDataChanged()
+				pollCtx, cancel := context.WithTimeout(context.WithValue(ctx, identityKey, tv.WorkerIdentity()), 5*time.Second)
+				defer cancel()
+				// The bound worker still gets the activity after the change.
+				task, _, err := pm.PollTask(pollCtx, &pollMetadata{workerInstanceKey: metadata.workerInstanceKey, sessionOptions: metadata.sessionOptions})
+				require.NoError(t, err)
+				require.Equal(t, tv.WorkflowID(), task.event.GetData().GetWorkflowId())
+				task.finish(nil)
+				return
+			}
+			await.RequireTrue(t, func() bool {
+				return s.v1TaskManager.getTaskCount(queue.queue) == 0
+			}, 10*time.Second, 50*time.Millisecond)
+			require.Equal(t, int32(len(tc.unbindErrs)), unbinds.Load())
+		})
+	}
 }
 
 /*

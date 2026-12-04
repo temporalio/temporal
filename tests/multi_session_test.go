@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
@@ -44,6 +45,10 @@ type sessionMoveEnv struct {
 	poller *taskpoller.TaskPoller
 	// firstRunID is the run started by newSessionMoveEnv.
 	firstRunID string
+	// deploymentOptions are the Worker Deployment options each worker polls with; a worker without any is unversioned.
+	deploymentOptions map[string]*deploymentpb.WorkerDeploymentOptions
+	// versioningBehavior is the behavior a versioned worker declares when it completes a workflow task.
+	versioningBehavior enumspb.VersioningBehavior
 }
 
 func newSessionMoveEnv(t *testing.T, workflowTaskTimeout time.Duration, opts ...testcore.TestOption) *sessionMoveEnv {
@@ -66,6 +71,25 @@ func newSessionMoveEnvForNextRun(t *testing.T, workflowTaskTimeout time.Duration
 	require.NoError(t, err)
 	return &sessionMoveEnv{
 		t: t, env: env, tv: tv, poller: taskpoller.New(t, env.FrontendClient(), env.Namespace().String()), firstRunID: started.GetRunId(),
+	}
+}
+
+// newVersionedSessionMoveEnv drives tv's workflow, started by the caller, in a versioning test env. versions names the
+// Worker Deployment version of each versioned worker, which declares behavior when it completes a workflow task.
+func newVersionedSessionMoveEnv(
+	t *testing.T,
+	env *VersioningTestEnv,
+	tv *testvars.TestVars,
+	behavior enumspb.VersioningBehavior,
+	versions map[string]*testvars.TestVars,
+) *sessionMoveEnv {
+	deploymentOptions := make(map[string]*deploymentpb.WorkerDeploymentOptions, len(versions))
+	for worker, version := range versions {
+		deploymentOptions[worker] = version.WorkerDeploymentOptions(true)
+	}
+	return &sessionMoveEnv{
+		t: t, env: env.TestEnv, tv: tv, poller: taskpoller.New(t, env.FrontendClient(), env.Namespace().String()),
+		deploymentOptions: deploymentOptions, versioningBehavior: behavior,
 	}
 }
 
@@ -94,6 +118,7 @@ func (e *sessionMoveEnv) pollWorkflowTask(
 	if worker != "" {
 		request.SessionOptions = multiSessionWorkerOptions()
 		request.WorkerInstanceKey = e.instanceKey(worker)
+		request.DeploymentOptions = e.deploymentOptions[worker]
 	}
 	_, err := e.poller.PollWorkflowTask(request).HandleTask(e.tv, handler, taskpoller.WithTimeout(timeout))
 	return err
@@ -119,7 +144,7 @@ func (e *sessionMoveEnv) registerStickyPoller(worker string) {
 func (e *sessionMoveEnv) registerStickyActivityPoller(worker string) {
 	_, err := e.poller.PollActivityTask(&workflowservice.PollActivityTaskQueueRequest{
 		TaskQueue: e.stickyQueue(worker), Identity: "worker-" + worker, SessionOptions: multiSessionWorkerOptions(),
-		WorkerInstanceKey: e.instanceKey(worker),
+		WorkerInstanceKey: e.instanceKey(worker), DeploymentOptions: e.deploymentOptions[worker],
 	}).HandleTask(e.tv, func(*workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
 		require.FailNow(e.t, "no activity task expected while registering a sticky activity poller")
 		return nil, nil
@@ -133,6 +158,7 @@ func (e *sessionMoveEnv) activityPollRequest(worker string, queue *taskqueuepb.T
 	if worker != "" {
 		request.SessionOptions = multiSessionWorkerOptions()
 		request.WorkerInstanceKey = e.instanceKey(worker)
+		request.DeploymentOptions = e.deploymentOptions[worker]
 	}
 	return request
 }
@@ -228,14 +254,24 @@ func (e *sessionMoveEnv) bindToAWith(stickyScheduleToStart time.Duration, comman
 // mutable state holds.
 func (e *sessionMoveEnv) completeOn(worker string, queue *taskqueuepb.TaskQueue, timeout time.Duration, commands ...*commandpb.Command) {
 	err := e.pollWorkflowTask(worker, queue, timeout, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		response := &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: commands}
-		if worker != "" {
-			response.StickyAttributes = e.stickyAttributes(worker, time.Second)
-		}
-		return response, nil
+		return e.workflowTaskCompletion(worker, commands...), nil
 	})
 	require.NoError(e.t, err)
 	requireStartedEventRecordsBinding(e.t, e.env, e.tv.WorkflowExecution())
+}
+
+// workflowTaskCompletion is worker's completion of a workflow task with commands: a session worker asks to stay
+// bound, and a versioned worker declares its version and behavior.
+func (e *sessionMoveEnv) workflowTaskCompletion(worker string, commands ...*commandpb.Command) *workflowservice.RespondWorkflowTaskCompletedRequest {
+	response := &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: commands}
+	if worker != "" {
+		response.StickyAttributes = e.stickyAttributes(worker, time.Second)
+	}
+	if options := e.deploymentOptions[worker]; options != nil {
+		response.DeploymentOptions = options
+		response.VersioningBehavior = e.versioningBehavior
+	}
+	return response
 }
 
 func (e *sessionMoveEnv) requireSessionActivityOn(queue *taskqueuepb.TaskQueue) {
@@ -1042,13 +1078,14 @@ func TestWorkflowSessionUnbindReschedulesPendingWorkflowTask(t *testing.T) {
 /*
 TestWorkflowSessionInheritedByNextRun tests that a new run of the workflow keeps the session on its worker:
  1. Session worker Y starts the first workflow task, binding the workflow to Y, and closes the run with a
-    continue-as-new, a failure under a retry policy, or a completion under a cron schedule.
+    continue-as-new, a failure under a retry policy, a completion under a cron schedule, or a continue-as-new that
+    upgrades, which a multi-session binding allows.
  2. The next run's first workflow task is delivered on Y's sticky queue instead of the normal queue, except for a
-    cron run, which starts unbound on the normal queue.
+    cron run or a run that upgrades, which starts unbound on the normal queue.
 */
 func TestWorkflowSessionInheritedByNextRun(t *testing.T) {
 	t.Parallel()
-	for _, tc := range nextRunCases() {
+	for _, tc := range append(nextRunCases(), nextRunCase{name: "upgrade on continue-as-new", unbound: true, command: upgradeOnContinueAsNewCmd}) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			e := newSessionMoveEnvForNextRun(t, 10*time.Second, tc)
@@ -1093,7 +1130,8 @@ type nextRunCase struct {
 	name         string
 	retryPolicy  *commonpb.RetryPolicy
 	cronSchedule string
-	// unbound is true when the next run does not inherit the binding: a cron run starts unbound.
+	// unbound is true when the next run does not inherit the binding: a cron run, or a run that upgrades on
+	// continue-as-new, starts unbound.
 	unbound bool
 	// command closes the first run.
 	command func(tv *testvars.TestVars) *commandpb.Command
@@ -1287,6 +1325,16 @@ func persistedBinding(t *testing.T, env *testcore.TestEnv, execution *commonpb.W
 	return &sessionpb.SessionInfo{ExclusiveWorker: info.GetSessionState().GetExclusiveWorker(), WorkerQueue: info.GetStickyTaskQueue()}
 }
 
+// requireBoundTo requires the workflow bound to worker, or not bound when worker is "".
+func (e *sessionMoveEnv) requireBoundTo(worker string) {
+	binding := persistedBinding(e.t, e.env, e.tv.WorkflowExecution())
+	if worker == "" {
+		require.Nil(e.t, binding)
+		return
+	}
+	protorequire.ProtoEqual(e.t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey(worker)}, binding)
+}
+
 // resetWorkflowTo resets execution to workflowTaskFinishEventID and returns the reset run's ID.
 func resetWorkflowTo(t *testing.T, env *testcore.TestEnv, execution *commonpb.WorkflowExecution, workflowTaskFinishEventID int64) string {
 	response, err := env.FrontendClient().ResetWorkflowExecution(t.Context(), &workflowservice.ResetWorkflowExecutionRequest{
@@ -1298,14 +1346,15 @@ func resetWorkflowTo(t *testing.T, env *testcore.TestEnv, execution *commonpb.Wo
 }
 
 /*
-TestWorkflowSessionRejectsVersioningOverride tests that a workflow bound to a multi-session worker cannot be given a
-versioning override that changes its version:
+TestWorkflowSessionVersioningOverrideReleasesBinding tests that a versioning override that changes the version of a
+workflow bound to a multi-session worker releases the binding, and one that does not keeps it:
  1. Worker A binds the session and is alive on its sticky queue.
- 2. UpdateWorkflowExecutionOptions setting an auto-upgrade override is rejected, since it changes the effective
-    versioning behavior; removing the override the workflow does not have succeeds, since it changes nothing.
- 3. The binding is unchanged: the next workflow task is delivered on A's sticky queue, and A completes it.
+ 2. UpdateWorkflowExecutionOptions sets an auto-upgrade override, which changes the effective versioning behavior, or
+    removes the override the workflow does not have, which changes nothing.
+ 3. A version-changing override unbinds the workflow: its next workflow task goes to the normal queue, where session
+    worker B binds it. Otherwise the binding is unchanged, and the next workflow task is delivered on A's sticky queue.
 */
-func TestWorkflowSessionRejectsVersioningOverride(t *testing.T) {
+func TestWorkflowSessionVersioningOverrideReleasesBinding(t *testing.T) {
 	t.Parallel()
 	for _, tc := range versioningOverrideUpdates() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1314,10 +1363,15 @@ func TestWorkflowSessionRejectsVersioningOverride(t *testing.T) {
 			e.bindToAWith(time.Second)
 			e.registerStickyPoller("A")
 
-			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.rejected)
-			protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
-
+			require.NoError(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override))
 			e.signal()
+			if tc.changesVersion {
+				e.requireBoundTo("")
+				e.completeOn("B", e.tv.TaskQueue(), 10*time.Second)
+				e.requireBoundTo("B")
+				return
+			}
+			e.requireBoundTo("A")
 			e.completeOn("A", e.stickyQueue("A"), 5*time.Second)
 		})
 	}
@@ -1346,49 +1400,14 @@ func TestWorkflowSessionRejectsResetStickyTaskQueue(t *testing.T) {
 }
 
 /*
-TestWorkflowSessionRejectsUpgradeOnContinueAsNew tests that a workflow bound to a multi-session worker cannot upgrade on
-continue-as-new:
- 1. Worker A binds the session and is alive on its sticky queue.
- 2. A continues the workflow as new with an auto-upgrade initial versioning behavior: the workflow task fails with
-    BAD_CONTINUE_AS_NEW_ATTRIBUTES.
- 3. The retry is delivered on A's sticky queue, and a plain continue-as-new completes it.
-*/
-func TestWorkflowSessionRejectsUpgradeOnContinueAsNew(t *testing.T) {
-	t.Parallel()
-	e := newSessionMoveEnv(t, 10*time.Second)
-	e.bindToAWith(time.Second)
-	e.registerStickyPoller("A")
-
-	e.signal()
-	err := e.pollWorkflowTask("A", e.stickyQueue("A"), 5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		return &workflowservice.RespondWorkflowTaskCompletedRequest{
-			Commands: []*commandpb.Command{upgradeOnContinueAsNewCmd(e.tv)}, StickyAttributes: e.stickyAttributes("A", time.Second),
-		}, nil
-	})
-	var invalidArgument *serviceerror.InvalidArgument
-	require.ErrorAs(t, err, &invalidArgument)
-	requireWorkflowTaskFailedWith(t, e.env, e.tv.WorkflowExecution(), enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES)
-
-	err = e.pollWorkflowTask("A", e.stickyQueue("A"), 5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		return &workflowservice.RespondWorkflowTaskCompletedRequest{
-			Commands: []*commandpb.Command{continueAsNewCmd(e.tv.WorkflowType(), e.tv.TaskQueue())}, StickyAttributes: e.stickyAttributes("A", time.Second),
-		}, nil
-	})
-	require.NoError(t, err)
-}
-
-/*
-TestWorkflowSessionRefusesWorkflowWithVersioningOverride tests that a multi-session worker never binds a workflow with a
+TestWorkflowSessionBindsWorkflowWithVersioningOverride tests that a multi-session worker binds a workflow whatever its
 versioning override:
  1. A workflow starts with an auto-upgrade versioning override, or with none.
- 2. Multi-session worker Y polls the normal queue: with the override it gets nothing, and the workflow stays unbound;
-    without one, Y binds it.
- 3. A worker without session options completes the workflow task Y did not take.
+ 2. Multi-session worker Y polls the normal queue and binds it.
 
-A pinned override cannot be tested here: it routes the workflow's tasks to a deployment version, and multi-session
-workers cannot poll with worker versioning.
+A pinned override is covered by TestMultiSessionPinnedOverrideMovesSession, since it needs a versioned worker.
 */
-func TestWorkflowSessionRefusesWorkflowWithVersioningOverride(t *testing.T) {
+func TestWorkflowSessionBindsWorkflowWithVersioningOverride(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name     string
@@ -1404,18 +1423,8 @@ func TestWorkflowSessionRefusesWorkflowWithVersioningOverride(t *testing.T) {
 			startWithVersioningOverride(t, env, tv, tc.override)
 			e := &sessionMoveEnv{t: t, env: env, tv: tv, poller: taskpoller.New(t, env.FrontendClient(), env.Namespace().String())}
 
-			if tc.override == nil {
-				e.completeOn("Y", e.tv.TaskQueue(), 10*time.Second)
-				protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("Y")}, persistedBinding(t, env, tv.WorkflowExecution()))
-				return
-			}
-			err := e.pollWorkflowTask("Y", e.tv.TaskQueue(), stickyPollTimeout, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-				require.FailNow(t, "a workflow with a versioning override must not reach a multi-session worker")
-				return nil, nil
-			})
-			require.Error(t, err)
-			require.Nil(t, persistedBinding(t, env, tv.WorkflowExecution()))
-			e.completeOn("", e.tv.TaskQueue(), 10*time.Second)
+			e.completeOn("Y", e.tv.TaskQueue(), 10*time.Second)
+			e.requireBoundTo("Y")
 		})
 	}
 }

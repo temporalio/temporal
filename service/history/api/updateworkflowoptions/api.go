@@ -86,6 +86,7 @@ func Invoke(
 			if err != nil {
 				return nil, err
 			}
+			wasBound := mutableState.SessionWorkerQueue() != ""
 			mergedOpts, hasChanges, err := MergeAndApply(mutableState, requestedOptions, req.GetUpdateMask(), req.GetIdentity())
 			if err != nil {
 				return nil, err
@@ -108,8 +109,10 @@ func Invoke(
 
 			// TODO (carly) part 2: handle safe deployment change --> CreateWorkflowTask=true
 			return &api.UpdateWorkflowAction{
-				Noop:               false,
-				CreateWorkflowTask: false,
+				Noop: false,
+				// A version change releases a multi-session binding. Session activities wait while the workflow is unbound;
+				// a workflow task lets a worker on the new version bind it.
+				CreateWorkflowTask: wasBound && mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities(),
 			}, nil
 		},
 		nil,
@@ -175,11 +178,12 @@ func MergeAndApply(
 }
 
 // rejectVersionChangeForSessionBinding rejects a versioning override that would change the effective version or
-// behavior of a workflow bound to a session worker: the binding keeps sending the workflow's tasks to that worker, and
-// sessions do not support moving to another version yet. An override that leaves both unchanged is allowed.
+// behavior of a workflow bound to a single-session worker: the binding never moves, so the workflow cannot follow the
+// override to another version. An override that leaves both unchanged is allowed. A multi-session binding is released
+// by the override, and a worker on the new version binds the workflow.
 func rejectVersionChangeForSessionBinding(ms historyi.MutableState, mergedOverride *workflowpb.VersioningOverride) error {
-	if ms.SessionWorkerQueue() == "" {
-		// Not bound to a worker servicing sessions.
+	if !ms.HasExclusiveBinding() {
+		// Not bound to a single-session worker.
 		return nil
 	}
 	before := ms.GetExecutionInfo().GetVersioningInfo()
@@ -190,8 +194,8 @@ func rejectVersionChangeForSessionBinding(ms historyi.MutableState, mergedOverri
 	after.VersioningOverride = mergedOverride
 	if !workflow.GetEffectiveDeployment(before).Equal(workflow.GetEffectiveDeployment(after)) ||
 		workflow.GetEffectiveVersioningBehavior(before) != workflow.GetEffectiveVersioningBehavior(after) {
-		// TODO (Shivam): Session bindings do not follow versioning changes yet (MTC-934).
-		return serviceerror.NewInvalidArgument("versioning override would change the version of a workflow bound to a worker servicing sessions")
+		// TODO (Shivam): Single-session bindings do not follow versioning changes yet (MTC-934).
+		return serviceerror.NewInvalidArgument("versioning override would change the version of a workflow bound to a single-session worker")
 	}
 	return nil
 }

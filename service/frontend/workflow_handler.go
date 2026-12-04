@@ -8153,10 +8153,12 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		if !wh.config.EnableMultiSessionWorkers(namespaceName) {
 			return errMultiSessionWorkersDisabled
 		}
-		// Sent on both normal and sticky polls.
-		if deploymentOptions.GetWorkerVersioningMode() == enumspb.WORKER_VERSIONING_MODE_VERSIONED || versionCapabilities.GetUseVersioning() {
-			// TODO (Shivam): Bindings of multi-session workers do not follow versioning transitions yet (MTC-934).
-			return serviceerror.NewInvalidArgument("multi-session workers do not support worker versioning yet")
+		// Sent on both normal and sticky polls. Only Worker Deployment versioning is supported, as for single-session
+		// workers.
+		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
+			// TODO (Shivam): Bindings of multi-session workers do not follow build-ID or deployment-series versioning
+			// (MTC-934).
+			return serviceerror.NewInvalidArgument("multi-session workers do not support this worker versioning mode yet")
 		}
 	case *sessionpb.WorkerSessionOptions_SingleSession:
 		if !wh.config.EnableSingleSessionWorkers(namespaceName) {

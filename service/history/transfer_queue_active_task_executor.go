@@ -358,6 +358,12 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		release(nil) // release(nil) so that the mutable state is not unloaded from cache
 		return consts.ErrStaleReference
 	}
+	if workflowTask.StartedEventID != common.EmptyEventID {
+		// A duplicate push, as when this task is retried after Matching took it. If Matching refused this push, a session
+		// workflow would be unbound while its worker runs the task, with no workflow task left to bind it again.
+		release(nil) // release(nil) so that the mutable state is not unloaded from cache
+		return nil
+	}
 	err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), workflowTask.Version, transferTask.Version, transferTask)
 	if err != nil {
 		return err

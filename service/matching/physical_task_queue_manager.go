@@ -861,11 +861,10 @@ func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(
 		}
 		return true
 	}
-	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, onDone)
+	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
 }
 
-// unbindSession asks History to unbind the task's workflow from this queue's worker.
-func (c *physicalTaskQueueManagerImpl) unbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
 	defer cancel()
 	_, err := c.partitionMgr.engine.historyClient.UnbindSession(ctx, &historyservice.UnbindSessionRequest{

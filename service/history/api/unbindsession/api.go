@@ -64,6 +64,11 @@ func unbindSession(mutableState historyi.MutableState, workerQueue string) (*api
 	if !mutableState.IsWorkflowExecutionRunning() {
 		return nil, consts.ErrWorkflowCompleted
 	}
+	// TODO (Shivam): Matching also unbinds when a task waiting on the bound worker's queue no longer matches the
+	// workflow's target version. A stale copy of a task can then unbind a workflow that was bound to this worker again
+	// since. A copy of a workflow task that has already started on the bound worker can likewise unbind the workflow while
+	// the worker runs it, leaving its session activities with no workflow task to bind it again. Send the task's
+	// scheduled event ID and stamp, and leave the binding alone when the task is no longer current or has started.
 	if mutableState.SessionWorkerQueue() != workerQueue {
 		return &api.UpdateWorkflowAction{Noop: true}, nil
 	}

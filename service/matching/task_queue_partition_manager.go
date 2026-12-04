@@ -2367,19 +2367,22 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	}
 
 	// TODO (Shivam): Add logic to handle the case of exclusive workers with AutoUpgrade workloads
-	var targetDeploymentQueue physicalTaskQueueManager
-	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
-		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-			if !deployment.Equal(targetDeployment) {
-				// Current deployment has changed, so the workflow should move to a normal queue to
-				// get redirected to the new deployment.
-				return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
-			}
-
+	if directive.GetAssignedBuildId() == "" && pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// A session activity stays on its bound worker: only a workflow task moves a binding, so the workflow's next
+		// workflow task moves it and its session activities with it.
+		if pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_WORKFLOW && !deployment.Equal(targetDeployment) {
+			// The target deployment has changed, including to unversioned, so the workflow should move to a normal queue
+			// to get redirected to it.
+			return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
+		}
+		if targetDeployment != nil {
 			// TODO (shahab): we can verify the passed deployment matches the last poller's deployment
 			return dbq, dbq, userDataChanged, 0, targetDeploymentVersion, nil
 		}
+	}
 
+	var targetDeploymentQueue physicalTaskQueueManager
+	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
 		var err error
 		targetDeploymentQueue, taskDispatchRevisionNumber, err = pm.chooseTargetQueueByFlag(
 			ctx, deployment, targetDeployment, targetDeploymentRevisionNumber, taskDirectiveRevisionNumber,
