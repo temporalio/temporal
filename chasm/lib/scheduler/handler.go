@@ -90,6 +90,9 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 	}
 
 	err = start()
+	// Cross-path retries "V1 died after phase 1; retry V2" and "both died after
+	// phase 1; retry V2" (also the final step of the "retry V1 then V2" cases):
+	// the key holds this request's own sentinel.
 	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok &&
 		requestID != "" && alreadyStarted.CurrentRequestID == SentinelRequestID(requestID) {
 		h.logger.Info("CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
