@@ -57,7 +57,9 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	workerState.PrepareOrderedWorkflowTask(workflowTask, request)
 	completionBoundary := 0
 	for i, item := range items {
-		if item.GetEvent() != nil {
+		// The worker has already applied positional cancellation requests,
+		// so inserting completion before one would shift its event ID.
+		if item.GetEvent() != nil || item.GetCancelActivityScheduledCommandPosition() != 0 {
 			completionBoundary = i + 1
 		}
 	}

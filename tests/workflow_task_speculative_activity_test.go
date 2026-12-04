@@ -319,10 +319,10 @@ func TestCancelSpeculativeActivityAfterWinnerCompletes(t *testing.T) {
   5 ActivityTaskScheduled
   6 ActivityTaskStarted {"ScheduledEventId":4}
   7 ActivityTaskCompleted {"ScheduledEventId":4,"StartedEventId":6}
-  8 WorkflowTaskCompleted
-  9 ActivityTaskCancelRequested {"ScheduledEventId":5,"WorkflowTaskCompletedEventId":8}
+  8 ActivityTaskCancelRequested {"ScheduledEventId":5,"WorkflowTaskCompletedEventId":9}
+  9 WorkflowTaskCompleted
  10 ActivityTaskStarted {"ScheduledEventId":5,"Attempt":1}
- 11 ActivityTaskCanceled {"ScheduledEventId":5,"StartedEventId":10,"LatestCancelRequestedEventId":9}
+ 11 ActivityTaskCanceled {"ScheduledEventId":5,"StartedEventId":10,"LatestCancelRequestedEventId":8}
  12 WorkflowTaskScheduled`,
 		},
 	} {
