@@ -279,7 +279,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_PauseLifecycle(
 		tsi := ms.State.ExecutionInfo.GetTimeSkippingInfo()
 		ff := tsi.GetFastForwardInfo()
 		return ff != nil && ff.GetHasReached()
-	}, await.Timeout(30*time.Second), await.Messagef("expected fastForward timer task to fire while paused"))
+	}, await.Timeout(30*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("expected fastForward timer task to fire while paused"))
 
 	// Snapshot history while still paused: exactly two transitions — skip-to-timer1
 	// (from WT1 close-tx) and fast-forward-disable (from the timer task that just fired).
@@ -902,7 +902,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestEventsOrderOfFastForwardTim
 			s.AwaitTrue(func() bool {
 				ms := s.getMutableState(env, tv.WorkflowID(), runID)
 				return ms.State.ExecutionInfo.GetTimeSkippingInfo().GetFastForwardInfo().GetHasReached()
-			}, await.Timeout(75*time.Second), await.Messagef("fast-forward disable did not fire while the workflow task was started"))
+			}, await.Timeout(75*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("fast-forward disable did not fire while the workflow task was started"))
 
 			// The disable transition mutates state synchronously in the close-transaction,
 			// even though its history event is still buffered while this WT is in flight:

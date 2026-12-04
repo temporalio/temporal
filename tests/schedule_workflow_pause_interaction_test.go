@@ -30,9 +30,10 @@ const (
 	scheduleStartWait = 30 * time.Second
 	scheduleStartPoll = 250 * time.Millisecond
 
-	// workflowStatusWait bounds waiting for a workflow to
+	// workflowStatusWait/workflowStatusPoll bound waiting for a workflow to
 	// reach a pause-related status (PAUSED, or RUNNING again after reset).
 	workflowStatusWait = 15 * time.Second
+	workflowStatusPoll = 200 * time.Millisecond
 
 	// scheduleCompletionWait/scheduleCompletionPoll bound waiting for the
 	// scheduler to observe a workflow's completion and record it as a
@@ -556,7 +557,7 @@ func testSchedulePauseReset(t *testing.T, newContext contextFactory) {
 			Execution: resetRun,
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
-	}, await.Timeout(workflowStatusWait), await.Messagef("reset run should be RUNNING (pause cleared by reset)"))
+	}, await.Timeout(workflowStatusWait), await.PollBackoff(workflowStatusPoll), await.Messagef("reset run should be RUNNING (pause cleared by reset)"))
 
 	// The scheduler keeps tracking the reset run: signalling it to completion
 	// should be observed and recorded as a COMPLETED action.
