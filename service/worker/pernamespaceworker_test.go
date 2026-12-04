@@ -428,7 +428,7 @@ func (s *perNsWorkerManagerSuite) TestSoftDeleteNs() {
 	awaitTrue := func(b *atomic.Bool) {
 		await.Require(s.T().Context(), s.T(), func(t *await.T) {
 			require.True(t, b.Load())
-		}, 5*time.Second, 10*time.Millisecond)
+		}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 	}
 
 	s.cmp1.EXPECT().DedicatedWorkerOptions(gomock.Any()).Return(&workercommon.PerNSDedicatedWorkerOptions{
@@ -494,7 +494,7 @@ func (s *perNsWorkerManagerSuite) TestStaleSoftDeleteDoesNotStopWorker() {
 	s.manager.namespaceCallback(nsRestored, false)
 	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		require.True(t, started.Load())
-	}, 5*time.Second, 10*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 	worker := s.manager.getWorkerByNamespace(nsRestored)
 
 	// Late soft-delete callback.

@@ -118,6 +118,9 @@ func (d *userDataStore) UpdateTaskQueueUserData(
 				if update.Conflicting != nil {
 					*update.Conflicting = true
 				}
+				if update.ConflictVersion != nil {
+					*update.ConflictVersion = previousVersion
+				}
 				return &p.ConditionFailedError{
 					Msg: fmt.Sprintf("Failed to update task queues: task queue %q version %d != %d",
 						name, update.Version, previousVersion),

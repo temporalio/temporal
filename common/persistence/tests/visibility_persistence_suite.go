@@ -1735,7 +1735,6 @@ func (s *VisibilityPersistenceSuite) assertListWorkflowExecutions(
 			assertFn(t, resp, err)
 		},
 		4*time.Second,
-		200*time.Millisecond,
 	)
 }
 
@@ -1751,7 +1750,6 @@ func (s *VisibilityPersistenceSuite) assertCountWorkflowExecutions(
 			assertFn(t, resp, err)
 		},
 		4*time.Second,
-		200*time.Millisecond,
 	)
 }
 
@@ -1767,7 +1765,6 @@ func (s *VisibilityPersistenceSuite) assertGetWorkflowExecution(
 			assertFn(t, resp, err)
 		},
 		4*time.Second,
-		200*time.Millisecond,
 	)
 }
 
@@ -1803,7 +1800,6 @@ func (s *VisibilityPersistenceSuite) assertListExecutions(
 			assertFn(t, resp, err)
 		},
 		4*time.Second,
-		200*time.Millisecond,
 	)
 }
 
@@ -1819,7 +1815,6 @@ func (s *VisibilityPersistenceSuite) assertCountExecutions(
 			assertFn(t, resp, err)
 		},
 		4*time.Second,
-		200*time.Millisecond,
 	)
 }
 
