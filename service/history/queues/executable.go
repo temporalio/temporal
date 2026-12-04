@@ -1077,6 +1077,24 @@ func NewCircuitBreakerExecutable(
 // This is roughly the same implementation of the `gobreaker.CircuitBreaker.Execute` function,
 // but checks if the error is `DestinationDownError` to report success, and unwrap it.
 func (e *CircuitBreakerExecutable) Execute() error {
+	// IDEA: Consider holding rejected tasks until the breaker goes half-open. Doing so would lead
+	// to a meaningful reduction in CPU usage when there are many tasks for destinations with
+	// open circuit breakers.
+	//
+	// Today tasks are retried on the generic resource exhausted backoff (one immediate resubmit,
+	// then with exponential backoff). But that has nothing to do with the breaker's Timeout. So
+	// the task would keep coming back and being rejected when we knew that would be the case
+	// ahead of time. The breaker check is cheap, but the rejected attempt goes through the
+	// rescheduler, the scheduler, the task group's rate limiter, etc.!
+	//
+	// So breaker rejections run at the blocked group's rate limit (maxTaskRPS, 100/s by default,
+	// per host), which is ~1.7% of a core per host per blocked destination, as long as the
+	// breaker is open.
+	//
+	// So if we were to (1) surface information about when the transition to half-open, we could
+	// put a more appropriate delay for when the task should next be retried. Or (2) we could
+	// check the breaker before the group's rate limiter. So the breaker-blocked task doesn't
+	// spend the rate limiter tokens/workers.
 	doneCb, err := e.cb.Allow()
 	if err != nil {
 		metrics.CircuitBreakerExecutableBlocked.With(e.metricsHandler).Record(1)
