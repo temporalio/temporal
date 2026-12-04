@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/testcontext"
 )
 
@@ -102,16 +103,23 @@ func (s *awaitTrueSuite) TestAwaitTrue() {
 	s.AwaitTrue(func() bool {
 		attempts.Add(1)
 		return true
-	}, time.Second, time.Millisecond)
+	}, time.Second, await.PollFixed(time.Millisecond))
 	s.Equal(int32(1), attempts.Load())
 }
 
 func (s *awaitTrueSuite) TestAwaitTrueFalseRetry() {
-	var attempts atomic.Int32
-	s.AwaitTrue(func() bool {
-		return attempts.Add(1) == 2
-	}, time.Second, time.Millisecond)
-	s.Equal(int32(2), attempts.Load())
+	for name, opts := range map[string][]await.Option{
+		"explicit interval": {await.PollFixed(time.Millisecond)},
+		"default interval":  nil,
+	} {
+		s.Run(name, func(s *awaitTrueSuite) {
+			var attempts atomic.Int32
+			s.AwaitTrue(func() bool {
+				return attempts.Add(1) == 2
+			}, time.Second, opts...)
+			s.Equal(int32(2), attempts.Load())
+		})
+	}
 }
 
 func (s *awaitTrueSuite) TestAwaitTruef() {
@@ -131,16 +139,23 @@ func (s *contextSuite) TestContextHasDeadline() {
 func (s *contextSuite) TestAwaitUsesSuiteContext() {
 	type key struct{}
 
-	testcontext.AttachDecorator(s.T(), key{}, func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, key{}, "decorated")
-	})
+	for name, opts := range map[string][]await.Option{
+		"explicit interval": {await.PollFixed(time.Millisecond)},
+		"default interval":  nil,
+	} {
+		s.Run(name, func(s *contextSuite) {
+			testcontext.AttachDecorator(s.T(), key{}, func(ctx context.Context) context.Context {
+				return context.WithValue(ctx, key{}, "decorated")
+			})
 
-	s.Await(func(s *contextSuite) {
-		s.Equal("decorated", s.Context().Value(key{}))
-		deadline, ok := s.Context().Deadline()
-		s.True(ok)
-		s.Less(time.Until(deadline), 200*time.Millisecond)
-	}, 100*time.Millisecond, time.Millisecond)
+			s.Await(func(s *contextSuite) {
+				s.Equal("decorated", s.Context().Value(key{}))
+				deadline, ok := s.Context().Deadline()
+				s.True(ok)
+				s.Less(time.Until(deadline), 200*time.Millisecond)
+			}, 100*time.Millisecond, opts...)
+		})
+	}
 }
 
 type sealAfterRunSuite struct{ Suite[*sealAfterRunSuite] }
