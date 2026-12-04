@@ -247,7 +247,8 @@ func (s *standaloneActivityTestSuite) TestPrincipalAttributionIsNotPersistedWhen
 	env := s.newTestEnv(
 		testcore.WithDedicatedCluster(),
 		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalHeader, true),
-		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, false),
+		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableStandaloneActivityPrincipalPropagation, false),
 	)
 	t := s.T()
 
@@ -305,7 +306,7 @@ func (s *standaloneActivityTestSuite) TestLastWorkerAttributionSurvivesTerminati
 
 	env := s.newTestEnv(
 		testcore.WithDedicatedCluster(),
-		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableStandaloneActivityPrincipalPropagation, true),
 	)
 	t := s.T()
 	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
@@ -1632,7 +1633,7 @@ func (s *standaloneActivityTestSuite) TestEagerStartResponseAndNoRedelivery() {
 	env := s.newTestEnv(
 		testcore.WithDedicatedCluster(),
 		testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
-		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableStandaloneActivityPrincipalPropagation, true),
 	)
 	t := s.T()
 	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
