@@ -267,7 +267,7 @@ func TestProgressCacheAppliesDynamicSize(t *testing.T) {
 	t.Cleanup(c.Stop)
 
 	waitForTimer := func() {
-		await.RequireTrue(t, func() bool { return timeSource.NumTimers() == 1 }, time.Second, await.PollFixed(time.Millisecond))
+		await.RequireTrue(t, func() bool { return timeSource.NumTimers() == 1 }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	}
 	waitForTimer()
 	for i, size := range []int{2 * entrySize, entrySize, 0, entrySize} {
@@ -279,7 +279,7 @@ func TestProgressCacheAppliesDynamicSize(t *testing.T) {
 		timeSource.Advance(time.Minute)
 		await.RequireTrue(t, func() bool {
 			return len(capture.SnapshotMetric(metrics.CacheSize.Name())) == i+2
-		}, time.Second, await.PollFixed(time.Millisecond))
+		}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 		waitForTimer()
 		require.Nil(t, c.Get("a", 1), "a size change must discard cached progress")
 		recordings := capture.SnapshotMetric(metrics.CacheSize.Name())

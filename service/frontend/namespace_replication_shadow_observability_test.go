@@ -381,7 +381,7 @@ func TestShadowTriggerErrorMetricWithoutEvents(t *testing.T) {
 		values := capture.SnapshotMetric(metrics.NamespaceReplicationShadowTriggerOutcomes.Name())
 		require.Len(t, values, 1)
 		require.Equal(t, "rpc_error", values[0].Tags["outcome"])
-	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	require.Len(t, capture.SnapshotMetric(metrics.NamespaceReplicationShadowPreparationOutcomes.Name()), 1)
 }
 
@@ -412,5 +412,5 @@ func TestShadowSourceObserverPanicDoesNotPreventTrigger(t *testing.T) {
 		triggers := capture.SnapshotMetric(metrics.NamespaceReplicationShadowTriggerOutcomes.Name())
 		require.Len(t, triggers, 1)
 		require.Equal(t, "rpc_completed", triggers[0].Tags["outcome"])
-	}, 5*time.Second, await.PollFixed(10*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 }

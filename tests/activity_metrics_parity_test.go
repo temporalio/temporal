@@ -208,7 +208,7 @@ func (s *activityParityTestSuite) TestMetrics() {
 		if sc.anchor != "" {
 			await.RequireTrue(t, func() bool {
 				return len(capture.Metric(sc.anchor)) > 0
-			}, 15*time.Second)
+			}, await.Timeout(15*time.Second))
 		}
 
 		result := make(recordings, len(catalog))
@@ -375,7 +375,7 @@ func (s *activityParityTestSuite) TestOperatorMetricsPerActivityParity() {
 			description, err := env.SdkClient().DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
 			t.Require().NoError(err)
 			t.Require().Len(description.GetPendingActivities(), 2)
-		}, activityDriverTimeout)
+		})
 
 		execution := &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()}
 		if sc.event.Type == model.UnpauseType {

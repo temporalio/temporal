@@ -46,7 +46,7 @@ func (s *FunctionalClustersTestSuite) TestRestoreNamespace_ReplicatesAndComplete
 			Namespace: namespace,
 		})
 		require.NoError(t, err)
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 	s.requireNamespaceStateOnAllClusters(namespace, enumspb.NAMESPACE_STATE_REGISTERED)
 
 	// The standby forwards to the restore's host for progress.
@@ -60,7 +60,7 @@ func (s *FunctionalClustersTestSuite) TestRestoreNamespace_ReplicatesAndComplete
 			require.Equal(t, s.clusters[0].ClusterName(), resp.GetHostCluster())
 			require.NotEmpty(t, resp.GetRunId(), "cluster %s", c.ClusterName())
 		}
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 }
 
 func (s *FunctionalClustersTestSuite) requireNamespaceStateOnAllClusters(namespace string, state enumspb.NamespaceState) {
@@ -69,5 +69,5 @@ func (s *FunctionalClustersTestSuite) requireNamespaceStateOnAllClusters(namespa
 			resp := s.describeNamespace(t, c, namespace, true)
 			require.Equal(t, state, resp.GetNamespaceInfo().GetState(), "cluster %s", c.ClusterName())
 		}
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 }

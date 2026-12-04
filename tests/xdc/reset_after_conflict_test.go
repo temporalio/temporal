@@ -89,7 +89,7 @@ func (s *FunctionalClustersTestSuite) resetAfterConflictPreservesWinningHistory(
 		})
 		require.NoError(t, err)
 		require.Len(t, response.History.Events, 5)
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 	removeInitialHook()
 	commonHistory := s.getWorkflowHistory(ctx, s.T(), 1, ns.Name, execution)
 	s.EqualHistoryEvents(`

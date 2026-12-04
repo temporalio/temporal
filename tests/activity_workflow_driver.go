@@ -159,7 +159,7 @@ func (d *wfaDriver) start(t *testing.T, cfg activityConfig) *wfaHandle {
 	await.Require(d.testContext(), t, func(t *await.T) {
 		_, activityInProgress := a.activityInfoIfInProgress(t)
 		t.Require().True(activityInProgress, "the workflow has not scheduled its activity")
-	}, activityDriverTimeout)
+	})
 	return a
 }
 
@@ -375,7 +375,7 @@ func (a *wfaHandle) waitForCancelRequested(t testing.TB) {
 		pendingActivity := a.pendingActivityInfo(t)
 		t.Require().NotNil(pendingActivity, "activity is no longer in progress")
 		t.Require().Equal(enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED, pendingActivity.GetState())
-	}, activityDriverTimeout)
+	})
 }
 
 func (a *wfaHandle) respondCanceledByID() error {

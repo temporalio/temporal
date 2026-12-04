@@ -3,7 +3,6 @@ package parallelsuite
 import (
 	"context"
 	"testing"
-	"time"
 
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/historyrequire"
@@ -26,26 +25,14 @@ func (s *Suite[T]) InitAssertions() {
 	s.HistoryRequire = historyrequire.New(s.AssertionT())
 }
 
-// Await retries fn on assertion failure until timeout.
-func (s *Suite[T]) Await(fn func(T), timeout time.Duration, opts ...await.Option) {
-	s.T().Helper()
-	s.Suite.Await(fn, append([]await.Option{await.Timeout(timeout)}, opts...)...)
-}
-
-// AwaitTrue retries fn until it returns true or timeout expires.
-func (s *Suite[T]) AwaitTrue(fn func() bool, timeout time.Duration, opts ...await.Option) {
-	s.T().Helper()
-	s.Suite.AwaitTrue(fn, append([]await.Option{await.Timeout(timeout)}, opts...)...)
-}
-
 func WithContext(ctx context.Context, scope Scope) Scope {
 	return parallelsuite.WithContext(ctx, scope)
 }
 
 // Await retries fn on assertion failure with a scope for each attempt.
-func Await(s Scope, fn func(Scope), timeout time.Duration, opts ...await.Option) {
+func Await(s Scope, fn func(Scope), opts ...await.Option) {
 	s.TB().Helper()
-	parallelsuite.Await(s, fn, append([]await.Option{await.Timeout(timeout)}, opts...)...)
+	parallelsuite.Await(s, fn, opts...)
 }
 
 func Run[T parallelsuite.TestingSuite](t *testing.T, s T, args ...any) {

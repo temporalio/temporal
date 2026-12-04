@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -429,7 +428,7 @@ func (s *DLQSuite) executeDoomedWorkflow(env *dlqTestEnv) (sdkclient.WorkflowRun
 			}
 		}
 		s.Failf("workflow task not found in DLQ", "run ID: %s", run.GetRunID())
-	}, 10*time.Second)
+	})
 
 	return run, found.MessageID
 }
