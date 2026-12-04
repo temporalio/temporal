@@ -90,13 +90,18 @@ func (e *sessionMoveEnv) pollWorkflowTask(
 	timeout time.Duration,
 	handler func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error),
 ) error {
+	_, err := e.poller.PollWorkflowTask(e.workflowPollRequest(worker, queue)).HandleTask(e.tv, handler, taskpoller.WithTimeout(timeout))
+	return err
+}
+
+// workflowPollRequest polls queue as a session worker (worker != "") or as a worker without session options.
+func (e *sessionMoveEnv) workflowPollRequest(worker string, queue *taskqueuepb.TaskQueue) *workflowservice.PollWorkflowTaskQueueRequest {
 	request := &workflowservice.PollWorkflowTaskQueueRequest{TaskQueue: queue, Identity: "worker-" + worker}
 	if worker != "" {
 		request.SessionOptions = multiSessionWorkerOptions()
 		request.WorkerInstanceKey = e.instanceKey(worker)
 	}
-	_, err := e.poller.PollWorkflowTask(request).HandleTask(e.tv, handler, taskpoller.WithTimeout(timeout))
-	return err
+	return request
 }
 
 // stickyPollTimeout is just above the frontend's 2s minimum long-poll timeout, below which a poll is rejected
