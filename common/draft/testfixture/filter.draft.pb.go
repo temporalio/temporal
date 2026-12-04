@@ -6,28 +6,26 @@ import (
 	proto "google.golang.org/protobuf/proto"
 )
 
-func (m *Message) OmitDraftFields(enabled func(string) bool) {
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *Message) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
+		return false
 	}
-	if !enabled("feature-a") {
+	if m.FeatureA != "" && !enabled("feature-a") {
 		m.FeatureA = ""
 	}
-	if !enabled("feature-b") {
+	if m.FeatureB != "" && !enabled("feature-b") {
 		m.FeatureB = ""
 	}
-	if !enabled("feature-a") {
+	if m.Child != nil && !enabled("feature-a") {
 		m.Child = nil
 	} else {
-		m.Child.OmitDraftFields(enabled)
+		if m.Child.OmitDraftFields(enabled) {
+			removedEnumValue = true
+		}
 	}
-	for _, v := range m.Items {
-		v.OmitDraftFields(enabled)
-	}
-	for _, v := range m.ByName {
-		v.OmitDraftFields(enabled)
-	}
-	if !enabled("feature-a") {
+	if m.OptionalA != nil && !enabled("feature-a") {
 		m.OptionalA = nil
 	}
 	if _, ok := m.Choice.(*Message_ChoiceA); ok {
@@ -37,121 +35,328 @@ func (m *Message) OmitDraftFields(enabled func(string) bool) {
 	}
 	if v, ok := m.Choice.(*Message_ChoiceChild); ok {
 		if v != nil {
-			v.ChoiceChild.OmitDraftFields(enabled)
+			if v.ChoiceChild.OmitDraftFields(enabled) {
+				removedEnumValue = true
+			}
 		}
 	}
+	return removedEnumValue
 }
-func (m *Parent) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *Parent) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
+		return false
 	}
-	m.Message.OmitDraftFields(enabled)
+	if m.Message.OmitDraftFields(enabled) {
+		removedEnumValue = true
+	}
+	return removedEnumValue
 }
-func (m *MapParent) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *WholeDraft) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
-	}
-	for _, v := range m.Values {
-		v.OmitDraftFields(enabled)
-	}
-}
-func (m *WholeDraft) OmitDraftFields(enabled func(string) bool) {
-	if m == nil {
-		return
+		return false
 	}
 	if !enabled("feature-a") {
 		proto.Reset(m)
-		return
+		return false
 	}
+	return removedEnumValue
 }
-func (m *WholeDraft_Nested) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *WholeDraft_Nested) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
-	}
-	if !enabled("feature-b") || !enabled("feature-a") {
-		proto.Reset(m)
-		return
-	}
-}
-func (m *WholeDraft_Plain) OmitDraftFields(enabled func(string) bool) {
-	if m == nil {
-		return
+		return false
 	}
 	if !enabled("feature-a") {
 		proto.Reset(m)
-		return
+		return false
 	}
+	return removedEnumValue
 }
-func (m *EmptyDraft) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *WholeDraft_Plain) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
+		return false
 	}
 	if !enabled("feature-a") {
 		proto.Reset(m)
-		return
+		return false
 	}
+	return removedEnumValue
 }
-func (m *DraftReferences) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *EmptyDraft) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
+		return false
 	}
 	if !enabled("feature-a") {
+		proto.Reset(m)
+		return false
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *DraftReferences) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if m.Child != nil && !enabled("feature-a") {
 		m.Child = nil
 	} else {
-		m.Child.OmitDraftFields(enabled)
+		if m.Child.OmitDraftFields(enabled) {
+			removedEnumValue = true
+		}
 	}
-	if !enabled("feature-a") {
+	if len(m.Items) > 0 && !enabled("feature-a") {
 		m.Items = nil
-	} else {
-		for _, v := range m.Items {
-			v.OmitDraftFields(enabled)
-		}
 	}
-	if !enabled("feature-a") {
+	if len(m.Values) > 0 && !enabled("feature-a") {
 		m.Values = nil
-	} else {
-		for _, v := range m.Values {
-			v.OmitDraftFields(enabled)
-		}
 	}
-	if !enabled("feature-a") {
+	if m.State != 0 && !enabled("feature-a") {
 		m.State = 0
 	}
-	if !enabled("feature-b") || !enabled("feature-a") {
+	if m.Nested != nil && !enabled("feature-a") {
 		m.Nested = nil
 	} else {
-		m.Nested.OmitDraftFields(enabled)
+		if m.Nested.OmitDraftFields(enabled) {
+			removedEnumValue = true
+		}
 	}
-	if !enabled("feature-b") || !enabled("feature-a") {
-		m.Both = nil
+	if m.AlsoDraft != nil && !enabled("feature-a") {
+		m.AlsoDraft = nil
 	} else {
-		m.Both.OmitDraftFields(enabled)
+		if m.AlsoDraft.OmitDraftFields(enabled) {
+			removedEnumValue = true
+		}
 	}
 	if v, ok := m.Choice.(*DraftReferences_DraftChild); ok {
 		if !enabled("feature-a") {
 			m.Choice = nil
 		} else {
 			if v != nil {
-				v.DraftChild.OmitDraftFields(enabled)
+				if v.DraftChild.OmitDraftFields(enabled) {
+					removedEnumValue = true
+				}
 			}
 		}
 	}
+	return removedEnumValue
 }
-func (m *EnumOnlyRef) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *EnumOnlyRef) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
+		return false
 	}
-	if !enabled("feature-a") {
+	if m.State != 0 && !enabled("feature-a") {
 		m.State = 0
 	}
+	return removedEnumValue
 }
-func (m *LexicalRef) OmitDraftFields(enabled func(string) bool) {
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *LexicalRef) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
 	if m == nil {
-		return
+		return false
 	}
-	if !enabled("feature-a") {
+	if m.P != nil && !enabled("feature-a") {
 		m.P = nil
 	} else {
-		m.P.OmitDraftFields(enabled)
+		if m.P.OmitDraftFields(enabled) {
+			removedEnumValue = true
+		}
 	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *EnumRequest) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if m.Value == 2 && !enabled("enum-value") {
+		m.Value = 0
+		removedEnumValue = true
+	}
+	if m.OptionalValue != nil && (*m.OptionalValue == 2 && !enabled("enum-value")) {
+		m.OptionalValue = nil
+		removedEnumValue = true
+	}
+	if v, ok := m.StableChoice.(*EnumRequest_Option); ok {
+		if v != nil {
+			if v.Option == 2 && !enabled("enum-value") {
+				m.StableChoice = nil
+				removedEnumValue = true
+			}
+		}
+	}
+	if _, ok := m.StableChoice.(*EnumRequest_Reference_); ok {
+		if !enabled("feature-a") {
+			m.StableChoice = nil
+		}
+	}
+	if v, ok := m.PreviewChoice.(*EnumRequest_Preview); ok {
+		if !enabled("feature-a") {
+			m.PreviewChoice = nil
+		} else {
+			if v != nil {
+				if v.Preview == 2 && !enabled("enum-value") {
+					m.PreviewChoice = nil
+					removedEnumValue = true
+				}
+			}
+		}
+	}
+	if m.DraftEnum != 0 && !enabled("feature-a") {
+		m.DraftEnum = 0
+	}
+	if m.DraftField != 0 && !enabled("feature-b") {
+		m.DraftField = 0
+	} else {
+		if m.DraftField == 2 && !enabled("enum-value") {
+			m.DraftField = 0
+			removedEnumValue = true
+		}
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *EnumResponse) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if m.Values.OmitDraftFields(enabled) {
+		removedEnumValue = true
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *EnumValues) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if m.Value == 2 && !enabled("enum-value") {
+		m.Value = 0
+		removedEnumValue = true
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *MethodRequest) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if !enabled("method") {
+		proto.Reset(m)
+		return false
+	}
+	if m.Values.OmitDraftFields(enabled) {
+		removedEnumValue = true
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *MethodResponse) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if !enabled("method") {
+		proto.Reset(m)
+		return false
+	}
+	if m.Values.OmitDraftFields(enabled) {
+		removedEnumValue = true
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *ServiceRequest) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if !enabled("service") {
+		proto.Reset(m)
+		return false
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *ServiceResponse) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if !enabled("service") {
+		proto.Reset(m)
+		return false
+	}
+	return removedEnumValue
+}
+
+// OmitDraftFields clears disabled draft fields and enum values.
+// It reports whether it removed a draft enum value from a retained field.
+func (m *OneofGetterCollision) OmitDraftFields(enabled func(string) bool) (removedEnumValue bool) {
+	if m == nil {
+		return false
+	}
+	if _, ok := m.Descriptor_.(*OneofGetterCollision_Label); ok {
+		if !enabled("feature-a") {
+			m.Descriptor_ = nil
+		}
+	}
+	return removedEnumValue
+}
+
+// FixtureServiceDraftMethod describes how draft annotations affect the FixtureService RPC with the
+// given full gRPC method name. feature is the RPC's draft feature, or "" for a stable
+// RPC. request and response report whether the request and response types have
+// OmitDraftFields methods. RPCs that draft annotations do not affect return zero values.
+func FixtureServiceDraftMethod(fullMethod string) (feature string, request, response bool) {
+	switch fullMethod {
+	case "/temporal.api.drafttest.v1.FixtureService/CheckEnums":
+		return "", true, true
+	case "/temporal.api.drafttest.v1.FixtureService/Preview":
+		return "method", true, true
+	}
+	return "", false, false
+}
+
+// DraftFixtureServiceDraftMethod describes how draft annotations affect the DraftFixtureService RPC with the
+// given full gRPC method name. feature is the RPC's draft feature, or "" for a stable
+// RPC. request and response report whether the request and response types have
+// OmitDraftFields methods. RPCs that draft annotations do not affect return zero values.
+func DraftFixtureServiceDraftMethod(fullMethod string) (feature string, request, response bool) {
+	switch fullMethod {
+	case "/temporal.api.drafttest.v1.DraftFixtureService/Preview":
+		return "service", true, true
+	}
+	return "", false, false
 }

@@ -1,8 +1,9 @@
 # Using draft APIs
 
 Draft annotations drive stable proto projection, explicit usage acknowledgments,
-and generated request/response omission. SDKs consume the stable API; the server
-builds against `../api-go/api_next` through its module replacement.
+and generated request/response omission. SDKs consume the stable API. The server
+pins `github.com/temporalio/api-go/api_next` as its replacement for
+`go.temporal.io/api`.
 
 ## Annotating fields and messages
 
@@ -47,10 +48,10 @@ Feature names are case-sensitive, nonempty whitespace-free tokens.
 The `draftapi` analyzer reports direct references to draft fields, getters, types,
 contained declarations and oneof branches, including otherwise unannotated
 fields/getters whose type is draft. It reads the descriptors in the API module
-selected by `go.mod`; no separate API inventory needs updating. Invalid API
-annotation, descriptor and generated-symbol mapping errors propagate through
-package facts, including intervening imports, so dependency-mode `go vet` fails
-closed instead of silently losing usage diagnostics.
+selected by `go.mod`; no separate API inventory needs updating. Each invalid API
+annotation, descriptor or generated-symbol mapping error is reported once at the
+API package that produced it. This fails `go vet` even when the API module is
+only a transitive dependency of the packages being vetted.
 
 Use an exact feature acknowledgment:
 
@@ -70,19 +71,26 @@ func applyDraftFeature(req *Request) {
 }
 ```
 
-Names match exactly; there is no wildcard. A missing, misspelled or wrong-case
+Names match exactly; there is no wildcard. An explanation may follow after a
+separate `//` token; a feature name may itself contain `//`. A missing, misspelled or wrong-case
 feature still produces a diagnostic. `//nolint:draftapi`, `//nolint:all` and
-blanket `//nolint` do not acknowledge draft usage. Acknowledgment is a review
-signal, not static proof of a dynamic behavior guard.
+blanket `//nolint` do not acknowledge draft usage. The analyzer and its
+acknowledgments aid review. The runtime filter enforces draft API exposure in
+the [gRPC interceptor](../../common/rpc/interceptor/draft_fields.go) and the
+[Nexus operation](../../service/frontend/nexus_handler.go) and
+[completion](../../service/frontend/nexus_completion_http_handler.go) handlers.
 
-Generated files, `_test.go` files, and packages under `tests/` and
-`common/testing/` are exempt. Go type information covers aliases and promoted
-fields. Reflection, dynamic field names, serialization and references hidden
-behind an acknowledged wrapper remain outside the check. Indirect access through
-interfaces, ad-hoc type assertions or generic constraints, and naming a draft
-type through an alias declared in another package, are not checked, because the
-analyzer reports direct references only. Implementing a server method is not itself a reference to a
-generated RPC declaration.
+The analyzer checks named references to draft symbols, including promoted
+fields. It misses draft data accessed through `protoreflect`, dynamic field
+names, `protojson` or other serialization, `proto.Merge` or `proto.Clone`,
+interface methods such as `GetUser`, ad-hoc type assertions, generic constraints,
+or an acknowledged wrapper. Unkeyed composite literals hide the names of the
+fields they initialize. Naming a draft type through an alias declared in
+another server package also bypasses the check. Implementing a server method
+does not reference the generated RPC declaration.
+
+The analyzer intentionally skips files with a standard `Code generated` header,
+`_test.go` files, and packages under `tests/` and `common/testing/`.
 
 Run the same analyzer used by normal lint/CI:
 
@@ -121,7 +129,8 @@ behavior flags control feature execution and creation of draft values.
 WorkflowService and OperatorService unary calls on frontend/internal-frontend
 omit disabled request fields immediately after existing namespace normalization,
 before authorization, routing, ordinary validation and handlers. The outermost
-response wrapper filters successful responses, including inner early returns.
+response wrapper filters responses and decoded gRPC status details, including inner
+early returns.
 Generated HTTP operations use that same chain. Unary authorizers therefore see
 omitted requests; direct Nexus authorization sees original input before conversion.
 
@@ -141,24 +150,36 @@ aligned across clusters serving a namespace.
 
 Generated `OmitDraftFields(enabled func(string) bool)` methods mutate affected
 graphs in place. Disabled optional/oneof fields lose presence, including present
-zero values. Stable siblings, unaffected containers, unknown fields and opaque
-bytes remain. A directly supplied draft root cannot nil its caller's pointer;
+zero values. Stable siblings, unaffected containers and opaque bytes remain.
+A directly supplied draft root cannot nil its caller's pointer;
 when its type gate is disabled, its method resets the entire message, including
 unknown fields. Recursive schemas are supported; cyclic runtime object graphs
 are not. Repeated omission is idempotent.
 
 Handlers returning borrowed registry/cached/stored data must copy affected
 subgraphs first, including shared nested pointers, maps and slices. A new root
-alone does not establish ownership. Handler errors and non-protobuf values pass
-through. Omission/config panics yield a generic Internal error without payload
-details; existing handler panic recovery remains unchanged.
+alone does not establish ownership. The gRPC filter copies affected responses
+and status details before omission and passes through unaffected errors and
+non-protobuf response values. Omission/config panics yield a generic Internal
+error without payload details; existing handler panic recovery remains unchanged.
 
-Admin/internode services, streaming, non-Nexus custom HTTP routes and gRPC error
-details are excluded. Encoded Any contents, application payload bytes and raw
-history remain opaque. Annotating their containing field removes it whole; no
-encoded contents are decoded. Raw history may retain previously stored draft
-values after exposure is disabled. Structured HistoryEvent-reachable fields are
-supported. Older frontends cannot classify unknown fields from newer binaries.
+- The filter excludes AdminService and internal service APIs such as
+  HistoryService and MatchingService. These trusted services need access to the
+  full data.
+- WorkflowService and OperatorService have no streaming RPCs. A descriptor test
+  fails if either service gains a streaming method, which requires adding a
+  stream interceptor first.
+- Non-Nexus custom HTTP routes are outside the filter.
+- `google.protobuf.Any` fields within messages are opaque. For example, the
+  update protocol packs `update.Request` into `protocol.v1.Message.body`. The
+  filter leaves that embedded request, application payload bytes and raw history
+  opaque. Annotating the containing field removes it whole. Raw history may
+  retain previously stored draft values after exposure is disabled. The filter
+  traverses structured fields reachable from `HistoryEvent`.
+- In messages the filter retains, protobuf forward compatibility preserves
+  fields the server does not define. The `api_next` rule requiring deleted draft
+  fields to reserve both their number and name prevents reuse of those field
+  numbers.
 
 ## Regeneration, retirement and promotion
 
@@ -173,7 +194,21 @@ make helper-test-protos
 make api-next PROTO_ROOT=../api
 make check test
 go -C api_next build -tags protolegacy ./...
-# temporal/
+```
+
+Once the regenerated `api_next` commit is available in `temporalio/api-go`,
+set `api_go_commit` to its hash and run these commands from the server repo.
+`go mod tidy` records the canonical pseudo-version and checksums in
+`go.mod` and `go.sum`.
+
+For CI, the resolved stable API version and the draft replacement version must
+match. The initial draft pin is accepted with stable API `v1.64.3` while paired
+release tags are being introduced.
+
+```sh
+api_go_commit=2e289432
+go mod edit -replace="go.temporal.io/api=github.com/temporalio/api-go/api_next@${api_go_commit}"
+go mod tidy
 make proto
 make lint-draft-api
 ```
