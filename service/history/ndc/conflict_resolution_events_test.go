@@ -47,7 +47,7 @@ func newConflictEventsTestShard(
 	eventLogger otellog.Logger,
 ) *historyi.MockShardContext {
 	config := tests.NewDynamicConfig()
-	config.EmitReplicationLifecycleEvents = dynamicconfig.GetBoolPropertyFn(enabled)
+	config.EmitConflictResolutionEvents = dynamicconfig.GetBoolPropertyFn(enabled)
 	shardContext := historyi.NewMockShardContext(controller)
 	shardContext.EXPECT().GetConfig().Return(config).AnyTimes()
 	shardContext.EXPECT().GetShardID().Return(int32(7)).AnyTimes()

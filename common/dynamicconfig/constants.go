@@ -1983,6 +1983,13 @@ replaces a page token's branch token when it identifies the current branch but h
 		false,
 		`EmitReplicationLifecycleEvents controls whether the history service emits ReplicationLifecycle wide events, including parent-child diagnostics. Cluster-level; default off.`,
 	)
+	EmitConflictResolutionEvents = NewGlobalBoolSetting(
+		"history.emitConflictResolutionEvents",
+		true,
+		`EmitConflictResolutionEvents controls whether the history service emits conflict-resolution wide events
+(history branches and superseded runs) for state-based replication. They are rare, so they are separate from
+EmitReplicationLifecycleEvents. Cluster-level; default on.`,
+	)
 	EnableCloseInboundReplicationStreamOnShutdown = NewGlobalBoolSetting(
 		"history.enableCloseInboundReplicationStreamOnShutdown",
 		true,

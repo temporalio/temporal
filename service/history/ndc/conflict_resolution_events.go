@@ -35,7 +35,7 @@ func withConflictEvents(
 	if events, ok := ctx.Value(conflictEventsContextKey{}).(*conflictEvents); ok {
 		return ctx, events
 	}
-	if !shardContext.GetConfig().EmitReplicationLifecycleEvents() {
+	if !shardContext.GetConfig().EmitConflictResolutionEvents() {
 		return ctx, nil
 	}
 	events := &conflictEvents{taskType: taskType}
