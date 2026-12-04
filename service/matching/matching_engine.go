@@ -4100,6 +4100,7 @@ func (e *matchingEngineImpl) createPollActivityTaskQueueResponse(
 		PollerScalingDecision:               task.pollerScalingDecision,
 		Priority:                            historyResponse.Priority,
 		RetryPolicy:                         historyResponse.RetryPolicy,
+		ScheduledEventId:                    task.event.Data.GetScheduledEventId(),
 	}
 }
 
