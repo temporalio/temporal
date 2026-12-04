@@ -18,8 +18,10 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/authorization"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
@@ -95,6 +97,8 @@ func (s *operatorHandlerSuite) SetupTest() {
 		s.mockResource.GetClientFactory(),
 		s.mockResource.NamespaceCache,
 		endpointClient,
+		// Authorization is not configured by default: every call is allowed.
+		s.newAuthInterceptor(authorization.NewNoopAuthorizer()),
 	}
 	s.handler = NewOperatorHandlerImpl(args)
 	s.handler.Start()
@@ -2226,4 +2230,189 @@ func (s *operatorHandlerSuite) Test_AddOrUpdateRemoteCluster_SaveClusterMetadata
 	_, details := remoteClusterEventValues(s.T(), eventLogger.records)
 	s.Equal(remoteClusterMutationCreated, details["mutation"])
 	s.NotNil(details["persistence_request"])
+}
+
+func (s *operatorHandlerSuite) newAuthInterceptor(authorizer authorization.Authorizer) *authorization.Interceptor {
+	return authorization.NewInterceptor(
+		nil,
+		authorizer,
+		metrics.NoopMetricsHandler,
+		s.mockResource.Logger,
+		nil,
+		nil,
+		"",
+		"",
+		dynamicconfig.GetBoolPropertyFn(false),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+func contextWithClaims(claims *authorization.Claims) context.Context {
+	return context.WithValue(context.Background(), authorization.MappedClaims, claims)
+}
+
+var (
+	testNamespaceAdminClaims = &authorization.Claims{
+		Namespaces: map[string]authorization.Role{testNamespace: authorization.RoleAdmin},
+	}
+	testSystemAdminClaims = &authorization.Claims{System: authorization.RoleAdmin}
+)
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributes_ElasticsearchClusterLevelAuthorization() {
+	// Each subtest gets a new handler (see Run), so the default authorizer is set in each of them.
+	useDefaultAuthorizer := func() {
+		s.handler.authInterceptor = s.newAuthInterceptor(authorization.NewDefaultAuthorizer())
+	}
+	request := &operatorservice.AddSearchAttributesRequest{
+		SearchAttributes: map[string]enumspb.IndexedValueType{"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+		Namespace:        testNamespace,
+	}
+
+	for name, ctx := range map[string]context.Context{
+		"namespace admin": contextWithClaims(testNamespaceAdminClaims),
+		"no claims":       context.Background(),
+	} {
+		s.Run(name+" cannot add search attributes to the whole cluster", func() {
+			useDefaultAuthorizer()
+			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+			// Nothing else is called: the request is rejected before any change.
+			resp, err := s.handler.AddSearchAttributes(ctx, request)
+			s.Nil(resp)
+			var permissionDeniedErr *serviceerror.PermissionDenied
+			s.Require().ErrorAs(err, &permissionDeniedErr)
+		})
+	}
+
+	s.Run("system admin can add search attributes to the whole cluster", func() {
+		useDefaultAuthorizer()
+		saTypeMap := searchattribute.TestEsNameTypeMap()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(saTypeMap, nil)
+		s.mockResource.ClientFactory.EXPECT().
+			NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+			Return(nil, s.mockResource.GetFrontendClient(), nil)
+		s.mockResource.FrontendClient.EXPECT().
+			DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+			Return(&workflowservice.DescribeNamespaceResponse{Config: &namespacepb.NamespaceConfig{}}, nil)
+		s.mockResource.VisibilityManager.EXPECT().
+			AddSearchAttributes(gomock.Any(), &manager.AddSearchAttributesRequest{
+				SearchAttributes: request.GetSearchAttributes(),
+			}).
+			Return(nil)
+		expectedCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
+		maps.Copy(expectedCustomSearchAttributes, request.GetSearchAttributes())
+		s.mockResource.SearchAttributesManager.EXPECT().
+			SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
+			Return(nil)
+
+		_, err := s.handler.AddSearchAttributes(contextWithClaims(testSystemAdminClaims), request)
+		s.Require().NoError(err)
+	})
+
+	s.Run("namespace admin can add namespace aliases", func() {
+		useDefaultAuthorizer()
+		s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return true }
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(esTypeMapWithPreallocatedFields(), nil)
+		s.mockResource.ClientFactory.EXPECT().
+			NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+			Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
+		s.mockResource.FrontendClient.EXPECT().
+			DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+			Return(&workflowservice.DescribeNamespaceResponse{Config: &namespacepb.NamespaceConfig{}}, nil)
+		s.mockResource.FrontendClient.EXPECT().
+			UpdateNamespace(gomock.Any(), gomock.Any()).
+			Return(&workflowservice.UpdateNamespaceResponse{}, nil)
+
+		_, err := s.handler.AddSearchAttributes(contextWithClaims(testNamespaceAdminClaims), request)
+		s.Require().NoError(err)
+	})
+}
+
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchClusterLevelAuthorization() {
+	saTypeMap := esTypeMapWithPreallocatedFields()
+	// Each subtest gets a new handler (see Run), so the default authorizer is set in each of them.
+	useDefaultAuthorizer := func() {
+		s.handler.authInterceptor = s.newAuthInterceptor(authorization.NewDefaultAuthorizer())
+	}
+	var permissionDeniedErr *serviceerror.PermissionDenied
+
+	s.Run("namespace admin cannot remove search attributes from the whole cluster without a namespace", func() {
+		useDefaultAuthorizer()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		// Nothing else is called: the request is rejected before any change.
+		resp, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testNamespaceAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
+		)
+		s.Nil(resp)
+		s.Require().ErrorAs(err, &permissionDeniedErr)
+	})
+
+	s.Run("namespace admin cannot remove search attributes from the whole cluster with a namespace", func() {
+		useDefaultAuthorizer()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		// Nothing is changed: neither the alias nor cluster metadata.
+		resp, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testNamespaceAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+				Namespace:        testNamespace,
+			},
+		)
+		s.Nil(resp)
+		s.Require().ErrorAs(err, &permissionDeniedErr)
+	})
+
+	s.Run("namespace admin can remove namespace aliases", func() {
+		useDefaultAuthorizer()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		s.expectRemoveNewAttrAlias()
+		_, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testNamespaceAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr"},
+				Namespace:        testNamespace,
+			},
+		)
+		s.Require().NoError(err)
+	})
+
+	s.Run("system admin can remove search attributes from the whole cluster with a namespace", func() {
+		useDefaultAuthorizer()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		s.expectRemoveNewAttrAlias()
+		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		_, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testSystemAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+				Namespace:        testNamespace,
+			},
+		)
+		s.Require().NoError(err)
+	})
+
+	s.Run("system admin can remove search attributes from the whole cluster without a namespace", func() {
+		useDefaultAuthorizer()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(saTypeMap, nil)
+		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		_, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testSystemAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
+		)
+		s.Require().NoError(err)
+	})
 }
