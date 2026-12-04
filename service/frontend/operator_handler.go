@@ -19,6 +19,7 @@ import (
 	"go.temporal.io/server/client/admin"
 	"go.temporal.io/server/client/frontend"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/authorization"
 	clustermetadata "go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -65,6 +66,7 @@ type (
 		clientFactory          svc.Factory
 		namespaceRegistry      namespace.Registry
 		nexusEndpointClient    *NexusEndpointClient
+		authInterceptor        *authorization.Interceptor
 	}
 
 	NewOperatorHandlerImplArgs struct {
@@ -81,6 +83,7 @@ type (
 		clientFactory          svc.Factory
 		namespaceRegistry      namespace.Registry
 		nexusEndpointClient    *NexusEndpointClient
+		authInterceptor        *authorization.Interceptor
 	}
 )
 
@@ -110,6 +113,7 @@ func NewOperatorHandlerImpl(
 		clientFactory:          args.clientFactory,
 		namespaceRegistry:      args.namespaceRegistry,
 		nexusEndpointClient:    args.nexusEndpointClient,
+		authInterceptor:        args.authInterceptor,
 	}
 
 	return handler
@@ -193,11 +197,38 @@ func (h *OperatorHandlerImpl) addSearchAttributesInternal(
 	return h.addSearchAttributesSQL(ctx, request, visManager)
 }
 
+// authorizeClusterLevelSearchAttributeChange authorizes a change to the search attributes of the
+// whole cluster (ie: the Elasticsearch index mapping and cluster metadata) as a cluster-level call,
+// without the request's namespace: having a role on that namespace is not enough. With the default
+// authorizer, it requires the system admin role.
+func (h *OperatorHandlerImpl) authorizeClusterLevelSearchAttributeChange(
+	ctx context.Context,
+	apiName string,
+	request any,
+) error {
+	// Claims are not set when the caller didn't provide any auth info (the authorizer decides).
+	var claims *authorization.Claims
+	if mappedClaims, ok := ctx.Value(authorization.MappedClaims).(*authorization.Claims); ok {
+		claims = mappedClaims
+	}
+	return h.authInterceptor.Authorize(ctx, claims, &authorization.CallTarget{
+		APIName: apiName,
+		Request: request,
+	})
+}
+
 func (h *OperatorHandlerImpl) addSearchAttributesElasticsearch(
 	ctx context.Context,
 	request *operatorservice.AddSearchAttributesRequest,
 	visManager manager.VisibilityManager,
 ) error {
+	// Custom search attributes are added to the index mapping and cluster metadata, ie: to every
+	// namespace.
+	err := h.authorizeClusterLevelSearchAttributeChange(ctx, operatorservice.OperatorService_AddSearchAttributes_FullMethodName, request)
+	if err != nil {
+		return err
+	}
+
 	indexName := visManager.GetIndexName()
 	currentSearchAttributes, err := h.saManager.GetSearchAttributes(indexName, true)
 	if err != nil {
@@ -380,6 +411,12 @@ func (h *OperatorHandlerImpl) removeSearchAttributesElasticsearch(
 	request *operatorservice.RemoveSearchAttributesRequest,
 	visManager manager.VisibilityManager,
 ) error {
+	// Custom search attributes are removed from cluster metadata, ie: from every namespace.
+	err := h.authorizeClusterLevelSearchAttributeChange(ctx, operatorservice.OperatorService_RemoveSearchAttributes_FullMethodName, request)
+	if err != nil {
+		return err
+	}
+
 	indexName := h.visibilityMgr.GetIndexName()
 	currentSearchAttributes, err := h.saManager.GetSearchAttributes(indexName, true)
 	if err != nil {
