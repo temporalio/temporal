@@ -55,13 +55,14 @@ func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
 	s.Same(fp, registry.Get(testSwitch, failpoint.AnyScope))
 }
 
-// TestConcurrentReadWrite fails under -race if Get or lookup (used by Trip) reads the failpoints
-// without the lock. An unrelated entry stays registered so that readers get past the count check.
+// The fallback keeps the same key visible to readers while writers replace and delete a matcher.
 func (s *registrySuite) TestConcurrentReadWrite() {
 	const iterations = 2000
 	registry := failpoint.NewRegistry()
-	registry.Set(failpoint.New(failpoint.UndeclaredSwitch("test.other")), failpoint.AnyScope)
+	fallback := failpoint.New(testSwitch)
+	registry.Set(fallback, failpoint.AnyScope)
 	fp := failpoint.New(testSwitch)
+	replacement := failpoint.New(testSwitch)
 	matcher := tenant.Matches("t1")
 
 	var wg sync.WaitGroup
@@ -69,6 +70,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 		wg.Go(func() {
 			for range iterations {
 				registry.Set(fp, matcher)
+				registry.Set(replacement, matcher)
 				registry.Delete(testSwitch, matcher)
 			}
 		})
@@ -84,4 +86,6 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 		})
 	}
 	wg.Wait()
+	s.Same(fallback, registry.Get(testSwitch, failpoint.AnyScope))
+	s.Nil(registry.Get(testSwitch, matcher))
 }
