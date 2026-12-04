@@ -119,10 +119,11 @@ func (g *CallbackTokenGenerator) decodeSigned(ctx context.Context, data []byte) 
 	}
 	// The namespace read here is unverified. Verify checks it against the signature, so a
 	// token edited to name another namespace fails.
-	namespaceID, err := tokensign.RoutingNamespace(data)
+	claims, err := tokensign.InspectUnverified(data)
 	if err != nil {
 		return nil, fmt.Errorf("invalid callback token: %w", err)
 	}
+	namespaceID := claims.RoutingNamespaceID
 	payload, err := g.signer.Verify(ctx, CallbackTokenKind, namespaceID, data)
 	if err != nil {
 		return nil, fmt.Errorf("invalid callback token: %w", err)
@@ -198,7 +199,11 @@ func CallbackTokenNamespace(encoded string) (string, error) {
 		return "", serviceerror.NewInvalidArgument("callback token data is not valid base64")
 	}
 	if token.Version == TokenVersionSigned {
-		return tokensign.RoutingNamespace(data)
+		claims, err := tokensign.InspectUnverified(data)
+		if err != nil {
+			return "", err
+		}
+		return claims.RoutingNamespaceID, nil
 	}
 	completion := &tokenspb.NexusOperationCompletion{}
 	if err := proto.Unmarshal(data, completion); err != nil {
