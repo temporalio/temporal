@@ -18,13 +18,13 @@ const requireTrueMisuseHint = "do not use test assertions inside the predicate -
 //
 // Polling backs off from 100ms to 2s. Pass [PollBackoff] to change where it starts, or
 // [PollFixed] for a constant interval.
-func RequireTrue(tb testing.TB, condition func() bool, timeout time.Duration, opts ...Option) {
+func RequireTrue(tb testing.TB, condition func() bool, opts ...Option) {
 	tb.Helper()
 	run(testcontext.For(tb), tb, func(t *T) {
 		if !condition() {
 			t.Fail()
 		}
-	}, legacyConfig(timeout, 0, "").with(opts), "RequireTrue", requireTrueMisuseHint, false)
+	}, newConfig().with(opts), "RequireTrue", requireTrueMisuseHint, false)
 }
 
 // RequireTruef is like [RequireTrue] but accepts a format string that is included
