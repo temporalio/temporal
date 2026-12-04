@@ -1616,6 +1616,11 @@ termination grace period in your deployment configuration must cover it.
 		5*time.Minute,
 		`MatchingGetUserDataRefresh is how often the user data owner refreshes data from persistence.`,
 	)
+	MatchingTaskQueueUserDataWriteToChasm = NewNamespaceBoolSetting(
+		"matching.taskQueueUserData.writeToChasm",
+		false,
+		`Mirror root task queue user data from the legacy table to CHASM.`,
+	)
 	MatchingEphemeralDataUpdateInterval = NewTaskQueueDurationSetting(
 		"matching.ephemeralDataUpdateInterval",
 		5*time.Second,

@@ -1,0 +1,120 @@
+package migration
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	clockspb "go.temporal.io/server/api/clock/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
+)
+
+func testPerType(weight float32) *persistencespb.TaskQueueTypeUserData {
+	return &persistencespb.TaskQueueTypeUserData{
+		Config: &taskqueuepb.TaskQueueConfig{FairnessWeightOverrides: map[string]float32{"key": weight}},
+	}
+}
+
+func TestHasMigratedData(t *testing.T) {
+	t.Parallel()
+	for _, testCase := range []struct {
+		name string
+		data *persistencespb.TaskQueueUserData
+		want bool
+	}{
+		{"nil", nil, false},
+		{"clock only", &persistencespb.TaskQueueUserData{Clock: &clockspb.HybridLogicalClock{WallClock: 1}}, false},
+		{"versioning v1/v2 only", &persistencespb.TaskQueueUserData{VersioningData: &persistencespb.VersioningData{
+			VersionSets: []*persistencespb.CompatibleVersionSet{{SetIds: []string{"set"}}},
+		}}, false},
+		{"empty and nil per-type payloads", &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			1: {}, 2: nil,
+		}}, false},
+		{"per-type payload", &persistencespb.TaskQueueUserData{PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			1: {}, 2: {FairnessState: enumsspb.FAIRNESS_STATE_V2},
+		}}, true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, testCase.want, HasMigratedData(testCase.data))
+		})
+	}
+}
+
+func TestDifferingFields(t *testing.T) {
+	t.Parallel()
+	clock := &clockspb.HybridLogicalClock{WallClock: 10, Version: 1, ClusterId: 1}
+	legacy := func() *persistencespb.TaskQueueUserData {
+		return &persistencespb.TaskQueueUserData{
+			Clock: clock,
+			// Retired versioning data is not migrated and must not affect the comparison.
+			VersioningData: &persistencespb.VersioningData{
+				AssignmentRules: []*persistencespb.AssignmentRule{{}},
+			},
+			PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: testPerType(1), 2: testPerType(2), 3: {}},
+		}
+	}
+	for _, testCase := range []struct {
+		name     string
+		snapshot *chasmtaskqueuepb.GetTaskQueueUserDataResponse
+		want     []string
+	}{
+		{
+			name: "equal with independent versions",
+			snapshot: &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
+				Version: 99, Clock: clock,
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: testPerType(1), 2: testPerType(2)},
+			},
+		},
+		{
+			name: "payload differs",
+			snapshot: &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
+				Clock:   clock,
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: testPerType(1), 2: testPerType(3)},
+			},
+			want: []string{"per_type[2]"},
+		},
+		{
+			name: "type missing in CHASM",
+			snapshot: &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
+				Clock:   clock,
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{2: testPerType(2)},
+			},
+			want: []string{"per_type[1]"},
+		},
+		{
+			name: "type left behind in CHASM",
+			snapshot: &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
+				Clock: clock,
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+					1: testPerType(1), 2: testPerType(2), 3: {FairnessState: enumsspb.FAIRNESS_STATE_V2},
+				},
+			},
+			want: []string{"per_type[3]"},
+		},
+		{
+			name: "clock differs",
+			snapshot: &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
+				Clock:   &clockspb.HybridLogicalClock{WallClock: 11, Version: 1, ClusterId: 1},
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: testPerType(1), 2: testPerType(2)},
+			},
+			want: []string{ClockField},
+		},
+		{
+			name: "payload and clock differ",
+			snapshot: &chasmtaskqueuepb.GetTaskQueueUserDataResponse{
+				PerType: map[int32]*persistencespb.TaskQueueTypeUserData{1: testPerType(4), 2: testPerType(2)},
+			},
+			want: []string{"per_type[1]", ClockField},
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
+			fields := DifferingFields(legacy(), testCase.snapshot)
+			require.Equal(t, testCase.want, fields)
+			require.Equal(t, len(testCase.want) == 1 && testCase.want[0] == ClockField, OnlyClockDiffers(fields))
+		})
+	}
+}
