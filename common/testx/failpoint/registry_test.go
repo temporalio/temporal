@@ -85,7 +85,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 			}
 		})
 	}
-	wg.Wait()
+	s.WaitGroup(&wg)
 	s.Same(fallback, registry.Get(testSwitch, failpoint.AnyScope))
 	s.Nil(registry.Get(testSwitch, matcher))
 }
