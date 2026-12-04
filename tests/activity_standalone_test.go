@@ -139,10 +139,7 @@ func (s *standaloneActivityTestSuite) TestPrincipalAttributionIsPersistedAndDesc
 		respondIdentity      = "respond-worker-identity"
 	)
 
-	env := s.newTestEnv(
-		testcore.WithDedicatedCluster(),
-		testcore.WithDynamicConfig(dynamicconfig.EnablePrincipalPropagation, true),
-	)
+	env := s.newTestEnv(testcore.WithDedicatedCluster())
 	t := s.T()
 
 	env.SetOnGetClaims(func(*authorization.AuthInfo) (*authorization.Claims, error) {
