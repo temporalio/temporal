@@ -67,6 +67,9 @@ const (
 	ReplTaskSyncVersionedTransition   = "sync_versioned_transition"
 	ReplTaskVerifyVersionedTransition = "verify_versioned_transition"
 	ReplTaskDeleteExecution           = "delete_execution"
+	// ReplTaskBackfillHistoryEvents is events backfilled by a backfill task, or resent for a verify or
+	// sync task missing them.
+	ReplTaskBackfillHistoryEvents = "backfill_history_events"
 	// The three below have no sent/executing/applied event today (emitReplicationSent does not build
 	// them), but a raw queue task of these types can still be skipped, so the skipped event maps them
 	// to keep task_type a single vocabulary across every phase.

@@ -237,7 +237,7 @@ func (r *HistoryReplicatorImpl) doApplyBackfillEvents(
 	task replicationTask,
 	action func(context.Context, historyi.MutableState, historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, replicationTask) error,
 ) (retError error) {
-	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskHistory)
+	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskBackfillHistoryEvents)
 	wfContext, releaseFn, err := r.workflowCache.GetOrCreateWorkflowExecution(
 		ctx,
 		r.shardContext,
@@ -433,7 +433,6 @@ func (r *HistoryReplicatorImpl) doApplyEvents(
 	ctx context.Context,
 	task replicationTask,
 ) (retError error) {
-	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskHistory)
 
 	wfContext, releaseFn, err := r.workflowCache.GetOrCreateWorkflowExecution(
 		ctx,
