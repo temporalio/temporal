@@ -17,7 +17,8 @@ const requireTrueMisuseHint = "do not use test assertions inside the predicate -
 // side effects in the predicate - use [Require] for these.
 //
 // Polling backs off from 100ms to 2s. Pass [PollBackoff] to change where it starts, or
-// [PollFixed] for a constant interval.
+// [PollFixed] for a constant interval. Pass [Messagef] to add a formatted message
+// to the timeout failure.
 func RequireTrue(tb testing.TB, condition func() bool, opts ...Option) {
 	tb.Helper()
 	run(testcontext.For(tb), tb, func(t *T) {

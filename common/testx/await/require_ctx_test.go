@@ -1,6 +1,7 @@
 package await_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"runtime"
@@ -14,8 +15,41 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testcontext"
 )
+
+type requireSuite struct {
+	parallelsuite.Suite[*requireSuite]
+}
+
+func TestRequire(t *testing.T) {
+	parallelsuite.Run(t, &requireSuite{})
+}
+
+func (s *requireSuite) TestMessagefOnTimeout() {
+	workflowID := bytes.NewBufferString("wf-123")
+	message := await.Messagef("workflow %s not ready", workflowID)
+	workflowID.Reset()
+
+	for name, opts := range map[string][]await.Option{
+		"fixed":   {message, await.Timeout(7 * time.Millisecond), await.PollFixed(2 * time.Millisecond)},
+		"backoff": {await.PollBackoff(2 * time.Millisecond), await.Messagef("overridden"), await.Timeout(7 * time.Millisecond), message},
+	} {
+		s.Run(name, func(s *requireSuite) {
+			s.Synctest(func(s *requireSuite) {
+				tb := newRecordingTB()
+				tb.run(func() {
+					await.Require(s.Context(), tb, func(t *await.T) {
+						t.Error("not ready")
+					}, opts...)
+				})
+				s.Contains(tb.fatals(), "workflow wf-123 not ready (not satisfied after 7ms)")
+				s.NotContains(tb.fatals(), "overridden")
+			})
+		})
+	}
+}
 
 func TestRequire_ImmediateSuccess(t *testing.T) {
 	t.Parallel()
