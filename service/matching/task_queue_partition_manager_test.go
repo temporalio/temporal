@@ -1200,7 +1200,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_InFlightWriteDoesN
 			}
 		}
 		return len(counts) > 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, 2*time.Second, await.PollFixed(10*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZeroedOnStop() {
@@ -1224,7 +1224,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 	attributedPriority := metrics.MatchingTaskPriorityTag(priorityKey).Value
 	await.RequireTrue(s.T(), func() bool {
 		return latestLogicalBacklogCountsByPriority(capture.Snapshot(), currentVersionTag)[attributedPriority] > 0
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 
 	pm.Stop(unloadCauseUnspecified)
 
@@ -1235,7 +1235,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 			}
 		}
 		return true
-	}, 2*time.Second, 10*time.Millisecond)
+	}, 2*time.Second, await.PollFixed(10*time.Millisecond))
 }
 
 // loadCurrentVersionWithAttributedBacklog spools tasks at priorityKey onto the unversioned queue and loads
@@ -1291,7 +1291,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 	attributedPriority := metrics.MatchingTaskPriorityTag(priorityKey).Value
 	await.RequireTrue(s.T(), func() bool {
 		return latestLogicalBacklogCountsByPriority(capture.Snapshot(), currentVersionTag)[attributedPriority] > 0
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 
 	// Make another build current. A's queue stays loaded but no longer gets any attributed backlog,
 	// so the priority it only had through attribution must be zeroed.
@@ -1303,7 +1303,7 @@ func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_AttributedSeriesZe
 		snap := capture.Snapshot()
 		return latestLogicalBacklogCountsByPriority(snap, currentVersionTag)[attributedPriority] == 0 &&
 			latestLogicalBacklogAgesByPriority(snap, currentVersionTag)[attributedPriority] == 0
-	}, 2*time.Second, 10*time.Millisecond)
+	}, 2*time.Second, await.PollFixed(10*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestLogicalBacklogMetrics_CurrentOnly() {
@@ -1838,14 +1838,14 @@ func (s *PartitionManagerTestSuite) TestHasAnyPollerAfter() {
 	s.True(s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, 20*time.Millisecond, await.PollFixed(time.Millisecond))
 
 	// one versioned poller
 	s.pollWithIdentity("v", "bid", true, false)
 	s.True(s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasAnyPollerAfter(time.Now().Add(-10 * time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, 20*time.Millisecond, await.PollFixed(time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestHasPollerAfter_Unversioned() {
@@ -1858,7 +1858,7 @@ func (s *PartitionManagerTestSuite) TestHasPollerAfter_Unversioned() {
 	s.True(s.partitionMgr.HasPollerAfter("", time.Now().Add(-10*time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasPollerAfter("", time.Now().Add(-10*time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, 20*time.Millisecond, await.PollFixed(time.Millisecond))
 
 	// one versioned poller
 	s.pollWithIdentity("v", "bid", true, false)
@@ -1875,7 +1875,7 @@ func (s *PartitionManagerTestSuite) TestHasPollerAfter_Versioned() {
 	s.True(s.partitionMgr.HasPollerAfter(bid, time.Now().Add(-10*time.Millisecond)))
 	await.RequireTrue(s.T(), func() bool {
 		return !s.partitionMgr.HasPollerAfter(bid, time.Now().Add(-10*time.Millisecond))
-	}, 20*time.Millisecond, time.Millisecond)
+	}, 20*time.Millisecond, await.PollFixed(time.Millisecond))
 
 	// one unversioned poller
 	s.pollWithIdentity("uv", "", false, true)
@@ -2665,7 +2665,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_FiresWhenNoPo
 		_, _ = pm.DispatchQueryTask(ctx, "task-id-1", newTestQueryWorkflowRequest(nil))
 	}()
 
-	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, await.PollFixed(5*time.Millisecond))
 	calls := hook.getCalls()
 	s.Require().Len(calls, 1)
 	s.Equal(taskQueueName, calls[0].TaskQueueName)
@@ -2679,7 +2679,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_FiresWhenNoPo
 		default:
 			return false
 		}
-	}, time.Second, 5*time.Millisecond)
+	}, time.Second, await.PollFixed(5*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_UsesSelectedQueueVersion() {
@@ -2737,7 +2737,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_UsesSelectedQ
 		_, _ = pm.DispatchQueryTask(ctx, "task-id-1", req)
 	}()
 
-	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, await.PollFixed(5*time.Millisecond))
 	calls := hook.getCalls()
 	s.Require().Len(calls, 1)
 	s.ProtoEqual(&deploymentpb.WorkerDeploymentVersion{
@@ -2753,7 +2753,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_UsesSelectedQ
 		default:
 			return false
 		}
-	}, time.Second, 5*time.Millisecond)
+	}, time.Second, await.PollFixed(5*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_ReportsSingleSession() {
@@ -2774,7 +2774,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_QueryDispatch_ReportsSingle
 				_, _ = pm.DispatchQueryTask(ctx, "task-id-1", req)
 			}()
 
-			await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+			await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, await.PollFixed(5*time.Millisecond))
 			calls := hook.getCalls()
 			s.Require().Len(calls, 1)
 			expected := hooks.SingleSessionOptions{}
@@ -2843,7 +2843,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_NexusDispatch_FiresWhenNoPo
 		_, _ = pm.DispatchNexusTask(ctx, "task-id-1", newTestDispatchNexusTaskRequest(nil))
 	}()
 
-	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, 5*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(hook.getCalls()) >= 1 }, 2*time.Second, await.PollFixed(5*time.Millisecond))
 	calls := hook.getCalls()
 	s.Require().Len(calls, 1)
 	s.Equal(taskQueueName, calls[0].TaskQueueName)
@@ -2857,7 +2857,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_NexusDispatch_FiresWhenNoPo
 		default:
 			return false
 		}
-	}, time.Second, 5*time.Millisecond)
+	}, time.Second, await.PollFixed(5*time.Millisecond))
 }
 
 func (s *PartitionManagerTestSuite) TestTaskAddHooks_NexusDispatch_DoesNotFireForForwardedTask() {

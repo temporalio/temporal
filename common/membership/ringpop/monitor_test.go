@@ -175,7 +175,7 @@ func (s *RpoSuite) TestGradualLeave() {
 
 	r, err := testService.rings[1].GetResolver(serviceName)
 	s.NoError(err)
-	await.RequireTrue(s.T(), func() bool { return len(r.Members()) == 3 }, 15*time.Second, 100*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(r.Members()) == 3 }, 15*time.Second)
 
 	leaver := testService.hostAddrs[0]
 	keysOnLeaver := func(keys []string) []string {
@@ -201,7 +201,7 @@ func (s *RpoSuite) TestGradualLeave() {
 	// Once the labels have propagated, the observer knows when keys will move.
 	await.RequireTrue(s.T(), func() bool {
 		return !r.NextLookupChange(keys[0], 1).IsZero()
-	}, 5*time.Second, 50*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 	s.Len(keysOnLeaver(keys), len(keys), "nothing moves before the window")
 
 	// Partway through the window, some keys have moved and some haven't.
@@ -211,7 +211,7 @@ func (s *RpoSuite) TestGradualLeave() {
 	s.Less(remaining, len(keys))
 
 	// After the window, the leaver is gone.
-	await.RequireTrue(s.T(), func() bool { return len(r.Members()) == 2 }, window+5*time.Second, 100*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return len(r.Members()) == 2 }, window+5*time.Second)
 	s.Empty(keysOnLeaver(keys))
 }
 
@@ -228,7 +228,7 @@ func (s *RpoSuite) TestEvictBeforeStart() {
 
 	await.RequireTrue(s.T(), func() bool {
 		return len(r.Members()) == 2
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 	// We're asserting that host 2 never shows up, so there's no condition to wait for. Give its
 	// labels time to propagate if it (incorrectly) joined.
 	time.Sleep(2 * time.Second) //nolint:forbidigo
@@ -312,14 +312,14 @@ func (s *RpoSuite) TestStopEvictsSelf() {
 	s.NoError(err)
 	await.RequireTrue(s.T(), func() bool {
 		return len(r.Members()) == 3
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 
 	// Stop host 2 without calling EvictSelf first. Peers should drop it via its self-eviction
 	// gossip, well before failure detection (ping + ping-req + suspect timeouts, >10s) would.
 	testService.rings[2].Stop()
 	await.RequireTrue(s.T(), func() bool {
 		return len(r.Members()) == 2
-	}, 3*time.Second, 100*time.Millisecond)
+	}, 3*time.Second)
 	addrs := util.MapSlice(r.Members(), func(h membership.HostInfo) string { return h.GetAddress() })
 	s.NotContains(addrs, testService.hostAddrs[2])
 }

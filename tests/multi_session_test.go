@@ -269,7 +269,7 @@ func (e *sessionMoveEnv) awaitQueuedOn(worker string, taskType enumspb.TaskQueue
 		})
 		require.NoError(t, err)
 		require.Positive(t, response.GetVersionsInfoInternal()[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 // awaitUnbound waits until the workflow is not bound to any worker. It reads the cached mutable state: a forced reload
@@ -281,7 +281,7 @@ func (e *sessionMoveEnv) awaitUnbound() {
 		})
 		require.NoError(t, err)
 		require.Nil(t, response.GetDatabaseMutableState().GetExecutionInfo().GetSessionState())
-	}, 30*time.Second, 100*time.Millisecond)
+	}, 30*time.Second)
 }
 
 // shutDownWorker shuts worker down as an SDK does, which drains its queues.
@@ -305,7 +305,7 @@ func (e *sessionMoveEnv) awaitEvicted(worker string) {
 		})
 		var notFound *serviceerror.NotFound
 		require.ErrorAs(t, err, &notFound)
-	}, 30*time.Second, 100*time.Millisecond)
+	}, 30*time.Second)
 }
 
 // recordHeartbeat records worker's last heartbeat as a multi-session worker. With no heartbeat after it, Matching
@@ -619,7 +619,7 @@ func TestWorkflowSessionRecoversWhenNewWorkerCrashesMidTask(t *testing.T) {
 				}
 			}
 			return false
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 		return nil, context.Canceled
 	})
 	require.Error(t, err, "B's late failure response is rejected because its task already timed out")
@@ -790,7 +790,7 @@ func TestWorkflowSessionWorkflowTaskFailureStaysOnWorker(t *testing.T) {
 							}
 						}
 						return false
-					}, 10*time.Second, 100*time.Millisecond)
+					}, 10*time.Second)
 				}
 				return nil, context.Canceled
 			})

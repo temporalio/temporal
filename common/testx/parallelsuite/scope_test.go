@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/parallelsuite"
 )
 
@@ -76,28 +77,34 @@ func (s *scopeAssertionsSuite) TestAwaitHelpersRetryFailedAssertions() {
 			s.True(false)
 		},
 	}
+	intervals := map[string][]await.Option{
+		"explicit interval": {await.PollFixed(time.Millisecond)},
+		"default interval":  nil,
+	}
 	for name, check := range checks {
-		s.Run(name, func(s *scopeAssertionsSuite) {
-			type contextKey struct{}
-			ctx := context.WithValue(s.Context(), contextKey{}, name)
-			scope := parallelsuite.WithContext(ctx, s)
-			attempts := 0
-			completed := 0
-			parallelsuite.Await(scope, func(s parallelsuite.Scope) {
-				attempts++
-				if attempts == 1 {
-					check(s)
-				}
-				checkScopeAssertions(s)
-				s.Equal(name, s.Context().Value(contextKey{}))
-				deadline, ok := s.Context().Deadline()
-				s.True(ok, "await context must have a deadline")
-				remaining := time.Until(deadline)
-				s.True(remaining <= timeout, "await deadline is %v away; want at most %v", remaining, timeout)
-				completed++
-			}, timeout, time.Millisecond)
-			s.Equal(2, attempts)
-			s.Equal(1, completed)
-		})
+		for intervalName, opts := range intervals {
+			s.Run(name+", "+intervalName, func(s *scopeAssertionsSuite) {
+				type contextKey struct{}
+				ctx := context.WithValue(s.Context(), contextKey{}, name)
+				scope := parallelsuite.WithContext(ctx, s)
+				attempts := 0
+				completed := 0
+				parallelsuite.Await(scope, func(s parallelsuite.Scope) {
+					attempts++
+					if attempts == 1 {
+						check(s)
+					}
+					checkScopeAssertions(s)
+					s.Equal(name, s.Context().Value(contextKey{}))
+					deadline, ok := s.Context().Deadline()
+					s.True(ok, "await context must have a deadline")
+					remaining := time.Until(deadline)
+					s.True(remaining <= timeout, "await deadline is %v away; want at most %v", remaining, timeout)
+					completed++
+				}, timeout, opts...)
+				s.Equal(2, attempts)
+				s.Equal(1, completed)
+			})
+		}
 	}
 }

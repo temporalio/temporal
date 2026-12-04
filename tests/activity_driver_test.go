@@ -33,7 +33,7 @@ func (s *activityParityTestSuite) TestDriversRecognizeTimeoutObservedBeforeWait(
 			got = timeoutInfo(s.AssertionT())
 			s.Equal(enumspb.TIMEOUT_TYPE_START_TO_CLOSE, got.timeout)
 			s.Equal(int32(2), got.attempt)
-		}, cfg.StartToClose+activityDriverTimerMargin, activityDriverPollInterval)
+		}, cfg.StartToClose+activityDriverTimerMargin)
 	}
 
 	s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
