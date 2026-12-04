@@ -12,9 +12,11 @@ import (
 	historyi "go.temporal.io/server/service/history/interfaces"
 )
 
-// Conflict-resolution wide events are collected while a replication task is applied and emitted
-// only once the transaction manager commits, so support sees only conflicts that took effect. A
-// failed commit drops them; the retried task detects the conflict again.
+// Conflict-resolution wide events cover state-based replication only. Its entry points install a
+// collector while a replication task is applied, and the transaction manager emits the collected
+// events once it commits, so support sees only conflicts that took effect. A failed commit drops
+// them; the retried task detects the conflict again. Event-based replication installs no collector
+// and emits nothing.
 
 type conflictEventsContextKey struct{}
 
@@ -38,6 +40,13 @@ func withConflictEvents(
 	}
 	events := &conflictEvents{taskType: taskType}
 	return context.WithValue(ctx, conflictEventsContextKey{}, events), events
+}
+
+// discard drops the collected events, for state that was cleared before it was committed.
+func (e *conflictEvents) discard() {
+	if e != nil {
+		e.payloads = nil
+	}
 }
 
 // flush emits the collected events if the commit succeeded, and drops them either way.
@@ -138,8 +147,9 @@ func addBranchCreatedEvent(
 }
 
 // addBranchSwitchedEvent records that the current branch moved from one branch to another, so the
-// local events after the fork point are no longer part of the run's history. previousState holds
-// the pending children of the branch moved off; they are orphaned if initiated off newHistory.
+// local events after the fork point are no longer part of the run's history. to is the history the
+// new current branch is committed with. previousState holds the pending children of the branch
+// moved off; they are orphaned if initiated off to.
 func addBranchSwitchedEvent(
 	ctx context.Context,
 	shardContext historyi.ShardContext,
@@ -150,7 +160,6 @@ func addBranchSwitchedEvent(
 	toIndex int32,
 	newBranch bool,
 	previousState historyi.MutableState,
-	newHistory *historyspb.VersionHistory,
 ) {
 	events := conflictEventsFor(ctx)
 	if events == nil {
@@ -166,7 +175,7 @@ func addBranchSwitchedEvent(
 		"from_branch_index": fromIndex,
 		"to_branch_index":   toIndex,
 		"new_branch":        newBranch,
-		"orphaned_children": hasOrphanedChildren(previousState, newHistory),
+		"orphaned_children": hasOrphanedChildren(previousState, to),
 	}
 	if forkItem, err := versionhistory.FindLCAVersionHistoryItem(from, to); err == nil {
 		details["fork_event_id"] = forkItem.GetEventId()

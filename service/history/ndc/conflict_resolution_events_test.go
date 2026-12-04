@@ -123,3 +123,20 @@ func TestConflictEvents_EmittedOnlyOnCommit(t *testing.T) {
 		"superseding_run_id": "winner-run-id"
 	}`, fields["details"].AsString())
 }
+
+func TestConflictEvents_Discard(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	capture := &replicationEventCapture{}
+	shardContext := newConflictEventsTestShard(t, controller, true, capture)
+	winner, loser := newSupersedeTestWorkflows(controller)
+
+	ctx, events := withConflictEvents(t.Context(), shardContext, wideevents.ReplTaskBackfillHistoryEvents)
+	addRunSupersededEvent(ctx, shardContext, winner, loser, wideevents.ConflictResolutionOutcomeZombie)
+	conflictEventsFor(ctx).discard()
+	events.flush(shardContext, nil)
+	require.Empty(t, capture.records, "discarded events are not emitted by a later commit")
+
+	// Without a collector there is nothing to discard.
+	conflictEventsFor(t.Context()).discard()
+}
