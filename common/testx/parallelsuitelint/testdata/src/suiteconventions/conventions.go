@@ -3,6 +3,7 @@ package suiteconventions
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -55,6 +56,48 @@ func awaiting(s, other *testSuite, t *testing.T, ctx context.Context, ch chan in
 	s.Await(func(s *testSuite) {}, time.Second, time.Millisecond)
 	s.AwaitTrue(ready, time.Second, time.Millisecond)
 	s.Rcv(ch)
+}
+
+func waitingForGroup(s *testSuite, t *testing.T, wg *sync.WaitGroup) {
+	await.WaitGroup(s.T(), wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	await.WaitGroup(t, wg)
+	tb := s.TB()
+	await.WaitGroup(tb, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+}
+
+func (s *testSuite) TestWaitGroup(t *testing.T, wg *sync.WaitGroup, cond *sync.Cond) {
+	wg.Wait() // want "use suite WaitGroup instead of sync.WaitGroup.Wait"
+	cond.Wait()
+	defer wg.Wait()
+	go wg.Wait()
+	s.T().Cleanup(func() { wg.Wait() })
+
+	{
+		s := t
+		wg.Wait()
+		s.Helper()
+	}
+
+	tb := s.T()
+	await.WaitGroup(tb, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	same := tb
+	await.WaitGroup(same, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	await.WaitGroup(t, wg)
+
+	other := s.TB()
+	other = t
+	await.WaitGroup(other, wg)
+
+	s.Run("child", func(s *testSuite) {
+		wg.Wait() // want "use suite WaitGroup instead of sync.WaitGroup.Wait"
+		tb := s.TB()
+		await.WaitGroup(tb, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	})
+	wg.Wait()
+}
+
+func waitOutsideSuite(wg *sync.WaitGroup) {
+	wg.Wait()
 }
 
 func assertions(s *testSuite) {
