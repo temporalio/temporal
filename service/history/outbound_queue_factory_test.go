@@ -3,8 +3,10 @@ package history
 import (
 	"context"
 	"encoding/binary"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -19,6 +21,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
@@ -219,10 +222,12 @@ func TestOutboundQueue_BreakerBlockedTasksDelayHealthyDestination(t *testing.T) 
 		{name: "BlockedTasksInOtherNamespace", healthyNS: nsB, blocked: numBlocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			elapsed, rejections := runOutboundQueue(t, newOutboundTestTasks(nsA, tc.blocked, tc.healthyNS, numHealthy), numHealthy)
-			t.Logf("%d healthy tasks completed in %v; circuit breaker rejected %d attempts",
-				numHealthy, elapsed, rejections)
-			require.LessOrEqual(t, elapsed, maxHealthyElapsed, "healthy tasks were delayed")
+			synctest.Test(t, func(t *testing.T) {
+				elapsed, rejections := runOutboundQueue(t, newOutboundTestTasks(nsA, tc.blocked, tc.healthyNS, numHealthy), numHealthy)
+				t.Logf("%d healthy tasks completed in %v; circuit breaker rejected %d attempts",
+					numHealthy, elapsed, rejections)
+				require.LessOrEqual(t, elapsed, maxHealthyElapsed, "healthy tasks were delayed")
+			})
 		})
 	}
 }
@@ -261,9 +266,10 @@ func newOutboundTestTask(nsID namespace.ID, destination string, taskID int64) *t
 
 // runOutboundQueue runs a real outbound queue over a fake task store holding taskList, with an
 // executor that fails every task for "dead-destination" with a DestinationDownError, so its circuit
-// breaker opens and stays open, and completes every other task after 5ms. It returns once numHealthy
-// of those other tasks have completed, with how long that took and how many attempts circuit
-// breakers rejected.
+// breaker opens and stays open. Every other task waits until the scheduler has rejected at least
+// one healthy task (so healthy tasks have overflowed into the rescheduler), then completes after
+// 5ms. It returns once numHealthy of those other tasks have completed, with how long that took and
+// how many attempts circuit breakers rejected.
 func runOutboundQueue(t *testing.T, taskList []tasks.Task, numHealthy int) (time.Duration, int64) {
 	logger := log.NewTestLogger()
 	ctrl := gomock.NewController(t)
@@ -287,6 +293,9 @@ func runOutboundQueue(t *testing.T, taskList []tasks.Task, numHealthy int) (time
 	dcClient := dynamicconfig.NewMemoryClient()
 	dcClient.OverrideSetting(dynamicconfig.OutboundQueueCircuitBreakerSettings, map[string]any{"Timeout": "1h"})
 	dcClient.OverrideSetting(dynamicconfig.OutboundProcessorUpdateAckInterval, time.Hour)
+	dcClient.OverrideSetting(dynamicconfig.OutboundQueueGroupLimiterBufferSize, 100)
+	dcClient.OverrideSetting(dynamicconfig.OutboundQueueGroupLimiterConcurrency, 100)
+	dcClient.OverrideSetting(dynamicconfig.OutboundQueueHostSchedulerMaxTaskRPS, 100.0)
 	config := configs.NewConfig(dynamicconfig.NewCollection(dcClient, logger), 1)
 
 	mockShard := shard.NewTestContext(ctrl, &persistencespb.ShardInfo{
@@ -332,6 +341,21 @@ func runOutboundQueue(t *testing.T, taskList []tasks.Task, numHealthy int) (time
 			},
 		),
 	}
+	executor.releaseHealthy = make(chan struct{})
+	releaseHealthy := sync.OnceFunc(func() { close(executor.releaseHealthy) })
+	healthyRejected := make(chan struct{})
+	signalHealthyRejected := sync.OnceFunc(func() { close(healthyRejected) })
+	metricsHandler := metricstest.NewCaptureHandler()
+	rejected := metrics.DynamicWorkerPoolSchedulerRejectedTasks.Name()
+	destination := metrics.DestinationTag("healthy-destination")
+	capture := metricsHandler.StartCaptureWithFilter(func(name string, r *metricstest.CapturedRecording) bool {
+		if name == rejected && r.Tags[destination.Key] == destination.Value {
+			signalHealthyRejected()
+		}
+		return false // The test only needs the signal.
+	})
+	defer metricsHandler.StopCapture(capture)
+
 	factory := NewOutboundQueueFactory(outboundQueueFactoryParams{
 		QueueFactoryBaseParams: QueueFactoryBaseParams{
 			NamespaceRegistry:    nsRegistry,
@@ -339,7 +363,7 @@ func runOutboundQueue(t *testing.T, taskList []tasks.Task, numHealthy int) (time
 			WorkflowCache:        cache.NewMockCache(ctrl),
 			Config:               config,
 			TimeSource:           clock.NewRealTimeSource(),
-			MetricsHandler:       metrics.NoopMetricsHandler,
+			MetricsHandler:       metricsHandler,
 			TracerProvider:       telemetry.NoopTracerProvider,
 			Logger:               logger,
 			SchedulerRateLimiter: rateLimiter,
@@ -360,9 +384,16 @@ func runOutboundQueue(t *testing.T, taskList []tasks.Task, numHealthy int) (time
 	start := time.Now()
 	queue.Start()
 	defer queue.Stop()
+	defer releaseHealthy() // Let workers exit before stopping the queue on failure.
 	queue.NotifyNewTasks(taskList)
 
 	timeout := time.After(time.Minute)
+	select {
+	case <-healthyRejected:
+		releaseHealthy()
+	case <-timeout:
+		require.FailNow(t, "healthy worker pool never rejected a task")
+	}
 	for i := range numHealthy {
 		select {
 		case <-executor.healthyDone:
@@ -409,10 +440,11 @@ func pageOutboundTestTasks(taskList []tasks.Task, req *persistence.GetHistoryTas
 }
 
 // destinationExecutor fails every task for "dead-destination" with a DestinationDownError (so its
-// circuit breaker trips), and completes tasks for any other destination after healthyLatency.
+// circuit breaker trips). Healthy tasks wait for the pool rejection signal before completing.
 type destinationExecutor struct {
 	healthyLatency time.Duration
 	healthyDone    chan struct{}
+	releaseHealthy chan struct{}
 }
 
 func (e *destinationExecutor) Wrap(queues.Executor) queues.Executor { return e }
@@ -424,6 +456,7 @@ func (e *destinationExecutor) Execute(_ context.Context, executable queues.Execu
 			ExecutedAsActive: true,
 		}
 	}
+	<-e.releaseHealthy
 	time.Sleep(e.healthyLatency) //nolint:forbidigo // simulates the destination's response latency, not a wait for a condition
 	e.healthyDone <- struct{}{}
 	return queues.ExecuteResponse{ExecutedAsActive: true}
