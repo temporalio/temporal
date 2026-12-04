@@ -359,20 +359,6 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		}
 	})
 
-	t.Run("Requiref includes message on timeout", func(t *testing.T) {
-		t.Parallel()
-
-		ctx := testcontext.For(t)
-		tb := newRecordingTB()
-		tb.run(func() {
-			await.Requiref(ctx, tb, func(t *await.T) {
-				t.Error("not ready")
-			}, time.Second, 100*time.Millisecond, "workflow %s not ready", "wf-123")
-		})
-		require.True(t, tb.Failed())
-		require.Contains(t, tb.fatals(), "workflow wf-123 not ready")
-	})
-
 	t.Run("panic propagates", func(t *testing.T) {
 		t.Parallel()
 
@@ -605,7 +591,7 @@ func TestRequire_RejectsInvalidEnv(t *testing.T) { //nolint:parallelsuitelint //
 				called := false
 				tb := newRecordingTB()
 				tb.run(func() {
-					await.RequireTruef(tb, func() bool { called = true; return true }, time.Second, time.Millisecond, "waiting")
+					await.RequireTrue(tb, func() bool { called = true; return true }, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting"))
 				})
 
 				require.True(t, tb.Failed())

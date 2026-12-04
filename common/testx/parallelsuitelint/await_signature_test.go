@@ -52,25 +52,24 @@ func (s *awaitSignatureSuite) check(imp types.Importer, path, source string) *ty
 // wrapper type-checks a package whose T aliases an await package that declares no functions,
 // as happens when export data omits declarations of a transitively imported package.
 func (s *awaitSignatureSuite) wrapper(source string) *types.Package {
-	await := s.check(memoryImporter{}, awaitPath, "package await\n\ntype T struct{}\n")
+	await := s.check(memoryImporter{}, awaitPath, "package await\n\ntype T struct{}\ntype Option func(*T)\n")
 	return s.check(memoryImporter{pkgs: map[string]*types.Package{awaitPath: await}}, "wrapper", `package wrapper
 
 import (
 	"context"
 	"sync"
 	"testing"
-	"time"
 
 	"`+awaitPath+`"
 )
 
 type T = await.T
+type Option = await.Option
 
 var (
 	_ context.Context
 	_ sync.WaitGroup
 	_ testing.TB
-	_ time.Duration
 )
 
 `+source)
@@ -78,15 +77,13 @@ var (
 
 func (s *awaitSignatureSuite) TestWrappersMatchWithoutDeclarations() {
 	pkg := s.wrapper(`
-func Require(context.Context, testing.TB, func(*T), time.Duration, time.Duration)                  {}
-func Requiref(context.Context, testing.TB, func(*T), time.Duration, time.Duration, string, ...any) {}
-func RequireTrue(testing.TB, func() bool, time.Duration, time.Duration)                            {}
-func RequireTruef(testing.TB, func() bool, time.Duration, time.Duration, string, ...any)           {}
-func Rcv[V any](testing.TB, <-chan V) V                                                            { var zero V; return zero }
-func Snd[V any](testing.TB, chan<- V, V)                                                           {}
-func WaitGroup(testing.TB, *sync.WaitGroup)                                                        {}
+func Require(context.Context, testing.TB, func(*T), ...Option) {}
+func RequireTrue(testing.TB, func() bool, ...Option)            {}
+func Rcv[V any](testing.TB, <-chan V) V                         { var zero V; return zero }
+func Snd[V any](testing.TB, chan<- V, V)                        {}
+func WaitGroup(testing.TB, *sync.WaitGroup)                     {}
 `)
-	for _, name := range []string{"Require", "Requiref", "RequireTrue", "RequireTruef", "Rcv", "Snd", "WaitGroup"} {
+	for _, name := range []string{"Require", "RequireTrue", "Rcv", "Snd", "WaitGroup"} {
 		s.Run(name, func(s *awaitSignatureSuite) {
 			fn, ok := pkg.Scope().Lookup(name).(*types.Func)
 			s.True(ok)
@@ -100,11 +97,13 @@ func (s *awaitSignatureSuite) TestMismatchedWrappersAreRejected() {
 		name   string
 		source string
 	}{
-		{"unknown function", `func Other(testing.TB, func() bool, time.Duration, time.Duration) {}`},
-		{"missing variadic arguments", `func RequireTruef(testing.TB, func() bool, time.Duration, time.Duration, string) {}`},
-		{"wrong attempt type", `func Require(context.Context, testing.TB, func(*struct{}), time.Duration, time.Duration) {}`},
-		{"wrong test handle", `func RequireTrue(*testing.T, func() bool, time.Duration, time.Duration) {}`},
-		{"wrong arity", `func Require(testing.TB, func(*T), time.Duration, time.Duration) {}`},
+		{"unknown function", `func Other(testing.TB, func() bool, ...Option) {}`},
+		{"message option", `func Messagef(string, ...any) Option { return nil }`},
+		{"missing variadic options", `func RequireTrue(testing.TB, func() bool, []Option) {}`},
+		{"wrong option type", `type LocalOption await.Option; func RequireTrue(testing.TB, func() bool, ...LocalOption) {}`},
+		{"wrong attempt type", `func Require(context.Context, testing.TB, func(*struct{}), ...Option) {}`},
+		{"wrong test handle", `func RequireTrue(*testing.T, func() bool, ...Option) {}`},
+		{"wrong arity", `func Require(testing.TB, func(*T), ...Option) {}`},
 		{"constrained channel element", `func Rcv[V comparable](testing.TB, <-chan V) V { var zero V; return zero }`},
 		{"receive from the wrong direction", `func Rcv[V any](testing.TB, chan<- V) V { var zero V; return zero }`},
 		{"send with a result", `func Snd[V any](testing.TB, chan<- V, V) error { return nil }`},

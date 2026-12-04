@@ -52,21 +52,6 @@ func newConfig() config {
 	}
 }
 
-// legacyConfig returns the config for the variants that take their timeout and
-// poll interval positionally.
-func legacyConfig(timeout, pollInterval time.Duration, timeoutMsg string) config {
-	cfg := newConfig()
-	cfg.totalTimeout = timeout
-	if checkPollInterval(pollInterval) > 0 {
-		// A positional interval predates backoff and stays constant: conditions
-		// that act on every attempt depend on how often they are polled.
-		cfg.pollInterval = pollInterval
-		cfg.pollFixed = true
-	}
-	cfg.timeoutMsg = timeoutMsg
-	return cfg
-}
-
 func envDuration(name string, fallback time.Duration) time.Duration {
 	if s := os.Getenv(name); s != "" {
 		if d, err := time.ParseDuration(s); err == nil && d > 0 {
@@ -97,7 +82,9 @@ func Timeout(d time.Duration) Option {
 // maximum does not grow. Zero selects the default. It panics if initial is
 // negative. Use [PollFixed] for a constant interval.
 func PollBackoff(initial time.Duration) Option {
-	checkPollInterval(initial)
+	if initial < 0 {
+		panic(fmt.Sprintf("await: negative poll interval %v", initial)) //nolint:forbidigo // a negative interval is a programming error
+	}
 	return func(c *config) {
 		if initial > 0 {
 			c.pollInterval = initial
@@ -140,13 +127,6 @@ func (c config) pollAfter(attempt int) time.Duration {
 		interval *= 2
 	}
 	return min(interval, limit)
-}
-
-func checkPollInterval(interval time.Duration) time.Duration {
-	if interval < 0 {
-		panic(fmt.Sprintf("await: negative poll interval %v", interval)) //nolint:forbidigo // a negative interval is a programming error
-	}
-	return interval
 }
 
 // Options combines opts into one option that applies them in order, so a set of
