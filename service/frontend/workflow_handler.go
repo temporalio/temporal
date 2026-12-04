@@ -3689,9 +3689,8 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 			if !ok {
 				return nil, err
 			}
-			// The V1 key arbitrates cross-path retries of one request: a real V1
-			// scheduler started by this same request means a retry that already
-			// succeeded on a V1-path frontend.
+			// Cross-path retry "V1 succeeded, response lost; retry V2": a real V1
+			// scheduler started by this same request already holds the V1 key.
 			if alreadyStarted.StartRequestId == request.RequestId {
 				wh.logger.Info("CreateSchedule cross-path retry: V1 scheduler already created by this request, returning success",
 					tag.ScheduleID(request.ScheduleId),
@@ -3754,11 +3753,12 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 		sentinelResp, err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId)
 		// RequestId must be non-empty: older history returns "" here.
 		if request.RequestId != "" && sentinelResp.GetCurrentRequestId() == request.RequestId {
-			// An earlier attempt of this request already created the real CHASM
-			// scheduler (its response was lost). Return success, but not
-			// initialV1CreateScheduleResponse: V2 serializes conflict tokens with a
-			// different byte order. Re-issuing the CHASM create dedups on the request
-			// ID, so it creates nothing and returns the V2-encoded response.
+			// Cross-path retry "V2 succeeded, response lost; retry V1": an earlier
+			// attempt of this request created the real CHASM scheduler. Return
+			// success, but not initialV1CreateScheduleResponse: V2 serializes
+			// conflict tokens with a different byte order. Re-issuing the CHASM
+			// create dedups on the request ID, so it creates nothing and returns the
+			// V2-encoded response.
 			wh.logger.Info("CreateSchedule cross-path retry: CHASM scheduler already created by this request, returning success",
 				tag.ScheduleID(request.ScheduleId),
 				tag.WorkflowNamespace(request.Namespace),
@@ -3860,9 +3860,11 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 
 	if err != nil {
 		if alreadyStarted, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); ok {
-			// This request's own CHASM-path attempt holds the V1 key, so that path
-			// owns the create (it replaces our CHASM sentinel). Defer with a
-			// retryable error rather than reporting a conflict or success.
+			// Cross-path retries "V2 died after phase 1; retry V1 then V2" and "both
+			// died after phase 1; retry V1 then V2": this request's own CHASM-path
+			// attempt holds the V1 key, so that path owns the create (it replaces
+			// our CHASM sentinel). Defer with a retryable error rather than
+			// reporting a conflict or success.
 			if alreadyStarted.StartRequestId == chasmscheduler.SentinelRequestID(request.RequestId) {
 				wh.logger.Info("CreateSchedule cross-path retry: V1 key holds this request's CHASM-path sentinel, deferring with Unavailable",
 					tag.ScheduleID(request.ScheduleId),

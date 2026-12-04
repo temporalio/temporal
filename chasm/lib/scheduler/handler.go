@@ -90,7 +90,12 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 
 	err = start()
 	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok && requestID != "" {
+		// Cross-path retries "V1 died after phase 1; retry V2" and "both died
+		// after phase 1; retry V2" (also the final step of the "retry V1 then V2"
+		// cases): the key holds this request's own sentinel.
 		ownSentinel := alreadyStarted.CurrentRequestID == SentinelRequestID(requestID)
+		// Cross-path race: this request holds the V1 key, so any V1-path
+		// request that wrote this sentinel can't finish.
 		holdsV1Key := req.GetV1KeyRequestId() == SentinelRequestID(requestID)
 		if ownSentinel || holdsV1Key {
 			msg, reason := "CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
