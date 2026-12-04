@@ -733,6 +733,11 @@ func TestCache_InvokeLifecycleCallbacks(t *testing.T) {
 	require.Equal(t, 2, onEvict, "expected OnEvict callback to be invoked")
 }
 
+// pollEveryAttempt polls at a constant 100ms. Each attempt advances the fake clock one
+// loop interval, so the 10 minute TTL needs at least 10 attempts within the timeout;
+// the default backoff would make only about 5.
+var pollEveryAttempt = await.PollFixed(100 * time.Millisecond)
+
 func TestCache_UnusedExpiry(t *testing.T) {
 	t.Parallel()
 	r := require.New(t)
@@ -761,7 +766,7 @@ func TestCache_UnusedExpiry(t *testing.T) {
 	await.Require(t.Context(), t, func(t *await.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 0, cache.Size())
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second, pollEveryAttempt)
 
 	cache.Put(2, 2)
 	timeSource.Advance(ttl / 2)
@@ -773,14 +778,14 @@ func TestCache_UnusedExpiry(t *testing.T) {
 		require.Equal(t, 1, cache.Size())
 		require.Nil(t, cache.Get(2))
 		require.Equal(t, 3, cache.Get(3))
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second, pollEveryAttempt)
 
 	await.Require(t.Context(), t, func(t *await.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 0, cache.Size())
 		require.Nil(t, cache.Get(2))
 		require.Nil(t, cache.Get(3))
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second, pollEveryAttempt)
 
 	// Stop the background goroutine, confirm no active expiration.
 	cache.Put(4, 4)
@@ -835,12 +840,12 @@ func TestCache_UnusedExpiryPin(t *testing.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 1, cache.Size())
 		require.Nil(t, cache.Get(1))
-	}, 1*time.Second, 100*time.Millisecond)
+	}, 1*time.Second, pollEveryAttempt)
 
 	cache.Release(2)
 
 	await.Require(t.Context(), t, func(t *await.T) {
 		timeSource.Advance(loopInterval)
 		require.Equal(t, 0, cache.Size())
-	}, 1*time.Second, 100*time.Millisecond)
+	}, 1*time.Second, pollEveryAttempt)
 }

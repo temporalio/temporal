@@ -110,7 +110,7 @@ func TestSingleSessionAcquisitionAndReplacement(t *testing.T) {
 			require.NoError(t, err)
 			require.Positive(t, response.GetVersionsInfoInternal()[""].GetPhysicalTaskQueueInfo().GetTaskQueueStats().GetApproximateBacklogCount())
 		}
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 	_, err = client.PollWorkflowTaskQueue(testcore.NewContext(t.Context()), workflowPollRequest)
 	require.ErrorAs(t, err, &disabled)
 	_, err = client.PollActivityTaskQueue(testcore.NewContext(t.Context()), activityPollRequest)
@@ -148,7 +148,7 @@ func TestSingleSessionAcquisitionAndReplacement(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Positive(t, response.GetStats().GetApproximateBacklogCount())
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 
 	_, err = matching.ForceUnloadTaskQueuePartition(t.Context(), &matchingservice.ForceUnloadTaskQueuePartitionRequest{
 		NamespaceId: env.NamespaceID().String(),
@@ -237,7 +237,7 @@ func TestSingleSessionConcurrentAcquisition(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.GreaterOrEqual(t, response.GetStats().GetApproximateBacklogCount(), int64(2))
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 
 	session := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 		SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tv.StickyTaskQueue().GetName()},
@@ -396,7 +396,7 @@ func TestSingleSessionWorkflowBacklogWithoutPollers(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Zero(t, normal.GetStats().GetApproximateBacklogCount())
-	}, 40*time.Second, 200*time.Millisecond)
+	}, 40*time.Second)
 
 	_, err = matching.ForceUnloadTaskQueuePartition(t.Context(), &matchingservice.ForceUnloadTaskQueuePartitionRequest{
 		NamespaceId: env.NamespaceID().String(), TaskQueuePartition: partition,
@@ -414,7 +414,7 @@ func TestSingleSessionWorkflowBacklogWithoutPollers(t *testing.T) {
 	require.NoError(t, err)
 	await.Require(t.Context(), t, func(t *await.T) {
 		require.Zero(t, describeSticky(t.Context(), t))
-	}, 10*time.Second, 200*time.Millisecond)
+	}, 10*time.Second)
 }
 
 /*
@@ -495,7 +495,7 @@ func TestSingleSessionAcquisitionUsesNormalPolling(t *testing.T) {
 					for _, version := range versions {
 						require.Empty(t, version.GetPhysicalTaskQueueInfo().GetPollers())
 					}
-				}, 10*time.Second, 20*time.Millisecond)
+				}, 10*time.Second, await.PollFixed(20*time.Millisecond))
 			}
 
 			poller := taskpoller.New(t, client, env.Namespace().String()).PollWorkflowTask(pollRequest)
@@ -533,7 +533,7 @@ func TestSingleSessionAcquisitionUsesNormalPolling(t *testing.T) {
 				pollers := response.GetVersionsInfoInternal()[versionKey].GetPhysicalTaskQueueInfo().GetPollers()
 				require.NotEmpty(t, pollers)
 				require.Equal(t, tv.WorkerIdentity(), pollers[0].GetIdentity())
-			}, 10*time.Second, 20*time.Millisecond)
+			}, 10*time.Second, await.PollFixed(20*time.Millisecond))
 			if !tc.pinned {
 				_, err := client.StartWorkflowExecution(t.Context(), startRequest)
 				require.NoError(t, err)
@@ -1133,7 +1133,7 @@ func TestSingleSessionWorkflowTaskFailureStaysOnWorker(t *testing.T) {
 					}
 				}
 				return false
-			}, 10*time.Second, 100*time.Millisecond)
+			}, 10*time.Second)
 			return nil, context.Canceled
 		}, abandoned: true},
 	} {

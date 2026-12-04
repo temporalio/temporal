@@ -47,7 +47,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedInputsFlushedAndReapp
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 			require.NotEmpty(t, history)
 			require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED, history[len(history)-1].EventType)
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 		replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
@@ -106,7 +106,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedInputsFlushedAndReapp
 		s.Require().True(s.hasBufferedEventType(ctx, 1, ns, execution, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED))
 		await.Require(ctx, s.T(), func(t *await.T) {
 			require.False(t, s.hasBufferedEventType(t.Context(), 1, ns, execution, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED))
-		}, 45*time.Second, replicationCheckInterval)
+		}, 45*time.Second, await.PollFixed(replicationCheckInterval))
 		// The timeout flush and conflict resolution can produce more than one
 		// state-based task. Release only this workflow's tasks until all reapplied
 		// inputs reach the active cluster.
@@ -122,7 +122,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedInputsFlushedAndReapp
 			sourceHistory := s.getWorkflowHistory(t.Context(), t.AssertionT(), 0, ns, execution)
 			targetHistory := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 			require.Equal(t, targetHistory, sourceHistory)
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		finalHistory := s.getWorkflowHistory(ctx, s.T(), 1, ns, execution)
 		s.Require().Equal(1, countBufferedEventType(finalHistory, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED))
@@ -191,7 +191,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedActivityOutcomesFlush
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 			require.Positive(t, findActivityScheduledEventID(history, "canceled"))
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 		replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
@@ -285,7 +285,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedChildWorkflowOutcomes
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 			require.NotEmpty(t, history)
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 		replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
@@ -410,7 +410,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedExternalWorkflowOutco
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, ns, execution)
 			require.NotEmpty(t, history)
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 		replicationToOldActive := s.blockReplicationForWorkflow(0, workflowID)
 		replicationToNewActive := s.blockReplicationForWorkflow(1, workflowID)
 
@@ -429,7 +429,7 @@ func (s *FunctionalClustersTestSuite) TestNaturallyBufferedExternalWorkflowOutco
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 0, ns, signalTargetExecution)
 			require.True(t, hasSignalNamed(history, "successful-external-signal"))
-		}, replicationWaitTime, replicationCheckInterval)
+		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
 
 		expectedTypes := []enumspb.EventType{
 			enumspb.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_FAILED,

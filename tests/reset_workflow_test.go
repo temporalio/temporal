@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
@@ -1176,7 +1177,7 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflowByRunID_CurrentExecutionMissin
 		}
 		info := desc.GetWorkflowExecutionInfo()
 		return info.GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING && info.GetExecution().GetRunId() != baseRunID
-	}, 30*time.Second, 100*time.Millisecond)
+	}, 30*time.Second)
 	s.NoError(env.SdkClient().SignalWorkflow(s.Context(), run.GetID(), "", "reapply-me", "payload"))
 
 	// Wait for the whole chain (A, B, C) to stop running.
@@ -1186,7 +1187,7 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflowByRunID_CurrentExecutionMissin
 			Query:     fmt.Sprintf("WorkflowId = \"%s\" AND ExecutionStatus != \"Running\"", run.GetID()),
 		})
 		return err == nil && resp.GetCount() >= 3
-	}, 30*time.Second, time.Second)
+	}, 30*time.Second, await.PollBackoff(time.Second))
 
 	// Delete the current run (C). This clears the current_executions record while run A and run B
 	// survive — the "no current execution, older run exists" condition.
@@ -1211,7 +1212,7 @@ func (s *ResetWorkflowTestSuite) TestResetWorkflowByRunID_CurrentExecutionMissin
 		})
 		var notFound *serviceerror.NotFound
 		return errors.As(err, &notFound)
-	}, 30*time.Second, 100*time.Millisecond)
+	}, 30*time.Second)
 
 	// Sanity: run A still exists and is addressable by its runId. Find its reset point (last completed
 	// workflow task) while we are here.

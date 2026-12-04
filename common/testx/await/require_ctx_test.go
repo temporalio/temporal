@@ -24,7 +24,7 @@ func TestRequire_ImmediateSuccess(t *testing.T) {
 
 	await.Require(t.Context(), t, func(t *await.T) {
 		attempts++
-	}, time.Second, await.PollBackoff(100*time.Millisecond))
+	}, time.Second)
 
 	require.Equal(t, 1, attempts, "condition should be called exactly once")
 }
@@ -76,7 +76,7 @@ func TestRequire_RetriesUntilAttemptPasses(t *testing.T) {
 					tc.fail(t, attempt)
 					continuedAfterFailure.Store(true)
 				}
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 
 			require.Equal(t, int32(3), attempts.Load())
 			require.Equal(t, !tc.stops, continuedAfterFailure.Load())
@@ -93,7 +93,7 @@ func TestRequire_PropagatesParentContextValues(t *testing.T) {
 	var got any
 	await.Require(ctx, t, func(t *await.T) {
 		got = t.Context().Value(contextKey{})
-	}, time.Second, await.PollBackoff(100*time.Millisecond))
+	}, time.Second)
 
 	require.Equal(t, "value", got)
 }
@@ -110,7 +110,7 @@ func TestRequire_SetsTimeoutContextDeadline(t *testing.T) {
 	var shortCtx context.Context
 	await.Require(longCtx, t, func(t *await.T) {
 		shortCtx = t.Context()
-	}, shortTimeout, await.PollBackoff(100*time.Millisecond))
+	}, shortTimeout)
 
 	require.NotNil(t, shortCtx)
 	require.NotSame(t, longCtx, shortCtx)
@@ -161,7 +161,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				t.Error("not ready")
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -222,7 +222,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 			await.Require(ctx, tb, func(t *await.T) {
 				attempts.Add(1)
 				<-t.Context().Done() // block until timeout
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -268,7 +268,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				attempts.Add(1)
 				t.Error("not ready")
 				cancel()
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "context canceled before condition was satisfied")
@@ -290,7 +290,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				}
 				<-t.Context().Done()
 				t.Error("last attempt error")
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -345,7 +345,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		require.PanicsWithValue(t, "unexpected nil pointer", func() {
 			await.Require(t.Context(), t, func(_ *await.T) {
 				panic("unexpected nil pointer")
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 		})
 	})
 
@@ -367,7 +367,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				tb.run(func() {
 					await.Require(ctx, tb, func(_ *await.T) {
 						tc.misuse(tb)
-					}, time.Second, await.PollBackoff(100*time.Millisecond))
+					}, time.Second)
 				})
 				require.True(t, tb.Failed())
 				require.Contains(t, tb.fatals(), "use the *await.T")
@@ -385,7 +385,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 			tb.Errorf("previous failure")
 			await.Require(ctx, tb, func(_ *await.T) {
 				conditionCalled = true
-			}, time.Second, await.PollBackoff(100*time.Millisecond))
+			}, time.Second)
 		})
 		require.True(t, tb.Failed())
 		require.Empty(t, tb.fatals())

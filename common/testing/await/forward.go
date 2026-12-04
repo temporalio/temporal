@@ -24,15 +24,6 @@ func PollFixed(interval time.Duration) Option {
 	return await.PollFixed(interval)
 }
 
-// PositionalPoll converts a positional poll interval into an option: a positive
-// interval is fixed, as it was before backoff, and zero selects the default.
-func PositionalPoll(interval time.Duration) Option {
-	if interval > 0 {
-		return await.PollFixed(interval)
-	}
-	return await.PollBackoff(interval)
-}
-
 func Rcv[T any](tb testing.TB, ch <-chan T) T {
 	tb.Helper()
 	return await.Rcv(tb, ch)
@@ -43,9 +34,9 @@ func Snd[T any](tb testing.TB, ch chan<- T, value T) {
 	await.Snd(tb, ch, value)
 }
 
-func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration) {
+func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout time.Duration, opts ...Option) {
 	tb.Helper()
-	await.Require(ctx, tb, condition, timeout, PositionalPoll(pollInterval))
+	await.Require(ctx, tb, condition, timeout, opts...)
 }
 
 func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration, msg string, args ...any) {
@@ -53,9 +44,9 @@ func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, p
 	await.Requiref(ctx, tb, condition, timeout, pollInterval, msg, args...)
 }
 
-func RequireTrue(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration) {
+func RequireTrue(tb testing.TB, condition func() bool, timeout time.Duration, opts ...Option) {
 	tb.Helper()
-	await.RequireTrue(tb, condition, timeout, PositionalPoll(pollInterval))
+	await.RequireTrue(tb, condition, timeout, opts...)
 }
 
 func RequireTruef(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration, msg string, args ...any) {

@@ -918,5 +918,5 @@ func (s *SignalWithStartFromWorkflowTestSuite) TestStartDelay() {
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.WorkflowExecutionInfo.Status)
-	}, startDelay+5*time.Second, 200*time.Millisecond)
+	}, startDelay+5*time.Second)
 }
