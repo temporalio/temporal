@@ -987,6 +987,11 @@ func (s *ScheduleCHASMSuite) TestDescribeCatchupWindowAfterCreateAndUpdate() {
 	}
 }
 
+type scheduleCreatePath struct {
+	name  string
+	chasm bool
+}
+
 type ScheduleCreateRetrySuite struct {
 	parallelsuite.Suite[*ScheduleCreateRetrySuite]
 }
@@ -998,15 +1003,25 @@ func TestScheduleCreateRetrySuite(t *testing.T) {
 // Each attempt writes a reservation, then a real scheduler. Exercise failures
 // at both boundaries and response loss after both writes commit.
 func (s *ScheduleCreateRetrySuite) TestFaults() {
-	for _, original := range []string{"V1", "V2"} {
-		for _, retry := range []string{"V1", "V2"} {
-			for _, failure := range []string{"before reservation", "after reservation", "response lost"} {
-				s.Run(original+"/"+failure+"/retry "+retry, func(s *ScheduleCreateRetrySuite) {
+	for _, original := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+		for _, retry := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+			for _, failure := range []struct {
+				name           string
+				realPhase      bool
+				loseResponse   bool
+				wantSchedulers int
+				mustSucceed    bool
+			}{
+				{name: "before reservation", mustSucceed: true},
+				{name: "after reservation", realPhase: true},
+				{name: "response lost", loseResponse: true, wantSchedulers: 1, mustSucceed: true},
+			} {
+				s.Run(original.name+"/"+failure.name+"/retry "+retry.name, func(s *ScheduleCreateRetrySuite) {
 					t := s.T()
 					f := newScheduleCreateRetryFixture(t)
 					const injected = "injected create failure"
 					var disable func()
-					if failure == "response lost" {
+					if failure.loseResponse {
 						disable = f.env.InjectResponseFault(func(req, _ any, handlerErr error) error {
 							if _, ok := req.(*workflowservice.CreateScheduleRequest); ok && handlerErr == nil {
 								return serviceerror.NewInvalidArgument(injected)
@@ -1015,7 +1030,7 @@ func (s *ScheduleCreateRetrySuite) TestFaults() {
 						})
 					} else {
 						disable = f.env.InjectRequestFault(func(req any) error {
-							if scheduleCreatePhase(req, original, failure == "after reservation") {
+							if scheduleCreatePhase(req, original, failure.realPhase) {
 								return serviceerror.NewInvalidArgument(injected)
 							}
 							return nil
@@ -1027,13 +1042,9 @@ func (s *ScheduleCreateRetrySuite) TestFaults() {
 					disable()
 					require.ErrorContains(t, err, injected)
 					before := f.realSchedulers()
-					if failure == "response lost" {
-						require.Equal(t, 1, before)
-					} else {
-						require.Zero(t, before)
-					}
+					require.Equal(t, failure.wantSchedulers, before)
 					err = f.create(retry, "request")
-					f.requireResult(err, failure != "after reservation", false)
+					f.requireResult(err, failure.mustSucceed, false)
 				})
 			}
 		}
@@ -1041,9 +1052,9 @@ func (s *ScheduleCreateRetrySuite) TestFaults() {
 }
 
 func (s *ScheduleCreateRetrySuite) TestConflictToken() {
-	for _, original := range []string{"V1", "V2"} {
-		for _, retry := range []string{"V1", "V2"} {
-			s.Run(original+"/retry "+retry, func(s *ScheduleCreateRetrySuite) {
+	for _, original := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+		for _, retry := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+			s.Run(original.name+"/retry "+retry.name, func(s *ScheduleCreateRetrySuite) {
 				t := s.T()
 				f := newScheduleCreateRetryFixture(t)
 				var mu sync.Mutex
@@ -1076,7 +1087,7 @@ func (s *ScheduleCreateRetrySuite) TestConflictToken() {
 				retryCreates := creates - firstCreates
 				mu.Unlock()
 				wantRetryCreates := 2
-				if original == "V1" && retry == "V2" {
+				if !original.chasm && retry.chasm {
 					wantRetryCreates = 1
 				}
 				require.Equal(t, wantRetryCreates, retryCreates)
@@ -1088,64 +1099,76 @@ func (s *ScheduleCreateRetrySuite) TestConflictToken() {
 // These are reachable persisted states. Explicit request IDs preserve the
 // legacy encoding and exercise overlaps with the derived sentinel encoding.
 func (s *ScheduleCreateRetrySuite) TestStates() {
-	for _, state := range []string{
-		"empty", "legacy dummy", "derived dummy", "closed legacy dummy", "closed derived dummy",
-		"CHASM sentinel", "both reservations", "both legacy reservations",
-		"closed legacy dummy and CHASM sentinel", "closed derived dummy and CHASM sentinel",
-		"V1 real", "V2 real", "V1 real without reservation", "V2 real without reservation",
+	v1, v2 := scheduleCreatePath{name: "V1"}, scheduleCreatePath{name: "V2", chasm: true}
+	for _, state := range []struct {
+		name            string
+		dummy           bool
+		derivedDummyID  bool
+		closeDummy      bool
+		chasmSentinel   bool
+		realPath        *scheduleCreatePath
+		omitReservation bool
+		mustSucceed     bool
+	}{
+		{name: "empty", mustSucceed: true},
+		{name: "legacy dummy", dummy: true},
+		{name: "derived dummy", dummy: true, derivedDummyID: true},
+		{name: "closed legacy dummy", dummy: true, closeDummy: true},
+		{name: "closed derived dummy", dummy: true, derivedDummyID: true, closeDummy: true},
+		{name: "CHASM sentinel", chasmSentinel: true},
+		{name: "both reservations", dummy: true, derivedDummyID: true, chasmSentinel: true},
+		{name: "both legacy reservations", dummy: true, chasmSentinel: true},
+		{name: "closed legacy dummy and CHASM sentinel", dummy: true, closeDummy: true, chasmSentinel: true},
+		{name: "closed derived dummy and CHASM sentinel", dummy: true, derivedDummyID: true, closeDummy: true, chasmSentinel: true},
+		{name: "V1 real", realPath: &v1},
+		{name: "V2 real", realPath: &v2},
+		{name: "V1 real without reservation", realPath: &v1, omitReservation: true},
+		{name: "V2 real without reservation", realPath: &v2, omitReservation: true},
 	} {
-		for _, retry := range []string{"V1", "V2"} {
-			for _, identity := range []string{"same", "foreign", "derived overlap", "reverse overlap"} {
-				s.Run(state+"/retry "+retry+"/"+identity, func(s *ScheduleCreateRetrySuite) {
+		for _, retry := range []scheduleCreatePath{v1, v2} {
+			for _, identity := range []struct {
+				name        string
+				ownerID     string
+				requestID   string
+				sameRequest bool
+			}{
+				{name: "same", ownerID: "request", requestID: "request", sameRequest: true},
+				{name: "foreign", ownerID: "request", requestID: "another-request"},
+				{name: "derived overlap", ownerID: "request", requestID: "schedule-sentinel:request"},
+				{name: "reverse overlap", ownerID: "schedule-sentinel:request", requestID: "request"},
+			} {
+				s.Run(state.name+"/retry "+retry.name+"/"+identity.name, func(s *ScheduleCreateRetrySuite) {
 					t := s.T()
 					f := newScheduleCreateRetryFixture(t)
-					ownerID := "request"
-					if identity == "reverse overlap" {
-						ownerID = "schedule-sentinel:request"
-					}
-					switch state {
-					case "legacy dummy", "closed legacy dummy", "both legacy reservations", "closed legacy dummy and CHASM sentinel":
-						f.plantDummy(ownerID)
-					case "derived dummy", "closed derived dummy", "both reservations", "closed derived dummy and CHASM sentinel":
-						f.plantDummy("schedule-sentinel:" + ownerID)
-					case "V1 real without reservation", "V2 real without reservation":
-						restore := f.env.OverrideDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, false)
-						path := "V1"
-						if state == "V2 real without reservation" {
-							path = "V2"
+					if state.dummy {
+						dummyID := identity.ownerID
+						if state.derivedDummyID {
+							dummyID = "schedule-sentinel:" + dummyID
 						}
-						err := f.create(path, ownerID)
+						f.plantDummy(dummyID)
+					}
+					if state.realPath != nil {
+						restore := func() {}
+						if state.omitReservation {
+							restore = f.env.OverrideDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, false)
+						}
+						err := f.create(*state.realPath, identity.ownerID)
 						restore()
 						require.NoError(t, err)
-					case "V1 real":
-						require.NoError(t, f.create("V1", ownerID))
-					case "V2 real":
-						require.NoError(t, f.create("V2", ownerID))
-					default:
-						require.Contains(t, []string{"empty", "CHASM sentinel"}, state)
 					}
-					if state == "closed legacy dummy" || state == "closed derived dummy" || state == "closed legacy dummy and CHASM sentinel" || state == "closed derived dummy and CHASM sentinel" {
+					if state.closeDummy {
 						f.closeDummy()
 					}
-					if state == "CHASM sentinel" || state == "both reservations" || state == "both legacy reservations" || state == "closed legacy dummy and CHASM sentinel" || state == "closed derived dummy and CHASM sentinel" {
+					if state.chasmSentinel {
 						_, err := f.env.GetTestCluster().SchedulerClient().CreateSentinel(f.ctx, &schedulerpb.CreateSentinelRequest{
 							NamespaceId: f.env.NamespaceID().String(), Namespace: f.env.Namespace().String(), ScheduleId: f.id,
 						})
 						require.NoError(t, err)
 					}
-					requestID := "request"
-					switch identity {
-					case "foreign":
-						requestID = "another-request"
-					case "derived overlap":
-						requestID = "schedule-sentinel:request"
-					default:
-						require.Contains(t, []string{"same", "reverse overlap"}, identity)
-					}
 					runsBefore := f.executionRuns()
 					before := f.realSchedulers()
-					err := f.create(retry, requestID)
-					if before == 1 && identity != "same" {
+					err := f.create(retry, identity.requestID)
+					if before == 1 && !identity.sameRequest {
 						var conflict *serviceerror.WorkflowExecutionAlreadyStarted
 						require.ErrorAs(t, err, &conflict)
 						require.Equal(t, 1, f.realSchedulers())
@@ -1157,7 +1180,7 @@ func (s *ScheduleCreateRetrySuite) TestStates() {
 						}
 						return
 					}
-					if identity != "same" && before == 0 && state != "empty" && state != "closed legacy dummy" && state != "closed derived dummy" {
+					if !identity.sameRequest && before == 0 && (state.chasmSentinel || (state.dummy && !state.closeDummy)) {
 						f.requireResult(err, false, true)
 						// A creator may use the other key space, but must preserve an
 						// existing foreign reservation even when its ID matches the client ID.
@@ -1171,7 +1194,7 @@ func (s *ScheduleCreateRetrySuite) TestStates() {
 					}
 					// Empty keys and retries of a completed create must succeed. An
 					// interrupted create may either recover immediately or ask for a retry.
-					f.requireResult(err, state == "empty" || before == 1, true)
+					f.requireResult(err, state.mustSucceed || before == 1, true)
 				})
 			}
 		}
@@ -1181,22 +1204,28 @@ func (s *ScheduleCreateRetrySuite) TestStates() {
 // Hold both attempts after their reservations have committed. Exercise both
 // completion orders, including deduplication against a closed V1 dummy.
 func (s *ScheduleCreateRetrySuite) TestConcurrent() {
-	for _, original := range []string{"V1", "V2"} {
-		for _, foreign := range []bool{false, true} {
-			for _, closed := range []bool{false, true} {
-				for _, first := range []string{"V1", "V2"} {
-					name := "running reservation"
-					if closed {
-						name = "closed reservation"
-					}
-					identity := "same request"
-					if foreign {
-						identity = "foreign request"
-					}
-					s.Run(original+" reserves first/"+name+"/"+identity+"/finish "+first+" first", func(s *ScheduleCreateRetrySuite) {
+	v1, v2 := scheduleCreatePath{name: "V1"}, scheduleCreatePath{name: "V2", chasm: true}
+	for _, original := range []scheduleCreatePath{v1, v2} {
+		for _, identity := range []struct {
+			name      string
+			requestID string
+			foreign   bool
+		}{
+			{name: "same request", requestID: "request"},
+			{name: "foreign request", requestID: "another-request", foreign: true},
+		} {
+			for _, reservation := range []struct {
+				name   string
+				closed bool
+			}{
+				{name: "running reservation"},
+				{name: "closed reservation", closed: true},
+			} {
+				for _, first := range []scheduleCreatePath{v1, v2} {
+					s.Run(original.name+" reserves first/"+reservation.name+"/"+identity.name+"/finish "+first.name+" first", func(s *ScheduleCreateRetrySuite) {
 						t := s.T()
 						f := newScheduleCreateRetryFixture(t)
-						if closed {
+						if reservation.closed {
 							f.plantDummy("schedule-sentinel:request")
 							f.closeDummy()
 						}
@@ -1213,9 +1242,9 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 								var arrived chan struct{}
 								var release chan struct{}
 								switch {
-								case scheduleCreatePhase(req, "V1", true):
+								case scheduleCreatePhase(req, v1, true):
 									arrived, release = arrivedV1, releaseV1
-								case scheduleCreatePhase(req, "V2", true):
+								case scheduleCreatePhase(req, v2, true):
 									arrived, release = arrivedV2, releaseV2
 								default:
 									return nil
@@ -1232,20 +1261,16 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 								}
 							})
 						t.Cleanup(unregister)
-						requestV1 := "request"
-						if foreign {
-							requestV1 = "another-request"
-						}
 						resultV1, resultV2 := make(chan error, 1), make(chan error, 1)
 						startV1 := func() {
-							go func() { resultV1 <- f.create("V1", requestV1) }()
+							go func() { resultV1 <- f.create(v1, identity.requestID) }()
 							await.Rcv(t, arrivedV1)
 						}
 						startV2 := func() {
-							go func() { resultV2 <- f.create("V2", "request") }()
+							go func() { resultV2 <- f.create(v2, "request") }()
 							await.Rcv(t, arrivedV2)
 						}
-						if original == "V1" {
+						if !original.chasm {
 							startV1()
 							startV2()
 						} else {
@@ -1253,7 +1278,7 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 							startV1()
 						}
 						var errV1, errV2 error
-						if first == "V1" {
+						if !first.chasm {
 							openV1()
 							errV1 = await.Rcv(t, resultV1)
 							openV2()
@@ -1272,7 +1297,7 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 							if err == nil {
 								require.Equal(t, 1, count)
 							} else {
-								if foreign {
+								if identity.foreign {
 									if _, conflict := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); conflict {
 										continue
 									}
@@ -1289,8 +1314,8 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 }
 
 // The callbacks operate at the RPC boundary before each frontend phase.
-func scheduleCreatePhase(req any, path string, realPhase bool) bool {
-	if path == "V2" {
+func scheduleCreatePhase(req any, path scheduleCreatePath, realPhase bool) bool {
+	if path.chasm {
 		if realPhase {
 			_, ok := req.(*schedulerpb.CreateScheduleRequest)
 			return ok
@@ -1326,13 +1351,13 @@ func newScheduleCreateRetryFixture(t *testing.T) *scheduleCreateRetryFixture {
 	}
 }
 
-func (f *scheduleCreateRetryFixture) create(path, requestID string) error {
+func (f *scheduleCreateRetryFixture) create(path scheduleCreatePath, requestID string) error {
 	_, err := f.createResponse(path, requestID)
 	return err
 }
 
-func (f *scheduleCreateRetryFixture) createResponse(path, requestID string) (*workflowservice.CreateScheduleResponse, error) {
-	return f.env.FrontendClient().CreateSchedule(contextFactoryFor(path == "V2")(f.ctx), &workflowservice.CreateScheduleRequest{
+func (f *scheduleCreateRetryFixture) createResponse(path scheduleCreatePath, requestID string) (*workflowservice.CreateScheduleResponse, error) {
+	return f.env.FrontendClient().CreateSchedule(contextFactoryFor(path.chasm)(f.ctx), &workflowservice.CreateScheduleRequest{
 		Namespace: f.env.Namespace().String(), ScheduleId: f.id, RequestId: requestID,
 		Schedule: &schedulepb.Schedule{
 			Spec:  &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
