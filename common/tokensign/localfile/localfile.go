@@ -19,6 +19,10 @@
 // tokens it signed fail as signed by an unknown key, which is retryable, until the key comes
 // back. A reread that drops keys logs a warning naming them.
 //
+// The keyring is replaced, never merged, so the active key is always the one the file names
+// now. A reread that leaves no active key takes effect at once: signing stops (and fails in
+// enforce mode) right away, rather than working from a stale copy until the next restart.
+//
 // The secrets are plaintext at rest, like TLS private keys. The file must be a regular local
 // file that neither group nor others can read (for example mode 0600; for a Kubernetes secret
 // volume, set defaultMode to 0400).
@@ -176,6 +180,12 @@ func (p *Provider) reload() error {
 		p.logger.Warn("Token signing keys removed from the key file; tokens they signed no longer verify",
 			tag.String("key-file", p.path), tag.Strings("removed-key-ids", removed))
 	}
+	// The old active key is not kept: from now on, token kinds in sign mode mint unsigned
+	// tokens and those in enforce mode fail to mint, until a key is made active again.
+	if hasActive(oldStates) && !hasActive(newStates) {
+		p.logger.Warn("The key file no longer has an active token signing key; tokens are no longer signed, and token kinds in enforce mode cannot mint tokens",
+			tag.String("key-file", p.path))
+	}
 	p.logger.Info("Token signing keys changed", tag.String("key-file", p.path), tag.Value(stateNames(kr)))
 	return nil
 }
@@ -241,6 +251,15 @@ func parse(data []byte) (*tokensign.Keyring, error) {
 		return nil, fmt.Errorf("tokensign/localfile: %w", err)
 	}
 	return kr, nil
+}
+
+func hasActive(states map[string]tokensign.KeyState) bool {
+	for _, s := range states {
+		if s == tokensign.KeyStateActive {
+			return true
+		}
+	}
+	return false
 }
 
 func stateNames(kr *tokensign.Keyring) map[string]string {

@@ -109,6 +109,95 @@ func TestVerify_ModeMatrix(t *testing.T) {
 	}
 }
 
+// TestVerify_OffAcceptsUnverifiable checks that ModeOff accepts a well-formed signed token that
+// fails verification, since it accepts unsigned tokens anyway, while every other mode rejects
+// it. A malformed token is rejected in every mode.
+func TestVerify_OffAcceptsUnverifiable(t *testing.T) {
+	ts := clock.NewEventTimeSource().Update(time.Now())
+	keys, _ := tokensigntest.NewKeys(t)
+	mint := tokensigntest.NewSigner(t, keys, modes(tokensign.ModeEnforce), ts)
+	sign := func(ns string, life tokensign.Lifetime) []byte {
+		token, err := mint.Sign(t.Context(), testKind, ns, testPayload, life)
+		require.NoError(t, err)
+		return token
+	}
+
+	// A key the verifier has never seen.
+	elsewhere, _ := tokensigntest.NewKeys(t)
+	unknownKey, err := tokensigntest.NewSigner(t, elsewhere, modes(tokensign.ModeEnforce), ts).
+		Sign(t.Context(), testKind, testNS, testPayload, tokensign.Lifetime{})
+	require.NoError(t, err)
+
+	// The last byte is in the signature, so flipping it keeps the envelope well-formed.
+	badSignature := bytes.Clone(sign(testNS, tokensign.Lifetime{}))
+	badSignature[len(badSignature)-1] ^= 1
+
+	expired := sign(testNS, tokensign.Lifetime{ExpiresAt: ts.Now().Add(time.Hour)})
+	otherNamespace := sign(otherNS, tokensign.Lifetime{})
+
+	// A key the verifier holds as revoked: minted elsewhere where it is active.
+	revokedID, revokedSecret := tokensigntest.RandomKeyID(t), tokensigntest.RandomSecret(t)
+	revokedKeys, defaultID := tokensigntest.NewKeys(t)
+	revokedKeys.SetState(t, defaultID, tokensign.KeyStateVerifyOnly)
+	revokedKeys.AddHMACKey(t, revokedID, revokedSecret, tokensign.KeyStateActive)
+	revoked, err := tokensigntest.NewSigner(t, revokedKeys, modes(tokensign.ModeEnforce), ts).
+		Sign(t.Context(), testKind, testNS, testPayload, tokensign.Lifetime{})
+	require.NoError(t, err)
+	keys.AddHMACKey(t, revokedID, revokedSecret, tokensign.KeyStateRevoked)
+
+	ts.Update(ts.Now().Add(2 * time.Hour))
+
+	unverifiable := map[string]struct {
+		token   []byte
+		outcome string
+	}{
+		"unknown key":     {unknownKey, "accepted_unknown_key"},
+		"bad signature":   {badSignature, "accepted_invalid"},
+		"expired":         {expired, "accepted_expired"},
+		"revoked key":     {revoked, "accepted_revoked"},
+		"other namespace": {otherNamespace, "accepted_invalid"},
+	}
+	malformed := [][]byte{{0x00}, append([]byte{0x00}, "garbage"...)}
+
+	for _, mode := range []tokensign.Mode{tokensign.ModeOff, tokensign.ModeVerify, tokensign.ModeSign, tokensign.ModeEnforce} {
+		t.Run(string(mode), func(t *testing.T) {
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+			s := tokensign.NewSigner(keys, tokensigntest.EveryNamespace{}, func(string) map[tokensign.Kind]tokensign.Mode {
+				return modes(mode)
+			}, ts, handler, log.NewNoopLogger())
+
+			for name, tc := range unverifiable {
+				p, err := s.Verify(t.Context(), testKind, testNS, tc.token)
+				if mode == tokensign.ModeOff {
+					require.NoError(t, err, name)
+					require.Equal(t, testPayload, p.Bytes(), name)
+				} else {
+					require.Error(t, err, name)
+				}
+			}
+			for _, token := range malformed {
+				_, err := s.Verify(t.Context(), testKind, testNS, token)
+				require.ErrorIs(t, err, tokensign.ErrInvalidToken)
+			}
+
+			if mode == tokensign.ModeOff {
+				var got []string
+				for _, r := range capture.Snapshot()["tokensign_verify_requests"] {
+					got = append(got, r.Tags["outcome"])
+				}
+				var want []string
+				for _, tc := range unverifiable {
+					want = append(want, tc.outcome)
+				}
+				want = append(want, "invalid", "invalid")
+				require.ElementsMatch(t, want, got)
+			}
+		})
+	}
+}
+
 func TestVerify_BoundToKindAndNamespace(t *testing.T) {
 	keys, _ := tokensigntest.NewKeys(t)
 	s := tokensigntest.NewSigner(t, keys, modes(tokensign.ModeEnforce), nil)
@@ -252,9 +341,15 @@ func TestNoKeyProvider(t *testing.T) {
 		require.ErrorIs(t, err, tokensign.ErrUnknownKey)
 	})
 	t.Run("signed tokens are retryable", func(t *testing.T) {
-		s := tokensigntest.NewSigner(t, nil, modes(tokensign.ModeOff), nil)
+		s := tokensigntest.NewSigner(t, nil, modes(tokensign.ModeVerify), nil)
 		_, err := s.Verify(t.Context(), testKind, testNS, signed)
 		require.ErrorIs(t, err, tokensign.ErrUnknownKey)
+	})
+	t.Run("off accepts signed tokens it cannot verify", func(t *testing.T) {
+		s := tokensigntest.NewSigner(t, nil, modes(tokensign.ModeOff), nil)
+		p, err := s.Verify(t.Context(), testKind, testNS, signed)
+		require.NoError(t, err)
+		require.Equal(t, testPayload, p.Bytes())
 	})
 }
 

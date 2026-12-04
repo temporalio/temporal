@@ -1,7 +1,7 @@
 // Package tokensign signs the tokens Temporal server hands out and verifies them when they
 // come back, so the server can tell whether a holder edited one.
 //
-// Feature code calls [Signer] and nothing else, apart from [RoutingNamespace] when a token has
+// Feature code calls [Signer] and nothing else, apart from [InspectUnverified] when a token has
 // to be routed to the process that holds its key. Keys come from a [KeyProvider] plugin; the
 // algorithm belongs to the key, never to the token or the caller.
 //
@@ -38,7 +38,7 @@ type Lifetime struct {
 	ExpiresAt time.Time
 }
 
-// Signer is the only API features call, apart from [RoutingNamespace] for routing.
+// Signer is the only API features call, apart from [InspectUnverified] for routing.
 //
 // namespaceID is the namespace the server is about to act in. It selects the key and the
 // rollout mode, and is bound into the signature. Callers still check the payload.
@@ -46,8 +46,9 @@ type Signer interface {
 	// Sign returns token unchanged when the token kind's mode does not sign, and a signed
 	// token otherwise.
 	Sign(ctx context.Context, kind Kind, namespaceID string, payload []byte, life Lifetime) (token []byte, err error)
-	// Verify checks a signed token in every mode. It accepts an unsigned token, returning it
-	// unchanged as the payload, in every mode except [ModeEnforce].
+	// Verify checks a signed token in every mode, and rejects one that fails verification in
+	// every mode except [ModeOff], which accepts it if it is well-formed. It accepts an
+	// unsigned token, returning it unchanged as the payload, in every mode except [ModeEnforce].
 	Verify(ctx context.Context, kind Kind, namespaceID string, token []byte) (Payload, error)
 }
 

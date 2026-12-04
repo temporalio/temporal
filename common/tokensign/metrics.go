@@ -13,7 +13,7 @@ var (
 	)
 	metricVerifyRequests = metrics.NewCounterDef(
 		"tokensign_verify_requests",
-		metrics.WithDescription("Tokens checked by tokensign, by namespace, token kind, rollout mode, and outcome. In sign mode, the unsigned count must hold at zero before the kind moves to enforce."),
+		metrics.WithDescription("Tokens checked by tokensign, by namespace, token kind, rollout mode, and outcome. In sign mode, the unsigned count must hold at zero before the kind moves to enforce. In off mode, an accepted_* outcome is a signed token that failed verification and was accepted anyway."),
 	)
 	metricSigningKeyMissing = metrics.NewCounterDef(
 		"tokensign_signing_key_missing",
@@ -30,6 +30,9 @@ const (
 	outcomeUnknownKey       = "unknown_key"
 	outcomeRevoked          = "revoked"
 	outcomeError            = "error"
+	// outcomeAcceptedPrefix prefixes the failure outcome of a signed token that ModeOff
+	// accepted anyway, for example "accepted_invalid" or "accepted_unknown_key".
+	outcomeAcceptedPrefix = "accepted_"
 )
 
 func outcomeOf(err error) string {

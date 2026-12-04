@@ -61,8 +61,10 @@ before making the next.
 ### First setup
 
 1. Add one key as `active` to every cluster's file.
-2. Move token kinds through the rollout modes. A kind should reach `sign` only once every
-   cluster has the key loaded (`tokensign_signing_key_missing` stays at zero in `verify`).
+2. Move token kinds through the rollout modes. Before moving a kind to `sign`, and again
+   before `enforce`, check that `tokensign_signing_key_missing` holds at zero for it on every
+   cluster. Without an active key, `sign` quietly mints unsigned tokens and `enforce` cannot
+   mint at all.
 
 ### Rotating a key
 
@@ -88,3 +90,8 @@ a warning naming them.
 - To stop a key from being used, mark it `revoked`. Don't delete it.
 - Delete a key only when it is `verify-only` and nothing it signed is still in use.
 - Never replace the whole file with an unrelated set of keys while tokens are in use.
+
+A reread takes effect at once, including one that leaves **no active key**: the old active key
+is not kept in memory. Token kinds in `sign` then mint unsigned tokens and those in `enforce`
+fail to mint, right away rather than at the next restart. The reread logs a warning, and every
+mint without a key logs an error and counts `tokensign_signing_key_missing`.

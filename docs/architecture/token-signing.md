@@ -47,10 +47,13 @@ type Signer interface {
 - `Verify` returns a `Payload`, which only `Verify` can create. A decoder that takes a
   `Payload` instead of `[]byte` cannot be handed unverified bytes by accident.
 
-`RoutingNamespace` is the one exception to "verify before reading": it returns the namespace a
-signed token claims, unverified, so a caller can route the token to a process that holds that
-namespace's key. Its result must only be used for routing. It lives in `envelope_util.go`,
-which is reserved for these deliberate exceptions.
+`InspectUnverified` is the one exception to "verify before reading". It returns
+`UnverifiedClaims`, the complete list of what a caller may read from a token before verifying
+it. Today that is only `RoutingNamespaceID`, the namespace a token claims, so a caller can
+route the token to a process that holds that namespace's key. Nothing in `UnverifiedClaims` is
+authenticated, so each field must only be used for its stated purpose. It lives in
+`envelope_util.go`, which is reserved for this deliberate exception; a new need becomes a new
+field there, not a new function.
 
 ### Errors
 
@@ -111,18 +114,27 @@ tokensign.mode:
 
 | Mode | Mints | Accepts | Move on when |
 | --- | --- | --- | --- |
-| `off` (default) | Unsigned | Unsigned, and signed tokens that verify | Every cluster runs a release with `tokensign` |
-| `verify` | Unsigned | Unsigned, and signed tokens that verify | Every cluster the namespace can reach is in `verify` with keys loaded (`tokensign_signing_key_missing` is zero) |
-| `sign` | Signed | Unsigned (counted), and signed tokens that verify | The unsigned count in `tokensign_verify_requests` holds at zero |
+| `off` (default) | Unsigned | Unsigned, and any well-formed signed token (failures counted, not rejected) | Every cluster runs a release with `tokensign` |
+| `verify` | Unsigned | Unsigned, and signed tokens that verify | Every cluster the namespace can reach is in `verify`, and **`tokensign_signing_key_missing` holds at zero** |
+| `sign` | Signed | Unsigned (counted), and signed tokens that verify | The `unsigned` outcome in `tokensign_verify_requests` holds at zero, and **`tokensign_signing_key_missing` holds at zero** |
 | `enforce` | Signed | Only signed tokens that verify | |
 
-- **Every mode verifies a signed token**, so moving a kind back to any earlier mode never
+- **Every mode accepts a valid signed token**, so moving a kind back to any earlier mode never
   rejects a token a later mode minted. Moving forward is safe only once every cluster that can
   receive the token is ready for the next mode.
+- **`off` is the escape hatch.** It still checks signed tokens, but accepts a well-formed one
+  that fails verification (bad signature, or unknown, revoked, or expired key), counting it as
+  an `accepted_*` outcome. It accepts unsigned tokens anyway, so rejecting these would protect
+  nothing, and it gives operators a way out of a key problem. A malformed token is still
+  rejected, since there is no payload to accept.
 - **The mode is read for the namespace the server is acting in**, so a holder cannot borrow a
   laxer namespace's mode.
-- **Keys come before tokens.** With no active key, `sign` mints unsigned tokens (and counts
-  the missing key), and `enforce` fails to mint rather than mint an unsigned token.
+- **Keys come before tokens.** With no active key, `sign` mints unsigned tokens rather than
+  fail, favoring reliability, and `enforce` fails to mint rather than mint an unsigned token.
+  Both report the missing key. Because `sign` does not fail loudly, **no missing-key errors
+  (`tokensign_signing_key_missing` at zero) is an explicit gate** before moving a kind to
+  `sign`, and again before `enforce`. A key file reload that leaves no active key takes effect
+  at once; no process keeps signing with a stale copy.
 - **An invalid setting value** (an unknown mode name) makes the whole value invalid, and every
   kind falls back to `off`.
 
@@ -166,5 +178,5 @@ Nexus callback tokens (kind `nexus-callback`) are the first user and the referen
 | Metric | Tags | Use |
 | --- | --- | --- |
 | `tokensign_sign_requests` | namespace, `token_kind`, `token_signing_mode`, outcome | Tokens minted, signed or unsigned |
-| `tokensign_verify_requests` | namespace, `token_kind`, `token_signing_mode`, outcome | Tokens checked. In `sign`, the `unsigned` outcome must hold at zero before `enforce` |
-| `tokensign_signing_key_missing` | namespace, `token_kind`, `token_signing_mode`, outcome | `Sign` found no active key while the kind is past `off`. Must be zero before `sign` |
+| `tokensign_verify_requests` | namespace, `token_kind`, `token_signing_mode`, outcome | Tokens checked. In `sign`, the `unsigned` outcome must hold at zero before `enforce`. In `off`, `accepted_*` outcomes are signed tokens that failed verification but were accepted |
+| `tokensign_signing_key_missing` | namespace, `token_kind`, `token_signing_mode`, outcome | `Sign` found no active key while the kind is past `off`. Must hold at zero before `sign` and before `enforce` |

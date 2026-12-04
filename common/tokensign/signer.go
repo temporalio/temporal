@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"go.temporal.io/api/serviceerror"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -125,7 +126,26 @@ func (s *signer) Verify(ctx context.Context, kind Kind, namespaceID string, toke
 		outcome = outcomeSigned
 	)
 	if IsSigned(token) {
-		p, err = s.verifySigned(ctx, kind, namespaceID, token)
+		var body *tokenspb.SignedToken_Body
+		body, err = s.verifySigned(ctx, kind, namespaceID, token)
+		switch {
+		case err == nil:
+			p = Payload{b: body.GetPayload()}
+		case body != nil && mode == ModeOff:
+			// ModeOff accepts unsigned tokens, so rejecting a well-formed signed token that
+			// fails verification would protect nothing. Accepting it makes ModeOff the escape
+			// hatch for key problems (a missing, wrong, or revoked key). The failure is still
+			// counted and logged. A malformed token (body == nil) has no payload to accept.
+			outcome = outcomeAcceptedPrefix + outcomeOf(err)
+			s.logger.Warn("Accepted a signed token that failed verification because its token kind is off",
+				tag.String("token-kind", string(kind)),
+				tag.WorkflowNamespace(nsName.String()),
+				tag.Error(err),
+			)
+			p, err = Payload{b: body.GetPayload()}, nil
+		default:
+			// Rejected: err is returned and counted below.
+		}
 	} else {
 		outcome = outcomeUnsigned
 		if mode == ModeEnforce {
@@ -136,40 +156,45 @@ func (s *signer) Verify(ctx context.Context, kind Kind, namespaceID string, toke
 			p = Payload{b: token}
 		}
 	}
-	if err != nil && outcome != outcomeRejectedUnsigned {
+	if err != nil && outcome == outcomeSigned {
 		outcome = outcomeOf(err)
 	}
 	metricVerifyRequests.With(s.metricsHandler).Record(1, s.tags(kind, nsName, mode, outcome)...)
 	return p, err
 }
 
-// verifySigned uses nothing in the payload until the signature check passes. Only the body's
-// version and key ID are read before then, and only to pick the key.
-func (s *signer) verifySigned(ctx context.Context, kind Kind, namespaceID string, token []byte) (Payload, error) {
+// verifySigned checks a signed token and returns its body. The body is returned alongside a
+// verification error too, so ModeOff can accept a well-formed token that fails verification;
+// it is nil only when the token is malformed. Callers must not use the payload of a body
+// returned with an error unless the mode allows it.
+//
+// Nothing in the payload is used until the signature check passes. Only the body's version
+// and key ID are read before then, and only to pick the key.
+func (s *signer) verifySigned(ctx context.Context, kind Kind, namespaceID string, token []byte) (*tokenspb.SignedToken_Body, error) {
 	env, body, err := decode(token)
 	if err != nil {
-		return Payload{}, err
+		return nil, err
 	}
 	key, err := s.keys.VerifyingKey(ctx, kind, namespaceID, body.GetKeyId())
 	if err != nil {
-		return Payload{}, err // ErrUnknownKey: retry. ErrKeyRevoked: reject.
+		return body, err // ErrUnknownKey: retry. ErrKeyRevoked: reject.
 	}
 	if err := key.Verify(signedBytes(kind, namespaceID, env.GetBody()), env.GetSignature()); err != nil {
 		// Edited, or moved to another kind or namespace. Every failure is the same rejection,
 		// so a caller learns nothing about why.
-		return Payload{}, ErrInvalidToken
+		return body, ErrInvalidToken
 	}
 	if body.GetNamespaceId() != namespaceID {
-		return Payload{}, ErrInvalidToken
+		return body, ErrInvalidToken
 	}
 	now := s.timeSource.Now()
 	if nb := body.GetStartTime(); nb != nil && now.Add(clockSkew).Before(nb.AsTime()) {
-		return Payload{}, ErrExpired
+		return body, ErrExpired
 	}
 	if exp := body.GetExpireTime(); exp != nil && !now.Add(-clockSkew).Before(exp.AsTime()) {
-		return Payload{}, ErrExpired
+		return body, ErrExpired
 	}
-	return Payload{b: body.GetPayload()}, nil
+	return body, nil
 }
 
 // hostedNamespace returns the namespace's name. If this process does not know the namespace,

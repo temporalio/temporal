@@ -165,6 +165,15 @@ func TestReload(t *testing.T) {
 	_, err = p.VerifyingKey(t.Context(), "kind", "ns", k1.ID)
 	require.ErrorIs(t, err, tokensign.ErrUnknownKey)
 	require.Equal(t, k2.ID, activeID())
+
+	// Leaving no active key takes effect at once; the old active key is not kept.
+	k2.State = tokensign.KeyStateVerifyOnly
+	writeKeyFile(t, path, []tokensigntest.KeySpec{k2})
+	require.NoError(t, p.reload())
+	_, err = p.SigningKey(t.Context(), "kind", "ns")
+	require.ErrorIs(t, err, tokensign.ErrUnknownKey)
+	_, err = p.VerifyingKey(t.Context(), "kind", "ns", k2.ID)
+	require.NoError(t, err)
 }
 
 func TestStartStop(t *testing.T) {
