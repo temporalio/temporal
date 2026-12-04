@@ -4705,6 +4705,132 @@ func (s *nodeSuite) TestTakeDueSpeculativePureTasks_DropsReplacedComponentTasks(
 	s.Empty(root.newTasks)
 }
 
+func (s *nodeSuite) TestSpeculativePureSingletonReplacesPersistedTask() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSingletonReplacePureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.nodeBackend.HandleChasmSkipPersistenceEnabled = func() bool { return true }
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	nextPureTime := now.Add(time.Hour)
+
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestSingletonReplacePureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: nextPureTime}, &TestPureTask{})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
+	s.nodeBackend.TasksByCategory = nil
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 3 }
+
+	mutableCtx = NewMutableContext(ctx, root)
+	component, err = root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	replacement := &TestSingletonReplacePureTask{Data: []byte("next pure task")}
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, replacement)
+	s.NoError(root.ApplySpeculativeTransition(ctx))
+	s.True(root.HasPendingPureTaskRemoval())
+	s.Empty(s.nodeBackend.TasksByCategory)
+
+	due, err := root.takeDueSpeculativePureTasks(now)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Same(replacement, due[0].task)
+
+	s.NoError(root.EachPureTask(now, func(NodePureTask, TaskAttributes, any) (bool, error) {
+		s.FailNow("superseded pure task reached its executor")
+		return false, nil
+	}))
+	s.True(root.HasPendingPureTaskRemoval())
+	mutation, err := root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	componentAttr := mutation.UpdatedNodes[""].GetMetadata().GetComponentAttributes()
+	s.Require().Len(componentAttr.GetPureTasks(), 1)
+	s.Equal(testPureTaskTypeID, componentAttr.GetPureTasks()[0].GetTypeId())
+	s.False(root.HasPendingPureTaskRemoval())
+	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
+	s.Equal(nextPureTime, s.nodeBackend.TasksByCategory[tasks.CategoryTimer][0].GetVisibilityTime())
+}
+
+func (s *nodeSuite) TestInvalidSpeculativePureSingletonReplacementKeepsPersistedTask() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.testLibrary.mockSingletonReplacePureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestSingletonReplacePureTask{Data: []byte("old")})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	persisted := root.serializedNode.GetMetadata().GetComponentAttributes().GetPureTasks()
+	s.Require().Len(persisted, 1)
+	oldTask := common.CloneProto(persisted[0])
+
+	tl, ok := s.logger.(*testlogger.TestLogger)
+	s.Require().True(ok)
+	tl.Expect(testlogger.Error, "task attributes cannot have both destination and scheduled specified")
+	mutableCtx = NewMutableContext(ctx, root)
+	component, err = root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{
+		ScheduledTime: now,
+		Destination:   "outbound",
+	}, &TestSingletonReplacePureTask{Data: []byte("replacement")})
+	var internalErr *serviceerror.Internal
+	s.ErrorAs(root.ApplySpeculativeTransition(ctx), &internalErr)
+
+	persisted = root.serializedNode.GetMetadata().GetComponentAttributes().GetPureTasks()
+	s.Require().Len(persisted, 1)
+	s.ProtoEqual(oldTask, persisted[0])
+}
+
+func (s *nodeSuite) TestSpeculativePureSingletonIgnoresNewTaskWhilePersistedTaskIsValid() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	oldValid := true
+	s.testLibrary.mockSingletonIgnorePureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, _ TaskInvocation, task *TestSingletonIgnorePureTask) (bool, error) {
+			return string(task.Data) != "old" || oldValid, nil
+		}).AnyTimes()
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	addTask := func(task *TestSingletonIgnorePureTask) {
+		mutableCtx := NewMutableContext(ctx, root)
+		component, err := root.Component(mutableCtx, ComponentRef{})
+		s.NoError(err)
+		mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, task)
+	}
+	addTask(&TestSingletonIgnorePureTask{Data: []byte("old")})
+	_, err := root.CloseTransaction(ctx, true)
+	s.NoError(err)
+
+	replacement := &TestSingletonIgnorePureTask{Data: []byte("new")}
+	addTask(replacement)
+	s.NoError(root.ApplySpeculativeTransition(ctx))
+	due, err := root.takeDueSpeculativePureTasks(now)
+	s.NoError(err)
+	s.Empty(due)
+	s.Len(root.serializedNode.GetMetadata().GetComponentAttributes().GetPureTasks(), 1)
+
+	oldValid = false
+	addTask(replacement)
+	s.NoError(root.ApplySpeculativeTransition(ctx))
+	due, err = root.takeDueSpeculativePureTasks(now)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Same(replacement, due[0].task)
+	s.Empty(root.serializedNode.GetMetadata().GetComponentAttributes().GetPureTasks())
+}
+
 func (s *nodeSuite) enableSpeculativePureTasks() {
 	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
 		return SpeculativeOptions{EnableTasks: true}
@@ -8259,6 +8385,9 @@ func TestTransactionState_EveryFieldCovered(t *testing.T) {
 		}},
 		{name: "new tasks", field: "newTasks", change: func(s *transactionState) {
 			s.newTasks["component"] = []taskWithAttributes{{}}
+		}},
+		{name: "speculative task removals", field: "speculativeTaskRemovals", change: func(s *transactionState) {
+			s.speculativeTaskRemovals = map[*Node]bool{&Node{}: false}
 		}},
 		{name: "immediate pure tasks", field: "immediatePureTasks", change: func(s *transactionState) {
 			s.immediatePureTasks["component"] = []taskWithAttributes{{}}
