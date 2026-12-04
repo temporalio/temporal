@@ -21,7 +21,6 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/adminservice/v1"
 	batchspb "go.temporal.io/server/api/batch/v1"
-	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
@@ -33,8 +32,6 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
-	workercommon "go.temporal.io/server/service/worker/common"
-	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 const (
@@ -47,8 +44,7 @@ const (
 )
 
 var (
-	errNamespaceMismatch            = errors.New("namespace mismatch")
-	errAdminBatchNamespaceNotSystem = errors.New("admin batches should run in the system namespace")
+	errNamespaceMismatch = errors.New("namespace mismatch")
 
 	batchQuotaRequest = quotas.Request{
 		Token: 1,
@@ -57,16 +53,21 @@ var (
 
 // batchProcessorConfig holds the configuration for batch processing
 type batchProcessorConfig struct {
-	targetNamespace   string
-	adjustedQuery     string
-	batchType         enumspb.BatchOperationType
-	concurrency       int
+	targetNamespace     string
+	adjustedQuery       string
+	targetExecutionType enumspb.ExecutionType
+	concurrency         int
+	// heartbeatTimeout is the activity's heartbeat timeout. Zero means unset.
+	heartbeatTimeout  time.Duration
 	initialPageToken  []byte
 	initialExecutions []*commonpb.WorkflowExecution
-	// initialTargetExecutions holds an explicit list of activity target
-	// executions to process, set instead of initialExecutions when the request
-	// targets activity executions directly rather than via a visibility query.
+	// initialTargetExecutions holds an explicit list of target executions to
+	// process, set instead of initialExecutions when the request targets
+	// executions directly rather than via a visibility query.
 	initialTargetExecutions []*commonpb.Execution
+	// allNamespaces is set for a refresh tasks admin batch across all namespaces, which lists executions
+	// through the Visibility Admin API instead of in targetNamespace.
+	allNamespaces bool
 }
 
 // batchWorkerProcessor defines the interface for different worker processor types
@@ -75,25 +76,32 @@ type batchWorkerProcessor func(
 	taskCh chan task,
 	respCh chan taskResponse,
 	rateLimiter quotas.RequestRateLimiter,
-	sdkClient sdkclient.Client,
 	frontendClient workflowservice.WorkflowServiceClient,
 	metricsHandler metrics.Handler,
 	logger log.Logger,
 )
 
-// page represents a page of workflow executions to be processed
+// page represents a page of executions to be processed
 type page struct {
-	// executionInfos holds workflow executions for workflow batch operations;
-	// targetExecutionInfo holds activity executions for activity batch
-	// operations (terminate/cancel/delete activities). Exactly one is populated.
-	executionInfos      []*workflowpb.WorkflowExecutionInfo
-	targetExecutionInfo []*commonpb.Execution
-	submittedCount      int
-	successCount        int
-	errorCount          int
-	nextPageToken       []byte
-	pageNumber          int
-	prev, next          *page
+	// executionInfos holds workflow executions, and targetExecutionInfo holds
+	// non-workflow executions for batch operations that target them (e.g.
+	// terminate/cancel/delete activities). Both user batches and
+	// single-namespace admin batches use these fields.
+	//
+	// crossNamespaceExecutionInfos holds results from the Visibility Admin API
+	// for admin tasks across all namespaces (currently only task refresh).
+	// Each result includes the target namespace ID and archetype ID needed to
+	// route the task.
+	// Only one execution slice is populated per page.
+	executionInfos               []*workflowpb.WorkflowExecutionInfo
+	targetExecutionInfo          []*commonpb.Execution
+	crossNamespaceExecutionInfos []*adminservice.VisibilityExecutionInfo
+	submittedCount               int
+	successCount                 int
+	errorCount                   int
+	nextPageToken                []byte
+	pageNumber                   int
+	prev, next                   *page
 }
 
 // hasNext returns true if there are more pages to fetch
@@ -101,13 +109,13 @@ func (p *page) hasNext() bool {
 	return len(p.nextPageToken) > 0
 }
 
-// length returns the number of executions in this page. For activity batch
-// operations the executions are held in targetExecutionInfo; for all other
-// batch types they are held in executionInfos. Only one of the two is ever
-// populated for a given page.
+// length returns the number of executions in this page. Exactly one execution slice is populated.
 func (p *page) length() int {
 	if len(p.targetExecutionInfo) > 0 {
 		return len(p.targetExecutionInfo)
+	}
+	if len(p.crossNamespaceExecutionInfos) > 0 {
+		return len(p.crossNamespaceExecutionInfos)
 	}
 	return len(p.executionInfos)
 }
@@ -127,9 +135,12 @@ func (p *page) nextTask() task {
 		attempts: 1,
 		page:     p,
 	}
-	if len(p.targetExecutionInfo) > 0 {
+	switch {
+	case len(p.targetExecutionInfo) > 0:
 		t.targetExecution = p.targetExecutionInfo[p.submittedCount]
-	} else {
+	case len(p.crossNamespaceExecutionInfos) > 0:
+		t.crossNamespaceExecutionInfo = p.crossNamespaceExecutionInfos[p.submittedCount]
+	default:
 		t.executionInfo = p.executionInfos[p.submittedCount]
 	}
 	return t
@@ -172,51 +183,38 @@ func fetchPage(
 		}, nil
 	}
 
-	// Terminate/Cancel/Delete Activities batch types operate on activity executions,
-	// so they are listed via ListActivityExecutions; all other batch types list workflow executions.
+	// Workflow executions are listed via ListWorkflow; other target executions
+	// are listed via their own visibility API.
 	var executionInfos []*workflowpb.WorkflowExecutionInfo
 	var targetExecutionInfo []*commonpb.Execution
 	var nextPageToken []byte
-	if isActivityBatchType(config.batchType) {
-		resp, err := sdkClient.WorkflowService().ListActivityExecutions(ctx,
-			&workflowservice.ListActivityExecutionsRequest{
-				Namespace:     config.targetNamespace,
-				PageSize:      int32(pageSize),
-				NextPageToken: pageToken,
-				Query:         config.adjustedQuery,
-			})
-		if err != nil {
-			if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
-				return nil, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidArgument", err)
-			}
-			return nil, err
-		}
-
-		targetExecutionInfo = make([]*commonpb.Execution, 0, len(resp.GetExecutions()))
-		for _, activityExecution := range resp.GetExecutions() {
-			targetExecutionInfo = append(targetExecutionInfo, &commonpb.Execution{
-				Type:       enumspb.EXECUTION_TYPE_ACTIVITY,
-				BusinessId: activityExecution.GetActivityId(),
-				RunId:      activityExecution.GetRunId(),
-			})
-		}
-		nextPageToken = resp.NextPageToken
-	} else {
-		resp, err := sdkClient.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
+	var err error
+	switch config.targetExecutionType {
+	case enumspb.EXECUTION_TYPE_ACTIVITY:
+		targetExecutionInfo, nextPageToken, err = listActivityExecutions(ctx, sdkClient, config, pageToken)
+	case enumspb.EXECUTION_TYPE_NEXUS_OPERATION:
+		targetExecutionInfo, nextPageToken, err = listNexusOperationExecutions(ctx, sdkClient, config, pageToken)
+	case enumspb.EXECUTION_TYPE_WORKFLOW:
+		var resp *workflowservice.ListWorkflowExecutionsResponse
+		resp, err = sdkClient.ListWorkflow(ctx, &workflowservice.ListWorkflowExecutionsRequest{
 			PageSize:      int32(pageSize),
 			NextPageToken: pageToken,
 			Query:         config.adjustedQuery,
 		})
-		if err != nil {
-			if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
-				return nil, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidArgument", err)
-			}
-			return nil, err
+		if err == nil {
+			executionInfos = make([]*workflowpb.WorkflowExecutionInfo, 0, len(resp.Executions))
+			executionInfos = append(executionInfos, resp.Executions...)
+			nextPageToken = resp.NextPageToken
 		}
-
-		executionInfos = make([]*workflowpb.WorkflowExecutionInfo, 0, len(resp.Executions))
-		executionInfos = append(executionInfos, resp.Executions...)
-		nextPageToken = resp.NextPageToken
+	default:
+		err = temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("unsupported target execution type %v", config.targetExecutionType), "UnsupportedTargetExecutionType", nil)
+	}
+	if err != nil {
+		if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
+			return nil, temporal.NewNonRetryableApplicationError(err.Error(), "InvalidArgument", err)
+		}
+		return nil, err
 	}
 
 	return &page{
@@ -225,6 +223,75 @@ func fetchPage(
 		nextPageToken:       nextPageToken,
 		pageNumber:          pageNumber,
 	}, nil
+}
+
+// listActivityExecutions lists a page of standalone activity executions as
+// target executions.
+func listActivityExecutions(
+	ctx context.Context,
+	sdkClient sdkclient.Client,
+	config batchProcessorConfig,
+	pageToken []byte,
+) ([]*commonpb.Execution, []byte, error) {
+	resp, err := sdkClient.WorkflowService().ListActivityExecutions(ctx,
+		&workflowservice.ListActivityExecutionsRequest{
+			Namespace:     config.targetNamespace,
+			PageSize:      int32(pageSize),
+			NextPageToken: pageToken,
+			Query:         config.adjustedQuery,
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	executions := make([]*commonpb.Execution, 0, len(resp.GetExecutions()))
+	for _, activityExecution := range resp.GetExecutions() {
+		executions = append(executions, &commonpb.Execution{
+			Type:       enumspb.EXECUTION_TYPE_ACTIVITY,
+			BusinessId: activityExecution.GetActivityId(),
+			RunId:      activityExecution.GetRunId(),
+		})
+	}
+	return executions, resp.GetNextPageToken(), nil
+}
+
+// listNexusOperationExecutions lists a page of standalone Nexus operation
+// executions as target executions.
+func listNexusOperationExecutions(
+	ctx context.Context,
+	sdkClient sdkclient.Client,
+	config batchProcessorConfig,
+	pageToken []byte,
+) ([]*commonpb.Execution, []byte, error) {
+	resp, err := sdkClient.WorkflowService().ListNexusOperationExecutions(ctx,
+		&workflowservice.ListNexusOperationExecutionsRequest{
+			Namespace:     config.targetNamespace,
+			PageSize:      int32(pageSize),
+			NextPageToken: pageToken,
+			Query:         config.adjustedQuery,
+		})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	executions := make([]*commonpb.Execution, 0, len(resp.GetOperations()))
+	for _, operationExecution := range resp.GetOperations() {
+		executions = append(executions, &commonpb.Execution{
+			Type:       enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
+			BusinessId: operationExecution.GetOperationId(),
+			RunId:      operationExecution.GetRunId(),
+		})
+	}
+	return executions, resp.GetNextPageToken(), nil
+}
+
+// heartbeatInterval returns 1/4th fraction of the activity's heartbeat timeout.
+// By default, returns 10s/4 = 2.5s.
+func heartbeatInterval(heartbeatTimeout time.Duration) time.Duration {
+	if heartbeatTimeout <= 0 {
+		heartbeatTimeout = defaultActivityHeartBeatTimeout
+	}
+	return heartbeatTimeout / 4
 }
 
 // processWorkflowsWithProactiveFetching handles the core logic for both batch activity functions
@@ -241,29 +308,35 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 ) (HeartBeatDetails, error) {
 
 	concurrency := int(math.Max(1, float64(config.concurrency)))
+	fetchNextPage := func(pageToken []byte, pageNumber int) (*page, error) {
+		if config.allNamespaces {
+			return fetchAllNamespacesPage(ctx, a.AdminClient, config, pageToken, pageNumber)
+		}
+		return fetchPage(ctx, sdkClient, config, pageToken, pageNumber)
+	}
 
 	taskCh := make(chan task, concurrency)
 	respCh := make(chan taskResponse, concurrency)
 
-	// Ticker for frequent heartbeats to avoid timeout during slow processing, 1/4 of the default heartbeat timeout (10s)
-	heartbeatTicker := time.NewTicker(defaultActivityHeartBeatTimeout / 4)
+	// Ticker for frequent heartbeats to avoid timeout during slow processing.
+	heartbeatTicker := time.NewTicker(heartbeatInterval(config.heartbeatTimeout))
 	defer heartbeatTicker.Stop()
 
 	for range concurrency {
-		go startWorkerProcessor(ctx, taskCh, respCh, rateLimiter, sdkClient, a.FrontendClient, metricsHandler, logger)
+		go startWorkerProcessor(ctx, taskCh, respCh, rateLimiter, a.FrontendClient, metricsHandler, logger)
 	}
 
 	// Initialize the first p from initial executions or fetch from query
 	var p *page
 	if len(config.initialTargetExecutions) > 0 {
-		if isActivityBatchType(config.batchType) {
+		if config.targetExecutionType != enumspb.EXECUTION_TYPE_WORKFLOW {
 			p = &page{
 				targetExecutionInfo: config.initialTargetExecutions,
 				nextPageToken:       config.initialPageToken,
 				pageNumber:          hbd.CurrentPage,
 			}
 		} else {
-			// Workflow batch types process tasks via executionInfo, not
+			// Workflow targets process tasks via executionInfo, not
 			// targetExecutionInfo; convert the target executions
 			// (business_id/run_id) into WorkflowExecutionInfo.
 			executionInfos := make([]*workflowpb.WorkflowExecutionInfo, 0, len(config.initialTargetExecutions))
@@ -282,11 +355,11 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 			}
 		}
 	} else if len(config.initialExecutions) > 0 {
-		if isActivityBatchType(config.batchType) {
+		if config.targetExecutionType != enumspb.EXECUTION_TYPE_WORKFLOW {
 			targetExecutions := make([]*commonpb.Execution, 0, len(config.initialExecutions))
 			for _, exec := range config.initialExecutions {
 				targetExecutions = append(targetExecutions, &commonpb.Execution{
-					Type:       enumspb.EXECUTION_TYPE_ACTIVITY,
+					Type:       config.targetExecutionType,
 					BusinessId: exec.GetWorkflowId(),
 					RunId:      exec.GetRunId(),
 				})
@@ -312,7 +385,7 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 	} else {
 		// Fetch page of executions if needed
 		var err error
-		p, err = fetchPage(ctx, sdkClient, config, config.initialPageToken, hbd.CurrentPage)
+		p, err = fetchNextPage(config.initialPageToken, hbd.CurrentPage)
 		if err != nil {
 			metrics.BatcherOperationFailures.With(metricsHandler).Record(1)
 			return HeartBeatDetails{}, fmt.Errorf("failed to fetch next page: %w", err)
@@ -322,7 +395,7 @@ func (a *activities) processWorkflowsWithProactiveFetching(
 	for {
 		// Check if we need to fetch next page
 		if p.hasNext() && p.allSubmitted() {
-			nextPage, err := fetchPage(ctx, sdkClient, config, p.nextPageToken, p.pageNumber+1)
+			nextPage, err := fetchNextPage(p.nextPageToken, p.pageNumber+1)
 			if err != nil {
 				metrics.BatcherOperationFailures.With(metricsHandler).Record(1)
 				return HeartBeatDetails{}, fmt.Errorf("failed to fetch next page: %w", err)
@@ -391,6 +464,7 @@ func (a *activities) checkAndGetTargetNamespace(batchParams *batchspb.BatchOpera
 			return "", errAdminBatchNamespaceNotSystem
 		}
 		adminReq := batchParams.GetAdminRequest()
+		// Empty for a refresh across all namespaces.
 		return adminReq.Namespace, nil
 	}
 	// user batch
@@ -401,15 +475,6 @@ func (a *activities) checkAndGetTargetNamespace(batchParams *batchspb.BatchOpera
 		return "", errNamespaceMismatch
 	}
 	return a.namespace.String(), nil
-}
-
-func isAdminRequest(batchParams *batchspb.BatchOperationInput) bool {
-	return batchParams.AdminRequest != nil
-}
-
-func isAdminDelegatedRequest(batchParams *batchspb.BatchOperationInput) bool {
-	_, ok := batchParams.GetAdminRequest().GetOperation().(*adminservice.StartAdminBatchOperationRequest_DelegationOperation)
-	return ok
 }
 
 // BatchActivityWithProtobuf is an activity for processing batch operations using protobuf as the input type.
@@ -460,34 +525,56 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 		//nolint:staticcheck // SA1019: Executions is deprecated but still needed for backward compatibility
 		executions = batchParams.Request.Executions
 		targetExecutions = batchParams.Request.GetTargetExecutions()
+		requestedRPS := float64(batchParams.Request.GetMaxOperationsPerSecond())
 		rateLimiter = quotas.NewRequestRateLimiterAdapter(quotas.NewDefaultOutgoingRateLimiter(func() float64 {
-			return float64(a.rps(targetNS))
+			return getOperationRPS(float64(a.rps(targetNS)), requestedRPS)
 		}))
 	}
+
+	targetExecutionType := TargetExecutionTypeForRequest(batchParams.GetRequest())
 
 	if startOver {
 		estimateCount := int64(len(executions) + len(targetExecutions)) // NOTE: only one of these will ever be > 0
 		if len(visibilityQuery) > 0 {
 			var count int64
 			var err error
-			if isActivityBatchType(batchParams.BatchType) {
-				// Activity batch types operate on activity executions, which are
-				// counted via CountActivityExecutions rather than CountWorkflow.
-				var resp *workflowservice.CountActivityExecutionsResponse
-				resp, err = sdkClientForTargetNS.WorkflowService().CountActivityExecutions(ctx, &workflowservice.CountActivityExecutionsRequest{
-					Namespace: targetNS,
-					Query:     visibilityQuery,
-				})
+			if allNamespaces(batchParams) {
+				var resp *adminservice.CountExecutionsResponse
+				resp, err = a.AdminClient.CountExecutions(ctx, &adminservice.CountExecutionsRequest{Query: visibilityQuery})
 				if err == nil {
 					count = resp.GetCount()
 				}
 			} else {
-				var resp *workflowservice.CountWorkflowExecutionsResponse
-				resp, err = sdkClientForTargetNS.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{
-					Query: visibilityQuery,
-				})
-				if err == nil {
-					count = resp.GetCount()
+				switch targetExecutionType {
+				case enumspb.EXECUTION_TYPE_ACTIVITY:
+					var resp *workflowservice.CountActivityExecutionsResponse
+					resp, err = sdkClientForTargetNS.WorkflowService().CountActivityExecutions(ctx, &workflowservice.CountActivityExecutionsRequest{
+						Namespace: targetNS,
+						Query:     visibilityQuery,
+					})
+					if err == nil {
+						count = resp.GetCount()
+					}
+				case enumspb.EXECUTION_TYPE_NEXUS_OPERATION:
+					var resp *workflowservice.CountNexusOperationExecutionsResponse
+					resp, err = sdkClientForTargetNS.WorkflowService().CountNexusOperationExecutions(ctx, &workflowservice.CountNexusOperationExecutionsRequest{
+						Namespace: targetNS,
+						Query:     visibilityQuery,
+					})
+					if err == nil {
+						count = resp.GetCount()
+					}
+				case enumspb.EXECUTION_TYPE_WORKFLOW:
+					var resp *workflowservice.CountWorkflowExecutionsResponse
+					resp, err = sdkClientForTargetNS.CountWorkflow(ctx, &workflowservice.CountWorkflowExecutionsRequest{
+						Query: visibilityQuery,
+					})
+					if err == nil {
+						count = resp.GetCount()
+					}
+				default:
+					err = temporal.NewNonRetryableApplicationError(
+						fmt.Sprintf("unsupported target execution type %v", targetExecutionType), "UnsupportedTargetExecutionType", nil)
 				}
 			}
 			if err != nil {
@@ -507,11 +594,13 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 	config := batchProcessorConfig{
 		targetNamespace:         targetNS,
 		adjustedQuery:           visibilityQuery,
-		batchType:               batchParams.BatchType,
+		targetExecutionType:     targetExecutionType,
 		concurrency:             a.getOperationConcurrency(int(batchParams.Concurrency)),
+		heartbeatTimeout:        batchParams.GetActivityHeartbeatTimeout().AsDuration(),
 		initialPageToken:        hbd.PageToken,
 		initialExecutions:       executions,
 		initialTargetExecutions: targetExecutions,
+		allNamespaces:           allNamespaces(batchParams),
 	}
 
 	// Create a wrapper for the task processor
@@ -520,12 +609,11 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 		taskCh chan task,
 		respCh chan taskResponse,
 		rateLimiter quotas.RequestRateLimiter,
-		sdkClient sdkclient.Client,
 		frontendClient workflowservice.WorkflowServiceClient,
 		metricsHandler metrics.Handler,
 		logger log.Logger,
 	) {
-		a.startTaskProcessor(ctx, batchParams, targetNS, taskCh, respCh, rateLimiter, sdkClient, frontendClient, metricsHandler, logger)
+		a.startTaskProcessor(ctx, batchParams, targetNS, taskCh, respCh, rateLimiter, frontendClient, metricsHandler, logger)
 	}
 
 	return a.processWorkflowsWithProactiveFetching(ctx, config, workerProcessor, rateLimiter, sdkClientForTargetNS, metricsHandler, logger, hbd)
@@ -555,26 +643,21 @@ func (a *activities) adjustQueryBatchTypeEnum(query string, batchType enumspb.Ba
 		enumspb.BATCH_OPERATION_TYPE_UPDATE_EXECUTION_OPTIONS, enumspb.BATCH_OPERATION_TYPE_UPDATE_WORKFLOW_EXECUTION_OPTIONS,
 		enumspb.BATCH_OPERATION_TYPE_UNPAUSE_ACTIVITY, enumspb.BATCH_OPERATION_TYPE_UPDATE_ACTIVITY_OPTIONS,
 		enumspb.BATCH_OPERATION_TYPE_RESET_ACTIVITY, enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY:
+		enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY, enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+		enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION:
 		return fmt.Sprintf("(%s) AND (%s)", query, statusRunningOrPausedQueryFilter)
 	default:
 		return query
 	}
 }
 
-func (a *activities) adjustQueryAdminBatchType(
-	batchParams *batchspb.BatchOperationInput,
-) string {
-	adminReq := batchParams.GetAdminRequest()
-	// if a user batch is delegated as an admin batch
-	if isAdminDelegatedRequest(batchParams) {
-		batchType := batchParams.BatchType
-		return a.adjustQueryBatchTypeEnum(adminReq.GetVisibilityQuery(), batchType)
+// getOperationRPS returns the rate for a batch operation.
+// It is the requested RPS (if set), capped by the configured RPS.
+func getOperationRPS(maxRPS, requestedRPS float64) float64 {
+	if requestedRPS <= 0 {
+		return maxRPS
 	}
-	// other admin batch:
-	// RefreshWorkflowTasks applies to both open and closed workflows,
-	// so no additional filter is needed - return query as-is.
-	return adminReq.GetVisibilityQuery()
+	return min(requestedRPS, maxRPS)
 }
 
 func (a *activities) getOperationConcurrency(concurrency int) int {
@@ -602,7 +685,6 @@ func (a *activities) startTaskProcessor(
 	taskCh chan task,
 	respCh chan taskResponse,
 	limiter quotas.RequestRateLimiter,
-	sdkClient sdkclient.Client,
 	frontendClient workflowservice.WorkflowServiceClient,
 	metricsHandler metrics.Handler,
 	logger log.Logger,
@@ -616,11 +698,11 @@ func (a *activities) startTaskProcessor(
 				return
 			}
 
-			if task.executionInfo == nil && task.targetExecution == nil {
+			if task.executionInfo == nil && task.targetExecution == nil && task.crossNamespaceExecutionInfo == nil {
 				continue
 			}
 
-			a.processTaskWithRetries(ctx, batchOperation, targetNamespace, task, respCh, limiter, sdkClient, frontendClient, metricsHandler, logger)
+			a.processTaskWithRetries(ctx, batchOperation, targetNamespace, task, respCh, limiter, frontendClient, metricsHandler, logger)
 		}
 	}
 }
@@ -646,7 +728,6 @@ func (a *activities) processSingleTask(
 	targetNamespace string,
 	task task,
 	limiter quotas.RequestRateLimiter,
-	sdkClient sdkclient.Client,
 	frontendClient workflowservice.WorkflowServiceClient,
 	logger log.Logger,
 ) error {
@@ -698,15 +779,67 @@ func (a *activities) processSingleTask(
 				})
 				return err
 			})
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation:
+		err = processTargetTask(ctx, limiter, task,
+			func(execution *commonpb.Execution) error {
+				_, err := frontendClient.TerminateNexusOperationExecution(ctx, &workflowservice.TerminateNexusOperationExecutionRequest{
+					Namespace:   targetNamespace,
+					OperationId: execution.GetBusinessId(),
+					RunId:       execution.GetRunId(),
+					Identity:    operation.TerminateNexusOperationsOperation.GetIdentity(),
+					Reason:      operation.TerminateNexusOperationsOperation.GetReason(),
+					RequestId:   deterministicRequestID(batchOperation.Request.GetJobId(), "terminate-nexus-operation", execution.GetBusinessId(), execution.GetRunId()),
+				})
+				return err
+			})
+	case *workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
+		err = processTargetTask(ctx, limiter, task,
+			func(execution *commonpb.Execution) error {
+				_, err := frontendClient.DeleteNexusOperationExecution(ctx, &workflowservice.DeleteNexusOperationExecutionRequest{
+					Namespace:   targetNamespace,
+					OperationId: execution.GetBusinessId(),
+					RunId:       execution.GetRunId(),
+				})
+				return err
+			})
+	case *workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation:
+		err = processTargetTask(ctx, limiter, task,
+			func(execution *commonpb.Execution) error {
+				_, err := frontendClient.RequestCancelNexusOperationExecution(ctx, &workflowservice.RequestCancelNexusOperationExecutionRequest{
+					Namespace:   targetNamespace,
+					OperationId: execution.GetBusinessId(),
+					RunId:       execution.GetRunId(),
+					Identity:    operation.CancelNexusOperationsOperation.GetIdentity(),
+					Reason:      operation.CancelNexusOperationsOperation.GetReason(),
+					RequestId:   deterministicRequestID(batchOperation.Request.GetJobId(), "cancel-nexus-operation", execution.GetBusinessId(), execution.GetRunId()),
+				})
+				return err
+			})
 	case *workflowservice.StartBatchOperationRequest_TerminationOperation:
 		err = processTask(ctx, limiter, task,
 			func(executionInfo *workflowpb.WorkflowExecutionInfo) error {
-				return sdkClient.TerminateWorkflow(ctx, executionInfo.Execution.WorkflowId, executionInfo.Execution.RunId, batchOperation.Request.Reason)
+				_, err := frontendClient.TerminateWorkflowExecution(ctx, &workflowservice.TerminateWorkflowExecutionRequest{
+					Namespace:         targetNamespace,
+					WorkflowExecution: executionInfo.Execution,
+					Reason:            batchOperation.Request.GetReason(),
+					Details:           operation.TerminationOperation.GetDetails(),
+					Identity:          operation.TerminationOperation.GetIdentity(),
+				})
+				return err
 			})
 	case *workflowservice.StartBatchOperationRequest_CancellationOperation:
 		err = processTask(ctx, limiter, task,
 			func(executionInfo *workflowpb.WorkflowExecutionInfo) error {
-				return sdkClient.CancelWorkflow(ctx, executionInfo.Execution.WorkflowId, executionInfo.Execution.RunId)
+				_, err := frontendClient.RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{
+					Namespace:         targetNamespace,
+					WorkflowExecution: executionInfo.Execution,
+					Identity:          operation.CancellationOperation.GetIdentity(),
+					// Surfaced as the cause of the cancel-requested event.
+					Reason: batchOperation.Request.GetReason(),
+					RequestId: deterministicRequestID(batchOperation.Request.GetJobId(), "cancel",
+						executionInfo.Execution.GetWorkflowId(), executionInfo.Execution.GetRunId()),
+				})
+				return err
 			})
 	case *workflowservice.StartBatchOperationRequest_SignalOperation:
 		err = processTask(ctx, limiter, task,
@@ -716,6 +849,7 @@ func (a *activities) processSingleTask(
 					WorkflowExecution: executionInfo.Execution,
 					SignalName:        operation.SignalOperation.GetSignal(),
 					Input:             operation.SignalOperation.GetInput(),
+					Header:            operation.SignalOperation.GetHeader(),
 					Identity:          operation.SignalOperation.GetIdentity(),
 					RequestId: deterministicRequestID(batchOperation.Request.GetJobId(), "signal",
 						executionInfo.Execution.GetWorkflowId(), executionInfo.Execution.GetRunId(), operation.SignalOperation.GetSignal()),
@@ -805,15 +939,16 @@ func (a *activities) processSingleTask(
 				_, err := frontendClient.UpdateWorkflowExecutionOptions(ctx, &workflowservice.UpdateWorkflowExecutionOptionsRequest{
 					Namespace:                targetNamespace,
 					WorkflowExecution:        executionInfo.Execution,
-					WorkflowExecutionOptions: operation.UpdateWorkflowOptionsOperation.WorkflowExecutionOptions,
-					UpdateMask:               &fieldmaskpb.FieldMask{Paths: operation.UpdateWorkflowOptionsOperation.UpdateMask.Paths},
-					Identity:                 operation.UpdateWorkflowOptionsOperation.Identity,
+					WorkflowExecutionOptions: operation.UpdateWorkflowOptionsOperation.GetWorkflowExecutionOptions(),
+					UpdateMask:               operation.UpdateWorkflowOptionsOperation.GetUpdateMask(),
+					Identity:                 operation.UpdateWorkflowOptionsOperation.GetIdentity(),
 				})
 				return err
 			})
 	case *workflowservice.StartBatchOperationRequest_ResetActivitiesOperation:
 		err = processTask(ctx, limiter, task,
 			func(executionInfo *workflowpb.WorkflowExecutionInfo) error {
+				// Note that ResetAttempts is ignored, and always resets attempt to 1.
 				resetRequest := &workflowservice.ResetActivityRequest{
 					Namespace:              targetNamespace,
 					Execution:              executionInfo.Execution,
@@ -842,9 +977,9 @@ func (a *activities) processSingleTask(
 				updateRequest := &workflowservice.UpdateActivityOptionsRequest{
 					Namespace:       targetNamespace,
 					Execution:       executionInfo.Execution,
-					UpdateMask:      &fieldmaskpb.FieldMask{Paths: operation.UpdateActivityOptionsOperation.UpdateMask.Paths},
-					RestoreOriginal: operation.UpdateActivityOptionsOperation.RestoreOriginal,
-					Identity:        operation.UpdateActivityOptionsOperation.Identity,
+					UpdateMask:      operation.UpdateActivityOptionsOperation.GetUpdateMask(),
+					RestoreOriginal: operation.UpdateActivityOptionsOperation.GetRestoreOriginal(),
+					Identity:        operation.UpdateActivityOptionsOperation.GetIdentity(),
 				}
 
 				switch ao := operation.UpdateActivityOptionsOperation.GetActivity().(type) {
@@ -872,7 +1007,13 @@ func isNonRetryableError(err error, batchType enumspb.BatchOperationType) bool {
 		return false
 	}
 
-	if isExpectedActivityBatchTaskFailure(err, batchType) {
+	// Avoid retry of InvalidArgument because it can burn batch rate limit, and
+	// log the same per-target failure multiple times.
+	if _, isInvalidArgument := errors.AsType[*serviceerror.InvalidArgument](err); isInvalidArgument {
+		return true
+	}
+
+	if isExpectedTargetBatchTaskFailure(err, batchType) {
 		return true
 	}
 
@@ -886,26 +1027,31 @@ func isNonRetryableError(err error, batchType enumspb.BatchOperationType) bool {
 	return false
 }
 
-// isExpectedActivityBatchTaskFailure reports terminal outcomes that are valid for an activity batch target.
-func isExpectedActivityBatchTaskFailure(err error, batchType enumspb.BatchOperationType) bool {
-	if batchType != enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY &&
-		batchType != enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY {
+// isExpectedTargetBatchTaskFailure reports terminal outcomes that are valid for
+// a standalone activity or Nexus operation batch target.
+func isExpectedTargetBatchTaskFailure(err error, batchType enumspb.BatchOperationType) bool {
+	switch batchType {
+	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
+		enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY,
+		enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+		enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION:
+	default:
 		return false
 	}
 
-	// A FailedPrecondition from an activity terminate/cancel means the target
-	// is in a state that will never permit the operation: a terminal status,
-	// or an already-recorded terminate/cancel request with a different request
-	// ID. Retrying cannot change either, so fail fast instead of spending every
+	// A FailedPrecondition from a terminate/cancel means the target is in a
+	// state that will never permit the operation: a terminal status, or an
+	// already-recorded terminate/cancel request with a different request ID.
+	// Retrying cannot change either, so fail fast instead of spending every
 	// AttemptsOnRetryableError -- processTaskWithRetries retries in place with
 	// no backoff.
 	//
-	// Only these two are listed. UNPAUSE_ACTIVITY, UPDATE_ACTIVITY_OPTIONS,
-	// and RESET_ACTIVITY get the same open-status filter appended by
-	// adjustQueryBatchTypeEnum and so reach this path too, but their
-	// FailedPreconditions include states a retry does clear (pending reset,
-	// pending cancellation, deferred Reset(RestoreOriginalOptions)).
-	// DELETE_ACTIVITY gets no Running filter at all, so it never sees the
+	// Only terminate/cancel are listed. UNPAUSE_ACTIVITY,
+	// UPDATE_ACTIVITY_OPTIONS, and RESET_ACTIVITY get the same open-status
+	// filter appended by adjustQueryBatchTypeEnum and so reach this path too,
+	// but their FailedPreconditions include states a retry does clear (pending
+	// reset, pending cancellation, deferred Reset(RestoreOriginalOptions)).
+	// Deletes get no Running filter at all, so they never see the
 	// stale-visibility case this guards against.
 	_, isFailedPrecondition := errors.AsType[*serviceerror.FailedPrecondition](err)
 	return isFailedPrecondition
@@ -920,20 +1066,19 @@ func (a *activities) processTaskWithRetries(
 	task task,
 	respCh chan taskResponse,
 	limiter quotas.RequestRateLimiter,
-	sdkClient sdkclient.Client,
 	frontendClient workflowservice.WorkflowServiceClient,
 	metricsHandler metrics.Handler,
 	logger log.Logger,
 ) {
 	var err error
 	for {
-		err = a.processSingleTask(ctx, batchOperation, ns, task, limiter, sdkClient, frontendClient, logger)
+		err = a.processSingleTask(ctx, batchOperation, ns, task, limiter, frontendClient, logger)
 		if err == nil {
 			metrics.BatcherProcessorSuccess.With(metricsHandler).Record(1)
 			break
 		}
 
-		if !isExpectedActivityBatchTaskFailure(err, batchOperation.BatchType) {
+		if !isExpectedTargetBatchTaskFailure(err, batchOperation.BatchType) {
 			metrics.BatcherProcessorFailures.With(metricsHandler).Record(1)
 			logger.Error("Failed to process batch operation task", tag.Error(err))
 		}
@@ -961,36 +1106,6 @@ func isRetryableTaskError(err error, batchOperation *batchspb.BatchOperationInpu
 	return !nonRetryable
 }
 
-func (a *activities) processAdminTask(
-	ctx context.Context,
-	batchOperation *batchspb.BatchOperationInput,
-	task task,
-	limiter quotas.RequestRateLimiter,
-) error {
-	adminReq := batchOperation.AdminRequest
-	switch adminReq.Operation.(type) {
-	case *adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation:
-		return processTask(ctx, limiter, task,
-			func(executionInfo *workflowpb.WorkflowExecutionInfo) error {
-				archetypeID, err := workercommon.ArchetypeIDFromExecutionInfo(executionInfo)
-				if err != nil {
-					return fmt.Errorf("archetypeID extraction error: %w", err)
-				}
-				_, err = a.HistoryClient.RefreshWorkflowTasks(ctx, &historyservice.RefreshWorkflowTasksRequest{
-					NamespaceId: batchOperation.NamespaceId,
-					ArchetypeId: uint32(archetypeID),
-					Request: &adminservice.RefreshWorkflowTasksRequest{
-						NamespaceId: batchOperation.NamespaceId,
-						Execution:   executionInfo.Execution,
-					},
-				})
-				return err
-			})
-	default:
-		return fmt.Errorf("unknown admin batch type: %T", adminReq.Operation)
-	}
-}
-
 func processTask(
 	ctx context.Context,
 	limiter quotas.RequestRateLimiter,
@@ -1013,9 +1128,9 @@ func processTask(
 	return nil
 }
 
-// processTargetTask is the activity-execution counterpart of processTask,
-// used by the terminate/cancel/delete activity batch operations whose tasks
-// carry an activity target execution rather than a workflow execution.
+// processTargetTask is the counterpart of processTask for batch operations
+// whose tasks carry a non-workflow target execution rather than a workflow
+// execution.
 func processTargetTask(
 	ctx context.Context,
 	limiter quotas.RequestRateLimiter,
@@ -1029,27 +1144,13 @@ func processTargetTask(
 
 	err = procFn(task.targetExecution)
 	if err != nil {
-		// NotFound means the activity is not running or already deleted
+		// NotFound means the target execution is not running or already deleted
 		if !common.IsNotFoundError(err) {
 			return err
 		}
 	}
 
 	return nil
-}
-
-// isActivityBatchType reports whether the batch operation type operates on
-// activity executions (listed via ListActivityExecutions) rather than workflow
-// executions.
-func isActivityBatchType(batchType enumspb.BatchOperationType) bool {
-	switch batchType {
-	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
-		enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY,
-		enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY:
-		return true
-	default:
-		return false
-	}
 }
 
 func isDone(ctx context.Context) bool {

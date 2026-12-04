@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -14,6 +15,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -53,6 +55,7 @@ type (
 
 		Config                        *Config
 		Logger                        log.Logger
+		EventLogger                   otellog.Logger
 		ThrottledLogger               log.Logger
 		TaskManager                   persistence.TaskManager
 		FairTaskManager               persistence.FairTaskManager
@@ -119,6 +122,7 @@ func NewHandler(
 			params.Serializer,
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
+			params.EventLogger,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,
@@ -486,6 +490,14 @@ func (h *Handler) ForceUnloadTaskQueuePartition(
 	return h.engine.ForceUnloadTaskQueuePartition(ctx, request)
 }
 
+func (h *Handler) DrainSessionWorkerQueue(
+	ctx context.Context,
+	request *matchingservice.DrainSessionWorkerQueueRequest,
+) (_ *matchingservice.DrainSessionWorkerQueueResponse, retError error) {
+	defer log.CapturePanic(h.logger, &retError)
+	return h.engine.DrainSessionWorkerQueue(ctx, request)
+}
+
 func (h *Handler) ForceLoadTaskQueuePartition(
 	ctx context.Context,
 	request *matchingservice.ForceLoadTaskQueuePartitionRequest,
@@ -552,7 +564,7 @@ func (h *Handler) PollNexusTaskQueue(ctx context.Context, request *matchingservi
 	if _, err := common.ValidateLongPollContextTimeoutIsSet(
 		ctx,
 		"PollNexusTaskQueue",
-		h.throttledLogger,
+		log.With(h.throttledLogger, tag.NexusStageHandlerTaskDelivery),
 	); err != nil {
 		return nil, err
 	}
@@ -684,11 +696,12 @@ func (h *Handler) CountWorkers(
 	}, nil
 }
 
+// UpdateFairnessState is retained as a no-op for compatibility with older servers and clients.
 func (h *Handler) UpdateFairnessState(
-	ctx context.Context, request *matchingservice.UpdateFairnessStateRequest,
+	_ context.Context, _ *matchingservice.UpdateFairnessStateRequest,
 ) (_ *matchingservice.UpdateFairnessStateResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
-	return h.engine.UpdateFairnessState(ctx, request)
+	return &matchingservice.UpdateFairnessStateResponse{}, nil
 }
 
 func (h *Handler) namespaceName(id namespace.ID) namespace.Name {

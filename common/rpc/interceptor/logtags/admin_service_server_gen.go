@@ -21,13 +21,29 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 		return nil
 	case *adminservice.AddTasksResponse:
 		return nil
+	case *adminservice.ApplyNamespaceMutationRequest:
+		return nil
+	case *adminservice.ApplyNamespaceMutationResponse:
+		return nil
+	case *adminservice.ApplyRemoteClusterNamespaceRepairRequest:
+		return nil
+	case *adminservice.ApplyRemoteClusterNamespaceRepairResponse:
+		return nil
 	case *adminservice.CancelDLQJobRequest:
 		return nil
 	case *adminservice.CancelDLQJobResponse:
 		return nil
+	case *adminservice.CloseNamespaceRestoreRequest:
+		return nil
+	case *adminservice.CloseNamespaceRestoreResponse:
+		return nil
 	case *adminservice.CloseShardRequest:
 		return nil
 	case *adminservice.CloseShardResponse:
+		return nil
+	case *adminservice.CountExecutionsRequest:
+		return nil
+	case *adminservice.CountExecutionsResponse:
 		return nil
 	case *adminservice.DeepHealthCheckRequest:
 		return nil
@@ -97,6 +113,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 		return nil
 	case *adminservice.GetNamespaceReplicationMessagesResponse:
 		return nil
+	case *adminservice.GetRemoteClusterNamespaceRequest:
+		return nil
+	case *adminservice.GetRemoteClusterNamespaceResponse:
+		return nil
 	case *adminservice.GetReplicationMessagesRequest:
 		return nil
 	case *adminservice.GetReplicationMessagesResponse:
@@ -145,6 +165,10 @@ func (wt *WorkflowTags) extractFromAdminServiceServerMessage(message any) []tag.
 	case *adminservice.ListClustersRequest:
 		return nil
 	case *adminservice.ListClustersResponse:
+		return nil
+	case *adminservice.ListExecutionsRequest:
+		return nil
+	case *adminservice.ListExecutionsResponse:
 		return nil
 	case *adminservice.ListHistoryTasksRequest:
 		return nil

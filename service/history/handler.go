@@ -47,6 +47,7 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/rpc/interceptor"
 	sdkconverter "go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute"
@@ -64,9 +65,11 @@ import (
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/replication"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
+	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/fx"
 	"google.golang.org/grpc/health"
 )
@@ -99,6 +102,7 @@ type (
 		archivalMetadata             archiver.ArchivalMetadata
 		hostInfoProvider             membership.HostInfoProvider
 		controller                   shard.Controller
+		workflowCache                wcache.Cache
 		tracer                       trace.Tracer
 		taskQueueManager             persistence.HistoryTaskQueueManager
 		taskCategoryRegistry         tasks.TaskCategoryRegistry
@@ -112,6 +116,7 @@ type (
 		replicationTaskConverterProvider replication.SourceTaskConverterProvider
 		streamReceiverMonitor            replication.StreamReceiverMonitor
 		replicationServerRateLimiter     replication.ServerSchedulerRateLimiter
+		schedulerRateLimiter             queues.SchedulerRateLimiter
 	}
 
 	NewHandlerArgs struct {
@@ -137,6 +142,7 @@ type (
 		ArchivalMetadata             archiver.ArchivalMetadata
 		HostInfoProvider             membership.HostInfoProvider
 		ShardController              shard.Controller
+		WorkflowCache                wcache.Cache
 		EventNotifier                events.Notifier
 		TracerProvider               trace.TracerProvider
 		TaskQueueManager             persistence.HistoryTaskQueueManager
@@ -150,11 +156,15 @@ type (
 		ReplicationTaskConverterFactory replication.SourceTaskConverterProvider
 		StreamReceiverMonitor           replication.StreamReceiverMonitor
 		ReplicationServerRateLimiter    replication.ServerSchedulerRateLimiter
+		SchedulerRateLimiter            queues.SchedulerRateLimiter
 	}
 )
 
 const (
 	serviceName = "temporal.api.workflowservice.v1.HistoryService"
+
+	// restoreRefreshQuotaAPI names a restore's refresh in its task processing rate limiter request.
+	restoreRefreshQuotaAPI = "RestoreRefreshWorkflowTasks"
 )
 
 var (
@@ -1368,6 +1378,31 @@ func (h *Handler) ResetStickyTaskQueue(ctx context.Context, request *historyserv
 	return resp, nil
 }
 
+// UnbindSession unbinds a workflow from a dead multi-session worker whose queue Matching is draining.
+func (h *Handler) UnbindSession(ctx context.Context, request *historyservice.UnbindSessionRequest) (*historyservice.UnbindSessionResponse, error) {
+	namespaceID := namespace.ID(request.GetNamespaceId())
+	if namespaceID == "" {
+		return nil, h.convertError(errNamespaceNotSet)
+	}
+
+	workflowID := request.GetExecution().GetWorkflowId()
+	shardContext, err := h.controller.GetShardByNamespaceWorkflow(namespaceID, workflowID)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+
+	resp, err := engine.UnbindSession(ctx, request)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+
+	return resp, nil
+}
+
 // ReplicateEventsV2 is called by processor to replicate history events for passive namespaces
 func (h *Handler) ReplicateEventsV2(ctx context.Context, request *historyservice.ReplicateEventsV2Request) (*historyservice.ReplicateEventsV2Response, error) {
 	if err := api.ValidateReplicationConfig(h.clusterMetadata); err != nil {
@@ -1719,6 +1754,15 @@ func (h *Handler) RefreshWorkflowTasks(ctx context.Context, request *historyserv
 	if err != nil {
 		return nil, h.convertError(err)
 	}
+	if minConfigVersion := request.GetRequest().GetMinNamespaceConfigVersion(); minConfigVersion != 0 {
+		ns, err := h.checkRefreshNamespaceVersion(namespaceID, minConfigVersion)
+		if err != nil {
+			return nil, err
+		}
+		if err := h.admitRestoreRefresh(ns); err != nil {
+			return nil, err
+		}
+	}
 
 	err = engine.RefreshWorkflowTasks(
 		ctx,
@@ -1733,6 +1777,62 @@ func (h *Handler) RefreshWorkflowTasks(ctx context.Context, request *historyserv
 	}
 
 	return &historyservice.RefreshWorkflowTasksResponse{}, nil
+}
+
+// checkRefreshNamespaceVersion rejects a refresh this host's namespace registry isn't ready for,
+// and returns the namespace. A restore refreshes with the namespace's restore version: tasks
+// regenerated while the registry still shows the namespace SOFT_DELETED would be discarded by the
+// task gate. The registry isn't read through, since it catches up within its refresh interval and
+// the caller retries.
+func (h *Handler) checkRefreshNamespaceVersion(namespaceID namespace.ID, minConfigVersion int64) (*namespace.Namespace, error) {
+	ns, err := h.namespaceRegistry.GetNamespaceByID(namespaceID)
+	if err != nil {
+		return nil, err
+	}
+	if ns.ConfigVersion() < minConfigVersion {
+		return nil, serviceerror.NewUnavailablef(
+			"namespace %s is at config version %d on this host, below the required %d",
+			ns.Name(), ns.ConfigVersion(), minConfigVersion,
+		)
+	}
+	if ns.State() != enumspb.NAMESPACE_STATE_REGISTERED {
+		return nil, serviceerror.NewFailedPreconditionf(
+			"namespace %s is in state %s at config version %d",
+			ns.Name(), ns.State(), ns.ConfigVersion(),
+		)
+	}
+	return ns, nil
+}
+
+// admitRestoreRefresh takes a token for a restore's refresh from the namespace's task processing
+// rate limiter, at the lowest priority. Higher-priority tasks, including the ones earlier
+// refreshes regenerated, use up the same budget first, so a restore regenerates tasks only as fast
+// as the namespace's task processing leaves room for. The tasks pay for themselves when they run,
+// so a refresh takes one token. It follows the task scheduler's rate limiter settings: with the
+// limiter off it admits every refresh, and in shadow mode it admits every refresh too.
+func (h *Handler) admitRestoreRefresh(ns *namespace.Namespace) error {
+	if !h.config.TaskSchedulerEnableRateLimiter() {
+		return nil
+	}
+	if h.schedulerRateLimiter.Allow(time.Now().UTC(), quotas.NewRequest(
+		restoreRefreshQuotaAPI,
+		1,
+		ns.Name().String(),
+		headers.CallerTypePreemptable,
+		0,
+		"",
+	)) {
+		return nil
+	}
+	metrics.NamespaceRestoreRefreshThrottledCount.With(h.metricsHandler).Record(1, metrics.NamespaceTag(ns.Name().String()))
+	if h.config.TaskSchedulerEnableRateLimiterShadowMode() {
+		return nil
+	}
+	return &serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_RPS_LIMIT,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: fmt.Sprintf("namespace %s has no task processing capacity for a restore refresh", ns.Name()),
+	}
 }
 
 func (h *Handler) GenerateLastHistoryReplicationTasks(
@@ -2039,11 +2139,10 @@ func (h *Handler) ForceDeleteWorkflowExecution(
 	if err != nil {
 		return nil, err
 	}
-	shardID := common.WorkflowIDToHistoryShard(
-		namespaceID.String(),
-		request.Request.Execution.WorkflowId,
-		h.config.NumberOfShards,
-	)
+	shardContext, err := h.controller.GetShardByNamespaceWorkflow(namespaceID, request.Request.Execution.WorkflowId)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
 
 	workflowExecution := request.GetRequest().GetExecution()
 	h.logger.Info("ForceDeleteWorkflowExecution requested",
@@ -2054,7 +2153,8 @@ func (h *Handler) ForceDeleteWorkflowExecution(
 	return forcedeleteworkflowexecution.Invoke(
 		ctx,
 		request,
-		shardID,
+		shardContext,
+		h.workflowCache,
 		h.chasmRegistry,
 		h.persistenceExecutionManager,
 		h.persistenceVisibilityManager,
@@ -2614,7 +2714,7 @@ func (h *Handler) StartNexusOperation(
 	case interface{ ValueAsAny() any }:
 		ps, err := sdkconverter.PreferProtoDataConverter.ToPayloads(r.ValueAsAny())
 		if err != nil {
-			h.logger.Error("failed to encode payload", tag.Error(err), tag.RequestID(requestID))
+			h.logger.Error("failed to encode payload", tag.NexusStageHandlerInbound, tag.Error(err), tag.RequestID(requestID))
 			return nil, serviceerror.NewInternal("internal error (request ID: " + requestID + ")")
 		}
 
@@ -2654,7 +2754,7 @@ func (h *Handler) StartNexusOperation(
 			},
 		}
 	default:
-		h.logger.Error(fmt.Sprintf("invalid result type: %T", result), tag.RequestID(req.Request.RequestId))
+		h.logger.Error(fmt.Sprintf("invalid result type: %T", result), tag.NexusStageHandlerInbound, tag.RequestID(req.Request.RequestId))
 		return nil, serviceerror.NewInternal("internal error (request ID: " + requestID + ")")
 	}
 

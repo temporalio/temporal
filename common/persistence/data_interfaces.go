@@ -135,6 +135,14 @@ type (
 		DBRecordVersion int64
 	}
 
+	// WorkflowRunAlreadyExistsError is returned when a write with CheckRunAlreadyExists set creates a run whose
+	// run ID already exists. Status is the existing run's status.
+	WorkflowRunAlreadyExistsError struct {
+		Msg    string
+		RunID  string
+		Status enumspb.WorkflowExecutionStatus
+	}
+
 	// ConditionFailedError represents a failed conditional update for execution record
 	ConditionFailedError struct {
 		Msg string
@@ -217,6 +225,10 @@ type (
 
 		ArchetypeID chasm.ArchetypeID
 
+		// CheckRunAlreadyExists is set when the run ID was derived rather than randomly generated. The create then
+		// fails with WorkflowRunAlreadyExistsError if a run with this run ID already exists.
+		CheckRunAlreadyExists bool
+
 		NewWorkflowSnapshot WorkflowSnapshot
 		NewWorkflowEvents   []*WorkflowEvents
 	}
@@ -234,6 +246,9 @@ type (
 		Mode UpdateWorkflowMode
 
 		ArchetypeID chasm.ArchetypeID
+
+		// CheckRunAlreadyExists is as on CreateWorkflowExecutionRequest, for NewWorkflowSnapshot only.
+		CheckRunAlreadyExists bool
 
 		UpdateWorkflowMutation WorkflowMutation
 		UpdateWorkflowEvents   []*WorkflowEvents
@@ -455,6 +470,9 @@ type (
 		TaskCategory        tasks.Category
 		InclusiveMinTaskKey tasks.Key
 		ExclusiveMaxTaskKey tasks.Key
+		// BatchSize caps the rows one delete statement removes. Only SQL stores honor it, and
+		// RangeDeleteReplicationTaskFromDLQ ignores it. <= 0 deletes the whole range in one statement.
+		BatchSize int
 	}
 
 	// GetReplicationTasksRequest is used to read tasks from the replication task queue
@@ -560,6 +578,9 @@ type (
 		// conflicting, because persistence implementations may only be able to identify the
 		// first conflict in a set.
 		Conflicting *bool
+		// ConflictVersion is an optional output set to the conflicting row's version when known.
+		// A negative value indicates that no version was reported.
+		ConflictVersion *int64
 	}
 
 	ListTaskQueueUserDataEntriesRequest struct {
@@ -1385,6 +1406,10 @@ func (e *WorkflowConditionFailedError) Error() string {
 	return e.Msg
 }
 
+func (e *WorkflowRunAlreadyExistsError) Error() string {
+	return e.Msg
+}
+
 func (e *ConditionFailedError) Error() string {
 	return e.Msg
 }
@@ -1409,6 +1434,7 @@ func IsConflictErr(err error) bool {
 	switch err.(type) {
 	case *CurrentWorkflowConditionFailedError,
 		*WorkflowConditionFailedError,
+		*WorkflowRunAlreadyExistsError,
 		*ConditionFailedError:
 		return true
 	}

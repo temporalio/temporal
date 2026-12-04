@@ -38,7 +38,7 @@ type (
 		GenerateWorkflowCloseTasks(
 			closedTime time.Time,
 			deleteAfterClose bool,
-			skipCloseTransferTask bool,
+			skipParentVerification bool,
 		) error
 		// GenerateDeleteHistoryEventTask adds a tasks.DeleteHistoryEventTask to the mutable state.
 		// This task is used to delete the history events of the workflow execution after the retention period expires.
@@ -99,6 +99,7 @@ type (
 
 	TaskGeneratorImpl struct {
 		namespaceRegistry namespace.Registry
+		chasmRegistry     *chasm.Registry
 		mutableState      historyi.MutableState
 		config            *configs.Config
 		archivalMetadata  archiver.ArchivalMetadata
@@ -112,6 +113,7 @@ var _ TaskGenerator = (*TaskGeneratorImpl)(nil)
 
 func NewTaskGenerator(
 	namespaceRegistry namespace.Registry,
+	chasmRegistry *chasm.Registry,
 	mutableState historyi.MutableState,
 	config *configs.Config,
 	archivalMetadata archiver.ArchivalMetadata,
@@ -119,6 +121,7 @@ func NewTaskGenerator(
 ) *TaskGeneratorImpl {
 	return &TaskGeneratorImpl{
 		namespaceRegistry: namespaceRegistry,
+		chasmRegistry:     chasmRegistry,
 		mutableState:      mutableState,
 		config:            config,
 		archivalMetadata:  archivalMetadata,
@@ -196,30 +199,20 @@ func (r *TaskGeneratorImpl) GenerateWorkflowStartTasks(
 func (r *TaskGeneratorImpl) GenerateWorkflowCloseTasks(
 	closedTime time.Time,
 	deleteAfterClose bool,
-	skipCloseTransferTask bool,
+	skipParentVerification bool,
 ) error {
 	closeVersion, err := r.mutableState.GetCloseVersion()
 	if err != nil {
 		return err
 	}
 
-	var closeTasks []tasks.Task
-
-	if !skipCloseTransferTask {
-		closeExecutionTask := &tasks.CloseExecutionTask{
-			// TaskID, Visiblitytimestamp is set by shard
-			WorkflowKey:      r.mutableState.GetWorkflowKey(),
-			Version:          closeVersion,
-			DeleteAfterClose: deleteAfterClose,
-		}
-		closeTasks = append(closeTasks, closeExecutionTask)
-	} else {
-		r.logger.Info("Skipping close transfer task generation - already acked on active cluster",
-			tag.WorkflowNamespaceID(r.mutableState.GetExecutionInfo().GetNamespaceId()),
-			tag.WorkflowID(r.mutableState.GetExecutionInfo().GetWorkflowId()),
-			tag.WorkflowRunID(r.mutableState.GetExecutionState().GetRunId()),
-		)
-	}
+	closeTasks := []tasks.Task{&tasks.CloseExecutionTask{
+		// TaskID, VisibilityTimestamp is set by shard
+		WorkflowKey:            r.mutableState.GetWorkflowKey(),
+		Version:                closeVersion,
+		DeleteAfterClose:       deleteAfterClose,
+		SkipParentVerification: skipParentVerification,
+	}}
 
 	// To avoid race condition between visibility close and delete tasks, visibility close task is not created here.
 	// Also, there is no reason to schedule history retention task if workflow executions in about to be deleted.
@@ -286,12 +279,45 @@ func (r *TaskGeneratorImpl) getRetention() (time.Duration, error) {
 	switch err.(type) {
 	case nil:
 		retention = namespaceEntry.Retention()
+		if archetypeRetention, ok := r.getArchetypeRetention(namespaceEntry); ok {
+			retention = archetypeRetention
+		}
 	case *serviceerror.NamespaceNotFound:
 		// namespace is not accessible, use default value above
 	default:
 		return 0, err
 	}
 	return retention, nil
+}
+
+// getArchetypeRetention returns the retention registered by this execution's archetype via
+// chasm.WithRetention, if any. It is floored at the namespace min retention because, unlike the
+// namespace retention, it never goes through the frontend validation that enforces that floor.
+func (r *TaskGeneratorImpl) getArchetypeRetention(namespaceEntry *namespace.Namespace) (time.Duration, bool) {
+	if r.chasmRegistry == nil {
+		return 0, false
+	}
+
+	archetypeID := r.mutableState.ChasmTree().ArchetypeID()
+	if archetypeID == chasm.UnspecifiedArchetypeID {
+		archetypeID = chasm.WorkflowArchetypeID
+	}
+	rc, ok := r.chasmRegistry.ComponentByID(archetypeID)
+	if !ok {
+		return 0, false
+	}
+	retention, ok := rc.Retention(namespaceEntry)
+	if !ok {
+		return 0, false
+	}
+
+	var minRetention time.Duration
+	if namespaceEntry.IsGlobalNamespace() {
+		minRetention = r.config.NamespaceMinRetentionGlobal()
+	} else {
+		minRetention = r.config.NamespaceMinRetentionLocal()
+	}
+	return max(retention, minRetention), true
 }
 
 func (r *TaskGeneratorImpl) GenerateDirtySubStateMachineTasks(
@@ -432,8 +458,10 @@ func (r *TaskGeneratorImpl) GenerateScheduleWorkflowTaskTasks(
 		return serviceerror.NewInternalf("it could be a bug, GenerateScheduleSpeculativeWorkflowTaskTasks must be called for speculative workflow task: %v", workflowTaskScheduledEventID)
 	}
 
-	if r.mutableState.IsStickyTaskQueueSet() {
-		scheduleToStartTimeout := timestamp.DurationValue(r.mutableState.GetExecutionInfo().StickyScheduleToStartTimeout)
+	// A bound workflow's task waits for its worker or the queue's drain, so only ordinary sticky tasks get an S2S timer.
+	if r.mutableState.IsStickyTaskQueueSet() && r.mutableState.SessionWorkerQueue() == "" {
+		_, timeout := r.mutableState.TaskQueueScheduleToStartTimeout(workflowTask.TaskQueue.GetName())
+		scheduleToStartTimeout := timeout.AsDuration()
 		wttt := &tasks.WorkflowTaskTimeoutTask{
 			// TaskID is set by shard
 			WorkflowKey:         r.mutableState.GetWorkflowKey(),
@@ -473,10 +501,11 @@ func (r *TaskGeneratorImpl) GenerateScheduleSpeculativeWorkflowTaskTasks(
 ) error {
 
 	var scheduleToStartTimeout time.Duration
-	if r.mutableState.IsStickyTaskQueueSet() {
-		scheduleToStartTimeout = timestamp.DurationValue(r.mutableState.GetExecutionInfo().StickyScheduleToStartTimeout)
+	if r.mutableState.IsStickyTaskQueueSet() && r.mutableState.SessionWorkerQueue() == "" {
+		_, timeout := r.mutableState.TaskQueueScheduleToStartTimeout(workflowTask.TaskQueue.GetName())
+		scheduleToStartTimeout = timeout.AsDuration()
 	} else {
-		// Speculative WT has ScheduleToStart timeout even on normal task queue.
+		// Speculative WT needs a finite recovery timeout even on normal and session queues.
 		// Normally WT should be added to matching right after being created
 		// (i.e. from UpdateWorkflowExecution API handler), but if this "add" operation failed,
 		// there is no good way to handle the error.
@@ -484,6 +513,8 @@ func (r *TaskGeneratorImpl) GenerateScheduleSpeculativeWorkflowTaskTasks(
 		// and new normal WT will be created.
 		// Note: this timer will also fire if workflow received an update,
 		// but there is no workers available. Speculative WT will time out, and normal WT will be created.
+		// Note: For speculative workflow tasks attached to an exclusive worker, this block of code assigns a default of a 5 second
+		// S2S timer timeout. This is required so that it's retries can be executed effectively.
 		scheduleToStartTimeout = tasks.SpeculativeWorkflowTaskScheduleToStartTimeout
 	}
 

@@ -15,6 +15,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -653,6 +654,7 @@ func (s *historyBuilderSuite) TestWorkflowTaskScheduled() {
 
 func (s *historyBuilderSuite) TestWorkflowTaskStarted() {
 	scheduledEventID := rand.Int63()
+	sessionInfo := &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "stable-identity"}
 	event := s.historyBuilder.AddWorkflowTaskStartedEvent(
 		scheduledEventID,
 		testRequestID,
@@ -664,6 +666,7 @@ func (s *historyBuilderSuite) TestWorkflowTaskStarted() {
 		int64(0),
 		nil,
 		true,
+		sessionInfo,
 	)
 	s.Equal(event, s.flush())
 	protorequire.ProtoEqual(s.T(), &historypb.HistoryEvent{
@@ -682,6 +685,7 @@ func (s *historyBuilderSuite) TestWorkflowTaskStarted() {
 				HistorySizeBytes:            123678,
 
 				TargetWorkerDeploymentVersionChanged: true,
+				SessionInfo:                          sessionInfo,
 			},
 		},
 	}, event)
@@ -2629,6 +2633,24 @@ func (s *historyBuilderSuite) TestAddWorkflowExecutionTimeSkippingTransitionedEv
 		s.True(attrs.DisabledAfterFastForward)
 		s.True(event.WorkerMayIgnore)
 	})
+
+	for _, tc := range []struct {
+		name        string
+		targetDelay time.Duration
+	}{
+		{name: "PastTargetIsClamped", targetDelay: -time.Second},
+		{name: "CurrentTargetIsPreserved"},
+	} {
+		s.Run(tc.name, func() {
+			event := s.historyBuilder.AddWorkflowExecutionTimeSkippingTransitionedEvent(s.now.Add(tc.targetDelay), true)
+
+			protorequire.ProtoEqual(s.T(), &historypb.WorkflowExecutionTimeSkippingTransitionedEventAttributes{
+				TargetTime:               timestamppb.New(s.now),
+				WallClockTime:            timestamppb.New(s.now),
+				DisabledAfterFastForward: true,
+			}, event.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes())
+		})
+	}
 }
 
 func (s *historyBuilderSuite) payloadEncode(value any) (*commonpb.Payload, error) {
@@ -2779,6 +2801,34 @@ func (s *historyBuilderSuite) TestEventStore_SingleOversizedEventAppended() {
 	s.Len(b.memEventsBatches[0], 1)
 	s.Len(b.memLatestBatch, 1)
 	s.NotEqual(batchID, batchID2)
+}
+
+// The batch holding the first event of a run is not split. Splitting resumes once
+// that batch is flushed.
+func (s *historyBuilderSuite) TestEventStore_NoRolloverOfFirstBatch() {
+	b := New(
+		s.mockTimeSource,
+		s.taskIDGenerator,
+		s.version,
+		common.FirstEventID,
+		nil,
+		metrics.NoopMetricsHandler,
+		dynamicconfig.GetIntPropertyFn(1),
+	)
+
+	for range 3 {
+		_, batchID := b.add(makeMarkerEvent(500))
+		s.Equal(common.FirstEventID, batchID)
+	}
+	s.Empty(b.memEventsBatches)
+	s.Len(b.memLatestBatch, 3)
+
+	b.FlushAndCreateNewBatch()
+	_, batchID1 := b.add(makeMarkerEvent(500))
+	_, batchID2 := b.add(makeMarkerEvent(500))
+	s.Len(b.memEventsBatches, 2)
+	s.Len(b.memLatestBatch, 1)
+	s.NotEqual(batchID1, batchID2)
 }
 
 func (s *historyBuilderSuite) TestEventStore_FlushBufferRolloverProducesMultipleBatches() {

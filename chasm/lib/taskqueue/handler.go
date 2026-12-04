@@ -30,7 +30,7 @@ func (h *handler) GetTaskQueueUserData(
 				h.logger.Error("Failed to read task queue user data from CHASM",
 					tag.Error(retErr),
 					tag.WorkflowNamespaceID(req.GetNamespaceId()),
-					tag.WorkflowTaskQueueName(req.GetTaskQueue()),
+					tag.TaskQueueName(req.GetTaskQueue()),
 				)
 			}
 		}

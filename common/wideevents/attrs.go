@@ -4,15 +4,33 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 )
+
+// stringSliceAttr records a []string as a native OTEL slice attribute.
+func stringSliceAttr(key string, values []string) attribute.KeyValue {
+	vals := make([]attribute.Value, len(values))
+	for i, v := range values {
+		vals[i] = attribute.StringValue(v)
+	}
+	return attribute.Slice(key, vals...)
+}
+
+// stringMapAttr records a map[string]string as a native OTEL map attribute.
+func stringMapAttr(key string, m map[string]string) attribute.KeyValue {
+	kvs := make([]attribute.KeyValue, 0, len(m))
+	for k, v := range m {
+		kvs = append(kvs, attribute.String(k, v))
+	}
+	return attribute.Map(key, kvs...)
+}
 
 // jsonAttr records v as a compact JSON string under key rather than a nested structure, so the
 // logging / ingestion layer keeps one low-cardinality field (e.g. details) instead of flattening
 // into a dynamic key per leaf path. Used for composite fields (maps/slices/whole objects).
-func jsonAttr(key string, v any) log.KeyValue {
+func jsonAttr(key string, v any) attribute.KeyValue {
 	if b, err := json.Marshal(v); err == nil {
-		return log.String(key, string(b))
+		return attribute.String(key, string(b))
 	}
-	return log.String(key, fmt.Sprintf("%v", v))
+	return attribute.String(key, fmt.Sprintf("%v", v))
 }
