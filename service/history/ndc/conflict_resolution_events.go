@@ -67,8 +67,10 @@ func (e *conflictEvents) flush(shardContext historyi.ShardContext, err error) {
 // conflictEventsFor returns the collector for ctx, or nil when the events are disabled. Callers
 // check it before reading any state for an event.
 func conflictEventsFor(ctx context.Context) *conflictEvents {
-	events, _ := ctx.Value(conflictEventsContextKey{}).(*conflictEvents)
-	return events
+	if events, ok := ctx.Value(conflictEventsContextKey{}).(*conflictEvents); ok {
+		return events
+	}
+	return nil
 }
 
 func (e *conflictEvents) add(

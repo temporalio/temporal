@@ -2297,7 +2297,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		NewBranchToken: forkedBranchToken,
 	}, nil)
 	mockMutableState.EXPECT().SetHistoryBuilder(gomock.Any()).Times(1)
-	ctx, events := withTestConflictEvents(context.Background())
+	ctx, collected := withTestConflictEvents(context.Background())
 	newRunBranch, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespace.ID(namespaceID),
@@ -2316,14 +2316,14 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 	s.NotNil(newRunBranch)
 	s.Equal(int64(17), executionInfo.LastFirstEventTxnId)
 
-	s.Require().Len(events.payloads, 2)
-	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseBranchCreated, s.runID, map[string]any{
+	s.Require().Len(collected.payloads, 2)
+	requireConflictEvent(s.T(), collected.payloads[0], wideevents.ConflictResolutionPhaseBranchCreated, s.runID, map[string]any{
 		"fork_event_id":                int64(30),
 		"fork_version":                 int64(1),
 		"branch_index":                 int32(2),
 		"current_branch_last_event_id": int64(40),
 	})
-	requireConflictEvent(s.T(), events.payloads[1], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
+	requireConflictEvent(s.T(), collected.payloads[1], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
 		"from_branch_index":         int32(0),
 		"to_branch_index":           int32(2),
 		"new_branch":                true,
@@ -2367,7 +2367,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_S
 		TransactionIDs: []int64{12, 17},
 	}, nil).AnyTimes()
 
-	ctx, events := withTestConflictEvents(context.Background())
+	ctx, collected := withTestConflictEvents(context.Background())
 	_, err := s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespace.ID(namespaceID),
@@ -2381,7 +2381,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_S
 		false)
 	s.NoError(err)
 	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
-	s.Empty(events.payloads)
+	s.Empty(collected.payloads)
 }
 
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_CreateNewBranch_LinksToForkPoint() {
@@ -2405,7 +2405,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		},
 	}
 	forkedBranchToken := []byte("forked-branchToken")
-	events := s.testAppendAfterBranchChange(
+	collected := s.testAppendAfterBranchChange(
 		localVersionHistories,
 		sourceVersionHistories,
 		func(namespaceID string) {
@@ -2425,8 +2425,8 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
 
 	// The switch describes the branch as committed: up to the source's tip, not the fork point.
-	s.Require().Len(events.payloads, 2)
-	requireConflictEvent(s.T(), events.payloads[1], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
+	s.Require().Len(collected.payloads, 2)
+	requireConflictEvent(s.T(), collected.payloads[1], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
 		"new_branch":                true,
 		"fork_event_id":             int64(30),
 		"fork_version":              int64(1),
@@ -2460,7 +2460,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_S
 			},
 		},
 	}
-	events := s.testAppendAfterBranchChange(
+	collected := s.testAppendAfterBranchChange(
 		localVersionHistories,
 		sourceVersionHistories,
 		func(string) {},
@@ -2470,8 +2470,8 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_S
 	)
 	s.Equal(int32(1), localVersionHistories.CurrentVersionHistoryIndex)
 
-	s.Require().Len(events.payloads, 1)
-	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
+	s.Require().Len(collected.payloads, 1)
+	requireConflictEvent(s.T(), collected.payloads[0], wideevents.ConflictResolutionPhaseBranchSwitched, s.runID, map[string]any{
 		"new_branch":              false,
 		"fork_event_id":           int64(30),
 		"to_branch_index":         int32(1),
@@ -2565,7 +2565,7 @@ func (s *workflowReplicatorSuite) testAppendAfterBranchChange(
 		Info:              persistence.BuildHistoryGarbageCleanupInfo(namespaceID, s.workflowID, s.runID),
 	}).Return(nil, nil).Times(1)
 
-	ctx, events := withTestConflictEvents(context.Background())
+	ctx, collected := withTestConflictEvents(context.Background())
 	_, err = s.workflowStateReplicator.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespace.ID(namespaceID),
@@ -2579,7 +2579,7 @@ func (s *workflowReplicatorSuite) testAppendAfterBranchChange(
 		false)
 	s.NoError(err)
 	s.Equal(appendTxnID, executionInfo.LastFirstEventTxnId)
-	return events
+	return collected
 }
 
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_ExternalPayloadStats() {
