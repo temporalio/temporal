@@ -2309,6 +2309,41 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Closes
 	s.Len(mockEach.ExecuteCalls, 1)
 }
 
+func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTaskClosesAfterSpeculativeRemoval() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	task := &tasks.ChasmTaskPure{
+		WorkflowKey:         wakeup.WorkflowKey,
+		VisibilityTimestamp: wakeup.VisibilityTimestamp,
+		TaskID:              s.mustGenerateTaskID(),
+		ArchetypeID:         wakeup.ArchetypeID,
+	}
+	tree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().GetCurrentVersion().Return(int64(2)).AnyTimes()
+	ms.EXPECT().NextTransitionCount().Return(int64(0)).AnyTimes()
+	ms.EXPECT().GetNextEventID().Return(int64(2)).AnyTimes()
+	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+	ms.EXPECT().GetWorkflowKey().Return(task.WorkflowKey).AnyTimes()
+	ms.EXPECT().GetExecutionState().Return(
+		&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
+	).AnyTimes()
+	ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().ToLogicalTimeWithCurrentTimeSkippingOffset(s.now).Return(s.now)
+
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx)
+	gomock.InOrder(
+		tree.EXPECT().EachPureTask(s.now, gomock.Any()).Return(nil),
+		tree.EXPECT().HasPendingPureTaskRemoval().Return(true),
+		wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil),
+	)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
+	s.NoError(resp.ExecutionErr)
+}
+
 func (s *timerQueueActiveTaskExecutorSuite) TestExecuteStateMachineTimerTask_ExecutesAllAvailableTimers() {
 	numInvocations := 0
 
@@ -3227,7 +3262,12 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_DropsFail
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPollersAfterPureTask() {
-	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	wakeup := &tasks.ChasmMemoryTimerTask{
+		WorkflowKey:         definition.NewWorkflowKey(s.namespaceID.String(), tests.WorkflowKey.WorkflowID, tests.WorkflowKey.RunID),
+		VisibilityTimestamp: s.now,
+		ArchetypeID:         tests.ArchetypeID,
+	}
+	mockCache := wcache.NewMockCache(s.controller)
 	chasmTree := historyi.NewMockChasmTree(s.controller)
 	ms := historyi.NewMockMutableState(s.controller)
 	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
@@ -3237,6 +3277,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPol
 	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
 	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
 
+	wakeupHandled := make(chan struct{})
 	gomock.InOrder(
 		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
 			NotifyPollers: true,
@@ -3247,11 +3288,36 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPol
 			BusinessID:  wakeup.WorkflowID,
 			RunID:       wakeup.RunID,
 		}),
-		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().DoAndReturn(func() error {
+			close(wakeupHandled)
+			return nil
+		}),
 	)
 	// The pure task's changes stay in memory.
 	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
 
-	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
-	s.NoError(resp.ExecutionErr)
+	factory := NewMemoryScheduledQueueFactory(memoryScheduledQueueFactoryParams{
+		NamespaceRegistry: s.mockNamespaceCache,
+		ClusterMetadata:   s.mockClusterMetadata,
+		WorkflowCache:     mockCache,
+		Config:            s.config,
+		TimeSource:        s.timeSource,
+		ChasmRegistry:     s.mockShard.ChasmRegistry(),
+		ChasmEngine:       s.mockChasmEngine,
+		MetricsHandler:    metrics.NoopMetricsHandler,
+		TracerProvider:    telemetry.NoopTracerProvider,
+		Logger:            s.logger,
+	})
+	factory.Start()
+	defer factory.Stop()
+	queue := factory.CreateQueue(s.mockShard)
+	queue.Start()
+	defer queue.Stop()
+	queue.NotifyNewTasks([]tasks.Task{wakeup})
+
+	select {
+	case <-wakeupHandled:
+	case <-time.After(5 * time.Second):
+		s.FailNow("CHASM memory timer did not complete the wake-up")
+	}
 }

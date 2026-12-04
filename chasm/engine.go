@@ -180,8 +180,7 @@ type EngineUpdateWithStartExecutionResult = UpdateWithStartExecutionResult[struc
 //     function as output rather than as an error.
 //   - Reads and PollComponent waiters see the transition while the execution is cached, so a
 //     waiter can see state that is later lost.
-//   - Immediate pure tasks run during the transition. Scheduled pure tasks and side-effect tasks
-//     can run from memory when the archetype sets [SpeculativeOptions.EnableTasks].
+//   - Tasks can run from memory when the archetype sets [SpeculativeOptions.EnableTasks].
 //   - Ref returns ErrSpeculativeComponentRef for a component the transition created until it is persisted.
 //   - Replication sees the transition once it is persisted.
 func WithSpeculative() TransitionOption {

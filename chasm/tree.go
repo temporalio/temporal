@@ -191,6 +191,8 @@ type (
 
 		newTasks           map[any][]taskWithAttributes // component value -> task & attributes
 		immediatePureTasks map[any][]taskWithAttributes // similar to newTasks, but will be executed at the end of the transaction
+		// The value reports whether a removed pure task had a physical timer.
+		speculativeTaskRemovals map[*Node]bool
 
 		// Pending framework metadata writes keyed by component value. Applied to
 		// each component's ChasmComponentAttributes during CloseTransaction so
@@ -2080,7 +2082,7 @@ func (n *Node) pruneSpeculativeTasks() error {
 			}
 		}
 
-		kept, err := n.filterExtraSingletonTasks(validTasks)
+		kept, err := node.filterExtraSingletonTasks(validateContext, validTasks)
 		if err != nil {
 			return err
 		}
@@ -2404,6 +2406,7 @@ func (n *Node) speculativeTasksEnabled() bool {
 // filterExtraSingletonTasks keeps one pending task per [WithSingletonTask] type for a component.
 // Replace keeps the last one added and Ignore keeps the first.
 func (n *Node) filterExtraSingletonTasks(
+	validateContext Context,
 	componentTasks []taskWithAttributes,
 ) ([]taskWithAttributes, error) {
 	kept := make([]taskWithAttributes, 0, len(componentTasks))
@@ -2422,6 +2425,13 @@ func (n *Node) filterExtraSingletonTasks(
 		}
 		idx, exists := keptIdxByType[rt.taskTypeID]
 		if !exists {
+			skip, err := n.resolveSpeculativeSingleton(validateContext, rt)
+			if err != nil {
+				return nil, err
+			}
+			if skip {
+				continue
+			}
 			keptIdxByType[rt.taskTypeID] = len(kept)
 			kept = append(kept, t)
 		} else if rt.singletonMode == SingletonTaskModeReplace {
@@ -2429,6 +2439,46 @@ func (n *Node) filterExtraSingletonTasks(
 		}
 	}
 	return kept, nil
+}
+
+// resolveSpeculativeSingleton applies a valid new singleton to the cached logical task list.
+func (n *Node) resolveSpeculativeSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
+	componentAttr := n.serializedNode.GetMetadata().GetComponentAttributes()
+	taskList := &componentAttr.SideEffectTasks
+	if rt.isPureTask {
+		taskList = &componentAttr.PureTasks
+	}
+	idx := singletonTaskIndex(*taskList, rt)
+	if idx < 0 {
+		return false, nil
+	}
+
+	existingTask := (*taskList)[idx]
+	if rt.singletonMode == SingletonTaskModeIgnore {
+		valid, err := n.validatePersistedTask(ctx, existingTask)
+		if err != nil || valid {
+			return valid, err
+		}
+	}
+
+	n.removeLogicalTask(taskList, idx)
+	if n.speculativeTaskRemovals == nil {
+		n.speculativeTaskRemovals = make(map[*Node]bool)
+	}
+	n.speculativeTaskRemovals[n] = n.speculativeTaskRemovals[n] ||
+		(rt.isPureTask && existingTask.GetPhysicalTaskStatus() == physicalTaskStatusCreated)
+	n.markSubtreeDirty()
+	return false, nil
+}
+
+// HasPendingPureTaskRemoval reports whether to close on a pure timer after removing its logical task.
+func (n *Node) HasPendingPureTaskRemoval() bool {
+	for _, hasPhysicalPureTimer := range n.speculativeTaskRemovals {
+		if hasPhysicalPureTimer {
+			return true
+		}
+	}
+	return false
 }
 
 // TransitionDecision describes the engine's actions for a transition.
@@ -2914,18 +2964,9 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 				return err
 			}
 
-			if cleanedUp {
-				// add the current node to UpdatedNodes map if it's not already there
-				encodedPath, err := node.getEncodedPath()
-				if err != nil {
+			if _, removedSpeculatively := n.speculativeTaskRemovals[node]; cleanedUp || removedSpeculatively {
+				if err := n.markMetadataUpdated(node); err != nil {
 					return err
-				}
-				if _, exists := n.mutation.UpdatedNodes[encodedPath]; !exists {
-					// Mark the node as updated so changes will get replicated.
-					node.updateLastUpdateVersionedTransition()
-
-					n.mutation.UpdatedNodes[encodedPath] = node.serializedNode
-					delete(n.mutation.DeletedNodes, encodedPath)
 				}
 			}
 		}
@@ -3116,29 +3157,23 @@ func (n *Node) validateTask(
 	)
 }
 
-func (n *Node) closeTransactionCleanupInvalidTasks(
-	validateContext Context,
-) (bool, error) {
+func (n *Node) validatePersistedTask(ctx Context, task *persistencespb.ChasmComponentAttributes_Task) (bool, error) {
+	instance, err := n.deserializeComponentTask(task)
+	if err != nil {
+		return false, err
+	}
+	return n.validateTask(ctx, TaskInvocation{TaskAttributes: TaskAttributes{
+		ScheduledTime: task.GetScheduledTime().AsTime(),
+		Destination:   task.GetDestination(),
+	}}, instance)
+}
+
+func (n *Node) closeTransactionCleanupInvalidTasks(validateContext Context) (bool, error) {
 	// Validate existing tasks and remove invalid ones.
 	var validationErr error
 	cleanedUp := false
 	deleteFunc := func(existingTask *persistencespb.ChasmComponentAttributes_Task) bool {
-		existingTaskInstance, err := n.deserializeComponentTask(existingTask)
-		if err != nil {
-			validationErr = err
-			return false
-		}
-
-		valid, err := n.validateTask(
-			validateContext,
-			TaskInvocation{
-				TaskAttributes: TaskAttributes{
-					ScheduledTime: existingTask.ScheduledTime.AsTime(),
-					Destination:   existingTask.Destination,
-				},
-			},
-			existingTaskInstance,
-		)
+		valid, err := n.validatePersistedTask(validateContext, existingTask)
 		if err != nil {
 			validationErr = err
 			return false
@@ -3173,23 +3208,31 @@ func (n *Node) applySingletonMode(
 		return false
 	}
 
-	idx := slices.IndexFunc(*taskList, func(t *persistencespb.ChasmComponentAttributes_Task) bool {
-		return t.TypeId == rt.taskTypeID
-	})
+	idx := singletonTaskIndex(*taskList, rt)
 	if idx == -1 {
 		return false
 	}
 
 	switch rt.singletonMode {
 	case SingletonTaskModeReplace:
-		delete(n.taskValueCache, (*taskList)[idx].Data)
-		*taskList = slices.Delete(*taskList, idx, idx+1)
+		n.removeLogicalTask(taskList, idx)
 		return false
 	case SingletonTaskModeIgnore:
 		return true
 	default:
 		return false
 	}
+}
+
+func singletonTaskIndex(taskList []*persistencespb.ChasmComponentAttributes_Task, rt *RegistrableTask) int {
+	return slices.IndexFunc(taskList, func(task *persistencespb.ChasmComponentAttributes_Task) bool {
+		return task.GetTypeId() == rt.taskTypeID
+	})
+}
+
+func (n *Node) removeLogicalTask(taskList *[]*persistencespb.ChasmComponentAttributes_Task, index int) {
+	delete(n.taskValueCache, (*taskList)[index].GetData())
+	*taskList = slices.Delete(*taskList, index, index+1)
 }
 
 func (n *Node) closeTransactionHandleNewTasks(
@@ -3476,6 +3519,7 @@ func (s *transactionState) clearTransactionState() {
 	}
 
 	s.newTasks = make(map[any][]taskWithAttributes)
+	s.speculativeTaskRemovals = nil
 	if len(s.immediatePureTasks) != 0 {
 		// immediatePureTasks should already be empty after executeImmediatePureTasks() unless there's an error.
 		s.immediatePureTasks = make(map[any][]taskWithAttributes)
@@ -3501,6 +3545,7 @@ func (s *transactionState) hasPendingWrites() bool {
 		len(s.systemMutation.UpdatedNodes) != 0 ||
 		len(s.systemMutation.DeletedNodes) != 0 ||
 		len(s.newTasks) != 0 ||
+		len(s.speculativeTaskRemovals) != 0 ||
 		len(s.immediatePureTasks) != 0 ||
 		len(s.pendingRequestLinks) != 0 ||
 		len(s.pendingUserMetadata) != 0 ||

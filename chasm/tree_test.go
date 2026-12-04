@@ -4644,6 +4644,97 @@ func (s *nodeSuite) TestTakeDueSpeculativeTasks_Singleton() {
 	s.Equal([]byte("ignore-first"), due[1].task.(*TestSingletonIgnoreSideEffectTask).Data)
 }
 
+func (s *nodeSuite) TestSpeculativeSingletonReplacesPersistedTasks() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	s.allowSpeculativeTaskValidation()
+	s.testLibrary.mockSingletonReplacePureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	s.nodeBackend.HandleChasmSkipPersistenceEnabled = func() bool { return true }
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	nextPureTime := now.Add(time.Hour)
+
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestSingletonReplacePureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: nextPureTime}, &TestPureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonReplaceSideEffectTask{})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
+	s.nodeBackend.TasksByCategory = nil
+	s.nodeBackend.HandleNextTransitionCount = func() int64 { return 3 }
+
+	mutableCtx = NewMutableContext(ctx, root)
+	component, err = root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	replacementPure := &TestSingletonReplacePureTask{Data: []byte("next pure task")}
+	replacementSideEffect := &TestSingletonReplaceSideEffectTask{Data: []byte("next side effect")}
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, replacementPure)
+	mutableCtx.AddTask(component, TaskAttributes{}, replacementSideEffect)
+	s.NoError(root.ApplySpeculativeTransition(ctx))
+	s.True(root.HasPendingPureTaskRemoval())
+	s.Empty(s.nodeBackend.TasksByCategory)
+
+	due, err := root.TakeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Require().Len(due, 2)
+	s.Same(replacementSideEffect, due[0].task)
+	s.Same(replacementPure, due[1].task)
+
+	// The old pure timer sees no due logical task, even after the replacement leaves newTasks.
+	s.NoError(root.EachPureTask(now, func(NodePureTask, TaskAttributes, any) (bool, error) {
+		s.FailNow("superseded pure task reached its executor")
+		return false, nil
+	}))
+	s.True(root.HasPendingPureTaskRemoval())
+	mutation, err := root.CloseTransaction(ctx, true)
+	s.NoError(err)
+	componentAttr := mutation.UpdatedNodes[""].GetMetadata().GetComponentAttributes()
+	s.Require().Len(componentAttr.GetPureTasks(), 1)
+	s.Equal(testPureTaskTypeID, componentAttr.GetPureTasks()[0].GetTypeId())
+	s.Empty(componentAttr.GetSideEffectTasks())
+	s.False(root.HasPendingPureTaskRemoval())
+	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
+	s.Equal(nextPureTime, s.nodeBackend.TasksByCategory[tasks.CategoryTimer][0].GetVisibilityTime())
+}
+
+func (s *nodeSuite) TestSpeculativeSingletonIgnoresNewTaskWhilePersistedTaskIsValid() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	oldValid := true
+	s.testLibrary.mockSingletonIgnoreSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ Context, _ any, _ TaskInvocation, task *TestSingletonIgnoreSideEffectTask) (bool, error) {
+			return string(task.Data) != "old" || oldValid, nil
+		}).AnyTimes()
+	ctx := context.Background()
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{}, &TestSingletonIgnoreSideEffectTask{Data: []byte("old")})
+	_, err = root.CloseTransaction(ctx, true)
+	s.NoError(err)
+
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	replacement := &TestSingletonIgnoreSideEffectTask{Data: []byte("new")}
+	s.addSpeculativeTasks(root, replacement)
+	due, err := root.TakeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Empty(due)
+	s.Len(root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks(), 1)
+
+	oldValid = false
+	s.addSpeculativeTasks(root, replacement)
+	due, err = root.TakeDueSpeculativeTasks(now, 0)
+	s.NoError(err)
+	s.Require().Len(due, 1)
+	s.Same(replacement, due[0].task)
+	s.Empty(root.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks())
+}
+
 // allowSpeculativeTaskValidation accepts every task that ApplySpeculativeTransition validates.
 func (s *nodeSuite) allowSpeculativeTaskValidation() {
 	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
@@ -8522,6 +8613,9 @@ func TestTransactionState_EveryFieldCovered(t *testing.T) {
 		}},
 		{name: "new tasks", field: "newTasks", change: func(s *transactionState) {
 			s.newTasks["component"] = []taskWithAttributes{{}}
+		}},
+		{name: "speculative task removals", field: "speculativeTaskRemovals", change: func(s *transactionState) {
+			s.speculativeTaskRemovals = map[*Node]bool{&Node{}: false}
 		}},
 		{name: "immediate pure tasks", field: "immediatePureTasks", change: func(s *transactionState) {
 			s.immediatePureTasks["component"] = []taskWithAttributes{{}}
