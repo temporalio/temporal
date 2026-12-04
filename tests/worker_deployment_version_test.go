@@ -35,6 +35,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
@@ -862,7 +863,7 @@ func requireWorkerDeploymentMetricTags(
 				}
 			}
 			s.True(hasExpectedTags, "expected %s with deployment %q and build ID %q", metricName, tv.DeploymentSeries(), tv.BuildID())
-		}, 5*time.Second, 50*time.Millisecond)
+		}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 	}
 }
 

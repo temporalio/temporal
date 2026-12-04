@@ -2711,7 +2711,7 @@ func TestProcessWorkflowsWithProactiveFetchingAllNamespaces(t *testing.T) {
 		require.Equal(t, HeartBeatDetails{
 			PageToken: []byte("page-2"), CurrentPage: 1, TotalEstimate: 2, SuccessCount: 1,
 		}, details)
-	}, 5*time.Second, time.Millisecond)
+	}, 5*time.Second, await.PollFixed(time.Millisecond))
 	unblock()
 	completed := await.Rcv(t, results)
 	require.NoError(t, completed.err)

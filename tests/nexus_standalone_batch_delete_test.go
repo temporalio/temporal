@@ -36,7 +36,7 @@ func (env *NexusTestEnv) awaitBatchDeleted(s parallelsuite.Scope, op startedNexu
 		})
 		var notFound *serviceerror.NotFound
 		s.Require().ErrorAs(err, &notFound)
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 func (s *NexusStandaloneBatchDeleteTestSuite) TestNexusOperationBatchDelete_Success() {

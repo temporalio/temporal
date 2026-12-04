@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
 const (
@@ -51,7 +51,15 @@ type aliasInner struct {
 	_     [8]byte
 }
 
-func TestObjectLeak_Check(t *testing.T) {
+type leakCheckSuite struct {
+	parallelsuite.Suite[*leakCheckSuite]
+}
+
+func TestLeakCheck(t *testing.T) {
+	parallelsuite.Run(t, &leakCheckSuite{})
+}
+
+func (s *leakCheckSuite) TestObjectLeak_Check() {
 	for _, tc := range []struct {
 		name            string
 		opts            []Option
@@ -372,9 +380,7 @@ baseline retained objects:
   1 object: Node.Leaf (*objectleak.graphLeaf)`,
 		},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
+		s.Run(tc.name, func(s *leakCheckSuite) {
 			node := &graphNode{
 				Leaf:  &graphLeaf{Value: 2},
 				Value: 1,
@@ -392,7 +398,7 @@ baseline retained objects:
 			opts = append(opts, WithGCSettleTimeout(gcSettleTimeout))
 
 			check, err := NewObjectLeakCheck(opts...)
-			require.NoError(t, err)
+			s.NoError(err)
 			check.gcSettleMinWait = testGCSettleMinWait
 			check.gcSettleQuiet = testGCSettleQuiet
 
@@ -409,19 +415,19 @@ baseline retained objects:
 			runtime.KeepAlive(roots) // prevent GC from reclaiming roots
 
 			if len(tc.wantErrContains) > 0 {
-				require.Error(t, err)
+				s.Error(err)
 			} else {
-				require.NoError(t, err)
+				s.NoError(err)
 			}
 			for _, expected := range tc.wantErrContains {
-				require.Contains(t, err.Error(), expected)
+				s.Contains(err.Error(), expected)
 			}
-			require.Equal(t, tc.wantReport, diagnosticAddressesPattern.ReplaceAllString(report, "${1}[...]"))
+			s.Equal(tc.wantReport, diagnosticAddressesPattern.ReplaceAllString(report, "${1}[...]"))
 		})
 	}
 }
 
-func TestReportStringIncludesSortedUnexpectedAddresses(t *testing.T) {
+func (s *leakCheckSuite) TestReportStringIncludesSortedUnexpectedAddresses() {
 	roots := []*graphRoot{{}, {}}
 	addresses := []uintptr{
 		reflect.ValueOf(roots[0]).Pointer(),
@@ -429,7 +435,7 @@ func TestReportStringIncludesSortedUnexpectedAddresses(t *testing.T) {
 	}
 	slices.Sort(addresses)
 	check, err := NewObjectLeakCheck(WithGCSettleTimeout(testGCSettleTimeout))
-	require.NoError(t, err)
+	s.NoError(err)
 	check.gcSettleMinWait = testGCSettleMinWait
 	check.gcSettleQuiet = testGCSettleQuiet
 	for _, root := range roots {
@@ -438,11 +444,11 @@ func TestReportStringIncludesSortedUnexpectedAddresses(t *testing.T) {
 
 	report, err := check.Check(Baseline{})
 	runtime.KeepAlive(roots)
-	require.Error(t, err)
-	require.Contains(t, report, fmt.Sprintf("    addresses: %#x", addresses))
+	s.Error(err)
+	s.Contains(report, fmt.Sprintf("    addresses: %#x", addresses))
 }
 
-func TestReportStringLimitsUnexpectedAddresses(t *testing.T) {
+func (s *leakCheckSuite) TestReportStringLimitsUnexpectedAddresses() {
 	addresses := make(map[uintptr]struct{}, 34)
 	for address := uintptr(1); address <= 34; address++ {
 		addresses[address] = struct{}{}
@@ -453,20 +459,19 @@ func TestReportStringLimitsUnexpectedAddresses(t *testing.T) {
 		addresses: addresses,
 	}}
 
-	require.Contains(
-		t,
+	s.Contains(
 		r.string(),
 		"    addresses: [0x1 0x2 0x3 0x4 0x5 0x6 0x7 0x8 0x9 0xa 0xb 0xc 0xd 0xe 0xf 0x10 0x11 0x12 0x13 0x14 0x15 0x16 0x17 0x18 0x19 0x1a 0x1b 0x1c 0x1d 0x1e 0x1f 0x20] ... and 2 more",
 	)
 }
 
-func TestObjectLeak_CheckSkipsTinyPointerFreeObjects(t *testing.T) {
+func (s *leakCheckSuite) TestObjectLeak_CheckSkipsTinyPointerFreeObjects() {
 	values := []any{
 		new(tinyValue),
 		new(tinyZeroLengthPointerArrayValue),
 	}
 	check, err := NewObjectLeakCheck(WithGCSettleTimeout(testGCSettleTimeout))
-	require.NoError(t, err)
+	s.NoError(err)
 	check.gcSettleMinWait = testGCSettleMinWait
 	check.gcSettleQuiet = testGCSettleQuiet
 	for _, value := range values {
@@ -475,8 +480,8 @@ func TestObjectLeak_CheckSkipsTinyPointerFreeObjects(t *testing.T) {
 
 	report, err := check.Check(Baseline{})
 	runtime.KeepAlive(values)
-	require.NoError(t, err)
-	require.Equal(t, `object leak report
+	s.NoError(err)
+	s.Equal(`object leak report
 
 tracked root objects: 2
 retained paths: 0 total, 0 baseline, 0 expected, 0 unexpected
@@ -492,9 +497,9 @@ baseline retained objects:
   none`, report)
 }
 
-func TestSettleGCToZeroSucceedsWhenObjectsDrainNearTimeout(t *testing.T) {
+func (s *leakCheckSuite) TestSettleGCToZeroSucceedsWhenObjectsDrainNearTimeout() {
 	start := time.Now()
-	require.True(t, settleGCToZero(testGCSettleTimeout, testGCSettleMinWait, testGCSettleQuiet, func() int {
+	s.True(settleGCToZero(testGCSettleTimeout, testGCSettleMinWait, testGCSettleQuiet, func() int {
 		if time.Since(start) < testGCSettleMinWait {
 			return 1
 		}
@@ -502,14 +507,14 @@ func TestSettleGCToZeroSucceedsWhenObjectsDrainNearTimeout(t *testing.T) {
 	}))
 }
 
-func TestSettleGCToZeroWaitsForQuietAfterObjectsDrain(t *testing.T) {
+func (s *leakCheckSuite) TestSettleGCToZeroWaitsForQuietAfterObjectsDrain() {
 	calls := 0
-	require.True(t, settleGCToZero(testGCSettleTimeout, testGCSettleMinWait, testGCSettleQuiet, func() int {
+	s.True(settleGCToZero(testGCSettleTimeout, testGCSettleMinWait, testGCSettleQuiet, func() int {
 		calls++
 		if calls == 1 {
 			return 1
 		}
 		return 0
 	}))
-	require.Greater(t, calls, 2)
+	s.Greater(calls, 2)
 }

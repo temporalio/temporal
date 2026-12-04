@@ -3932,7 +3932,7 @@ func (s *engine2Suite) TestVerifyFirstWorkflowTaskScheduled_ResendChildAsync() {
 	}
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 3
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -3980,7 +3980,7 @@ func (s *engine2Suite) TestVerifyFirstWorkflowTaskScheduled_ResendChildSourceNot
 	s.Require().ErrorAs(err, new(*serviceerror.NotFound))
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 3
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -4286,7 +4286,7 @@ func (s *engine2Suite) TestVerifyFirstWorkflowTaskScheduled_ResendChildDeduped()
 	}
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(eventCapture)) >= 4
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -4620,7 +4620,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentAs
 	}
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 3
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -4678,7 +4678,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentAs
 	await.RequireTrue(s.T(), func() bool {
 		missingOn, ok := s.resendScheduler.SourceNotFound(parentKey)
 		return ok && missingOn == cluster.TestCurrentClusterName
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 
 	_, err = s.historyEngine.VerifyChildExecutionCompletionRecorded(metrics.AddMetricsContext(context.Background()), request)
 	s.Require().NoError(err)
@@ -4778,7 +4778,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentAs
 	await.RequireTrue(s.T(), func() bool {
 		missingOn, ok := s.resendScheduler.SourceNotFound(parentKey)
 		return ok && missingOn == cluster.TestCurrentClusterName
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 
 	_, err = s.historyEngine.VerifyChildExecutionCompletionRecorded(metrics.AddMetricsContext(context.Background()), request)
 	s.Require().NoError(err)
@@ -5096,7 +5096,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentDe
 	released = true
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 4
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),

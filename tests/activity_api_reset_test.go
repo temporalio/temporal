@@ -169,7 +169,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_AfterRetry(apiNam
 		require.NoError(t, err)
 		require.Len(t, description.GetPendingActivities(), 1)
 		require.Greater(t, startedActivityCount.Load(), int32(1))
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	s.NoError(env.resetFn(ctx, workflowRun.GetID(), "activity-id", false, false))
 
@@ -184,7 +184,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_AfterRetry(apiNam
 		// also verify that the number of attempts was reset
 		require.Equal(t, int32(1), description.PendingActivities[0].Attempt)
 
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 
 	// let activity finish
 	s.Snd(activityCompleteCh, struct{}{})
@@ -229,7 +229,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_WhileRunning(apiN
 		require.NoError(t, err)
 		require.Len(t, description.GetPendingActivities(), 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, description.PendingActivities[0].State)
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	s.NoError(env.resetFn(ctx, workflowRun.GetID(), "activity-id", false, false))
 
@@ -244,7 +244,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_WhileRunning(apiN
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, description.PendingActivities[0].State)
 		// also verify that the number of attempts was reset
 		require.Equal(t, int32(1), description.PendingActivities[0].Attempt)
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 
 	// let activity finish
 	s.Snd(activityCompleteCh, struct{}{})
@@ -287,7 +287,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_UnpausesRunningAc
 		require.NoError(t, err)
 		require.Len(t, description.GetPendingActivities(), 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, description.PendingActivities[0].State)
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	_, err = env.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
 		Namespace: env.Namespace().String(),
@@ -303,7 +303,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_UnpausesRunningAc
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, description.PendingActivities[0].State)
 		require.True(t, description.PendingActivities[0].Paused)
 		require.NotNil(t, description.PendingActivities[0].PauseInfo)
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	s.NoError(env.resetFn(ctx, workflowRun.GetID(), "activity-id", false, false))
 
@@ -316,7 +316,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_UnpausesRunningAc
 		require.False(t, description.PendingActivities[0].Paused)
 		require.Nil(t, description.PendingActivities[0].PauseInfo)
 		require.Equal(t, int32(1), description.PendingActivities[0].Attempt)
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	s.Snd(activityCompleteCh, struct{}{})
 
@@ -360,7 +360,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_TimesOutOnUnpause
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, pendingActivity.State)
 		require.NotNil(t, pendingActivity.LastStartedTime)
 		activityStartedAt = pendingActivity.LastStartedTime.AsTime()
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	_, err = env.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
 		Namespace: env.Namespace().String(),
@@ -375,13 +375,13 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_TimesOutOnUnpause
 		require.Len(t, description.GetPendingActivities(), 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, description.PendingActivities[0].State)
 		require.True(t, description.PendingActivities[0].Paused)
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	// Allow the original timeout task to be processed while the activity is paused.
 	originalDeadline := activityStartedAt.Add(env.startToCloseTimeout)
 	s.AwaitTrue(func() bool {
 		return time.Now().After(originalDeadline.Add(2 * time.Second))
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 
 	description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
 	s.NoError(err)
@@ -450,7 +450,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_InRetry(apiName s
 		require.Len(t, description.PendingActivities, 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, description.PendingActivities[0].State)
 		require.Equal(t, int32(1), startedActivityCount.Load())
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	s.NoError(env.resetFn(ctx, workflowRun.GetID(), "activity-id", false, false))
 
@@ -463,7 +463,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_InRetry(apiName s
 		require.Equal(t, int32(2), startedActivityCount.Load())
 		// also verify that the number of attempts was reset
 		require.Equal(t, int32(1), description.PendingActivities[0].Attempt)
-	}, 2*time.Second, 200*time.Millisecond)
+	}, 2*time.Second)
 
 	// let previous activity complete
 	s.Snd(activityCompleteCh, struct{}{})
@@ -524,7 +524,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_KeepPaused(apiNam
 		require.Len(t, description.PendingActivities, 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, description.PendingActivities[0].State)
 		require.Greater(t, description.PendingActivities[0].Attempt, int32(1))
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	// pause the activity
 	pauseRequest := &workflowservice.PauseActivityRequest{
@@ -548,7 +548,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_KeepPaused(apiNam
 		// also verify that the number of attempts was not reset
 		require.Greater(t, description.PendingActivities[0].Attempt, int32(1))
 		require.True(t, description.PendingActivities[0].Paused)
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 
 	// reset the activity, while keeping it paused
 	s.NoError(env.resetFn(ctx, workflowRun.GetID(), "activity-id", false, true))
@@ -562,7 +562,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_KeepPaused(apiNam
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSED, description.PendingActivities[0].State)
 		// also verify that the number of attempts was reset
 		require.Equal(t, int32(1), description.PendingActivities[0].Attempt)
-	}, 2*time.Second, 200*time.Millisecond)
+	}, 2*time.Second)
 
 	// let activity stop failing
 	activityWasReset.Store(true)
@@ -677,7 +677,7 @@ func (s *ActivityApiResetClientTestSuite) runResetHeartbeatDetails(env *activity
 		require.Len(t, description.PendingActivities, 1)
 		requirePayload(t, "first", description.PendingActivities[0].GetHeartbeatDetails())
 		require.Equal(t, int32(0), activityIteration.Load())
-	}, 5*time.Second, 500*time.Millisecond)
+	}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
 
 	s.NoError(env.resetFn(ctx, workflowRun.GetID(), activityId, resetHeartbeat, false))
 
@@ -698,7 +698,7 @@ func (s *ActivityApiResetClientTestSuite) runResetHeartbeatDetails(env *activity
 			require.Nil(t, ap.HeartbeatDetails)
 		}
 		require.Equal(t, int32(1), activityIteration.Load())
-	}, 5*time.Second, 500*time.Millisecond)
+	}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
 
 	// let activity start producing heartbeats
 	s.Snd(activityCompleteCh, struct{}{})
@@ -710,7 +710,7 @@ func (s *ActivityApiResetClientTestSuite) runResetHeartbeatDetails(env *activity
 		require.Equal(t, int32(1), activityIteration.Load())
 		require.Len(t, description.PendingActivities, 1)
 		requirePayload(t, "second", description.PendingActivities[0].GetHeartbeatDetails())
-	}, 5*time.Second, 500*time.Millisecond)
+	}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
 
 	// let activity finish
 	activityShouldFinish.Store(true)
@@ -767,7 +767,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_WhilePaused(apiNa
 		require.Len(t, desc.PendingActivities, 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, desc.PendingActivities[0].State)
 		require.Greater(t, desc.PendingActivities[0].Attempt, int32(1))
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	// pause the activity (transitions SCHEDULED→PAUSED)
 	_, err = env.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
@@ -784,7 +784,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_WhilePaused(apiNa
 		require.Len(t, desc.PendingActivities, 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSED, desc.PendingActivities[0].State)
 		require.Greater(t, desc.PendingActivities[0].Attempt, int32(1))
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 
 	// reset while paused — activity should stay PAUSED, but attempt resets to 1
 	s.NoError(env.resetFn(ctx, wfID, "activity-id", false, true))
@@ -795,7 +795,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_WhilePaused(apiNa
 		require.Len(t, desc.PendingActivities, 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_PAUSED, desc.PendingActivities[0].State)
 		require.Equal(t, int32(1), desc.PendingActivities[0].Attempt)
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 
 	activityWasReset.Store(true)
 
@@ -847,7 +847,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_TerminateWhileDef
 		require.NoError(t, err)
 		require.Len(t, desc.PendingActivities, 1)
 		require.Equal(t, enumspb.PENDING_ACTIVITY_STATE_STARTED, desc.PendingActivities[0].State)
-	}, 5*time.Second, 200*time.Millisecond)
+	}, 5*time.Second)
 
 	// reset while running — sets ActivityReset=true as deferred flag
 	s.NoError(env.resetFn(ctx, wfID, "activity-id", false, false))
@@ -864,5 +864,5 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_TerminateWhileDef
 		desc, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
 		require.NoError(t, err)
 		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 200*time.Millisecond)
+	}, 10*time.Second)
 }

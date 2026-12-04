@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -143,7 +144,7 @@ func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
 		persistedPayload := &commonpb.Payload{}
 		s.NoError(serialization.Decode(payloadNode.GetData(), persistedPayload))
 		protorequire.ProtoEqual(s.T(), wantPayload, persistedPayload)
-	}, chasmTestTimeout, 50*time.Millisecond)
+	}, chasmTestTimeout, await.PollFixed(50*time.Millisecond))
 
 	elapsed := time.Since(updateStartedAt)
 	s.Greater(elapsed, time.Second)
@@ -415,7 +416,7 @@ func (s *ChasmSuite) TestPayloadStore_PureTask() {
 		)
 		s.NoError(err)
 		return descResp.State.TotalCount == 0
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 func (s *ChasmSuite) TestListExecutions() {
@@ -454,7 +455,6 @@ func (s *ChasmSuite) TestListExecutions() {
 			return true
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 	s.Equal(createResp.RunID, visRecord.RunID)
@@ -507,7 +507,6 @@ func (s *ChasmSuite) TestListExecutions() {
 			return visRecord.ChasmMemo.TotalCount == addPayloadResp.State.TotalCount
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	// We validated Count memo field above, just checking for size here.
 	s.Equal(addPayloadResp.State.TotalSize, visRecord.ChasmMemo.TotalSize)
@@ -537,7 +536,6 @@ func (s *ChasmSuite) TestListExecutions() {
 			return true
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	s.Equal(int64(3), visRecord.StateTransitionCount)
 	s.NotEmpty(visRecord.CloseTime)
@@ -612,7 +610,6 @@ func (s *ChasmSuite) TestCountExecutions_GroupBy() {
 			return err == nil && countResp != nil && countResp.Count >= 5
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 
 	s.NoError(err)
@@ -690,7 +687,6 @@ func (s *ChasmSuite) TestListWorkflowExecutions() {
 			return true
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 
 	s.Equal(storeID, execInfo.Execution.WorkflowId)
@@ -741,7 +737,6 @@ func (s *ChasmSuite) TestPayloadStoreForceDelete() {
 			return len(resp.Executions) == 1
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	archetypePayload, ok := executionInfo.SearchAttributes.GetIndexedFields()[sadefs.TemporalNamespaceDivision]
 	s.True(ok)
@@ -785,7 +780,6 @@ func (s *ChasmSuite) TestPayloadStoreForceDelete() {
 			return len(resp.Executions) == 0
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 }
 
@@ -821,7 +815,6 @@ func (s *ChasmSuite) TestDeletePayloadStore_RunningExecution() {
 			s.Len(resp.Executions, 1)
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 
 	err = tests.DeletePayloadStoreHandler(
@@ -847,7 +840,6 @@ func (s *ChasmSuite) TestDeletePayloadStore_RunningExecution() {
 			s.Empty(resp.Executions)
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 }
 
@@ -888,7 +880,6 @@ func (s *ChasmSuite) TestListExecutions_ExecutionStatusAsAlias() {
 			return true
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 
@@ -918,7 +909,6 @@ func (s *ChasmSuite) TestListExecutions_ExecutionStatusAsAlias() {
 			return len(resp.Executions) == 1
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 }
 
@@ -960,7 +950,6 @@ func (s *ChasmSuite) TestTaskQueuePreallocatedSearchAttribute() {
 			return true
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 
@@ -1009,7 +998,6 @@ func (s *ChasmSuite) TestMutableStateRebuilder() {
 			return true
 		},
 		testcore.WaitForESToSettle,
-		100*time.Millisecond,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 
@@ -1224,7 +1212,7 @@ func (s *ChasmSuite) TestUpdateWithStartExecution_CreateNew_PersistsUpdateNodesA
 		)
 		s.NoError(err)
 		return descResp.State.TotalCount == 1
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 // TestUpdateWithStartExecution_ExistingClosed verifies that UpdateWithStart on a closed execution
@@ -1441,7 +1429,7 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 		})
 		s.NoError(err)
 		s.Len(resp.Executions, numExecutions)
-	}, testcore.WaitForESToSettle, 100*time.Millisecond)
+	}, testcore.WaitForESToSettle)
 
 	// Delete the namespace, which should trigger DeleteExecution for all CHASM executions.
 	_, err = cenv.OperatorClient().DeleteNamespace(s.Context(), &operatorservice.DeleteNamespaceRequest{
@@ -1461,7 +1449,7 @@ func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
 		}
 		s.NoError(err)
 		s.Empty(resp.Executions)
-	}, 20*time.Second*debug.TimeoutMultiplier, time.Second)
+	}, 20*time.Second*debug.TimeoutMultiplier, await.PollBackoff(time.Second))
 }
 
 // TestArchetypeRetention verifies that a retention registered via chasm.WithRetention overrides the
@@ -1549,7 +1537,7 @@ func (s *ChasmSuite) TestArchetypeRetention() {
 					}
 				}
 				s.NotNil(deleteTask, "expected a DeleteHistoryEventTask for retention")
-			}, 5*time.Second, 50*time.Millisecond)
+			}, 5*time.Second, await.PollFixed(50*time.Millisecond))
 
 			s.Equal(tests.ArchetypeID, deleteTask.ArchetypeID)
 			// Persisted task timestamps are rounded to millisecond precision.
