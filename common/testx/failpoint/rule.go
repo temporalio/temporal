@@ -92,6 +92,9 @@ func requireDeclared(name string) error {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	if info, ok := declaredKeys[name]; ok {
+		if info.valueType != nil {
+			return fmt.Errorf("failpoint rule key %q is not a switch; rules fire only switches", name)
+		}
 		if info.noChaos {
 			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
 		}
@@ -167,11 +170,11 @@ func (l *ruleList) candidates(name keyName) []candidate {
 		return cs
 	}
 	keysMu.Lock()
-	noChaos := declaredKeys[string(name)].noChaos
+	info := declaredKeys[string(name)]
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
-		if !rule.Key.matches(name) || (noChaos && !rule.Key.exact()) {
+		if !rule.Key.matches(name) || info.valueType != nil || (info.noChaos && !rule.Key.exact()) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})

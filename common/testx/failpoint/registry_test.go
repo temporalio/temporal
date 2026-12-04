@@ -18,7 +18,7 @@ func TestRegistrySuite(t *testing.T) {
 
 func (s *registrySuite) TestSetGetDelete() {
 	registry := failpoint.NewRegistry()
-	matcher := tenant.Matches("t1")
+	matcher := tenant.Matches("acme")
 	s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
 
 	fp1 := failpoint.New(testSwitch)
@@ -27,7 +27,7 @@ func (s *registrySuite) TestSetGetDelete() {
 	registry.Set(fp2, matcher)
 	s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
 	s.Same(fp2, registry.Get(testSwitch, matcher))
-	s.Nil(registry.Get(testSwitch, tenant.Matches("t2")))
+	s.Nil(registry.Get(testSwitch, tenant.Matches("globex")))
 
 	fp3 := failpoint.New(testSwitch)
 	registry.Set(fp3, matcher)
@@ -46,8 +46,10 @@ func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
 	fp := failpoint.New(testSwitch)
 	registry.Set(fp, failpoint.AnyScope)
 
-	s.Panics(func() { registry.Set(nil, failpoint.AnyScope) })
+	s.Panics(func() { registry.Set((*failpoint.SwitchFailpoint)(nil), failpoint.AnyScope) })
+	s.Panics(func() { registry.Set((*failpoint.Failpoint[int])(nil), failpoint.AnyScope) })
 	s.Panics(func() { registry.Set(new(failpoint.SwitchFailpoint), failpoint.AnyScope) })
+	s.Panics(func() { registry.Set(new(failpoint.Failpoint[int]), failpoint.AnyScope) })
 
 	// A zero key cannot affect a valid registration.
 	registry.Delete(failpoint.Switch{}, failpoint.AnyScope)
@@ -63,7 +65,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 	registry.Set(fallback, failpoint.AnyScope)
 	fp := failpoint.New(testSwitch)
 	replacement := failpoint.New(testSwitch)
-	matcher := tenant.Matches("t1")
+	matcher := tenant.Matches("acme")
 
 	var wg sync.WaitGroup
 	for range 2 {
@@ -81,7 +83,7 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 		})
 		wg.Go(func() {
 			for range iterations {
-				_ = testSwitch.Trip(registry, tenant.Is("t1"))
+				_ = testSwitch.Trip(registry, tenant.Is("acme"))
 			}
 		})
 	}
