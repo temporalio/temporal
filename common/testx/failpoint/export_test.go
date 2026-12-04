@@ -8,7 +8,6 @@ type State struct {
 	Action Action
 }
 
-// State returns the configuration of the failpoint.
 func (f *SwitchFailpoint) State() State {
 	f.mu.Lock()
 	defer f.mu.Unlock()

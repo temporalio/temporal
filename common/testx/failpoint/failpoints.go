@@ -24,9 +24,7 @@ type SwitchFailpoint struct {
 
 	// recording is whether RecordMisses was called. It is read without mu, so an execution that no
 	// registration applies to costs a failpoint that did not ask to record one atomic load.
-	recording atomic.Bool
-	// missed holds the first scopes of the executions that no registration applied to, if recording,
-	// and missedMore is whether there were more distinct ones than it keeps.
+	recording  atomic.Bool
 	missed     []string
 	missedMore bool
 }
@@ -36,17 +34,14 @@ func New(key Switch) *SwitchFailpoint {
 	return &SwitchFailpoint{key: key}
 }
 
-// RecordMisses makes the failpoint remember up to 8 distinct scopes of executions of its key that no
-// registration applied to, for MissedScopes: a test reads them to see why a failpoint never fired.
-// Without this call the failpoint records nothing. It returns the failpoint, so it chains.
+// RecordMisses enables recording scopes where no registration for this key applies.
 func (f *SwitchFailpoint) RecordMisses() *SwitchFailpoint {
 	f.recording.Store(true)
 	return f
 }
 
-// MissedScopes returns the scopes that RecordMisses remembered, in the order that they were first
-// seen, each as space-separated name=value pairs, or "no scope" for an execution without one. It
-// keeps the first 8 distinct scopes, not the last, and truncated reports that there were more.
+// MissedScopes returns distinct recorded scopes in first-seen order and reports whether more were
+// omitted.
 func (f *SwitchFailpoint) MissedScopes() (scopes []string, truncated bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
