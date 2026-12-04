@@ -267,9 +267,7 @@ func (s *sequentialSuite) TestSequentialEnv(_ Sequential, name string, done *ato
 	done.Store(true)
 }
 
-type sequentialMethodsSuite struct {
-	Suite[*sequentialMethodsSuite]
-}
+type sequentialMethodsSuite struct{ Suite[*sequentialMethodsSuite] }
 
 func TestSequential(t *testing.T) {
 	Run(t, &sequentialMethodsSuite{})
