@@ -267,7 +267,9 @@ func (s *sequentialSuite) TestSequentialEnv(_ Sequential, name string, done *ato
 	done.Store(true)
 }
 
-type sequentialMethodsSuite struct{ Suite[*sequentialMethodsSuite] }
+type sequentialMethodsSuite struct {
+	Suite[*sequentialMethodsSuite]
+}
 
 func TestSequential(t *testing.T) {
 	Run(t, &sequentialMethodsSuite{})
@@ -361,7 +363,7 @@ func (s *overlapSuite) TestParallel(mine, theirs chan struct{}) {
 	}
 }
 
-func (s *sequentialMethodsSuite) TestSequentialMethodsDoNotHoldBackOtherSuites() {
+func (s *sequentialMethodsSuite) TestSequentialMethodsDoNotHoldBackOtherSuites(_ Sequential) {
 	a, b := make(chan struct{}), make(chan struct{})
 	s.RunSequential("A", func(s *sequentialMethodsSuite) { Run(s.T(), &overlapSuite{}, a, b) })
 	s.RunSequential("B", func(s *sequentialMethodsSuite) { Run(s.T(), &overlapSuite{}, b, a) })
