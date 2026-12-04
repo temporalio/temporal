@@ -2196,6 +2196,20 @@ func (mr *MockMutableStateMockRecorder) GetApproximatePersistedSize() *gomock.Ca
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetApproximatePersistedSize", reflect.TypeOf((*MockMutableState)(nil).GetApproximatePersistedSize))
 }
 
+// GetApproximateInMemorySize mocks base method.
+func (m *MockMutableState) GetApproximateInMemorySize() int {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetApproximateInMemorySize")
+	ret0, _ := ret[0].(int)
+	return ret0
+}
+
+// GetApproximateInMemorySize indicates an expected call of GetApproximateInMemorySize.
+func (mr *MockMutableStateMockRecorder) GetApproximateInMemorySize() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetApproximateInMemorySize", reflect.TypeOf((*MockMutableState)(nil).GetApproximateInMemorySize))
+}
+
 // GetAssignedBuildId mocks base method.
 func (m *MockMutableState) GetAssignedBuildId() string {
 	m.ctrl.T.Helper()
