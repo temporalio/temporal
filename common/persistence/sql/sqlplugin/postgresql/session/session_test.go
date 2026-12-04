@@ -236,3 +236,29 @@ type mockServiceResolver struct {
 func (m *mockServiceResolver) Resolve(addr string) []string {
 	return []string{m.addr}
 }
+
+// emptyResolver resolves every service to the given (possibly empty) list.
+type emptyResolver []string
+
+func (r emptyResolver) Resolve(string) []string { return r }
+
+// See the MySQL counterpart: buildDSN indexed Resolve(...)[0] and panicked
+// when a custom ServiceResolver returned no addresses. It must return an error.
+func TestBuildDSN_ResolverReturnsNoAddresses(t *testing.T) {
+	for _, r := range []emptyResolver{nil, {}} {
+		cfg := &config.SQL{
+			User:         "testuser",
+			Password:     "testpass",
+			ConnectAddr:  "postgres.service:5432",
+			DatabaseName: "testdb",
+		}
+		var (
+			out string
+			err error
+		)
+		require.NotPanics(t, func() { out, err = buildDSN(cfg, r) }, "resolver returned %#v", []string(r))
+		require.Error(t, err, "resolver returned %#v", []string(r))
+		require.ErrorContains(t, err, cfg.ConnectAddr)
+		require.Empty(t, out)
+	}
+}
