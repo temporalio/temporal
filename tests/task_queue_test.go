@@ -430,7 +430,7 @@ func (s *TaskQueueSuite) TestDescribeTaskQueue_RateLimitingActive() {
 			return false
 		}
 		return resp.GetStats().GetRateLimitingActive()
-	}, await.Timeout(10*time.Second), await.Messagef("DescribeTaskQueue should report RateLimitingActive=true when rate limiting is active"))
+	}, await.Timeout(10*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("DescribeTaskQueue should report RateLimitingActive=true when rate limiting is active"))
 }
 
 func (s *TaskQueueSuite) TestTaskQueueRateLimit_UpdateFromWorkerConfigAndAPI() {

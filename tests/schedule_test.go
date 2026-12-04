@@ -398,7 +398,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 			}
 		}
 		require.FailNow(at, "schedule has not recorded the expected workflow status")
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule should fire a running workflow"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should fire a running workflow"))
 	runID := exec.GetRunId()
 
 	// Stop that run the way a user would.
@@ -437,7 +437,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 			}
 		}
 		require.FailNow(at, "schedule has not recorded the expected workflow status")
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("run %s should reach %s and be recorded on the schedule", runID, wantStatus))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("run %s should reach %s and be recorded on the schedule", runID, wantStatus))
 
 	require.False(t, pausedAfter,
 		"a %s workflow must not pause a PauseOnFailure schedule by default "+
@@ -712,7 +712,7 @@ func testScheduleTimeSkippingWeekly(
 	})
 	await.RequireTrue(t, func() bool {
 		return completed.Load() >= 4
-	}, await.Timeout(10*time.Second), await.PollFixed(pollInterval), await.Messagef("four weekly workflows should finish their one-day user timers"))
+	}, await.Timeout(10*time.Second), await.PollBackoff(pollInterval), await.Messagef("four weekly workflows should finish their one-day user timers"))
 	require.Equal(t, int32(4), started.Load())
 	require.Equal(t, int32(4), completed.Load())
 	describe, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -1083,7 +1083,7 @@ func TestScheduleV1ActionDelayMetrics(t *testing.T) {
 	await.RequireTrue(t, func() bool {
 		bufferSize, running := queryBufferAndRunning()
 		return activityCalls.Load() == 1 && bufferSize == 1 && running == 1
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("manual action should be running with the first scheduled action buffered"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("manual action should be running with the first scheduled action buffered"))
 	close(releaseManualActivity)
 
 	// Hold the first scheduled action open past the second scheduled tick, so the second
@@ -1098,14 +1098,14 @@ func TestScheduleV1ActionDelayMetrics(t *testing.T) {
 	await.RequireTrue(t, func() bool {
 		bufferSize, running := queryBufferAndRunning()
 		return activityCalls.Load() == 2 && bufferSize == 1 && running == 1
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("first scheduled action should be running with the second scheduled action buffered"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("first scheduled action should be running with the second scheduled action buffered"))
 	close(releaseFirstScheduledActivity)
 
 	// Do not describe the schedule while waiting. The second scheduled action must discover
 	// the prior completion through processBuffer's short refresh, not a DescribeSchedule signal.
 	await.RequireTrue(t, func() bool {
 		return activityCalls.Load() == 3 && len(metricCapture.Metric(metrics.ScheduleActionDelay.Name())) == 2
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("manual action and two scheduled actions should start"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("manual action and two scheduled actions should start"))
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace:  env.Namespace().String(),
 		ScheduleId: sid,
@@ -1196,7 +1196,7 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 		allowAllRun = recent.GetStartWorkflowResult()
 		s.NotEmpty(allowAllRun.GetRunId())
 		allowAllDescribe = desc
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("ALLOW_ALL Describe state should be recent, running, and not active"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ALLOW_ALL Describe state should be recent, running, and not active"))
 	require.Empty(t, allowAllDescribe.GetInfo().GetRunningWorkflows())
 	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, allowAllDescribe.GetInfo().GetRecentActions()[0].GetStartWorkflowStatus())
 
@@ -1204,7 +1204,7 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 	require.NoError(t, err)
 	s.AwaitTrue(func() bool {
 		return time.Now().UTC().Truncate(time.Second).After(allowAllNominal)
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("next trigger should receive a distinct timestamp-based workflow ID"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("next trigger should receive a distinct timestamp-based workflow ID"))
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_SKIP))
 	var sequentialRun *commonpb.WorkflowExecution
@@ -1228,7 +1228,7 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 			s.NotNil(recent.GetActualTime())
 		}
 		sequentialDescribe = desc
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("ALLOW_ALL execution should not block a sequential trigger"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ALLOW_ALL execution should not block a sequential trigger"))
 	require.Equal(t, []*commonpb.WorkflowExecution{sequentialRun}, sequentialDescribe.GetInfo().GetRunningWorkflows())
 	require.ElementsMatch(t, []*commonpb.WorkflowExecution{allowAllRun, sequentialRun}, []*commonpb.WorkflowExecution{
 		sequentialDescribe.GetInfo().GetRecentActions()[0].GetStartWorkflowResult(),
@@ -1242,7 +1242,7 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, resp.GetWorkflowExecutionInfo().GetStatus())
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("ALLOW_ALL workflow should fail"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ALLOW_ALL workflow should fail"))
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace: env.Namespace().String(), ScheduleId: sid,
@@ -1370,7 +1370,7 @@ func (s *ScheduleSuite) TestPatchTriggerRetryDedupsRequestID(chasmEnabled bool) 
 	trigger(uuid.NewString())
 	s.Await(func(s *ScheduleSuite) {
 		s.Equal(int32(1), runs.Load())
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the first trigger should start a workflow"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the first trigger should start a workflow"))
 
 	secondRequestID := uuid.NewString()
 	trigger(secondRequestID)
@@ -1378,7 +1378,7 @@ func (s *ScheduleSuite) TestPatchTriggerRetryDedupsRequestID(chasmEnabled bool) 
 		desc, err := describe()
 		s.NoError(err)
 		s.Equal(int64(1), desc.GetInfo().GetBufferSize())
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the second trigger should be buffered behind the running workflow"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the second trigger should be buffered behind the running workflow"))
 
 	// Retry the second trigger with the same request ID.
 	trigger(secondRequestID)
@@ -1427,7 +1427,7 @@ func (s *ScheduleCHASMSuite) TestBufferOverrunDropsActions() {
 		s.NoError(err)
 		s.Positive(desc.GetInfo().GetBufferDropped())
 		s.GreaterOrEqual(len(desc.GetInfo().GetRunningWorkflows()), 1)
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("expected BufferDropped > 0 with a gated workflow holding the buffer full"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("expected BufferDropped > 0 with a gated workflow holding the buffer full"))
 
 	require.Positive(t, runs.Load(), "the gated workflow should have started")
 
@@ -1561,7 +1561,7 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 		s.Equal(int64(1), desc.GetInfo().GetBufferSize())
 		s.Len(desc.GetInfo().GetRunningWorkflows(), 1)
 		s.Equal(int32(1), runs.Load())
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("expected exactly one running workflow with one deferred start buffered behind it"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("expected exactly one running workflow with one deferred start buffered behind it"))
 
 	// Keep the first workflow open across several more ticks. V1 evaluates the
 	// complete buffer and keeps its first entry; CHASM must do the same even after
@@ -1601,7 +1601,7 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 		}
 		return first != nil && deferred != nil &&
 			deferred.GetScheduleTime().AsTime().Sub(first.GetScheduleTime().AsTime()) == fastInterval
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("deferred fire must be the start buffered one interval after the first tick, not a later fresh action"))
 }
 
@@ -2677,6 +2677,7 @@ func (s *ScheduleCHASMSuite) TestScheduledWorkflowContinueAsNewCompletion() {
 		}
 		s.GreaterOrEqual(completed, wantCompleted)
 	}, await.Timeout(15*time.Second),
+		await.PollBackoff(200*time.Millisecond),
 		await.Messagef("scheduler should record %d completed actions", wantCompleted))
 
 	// Verify the completion callback was written into both runs of a completed action: the
@@ -2838,7 +2839,7 @@ func (s *ScheduleSuite) TestListSchedulesRecentActionsCapped(chasmEnabled bool) 
 		})
 		s.NoError(err)
 		s.Greater(len(describeResp.GetInfo().GetRecentActions()), memoCap)
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("DescribeSchedule should report more than %d recent actions", memoCap))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("DescribeSchedule should report more than %d recent actions", memoCap))
 
 	// The ListSchedules memo must stay capped even though more actions exist.
 	listResp := getScheduleEntryFromVisibility(t, env, sid, newContext, func(ent *schedulepb.ScheduleListEntry) bool {
@@ -4584,7 +4585,7 @@ func awaitReattachMetric(t *testing.T, capture *testcore.NamespaceMetricCapture,
 	want := map[string]string{"outcome": outcome, "reason": reason}
 	await.RequireTrue(t, func() bool {
 		return countMetric(capture, metrics.ScheduleCallbackReattach.Name(), want) >= 1
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("re-attach should record outcome=%s reason=%s", outcome, reason))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("re-attach should record outcome=%s reason=%s", outcome, reason))
 }
 
 func (s *ScheduleCHASMSuite) TestMigrationCallbackAttach() {
@@ -4693,7 +4694,7 @@ func requireInternalCallbackDelivered(t *testing.T, capture *testcore.NamespaceM
 	await.RequireTrue(t, func() bool {
 		return countMetric(capture, callback.InvocationEventCounter.Name(),
 			map[string]string{"outcome": "success", "destination": chasm.NexusCompletionHandlerURL}) >= 1
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("a committed callback event should be recorded"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("a committed callback event should be recorded"))
 
 	deliveries := capture.Metric(callback.InternalRequestCounter.Name())
 	require.NotEmpty(t, deliveries, "internal callback delivery should be counted")
@@ -4711,7 +4712,7 @@ func requireInternalCallbackDelivered(t *testing.T, capture *testcore.NamespaceM
 	await.RequireTrue(t, func() bool {
 		return len(capture.Metric(callback.InternalRequestLatencyHistogram.Name())) ==
 			len(capture.Metric(callback.InternalRequestCounter.Name()))
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("every counted delivery should also record a latency sample"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("every counted delivery should also record a latency sample"))
 
 	// Attempts are recorded only on a terminal event, where the total is final.
 	attempts := capture.CollectMetric(callback.InvocationAttemptsHistogram.Name(),
@@ -4765,7 +4766,7 @@ func (s *ScheduleCHASMSuite) TestCallbackCompletionMetrics() {
 		actions := desc.GetInfo().GetRecentActions()
 		return len(actions) == 1 &&
 			actions[0].GetStartWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the triggered action should be observed as completed"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the triggered action should be observed as completed"))
 	require.Equal(t, int32(1), runs.Load())
 
 	requireInternalCallbackDelivered(t, metricCapture)
@@ -4841,7 +4842,7 @@ func (s *ScheduleCHASMSuite) TestMigrationCallbackReattachSynthesized() {
 					})
 					return err == nil &&
 						desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-				}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("target workflow should close before migration"))
+				}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("target workflow should close before migration"))
 			}
 
 			createSchedulerFromMigrationState(ctx, t, env, sid, wid, wt, runID)
@@ -5634,12 +5635,12 @@ func testPausedDropsCatchup(t *testing.T, newContext contextFactory) {
 			ScheduleId: sid,
 		})
 		return descErr == nil && len(desc.Info.FutureActionTimes) == 0
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("FutureActionTimes should empty out once the only calendar date passes (proves HWM advanced past it while paused)"))
 
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Unpause: "drops-catchup-test"})
 	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("schedule should close from idle after unpause (no future actions, no replay)"))
 }
 
@@ -5665,7 +5666,7 @@ func (s *ScheduleSuite) TestPausedScheduleNeverIdles(chasmEnabled bool) {
 
 	await.RequireTrue(t,
 		func() bool { return runs.Load() >= 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("schedule should have fired at least once before pause"),
 	)
 
@@ -5690,7 +5691,7 @@ func (s *ScheduleSuite) TestPausedScheduleNeverIdles(chasmEnabled bool) {
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Unpause: "never-idles-test-resume"})
 	await.RequireTrue(t,
 		func() bool { return runs.Load() > runsBeforeUnpause },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("paused-then-unpaused schedule should resume firing (it should not have closed)"),
 	)
 }
@@ -5742,7 +5743,7 @@ func (s *ScheduleSuite) TestPausedEmptySpecStaysOpen(chasmEnabled bool) {
 
 	await.RequireTrue(t,
 		func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("manual trigger after unpause should fire exactly one action"),
 	)
 }
@@ -5779,13 +5780,13 @@ func testTriggerImmediatelyOnActiveSchedule(t *testing.T, newContext contextFact
 			ScheduleId: sid,
 		})
 		return descErr == nil && len(desc.Info.FutureActionTimes) > 0
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule should reach active state with future actions planned"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should reach active state with future actions planned"))
 	require.Zero(t, runs.Load(), "no automated action should fire before the trigger")
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 	await.RequireTrue(t,
 		func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("TriggerImmediately should fire exactly one action on the active schedule"),
 	)
 
@@ -5826,7 +5827,7 @@ func testTriggerImmediatelyOnPausedSchedule(t *testing.T, newContext contextFact
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 
 	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("TriggerImmediately must fire exactly one action despite the schedule being paused"))
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -5864,7 +5865,7 @@ func testTriggerImmediatelyAfterActionsExhausted(t *testing.T, newContext contex
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("TriggerImmediately must fire exactly once despite RemainingActions=0"))
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -5918,7 +5919,7 @@ func testBackfillReprocessesCompletedAction(
 			}
 		}
 		return false
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the automatic action should complete"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the automatic action should complete"))
 	require.Equal(t, int32(1), runs.Load())
 
 	if paused {
@@ -5943,7 +5944,7 @@ func testBackfillReprocessesCompletedAction(
 		require.Equal(t, int64(expectedRuns), desc.GetInfo().GetActionCount())
 		require.Empty(t, desc.GetInfo().GetRunningWorkflows())
 		require.Equal(t, paused, desc.GetSchedule().GetState().GetPaused())
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("backfill should reprocess the completed action exactly once and settle"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("backfill should reprocess the completed action exactly once and settle"))
 	require.Never(t, func() bool { return runs.Load() > expectedRuns },
 		neverWindow, pollInterval,
 		"the completed action must be reprocessed once, not repeatedly")
@@ -5984,12 +5985,12 @@ func testBackfillWithBufferOneOverlap(t *testing.T, newContext contextFactory) {
 		require.Equal(t, int64(1), desc.GetInfo().GetBufferSize())
 		require.Len(t, desc.GetInfo().GetRunningWorkflows(), 1)
 		require.Equal(t, int32(1), runs.Load())
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("expected exactly one running backfill start with one deferred behind it"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("expected exactly one running backfill start with one deferred behind it"))
 
 	// Releasing the running start must re-enable the deferred one (Attempt=-1 -> 0) so it fires.
 	require.Equal(t, 1, completeRunningWorkflows(ctx, t, env, sid))
 	await.RequireTrue(t, func() bool { return runs.Load() == 2 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("deferred backfill start must fire after the running one completes (Attempt=-1 -> 0 re-enable)"))
 	require.Never(t, func() bool { return runs.Load() > 2 },
 		neverWindow, pollInterval,
@@ -6062,7 +6063,7 @@ func testBackfillWithSkipOverlap(t *testing.T, newContext contextFactory) {
 
 	// SKIP collapses the 5-tick backfill to exactly one fire, and it stays there.
 	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("SKIP backfill should fire exactly once"))
 	require.Never(t, func() bool { return runs.Load() > 1 },
 		neverWindow, pollInterval,
@@ -6125,7 +6126,7 @@ func (s *ScheduleCHASMSuite) TestLargeScheduleID() {
 		Action: startWorkflowAction(env, wid, wt),
 	})
 
-	s.AwaitTrue(func() bool { return runs.Load() > 0 }, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+	s.AwaitTrue(func() bool { return runs.Load() > 0 }, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("schedule ID of length %d should start a workflow", scheduleIDLength))
 }
 
@@ -6384,7 +6385,7 @@ func runScheduleClosesFromIdleCase(t *testing.T, newContext contextFactory, c sc
 			return runs.Load() == c.expectedRuns
 		}
 		return runs.Load() >= c.expectedRuns
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule should fire its expected actions"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should fire its expected actions"))
 
 	await.RequireTrue(t, func() bool {
 		resp, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -6392,10 +6393,10 @@ func runScheduleClosesFromIdleCase(t *testing.T, newContext contextFactory, c sc
 			ScheduleId: sid,
 		})
 		return descErr == nil && len(resp.Info.FutureActionTimes) == 0
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule should drain its future action times"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should drain its future action times"))
 
 	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule should idle-close after IdleTime"))
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should idle-close after IdleTime"))
 
 	if c.strictRunCount {
 		require.Equal(t, c.expectedRuns, runs.Load(), "schedule must not exceed its action budget")
@@ -6425,7 +6426,7 @@ func testManualOnlyUnpausedClosesFromIdle(t *testing.T, newContext contextFactor
 
 	// With no spec and no manual trigger, the schedule closes once its idle window elapses.
 	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("manual-only schedule should close after idle window"))
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("manual-only schedule should close after idle window"))
 	require.Zero(t, runs.Load(), "a manual-only schedule must not fire any actions on its own")
 }
 
@@ -6453,7 +6454,7 @@ func testPauseDuringIdleWindow(t *testing.T, newContext contextFactory) {
 
 	// The single allowed action fires, exhausting the budget and arming idle.
 	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the one allowed action must fire before pausing"))
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the one allowed action must fire before pausing"))
 
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Pause: "pause-during-idle"})
 
@@ -6464,7 +6465,7 @@ func testPauseDuringIdleWindow(t *testing.T, newContext contextFactory) {
 	// Unpause: the Generator re-arms idle and the schedule finally closes.
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Unpause: "resume-after-idle"})
 	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule must close after unpause via re-armed idle task"))
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule must close after unpause via re-armed idle task"))
 	require.Equal(t, int32(1), runs.Load(), "no extra actions should fire across pause/unpause")
 }
 
@@ -6492,7 +6493,7 @@ func testBackfillBlocksIdleClose(t *testing.T, newContext contextFactory) {
 	})
 
 	// The single allowed automated action fires, leaving the scheduler heading to idle.
-	await.RequireTrue(t, func() bool { return runs.Load() == 1 }, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 }, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("the single allowed automated action should have fired"))
 
 	// BUFFER_ALL is used to force each to run sequentially (versus in parallel with
@@ -6503,11 +6504,11 @@ func testBackfillBlocksIdleClose(t *testing.T, newContext contextFactory) {
 	// Backfill fires despite the scheduler heading to idle; tick count in the 5s
 	// window varies with boundary alignment, so assert the lower bound.
 	await.RequireTrue(t, func() bool { return runs.Load() >= 10 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("backfill should fire actions even though the scheduler was heading to idle"))
 
 	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("scheduler should close from idle once the backfill drains and IdleTime elapses"))
 }
 
@@ -6560,7 +6561,7 @@ func testMultiRangeBackfillCountedExactlyOnce(t *testing.T, newContext contextFa
 			return false
 		}
 		return desc.Info.ActionCount == 6 && len(desc.Info.RunningWorkflows) == 0
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("backfill should fire 6 actions and complete on a paused schedule"))
 }
 
@@ -6593,7 +6594,7 @@ func testBackfillOnPausedSchedule(t *testing.T, newContext contextFactory) {
 	patchSchedule(ctx, t, env, sid, backfillPatch(now.Add(-5*time.Second), now, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL))
 
 	await.RequireTrue(t, func() bool { return runs.Load() >= 5 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("backfill should fire actions on a paused schedule"))
 }
 
@@ -6995,7 +6996,7 @@ func (s *ScheduleCHASMSuite) TestListSchedulesPreservesV2ScheduleIDWithV1Prefix(
 		_, foundPrefixedID := ids[prefixedID]
 		s.True(foundPlainID)
 		s.True(foundPrefixedID)
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
 		await.Messagef("ListSchedules must preserve both V2 IDs %q and %q", plainID, prefixedID))
 }
 
@@ -7325,7 +7326,7 @@ func (s *ScheduleCHASMSuite) TestMirroredIncludeExcludeSpecOnUpdate() {
 			EndTime:    timestamppb.New(time.Now().UTC().Add(time.Hour)),
 		})
 		return lmErr != nil
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("ListMatchingTimes should error once the mirrored spec is applied"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ListMatchingTimes should error once the mirrored spec is applied"))
 }
 
 // TestScheduleFarFutureActionTimes verifies that a schedule firing far beyond the compute
@@ -7364,7 +7365,7 @@ func (s *ScheduleCHASMSuite) TestScheduleFarFutureActionTimes() {
 		}
 		future = resp.GetInfo().GetFutureActionTimes()
 		return true
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("FutureActionTimes should fill to 10 far-future entries"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("FutureActionTimes should fill to 10 far-future entries"))
 
 	for i := 1; i < len(future); i++ {
 		require.Equal(t, interval, future[i].AsTime().Sub(future[i-1].AsTime()),
@@ -7422,7 +7423,7 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 	})
 
 	s.AwaitTrue(func() bool { return runs.Load() >= 3 },
-		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("schedule with many calendars should keep dispatching actions"))
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule with many calendars should keep dispatching actions"))
 
 	describe := func() *schedulepb.ScheduleInfo {
 		resp, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -7442,7 +7443,7 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 		baseRecent = info.GetRecentActions()[len(info.GetRecentActions())-1].GetActualTime().AsTime()
 		baseFuture = info.GetFutureActionTimes()[0].AsTime()
 		return true
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("RecentActions and FutureActionTimes should be populated"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("RecentActions and FutureActionTimes should be populated"))
 
 	s.AwaitTrue(func() bool {
 		info := describe()
@@ -7452,7 +7453,7 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 		newerRecent := info.GetRecentActions()[len(info.GetRecentActions())-1].GetActualTime().AsTime().After(baseRecent)
 		advancedFuture := info.GetFutureActionTimes()[0].AsTime().After(baseFuture)
 		return newerRecent && advancedFuture
-	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("RecentActions and FutureActionTimes should keep updating as actions fire"))
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("RecentActions and FutureActionTimes should keep updating as actions fire"))
 
 	// The excludes cancel every fire in excludeMinute, so ListMatchingTimes over it is empty
 	// (the schedule keeps firing in other minutes, asserted above).
@@ -7611,7 +7612,7 @@ func (s *ScheduleV1Suite) TestScheduleMetricLabelsMatchAcrossBackends() {
 		s.AwaitTrue(func() bool {
 			keys := labelKeysByBackend(name)
 			return len(keys[metrics.ScheduleBackendLegacy]) > 0 && len(keys[metrics.ScheduleBackendChasm]) > 0
-		}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("%s should be emitted by both backends", name))
+		}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("%s should be emitted by both backends", name))
 		keys := labelKeysByBackend(name)
 		s.Equal(keys[metrics.ScheduleBackendLegacy], keys[metrics.ScheduleBackendChasm],
 			"%s label keys differ between V1 and V2", name)

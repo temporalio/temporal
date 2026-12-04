@@ -2926,7 +2926,7 @@ func (s *FunctionalClustersTestSuite) TestForceMigration_ClosedWorkflow_Sharded(
 			}
 			return desc1.WorkflowExecutionInfo.Execution.RunId == expectedRunID &&
 				desc1.WorkflowExecutionInfo.Status == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-		}, await.Timeout(15*time.Second), await.Messagef("workflow %s should be replicated to cluster2", wfID))
+		}, await.Timeout(15*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("workflow %s should be replicated to cluster2", wfID))
 	}
 	verify(workflowID, run1.GetRunID())
 
@@ -2959,7 +2959,7 @@ func (s *FunctionalClustersTestSuite) TestForceMigration_ClosedWorkflow_Sharded(
 			return false
 		}
 		return descResp.GetWorkflowExecutionInfo().Status == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, await.Timeout(15*time.Second), await.Messagef("reset workflow should be visible on cluster2"))
+	}, await.Timeout(15*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("reset workflow should be visible on cluster2"))
 }
 
 // TestForceMigration_ResetWorkflow_Sharded is the sharded-variant
