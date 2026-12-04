@@ -2046,6 +2046,137 @@ func (s *workflowSuite) TestPause() {
 	)
 }
 
+// An update that pauses the schedule, followed by a patch that unpauses it, must leave the
+// schedule unpaused, also when both signals reach the scheduler in the same workflow task.
+func (s *workflowSuite) TestUpdateThenUnpauseInSameTask() {
+	s.testUpdateAndUnpause(0, ProcessSignalsInOrder, true)
+}
+
+// Control: the same signals one second apart, so they land in separate workflow tasks.
+func (s *workflowSuite) TestUpdateThenUnpauseInSeparateTasks() {
+	s.testUpdateAndUnpause(time.Second, ProcessSignalsInOrder, true)
+}
+
+func (s *workflowSuite) TestUnpauseThenUpdateInSameTask() {
+	s.testUpdateAndUnpause(0, ProcessSignalsInOrder, false)
+}
+
+func (s *workflowSuite) TestUpdateThenUnpauseInSameTaskAtOldVersion() {
+	s.testUpdateAndUnpause(0, RefreshCompletionDesiredTime, true)
+}
+
+func (s *workflowSuite) testUpdateAndUnpause(gap time.Duration, version SchedulerWorkflowVersion, updateFirst bool) {
+	prevVersion := CurrentTweakablePolicies.Version
+	CurrentTweakablePolicies.Version = version
+	defer func() { CurrentTweakablePolicies.Version = prevVersion }()
+
+	var paused bool
+	var described bool
+	update := &schedulespb.FullUpdateRequest{
+		Schedule: &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(5 * time.Second)}},
+			},
+			Action: s.defaultAction("myid"),
+			State: &schedulepb.ScheduleState{
+				Paused:           true,
+				LimitedActions:   true,
+				RemainingActions: 10,
+			},
+		},
+	}
+	s.env.RegisterDelayedCallback(func() {
+		if gap == 0 {
+			// Deliver the first signal without running a workflow task, so that both
+			// signals land in the same workflow task.
+			if updateFirst {
+				s.env.SignalWorkflowSkippingWorkflowTask(SignalNameUpdate, update)
+				s.env.SignalWorkflow(SignalNamePatch, &schedulepb.SchedulePatch{Unpause: "go ahead"})
+			} else {
+				s.env.SignalWorkflowSkippingWorkflowTask(SignalNamePatch, &schedulepb.SchedulePatch{Unpause: "go ahead"})
+				s.env.SignalWorkflow(SignalNameUpdate, update)
+			}
+		} else {
+			s.env.SignalWorkflow(SignalNameUpdate, update)
+		}
+	}, 1*time.Minute)
+	if gap != 0 {
+		s.env.RegisterDelayedCallback(func() {
+			s.env.SignalWorkflow(SignalNamePatch, &schedulepb.SchedulePatch{Unpause: "go ahead"})
+		}, 1*time.Minute+gap)
+	}
+	s.env.RegisterDelayedCallback(func() {
+		paused = s.describe().Schedule.State.Paused
+		described = true
+		s.env.SignalWorkflow(SignalNameForceCAN, nil)
+	}, 1*time.Minute+gap+500*time.Millisecond)
+	// Once unpaused, the 5s interval starts workflows; they are not watched here.
+	s.env.OnActivity(new(activities).StartWorkflow, mock.Anything, mock.Anything).Maybe().Return(
+		&schedulespb.StartWorkflowResponse{RunId: uuid.NewString(), RealStartTime: timestamppb.Now()}, nil)
+	s.env.OnActivity(new(activities).WatchWorkflow, mock.Anything, mock.Anything).Maybe().Return(
+		func(ctx context.Context, _ *schedulespb.WatchWorkflowRequest) (*schedulespb.WatchWorkflowResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+
+	s.run(&schedulepb.Schedule{}, 100)
+	s.True(described)
+	if version < ProcessSignalsInOrder {
+		s.True(paused, "old histories must retain patch-before-update processing")
+	} else if updateFirst {
+		s.False(paused, "the unpause sent after the update was lost: the schedule is still paused")
+	} else {
+		s.True(paused, "the update sent after the unpause must leave the schedule paused")
+	}
+}
+
+// A trigger and an unpause patch that reach the scheduler in the same workflow task must both
+// take effect.
+func (s *workflowSuite) TestTwoPatchesInSameTask() {
+	s.testTwoPatchesInSameTask(ProcessSignalsInOrder)
+}
+
+func (s *workflowSuite) TestTwoPatchesInSameTaskAtOldVersion() {
+	s.testTwoPatchesInSameTask(RefreshCompletionDesiredTime)
+}
+
+func (s *workflowSuite) testTwoPatchesInSameTask(version SchedulerWorkflowVersion) {
+	prevVersion := CurrentTweakablePolicies.Version
+	CurrentTweakablePolicies.Version = version
+	defer func() { CurrentTweakablePolicies.Version = prevVersion }()
+
+	var paused bool
+	started := 0
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflowSkippingWorkflowTask(SignalNamePatch, &schedulepb.SchedulePatch{
+			TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
+		})
+		s.env.SignalWorkflow(SignalNamePatch, &schedulepb.SchedulePatch{Unpause: "go ahead"})
+	}, 1*time.Minute)
+	s.env.RegisterDelayedCallback(func() {
+		paused = s.describe().Schedule.State.Paused
+		s.env.SignalWorkflow(SignalNameForceCAN, nil)
+	}, 2*time.Minute)
+	s.env.OnActivity(new(activities).StartWorkflow, mock.Anything, mock.Anything).Maybe().Return(
+		func(context.Context, *schedulespb.StartWorkflowRequest) (*schedulespb.StartWorkflowResponse, error) {
+			started++
+			return &schedulespb.StartWorkflowResponse{RunId: uuid.NewString(), RealStartTime: timestamppb.Now()}, nil
+		})
+	s.env.OnActivity(new(activities).WatchWorkflow, mock.Anything, mock.Anything).Maybe().Return(
+		func(ctx context.Context, _ *schedulespb.WatchWorkflowRequest) (*schedulespb.WatchWorkflowResponse, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+
+	s.run(&schedulepb.Schedule{State: &schedulepb.ScheduleState{Paused: true}}, 100)
+	s.False(paused, "unpause lost")
+	if version >= ProcessSignalsInOrder {
+		s.Equal(1, started, "the trigger sent with the unpause was lost")
+	} else {
+		s.Zero(started, "old histories must retain the single pending patch slot")
+	}
+}
+
 func (s *workflowSuite) TestUpdate() {
 	s.runAcrossContinue(
 		[]workflowRun{
