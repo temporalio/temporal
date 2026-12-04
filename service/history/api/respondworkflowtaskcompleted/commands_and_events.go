@@ -68,6 +68,13 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			completionBoundary = position
 		}
 	}
+	// A leading Timer start may already have an event ID in the worker even if
+	// it has not fired. Preserve it in place without moving past other commands.
+	for i := completionBoundary; i < len(items) && canPrecedeOrderedCompletion(items[i]); i++ {
+		if items[i].GetCommand().GetCommandType() == enumspb.COMMAND_TYPE_START_TIMER {
+			completionBoundary = i + 1
+		}
+	}
 	generatedIDs := make(map[int64]int64, len(items))
 	phase := completionCommands
 	var mutations []workflowTaskResponseMutation
@@ -121,8 +128,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			activityRunsSpeculatively = true
 		}
 		if command != nil {
-			if i < completionBoundary && command.GetCommandType() != enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK &&
-				command.GetCommandType() != enumspb.COMMAND_TYPE_START_TIMER && cancelPosition == 0 {
+			if i < completionBoundary && !canPrecedeOrderedCompletion(item) {
 				return nil, serviceerror.NewInvalidArgument("unsupported command before ordered workflow task completion")
 			}
 			// A local result can wake workflow code again without a new server
@@ -244,6 +250,17 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 		return nil, err
 	}
 	return mutations, nil
+}
+
+func canPrecedeOrderedCompletion(item *workflowservice.WorkflowTaskCommandOrEvent) bool {
+	switch item.GetCommand().GetCommandType() {
+	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, enumspb.COMMAND_TYPE_START_TIMER:
+		return true
+	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
+		return item.GetCancelActivityScheduledCommandPosition() != 0
+	default:
+		return false
+	}
 }
 
 func validateOrderedOffsets(request *workflowservice.RespondWorkflowTaskCompletedRequest) error {

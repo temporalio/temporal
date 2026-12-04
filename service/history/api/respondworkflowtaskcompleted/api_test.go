@@ -1108,8 +1108,8 @@ func (s *WorkflowTaskCompletedHandlerSuite) testHeartbeatCommitsMultipleLocalCyc
   5 TimerFired
   6 TimerStarted
   7 TimerFired
-  8 WorkflowTaskCompleted
-  9 TimerStarted
+  8 TimerStarted {"WorkflowTaskCompletedEventId":9}
+  9 WorkflowTaskCompleted
   10 WorkflowTaskScheduled`, history)
 	s.Equal(int64(4), history[3].GetTimerFiredEventAttributes().GetStartedEventId())
 	s.Equal(int64(6), history[5].GetTimerFiredEventAttributes().GetStartedEventId())

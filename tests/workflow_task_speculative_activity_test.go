@@ -200,6 +200,87 @@ func TestParallelSpeculativeActivities(t *testing.T) {
 	}
 }
 
+func TestOrderedWorkflowTaskHandsPendingTimerToServer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		markerBefore bool
+		wantHistory  string
+	}{
+		{
+			name: "leading timer",
+			wantHistory: `
+4 TimerStarted {"WorkflowTaskCompletedEventId":5}
+5 WorkflowTaskCompleted
+6 TimerFired {"StartedEventId":4}`,
+		},
+		{
+			name:         "timer after ordinary command",
+			markerBefore: true,
+			wantHistory: `
+4 WorkflowTaskCompleted
+5 MarkerRecorded
+6 TimerStarted {"WorkflowTaskCompletedEventId":4}
+7 TimerFired {"StartedEventId":6}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := testcore.NewEnv(t)
+			tv := env.Tv()
+			ctx, client := env.Context(), env.FrontendClient()
+			_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+				TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+			})
+			require.NoError(t, err)
+
+			wrap := func(command *commandpb.Command) *workflowservice.WorkflowTaskCommandOrEvent {
+				return &workflowservice.WorkflowTaskCommandOrEvent{
+					Value:                    &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: command},
+					ElapsedSinceTaskDelivery: durationpb.New(0),
+				}
+			}
+			var stream []*workflowservice.WorkflowTaskCommandOrEvent
+			if tc.markerBefore {
+				stream = append(stream, wrap(&commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER,
+					Attributes: &commandpb.Command_RecordMarkerCommandAttributes{
+						RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "before-timer"},
+					},
+				}))
+			}
+			stream = append(stream, wrap(&commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+				Attributes: &commandpb.Command_StartTimerCommandAttributes{
+					StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+						TimerId: "timer", StartToFireTimeout: durationpb.New(time.Millisecond),
+					},
+				},
+			}))
+			poller := env.TaskPoller()
+			_, err = poller.PollAndHandleWorkflowTask(tv,
+				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS,
+						ElapsedSinceTaskDeliveryAtSend: durationpb.New(0),
+						CommandsAndEvents:              stream,
+					}, nil
+				})
+			require.NoError(t, err)
+			_, err = poller.PollAndHandleWorkflowTask(tv,
+				func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+					historyrequire.New(t).ContainsHistoryEvents(tc.wantHistory, task.GetHistory().GetEvents())
+					return &workflowservice.RespondWorkflowTaskCompletedRequest{
+						WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS,
+						ElapsedSinceTaskDeliveryAtSend: durationpb.New(0),
+					}, nil
+				})
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestSpeculativeActivityIDReuseDispatchesRegularActivity(t *testing.T) {
 	t.Parallel()
 	env := testcore.NewEnv(t)
