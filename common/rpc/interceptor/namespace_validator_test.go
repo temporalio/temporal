@@ -210,6 +210,45 @@ func (s *namespaceValidatorSuite) Test_StateValidationIntercept_StatusFromNamesp
 			method:      api.WorkflowServicePrefix + "SignalWithStartWorkflowExecution",
 			req:         &workflowservice.SignalWithStartWorkflowExecutionRequest{Namespace: "test-namespace"},
 		},
+		// ExecuteMultiOperation
+		{
+			state:       enumspb.NAMESPACE_STATE_REGISTERED,
+			expectedErr: nil,
+			method:      api.WorkflowServicePrefix + "ExecuteMultiOperation",
+			req:         &workflowservice.ExecuteMultiOperationRequest{Namespace: "test-namespace"},
+		},
+		{
+			state:       enumspb.NAMESPACE_STATE_DEPRECATED,
+			expectedErr: &serviceerror.NamespaceInvalidState{},
+			method:      api.WorkflowServicePrefix + "ExecuteMultiOperation",
+			req:         &workflowservice.ExecuteMultiOperationRequest{Namespace: "test-namespace"},
+		},
+		// StartActivityExecution
+		{
+			state:       enumspb.NAMESPACE_STATE_REGISTERED,
+			expectedErr: nil,
+			method:      api.WorkflowServicePrefix + "StartActivityExecution",
+			req:         &workflowservice.StartActivityExecutionRequest{Namespace: "test-namespace"},
+		},
+		{
+			state:       enumspb.NAMESPACE_STATE_DEPRECATED,
+			expectedErr: &serviceerror.NamespaceInvalidState{},
+			method:      api.WorkflowServicePrefix + "StartActivityExecution",
+			req:         &workflowservice.StartActivityExecutionRequest{Namespace: "test-namespace"},
+		},
+		// StartNexusOperationExecution
+		{
+			state:       enumspb.NAMESPACE_STATE_REGISTERED,
+			expectedErr: nil,
+			method:      api.WorkflowServicePrefix + "StartNexusOperationExecution",
+			req:         &workflowservice.StartNexusOperationExecutionRequest{Namespace: "test-namespace"},
+		},
+		{
+			state:       enumspb.NAMESPACE_STATE_DEPRECATED,
+			expectedErr: &serviceerror.NamespaceInvalidState{},
+			method:      api.WorkflowServicePrefix + "StartNexusOperationExecution",
+			req:         &workflowservice.StartNexusOperationExecutionRequest{Namespace: "test-namespace"},
+		},
 		// DeleteNamespace
 		{
 			state:       enumspb.NAMESPACE_STATE_REGISTERED,

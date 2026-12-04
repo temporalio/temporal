@@ -167,6 +167,7 @@ var awaitReplacements = map[string]awaitReplacement{
 	"RequireTruef": {"AwaitTruef", 0},
 	"Rcv":          {"Rcv", 0},
 	"Snd":          {"Snd", 0},
+	"WaitGroup":    {"WaitGroup", 0},
 }
 
 // checkSuiteAwaitCall flags standalone await calls that already use the suite's scope.

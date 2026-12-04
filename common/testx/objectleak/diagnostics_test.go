@@ -5,31 +5,39 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestWriteHeapDiagnostics(t *testing.T) {
-	outputDir := t.TempDir()
+type diagnosticsSuite struct {
+	parallelsuite.Suite[*diagnosticsSuite]
+}
+
+func TestDiagnostics(t *testing.T) {
+	parallelsuite.Run(t, &diagnosticsSuite{})
+}
+
+func (s *diagnosticsSuite) TestWriteHeapDiagnostics() {
+	outputDir := s.T().TempDir()
 	heapDumpPath := filepath.Join(outputDir, "heap.dump")
-	require.NoError(t, os.WriteFile(heapDumpPath, []byte("old heap"), 0o644))
-	require.NoError(t, os.Chmod(heapDumpPath, 0o644))
+	s.NoError(os.WriteFile(heapDumpPath, []byte("old heap"), 0o644))
+	s.NoError(os.Chmod(heapDumpPath, 0o644))
 
 	err := writeHeapDumpFile(outputDir, func(heapDump *os.File) {
 		_, err := heapDump.WriteString("heap")
-		require.NoError(t, err)
+		s.NoError(err)
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 
 	heapDump, err := os.ReadFile(heapDumpPath)
-	require.NoError(t, err)
-	require.Equal(t, []byte("heap"), heapDump)
+	s.NoError(err)
+	s.Equal([]byte("heap"), heapDump)
 
 	heapDumpInfo, err := os.Stat(heapDumpPath)
-	require.NoError(t, err)
-	require.Equal(t, os.FileMode(0o600), heapDumpInfo.Mode().Perm())
+	s.NoError(err)
+	s.Equal(os.FileMode(0o600), heapDumpInfo.Mode().Perm())
 
 	entries, err := os.ReadDir(outputDir)
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	require.Equal(t, "heap.dump", entries[0].Name())
+	s.NoError(err)
+	s.Len(entries, 1)
+	s.Equal("heap.dump", entries[0].Name())
 }

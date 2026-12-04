@@ -9,7 +9,35 @@ import (
 	"go.temporal.io/testx/await"
 )
 
-type T = await.T
+type (
+	T      = await.T
+	Option = await.Option
+)
+
+// PollBackoff starts polling at initial and backs off from there.
+func PollBackoff(initial time.Duration) Option {
+	return await.PollBackoff(initial)
+}
+
+// PollFixed polls at exactly the given interval.
+func PollFixed(interval time.Duration) Option {
+	return await.PollFixed(interval)
+}
+
+// Options combines options into one that applies them in order.
+func Options(opts ...Option) Option {
+	return await.Options(opts...)
+}
+
+// Timeout sets how long to keep polling.
+func Timeout(d time.Duration) Option {
+	return await.Timeout(d)
+}
+
+// withTimeout puts a positional timeout in front of the options.
+func withTimeout(timeout time.Duration, opts []Option) []Option {
+	return append([]Option{await.Timeout(timeout)}, opts...)
+}
 
 func Rcv[T any](tb testing.TB, ch <-chan T) T {
 	tb.Helper()
@@ -21,9 +49,9 @@ func Snd[T any](tb testing.TB, ch chan<- T, value T) {
 	await.Snd(tb, ch, value)
 }
 
-func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration) {
+func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout time.Duration, opts ...Option) {
 	tb.Helper()
-	await.Require(ctx, tb, condition, timeout, pollInterval)
+	await.Require(ctx, tb, condition, withTimeout(timeout, opts)...)
 }
 
 func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration, msg string, args ...any) {
@@ -31,9 +59,9 @@ func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, p
 	await.Requiref(ctx, tb, condition, timeout, pollInterval, msg, args...)
 }
 
-func RequireTrue(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration) {
+func RequireTrue(tb testing.TB, condition func() bool, timeout time.Duration, opts ...Option) {
 	tb.Helper()
-	await.RequireTrue(tb, condition, timeout, pollInterval)
+	await.RequireTrue(tb, condition, withTimeout(timeout, opts)...)
 }
 
 func RequireTruef(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration, msg string, args ...any) {

@@ -209,7 +209,7 @@ prometheus_metric_definition_conflicts %d
 `, wantDefinitionConflicts)),
 					"prometheus_metric_definition_conflicts",
 				))
-			}, 5*time.Second, 10*time.Millisecond)
+			}, 5*time.Second, await.PollFixed(10*time.Millisecond))
 		})
 	}
 }

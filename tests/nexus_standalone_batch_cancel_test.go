@@ -38,7 +38,7 @@ func (env *NexusTestEnv) awaitBatchCancelRequested(s parallelsuite.Scope, op sta
 		info := env.describeNexusOperation(s.Context(), s.AssertionT(), op.operationID).GetInfo()
 		s.Equal(enumspb.NEXUS_OPERATION_EXECUTION_STATUS_RUNNING, info.GetStatus())
 		s.Equal(nexusBatchReason, info.GetCancellationInfo().GetReason())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 // terminateOnCleanup terminates op when the test ends. A cancellation is only

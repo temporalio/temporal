@@ -1539,7 +1539,7 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInCaN_ExecutionExpirationRemai
 		}
 		status = desc.WorkflowExecutionInfo.Status
 		return status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
-	}, 15*time.Second, 100*time.Millisecond)
+	}, 15*time.Second)
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, status)
 
 	run1MS := s.getMutableState(env, wfID, run1ID)

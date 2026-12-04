@@ -245,7 +245,7 @@ func runOneShotPoller(ctx context.Context, t testing.TB, tqm *physicalTaskQueueM
 		out <- task
 		return nil
 	})
-	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, time.Second, time.Millisecond)
+	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, time.Second, await.PollFixed(time.Millisecond))
 	return handle, out
 }
 
@@ -490,7 +490,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestTQMDoesNotDoFinalUpdateOnOwnersh
 	// capture the resulting write count as our baseline.
 	await.RequireTrue(s.T(), func() bool {
 		return s.tqMgr.getDrainBacklogMgr() == nil
-	}, 5*time.Second, 20*time.Millisecond)
+	}, 5*time.Second, await.PollFixed(20*time.Millisecond))
 	baseline := tm.getUpdateCount(s.physicalTaskQueueKey)
 
 	// simulate stolen lock

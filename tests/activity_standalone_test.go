@@ -3820,7 +3820,7 @@ func (env *standaloneActivityEnv) eventuallyTerminated(ctx context.Context, t *t
 		})
 		require.NoError(c, err)
 		require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TERMINATED, resp.GetInfo().GetStatus())
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 }
 
 func (env *standaloneActivityEnv) eventuallyTimedOut(ctx context.Context, t *testing.T, activityID, runID string) {
@@ -3833,7 +3833,7 @@ func (env *standaloneActivityEnv) eventuallyTimedOut(ctx context.Context, t *tes
 		})
 		require.NoError(c, err)
 		require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, resp.GetInfo().GetStatus())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 }
 
 func (env *standaloneActivityEnv) eventuallyDeleted(ctx context.Context, t *testing.T, activityID, runID string) {
@@ -3846,7 +3846,7 @@ func (env *standaloneActivityEnv) eventuallyDeleted(ctx context.Context, t *test
 		})
 		var notFoundErr *serviceerror.NotFound
 		require.ErrorAs(c, err, &notFoundErr)
-	}, 5*time.Second, 100*time.Millisecond)
+	}, 5*time.Second)
 }
 
 func (s *standaloneActivityTestSuite) TestDelete() {
@@ -5818,7 +5818,6 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 				require.NotEmpty(c, resp.GetExecutions())
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 		require.Len(t, resp.GetExecutions(), 1, "expected exactly 1 result for query: %s", query)
 		exec := resp.GetExecutions()[0]
@@ -5881,7 +5880,6 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 				return err == nil && len(resp.GetExecutions()) == 1
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 		require.Len(t, resp.GetExecutions(), 1)
 		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_PAUSED, resp.GetExecutions()[0].GetStatus())
@@ -5901,7 +5899,6 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 				return false
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 	})
 
@@ -5960,7 +5957,6 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 				require.NotEmpty(c, resp.GetExecutions())
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 		require.Len(t, resp.GetExecutions(), 1)
 		exec := resp.GetExecutions()[0]
@@ -6024,7 +6020,7 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 			require.NotNil(c, exec.GetExecutionTime())
 			originalExecutionTime = exec.GetExecutionTime().AsTime()
 			require.False(c, originalExecutionTime.IsZero())
-		}, testcore.WaitForESToSettle, 100*time.Millisecond)
+		}, testcore.WaitForESToSettle)
 
 		_, err = env.FrontendClient().UpdateActivityExecutionOptions(s.Context(), &workflowservice.UpdateActivityExecutionOptionsRequest{
 			Namespace:       env.Namespace().String(),
@@ -6040,7 +6036,7 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 			require.NotNil(c, exec)
 			require.NotNil(c, exec.GetExecutionTime())
 			require.Equal(c, originalExecutionTime.Add(updatedDelay-originalDelay), exec.GetExecutionTime().AsTime())
-		}, testcore.WaitForESToSettle, 100*time.Millisecond)
+		}, testcore.WaitForESToSettle)
 
 		_, err = env.FrontendClient().ResetActivityExecution(s.Context(), &workflowservice.ResetActivityExecutionRequest{
 			Namespace:              env.Namespace().String(),
@@ -6055,7 +6051,7 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 			require.NotNil(c, exec)
 			require.NotNil(c, exec.GetExecutionTime())
 			require.Equal(c, originalExecutionTime, exec.GetExecutionTime().AsTime())
-		}, testcore.WaitForESToSettle, 100*time.Millisecond)
+		}, testcore.WaitForESToSettle)
 	})
 
 	t.Run("QueryByCustomSearchAttribute", func(t *testing.T) {
@@ -6095,7 +6091,6 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 				require.NotEmpty(c, resp.GetExecutions())
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 		require.Len(t, resp.GetExecutions(), 1)
 		exec := resp.GetExecutions()[0]
@@ -6181,7 +6176,6 @@ func (s *standaloneActivityTestSuite) TestListActivityExecutions() {
 				require.Equal(c, int64(2), countResp.GetCount())
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 
 		// Get first page. Use pageSize > FrontendVisibilityMaxPageSize to test it is capped by the server
@@ -6237,7 +6231,6 @@ func (s *standaloneActivityTestSuite) TestCountActivityExecutions() {
 				return err == nil && resp.GetCount() == int64(expectedCount)
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 	}
 
@@ -6280,7 +6273,6 @@ func (s *standaloneActivityTestSuite) TestCountActivityExecutions() {
 				return err == nil && resp.GetCount() == 3
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 
 		require.Len(t, resp.GetGroups(), 1)
@@ -6311,7 +6303,7 @@ func (s *standaloneActivityTestSuite) TestCountActivityExecutions() {
 			}
 			_, ok := descResp.CustomAttributes[customSAName]
 			return ok
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 
 		for i := range 2 {
 			_, err := env.FrontendClient().StartActivityExecution(s.Context(), &workflowservice.StartActivityExecutionRequest{
@@ -6341,7 +6333,6 @@ func (s *standaloneActivityTestSuite) TestCountActivityExecutions() {
 				return err == nil && resp.GetCount() == 2
 			},
 			testcore.WaitForESToSettle,
-			100*time.Millisecond,
 		)
 	})
 
@@ -7381,7 +7372,7 @@ func (s *standaloneActivityTestSuite) TestStartDelay() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, resp.GetInfo().GetStatus())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	t.Run("ScheduleToCloseTimeoutExtended", func(t *testing.T) {
@@ -7438,7 +7429,7 @@ func (s *standaloneActivityTestSuite) TestStartDelay() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, resp.GetInfo().GetStatus())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	t.Run("CancelDuringDelay", func(t *testing.T) {
@@ -7918,7 +7909,7 @@ func (s *standaloneActivityTestSuite) TestStartDelay() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, resp.GetInfo().GetStatus())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	s.Run("UpdateRestoreOriginal_RestoresStartDelay", func(s *standaloneActivityTestSuite) {
@@ -8663,7 +8654,7 @@ func (s *standaloneActivityTestSuite) TestStartDelay() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, resp.GetInfo().GetStatus())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// During retry backoff an unrelated options update must not re-apply start_delay to the retry timing.
@@ -9144,7 +9135,7 @@ func (s *standaloneActivityTestSuite) TestStartDelay() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, resp.GetInfo().GetStatus())
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// Multiple pause/unpause cycles in the delay window must not drift the wall-clock target. The
@@ -10964,7 +10955,7 @@ func (env *standaloneActivityEnv) awaitCallbackInfo(
 		cbInfo = descResp.GetCallbacks()[0].GetInfo()
 		require.NotNil(c, cbInfo)
 		require.Equal(c, wantState, cbInfo.GetState())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 	return cbInfo
 }
 
@@ -12023,7 +12014,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			s.EqualValues(2, dr.GetInfo().GetAttempt())
 			s.NotNil(dr.GetInfo().GetLastFailure())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		// Unpause – activity should be dispatched.
 		_, err = env.FrontendClient().UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{
@@ -12120,7 +12111,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
 			require.Equal(c, failureMsg, dr.GetInfo().GetLastFailure().GetMessage())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		// Unpause and complete.
 		_, err = env.FrontendClient().UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{
@@ -12197,7 +12188,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			})
 			require.NoError(c, dErr)
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		// Pause while in SCHEDULED retry backoff.
 		_, err = env.FrontendClient().PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{
@@ -12217,7 +12208,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		// Unpause – activity should be dispatched.
 		_, err = env.FrontendClient().UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{
@@ -12294,7 +12285,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			})
 			require.NoError(c, dErr)
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		// Pause, then immediately unpause.
 		_, err = env.FrontendClient().PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{
@@ -12385,7 +12376,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 				})
 			require.NoError(c, dErr)
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		_, err = env.FrontendClient().PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{
 			Namespace:  env.Namespace().String(),
@@ -12507,7 +12498,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			})
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED, dr.GetInfo().GetStatus())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// CancelWhilePauseRequested: cancelling a STARTED activity that has a pending pause
@@ -12918,7 +12909,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// HeartbeatTimeoutWhilePauseRequested: as StartToCloseTimeoutWhilePauseRequested but for the
@@ -12971,7 +12962,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// UpdateOptionsPreservesTimeoutsWhilePauseRequested: UpdateActivityExecutionOptions bumps the
@@ -13042,7 +13033,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// ResetKeepPausedWhilePauseRequested: a reset with KeepPaused=true on a PAUSE_REQUESTED
@@ -13100,7 +13091,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			})
 			require.NoError(c, dErr)
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 5*time.Second, 100*time.Millisecond)
+		}, 5*time.Second)
 		_, err = env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
 			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: taskQueue, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -13136,7 +13127,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 1, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// PauseRequestValidation: validate that Pause rejects invalid request fields.
@@ -13267,7 +13258,7 @@ func (s *standaloneActivityTestSuite) TestPauseActivityExecution() {
 			})
 			require.NoError(c, dErr)
 			require.EqualValues(c, 2, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 
 		// Pause while SCHEDULED (in 10-minute retry backoff).
 		_, err = env.FrontendClient().PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{
@@ -13868,7 +13859,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, state, desc.GetInfo().GetRunState())
-		}, 5*time.Second, 100*time.Millisecond)
+		}, 5*time.Second)
 	}
 
 	// Reset while scheduled, start the reset attempt, then retry the same request ID. The retry
@@ -13942,7 +13933,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			info := desc.GetInfo()
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, info.GetRunState())
 			require.EqualValues(c, 3, info.GetAttempt())
-		}, 5*time.Second, 200*time.Millisecond)
+		}, 5*time.Second)
 
 		// Reset while SCHEDULED — should re-dispatch immediately at attempt 1
 		resetActivity(ctx, t, activityID, startResp.GetRunId())
@@ -13993,7 +13984,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, desc.GetInfo().GetRunState())
 			require.EqualValues(c, 2, desc.GetInfo().GetAttempt())
-		}, 5*time.Second, 200*time.Millisecond)
+		}, 5*time.Second)
 
 		resetActivity(ctx, t, activityID, startResp.GetRunId())
 
@@ -14238,7 +14229,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, desc.GetInfo().GetRunState())
-		}, 5*time.Second, 200*time.Millisecond)
+		}, 5*time.Second)
 
 		// Reset — should bypass the 1-minute wait and dispatch immediately
 		resetActivity(ctx, t, activityID, startResp.GetRunId())
@@ -14307,7 +14298,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 				})
 				require.NoError(c, err)
 				require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, d.GetInfo().GetRunState())
-			}, 5*time.Second, 200*time.Millisecond)
+			}, 5*time.Second)
 
 			if resetHeartbeat {
 				resetActivityClearingHeartbeat(ctx, t, activityID, startResp.GetRunId())
@@ -14493,7 +14484,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, desc.GetInfo().GetRunState())
-		}, 5*time.Second, 200*time.Millisecond)
+		}, 5*time.Second)
 
 		// Pause the activity
 		_, err := env.FrontendClient().PauseActivityExecution(ctx, &workflowservice.PauseActivityExecutionRequest{
@@ -14514,7 +14505,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, desc.GetInfo().GetRunState())
-		}, 5*time.Second, 200*time.Millisecond)
+		}, 5*time.Second)
 
 		// Verify attempt count is >= 2 (failed at least once before pause)
 		desc, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
@@ -14544,7 +14535,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, desc.GetInfo().GetRunState())
 			require.EqualValues(c, 1, desc.GetInfo().GetAttempt())
-		}, 2*time.Second, 200*time.Millisecond)
+		}, 2*time.Second)
 
 		// Unpause the activity
 		_, err = env.FrontendClient().UnpauseActivityExecution(ctx, &workflowservice.UnpauseActivityExecutionRequest{
@@ -14706,7 +14697,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_PAUSED, desc.GetInfo().GetRunState())
 			require.EqualValues(c, 1, desc.GetInfo().GetAttempt())
-		}, 5*time.Second, 100*time.Millisecond)
+		}, 5*time.Second)
 
 		// Unpause and verify dispatch at attempt 1.
 		unpauseActivity(ctx, t, activityID, startResp.GetRunId())
@@ -14897,7 +14888,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			})
 			require.NoError(c, err)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, desc.GetInfo().GetRunState())
-		}, 5*time.Second, 100*time.Millisecond)
+		}, 5*time.Second)
 
 		// Update MaximumAttempts to a different value.
 		updatedMaxAttempts := int32(100)
@@ -15387,7 +15378,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 				"next attempt must carry the restored StartToClose (60s); the deferred restore must be applied on the reset landing")
 			require.Equal(c, 50*time.Second, desc.GetInfo().GetHeartbeatTimeout().AsDuration(),
 				"next attempt must carry the restored Heartbeat (50s)")
-		}, 5*time.Second, 100*time.Millisecond)
+		}, 5*time.Second)
 	})
 
 	// ResetRestoreOriginal_KeepPaused_AppliesDeferredRestoreOnPausedLanding is the same as the test
@@ -15433,7 +15424,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 				"paused next attempt must carry the restored StartToClose (60s)")
 			require.Equal(c, 50*time.Second, desc.GetInfo().GetHeartbeatTimeout().AsDuration(),
 				"paused next attempt must carry the restored Heartbeat (50s)")
-		}, 5*time.Second, 100*time.Millisecond)
+		}, 5*time.Second)
 	})
 	// ResetWhileResetRequested_Rejected: a reset issued while a reset is already pending (the
 	// activity is RESET_REQUESTED, worker still running the attempt) is rejected with a clear
@@ -15532,7 +15523,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 1, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// HeartbeatTimeoutWhileResetRequested: as above but for the heartbeat timer. Without the
@@ -15585,7 +15576,7 @@ func (s *standaloneActivityTestSuite) TestResetActivityExecution() {
 			require.NoError(c, dErr)
 			require.Equal(c, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, dr.GetInfo().GetRunState())
 			require.EqualValues(c, 1, dr.GetInfo().GetAttempt())
-		}, 10*time.Second, 200*time.Millisecond)
+		}, 10*time.Second)
 	})
 
 	// UpdateOptionsWhileResetRequestedFails: updating options is refused once a reset is pending.
@@ -15723,7 +15714,7 @@ func (env *standaloneActivityEnv) pollWorkerCommand(
 			return true
 		}
 		return false
-	}, 30*time.Second, 200*time.Millisecond)
+	}, 30*time.Second)
 
 	startOp := nexusPollResp.Request.GetStartOperation()
 	require.NotNil(t, startOp, "expected StartOperation in Nexus request")
