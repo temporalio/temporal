@@ -203,6 +203,8 @@ func (s *failpointSuite) TestRecordMisses() {
 }
 
 // Not in failpointSuite because testing.AllocsPerRun cannot run in parallel with other tests.
+//
+//nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
 func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
 	other := failpoint.New(failpoint.UndeclaredSwitch("test.other"))
 	other.On()
