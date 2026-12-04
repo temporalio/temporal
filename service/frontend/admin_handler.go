@@ -981,6 +981,9 @@ func (adh *AdminHandler) AddOrUpdateRemoteCluster(
 	persistenceRequest = saveRequest
 	applied, err := clusterMetadataMrg.SaveClusterMetadata(ctx, saveRequest)
 	if err != nil {
+		if _, conflict := errors.AsType[*persistence.ConditionFailedError](err); conflict {
+			return nil, serviceerror.NewUnavailable(err.Error())
+		}
 		return nil, err
 	}
 	if !applied {

@@ -3,6 +3,7 @@ package sql
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net"
 	"time"
 
@@ -92,8 +93,8 @@ func (s *sqlClusterMetadataManager) SaveClusterMetadata(
 			lastVersion = oldClusterMetadata.Version
 		}
 		if request.Version != lastVersion {
-			return serviceerror.NewUnavailablef("SaveClusterMetadata encountered version mismatch, expected %v but got %v.",
-				request.Version, oldClusterMetadata.Version)
+			return &p.ConditionFailedError{Msg: fmt.Sprintf("SaveClusterMetadata encountered version mismatch, expected %v but got %v",
+				request.Version, lastVersion)}
 		}
 		_, err = tx.SaveClusterMetadata(ctx, &sqlplugin.ClusterMetadataRow{
 			ClusterName:  request.ClusterName,
@@ -108,6 +109,9 @@ func (s *sqlClusterMetadataManager) SaveClusterMetadata(
 	})
 
 	if err != nil {
+		if _, ok := err.(*p.ConditionFailedError); ok {
+			return false, err
+		}
 		return false, serviceerror.NewUnavailable(err.Error())
 	}
 	return true, nil

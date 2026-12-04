@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
@@ -20,23 +22,30 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/persistence/sql"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
+	"go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite"
 	"go.temporal.io/server/common/persistence/visibility"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/resourcetest"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/mocksdk"
-	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/worker/deletenamespace"
 	delnserrors "go.temporal.io/server/service/worker/deletenamespace/errors"
+	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/testcontext"
 	"go.uber.org/mock/gomock"
 	expmaps "golang.org/x/exp/maps"
 	"google.golang.org/grpc"
@@ -235,10 +244,11 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes() {
 					).
 					Return(nil)
 				s.mockResource.SearchAttributesManager.EXPECT().
-					SaveSearchAttributes(
+					UpdateSearchAttributes(
 						gomock.Any(),
 						tc.indexName,
-						gomock.Any(),
+						tc.request.GetSearchAttributes(),
+						nil,
 					).
 					Return(nil)
 			}
@@ -357,7 +367,7 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes_DualVisibility() {
 					&manager.AddSearchAttributesRequest{SearchAttributes: tc.request.SearchAttributes},
 				).Return(nil)
 				s.mockResource.SearchAttributesManager.EXPECT().
-					SaveSearchAttributes(gomock.Any(), testIndexName1, gomock.Any()).
+					UpdateSearchAttributes(gomock.Any(), testIndexName1, tc.request.GetSearchAttributes(), nil).
 					Return(tc.addVisManager1Err)
 			}
 
@@ -491,10 +501,8 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 				).Return(tc.addEsSchemaErr)
 
 				if tc.addEsSchemaErr == nil {
-					expectedNewCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
-					maps.Copy(expectedNewCustomSearchAttributes, tc.request.SearchAttributes)
 					s.mockResource.SearchAttributesManager.EXPECT().
-						SaveSearchAttributes(gomock.Any(), tc.indexName, expectedNewCustomSearchAttributes).
+						UpdateSearchAttributes(gomock.Any(), tc.indexName, tc.request.GetSearchAttributes(), nil).
 						Return(tc.addEsMetadataErr)
 				}
 			}
@@ -632,10 +640,8 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesElasticsearch() {
 				).Return(tc.addEsSchemaErr)
 
 				if tc.addEsSchemaErr == nil {
-					expectedNewCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
-					maps.Copy(expectedNewCustomSearchAttributes, tc.customAttributesToAdd)
 					s.mockResource.SearchAttributesManager.EXPECT().
-						SaveSearchAttributes(gomock.Any(), testIndexName, expectedNewCustomSearchAttributes).
+						UpdateSearchAttributes(gomock.Any(), testIndexName, tc.customAttributesToAdd, nil).
 						Return(tc.addEsMetadataErr)
 				}
 			}
@@ -652,6 +658,92 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesElasticsearch() {
 			}
 		})
 	}
+}
+
+func TestAddSearchAttributesElasticsearchConcurrent(t *testing.T) {
+	t.Parallel()
+
+	ctx := testcontext.For(t)
+	logger := log.NewNoopLogger()
+	serializer := serialization.NewSerializer()
+	factory := sql.NewFactory(config.SQL{
+		PluginName:        sqlite.PluginName,
+		DatabaseName:      filepath.Join(t.TempDir(), "metadata"),
+		ConnectAttributes: map[string]string{"mode": "memory"},
+	}, resolver.NewNoopResolver(), "active", logger, metrics.NoopMetricsHandler, serializer)
+	t.Cleanup(factory.Close)
+	store, err := factory.NewClusterMetadataStore()
+	require.NoError(t, err)
+	t.Cleanup(store.Close)
+	metadataManager := persistence.NewClusterMetadataManagerImpl(store, serializer, "active", logger)
+
+	const keyword = enumspb.INDEXED_VALUE_TYPE_KEYWORD
+	const index = "visibility"
+	attrs := &persistencespb.ClusterMetadata{
+		ClusterName: "active",
+		IndexSearchAttributes: map[string]*persistencespb.IndexSearchAttributes{
+			index: {CustomSearchAttributes: map[string]enumspb.IndexedValueType{"Existing": keyword}},
+		},
+	}
+	applied, err := metadataManager.SaveClusterMetadata(ctx, &persistence.SaveClusterMetadataRequest{ClusterMetadata: attrs})
+	require.NoError(t, err)
+	require.True(t, applied)
+
+	visibilityManager := manager.NewMockVisibilityManager(gomock.NewController(t))
+	visibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName}).Times(2)
+	visibilityManager.EXPECT().GetIndexName().Return(index).Times(2)
+	requestA := &operatorservice.AddSearchAttributesRequest{
+		SearchAttributes: map[string]enumspb.IndexedValueType{"First": keyword},
+	}
+	requestB := &operatorservice.AddSearchAttributesRequest{
+		SearchAttributes: map[string]enumspb.IndexedValueType{"Second": keyword},
+	}
+	bReachedMapping := make(chan struct{})
+	releaseB := make(chan struct{})
+	visibilityManager.EXPECT().AddSearchAttributes(gomock.Any(),
+		&manager.AddSearchAttributesRequest{SearchAttributes: requestA.GetSearchAttributes()},
+	).Return(nil)
+	visibilityManager.EXPECT().AddSearchAttributes(gomock.Any(),
+		&manager.AddSearchAttributesRequest{SearchAttributes: requestB.GetSearchAttributes()},
+	).DoAndReturn(func(ctx context.Context, _ *manager.AddSearchAttributesRequest) error {
+		close(bReachedMapping)
+		select {
+		case <-releaseB:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	newHandler := func() *OperatorHandlerImpl {
+		return &OperatorHandlerImpl{
+			config:        &Config{EnableElasticsearchNamespaceSearchAttributeAliases: dynamicconfig.GetBoolPropertyFn(false)},
+			logger:        logger,
+			visibilityMgr: visibilityManager,
+			saManager:     searchattribute.NewManager(clock.NewRealTimeSource(), metadataManager, logger, dynamicconfig.GetBoolPropertyFn(false)),
+		}
+	}
+	handlerA, handlerB := newHandler(), newHandler()
+	resultB := make(chan error, 1)
+	go func() {
+		_, err := handlerB.AddSearchAttributes(ctx, requestB)
+		resultB <- err
+	}()
+
+	// B has read the initial metadata. Let A read the same version and commit first.
+	await.Rcv(t, bReachedMapping)
+	_, err = handlerA.AddSearchAttributes(ctx, requestA)
+	close(releaseB)
+	errB := await.Rcv(t, resultB)
+	require.NoError(t, err)
+	require.NoError(t, errB)
+
+	saved, err := metadataManager.GetCurrentClusterMetadata(ctx)
+	require.NoError(t, err)
+	require.Equal(t, map[string]enumspb.IndexedValueType{
+		"Existing": keyword,
+		"First":    keyword,
+		"Second":   keyword,
+	}, saved.GetIndexSearchAttributes()[index].GetCustomSearchAttributes())
 }
 
 func (s *operatorHandlerSuite) Test_AddSearchAttributesElasticsearch_SkipsNamespaceAliases() {
@@ -692,10 +784,8 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesElasticsearch_SkipsNamesp
 			s.mockResource.VisibilityManager.EXPECT().
 				AddSearchAttributes(gomock.Any(), &manager.AddSearchAttributesRequest{SearchAttributes: tc.expectedAdd}).
 				Return(nil)
-			expectedCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
-			maps.Copy(expectedCustomSearchAttributes, tc.expectedAdd)
 			s.mockResource.SearchAttributesManager.EXPECT().
-				SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
+				UpdateSearchAttributes(gomock.Any(), testIndexName, tc.expectedAdd, nil).
 				Return(nil)
 
 			err := s.handler.addSearchAttributesElasticsearch(
@@ -1144,11 +1234,9 @@ func (s *operatorHandlerSuite) expectRemoveNewAttrAlias() {
 		Return(&workflowservice.UpdateNamespaceResponse{}, nil)
 }
 
-func (s *operatorHandlerSuite) expectRemoveClusterLevelCustomKeywordField(saTypeMap searchattribute.NameTypeMap) {
-	expectedCustomSearchAttributes := maps.Clone(saTypeMap.Custom())
-	delete(expectedCustomSearchAttributes, "CustomKeywordField")
+func (s *operatorHandlerSuite) expectRemoveClusterLevelCustomKeywordField() {
 	s.mockResource.SearchAttributesManager.EXPECT().
-		SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
+		UpdateSearchAttributes(gomock.Any(), testIndexName, nil, map[string]struct{}{"CustomKeywordField": {}}).
 		Return(nil)
 }
 
@@ -1159,7 +1247,7 @@ func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchLegacyWi
 	saTypeMap := esTypeMapWithPreallocatedFields()
 	s.expectNamespaceAliasesForRemove(saTypeMap)
 	s.expectRemoveNewAttrAlias()
-	s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+	s.expectRemoveClusterLevelCustomKeywordField()
 
 	err := s.handler.removeSearchAttributesInternal(
 		context.Background(),
@@ -1218,7 +1306,7 @@ func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchNamespac
 		s.mockResource.SearchAttributesManager.EXPECT().
 			GetSearchAttributes(testIndexName, true).
 			Return(saTypeMap, nil)
-		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		s.expectRemoveClusterLevelCustomKeywordField()
 		err := s.handler.removeSearchAttributesInternal(
 			context.Background(),
 			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
@@ -1314,12 +1402,8 @@ func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_Elasticsearch() {
 				Return(saTypeMap, nil)
 
 			if testCase.SaveCalled {
-				expectedNewCustomSA := maps.Clone(saTypeMap.Custom())
-				for _, sa := range testCase.Request.SearchAttributes {
-					delete(expectedNewCustomSA, sa)
-				}
 				s.mockResource.SearchAttributesManager.EXPECT().
-					SaveSearchAttributes(gomock.Any(), testIndexName, expectedNewCustomSA).
+					UpdateSearchAttributes(gomock.Any(), testIndexName, nil, map[string]struct{}{"CustomKeywordField": {}}).
 					Return(nil)
 			}
 

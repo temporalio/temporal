@@ -95,16 +95,16 @@ func (mr *MockManagerMockRecorder) GetSearchAttributes(indexName, forceRefreshCa
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSearchAttributes", reflect.TypeOf((*MockManager)(nil).GetSearchAttributes), indexName, forceRefreshCache)
 }
 
-// SaveSearchAttributes mocks base method.
-func (m *MockManager) SaveSearchAttributes(ctx context.Context, indexName string, newCustomSearchAttributes map[string]enums.IndexedValueType) error {
+// UpdateSearchAttributes mocks base method.
+func (m *MockManager) UpdateSearchAttributes(ctx context.Context, indexName string, additions map[string]enums.IndexedValueType, removals map[string]struct{}) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "SaveSearchAttributes", ctx, indexName, newCustomSearchAttributes)
+	ret := m.ctrl.Call(m, "UpdateSearchAttributes", ctx, indexName, additions, removals)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
-// SaveSearchAttributes indicates an expected call of SaveSearchAttributes.
-func (mr *MockManagerMockRecorder) SaveSearchAttributes(ctx, indexName, newCustomSearchAttributes any) *gomock.Call {
+// UpdateSearchAttributes indicates an expected call of UpdateSearchAttributes.
+func (mr *MockManagerMockRecorder) UpdateSearchAttributes(ctx, indexName, additions, removals any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SaveSearchAttributes", reflect.TypeOf((*MockManager)(nil).SaveSearchAttributes), ctx, indexName, newCustomSearchAttributes)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateSearchAttributes", reflect.TypeOf((*MockManager)(nil).UpdateSearchAttributes), ctx, indexName, additions, removals)
 }

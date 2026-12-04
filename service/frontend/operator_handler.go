@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"sync/atomic"
 	"time"
 
@@ -277,9 +276,7 @@ func (h *OperatorHandlerImpl) addSearchAttributesElasticsearch(
 		return serviceerror.NewUnavailablef(errUnableToSaveSearchAttributesMessage, err)
 	}
 
-	newCustomSearchAttributes := util.CloneMapNonNil(currentSearchAttributes.Custom())
-	maps.Copy(newCustomSearchAttributes, customAttributesToAdd)
-	err = h.saManager.SaveSearchAttributes(ctx, indexName, newCustomSearchAttributes)
+	err = h.saManager.UpdateSearchAttributes(ctx, indexName, customAttributesToAdd, nil)
 	if err != nil {
 		return serviceerror.NewUnavailable(fmt.Sprintf(errUnableToSaveSearchAttributesMessage, err))
 	}
@@ -486,31 +483,33 @@ func (h *OperatorHandlerImpl) removeSearchAttributesElasticsearch(
 	request *operatorservice.RemoveSearchAttributesRequest,
 	visManager manager.VisibilityManager,
 ) error {
-	indexName := h.visibilityMgr.GetIndexName()
+	indexName := visManager.GetIndexName()
 	currentSearchAttributes, err := h.saManager.GetSearchAttributes(indexName, true)
 	if err != nil {
 		return serviceerror.NewUnavailable(fmt.Sprintf(errUnableToGetSearchAttributesMessage, err))
 	}
 
-	newCustomSearchAttributes := maps.Clone(currentSearchAttributes.Custom())
+	removals := make(map[string]struct{}, len(request.GetSearchAttributes()))
 	for _, saName := range request.GetSearchAttributes() {
 		if !currentSearchAttributes.IsDefined(saName) {
 			// Custom search attribute not found, skip it.
 			continue
 		}
-		if _, ok := newCustomSearchAttributes[saName]; !ok {
+		_, isCustom := currentSearchAttributes.Custom()[saName]
+		_, alreadyRemoving := removals[saName]
+		if !isCustom || alreadyRemoving {
 			return serviceerror.NewInvalidArgumentf(
 				errUnableToRemoveNonCustomSearchAttributesMessage, saName,
 			)
 		}
-		delete(newCustomSearchAttributes, saName)
+		removals[saName] = struct{}{}
 	}
 
-	if len(newCustomSearchAttributes) == len(currentSearchAttributes.Custom()) {
+	if len(removals) == 0 {
 		return nil
 	}
 
-	err = h.saManager.SaveSearchAttributes(ctx, indexName, newCustomSearchAttributes)
+	err = h.saManager.UpdateSearchAttributes(ctx, indexName, nil, removals)
 	if err != nil {
 		return serviceerror.NewUnavailablef(errUnableToSaveSearchAttributesMessage, err)
 	}
