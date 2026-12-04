@@ -1017,8 +1017,7 @@ func (s *ScheduleCreateRetrySuite) TestFaults() {
 				{name: "response lost", loseResponse: true, wantSchedulers: 1, mustSucceed: true},
 			} {
 				s.Run(original.name+"/"+failure.name+"/retry "+retry.name, func(s *ScheduleCreateRetrySuite) {
-					t := s.T()
-					f := newScheduleCreateRetryFixture(t)
+					f := newScheduleCreateRetryFixture(s)
 					const injected = "injected create failure"
 					var disable func()
 					if failure.loseResponse {
@@ -1040,9 +1039,9 @@ func (s *ScheduleCreateRetrySuite) TestFaults() {
 					// path explicitly while preserving the same client request ID.
 					err := f.create(original, "request")
 					disable()
-					require.ErrorContains(t, err, injected)
+					s.ErrorContains(err, injected)
 					before := f.realSchedulers()
-					require.Equal(t, failure.wantSchedulers, before)
+					s.Equal(failure.wantSchedulers, before)
 					err = f.create(retry, "request")
 					f.requireResult(err, failure.mustSucceed, false)
 				})
@@ -1055,8 +1054,7 @@ func (s *ScheduleCreateRetrySuite) TestConflictToken() {
 	for _, original := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
 		for _, retry := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
 			s.Run(original.name+"/retry "+retry.name, func(s *ScheduleCreateRetrySuite) {
-				t := s.T()
-				f := newScheduleCreateRetryFixture(t)
+				f := newScheduleCreateRetryFixture(s)
 				var mu sync.Mutex
 				creates := 0
 				unregister := f.env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
@@ -1071,18 +1069,18 @@ func (s *ScheduleCreateRetrySuite) TestConflictToken() {
 						}
 						return nil
 					})
-				t.Cleanup(unregister)
+				s.T().Cleanup(unregister)
 				first, err := f.createResponse(original, "request")
-				require.NoError(t, err)
+				s.NoError(err)
 				mu.Lock()
 				firstCreates := creates
 				mu.Unlock()
-				require.Equal(t, 2, firstCreates)
+				s.Equal(2, firstCreates)
 				repeated, err := f.createResponse(retry, "request")
-				require.NoError(t, err)
-				require.NotEmpty(t, first.GetConflictToken())
-				require.Equal(t, first.GetConflictToken(), repeated.GetConflictToken())
-				require.Equal(t, 1, f.realSchedulers())
+				s.NoError(err)
+				s.NotEmpty(first.GetConflictToken())
+				s.Equal(first.GetConflictToken(), repeated.GetConflictToken())
+				s.Equal(1, f.realSchedulers())
 				mu.Lock()
 				retryCreates := creates - firstCreates
 				mu.Unlock()
@@ -1090,7 +1088,7 @@ func (s *ScheduleCreateRetrySuite) TestConflictToken() {
 				if !original.chasm && retry.chasm {
 					wantRetryCreates = 1
 				}
-				require.Equal(t, wantRetryCreates, retryCreates)
+				s.Equal(wantRetryCreates, retryCreates)
 			})
 		}
 	}
@@ -1138,8 +1136,7 @@ func (s *ScheduleCreateRetrySuite) TestStates() {
 				{name: "reverse overlap", ownerID: "schedule-sentinel:request", requestID: "request"},
 			} {
 				s.Run(state.name+"/retry "+retry.name+"/"+identity.name, func(s *ScheduleCreateRetrySuite) {
-					t := s.T()
-					f := newScheduleCreateRetryFixture(t)
+					f := newScheduleCreateRetryFixture(s)
 					if state.dummy {
 						dummyID := identity.ownerID
 						if state.derivedDummyID {
@@ -1154,28 +1151,28 @@ func (s *ScheduleCreateRetrySuite) TestStates() {
 						}
 						err := f.create(*state.realPath, identity.ownerID)
 						restore()
-						require.NoError(t, err)
+						s.NoError(err)
 					}
 					if state.closeDummy {
 						f.closeDummy()
 					}
 					if state.chasmSentinel {
-						_, err := f.env.GetTestCluster().SchedulerClient().CreateSentinel(f.ctx, &schedulerpb.CreateSentinelRequest{
+						_, err := f.env.GetTestCluster().SchedulerClient().CreateSentinel(s.Context(), &schedulerpb.CreateSentinelRequest{
 							NamespaceId: f.env.NamespaceID().String(), Namespace: f.env.Namespace().String(), ScheduleId: f.id,
 						})
-						require.NoError(t, err)
+						s.NoError(err)
 					}
 					runsBefore := f.executionRuns()
 					before := f.realSchedulers()
 					err := f.create(retry, identity.requestID)
 					if before == 1 && !identity.sameRequest {
 						var conflict *serviceerror.WorkflowExecutionAlreadyStarted
-						require.ErrorAs(t, err, &conflict)
-						require.Equal(t, 1, f.realSchedulers())
+						s.ErrorAs(err, &conflict)
+						s.Equal(1, f.realSchedulers())
 						after := f.executionRuns()
 						for i, run := range runsBefore {
 							if run != "" {
-								require.Equal(t, run, after[i], "a foreign create must preserve existing executions")
+								s.Equal(run, after[i], "a foreign create must preserve existing executions")
 							}
 						}
 						return
@@ -1187,7 +1184,7 @@ func (s *ScheduleCreateRetrySuite) TestStates() {
 						after := f.executionRuns()
 						for i, run := range runsBefore {
 							if run != "" {
-								require.Equal(t, run, after[i])
+								s.Equal(run, after[i])
 							}
 						}
 						return
@@ -1223,8 +1220,7 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 			} {
 				for _, first := range []scheduleCreatePath{v1, v2} {
 					s.Run(original.name+" reserves first/"+reservation.name+"/"+identity.name+"/finish "+first.name+" first", func(s *ScheduleCreateRetrySuite) {
-						t := s.T()
-						f := newScheduleCreateRetryFixture(t)
+						f := newScheduleCreateRetryFixture(s)
 						if reservation.closed {
 							f.plantDummy("schedule-sentinel:request")
 							f.closeDummy()
@@ -1234,8 +1230,8 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 						var onceV1, onceV2 sync.Once
 						openV1 := func() { onceV1.Do(func() { close(releaseV1) }) }
 						openV2 := func() { onceV2.Do(func() { close(releaseV2) }) }
-						t.Cleanup(openV1)
-						t.Cleanup(openV2)
+						s.T().Cleanup(openV1)
+						s.T().Cleanup(openV2)
 						unregister := f.env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
 							grpcfaults.Scope{NamespaceID: f.env.NamespaceID(), NamespaceName: f.env.Namespace()},
 							func(ctx context.Context, _ string, req any) *grpcfaults.Outcome {
@@ -1260,15 +1256,15 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 									return &grpcfaults.Outcome{Error: ctx.Err()}
 								}
 							})
-						t.Cleanup(unregister)
+						s.T().Cleanup(unregister)
 						resultV1, resultV2 := make(chan error, 1), make(chan error, 1)
 						startV1 := func() {
 							go func() { resultV1 <- f.create(v1, identity.requestID) }()
-							await.Rcv(t, arrivedV1)
+							s.Rcv(arrivedV1)
 						}
 						startV2 := func() {
 							go func() { resultV2 <- f.create(v2, "request") }()
-							await.Rcv(t, arrivedV2)
+							s.Rcv(arrivedV2)
 						}
 						if !original.chasm {
 							startV1()
@@ -1280,22 +1276,22 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 						var errV1, errV2 error
 						if !first.chasm {
 							openV1()
-							errV1 = await.Rcv(t, resultV1)
+							errV1 = s.Rcv(resultV1)
 							openV2()
-							errV2 = await.Rcv(t, resultV2)
+							errV2 = s.Rcv(resultV2)
 						} else {
 							openV2()
-							errV2 = await.Rcv(t, resultV2)
+							errV2 = s.Rcv(resultV2)
 							openV1()
-							errV1 = await.Rcv(t, resultV1)
+							errV1 = s.Rcv(resultV1)
 						}
 						// Inspect persisted state before checking response classes so a double
 						// creation remains visible even when an attempt returns an incorrect error.
 						count := f.realSchedulers()
-						require.LessOrEqual(t, count, 1, "both backend schedulers must never be active")
+						s.LessOrEqual(count, 1, "both backend schedulers must never be active")
 						for _, err := range []error{errV1, errV2} {
 							if err == nil {
-								require.Equal(t, 1, count)
+								s.Equal(1, count)
 							} else {
 								if identity.foreign {
 									if _, conflict := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); conflict {
@@ -1303,7 +1299,7 @@ func (s *ScheduleCreateRetrySuite) TestConcurrent() {
 									}
 								}
 								var unavailable *serviceerror.Unavailable
-								require.ErrorAs(t, err, &unavailable)
+								s.ErrorAs(err, &unavailable)
 							}
 						}
 					})
@@ -1334,21 +1330,18 @@ func scheduleCreatePhase(req any, path scheduleCreatePath, realPhase bool) bool 
 }
 
 type scheduleCreateRetryFixture struct {
-	t   *testing.T
-	ctx context.Context
+	parallelsuite.Scope
 	env *testcore.TestEnv
 	id  string
 }
 
-func newScheduleCreateRetryFixture(t *testing.T) *scheduleCreateRetryFixture {
-	t.Helper()
-	return &scheduleCreateRetryFixture{
-		t: t, ctx: testcontext.For(t), id: "schedule",
-		env: newScheduleEnv(t,
-			testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
-			testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerCreation, false),
-			testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, true)),
-	}
+func newScheduleCreateRetryFixture(s *ScheduleCreateRetrySuite) *scheduleCreateRetryFixture {
+	s.T().Helper()
+	env := newScheduleEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerCreation, false),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, true))
+	return &scheduleCreateRetryFixture{Scope: s, env: env, id: env.Tv().WorkflowID()}
 }
 
 func (f *scheduleCreateRetryFixture) create(path scheduleCreatePath, requestID string) error {
@@ -1357,14 +1350,16 @@ func (f *scheduleCreateRetryFixture) create(path scheduleCreatePath, requestID s
 }
 
 func (f *scheduleCreateRetryFixture) createResponse(path scheduleCreatePath, requestID string) (*workflowservice.CreateScheduleResponse, error) {
-	return f.env.FrontendClient().CreateSchedule(contextFactoryFor(path.chasm)(f.ctx), &workflowservice.CreateScheduleRequest{
+	return f.env.FrontendClient().CreateSchedule(contextFactoryFor(path.chasm)(f.Context()), &workflowservice.CreateScheduleRequest{
 		Namespace: f.env.Namespace().String(), ScheduleId: f.id, RequestId: requestID,
 		Schedule: &schedulepb.Schedule{
 			Spec:  &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
 			State: &schedulepb.ScheduleState{Paused: true},
 			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
 				StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
-					WorkflowId: "action", WorkflowType: &commonpb.WorkflowType{Name: "unused"}, TaskQueue: &taskqueuepb.TaskQueue{Name: "unused"},
+					WorkflowId:   f.env.Tv().WithWorkflowIDNumber(1).WorkflowID(),
+					WorkflowType: f.env.Tv().WorkflowType(),
+					TaskQueue:    f.env.Tv().TaskQueue(),
 				},
 			}},
 		},
@@ -1372,8 +1367,8 @@ func (f *scheduleCreateRetryFixture) createResponse(path scheduleCreatePath, req
 }
 
 func (f *scheduleCreateRetryFixture) plantDummy(requestID string) {
-	f.t.Helper()
-	_, err := f.env.GetTestCluster().HistoryClient().StartWorkflowExecution(f.ctx, common.CreateHistoryStartWorkflowRequest(
+	f.TB().Helper()
+	_, err := f.env.GetTestCluster().HistoryClient().StartWorkflowExecution(f.Context(), common.CreateHistoryStartWorkflowRequest(
 		f.env.NamespaceID().String(), &workflowservice.StartWorkflowExecutionRequest{
 			Namespace: f.env.Namespace().String(), WorkflowId: scheduler.WorkflowIDPrefix + f.id,
 			WorkflowType: &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
@@ -1381,24 +1376,24 @@ func (f *scheduleCreateRetryFixture) plantDummy(requestID string) {
 			WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		}, nil, nil, time.Now().UTC()))
-	require.NoError(f.t, err)
+	f.Require().NoError(err)
 }
 
 func (f *scheduleCreateRetryFixture) closeDummy() {
-	f.t.Helper()
-	_, err := f.env.GetTestCluster().HistoryClient().TerminateWorkflowExecution(f.ctx, &historyservice.TerminateWorkflowExecutionRequest{
+	f.TB().Helper()
+	_, err := f.env.GetTestCluster().HistoryClient().TerminateWorkflowExecution(f.Context(), &historyservice.TerminateWorkflowExecutionRequest{
 		NamespaceId: f.env.NamespaceID().String(),
 		TerminateRequest: &workflowservice.TerminateWorkflowExecutionRequest{
 			Namespace: f.env.Namespace().String(), WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + f.id},
 		},
 	})
-	require.NoError(f.t, err)
+	f.Require().NoError(err)
 }
 
 func (f *scheduleCreateRetryFixture) realSchedulers() int {
-	f.t.Helper()
+	f.TB().Helper()
 	count := 0
-	v1, err := f.env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(f.ctx, &historyservice.DescribeWorkflowExecutionRequest{
+	v1, err := f.env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(f.Context(), &historyservice.DescribeWorkflowExecutionRequest{
 		NamespaceId: f.env.NamespaceID().String(),
 		Request: &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: f.env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + f.id},
@@ -1406,42 +1401,42 @@ func (f *scheduleCreateRetryFixture) realSchedulers() int {
 	})
 	if err != nil {
 		_, notFound := errors.AsType[*serviceerror.NotFound](err)
-		require.True(f.t, notFound, "describe V1: %v", err)
+		f.Require().True(notFound, "describe V1: %v", err)
 	} else if v1.GetWorkflowExecutionInfo().GetType().GetName() == scheduler.WorkflowType &&
 		v1.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 		count++
 	}
-	resp, err := f.env.AdminClient().DescribeMutableState(f.ctx, &adminservice.DescribeMutableStateRequest{
+	resp, err := f.env.AdminClient().DescribeMutableState(f.Context(), &adminservice.DescribeMutableStateRequest{
 		Namespace: f.env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: f.id},
 		Archetype: string(chasm.SchedulerArchetype),
 	})
 	if err == nil {
 		state := resp.GetDatabaseMutableState()
 		node := state.GetChasmNodes()[""]
-		require.NotNil(f.t, node)
+		f.Require().NotNil(node)
 		var root schedulerpb.SchedulerState
-		require.NoError(f.t, proto.Unmarshal(node.GetData().GetData(), &root))
+		f.Require().NoError(proto.Unmarshal(node.GetData().GetData(), &root))
 		if !root.GetSentinel() && state.GetExecutionState().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 			count++
 		}
 	} else {
 		_, notFound := errors.AsType[*serviceerror.NotFound](err)
-		require.True(f.t, notFound, "describe CHASM: %v", err)
+		f.Require().True(notFound, "describe CHASM: %v", err)
 	}
 
 	return count
 }
 
 func (f *scheduleCreateRetryFixture) requireResult(err error, mustSucceed, allowConflict bool) {
-	f.t.Helper()
+	f.TB().Helper()
 	count := f.realSchedulers()
-	require.LessOrEqual(f.t, count, 1)
+	f.Require().LessOrEqual(count, 1)
 	if err == nil {
-		require.Equal(f.t, 1, count, "success requires a real scheduler")
+		f.Require().Equal(1, count, "success requires a real scheduler")
 		return
 	}
 	if mustSucceed {
-		require.NoError(f.t, err)
+		f.Require().NoError(err)
 		return
 	}
 	if allowConflict {
@@ -1450,24 +1445,24 @@ func (f *scheduleCreateRetryFixture) requireResult(err error, mustSucceed, allow
 		}
 	}
 	var unavailable *serviceerror.Unavailable
-	require.ErrorAs(f.t, err, &unavailable, "an interrupted create must allow retry")
+	f.Require().ErrorAs(err, &unavailable, "an interrupted create must allow retry")
 }
 
 // Read running execution IDs independently of scheduler APIs, which hide sentinels.
 func (f *scheduleCreateRetryFixture) executionRuns() [2]string {
-	f.t.Helper()
+	f.TB().Helper()
 	var runs [2]string
 	for i, execution := range []struct{ id, archetype string }{
 		{id: scheduler.WorkflowIDPrefix + f.id},
 		{id: f.id, archetype: string(chasm.SchedulerArchetype)},
 	} {
-		resp, err := f.env.AdminClient().DescribeMutableState(f.ctx, &adminservice.DescribeMutableStateRequest{
+		resp, err := f.env.AdminClient().DescribeMutableState(f.Context(), &adminservice.DescribeMutableStateRequest{
 			Namespace: f.env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{WorkflowId: execution.id}, Archetype: execution.archetype,
 		})
 		if err != nil {
 			_, notFound := errors.AsType[*serviceerror.NotFound](err)
-			require.True(f.t, notFound, "describe execution: %v", err)
+			f.Require().True(notFound, "describe execution: %v", err)
 			continue
 		}
 		state := resp.GetDatabaseMutableState().GetExecutionState()
