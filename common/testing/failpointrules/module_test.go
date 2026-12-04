@@ -2,6 +2,7 @@ package failpointrules
 
 import (
 	"testing"
+	"time"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -14,6 +15,7 @@ import (
 )
 
 var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
+var testDelayKey = failpoint.NewKey[time.Duration]("failpointrules.delay", "A delay key of the tests of failpointrules.")
 
 func rulesValue(seed any, key string, probability any) map[string]any {
 	if probability == nil {
@@ -84,6 +86,19 @@ func (s *applierSuite) TestApplier() {
 		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
 		s.True(testKey.Trip(registry))
+	})
+
+	s.Run("a delay rule returns a duration from dynamic config", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(map[string]any{"seed": 1, "rules": []any{map[string]any{
+			"key": testDelayKey.Name(), "activationProbability": 1, "probability": 1,
+			"scope": map[string]any{"namespaceID": "id-1", "remoteCluster": "cluster-b"},
+			"delay": map[string]any{"min": "2ms", "max": "5ms"},
+		}}})
+		s.NoError(a.start(s.Context()))
+		delay, ok := testDelayKey.Execute(registry, failpointscope.NamespaceID.Is("id-1"), failpointscope.RemoteCluster.Is("cluster-b"))
+		s.True(ok)
+		s.GreaterOrEqual(delay, 2*time.Millisecond)
+		s.LessOrEqual(delay, 5*time.Millisecond)
 	})
 
 	s.Run("a rule fires its key only in the configured namespace ID", func(s *applierSuite) {

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 )
 
 type keyName string
@@ -56,17 +57,20 @@ type RuleSet struct {
 func (s RuleSet) validate() error {
 	rules := s.Rules
 	type id struct {
-		key     KeyPattern
-		scope   Matcher
-		isError bool
+		key   KeyPattern
+		scope Matcher
+		kind  reflect.Type
 	}
 	seen := make(map[id]bool, len(rules))
 	for n, rule := range rules {
 		if rule.Key == "" {
 			return errors.New("failpoint rule key must not be empty")
 		}
+		if err := rule.validateDelay(); err != nil {
+			return err
+		}
 		if rule.Key.exact() {
-			if err := requireDeclared(string(rule.Key), rule.isError()); err != nil {
+			if err := requireDeclared(string(rule.Key), rule.valueType()); err != nil {
 				return err
 			}
 		}
@@ -78,7 +82,7 @@ func (s RuleSet) validate() error {
 		if err := rule.validateErrors(); err != nil {
 			return err
 		}
-		i := id{rule.Key, rule.Scope, rule.isError()}
+		i := id{rule.Key, rule.Scope, rule.valueType()}
 		if seen[i] {
 			return fmt.Errorf("duplicate failpoint rule for key %q with scope %s and the same kind", rule.Key, rule.Scope)
 		}
@@ -93,17 +97,19 @@ func (s RuleSet) validate() error {
 	return nil
 }
 
-func requireDeclared(name string, errorRule bool) error {
+func requireDeclared(name string, kind reflect.Type) error {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	if info, ok := declaredKeys[name]; ok {
-		switch {
-		case info.valueType != nil && info.valueType != errorType:
-			return fmt.Errorf("failpoint rule key %q is not a switch or an error key; rules fire only those", name)
-		case info.valueType == nil && errorRule:
-			return fmt.Errorf("failpoint rule key %q is a switch; a rule with Errors fires only error keys", name)
-		case info.valueType == errorType && !errorRule:
-			return fmt.Errorf("failpoint rule key %q is an error key; a rule without Errors fires only switches", name)
+		if info.valueType != kind {
+			switch kind {
+			case errorType:
+				return fmt.Errorf("failpoint rule key %q is not an error key; a rule with Errors fires only error keys", name)
+			case durationType:
+				return fmt.Errorf("failpoint rule key %q is not a time.Duration key; a rule with Delay fires only time.Duration keys", name)
+			default:
+				return fmt.Errorf("failpoint rule key %q is not a switch; a rule without Errors or Delay fires only switches", name)
+			}
 		}
 		if info.noChaos {
 			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
@@ -122,11 +128,16 @@ type ErrorChoice struct {
 	Probability float64
 }
 
+// DelayRange is an inclusive range of durations sampled uniformly at nanosecond resolution.
+type DelayRange struct {
+	Min, Max time.Duration
+}
+
 // Rule fires matching keys at random. First a key is activated with ActivationProbability, once per
-// key and rule; then each execution of an activated key fires with Probability. Both draws depend
+// key and rule. Each execution of an activated key then has a chance to fire. The draws depend
 // only on the seed, the key name and the execution number, so a seed replays the same decisions.
 //
-// Rules with Errors fire error keys. Other rules fire switches.
+// Error, delay, and switch rules fire only keys of their respective kind.
 type Rule struct {
 	// Key patterns skip NoChaos keys. Naming one explicitly is an error.
 	Key KeyPattern
@@ -135,16 +146,48 @@ type Rule struct {
 	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
 	// is per key name and rule, and holds until the rule or the seed changes.
 	ActivationProbability float64
-	// Probability is the per-execution fire chance for an activated switch. It must be zero when Errors
-	// is set.
+	// Probability is the per-execution fire chance for an activated switch or duration key. It must
+	// be zero when Errors is set.
 	Probability float64
 	// Errors lists choices in draw order. Each execution draws once against their cumulative
 	// probabilities. Unassigned probability yields no error.
 	Errors []ErrorChoice
+	// Delay makes this a duration rule. It cannot be combined with Errors.
+	Delay *DelayRange
 }
 
 func (r Rule) isError() bool {
 	return len(r.Errors) > 0
+}
+
+func (r Rule) valueType() reflect.Type {
+	switch {
+	case r.Delay != nil:
+		return durationType
+	case r.isError():
+		return errorType
+	default:
+		return nil
+	}
+}
+
+func (r Rule) validateDelay() error {
+	if r.Delay == nil {
+		return nil
+	}
+	if r.isError() {
+		return fmt.Errorf("failpoint rule for key %q cannot combine Delay with Errors", r.Key)
+	}
+	if r.Delay.Min < 0 {
+		return fmt.Errorf("failpoint rule delay for key %q: minimum must be nonnegative", r.Key)
+	}
+	if r.Delay.Max <= 0 {
+		return fmt.Errorf("failpoint rule delay for key %q: maximum must be positive", r.Key)
+	}
+	if r.Delay.Max < r.Delay.Min {
+		return fmt.Errorf("failpoint rule delay for key %q: maximum must be at least the minimum", r.Key)
+	}
+	return nil
 }
 
 // maxErrorSum tolerates the rounding of probabilities that add up to 1.
@@ -223,6 +266,7 @@ func isComparableValue(value reflect.Value) bool {
 func (r Rule) Equal(o Rule) bool {
 	return r.Key == o.Key && r.Scope == o.Scope &&
 		r.ActivationProbability == o.ActivationProbability && r.Probability == o.Probability &&
+		(r.Delay == o.Delay || (r.Delay != nil && o.Delay != nil && *r.Delay == *o.Delay)) &&
 		slices.EqualFunc(r.Errors, o.Errors, func(a, b ErrorChoice) bool {
 			return isComparableValue(reflect.ValueOf(a.Err)) && isComparableValue(reflect.ValueOf(b.Err)) && a == b
 		})
@@ -232,7 +276,7 @@ func (r Rule) Equal(o Rule) bool {
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
 // some narrower patterns. Shadowing requires the same rule kind and a scope that covers the later rule.
 func (r Rule) shadows(later Rule) bool {
-	return r.isError() == later.isError() && r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
+	return r.valueType() == later.valueType() && r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
 }
 
 // ruleList is one version of the rules. Only its caches and counters change.
@@ -254,6 +298,9 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 			continue
 		}
 		rule.Errors = slices.Clone(rule.Errors)
+		if rule.Delay != nil {
+			rule.Delay = new(*rule.Delay)
+		}
 		next.rules[i] = &ruleState{Rule: rule}
 	}
 	return next
@@ -283,8 +330,7 @@ func (l *ruleList) candidates(name keyName) []candidate {
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
-		kindOK := (info.valueType == nil && !rule.isError()) || (info.valueType == errorType && rule.isError())
-		if !rule.Key.matches(name) || !kindOK || (info.noChaos && !rule.Key.exact()) {
+		if !rule.Key.matches(name) || info.valueType != rule.valueType() || (info.noChaos && !rule.Key.exact()) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
@@ -321,9 +367,14 @@ func nameMix(name string) uint64 {
 // key fires. The scope selects an execution's counter but is not hashed, so the same seed fires the
 // same execution numbers in every scope.
 func draw(seed, mix, n uint64) float64 {
+	pcg := seededDraw(seed, mix, n)
+	return float64(pcg.Uint64()>>11) / (1 << 53)
+}
+
+func seededDraw(seed, mix, n uint64) rand.PCG {
 	var pcg rand.PCG
 	pcg.Seed(seed^mix, n)
-	return float64(pcg.Uint64()>>11) / (1 << 53)
+	return pcg
 }
 
 type candidate struct {
@@ -331,23 +382,38 @@ type candidate struct {
 	key  *keyState
 }
 
-func (c candidate) fire(seed uint64, scope Scope) (fired bool, err error) {
+type ruleResult struct {
+	fired bool
+	err   error
+	delay time.Duration
+}
+
+func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	if !c.key.activated {
-		return false, nil
+		return ruleResult{}
 	}
 	n := c.key.counter(scope).Add(1)
 	d := draw(seed, c.key.nameMix, n)
 	if !c.rule.isError() {
-		return d < c.rule.Probability, nil
+		if d >= c.rule.Probability {
+			return ruleResult{}
+		}
+		result := ruleResult{fired: true}
+		if span := c.rule.Delay; span != nil {
+			const delaySalt = 0x9e3779b97f4a7c15
+			pcg := seededDraw(seed^delaySalt, c.key.nameMix, n)
+			result.delay = span.Min + time.Duration(rand.New(&pcg).Uint64N(uint64(span.Max-span.Min)+1))
+		}
+		return result
 	}
 	sum := 0.0
 	for _, choice := range c.rule.Errors {
 		sum += choice.Probability
 		if d < sum {
-			return true, choice.Err
+			return ruleResult{fired: true, err: choice.Err}
 		}
 	}
-	return false, nil
+	return ruleResult{}
 }
 
 // maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.

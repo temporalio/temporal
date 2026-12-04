@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"strconv"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,7 @@ import (
 	"go.temporal.io/server/api/historyservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/collection"
@@ -34,6 +36,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/quotas"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
@@ -41,6 +44,8 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -109,6 +114,7 @@ func (s *streamSenderSuite) SetupTest() {
 		s.clientShardKey,
 		s.serverShardKey,
 		s.config,
+		nil,
 	)
 	s.senderFlowController = NewMockSenderFlowController(s.controller)
 	s.streamSender.flowController = s.senderFlowController
@@ -116,6 +122,115 @@ func (s *streamSenderSuite) SetupTest() {
 
 func (s *streamSenderSuite) TearDownTest() {
 	s.controller.Finish()
+}
+
+type streamSenderDelaySuite struct {
+	parallelsuite.Suite[*streamSenderDelaySuite]
+}
+
+func TestStreamSenderDelaySuite(t *testing.T) {
+	parallelsuite.Run(t, &streamSenderDelaySuite{})
+}
+
+func (s *streamSenderDelaySuite) newSender(
+	nsID namespace.ID, target string, registry *failpoint.Registry,
+) (*StreamSenderImpl, *historyservicemock.MockHistoryService_StreamWorkflowReplicationMessagesServer) {
+	controller := gomock.NewController(s.T())
+	server := historyservicemock.NewMockHistoryService_StreamWorkflowReplicationMessagesServer(controller)
+	server.EXPECT().Context().Return(s.Context()).AnyTimes()
+	shardContext := historyi.NewMockShardContext(controller)
+	shardContext.EXPECT().GetLogger().Return(log.NewNoopLogger())
+	shardContext.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler)
+	namespaces := namespace.NewMockRegistry(controller)
+	shardContext.EXPECT().GetNamespaceRegistry().Return(namespaces)
+	namespaces.EXPECT().GetNamespaceByID(nsID).Return(namespace.NewGlobalNamespaceForTest(
+		nil, nil, &persistencespb.NamespaceReplicationConfig{Clusters: []string{target}}, 100,
+	), nil)
+
+	item := &tasks.HistoryReplicationTask{
+		WorkflowKey:         definition.WorkflowKey{NamespaceID: nsID.String(), WorkflowID: "workflow"},
+		TaskID:              1,
+		VisibilityTimestamp: time.Now(),
+	}
+	iter := collection.NewPagingIterator(func([]byte) ([]tasks.Task, []byte, error) {
+		return []tasks.Task{item}, nil, nil
+	})
+	engine := historyi.NewMockEngine(controller)
+	engine.EXPECT().GetReplicationTasksIter(gomock.Any(), gomock.Any(), int64(1), int64(2)).Return(iter, nil)
+	converter := NewMockSourceTaskConverter(controller)
+	converter.EXPECT().Convert(item, int32(2), enumsspb.TASK_PRIORITY_UNSPECIFIED, locks.PriorityLow).
+		Return(&replicationspb.ReplicationTask{SourceTaskId: 1, VisibilityTime: timestamppb.New(item.VisibilityTimestamp)}, nil)
+	sender := NewStreamSender(server, shardContext, engine, quotas.NoopRequestRateLimiter, converter, target, 1,
+		NewClusterShardKey(2, 1), NewClusterShardKey(1, 1), tests.NewDynamicConfig(), registry)
+	return sender, server
+}
+
+func (s *streamSenderDelaySuite) TestSendDelay() {
+	const delay = 5 * time.Millisecond
+	const nsID = namespace.ID("namespace-a")
+	const target = "cluster-b"
+	for _, tc := range []struct {
+		name   string
+		nsID   namespace.ID
+		target string
+		rule   bool
+		want   time.Duration
+	}{
+		{name: "registered failpoint", nsID: nsID, target: target, want: delay},
+		{name: "matching rule", nsID: nsID, target: target, rule: true, want: delay},
+		{name: "different namespace", nsID: "namespace-b", target: target, rule: true},
+		{name: "different remote cluster", nsID: nsID, target: "cluster-c", rule: true},
+	} {
+		s.Run(tc.name, func(s *streamSenderDelaySuite) {
+			s.Synctest(func(s *streamSenderDelaySuite) {
+				registry := failpoint.NewRegistry()
+				if tc.rule {
+					s.NoError(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+						Key:                   failpoint.KeyPattern(replicationSendDelay.Name()),
+						Scope:                 failpointscope.NamespaceID.Matches(nsID).And(failpointscope.RemoteCluster.Matches(target)),
+						ActivationProbability: 1, Probability: 1,
+						Delay: &failpoint.DelayRange{Min: delay, Max: delay},
+					}}}))
+				} else {
+					fp := replicationSendDelay.NewFailpoint()
+					fp.Return(delay)
+					registry.Set(fp, failpoint.AnyScope)
+				}
+				sender, server := s.newSender(tc.nsID, tc.target, registry)
+				start := time.Now()
+				var sends []time.Duration
+				server.EXPECT().Send(gomock.Any()).DoAndReturn(func(resp *historyservice.StreamWorkflowReplicationMessagesResponse) error {
+					if len(resp.GetMessages().GetReplicationTasks()) != 0 {
+						sends = append(sends, time.Since(start))
+					}
+					return nil
+				}).Times(2)
+
+				s.NoError(sender.sendTasks(enumsspb.TASK_PRIORITY_UNSPECIFIED, 1, 2))
+				s.Equal([]time.Duration{tc.want}, sends)
+			})
+		})
+	}
+}
+
+func (s *streamSenderDelaySuite) TestStopInterruptsSendDelay() {
+	s.Synctest(func(s *streamSenderDelaySuite) {
+		registry := failpoint.NewRegistry()
+		fp := replicationSendDelay.NewFailpoint()
+		fp.Return(time.Hour)
+		registry.Set(fp, failpoint.AnyScope)
+		sender, _ := s.newSender("namespace-a", "cluster-b", registry)
+		sender.status = common.DaemonStatusStarted
+		done := make(chan error, 1)
+		start := time.Now()
+		go func() {
+			done <- sender.sendTasks(enumsspb.TASK_PRIORITY_UNSPECIFIED, 1, 2)
+		}()
+		synctest.Wait()
+		sender.Stop()
+		s.NoError(s.Rcv(done))
+		s.Zero(time.Since(start))
+	})
 }
 
 func (s *streamSenderSuite) TestRecvSyncReplicationState_SingleStack_Success() {

@@ -25,9 +25,9 @@ var ChargeCard = failpoint.NewKey[error]("billing.chargeCard",
 `NewSwitch` and `NewKey` panic if the name is declared twice or the description is empty, so declare
 each key next to the code that checks it. The description documents the key, so it needs no comment.
 
-Rules (see below) can fire any switch at random unless it is declared `failpoint.NoChaos`, which no
-rule can fire. Rules fire switches and error keys (`Key[error]`), never other keys. Declare a switch `NoChaos` if firing it is not legal
-behavior of the production code, such as a test's synchronization point:
+Rules (see below) can fire switches, error keys (`Key[error]`), and delay keys
+(`Key[time.Duration]`). Declare a key `failpoint.NoChaos` if a rule must never fire it,
+such as a test's synchronization point.
 
 ```go
 var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.NoChaos)
@@ -185,10 +185,9 @@ err := registry.SetRules(failpoint.RuleSet{
 })
 ```
 
-- `Key` is a declared key name or a pattern in which `*` matches any text. A rule without `Errors`
-  fires switches only, and a rule with `Errors` fires error keys only, so a pattern selects the keys of
-  the rule's kind. A pattern never matches a key that is neither a switch nor an error key, and naming one is an error. A pattern never matches a
-  `NoChaos` key, and a rule that names one is an error. A pattern that matches no key is valid.
+- `Key` is a declared key name or a pattern in which `*` matches any text. Switch, error, and delay
+  rules select keys of their own kind. A pattern skips other kinds and `NoChaos` keys. Naming one
+  explicitly is an error. A pattern that matches no key is valid.
 - `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule of
   the same kind when it covers the later rule's keys and all its scope pairs are among the later
   rule's pairs. An unscoped rule covers all scopes.
@@ -213,9 +212,9 @@ Every draw depends only on the seed, the key name and the execution number, so t
 the same executions. Executions are numbered per scope and the scope is not part of the draw, so
 scopes that select the same rule see the same sequence of fires.
 
-`SetRules` replaces the list and copies installed rules' `Errors` slices. A rule equal to one in
-the previous list keeps its counters, unless the seed changes. An invalid list is rejected and
-nothing changes.
+`SetRules` replaces the list and copies installed rules' `Errors` slices and `Delay` ranges.
+A rule equal to one in the previous list keeps its counters, unless the seed changes.
+An invalid list is rejected and nothing changes.
 
 ### Rules from data
 
@@ -247,8 +246,7 @@ err = registry.SetRules(set)
 ```
 
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
-  probabilities of a switch rule are required and `Resolve` returns an error for a rule that leaves
-  one out, so a missing field is never read as a probability.
+  probabilities of a switch or delay rule are required. `Resolve` rejects a rule that leaves one out.
 - `errors` is a non-empty map from error name to probability. Omit `probability` on rules with
   `errors`. An explicit `null` for `probability` is rejected. The third argument of `Resolve` is
   the catalog of names to errors, and `Resolve` returns an error for a name it lacks.
@@ -262,3 +260,20 @@ err = registry.SetRules(set)
 
 Temporal Server call sites report the namespace ID. In `testing.failpointRules`, use
 `scope: {namespaceID: <id>}` to limit a rule to that namespace.
+
+### Delay rules
+
+A delay point is a `failpoint.NewKey[time.Duration]` declaration. When `Execute` returns a
+duration and `true`, the call site decides how to wait and when to interrupt the wait. Tests can
+also supply a duration with `Return`.
+
+A delay rule requires `activationProbability`, `probability`, and a `delay` range. Omit `errors`.
+Write `delay.min` and `delay.max` as duration strings. The minimum defaults to zero and must be
+nonnegative. The maximum must be positive and at least the minimum. Each fire draws uniformly
+from the inclusive range using the rule's seed.
+
+This entry in `testing.failpointRules` delays replication sends for one namespace and destination.
+
+```yaml
+{key: "replication.sendDelay", scope: {namespaceID: "...", remoteCluster: "cluster-b"}, activationProbability: 1, probability: 1, delay: {max: "10s"}}
+```

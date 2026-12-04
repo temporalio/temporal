@@ -70,6 +70,7 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc/health"
 )
@@ -116,6 +117,7 @@ type (
 		replicationTaskConverterProvider replication.SourceTaskConverterProvider
 		streamReceiverMonitor            replication.StreamReceiverMonitor
 		replicationServerRateLimiter     replication.ServerSchedulerRateLimiter
+		failpointRegistry                *failpoint.Registry
 		schedulerRateLimiter             queues.SchedulerRateLimiter
 	}
 
@@ -156,6 +158,7 @@ type (
 		ReplicationTaskConverterFactory replication.SourceTaskConverterProvider
 		StreamReceiverMonitor           replication.StreamReceiverMonitor
 		ReplicationServerRateLimiter    replication.ServerSchedulerRateLimiter
+		FailpointRegistry               *failpoint.Registry
 		SchedulerRateLimiter            queues.SchedulerRateLimiter
 	}
 )
@@ -2042,6 +2045,7 @@ func (h *Handler) StreamWorkflowReplicationMessages(
 		replication.NewClusterShardKey(clientClusterShardID.ClusterID, clientClusterShardID.ShardID),
 		replication.NewClusterShardKey(serverClusterShardID.ClusterID, serverClusterShardID.ShardID),
 		h.config,
+		h.failpointRegistry,
 	)
 	streamSender.Start()
 	h.streamReceiverMonitor.RegisterInboundStream(streamSender)

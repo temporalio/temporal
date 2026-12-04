@@ -81,15 +81,15 @@ func (s *errorRulesSuite) TestValidation() {
 		},
 		{
 			name: "error rule on a switch key",
-			rule: errorRule("test.switch", boom), wantErr: "is a switch; a rule with Errors fires only error keys",
+			rule: errorRule("test.switch", boom), wantErr: "is not an error key",
 		},
 		{
 			name: "switch rule on an error key",
-			rule: failpoint.Rule{Key: "errrule.a", Probability: 1}, wantErr: "is an error key; a rule without Errors fires only switches",
+			rule: failpoint.Rule{Key: "errrule.a", Probability: 1}, wantErr: "is not a switch",
 		},
 		{
 			name: "error rule on a key that is not an error key",
-			rule: errorRule("test.int", boom), wantErr: "not a switch or an error key",
+			rule: errorRule("test.int", boom), wantErr: "is not an error key",
 		},
 		{
 			name: "probability on an error rule",

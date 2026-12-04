@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -19,7 +20,10 @@ type keyInfo struct {
 	valueType reflect.Type
 }
 
-var errorType = reflect.TypeFor[error]()
+var (
+	errorType    = reflect.TypeFor[error]()
+	durationType = reflect.TypeFor[time.Duration]()
+)
 
 // KeyOption changes how a key is declared.
 type KeyOption func(*keyInfo)
@@ -119,9 +123,9 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	if registry == nil {
 		return false
 	}
-	fp, ruleFired, _ := registry.resolve(k.key.name, scope, true)
+	fp, result := registry.resolve(k.key.name, scope, true)
 	if fp == nil {
-		return ruleFired
+		return result.fired
 	}
 	typed, ok := fp.(*Failpoint[bool])
 	if !ok {
@@ -131,18 +135,20 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	return on
 }
 
-// Key identifies a failpoint that supplies a value of type T. Rules can fire Key[error].
+// Key identifies a failpoint that supplies a value of type T. Rules can fire Key[error] and
+// Key[time.Duration].
 type Key[T any] struct {
 	name string
-	// rules is true for a Key[error], whose executions consult the rules. It is set once, so no
-	// execution needs reflection.
+	// rules is true for declared error and duration keys. It is set once, so no execution needs
+	// reflection.
 	rules bool
 }
 
 // NewKey declares a value key with the same name and description requirements as NewSwitch.
 func NewKey[T any](name, desc string, opts ...KeyOption) Key[T] {
-	declare(name, desc, reflect.TypeFor[T](), opts)
-	return Key[T]{name: name, rules: reflect.TypeFor[T]() == errorType}
+	valueType := reflect.TypeFor[T]()
+	declare(name, desc, valueType, opts)
+	return Key[T]{name: name, rules: valueType == errorType || valueType == durationType}
 }
 
 // Name returns the failpoint name.
@@ -167,22 +173,25 @@ func (k Key[T]) NewFailpoint() *Failpoint[T] {
 }
 
 // Execute selects a registration as Trip does and returns a supplied value and true. Without a
-// registration, Key[error] may return a rule's error. Otherwise it returns the zero value and false
-// after any Block or Pause.
+// registration, an error or duration key may return a rule's value. Otherwise it returns the zero
+// value and false after any Block or Pause.
 //
 // A nil Registry has no failpoints.
 func (k Key[T]) Execute(registry *Registry, scope ...ScopeValue) (value T, ok bool) {
 	if registry == nil {
 		return value, false
 	}
-	fp, ruleFired, ruleErr := registry.resolve(k.name, scope, k.rules)
+	fp, result := registry.resolve(k.name, scope, k.rules)
 	if fp == nil {
-		if ruleFired {
-			// Only a Key[error] consults rules, so T is error.
-			value, ok = any(ruleErr).(T)
-			return value, ok
+		if !result.fired {
+			return value, false
 		}
-		return value, false
+		if result.err != nil {
+			value, ok = any(result.err).(T)
+		} else {
+			value, ok = any(result.delay).(T)
+		}
+		return value, ok
 	}
 	typed, isTyped := fp.(*Failpoint[T])
 	if !isTyped {

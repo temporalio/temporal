@@ -86,17 +86,15 @@ func (r *Registry) lookup(name string, scope Scope) entry {
 }
 
 // resolve returns the failpoint that applies to the execution of name in scope, which the caller
-// executes. If none applies and rules is true, the first rule that matches decides instead, and
-// ruleFired reports whether it fires. An error rule also returns the selected error.
-func (r *Registry) resolve(name string, scope Scope, rules bool) (fp entry, ruleFired bool, ruleErr error) {
+// executes. If none applies and rules is true, it returns the result of the first matching rule.
+func (r *Registry) resolve(name string, scope Scope, rules bool) (entry, ruleResult) {
 	if fp := r.lookup(name, scope); fp != nil {
-		return fp, false, nil
+		return fp, ruleResult{}
 	}
 	if !rules {
-		return nil, false, nil
+		return nil, ruleResult{}
 	}
-	ruleFired, ruleErr = r.fireRule(name, scope)
-	return nil, ruleFired, ruleErr
+	return nil, r.fireRule(name, scope)
 }
 
 // Set registers fp for its key and matcher, replacing the failpoint registered for the same key
@@ -224,17 +222,17 @@ func (r *Registry) ClearRules(set RuleSet) bool {
 	return true
 }
 
-// fireRule reports whether the first rule that matches the key name and the scope fires.
-func (r *Registry) fireRule(name string, scope Scope) (bool, error) {
+// fireRule returns the result of the first rule that matches the key name and the scope.
+func (r *Registry) fireRule(name string, scope Scope) ruleResult {
 	list := r.rules.Load()
 	// A zero Switch has no name, which a pattern would otherwise match.
 	if list == nil || name == "" {
-		return false, nil
+		return ruleResult{}
 	}
 	for _, c := range list.candidates(keyName(name)) {
 		if c.rule.Scope.matches(scope) {
 			return c.fire(list.seed, scope)
 		}
 	}
-	return false, nil
+	return ruleResult{}
 }

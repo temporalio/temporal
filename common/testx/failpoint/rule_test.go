@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
@@ -16,6 +17,8 @@ import (
 type rulesSuite struct {
 	parallelsuite.Suite[*rulesSuite]
 }
+
+var delayNoChaos = failpoint.NewKey[time.Duration]("delayrule.nochaos", "A delay key excluded from chaos.", failpoint.NoChaos)
 
 func TestRulesSuite(t *testing.T) {
 	parallelsuite.Run(t, &rulesSuite{})
@@ -174,6 +177,121 @@ func (s *rulesSuite) TestDraws() {
 		}
 		s.InDelta(100, activated, 25)
 	})
+}
+
+func (s *rulesSuite) TestDelayValidation() {
+	span := &failpoint.DelayRange{Max: time.Second}
+	delay := failpoint.Rule{Key: failpoint.KeyPattern(delayKey.Name()), Delay: span}
+	pattern := failpoint.Rule{Key: "delayrule.*", Delay: span}
+	for _, tc := range []struct {
+		name  string
+		rules []failpoint.Rule
+		err   string
+	}{
+		{"negative minimum", []failpoint.Rule{{Key: "*", Delay: &failpoint.DelayRange{Min: -1, Max: 1}}}, "minimum must be nonnegative"},
+		{"zero maximum", []failpoint.Rule{{Key: "*", Delay: &failpoint.DelayRange{}}}, "maximum must be positive"},
+		{"reversed range", []failpoint.Rule{{Key: "*", Delay: &failpoint.DelayRange{Min: 2, Max: 1}}}, "maximum must be at least the minimum"},
+		{"mixed with errors", []failpoint.Rule{{Key: "*", Delay: span, Errors: []failpoint.ErrorChoice{{Err: errBoom}}}}, "cannot combine Delay with Errors"},
+		{"delay on switch", []failpoint.Rule{{Key: "test.switch", Delay: span}}, "fires only time.Duration keys"},
+		{"delay on error", []failpoint.Rule{{Key: "errrule.a", Delay: span}}, "fires only time.Duration keys"},
+		{"delay on other value", []failpoint.Rule{{Key: "test.int", Delay: span}}, "fires only time.Duration keys"},
+		{"switch on delay", []failpoint.Rule{{Key: delay.Key}}, "fires only switches"},
+		{"error on delay", []failpoint.Rule{errorRule(delay.Key, failpoint.ErrorChoice{Err: errBoom})}, "fires only error keys"},
+		{"explicit NoChaos key", []failpoint.Rule{{Key: failpoint.KeyPattern(delayNoChaos.Name()), Delay: span}}, "NoChaos"},
+		{"duplicate", []failpoint.Rule{delay, delay}, "duplicate"},
+		{"shadowed", []failpoint.Rule{pattern, delay}, "never reached"},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			s.ErrorContains(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Rules: tc.rules}), tc.err)
+		})
+	}
+}
+
+func (s *rulesSuite) TestDelayKinds() {
+	delay := failpoint.Rule{Key: "*", ActivationProbability: 1, Probability: 1, Delay: &failpoint.DelayRange{Min: 1, Max: 1}}
+	switchRule := failpoint.Rule{Key: "*", ActivationProbability: 1, Probability: 1}
+	errRule := errorRule("*", failpoint.ErrorChoice{Err: errBoom, Probability: 1})
+
+	registry := s.newRulesRegistry(1, switchRule, errRule)
+	got, ok := delayKey.Execute(registry)
+	s.False(ok)
+	s.Zero(got)
+
+	registry = s.newRulesRegistry(1, delay)
+	s.False(testSwitch.Trip(registry))
+	_, ok = errRuleA.Execute(registry)
+	s.False(ok)
+	_, ok = delayNoChaos.Execute(registry)
+	s.False(ok)
+
+	registry = s.newRulesRegistry(1, switchRule, errRule, delay)
+	got, ok = delayKey.Execute(registry)
+	s.True(ok)
+	s.Equal(time.Nanosecond, got)
+}
+
+func (s *rulesSuite) TestDelayDraws() {
+	rule := failpoint.Rule{
+		Key: failpoint.KeyPattern(delayKey.Name()), ActivationProbability: 1, Probability: 0.5,
+		Delay: &failpoint.DelayRange{Max: 2},
+	}
+	const miss = -time.Nanosecond
+	run := func(registry *failpoint.Registry, n int) []time.Duration {
+		results := make([]time.Duration, n)
+		for i := range results {
+			duration, ok := delayKey.Execute(registry)
+			if !ok {
+				s.Zero(duration)
+				results[i] = miss
+				continue
+			}
+			s.GreaterOrEqual(duration, time.Duration(0))
+			s.LessOrEqual(duration, 2*time.Nanosecond)
+			results[i] = duration
+		}
+		return results
+	}
+	want := run(s.newRulesRegistry(42, rule), 64)
+	for _, d := range []time.Duration{miss, 0, 1, 2} {
+		s.Contains(want, d)
+	}
+	s.NotEqual(want, run(s.newRulesRegistry(43, rule), 64))
+
+	registry := s.newRulesRegistry(42, rule)
+	got := run(registry, 16)
+	rule.Delay = new(*rule.Delay)
+	s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 42, Rules: []failpoint.Rule{rule}}))
+	s.Equal(want, append(got, run(registry, 48)...))
+
+	rule.ActivationProbability = 0
+	for _, d := range run(s.newRulesRegistry(42, rule), 16) {
+		s.Equal(miss, d)
+	}
+}
+
+func (s *rulesSuite) TestDelayRegistrationOverridesRule() {
+	span := &failpoint.DelayRange{Min: 1, Max: 1}
+	rule := failpoint.Rule{Key: "*", ActivationProbability: 1, Probability: 1, Delay: span}
+	registry := s.newRulesRegistry(1, rule)
+	*span = failpoint.DelayRange{Min: 2, Max: 2}
+	delay, ok := delayKey.Execute(registry)
+	s.True(ok)
+	s.Equal(time.Nanosecond, delay)
+	s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{rule}}))
+	delay, ok = delayKey.Execute(registry)
+	s.True(ok)
+	s.Equal(2*time.Nanosecond, delay)
+
+	fp := delayKey.NewFailpoint()
+	registry.Set(fp, failpoint.AnyScope)
+	fp.Return(3 * time.Nanosecond)
+	delay, ok = delayKey.Execute(registry)
+	s.True(ok)
+	s.Equal(3*time.Nanosecond, delay)
+	fp.Disable()
+	delay, ok = delayKey.Execute(registry)
+	s.False(ok)
+	s.Zero(delay)
 }
 
 func (s *rulesSuite) TestRulesDoNotApplyTo() {
