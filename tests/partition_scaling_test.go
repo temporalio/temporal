@@ -296,10 +296,22 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Phase2a() {
 	stopPolls = scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
-	t.Log("resume sending tasks: once 2,3 report drained, polls should go to 0,1 only")
+	t.Log("resume sending tasks")
 	stopTasks = scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
+	// Poll metrics alone can't prove the read count dropped: idle polls on 2,3 only complete
+	// via the forwarder, so a window can show 0,1 only while 2,3 are still read. Check the root.
+	t.Log("wait until root reports 2 read and write partitions")
+	s.Await(func(s *PartitionScalingSuite) {
+		scale, err := scalerGetScaleInfo(env)
+		s.NoError(err)
+		t.Log("scale info", scale.GetRead(), scale.GetWrite())
+		s.Equal(int32(2), scale.GetRead())
+		s.Equal(int32(2), scale.GetWrite())
+	}, 15*time.Second, time.Second)
+
+	t.Log("wait until clients pick up the new count: polls should go to 0,1 only")
 	s.Await(func(s *PartitionScalingSuite) {
 		polls2 := scalerCountPolls(env.Tv(), capture)
 		diff := scalerSubtractPollCounts(polls2, polls)
@@ -559,6 +571,24 @@ func scalerGetBacklog(env *testcore.TestEnv, part int) (int, error) {
 		return 0, err
 	}
 	return scalerSumBacklogAcrossVersions(res.GetVersionsInfoInternal()), nil
+}
+
+// Returns the scale info reported by the root partition.
+func scalerGetScaleInfo(env *testcore.TestEnv) (*taskqueuespb.PartitionScaleInfo, error) {
+	ctx := testcore.NewContext()
+	res, err := env.AdminClient().DescribeTaskQueuePartition(ctx, &adminservice.DescribeTaskQueuePartitionRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     env.Tv().TaskQueue().Name,
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+		},
+		BuildIds: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.GetScaleInfo(), nil
 }
 
 // Like scalerGetBacklog, but uses Matching client's OnlyIfLoaded option to return an error
