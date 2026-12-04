@@ -1,3 +1,12 @@
+// Package draftapi provides a review aid for named references to draft protobuf
+// symbols. It skips files with a standard Code generated header. It cannot trace
+// draft data accessed through protoreflect, protojson or other serialization,
+// proto.Merge or proto.Clone, interface methods, or generic constraints. It also
+// misses fields initialized in unkeyed literals and draft types referenced only
+// through aliases declared in another server package.
+//
+// The runtime filter in common/rpc/interceptor/draft_fields.go and in the Nexus
+// handlers enforces draft API exposure.
 package draftapi
 
 import (
