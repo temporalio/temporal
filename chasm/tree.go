@@ -1766,12 +1766,12 @@ func (n *Node) closeTransactionRecordPrincipals(
 	rootCreated bool,
 	rootClosed bool,
 ) error {
-	if !isActive || (!rootCreated && !rootClosed) || !n.recordsPrincipals() {
+	if !isActive || (!rootCreated && !rootClosed) {
 		// Standby clusters receive the principals through replication.
 		return nil
 	}
 	principal := headers.GetPrincipal(ctx)
-	if principal == nil {
+	if principal == nil || !n.recordsPrincipals() {
 		return nil
 	}
 	root := n.root()
@@ -1797,15 +1797,14 @@ func (n *Node) closeTransactionRecordPrincipals(
 	return n.markMetadataUpdated(root)
 }
 
-// recordsPrincipals reports whether the execution's archetype was registered with
-// WithRecordPrincipals.
+// recordsPrincipals reports whether the execution's archetype should record principals.
 func (n *Node) recordsPrincipals() bool {
 	archetypeID := n.ArchetypeID()
 	if archetypeID == UnspecifiedArchetypeID {
 		return false
 	}
 	rc, ok := n.registry.ComponentByID(archetypeID)
-	return ok && rc.recordPrincipals
+	return ok && rc.recordPrincipals != nil && rc.recordPrincipals(n.backend.GetNamespaceEntry())
 }
 
 // applyPendingComponentMetadata writes staged per-component framework metadata

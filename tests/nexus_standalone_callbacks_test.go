@@ -8,7 +8,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
-	"github.com/stretchr/testify/require"
 	callbackpb "go.temporal.io/api/callback/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -22,7 +21,6 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexustest"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -69,12 +67,12 @@ func (s *NexusStandaloneCallbacksTestSuite) awaitCallbackInfo(
 	s.T().Helper()
 
 	var cbInfo *callbackpb.CallbackInfo
-	await.Require(s.Context(), s.T(), func(c *await.T) {
-		cbs := env.describeNexusOperation(c.Context(), c, operationID).GetCompletionCallbacks()
-		require.Len(c, cbs, 1)
+	s.Await(func(s *NexusStandaloneCallbacksTestSuite) {
+		cbs := env.describeNexusOperation(s.Context(), s.AssertionT(), operationID).GetCompletionCallbacks()
+		s.Len(cbs, 1)
 		cbInfo = cbs[0].GetInfo()
-		require.NotNil(c, cbInfo)
-		require.Equal(c, wantState, cbInfo.GetState())
+		s.NotNil(cbInfo)
+		s.Equal(wantState, cbInfo.GetState())
 	}, 10*time.Second, 100*time.Millisecond)
 	return cbInfo
 }
