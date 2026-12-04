@@ -12,14 +12,14 @@ or Workflow Execution timeouts. It is not a separate [Workflow Task type](./spec
 
 ## Binding and renewal
 
-1. **The execution opts in.** The start request sets `use_workflow_task_lease`. The setting
-   carries across Continue-As-New, retries, and cron runs.
-2. **History binds the started attempt.** The poll must advertise `supports_workflow_task_leases`
-   and include the worker instance key and control queue. History stores the binding and returns
-   `workflow_task_lease_enabled` for that attempt. Rust Core advertises support only after a
-   successful worker heartbeat and when its notification handler and control queue are available.
-   An inline successor can inherit the binding. The initial eager-start Workflow Task has no
-   such binding and uses the configured timeout.
+1. **The worker opts in.** Its poll advertises `supports_workflow_task_leases` and includes its
+   instance key and control queue. Rust Core advertises support only after a successful worker
+   heartbeat and when its notification handler and control queue are available.
+2. **History binds the started attempt.** The namespace must enable worker heartbeats and worker
+   commands. History stores the binding and returns `workflow_task_lease_enabled` for that
+   attempt. Core uses a lease only when this field is true. Otherwise it uses the configured
+   Workflow Task timeout and ordinary Workflow Task heartbeating, including on older Servers.
+   An inline successor can inherit the binding. The initial eager-start Workflow Task is unleased.
 3. **Matching renews worker liveness, not individual tasks.** `RecordWorkerHeartbeat` refreshes
    the in-memory registry entry for the namespace and worker instance key. Expiration is the
    last heartbeat receipt time plus `matching.workerRegistryEntryTTL` (default `5m`). A heartbeat
@@ -86,8 +86,9 @@ A healthy check schedules its next timeout there instead of parking a durable ti
 ## Verification
 
 The [Server integration tests](../../tests/workflow_task_lease_query_test.go) cover the original
-timer row surviving shard reload, reclamation after durable completion, and notification for a
-buffered Query. The [timer executor tests](../../service/history/timer_queue_active_task_executor_test.go)
+timer row surviving shard reload through lease expiry, reclamation after durable completion
+both with and without shard reload, and notification for a buffered Query.
+The [timer executor tests](../../service/history/timer_queue_active_task_executor_test.go)
 cover decisions to defer or time out. The Rust integration cases named `workflow_task_lease_*`
 exercise the worker side, including lease duration, early checkpoints, and invalidation.
-See the [development guide](../development/local-activity-handoff.md) for branch and test setup.
+See the [development guide](../development/speculative-activities-and-timers.md) for branch and test setup.

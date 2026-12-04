@@ -27,10 +27,10 @@ func (ms *MutableStateImpl) SetWorkflowTaskEventTime(eventTime *time.Time) {
 	ms.hBuilder.SetEventTimeOverride(eventTime)
 }
 
-// AdoptPendingActivity saves the latest worker attempt snapshot without
-// adding an intermediate ActivityTaskStarted event to history. A running local
-// attempt remains transient; an idle one gets a server dispatch/retry task.
-func (ms *MutableStateImpl) AdoptPendingActivity(
+// AdoptSpeculativeActivity saves the latest attempt snapshot without adding an
+// intermediate ActivityTaskStarted event to history. A running attempt remains
+// transient; an idle one gets a server dispatch or retry task.
+func (ms *MutableStateImpl) AdoptSpeculativeActivity(
 	scheduledEventID int64,
 	pending *workflowservice.PendingActivityHandoff,
 	taskStarted time.Time,
@@ -43,32 +43,32 @@ func (ms *MutableStateImpl) AdoptPendingActivity(
 	}
 	ai, ok := ms.GetActivityInfo(scheduledEventID)
 	if !ok || ai.StartedEventId != common.EmptyEventID {
-		return serviceerror.NewInvalidArgument("pending local activity is not awaiting handoff")
+		return serviceerror.NewInvalidArgument("pending speculative activity is not awaiting handoff")
 	}
 	if ai.CancelRequested && !pending.GetRunningLocally() {
-		return serviceerror.NewInvalidArgument("idle local activity cannot be handed off with cancellation pending")
+		return serviceerror.NewInvalidArgument("idle speculative activity cannot be handed off with cancellation pending")
 	}
 	attempt := pending.GetAttempt()
 	if attempt < 1 || attempt < ai.Attempt || (attempt > 1 && !ai.HasRetryPolicy) ||
 		(ai.RetryMaximumAttempts > 0 && attempt > ai.RetryMaximumAttempts) {
-		return serviceerror.NewInvalidArgument("invalid pending local activity attempt")
+		return serviceerror.NewInvalidArgument("invalid pending speculative activity attempt")
 	}
 	if attempt > 1 && (pending.GetLastFailure() == nil || pending.GetLastAttemptCompleteOffset() == nil ||
 		(!pending.GetRunningLocally() && pending.GetNextAttemptScheduleOffset() == nil)) {
-		return serviceerror.NewInvalidArgument("retried local activity requires last failure, completion time, and idle retry schedule")
+		return serviceerror.NewInvalidArgument("retried speculative activity requires last failure, completion time, and idle retry schedule")
 	}
 	if attempt == 1 && (pending.GetLastFailure() != nil || pending.GetLastAttemptCompleteOffset() != nil ||
 		pending.GetNextAttemptScheduleOffset() != nil) {
-		return serviceerror.NewInvalidArgument("first local activity attempt cannot have retry state")
+		return serviceerror.NewInvalidArgument("first speculative activity attempt cannot have retry state")
 	}
 	if pending.GetRunningLocally() && pending.GetStartedOffset() == nil {
-		return serviceerror.NewInvalidArgument("running local activity requires a start offset")
+		return serviceerror.NewInvalidArgument("running speculative activity requires a start offset")
 	}
 	if pending.GetRunningLocally() && pending.GetNextAttemptScheduleOffset() != nil {
-		return serviceerror.NewInvalidArgument("running local activity cannot have a next attempt schedule time")
+		return serviceerror.NewInvalidArgument("running speculative activity cannot have a next attempt schedule time")
 	}
 	if !pending.GetRunningLocally() && pending.GetStartedOffset() != nil {
-		return serviceerror.NewInvalidArgument("idle local activity cannot have a started attempt")
+		return serviceerror.NewInvalidArgument("idle speculative activity cannot have a started attempt")
 	}
 	var lastAttemptCompleteTime, lastHeartbeatUpdateTime, startedTime *timestamppb.Timestamp
 	if offset := pending.GetLastAttemptCompleteOffset(); offset != nil {
@@ -141,7 +141,7 @@ func (ms *MutableStateImpl) AddWorkflowTaskWorkerEvent(
 		if attrs.GetAttempt() > 0 {
 			if attrs.GetAttempt() < ai.Attempt || (attrs.GetAttempt() > 1 && !ai.HasRetryPolicy) ||
 				(ai.RetryMaximumAttempts > 0 && attrs.GetAttempt() > ai.RetryMaximumAttempts) {
-				return nil, serviceerror.NewInvalidArgument("invalid local activity attempt")
+				return nil, serviceerror.NewInvalidArgument("invalid speculative activity attempt")
 			}
 			if err := ms.UpdateActivity(ai.ScheduledEventId, func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
 				info.Attempt = attrs.GetAttempt()

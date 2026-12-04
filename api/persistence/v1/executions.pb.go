@@ -380,8 +380,6 @@ type WorkflowExecutionInfo struct {
 	// The history format selected by the first successful Workflow Task completion.
 	// Unspecified with an earlier completion means legacy history.
 	WorkflowHistoryFormat v11.WorkflowHistoryFormat `protobuf:"varint,120,opt,name=workflow_history_format,json=workflowHistoryFormat,proto3,enum=temporal.api.enums.v1.WorkflowHistoryFormat" json:"workflow_history_format,omitempty"`
-	// Whether this execution opted in to worker heartbeat leases for Workflow Tasks.
-	UseWorkflowTaskLease bool `protobuf:"varint,121,opt,name=use_workflow_task_lease,json=useWorkflowTaskLease,proto3" json:"use_workflow_task_lease,omitempty"`
 	// The lease owner for the currently started Workflow Task, if leasing is enabled for it.
 	WorkflowTaskLeaseWorkerInstanceKey string `protobuf:"bytes,122,opt,name=workflow_task_lease_worker_instance_key,json=workflowTaskLeaseWorkerInstanceKey,proto3" json:"workflow_task_lease_worker_instance_key,omitempty"`
 	// The clock in the leased Workflow Task's token, used to reconstruct it for notifications.
@@ -1192,13 +1190,6 @@ func (x *WorkflowExecutionInfo) GetWorkflowHistoryFormat() v11.WorkflowHistoryFo
 		return x.WorkflowHistoryFormat
 	}
 	return v11.WorkflowHistoryFormat(0)
-}
-
-func (x *WorkflowExecutionInfo) GetUseWorkflowTaskLease() bool {
-	if x != nil {
-		return x.UseWorkflowTaskLease
-	}
-	return false
 }
 
 func (x *WorkflowExecutionInfo) GetWorkflowTaskLeaseWorkerInstanceKey() string {
@@ -5215,7 +5206,7 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"\x03key\x18\x01 \x01(\x05R\x03key\x12D\n" +
 	"\x05value\x18\x02 \x01(\v2..temporal.server.api.persistence.v1.QueueStateR\x05value:\x028\x01J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06J\x04\b\b\x10\tJ\x04\b\t\x10\n" +
 	"J\x04\b\n" +
-	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11\"\x90H\n" +
+	"\x10\vJ\x04\b\v\x10\fJ\x04\b\f\x10\rJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11\"\xf8G\n" +
 	"\x15WorkflowExecutionInfo\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vworkflow_id\x18\x02 \x01(\tR\n" +
@@ -5332,8 +5323,7 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"\x1amutable_state_rebuild_time\x18t \x01(\v2\x1a.google.protobuf.TimestampR\x17mutableStateRebuildTime\x12\x8a\x01\n" +
 	"&propagated_nexus_serialization_context\x18u \x01(\v25.temporal.api.nexus.v1.PropagatedSerializationContextR#propagatedNexusSerializationContext\x121\n" +
 	"\x14persistence_metadata\x18v \x01(\fR\x13persistenceMetadata\x12d\n" +
-	"\x17workflow_history_format\x18x \x01(\x0e2,.temporal.api.enums.v1.WorkflowHistoryFormatR\x15workflowHistoryFormat\x125\n" +
-	"\x17use_workflow_task_lease\x18y \x01(\bR\x14useWorkflowTaskLease\x12S\n" +
+	"\x17workflow_history_format\x18x \x01(\x0e2,.temporal.api.enums.v1.WorkflowHistoryFormatR\x15workflowHistoryFormat\x12S\n" +
 	"'workflow_task_lease_worker_instance_key\x18z \x01(\tR\"workflowTaskLeaseWorkerInstanceKey\x12d\n" +
 	"\x19workflow_task_lease_clock\x18{ \x01(\v2).temporal.server.api.clock.v1.VectorClockR\x16workflowTaskLeaseClock\x1ad\n" +
 	"\x15SearchAttributesEntry\x12\x10\n" +
@@ -5351,7 +5341,7 @@ const file_temporal_server_api_persistence_v1_executions_proto_rawDesc = "" +
 	"&ChildrenInitializedPostResetPointEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12H\n" +
 	"\x05value\x18\x02 \x01(\v22.temporal.server.api.persistence.v1.ResetChildInfoR\x05value:\x028\x01B\x1c\n" +
-	"\x1alast_workflow_task_failureJ\x04\b\b\x10\tJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11J\x04\bp\x10qJ\x04\b,\x10-J\x04\b-\x10.J\x04\b/\x100J\x04\b0\x101J\x04\b1\x102J\x04\b2\x103\"\xe4\x05\n" +
+	"\x1alast_workflow_task_failureJ\x04\b\b\x10\tJ\x04\b\x0e\x10\x0fJ\x04\b\x0f\x10\x10J\x04\b\x10\x10\x11J\x04\bp\x10qJ\x04\b,\x10-J\x04\b-\x10.J\x04\b/\x100J\x04\b0\x101J\x04\b1\x102J\x04\b2\x103J\x04\by\x10zR\x17use_workflow_task_lease\"\xe4\x05\n" +
 	"\x10TimeSkippingInfo\x12B\n" +
 	"\x06config\x18\x01 \x01(\v2*.temporal.api.common.v1.TimeSkippingConfigR\x06config\x12[\n" +
 	"\x1caccumulated_skipped_duration\x18\x02 \x01(\v2\x19.google.protobuf.DurationR\x1aaccumulatedSkippedDuration\x12_\n" +

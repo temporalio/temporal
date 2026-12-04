@@ -338,8 +338,8 @@ message WorkflowExecutionInfo {
   // Unspecified with an earlier completion means legacy history.
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 120;
 
-  // Whether this execution opted in to worker heartbeat leases for Workflow Tasks.
-  bool use_workflow_task_lease = 121;
+  reserved 121;
+  reserved "use_workflow_task_lease";
 
   // The lease owner for the currently started Workflow Task, if leasing is enabled for it.
   string workflow_task_lease_worker_instance_key = 122;

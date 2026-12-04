@@ -2931,7 +2931,6 @@ func (ms *MutableStateImpl) addWorkflowExecutionStartedEventForContinueAsNew(
 		Priority:                            previousExecutionInfo.Priority,
 		TimeSkippingConfig:                  tsc,
 		PropagatedNexusSerializationContext: previousExecutionInfo.GetPropagatedNexusSerializationContext(),
-		UseWorkflowTaskLease:                previousExecutionInfo.GetUseWorkflowTaskLease(),
 	}
 
 	enums.SetDefaultContinueAsNewInitiator(&command.Initiator)
@@ -3389,7 +3388,6 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionStartedEvent(
 
 	ms.executionInfo.MostRecentWorkerVersionStamp = event.SourceVersionStamp
 	ms.executionInfo.Priority = event.Priority
-	ms.executionInfo.UseWorkflowTaskLease = event.GetUseWorkflowTaskLease()
 
 	if tsc, stateProp := event.GetTimeSkippingConfig(), event.GetTimeSkippingStatePropagation(); tsc != nil || stateProp.GetInitialSkippedDuration().AsDuration() > 0 {
 		ms.initTimeSkippingInfo(tsc, stateProp)

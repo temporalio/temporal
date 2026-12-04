@@ -252,7 +252,7 @@ type Task struct {
 	// Reference to the associated Chasm component, if provided.
 	ComponentRef         []byte `protobuf:"bytes,14,opt,name=component_ref,json=componentRef,proto3" json:"component_ref,omitempty"`
 	ActivityAttemptStamp int32  `protobuf:"varint,15,opt,name=activity_attempt_stamp,json=activityAttemptStamp,proto3" json:"activity_attempt_stamp,omitempty"`
-	// Optional fence for a locally adopted activity attempt completed by ID.
+	// Optional fence for an adopted speculative Activity attempt completed by ID.
 	LocalRequestId string `protobuf:"bytes,16,opt,name=local_request_id,json=localRequestId,proto3" json:"local_request_id,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache

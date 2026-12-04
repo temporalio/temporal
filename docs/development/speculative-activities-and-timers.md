@@ -1,20 +1,58 @@
-# Building the local activity handoff branch
+# Developing speculative Activities and Timers
 
-Use the [`klassenq/local-activity-handoff` API branch](https://github.com/temporalio/api/tree/klassenq/local-activity-handoff) alongside the server branch of the same name. The API worktree contains protobuf sources, not the `go.temporal.io/api` Go module. Until generated bindings are published, build a local Go workspace from the API worktree:
+Use [`klassenq/speculative-execution`](https://github.com/temporalio/api/tree/klassenq/speculative-execution) in both the API and Server repositories. The API repository contains protobuf sources, not the `go.temporal.io/api` Go module. Until generated bindings are published, build a local Go workspace from the API checkout:
 
 ```sh
-workspace=$(sh cmd/tools/getproto/local-activity-handoff.sh /path/to/temporal-api)
+git clone --branch klassenq/speculative-execution https://github.com/temporalio/api.git temporal-api
+git clone --branch klassenq/speculative-execution https://github.com/temporalio/temporal.git
+cd temporal
+GOWORK=off go install go.temporal.io/api/cmd/protogen \
+  go.temporal.io/api/cmd/protoc-gen-go-helpers \
+  google.golang.org/protobuf/cmd/protoc-gen-go
+export PATH="$(go env GOPATH)/bin:$PATH" # Use $GOBIN instead if set.
+workspace=$(sh cmd/tools/getproto/speculative-activities-and-timers.sh ../temporal-api)
 GOWORK="$workspace" go test -tags test_dep ./service/history/api/respondworkflowtaskcompleted
 ```
 
-The script requires `protoc`, `protogen`, `protoc-gen-go`, and `protoc-gen-go-helpers` on `PATH`. It regenerates the affected bindings on top of the pinned Go module under `.tmp/local-activity-handoff/`, without changing `go.mod`. Rerun it after changing the API protos. Set `GOWORK="$workspace"` for other server build and test commands that need the local bindings.
+The script requires `protoc`, `protogen`, `protoc-gen-go`, and `protoc-gen-go-helpers` on `PATH`. It regenerates the affected bindings on top of the pinned Go module without changing `go.mod`. Rerun it after changing the API protos. Set `GOWORK="$workspace"` for other server build and test commands that need the local bindings.
+
+### Run a local Server for Python
+
+From the Server checkout, add these keys to `config/dynamicconfig/development-sql.yaml`:
+
+```yaml
+frontend.WorkerHeartbeatsEnabled:
+  - value: true
+frontend.WorkerCommandsEnabled:
+  - value: true
+```
+
+Build and start the in-memory SQLite Server:
+
+```sh
+GOWORK="$workspace" CGO_ENABLED=0 go build -o temporal-server ./cmd/server
+./temporal-server --config-file config/development-sqlite.yaml --allow-no-auth start
+```
+
+In another terminal, register the namespace if it doesn't already exist:
+
+```sh
+temporal operator namespace create --address 127.0.0.1:7233 --namespace default --retention 1d
+```
+
+Follow the [Python quick start](https://github.com/temporalio/sdk-python/blob/klassenq/speculative-execution/SPECULATIVE_EXECUTION.md) to run a Workflow against this Server.
+
+An ordinary Activity or Timer that runs on the worker before the Workflow Task commits is
+**speculative**. Local Activities are the separate, marker-based SDK feature. When a checkpoint
+leaves the Workflow open, History adopts a running speculative Activity and takes over any
+pending speculative Timer. After that, the Activity is adopted and the Timer is Server-owned.
 
 ## Workflow Task leases
 
 See the [Workflow Task lease renewal design](../architecture/workflow-task-lease-renewal.md)
 for the lease protocol, timer queue behavior, and recovery guarantees.
 
-Set `use_workflow_task_lease` when starting a workflow. The setting carries across Continue-As-New, retries, and cron runs. A polled Workflow Task opts in when the worker advertises lease support and supplies its worker instance key and control queue. Inline successors inherit the binding; the initial eager-start task uses the configured Workflow Task timeout.
+Set `use_workflow_task_lease` on the worker, not when starting a Workflow. The Server grants the lease on each eligible polled task and reports the grant on the task itself. If there is no grant, the worker uses the configured Workflow Task timeout and normal Workflow Task heartbeating. Inline successors can inherit the binding; the initial eager-start task is unleased.
 
 The worker sends its normal `RecordWorkerHeartbeat` with its instance key, not a list of Workflow Task tokens. A worker must heartbeat before its first leased attempt reaches the configured Workflow Task deadline. Matching measures the lease from heartbeat receipt using the worker registry TTL. If the lease is still live at the configured deadline, History checks again at the earlier of worker lease expiry and the Workflow Task lease cap. If the lease is gone, the attempt follows the normal timeout and retry path. Worker lease state is in-memory in Matching; a registry restart or eviction can force a retry.
 
@@ -28,9 +66,17 @@ History sends attempt-scoped notifications on the worker control queue for exter
 
 Rust Local Activity result markers, patch markers, Memo upserts, and Search Attribute upserts can be recorded alongside speculative work without forcing a checkpoint. They retain their order relative to speculative results and are validated and persisted by History when the Workflow Task completes. A command that requires Server execution, such as starting a Child Workflow, completes the current Workflow Task normally and is sent in the same request as any speculative work already performed.
 
-Use matching SDK and Server builds: older handoff Server builds do not accept all of these commands before the ordered completion boundary. See the [SDK design](https://github.com/temporalio/sdk-rust/blob/klassenq/local-execution-sdk/arch_docs/speculative_activities_and_timers.md) for Timer handoff and the limits on mixing Local Activities with speculative work.
+Use matching SDK and Server builds: older handoff Server builds do not accept all of these commands before the ordered completion boundary. See the [SDK design](https://github.com/temporalio/sdk-rust/blob/klassenq/speculative-execution/arch_docs/speculative_activities_and_timers.md) for Timer handoff and the limits on mixing Local Activities with speculative work.
 
-## Activity cancellation after handoff
+## Speculative Activity retries
+
+Before handoff, Core uses its built-in defaults for omitted retry policy fields; it cannot
+read namespace-configured retry defaults. Set a retry policy explicitly to use different
+values during speculation. Core stops retries that would be scheduled after Schedule-to-Close
+and matches non-retryable error types exactly, as History does. After handoff, History
+handles subsequent failures through the normal Activity retry path.
+
+## Speculative Activity cancellation after handoff
 
 When History adopts a running speculative Activity, the same attempt keeps running on the same worker. History records the worker's control queue if one was advertised. With `system.enableCancelActivityWorkerCommand` enabled for the namespace, History can send cancellation on that queue without waiting for an Activity heartbeat. Core maps the Server-issued token in the cancel command back to the local attempt. If push is unavailable, the attempt can still learn about cancellation on its next Activity heartbeat.
 

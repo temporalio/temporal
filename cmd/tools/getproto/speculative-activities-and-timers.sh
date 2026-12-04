@@ -11,7 +11,7 @@ api_src=$(cd "$1" && pwd)
 cd "$(dirname "$0")/../../.."
 export GOWORK=off
 
-out="$PWD/.tmp/local-activity-handoff"
+out="$PWD/.tmp/speculative-activities-and-timers"
 api_go="$out/api-go"
 mkdir -p "$out" "$api_go"
 stage=$(mktemp -d "$out/proto.XXXXXX")
@@ -24,7 +24,7 @@ mkdir -p "$generated"
 go mod download go.temporal.io/api
 base=$(go list -m -f '{{.Dir}}' go.temporal.io/api)
 
-# Regenerate the handoff protos and their standalone Nexus batch dependency.
+# Regenerate the speculative execution protos and their standalone Nexus batch dependency.
 protos='batch/v1/message enums/v1/workflow history/v1/message worker/v1/message workflowservice/v1/request_response'
 for proto in $protos; do
     mkdir -p "$src/temporal/api/$(dirname "$proto")"

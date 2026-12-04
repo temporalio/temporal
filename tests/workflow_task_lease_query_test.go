@@ -30,9 +30,51 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		requested  bool
+		heartbeats bool
+		commands   bool
+		wantLease  bool
+	}{
+		{name: "requested", requested: true, heartbeats: true, commands: true, wantLease: true},
+		{name: "not requested", heartbeats: true, commands: true},
+		{name: "worker heartbeats disabled", requested: true, commands: true},
+		{name: "worker commands disabled", requested: true, heartbeats: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			env := testcore.NewEnv(t,
+				testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, tc.heartbeats),
+				testcore.WithDynamicConfig(dynamicconfig.WorkerCommandsEnabled, tc.commands),
+			)
+			tv, ctx, client := env.Tv(), env.Context(), env.FrontendClient()
+			ns := env.Namespace().String()
+			_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+				Namespace: ns, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+				TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+			})
+			require.NoError(t, err)
+			task, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+				Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+				WorkerInstanceKey: tv.WorkerInstanceKey(), WorkerControlTaskQueue: tv.ControlQueueName(ns),
+				Capabilities: &workflowservice.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowTaskLeases: tc.requested},
+			})
+			require.NoError(t, err)
+			require.NotEmpty(t, task.GetTaskToken())
+			require.Equal(t, tc.wantLease, task.GetWorkflowTaskLeaseEnabled())
+		})
+	}
+}
+
 func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {
 	t.Parallel()
-	env := testcore.NewEnv(t)
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkerCommandsEnabled, true),
+	)
 	tv := env.Tv()
 	ctx := env.Context()
 	client := env.FrontendClient()
@@ -40,13 +82,12 @@ func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {
 	controlQueue := tv.ControlQueueName(namespace)
 
 	start, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:            namespace,
-		WorkflowId:           tv.WorkflowID(),
-		WorkflowType:         tv.WorkflowType(),
-		TaskQueue:            tv.TaskQueue(),
-		RequestId:            tv.RequestID(),
-		UseWorkflowTaskLease: true,
-		WorkflowTaskTimeout:  durationpb.New(time.Minute),
+		Namespace:           namespace,
+		WorkflowId:          tv.WorkflowID(),
+		WorkflowType:        tv.WorkflowType(),
+		TaskQueue:           tv.TaskQueue(),
+		RequestId:           tv.RequestID(),
+		WorkflowTaskTimeout: durationpb.New(time.Minute),
 	})
 	require.NoError(t, err)
 	execution := tv.WithRunID(start.GetRunId()).WorkflowExecution()
@@ -138,20 +179,33 @@ func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {
  4 WorkflowTaskCompleted`, response.GetHistory().GetEvents())
 }
 
+type deferredWorkflowTaskOutcome int
+
+const (
+	completeOnOriginalShard deferredWorkflowTaskOutcome = iota
+	timeOutAfterShardReload
+	completeAfterShardReload
+)
+
 func TestLeasedWorkflowTaskTimeoutSurvivesShardReload(t *testing.T) {
 	t.Parallel()
-	testDeferredWorkflowTaskTimeout(t, true)
+	testDeferredWorkflowTaskTimeout(t, timeOutAfterShardReload)
 }
 
 func TestCompletedLeasedWorkflowTaskDoesNotHoldTimerQueue(t *testing.T) {
 	t.Parallel()
-	testDeferredWorkflowTaskTimeout(t, false)
+	testDeferredWorkflowTaskTimeout(t, completeOnOriginalShard)
 }
 
-func testDeferredWorkflowTaskTimeout(t *testing.T, reloadShard bool) {
+func TestCompletedLeasedWorkflowTaskReclaimsTimerAfterShardReload(t *testing.T) {
+	t.Parallel()
+	testDeferredWorkflowTaskTimeout(t, completeAfterShardReload)
+}
+
+func testDeferredWorkflowTaskTimeout(t *testing.T, outcome deferredWorkflowTaskOutcome) {
 	t.Helper()
 	maxLease := time.Minute
-	if reloadShard {
+	if outcome == timeOutAfterShardReload {
 		maxLease = 6 * time.Second
 	}
 	env := testcore.NewEnv(t,
@@ -161,6 +215,7 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, reloadShard bool) {
 		testcore.WithDynamicConfig(dynamicconfig.EnableBestEffortDeleteTasksOnWorkflowUpdate, false),
 		testcore.WithDynamicConfig(dynamicconfig.TimerProcessorUpdateAckInterval, time.Second),
 		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkerCommandsEnabled, true),
 		testcore.WithDynamicConfig(dynamicconfig.WorkflowTaskMaxLeaseDuration, maxLease),
 	)
 	tv := env.Tv()
@@ -176,13 +231,12 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, reloadShard bool) {
 	require.NoError(t, err)
 	capture := env.StartNamespaceMetricCapture()
 	_, err = client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:            ns,
-		WorkflowId:           tv.WorkflowID(),
-		WorkflowType:         tv.WorkflowType(),
-		TaskQueue:            tv.TaskQueue(),
-		RequestId:            tv.RequestID(),
-		UseWorkflowTaskLease: true,
-		WorkflowTaskTimeout:  durationpb.New(time.Second),
+		Namespace:           ns,
+		WorkflowId:          tv.WorkflowID(),
+		WorkflowType:        tv.WorkflowType(),
+		TaskQueue:           tv.TaskQueue(),
+		RequestId:           tv.RequestID(),
+		WorkflowTaskTimeout: durationpb.New(time.Second),
 	})
 	require.NoError(t, err)
 	poll := &workflowservice.PollWorkflowTaskQueueRequest{
@@ -227,20 +281,35 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, reloadShard bool) {
 	require.NoError(t, err)
 	require.Len(t, original, 1)
 
-	// The task-request metric is emitted after the timeout executor checks the lease.
-	await.RequireTrue(t, func() bool {
+	timeoutChecks := func() int {
+		var checks int
 		for _, recording := range capture.Metric(metrics.TaskRequests.Name()) {
 			if recording.Tags[metrics.OperationTagName] == metrics.TaskTypeTimerActiveTaskWorkflowTaskTimeout {
-				return true
+				checks++
 			}
 		}
-		return false
-	}, 4*time.Second, 20*time.Millisecond)
+		return checks
+	}
+	// The task-request metric is emitted after the timeout executor checks the lease.
+	await.RequireTrue(t, func() bool { return timeoutChecks() > 0 }, 4*time.Second, 20*time.Millisecond)
 	afterCheck, err := timerIDs(ctx)
 	require.NoError(t, err)
 	require.Equal(t, original, afterCheck)
 
-	if !reloadShard {
+	if outcome != completeOnOriginalShard {
+		beforeReload := timeoutChecks()
+		env.CloseShard(env.NamespaceID().String(), tv.WorkflowID())
+		if outcome == completeAfterShardReload {
+			// The deferred wake-up is a minute away. A check now must come from reloading
+			// the original timeout, not from the old in-memory deferral waking up.
+			await.RequireTrue(t, func() bool { return timeoutChecks() > beforeReload }, 10*time.Second, 20*time.Millisecond)
+			afterReload, err := timerIDs(ctx)
+			require.NoError(t, err)
+			require.Equal(t, original, afterReload)
+		}
+	}
+
+	if outcome != timeOutAfterShardReload {
 		_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
 			Namespace: ns, TaskToken: task.GetTaskToken(), Identity: tv.WorkerIdentity(),
 		})
@@ -251,9 +320,19 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, reloadShard bool) {
 			require.NoError(t, err)
 			require.Empty(t, ids)
 		}, 8*time.Second, 50*time.Millisecond)
+		if outcome == completeAfterShardReload {
+			response, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+				Namespace: ns, Execution: task.GetWorkflowExecution(),
+			})
+			require.NoError(t, err)
+			historyrequire.New(t).EqualHistoryEvents(`
+ 1 WorkflowExecutionStarted
+ 2 WorkflowTaskScheduled
+ 3 WorkflowTaskStarted
+ 4 WorkflowTaskCompleted {"StartedEventId": 3}`, response.GetHistory().GetEvents())
+		}
 		return
 	}
-	env.CloseShard(env.NamespaceID().String(), tv.WorkflowID())
 
 	pollCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

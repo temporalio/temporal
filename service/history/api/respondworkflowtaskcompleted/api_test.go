@@ -1037,10 +1037,14 @@ func (s *WorkflowTaskCompletedHandlerSuite) createPausedWorkflowWithWFT(tv *test
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsTimer() {
-	s.Run("local timer and second workflow task", s.testCommandsAndEventsTimer)
+	s.Run("speculative timer and second workflow task", s.testCommandsAndEventsTimer)
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) TestRejectCompletionAfterMaximumLeaseDuration() {
+	s.Run("lease expired", s.testRejectCompletionAfterMaximumLeaseDuration)
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) testRejectCompletionAfterMaximumLeaseDuration() {
 	t := s.T()
 	ctx := t.Context()
 	tv := testvars.New(t)
@@ -1189,11 +1193,11 @@ func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsTimer() {
 	}
 	timerFired := eventItem(2, enumspb.EVENT_TYPE_TIMER_FIRED, time.Second)
 	timerFired.GetEvent().Attributes = &historypb.HistoryEvent_TimerFiredEventAttributes{
-		TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{TimerId: "local-timer", StartedEventId: 1},
+		TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{TimerId: "speculative-timer", StartedEventId: 1},
 	}
 	secondTimerFired := eventItem(4, enumspb.EVENT_TYPE_TIMER_FIRED, 2*time.Second)
 	secondTimerFired.GetEvent().Attributes = &historypb.HistoryEvent_TimerFiredEventAttributes{
-		TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{TimerId: "second-local-timer", StartedEventId: 3},
+		TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{TimerId: "second-speculative-timer", StartedEventId: 3},
 	}
 
 	_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
@@ -1207,12 +1211,12 @@ func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsTimer() {
 			CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{
 				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_START_TIMER,
 					Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
-						TimerId: "local-timer", StartToFireTimeout: durationpb.New(time.Second),
+						TimerId: "speculative-timer", StartToFireTimeout: durationpb.New(time.Second),
 					}}}, 0),
 				timerFired,
 				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_START_TIMER,
 					Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
-						TimerId: "second-local-timer", StartToFireTimeout: durationpb.New(time.Second),
+						TimerId: "second-speculative-timer", StartToFireTimeout: durationpb.New(time.Second),
 					}}}, time.Second),
 				secondTimerFired,
 				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
@@ -1238,7 +1242,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsTimer() {
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsActivity() {
-	s.Run("local activity and later command", s.testCommandsAndEventsActivity)
+	s.Run("speculative activity and later command", s.testCommandsAndEventsActivity)
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsActivity() {
@@ -1286,7 +1290,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsActivity() {
 	activityCompleted := eventItem(3, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, time.Second)
 	activityCompleted.GetEvent().Attributes = &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{
 		ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
-			ScheduledEventId: 1, StartedEventId: 2, Result: payloads.EncodeString("locally completed"),
+			ScheduledEventId: 1, StartedEventId: 2, Result: payloads.EncodeString("speculatively completed"),
 		},
 	}
 	_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
@@ -1300,7 +1304,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsActivity() {
 				commandItem(&commandpb.Command{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
 						ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-							ActivityId: "local-activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
+							ActivityId: "speculative-activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
 							TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Second),
 						},
 					}}, 0),
@@ -1322,7 +1326,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) testCommandsAndEventsActivity() {
   8 WorkflowExecutionCompleted`, <-writtenHistory)
 }
 
-func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsPendingLocalActivity() {
+func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsPendingSpeculativeActivity() {
 	for _, running := range []bool{false, true} {
 		name := "idle retry"
 		if running {
@@ -1368,7 +1372,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsPendingLocalAct
 							CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 							Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
 								ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-									ActivityId: "local-activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
+									ActivityId: "speculative-activity", ActivityType: &commonpb.ActivityType{Name: "activity"},
 									TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Minute),
 									RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumAttempts: 5},
 								},
@@ -1394,7 +1398,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsPendingLocalAct
 				s.NotEmpty(ai.GetRequestId())
 				s.NotNil(ai.GetStartedClock())
 				s.Len(response.GetActivityTasks(), 1)
-				s.Equal("local-activity", response.GetActivityTasks()[0].GetActivityId())
+				s.Equal("speculative-activity", response.GetActivityTasks()[0].GetActivityId())
 				s.NotEmpty(response.GetActivityTasks()[0].GetTaskToken())
 			} else {
 				s.Equal(common.EmptyEventID, ai.GetStartedEventId())

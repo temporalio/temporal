@@ -1181,14 +1181,12 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 		Attempt:     1,
 		NamespaceId: s.namespaceID.String(),
 		StartRequest: &workflowservice.StartWorkflowExecutionRequest{
-			WorkflowType:         tv.WorkflowType(),
-			TaskQueue:            tv.TaskQueue(),
-			WorkflowTaskTimeout:  durationpb.New(time.Second),
-			UseWorkflowTaskLease: true,
+			WorkflowType:        tv.WorkflowType(),
+			TaskQueue:           tv.TaskQueue(),
+			WorkflowTaskTimeout: durationpb.New(time.Second),
 		},
 	})
 	s.NoError(err)
-	s.True(ms.GetExecutionInfo().GetUseWorkflowTaskLease())
 	workerKey := tv.Any().String()
 	controlQueue := tv.StickyTaskQueue().GetName()
 	scheduled := addWorkflowTaskScheduledEvent(ms)

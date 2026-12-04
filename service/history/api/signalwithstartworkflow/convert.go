@@ -38,7 +38,6 @@ func ConvertToStartRequest(
 		VersioningOverride:       request.GetVersioningOverride(),
 		Priority:                 request.GetPriority(),
 		TimeSkippingConfig:       request.GetTimeSkippingConfig(),
-		UseWorkflowTaskLease:     request.GetUseWorkflowTaskLease(),
 	}
 
 	return common.CreateHistoryStartWorkflowRequest(namespaceID.String(), req, nil, nil, now)

@@ -21,7 +21,7 @@ import (
 type workerEventAppender interface {
 	PrepareOrderedWorkflowTask(*historyi.WorkflowTaskInfo, *workflowservice.RespondWorkflowTaskCompletedRequest)
 	AddWorkflowTaskWorkerEvent(*historypb.HistoryEvent, string) (*historypb.HistoryEvent, error)
-	AdoptPendingActivity(int64, *workflowservice.PendingActivityHandoff, time.Time, string, string, *clockspb.VectorClock) error
+	AdoptSpeculativeActivity(int64, *workflowservice.PendingActivityHandoff, time.Time, string, string, *clockspb.VectorClock) error
 	SetWorkflowTaskEventTime(*time.Time)
 }
 
@@ -140,7 +140,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			if i < completionBoundary && !canPrecedeOrderedCompletion(item) {
 				return nil, serviceerror.NewInvalidArgument("unsupported command before ordered workflow task completion")
 			}
-			// A local result can wake workflow code again without a new server
+			// A speculative result can wake workflow code again without a new server
 			// Workflow Task. The same completed task owns every command block in
 			// this replay log until an explicit task lifecycle event appears.
 			phase = completionCommands
@@ -218,12 +218,12 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	for _, pending := range pendingActivities {
 		position := pending.GetScheduledCommandPosition()
 		if _, duplicate := seenPending[position]; duplicate {
-			return nil, serviceerror.NewInvalidArgument("duplicate pending local activity")
+			return nil, serviceerror.NewInvalidArgument("duplicate pending speculative activity")
 		}
 		seenPending[position] = struct{}{}
 		id, ok := generatedIDs[position]
 		if !ok || id == 0 {
-			return nil, serviceerror.NewInvalidArgument("pending local activity must reference a scheduled activity command")
+			return nil, serviceerror.NewInvalidArgument("pending speculative activity must reference a scheduled activity command")
 		}
 		var startedClock *clockspb.VectorClock
 		if pending.GetRunningLocally() {
@@ -233,7 +233,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 				return nil, err
 			}
 		}
-		if err := workerState.AdoptPendingActivity(id, pending, taskStarted, handler.identity, handler.workerControlTaskQueue, startedClock); err != nil {
+		if err := workerState.AdoptSpeculativeActivity(id, pending, taskStarted, handler.identity, handler.workerControlTaskQueue, startedClock); err != nil {
 			return nil, err
 		}
 		if pending.GetRunningLocally() {
@@ -358,7 +358,7 @@ func (handler *workflowTaskCompletedHandler) validateCompletionStream(
 	for _, activity := range pending {
 		position := activity.GetScheduledCommandPosition()
 		if !isActivitySchedule(position) {
-			return nil, serviceerror.NewInvalidArgument("pending local activity must reference a scheduled activity command")
+			return nil, serviceerror.NewInvalidArgument("pending speculative activity must reference a scheduled activity command")
 		}
 		speculativeActivitySchedules[position] = struct{}{}
 	}
@@ -401,7 +401,7 @@ func (handler *workflowTaskCompletedHandler) validateCompletionStream(
 	}
 	for position := range startedPositions {
 		if _, completed := completedStarts[position]; !completed {
-			return nil, serviceerror.NewInvalidArgument("unfinished local activity start must be reported in pending_activities without a history event")
+			return nil, serviceerror.NewInvalidArgument("unfinished speculative activity start must be reported in pending_activities without a history event")
 		}
 	}
 	return speculativeActivitySchedules, handler.attrValidator.ValidateCommandSequence(commands)
