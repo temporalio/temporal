@@ -3,7 +3,6 @@ package parallelsuite
 import (
 	"context"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
@@ -51,12 +50,12 @@ func (s contextScope) Context() context.Context {
 
 // Await retries fn on assertion failure until the timeout or scope cancellation.
 // The scope passed to fn carries the context and assertions for that attempt.
-// Polling backs off from 100ms to 2s. Pass [await.PollBackoff] to change where it starts, or
-// [await.PollFixed] for a constant interval.
-func Await(s Scope, fn func(Scope), timeout time.Duration, opts ...await.Option) {
+// Pass [await.Timeout] to set the timeout; the default is 10s. Polling backs off from 100ms to 2s. Pass
+// [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
+func Await(s Scope, fn func(Scope), opts ...await.Option) {
 	tb := s.TB()
 	tb.Helper()
 	await.Require(s.Context(), tb, func(t *await.T) {
 		fn(t)
-	}, timeout, opts...)
+	}, opts...)
 }

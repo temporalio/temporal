@@ -101,7 +101,7 @@ func (s *scopeAssertionsSuite) TestAwaitHelpersRetryFailedAssertions() {
 					remaining := time.Until(deadline)
 					s.True(remaining <= timeout, "await deadline is %v away; want at most %v", remaining, timeout)
 					completed++
-				}, timeout, opts...)
+				}, append([]await.Option{await.Timeout(timeout)}, opts...)...)
 				s.Equal(2, attempts)
 				s.Equal(1, completed)
 			})

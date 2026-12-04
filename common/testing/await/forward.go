@@ -24,6 +24,21 @@ func PollFixed(interval time.Duration) Option {
 	return await.PollFixed(interval)
 }
 
+// Options combines options into one that applies them in order.
+func Options(opts ...Option) Option {
+	return await.Options(opts...)
+}
+
+// Timeout sets how long to keep polling.
+func Timeout(d time.Duration) Option {
+	return await.Timeout(d)
+}
+
+// withTimeout puts a positional timeout in front of the options.
+func withTimeout(timeout time.Duration, opts []Option) []Option {
+	return append([]Option{await.Timeout(timeout)}, opts...)
+}
+
 func Rcv[T any](tb testing.TB, ch <-chan T) T {
 	tb.Helper()
 	return await.Rcv(tb, ch)
@@ -36,7 +51,7 @@ func Snd[T any](tb testing.TB, ch chan<- T, value T) {
 
 func Require(ctx context.Context, tb testing.TB, condition func(*T), timeout time.Duration, opts ...Option) {
 	tb.Helper()
-	await.Require(ctx, tb, condition, timeout, opts...)
+	await.Require(ctx, tb, condition, withTimeout(timeout, opts)...)
 }
 
 func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration, msg string, args ...any) {
@@ -46,7 +61,7 @@ func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, p
 
 func RequireTrue(tb testing.TB, condition func() bool, timeout time.Duration, opts ...Option) {
 	tb.Helper()
-	await.RequireTrue(tb, condition, timeout, opts...)
+	await.RequireTrue(tb, condition, withTimeout(timeout, opts)...)
 }
 
 func RequireTruef(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration, msg string, args ...any) {
