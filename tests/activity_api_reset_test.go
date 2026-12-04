@@ -379,7 +379,7 @@ func (s *ActivityApiResetClientTestSuite) TestActivityResetApi_TimesOutOnUnpause
 
 	// Allow the original timeout task to be processed while the activity is paused.
 	originalDeadline := activityStartedAt.Add(env.startToCloseTimeout)
-	await.RequireTrue(s.T(), func() bool {
+	s.AwaitTrue(func() bool {
 		return time.Now().After(originalDeadline.Add(2 * time.Second))
 	}, 5*time.Second, 100*time.Millisecond)
 

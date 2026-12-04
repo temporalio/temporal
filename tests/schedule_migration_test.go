@@ -2361,8 +2361,8 @@ func (s *ScheduleMigrationTestSuite) TestPatchScheduleContextMetadata() {
 	})
 }
 
-func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
-	env := newScheduleEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
+func (s *ScheduleMigrationTestSuite) TestScheduleMigration_ValidatesNamespaceState() {
+	env := newScheduleEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
 	nsID := env.NamespaceID().String()
 	nsName := env.Namespace().String()
 
@@ -2390,7 +2390,7 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		s.Run(tt.name, func(s *ScheduleMigrationTestSuite) {
 			ctx := testcore.NewContext()
 			sid := testcore.RandomizeStr("sched-migration-validation")
 			state := &schedulerpb.SchedulerState{
@@ -2422,9 +2422,9 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 				})
 			if tt.reject {
 				var invalidArgument *serviceerror.InvalidArgument
-				require.ErrorAs(t, err, &invalidArgument)
+				s.ErrorAs(err, &invalidArgument)
 			} else {
-				require.NoError(t, err)
+				s.NoError(err)
 			}
 
 			_, err = env.GetTestCluster().SchedulerClient().DescribeSchedule(ctx,
@@ -2437,9 +2437,9 @@ func TestScheduleMigration_ValidatesNamespaceState(t *testing.T) {
 				})
 			if tt.reject {
 				var notFound *serviceerror.NotFound
-				require.ErrorAs(t, err, &notFound)
+				s.ErrorAs(err, &notFound)
 			} else {
-				require.NoError(t, err)
+				s.NoError(err)
 			}
 		})
 	}
