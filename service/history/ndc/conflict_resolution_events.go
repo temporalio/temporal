@@ -87,6 +87,10 @@ func (e *conflictEvents) add(
 	}
 	details["event_type"] = wideevents.ConflictResolutionEventType
 	details["phase"] = phase
+	// Non-workflow archetypes carry their business ID as the workflow ID; name the archetype.
+	if name, ok := shardContext.ChasmRegistry().ArchetypeDisplayName(mutableState.ChasmTree().ArchetypeID()); ok {
+		details["archetype"] = name
+	}
 	payload := wideevents.ReplicationLifecyclePayload{
 		Phase:         wideevents.ReplicationApplied,
 		TaskType:      e.taskType,

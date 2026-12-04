@@ -3,13 +3,17 @@ package ndc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/wideevents"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tests"
@@ -40,6 +44,19 @@ func requireConflictEvent(
 	}
 }
 
+// expectArchetype stubs the archetype of mutableState, which every conflict event reads.
+func expectArchetype(controller *gomock.Controller, mutableState *historyi.MockMutableState, archetypeID chasm.ArchetypeID) {
+	tree := historyi.NewMockChasmTree(controller)
+	tree.EXPECT().ArchetypeID().Return(archetypeID).AnyTimes()
+	mutableState.EXPECT().ChasmTree().Return(tree).AnyTimes()
+}
+
+func newWorkflowChasmRegistry(t *testing.T) *chasm.Registry {
+	registry := chasm.NewRegistry(log.NewTestLogger())
+	require.NoError(t, registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	return registry
+}
+
 func newConflictEventsTestShard(
 	t *testing.T,
 	controller *gomock.Controller,
@@ -52,6 +69,7 @@ func newConflictEventsTestShard(
 	shardContext.EXPECT().GetConfig().Return(config).AnyTimes()
 	shardContext.EXPECT().GetShardID().Return(int32(7)).AnyTimes()
 	shardContext.EXPECT().GetEventLogger().Return(eventLogger).AnyTimes()
+	shardContext.EXPECT().ChasmRegistry().Return(newWorkflowChasmRegistry(t)).AnyTimes()
 	return shardContext
 }
 
@@ -64,6 +82,7 @@ func newSupersedeTestWorkflows(controller *gomock.Controller) (Workflow, Workflo
 		}).AnyTimes()
 		mutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: runID}).AnyTimes()
 		mutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+		expectArchetype(controller, mutableState, chasm.WorkflowArchetypeID)
 		wf := NewMockWorkflow(controller)
 		wf.EXPECT().GetMutableState().Return(mutableState).AnyTimes()
 		return wf
@@ -116,12 +135,13 @@ func TestConflictEvents_EmittedOnlyOnCommit(t *testing.T) {
 	require.Equal(t, wideevents.ReplicationLifecycleEventName, capture.records[0].EventName())
 	require.Equal(t, wideevents.ReplTaskSyncVersionedTransition, fields["task_type"].AsString())
 	require.Equal(t, "loser-run-id", fields["run_id"].AsString())
-	require.JSONEq(t, `{
+	require.JSONEq(t, fmt.Sprintf(`{
 		"event_type": "conflict_resolution",
 		"phase": "run_superseded",
+		"archetype": %q,
 		"outcome": "terminated",
 		"superseding_run_id": "winner-run-id"
-	}`, fields["details"].AsString())
+	}`, chasm.WorkflowComponentName), fields["details"].AsString())
 }
 
 func TestConflictEvents_Discard(t *testing.T) {
@@ -139,4 +159,40 @@ func TestConflictEvents_Discard(t *testing.T) {
 
 	// Without a collector there is nothing to discard.
 	conflictEventsFor(t.Context()).discard()
+}
+
+// Non-workflow runs carry their business ID as the workflow ID, so the archetype tells them apart.
+// An archetype the registry does not know is left out.
+func TestConflictEvents_ArchetypeDetail(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	shardContext := newConflictEventsTestShard(t, controller, true, nil)
+
+	for _, tc := range []struct {
+		name        string
+		archetypeID chasm.ArchetypeID
+		expected    string
+	}{
+		{name: "workflow", archetypeID: chasm.WorkflowArchetypeID, expected: chasm.WorkflowComponentName},
+		{name: "unregistered", archetypeID: chasm.ArchetypeID(12345)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			mutableState := historyi.NewMockMutableState(controller)
+			mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+			mutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{}).AnyTimes()
+			mutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
+			expectArchetype(controller, mutableState, tc.archetypeID)
+
+			ctx, events := withTestConflictEvents(t.Context())
+			events.add(ctx, shardContext, mutableState, wideevents.ConflictResolutionPhaseRunSuperseded, map[string]any{})
+			require.Len(t, events.payloads, 1)
+			archetype, ok := events.payloads[0].Details["archetype"]
+			if tc.expected == "" {
+				require.False(t, ok)
+				return
+			}
+			require.Equal(t, tc.expected, archetype)
+		})
+	}
 }
