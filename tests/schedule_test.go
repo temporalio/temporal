@@ -6787,14 +6787,14 @@ func TestScheduleCHASMOverlappingBackfillsNotCountedAsActionErrors(t *testing.T)
 		actions := describe(t).GetInfo().GetRecentActions()
 		require.Len(t, actions, 1)
 		first = actions[0].GetStartWorkflowResult()
-	}, awaitTimeout, pollInterval)
+	}, awaitTimeout)
 	require.NoError(t, env.SdkClient().GetWorkflow(ctx, first.GetWorkflowId(), first.GetRunId()).Get(ctx, nil))
 
 	patchSchedule(ctx, t, env, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 	await.Require(ctx, t, func(t *await.T) {
 		require.Equal(t, int64(2), describe(t).GetInfo().GetActionCount())
 		require.Equal(t, int32(2), runs.Load())
-	}, awaitTimeout, pollInterval)
+	}, awaitTimeout)
 
 	require.True(t, slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
 		return record.Message == "failed to start workflow" && slices.ContainsFunc(record.Tags, func(field tag.Tag) bool {
