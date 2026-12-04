@@ -1958,6 +1958,7 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 	if err != nil {
 		return nil, err
 	}
+	descrResp.DescResponse.FairnessEnabled = pm.GetConfig().EnableFairness
 
 	if req.ReportStats && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
 		// Stats are only reported for those sticky queues that are assigned to a single-session worker. It has a single partition, this
