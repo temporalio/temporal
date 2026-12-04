@@ -1,6 +1,8 @@
 package failpoint
 
 import (
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -12,33 +14,27 @@ type registration struct {
 }
 
 // Registry manages failpoint instances.
-// It provides thread-safe operations to register and query failpoints.
+// It supports concurrent registration and queries using immutable snapshots of registrations.
 type Registry struct {
-	mu sync.RWMutex
-	// failpoints holds the registrations of each key name. A name has few registrations, so lookup
-	// walks them.
-	failpoints map[string][]registration
-	// mayFire is true while a failpoint is registered. It is updated under mu, and read without it
-	// by Get and lookup, so a lookup in an empty registry doesn't take the lock.
-	mayFire atomic.Bool
+	writeMu sync.Mutex
+	// failpoints holds the registrations of each key name and is nil when empty. A name has few
+	// registrations, so lookup walks them.
+	failpoints atomic.Pointer[map[string][]registration]
 }
 
 // NewRegistry creates a new failpoint registry for testing.
 func NewRegistry() *Registry {
-	return &Registry{
-		failpoints: make(map[string][]registration),
-	}
+	return &Registry{}
 }
 
 // Get retrieves the failpoint that is registered for key with exactly matcher. Returns nil if
 // not found.
 func (r *Registry) Get(key Switch, matcher Matcher) *SwitchFailpoint {
-	if !r.mayFire.Load() {
+	snapshot := r.failpoints.Load()
+	if snapshot == nil {
 		return nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for _, reg := range r.failpoints[key.name] {
+	for _, reg := range (*snapshot)[key.name] {
 		if reg.matcher == matcher {
 			return reg.failpoint
 		}
@@ -50,12 +46,11 @@ func (r *Registry) Get(key Switch, matcher Matcher) *SwitchFailpoint {
 // registration whose matcher matches the scope before one that matches any scope, even if the
 // failpoint of the first is off.
 func (r *Registry) lookup(name string, scope Scope) *SwitchFailpoint {
-	if !r.mayFire.Load() {
+	snapshot := r.failpoints.Load()
+	if snapshot == nil {
 		return nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	regs := r.failpoints[name]
+	regs := (*snapshot)[name]
 	var fallback *SwitchFailpoint
 	for _, reg := range regs {
 		switch {
@@ -87,34 +82,55 @@ func (r *Registry) Set(fp *SwitchFailpoint, matcher Matcher) {
 		//nolint:forbidigo // registering a failpoint with an empty key name is a programming error
 		panic("failpoint: empty key name")
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	regs := r.failpoints[name]
-	for i := range regs {
-		if regs[i].matcher == matcher {
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	var next map[string][]registration
+	if snapshot := r.failpoints.Load(); snapshot != nil {
+		next = maps.Clone(*snapshot)
+	} else {
+		next = make(map[string][]registration)
+	}
+	regs := next[name]
+	replaced := false
+	for i, reg := range regs {
+		if reg.matcher == matcher {
+			regs = slices.Clone(regs)
 			regs[i].failpoint = fp
-			return
+			replaced = true
+			break
 		}
 	}
-	r.failpoints[name] = append(regs, registration{matcher: matcher, failpoint: fp})
-	r.mayFire.Store(true)
+	if !replaced {
+		regs = append(slices.Clip(regs), registration{matcher: matcher, failpoint: fp})
+	}
+	next[name] = regs
+	r.failpoints.Store(&next)
 }
 
 // Delete removes the failpoint registered for key and matcher.
 func (r *Registry) Delete(key Switch, matcher Matcher) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	regs := r.failpoints[key.name]
-	for i := range regs {
-		if regs[i].matcher == matcher {
-			regs = append(regs[:i:i], regs[i+1:]...)
-			break
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	snapshot := r.failpoints.Load()
+	if snapshot == nil {
+		return
+	}
+	regs := (*snapshot)[key.name]
+	for i, reg := range regs {
+		if reg.matcher != matcher {
+			continue
 		}
+		next := maps.Clone(*snapshot)
+		if len(regs) == 1 {
+			delete(next, key.name)
+		} else {
+			next[key.name] = slices.Delete(slices.Clone(regs), i, i+1)
+		}
+		if len(next) == 0 {
+			r.failpoints.Store(nil)
+		} else {
+			r.failpoints.Store(&next)
+		}
+		return
 	}
-	if len(regs) == 0 {
-		delete(r.failpoints, key.name)
-	} else {
-		r.failpoints[key.name] = regs
-	}
-	r.mayFire.Store(len(r.failpoints) > 0)
 }
