@@ -32,11 +32,8 @@ type Switch struct {
 	name string
 }
 
-// NewSwitch returns the key for the named switch. The name must be non-empty and can only be
-// declared once; NewSwitch panics on an empty or duplicate name so that zero-value keys are always
-// invalid and two failpoints cannot share a name by accident. The description says where the
-// failpoint fires and what tests use it for, and is required so that every declared key can be
-// reported. Rules can fire a key at random unless it is declared NoChaos.
+// NewSwitch declares a named switch. It panics on duplicate names, wildcards, or an empty name or
+// description. An empty name is reserved for the zero key.
 func NewSwitch(name, description string, opts ...KeyOption) Switch {
 	if name == "" {
 		//nolint:forbidigo // an empty key name is a programming error
