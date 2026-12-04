@@ -16,6 +16,7 @@ import (
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	chasmtaskqueue "go.temporal.io/server/chasm/lib/taskqueue"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
 	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
@@ -172,6 +173,7 @@ var Module = fx.Options(
 	chasmcallback.Module,
 	namespacereplication.Module,
 	activity.FrontendModule,
+	chasmtaskqueue.FrontendModule,
 	fx.Provide(visibility.ChasmVisibilityManagerProvider),
 	fx.Provide(chasm.ChasmVisibilityInterceptorProvider),
 )

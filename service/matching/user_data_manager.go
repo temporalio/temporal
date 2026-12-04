@@ -18,6 +18,8 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
+	taskqueuemigration "go.temporal.io/server/chasm/lib/taskqueue/migration"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock/hybrid_logical_clock"
@@ -27,6 +29,7 @@ import (
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/tqid"
@@ -42,6 +45,30 @@ const (
 )
 
 const maxFastUserDataFetches = 5
+
+// Outcomes of one pass that mirrors legacy user data to CHASM.
+const (
+	userDataChasmMirrorWroteMissing   = "wrote_missing"
+	userDataChasmMirrorWroteDBNewer   = "wrote_db_newer"
+	userDataChasmMirrorWroteSameClock = "wrote_same_clock"
+	// CHASM already matched a legacy version this owner had not yet confirmed. The pass rewrites it
+	// so that its version advances and a slower owner's pending write fails its version check.
+	userDataChasmMirrorWroteFence = "wrote_fence"
+	userDataChasmMirrorInSync     = "in_sync"
+	userDataChasmMirrorChasmNewer = "chasm_newer"
+	// The owner's cached legacy data is behind the DB, so a newer owner or refresh writes CHASM.
+	userDataChasmMirrorLegacyStale = "legacy_stale"
+	userDataChasmMirrorError       = "error"
+	// This cluster is not active for the task queue. CHASM replicates its execution from the active
+	// cluster and rejects writes here.
+	userDataChasmMirrorStandby = "standby"
+	// The flag was turned off during the pass. This is not recorded.
+	userDataChasmMirrorDisabled = "disabled"
+)
+
+// userDataChasmMirrorMinRetry is the first delay before retrying a failed mirror pass. Retries back
+// off up to the user data refresh interval.
+const userDataChasmMirrorMinRetry = time.Second
 
 // noEphemeralDataVersion as a value for LastKnownEphemeralDataVersion means
 // the caller does not want to receive ephemeral data.
@@ -112,9 +139,17 @@ type (
 		store             persistence.TaskManager
 		config            *taskQueueConfig
 		namespaceRegistry namespace.Registry
+		currentCluster    string
 		logger            log.Logger
 		matchingClient    matchingservice.MatchingServiceClient
+		chasmClient       chasmtaskqueuepb.TaskQueueUserDataServiceClient
+		metricsHandler    metrics.Handler
 		goroGroup         goro.Group
+		// chasmMirrorPending holds at most one request to mirror the owner's current legacy data to CHASM.
+		chasmMirrorPending chan struct{}
+		// chasmMirroredVersion is the legacy version last confirmed in CHASM, so a refresh can retry a
+		// version that was not mirrored, for example because the flag was off when it was written.
+		chasmMirroredVersion atomic.Int64
 		// userDataReady is fulfilled once versioning data is fetched from the root partition. If this TQ is
 		// the root partition, it is fulfilled as soon as it is fetched from db.
 		userDataReady *future.FutureImpl[struct{}]
@@ -149,6 +184,9 @@ func newUserDataManager(
 	config *taskQueueConfig,
 	logger log.Logger,
 	registry namespace.Registry,
+	currentCluster string,
+	chasmClient chasmtaskqueuepb.TaskQueueUserDataServiceClient,
+	metricsHandler metrics.Handler,
 ) *userDataManagerImpl {
 	m := &userDataManagerImpl{
 		onFatalErr:             onFatalErr,
@@ -158,8 +196,12 @@ func newUserDataManager(
 		userDataChanged:        make(chan struct{}),
 		config:                 config,
 		namespaceRegistry:      registry,
+		currentCluster:         currentCluster,
 		logger:                 logger,
 		matchingClient:         matchingClient,
+		chasmClient:            chasmClient,
+		metricsHandler:         metricsHandler,
+		chasmMirrorPending:     make(chan struct{}, 1),
 		userDataReady:          future.NewFuture[struct{}](),
 		ephemeralDataChanged:   make(chan struct{}),
 	}
@@ -174,6 +216,9 @@ func newUserDataManager(
 func (m *userDataManagerImpl) Start() {
 	if m.store != nil {
 		m.goroGroup.Go(m.loadUserData)
+		if m.chasmClient != nil {
+			m.goroGroup.Go(m.mirrorUserDataToChasmLoop)
+		}
 	} else {
 		m.goroGroup.Go(m.fetchUserData)
 	}
@@ -218,6 +263,9 @@ func (m *userDataManagerImpl) setUserDataLocked(userData *persistencespb.Version
 	if m.onUserDataChanged != nil {
 		go m.onUserDataChanged(m.userData)
 	}
+	if m.store != nil {
+		m.requestChasmMirror()
+	}
 }
 
 // setUserDataState sets user data enabled/disabled and marks the future ready (if it's not ready yet).
@@ -251,6 +299,8 @@ func (m *userDataManagerImpl) loadUserData(ctx context.Context) error {
 		if err = m.refreshUserDataFromDB(ctx); errors.Is(err, errUserDataVersionMismatch) {
 			m.onFatalErr(unloadCauseConflict)
 			return err
+		} else if err == nil {
+			m.requestChasmMirrorIfBehind()
 		}
 		util.InterruptibleSleep(ctx, backoff.Jitter(m.config.GetUserDataRefresh(), 0.2))
 	}
@@ -612,6 +662,189 @@ func (m *userDataManagerImpl) updateUserData(
 	m.setUserDataLocked(updatedVersionedData)
 
 	return updatedVersionedData, shouldReplicate, err
+}
+
+func (m *userDataManagerImpl) requestChasmMirror() {
+	select {
+	case m.chasmMirrorPending <- struct{}{}:
+	default:
+	}
+}
+
+func (m *userDataManagerImpl) requestChasmMirrorIfBehind() {
+	if m.chasmClient == nil || !m.chasmMirrorEnabled() {
+		return
+	}
+	if userData, _, err := m.GetUserData(); err == nil && userData.GetVersion() != m.chasmMirroredVersion.Load() {
+		m.requestChasmMirror()
+	}
+}
+
+func (m *userDataManagerImpl) chasmMirrorEnabled() bool {
+	return m.config.WriteUserDataToChasm != nil && m.config.WriteUserDataToChasm()
+}
+
+// mirrorUserDataToChasmLoop copies the owner's legacy user data to CHASM after each change. It runs
+// apart from reads and legacy writes, so CHASM latency cannot hold the lock or use a caller's
+// deadline. A failed pass is retried with backoff using the latest legacy data.
+func (m *userDataManagerImpl) mirrorUserDataToChasmLoop(ctx context.Context) error {
+	ctx = m.callerInfoContext(ctx)
+	var retryDelay time.Duration
+	retryTimer := time.NewTimer(0)
+	retryTimer.Stop()
+	defer retryTimer.Stop()
+	for {
+		if retryDelay > 0 {
+			// New changes wait for the retry, which mirrors the latest data.
+			retryTimer.Reset(backoff.Jitter(retryDelay, 0.2))
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-retryTimer.C:
+			}
+			select {
+			case <-m.chasmMirrorPending:
+			default:
+			}
+		} else {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-m.chasmMirrorPending:
+			}
+		}
+		if !m.chasmMirrorEnabled() {
+			retryDelay = 0
+			continue
+		}
+		legacy, _, err := m.GetUserData()
+		if err != nil {
+			// The task queue is closed.
+			return nil
+		}
+		if err := m.mirrorUserDataToChasm(ctx, legacy); err != nil {
+			retryDelay = min(max(2*retryDelay, userDataChasmMirrorMinRetry), m.config.GetUserDataRefresh())
+			continue
+		}
+		retryDelay = 0
+	}
+}
+
+// mirrorUserDataToChasm makes CHASM match the legacy data, which stays authoritative. It never
+// writes over a newer CHASM clock, and its version check rejects the write if another owner wrote
+// CHASM after the read. It returns an error when the pass should be retried.
+func (m *userDataManagerImpl) mirrorUserDataToChasm(ctx context.Context, legacy *persistencespb.VersionedTaskQueueUserData) error {
+	if !taskqueuemigration.HasMigratedData(legacy.GetData()) {
+		m.chasmMirroredVersion.Store(legacy.GetVersion())
+		return nil
+	}
+	outcome, err := m.mirrorUserDataToActiveChasm(ctx, legacy)
+	switch {
+	case outcome == userDataChasmMirrorDisabled:
+		return nil
+	case err != nil && ctx.Err() != nil:
+		// The queue is unloading. Its next load mirrors this version.
+		return err
+	case err != nil:
+		m.logger.Warn("failed to mirror task queue user data to CHASM", tag.Error(err), tag.UserDataVersion(legacy.GetVersion()))
+	case outcome == userDataChasmMirrorStandby:
+	default:
+		m.chasmMirroredVersion.Store(legacy.GetVersion())
+	}
+	metrics.TaskQueueUserDataChasmMirrorOutcomes.With(m.metricsHandler).Record(1, metrics.OutcomeTag(outcome))
+	return err
+}
+
+// mirrorUserDataToActiveChasm runs the pass only on the cluster active for the task queue. CHASM
+// replicates the execution from there and rejects writes on other clusters. A standby pass leaves
+// the version unconfirmed, so a refresh after a failover to this cluster mirrors it.
+func (m *userDataManagerImpl) mirrorUserDataToActiveChasm(ctx context.Context, legacy *persistencespb.VersionedTaskQueueUserData) (string, error) {
+	ns, err := m.namespaceRegistry.GetNamespaceByID(namespace.ID(m.partition.NamespaceId()))
+	if err != nil {
+		return userDataChasmMirrorError, err
+	}
+	if ns.ActiveClusterName(namespace.RoutingKey{ID: m.partition.TaskQueue().Name()}) != m.currentCluster {
+		return userDataChasmMirrorStandby, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	return m.mirrorUserDataToChasmOnce(ctx, legacy)
+}
+
+func (m *userDataManagerImpl) mirrorUserDataToChasmOnce(ctx context.Context, legacy *persistencespb.VersionedTaskQueueUserData) (string, error) {
+	snapshot, err := m.chasmClient.GetTaskQueueUserData(ctx, &chasmtaskqueuepb.GetTaskQueueUserDataRequest{
+		NamespaceId: m.partition.NamespaceId(),
+		TaskQueue:   m.partition.TaskQueue().Name(),
+	})
+	if common.IsNotFoundError(err) {
+		snapshot, err = nil, nil
+	}
+	if err != nil {
+		return userDataChasmMirrorError, err
+	}
+
+	outcome := userDataChasmMirrorWroteMissing
+	if snapshot != nil {
+		tags := []tag.Tag{
+			tag.UserDataVersion(legacy.GetVersion()),
+			tag.DBTaskQueueUserData(legacy.GetData()),
+			tag.ChasmTaskQueueUserData(snapshot),
+		}
+		dbClock, chasmClock := legacy.GetData().GetClock(), snapshot.GetClock()
+		if chasmClock != nil && (dbClock == nil || hybrid_logical_clock.Less(dbClock, chasmClock)) {
+			m.logger.Warn("task queue user data clock in db is older than CHASM", tags...)
+			return userDataChasmMirrorChasmNewer, nil
+		}
+		differingFields := taskqueuemigration.DifferingFields(legacy.GetData(), snapshot)
+		switch {
+		case len(differingFields) == 0 && legacy.GetVersion() == m.chasmMirroredVersion.Load():
+			return userDataChasmMirrorInSync, nil
+		case len(differingFields) == 0:
+			// Another owner may have read CHASM before this version was committed and be about to
+			// write older data at the same clock. Advancing the CHASM version fails that write.
+			outcome = userDataChasmMirrorWroteFence
+		case (dbClock == nil && chasmClock == nil) || (dbClock != nil && chasmClock != nil && hybrid_logical_clock.Equal(dbClock, chasmClock)):
+			// Replication merges deployment data from an older-clock event and keeps the current clock,
+			// so the clock cannot order this owner against a newer one. Write only if this owner's data is
+			// still the latest in the DB.
+			current, err := m.store.GetTaskQueueUserData(ctx, &persistence.GetTaskQueueUserDataRequest{
+				NamespaceID: m.partition.NamespaceId(),
+				TaskQueue:   m.partition.TaskQueue().Name(),
+			})
+			if common.IsNotFoundError(err) {
+				current, err = &persistence.GetTaskQueueUserDataResponse{}, nil
+			}
+			if err != nil {
+				return userDataChasmMirrorError, err
+			}
+			if current.UserData.GetVersion() != legacy.GetVersion() {
+				return userDataChasmMirrorLegacyStale, nil
+			}
+			m.logger.Warn("task queue user data in db differs from CHASM with the same clock",
+				append(tags, tag.Strings("differing-fields", differingFields))...)
+			outcome = userDataChasmMirrorWroteSameClock
+		case !taskqueuemigration.HasMigratedData(&persistencespb.TaskQueueUserData{PerType: snapshot.GetPerType()}):
+			// An existing child without migrated data at an older clock is filled in.
+		default:
+			outcome = userDataChasmMirrorWroteDBNewer
+		}
+	}
+
+	if !m.chasmMirrorEnabled() {
+		return userDataChasmMirrorDisabled, nil
+	}
+	data := common.CloneProto(legacy.GetData())
+	_, err = m.chasmClient.UpsertTaskQueueUserData(ctx, &chasmtaskqueuepb.UpsertTaskQueueUserDataRequest{
+		NamespaceId:     m.partition.NamespaceId(),
+		TaskQueue:       m.partition.TaskQueue().Name(),
+		PerType:         data.GetPerType(),
+		Clock:           data.GetClock(),
+		ExpectedVersion: snapshot.GetVersion(),
+	})
+	if err != nil {
+		return userDataChasmMirrorError, err
+	}
+	return outcome, nil
 }
 
 func (m *userDataManagerImpl) HandleGetUserDataRequest(

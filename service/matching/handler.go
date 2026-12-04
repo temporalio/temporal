@@ -11,6 +11,7 @@ import (
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	chasmtaskqueuepb "go.temporal.io/server/chasm/lib/taskqueue/gen/taskqueuepb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/headers"
@@ -61,6 +62,7 @@ type (
 		FairTaskManager               persistence.FairTaskManager
 		HistoryClient                 resource.HistoryClient
 		MatchingRawClient             resource.MatchingRawClient
+		TaskQueueUserDataChasmClient  chasmtaskqueuepb.TaskQueueUserDataServiceClient
 		WorkerDeploymentClient        workerdeployment.Client
 		HostInfoProvider              membership.HostInfoProvider
 		MatchingServiceResolver       membership.ServiceResolver
@@ -123,6 +125,7 @@ func NewHandler(
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
 			params.EventLogger,
+			params.TaskQueueUserDataChasmClient,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,
