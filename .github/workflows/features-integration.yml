@@ -76,8 +76,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
+      # features@main tests standalone activities, which are off by default before 1.32.
+      dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
 
   feature-tests-go:
     needs: build-docker-image
@@ -86,8 +89,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
+      # features@main tests standalone activities, which are off by default before 1.32.
+      dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
 
   feature-tests-go-chasm-scheduler:
     needs: build-docker-image
@@ -96,9 +102,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
+      # features@main tests standalone activities, which are off by default before 1.32.
       dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
         history.enableTransitionHistory:
           - value: true
         history.enableChasm:
@@ -113,8 +121,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
+      # features@main tests standalone activities, which are off by default before 1.32.
+      dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
 
   feature-tests-java:
     needs: build-docker-image
@@ -123,8 +134,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
+      # features@main tests standalone activities, which are off by default before 1.32.
+      dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
 
   feature-tests-dotnet:
     needs: build-docker-image
@@ -133,8 +147,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
+      # features@main tests standalone activities, which are off by default before 1.32.
+      dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
 
   feature-tests-ruby:
     needs: build-docker-image
@@ -143,8 +160,6 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
-      # Pinned to before features that use standalone activities (activity/standalone, data_converter/transfer_types) were added: those need activity.enableStandalone, which defaults to false before 1.32.
-      features-repo-ref: c0433265d499586abcd64175ee2072791f641354
 
   feature-tests-status:
     name: Tests Status
