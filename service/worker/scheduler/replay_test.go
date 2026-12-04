@@ -56,6 +56,8 @@ var versionReleases = []versionRelease{
 var versionFixtures = map[scheduler.SchedulerWorkflowVersion]string{
 	scheduler.MigrationHandoffFixes:        "replay_migration_v1_to_v2.json.gz",
 	scheduler.RefreshCompletionDesiredTime: "replay_version_override_v14.json.gz",
+	// Captured by ScheduleV1Suite.TestCustomSearchAttributeAliasRenameStableDiff (tests/).
+	scheduler.StableCustomSearchAttributeDiff: "replay_sa_alias_rename_v15.json.gz",
 }
 
 // TestReplays replays every recorded history under the current binary, so a history an older
