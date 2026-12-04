@@ -229,17 +229,17 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	s.Len(pollsByPartition, 6)
 }
 
-// TestPartitionScaling_Down_FromLegacy_Phase2a checks rollout phase 2a (scaler target pinned to
-// the legacy dynamic config count): lowering the legacy count shrinks the target, and backlog on
-// the higher partitions drains before they stop being read.
+// TestPartitionScaling_Down_FromLegacy_Pinned checks a scaler target pinned to the legacy
+// dynamic config count: lowering the legacy count shrinks the target, and backlog on the higher
+// partitions drains before they stop being read.
 // Read and write counts are lowered together, which would strand tasks on the higher partitions
 // without the scaler gracefully draining them (test fails with scaler turned off).
-func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Phase2a() {
+func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 	t := s.T()
 	// default dynamic config to 4, which is the legacy count the scaler follows
 	env := testcore.NewEnv(t, scalerEnvOptions(4, scalerShrinkFast)...)
 
-	t.Log("enable phase 2a: fixed at 1x legacy (4 partitions)")
+	t.Log("pin scaler target to 1x legacy (4 partitions)")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
 		Enabled:                 true,
 		FixedAsMultipleOfLegacy: 1,
