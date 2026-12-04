@@ -54,7 +54,14 @@ type ChasmTree interface {
 	) (isTaskInTree bool, isValidByComponent bool, err error)
 	IsStale(chasm.ComponentRef) error
 	ScheduleMemoryWakeup() error
-	RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error)
+	RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffectTasks int) (chasm.MemoryWakeupResult, error)
+	ExecuteSpeculativeSideEffectTask(
+		ctx context.Context,
+		executionKey chasm.ExecutionKey,
+		task chasm.SpeculativeTask,
+		validate func(chasm.NodeBackend, chasm.Context, chasm.Component) error,
+	) error
+	RequeueSpeculativeTask(task chasm.SpeculativeTask, at time.Time) bool
 	Component(chasm.Context, chasm.ComponentRef) (chasm.Component, error)
 	ComponentByPath(chasm.Context, []string) (chasm.Component, error)
 }

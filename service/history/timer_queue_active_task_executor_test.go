@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -2988,7 +2990,7 @@ func (s *timerQueueActiveTaskExecutorSuite) newChasmMemoryTimerTest() (
 		metrics.NoopMetricsHandler,
 		s.config,
 		nil,
-		nil,
+		s.mockChasmEngine,
 	).(*timerQueueActiveTaskExecutor)
 	return executor, mockCache, wakeup
 }
@@ -3072,7 +3074,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_RunsAndResc
 
 	gomock.InOrder(
 		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now).Return(chasm.MemoryWakeupResult{}, nil),
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{}, nil),
 		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
 	)
 	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
@@ -3093,11 +3095,162 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PersistNow(
 
 	gomock.InOrder(
 		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now).Return(chasm.MemoryWakeupResult{PersistNow: true}, nil),
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{PersistNow: true}, nil),
 		wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil),
 	)
 	// The write leaves nothing pending, so nothing is scheduled.
 	chasmTree.EXPECT().ScheduleMemoryWakeup().Times(0)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_RunsPureAndSideEffect() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	sideEffectTask := chasm.SpeculativeTask{}
+	gomock.InOrder(
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+			SideEffectTasks: []chasm.SpeculativeTask{sideEffectTask},
+			NotifyPollers:   true,
+		}, nil),
+		ms.EXPECT().ValidateChasmSpeculativeTransition().Return(nil),
+		s.mockChasmEngine.EXPECT().NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: wakeup.NamespaceID,
+			BusinessID:  wakeup.WorkflowID,
+			RunID:       wakeup.RunID,
+		}),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
+		chasmTree.EXPECT().ExecuteSpeculativeSideEffectTask(gomock.Any(), gomock.Any(), sideEffectTask, gomock.Any()).Return(nil),
+	)
+	// The pure task's changes stay in memory.
+	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_RequeuesFailedSideEffect() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(2)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(2)
+
+	sideEffectTask := chasm.SpeculativeTask{}
+	gomock.InOrder(
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+			SideEffectTasks: []chasm.SpeculativeTask{sideEffectTask},
+		}, nil),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
+		chasmTree.EXPECT().ExecuteSpeculativeSideEffectTask(gomock.Any(), gomock.Any(), sideEffectTask, gomock.Any()).
+			Return(errors.New("handler failed")),
+		chasmTree.EXPECT().RequeueSpeculativeTask(sideEffectTask, s.now.Add(chasmSpeculativeTaskRetryDelay)).Return(true),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
+	)
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_DropsSideEffectWithMissingTarget() {
+	for name, handlerErr := range map[string]error{
+		"not found":           serviceerror.NewNotFound("component not found"),
+		"zombie":              consts.ErrWorkflowZombie,
+		"stale reference":     consts.ErrStaleReference,
+		"namespace not found": serviceerror.NewNamespaceNotFound("namespace"),
+	} {
+		s.Run(name, func() {
+			executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+			chasmTree := historyi.NewMockChasmTree(s.controller)
+			ms := historyi.NewMockMutableState(s.controller)
+			ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+			ms.EXPECT().Now().Return(s.now).AnyTimes()
+			ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
+			wfCtx := historyi.NewMockWorkflowContext(s.controller)
+			wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
+			s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+			chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+				SideEffectTasks: []chasm.SpeculativeTask{{}},
+			}, nil)
+			chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil)
+			chasmTree.EXPECT().ExecuteSpeculativeSideEffectTask(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(fmt.Errorf("handler: %w", handlerErr))
+			// The task can't succeed on retry, so nothing is requeued.
+
+			resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+			s.NoError(resp.ExecutionErr)
+		})
+	}
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_DropsFailedSideEffectAfterReload() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	reloadedTree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
+	reloadedMS := historyi.NewMockMutableState(s.controller)
+	reloadedMS.EXPECT().ChasmTree().Return(reloadedTree).AnyTimes()
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	gomock.InOrder(
+		wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil),
+		wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(reloadedMS, nil),
+	)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(2)
+
+	chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+		SideEffectTasks: []chasm.SpeculativeTask{{}},
+	}, nil)
+	chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil)
+	chasmTree.EXPECT().ExecuteSpeculativeSideEffectTask(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("handler failed"))
+	// The reloaded tree has none of the taken tasks, so nothing is requeued or armed on it.
+
+	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
+	s.NoError(resp.ExecutionErr)
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPollersAfterPureTask() {
+	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+	chasmTree := historyi.NewMockChasmTree(s.controller)
+	ms := historyi.NewMockMutableState(s.controller)
+	ms.EXPECT().ChasmTree().Return(chasmTree).AnyTimes()
+	ms.EXPECT().Now().Return(s.now).AnyTimes()
+	ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup)
+	wfCtx := historyi.NewMockWorkflowContext(s.controller)
+	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil).Times(1)
+	s.expectChasmMemoryTimerLoad(mockCache, wfCtx).Times(1)
+
+	gomock.InOrder(
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+			NotifyPollers: true,
+		}, nil),
+		ms.EXPECT().ValidateChasmSpeculativeTransition().Return(nil),
+		s.mockChasmEngine.EXPECT().NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: wakeup.NamespaceID,
+			BusinessID:  wakeup.WorkflowID,
+			RunID:       wakeup.RunID,
+		}),
+		chasmTree.EXPECT().ScheduleMemoryWakeup().Return(nil),
+	)
+	// The pure task's changes stay in memory.
+	wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), gomock.Any()).Times(0)
 
 	resp := executor.Execute(context.Background(), s.newTaskExecutable(wakeup))
 	s.NoError(resp.ExecutionErr)

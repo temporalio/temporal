@@ -39,6 +39,14 @@ type (
 	// SpeculativeOptions configures how executions of an archetype handle [WithSpeculative]
 	// transitions.
 	SpeculativeOptions struct {
+		// EnableTasks runs tasks added by a speculative transition from memory.
+		//
+		// Tasks run this way are best effort:
+		//   - They are lost with the cached execution.
+		//   - A failed side-effect task is retried once, then dropped.
+		//   - A task may run more than once.
+		EnableTasks bool
+
 		// AutoPersist persists a pending speculative transition after a while. It is read when a
 		// speculative transition starts a new unpersisted window.
 		AutoPersist AutoPersistOptions

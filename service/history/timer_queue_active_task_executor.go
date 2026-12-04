@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -47,6 +48,10 @@ type (
 		*timerQueueTaskExecutorBase
 	}
 )
+
+// chasmSpeculativeTaskRetryDelay is how long a failed speculative CHASM side-effect task waits
+// before its one retry.
+const chasmSpeculativeTaskRetryDelay = time.Second
 
 func newTimerQueueActiveTaskExecutor(
 	shard historyi.ShardContext,
@@ -1137,7 +1142,8 @@ func (t *timerQueueActiveTaskExecutor) executeChasmSideEffectTimerTask(
 }
 
 // executeChasmMemoryTimerTask runs the in-memory work of a cached CHASM execution. Errors before the
-// execution lock are wrapped in [queues.ChasmMemoryTimerPreLockError].
+// execution lock are wrapped in [queues.ChasmMemoryTimerPreLockError]. Side-effect tasks
+// run after the execution lock is released.
 func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	ctx context.Context,
 	task *tasks.ChasmMemoryTimerTask,
@@ -1151,23 +1157,138 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 		return nil
 	}
 
+	tree, sideEffectTasks, err := t.runChasmMemoryWakeup(ctx, task)
+	if err != nil || len(sideEffectTasks) == 0 {
+		return err
+	}
+
+	executionKey := chasm.ExecutionKey{
+		NamespaceID: task.NamespaceID,
+		BusinessID:  task.WorkflowID,
+		RunID:       task.RunID,
+	}
+	validate := func(backend chasm.NodeBackend, _ chasm.Context, _ chasm.Component) error {
+		if backend.GetExecutionState().State == enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE {
+			return consts.ErrWorkflowZombie
+		}
+		return nil
+	}
+
+	var failed []chasm.SpeculativeTask
+	for _, sideEffectTask := range sideEffectTasks {
+		err := t.executeChasmSpeculativeSideEffectTask(ctx, tree, executionKey, sideEffectTask, validate)
+		if err == nil {
+			continue
+		}
+		if isChasmSpeculativeTaskTargetMissing(err) {
+			t.logger.Debug("Dropped speculative CHASM side-effect task with a missing target.",
+				append(tasks.Tags(task), tag.Error(err))...)
+			continue
+		}
+		t.logger.Info("Speculative CHASM side-effect task failed.",
+			append(tasks.Tags(task), tag.Error(err))...)
+		failed = append(failed, sideEffectTask)
+	}
+	if len(failed) == 0 {
+		return nil
+	}
+	return t.requeueChasmSpeculativeTasks(ctx, task, tree, failed)
+}
+
+// isChasmSpeculativeTaskTargetMissing reports whether a side-effect task failed because its
+// namespace, execution or component is gone or stale. A retry can't succeed.
+func isChasmSpeculativeTaskTargetMissing(err error) bool {
+	return errors.Is(err, consts.ErrStaleReference) ||
+		errors.As(err, new(*serviceerror.NotFound)) ||
+		errors.As(err, new(*serviceerror.NamespaceNotFound))
+}
+
+func (t *timerQueueActiveTaskExecutor) executeChasmSpeculativeSideEffectTask(
+	ctx context.Context,
+	tree historyi.ChasmTree,
+	executionKey chasm.ExecutionKey,
+	task chasm.SpeculativeTask,
+	validate func(chasm.NodeBackend, chasm.Context, chasm.Component) error,
+) error {
+	// A task with a destination gets the deadline its persisted copy gets on the outbound queue.
+	timeout := taskTimeout
+	if task.Destination() != "" {
+		timeout = outboundTaskTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return tree.ExecuteSpeculativeSideEffectTask(chasm.NewEngineContext(ctx, t.chasmEngine), executionKey, task, validate)
+}
+
+// runChasmMemoryWakeup runs pure tasks and handles persistence under the execution lock.
+func (t *timerQueueActiveTaskExecutor) runChasmMemoryWakeup(
+	ctx context.Context,
+	task *tasks.ChasmMemoryTimerTask,
+) (_ historyi.ChasmTree, _ []chasm.SpeculativeTask, retErr error) {
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
 	wfCtx, ms, release, err := t.loadCachedChasmExecution(ctx, task)
 	if err != nil || ms == nil {
-		return err
+		return nil, nil, err
 	}
 	defer func() { release(retErr) }()
 
 	ms.RemoveDueChasmMemoryTimers(task)
 	tree := ms.ChasmTree()
-	result, err := tree.RunMemoryWakeup(ctx, ms.Now())
+	result, err := tree.RunMemoryWakeup(ctx, ms.Now(), t.config.MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize())
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if result.PersistNow {
-		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
+		if err := wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if result.NotifyPollers {
+			if err := ms.ValidateChasmSpeculativeTransition(); err != nil {
+				return nil, nil, err
+			}
+			t.chasmEngine.NotifyExecution(chasm.ExecutionKey{
+				NamespaceID: task.NamespaceID,
+				BusinessID:  task.WorkflowID,
+				RunID:       task.RunID,
+			})
+		}
+		if err := tree.ScheduleMemoryWakeup(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return tree, result.SideEffectTasks, nil
+}
+
+// requeueChasmSpeculativeTasks puts failed side-effect tasks back to run once more. Tasks are
+// dropped when the execution was reloaded since they were taken.
+func (t *timerQueueActiveTaskExecutor) requeueChasmSpeculativeTasks(
+	ctx context.Context,
+	task *tasks.ChasmMemoryTimerTask,
+	takenFrom historyi.ChasmTree,
+	failed []chasm.SpeculativeTask,
+) (retErr error) {
+	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
+	defer cancel()
+
+	_, ms, release, err := t.loadCachedChasmExecution(ctx, task)
+	if preLockErr, ok := err.(*queues.ChasmMemoryTimerPreLockError); ok {
+		return preLockErr.Unwrap()
+	}
+	if err != nil || ms == nil {
+		return err
+	}
+	defer func() { release(retErr) }()
+
+	tree := ms.ChasmTree()
+	if tree != takenFrom {
+		return nil
+	}
+	retryAt := ms.Now().Add(chasmSpeculativeTaskRetryDelay)
+	for _, failedTask := range failed {
+		tree.RequeueSpeculativeTask(failedTask, retryAt)
 	}
 	return tree.ScheduleMemoryWakeup()
 }
