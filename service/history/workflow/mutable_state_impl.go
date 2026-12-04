@@ -3773,7 +3773,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUnpausedEvent(event *historypb
 }
 
 // applyUpdateRequestIDAndCallbacks applies the request ID and completion callbacks carried by an
-// Update event and mirrors new CHASM attachment references into legacy mutable state.
+// Update event. It mirrors CHASM attachment references into legacy mutable state when enabled.
 func (ms *MutableStateImpl) applyUpdateRequestIDAndCallbacks(
 	event *historypb.HistoryEvent,
 	updateID string,
@@ -3787,23 +3787,28 @@ func (ms *MutableStateImpl) applyUpdateRequestIDAndCallbacks(
 		return nil
 	}
 
-	legacyRequestIDInfo := ms.executionState.RequestIds[requestID]
-	if legacyRequestIDInfo.GetAttachTime() != nil {
-		legacyRequestIDInfo = nil
-	}
 	reference, err := ms.addUpdateCallbacksChasm(event, updateID, requestID, updateCallbacks)
 	if err != nil {
 		return err
 	}
-	if requestID != "" && legacyRequestIDInfo == nil && reference != nil {
-		info := &persistencespb.RequestIDInfo{EventType: reference.EventType, EventId: reference.EventID}
-		if reference.EventID == common.BufferedEventID {
-			if index, found := ms.hBuilder.BufferedEventIndex(event); found {
-				info.BufferedEventPosition = index + 1
-			}
-		}
-		ms.attachRequestID(requestID, info)
+	if requestID == "" || reference == nil {
+		return nil
 	}
+	mirroringEnabledForNamespace := ms.config.EnableUpdateCallbackRequestIDMirroring(ms.GetNamespaceEntry().Name().String())
+	if !mirroringEnabledForNamespace {
+		return nil
+	}
+
+	if info := ms.executionState.GetRequestIds()[requestID]; info != nil && info.GetAttachTime() == nil {
+		return nil
+	}
+	info := &persistencespb.RequestIDInfo{EventType: reference.EventType, EventId: reference.EventID}
+	if reference.EventID == common.BufferedEventID {
+		if index, found := ms.hBuilder.BufferedEventIndex(event); found {
+			info.BufferedEventPosition = index + 1
+		}
+	}
+	ms.attachRequestID(requestID, info)
 	return nil
 }
 
