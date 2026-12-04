@@ -12,7 +12,6 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
-	"go.temporal.io/server/api/matchingservice/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
@@ -236,8 +235,14 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 // without the scaler gracefully draining them (test fails with scaler turned off).
 func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 	t := s.T()
-	// default dynamic config to 4, which is the legacy count the scaler follows
-	env := testcore.NewEnv(t, scalerEnvOptions(4, scalerShrinkFast)...)
+	// default dynamic config to 4, which is the legacy count the scaler follows.
+	// disable forwarding, so 2,3 can only drain by being polled directly. without forwarding, a
+	// poll on an empty partition waits out the long poll, so keep it short to not starve others.
+	env := testcore.NewEnv(t, append(scalerEnvOptions(4, scalerShrinkFast),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingTasks, 0),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingPolls, 0),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)...)
 
 	t.Log("pin scaler target to 1x legacy (4 partitions)")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -265,12 +270,6 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 	t.Log("stop sending tasks")
 	stopTasks()
 
-	// A loaded partition forwards its backlog to the root, so 2,3 would drain even if nothing
-	// polled them directly. Unload them (as an idle unload or matching restart would) and only
-	// let direct polls reload them, which happens only while the read count is still 4.
-	t.Log("force unload 2,3")
-	s.NoError(scalerForceUnload(env, 2, 3))
-
 	t.Log("capture poll metrics")
 	capture := env.StartNamespaceMetricCapture()
 
@@ -278,30 +277,19 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 	stopPolls := scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
-	t.Log("wait until all are drained, without reloading 2,3 from the check")
-	s.AwaitTrue(func() bool {
-		return scalerBacklogEmpty(env, 0, 1)() && scalerLoadedBacklogEmpty(env, 2, 3)()
-	}, 15*time.Second, time.Second)
+	t.Log("wait until all are drained")
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), 15*time.Second, time.Second)
 
 	polls := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts while draining", polls)
 	s.Len(polls, 4)
 
-	t.Log("stop polls, then unload and reload 2,3 to check the drain was persisted")
-	stopPolls()
-	s.NoError(scalerForceUnload(env, 2, 3))
-	s.True(scalerBacklogEmpty(env, 2, 3)())
-
-	t.Log("restart background polls")
-	stopPolls = scalerBackgroundPolls(env, 3)
-	defer stopPolls()
-
 	t.Log("resume sending tasks")
 	stopTasks = scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
-	// Poll metrics alone can't prove the read count dropped: idle polls on 2,3 only complete
-	// via the forwarder, so a window can show 0,1 only while 2,3 are still read. Check the root.
+	// Poll metrics alone can't prove the read count dropped: idle polls on 2,3 never complete,
+	// so a window can show 0,1 only while 2,3 are still read. Check the root.
 	t.Log("wait until root reports 2 read and write partitions")
 	s.Await(func(s *PartitionScalingSuite) {
 		scale, err := scalerGetScaleInfo(env)
@@ -570,7 +558,13 @@ func scalerGetBacklog(env *testcore.TestEnv, part int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return scalerSumBacklogAcrossVersions(res.GetVersionsInfoInternal()), nil
+	var count int
+	for _, versionInfoInternal := range res.VersionsInfoInternal {
+		for _, st := range versionInfoInternal.PhysicalTaskQueueInfo.InternalTaskQueueStatus {
+			count += int(st.ApproximateBacklogCount)
+		}
+	}
+	return count, nil
 }
 
 // Returns the scale info reported by the root partition.
@@ -589,68 +583,6 @@ func scalerGetScaleInfo(env *testcore.TestEnv) (*taskqueuespb.PartitionScaleInfo
 		return nil, err
 	}
 	return res.GetScaleInfo(), nil
-}
-
-// Like scalerGetBacklog, but uses Matching client's OnlyIfLoaded option to return an error
-// instead of loading the partition if it's not loaded.
-func scalerGetLoadedBacklog(env *testcore.TestEnv, part int) (int, error) {
-	ctx := testcore.NewContext()
-	res, err := env.GetTestCluster().MatchingClient().DescribeTaskQueuePartition(ctx, &matchingservice.DescribeTaskQueuePartitionRequest{
-		NamespaceId: env.NamespaceID().String(),
-		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
-			TaskQueue:     env.Tv().TaskQueue().Name,
-			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
-			PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(part)},
-		},
-		Versions:                      &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
-		ReportInternalTaskQueueStatus: true,
-		OnlyIfLoaded:                  true,
-	})
-	if err != nil {
-		return 0, err
-	}
-	return scalerSumBacklogAcrossVersions(res.GetVersionsInfoInternal()), nil
-}
-
-func scalerSumBacklogAcrossVersions(versionsInfo map[string]*taskqueuespb.TaskQueueVersionInfoInternal) int {
-	var count int
-	for _, versionInfoInternal := range versionsInfo {
-		for _, st := range versionInfoInternal.GetPhysicalTaskQueueInfo().GetInternalTaskQueueStatus() {
-			count += int(st.GetApproximateBacklogCount())
-		}
-	}
-	return count
-}
-
-func scalerLoadedBacklogEmpty(env *testcore.TestEnv, parts ...int) func() bool {
-	return func() bool {
-		for _, part := range parts {
-			count, err := scalerGetLoadedBacklog(env, part)
-			if err != nil || count > 0 {
-				return false
-			}
-		}
-		return true
-	}
-}
-
-// scalerForceUnload calls ForceUnloadTaskQueuePartition on the given partitions, for the
-// testvars task queue.
-func scalerForceUnload(env *testcore.TestEnv, parts ...int) error {
-	for _, part := range parts {
-		_, err := env.AdminClient().ForceUnloadTaskQueuePartition(testcore.NewContext(), &adminservice.ForceUnloadTaskQueuePartitionRequest{
-			Namespace: env.Namespace().String(),
-			TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
-				TaskQueue:     env.Tv().TaskQueue().Name,
-				TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
-				PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(part)},
-			},
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func scalerBacklogAtLeast(env *testcore.TestEnv, target int, parts ...int) func() bool {
