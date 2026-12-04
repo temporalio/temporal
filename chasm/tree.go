@@ -4782,7 +4782,8 @@ func (n *Node) closeTransactionHandleTimeSkipping(immutableContext Context, isAc
 			tag.Archetype(archetypeName))
 		return nil
 	}
-	transition := n.FindTimeSkippingTarget(immutableContext)
+	// immutableContext.Now() was frozen at PrepareCloseTransaction.
+	transition := n.FindTimeSkippingTarget(NewContext(immutableContext.goContext(), n))
 	if !transition.IsValid() {
 		return nil
 	}

@@ -7561,6 +7561,20 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		s.Zero(s.nodeBackend.NumTasksAdded())
 	})
 
+	s.Run("TimerDueAfterContextCreated_NoStateChange", func() {
+		root := gateRoot(true)
+		root.subtreeIsDirty = true
+		staleCtx := NewContext(context.Background(), root)
+		s.timeSource.Update(baseTime.Add(time.Hour))
+		var recorded *TimeSkippingTransition
+		s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
+
+		err := root.closeTransactionHandleTimeSkipping(staleCtx, true)
+		s.NoError(err)
+		s.Nil(recorded)
+		s.Zero(s.nodeBackend.NumTasksAdded())
+	})
+
 	s.Run("ActiveDirtySubtree_SkipsToEarliestTimer", func() {
 		root := gateRoot(true)
 		root.subtreeIsDirty = true
