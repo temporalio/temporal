@@ -201,14 +201,42 @@ func (s *specSuite) TestResolve() {
 			wantErr:    `unknown scope dimension "tenant"`,
 		},
 		{
+			name:       "alias for the zero dimension",
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"account": "a"}, ActivationProbability: one, Probability: one}},
+			dimensions: map[string]failpoint.Dimension{"account": {}},
+			wantErr:    `scope dimension "account" maps to the zero dimension`,
+		},
+		{
 			name:    "empty value",
 			rules:   []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": ""}, ActivationProbability: one, Probability: one}},
 			wantErr: "empty value",
 		},
 		{
-			name:    "two entries",
-			rules:   []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a", "region": "eu"}, ActivationProbability: one, Probability: one}},
-			wantErr: "at most one",
+			name:  "two dimensions",
+			rules: []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a", "region": "eu"}, ActivationProbability: one, Probability: one}},
+			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
+				{Key: "spec.*", Scope: tenant.Matches("a").And(region.Matches("eu")), ActivationProbability: 1, Probability: 1},
+			}},
+		},
+		{
+			name: "more dimensions than a matcher holds",
+			rules: []failpoint.RuleSpec{{
+				Key:                   "spec.*",
+				Scope:                 map[string]string{"a": "1", "b": "1", "c": "1", "d": "1", "e": "1"},
+				ActivationProbability: one,
+				Probability:           one,
+			}},
+			dimensions: map[string]failpoint.Dimension{
+				"a": failpoint.NewDimension("a"), "b": failpoint.NewDimension("b"), "c": failpoint.NewDimension("c"),
+				"d": failpoint.NewDimension("d"), "e": failpoint.NewDimension("e"),
+			},
+			wantErr: "at most 4",
+		},
+		{
+			name:       "two names of one dimension",
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a", "account": "b"}, ActivationProbability: one, Probability: one}},
+			dimensions: map[string]failpoint.Dimension{"tenant": tenant, "account": tenant},
+			wantErr:    "repeats the dimension",
 		},
 		{
 			name: "names the rule that failed",

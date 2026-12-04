@@ -77,12 +77,14 @@ var Tenant = failpoint.NewDimension("tenant")
 if s.failpoints != nil && SkipCache.Trip(s.failpoints, Tenant.Is(tenantID)) { ... }
 ```
 
-A failpoint is registered with a matcher on one dimension (`Tenant.Is("a")`), or with none, in which
-case it applies to every execution.
+A failpoint is registered with a matcher (`Tenant.Matches("a")`), or with none, in which case it
+applies to every execution. `a.And(b)` combines matchers: the failpoint applies to the executions
+that match both, and a matcher has at most four pairs and one per dimension.
 
 A call with a scope uses the first of these that is registered:
 
-1. the failpoint whose matcher matches the scope,
+1. the failpoint whose matcher matches the scope, the one with the most pairs if several do, and the
+   first registered on a tie,
 2. the failpoint without a matcher.
 
 A call without a scope only sees failpoints without a matcher.
@@ -186,7 +188,9 @@ err := registry.SetRules(failpoint.RuleSet{
 - `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only:
   a pattern never matches a value key, and naming one is an error. A pattern never matches a
   `NoChaos` key, and a rule that names one is an error. A pattern that matches no key is valid.
-- `Scope` limits the rule to the executions its `Matcher` matches.
+- `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule
+  when it covers the later rule's keys and all its scope pairs are among the later rule's pairs.
+  An unscoped rule shadows any later rule whose keys it covers.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.
 - `Probability` is the chance that an execution of an activated key fires.
@@ -232,9 +236,9 @@ err = registry.SetRules(set)
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
   probabilities are required and `Resolve` returns an error for a rule that leaves one out, so a
   missing field is never read as a probability.
-- `scope` is a dimension name and a value. The package has no dimensions of its own: the caller
-  supplies the dimensions a scope may name, and `Resolve` returns an error for any other. A scope
-  has at most one entry.
+- `scope` maps dimension names to values. The caller supplies the dimensions a scope may name.
+  `Resolve` rejects unknown names and names mapped to the zero dimension. A scope can have up to
+  four entries, and the rule applies to the executions that report all of them.
 - `Resolve` validates the list as `SetRules` does. Without a `seed`, the set has the
   fallback seed that is the second argument of `Resolve`.
 

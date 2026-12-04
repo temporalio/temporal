@@ -24,10 +24,10 @@ func MayNotFire() Option {
 	return func(o *options) { o.mayNotFire = true }
 }
 
-// Scoped limits the failpoint to the executions that matcher matches. Without it, the failpoint
+// Scoped requires every supplied matcher to match. Without it, the failpoint
 // applies to every execution that no other failpoint of the key matches.
 func Scoped(matcher failpoint.Matcher) Option {
-	return func(o *options) { o.matcher = matcher }
+	return func(o *options) { o.matcher = o.matcher.And(matcher) }
 }
 
 // Injectable is the type of a failpoint that Inject can register: the *SwitchFailpoint of a

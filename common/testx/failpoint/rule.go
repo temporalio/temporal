@@ -111,7 +111,7 @@ type Rule struct {
 	// Key selects the keys the rule applies to. Rules fire switches only. A pattern never matches a
 	// key declared NoChaos, and a rule that names one is an error.
 	Key KeyPattern
-	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
+	// Scope matches executions reporting every pair. Its zero value matches every execution.
 	Scope Matcher
 	// ActivationProbability is the probability, in [0, 1], that a matching key is activated. The draw
 	// is per key name and rule, and holds until the rule or the seed changes.
@@ -122,9 +122,9 @@ type Rule struct {
 
 // shadows reports whether r decides every execution that later could, so later is never reached. It
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
-// a pattern before a narrower one, and it does not find every case.
+// a pattern before a narrower one, and it does not find every case. A scope shadows another that has all its pairs.
 func (r Rule) shadows(later Rule) bool {
-	return r.Key.matches(keyName(later.Key)) && (r.Scope.any() || r.Scope == later.Scope)
+	return r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
 }
 
 // ruleList is one version of the rules. Only its caches and counters change.

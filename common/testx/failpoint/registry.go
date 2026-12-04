@@ -53,24 +53,28 @@ func (r *Registry) Get[F failpointFacade](key KeyOf[F], matcher Matcher) F {
 	return none
 }
 
-// lookup returns the failpoint that applies to the execution of name in scope. It takes a
-// registration whose matcher matches the scope before one that matches any scope, even if the
-// failpoint of the first is off.
+// lookup returns the failpoint that applies to the execution of name in scope. It prefers the
+// most specific match, then the earliest registration, even if disabled.
 func (r *Registry) lookup(name string, scope Scope) entry {
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
 		return nil
 	}
 	regs := (*snapshot)[name]
-	var fallback entry
+	var fallback, best entry
+	bestPairs := 0
 	for _, reg := range regs {
+		pairs := reg.matcher.n
 		switch {
 		case reg.matcher.any():
 			fallback = reg.entry
-		case reg.matcher.matches(scope):
-			return reg.entry
+		case pairs > bestPairs && reg.matcher.matches(scope):
+			best, bestPairs = reg.entry, pairs
 		default:
 		}
+	}
+	if best != nil {
+		return best
 	}
 	if fallback == nil {
 		// No registration applies: tell the ones that record why they did not fire.

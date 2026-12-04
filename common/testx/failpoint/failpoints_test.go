@@ -572,6 +572,22 @@ func (s *failpointSuite) TestTrip() {
 			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("eu")},
 			want:       true,
 		},
+		{
+			name:       "every pair of the matcher is in the scope",
+			registered: []failpoint.Matcher{tenant.Matches("acme").And(region.Matches("eu"))},
+			scope:      failpoint.Scope{region.Is("eu"), tenant.Is("acme")},
+			want:       true,
+		},
+		{
+			name:       "one pair of the matcher is not in the scope",
+			registered: []failpoint.Matcher{tenant.Matches("acme").And(region.Matches("eu"))},
+			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("us")},
+		},
+		{
+			name:       "one pair of the matcher is missing from the scope",
+			registered: []failpoint.Matcher{tenant.Matches("acme").And(region.Matches("eu"))},
+			scope:      failpoint.Scope{tenant.Is("acme")},
+		},
 	} {
 		s.Run(tc.name, func(s *failpointSuite) {
 			registry := failpoint.NewRegistry()
@@ -607,6 +623,38 @@ func (s *failpointSuite) TestTrip() {
 	s.Run("nil registry", func(s *failpointSuite) {
 		s.False(testSwitch.Trip(nil))
 	})
+}
+
+func (s *failpointSuite) TestFailpointPrecedence() {
+	byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
+	both := byTenant.And(byRegion)
+	fullScope := failpoint.Scope{tenant.Is("acme"), region.Is("eu")}
+	tenantScope := failpoint.Scope{tenant.Is("acme")}
+	for _, tc := range []struct {
+		name          string
+		first, second failpoint.Matcher
+		scope         failpoint.Scope
+		want          int
+	}{
+		{"two pairs registered second", byTenant, both, fullScope, 2},
+		{"two pairs registered first", both, byTenant, fullScope, 1},
+		{"the first registered wins a tie", byTenant, byRegion, fullScope, 1},
+		{"a failpoint with a missing pair does not apply", both, byTenant, tenantScope, 2},
+		{"a matching failpoint beats the unscoped fallback", failpoint.AnyScope, both, fullScope, 2},
+		{"the unscoped fallback applies when a pair is missing", both, failpoint.AnyScope, tenantScope, 2},
+	} {
+		s.Run(tc.name, func(s *failpointSuite) {
+			registry := failpoint.NewRegistry()
+			for i, matcher := range []failpoint.Matcher{tc.first, tc.second} {
+				fp := failpoint.New(intKey)
+				fp.Return(i + 1)
+				registry.Set(fp, matcher)
+			}
+			value, ok := intKey.Execute(registry, tc.scope...)
+			s.True(ok)
+			s.Equal(tc.want, value)
+		})
+	}
 }
 
 func (s *failpointSuite) TestNewDimensionPanicsOnEmptyName() {
