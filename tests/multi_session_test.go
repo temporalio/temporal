@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -1345,8 +1346,17 @@ func resetWorkflowTo(t *testing.T, env *testcore.TestEnv, execution *commonpb.Wo
 	return response.GetRunId()
 }
 
+// WorkflowSessionVersioningSuite tests how versioning overrides change a workflow's multi-session binding.
+type WorkflowSessionVersioningSuite struct {
+	parallelsuite.Suite[*WorkflowSessionVersioningSuite]
+}
+
+func TestWorkflowSessionVersioningSuite(t *testing.T) {
+	parallelsuite.Run(t, &WorkflowSessionVersioningSuite{})
+}
+
 /*
-TestWorkflowSessionVersioningOverrideReleasesBinding tests that a versioning override that changes the version of a
+TestVersioningOverrideReleasesBinding tests that a versioning override that changes the version of a
 workflow bound to a multi-session worker releases the binding, and one that does not keeps it:
  1. Worker A binds the session and is alive on its sticky queue.
  2. UpdateWorkflowExecutionOptions sets an auto-upgrade override, which changes the effective versioning behavior, or
@@ -1354,16 +1364,14 @@ workflow bound to a multi-session worker releases the binding, and one that does
  3. A version-changing override unbinds the workflow: its next workflow task goes to the normal queue, where session
     worker B binds it. Otherwise the binding is unchanged, and the next workflow task is delivered on A's sticky queue.
 */
-func TestWorkflowSessionVersioningOverrideReleasesBinding(t *testing.T) {
-	t.Parallel()
+func (s *WorkflowSessionVersioningSuite) TestVersioningOverrideReleasesBinding() {
 	for _, tc := range versioningOverrideUpdates() {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			e := newSessionMoveEnv(t, 10*time.Second)
+		s.Run(tc.name, func(s *WorkflowSessionVersioningSuite) {
+			e := newSessionMoveEnv(s.T(), 10*time.Second)
 			e.bindToAWith(time.Second)
 			e.registerStickyPoller("A")
 
-			require.NoError(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override))
+			s.NoError(updateVersioningOverride(s.T(), e.env, e.tv.WorkflowExecution(), tc.override))
 			e.signal()
 			if tc.changesVersion {
 				e.requireBoundTo("")
@@ -1400,15 +1408,14 @@ func TestWorkflowSessionRejectsResetStickyTaskQueue(t *testing.T) {
 }
 
 /*
-TestWorkflowSessionBindsWorkflowWithVersioningOverride tests that a multi-session worker binds a workflow whatever its
+TestBindsWorkflowWithVersioningOverride tests that a multi-session worker binds a workflow whatever its
 versioning override:
  1. A workflow starts with an auto-upgrade versioning override, or with none.
  2. Multi-session worker Y polls the normal queue and binds it.
 
 A pinned override is covered by TestMultiSessionPinnedOverrideMovesSession, since it needs a versioned worker.
 */
-func TestWorkflowSessionBindsWorkflowWithVersioningOverride(t *testing.T) {
-	t.Parallel()
+func (s *WorkflowSessionVersioningSuite) TestBindsWorkflowWithVersioningOverride() {
 	for _, tc := range []struct {
 		name     string
 		override func(*testvars.TestVars) *workflowpb.VersioningOverride
@@ -1416,12 +1423,11 @@ func TestWorkflowSessionBindsWorkflowWithVersioningOverride(t *testing.T) {
 		{name: "auto-upgrade override", override: func(*testvars.TestVars) *workflowpb.VersioningOverride { return autoUpgradeOverride() }},
 		{name: "no override"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			env := testcore.NewEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableMultiSessionWorkers, true))
+		s.Run(tc.name, func(s *WorkflowSessionVersioningSuite) {
+			env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.EnableMultiSessionWorkers, true))
 			tv := env.Tv()
-			startWithVersioningOverride(t, env, tv, tc.override)
-			e := &sessionMoveEnv{t: t, env: env, tv: tv, poller: taskpoller.New(t, env.FrontendClient(), env.Namespace().String())}
+			startWithVersioningOverride(s.T(), env, tv, tc.override)
+			e := &sessionMoveEnv{t: s.T(), env: env, tv: tv, poller: taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())}
 
 			e.completeOn("Y", e.tv.TaskQueue(), 10*time.Second)
 			e.requireBoundTo("Y")

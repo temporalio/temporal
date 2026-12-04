@@ -177,10 +177,10 @@ func (s *Versioning3Suite) TestMultiSessionWorkerVersioningModes() {
 		//nolint:staticcheck // SA1019: build-ID versioning is deprecated; checks that multi-session workers reject it.
 		WorkerVersionCapabilities: &commonpb.WorkerVersionCapabilities{BuildId: tv.BuildID(), UseVersioning: true},
 	})
-	s.Require().ErrorAs(err, new(*serviceerror.InvalidArgument))
-	s.Require().ErrorContains(err, "multi-session workers do not support this worker versioning mode yet")
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "multi-session workers do not support this worker versioning mode yet")
 
-	s.Require().NoError(poll(&workflowservice.PollWorkflowTaskQueueRequest{DeploymentOptions: tv.WorkerDeploymentOptions(true)}))
+	s.NoError(poll(&workflowservice.PollWorkflowTaskQueueRequest{DeploymentOptions: tv.WorkerDeploymentOptions(true)}))
 }
 
 /*
@@ -383,7 +383,7 @@ func (s *Versioning3Suite) testMultiSessionAutoUpgradeMovesSession(move autoUpgr
 		e.registerStickyPoller("A")
 		env.triggerNormalWFT(s, tv1, tv1.WorkflowExecution())
 	case moveOnBackloggedSessionActivity:
-		require.Equal(s.T(), "session-activity", e.completeActivityAs("A", e.stickyQueue("A")).GetActivityId())
+		s.Equal("session-activity", e.completeActivityAs("A", e.stickyQueue("A")).GetActivityId())
 	default:
 	}
 
