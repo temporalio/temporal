@@ -198,8 +198,7 @@ func (s *injectSuite) TestInject() {
 					return
 				}
 				s.True(rec.failed)
-				s.Require().Len(rec.errors, 1)
-				s.Equal(tc.wantMsg, rec.errors[0])
+				s.Equal([]string{tc.wantMsg}, rec.errors)
 			})
 		}
 	})
