@@ -235,3 +235,6 @@ tool (
 
 // Use the local testx; consumers of the server ignore this replace (see .github/workflows/testx-bump.yml).
 replace go.temporal.io/testx => ./common/testx
+
+// Use the generated bindings for the speculative execution API branch.
+replace go.temporal.io/api => github.com/temporalio/api-go v1.64.4-0.20261204125256-12cbceec61a4

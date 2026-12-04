@@ -1,24 +1,18 @@
 # Developing speculative Activities and Timers
 
-Use [`klassenq/speculative-execution`](https://github.com/temporalio/api/tree/klassenq/speculative-execution) in both the API and Server repositories. The API repository contains protobuf sources, not the `go.temporal.io/api` Go module. Until generated bindings are published, build a local Go workspace from the API checkout:
-
-```sh
-git clone --branch klassenq/speculative-execution https://github.com/temporalio/api.git temporal-api
-git clone --branch klassenq/speculative-execution https://github.com/temporalio/temporal.git
-cd temporal
-GOWORK=off go install go.temporal.io/api/cmd/protogen \
-  go.temporal.io/api/cmd/protoc-gen-go-helpers \
-  google.golang.org/protobuf/cmd/protoc-gen-go
-export PATH="$(go env GOPATH)/bin:$PATH" # Use $GOBIN instead if set.
-workspace=$(sh cmd/tools/getproto/speculative-activities-and-timers.sh ../temporal-api)
-GOWORK="$workspace" go test -tags test_dep ./service/history/api/respondworkflowtaskcompleted
-```
-
-The script requires `protoc`, `protogen`, `protoc-gen-go`, and `protoc-gen-go-helpers` on `PATH`. It regenerates the affected bindings on top of the pinned Go module without changing `go.mod`. Rerun it after changing the API protos. Set `GOWORK="$workspace"` for other server build and test commands that need the local bindings.
+The Server branch pins the generated Go API bindings in `go.mod`. Go downloads them
+automatically; you don't need a separate API checkout or a Go workspace to build and run the Server.
 
 ### Run a local Server for Python
 
-From the Server checkout, add these keys to `config/dynamicconfig/development-sql.yaml`:
+Clone the Server branch:
+
+```sh
+git clone --branch klassenq/speculative-execution https://github.com/temporalio/temporal.git
+cd temporal
+```
+
+Add these keys to `config/dynamicconfig/development-sql.yaml`:
 
 ```yaml
 frontend.WorkerHeartbeatsEnabled:
@@ -30,7 +24,7 @@ frontend.WorkerCommandsEnabled:
 Build and start the in-memory SQLite Server:
 
 ```sh
-GOWORK="$workspace" CGO_ENABLED=0 go build -o temporal-server ./cmd/server
+CGO_ENABLED=0 go build -o temporal-server ./cmd/server
 ./temporal-server --config-file config/development-sqlite.yaml --allow-no-auth start
 ```
 
@@ -82,7 +76,7 @@ When History adopts a running speculative Activity, the same attempt keeps runni
 
 ### Test push cancellation
 
-Run a Server built from this branch with the matching API bindings described above. Add these settings to its dynamic config:
+Run a Server built from this branch. Add these settings to its dynamic config:
 
 ```yaml
 frontend.WorkerHeartbeatsEnabled:
