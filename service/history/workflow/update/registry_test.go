@@ -1231,15 +1231,17 @@ func TestIsCompleted(t *testing.T) {
 	})
 }
 
+// The existing update test helpers share protobuf fixtures with other tests.
+//
+//parallelize:ignore
 func TestClearThenRollback(t *testing.T) {
-	t.Parallel()
 	for _, clearFirst := range []bool{false, true} {
 		name := "rollback_then_clear_control"
 		if clearFirst {
 			name = "clear_then_rollback"
 		}
+		//parallelize:ignore
 		t.Run(name, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
 			tv := testvars.New(t)
 			reg := update.NewRegistry(&mockUpdateStore{
@@ -1276,11 +1278,13 @@ func TestClearThenRollback(t *testing.T) {
 	}
 }
 
+// The existing update test helpers share protobuf fixtures with other tests.
+//
+//parallelize:ignore
 func TestClearDuringProvisionalCompletion(t *testing.T) {
-	t.Parallel()
 	for _, transition := range []string{"accept_only_control", "previously_accepted_then_complete_control", "accept_and_complete", "reject"} {
+		//parallelize:ignore
 		t.Run(transition, func(t *testing.T) {
-			t.Parallel()
 			ctx := t.Context()
 			tv := testvars.New(t)
 			reg := update.NewRegistry(emptyUpdateStore)
