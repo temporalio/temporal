@@ -2674,7 +2674,7 @@ func (adh *AdminHandler) migrateScheduleToWorkflow(
 	namespaceID string,
 ) (*adminservice.MigrateScheduleResponse, error) {
 	workflowID := scheduler.WorkflowIDPrefix + request.GetScheduleId()
-	descResp, err := adh.historyClient.DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+	describeReq := &historyservice.DescribeWorkflowExecutionRequest{
 		NamespaceId: namespaceID,
 		Request: &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: request.GetNamespace(),
@@ -2682,15 +2682,16 @@ func (adh *AdminHandler) migrateScheduleToWorkflow(
 				WorkflowId: workflowID,
 			},
 		},
-	})
+	}
+	descResp, err := adh.historyClient.DescribeWorkflowExecution(ctx, describeReq)
 	info := descResp.GetWorkflowExecutionInfo()
 	switch {
 	case err != nil && !common.IsNotFoundError(err):
 		return nil, err
 	case common.IsNotFoundError(err) || info.GetStatus() != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING:
 		// A closed workflow does not occupy the V1 ID: the create path only treats
-		// RUNNING workflows as occupying it (isRealSchedulerInV1KeySpace), and an
-		// expired sentinel completes rather than disappearing, staying describable
+		// RUNNING workflows as occupying it. An expired sentinel completes rather
+		// than disappearing, staying describable
 		// for the namespace's whole retention period. Blocking on it here would
 		// stall rollback for days instead of the 15 minutes a sentinel reserves.
 	case info.GetType().GetName() == dummy.DummyWFTypeName:
@@ -2720,6 +2721,17 @@ func (adh *AdminHandler) migrateScheduleToWorkflow(
 			RequestId:   request.GetRequestId(),
 		},
 	)
+	if closed, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok &&
+		closed.Message == chasmscheduler.ErrClosed.(*serviceerror.FailedPrecondition).Message {
+		// Completion closes the CHASM source before a retry can reach it.
+		// Verify the destination after observing that closed state.
+		destination, readErr := adh.historyClient.DescribeWorkflowExecution(ctx, describeReq)
+		info := destination.GetWorkflowExecutionInfo()
+		if readErr == nil && info.GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING &&
+			info.GetType().GetName() == scheduler.WorkflowType {
+			return &adminservice.MigrateScheduleResponse{}, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -1234,6 +1234,17 @@ func (s *ScheduleMigrationTestSuite) TestScheduleMigrationV2ToV1Idempotent() {
 	})
 	s.NoError(err)
 
+	// Retry after completion so the CHASM source is already closed.
+	await.Require(ctx, s.T(), func(t *await.T) {
+		resp, err := env.AdminClient().DescribeMutableState(t.Context(), &adminservice.DescribeMutableStateRequest{
+			Namespace: nsName,
+			Execution: &commonpb.WorkflowExecution{WorkflowId: sid},
+			Archetype: string(chasm.SchedulerArchetype),
+		})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, resp.GetDatabaseMutableState().GetExecutionState().GetStatus())
+	}, 10*time.Second, 10*time.Millisecond)
+
 	// Second migration call should also succeed (idempotent).
 	_, err = env.AdminClient().MigrateSchedule(ctx, &adminservice.MigrateScheduleRequest{
 		Namespace:  nsName,
