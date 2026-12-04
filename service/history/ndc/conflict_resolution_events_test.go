@@ -73,7 +73,7 @@ func newConflictEventsTestShard(
 	return shardContext
 }
 
-func newSupersedeTestWorkflows(controller *gomock.Controller) (Workflow, Workflow) {
+func newSupersedeTestWorkflows(controller *gomock.Controller) (winner Workflow, loser Workflow) {
 	newWorkflow := func(runID string) Workflow {
 		mutableState := historyi.NewMockMutableState(controller)
 		mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
