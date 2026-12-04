@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/persistence"
@@ -86,6 +87,7 @@ func (s *branchMgrSuite) TearDownTest() {
 }
 
 func (s *branchMgrSuite) TestCreateNewBranch() {
+	expectArchetype(s.controller, s.mockMutableState, chasm.WorkflowArchetypeID)
 	baseBranchToken := []byte("some random base branch token")
 	baseBranchLCAEventVersion := int64(200)
 	baseBranchLCAEventID := int64(1394)

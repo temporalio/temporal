@@ -2262,6 +2262,7 @@ func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_C
 		LastFirstEventTxnId: 45,
 	}
 	mockMutableState := historyi.NewMockMutableState(s.controller)
+	expectArchetype(s.controller, mockMutableState, chasm.WorkflowArchetypeID)
 	mockMutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
 	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
 		RunId: s.runID,
@@ -2505,6 +2506,7 @@ func (s *workflowReplicatorSuite) testAppendAfterBranchChange(
 		LastFirstEventTxnId: 45,
 	}
 	mockMutableState := historyi.NewMockMutableState(s.controller)
+	expectArchetype(s.controller, mockMutableState, chasm.WorkflowArchetypeID)
 	mockMutableState.EXPECT().GetExecutionInfo().Return(executionInfo).AnyTimes()
 	mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{RunId: s.runID}).AnyTimes()
 	mockMutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey(namespaceID, s.workflowID, s.runID)).AnyTimes()
@@ -2530,6 +2532,7 @@ func (s *workflowReplicatorSuite) testAppendAfterBranchChange(
 	mockShard.EXPECT().GetNamespaceRegistry().Return(s.mockNamespaceCache).AnyTimes()
 	mockShard.EXPECT().GetClusterMetadata().Return(s.mockShard.GetClusterMetadata()).AnyTimes()
 	mockShard.EXPECT().GetExecutionManager().Return(s.mockExecutionManager).AnyTimes()
+	mockShard.EXPECT().ChasmRegistry().Return(s.mockShard.ChasmRegistry()).AnyTimes()
 	s.workflowStateReplicator.shardContext = mockShard
 	s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
 		&persistencespb.NamespaceInfo{Name: "test-namespace"},
