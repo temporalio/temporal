@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -361,9 +362,9 @@ func authoritativeEventMatches(
 	for _, record := range eventLogger.records {
 		require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
 		attributes := make(map[string]string)
-		record.WalkAttributes(func(kv otellog.KeyValue) bool {
-			if kv.Value.Kind() == otellog.KindString {
-				attributes[kv.Key] = kv.Value.AsString()
+		record.WalkAttributes(func(kv attribute.KeyValue) bool {
+			if kv.Value.Type() == attribute.STRING {
+				attributes[string(kv.Key)] = kv.Value.AsString()
 			}
 			return true
 		})
@@ -2235,6 +2236,7 @@ func TestAdminClientPeerApplier_Apply(t *testing.T) {
 		want := &adminservice.ApplyNamespaceMutationRequest{
 			NamespaceTask:        task,
 			NamespaceTaskPayload: payload,
+			TargetCluster:        "cellB",
 		}
 		admin.EXPECT().ApplyNamespaceMutation(gomock.Any(), gomock.Cond(func(request *adminservice.ApplyNamespaceMutationRequest) bool {
 			return proto.Equal(want, request)
@@ -2254,6 +2256,7 @@ func TestAdminClientPeerApplier_Apply(t *testing.T) {
 		admin.EXPECT().ApplyNamespaceMutation(gomock.Any(), gomock.Any()).DoAndReturn(
 			func(_ context.Context, request *adminservice.ApplyNamespaceMutationRequest, _ ...grpc.CallOption) (*adminservice.ApplyNamespaceMutationResponse, error) {
 				require.True(t, request.GetShadow())
+				require.Equal(t, "cellB", request.GetTargetCluster())
 				require.Equal(t, []byte("legacy-reference"), request.GetShadowLegacyTaskPayload())
 				payload := request.GetNamespaceTaskPayload()
 				require.NotEmpty(t, payload)

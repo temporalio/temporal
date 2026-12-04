@@ -23,6 +23,7 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	rulespb "go.temporal.io/api/rules/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -48,6 +49,7 @@ import (
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payloads"
@@ -56,8 +58,10 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	serviceerror2 "go.temporal.io/server/common/serviceerror"
+	ctasks "go.temporal.io/server/common/tasks"
 	"go.temporal.io/server/common/testing/fakedata"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
@@ -72,9 +76,11 @@ import (
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
+	"go.temporal.io/testx/softassert"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -345,6 +351,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Valid() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.Equal("b2", wft.BuildId)
@@ -502,6 +509,7 @@ func (s *mutableStateSuite) TestWorkflowTaskWorkerControlQueueLifecycle() {
 				nil,
 				0,
 				"worker-control",
+				nil,
 			)
 			s.NoError(err)
 			s.Equal("worker-control", wft.WorkerControlQueue)
@@ -550,6 +558,7 @@ func (s *mutableStateSuite) TestSpeculativeWorkflowTaskWorkerControlQueueStaysIn
 		nil,
 		0,
 		"worker-control",
+		nil,
 	)
 	s.NoError(err)
 	s.Equal("worker-control", wft.WorkerControlQueue)
@@ -617,6 +626,7 @@ func (s *mutableStateSuite) TestDirtySpeculativeWorkflowTaskConvertsToNormalOnTr
 		nil,
 		0,
 		"worker-control",
+		nil,
 	)
 	s.NoError(err)
 	s.Nil(startedEvent)
@@ -651,6 +661,75 @@ func (s *mutableStateSuite) TestDirtySpeculativeWorkflowTaskConvertsToNormalOnTr
 	s.Equal("1.0.0", persistedStartedEvent.GetWorkflowTaskStartedEventAttributes().GetWorkerVersion().GetBuildId())
 }
 
+/*
+TestWorkflowTaskStartedEventRecordsSessionInfo tests the binding written on workflow task started events:
+ 1. A start records the binding it is given, even though mutable state is only updated after the event is built.
+ 2. A speculative task's started event, written when the task is persisted, records the binding mutable state holds
+    by then.
+*/
+func (s *mutableStateSuite) TestWorkflowTaskStartedEventRecordsSessionInfo() {
+	exclusive := &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"}
+	tq := &taskqueuepb.TaskQueue{Name: "tq"}
+	startWorkflow := func() {
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		_, err := s.mutableState.AddWorkflowExecutionStartedEvent(
+			&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+			&historyservice.StartWorkflowExecutionRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+					WorkflowId:          tests.WorkflowID,
+					WorkflowType:        &commonpb.WorkflowType{Name: "workflow-type"},
+					TaskQueue:           tq,
+					WorkflowRunTimeout:  durationpb.New(time.Hour),
+					WorkflowTaskTimeout: durationpb.New(time.Minute),
+				},
+			},
+		)
+		s.Require().NoError(err)
+	}
+
+	s.Run("start records the given binding", func() {
+		s.SetupTest()
+		startWorkflow()
+		wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+		s.Require().NoError(err)
+
+		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, "", exclusive)
+
+		s.Require().NoError(err)
+		protorequire.ProtoEqual(s.T(), exclusive, startedEvent.GetWorkflowTaskStartedEventAttributes().GetSessionInfo())
+		s.Require().Empty(s.mutableState.SessionWorkerQueue())
+	})
+
+	s.Run("speculative start records the binding at persistence", func() {
+		s.SetupTest()
+		s.installEngineCapturingSpeculativeTimeout()
+		startWorkflow()
+		_, _, err := s.mutableState.CloseTransactionAsSnapshot(context.Background(), historyi.TransactionPolicyActive)
+		s.Require().NoError(err)
+		wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
+		s.Require().NoError(err)
+		startedEvent, _, err := s.mutableState.AddWorkflowTaskStartedEvent(wft.ScheduledEventID, "request-id", tq, "worker", nil, nil, nil, false, nil, 0, "", exclusive)
+		s.Require().NoError(err)
+		s.Require().Nil(startedEvent)
+		s.Require().NoError(s.mutableState.BindExclusiveWorker("S"))
+
+		_, workflowEvents, err := s.mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+
+		s.Require().NoError(err)
+		var persistedStartedEvent *historypb.HistoryEvent
+		for _, eventBatch := range workflowEvents {
+			for _, event := range eventBatch.Events {
+				if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED {
+					persistedStartedEvent = event
+				}
+			}
+		}
+		s.Require().NotNil(persistedStartedEvent)
+		protorequire.ProtoEqual(s.T(), exclusive, persistedStartedEvent.GetWorkflowTaskStartedEventAttributes().GetSessionInfo())
+	})
+}
+
 func (s *mutableStateSuite) TestRedirectInfoValidation_Invalid() {
 	tq := &taskqueuepb.TaskQueue{Name: "tq"}
 	s.createVersionedMutableStateWithCompletedWFT(tq)
@@ -669,6 +748,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Invalid() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
 	s.ErrorAs(err, &expectedErr)
@@ -694,6 +774,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_EmptyRedirectInfo() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
 	s.ErrorAs(err, &expectedErr)
@@ -719,6 +800,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_EmptyStamp() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
 	s.ErrorAs(err, &expectedErr)
@@ -731,7 +813,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Sticky() {
 	sticky := &taskqueuepb.TaskQueue{Name: "sticky-tq", Kind: enumspb.TASK_QUEUE_KIND_STICKY}
 	s.createVersionedMutableStateWithCompletedWFT(tq)
 
-	s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second))
+	s.Require().NoError(s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second)))
 	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 	s.NoError(err)
 	e, wft, err := s.mutableState.AddWorkflowTaskStartedEvent(
@@ -746,6 +828,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_Sticky() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.Equal("", wft.BuildId)
@@ -760,7 +843,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_StickyInvalid() {
 	sticky := &taskqueuepb.TaskQueue{Name: "sticky-tq", Kind: enumspb.TASK_QUEUE_KIND_STICKY}
 	s.createVersionedMutableStateWithCompletedWFT(tq)
 
-	s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second))
+	s.Require().NoError(s.mutableState.SetStickyTaskQueue(sticky.Name, durationpb.New(time.Second)))
 	wft, err := s.mutableState.AddWorkflowTaskScheduledEvent(true, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 	s.NoError(err)
 	_, _, err = s.mutableState.AddWorkflowTaskStartedEvent(
@@ -775,6 +858,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_StickyInvalid() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
 	s.ErrorAs(err, &expectedErr)
@@ -801,6 +885,7 @@ func (s *mutableStateSuite) TestRedirectInfoValidation_UnexpectedSticky() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	expectedErr := &serviceerror2.ObsoleteDispatchBuildId{}
 	s.ErrorAs(err, &expectedErr)
@@ -865,6 +950,7 @@ func (s *mutableStateSuite) TestPopulateDeleteTasks_WithWorkflowTaskTimeouts() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 
@@ -921,6 +1007,7 @@ func (s *mutableStateSuite) TestPopulateDeleteTasks_LongTimeout_NotIncluded() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 
@@ -992,6 +1079,7 @@ func (s *mutableStateSuite) createVersionedMutableStateWithCompletedWFT(tq *task
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.Equal("b1", wft.BuildId)
@@ -1331,6 +1419,7 @@ func (s *mutableStateSuite) createMutableStateWithVersioningBehavior(
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.verifyEffectiveDeployment(deployment, enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE)
@@ -1384,6 +1473,7 @@ func (s *mutableStateSuite) TestUnpinnedTransition() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.verifyEffectiveDeployment(deployment2, behavior)
@@ -1426,6 +1516,7 @@ func (s *mutableStateSuite) TestUnpinnedTransitionFailed() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.verifyEffectiveDeployment(deployment2, behavior)
@@ -1471,6 +1562,7 @@ func (s *mutableStateSuite) TestUnpinnedTransitionTimeout() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.verifyEffectiveDeployment(deployment2, behavior)
@@ -1673,6 +1765,7 @@ func (s *mutableStateSuite) TestOverride_BaseDeploymentUpdatedOnCompletion() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.verifyEffectiveDeployment(deployment3, overrideBehavior)
@@ -1731,6 +1824,7 @@ func (s *mutableStateSuite) TestOneTimeOverrideClearedAfterTargetWorkflowTaskCom
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 
@@ -1765,6 +1859,7 @@ func (s *mutableStateSuite) TestOneTimeOverrideNotClearedAfterDifferentWorkflowT
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 
@@ -1827,6 +1922,7 @@ func (s *mutableStateSuite) TestOneTimeOverrideContinueAsNewAfterTargetWorkflowT
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 
@@ -2304,6 +2400,7 @@ func (s *mutableStateSuite) TestAddWorkflowExecutionPausedEvent() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	completedEvent, err := s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -2378,6 +2475,7 @@ func (s *mutableStateSuite) TestAddWorkflowExecutionPausedEvent_StartedWorkflowT
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	prevWFTStamp := wft.Stamp
@@ -2419,6 +2517,7 @@ func (s *mutableStateSuite) TestAddWorkflowExecutionUnpausedEvent() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	completedEvent, err := s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -2687,6 +2786,7 @@ func (s *mutableStateSuite) TestTransientWorkflowTaskStart_CurrentVersionChanged
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	s.Equal(0, s.mutableState.hBuilder.NumBufferedEvents())
@@ -3557,6 +3657,53 @@ func (s *mutableStateSuite) TestAddContinueAsNewEvent_Default() {
 		newRunStartEvent.GetWorkflowExecutionStartedEventAttributes().GetPropagatedNexusSerializationContext())
 
 	// Add more checks here if needed.
+}
+
+/*
+TestAddContinueAsNewEventInheritsSessionInfo tests the binding the next run of a workflow bound to a multi-session
+worker takes:
+ 1. Continue-as-new on the same task queue records the binding on the new run's started event and binds the new run.
+ 2. A cron run starts unbound: nothing is recorded and the new run is not bound.
+*/
+func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
+	s.mockEventsCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&historypb.HistoryEvent{}, nil).AnyTimes()
+	var newRunStartEvent *historypb.HistoryEvent
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).Do(func(_ events.EventKey, event *historypb.HistoryEvent) {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+			newRunStartEvent = event
+		}
+	}).AnyTimes()
+	for _, tc := range []struct {
+		name      string
+		initiator enumspb.ContinueAsNewInitiator
+		inherited *sessionpb.SessionInfo
+	}{
+		{name: "continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, inherited: &sessionpb.SessionInfo{WorkerQueue: "X"}},
+		{name: "cron", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE},
+	} {
+		s.Run(tc.name, func() {
+			dbState := s.buildWorkflowMutableState()
+			dbState.BufferedEvents = nil
+			ms, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, tests.LocalNamespaceEntry, dbState, 123)
+			s.Require().NoError(err)
+			s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+			completedEvent, err := ms.AddWorkflowTaskCompletedEvent(
+				ms.GetStartedWorkflowTask(), &workflowservice.RespondWorkflowTaskCompletedRequest{}, workflowTaskCompletionLimits)
+			s.Require().NoError(err)
+
+			newRunStartEvent = nil
+			_, newRun, err := ms.AddContinueAsNewEvent(context.Background(), completedEvent.GetEventId(), "",
+				&commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+					WorkflowRunTimeout: ms.GetExecutionInfo().WorkflowRunTimeout,
+					Initiator:          tc.initiator,
+				}, nil)
+			s.Require().NoError(err)
+
+			s.Require().NotNil(newRunStartEvent)
+			protorequire.ProtoEqual(s.T(), tc.inherited, newRunStartEvent.GetWorkflowExecutionStartedEventAttributes().GetInheritedSessionInfo())
+			s.Equal(tc.inherited.GetWorkerQueue(), newRun.SessionWorkerQueue())
+		})
+	}
 }
 
 func (s *mutableStateSuite) TestTotalEntitiesCount() {
@@ -6335,6 +6482,216 @@ func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_Workf
 	s.Empty(mutation.Tasks[tasks.CategoryTimer])
 }
 
+// newCleanCheckMutableState returns a mutable state in an open transaction with nothing pending, whose CHASM tree is a
+// mock reporting the given archetype. Verify mode is on, so the transaction has a clean-transaction baseline unless the
+// archetype is the workflow's.
+func (s *mutableStateSuite) newCleanCheckMutableState(
+	archetypeID chasm.ArchetypeID,
+) (*MutableStateImpl, *historyi.MockChasmTree) {
+	dbState := s.buildWorkflowMutableState()
+	mutableState, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, s.namespaceEntry, dbState, 123)
+	s.NoError(err)
+	// Close a transaction first to clear unrelated tasks like UserTimer and ActivityTimeout.
+	_, err = mutableState.StartTransaction(s.namespaceEntry)
+	s.NoError(err)
+	_, _, err = mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+	s.NoError(err)
+	_, err = mutableState.StartTransaction(s.namespaceEntry)
+	s.NoError(err)
+
+	mockChasmTree := historyi.NewMockChasmTree(s.controller)
+	mutableState.chasmTree = mockChasmTree
+	mockChasmTree.EXPECT().ArchetypeID().Return(archetypeID).AnyTimes()
+	mockChasmTree.EXPECT().IsStateDirty().Return(true).AnyTimes()
+
+	// StartTransaction ran with the real tree, so capture the baseline again now that the archetype is the mock's.
+	original := s.mockConfig.VerifyCHASMSkipCleanUpdates
+	s.mockConfig.VerifyCHASMSkipCleanUpdates = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.T().Cleanup(func() { s.mockConfig.VerifyCHASMSkipCleanUpdates = original })
+	mutableState.captureCleanTransactionBaseline(s.namespaceEntry)
+	return mutableState, mockChasmTree
+}
+
+func (s *mutableStateSuite) TestCloseTransactionIfClean() {
+	nonWorkflowArchetypeID := chasm.WorkflowArchetypeID + 101
+
+	testCases := []struct {
+		name        string
+		archetypeID chasm.ArchetypeID
+		// change is made in the transaction, outside the CHASM tree.
+		change func(*MutableStateImpl)
+		// treeClean is what the tree's CloseTransactionIfClean returns. It's nil when the tree isn't asked.
+		treeClean *bool
+		wantClean bool
+	}{
+		{name: "clean", archetypeID: nonWorkflowArchetypeID, treeClean: new(true), wantClean: true},
+		{name: "tree not clean", archetypeID: nonWorkflowArchetypeID, treeClean: new(false)},
+		{name: "workflow", archetypeID: chasm.WorkflowArchetypeID},
+		{
+			name:        "tasks added",
+			archetypeID: nonWorkflowArchetypeID,
+			change: func(ms *MutableStateImpl) {
+				ms.AddTasks(&tasks.ChasmTaskPure{WorkflowKey: ms.GetWorkflowKey(), VisibilityTimestamp: time.Now()})
+			},
+		},
+		{
+			name:        "request ID attached",
+			archetypeID: nonWorkflowArchetypeID,
+			change: func(ms *MutableStateImpl) {
+				ms.AttachChasmRequestID("request-id")
+			},
+		},
+		{
+			name:        "time-skipping config set",
+			archetypeID: nonWorkflowArchetypeID,
+			change: func(ms *MutableStateImpl) {
+				ms.SetTimeSkippingConfig(&commonpb.TimeSkippingConfig{Enabled: true})
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mutableState, mockChasmTree := s.newCleanCheckMutableState(tc.archetypeID)
+			if tc.treeClean != nil {
+				mockChasmTree.EXPECT().CloseTransactionIfClean(false).Return(*tc.treeClean, nil).Times(1)
+			}
+			if tc.change != nil {
+				tc.change(mutableState)
+			}
+
+			clean, err := mutableState.CloseTransactionIfClean(false)
+			s.NoError(err)
+			s.Equal(tc.wantClean, clean)
+			s.False(mutableState.verifyCleanTransaction)
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestCloseTransactionIfClean_VerifyOnly() {
+	testCases := []struct {
+		name string
+		// changeDuringClose is made after the transaction was judged clean, as a step of the close could.
+		changeDuringClose func(*MutableStateImpl)
+		wantAssertion     bool
+	}{
+		{name: "clean close"},
+		{
+			name: "close changes state without a dirty flag",
+			changeDuringClose: func(ms *MutableStateImpl) {
+				ms.executionInfo.TaskQueue = "changed-during-close"
+			},
+			wantAssertion: true,
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mutableState, mockChasmTree := s.newCleanCheckMutableState(chasm.WorkflowArchetypeID + 101)
+			logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+			failedAssertion := logger.Expect(testlogger.Error, "judged clean", softassert.FailedAssertion)
+			mutableState.logger = logger
+			mockChasmTree.EXPECT().CloseTransactionIfClean(true).Return(true, nil).Times(1)
+
+			// A clean transaction isn't skipped, but its close is verified.
+			clean, err := mutableState.CloseTransactionIfClean(true)
+			s.NoError(err)
+			s.False(clean)
+			s.True(mutableState.verifyCleanTransaction)
+
+			if tc.changeDuringClose != nil {
+				tc.changeDuringClose(mutableState)
+			}
+			mockChasmTree.EXPECT().IsDirty().Return(false).AnyTimes()
+			mockChasmTree.EXPECT().SpeculativeTransitionFailoverVersion().Return(int64(0), false).AnyTimes()
+			mockChasmTree.EXPECT().CloseTransaction(gomock.Any(), true).Return(chasm.NodesMutation{}, nil).Times(1)
+			_, _, err = mutableState.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+			s.NoError(err)
+			s.False(mutableState.verifyCleanTransaction)
+			s.Equal(tc.wantAssertion, failedAssertion.Matched())
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestCloseTransactionIfClean_VerifyOnlyWithoutBaseline() {
+	mutableState, _ := s.newCleanCheckMutableState(chasm.WorkflowArchetypeID + 101)
+	// Verify mode was turned on during the transaction, so there is nothing to compare the close with. The strict
+	// mock tree fails the test if it's asked.
+	mutableState.cleanTransactionBaseline = nil
+
+	clean, err := mutableState.CloseTransactionIfClean(true)
+	s.NoError(err)
+	s.False(clean)
+	s.False(mutableState.verifyCleanTransaction)
+}
+
+func (s *mutableStateSuite) TestCleanTransactionViolations() {
+	testCases := []struct {
+		name           string
+		change         func(*MutableStateImpl)
+		mutation       chasm.NodesMutation
+		wantViolations []string
+	}{
+		{name: "none"},
+		{
+			name:           "updated CHASM nodes",
+			mutation:       chasm.NodesMutation{UpdatedNodes: map[string]*persistencespb.ChasmNode{"": {}}},
+			wantViolations: []string{"updated CHASM nodes"},
+		},
+		{
+			name:           "deleted CHASM nodes",
+			mutation:       chasm.NodesMutation{DeletedNodes: map[string]struct{}{"child": {}}},
+			wantViolations: []string{"deleted CHASM nodes"},
+		},
+		{
+			name: "tasks",
+			change: func(ms *MutableStateImpl) {
+				ms.AddTasks(&tasks.ChasmTaskPure{WorkflowKey: ms.GetWorkflowKey(), VisibilityTimestamp: time.Now()})
+			},
+			wantViolations: []string{"tasks"},
+		},
+		{
+			name: "state outside the CHASM tree",
+			change: func(ms *MutableStateImpl) {
+				ms.AttachChasmRequestID("request-id")
+			},
+			// The request ID both sets a dirty flag and changes the execution state.
+			wantViolations: []string{"state outside the CHASM tree", "execution state"},
+		},
+		{
+			// A change that sets no dirty flag is still caught by comparing with the baseline.
+			name: "execution info",
+			change: func(ms *MutableStateImpl) {
+				ms.executionInfo.TaskQueue = "changed-without-dirty-flag"
+				s.False(ms.isNonChasmStateDirty())
+			},
+			wantViolations: []string{"execution info"},
+		},
+		{
+			// Turning a run into a zombie doesn't set a dirty flag.
+			name: "execution state",
+			change: func(ms *MutableStateImpl) {
+				_, err := ms.UpdateWorkflowStateStatus(
+					enumsspb.WORKFLOW_EXECUTION_STATE_ZOMBIE,
+					enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				)
+				s.NoError(err)
+			},
+			wantViolations: []string{"execution state"},
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mutableState, _ := s.newCleanCheckMutableState(chasm.WorkflowArchetypeID + 101)
+			if tc.change != nil {
+				tc.change(mutableState)
+			}
+			s.ElementsMatch(tc.wantViolations, mutableState.cleanTransactionViolations(tc.mutation))
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestCloseTransactionGenerateCHASMRetentionTask_NonWorkflow_Active() {
 	dbState := s.buildWorkflowMutableState()
 
@@ -6617,6 +6974,7 @@ func (s *mutableStateSuite) verifyExecutionInfo(current, target, origin *persist
 	s.True(proto.Equal(target.LastUpdateTime, current.LastUpdateTime), "LastUpdateTime mismatch")
 	s.Equal(target.CancelRequested, current.CancelRequested, "CancelRequested mismatch")
 	s.Equal(target.CancelRequestId, current.CancelRequestId, "CancelRequestId mismatch")
+	s.True(proto.Equal(target.GetSessionState(), current.GetSessionState()), "SessionState mismatch")
 	s.Equal(target.StickyTaskQueue, current.StickyTaskQueue, "StickyTaskQueue mismatch")
 	s.True(proto.Equal(target.StickyScheduleToStartTimeout, current.StickyScheduleToStartTimeout), "StickyScheduleToStartTimeout mismatch")
 	s.Equal(target.Attempt, current.Attempt, "Attempt mismatch")
@@ -8311,6 +8669,7 @@ func (s *mutableStateSuite) TestSetContextMetadata_ActivityResolution() {
 	_, _, err = s.mutableState.AddWorkflowTaskStartedEvent(
 		di.ScheduledEventID, di.RequestID, di.TaskQueue, "identity", nil, nil, nil, false, nil, 0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	_, err = s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -8405,6 +8764,7 @@ func (s *mutableStateSuite) TestAddActivityTaskStartedEventStoresWorkerControlTa
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	_, err = s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -8503,6 +8863,7 @@ func (s *mutableStateSuite) TestAddActivityTaskStartedEventApproximateSize() {
 				nil,
 				0,
 				"",
+				nil,
 			)
 			s.NoError(err)
 			completedEvent, err := s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -8579,6 +8940,7 @@ func (s *mutableStateSuite) TestUpdateActivityProgressApproximateSize() {
 		nil,
 		0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	completedEvent, err := s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -9113,6 +9475,123 @@ func (s *mutableStateSuite) TestSetSpeculativeWorkflowTaskTimeoutTask_SubtractsS
 	s.True(s.mutableState.CheckSpeculativeWorkflowTaskTimeoutTask(task))
 	s.Require().Len(*captured, 1)
 	s.Equal(virtualTime.Add(-skipped), (*captured)[0].GetVisibilityTime())
+}
+
+// expectChasmMemoryTimers captures the CHASM memory timer tasks sent to the shard.
+func (s *mutableStateSuite) expectChasmMemoryTimers() *[]*tasks.ChasmMemoryTimerTask {
+	var captured []*tasks.ChasmMemoryTimerTask
+	engine := historyi.NewMockEngine(s.controller)
+	engine.EXPECT().NotifyNewTasks(gomock.Any()).Do(func(byCategory map[tasks.Category][]tasks.Task) {
+		for _, task := range byCategory[tasks.CategoryMemoryTimer] {
+			captured = append(captured, task.(*tasks.ChasmMemoryTimerTask))
+		}
+	}).AnyTimes()
+	engine.EXPECT().Stop().AnyTimes()
+	s.mockShard.SetEngineForTesting(engine)
+	return &captured
+}
+
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_SubtractsSkip() {
+	skipped := 30 * time.Minute
+	virtualTime := s.mockShard.GetTimeSource().Now().Add(2 * time.Hour)
+
+	s.mutableState.executionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+		AccumulatedSkippedDuration: durationpb.New(skipped),
+	}
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(virtualTime))
+
+	s.Require().Len(*captured, 1)
+	task := (*captured)[0]
+	s.Equal(s.mutableState.GetWorkflowKey(), task.WorkflowKey)
+	s.Equal(virtualTime.Add(-skipped), task.VisibilityTimestamp)
+	s.NotZero(task.TaskID)
+}
+
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_OnlyEarlier() {
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.mutableState.timeSource = clock.NewEventTimeSource().Update(now)
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(2 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(3 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(time.Minute)))
+	// A fire time in the past fires now.
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(now.Add(-time.Minute)))
+
+	var fireTimes []time.Time
+	for _, task := range *captured {
+		fireTimes = append(fireTimes, task.VisibilityTimestamp)
+	}
+	s.Equal([]time.Time{now.Add(2 * time.Minute), now.Add(time.Minute), now}, fireTimes)
+}
+
+func (s *mutableStateSuite) TestScheduleChasmMemoryTimer_DropsLostTimer() {
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	timeSource := clock.NewEventTimeSource().Update(start)
+	s.mutableState.timeSource = timeSource
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(5 * time.Minute)))
+	// This timer is lost: it never runs.
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start))
+	s.Require().Len(*captured, 2)
+	future, lost := (*captured)[0], (*captured)[1]
+
+	// Within the grace period the lost timer may still be queued.
+	timeSource.Update(start.Add(chasmMemoryTimerGracePeriod))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(timeSource.Now()))
+	s.Len(*captured, 2)
+
+	timeSource.Update(start.Add(chasmMemoryTimerGracePeriod + time.Millisecond))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(timeSource.Now()))
+	s.Require().Len(*captured, 3)
+	s.Equal([]*tasks.ChasmMemoryTimerTask{future, (*captured)[2]}, s.scheduledChasmMemoryTimers())
+	// A lost timer is only forgotten; it may still be running.
+	s.NotEqual(ctasks.TaskStateCancelled, lost.State())
+}
+
+func (s *mutableStateSuite) TestRemoveDueChasmMemoryTimers() {
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	timeSource := clock.NewEventTimeSource().Update(start)
+	s.mutableState.timeSource = timeSource
+	captured := s.expectChasmMemoryTimers()
+
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(3 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(2 * time.Minute)))
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(start.Add(time.Minute)))
+	s.Require().Len(*captured, 3)
+	later, due, fired := (*captured)[0], (*captured)[1], (*captured)[2]
+
+	// The timer scheduled for +1m runs late, after the +2m one is also due.
+	timeSource.Update(start.Add(2 * time.Minute))
+	s.mutableState.RemoveDueChasmMemoryTimers(fired)
+
+	s.Equal([]*tasks.ChasmMemoryTimerTask{later}, s.scheduledChasmMemoryTimers())
+	s.Equal(ctasks.TaskStateCancelled, due.State())
+	s.NotEqual(ctasks.TaskStateCancelled, fired.State())
+	s.NotEqual(ctasks.TaskStateCancelled, later.State())
+}
+
+func (s *mutableStateSuite) TestCancelChasmMemoryTimers() {
+	captured := s.expectChasmMemoryTimers()
+	s.NoError(s.mutableState.ScheduleChasmMemoryTimer(s.mutableState.Now().Add(time.Minute)))
+	s.Require().Len(*captured, 1)
+
+	s.mutableState.CancelChasmMemoryTimers()
+
+	s.Empty(s.scheduledChasmMemoryTimers())
+	s.Equal(ctasks.TaskStateCancelled, (*captured)[0].State())
+}
+
+func (s *mutableStateSuite) scheduledChasmMemoryTimers() []*tasks.ChasmMemoryTimerTask {
+	var scheduled []*tasks.ChasmMemoryTimerTask
+	for _, timer := range s.mutableState.chasmMemoryTimers {
+		scheduled = append(scheduled, timer.task)
+	}
+	return scheduled
 }
 
 // TestAccumulatedSkippedDuration_NilSafety pins the contract that the unexported
@@ -10375,6 +10854,7 @@ func (s *mutableStateSuite) scheduleCompletedWFTForBatchIDTest() (
 		worker_versioning.StampFromBuildId("b1"),
 		nil, nil, false, nil, 0,
 		"",
+		nil,
 	)
 	s.NoError(err)
 	completedEvent, err := s.mutableState.AddWorkflowTaskCompletedEvent(
@@ -10706,6 +11186,255 @@ func (s *mutableStateSuite) TestCloseTransactionInvalidateChasmTasksOnClose() {
 	})
 }
 
+/*
+TestSingleSessionBindingReloadAndFailure tests binding across a task failure and mutable-state reload:
+1. Bind the workflow to S, start its workflow task, and record a start-to-close timeout.
+2. Reload mutable state and verify clearing stickiness leaves the exclusive destination intact.
+3. Schedule the transient retry on S with the increased attempt and no schedule-to-start timer.
+4. Start the retry on a replacement worker and verify its start-to-close timer is created.
+*/
+func (s *mutableStateSuite) TestSingleSessionBindingReloadAndFailure() {
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	ms := TestGlobalMutableState(s.mockShard, s.mockEventsCache, s.logger, tests.Version, tests.WorkflowID, tests.RunID)
+	_, err := ms.AddWorkflowExecutionStartedEvent(
+		&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		&historyservice.StartWorkflowExecutionRequest{
+			NamespaceId: tests.NamespaceID.String(),
+			StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+				WorkflowId: tests.WorkflowID, WorkflowType: &commonpb.WorkflowType{Name: "workflow"},
+				TaskQueue:          &taskqueuepb.TaskQueue{Name: "foo"},
+				WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(time.Second),
+			},
+		})
+	s.Require().NoError(err)
+	s.Require().NoError(ms.BindExclusiveWorker("S"))
+	ms.executionInfo.DefaultWorkflowTaskTimeout = durationpb.New(time.Second)
+	ms.executionInfo.WorkflowTaskAttempt = 1
+	wt, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.Require().NoError(err)
+	s.Equal("S", wt.TaskQueue.GetName())
+	_, wt, err = ms.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "request", ms.CurrentTaskQueue(), "worker-1", nil, nil, nil, false, nil, 0, "", nil)
+	s.Require().NoError(err)
+	_, err = ms.AddWorkflowTaskTimedOutEvent(wt)
+	s.Require().NoError(err)
+	s.Equal(int32(2), ms.GetExecutionInfo().GetWorkflowTaskAttempt())
+	s.Equal("S", ms.CurrentTaskQueue().GetName())
+	_, _, err = ms.CloseTransactionAsSnapshot(context.Background(), historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	reloaded, err := NewMutableStateFromDB(s.mockShard, s.mockEventsCache, s.logger, tests.GlobalNamespaceEntry, ms.CloneToProto(), 123)
+	s.Require().NoError(err)
+	s.True(proto.Equal(ms.GetExecutionInfo().GetSessionState(), reloaded.GetExecutionInfo().GetSessionState()))
+	s.Require().NoError(reloaded.UpdateCurrentVersion(tests.Version, false))
+	reloaded.ClearStickyTaskQueue(historyi.StickyClearForStartedOffStickyQueue)
+	s.Equal("S", reloaded.CurrentTaskQueue().GetName())
+	s.Equal("S", reloaded.SessionWorkerQueue())
+	wt, err = reloaded.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.Require().NoError(err)
+	s.Equal("S", wt.TaskQueue.GetName())
+	s.Equal("foo", reloaded.executionInfo.GetTaskQueue())
+	s.True(reloaded.IsTransientWorkflowTask())
+	failureCount := reloaded.GetExecutionInfo().GetWorkflowTaskAttemptsSinceLastSuccess()
+	s.Equal(int32(1), failureCount)
+
+	mutation, eventBatches, err := reloaded.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Empty(eventBatches)
+	s.Empty(mutation.Tasks[tasks.CategoryTimer])
+	s.Require().Len(mutation.Tasks[tasks.CategoryTransfer], 1)
+	transferTask, ok := mutation.Tasks[tasks.CategoryTransfer][0].(*tasks.WorkflowTask)
+	s.Require().True(ok)
+	s.Equal("S", transferTask.TaskQueue)
+	s.Equal(wt.ScheduledEventID, transferTask.ScheduledEventID)
+	s.Equal(int32(2), wt.Attempt)
+
+	_, resumed, err := reloaded.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "replacement-request", reloaded.CurrentTaskQueue(), "worker-2", nil, nil, nil, false, nil, 0, "", nil)
+	s.Require().NoError(err)
+	s.True(reloaded.HasStartedWorkflowTask())
+	s.Equal("S", resumed.TaskQueue.GetName())
+	s.Equal(int32(2), resumed.Attempt)
+	s.Equal(failureCount, reloaded.GetExecutionInfo().GetWorkflowTaskAttemptsSinceLastSuccess())
+	mutation, _, err = reloaded.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Require().Len(mutation.Tasks[tasks.CategoryTimer], 1)
+	startedTimeout, ok := mutation.Tasks[tasks.CategoryTimer][0].(*tasks.WorkflowTaskTimeoutTask)
+	s.Require().True(ok)
+	s.Equal(enumspb.TIMEOUT_TYPE_START_TO_CLOSE, startedTimeout.TimeoutType)
+}
+
+/*
+TestSetStickyTaskQueuePreservesExclusiveBinding tests writes to a workflow bound to a single-session worker:
+ 1. Bind the workflow to the single-session worker S.
+ 2. Write the same binding, a different queue, a multi-session binding, or a clear.
+ 3. Rewriting the same binding is a no-op; anything else fails with Internal. The binding, sticky queue S and the
+    normal workflow task queue are kept every time.
+*/
+func TestSetStickyTaskQueuePreservesExclusiveBinding(t *testing.T) {
+	t.Parallel()
+	single := &persistencespb.SessionState{ExclusiveWorker: true}
+	for _, tc := range []struct {
+		name    string
+		queue   string
+		state   *persistencespb.SessionState
+		wantErr bool
+	}{
+		{name: "same binding", queue: "S", state: single},
+		{name: "different queue", queue: "other", state: single, wantErr: true},
+		{name: "multi-session binding", queue: "S", state: &persistencespb.SessionState{}, wantErr: true},
+		{name: "cleared", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := &MutableStateImpl{
+				executionInfo:  &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"},
+				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
+				logger: log.NewNoopLogger(),
+			}
+			require.NoError(t, ms.BindExclusiveWorker("S"))
+
+			err := ms.setStickyTaskQueueAndBinding(tc.queue, durationpb.New(time.Second), tc.state)
+			if tc.wantErr {
+				var internal *serviceerror.Internal
+				require.ErrorAs(t, err, &internal)
+			} else {
+				require.NoError(t, err)
+			}
+
+			require.True(t, ms.GetExecutionInfo().GetSessionState().GetExclusiveWorker())
+			require.Equal(t, "S", ms.GetExecutionInfo().GetStickyTaskQueue())
+			require.Nil(t, ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
+			require.Equal(t, "foo", ms.GetExecutionInfo().GetTaskQueue())
+		})
+	}
+}
+
+/*
+TestSetStickyTaskQueue tests the sticky writer for unbound workflows and workflows bound to a multi-session worker:
+1. An unbound workflow takes any sticky queue and timeout, and a clear removes them, as for any sticky workflow.
+2. A multi-session binding keeps its queue: the same queue is accepted without a timeout, a different one is ignored.
+3. A clear for a binding move releases a multi-session binding.
+*/
+func TestSetStickyTaskQueue(t *testing.T) {
+	t.Parallel()
+	t.Run("unbound", func(t *testing.T) {
+		t.Parallel()
+		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
+		require.NoError(t, ms.SetStickyTaskQueue("W", durationpb.New(time.Second)))
+		require.Equal(t, "W", ms.executionInfo.GetStickyTaskQueue())
+		require.Equal(t, time.Second, ms.executionInfo.GetStickyScheduleToStartTimeout().AsDuration())
+		require.Nil(t, ms.executionInfo.GetSessionState())
+		require.Empty(t, ms.SessionWorkerQueue())
+		ms.ClearStickyTaskQueue(historyi.StickyClearForStartedOffStickyQueue)
+		require.Empty(t, ms.executionInfo.GetStickyTaskQueue())
+		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
+		require.Nil(t, ms.executionInfo.GetSessionState())
+	})
+	t.Run("multi-session binding", func(t *testing.T) {
+		t.Parallel()
+		ms := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
+		require.NoError(t, ms.setStickyTaskQueueAndBinding("X", durationpb.New(time.Second), &persistencespb.SessionState{}))
+		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
+		require.NoError(t, ms.SetStickyTaskQueue("X", durationpb.New(time.Second)))
+		require.Equal(t, "X", ms.SessionWorkerQueue())
+		require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
+		require.NoError(t, ms.SetStickyTaskQueue("Y", durationpb.New(time.Second)))
+		require.Equal(t, "X", ms.SessionWorkerQueue())
+		ms.ClearStickyTaskQueue(historyi.StickyClearForStartedOffStickyQueue)
+		require.Nil(t, ms.executionInfo.GetSessionState())
+		require.Empty(t, ms.executionInfo.GetStickyTaskQueue())
+		require.Empty(t, ms.SessionWorkerQueue())
+	})
+}
+
+/*
+TestClearStickyTaskQueue tests that the clear reason decides only what happens to a multi-session binding:
+1. A workflow that is not bound is cleared for every reason, as on main, and reports false when nothing was sticky.
+2. A multi-session binding is kept for a task failure, a disabled cache or a state rebuild, and released otherwise.
+3. A single-session binding is never cleared.
+*/
+func TestClearStickyTaskQueue(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name              string
+		reason            historyi.StickyClearReason
+		keepsMultiSession bool
+	}{
+		{name: "workflow task failure", reason: historyi.StickyClearForWorkflowTaskFailure, keepsMultiSession: true},
+		{name: "cache disabled", reason: historyi.StickyClearForCacheDisabled, keepsMultiSession: true},
+		{name: "state rebuild", reason: historyi.StickyClearForStateRebuild, keepsMultiSession: true},
+		{name: "started off sticky queue", reason: historyi.StickyClearForStartedOffStickyQueue},
+		{name: "bound worker lost", reason: historyi.StickyClearForBoundWorkerLost},
+		{name: "versioning", reason: historyi.StickyClearForVersioning},
+		{name: "reset sticky task queue", reason: historyi.StickyClearForResetStickyTaskQueue},
+		{name: "workflow close", reason: historyi.StickyClearForWorkflowClose},
+	} {
+		reason, keepsMultiSession := tc.reason, tc.keepsMultiSession
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			nothingSticky := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
+			require.False(t, nothingSticky.ClearStickyTaskQueue(reason))
+
+			// Like main, a clear always writes for an unbound workflow, so a leftover timeout without a queue is dropped.
+			danglingTimeout := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{
+				TaskQueue: "foo", StickyScheduleToStartTimeout: durationpb.New(time.Second),
+			}}
+			require.False(t, danglingTimeout.ClearStickyTaskQueue(reason))
+			require.Nil(t, danglingTimeout.executionInfo.GetStickyScheduleToStartTimeout())
+
+			unbound := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
+			require.NoError(t, unbound.SetStickyTaskQueue("W", durationpb.New(time.Second)))
+			require.True(t, unbound.ClearStickyTaskQueue(reason))
+			require.Empty(t, unbound.executionInfo.GetStickyTaskQueue())
+			require.Nil(t, unbound.executionInfo.GetStickyScheduleToStartTimeout())
+
+			multi := &MutableStateImpl{executionInfo: &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}}
+			require.NoError(t, multi.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+			require.Equal(t, !keepsMultiSession, multi.ClearStickyTaskQueue(reason))
+			if keepsMultiSession {
+				require.Equal(t, "X", multi.SessionWorkerQueue())
+			} else {
+				require.Nil(t, multi.executionInfo.GetSessionState())
+				require.Empty(t, multi.executionInfo.GetStickyTaskQueue())
+			}
+
+			single := &MutableStateImpl{
+				executionInfo:  &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"},
+				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
+			}
+			require.NoError(t, single.BindExclusiveWorker("S"))
+			require.False(t, single.ClearStickyTaskQueue(reason))
+			require.Equal(t, "S", single.SessionWorkerQueue())
+			require.True(t, single.HasExclusiveBinding())
+		})
+	}
+}
+
+// TestSyncExecutionInfoKeepsSessionBinding tests that a standby copy keeps a multi-session binding: stickiness is
+// dropped for an unbound workflow, but a binding is part of the workflow's state.
+func TestSyncExecutionInfoKeepsSessionBinding(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		session *persistencespb.SessionState
+	}{
+		{name: "not bound"},
+		{name: "multi-session binding", session: &persistencespb.SessionState{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			current := &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo"}
+			ms := &MutableStateImpl{executionInfo: current}
+			incoming := &persistencespb.WorkflowExecutionInfo{TaskQueue: "foo", StickyTaskQueue: "X", SessionState: tc.session}
+			require.NoError(t, ms.syncExecutionInfo(current, incoming, true))
+			if tc.session == nil {
+				require.Empty(t, ms.executionInfo.GetStickyTaskQueue())
+			} else {
+				require.Equal(t, "X", ms.SessionWorkerQueue())
+			}
+		})
+	}
+}
+
 // newStorageUsageTestMutableState loads a mutable state from DB with a controllable clock and closes
 // one transaction so the in-memory storage usage baseline is set.
 func (s *mutableStateSuite) newStorageUsageTestMutableState() (*MutableStateImpl, *clock.EventTimeSource) {
@@ -10756,6 +11485,74 @@ func (s *mutableStateSuite) TestCloseTransactionAccruesStorageUsage() {
 			usage := mutableState.GetExecutionInfo().GetExecutionStats().GetStorageUsage()
 			s.Equal(before.GetMutableStateByteSeconds()+seconds*msSize, usage.GetMutableStateByteSeconds())
 			s.Equal(before.GetHistoryByteSeconds()+seconds*4096, usage.GetHistoryByteSeconds())
+		})
+	}
+}
+
+/*
+TestSingleSessionStickyPolicy tests sticky state for ordinary and exclusive workflows:
+1. Set an exclusive session and verify its worker queue initializes sticky destination S.
+2. Resolve either queue name to S with the workflow run timeout for an exclusive workflow.
+3. Keep S when stickiness is cleared; ordinary workflows still allow sticky updates and clearing.
+4. Preserve the normal workflow task queue foo throughout.
+*/
+func TestSingleSessionStickyPolicy(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		bound       bool
+		stickyQueue string
+	}{
+		{name: "ordinary", stickyQueue: "S"},
+		{name: "exclusive session", bound: true, stickyQueue: "S"},
+		{name: "session initializes sticky destination", bound: true, stickyQueue: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := &MutableStateImpl{
+				executionInfo: &persistencespb.WorkflowExecutionInfo{
+					TaskQueue: "foo", StickyTaskQueue: tc.stickyQueue,
+					StickyScheduleToStartTimeout: durationpb.New(time.Second),
+					WorkflowRunTimeout:           durationpb.New(time.Hour),
+				},
+				namespaceEntry: tests.LocalNamespaceEntry, metricsHandler: metrics.NoopMetricsHandler,
+			}
+			if tc.bound {
+				require.NoError(t, ms.BindExclusiveWorker("S"))
+				require.True(t, ms.executionInfo.GetSessionState().GetExclusiveWorker())
+				require.Equal(t, "S", ms.executionInfo.GetStickyTaskQueue())
+				require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
+				require.NoError(t, ms.SetStickyTaskQueue("S", durationpb.New(3*time.Second)))
+				require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
+				for _, queueName := range []string{"foo", "S"} {
+					queue, timeout := ms.TaskQueueScheduleToStartTimeout(queueName)
+					require.Equal(t, "S", queue.GetName())
+					require.Equal(t, "foo", queue.GetNormalName())
+					require.Equal(t, enumspb.TASK_QUEUE_KIND_STICKY, queue.GetKind())
+					require.Equal(t, time.Hour, timeout.AsDuration())
+				}
+			} else {
+				require.NoError(t, ms.SetStickyTaskQueue("other", durationpb.New(2*time.Second)))
+				require.Equal(t, "other", ms.executionInfo.GetStickyTaskQueue())
+			}
+			if tc.bound {
+				require.Equal(t, "S", ms.SessionWorkerQueue())
+			} else {
+				require.Nil(t, ms.executionInfo.GetSessionState())
+			}
+			ms.ClearStickyTaskQueue(historyi.StickyClearForStartedOffStickyQueue)
+			if tc.bound {
+				require.Equal(t, "S", ms.executionInfo.GetStickyTaskQueue())
+			} else {
+				require.Empty(t, ms.executionInfo.GetStickyTaskQueue())
+				require.Nil(t, ms.executionInfo.GetStickyScheduleToStartTimeout())
+			}
+			if tc.bound {
+				require.Equal(t, "S", ms.SessionWorkerQueue())
+			} else {
+				require.Nil(t, ms.executionInfo.GetSessionState())
+			}
+			require.Equal(t, "foo", ms.executionInfo.GetTaskQueue())
 		})
 	}
 }
@@ -10927,4 +11724,479 @@ func (s *mutableStateSuite) TestCurrentStorageUsage_Closed() {
 	// Accrual stops at close, so the current value is the stored one.
 	ts.Update(ts.Now().Add(time.Hour))
 	s.True(proto.Equal(stored, mutableState.CurrentStorageUsage()))
+}
+
+/*
+TestNonExclusiveBindingSurvivesWorkflowTaskFailures tests failures on a live worker with a non-exclusive binding:
+ 1. Bind the session and sticky queue to worker queue X and start a workflow task there.
+ 2. Time the task out by start-to-close.
+ 3. X stays the bound worker and sticky queue, and the retry goes back to X with an incremented attempt and no
+    schedule-to-start timer: it waits on X until X starts it or X's queue is drained.
+*/
+func (s *mutableStateSuite) TestNonExclusiveBindingSurvivesWorkflowTaskFailures() {
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	ms := TestGlobalMutableState(s.mockShard, s.mockEventsCache, s.logger, tests.Version, tests.WorkflowID, tests.RunID)
+	_, err := ms.AddWorkflowExecutionStartedEvent(
+		&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		&historyservice.StartWorkflowExecutionRequest{
+			NamespaceId: tests.NamespaceID.String(),
+			StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+				WorkflowId: tests.WorkflowID, WorkflowType: &commonpb.WorkflowType{Name: "workflow"},
+				TaskQueue:          &taskqueuepb.TaskQueue{Name: "foo"},
+				WorkflowRunTimeout: durationpb.New(time.Hour), WorkflowTaskTimeout: durationpb.New(time.Second),
+			},
+		})
+	s.Require().NoError(err)
+	s.Require().NoError(ms.setStickyTaskQueueAndBinding("X", nil, &persistencespb.SessionState{}))
+	requireSessionOnX := func() {
+		s.Equal("X", ms.SessionWorkerQueue())
+		s.Nil(ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
+	}
+	requireNoScheduleToStartTimer := func() {
+		mutation, _, err := ms.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+		s.Require().NoError(err)
+		for _, task := range mutation.Tasks[tasks.CategoryTimer] {
+			if timer, ok := task.(*tasks.WorkflowTaskTimeoutTask); ok {
+				s.NotEqual(enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START, timer.TimeoutType, "a bound workflow task has no schedule-to-start timer")
+			}
+		}
+	}
+
+	wt, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.Require().NoError(err)
+	s.Equal("X", wt.TaskQueue.GetName())
+	_, wt, err = ms.AddWorkflowTaskStartedEvent(wt.ScheduledEventID, "request", ms.CurrentTaskQueue(), "worker-1", nil, nil, nil, false, nil, 0, "", nil)
+	s.Require().NoError(err)
+	_, err = ms.AddWorkflowTaskTimedOutEvent(wt)
+	s.Require().NoError(err)
+	requireSessionOnX()
+	s.Equal(int32(2), ms.GetExecutionInfo().GetWorkflowTaskAttempt())
+	_, _, err = ms.CloseTransactionAsMutation(context.Background(), historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Require().NoError(ms.UpdateCurrentVersion(tests.Version, false))
+
+	wt, err = ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
+	s.Require().NoError(err)
+	s.Equal("X", wt.TaskQueue.GetName())
+	requireNoScheduleToStartTimer()
+}
+
+func (s *mutableStateSuite) addSessionTestActivity(scheduledEventID int64, inSession bool) *persistencespb.ActivityInfo {
+	var sessionOptions *sessionpb.ActivitySessionOptions
+	if inSession {
+		sessionOptions = &sessionpb.ActivitySessionOptions{Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}}}
+	}
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+	ai, err := s.mutableState.ApplyActivityTaskScheduledEvent(0, &historypb.HistoryEvent{
+		EventId:   scheduledEventID,
+		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+				ActivityId:             fmt.Sprintf("activity-%d", scheduledEventID),
+				ActivityType:           &commonpb.ActivityType{Name: "activity-type"},
+				TaskQueue:              &taskqueuepb.TaskQueue{Name: "task-queue"},
+				ScheduleToCloseTimeout: durationpb.New(time.Minute),
+				SessionOptions:         sessionOptions,
+			}},
+	})
+	s.Require().NoError(err)
+	return ai
+}
+
+func (s *mutableStateSuite) activityTransferTasks() []*tasks.ActivityTask {
+	var activityTasks []*tasks.ActivityTask
+	for _, task := range s.mutableState.InsertTasks[tasks.CategoryTransfer] {
+		if activityTask, ok := task.(*tasks.ActivityTask); ok {
+			activityTasks = append(activityTasks, activityTask)
+		}
+	}
+	return activityTasks
+}
+
+/*
+TestReschedulePendingActivitiesForSessionMove tests which pending activities follow a session move:
+ 1. Add one ready session activity and one activity for each case that must be left alone.
+ 2. Reschedule for a session move: only ready session activities get a new stamp and a transfer task carrying
+    it, including a first attempt whose ScheduledTime a deployment transition moved forward.
+ 3. Everything else keeps its stamp, so its existing tasks and timers stay valid, and no schedule time moves.
+*/
+func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove() {
+	now := s.mutableState.Now()
+	s.mutableState.executionInfo.SessionState = &persistencespb.SessionState{}
+	s.mutableState.executionInfo.StickyTaskQueue = "X"
+	ready := s.addSessionTestActivity(10, true)
+	notInSession := s.addSessionTestActivity(11, false)
+	started := s.addSessionTestActivity(12, true)
+	started.StartedEventId = 20
+	paused := s.addSessionTestActivity(13, true)
+	paused.Paused = true
+	inRetryBackoff := s.addSessionTestActivity(14, true)
+	inRetryBackoff.Attempt = 2
+	inRetryBackoff.ScheduledTime = timestamppb.New(now.Add(time.Hour))
+	shiftedFirstAttempt := s.addSessionTestActivity(15, true)
+	shiftedFirstAttempt.ScheduledTime = timestamppb.New(now.Add(time.Hour))
+	untouched := []*persistencespb.ActivityInfo{notInSession, started, paused, inRetryBackoff}
+	untouchedStamps := make([]int32, len(untouched))
+	for i, ai := range untouched {
+		untouchedStamps[i] = ai.Stamp
+	}
+	readyStamp, readyScheduledTime := ready.Stamp, ready.ScheduledTime.AsTime()
+	shiftedStamp := shiftedFirstAttempt.Stamp
+
+	s.Require().NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForSessionMove, 0))
+
+	s.Equal(readyStamp+1, ready.Stamp)
+	s.Equal(readyScheduledTime, ready.ScheduledTime.AsTime(), "a session move keeps the schedule time")
+	s.Equal(shiftedStamp+1, shiftedFirstAttempt.Stamp, "a first attempt is never in retry backoff")
+	for i, ai := range untouched {
+		s.Equal(untouchedStamps[i], ai.Stamp, ai.ActivityId)
+	}
+	activityTasks := s.activityTransferTasks()
+	s.Len(activityTasks, 2)
+	for _, task := range activityTasks {
+		switch task.ScheduledEventID {
+		case ready.ScheduledEventId:
+			s.Equal(ready.Stamp, task.Stamp)
+		case shiftedFirstAttempt.ScheduledEventId:
+			s.Equal(shiftedFirstAttempt.Stamp, task.Stamp)
+		default:
+			s.Failf("unexpected activity task", "scheduled event ID %d", task.ScheduledEventID)
+		}
+	}
+}
+
+// TestReschedulePendingActivitiesForSessionMove_Unbound tests that a session move to no worker only invalidates the
+// queued copies of ready session activities: they get a new stamp but no task, and wait for the next binding.
+func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_Unbound() {
+	ready := s.addSessionTestActivity(10, true)
+	stampBefore := ready.Stamp
+
+	s.Require().NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForSessionMove, 0))
+
+	s.Equal(stampBefore+1, ready.Stamp)
+	s.Empty(s.activityTransferTasks())
+}
+
+func (s *mutableStateSuite) TestReschedulePendingActivitiesForSessionMove_NothingToReschedule() {
+	for _, tc := range []struct {
+		name  string
+		setup func()
+	}{
+		{name: "no pending activities", setup: func() {}},
+		{name: "only non-session activities", setup: func() { s.addSessionTestActivity(10, false) }},
+		{name: "workflow paused", setup: func() {
+			s.addSessionTestActivity(10, true)
+			s.mutableState.executionState.Status = enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED
+		}},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			tc.setup()
+
+			s.Require().NoError(s.mutableState.reschedulePendingActivities(activityRescheduleForSessionMove, 0))
+
+			s.Empty(s.activityTransferTasks())
+		})
+	}
+}
+
+/*
+TestUpdateNonExclusiveWorkerBinding tests how a task start changes a non-exclusive binding:
+ 1. Set the session state and sticky queue the workflow had.
+ 2. Apply the starting poller's session options and instance key, with one ready session activity pending.
+ 3. A bind or unbind sets the binding and the sticky queue (the worker's instance key, or none) and invalidates the
+    activity's queued copy; a bind also sends it to the new worker, while an unbind leaves it waiting for the next
+    binding. A single-session poller or binding fails with Internal. Everything else changes nothing.
+*/
+func (s *mutableStateSuite) TestUpdateNonExclusiveWorkerBinding() {
+	multiSession := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
+		MultiSession: &sessionpb.MultiSessionOptions{},
+	}}
+	multi := &persistencespb.SessionState{}
+	single := &persistencespb.SessionState{ExclusiveWorker: true}
+	for _, tc := range []struct {
+		name                  string
+		options               *sessionpb.WorkerSessionOptions
+		workerInstanceKey     string
+		sessionState          *persistencespb.SessionState
+		stickyTaskQueue       string
+		wantUpdated           bool
+		wantSessionState      *persistencespb.SessionState
+		wantSticky            string
+		wantReschedule        bool
+		completedWorkflowTask bool
+		wantAdopted           bool // recorded on WorkflowBoundToSessionWorkerCounter
+		wantUnbound           bool // recorded on WorkflowUnboundFromSessionWorkerCounter
+		wantErr               bool
+	}{
+		{name: "never a session"},
+		{name: "first bind", options: multiSession, workerInstanceKey: "X",
+			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantAdopted: true},
+		{name: "first bind replaces an ordinary sticky queue", options: multiSession, workerInstanceKey: "X", stickyTaskQueue: "W",
+			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantAdopted: true},
+		{name: "rebind after an unbind", options: multiSession, workerInstanceKey: "X", completedWorkflowTask: true,
+			wantUpdated: true, wantSessionState: multi, wantSticky: "X", wantReschedule: true, wantAdopted: true},
+		{name: "same worker on its sticky queue", options: multiSession, workerInstanceKey: "X", sessionState: multi,
+			stickyTaskQueue:  "X",
+			wantSessionState: multi, wantSticky: "X"},
+		{name: "dead bound worker is unbound", sessionState: multi, stickyTaskQueue: "X",
+			wantUpdated: true, wantReschedule: true, wantUnbound: true},
+		{name: "exclusive binding fails", options: multiSession, workerInstanceKey: "Y", sessionState: single,
+			stickyTaskQueue:  "S",
+			wantSessionState: single, wantSticky: "S", wantErr: true},
+		{name: "single-session poller fails", wantErr: true, options: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
+		}}, workerInstanceKey: "k"},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mutableState.executionInfo.SessionState = common.CloneProto(tc.sessionState)
+			s.mutableState.executionInfo.StickyTaskQueue = tc.stickyTaskQueue
+			if tc.completedWorkflowTask {
+				s.mutableState.executionInfo.LastCompletedWorkflowTaskStartedEventId = 3
+			}
+			activity := s.addSessionTestActivity(10, true)
+			stampBefore := activity.Stamp
+			metricsHandler := metricstest.NewCaptureHandler()
+			capture := metricsHandler.StartCapture()
+			defer metricsHandler.StopCapture(capture)
+			s.mutableState.metricsHandler = metricsHandler
+
+			updated, err := s.mutableState.UpdateNonExclusiveWorkerBinding(tc.options, tc.workerInstanceKey)
+
+			if tc.wantErr {
+				var internal *serviceerror.Internal
+				s.Require().ErrorAs(err, &internal)
+			} else {
+				s.Require().NoError(err)
+			}
+			s.Equal(tc.wantUpdated, updated)
+			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
+			s.Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())
+			s.Nil(s.mutableState.executionInfo.GetStickyScheduleToStartTimeout())
+			if tc.wantReschedule {
+				s.Equal(stampBefore+1, activity.Stamp)
+				if tc.wantSticky != "" {
+					s.Len(s.activityTransferTasks(), 1)
+				} else {
+					// Unbound: the activity waits for the next binding instead of going to the normal queue.
+					s.Empty(s.activityTransferTasks())
+				}
+			} else {
+				s.Equal(stampBefore, activity.Stamp)
+				s.Empty(s.activityTransferTasks())
+			}
+			adoptions := capture.SnapshotMetric(metrics.WorkflowBoundToSessionWorkerCounter.Name())
+			if tc.wantAdopted {
+				s.Require().Len(adoptions, 1)
+				s.Equal(int64(1), adoptions[0].Value)
+				s.Equal("multi", adoptions[0].Tags["session_admission_mode"])
+			} else {
+				s.Empty(adoptions)
+			}
+			unbinds := capture.SnapshotMetric(metrics.WorkflowUnboundFromSessionWorkerCounter.Name())
+			if tc.wantUnbound {
+				s.Require().Len(unbinds, 1)
+				s.Equal(int64(1), unbinds[0].Value)
+			} else {
+				s.Empty(unbinds)
+			}
+		})
+	}
+}
+
+/*
+TestBindExclusiveWorkerCountsBinding tests that a single-session acquisition is counted once:
+ 1. Bind an unbound workflow to single-session worker S: one recording with session_mode single.
+ 2. Bind it again, as a retried acquisition would: no further recording, since the workflow was already bound.
+*/
+func (s *mutableStateSuite) TestBindExclusiveWorkerCountsBinding() {
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+	s.mutableState.metricsHandler = metricsHandler
+
+	s.Require().NoError(s.mutableState.BindExclusiveWorker("S"))
+	s.Require().NoError(s.mutableState.BindExclusiveWorker("S"))
+
+	recordings := capture.SnapshotMetric(metrics.WorkflowBoundToSessionWorkerCounter.Name())
+	s.Require().Len(recordings, 1)
+	s.Equal(int64(1), recordings[0].Value)
+	s.Equal("single", recordings[0].Tags["session_admission_mode"])
+	s.True(s.mutableState.HasExclusiveBinding())
+}
+
+/*
+TestSessionInfo tests the binding recorded on history events: nil when unbound, otherwise the bound worker's queue and
+whether the binding is exclusive.
+*/
+func (s *mutableStateSuite) TestSessionInfo() {
+	for _, tc := range []struct {
+		name         string
+		sessionState *persistencespb.SessionState
+		want         *sessionpb.SessionInfo
+	}{
+		{name: "unbound"},
+		{
+			name:         "exclusive",
+			sessionState: &persistencespb.SessionState{ExclusiveWorker: true},
+			want:         &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"},
+		},
+		{
+			name:         "non-exclusive",
+			sessionState: &persistencespb.SessionState{},
+			want:         &sessionpb.SessionInfo{WorkerQueue: "S"},
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mutableState.executionInfo.SessionState = tc.sessionState
+			s.mutableState.executionInfo.StickyTaskQueue = "S"
+
+			protorequire.ProtoEqual(s.T(), tc.want, s.mutableState.SessionInfo())
+		})
+	}
+}
+
+/*
+TestApplySessionInfo tests replaying a history event's binding:
+ 1. The workflow starts with some binding, or none.
+ 2. Applying the event's binding replaces a multi-session binding; no binding unbinds a bound workflow and leaves an
+    unbound one, including its ordinary sticky queue, alone. Replacing an exclusive binding fails with Internal.
+ 3. The sticky queue is the bound worker's queue, with no sticky timeout.
+*/
+func (s *mutableStateSuite) TestApplySessionInfo() {
+	multi := &persistencespb.SessionState{}
+	single := &persistencespb.SessionState{ExclusiveWorker: true}
+	for _, tc := range []struct {
+		name             string
+		sessionState     *persistencespb.SessionState
+		stickyTaskQueue  string
+		info             *sessionpb.SessionInfo
+		wantSessionState *persistencespb.SessionState
+		wantSticky       string
+		wantErr          bool
+	}{
+		{name: "no binding unbinds a bound workflow", sessionState: multi, stickyTaskQueue: "X"},
+		{name: "no binding leaves an unbound workflow alone", stickyTaskQueue: "W", wantSticky: "W"},
+		{name: "exclusive", info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"}, wantSessionState: single, wantSticky: "S"},
+		{name: "non-exclusive", info: &sessionpb.SessionInfo{WorkerQueue: "X"}, wantSessionState: multi, wantSticky: "X"},
+		{name: "same exclusive binding", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"}, wantSessionState: single, wantSticky: "S"},
+		{name: "history moves a non-exclusive binding", sessionState: multi, stickyTaskQueue: "X",
+			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: multi, wantSticky: "Y"},
+		{name: "history cannot replace an exclusive binding", sessionState: single, stickyTaskQueue: "S",
+			info: &sessionpb.SessionInfo{WorkerQueue: "Y"}, wantSessionState: single, wantSticky: "S", wantErr: true},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mutableState.executionInfo.SessionState = common.CloneProto(tc.sessionState)
+			s.mutableState.executionInfo.StickyTaskQueue = tc.stickyTaskQueue
+
+			err := s.mutableState.ApplySessionInfo(tc.info)
+			if tc.wantErr {
+				var internal *serviceerror.Internal
+				s.Require().ErrorAs(err, &internal)
+			} else {
+				s.Require().NoError(err)
+			}
+
+			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
+			s.Require().Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())
+			s.Require().Nil(s.mutableState.executionInfo.GetStickyScheduleToStartTimeout())
+		})
+	}
+}
+
+/*
+TestApplyWorkflowExecutionStartedEventInheritsSessionInfo tests the binding a new run (continue-as-new, retry) takes
+from its started event:
+ 1. An inherited binding binds the new run to the same worker's sticky queue.
+ 2. Without an inherited binding, the workflow's ordinary stickiness is left alone.
+*/
+func (s *mutableStateSuite) TestApplyWorkflowExecutionStartedEventInheritsSessionInfo() {
+	for _, tc := range []struct {
+		name              string
+		inherited         *sessionpb.SessionInfo
+		stickyTaskQueue   string
+		wantSessionState  *persistencespb.SessionState
+		wantSticky        string
+		wantStickyTimeout time.Duration
+	}{
+		{
+			name:             "exclusive",
+			inherited:        &sessionpb.SessionInfo{ExclusiveWorker: true, WorkerQueue: "S"},
+			wantSessionState: &persistencespb.SessionState{ExclusiveWorker: true},
+			wantSticky:       "S",
+		},
+		{
+			name:             "non-exclusive",
+			inherited:        &sessionpb.SessionInfo{WorkerQueue: "X"},
+			wantSessionState: &persistencespb.SessionState{},
+			wantSticky:       "X",
+		},
+		{
+			name:            "nothing inherited keeps ordinary stickiness",
+			stickyTaskQueue: "ordinary-sticky",
+			wantSticky:      "ordinary-sticky",
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+			s.mutableState.executionInfo.StickyTaskQueue = tc.stickyTaskQueue
+
+			_, err := s.mutableState.AddWorkflowExecutionStartedEvent(
+				&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+				&historyservice.StartWorkflowExecutionRequest{
+					NamespaceId: tests.NamespaceID.String(),
+					StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+						WorkflowType:       &commonpb.WorkflowType{Name: "workflow"},
+						TaskQueue:          &taskqueuepb.TaskQueue{Name: "task-queue"},
+						WorkflowRunTimeout: durationpb.New(time.Hour),
+					},
+					InheritedSessionInfo: tc.inherited,
+				},
+			)
+
+			s.Require().NoError(err)
+			protorequire.ProtoEqual(s.T(), tc.wantSessionState, s.mutableState.executionInfo.GetSessionState())
+			s.Require().Equal(tc.wantSticky, s.mutableState.executionInfo.GetStickyTaskQueue())
+			s.Require().Equal(tc.wantStickyTimeout, s.mutableState.executionInfo.GetStickyScheduleToStartTimeout().AsDuration())
+		})
+	}
+}
+
+/*
+TestStickyScheduleToStartTimeoutForBoundWorkflow tests the sticky timeout used for a workflow task's timer:
+ 1. A workflow bound to a worker gets the run timeout whatever the worker reported, since its task waits on that
+    worker's queue until the worker starts it or the queue is drained.
+ 2. An unbound sticky workflow keeps the stored value.
+*/
+func (s *mutableStateSuite) TestStickyScheduleToStartTimeoutForBoundWorkflow() {
+	for _, tc := range []struct {
+		name        string
+		bound       bool
+		timeout     *durationpb.Duration
+		wantTimeout time.Duration
+	}{
+		{name: "bound with missing timeout", bound: true, wantTimeout: time.Hour},
+		{name: "bound with timeout", bound: true, timeout: durationpb.New(3 * time.Second), wantTimeout: time.Hour},
+		{name: "unbound sticky with timeout", timeout: durationpb.New(3 * time.Second), wantTimeout: 3 * time.Second},
+		{name: "unbound sticky with missing timeout"},
+	} {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			if tc.bound {
+				s.mutableState.executionInfo.SessionState = &persistencespb.SessionState{}
+			}
+			s.mutableState.executionInfo.StickyTaskQueue = "X"
+			s.mutableState.executionInfo.StickyScheduleToStartTimeout = tc.timeout
+			s.mutableState.executionInfo.WorkflowRunTimeout = durationpb.New(time.Hour)
+
+			_, timeout := s.mutableState.TaskQueueScheduleToStartTimeout("X")
+
+			s.Equal(tc.wantTimeout, timeout.AsDuration())
+		})
+	}
 }

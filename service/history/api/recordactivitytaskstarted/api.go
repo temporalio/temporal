@@ -14,10 +14,12 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/priorities"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
@@ -185,6 +187,20 @@ func recordActivityTaskStarted(
 	code, err := processActivityWorkflowRules(shardContext, request, mutableState, ai)
 	if err != nil || code == rejectCodePaused {
 		return nil, code, err
+	}
+
+	if ai.GetSessionState().GetWorkflowSession() != nil &&
+		request.PollRequest.GetTaskQueue().GetName() != mutableState.SessionWorkerQueue() {
+		// Session activities are only dispatched to the bound worker's sticky queue, so a copy on another queue is
+		// unexpected. Drop it: a session activity never runs off its bound worker, and the next binding reissues it.
+		softassert.Fail(shardContext.GetLogger(), "session activity task was on a queue other than its bound worker's sticky queue",
+			tag.WorkflowNamespaceID(request.GetNamespaceId()),
+			tag.WorkflowID(request.GetWorkflowExecution().GetWorkflowId()),
+			tag.WorkflowRunID(request.GetWorkflowExecution().GetRunId()),
+			tag.WorkflowScheduledEventID(ai.GetScheduledEventId()),
+			tag.TaskQueueName(request.PollRequest.GetTaskQueue().GetName()),
+		)
+		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask("session activity started off its bound worker's sticky queue")
 	}
 
 	wfBehavior := mutableState.GetEffectiveVersioningBehavior()

@@ -22,6 +22,10 @@ func (*noopChasmTree) CloseTransaction(context.Context, bool) (chasm.NodesMutati
 	return chasm.NodesMutation{}, nil
 }
 
+func (*noopChasmTree) CloseTransactionIfClean(bool) (bool, error) {
+	return true, nil
+}
+
 func (*noopChasmTree) Snapshot(*persistencespb.VersionedTransition) chasm.NodesSnapshot {
 	return chasm.NodesSnapshot{}
 }
@@ -107,6 +111,14 @@ func (*noopChasmTree) ExecuteSideEffectDiscardTask(
 	validate func(chasm.NodeBackend, chasm.Context, chasm.Component) error,
 ) error {
 	return nil
+}
+
+func (*noopChasmTree) ScheduleMemoryWakeup() error {
+	return nil
+}
+
+func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryWakeupResult, error) {
+	return chasm.MemoryWakeupResult{}, nil
 }
 
 func (*noopChasmTree) ValidateSideEffectTask(

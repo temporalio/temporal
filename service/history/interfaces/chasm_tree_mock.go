@@ -131,6 +131,21 @@ func (mr *MockChasmTreeMockRecorder) CloseTransaction(ctx, isActive any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransaction", reflect.TypeOf((*MockChasmTree)(nil).CloseTransaction), ctx, isActive)
 }
 
+// CloseTransactionIfClean mocks base method.
+func (m *MockChasmTree) CloseTransactionIfClean(verifyOnly bool) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CloseTransactionIfClean", verifyOnly)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CloseTransactionIfClean indicates an expected call of CloseTransactionIfClean.
+func (mr *MockChasmTreeMockRecorder) CloseTransactionIfClean(verifyOnly any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransactionIfClean", reflect.TypeOf((*MockChasmTree)(nil).CloseTransactionIfClean), verifyOnly)
+}
+
 // Component mocks base method.
 func (m *MockChasmTree) Component(arg0 chasm.Context, arg1 chasm.ComponentRef) (chasm.Component, error) {
 	m.ctrl.T.Helper()
@@ -284,6 +299,35 @@ func (m *MockChasmTree) RefreshTasks() error {
 func (mr *MockChasmTreeMockRecorder) RefreshTasks() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshTasks", reflect.TypeOf((*MockChasmTree)(nil).RefreshTasks))
+}
+
+// RunMemoryWakeup mocks base method.
+func (m *MockChasmTree) RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RunMemoryWakeup", ctx, now)
+	ret0, _ := ret[0].(chasm.MemoryWakeupResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RunMemoryWakeup indicates an expected call of RunMemoryWakeup.
+func (mr *MockChasmTreeMockRecorder) RunMemoryWakeup(ctx, now any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunMemoryWakeup", reflect.TypeOf((*MockChasmTree)(nil).RunMemoryWakeup), ctx, now)
+}
+
+// ScheduleMemoryWakeup mocks base method.
+func (m *MockChasmTree) ScheduleMemoryWakeup() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ScheduleMemoryWakeup")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ScheduleMemoryWakeup indicates an expected call of ScheduleMemoryWakeup.
+func (mr *MockChasmTreeMockRecorder) ScheduleMemoryWakeup() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScheduleMemoryWakeup", reflect.TypeOf((*MockChasmTree)(nil).ScheduleMemoryWakeup))
 }
 
 // Snapshot mocks base method.
