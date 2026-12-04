@@ -37,7 +37,7 @@ GOWORK="$workspace" CGO_ENABLED=0 go build -o temporal-server ./cmd/server
 In another terminal, register the namespace if it doesn't already exist:
 
 ```sh
-temporal operator namespace create --address 127.0.0.1:7233 --namespace default --retention 1d
+temporal operator namespace create --address 127.0.0.1:7233 --tls=false --namespace default --retention 1d
 ```
 
 Follow the [Python quick start](https://github.com/temporalio/sdk-python/blob/klassenq/speculative-execution/SPECULATIVE_EXECUTION.md) to run a Workflow against this Server.
