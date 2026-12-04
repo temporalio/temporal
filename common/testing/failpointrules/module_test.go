@@ -5,6 +5,7 @@ import (
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/fx"
@@ -51,6 +52,20 @@ func TestApplierSuite(t *testing.T) {
 }
 
 func (s *applierSuite) TestApplier() {
+
+	s.Run("a rule fires its key only in the configured namespace ID", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(failpoint.RuleSetSpec{
+			Rules: []failpoint.RuleSpec{{
+				Key:                   testKey.Name(),
+				Scope:                 map[string]string{failpointscope.NamespaceIDName: "id-1"},
+				ActivationProbability: new(1.0),
+				Probability:           new(1.0),
+			}},
+		})
+		s.NoError(a.start(s.Context()))
+		s.True(testKey.Trip(registry, failpointscope.NamespaceScope("id-1")...))
+		s.False(testKey.Trip(registry, failpointscope.NamespaceScope("id-2")...))
+	})
 
 	s.Run("refuses to start with an invalid value", func(s *applierSuite) {
 		a, registry, _ := newTestApplier(rulesValue(1, "failpointrules.undeclared", nil))
