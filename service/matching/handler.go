@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -14,6 +15,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -54,6 +56,7 @@ type (
 
 		Config                        *Config
 		Logger                        log.Logger
+		EventLogger                   otellog.Logger
 		ThrottledLogger               log.Logger
 		TaskManager                   persistence.TaskManager
 		FairTaskManager               persistence.FairTaskManager
@@ -122,6 +125,7 @@ func NewHandler(
 			params.Serializer,
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
+			params.EventLogger,
 		),
 		namespaceRegistry: params.NamespaceRegistry,
 		workersRegistry:   params.WorkersRegistry,
@@ -563,7 +567,7 @@ func (h *Handler) PollNexusTaskQueue(ctx context.Context, request *matchingservi
 	if _, err := common.ValidateLongPollContextTimeoutIsSet(
 		ctx,
 		"PollNexusTaskQueue",
-		h.throttledLogger,
+		log.With(h.throttledLogger, tag.NexusStageHandlerTaskDelivery),
 	); err != nil {
 		return nil, err
 	}

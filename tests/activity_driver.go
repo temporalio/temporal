@@ -407,7 +407,7 @@ func requireStateMatches(t testing.TB, a drivenActivity, e model.Event, from mod
 	await.Require(a.testContext(), t, func(t *await.T) {
 		t.Require().Equal(want, a.observedState(t),
 			"after %s from %v, the state the server reports disagrees with the model", e, from)
-	}, activityDriverTimeout, activityDriverPollInterval)
+	}, activityDriverTimeout)
 }
 
 // expectedRunState is the PendingActivityState an open activity is reported in. The model does not
@@ -478,7 +478,7 @@ func awaitActivityTimeout(t testing.TB, a drivenActivity, e model.Event, deadlin
 		t.Require().Truef(fired,
 			"%s: activity reports timeout %s at attempt %d (terminal=%v), want %s after attempt %d",
 			e, got.timeout, got.attempt, got.terminal, want, state.startedAttempt)
-	}, max(0, time.Until(deadline)), activityDriverPollInterval)
+	}, max(0, time.Until(deadline)))
 }
 
 // awaitActivityDispatchDelay waits until the server no longer reports a future dispatch deadline.
@@ -515,7 +515,7 @@ func awaitActivityDispatchDelay(
 			runState != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED ||
 			nextAttemptScheduleTime == nil
 		t.Require().Truef(settled, "%s: dispatch deadline is still pending; last observed: %+v", e, details)
-	}, max(0, time.Until(deadline)), activityDriverPollInterval)
+	}, max(0, time.Until(deadline)))
 	if !activityInProgress ||
 		(runState != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED &&
 			runState != enumspb.PENDING_ACTIVITY_STATE_STARTED) {

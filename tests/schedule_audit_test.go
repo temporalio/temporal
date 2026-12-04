@@ -50,8 +50,8 @@ func (s *ScheduleAuditSuite) TestVisibility(newContext contextFactory) {
 		s.Len(rows[sid], 1)
 		blocker = rows[sid][0]
 		s.Equal(first, blocker.NominalTime)
-	}, 30*time.Second, pollInterval)
-	s.AwaitTrue(func() bool { return time.Now().After(second.Add(time.Second)) }, 30*time.Second, pollInterval)
+	}, 30*time.Second)
+	s.AwaitTrue(func() bool { return time.Now().After(second.Add(time.Second)) }, 30*time.Second)
 	rows, err := loader.ListExecutions(ctx, env.Namespace().String(), []string{sid}, second.Add(-time.Second), second.Add(time.Second))
 	s.NoError(err)
 	s.Len(rows[sid], 1)
@@ -70,7 +70,7 @@ func (s *ScheduleAuditSuite) TestVisibility(newContext contextFactory) {
 			}
 		}
 		return false
-	}, 30*time.Second, pollInterval)
+	}, 30*time.Second)
 	s.True(delayed.StartTime.After(second.Add(time.Second)), "in-window nominal matches even when the buffered workflow starts after window end")
 	s.NotEqual(blocker.RunID, delayed.RunID)
 }

@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/util"
@@ -200,7 +201,7 @@ func (s *QueryWorkflowSuite) TestQueryWorkflowResult_LinkResolvesRunID() {
 		secondRunID = desc.GetWorkflowExecutionInfo().GetExecution().GetRunId()
 		s.NotEqual(firstRunID, secondRunID)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, desc.GetWorkflowExecutionInfo().GetStatus())
-	}, 10*time.Second, 100*time.Millisecond)
+	}, 10*time.Second)
 
 	s.RunSequential("explicit run ID targets the closed original run", func(s *QueryWorkflowSuite) {
 		result, link := query(s, firstRunID)
@@ -225,7 +226,7 @@ func (s *QueryWorkflowSuite) TestQueryWorkflowResult_LinkResolvesRunID() {
 				}
 			}
 			s.Positive(workflowTaskCompletedEventID, "expected a completed workflow task")
-		}, 10*time.Second, 100*time.Millisecond)
+		}, 10*time.Second)
 		resetResp, err := env.FrontendClient().ResetWorkflowExecution(
 			ctx,
 			&workflowservice.ResetWorkflowExecutionRequest{
@@ -547,7 +548,7 @@ func (s *QueryWorkflowSuite) TestQueryWorkflow_QueryFailedWorkflowTask() {
 		default:
 			return failures.Load() >= 3
 		}
-	}, 10*time.Second, 50*time.Millisecond)
+	}, 10*time.Second, await.PollFixed(50*time.Millisecond))
 	s.NoError(handlerErr, "SetQueryHandler failed")
 
 	_, err = env.SdkClient().QueryWorkflow(ctx, id, "", testname)

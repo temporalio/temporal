@@ -412,5 +412,5 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_MixedCallbacks() {
 			s.Nil(callbackInfo.LastAttemptFailure)
 			s.NotNil(callbackInfo.LastAttemptCompleteTime)
 		}
-	}, 2*time.Second, 100*time.Millisecond)
+	}, 2*time.Second)
 }
