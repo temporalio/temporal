@@ -183,7 +183,7 @@ func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringActivit
 
 	// we expect activities to be executed 3 times. Wait for the last activity to finish
 	workflowFinishedAt = time.Now().UTC()
-	s.WaitGroup(&wg) // Wait for activity to finish
+	s.Join(&wg) // Wait for activity to finish
 	s.Equal(int32(expectedActivityAttempts), activityCompleted.Load())
 	s.True(activityFinishedAt.After(workflowFinishedAt))
 }
