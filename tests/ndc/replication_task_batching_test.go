@@ -155,7 +155,7 @@ func (s *NDCReplicationTaskBatchingTestSuite) TestHistoryReplicationTaskAndThenR
 		for execution, historyBatch := range executions {
 			s.assertHistoryEvents(t, execution, historyBatch)
 		}
-	}, 30*time.Second)
+	}, await.Timeout(30*time.Second))
 }
 
 func (s *NDCReplicationTaskBatchingTestSuite) assertHistoryEvents(

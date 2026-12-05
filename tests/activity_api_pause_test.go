@@ -195,7 +195,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.PendingActivities, 1)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// pause activity
 				testIdentity := "test-identity"
@@ -210,7 +210,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(description.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, description.PendingActivities[0].State)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// unblock the activity
 				activityPausedCn <- struct{}{}
@@ -221,7 +221,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(description.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, description.PendingActivities[0].State)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
 				s.NoError(err)
@@ -325,7 +325,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.PendingActivities, 1)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// pause activity
 				testIdentity := "test-identity"
@@ -340,7 +340,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(description.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, description.PendingActivities[0].State)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// End the activity
 				activityPausedCn <- struct{}{}
@@ -358,7 +358,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Equal(testIdentity, description.PendingActivities[0].PauseInfo.GetManual().Identity)
 					s.Equal(testReason, description.PendingActivities[0].PauseInfo.GetManual().Reason)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// Let the workflow finish gracefully
 				// set the flag to make activity succeed on next attempt
@@ -370,7 +370,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				// wait for activity to complete
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					s.Equal(int32(2), startedActivityCount.Load())
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
@@ -438,7 +438,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.PendingActivities, 1)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// pause activity
 				testIdentity := "test-identity"
@@ -466,7 +466,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				// wait for activity to complete
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					s.Equal(int32(2), startedActivityCount.Load())
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
@@ -534,7 +534,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.GetPendingActivities(), 1)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// pause activity
 				testRequestID := "test-request-id"
@@ -546,7 +546,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 				// wait for activity to complete. It should happen immediately since noWait is set
 				s.Await(func(s *ActivityAPIPauseSuite) {
 					s.Equal(int32(2), startedActivityCount.Load())
-				}, 2*time.Second)
+				}, await.Timeout(2*time.Second))
 
 				var out string
 				err = workflowRun.Get(ctx, &out)
@@ -619,7 +619,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.GetPendingActivities(), 1)
 					s.Greater(startedActivityCount.Load(), int32(1))
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// pause activity
 				testRequestID := "test-request-id"
@@ -633,7 +633,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, description.PendingActivities[0].State)
 					// also verify that the number of attempts was not reset
 					s.Greater(description.PendingActivities[0].Attempt, int32(1))
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				activityWasReset = true
 
@@ -648,7 +648,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_STARTED, description.PendingActivities[0].State)
 					// also verify that the number of attempts was reset
 					s.Equal(int32(1), description.PendingActivities[0].Attempt)
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// let activity finish
 				activityCompleteCn <- struct{}{}
@@ -719,7 +719,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.PendingActivities, 1)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// pause activity
 				testIdentity := "test-identity"
@@ -734,7 +734,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(description.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED, description.PendingActivities[0].State)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				// A second pause with a different request ID must return FailedPrecondition.
 				// The first pause was issued without a request ID (stored as ""), so any
@@ -752,7 +752,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(description.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, description.PendingActivities[0].State)
 					s.Equal(int32(1), startedActivityCount.Load())
-				}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+				}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 				description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())
 				s.NoError(err)
@@ -832,7 +832,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.PendingActivities, 1)
 					s.Equal(int32(2), description.PendingActivities[0].Attempt)
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// First pause with an explicit request ID.
 				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", "identity", "reason", "my-pause-request-id"))
@@ -842,7 +842,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(description.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, description.PendingActivities[0].State)
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// Second pause with the same request ID — must succeed (idempotent no-op).
 				s.NoError(api.pause(ctx, env, workflowRun.GetID(), "activity-id", "identity", "reason", "my-pause-request-id"))
@@ -907,7 +907,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(desc.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_SCHEDULED, desc.PendingActivities[0].State)
 					s.Greater(desc.PendingActivities[0].Attempt, int32(1))
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// step 1: pause
 				s.NoError(api.pause(ctx, env, wfID, "activity-id", "", "", ""))
@@ -917,7 +917,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(desc.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_PAUSED, desc.PendingActivities[0].State)
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// step 2: update-options (reduce schedule-to-close timeout while paused)
 				_, err = env.FrontendClient().UpdateActivityOptions(ctx, &workflowservice.UpdateActivityOptionsRequest{
@@ -936,7 +936,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.NoError(err)
 					s.Len(desc.PendingActivities, 1)
 					s.Equal(updatedScheduleToClose, desc.PendingActivities[0].ActivityOptions.GetScheduleToCloseTimeout().AsDuration())
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// step 3: reset while paused — stays PAUSED (keepPaused=true), attempt resets to 1
 				_, err = env.FrontendClient().ResetActivity(ctx, &workflowservice.ResetActivityRequest{
@@ -955,7 +955,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Equal(int32(1), desc.PendingActivities[0].Attempt)
 					// updated options must survive the reset
 					s.Equal(updatedScheduleToClose, desc.PendingActivities[0].ActivityOptions.GetScheduleToCloseTimeout().AsDuration())
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				// step 4: unpause
 				activityWasReset.Store(true)
@@ -967,7 +967,7 @@ func (s *ActivityAPIPauseSuite) TestClient() {
 					s.Len(desc.PendingActivities, 1)
 					s.Equal(enumspb.PENDING_ACTIVITY_STATE_STARTED, desc.PendingActivities[0].State)
 					s.Equal(int32(1), desc.PendingActivities[0].Attempt)
-				}, 5*time.Second)
+				}, await.Timeout(5*time.Second))
 
 				activityCompleteCh <- struct{}{}
 

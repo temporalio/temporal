@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/parallelsuite"
 )
 
 const (
@@ -41,7 +42,7 @@ func pollGaps(t *testing.T, poll pollFunc) []time.Duration {
 
 func requireTrue(opts ...await.Option) pollFunc {
 	return func(_ context.Context, tb *recordingTB, attempt func() bool) {
-		await.RequireTrue(tb, attempt, time.Hour, opts...)
+		await.RequireTrue(tb, attempt, append([]await.Option{await.Timeout(time.Hour)}, opts...)...)
 	}
 }
 
@@ -87,7 +88,7 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 						if !attempt() {
 							at.Fail()
 						}
-					}, time.Hour)
+					}, await.Timeout(time.Hour))
 				},
 				want: gaps(100, 200, 400, 800),
 			},
@@ -115,6 +116,11 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 		runPollCases(t, []pollCase{
 			{name: "does not back off", poll: requireTrue(await.PollFixed(70 * time.Millisecond)), want: gaps(70, 70, 70, 70)},
 			{name: "is not capped", maxEnv: "20ms", poll: requireTrue(await.PollFixed(time.Second)), want: gaps(1000, 1000, 1000, 1000)},
+			{
+				name: "a set of options applies together",
+				poll: requireTrue(await.Options(await.Timeout(time.Minute), await.PollFixed(30*time.Millisecond))),
+				want: gaps(30, 30, 30, 30),
+			},
 			{
 				name: "the last option wins",
 				poll: requireTrue(await.PollBackoff(time.Second), nil, await.PollFixed(40*time.Millisecond)),
@@ -158,6 +164,73 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 			require.PanicsWithValue(t, "await: negative poll interval -1ms", func() {
 				await.RequireTruef(newRecordingTB(), func() bool { return true }, time.Second, -time.Millisecond, "waiting")
 			})
+		})
+	})
+}
+
+type timeoutSuite struct {
+	parallelsuite.Suite[*timeoutSuite]
+}
+
+func TestConfig_Timeout(t *testing.T) {
+	parallelsuite.Run(t, &timeoutSuite{})
+}
+
+// giveUpAfter returns how long RequireTrue polls an always-false condition before it fails.
+func (s *timeoutSuite) giveUpAfter(opts ...await.Option) time.Duration {
+	var elapsed time.Duration
+	s.Synctest(func(s *timeoutSuite) {
+		start := time.Now()
+		tb := newRecordingTB()
+		tb.run(func() { await.RequireTrue(tb, func() bool { return false }, opts...) })
+		s.True(tb.Failed())
+		s.Contains(tb.fatals(), "not satisfied after")
+		elapsed = time.Since(start)
+	})
+	return elapsed
+}
+
+func (s *timeoutSuite) TestTimeoutSetsHowLongToPoll() {
+	s.Equal(5*time.Second, s.giveUpAfter(await.Timeout(5*time.Second)))
+}
+
+func (s *timeoutSuite) TestTheLastTimeoutWins() {
+	s.Equal(3*time.Second, s.giveUpAfter(await.Timeout(time.Minute), nil, await.Timeout(3*time.Second)))
+}
+
+func (s *timeoutSuite) TestTheDefaultIsTenSeconds() {
+	s.Equal(10*time.Second, s.giveUpAfter())
+}
+
+func (s *timeoutSuite) TestOptionsApplyInOrder() {
+	set := await.Options(await.Timeout(time.Minute), await.Timeout(4*time.Second))
+	s.Equal(4*time.Second, s.giveUpAfter(set), "within a set, the last option wins")
+	s.Equal(2*time.Second, s.giveUpAfter(set, await.Timeout(2*time.Second)), "a later option overrides the set")
+	s.Equal(4*time.Second, s.giveUpAfter(await.Timeout(2*time.Second), set), "a set overrides an earlier option")
+	s.Equal(5*time.Second, s.giveUpAfter(await.Options(await.Options(await.Timeout(5*time.Second)))), "sets nest")
+}
+
+func (s *timeoutSuite) TestANonPositiveTimeoutPanics() {
+	s.PanicsWithValue("await: non-positive timeout 0s", func() { await.Timeout(0) })
+	s.PanicsWithValue("await: non-positive timeout -1s", func() { await.Timeout(-time.Second) })
+}
+
+func TestConfig_TimeoutEnvVar(t *testing.T) { //nolint:parallelsuitelint // t.Setenv forbids parallel tests
+	t.Setenv("AWAIT_TIMEOUT", "3s")
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		tb := newRecordingTB()
+		tb.run(func() { await.RequireTrue(tb, func() bool { return false }) })
+		require.True(t, tb.Failed())
+		require.Equal(t, 3*time.Second, time.Since(start), "AWAIT_TIMEOUT moves the default")
+	})
+	t.Run("loses to Timeout", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			tb := newRecordingTB()
+			tb.run(func() { await.RequireTrue(tb, func() bool { return false }, await.Timeout(7*time.Second)) })
+			require.True(t, tb.Failed())
+			require.Equal(t, 7*time.Second, time.Since(start))
 		})
 	})
 }

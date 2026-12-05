@@ -367,7 +367,7 @@ func (s *ContinueAsNewTestSuite) TestContinueAsNewRunExecutionTimeout() {
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, descResp.GetWorkflowExecutionInfo().GetStatus())
 		s.NotEqual(we.GetRunId(), descResp.GetWorkflowExecutionInfo().GetExecution().GetRunId())
-	}, 10*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 func (s *ContinueAsNewTestSuite) TestWorkflowContinueAsNewTaskID() {

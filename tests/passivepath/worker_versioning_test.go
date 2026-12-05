@@ -148,7 +148,7 @@ func TestWorkerVersioningReschedulesPendingTasksThroughPassiveApply(t *testing.T
 			tv2.DeploymentVersionTransition(),
 			describeResponse.GetWorkflowExecutionInfo().GetVersioningInfo().GetVersionTransition(),
 		)
-	}, 10*time.Second)
+	})
 
 	_, err = poller.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
 		TaskQueue:         tv2.TaskQueue(),

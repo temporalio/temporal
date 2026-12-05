@@ -174,7 +174,7 @@ func (s *NexusStateReplicationSuite) TestTimeoutCleanupReplicatesAcrossFailover(
 			nodes := desc.GetDatabaseMutableState().GetExecutionInfo().GetSubStateMachinesByType()[nexusoperations.OperationMachineType].GetMachinesById()
 			require.NotContains(t, nodes, strconv.FormatInt(oldID, 10))
 			require.Len(t, nodes, 1)
-		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+		}, replicationAwait)
 	}
 	s.failoverToNewActiveCluster(ctx, ns)
 	_, err = s.clusters[1].FrontendClient().SignalWorkflowExecution(ctx, &workflowservice.SignalWorkflowExecutionRequest{Namespace: ns, WorkflowExecution: execution, SignalName: "after-failover"})
@@ -215,7 +215,7 @@ func (s *NexusStateReplicationSuite) TestTimeoutCleanupConflictReappliesTimeout(
 		await.Require(ctx, s.T(), func(t *await.T) {
 			history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, namespace.Name, execution)
 			require.Positive(t, findNexusScheduledEventID(history, "old"))
-		}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+		}, replicationAwait)
 		oldHistory := s.getWorkflowHistory(ctx, s.T(), 0, namespace.Name, execution)
 		oldID := findNexusScheduledEventID(oldHistory, "old")
 		s.Require().Positive(oldID)
@@ -883,7 +883,7 @@ func (s *NexusStateReplicationSuite) TestNexusOperationChasmReplicatedWithMixedF
 					cancellationInfo := describeRes.PendingNexusOperations[0].CancellationInfo
 					return cancellationInfo != nil &&
 						cancellationInfo.State == enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED
-				}, time.Second*20)
+				}, await.Timeout(time.Second*20))
 
 				s.cancelNexusOperation(op.ctx, op.publicCallbackURL, op.callbackToken)
 

@@ -98,7 +98,7 @@ func (s *chasmTimeSkippingReplicationSuite) TestStandbyRestampsCHASMTimerAfterSk
 			}
 		}
 		require.Fail(t, "standby did not create the initial CHASM timer")
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 	s.Require().WithinDuration(firstTick, originalFireTime, time.Minute)
 
 	_, err = s.clusters[0].FrontendClient().PatchSchedule(chasmCtx, &workflowservice.PatchScheduleRequest{
@@ -133,5 +133,5 @@ func (s *chasmTimeSkippingReplicationSuite) TestStandbyRestampsCHASMTimerAfterSk
 			}
 		}
 		require.Failf(t, "standby did not restamp the CHASM timer", "expected a physical timer near %v after offset %v", expectedFireTime, skip)
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 }
