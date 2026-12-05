@@ -13,14 +13,15 @@ wildcards, and empty names or descriptions.
 
 - `NewSwitch` declares an alternate branch. `Trip` reports whether to take it.
 - `NewFaultKey` declares an error injection point. `Fail(ctx, registry, scope...)` returns the
-  configured error, or nil when the failpoint is absent, off, or released from `Block`. If the
-  context ends first during a block, it returns `ctx.Err()`. `FailWith(ctx, registry, arg, scope...)`
-  behaves the same because `Call` callbacks take no argument.
+  error from a matching registration or the first matching rule when no registration applies.
+  It returns nil if neither supplies an error or if `Block` is released. If the context ends
+  first during a block, it returns `ctx.Err()`. `FailWith(ctx, registry, arg, scope...)` behaves
+  the same because `Call` callbacks take no argument.
 
 The `testhooks` package uses `NewHookKey[T](name)` for test-supplied values. Hook keys stay outside
-the declared key inventory. `Execute` and `ExecuteWith` return a value of type `T` and true for
-`Return` or `Call`. An absent or disabled failpoint or a released block gives the zero value and
-false. `Call` callbacks take no argument.
+the declared key inventory and only use test registrations. `Execute` and `ExecuteWith` return a
+value of type `T` and true for `Return` or `Call`. An absent or disabled failpoint or a released
+block gives the zero value and false. `Call` callbacks take no argument.
 
 Pass the optional scope as the final arguments (see below).
 
@@ -161,8 +162,8 @@ Chaos fires keys at random from a seed, so a test or a cluster session can be re
 no registered failpoint: a registry holds a list of rules and the seed of their draws, set together
 with `registry.SetRules`.
 
-Declare a switch `NoChaos` if firing it is illegal in production, such as for a test's synchronization
-point.
+Declare a switch or fault key with `NoChaos` if firing it is only valid in a test, such as for a
+synchronization point.
 
 ```go
 var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.NoChaos)
@@ -177,19 +178,25 @@ err := registry.SetRules(failpoint.RuleSet{
 })
 ```
 
-- `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only.
-  A rule that names a fault key or an undeclared hook key is an error. A pattern never matches a
-  `NoChaos` key, and a rule that names one is an error. A pattern that matches no key is valid.
-- `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule
-  when it covers the later rule's keys and all its scope pairs are among the later rule's pairs.
-  An unscoped rule shadows any later rule whose keys it covers.
+- `Key` is a declared key name or a pattern in which `*` matches any text. Rules with `Errors`
+  select fault keys. Rules without `Errors` select switches. An exact name must identify a key of
+  the corresponding kind that permits chaos. Naming an undeclared hook key is an error.
+  Patterns skip `NoChaos` keys and may match no keys.
+- `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule of
+  the same kind when it covers the later rule's keys and all its scope pairs are among the later
+  rule's pairs. An unscoped rule covers all scopes.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.
-- `Probability` is the chance that an execution of an activated key fires.
+- `Probability` is the chance that an execution of an activated switch trips.
+- `Errors` lists `ErrorChoice{Err, Probability}` values in draw order. The rule's own `Probability`
+  must be 0. Each execution of an activated key draws once and returns the first error whose
+  cumulative probability exceeds the draw. The probabilities must sum to at most 1, with a small
+  rounding tolerance. Any unassigned probability yields no error. Each error must be comparable,
+  non-nil (including typed nils), and unique by Go equality.
 - The first rule that matches the key and the scope decides, even if it did not activate the key.
   A rule with an activation probability of 0 keeps a key out of the rules after it. A rule that an
-  earlier rule always decides first, such as `billing.charge` after `billing.*` with the same
-  scope, is an error, so put the specific rule first.
+  earlier rule of the same kind always decides first, such as `billing.skipCache` after `billing.*`
+  with the same scope, is an error, so put the specific rule first.
 
 Rules apply to a key only if no failpoint is registered for it and the scope, so a test's failpoint
 always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
@@ -198,8 +205,9 @@ Every draw depends only on the seed, the key name and the execution number, so t
 the same executions. Executions are numbered per scope and the scope is not part of the draw, so
 scopes that select the same rule see the same sequence of fires.
 
-`SetRules` replaces the list. A rule equal to one in the previous list keeps its counters, unless
-the seed changes. An invalid list is rejected and nothing changes.
+`SetRules` replaces the list and copies installed rules' `Errors` slices. A rule equal to one in
+the previous list keeps its counters, unless the seed changes. An invalid list is rejected and
+nothing changes.
 
 ### Rules from data
 
@@ -209,7 +217,7 @@ To load rules from a configuration file, decode them to a `failpoint.RuleSetSpec
 ```yaml
 seed: 42
 rules:
-  - key: billing.charge
+  - key: billing.skipCache
     activationProbability: 1
     probability: 1
     scope:
@@ -217,17 +225,29 @@ rules:
   - key: billing.*
     activationProbability: 0.5
     probability: 0.1
+  - key: billing.chargeCard
+    activationProbability: 1
+    errors:
+      Declined: 0.05
+      Timeout: 0.05
 ```
 
 ```go
 spec, err := failpoint.DecodeRules(raw) // an unknown field or a wrong type is an error
-set, err := spec.Resolve(map[string]failpoint.Dimension{"tenant": tenant}, 0)
+dimensions := map[string]failpoint.Dimension{"tenant": Tenant}
+catalog := map[string]error{"Declined": errDeclined, "Timeout": errTimeout}
+set, err := spec.Resolve(dimensions, 0, catalog)
 err = registry.SetRules(set)
 ```
 
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
-  probabilities are required and `Resolve` returns an error for a rule that leaves one out, so a
-  missing field is never read as a probability.
+  probabilities of a switch rule are required and `Resolve` returns an error for a rule that leaves
+  one out, so a missing field is never read as a probability.
+- `errors` is a non-empty map from error name to probability. Omit `probability` on rules with
+  `errors`. An explicit `null` for `probability` is rejected. The third argument of `Resolve` is
+  the catalog of names to errors, and `Resolve` returns an error for a name it lacks.
+  Each entry must specify a numeric probability. An explicit `0` is valid.
+  The entries are taken in sorted name order, so the draws do not depend on the map order.
 - `scope` maps dimension names to values. The caller supplies the dimensions a scope may name.
   `Resolve` rejects unknown names, names mapped to the zero dimension, and multiple names for
   the same dimension. A scope can have up to four entries, and the rule applies to the executions

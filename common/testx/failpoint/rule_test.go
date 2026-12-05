@@ -215,25 +215,17 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 	s.Run("a pattern does not touch other keys", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(1, failpoint.Rule{Key: "*", ActivationProbability: 1, Probability: 1})
 		s.NoError(faultKey.Fail(s.Context(), registry))
-		_, ok := intKey.Execute(registry)
+		_, ok := failpoint.NewHookKey[bool](testSwitch.Name()).Execute(registry)
 		s.False(ok)
 		s.True(testSwitch.Trip(registry))
 	})
 
-	for _, tc := range []struct {
-		key     failpoint.AnyKey
-		wantErr string
-	}{
-		{key: faultKey, wantErr: "not a switch"},
-		{key: intKey, wantErr: "is not declared"},
-	} {
-		s.Run("a rule cannot name "+tc.key.Name(), func(s *rulesSuite) {
-			registry := failpoint.NewRegistry()
-			s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{
-				{Key: failpoint.KeyPattern(tc.key.Name()), Probability: 1},
-			}}), tc.wantErr)
-		})
-	}
+	s.Run("a switch rule cannot name an undeclared hook key", func(s *rulesSuite) {
+		registry := failpoint.NewRegistry()
+		s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{
+			{Key: failpoint.KeyPattern(intKey.Name()), Probability: 1},
+		}}), `"test.int" is not declared`)
+	})
 }
 
 func (s *rulesSuite) TestScope() {

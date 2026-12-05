@@ -10,7 +10,6 @@ import (
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/retrypolicy"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
 	"go.temporal.io/testx/failpoint"
@@ -4193,16 +4192,8 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 
 	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
 		"testing.failpointRules",
-		func(value any) (failpoint.RuleSetSpec, error) {
-			spec, err := failpoint.DecodeRules(value)
-			if err != nil {
-				return failpoint.RuleSetSpec{}, err
-			}
-			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
-				return failpoint.RuleSetSpec{}, err
-			}
-			return spec, nil
-		},
+		// Only decodes: resolving needs the catalog of persistence errors, which this package cannot import.
+		failpoint.DecodeRules,
 		failpoint.RuleSetSpec{},
 		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
 A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
