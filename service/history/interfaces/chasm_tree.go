@@ -33,6 +33,7 @@ type ChasmTree interface {
 	IsStateDirty() bool
 	IsDirty() bool
 	SpeculativeTransitionFailoverVersion() (int64, bool)
+	HasPendingPureTaskRemoval() bool
 	Terminate(chasm.TerminateComponentRequest, metrics.ReasonString) error
 	Archetype() (chasm.Archetype, error)
 	ArchetypeID() chasm.ArchetypeID

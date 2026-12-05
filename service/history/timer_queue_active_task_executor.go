@@ -1169,6 +1169,16 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	if result.PersistNow {
 		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
 	}
+	if result.NotifyPollers {
+		if err := ms.ValidateChasmSpeculativeTransition(); err != nil {
+			return err
+		}
+		t.chasmEngine.NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: task.NamespaceID,
+			BusinessID:  task.WorkflowID,
+			RunID:       task.RunID,
+		})
+	}
 	return tree.ScheduleMemoryWakeup()
 }
 
@@ -1237,8 +1247,8 @@ func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(
 		return err
 	}
 
-	// Commit changes only if we processed any timers.
-	if processedTimers == 0 {
+	// Closing also re-arms the next pure timer after a speculative task removal.
+	if processedTimers == 0 && !ms.ChasmTree().HasPendingPureTaskRemoval() {
 		return nil
 	}
 
