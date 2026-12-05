@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ var (
 type keyInfo struct {
 	description string
 	noChaos     bool
+	isFault     bool
 }
 
 // KeyOption changes how a key is declared.
@@ -26,15 +28,21 @@ func NoChaos(info *keyInfo) {
 	info.noChaos = true
 }
 
-// Switch is the key of a failpoint that makes code take an alternate branch. A switch is either on
-// or off and carries no value.
-type Switch struct {
-	name string
+// KeyOf associates a key with its failpoint type.
+type KeyOf[F any] interface {
+	AnyKey
+	// NewFailpoint returns a failpoint for the key, which is off.
+	NewFailpoint() F
 }
 
-// NewSwitch declares a named switch. It panics on duplicate names, wildcards, or an empty name or
-// description. An empty name is reserved for the zero key.
-func NewSwitch(name, description string, opts ...KeyOption) Switch {
+// AnyKey is a key of any kind.
+type AnyKey interface {
+	Name() string
+	anyKey()
+}
+
+// A description is required so every declaration can be reported.
+func declare(name, desc string, isFault bool, opts []KeyOption) {
 	if name == "" {
 		//nolint:forbidigo // an empty key name is a programming error
 		panic("failpoint: empty key name")
@@ -43,7 +51,7 @@ func NewSwitch(name, description string, opts ...KeyOption) Switch {
 		//nolint:forbidigo // a name with a wildcard cannot be named exactly by a rule
 		panic(fmt.Sprintf("failpoint: key %q contains \"*\", which a rule reads as a pattern", name))
 	}
-	if description == "" {
+	if desc == "" {
 		//nolint:forbidigo // an undocumented key is a programming error
 		panic(fmt.Sprintf("failpoint: key %q has no description", name))
 	}
@@ -53,11 +61,28 @@ func NewSwitch(name, description string, opts ...KeyOption) Switch {
 		//nolint:forbidigo // duplicate key is a programming error
 		panic(fmt.Sprintf("failpoint: duplicate key %q", name))
 	}
-	info := keyInfo{description: description}
+	info := keyInfo{description: desc, isFault: isFault}
 	for _, opt := range opts {
 		opt(&info)
 	}
 	declaredKeys[name] = info
+}
+
+func declaredDescription(name string) string {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	return declaredKeys[name].description
+}
+
+// Switch is a failpoint key for taking an alternate branch.
+type Switch struct {
+	name string
+}
+
+// NewSwitch declares a named switch. It panics on duplicate names, wildcards, or an empty name or
+// description. An empty name is reserved for the zero key.
+func NewSwitch(name, description string, opts ...KeyOption) Switch {
+	declare(name, description, false, opts)
 	return Switch{name: name}
 }
 
@@ -69,27 +94,144 @@ func (k Switch) Name() string {
 // Description says where the failpoint fires and what tests use it for, as given to NewSwitch. It
 // is empty for an undeclared key.
 func (k Switch) Description() string {
-	keysMu.Lock()
-	defer keysMu.Unlock()
-	return declaredKeys[k.name].description
+	return declaredDescription(k.name)
 }
 
 func (k Switch) String() string {
 	return k.name
 }
 
-// Trip reports whether the switch is on for the scope. Among the failpoints registered for the key,
-// the one whose matcher matches the scope applies; one without a matcher applies when no other
-// matches. A failpoint that applies decides, even when it is off. Otherwise the first rule that
-// matches the key and the scope decides; see Registry.SetRules.
+func (k Switch) anyKey() {}
+
+// NewFailpoint returns a failpoint for the switch, which is off.
+func (k Switch) NewFailpoint() *SwitchFailpoint {
+	return &SwitchFailpoint{engine: &Failpoint[bool]{name: k.name}}
+}
+
+// Trip reports whether the switch takes its alternate branch. A matching registration overrides rules,
+// even if disabled. Only On trips a registered switch. Otherwise the first matching rule decides.
 //
 // A nil Registry has no failpoints and no rules.
 func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	if registry == nil {
 		return false
 	}
-	if fp := registry.lookup(k.name, scope); fp != nil {
-		return fp.fire()
+	fp, ruleFired := registry.resolve(k.name, scope)
+	if fp == nil {
+		return ruleFired
 	}
-	return registry.fireRule(k.name, scope)
+	typed, ok := fp.(*Failpoint[bool])
+	if !ok {
+		return false
+	}
+	on, _, _ := typed.execute(context.Background())
+	return on
+}
+
+// FaultKey is a failpoint key for injecting an error.
+type FaultKey struct {
+	name string
+}
+
+// NewFaultKey declares a fault key with the same name and description requirements as NewSwitch.
+func NewFaultKey(name, description string, opts ...KeyOption) FaultKey {
+	declare(name, description, true, opts)
+	return FaultKey{name: name}
+}
+
+// Name returns the failpoint name.
+func (k FaultKey) Name() string {
+	return k.name
+}
+
+// Description returns the declared description.
+func (k FaultKey) Description() string {
+	return declaredDescription(k.name)
+}
+
+func (k FaultKey) String() string {
+	return k.name
+}
+
+func (k FaultKey) anyKey() {}
+
+// NewFailpoint returns a failpoint for the fault key, which is off.
+func (k FaultKey) NewFailpoint() *Failpoint[error] {
+	return &Failpoint[error]{name: k.name}
+}
+
+// Fail returns the configured error, or nil if the failpoint is absent, off, or released from Block.
+// If ctx ends while a block holds the execution, Fail returns ctx.Err().
+// A nil Registry has no failpoints.
+func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeValue) error {
+	fp := lookupRegistered[error](registry, k.name, scope)
+	if fp == nil {
+		return nil
+	}
+	value, _, err := fp.execute(ctx)
+	if err != nil {
+		return err
+	}
+	return value
+}
+
+// FailWith behaves like Fail. Call callbacks take no arguments.
+func (k FaultKey) FailWith(ctx context.Context, registry *Registry, _ any, scope ...ScopeValue) error {
+	return k.Fail(ctx, registry, scope...)
+}
+
+// HookKey is the key of a test hook: a value that a test supplies to a call site.
+// Code other than testhooks should use Switch or FaultKey.
+type HookKey[T any] struct {
+	name string
+}
+
+// NewHookKey creates a test hook key without declaring it for rules.
+func NewHookKey[T any](name string) HookKey[T] {
+	return HookKey[T]{name: name}
+}
+
+// Name returns the failpoint name.
+func (k HookKey[T]) Name() string {
+	return k.name
+}
+
+func (k HookKey[T]) String() string {
+	return k.name
+}
+
+func (k HookKey[T]) anyKey() {}
+
+// NewFailpoint returns a failpoint for the key, which is off.
+func (k HookKey[T]) NewFailpoint() *Failpoint[T] {
+	return &Failpoint[T]{name: k.name}
+}
+
+// Execute returns the value that the failpoint for the scope sets, and true. It returns the zero
+// value and false if no failpoint applies, the failpoint is off, or a blocked execution resumes.
+// It uses the same registration lookup as Switch.Trip. Rules only apply to switches.
+//
+// A nil Registry has no failpoints.
+func (k HookKey[T]) Execute(registry *Registry, scope ...ScopeValue) (value T, ok bool) {
+	fp := lookupRegistered[T](registry, k.name, scope)
+	if fp == nil {
+		return value, false
+	}
+	value, ok, _ = fp.execute(context.Background())
+	return value, ok
+}
+
+// ExecuteWith behaves like Execute. Call callbacks take no arguments.
+func (k HookKey[T]) ExecuteWith(registry *Registry, _ any, scope ...ScopeValue) (T, bool) {
+	return k.Execute(registry, scope...)
+}
+
+func lookupRegistered[T any](registry *Registry, name string, scope Scope) *Failpoint[T] {
+	if registry == nil {
+		return nil
+	}
+	if typed, ok := registry.lookup(name, scope).(*Failpoint[T]); ok {
+		return typed
+	}
+	return nil
 }

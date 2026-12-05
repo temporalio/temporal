@@ -30,15 +30,25 @@ func Scoped(matcher failpoint.Matcher) Option {
 	return func(o *options) { o.matcher = matcher }
 }
 
+// Injectable is the type of a failpoint that Inject can register: the *SwitchFailpoint of a
+// failpoint.Switch, the *failpoint.Failpoint[error] of a failpoint.FaultKey, or the
+// *failpoint.Failpoint[T] of a failpoint.HookKey[T].
+type Injectable[F any] interface {
+	Disable()
+	TotalFires() int64
+	MissedScopes() (scopes []string, truncated bool)
+	RecordMisses() F
+}
+
 // Inject registers a new failpoint for key in registry and returns it for the test to configure.
 // When the test ends, it removes the failpoint, unless the test replaced it, and disables it,
-// and it fails the test if the failpoint never fired, unless it has the MayNotFire option.
-func Inject(
+// always releasing held executions. The test fails if it never fired unless MayNotFire is set.
+func Inject[F Injectable[F]](
 	t testing.TB,
 	registry *failpoint.Registry,
-	key failpoint.Switch,
+	key failpoint.KeyOf[F],
 	opts ...Option,
-) *failpoint.SwitchFailpoint {
+) F {
 	t.Helper()
 	var options options
 	for _, opt := range opts {
@@ -50,10 +60,8 @@ func Inject(
 	fp := failpoint.New(key).RecordMisses()
 	registry.Set(fp, options.matcher)
 	t.Cleanup(func() {
-		// Remove only this registration; the test may have replaced it.
-		if registry.Get(key, options.matcher) == fp {
-			registry.Delete(key, options.matcher)
-		}
+		registry.CompareAndDelete(fp, options.matcher)
+		// Release what the failpoint still holds, if the test replaced it.
 		fp.Disable()
 		// A failpoint with the wrong key or scope would otherwise make the test pass without
 		// testing anything.

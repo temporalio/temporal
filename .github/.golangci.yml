@@ -54,6 +54,7 @@ linters:
       disable:
         - fieldalignment
     forbidigo:
+      analyze-types: true
       forbid:
         - pattern: time.Sleep
           msg: "Please use await.Require / s.Await unless there's no better option"
@@ -77,6 +78,9 @@ linters:
           msg: "temporalproto.DeepEqual treats any two values of the same plain struct type as equal. Use protorequire.DeepEqual (or protodiff.Equal) instead."
         - pattern: '\bActiveInCluster\b'
           msg: "ActiveInCluster is not businessID-aware. For any decision tied to a workflow / businessID, use ns.ActiveClusterName(routingKey) instead. For genuine namespace-level checks (no workflow context), suppress with //nolint:forbidigo // <justification>."
+        - pattern: '^failpoint\.(NewHookKey|HookKey(\.(Execute|ExecuteWith))?)$'
+          pkg: '^go\.temporal\.io/testx/failpoint$'
+          msg: "Hook keys are reserved for testhooks and failpoint tests. Use Switch or FaultKey."
     depguard:
       rules:
         main:
@@ -195,6 +199,10 @@ linters:
       - ^proto
       - ^.git
     rules:
+      - path: '^(common/testx/)?(testhooks/|failpoint/(key\.go$|.*_test\.go$))'
+        text: "Hook keys are reserved for testhooks and failpoint tests"
+        linters:
+          - forbidigo
       - path-except: _test\.go|tests/.+\.go
         text: "time.Sleep"
         linters:
