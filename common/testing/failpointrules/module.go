@@ -101,7 +101,7 @@ func (a *applier) applyValue(raw any) error {
 	if err != nil {
 		return err
 	}
-	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0))
+	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0), nil)
 	if err != nil {
 		return err
 	}
@@ -117,7 +117,7 @@ func (a *applier) applyValue(raw any) error {
 	switch {
 	case len(rules) == 0 && len(a.rules) > 0:
 		a.logger.Info("Removed the failpoint rules")
-	case len(rules) > 0 && (seed != a.seed || !slices.Equal(rules, a.rules)):
+	case len(rules) > 0 && (seed != a.seed || !slices.EqualFunc(rules, a.rules, failpoint.Rule.Equal)):
 		a.logger.Info("Applied the failpoint rules",
 			tag.NewUInt64("failpoint-seed", seed),
 			tag.NewBoolTag("failpoint-seed-generated", spec.Seed == nil),
