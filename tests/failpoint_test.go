@@ -7,19 +7,23 @@ import (
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 )
 
 type failpointSuite struct {
@@ -133,4 +137,31 @@ func (s *failpointSuite) TestPersistenceFailpoint() {
 		})
 		s.NoError(err)
 	})
+}
+
+func (s *failpointSuite) TestGRPCFailpoint() {
+	env := testcore.NewEnv(s.T())
+	ctx := s.Context()
+	other := namespace.Name(testcore.RandomizeStr("other-" + env.Namespace().String()))
+	_, err := env.RegisterNamespace(ctx, other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
+	s.NoError(err)
+
+	env.InjectFailpoint(grpcfaults.Request, failpointtest.Scoped(
+		failpointscope.RPCMethod.Matches(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
+	)).Return(serviceerror.NewUnavailable("injected gRPC failure"))
+
+	client := env.FrontendClient()
+	start := func(ns namespace.Name) error {
+		req := startWorkflowRequest(env, env.Tv())
+		req.Namespace = ns.String()
+		_, err := client.StartWorkflowExecution(ctx, req)
+		return err
+	}
+
+	var unavailable *serviceerror.Unavailable
+	s.ErrorAs(start(env.Namespace()), &unavailable)
+	s.ErrorContains(unavailable, "injected gRPC failure")
+	s.NoError(start(other))
+	_, err = client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace().String()})
+	s.NoError(err)
 }
