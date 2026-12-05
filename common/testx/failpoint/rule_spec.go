@@ -3,10 +3,12 @@ package failpoint
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 )
 
 // RuleSetSpec is a RuleSet as data, for a configuration file.
@@ -22,26 +24,7 @@ type RuleSetSpec struct {
 func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64, catalog map[string]error) (RuleSet, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
-		matcher, err := rs.matcher(dimensions)
-		if err != nil {
-			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
-		if err != nil {
-			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		rule := Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation}
-		if rs.Errors != nil {
-			if len(rs.Errors) == 0 {
-				return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): errors must not be empty", i, rs.Key)
-			}
-			if rs.Probability != nil || rs.probabilityIsNull {
-				return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): probability is not allowed with errors", i, rs.Key)
-			}
-			rule.Errors, err = rs.errorChoices(catalog)
-		} else {
-			rule.Probability, err = requiredProbability("probability", rs.Probability)
-		}
+		rule, err := rs.resolve(dimensions, catalog)
 		if err != nil {
 			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
@@ -57,7 +40,7 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 	return set, nil
 }
 
-// RuleSpec is the configuration form of Rule. A switch with an omitted probability
+// RuleSpec is the configuration form of Rule. A switch or delay rule with an omitted probability
 // never fires, so Resolve returns an error for a rule that leaves one out instead of reading it as 0.
 type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
@@ -69,8 +52,67 @@ type RuleSpec struct {
 	Probability           *float64          `json:"probability,omitzero"`
 	// Errors maps catalog names to required probabilities. Omit Probability when Errors is set.
 	Errors map[string]*float64 `json:"errors,omitzero"`
+	Delay  *DelaySpec          `json:"delay,omitzero"`
 
 	probabilityIsNull bool
+	errorsIsNull      bool
+}
+
+func (rs RuleSpec) resolve(dimensions map[string]Dimension, catalog map[string]error) (Rule, error) {
+	matcher, err := rs.matcher(dimensions)
+	if err != nil {
+		return Rule{}, err
+	}
+	activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
+	if err != nil {
+		return Rule{}, err
+	}
+	rule := Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation}
+	if rs.Delay != nil && (rs.Errors != nil || rs.errorsIsNull) {
+		return Rule{}, errors.New("errors are not allowed with delay")
+	}
+	if rs.Errors != nil {
+		if len(rs.Errors) == 0 {
+			return Rule{}, errors.New("errors must not be empty")
+		}
+		if rs.Probability != nil || rs.probabilityIsNull {
+			return Rule{}, errors.New("probability is not allowed with errors")
+		}
+		rule.Errors, err = rs.errorChoices(catalog)
+		return rule, err
+	}
+	rule.Probability, err = requiredProbability("probability", rs.Probability)
+	if err != nil {
+		return Rule{}, err
+	}
+	if rs.Delay != nil {
+		rule.Delay, err = rs.Delay.resolve()
+	}
+	return rule, err
+}
+
+// DelaySpec is a DelayRange as data. Max is required and Min defaults to zero.
+type DelaySpec struct {
+	Min *string `json:"min,omitzero"`
+	Max *string `json:"max"`
+}
+
+func (d DelaySpec) resolve() (*DelayRange, error) {
+	if d.Max == nil {
+		return nil, errors.New("delay.max is required")
+	}
+	maxDelay, err := time.ParseDuration(*d.Max)
+	if err != nil {
+		return nil, fmt.Errorf("delay.max: %w", err)
+	}
+	span := &DelayRange{Max: maxDelay}
+	if d.Min != nil {
+		span.Min, err = time.ParseDuration(*d.Min)
+		if err != nil {
+			return nil, fmt.Errorf("delay.min: %w", err)
+		}
+	}
+	return span, nil
 }
 
 func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
@@ -78,9 +120,16 @@ func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	fields := struct {
 		*ruleSpecFields
 		Probability jsontext.Value `json:"probability"`
+		Errors      jsontext.Value `json:"errors"`
 	}{ruleSpecFields: (*ruleSpecFields)(rs)}
 	if err := json.UnmarshalDecode(dec, &fields); err != nil {
 		return err
+	}
+	if len(fields.Errors) != 0 {
+		rs.errorsIsNull = fields.Errors.Kind() == 'n'
+		if err := json.Unmarshal(fields.Errors, &rs.Errors, dec.Options()); err != nil {
+			return fmt.Errorf("errors: %w", err)
+		}
 	}
 	if len(fields.Probability) == 0 {
 		return nil

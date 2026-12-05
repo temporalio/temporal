@@ -138,7 +138,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	return on
 }
 
-// FaultKey is a failpoint key for injecting an error.
+// FaultKey is a failpoint key for injecting an error or delay.
 type FaultKey struct {
 	name string
 }
@@ -170,9 +170,9 @@ func (k FaultKey) NewFailpoint() *Failpoint[error] {
 	return &Failpoint[error]{name: k.name}
 }
 
-// Fail returns the error from a matching registration or, if none matches, from the first matching
-// rule. It returns nil if neither supplies an error or if the failpoint is released from Block.
-// If ctx ends while a block holds the execution, Fail returns ctx.Err().
+// Fail uses a matching registration or the first matching rule. It returns a configured error, or
+// nil if no error is configured or a wait completes or is released. If ctx ends during a Block,
+// Pause, or rule delay, Fail returns ctx.Err().
 // A nil Registry has no failpoints or rules.
 func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeValue) error {
 	if registry == nil {
@@ -180,6 +180,9 @@ func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeVa
 	}
 	fp, result := registry.resolve(k.name, scope)
 	if fp == nil {
+		if result.delay > 0 {
+			return waitDelay(ctx, result.delay, nil)
+		}
 		return result.err
 	}
 	typed, ok := fp.(*Failpoint[error])
@@ -226,7 +229,8 @@ func (k HookKey[T]) NewFailpoint() *Failpoint[T] {
 }
 
 // Execute returns the value that the failpoint for the scope sets, and true. It returns the zero
-// value and false if no failpoint applies, the failpoint is off, or a blocked execution resumes.
+// value and false if no failpoint applies, the failpoint is off, or a blocked or paused execution
+// resumes.
 // It uses the same registration lookup as Switch.Trip and ignores rules.
 //
 // A nil Registry has no failpoints.

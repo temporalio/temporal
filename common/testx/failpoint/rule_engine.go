@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sync/atomic"
+	"time"
 )
 
 // ruleList is one version of the rules. Only its caches and counters change.
@@ -27,6 +28,9 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 			continue
 		}
 		rule.Errors = slices.Clone(rule.Errors)
+		if rule.Delay != nil {
+			rule.Delay = new(*rule.Delay)
+		}
 		next.rules[i] = &ruleState{Rule: rule}
 	}
 	return next
@@ -94,9 +98,20 @@ func nameMix(name string) uint64 {
 // key fires. The scope selects an execution's counter but is not hashed, so the same seed fires the
 // same execution numbers in every scope.
 func draw(seed, mix, n uint64) float64 {
+	pcg := seededDraw(seed, mix, n)
+	return float64(pcg.Uint64()>>11) / (1 << 53)
+}
+
+func seededDraw(seed, mix, n uint64) rand.PCG {
 	var pcg rand.PCG
 	pcg.Seed(seed^mix, n)
-	return float64(pcg.Uint64()>>11) / (1 << 53)
+	return pcg
+}
+
+func sampleDelay(span DelayRange, seed, mix, n uint64) time.Duration {
+	const delaySalt = 0x9e3779b97f4a7c15
+	pcg := seededDraw(seed^delaySalt, mix, n)
+	return span.Min + time.Duration(rand.New(&pcg).Uint64N(uint64(span.Max-span.Min)+1))
 }
 
 type candidate struct {
@@ -107,6 +122,7 @@ type candidate struct {
 type ruleResult struct {
 	fired bool
 	err   error
+	delay time.Duration
 }
 
 func (c candidate) fire(seed uint64, scope Scope) ruleResult {
@@ -115,10 +131,12 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	}
 	n := c.key.counter(scope).Add(1)
 	d := draw(seed, c.key.nameMix, n)
-	switch c.rule.valueType() {
-	case nil:
-		return ruleResult{fired: d < c.rule.Probability}
-	case errorType:
+	switch {
+	case c.rule.Delay != nil:
+		if d < c.rule.Probability {
+			return ruleResult{fired: true, delay: sampleDelay(*c.rule.Delay, seed, c.key.nameMix, n)}
+		}
+	case len(c.rule.Errors) > 0:
 		sum := 0.0
 		for _, choice := range c.rule.Errors {
 			sum += choice.Probability
@@ -127,6 +145,7 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 			}
 		}
 	default:
+		return ruleResult{fired: d < c.rule.Probability}
 	}
 	return ruleResult{}
 }

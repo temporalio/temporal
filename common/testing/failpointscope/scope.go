@@ -7,15 +7,21 @@ import (
 
 // The names of the dimensions in the scope of a rule.
 const (
-	NamespaceIDName = "namespaceID"
+	NamespaceIDName   = "namespaceID"
+	RemoteClusterName = "remoteCluster"
 )
 
 // NamespaceID is the ID of the namespace a call site reports for an execution.
 var NamespaceID = failpoint.NewDimension(NamespaceIDName)
 
+var RemoteCluster = failpoint.NewDimension(RemoteClusterName)
+
 // RuleDimensions are the dimensions a failpoint rule's scope can name.
 // Use scope: {namespaceID: <id>} to limit a rule to that namespace.
-var RuleDimensions = map[string]failpoint.Dimension{NamespaceIDName: NamespaceID}
+var RuleDimensions = map[string]failpoint.Dimension{
+	NamespaceIDName:   NamespaceID,
+	RemoteClusterName: RemoteCluster,
+}
 
 // NamespaceScope reports the namespace ID of an execution. An empty ID yields an empty scope.
 func NamespaceScope(id namespace.ID) failpoint.Scope {

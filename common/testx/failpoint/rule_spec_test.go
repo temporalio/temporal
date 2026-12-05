@@ -1,7 +1,9 @@
 package failpoint_test
 
 import (
+	"maps"
 	"testing"
+	"time"
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
@@ -15,6 +17,48 @@ type specSuite struct {
 
 func TestSpecSuite(t *testing.T) {
 	parallelsuite.Run(t, &specSuite{})
+}
+
+func (s *specSuite) TestDelayRules() {
+	for _, tc := range []struct {
+		name       string
+		delay      map[string]any
+		additional map[string]any
+		wantMin    time.Duration
+		wantErr    string
+	}{
+		{name: "duration strings", delay: map[string]any{"min": "1s", "max": "10s"}, wantMin: time.Second},
+		{name: "default minimum", delay: map[string]any{"max": "10s"}},
+		{name: "missing maximum", delay: map[string]any{"min": "1s"}, wantErr: "delay.max is required"},
+		{name: "null maximum", delay: map[string]any{"max": nil}, wantErr: "delay.max is required"},
+		{name: "zero maximum", delay: map[string]any{"max": "0s"}, wantErr: "maximum must be positive"},
+		{name: "invalid duration", delay: map[string]any{"min": "soon", "max": "10s"}, wantErr: "delay.min: time: invalid duration"},
+		{name: "numeric duration", delay: map[string]any{"max": 10}, wantErr: "invalid failpoint rules"},
+		{name: "null probability", delay: map[string]any{"max": "10s"}, additional: map[string]any{"probability": nil}, wantErr: "probability is required"},
+		{name: "mixed with errors", delay: map[string]any{"max": "10s"}, additional: map[string]any{"errors": map[string]any{"Boom": 1}}, wantErr: "errors are not allowed with delay"},
+		{name: "mixed with null errors", delay: map[string]any{"max": "10s"}, additional: map[string]any{"errors": nil}, wantErr: "errors are not allowed with delay"},
+	} {
+		s.Run(tc.name, func(s *specSuite) {
+			rule := map[string]any{"key": delayKey.Name(), "activationProbability": 1, "probability": 1, "delay": tc.delay}
+			maps.Copy(rule, tc.additional)
+			spec, err := failpoint.DecodeRules(map[string]any{"rules": []any{rule}})
+			if err != nil {
+				s.NotEmpty(tc.wantErr)
+				s.ErrorContains(err, tc.wantErr)
+				return
+			}
+			set, err := spec.Resolve(nil, 42, nil)
+			if tc.wantErr != "" {
+				s.ErrorContains(err, tc.wantErr)
+				return
+			}
+			s.NoError(err)
+			s.Equal([]failpoint.Rule{{
+				Key: failpoint.KeyPattern(delayKey.Name()), ActivationProbability: 1, Probability: 1,
+				Delay: &failpoint.DelayRange{Min: tc.wantMin, Max: 10 * time.Second},
+			}}, set.Rules)
+		})
+	}
 }
 
 func (s *specSuite) TestDecode() {

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // maxMissedScopes bounds the scopes that RecordMisses remembers.
@@ -32,9 +33,10 @@ type actionConfig[T any] struct {
 	action   Action
 	value    T
 	callback func() T
+	duration time.Duration
 
-	// Each armed block owns its channels. Only arrival closes arrived. Disabling or reconfiguring
-	// closes release, so Wait distinguishes arrival from release without relocking.
+	// Each armed block or pause owns its release channel. Only arrival closes arrived. Disabling
+	// or reconfiguring closes release, so Wait distinguishes arrival from release without relocking.
 	release    chan struct{}
 	arrived    chan struct{}
 	hasArrived bool
@@ -113,7 +115,7 @@ func (f *Failpoint[T]) install(config actionConfig[T]) {
 	f.config = config
 }
 
-// Disable turns off the failpoint and releases blocked executions and Wait callers.
+// Disable turns off the failpoint and releases blocked and paused executions and Wait callers.
 func (f *Failpoint[T]) Disable() {
 	f.install(actionConfig[T]{})
 }
@@ -125,6 +127,16 @@ func (f *Failpoint[T]) Block() {
 		action:  ActionBlock,
 		release: make(chan struct{}),
 		arrived: make(chan struct{}),
+	})
+}
+
+// Pause delays executions independently for duration. Disabling or reconfiguring ends active pauses.
+// FaultKey executions can also end when their context is done.
+func (f *Failpoint[T]) Pause(duration time.Duration) {
+	f.install(actionConfig[T]{
+		action:   ActionPause,
+		duration: duration,
+		release:  make(chan struct{}),
 	})
 }
 
@@ -182,7 +194,7 @@ func (f *Failpoint[T]) Call(fn func() T) {
 	f.install(actionConfig[T]{action: ActionCall, callback: fn})
 }
 
-// execute snapshots the configuration so blocking and callbacks can run without the failpoint lock.
+// execute snapshots the configuration so waits and callbacks can run without the failpoint lock.
 func (f *Failpoint[T]) execute(ctx context.Context) (value T, ok bool, err error) {
 	f.mu.Lock()
 	if f.config.action == ActionNone {
@@ -208,9 +220,25 @@ func (f *Failpoint[T]) execute(ctx context.Context) (value T, ok bool, err error
 		case <-ctx.Done():
 			return value, false, ctx.Err()
 		}
+	case ActionPause:
+		return value, false, waitDelay(ctx, config.duration, config.release)
 	default:
 	}
 	return value, false, nil
+}
+
+func waitDelay(ctx context.Context, duration time.Duration, release <-chan struct{}) error {
+	if duration <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(duration)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-release:
+	case <-ctx.Done():
+	}
+	return ctx.Err()
 }
 
 // SwitchFailpoint controls a switch and starts disabled.
@@ -235,7 +263,7 @@ func engineOf[F failpointFacade](fp F) entry {
 		return typed
 	default:
 		//nolint:forbidigo // a failpoint of an unknown type is a programming error
-		panic(fmt.Sprintf("failpoint: %T is not a failpoint of a Switch, FaultKey, or Key", fp))
+		panic(fmt.Sprintf("failpoint: %T is not a failpoint of a Switch, FaultKey, or HookKey", fp))
 	}
 }
 
@@ -276,7 +304,12 @@ func (f *SwitchFailpoint) Block() {
 	f.engine.Block()
 }
 
-// Disable turns off the failpoint and releases blocked executions and Wait callers.
+// Pause delays executions independently for duration. Disabling or reconfiguring ends active pauses.
+func (f *SwitchFailpoint) Pause(duration time.Duration) {
+	f.engine.Pause(duration)
+}
+
+// Disable turns off the failpoint and releases blocked and paused executions and Wait callers.
 func (f *SwitchFailpoint) Disable() {
 	f.engine.Disable()
 }

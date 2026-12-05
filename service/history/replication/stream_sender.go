@@ -29,18 +29,22 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
 	TaskMaxSkipCount = 1000
 )
+
+var replicationSendDelay = failpoint.NewFaultKey("replication.sendDelay", "Delays sending a replication task to a remote cluster.")
 
 type (
 	StreamSender interface {
@@ -68,6 +72,7 @@ type (
 		flowController          SenderFlowController
 		sendLock                sync.Mutex
 		ssRateLimiter           ServerSchedulerRateLimiter
+		failpointRegistry       *failpoint.Registry
 	}
 )
 
@@ -82,6 +87,7 @@ func NewStreamSender(
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
 	config *configs.Config,
+	failpointRegistry *failpoint.Registry,
 ) *StreamSenderImpl {
 	logger := log.With(
 		shardContext.GetLogger(),
@@ -113,6 +119,7 @@ func NewStreamSender(
 		readerGroup:             newReaderGroupIfEnabled(config.EnableReplicationReaderGroup, shardContext, clientShardKey, tieredStackEnabled, logger),
 		flowController:          NewSenderFlowController(config, logger),
 		ssRateLimiter:           ssRateLimiter,
+		failpointRegistry:       failpointRegistry,
 	}
 }
 
@@ -519,6 +526,22 @@ func (s *StreamSenderImpl) sendTasks(
 	if err != nil {
 		return err
 	}
+
+	registry := s.failpointRegistry
+	delayCtx := ctx
+	if registry != nil {
+		var cancel context.CancelFunc
+		delayCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		shutdown := s.shutdownChan.Channel()
+		go func() {
+			select {
+			case <-shutdown:
+				cancel()
+			case <-delayCtx.Done():
+			}
+		}()
+	}
 	skipCount := 0
 Loop:
 	for iter.HasNext() {
@@ -629,6 +652,13 @@ Loop:
 				}
 				metrics.ReplicationRateLimitLatency.With(s.metrics).Record(time.Since(rlStartTime), metrics.OperationTag(TaskOperationTag(task)))
 			}
+			if registry != nil {
+				scope := append(failpointscope.NamespaceScope(namespace.ID(item.GetNamespaceID())),
+					failpointscope.RemoteCluster.Is(s.clientClusterName))
+				if err := replicationSendDelay.Fail(delayCtx, registry, scope...); err != nil {
+					return fmt.Errorf("replication send delay: %w", err)
+				}
+			}
 			if s.config.EmitReplicationLifecycleEvents() {
 				s.emitReplicationSent(task, item)
 			}
@@ -676,6 +706,9 @@ Loop:
 			metrics.ReplicationTaskPriorityTag(priority),
 		)
 		if err != nil {
+			if errors.Is(err, context.Canceled) && s.shutdownChan.IsShutdown() {
+				return nil
+			}
 			metrics.ReplicationTaskSendError.With(s.metrics).Record(
 				int64(1),
 				metrics.FromClusterIDTag(s.serverShardKey.ClusterID),

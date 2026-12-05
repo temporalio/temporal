@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/failpoint"
@@ -85,6 +86,16 @@ func (s *failpointSuite) TestSwitchActions() {
 		s.Equal(1, calls, "On replaces the callback")
 	})
 
+	s.Run("pause waits and reports false", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := register(testSwitch)
+			fp.Pause(time.Second)
+			start := time.Now()
+			s.False(testSwitch.Trip(registry))
+			s.Equal(time.Second, time.Since(start))
+		})
+	})
+
 	s.Run("block holds the execution and then reports false", func(s *failpointSuite) {
 		s.Synctest(func(s *failpointSuite) {
 			registry, fp := register(testSwitch)
@@ -97,6 +108,53 @@ func (s *failpointSuite) TestSwitchActions() {
 			s.Empty(result, "the execution is held")
 			fp.Disable()
 			s.False(s.Rcv(result))
+		})
+	})
+}
+
+func (s *failpointSuite) TestPause() {
+	for _, tc := range []struct {
+		name    string
+		release func(*failpoint.Failpoint[int])
+	}{
+		{"disable", (*failpoint.Failpoint[int]).Disable},
+		{"reconfigure", func(fp *failpoint.Failpoint[int]) { fp.Return(1) }},
+	} {
+		s.Run(tc.name, func(s *failpointSuite) {
+			s.Synctest(func(s *failpointSuite) {
+				registry, fp := register(intKey)
+				fp.Pause(time.Hour)
+				done := startIntExecution(registry)
+				s.requireParked(done)
+
+				tc.release(fp)
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					s.Fail("pause is still held")
+				}
+			})
+		})
+	}
+
+	s.Run("executions pause independently", func(s *failpointSuite) {
+		s.Synctest(func(s *failpointSuite) {
+			registry, fp := register(intKey)
+			fp.Pause(time.Minute)
+			start := time.Now()
+			first := startIntExecution(registry)
+			s.requireParked(first)
+
+			<-time.After(time.Second)
+			second := startIntExecution(registry)
+			s.requireParked(second)
+
+			s.Rcv(first)
+			s.Equal(time.Minute, time.Since(start))
+			s.requireParked(second)
+			s.Rcv(second)
+			s.Equal(time.Minute+time.Second, time.Since(start))
 		})
 	})
 }
