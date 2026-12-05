@@ -141,7 +141,7 @@ func TestSubscribeGradualChange_TimerFiresExactlyAtTransitionTime(t *testing.T) 
 	ts.Update(gc.When(key))
 	await.Require(t.Context(), t, func(t *await.T) {
 		require.Equal(t, []bool{true}, callbackVals.get())
-	}, time.Second, await.PollFixed(time.Millisecond))
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 }
 
 func TestGradualChangeWhen_DifferentKeysHaveDifferentTimes(t *testing.T) {

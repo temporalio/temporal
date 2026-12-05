@@ -600,7 +600,7 @@ CheckHistoryLoopForSignalSent:
 		_, err = externalPoller.PollAndProcessWorkflowTask(testcore.WithDumpHistory)
 		env.Logger.Info("PollAndProcessWorkflowTask", tag.Error(err))
 		s.NoError(err)
-	}, 10*time.Second)
+	})
 
 	s.False(workflowComplete)
 	s.NotNil(signalEvent)

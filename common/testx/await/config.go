@@ -9,9 +9,18 @@ import (
 
 const (
 	attemptTimeoutEnvVar  = "AWAIT_ATTEMPT_TIMEOUT"
+	timeoutEnvVar         = "AWAIT_TIMEOUT"
 	pollIntervalEnvVar    = "AWAIT_POLL_INTERVAL"
 	maxPollIntervalEnvVar = "AWAIT_MAX_POLL_INTERVAL"
 )
+
+// defaultTimeout is how long an await polls when a call does not set [Timeout].
+// The timeoutEnvVar environment variable overrides it.
+const defaultTimeout = 10 * time.Second
+
+// defaultAttemptTimeout is how long a single attempt may run. The attemptTimeoutEnvVar
+// environment variable overrides it.
+const defaultAttemptTimeout = 10 * time.Second
 
 // defaultPollInterval is where polling starts when a call does not choose.
 // The pollIntervalEnvVar environment variable overrides it.
@@ -33,21 +42,25 @@ type config struct {
 	timeoutMsg     string
 }
 
+// newConfig returns the defaults: a 10s timeout, and backoff from the default
+// poll interval.
 func newConfig() config {
 	return config{
-		attemptTimeout: envDuration(attemptTimeoutEnvVar, 10*time.Second),
+		totalTimeout:   envDuration(timeoutEnvVar, defaultTimeout),
+		pollInterval:   envDuration(pollIntervalEnvVar, defaultPollInterval),
+		attemptTimeout: envDuration(attemptTimeoutEnvVar, defaultAttemptTimeout),
 	}
 }
 
+// legacyConfig returns the config for the variants that take their timeout and
+// poll interval positionally.
 func legacyConfig(timeout, pollInterval time.Duration, timeoutMsg string) config {
 	cfg := newConfig()
 	cfg.totalTimeout = timeout
-	cfg.pollInterval = checkPollInterval(pollInterval)
-	if cfg.pollInterval == 0 {
-		cfg.pollInterval = envDuration(pollIntervalEnvVar, defaultPollInterval)
-	} else {
+	if checkPollInterval(pollInterval) > 0 {
 		// A positional interval predates backoff and stays constant: conditions
 		// that act on every attempt depend on how often they are polled.
+		cfg.pollInterval = pollInterval
 		cfg.pollFixed = true
 	}
 	cfg.timeoutMsg = timeoutMsg
@@ -65,6 +78,19 @@ func envDuration(name string, fallback time.Duration) time.Duration {
 
 // Option customizes how [Require] and [RequireTrue] poll.
 type Option func(*config)
+
+// Timeout sets how long to keep polling before the await fails. Without it the
+// await polls for 10s, or for the AWAIT_TIMEOUT duration. It is capped at the
+// context's own deadline and at the `go test -timeout` deadline. It panics if d
+// is not positive.
+func Timeout(d time.Duration) Option {
+	if d <= 0 {
+		panic(fmt.Sprintf("await: non-positive timeout %v", d)) //nolint:forbidigo // a non-positive timeout is a programming error
+	}
+	return func(c *config) {
+		c.totalTimeout = d
+	}
+}
 
 // PollBackoff sets the wait after the first attempt. The wait doubles after each
 // attempt, up to the maximum poll interval; an initial interval at or above the
@@ -115,18 +141,27 @@ func checkPollInterval(interval time.Duration) time.Duration {
 	return interval
 }
 
-// with returns the config with opts applied.
-func (c config) with(opts []Option) config {
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&c)
+// Options combines opts into one option that applies them in order, so a set of
+// options that is used together can be named and reused. A later option overrides
+// an earlier one, whether it comes from the same set or follows it in a call.
+func Options(opts ...Option) Option {
+	return func(c *config) {
+		for _, opt := range opts {
+			if opt != nil {
+				opt(c)
+			}
 		}
 	}
+}
+
+// with returns the config with opts applied.
+func (c config) with(opts []Option) config {
+	Options(opts...)(&c)
 	return c
 }
 
 // durationEnvVars lists the environment variables that hold durations.
-var durationEnvVars = []string{attemptTimeoutEnvVar, pollIntervalEnvVar, maxPollIntervalEnvVar, softDeadlockTimeoutEnvVar, hardDeadlockTimeoutEnvVar}
+var durationEnvVars = []string{attemptTimeoutEnvVar, timeoutEnvVar, pollIntervalEnvVar, maxPollIntervalEnvVar, softDeadlockTimeoutEnvVar, hardDeadlockTimeoutEnvVar}
 
 // checkEnv fails the test if a duration environment variable is set to
 // anything other than a positive Go duration, instead of ignoring it.

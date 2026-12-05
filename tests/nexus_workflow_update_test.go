@@ -348,7 +348,7 @@ func (s *NexusWorkflowUpdateTestSuite) getOperationResult(
 		})
 		s.NoError(err)
 		s.Equal(enumspb.NEXUS_OPERATION_WAIT_STAGE_CLOSED, resp.GetWaitStage(), "operation not closed")
-	}, 30*time.Second)
+	}, await.Timeout(30*time.Second))
 	if failure := resp.GetFailure(); failure != nil {
 		return temporal.GetDefaultFailureConverter().FailureToError(failure)
 	}
@@ -370,12 +370,12 @@ func (s *NexusWorkflowUpdateTestSuite) awaitOperationStarted(caller *updateNexus
 			})
 			s.NoError(err)
 			s.NotEqual(enumspb.NEXUS_OPERATION_WAIT_STAGE_UNSPECIFIED, resp.GetWaitStage(), "operation not started")
-		}, 10*time.Second)
+		})
 		return
 	}
 	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
 		s.NotNil(s.findHistoryEvent(caller.env, op.workflowRun.GetID(), op.workflowRun.GetRunID(), enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED))
-	}, 10*time.Second)
+	})
 }
 
 // cancelOperation requests cancellation of the operation.
@@ -589,7 +589,7 @@ func (s *NexusWorkflowUpdateTestSuite) assertUpdateCallbackDelivered(
 		s.NotNil(cb, "no callback links to the caller: %v", desc.GetCallbacks())
 		s.Equal(updateID, cb.GetTrigger().GetUpdateWorkflowExecutionCompleted().GetUpdateId())
 		s.Equal(enumspb.CALLBACK_STATE_SUCCEEDED, cb.GetState(), "callback: %v", cb)
-	}, 10*time.Second)
+	})
 }
 
 // assertUpdateLinksAndCallback verifies the links in both directions and the update callback:
@@ -611,7 +611,7 @@ func (s *NexusWorkflowUpdateTestSuite) assertUpdateLinksAndCallback(
 func (s *NexusWorkflowUpdateTestSuite) awaitUpdateAccepted(env *NexusTestEnv, workflowID, runID string) {
 	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
 		s.NotNil(s.findHistoryEvent(env, workflowID, runID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED), "update not yet accepted")
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 }
 
 // startWorker creates a worker on the given task queue, registers wf, starts it,
@@ -944,7 +944,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestDescribeWorkflowShowsUpdateCallbacks(
 			}
 		}
 		s.True(found, "expected to find callback with URL %s", callbackURL)
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Complete the update and stop the workflow.
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "complete-update", nil))
@@ -1183,7 +1183,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateCallbackAfterResetCompl
 	// Wait for the update to complete in the new run before sending the second operation.
 	s.Await(func(s *NexusWorkflowUpdateTestSuite) {
 		s.NotNil(s.findHistoryEvent(env, cfg.childWfID, resetResp.RunId, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_COMPLETED), "update not yet completed in new run")
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 
 	// Second operation: targets the same update ID.
 	// Since the update is already completed in the new run, AttachCallbacks fires the callback.
@@ -1663,7 +1663,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateCallbackOnNexusOperatio
 			}
 		}
 		s.Equal(1, completedCount, "the update must complete exactly once; canceling the caller's nexus operation must not duplicate delivery")
-	}, 10*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.PollBackoff(500*time.Millisecond))
 
 	s.assertUpdateLinksAndCallback(caller, op, cfg.childWfID, targetRun.GetRunID(), cfg.updateID)
 }
@@ -2135,7 +2135,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateNexusHandlerCallbackLin
 		s.Len(desc.GetCallbacks(), 1)
 		callbackInfo = desc.GetCallbacks()[0]
 		s.Equal(enumspb.CALLBACK_STATE_SUCCEEDED, callbackInfo.GetState())
-	}, 10*time.Second)
+	})
 
 	s.Equal(updateID, callbackInfo.GetTrigger().GetUpdateWorkflowExecutionCompleted().GetUpdateId())
 	// TODO(https://github.com/temporalio/temporal/issues/11958): Callback invocations should have their own request ID, since its used as an idempotency key.
@@ -2220,7 +2220,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestLinkOnUpdateReadmittedAfterRegistryCl
 				WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_UNSPECIFIED},
 			})
 			return err == nil && resp.GetStage() >= enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED
-		}, 10*time.Second, await.PollFixed(10*time.Millisecond))
+		}, await.PollFixed(10*time.Millisecond))
 	}
 	waitUpdateAdmitted()
 

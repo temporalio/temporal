@@ -18,6 +18,7 @@ import (
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/tests/testcore"
@@ -263,7 +264,7 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentVersionAbsorbsUnversionedBacklog
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			currentStatsExpectation,
 		)
-	}, 10*time.Second)
+	})
 
 	// The backlog count for the activity task queue should be equal to the number of activities scheduled since the activity task queue is part of the current version.
 	activitesToSchedule := 10 * env.partitionCount
@@ -298,7 +299,7 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentVersionAbsorbsUnversionedBacklog
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 			activityStatsExpectation,
 		)
-	}, 10*time.Second)
+	})
 }
 
 func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBacklog(behavior testcore.MatchingBehavior) {
@@ -391,7 +392,7 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			legacyExpectation,
 		)
-	}, 10*time.Second)
+	})
 
 	// Here, since the activity task queue is present both in the current and in the ramping version, the backlog count would differ depending on the version described.
 	// Poll with BOTH buildIDs in parallel to drain all workflow tasks (hash distribution splits them between current and ramping)
@@ -460,7 +461,7 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 			activitiesOnRampingVersionExpectation,
 		)
 
-	}, 10*time.Second)
+	})
 }
 
 func (s *TaskQueueStatsVersionSuite) TestCurrentAbsorbsUnversionedBacklog_WhenRampingToUnversioned(behavior testcore.MatchingBehavior) {
@@ -532,7 +533,7 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentAbsorbsUnversionedBacklog_WhenRa
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			legacyExpectation,
 		)
-	}, 10*time.Second)
+	})
 }
 
 func (s *TaskQueueStatsVersionSuite) TestRampingAbsorbsUnversionedBacklog_WhenCurrentIsUnversioned(behavior testcore.MatchingBehavior) {
@@ -605,7 +606,7 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAbsorbsUnversionedBacklog_WhenCu
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			legacyExpectation,
 		)
-	}, 10*time.Second)
+	})
 }
 
 func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversionedBacklog(behavior testcore.MatchingBehavior) {
@@ -685,7 +686,7 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 			inactiveBuildID,
 			inactiveExpectation,
 		)
-	}, 10*time.Second)
+	})
 
 	// Polling the workflow tasks and scheduling activities
 	s.pollWorkflowTasksAndScheduleActivitiesParallel(env,
@@ -775,7 +776,7 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 			inactiveBuildID,
 			inactiveActivityExpectation,
 		)
-	}, 10*time.Second)
+	})
 }
 
 // requireWDVTaskQueueStatsRelaxed asserts task queue statistics by allowing for over-counting in multi-partition ramping scenarios.
@@ -1237,7 +1238,7 @@ func (s *TaskQueueStatsVersionSuite) createVersionsInTaskQueue(ctx context.Conte
 		s.NotNil(resp)
 		s.NotNil(env.findVersionTaskQueue(resp.GetVersionTaskQueues(), tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW))
 		s.NotNil(env.findVersionTaskQueue(resp.GetVersionTaskQueues(), tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
-	}, 10*time.Second)
+	})
 }
 
 // TODO (Shivam): Remove this guy.
@@ -1393,7 +1394,7 @@ func (env *taskQueueStatsContext) validateRates(
 			s.Greater(resp.Stats.TasksDispatchRate, float32(0),
 				"%s: TasksDispatchRate should be > 0, got %f", label, resp.Stats.TasksDispatchRate)
 		}
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 func (env *taskQueueStatsContext) validateTaskQueueStatsByType(
@@ -1458,7 +1459,7 @@ func (env *taskQueueStatsContext) validateDescribeTaskQueueWithDefaultMode(
 			// Per priority stats are only available with the priority matcher and when they've been actively used.
 			env.validateTaskQueueStatsByPriority(s, label, resp.StatsByPriorityKey, expectation)
 		}
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 func (env *taskQueueStatsContext) validateDescribeTaskQueueWithEnhancedMode(
@@ -1517,7 +1518,7 @@ func (env *taskQueueStatsContext) validateDescribeTaskQueueWithEnhancedMode(
 
 			validateTaskQueueStats(s, "DescribeTaskQueue_EnhancedMode["+tqType.String()+"]", info.Stats, expectation)
 		}
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 func (env *taskQueueStatsContext) validateDescribeWorkerDeploymentVersion(
@@ -1561,7 +1562,7 @@ func (env *taskQueueStatsContext) validateDescribeWorkerDeploymentVersion(
 			}
 		}
 		s.Failf("task queue not found", "Task queue %s of type %s not found in response", tqName, tqType)
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 }
 
 func (env *taskQueueStatsContext) validateTaskQueueStatsByPriority(

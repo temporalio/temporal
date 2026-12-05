@@ -10,6 +10,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 )
 
@@ -36,7 +37,7 @@ func (env *NexusTestEnv) awaitBatchDeleted(s parallelsuite.Scope, op startedNexu
 		})
 		var notFound *serviceerror.NotFound
 		s.Require().ErrorAs(err, &notFound)
-	}, 10*time.Second)
+	}, await.Timeout(10*time.Second))
 }
 
 func (s *NexusStandaloneBatchDeleteTestSuite) TestNexusOperationBatchDelete_Success() {

@@ -230,7 +230,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 			s.Len(description.GetPendingActivities(), 1)
 			s.Positive(internalWorkflow.startedActivityCount.Load())
 		}
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	for _, workflowRun := range workflowRuns {
 		resp, err := env.FrontendClient().PauseActivity(ctx, &workflowservice.PauseActivityRequest{
@@ -251,7 +251,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 			s.Len(description.PendingActivities, 1)
 			s.True(description.PendingActivities[0].Paused)
 		}
-	}, 5*time.Second)
+	}, await.Timeout(5*time.Second))
 
 	query := fmt.Sprintf("WorkflowType='%s' AND ExecutionStatus = 'Running'", workflowTypeName)
 	s.Await(func(s *ActivityApiBatchUnpauseClientTestSuite) {
@@ -262,7 +262,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 		})
 		s.NoError(err)
 		s.Len(listResp.GetExecutions(), workflowCount)
-	}, 5*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	jobID := uuid.NewString()
 	_, err := env.SdkClient().WorkflowService().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
@@ -285,7 +285,7 @@ func (s *ActivityApiBatchUnpauseClientTestSuite) TestActivityBatchUnpause_MatchA
 		})
 		s.NoError(err)
 		s.Equal(enumspb.BATCH_OPERATION_STATE_COMPLETED, descResp.GetState())
-	}, 15*time.Second)
+	}, await.Timeout(15*time.Second))
 
 	for _, workflowRun := range workflowRuns {
 		description, err := env.SdkClient().DescribeWorkflowExecution(ctx, workflowRun.GetID(), workflowRun.GetRunID())

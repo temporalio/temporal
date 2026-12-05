@@ -527,5 +527,5 @@ func requireExportedSpans[T any](
 		actual := project(exporter.GetSpans())
 		s.Len(actual, len(expected))
 		s.Equal(expected, actual)
-	}, 10*time.Second)
+	})
 }

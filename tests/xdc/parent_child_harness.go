@@ -172,7 +172,7 @@ func (s *parentChildXDCTestSuite) runParentChildScenario(scenario parentChildSce
 		runtime.tracef("expectation %d: %s", index+1, expectation.name)
 		await.Require(context.Background(), s.T(), func(t *await.T) {
 			require.NoError(t, expectation.check(t.Context(), runtime))
-		}, testTimeout, await.PollFixed(replicationCheckInterval))
+		}, await.Timeout(testTimeout), await.PollFixed(replicationCheckInterval))
 	}
 }
 
@@ -1204,7 +1204,7 @@ func (r *parentChildScenarioRuntime) forceFailover(ctx context.Context, target p
 			require.NoError(t, describeErr)
 			require.Equal(t, targetCluster, resp.GetReplicationConfig().GetActiveClusterName())
 		}
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 	r.suite.waitForNamespaceCacheRefresh()
 	r.activeClusterIndex = targetClusterIndex
 	r.tracef("  active cluster is now %d (%s)", targetClusterIndex, targetCluster)

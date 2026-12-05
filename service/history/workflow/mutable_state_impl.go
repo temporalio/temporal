@@ -8342,6 +8342,18 @@ func (ms *MutableStateImpl) closeTransaction(
 		return closeTransactionResult{}, err
 	}
 
+	if err := ms.closeTransactionMarkChasmWorkflowDirtyOnClose(ctx, transactionPolicy); err != nil {
+		return closeTransactionResult{}, err
+	}
+	// Materialize CHASM logical tasks before selecting the workflow's skip target.
+	// Preparation may execute immediate pure tasks that add workflow history events.
+	if err := ms.chasmTree.PrepareCloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive); err != nil {
+		return closeTransactionResult{}, err
+	}
+	// Keep changes between PrepareCloseTransaction and FinishCloseTransaction focused on closing the CHASM transaction.
+	// Workflow time skipping can advance ctx.Now() between these phases. CHASM workflow components should avoid
+	// calling ctx.Now() during transaction closing.
+
 	// Save if the state is dirty before closeTransactionPrepareEvents since it flushes the buffer
 	// events, and therefore change the dirty state.
 	isStateDirty := ms.isStateDirty()
@@ -8365,13 +8377,8 @@ func (ms *MutableStateImpl) closeTransaction(
 		ms.closeTransactionStampPrincipal(ctx, workflowEventsSeq, bufferEvents)
 	}
 
-	if err := ms.closeTransactionInvalidateChasmTasksOnClose(ctx, transactionPolicy); err != nil {
-		return closeTransactionResult{}, err
-	}
-
-	// CloseTransaction() on chasmTree may update execution state & status,
-	// so must be called before closeTransactionUpdateTransitionHistory().
-	chasmNodesMutation, err := ms.chasmTree.CloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive)
+	// Finish CHASM tasks before updating transition history and building the mutation.
+	chasmNodesMutation, err := ms.chasmTree.FinishCloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive)
 	if err != nil {
 		return closeTransactionResult{}, err
 	}
@@ -8953,7 +8960,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 	return ms.closeTransactionPrepareReplicationTasks(transactionPolicy, eventBatches, clearBufferEvents)
 }
 
-// closeTransactionInvalidateChasmTasksOnClose marks the CHASM tree dirty when the workflow closes in the
+// closeTransactionMarkChasmWorkflowDirtyOnClose marks the CHASM tree dirty when the workflow closes in the
 // current transaction, so that chasmTree.CloseTransaction() revalidates tasks of non-detached sub-components
 // (e.g. Nexus operations) and removes invalid tasks from persisted component metadata so they aren't regenerated
 // on task refresh or replication. This aligns workflows with other archetypes, whose root lifecycle change dirties
@@ -8971,7 +8978,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 //   - Disabled: every dirty node is written, including the unchanged root. To avoid that write when there is
 //     nothing to revalidate, the tree is only marked dirty when there are Nexus operations, the only
 //     sub-components today whose tasks depend on the workflow being open.
-func (ms *MutableStateImpl) closeTransactionInvalidateChasmTasksOnClose(
+func (ms *MutableStateImpl) closeTransactionMarkChasmWorkflowDirtyOnClose(
 	ctx context.Context,
 	transactionPolicy historyi.TransactionPolicy,
 ) error {
