@@ -397,9 +397,16 @@ func (s *failpointSuite) TestTrip() {
 	acme := registration{tenant.Matches("acme"), true}
 	acmeOff := registration{tenant.Matches("acme"), false}
 	europe := registration{region.Matches("eu"), true}
+	acmeInEurope := acme.matcher.And(europe.matcher)
+	acmeEuropeOn := registration{acmeInEurope, true}
+	acmeEuropeOff := registration{acmeInEurope, false}
+	zone := failpoint.NewDimension("zone")
+	acmeZoneOff := registration{acme.matcher.And(zone.Matches("z1")), false}
+	acmeEuropeZoneOn := registration{acmeInEurope.And(zone.Matches("z1")), true}
 	acmeScope := failpoint.Scope{tenant.Is("acme")}
 	otherScope := failpoint.Scope{tenant.Is("globex")}
-	acmeEurope := failpoint.Scope{tenant.Is("acme"), region.Is("eu")}
+	acmeEuropeScope := failpoint.Scope{tenant.Is("acme"), region.Is("eu")}
+	acmeEuropeZoneScope := failpoint.Scope{tenant.Is("acme"), region.Is("eu"), zone.Is("z1")}
 
 	for _, tc := range []struct {
 		name          string
@@ -414,11 +421,21 @@ func (s *failpointSuite) TestTrip() {
 		{name: "scope value differs", registrations: []registration{acme}, scope: otherScope},
 		{name: "scope dimension differs", registrations: []registration{acme}, scope: failpoint.Scope{region.Is("acme")}},
 		{name: "scoped registration requires scope", registrations: []registration{acme}},
-		{name: "matches a pair in a larger scope", registrations: []registration{europe}, scope: acmeEurope, want: true},
+		{name: "matches a pair in a larger scope", registrations: []registration{europe}, scope: acmeEuropeScope, want: true},
 		{name: "disabled scope overrides earlier fallback", registrations: []registration{unscoped, acmeOff}, scope: acmeScope},
 		{name: "disabled scope overrides later fallback", registrations: []registration{acmeOff, unscoped}, scope: acmeScope},
-		{name: "first scoped match wins", registrations: []registration{europe, acmeOff}, scope: acmeEurope, want: true},
-		{name: "first scoped match wins even if disabled", registrations: []registration{acmeOff, europe}, scope: acmeEurope},
+		{name: "first match wins a tie", registrations: []registration{europe, acmeOff}, scope: acmeEuropeScope, want: true},
+		{name: "first match wins a tie even if disabled", registrations: []registration{acmeOff, europe}, scope: acmeEuropeScope},
+		{name: "matches all pairs in any order", registrations: []registration{acmeEuropeOn}, scope: failpoint.Scope{region.Is("eu"), tenant.Is("acme")}, want: true},
+		{name: "one pair differs", registrations: []registration{acmeEuropeOn}, scope: failpoint.Scope{tenant.Is("acme"), region.Is("us")}},
+		{name: "one pair is missing", registrations: []registration{acmeEuropeOn}, scope: acmeScope},
+		{name: "two pairs override an earlier single pair", registrations: []registration{acmeOff, acmeEuropeOn}, scope: acmeEuropeScope, want: true},
+		{name: "two pairs override a later single pair even if disabled", registrations: []registration{acmeEuropeOff, acme}, scope: acmeEuropeScope},
+		{name: "three pairs override two", registrations: []registration{acmeEuropeOff, acmeEuropeZoneOn}, scope: acmeEuropeZoneScope, want: true},
+		{name: "first match wins a tie between two-pair matchers", registrations: []registration{acmeZoneOff, acmeEuropeOn}, scope: acmeEuropeZoneScope},
+		{name: "single pair applies when a pair is missing", registrations: []registration{acmeEuropeOff, acme}, scope: acmeScope, want: true},
+		{name: "two pairs override the fallback", registrations: []registration{unscoped, acmeEuropeOff}, scope: acmeEuropeScope},
+		{name: "fallback applies when a pair is missing", registrations: []registration{acmeEuropeOff, unscoped}, scope: acmeScope, want: true},
 	} {
 		s.Run(tc.name, func(s *failpointSuite) {
 			registry := failpoint.NewRegistry()

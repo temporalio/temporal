@@ -101,6 +101,8 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		rule := func(key failpoint.KeyPattern, scope failpoint.Matcher) failpoint.Rule {
 			return failpoint.Rule{Key: key, Scope: scope, ActivationProbability: 1, Probability: 1}
 		}
+		byTenant, byRegion := tenant.Matches("a"), region.Matches("eu")
+		tenantRegion := byTenant.And(byRegion)
 		for _, tc := range []struct {
 			name    string
 			rules   []failpoint.Rule
@@ -108,7 +110,11 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		}{
 			{"exact key after pattern", []failpoint.Rule{rule("test.*", failpoint.AnyScope), rule("test.switch", failpoint.AnyScope)}, "never reached"},
 			{"pattern after broader pattern", []failpoint.Rule{rule("*", failpoint.AnyScope), rule("test.*", failpoint.AnyScope)}, "never reached"},
-			{"same scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", tenant.Matches("a"))}, "never reached"},
+			{"same scope", []failpoint.Rule{rule("test.*", byTenant), rule("test.switch", byTenant)}, "never reached"},
+			{"earlier scope is a subset", []failpoint.Rule{rule("test.*", byTenant), rule("test.switch", tenantRegion)}, "never reached"},
+			{"earlier scope is a superset", []failpoint.Rule{rule("test.*", tenantRegion), rule("test.switch", byTenant)}, ""},
+			{"same tenant with different regions", []failpoint.Rule{rule("test.*", tenantRegion), rule("test.switch", byTenant.And(region.Matches("us")))}, ""},
+			{"same region with different tenants", []failpoint.Rule{rule("test.*", tenantRegion), rule("test.switch", tenant.Matches("b").And(byRegion))}, ""},
 			{"any scope before a scope", []failpoint.Rule{rule("test.*", failpoint.AnyScope), rule("test.switch", tenant.Matches("a"))}, "never reached"},
 			{"exact key before pattern", []failpoint.Rule{rule("test.switch", failpoint.AnyScope), rule("test.*", failpoint.AnyScope)}, ""},
 			{"scope before any scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", failpoint.AnyScope)}, ""},

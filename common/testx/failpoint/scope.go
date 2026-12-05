@@ -1,6 +1,11 @@
 package failpoint
 
-import "strings"
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"strings"
+)
 
 // Dimension names one aspect that a call site can tell about an execution, such as the tenant it
 // runs for. The package gives dimensions no meaning; the code that declares one does.
@@ -25,9 +30,12 @@ func (d Dimension) Is[V ~string](value V) ScopeValue {
 }
 
 // Matches returns a Matcher for executions that report value for the dimension. The value can be
-// of any string-based type, and is compared as a string.
+// of any string-based type and is compared as a string. The zero Dimension matches every scope.
 func (d Dimension) Matches[V ~string](value V) Matcher {
-	return Matcher{dimension: d, value: string(value)}
+	if d == (Dimension{}) {
+		return Matcher{}
+	}
+	return Matcher{pairs: [maxMatcherPairs]ScopeValue{d.Is(value)}, pairCount: 1}
 }
 
 // ScopeValue is a value of one dimension.
@@ -56,43 +64,77 @@ func formatScope(scope Scope) string {
 	return strings.Join(parts, " ")
 }
 
-// Matcher selects the executions that a failpoint applies to. The zero Matcher selects every
-// execution.
+const maxMatcherPairs = 4
+
+// Matcher selects executions reporting every dimension value in it. The zero Matcher selects all
+// executions. Equal selections compare equal as Go values.
 type Matcher struct {
-	dimension Dimension
-	value     string
+	pairs     [maxMatcherPairs]ScopeValue
+	pairCount int
 }
 
 // AnyScope is the Matcher of a failpoint that applies to every execution.
 var AnyScope Matcher
 
-// String returns the dimension and the value as name=value, or "any scope" for the zero Matcher.
-func (m Matcher) String() string {
-	if m.any() {
-		return "any scope"
+// And intersects two matchers. It panics if the result exceeds four pairs or repeats a dimension.
+func (m Matcher) And(other Matcher) Matcher {
+	if !m.hasRoomFor(other.pairCount) {
+		//nolint:forbidigo // too many pairs is a programming error
+		panic(fmt.Sprintf("failpoint: a matcher has at most %d pairs, got %d", maxMatcherPairs, m.pairCount+other.pairCount))
 	}
-	return m.dimension.name + "=" + m.value
+	for _, pair := range other.pairs[:other.pairCount] {
+		if !m.addPair(pair) {
+			//nolint:forbidigo // a repeated dimension is a programming error
+			panic(fmt.Sprintf("failpoint: a matcher has dimension %q twice", pair.dimension.name))
+		}
+	}
+	return m
 }
 
-func (m Matcher) any() bool {
-	return m.dimension == Dimension{}
+func (m Matcher) hasRoomFor(pairs int) bool {
+	return pairs <= len(m.pairs)-m.pairCount
+}
+
+// addPair keeps pairs sorted by dimension for value equality. It returns false for a repeated
+// dimension. The caller checks capacity first.
+func (m *Matcher) addPair(pair ScopeValue) bool {
+	i, exists := slices.BinarySearchFunc(m.pairs[:m.pairCount], pair, func(a, b ScopeValue) int {
+		return cmp.Compare(a.dimension.name, b.dimension.name)
+	})
+	if exists {
+		return false
+	}
+	copy(m.pairs[i+1:m.pairCount+1], m.pairs[i:m.pairCount])
+	m.pairs[i] = pair
+	m.pairCount++
+	return true
+}
+
+// String returns the name=value pairs, or "any scope" for the zero Matcher.
+func (m Matcher) String() string {
+	if m.pairCount == 0 {
+		return "any scope"
+	}
+	parts := make([]string, m.pairCount)
+	for i, pair := range m.pairs[:m.pairCount] {
+		parts[i] = pair.String()
+	}
+	return strings.Join(parts, " and ")
 }
 
 func (m Matcher) specificity() int {
-	if m.any() {
-		return 0
-	}
-	return 1
+	return m.pairCount
 }
 
 func (m Matcher) matches(scope Scope) bool {
-	if m.any() {
-		return true
-	}
-	for _, v := range scope {
-		if v.dimension == m.dimension && v.value == m.value {
-			return true
+	for _, pair := range m.pairs[:m.pairCount] {
+		if !slices.Contains(scope, pair) {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+func (m Matcher) subsetOf(other Matcher) bool {
+	return m.matches(other.pairs[:other.pairCount])
 }
