@@ -1,6 +1,7 @@
 package testcore
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -31,6 +32,28 @@ func InjectFailpointIn[F failpointtest.Injectable[F]](
 	// Build a new slice, so that the append can't write into the caller's backing array.
 	scoped := append(slices.Clip(opts), failpointtest.Scoped(failpointscope.NamespaceID.Matches(nsID)))
 	return failpointtest.Inject(t, cluster.host.failpointRegistry, key, scoped...)
+}
+
+// WithFailpoint configures a failpoint before services start. It uses a dedicated cluster because
+// startup runs before a test namespace exists.
+func WithFailpoint[F failpointtest.Injectable[F]](
+	key failpoint.KeyOf[F],
+	configure func(F),
+	opts ...failpointtest.Option,
+) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.dedicatedReason = "failpoint injected at startup"
+		t := o.t
+		o.clusterOptions = append(o.clusterOptions, func(params *testClusterParams) {
+			params.Failpoints = append(params.Failpoints, func(registry *failpoint.Registry) {
+				fp := failpointtest.Inject(t, registry, key, opts...)
+				// The test context ends before cluster teardown, which may wait for blocked calls.
+				context.AfterFunc(t.Context(), fp.Disable)
+				configure(fp)
+			})
+		})
+	}
 }
 
 // FailpointRegistry returns the cluster's failpoint registry. On a shared cluster it also holds

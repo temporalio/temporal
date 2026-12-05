@@ -15,13 +15,13 @@ wildcards, and empty names or descriptions.
 - `NewFaultKey` declares a point that can return an error or wait. `Fail(ctx, registry, scope...)`
   uses a matching registration or the first matching rule when no registration applies. It
   returns the configured error or nil. If the context ends first during a wait, it returns
-  `ctx.Err()`. `FailWith(ctx, registry, arg, scope...)` behaves the same because `Call` callbacks
-  take no argument.
+  `ctx.Err()`. `FailWith(ctx, registry, arg, scope...)` also passes an argument to `CallWith` callbacks.
 
 The `testhooks` package uses `NewHookKey[T](name)` for test-supplied values. Hook keys stay outside
-the declared key inventory and only use test registrations. `Execute` and `ExecuteWith` return a
-value of type `T` and true for `Return` or `Call`. An absent or disabled failpoint or a completed
-wait gives the zero value and false. `Call` callbacks take no argument.
+the declared key inventory and only use test registrations. `Execute(registry, scope...)` returns a
+value of type `T` and true for `Return` or a callback. An absent or disabled failpoint or a completed
+wait gives the zero value and false. `ExecuteWith(registry, arg, scope...)` also passes an argument
+to `CallWith` callbacks.
 
 Pass the optional scope as the final arguments (see below).
 
@@ -132,6 +132,7 @@ scopes with `MissedScopes()`.
 | `On()` | `Trip` returns true | — | — |
 | `Return(v)` | — | `Fail` returns `v` | `Execute` returns `v` and true |
 | `Call(fn)` | runs `fn()` and returns false | returns the result of `fn() error` | returns the result of `fn() T` and true |
+| `CallWith(fn)` | — | returns the result of `fn(A) error` | returns the result of `fn(A) T` and true |
 | `Block()` | waits for release, then returns false | waits for release or context end | waits for release, then returns the zero value and false |
 | `Pause(d)` | waits up to `d`, then returns false | waits up to `d`, or until the context ends | waits up to `d`, then returns the zero value and false |
 
@@ -154,8 +155,29 @@ execution arrives. A held execution does not hold a lock of the failpoint, so th
 using it. The registry disables a failpoint that it removes (`Delete`) or replaces (`Set`), and the
 cleanup of `failpointtest.Inject` does too, so a test that ends cannot strand an execution.
 
-`Call` runs `fn` on the goroutine of the execution without a lock; concurrent executions call it
-in parallel, and `fn` can call the failpoint, for example to `Disable` it.
+`Call` and `CallWith` run `fn` on the executing goroutine without a lock. Concurrent executions
+can overlap, and `fn` can call the failpoint to disable or reconfigure it.
+
+A `CallWith` callback receives its parameter type's zero value when the argument is absent
+or cannot be asserted to that type. A `Call` callback ignores the argument.
+
+### Persistence failpoints in Temporal tests
+
+`faultinjection.FailpointKey(store, method)` returns a fault key for a persistence method. Inject it with
+`env.InjectFailpoint(key)` to limit the fault to the test's namespace ID. Requests without a
+namespace ID, including lookups by namespace name, have an empty scope.
+
+```go
+key := faultinjection.FailpointKey(config.ExecutionStoreName, "CreateWorkflowExecution")
+env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"))
+```
+
+A non-nil error prevents the store method from running. Use `CallWith` to inspect the store's
+argument before deciding whether to return an error. Use `Block` and `Wait` to hold a call,
+then `Disable` to let it proceed.
+
+`testcore.WithFailpoint(key, configure)` configures a failpoint before a dedicated cluster
+starts. Use it for startup calls or unscoped methods such as `UpdateShard`.
 
 ## Chaos
 

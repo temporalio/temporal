@@ -32,7 +32,7 @@ type Failpoint[T any] struct {
 type actionConfig[T any] struct {
 	action   Action
 	value    T
-	callback func() T
+	callback func(any) T
 	duration time.Duration
 
 	// Each armed block or pause owns its release channel. Only arrival closes arrived. Disabling
@@ -191,11 +191,26 @@ func (f *Failpoint[T]) Return(value T) {
 // Call makes Execute return fn's result and true, and makes Fail return fn's result.
 // Callbacks may run concurrently, reenter the failpoint, and outlive Disable or reconfiguration.
 func (f *Failpoint[T]) Call(fn func() T) {
-	f.install(actionConfig[T]{action: ActionCall, callback: fn})
+	f.install(actionConfig[T]{action: ActionCall, callback: func(any) T { return fn() }})
+}
+
+// CallWith passes fn the execution argument, or the zero value of A if the argument is absent or
+// cannot be asserted to A.
+func (f *Failpoint[T]) CallWith[A any](fn func(A) T) {
+	f.install(actionConfig[T]{
+		action: ActionCall,
+		callback: func(arg any) T {
+			if value, ok := arg.(A); ok {
+				return fn(value)
+			}
+			var zero A
+			return fn(zero)
+		},
+	})
 }
 
 // execute snapshots the configuration so waits and callbacks can run without the failpoint lock.
-func (f *Failpoint[T]) execute(ctx context.Context) (value T, ok bool, err error) {
+func (f *Failpoint[T]) execute(ctx context.Context, arg any) (value T, ok bool, err error) {
 	f.mu.Lock()
 	if f.config.action == ActionNone {
 		f.mu.Unlock()
@@ -213,7 +228,7 @@ func (f *Failpoint[T]) execute(ctx context.Context) (value T, ok bool, err error
 	case ActionReturn, ActionOn:
 		return config.value, true, nil
 	case ActionCall:
-		return config.callback(), true, nil
+		return config.callback(arg), true, nil
 	case ActionBlock:
 		select {
 		case <-config.release:

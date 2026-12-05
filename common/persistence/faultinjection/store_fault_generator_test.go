@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/mock"
+	"go.temporal.io/testx/parallelsuite"
 	"go.uber.org/mock/gomock"
 )
 
@@ -162,4 +163,45 @@ func TestFaultInjection_StoreNotConfigured(t *testing.T) {
 	resp2, err := e.CreateWorkflowExecution(context.Background(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, resp2)
+}
+
+type storeFaultInjectorSuite struct {
+	parallelsuite.Suite[*storeFaultInjectorSuite]
+}
+
+func TestStoreFaultInjectorSuite(t *testing.T) {
+	parallelsuite.Run(t, &storeFaultInjectorSuite{})
+}
+
+func (s *storeFaultInjectorSuite) TestRuntimeInjectorPrecedence() {
+	request := &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns"}
+	var calls []string
+	record := func(name string, err error) config.FaultInjector {
+		return func(target config.FaultInjectionTarget) error {
+			s.Equal(config.FaultInjectionTarget{Store: config.ExecutionStoreName, Method: "GetWorkflowExecution", Request: request}, target)
+			calls = append(calls, name)
+			return err
+		}
+	}
+	errExtra := errors.New("extra")
+
+	ctrl := gomock.NewController(s.T())
+	baseFactory := mock.NewMockDataStoreFactory(ctrl)
+	baseStore := mock.NewMockExecutionStore(ctrl)
+	baseFactory.EXPECT().NewExecutionStore().Return(baseStore, nil)
+
+	factory := NewFaultInjectionDatastoreFactory(
+		&config.FaultInjection{Injector: record("config", nil)}, //nolint:staticcheck // Tests the deprecated config injector.
+		baseFactory,
+		record("first", nil),
+		nil,
+		record("second", errExtra),
+		record("third", nil),
+	)
+	store, err := factory.NewExecutionStore()
+	s.NoError(err)
+
+	_, err = store.GetWorkflowExecution(s.Context(), request)
+	s.ErrorIs(err, errExtra)
+	s.Equal([]string{"config", "first", "second"}, calls)
 }
