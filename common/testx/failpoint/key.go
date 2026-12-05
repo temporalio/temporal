@@ -65,7 +65,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	if !ok {
 		return false
 	}
-	on, _, _ := typed.execute(context.Background(), nil)
+	on, _, _ := typed.execute(context.Background(), registry, nil, scope)
 	return on
 }
 
@@ -126,7 +126,7 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 	if !ok {
 		return nil
 	}
-	value, _, err := typed.execute(ctx, arg)
+	value, _, err := typed.execute(ctx, registry, arg, scope)
 	if err != nil {
 		return err
 	}
@@ -179,6 +179,6 @@ func (k HookKey[T]) ExecuteWith(registry *Registry, arg any, scope ...ScopeValue
 	if !ok {
 		return value, false
 	}
-	value, ok, _ = fp.execute(context.Background(), arg)
+	value, ok, _ = fp.execute(context.Background(), registry, arg, scope)
 	return value, ok
 }

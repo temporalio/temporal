@@ -6,3 +6,5 @@ package failpoint
 func UndeclaredSwitch(name string) Switch {
 	return Switch{name: name}
 }
+
+const ObserverQueueSize = observerQueueSize

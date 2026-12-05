@@ -1,6 +1,8 @@
 package failpointrules
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +21,10 @@ import (
 
 var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
 var testDelayKey = failpoint.NewFaultKey("failpointrules.delay", "A fault key of the tests of failpointrules.")
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func rulesValue(seed any, key string, probability any) map[string]any {
 	if probability == nil {
@@ -105,6 +111,7 @@ func (s *applierSuite) TestApplier() {
 				"delay": map[string]any{"min": "2ms", "max": "5ms"},
 			}}})
 			s.NoError(a.start(s.Context()))
+			defer func() { s.NoError(a.stop(s.Context())) }()
 			start := time.Now()
 			s.NoError(testDelayKey.Fail(s.Context(), registry, failpointscope.NamespaceID.Is("id-1"), failpointscope.RemoteCluster.Is("cluster-b")))
 			s.GreaterOrEqual(time.Since(start), 2*time.Millisecond)
@@ -216,6 +223,45 @@ func (s *applierSuite) TestApplier() {
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{other}}))
 		s.NoError(a.stop(s.Context()))
 		s.True(testKey.Trip(registry))
+	})
+
+	s.Run("traces the decisions of the rules that the setting has", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		var out strings.Builder
+		a.traceOut = &out
+		s.NoError(a.start(s.Context()))
+		s.True(testKey.Trip(registry))
+		s.NoError(a.stop(s.Context()))
+
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		s.Len(lines, 2)
+		for _, line := range lines {
+			s.True(strings.HasPrefix(line, "CHAOS "), line)
+		}
+		s.Contains(lines[0], "event=activation")
+		s.Contains(lines[1], "event=fire")
+	})
+
+	s.Run("stop does not wait for a trace that cannot be written", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
+		release := make(chan struct{})
+		defer close(release)
+		a.traceOut = writerFunc(func(p []byte) (int, error) { <-release; return len(p), nil })
+		a.traceDrainTimeout = 20 * time.Millisecond
+		s.NoError(a.start(s.Context()))
+		s.True(testKey.Trip(registry))
+		// The server stops with a context that has no deadline.
+		s.NoError(a.stop(context.Background()))
+	})
+
+	s.Run("does not trace without rules", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(nil)
+		var out strings.Builder
+		a.traceOut = &out
+		s.NoError(a.start(s.Context()))
+		s.False(testKey.Trip(registry))
+		s.NoError(a.stop(s.Context()))
+		s.Empty(out.String())
 	})
 
 	s.Run("stop removes the rules and ignores later updates", func(s *applierSuite) {
