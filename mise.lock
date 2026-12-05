@@ -46,9 +46,9 @@ backend = "go:github.com/bufbuild/buf/cmd/buf"
 specifiers = ["1.6.0"]
 
 [[tools."go:github.com/daixiang0/gci"]]
-version = "0.13.6"
+version = "0.13.7"
 backend = "go:github.com/daixiang0/gci"
-specifiers = ["0.13.6"]
+specifiers = ["0.13.7"]
 
 [[tools."go:github.com/golangci/golangci-lint/v2/cmd/golangci-lint"]]
 version = "2.14.0"
