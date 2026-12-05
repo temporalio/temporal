@@ -74,6 +74,10 @@ enum TaskType {
 
   // An in-memory timer task that wakes up a cached CHASM execution.
   TASK_TYPE_CHASM_MEMORY_TIMER = 38;
+
+  // A timer task that delivers a deferred child completion once the parent's clock
+  // reaches the child's close time.
+  TASK_TYPE_DEFERRED_CHILD_COMPLETION_TIMER = 39;
 }
 
 // TaskPriority is only used for replication task as of May 2024

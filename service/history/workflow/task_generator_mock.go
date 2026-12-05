@@ -102,6 +102,20 @@ func (mr *MockTaskGeneratorMockRecorder) GenerateChildWorkflowTasks(childInitiat
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateChildWorkflowTasks", reflect.TypeOf((*MockTaskGenerator)(nil).GenerateChildWorkflowTasks), childInitiatedEventId)
 }
 
+// GenerateDeferredChildCompletionTimerTasks mocks base method.
+func (m *MockTaskGenerator) GenerateDeferredChildCompletionTimerTasks() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GenerateDeferredChildCompletionTimerTasks")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GenerateDeferredChildCompletionTimerTasks indicates an expected call of GenerateDeferredChildCompletionTimerTasks.
+func (mr *MockTaskGeneratorMockRecorder) GenerateDeferredChildCompletionTimerTasks() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateDeferredChildCompletionTimerTasks", reflect.TypeOf((*MockTaskGenerator)(nil).GenerateDeferredChildCompletionTimerTasks))
+}
+
 // GenerateDelayedWorkflowTasks mocks base method.
 func (m *MockTaskGenerator) GenerateDelayedWorkflowTasks(startEvent *history.HistoryEvent) error {
 	m.ctrl.T.Helper()
