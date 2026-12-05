@@ -21,7 +21,6 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
-	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
 )
@@ -412,11 +411,9 @@ func (s *ActivityAPIBatchResetClientTestSuite) TestActivityBatchReset_RunningWor
 	s.NoError(replacementWorker.Start())
 	defer replacementWorker.Stop()
 
-	// Extend the deadline for workflow completion after the polling above.
-	ctx := testcontext.EnsureRemaining(s.Context(), s.T(), testcontext.DefaultTimeout())
 	for _, workflowRun := range workflowRuns {
 		var out string
-		err = workflowRun.Get(ctx, &out)
+		err = workflowRun.Get(s.Context(), &out)
 		s.NoError(err)
 	}
 }
