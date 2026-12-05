@@ -5,23 +5,28 @@ import (
 	"io"
 	"math/rand/v2"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // ruleList is one version of the rules. Only its caches and counters change.
 type ruleList struct {
+	reg   *Registry
 	seed  uint64
 	rules []*ruleState
 	// byName caches the matching rules per key name. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
 	byName syncMap[keyName, []candidate]
+	// missMu serializes the first execution of each name, which reports its activations before
+	// any execution can use them.
+	missMu sync.Mutex
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
 // seed changed, since the state holds draws of the seed.
-func newRuleList(set RuleSet, prev *ruleList) *ruleList {
-	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules))}
+func newRuleList(reg *Registry, set RuleSet, prev *ruleList) *ruleList {
+	next := &ruleList{reg: reg, seed: set.Seed, rules: make([]*ruleState, len(set.Rules))}
 	for i, rule := range set.Rules {
 		if kept := prev.find(set.Seed, rule); kept != nil {
 			next.rules[i] = kept
@@ -55,6 +60,11 @@ func (l *ruleList) candidates(name keyName) []candidate {
 	if cs, ok := l.byName.load(name); ok {
 		return cs
 	}
+	l.missMu.Lock()
+	defer l.missMu.Unlock()
+	if cs, ok := l.byName.load(name); ok {
+		return cs
+	}
 	keysMu.Lock()
 	info := declaredKeys[string(name)]
 	keysMu.Unlock()
@@ -63,9 +73,13 @@ func (l *ruleList) candidates(name keyName) []candidate {
 		if rule.keyKind() != info.kind || !rule.Key.matches(name) || (info.noChaos && !rule.Key.exact()) {
 			continue
 		}
-		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
+		st, created := rule.keyState(l.seed, name)
+		if created {
+			l.reg.emitActivation(string(name), rule.Rule, st.activated)
+		}
+		cs = append(cs, candidate{rule: rule, key: st})
 	}
-	cs, _ = l.byName.loadOrStore(name, cs)
+	l.byName.loadOrStore(name, cs)
 	return cs
 }
 
@@ -77,13 +91,13 @@ type ruleState struct {
 	keys syncMap[keyName, *keyState]
 }
 
-func (r *ruleState) keyState(seed uint64, name keyName) *keyState {
+func (r *ruleState) keyState(seed uint64, name keyName) (st *keyState, created bool) {
 	if st, ok := r.keys.load(name); ok {
-		return st
+		return st, false
 	}
 	mix := nameMix(string(name))
-	st, _ := r.keys.loadOrStore(name, &keyState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
-	return st
+	st, loaded := r.keys.loadOrStore(name, &keyState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
+	return st, !loaded
 }
 
 func nameMix(name string) uint64 {
@@ -124,29 +138,35 @@ type ruleResult struct {
 	delay time.Duration
 }
 
-func (c candidate) fire(seed uint64, scope Scope) ruleResult {
+func (c candidate) fire(list *ruleList, name string, scope Scope) ruleResult {
 	if !c.key.activated {
 		return ruleResult{}
 	}
 	n := c.key.counter(scope).Add(1)
+	seed := list.seed
 	d := draw(seed, c.key.nameMix, n)
+	var result ruleResult
 	switch {
 	case c.rule.Delay != nil:
 		if d < c.rule.Probability {
-			return ruleResult{fired: true, delay: sampleDelay(*c.rule.Delay, seed, c.key.nameMix, n)}
+			result = ruleResult{fired: true, delay: sampleDelay(*c.rule.Delay, seed, c.key.nameMix, n)}
 		}
 	case len(c.rule.Errors) > 0:
 		sum := 0.0
 		for _, choice := range c.rule.Errors {
 			sum += choice.Probability
 			if d < sum {
-				return ruleResult{fired: true, err: choice.Err}
+				result = ruleResult{fired: true, err: choice.Err}
+				break
 			}
 		}
 	default:
-		return ruleResult{fired: d < c.rule.Probability}
+		result.fired = d < c.rule.Probability
 	}
-	return ruleResult{}
+	if result.fired {
+		list.reg.emitFire(name, scope, n, &c.rule.Rule, ActionOn)
+	}
+	return result
 }
 
 // maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.

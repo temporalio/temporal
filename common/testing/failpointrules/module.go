@@ -5,8 +5,11 @@ package failpointrules
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"time"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -37,11 +40,15 @@ type params struct {
 	Logger            log.Logger
 }
 
+const defaultTraceDrainTimeout = 5 * time.Second
+
 type applier struct {
-	registry *failpoint.Registry
-	client   dynamicconfig.Client
-	logger   log.Logger
-	watcher  *configWatcher
+	registry          *failpoint.Registry
+	client            dynamicconfig.Client
+	logger            log.Logger
+	watcher           *configWatcher
+	traceOut          io.Writer
+	traceDrainTimeout time.Duration
 
 	// The catalog keeps error identities stable across applies.
 	errorCatalog map[string]error
@@ -52,12 +59,13 @@ type applier struct {
 	// changing the rules doesn't change the draws of the rules that stay.
 	generated *uint64
 	// seed and rules are the ones last applied.
-	seed  uint64
-	rules []failpoint.Rule
+	seed      uint64
+	rules     []failpoint.Rule
+	stopTrace func(context.Context) error
 }
 
 func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{registry: registry, client: client, logger: logger, errorCatalog: faultinjection.RuleErrors()}
+	a := &applier{registry: registry, client: client, logger: logger, traceDrainTimeout: defaultTraceDrainTimeout, errorCatalog: faultinjection.RuleErrors()}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -91,13 +99,35 @@ func (a *applier) start(context.Context) error {
 
 // stop removes the rules the applier installed and leaves rules that someone else put on the
 // registry. The watcher waits for a running apply and ignores later ones, so no apply sets rules
-// after the removal.
-func (a *applier) stop(context.Context) error {
+// after the removal. Bound trace draining because server shutdown can supply a context without a
+// deadline.
+func (a *applier) stop(ctx context.Context) error {
 	a.watcher.Stop()
 	if len(a.rules) > 0 {
 		a.registry.ClearRules(failpoint.RuleSet{Seed: a.seed, Rules: a.rules})
 	}
+	// The watcher is stopped, so nothing else touches stopTrace.
+	if a.stopTrace != nil {
+		ctx, cancel := context.WithTimeout(ctx, a.traceDrainTimeout)
+		defer cancel()
+		if traceErr := a.stopTrace(ctx); traceErr != nil {
+			a.logger.Warn("Dropped failpoint trace lines that were not written before shutdown", tag.Error(traceErr))
+		}
+	}
 	return nil
+}
+
+// Start tracing just before the first rule installation to capture its activations and keep tests
+// without rules quiet.
+func (a *applier) startTrace() {
+	if a.stopTrace != nil {
+		return
+	}
+	out := a.traceOut
+	if out == nil {
+		out = os.Stdout
+	}
+	a.stopTrace = a.registry.Observe(failpoint.TraceTo(out))
 }
 
 func (a *applier) applyValue(raw any) error {
@@ -114,6 +144,9 @@ func (a *applier) applyValue(raw any) error {
 	// already has rules.
 	if len(rules) == 0 && len(a.rules) == 0 {
 		return nil
+	}
+	if len(rules) > 0 {
+		a.startTrace()
 	}
 	if err := a.registry.SetRules(set); err != nil {
 		return err

@@ -210,7 +210,7 @@ func (f *Failpoint[T]) CallWith[A any](fn func(A) T) {
 }
 
 // execute snapshots the configuration so waits and callbacks can run without the failpoint lock.
-func (f *Failpoint[T]) execute(ctx context.Context, arg any) (value T, ok bool, err error) {
+func (f *Failpoint[T]) execute(ctx context.Context, registry *Registry, arg any, scope Scope) (value T, ok bool, err error) {
 	f.mu.Lock()
 	if f.config.action == ActionNone {
 		f.mu.Unlock()
@@ -224,6 +224,7 @@ func (f *Failpoint[T]) execute(ctx context.Context, arg any) (value T, ok bool, 
 	}
 	f.mu.Unlock()
 
+	registry.emitFire(f.name, scope, 0, nil, config.action)
 	switch config.action {
 	case ActionReturn, ActionOn:
 		return config.value, true, nil

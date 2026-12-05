@@ -304,6 +304,34 @@ This entry in `testing.failpointRules` delays replication sends for one namespac
 {key: "replication.sendDelay", scope: {namespaceID: "...", remoteCluster: "cluster-b"}, activationProbability: 1, probability: 1, delay: {max: "10s"}}
 ```
 
+## Observe decisions
+
+`registry.Observe(fn)` reports rule activation decisions and fires of rules and registered
+failpoints. `failpoint.TraceTo(w)` writes these events as parseable lines that start with `CHAOS `.
+
+```go
+stop := registry.Observe(failpoint.TraceTo(os.Stderr))
+defer stop(ctx) // delivers what is queued
+```
+
+```
+CHAOS event=activation key="billing.skipCache" rule="billing.*" active=true
+CHAOS event=fire key="billing.skipCache" scope="tenant=acme" execution=1 action=On rule="billing.*"
+```
+
+Switch, error, and delay rule fires all report `action=On`. A registered failpoint fire reports its
+configured action, such as `action=Pause`, with `execution=0` and no `rule` field.
+
+Without an observer a fire costs one atomic load. With one, executions never wait for it: events go
+through a bounded queue, and what does not fit is dropped, counted, and reported to the observer as
+an `EventDropped` (`CHAOS event=dropped count=n`) that counts every dropped event, including fires of
+registered failpoints. `fn` runs on one goroutine, never concurrently
+with itself. The events that a goroutine causes arrive in its order. Across goroutines they arrive
+in the order they were queued, which can differ from the order of the decisions; the `execution`
+number gives that order for a key and scope under one rule; each rule numbers on its own. The activation of a key name arrives before its fires, as long as `SetRules` does not replace the
+rules.
+An observer sees only what is decided after it was added, so add it before the first execution.
+
 ## Inventory and coverage
 
 `failpoint.Keys()` lists declared switches and fault keys by name with their description, class,
