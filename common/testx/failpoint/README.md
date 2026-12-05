@@ -163,3 +163,6 @@ err = registry.SetRules(set)
   has at most one entry.
 - `Resolve` validates the list as `SetRules` does. Without a `seed`, the set has the
   fallback seed that is the second argument of `Resolve`.
+
+Temporal Server call sites report the namespace ID. In `testing.failpointRules`, use
+`scope: {namespaceID: <id>}` to limit a rule to that namespace.

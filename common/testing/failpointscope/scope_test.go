@@ -3,27 +3,31 @@ package failpointscope_test
 import (
 	"testing"
 
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func TestScope(t *testing.T) {
+type scopeSuite struct {
+	parallelsuite.Suite[*scopeSuite]
+}
+
+func TestScopeSuite(t *testing.T) {
+	parallelsuite.Run(t, &scopeSuite{})
+}
+
+func (s *scopeSuite) TestScope() {
 	for _, tc := range []struct {
 		name string
 		id   namespace.ID
-		ns   namespace.Name
 		want failpoint.Scope
 	}{
-		{name: "both", id: "id-1", ns: "ns-1", want: failpoint.Scope{
-			failpointscope.NamespaceID.Is("id-1"), failpointscope.Namespace.Is("ns-1")}},
-		{name: "ID only", id: "id-1", want: failpoint.Scope{failpointscope.NamespaceID.Is("id-1")}},
-		{name: "name only", ns: "ns-1", want: failpoint.Scope{failpointscope.Namespace.Is("ns-1")}},
-		{name: "neither", want: failpoint.Scope{}},
+		{name: "known ID", id: "id-1", want: failpoint.Scope{failpointscope.NamespaceID.Is("id-1")}},
+		{name: "empty ID"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, failpointscope.Scope(tc.id, tc.ns))
+		s.Run(tc.name, func(s *scopeSuite) {
+			s.Equal(tc.want, failpointscope.NamespaceScope(tc.id))
 		})
 	}
 }
