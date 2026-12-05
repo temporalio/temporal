@@ -33,16 +33,20 @@ import (
 func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name       string
-		requested  bool
-		heartbeats bool
-		commands   bool
-		wantLease  bool
+		name               string
+		requested          bool
+		heartbeats         bool
+		commands           bool
+		disableLeases      bool
+		disableSpeculation bool
+		wantLease          bool
 	}{
 		{name: "requested", requested: true, heartbeats: true, commands: true, wantLease: true},
 		{name: "not requested", heartbeats: true, commands: true},
 		{name: "worker heartbeats disabled", requested: true, commands: true},
 		{name: "worker commands disabled", requested: true, heartbeats: true},
+		{name: "leases disabled for namespace", requested: true, heartbeats: true, commands: true, disableLeases: true},
+		{name: "speculation disabled for namespace", requested: true, heartbeats: true, commands: true, disableSpeculation: true, wantLease: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -50,6 +54,12 @@ func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
 				testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, tc.heartbeats),
 				testcore.WithDynamicConfig(dynamicconfig.WorkerCommandsEnabled, tc.commands),
 			)
+			if tc.disableLeases {
+				env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskLeasesEnabled, false)
+			}
+			if tc.disableSpeculation {
+				env.OverrideDynamicConfig(dynamicconfig.SpeculativeExecutionEnabled, false)
+			}
 			tv, ctx, client := env.Tv(), env.Context(), env.FrontendClient()
 			ns := env.Namespace().String()
 			_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
@@ -65,8 +75,64 @@ func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, task.GetTaskToken())
 			require.Equal(t, tc.wantLease, task.GetWorkflowTaskLeaseEnabled())
+			require.Equal(t, tc.disableSpeculation, task.GetSpeculativeExecutionDisabled())
 		})
 	}
+}
+
+func TestWorkflowTaskFeatureConfigOnInlineSuccessor(t *testing.T) {
+	t.Parallel()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkerCommandsEnabled, true),
+	)
+	tv, ctx, client := env.Tv(), env.Context(), env.FrontendClient()
+	ns := env.Namespace().String()
+	_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: ns, WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+		TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+		WorkflowTaskTimeout: durationpb.New(time.Minute),
+	})
+	require.NoError(t, err)
+	task, err := client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: ns, TaskQueue: tv.TaskQueue(), Identity: tv.WorkerIdentity(),
+		WorkerInstanceKey: tv.WorkerInstanceKey(), WorkerControlTaskQueue: tv.ControlQueueName(ns),
+		Capabilities: &workflowservice.PollWorkflowTaskQueueRequest_Capabilities{SupportsWorkflowTaskLeases: true},
+	})
+	require.NoError(t, err)
+	require.True(t, task.GetWorkflowTaskLeaseEnabled())
+	require.False(t, task.GetSpeculativeExecutionDisabled())
+
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskLeasesEnabled, false)
+	env.OverrideDynamicConfig(dynamicconfig.SpeculativeExecutionEnabled, false)
+	format := enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS
+	completed, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: ns, TaskToken: task.GetTaskToken(), Identity: tv.WorkerIdentity(),
+		ForceCreateNewWorkflowTask: true, ReturnNewWorkflowTask: true, WorkflowHistoryFormat: format,
+		ElapsedSinceTaskDeliveryAtSend: durationpb.New(0),
+	})
+	require.NoError(t, err)
+	next := completed.GetWorkflowTask()
+	require.NotEmpty(t, next.GetTaskToken())
+	require.False(t, next.GetWorkflowTaskLeaseEnabled())
+	require.True(t, next.GetSpeculativeExecutionDisabled())
+	require.Equal(t, format, next.GetWorkflowHistoryFormat())
+}
+
+func TestSpeculativeExecutionConfigOnEagerStart(t *testing.T) {
+	t.Parallel()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.SpeculativeExecutionEnabled, false),
+	)
+	tv := env.Tv()
+	started, err := env.FrontendClient().StartWorkflowExecution(env.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+		TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(), RequestEagerExecution: true,
+	})
+	require.NoError(t, err)
+	task := started.GetEagerWorkflowTask()
+	require.NotEmpty(t, task.GetTaskToken())
+	require.True(t, task.GetSpeculativeExecutionDisabled())
 }
 
 func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {

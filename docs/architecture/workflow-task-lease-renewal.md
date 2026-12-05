@@ -13,13 +13,17 @@ or Workflow Execution timeouts. It is not a separate [Workflow Task type](./spec
 ## Binding and renewal
 
 1. **The worker opts in.** Its poll advertises `supports_workflow_task_leases` and includes its
-   instance key and control queue. Rust Core advertises support only after a successful worker
-   heartbeat and when its notification handler and control queue are available.
-2. **History binds the started attempt.** The namespace must enable worker heartbeats and worker
-   commands. History stores the binding and returns `workflow_task_lease_enabled` for that
+   instance key and control queue. If the namespace supports worker heartbeats and commands,
+   Rust Core starts the control poller and waits for an acknowledged worker heartbeat before
+   its first Workflow Task poll. This wait is bounded; if startup stalls, Core can poll
+   without requesting a lease. Applications do not need a warm-up Workflow.
+2. **History binds the started attempt.** The namespace must enable worker heartbeats, worker
+   commands, and `history.workflowTaskLeasesEnabled` (default `true`). History stores the
+   binding and returns `workflow_task_lease_enabled` for that
    attempt. Core uses a lease only when this field is true. Otherwise it uses the configured
    Workflow Task timeout and ordinary Workflow Task heartbeating, including on older Servers.
-   An inline successor can inherit the binding. The initial eager-start Workflow Task is unleased.
+   An inline successor can inherit the binding only while new grants are enabled. Disabling new
+   grants leaves existing bindings intact. The initial eager-start Workflow Task is unleased.
 3. **Matching renews worker liveness, not individual tasks.** `RecordWorkerHeartbeat` refreshes
    the in-memory registry entry for the namespace and worker instance key. Expiration is the
    last heartbeat receipt time plus `matching.workerRegistryEntryTTL` (default `5m`). A heartbeat

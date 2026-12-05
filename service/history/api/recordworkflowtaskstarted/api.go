@@ -164,7 +164,7 @@ func Invoke(
 			capabilities := req.PollRequest.GetCapabilities()
 			executionInfo := mutableState.GetExecutionInfo()
 			if capabilities.GetSupportsWorkflowTaskLeases() && req.PollRequest.GetWorkerControlTaskQueue() != "" {
-				if err := workflow.BindWorkflowTaskLease(shardContext, executionInfo, req.PollRequest.GetWorkerInstanceKey()); err != nil {
+				if err := workflow.BindWorkflowTaskLease(shardContext, mutableState, req.PollRequest.GetWorkerInstanceKey()); err != nil {
 					return nil, err
 				}
 			}

@@ -1056,7 +1056,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) testRejectCompletionAfterMaximumLeas
 	require.NoError(t, err)
 	scheduled, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE)
 	require.NoError(t, err)
-	require.NoError(t, workflow.BindWorkflowTaskLease(s.mockShard, ms.GetExecutionInfo(), tv.Any().String()))
+	require.NoError(t, workflow.BindWorkflowTaskLease(s.mockShard, ms, tv.Any().String()))
 	_, started, err := ms.AddWorkflowTaskStartedEvent(
 		scheduled.ScheduledEventID, tv.RequestID(), tv.TaskQueue(), tv.WorkerIdentity(),
 		nil, nil, nil, false, nil, 0, "",

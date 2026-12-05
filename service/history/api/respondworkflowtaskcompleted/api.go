@@ -674,7 +674,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 
 		// skip transfer task for workflow task if request asking to return new workflow task
 		if bypassTaskGeneration {
-			if err := workflow.BindWorkflowTaskLease(handler.shardContext, ms.GetExecutionInfo(), leaseWorkerInstanceKey); err != nil {
+			if err := workflow.BindWorkflowTaskLease(handler.shardContext, ms, leaseWorkerInstanceKey); err != nil {
 				return nil, err
 			}
 			// start the new workflow task if request asked to do so
@@ -810,7 +810,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// TODO: remove this block when deleting old wv [cleanup-old-wv]
 			versioningStamp = nil
 		}
-		if err := workflow.BindWorkflowTaskLease(handler.shardContext, ms.GetExecutionInfo(), leaseWorkerInstanceKey); err != nil {
+		if err := workflow.BindWorkflowTaskLease(handler.shardContext, ms, leaseWorkerInstanceKey); err != nil {
 			return nil, err
 		}
 		_, newWorkflowTask, err = ms.AddWorkflowTaskStartedEvent(

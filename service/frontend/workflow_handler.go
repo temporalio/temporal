@@ -582,23 +582,25 @@ func (wh *WorkflowHandler) convertToStartWorkflowExecutionResponse(
 	resp *historyservice.StartWorkflowExecutionResponse,
 	namespaceName namespace.Name,
 ) (*workflowservice.StartWorkflowExecutionResponse, error) {
-	if resp.GetEagerWorkflowTask() != nil {
+	eagerTask := resp.GetEagerWorkflowTask()
+	if eagerTask != nil {
 		if err := api.ProcessOutgoingSearchAttributes(
 			wh.saProvider,
 			wh.saMapperProvider,
-			resp.GetEagerWorkflowTask().GetHistory().GetEvents(),
+			eagerTask.GetHistory().GetEvents(),
 			namespaceName,
 			wh.visibilityMgr,
 		); err != nil {
 			return nil, err
 		}
+		eagerTask.SpeculativeExecutionDisabled = !wh.config.SpeculativeExecutionEnabled(namespaceName.String())
 	}
 
 	return &workflowservice.StartWorkflowExecutionResponse{
 		RunId:               resp.GetRunId(),
 		FirstExecutionRunId: resp.GetFirstExecutionRunId(),
 		Started:             resp.Started,
-		EagerWorkflowTask:   resp.GetEagerWorkflowTask(),
+		EagerWorkflowTask:   eagerTask,
 		Link:                resp.GetLink(),
 		Status:              resp.GetStatus(),
 	}, nil
@@ -1212,24 +1214,25 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 	}
 
 	return &workflowservice.PollWorkflowTaskQueueResponse{
-		TaskToken:                  matchingResp.TaskToken,
-		WorkflowExecution:          matchingResp.WorkflowExecution,
-		WorkflowType:               matchingResp.WorkflowType,
-		PreviousStartedEventId:     matchingResp.PreviousStartedEventId,
-		StartedEventId:             matchingResp.StartedEventId,
-		Query:                      matchingResp.Query,
-		BacklogCountHint:           matchingResp.BacklogCountHint,
-		Attempt:                    matchingResp.Attempt,
-		History:                    history,
-		NextPageToken:              matchingResp.NextPageToken,
-		WorkflowExecutionTaskQueue: matchingResp.WorkflowExecutionTaskQueue,
-		ScheduledTime:              matchingResp.ScheduledTime,
-		StartedTime:                matchingResp.StartedTime,
-		Queries:                    matchingResp.Queries,
-		Messages:                   matchingResp.Messages,
-		PollerScalingDecision:      matchingResp.PollerScalingDecision,
-		WorkflowHistoryFormat:      matchingResp.WorkflowHistoryFormat,
-		WorkflowTaskLeaseEnabled:   matchingResp.WorkflowTaskLeaseEnabled,
+		TaskToken:                    matchingResp.TaskToken,
+		WorkflowExecution:            matchingResp.WorkflowExecution,
+		WorkflowType:                 matchingResp.WorkflowType,
+		PreviousStartedEventId:       matchingResp.PreviousStartedEventId,
+		StartedEventId:               matchingResp.StartedEventId,
+		Query:                        matchingResp.Query,
+		BacklogCountHint:             matchingResp.BacklogCountHint,
+		Attempt:                      matchingResp.Attempt,
+		History:                      history,
+		NextPageToken:                matchingResp.NextPageToken,
+		WorkflowExecutionTaskQueue:   matchingResp.WorkflowExecutionTaskQueue,
+		ScheduledTime:                matchingResp.ScheduledTime,
+		StartedTime:                  matchingResp.StartedTime,
+		Queries:                      matchingResp.Queries,
+		Messages:                     matchingResp.Messages,
+		PollerScalingDecision:        matchingResp.PollerScalingDecision,
+		WorkflowHistoryFormat:        matchingResp.WorkflowHistoryFormat,
+		WorkflowTaskLeaseEnabled:     matchingResp.WorkflowTaskLeaseEnabled,
+		SpeculativeExecutionDisabled: !wh.config.SpeculativeExecutionEnabled(namespaceEntry.Name().String()),
 	}, nil
 }
 
@@ -1287,6 +1290,9 @@ func (wh *WorkflowHandler) RespondWorkflowTaskCompleted(
 		return nil, err
 	}
 
+	if task := response.GetNewWorkflowTask(); task != nil {
+		task.SpeculativeExecutionDisabled = !wh.config.SpeculativeExecutionEnabled(request.GetNamespace())
+	}
 	return &workflowservice.RespondWorkflowTaskCompletedResponse{
 		WorkflowTask:        response.NewWorkflowTask,
 		ActivityTasks:       response.ActivityTasks,

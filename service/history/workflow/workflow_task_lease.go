@@ -4,7 +4,6 @@ import (
 	"time"
 
 	workerpb "go.temporal.io/api/worker/v1"
-	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -21,14 +20,15 @@ func WorkflowTaskLeaseDeadline(ms historyi.MutableState, task *historyi.Workflow
 }
 
 // BindWorkflowTaskLease binds a task about to start to the worker's heartbeat lease.
-func BindWorkflowTaskLease(shard historyi.ShardContext, info *persistencespb.WorkflowExecutionInfo, workerInstanceKey string) error {
-	if workerInstanceKey == "" {
+func BindWorkflowTaskLease(shard historyi.ShardContext, ms historyi.MutableState, workerInstanceKey string) error {
+	if workerInstanceKey == "" || !shard.GetConfig().WorkflowTaskLeasesEnabled(ms.GetNamespaceEntry().Name().String()) {
 		return nil
 	}
 	clock, err := shard.NewVectorClock()
 	if err != nil {
 		return err
 	}
+	info := ms.GetExecutionInfo()
 	info.WorkflowTaskLeaseWorkerInstanceKey = workerInstanceKey
 	info.WorkflowTaskLeaseClock = clock
 	return nil

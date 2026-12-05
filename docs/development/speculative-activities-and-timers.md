@@ -41,6 +41,29 @@ An ordinary Activity or Timer that runs on the worker before the Workflow Task c
 leaves the Workflow open, History adopts a running speculative Activity and takes over any
 pending speculative Timer. After that, the Activity is adopted and the Timer is Server-owned.
 
+## Namespace rollout controls
+
+Both settings default to `true` and can be turned off independently:
+
+```yaml
+history.workflowTaskLeasesEnabled:
+  - value: false
+    constraints: { namespace: example }
+frontend.speculativeExecutionEnabled:
+  - value: false
+    constraints: { namespace: example }
+```
+
+Disabling leases stops new grants, including inline successors, without revoking existing grants
+or disabling worker heartbeats or commands. Enabling leases still requires worker opt-in and the
+worker heartbeat and command capabilities above.
+
+Disabling speculation tells compatible workers not to start speculative Activities or Timers on
+newly delivered Workflow Tasks. Already dispatched tasks can still finish and checkpoint. The
+setting does not change the selected history format, replay, or handoff of work already performed.
+Workers from before this setting was introduced ignore the signal; upgrade them before using it
+as a rollout control.
+
 ## Workflow Task leases
 
 See the [Workflow Task lease renewal design](../architecture/workflow-task-lease-renewal.md)

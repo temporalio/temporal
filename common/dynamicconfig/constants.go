@@ -2973,6 +2973,11 @@ the number of children greater than or equal to this threshold`,
 		time.Minute*30,
 		`WorkflowTaskHeartbeatTimeout for workflow task heartbeat`,
 	)
+	WorkflowTaskLeasesEnabled = NewNamespaceBoolSetting(
+		"history.workflowTaskLeasesEnabled",
+		true,
+		`Whether new Workflow Task attempts in the namespace can be granted a worker heartbeat lease.`,
+	)
 	WorkflowTaskMaxLeaseDuration = NewNamespaceDurationSetting(
 		"history.workflowTaskMaxLeaseDuration",
 		10*time.Minute,
@@ -4066,6 +4071,12 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		"frontend.WorkerCommandsEnabled",
 		false,
 		`WorkerCommandsEnabled is a "feature enable" flag. It allows clients to send commands to the workers.`,
+	)
+
+	SpeculativeExecutionEnabled = NewNamespaceBoolSetting(
+		"frontend.speculativeExecutionEnabled",
+		true,
+		`Whether compatible workers may start speculative Activities and Timers on newly delivered Workflow Tasks.`,
 	)
 
 	PollerAutoscalingAutoEnroll = NewNamespaceBoolSetting(

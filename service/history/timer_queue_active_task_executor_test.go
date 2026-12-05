@@ -1190,7 +1190,7 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 	workerKey := tv.Any().String()
 	controlQueue := tv.StickyTaskQueue().GetName()
 	scheduled := addWorkflowTaskScheduledEvent(ms)
-	s.NoError(workflow.BindWorkflowTaskLease(s.mockShard, ms.GetExecutionInfo(), workerKey))
+	s.NoError(workflow.BindWorkflowTaskLease(s.mockShard, ms, workerKey))
 	started, task, err := ms.AddWorkflowTaskStartedEvent(
 		scheduled.ScheduledEventID, tv.RequestID(), tv.TaskQueue(), tv.Any().String(),
 		nil, nil, nil, false, nil, 0, controlQueue,
