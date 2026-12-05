@@ -22,7 +22,6 @@ import (
 	"go.temporal.io/server/common/rpc/auth"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/searchattribute"
-	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc"
 )
@@ -66,7 +65,6 @@ type (
 		metricHandler                   metrics.Handler
 		eventLoggerProvider             otellog.LoggerProvider
 		tokenProvider                   auth.TokenProvider
-		testHooks                       *testhooks.TestHooks
 		failpointRegistry               *failpoint.Registry
 	}
 )

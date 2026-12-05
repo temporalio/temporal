@@ -6,15 +6,18 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
 )
 
 type scopeID string
 
 var (
-	boolKey   = NewKey[bool, scopeID]()
-	intKey    = NewKey[int, scopeID]()
-	funcKey   = NewKey[func(), scopeID]()
-	globalKey = NewGlobalKey[int]()
+	boolKey      = NewKey[bool, scopeID]()
+	intKey       = NewKey[int, scopeID]()
+	funcKey      = NewKey[func(), scopeID]()
+	globalKey    = NewGlobalKey[int]()
+	failpointKey = failpoint.NewSwitch("testhooks.shared", "A test failpoint.")
 )
 
 func TestGet(t *testing.T) {
@@ -139,6 +142,55 @@ func TestSet(t *testing.T) {
 		_, ok = Get(th, key, scope)
 		require.False(t, ok)
 	})
+}
+
+func TestSharedRegistry(t *testing.T) {
+	t.Parallel()
+
+	registry := failpoint.NewRegistry()
+	hooks := NewTestHooksOn(registry)
+	require.Same(t, registry, hooks.Registry())
+
+	fp := failpointKey.NewFailpoint()
+	fp.On()
+	registry.Set(fp, failpoint.AnyScope)
+
+	cleanup := Set(hooks, globalKey, 42, GlobalScope)
+	t.Cleanup(cleanup)
+	value, ok := globalKey.failpoint.Execute(registry)
+	require.True(t, ok)
+	require.Equal(t, 42, value)
+
+	cleanup()
+	require.True(t, failpointKey.Trip(registry))
+}
+
+func TestHookKeysExcludedFromInventory(t *testing.T) {
+	t.Parallel()
+
+	err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{
+		Rules: []failpoint.Rule{{Key: "testhooks.unknown"}},
+	})
+	require.ErrorContains(t, err, failpointKey.Name())
+	require.NotContains(t, err.Error(), globalKey.failpoint.Name())
+}
+
+type hookScopeSuite struct {
+	parallelsuite.Suite[*hookScopeSuite]
+}
+
+func TestHookScopeSuite(t *testing.T) {
+	parallelsuite.Run(t, &hookScopeSuite{})
+}
+
+func (s *hookScopeSuite) TestHooksDoNotConfigureRegistry() {
+	registry := failpoint.NewRegistry()
+	s.T().Cleanup(Set(NewTestHooksOn(registry), globalKey, 42, GlobalScope))
+	s.False(registry.Configured())
+
+	registry.Set(failpointKey.NewFailpoint(), failpoint.AnyScope)
+	registry.Delete(failpointKey, failpoint.AnyScope)
+	s.True(registry.Configured())
 }
 
 func TestHookScopes(t *testing.T) {
