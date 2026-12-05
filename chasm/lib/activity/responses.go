@@ -212,8 +212,11 @@ func (a *Activity) buildActivityExecutionInfo(
 		expirationTime = timestamppb.New(deadline)
 	}
 
-	sa := &commonpb.SearchAttributes{
-		IndexedFields: a.Visibility.Get(ctx).CustomSearchAttributes(ctx),
+	var sa *commonpb.SearchAttributes
+	if visibility, ok := a.Visibility.TryGet(ctx); ok {
+		sa = &commonpb.SearchAttributes{
+			IndexedFields: visibility.CustomSearchAttributes(ctx),
+		}
 	}
 
 	info := &apiactivitypb.ActivityExecutionInfo{

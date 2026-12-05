@@ -141,6 +141,7 @@ func TestGrantEagerActivityDispatch(t *testing.T) {
 func newStartTestHandler(t *testing.T) (*handler, context.Context, *metricstest.Capture) {
 	t.Helper()
 	config := &Config{
+		DisableVisibility:                dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 		EnableActivityEagerDispatchCheck: func(string) bool { return false },
 		BreakdownMetricsByTaskQueue:      func(string, string, enumspb.TaskQueueType) bool { return true },
 	}

@@ -337,6 +337,10 @@ message WorkflowExecutionInfo {
 
   // The workflow's session binding. Unset when the workflow is not bound to a worker.
   SessionState session_state = 120;
+
+  // True when this execution is known to have never queued a visibility write.
+  // False also covers older executions whose visibility task history is unknown.
+  bool visibility_never_queued = 121;
 }
 
 // Note: This is experimental and could change in the near future.

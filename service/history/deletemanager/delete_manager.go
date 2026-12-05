@@ -182,6 +182,11 @@ func (m *DeleteManagerImpl) deleteWorkflowExecutionInternal(
 	}
 
 	executionInfo := ms.GetExecutionInfo()
+	if retentionDelete && executionInfo.GetVisibilityNeverQueued() &&
+		executionInfo.GetCloseVisibilityTaskId() == common.EmptyEventTaskID {
+		stage.MarkProcessed(tasks.DeleteWorkflowExecutionStageVisibility)
+	}
+
 	startTime := ms.GetExecutionState().GetStartTime().AsTime()
 	createTime := workflow.NewTimeSkippingInfoUtil(executionInfo.GetTimeSkippingInfo()).CreateTime(startTime)
 	lastWriteVersion := common.EmptyVersion

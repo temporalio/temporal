@@ -1113,6 +1113,7 @@ func (e *ChasmEngine) createNewExecutionWithUpdate(
 		executionKey.RunID,
 		shardContext.GetTimeSource().Now(),
 	)
+	mutableState.GetExecutionInfo().VisibilityNeverQueued = options.VisibilityNeverQueued
 	mutableState.AttachRequestID(options.RequestID, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED, 0)
 
 	chasmTree, ok := mutableState.ChasmTree().(*chasm.Node)
