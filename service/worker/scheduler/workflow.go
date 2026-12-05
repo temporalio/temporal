@@ -605,6 +605,7 @@ func (s *scheduler) processPatch(patch *schedulepb.SchedulePatch) {
 	if patch.Unpause != "" {
 		s.Schedule.State.Paused = false
 		s.Schedule.State.Notes = patch.Unpause
+		s.Info.UpdateTime = timestamppb.New(s.now())
 		s.incSeqNo()
 	}
 }
