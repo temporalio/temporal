@@ -52,6 +52,7 @@ func TestConcurrencyWaitWakesHighestPriority(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, lim, calls := newWaitingConcurrencyLimiter()
 		defer r.Stop()
+		defer lim.unpin()
 		highReady := make(chan struct{}, 1)
 		lowReady := make(chan struct{}, 1)
 		high := &testCallback{onReady: func() { highReady <- struct{}{} }}
@@ -88,6 +89,7 @@ func TestConcurrencyWaitCancelsWhenLastCallbackIsRemoved(t *testing.T) {
 	t.Parallel()
 	r, lim, calls := newWaitingConcurrencyLimiter()
 	t.Cleanup(r.Stop)
+	defer lim.unpin()
 	cb := &testCallback{}
 	_, err := lim.check(cb, 1)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
@@ -101,6 +103,7 @@ func TestConcurrencyWaitCancelsOnReadinessStop(t *testing.T) {
 	t.Parallel()
 	r, lim, calls := newWaitingConcurrencyLimiter()
 	t.Cleanup(r.Stop)
+	defer lim.unpin()
 	_, err := lim.check(&testCallback{}, 1)
 	require.ErrorIs(t, err, ErrConcurrencyBlocked)
 	call := await.Rcv(t, calls)
@@ -113,6 +116,7 @@ func TestConcurrencyWaitRestartsForHigherPriority(t *testing.T) {
 	t.Parallel()
 	r, lim, calls := newWaitingConcurrencyLimiter()
 	t.Cleanup(r.Stop)
+	defer lim.unpin()
 	age := time.Unix(100, 0)
 	highPriority := makeWakePriority(1, age)
 	lowPriority := makeWakePriority(2, age)
@@ -163,6 +167,7 @@ func TestConcurrencyWaitRetriesTransientError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r, lim, calls := newWaitingConcurrencyLimiter()
 		defer r.Stop()
+		defer lim.unpin()
 		_, err := lim.check(&testCallback{}, 1)
 		require.ErrorIs(t, err, ErrConcurrencyBlocked)
 		first := await.Rcv(t, calls)
