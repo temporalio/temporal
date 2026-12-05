@@ -200,6 +200,7 @@ func (s *mutableStateSuite) SetupTest() {
 	s.mockEventsCache = events.NewMockCache(s.controller)
 
 	s.mockConfig = tests.NewDynamicConfig()
+	s.mockConfig.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
 	s.mockConfig.ReplicationMultipleBatches = dynamicconfig.GetBoolPropertyFn(s.replicationMultipleBatches)
 	s.mockShard = shard.NewTestContext(
 		s.controller,
