@@ -2046,6 +2046,118 @@ func (s *workflowResetterSuite) TestReapplyEvents_WorkflowOptionsUpdated_Complet
 	s.Empty(appliedEvents) // Event should be skipped
 }
 
+func (s *workflowResetterSuite) TestReapplyEvents_WorkflowOptionsUpdated_FilterDuplicateUpdateCallbacks() {
+	const (
+		updateID  = "update-id"
+		requestID = "request-id"
+	)
+	callbacks := []*commonpb.Callback{{
+		Variant: &commonpb.Callback_Nexus_{
+			Nexus: &commonpb.Callback_Nexus{Url: "http://example.com"},
+		},
+	}}
+	event := &historypb.HistoryEvent{
+		EventId:   101,
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionOptionsUpdatedEventAttributes{
+			WorkflowExecutionOptionsUpdatedEventAttributes: &historypb.WorkflowExecutionOptionsUpdatedEventAttributes{
+				WorkflowUpdateOptions: []*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate{{
+					UpdateId:                    updateID,
+					AttachedRequestId:           requestID,
+					AttachedCompletionCallbacks: callbacks,
+				}},
+			},
+		},
+	}
+
+	ms := historyi.NewMockMutableState(s.controller)
+	smReg := hsm.NewRegistry()
+	s.NoError(workflow.RegisterStateMachine(smReg))
+	root, err := hsm.NewRoot(smReg, workflow.StateMachineType, nil, make(map[string]*persistencespb.StateMachineMap), nil)
+	s.NoError(err)
+	ms.EXPECT().HSM().Return(root).AnyTimes()
+	ms.EXPECT().StoresUpdateCallbacksInChasm().Return(true).Times(3)
+	chasmCtx := &chasm.MockContext{}
+	mutableCtx := &chasm.MockMutableContext{}
+	wf := chasmworkflow.NewWorkflow(mutableCtx, chasm.NewMSPointer(&chasm.MockNodeBackend{}))
+	s.NoError(wf.AddUpdateCompletionCallbacks(mutableCtx, timestamppb.Now(), updateID, requestID, callbacks))
+	ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, chasmCtx, nil).Times(3)
+
+	appliedEvents, err := reapplyEvents(
+		context.Background(),
+		ms,
+		nil,
+		smReg,
+		chasmworkflow.NewRegistry(),
+		[]*historypb.HistoryEvent{event},
+		nil,
+		"",
+		true,
+		s.logger,
+	)
+	s.NoError(err)
+	s.Empty(appliedEvents)
+
+	for _, tc := range []struct {
+		name                string
+		targetUpdateID      string
+		registrationEnabled bool
+		rootErr             error
+	}{
+		{name: "RegistrationDisabled", targetUpdateID: updateID},
+		{name: "MissingCHASMRoot", targetUpdateID: updateID, registrationEnabled: true, rootErr: serviceerror.NewNotFound("component not found")},
+		{name: "RequestIDBelongsToDifferentUpdate", targetUpdateID: "other-update", registrationEnabled: true},
+	} {
+		s.Run(tc.name, func() {
+			ctx := s.T().Context()
+			target := historyi.NewMockMutableState(s.controller)
+			target.EXPECT().HSM().Return(root).AnyTimes()
+			target.EXPECT().StoresUpdateCallbacksInChasm().Return(tc.registrationEnabled)
+			// The legacy ID alone cannot prove an attachment belongs to this Update.
+			target.EXPECT().HasRequestID(requestID).Return(true).AnyTimes()
+			if tc.registrationEnabled {
+				target.EXPECT().ChasmWorkflowComponentReadOnly(ctx).Return(wf, chasmCtx, tc.rootErr)
+			}
+			source := common.CloneProto(event)
+			options := source.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions()
+			options[0].UpdateId = tc.targetUpdateID
+			target.EXPECT().AddWorkflowExecutionOptionsUpdatedEvent(
+				nil, false, "", nil, nil, "", nil, nil, false, options,
+			).Return(&historypb.HistoryEvent{}, nil)
+
+			appliedEvents, err := reapplyEvents(ctx, target, nil, smReg, chasmworkflow.NewRegistry(),
+				[]*historypb.HistoryEvent{source}, nil, "", true, s.logger)
+			s.NoError(err)
+			s.Equal([]*historypb.HistoryEvent{source}, appliedEvents)
+		})
+	}
+
+	links := []*commonpb.Link{{Variant: &commonpb.Link_WorkflowEvent_{WorkflowEvent: &commonpb.Link_WorkflowEvent{WorkflowId: "caller"}}}}
+	for _, tc := range []struct {
+		name      string
+		requestID string
+		links     []*commonpb.Link
+	}{
+		{name: "TopLevelRequestID", requestID: "workflow-request"},
+		{name: "Links", links: links},
+	} {
+		s.Run(tc.name, func() {
+			withRemainingContent := common.CloneProto(event)
+			withRemainingContent.Links = tc.links
+			withRemainingContent.GetWorkflowExecutionOptionsUpdatedEventAttributes().AttachedRequestId = tc.requestID
+			ms.EXPECT().AddWorkflowExecutionOptionsUpdatedEvent(
+				nil, false, tc.requestID, nil, tc.links, "", nil, nil, false,
+				[]*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate{},
+			).Return(&historypb.HistoryEvent{}, nil)
+			appliedEvents, err := reapplyEvents(context.Background(), ms, nil, smReg, chasmworkflow.NewRegistry(),
+				[]*historypb.HistoryEvent{withRemainingContent}, nil, "", true, s.logger)
+			s.NoError(err)
+			s.Len(appliedEvents, 1)
+			s.Len(withRemainingContent.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions(), 1)
+		})
+	}
+}
+
 func (s *workflowResetterSuite) TestReapplyEvents_WorkflowOptionsUpdated_WithTimeSkippingConfig() {
 	timeSkippingConfig := &commonpb.TimeSkippingConfig{Enabled: true}
 	event := &historypb.HistoryEvent{
