@@ -19,13 +19,23 @@ func new{{upFirst $decorator}} (
     }
 }
 
+// {{.Interface.Name}}Methods are the methods of {{.Interface.Name}} that fault injection wraps, by name.
+var {{.Interface.Name}}Methods = []string{
+{{- range $method := .Interface.Methods}}
+    {{- if (and $method.AcceptsContext (gt (len $method.Params) 1)) }}
+        "{{$method.Name}}",
+    {{- end}}
+{{- end}}
+}
+
 {{range $method := .Interface.Methods}}
     {{if (and $method.AcceptsContext (gt (len $method.Params) 1)) }}
         {{ $methodIdent := (printf "%s.%s" $.Interface.Name $method.Name) }}
         // {{$method.Name}} wraps {{ (printf "%s.%s" $.Interface.Name $method.Name) }}.
         func (d {{$decorator}}) {{$method.Declaration}} {
             {{- $request := (index $method.Params 1) }}
-            err = d.generator.generate("{{ $method.Name }}", {{ $request.Name }}).inject(func() error {
+            {{- /* Enforce scope coverage for persistence request types at compile time. */}}
+            err = d.generator.generate("{{ $method.Name }}", {{ if (hasPrefix "*_sourcePersistence." $request.Type) }}_sourcePersistence.ScopedRequest({{ $request.Name }}){{ else }}{{ $request.Name }}{{ end }}).inject(func() error {
                 {{$method.ResultsNames}} = d.{{$.Interface.Name}}.{{$method.Call}}
                 return err
             })

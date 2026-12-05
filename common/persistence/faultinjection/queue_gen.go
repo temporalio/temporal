@@ -32,6 +32,20 @@ func newFaultInjectionQueue(
 	}
 }
 
+// QueueMethods are the methods of Queue that fault injection wraps, by name.
+var QueueMethods = []string{
+	"DeleteMessageFromDLQ",
+	"DeleteMessagesBefore",
+	"EnqueueMessage",
+	"EnqueueMessageToDLQ",
+	"Init",
+	"RangeDeleteMessagesFromDLQ",
+	"ReadMessages",
+	"ReadMessagesFromDLQ",
+	"UpdateAckLevel",
+	"UpdateDLQAckLevel",
+}
+
 // DeleteMessageFromDLQ wraps Queue.DeleteMessageFromDLQ.
 func (d faultInjectionQueue) DeleteMessageFromDLQ(ctx context.Context, messageID int64) (err error) {
 	err = d.generator.generate("DeleteMessageFromDLQ", messageID).inject(func() error {
@@ -106,7 +120,7 @@ func (d faultInjectionQueue) ReadMessagesFromDLQ(ctx context.Context, firstMessa
 
 // UpdateAckLevel wraps Queue.UpdateAckLevel.
 func (d faultInjectionQueue) UpdateAckLevel(ctx context.Context, metadata *_sourcePersistence.InternalQueueMetadata) (err error) {
-	err = d.generator.generate("UpdateAckLevel", metadata).inject(func() error {
+	err = d.generator.generate("UpdateAckLevel", _sourcePersistence.ScopedRequest(metadata)).inject(func() error {
 		err = d.Queue.UpdateAckLevel(ctx, metadata)
 		return err
 	})
@@ -115,7 +129,7 @@ func (d faultInjectionQueue) UpdateAckLevel(ctx context.Context, metadata *_sour
 
 // UpdateDLQAckLevel wraps Queue.UpdateDLQAckLevel.
 func (d faultInjectionQueue) UpdateDLQAckLevel(ctx context.Context, metadata *_sourcePersistence.InternalQueueMetadata) (err error) {
-	err = d.generator.generate("UpdateDLQAckLevel", metadata).inject(func() error {
+	err = d.generator.generate("UpdateDLQAckLevel", _sourcePersistence.ScopedRequest(metadata)).inject(func() error {
 		err = d.Queue.UpdateDLQAckLevel(ctx, metadata)
 		return err
 	})
