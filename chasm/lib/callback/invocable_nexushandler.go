@@ -34,8 +34,9 @@ import (
 // Nexus service registered on a worker polling within the source operation's own namespace. This is faster
 // and more efficient than round tripping through the frontend's Nexus HTTP endpoint.
 type invocableNexusHandler struct {
-	callback   *callbackspb.Callback_NexusHandler
-	completion nexusrpc.CompleteOperationOptions
+	callback      *callbackspb.Callback_NexusHandler
+	completion    nexusrpc.CompleteOperationOptions
+	sourceContext *nexuspb.PropagatedSerializationContext
 
 	// sourceLinks describe the Callback which is triggering the Nexus handler, so it can
 	// link back to its source/trigger.
@@ -56,7 +57,14 @@ type invocableNexusHandler struct {
 // operation's outcome and the context the callback was registered with.
 func (n invocableNexusHandler) buildOnCompleteRequest() (*notificationservice.OnCompleteRequest, error) {
 	onCompReq := &notificationservice.OnCompleteRequest{
-		SourceContext: n.callback.GetSourceContext(),
+		SourceContext:         n.callback.GetSourceContext(),
+		SourceContextEncoding: n.callback.GetSourceContextEncoding(),
+	}
+
+	if n.sourceContext != nil {
+		onCompReq.Source = &notificationservice.CompletionSource{
+			Kind: &notificationservice.CompletionSource_Nexus{Nexus: n.sourceContext},
+		}
 	}
 
 	if n.completion.Error != nil {
@@ -106,7 +114,7 @@ func (n invocableNexusHandler) buildDispatchRequest(
 		return nil, err
 	}
 	// The handler is a lang-SDK Nexus operation, so encode the input with the standard Temporal payload
-	// format (json/protobuf) that its data converter decodes back into an OnCompleteRequest.
+	// system protobuf format that its data converter decodes back into an OnCompleteRequest.
 	input, err := commonnexus.EncodeSystemPayload(onComplete)
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode NexusHandler callback input: %w", err)

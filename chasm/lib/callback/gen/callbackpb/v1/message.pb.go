@@ -7,16 +7,15 @@
 package callbackspb
 
 import (
-	reflect "reflect"
-	"strconv"
-	sync "sync"
-	unsafe "unsafe"
-
 	v11 "go.temporal.io/api/common/v1"
 	v1 "go.temporal.io/api/failure/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
+	reflect "reflect"
+	"strconv"
+	sync "sync"
+	unsafe "unsafe"
 )
 
 const (
@@ -475,9 +474,10 @@ type Callback_NexusHandler struct {
 	// Target operation.
 	Operation string `protobuf:"bytes,3,opt,name=operation,proto3" json:"operation,omitempty"`
 	// Arbitrary user-supplied data from the source operation's callsite.
-	SourceContext *v11.Payload `protobuf:"bytes,4,opt,name=source_context,json=sourceContext,proto3" json:"source_context,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	SourceContext         *v11.Payload              `protobuf:"bytes,4,opt,name=source_context,json=sourceContext,proto3" json:"source_context,omitempty"`
+	SourceContextEncoding v11.SourceContextEncoding `protobuf:"varint,5,opt,name=source_context_encoding,json=sourceContextEncoding,proto3,enum=temporal.api.common.v1.SourceContextEncoding" json:"source_context_encoding,omitempty"`
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *Callback_NexusHandler) Reset() {
@@ -538,6 +538,13 @@ func (x *Callback_NexusHandler) GetSourceContext() *v11.Payload {
 	return nil
 }
 
+func (x *Callback_NexusHandler) GetSourceContextEncoding() v11.SourceContextEncoding {
+	if x != nil {
+		return x.SourceContextEncoding
+	}
+	return v11.SourceContextEncoding(0)
+}
+
 var File_temporal_server_chasm_lib_callback_proto_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_callback_proto_v1_message_proto_rawDesc = "" +
@@ -553,7 +560,7 @@ const file_temporal_server_chasm_lib_callback_proto_v1_message_proto_rawDesc = "
 	"\x1anext_attempt_schedule_time\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\x17nextAttemptScheduleTime\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\t \x01(\tR\trequestId\x1a\x10\n" +
-	"\x0eWorkflowClosed\"\x83\x05\n" +
+	"\x0eWorkflowClosed\"\xea\x05\n" +
 	"\bCallback\x12T\n" +
 	"\x05nexus\x18\x02 \x01(\v2<.temporal.server.chasm.lib.callbacks.proto.v1.Callback.NexusH\x00R\x05nexus\x12j\n" +
 	"\rnexus_handler\x18\x04 \x01(\v2C.temporal.server.chasm.lib.callbacks.proto.v1.Callback.NexusHandlerH\x00R\fnexusHandler\x122\n" +
@@ -563,12 +570,13 @@ const file_temporal_server_chasm_lib_callback_proto_v1_message_proto_rawDesc = "
 	"\x06header\x18\x02 \x03(\v2H.temporal.server.chasm.lib.callbacks.proto.v1.Callback.Nexus.HeaderEntryR\x06header\x1a9\n" +
 	"\vHeaderEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a\xb6\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\x1a\x9d\x02\n" +
 	"\fNexusHandler\x12&\n" +
 	"\x0ftask_queue_name\x18\x01 \x01(\tR\rtaskQueueName\x12\x18\n" +
 	"\aservice\x18\x02 \x01(\tR\aservice\x12\x1c\n" +
 	"\toperation\x18\x03 \x01(\tR\toperation\x12F\n" +
-	"\x0esource_context\x18\x04 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\rsourceContextB\t\n" +
+	"\x0esource_context\x18\x04 \x01(\v2\x1f.temporal.api.common.v1.PayloadR\rsourceContext\x12e\n" +
+	"\x17source_context_encoding\x18\x05 \x01(\x0e2-.temporal.api.common.v1.SourceContextEncodingR\x15sourceContextEncodingB\t\n" +
 	"\avariantJ\x04\b\x01\x10\x02\"x\n" +
 	"\x10CallbackMetadata\x122\n" +
 	"\x15total_callbacks_count\x18\x01 \x01(\x03R\x13totalCallbacksCount\x120\n" +
@@ -608,6 +616,7 @@ var file_temporal_server_chasm_lib_callback_proto_v1_message_proto_goTypes = []a
 	(*v1.Failure)(nil),                   // 9: temporal.api.failure.v1.Failure
 	(*v11.Link)(nil),                     // 10: temporal.api.common.v1.Link
 	(*v11.Payload)(nil),                  // 11: temporal.api.common.v1.Payload
+	(v11.SourceContextEncoding)(0),       // 12: temporal.api.common.v1.SourceContextEncoding
 }
 var file_temporal_server_chasm_lib_callback_proto_v1_message_proto_depIdxs = []int32{
 	2,  // 0: temporal.server.chasm.lib.callbacks.proto.v1.CallbackState.callback:type_name -> temporal.server.chasm.lib.callbacks.proto.v1.Callback
@@ -621,11 +630,12 @@ var file_temporal_server_chasm_lib_callback_proto_v1_message_proto_depIdxs = []i
 	10, // 8: temporal.server.chasm.lib.callbacks.proto.v1.Callback.links:type_name -> temporal.api.common.v1.Link
 	7,  // 9: temporal.server.chasm.lib.callbacks.proto.v1.Callback.Nexus.header:type_name -> temporal.server.chasm.lib.callbacks.proto.v1.Callback.Nexus.HeaderEntry
 	11, // 10: temporal.server.chasm.lib.callbacks.proto.v1.Callback.NexusHandler.source_context:type_name -> temporal.api.common.v1.Payload
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	12, // 11: temporal.server.chasm.lib.callbacks.proto.v1.Callback.NexusHandler.source_context_encoding:type_name -> temporal.api.common.v1.SourceContextEncoding
+	12, // [12:12] is the sub-list for method output_type
+	12, // [12:12] is the sub-list for method input_type
+	12, // [12:12] is the sub-list for extension type_name
+	12, // [12:12] is the sub-list for extension extendee
+	0,  // [0:12] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_callback_proto_v1_message_proto_init() }

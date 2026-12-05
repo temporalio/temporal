@@ -222,6 +222,13 @@ func (v *validator) validateNexus(namespaceName string, cb *commonpb.Callback_Ne
 }
 
 func (v *validator) validateNexusHandler(namespaceName string, cb *commonpb.Callback_NexusHandler) error {
+	switch cb.GetSourceContextEncoding() {
+	case commonpb.SourceContextEncoding_SOURCE_CONTEXT_ENCODING_UNSPECIFIED,
+		commonpb.SourceContextEncoding_SOURCE_CONTEXT_ENCODING_CALLBACK_TARGET:
+	default:
+		return serviceerror.NewInvalidArgument("unknown worker callback source context encoding")
+	}
+
 	// Task Queue
 	if err := tqid.Validate(cb.GetTaskQueueName(), v.config.MaxIDLengthLimit()); err != nil {
 		return err

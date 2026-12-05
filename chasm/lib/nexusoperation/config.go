@@ -43,6 +43,12 @@ var EnabledCallbackKinds = dynamicconfig.NewNamespaceTypedSettingWithConverter(
 	`The list of completion callback kinds that may be attached to a standalone Nexus operation execution.`,
 )
 
+var EnableCallbackTargetEncoding = dynamicconfig.NewNamespaceBoolSetting(
+	"nexusoperation.enableCallbackTargetEncoding",
+	false,
+	`Allows new worker callbacks to encode opaque data with the callback target context.`,
+)
+
 var EnableChasmWorkflowOperations = dynamicconfig.NewNamespaceBoolSetting(
 	"nexusoperation.enableChasmWorkflowOperations",
 	false,
@@ -285,6 +291,7 @@ type Config struct {
 	Enabled                                    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableChasm                                dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnabledCallbackKinds                       dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]callbacks.Kind]
+	EnableCallbackTargetEncoding               dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableChasmNexusWorkflowOperations         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	ChasmNexusWorkflowOperationsRolloutPercent dynamicconfig.IntPropertyFnWithNamespaceFilter
 	NumHistoryShards                           int32
@@ -321,6 +328,7 @@ func configProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 		Enabled:                            Enabled.Get(dc),
 		EnableChasm:                        dynamicconfig.EnableChasm.Get(dc),
 		EnabledCallbackKinds:               EnabledCallbackKinds.Get(dc),
+		EnableCallbackTargetEncoding:       EnableCallbackTargetEncoding.Get(dc),
 		EnableChasmNexusWorkflowOperations: EnableChasmWorkflowOperations.Get(dc),
 		ChasmNexusWorkflowOperationsRolloutPercent: ChasmWorkflowOperationsRolloutPercent.Get(dc),
 		NumHistoryShards:                     cfg.NumHistoryShards,

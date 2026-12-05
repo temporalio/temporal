@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
@@ -117,6 +118,12 @@ func (v *validator) validateAndNormalizeStartRequest(
 	// Callbacks
 	cbs := req.GetCompletionCallbacks()
 	if len(cbs) > 0 {
+		for _, callback := range cbs {
+			if callback.GetNexusHandler().GetSourceContextEncoding() == commonpb.SourceContextEncoding_SOURCE_CONTEXT_ENCODING_CALLBACK_TARGET &&
+				(v.config.EnableCallbackTargetEncoding == nil || !v.config.EnableCallbackTargetEncoding(ns)) {
+				return serviceerror.NewFailedPrecondition("worker callback target encoding is not enabled")
+			}
+		}
 		opts := callbacks.ValidatorOptions{
 			EnabledKinds: v.config.EnabledCallbackKinds(ns),
 		}

@@ -617,13 +617,9 @@ func (o *Operation) buildPollResponse(
 	ctx chasm.Context,
 ) *nexusoperationpb.PollNexusOperationResponse {
 	resp := &workflowservice.PollNexusOperationExecutionResponse{
-		RunId:          ctx.ExecutionKey().RunID,
-		OperationToken: o.OperationToken,
-		PropagatedNexusSerializationContext: &nexuspb.PropagatedSerializationContext{
-			Endpoint:  o.GetEndpoint(),
-			Service:   o.GetService(),
-			Operation: o.GetOperation(),
-		},
+		RunId:                               ctx.ExecutionKey().RunID,
+		OperationToken:                      o.OperationToken,
+		PropagatedNexusSerializationContext: o.NexusSerializationContext(),
 	}
 
 	if o.isClosed() {

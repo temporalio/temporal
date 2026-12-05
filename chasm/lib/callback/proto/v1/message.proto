@@ -75,6 +75,7 @@ message Callback {
     string operation = 3;
     // Arbitrary user-supplied data from the source operation's callsite.
     temporal.api.common.v1.Payload source_context = 4;
+    temporal.api.common.v1.SourceContextEncoding source_context_encoding = 5;
   }
 
   reserved 1; // For a generic callback mechanism to be added later.
