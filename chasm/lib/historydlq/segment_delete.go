@@ -27,11 +27,6 @@ func validateDeleteEntriesRequest(req DeleteEntriesRequest) error {
 	if len(req.MessageIDs) > MaxDeleteBatchSize {
 		return serviceerror.NewInvalidArgument("history DLQ delete batch exceeds 1000 message IDs")
 	}
-	for _, messageID := range req.MessageIDs {
-		if messageID < 0 {
-			return serviceerror.NewInvalidArgument("history DLQ delete requires nonnegative message IDs")
-		}
-	}
 	return nil
 }
 

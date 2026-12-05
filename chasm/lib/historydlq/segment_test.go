@@ -262,7 +262,7 @@ func TestSegmentReferenceValidation(t *testing.T) {
 				require.NoError(t, deleteErr)
 			case "negative message ID":
 				require.ErrorAs(t, readErr, new(*serviceerror.InvalidArgument))
-				require.ErrorAs(t, deleteErr, new(*serviceerror.InvalidArgument))
+				require.NoError(t, deleteErr)
 			default:
 				t.Fatalf("unknown case %q", tc.name)
 			}
@@ -386,7 +386,6 @@ func TestSegmentDeleteMissingEntryValidation(t *testing.T) {
 		{"business ID", func(ref *SegmentRef, _ *int64) { ref.BusinessID = "other-segment" }},
 		{"run ID", func(ref *SegmentRef, _ *int64) { ref.RunID = "other-run" }},
 		{"queue", func(ref *SegmentRef, _ *int64) { ref.Queue.TargetCluster = "other-target" }},
-		{"negative message ID", func(_ *SegmentRef, ref *int64) { *ref = -1 }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -409,7 +408,7 @@ func TestSegmentDeleteMissingEntryValidation(t *testing.T) {
 			case "queue":
 				require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
 			default:
-				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				t.Fatalf("unknown case %q", tc.name)
 			}
 			protorequire.ProtoEqual(t, before, segment.SegmentState)
 			require.Empty(t, segment.Entries)

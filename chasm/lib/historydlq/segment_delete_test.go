@@ -42,14 +42,16 @@ func TestDeleteEntriesBatch(t *testing.T) {
 	for _, tc := range []struct {
 		name                string
 		selected, remaining []int
-		duplicate, absent   bool
+		duplicate           bool
+		absent              []int64
 	}{
 		{name: "empty", remaining: []int{0, 1, 2}},
-		{name: "absent", remaining: []int{0, 1, 2}, absent: true},
+		{name: "absent", remaining: []int{0, 1, 2}, absent: []int64{100_000_000}},
 		{name: "nonminimum", selected: []int{2}, remaining: []int{0, 1}},
 		{name: "minimum", selected: []int{0}, remaining: []int{1, 2}},
 		{name: "two lowest", selected: []int{0, 1}, remaining: []int{2}},
-		{name: "duplicates and absent", selected: []int{0, 1}, remaining: []int{2}, duplicate: true, absent: true},
+		{name: "duplicates and absent", selected: []int{0, 1}, remaining: []int{2}, duplicate: true, absent: []int64{100_000_000}},
+		{name: "negative ID with existing ID", selected: []int{0}, remaining: []int{1, 2}, absent: []int64{-1}},
 		{name: "all", selected: []int{0, 1, 2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,9 +64,7 @@ func TestDeleteEntriesBatch(t *testing.T) {
 			if tc.duplicate {
 				request.MessageIDs = append(request.MessageIDs, request.MessageIDs...)
 			}
-			if tc.absent {
-				request.MessageIDs = append(request.MessageIDs, 100_000_000)
-			}
+			request.MessageIDs = append(request.MessageIDs, tc.absent...)
 			expectedBytes := emptyBytes
 			var expectedKeys []int64
 			expectedMinimum := int64(-1)
@@ -113,14 +113,12 @@ func TestDeleteEntriesMinimum(t *testing.T) {
 
 func TestDeleteEntriesInvalidBatchIsAtomic(t *testing.T) {
 	t.Parallel()
-	for _, kind := range []string{"negative message ID", "too many keys", "wrong run", "wrong business", "wrong queue"} {
+	for _, kind := range []string{"too many keys", "wrong run", "wrong business", "wrong queue"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			segment, ctx, refs, _ := deleteFixture(t)
 			request := deleteRequest(testSegmentRef(ctx), refs[0], refs[1])
 			switch kind {
-			case "negative message ID":
-				request.MessageIDs = append(request.MessageIDs, -1)
 			case "too many keys":
 				for len(request.MessageIDs) <= 1000 {
 					request.MessageIDs = append(request.MessageIDs, refs[0])
