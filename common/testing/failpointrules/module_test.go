@@ -4,8 +4,11 @@ import (
 	"testing"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/testx/failpoint"
@@ -27,6 +30,12 @@ func rulesValue(seed any, key string, probability any) map[string]any {
 		v["seed"] = seed
 	}
 	return v
+}
+
+func errorRulesValue(key, errName string) map[string]any {
+	return map[string]any{"rules": []any{map[string]any{
+		"key": key, "activationProbability": 1, "errors": map[string]any{errName: 1},
+	}}}
 }
 
 func newTestApplier(value any) (*applier, *failpoint.Registry, *dynamicconfig.MemoryClient) {
@@ -123,6 +132,21 @@ func (s *applierSuite) TestApplier() {
 		s.False(testKey.Trip(registry))
 	})
 
+	s.Run("resolves known error", func(s *applierSuite) {
+		key := faultinjection.FailpointKey(config.ExecutionStoreName, "CreateWorkflowExecution")
+		a, registry, _ := newTestApplier(errorRulesValue(key.Name(), "Unavailable"))
+		s.NoError(a.start(s.Context()))
+		var unavailable *serviceerror.Unavailable
+		s.ErrorAs(key.Fail(s.Context(), registry), &unavailable)
+	})
+
+	s.Run("rejects unknown error", func(s *applierSuite) {
+		key := faultinjection.FailpointKey(config.ExecutionStoreName, "CreateWorkflowExecution")
+		a, registry, _ := newTestApplier(errorRulesValue(key.Name(), "UnknownError"))
+		s.ErrorContains(a.start(s.Context()), `unknown error "UnknownError"`)
+		s.NoError(key.Fail(s.Context(), registry))
+	})
+
 	s.Run("keeps the previous rules after an invalid update", func(s *applierSuite) {
 		a, registry, client := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
@@ -204,6 +228,45 @@ func (s *applierSuite) TestApplier() {
 		s.NoError(a.watcher.Update())
 		s.False(testKey.Trip(registry))
 	})
+}
+
+func (s *applierSuite) TestApplyPreservesErrorRuleSequence() {
+	key := faultinjection.FailpointKey(config.ExecutionStoreName, "CreateWorkflowExecution")
+	for _, tc := range []struct {
+		name    string
+		addRule bool
+	}{
+		{name: "same rules"},
+		{name: "unrelated rule added", addRule: true},
+	} {
+		s.Run(tc.name, func(s *applierSuite) {
+			spec := failpoint.RuleSetSpec{
+				Seed: new(uint64(42)),
+				Rules: []failpoint.RuleSpec{{
+					Key: key.Name(), ActivationProbability: new(1.0), Errors: map[string]*float64{"ExecuteAndTimeout": new(0.5)},
+				}},
+			}
+			reapplied, registry, client := newTestApplier(spec)
+			uninterrupted, reference, _ := newTestApplier(spec)
+			s.NoError(reapplied.start(s.Context()))
+			s.NoError(uninterrupted.start(s.Context()))
+
+			compare := func() {
+				for range 16 {
+					s.Equal(key.Fail(s.Context(), reference), key.Fail(s.Context(), registry))
+				}
+			}
+			compare()
+			if tc.addRule {
+				spec.Rules = append(spec.Rules, failpoint.RuleSpec{
+					Key: testKey.Name(), ActivationProbability: new(1.0), Probability: new(1.0),
+				})
+				client.OverrideSetting(dynamicconfig.TestingFailpointRules, spec)
+			}
+			s.NoError(reapplied.watcher.Update())
+			compare()
+		})
+	}
 }
 
 func (s *applierSuite) TestModuleWithoutRegistry() {

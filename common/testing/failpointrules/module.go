@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
@@ -42,6 +43,9 @@ type applier struct {
 	logger   log.Logger
 	watcher  *configWatcher
 
+	// The catalog keeps error identities stable across applies.
+	errorCatalog map[string]error
+
 	// The fields below are only used by applyValue, which the watcher serializes.
 
 	// generated is the seed the server picked for a setting without one. It is picked once, so
@@ -53,7 +57,7 @@ type applier struct {
 }
 
 func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{registry: registry, client: client, logger: logger}
+	a := &applier{registry: registry, client: client, logger: logger, errorCatalog: faultinjection.RuleErrors()}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -101,7 +105,7 @@ func (a *applier) applyValue(raw any) error {
 	if err != nil {
 		return err
 	}
-	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0), nil)
+	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0), a.errorCatalog)
 	if err != nil {
 		return err
 	}
