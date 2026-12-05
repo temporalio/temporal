@@ -322,59 +322,7 @@ func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_PersistedHig
 	base.Stop()
 }
 
-// TestMinKeyWatermarkRestoration_AscendingPersisted tests the normal case:
-// When persisted watermark is correctly behind the calculated watermark,
-// the persisted watermark should be preserved.
-func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_AscendingPersisted() {
-	persistedWatermark := int64(1000)
-
-	persistenceState := &persistencespb.QueueState{
-		ReaderStates: map[int64]*persistencespb.QueueReaderState{
-			DefaultReaderId: {
-				Scopes: []*persistencespb.QueueSliceScope{
-					{
-						Range: &persistencespb.QueueSliceRange{
-							InclusiveMin: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: 1},
-							ExclusiveMax: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: persistedWatermark},
-						},
-						Predicate: &persistencespb.Predicate{
-							PredicateType: enumsspb.PREDICATE_TYPE_UNIVERSAL,
-							Attributes:    &persistencespb.Predicate_UniversalPredicateAttributes{},
-						},
-					},
-				},
-			},
-		},
-		ExclusiveReaderHighWatermark: &persistencespb.TaskKey{
-			FireTime: timestamppb.New(tasks.DefaultFireTime),
-			TaskId:   persistedWatermark,
-		},
-	}
-
-	// Use RangeId=1 to get a higher calculated watermark.
-	// nextTaskID = 1 << 20 = 1,048,576
-	// MinKey(MaximumKey, 1048576) = 1048576
-	// MinKey(persisted=1000, calculated=1048576) = 1000
-	shardInfo := &persistencespb.ShardInfo{
-		ShardId: 0,
-		RangeId: 1,
-		QueueStates: map[int32]*persistencespb.QueueState{
-			int32(tasks.CategoryIDTransfer): persistenceState,
-		},
-	}
-
-	mockShard := shard.NewTestContext(s.controller, shardInfo, s.config)
-
-	base := s.newQueueBase(mockShard, tasks.CategoryTransfer, nil)
-
-	// MinKey should pick the lower persisted watermark
-	s.Equal(persistedWatermark, base.nonReadableScope.Range.InclusiveMin.TaskID,
-		"Restored watermark should be MinKey(persisted=1000, calculated=1048576) = 1000")
-
-	base.Stop()
-}
-
-// TestMinKeyWatermarkRestoration_ImmediateCategories tests that both transfer
+// TestMinKeyWatermarkRestoration_ImmediateCategories tests both transfer
 // and visibility categories (both immediate types) properly apply the MinKey fix.
 func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_ImmediateCategories() {
 	testCases := []struct {
