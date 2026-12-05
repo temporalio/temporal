@@ -947,6 +947,60 @@ testGetIntPropertyKey:
 	s.Len(lr.Warnings, 3)
 }
 
+func (s *fileBasedClientSuite) TestWarnTaskTypeConstraintCombination() {
+	dynamicconfig.NewTaskQueueIntSetting(testGetIntPropertyKey, 0, "")
+
+	const warning = `constraint "taskType" for dynamic config key "testgetintpropertykey" requires both "namespace" and "taskQueueName"`
+	testCases := []struct {
+		name        string
+		constraints string
+		warn        bool
+	}{
+		{
+			name:        "namespace and taskType",
+			constraints: "namespace: samples-namespace\n    taskType: Workflow",
+			warn:        true,
+		},
+		{
+			name:        "taskQueueName and taskType",
+			constraints: "taskQueueName: samples-tq\n    taskType: Workflow",
+			warn:        true,
+		},
+		{
+			name:        "taskType only",
+			constraints: "taskType: Activity",
+			warn:        true,
+		},
+		{
+			name:        "namespace, taskQueueName and taskType",
+			constraints: "namespace: samples-namespace\n    taskQueueName: samples-tq\n    taskType: Workflow",
+			warn:        false,
+		},
+		{
+			name:        "namespace and taskQueueName",
+			constraints: "namespace: samples-namespace\n    taskQueueName: samples-tq",
+			warn:        false,
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			lr := dynamicconfig.LoadYamlFile([]byte(`
+testGetIntPropertyKey:
+- value: 5005
+  constraints:
+    ` + tc.constraints + `
+`))
+			s.Empty(lr.Errors)
+			if tc.warn {
+				s.Len(lr.Warnings, 1)
+				s.ErrorContains(lr.Warnings[0], warning)
+			} else {
+				s.Empty(lr.Warnings)
+			}
+		})
+	}
+}
+
 func (s *fileBasedClientSuite) TestErrorYamlDecode() {
 	lr := dynamicconfig.LoadYamlFile([]byte(`}}}}}}}}}`))
 	s.Len(lr.Errors, 1)

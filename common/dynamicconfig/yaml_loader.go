@@ -259,5 +259,16 @@ func convertYamlConstraints(key Key, m map[string]any, precedence Precedence, lr
 			lr.warnf("constraint %q isn't valid for dynamic config key %q", k, key)
 		}
 	}
+
+	// Task queue settings are looked up with these constraint combinations only (see
+	// TaskQueueTypedSetting.Get): {namespace, taskQueueName, taskType}, {namespace, taskQueueName},
+	// {taskQueueName}, {namespace}, {}. Matching requires an exact combination, so a taskType
+	// without both namespace and taskQueueName never matches any lookup.
+	// TODO: raise this to error level
+	if precedence == PrecedenceTaskQueue &&
+		cs.TaskQueueType != enumspb.TASK_QUEUE_TYPE_UNSPECIFIED &&
+		(cs.Namespace == "" || cs.TaskQueueName == "") {
+		lr.warnf("constraint \"taskType\" for dynamic config key %q requires both \"namespace\" and \"taskQueueName\", otherwise the value is never used", key)
+	}
 	return cs
 }
