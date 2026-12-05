@@ -1,14 +1,17 @@
 package tests
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
-	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/failpointscope"
@@ -62,22 +65,44 @@ func (s *failpointSuite) TestChaosRules() {
 		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
 	})
+
+	s.RunSequential("error rule blocks workflow creation", func(s *failpointSuite) {
+		tv := env.Tv()
+		start := func(ctx context.Context) error {
+			req := startWorkflowRequest(env, tv.WithWorkflowID(tv.Any().String()))
+			_, err := env.FrontendClient().StartWorkflowExecution(ctx, req)
+			return err
+		}
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
+			Rules: []failpoint.RuleSpec{{
+				Key:                   faultinjection.FailpointKey(config.ExecutionStoreName, "CreateWorkflowExecution").Name(),
+				ActivationProbability: new(1.0),
+				Errors:                map[string]*float64{"Unavailable": new(1.0)},
+			}},
+		})
+		s.Await(func(s *failpointSuite) {
+			var unavailable *serviceerror.Unavailable
+			s.ErrorAs(start(s.Context()), &unavailable)
+			s.ErrorContains(unavailable, "injected by a failpoint rule")
+		}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{})
+		s.Await(func(s *failpointSuite) {
+			s.NoError(start(s.Context()))
+		}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+	})
 }
 
 func (s *failpointSuite) TestPersistenceFailpoint() {
 	env := testcore.NewEnv(s.T())
 	tv := env.Tv()
 	other := tv.NamespaceName()
-	_, err := env.RegisterNamespace(s.Context(), other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
+	otherID, err := env.RegisterNamespace(s.Context(), other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
 	s.NoError(err)
-	start := func(name string) error {
-		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
-			RequestId:    tv.RequestID(),
-			Namespace:    name,
-			WorkflowId:   tv.WorkflowID(),
-			WorkflowType: tv.WorkflowType(),
-			TaskQueue:    tv.TaskQueue(),
-		})
+	start := func(ctx context.Context, name, workflowID string) error {
+		req := startWorkflowRequest(env, tv.WithWorkflowID(workflowID))
+		req.Namespace = name
+		_, err := env.FrontendClient().StartWorkflowExecution(ctx, req)
 		return err
 	}
 
@@ -85,6 +110,27 @@ func (s *failpointSuite) TestPersistenceFailpoint() {
 	env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"))
 
 	var unavailable *serviceerror.Unavailable
-	s.ErrorAs(start(env.Namespace().String()), &unavailable)
-	s.NoError(start(other.String()))
+	s.ErrorAs(start(s.Context(), env.Namespace().String(), tv.WorkflowID()), &unavailable)
+	s.NoError(start(s.Context(), other.String(), tv.WorkflowID()))
+
+	s.RunSequential("timeout after execution", func(s *failpointSuite) {
+		cluster := env.GetTestCluster()
+		timeout := &persistence.TimeoutError{Msg: "injected timeout after workflow creation"}
+		testcore.InjectFailpointIn(s.T(), cluster, otherID, key).Return(faultinjection.AfterExecution(timeout))
+
+		workflowID := tv.WithWorkflowIDNumber(2).WorkflowID()
+		var deadlineExceeded *serviceerror.DeadlineExceeded
+		s.ErrorAs(start(s.Context(), other.String(), workflowID), &deadlineExceeded)
+		s.ErrorContains(deadlineExceeded, timeout.Error())
+
+		namespaceID := otherID.String()
+		shardID := common.WorkflowIDToHistoryShard(namespaceID, workflowID, env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+		_, err := cluster.ExecutionManager().GetCurrentExecution(s.Context(), &persistence.GetCurrentExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: namespaceID,
+			WorkflowID:  workflowID,
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		})
+		s.NoError(err)
+	})
 }

@@ -33,7 +33,7 @@ func declareFailpointKeys() map[config.DataStoreName]map[string]failpoint.FaultK
 		for _, method := range methods {
 			keys[store][method] = failpoint.NewFaultKey(
 				fmt.Sprintf("persistence.%s.%s", store, method),
-				fmt.Sprintf("Injects an error before the persistence method %s.%s runs.", store, method),
+				fmt.Sprintf("Injects an error before the persistence method %s.%s runs by default. AfterExecution defers injection until the method succeeds.", store, method),
 			)
 		}
 	}
@@ -51,8 +51,7 @@ func FailpointKey(store config.DataStoreName, method string) failpoint.FaultKey 
 	return key
 }
 
-// NewFailpointInjector returns a pre-call injector scoped by request namespace ID, or nil when registry is
-// nil.
+// NewFailpointInjector returns an injector scoped by request namespace ID, or nil when registry is nil.
 func NewFailpointInjector(registry *failpoint.Registry) config.FaultInjector {
 	if registry == nil {
 		return nil

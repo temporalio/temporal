@@ -2,6 +2,7 @@ package faultinjection_test
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 
 	"go.temporal.io/server/common/config"
@@ -120,4 +121,79 @@ func (s *injectorSuite) TestUnknownKeyPanics() {
 			s.Panics(func() { faultinjection.FailpointKey(tc.store, tc.method) })
 		})
 	}
+}
+
+func (s *injectorSuite) TestAfterExecutionNil() {
+	s.NoError(faultinjection.AfterExecution(nil))
+}
+
+func (s *injectorSuite) TestFailpointExecution() {
+	timeout := &persistence.TimeoutError{Msg: "injected timeout"}
+	afterExecution := faultinjection.AfterExecution(timeout)
+	storeErr := errors.New("store failed")
+	for _, tc := range []struct {
+		name       string
+		injected   error
+		storeCalls int
+		storeErr   error
+		wantErr    error
+	}{
+		{name: "after execution", injected: afterExecution, storeCalls: 1, wantErr: timeout},
+		{name: "store error wins", injected: afterExecution, storeCalls: 1, storeErr: storeErr, wantErr: storeErr},
+		{name: "before execution", injected: timeout, wantErr: timeout},
+		{name: "wrapped marker", injected: fmt.Errorf("injected fault: %w", afterExecution), storeCalls: 1, wantErr: timeout},
+	} {
+		s.Run(tc.name, func(s *injectorSuite) {
+			registry := failpoint.NewRegistry()
+			key := faultinjection.FailpointKey(config.ExecutionStoreName, "GetWorkflowExecution")
+			failpointtest.Inject(s.T(), registry, key).Return(tc.injected)
+
+			store := s.newExecutionStore(registry, tc.storeCalls, tc.storeErr)
+			_, err := store.GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{})
+			s.Same(tc.wantErr, err)
+		})
+	}
+}
+
+func (s *injectorSuite) TestRuleErrors() {
+	for _, tc := range []struct {
+		name       string
+		storeCalls int
+	}{
+		{name: "Timeout", storeCalls: 0},
+		{name: "ExecuteAndTimeout", storeCalls: 1},
+	} {
+		s.Run(tc.name, func(s *injectorSuite) {
+			key := faultinjection.FailpointKey(config.ExecutionStoreName, "GetWorkflowExecution")
+			spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+				Key:                   key.Name(),
+				ActivationProbability: new(1.0),
+				Errors:                map[string]*float64{tc.name: new(1.0)},
+			}}}
+			catalog := faultinjection.RuleErrors()
+			s.NotSame(catalog[tc.name], faultinjection.RuleErrors()[tc.name])
+			set, err := spec.Resolve(nil, 0, catalog)
+			s.NoError(err)
+			registry := failpoint.NewRegistry()
+			s.NoError(registry.SetRules(set))
+
+			store := s.newExecutionStore(registry, tc.storeCalls, nil)
+			_, err = store.GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{})
+			var timeout *persistence.TimeoutError
+			s.ErrorAs(err, &timeout)
+			s.Equal(&persistence.TimeoutError{Msg: "fault injection error injected by a failpoint rule: persistence.TimeoutError"}, timeout)
+		})
+	}
+}
+
+func (s *injectorSuite) newExecutionStore(registry *failpoint.Registry, storeCalls int, storeErr error) persistence.ExecutionStore {
+	ctrl := gomock.NewController(s.T())
+	baseFactory := mock.NewMockDataStoreFactory(ctrl)
+	baseStore := mock.NewMockExecutionStore(ctrl)
+	baseFactory.EXPECT().NewExecutionStore().Return(baseStore, nil)
+	baseStore.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, storeErr).Times(storeCalls)
+	factory := faultinjection.NewFaultInjectionDatastoreFactory(nil, baseFactory, faultinjection.NewFailpointInjector(registry))
+	store, err := factory.NewExecutionStore()
+	s.NoError(err)
+	return store
 }
