@@ -59,14 +59,14 @@ func awaiting(s, other *testSuite, t *testing.T, ctx context.Context, ch chan in
 }
 
 func waitingForGroup(s *testSuite, t *testing.T, wg *sync.WaitGroup) {
-	await.WaitGroup(s.T(), wg) // want "use suite WaitGroup instead of await.WaitGroup"
-	await.WaitGroup(t, wg)
+	await.Join(s.T(), wg) // want "use suite Join instead of await.Join"
+	await.Join(t, wg)
 	tb := s.TB()
-	await.WaitGroup(tb, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	await.Join(tb, wg) // want "use suite Join instead of await.Join"
 }
 
-func (s *testSuite) TestWaitGroup(t *testing.T, wg *sync.WaitGroup, cond *sync.Cond) {
-	wg.Wait() // want "use suite WaitGroup instead of sync.WaitGroup.Wait"
+func (s *testSuite) TestJoin(t *testing.T, wg *sync.WaitGroup, cond *sync.Cond) {
+	wg.Wait() // want "use suite Join instead of sync.WaitGroup.Wait"
 	cond.Wait()
 	defer wg.Wait()
 	go wg.Wait()
@@ -79,19 +79,19 @@ func (s *testSuite) TestWaitGroup(t *testing.T, wg *sync.WaitGroup, cond *sync.C
 	}
 
 	tb := s.T()
-	await.WaitGroup(tb, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+	await.Join(tb, wg) // want "use suite Join instead of await.Join"
 	same := tb
-	await.WaitGroup(same, wg) // want "use suite WaitGroup instead of await.WaitGroup"
-	await.WaitGroup(t, wg)
+	await.Join(same, wg) // want "use suite Join instead of await.Join"
+	await.Join(t, wg)
 
 	other := s.TB()
 	other = t
-	await.WaitGroup(other, wg)
+	await.Join(other, wg)
 
 	s.Run("child", func(s *testSuite) {
-		wg.Wait() // want "use suite WaitGroup instead of sync.WaitGroup.Wait"
+		wg.Wait() // want "use suite Join instead of sync.WaitGroup.Wait"
 		tb := s.TB()
-		await.WaitGroup(tb, wg) // want "use suite WaitGroup instead of await.WaitGroup"
+		await.Join(tb, wg) // want "use suite Join instead of await.Join"
 	})
 	wg.Wait()
 }
