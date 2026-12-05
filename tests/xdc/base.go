@@ -42,6 +42,12 @@ const (
 	testTimeout = 30 * time.Second
 )
 
+// replicationAwait waits for replication, polling at a fixed rate; see replicationCheckInterval.
+var replicationAwait = await.Options(
+	await.Timeout(replicationWaitTime),
+	await.PollFixed(replicationCheckInterval),
+)
+
 type (
 	xdcBaseSuite struct {
 		// TODO (alex): use TestEnv instead.
@@ -212,7 +218,7 @@ func (s *xdcBaseSuite) waitForClusterConnected(
 			require.NotNil(c, standbyAckInfo.AckedTaskVisibilityTime)
 			require.WithinRange(c, standbyAckInfo.AckedTaskVisibilityTime.AsTime(), s.startTime, time.Now())
 		}
-	}, 90*time.Second, await.PollBackoff(time.Second))
+	}, await.Timeout(90*time.Second), await.PollBackoff(time.Second))
 	s.logger.Info("clusters synced", tag.SourceCluster(sourceCluster.ClusterName()), tag.TargetCluster(targetClusterName))
 }
 

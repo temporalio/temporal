@@ -142,7 +142,7 @@ func runAndTestServer(t *testing.T) {
 			return false
 		}
 		return len(response.Tasks) > 0
-	}, 20*time.Second)
+	}, await.Timeout(20*time.Second))
 
 	// Start worker.
 	w := worker.New(c, taskQueue, worker.Options{})

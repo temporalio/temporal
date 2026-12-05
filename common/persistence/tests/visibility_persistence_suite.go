@@ -1734,7 +1734,7 @@ func (s *VisibilityPersistenceSuite) assertListWorkflowExecutions(
 			resp, err := s.VisibilityMgr.ListWorkflowExecutions(s.ctx, request)
 			assertFn(t, resp, err)
 		},
-		4*time.Second,
+		await.Timeout(4*time.Second),
 	)
 }
 
@@ -1749,7 +1749,7 @@ func (s *VisibilityPersistenceSuite) assertCountWorkflowExecutions(
 			resp, err := s.VisibilityMgr.CountWorkflowExecutions(s.ctx, request)
 			assertFn(t, resp, err)
 		},
-		4*time.Second,
+		await.Timeout(4*time.Second),
 	)
 }
 
@@ -1764,7 +1764,7 @@ func (s *VisibilityPersistenceSuite) assertGetWorkflowExecution(
 			resp, err := s.VisibilityMgr.GetWorkflowExecution(s.ctx, request)
 			assertFn(t, resp, err)
 		},
-		4*time.Second,
+		await.Timeout(4*time.Second),
 	)
 }
 
@@ -1799,7 +1799,7 @@ func (s *VisibilityPersistenceSuite) assertListExecutions(
 			resp, err := s.adminVisibilityMgr().AdminListExecutions(s.ctx, request)
 			assertFn(t, resp, err)
 		},
-		4*time.Second,
+		await.Timeout(4*time.Second),
 	)
 }
 
@@ -1814,7 +1814,7 @@ func (s *VisibilityPersistenceSuite) assertCountExecutions(
 			resp, err := s.adminVisibilityMgr().AdminCountExecutions(s.ctx, request)
 			assertFn(t, resp, err)
 		},
-		4*time.Second,
+		await.Timeout(4*time.Second),
 	)
 }
 

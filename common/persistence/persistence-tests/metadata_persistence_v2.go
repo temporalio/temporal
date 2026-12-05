@@ -1138,7 +1138,7 @@ func (m *MetadataPersistenceSuiteV2) TestDeleteNamespace() {
 		resp, err := m.GetNamespace("", name)
 		require.ErrorAs(t, err, new(*serviceerror.NamespaceNotFound))
 		require.Nil(t, resp)
-	}, 10*time.Second)
+	})
 
 	resp5, err5 := m.GetNamespace(id, "")
 	m.ErrorAs(err5, new(*serviceerror.NamespaceNotFound))
@@ -2016,7 +2016,7 @@ func (m *MetadataPersistenceSuiteV2) TestDeleteNamespaceIdempotency() {
 		resp, err := m.GetNamespace(id, "")
 		require.ErrorAs(t, err, new(*serviceerror.NamespaceNotFound))
 		require.Nil(t, resp)
-	}, 10*time.Second)
+	})
 
 	// Delete again - This should NOT error (deleting a non-existent namespace is a no-op)
 	err5 := m.DeleteNamespace(id, "")
@@ -2180,7 +2180,7 @@ func (m *MetadataPersistenceSuiteV2) TestRenameNamespaceCassandra() {
 	await.Require(m.ctx, m.T(), func(t *await.T) {
 		_, err := m.GetNamespace("", name)
 		require.ErrorAs(t, err, new(*serviceerror.NamespaceNotFound))
-	}, 10*time.Second)
+	})
 
 	// Fetch metadata version before renaming
 	metadataBeforeRename, err9 := m.MetadataManager.GetMetadata(m.ctx)
