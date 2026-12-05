@@ -5,6 +5,7 @@ package nexusrpc
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"mime"
@@ -16,9 +17,13 @@ import (
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
+	"golang.org/x/net/http/httpguts"
 )
 
 const (
+	// temporalUserHeaderPrefix carries a user header under a server-owned HTTP header name.
+	temporalUserHeaderPrefix = "temporal-user-header-"
+
 	// Nexus specific headers.
 	headerOperationState     = "nexus-operation-state"
 	headerRequestID          = "nexus-request-id"
@@ -103,11 +108,14 @@ func getLinksFromHeader(httpHeader http.Header) ([]nexus.Link, error) {
 	return links, nil
 }
 
-func httpHeaderToNexusHeader(httpHeader http.Header, excludePrefixes ...string) nexus.Header {
+func httpHeaderToNexusHeader(httpHeader http.Header, excludePrefixes ...string) (nexus.Header, error) {
 	header := nexus.Header{}
 headerLoop:
 	for k, v := range httpHeader {
 		lowerK := strings.ToLower(k)
+		if strings.HasPrefix(lowerK, temporalUserHeaderPrefix) {
+			continue
+		}
 		for _, prefix := range excludePrefixes {
 			if strings.HasPrefix(lowerK, prefix) {
 				continue headerLoop
@@ -116,7 +124,33 @@ headerLoop:
 		// Nexus headers can only have single values, ignore multiple values.
 		header[lowerK] = v[0]
 	}
-	return header
+	seenEncoded := make(map[string]struct{})
+	for k, v := range httpHeader {
+		lowerK := strings.ToLower(k)
+		if !strings.HasPrefix(lowerK, temporalUserHeaderPrefix) {
+			continue
+		}
+		key := lowerK[len(temporalUserHeaderPrefix):]
+		if !httpguts.ValidHeaderFieldName(key) {
+			return nil, fmt.Errorf("invalid encoded user header key %q", k)
+		}
+		if len(v) == 0 {
+			return nil, fmt.Errorf("invalid encoded user header %q", k)
+		}
+		if _, exists := seenEncoded[key]; exists {
+			return nil, fmt.Errorf("duplicate encoded user header %q", key)
+		}
+		seenEncoded[key] = struct{}{}
+		if _, exists := header[key]; exists {
+			return nil, fmt.Errorf("encoded user header conflicts with HTTP header %q", key)
+		}
+		value, err := base64.RawURLEncoding.DecodeString(v[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid encoded user header value for %q: %w", key, err)
+		}
+		header[key] = string(value)
+	}
+	return header, nil
 }
 
 func addNexusHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header) http.Header {
