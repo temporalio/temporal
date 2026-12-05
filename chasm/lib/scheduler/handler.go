@@ -44,19 +44,76 @@ func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (b
 	)
 }
 
+// replaceSentinel closes a sentinel so the real scheduler can take the key.
+// Callers must hold the create: the sentinel is either this request's own, or
+// this request holds the V1 key, so the sentinel's V1-path writer cannot win.
+func replaceSentinel(ctx context.Context, namespaceID, scheduleID, runID, reason string) error {
+	_, _, err := chasm.UpdateComponent(
+		ctx,
+		chasm.NewComponentRef[*Scheduler](chasm.ExecutionKey{
+			NamespaceID: namespaceID,
+			BusinessID:  scheduleID,
+			RunID:       runID,
+		}),
+		func(s *Scheduler, ctx chasm.MutableContext, _ struct{}) (struct{}, error) {
+			if !s.IsSentinel() {
+				return struct{}{}, serviceerror.NewAlreadyExistsf("schedule %q is already registered", scheduleID)
+			}
+			if !s.Closed {
+				s.getOrCreateEventLog(ctx).LogEvent(ctx, "sentinel closed: "+reason)
+				s.Closed = true
+			}
+			return struct{}{}, nil
+		},
+		struct{}{},
+	)
+	return err
+}
+
 func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateScheduleRequest) (resp *schedulerpb.CreateScheduleResponse, err error) {
 	defer log.CapturePanic(h.logger, &err)
 
-	_, err = chasm.StartExecution(
-		ctx,
-		chasm.ExecutionKey{
-			NamespaceID: req.NamespaceId,
-			BusinessID:  req.FrontendRequest.ScheduleId,
-		},
-		CreateScheduler,
-		req,
-		chasm.WithRequestID(req.FrontendRequest.RequestId),
-	)
+	requestID := req.FrontendRequest.RequestId
+	start := func() error {
+		_, err := chasm.StartExecution(
+			ctx,
+			chasm.ExecutionKey{
+				NamespaceID: req.NamespaceId,
+				BusinessID:  req.FrontendRequest.ScheduleId,
+			},
+			CreateScheduler,
+			req,
+			chasm.WithRequestID(requestID),
+		)
+		return err
+	}
+
+	err = start()
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok && requestID != "" {
+		// Cross-path retries "V1 died after phase 1; retry V2" and "both died
+		// after phase 1; retry V2" (also the final step of the "retry V1 then V2"
+		// cases): the key holds this request's own sentinel.
+		ownSentinel := alreadyStarted.CurrentRequestID == SentinelRequestID(requestID)
+		// Cross-path race: this request holds the V1 key, so any V1-path
+		// request that wrote this sentinel can't finish.
+		holdsV1Key := req.GetV1KeyRequestId() == SentinelRequestID(requestID)
+		if ownSentinel || holdsV1Key {
+			msg, reason := "CreateSchedule cross-path retry: replacing CHASM sentinel written by this request",
+				"replaced by CHASM create from the same request"
+			if !ownSentinel {
+				msg, reason = "CreateSchedule cross-path race: this request holds the V1 key, replacing another request's CHASM sentinel",
+					"replaced by CHASM create holding the V1 key"
+			}
+			h.logger.Info(msg,
+				tag.ScheduleID(req.FrontendRequest.ScheduleId),
+				tag.WorkflowNamespaceID(req.NamespaceId),
+				tag.RequestID(requestID))
+			// Fails with AlreadyExists if the key holds a real scheduler.
+			if err = replaceSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID, reason); err == nil {
+				err = start()
+			}
+		}
+	}
 
 	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
 		// Check if the existing schedule is a sentinel.
@@ -128,9 +185,15 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 		},
 		CreateSentinelFn,
 		req,
+		chasm.WithRequestID(SentinelRequestID(req.RequestId)),
 	)
 
-	if _, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
+	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
+		// A real scheduler created by this same CreateSchedule request means an
+		// earlier attempt already succeeded on the CHASM path.
+		if req.RequestId != "" && alreadyStarted.CurrentRequestID == req.RequestId {
+			return &schedulerpb.CreateSentinelResponse{CurrentRequestId: alreadyStarted.CurrentRequestID}, nil
+		}
 		// If a sentinel already exists, succeed idempotently.
 		// If a real scheduler exists, fail.
 		_, readErr := chasm.ReadComponent(
@@ -149,13 +212,16 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 			},
 			(*struct{})(nil),
 		)
-		return &schedulerpb.CreateSentinelResponse{}, readErr
+		if readErr != nil {
+			return nil, readErr
+		}
+		return &schedulerpb.CreateSentinelResponse{CurrentRequestId: alreadyStarted.CurrentRequestID}, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	return &schedulerpb.CreateSentinelResponse{}, nil
+	return &schedulerpb.CreateSentinelResponse{CurrentRequestId: SentinelRequestID(req.RequestId)}, nil
 }
 
 func (h *handler) UpdateSchedule(ctx context.Context, req *schedulerpb.UpdateScheduleRequest) (resp *schedulerpb.UpdateScheduleResponse, err error) {

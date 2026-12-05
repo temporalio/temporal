@@ -28,8 +28,14 @@ type CreateScheduleRequest struct {
 	// Internal namespace ID (UUID).
 	NamespaceId     string                    `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	FrontendRequest *v1.CreateScheduleRequest `protobuf:"bytes,2,opt,name=frontend_request,json=frontendRequest,proto3" json:"frontend_request,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// Request ID of this create's reservation at the V1 key (its dummy
+	// workflow), set by a V2-path frontend once that reservation is held. Only
+	// the V1-key holder can win a create, so when this equals the sentinel request
+	// ID derived from frontend_request.request_id, a CHASM sentinel left by any
+	// other request is replaced rather than treated as a conflict.
+	V1KeyRequestId string `protobuf:"bytes,3,opt,name=v1_key_request_id,json=v1KeyRequestId,proto3" json:"v1_key_request_id,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CreateScheduleRequest) Reset() {
@@ -74,6 +80,13 @@ func (x *CreateScheduleRequest) GetFrontendRequest() *v1.CreateScheduleRequest {
 		return x.FrontendRequest
 	}
 	return nil
+}
+
+func (x *CreateScheduleRequest) GetV1KeyRequestId() string {
+	if x != nil {
+		return x.V1KeyRequestId
+	}
+	return ""
 }
 
 type CreateScheduleResponse struct {
@@ -697,9 +710,13 @@ func (*CreateFromMigrationStateResponse) Descriptor() ([]byte, []int) {
 type CreateSentinelRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Internal namespace ID (UUID).
-	NamespaceId   string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	Namespace     string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	ScheduleId    string `protobuf:"bytes,3,opt,name=schedule_id,json=scheduleId,proto3" json:"schedule_id,omitempty"`
+	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	Namespace   string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	ScheduleId  string `protobuf:"bytes,3,opt,name=schedule_id,json=scheduleId,proto3" json:"schedule_id,omitempty"`
+	// The CreateSchedule request ID this sentinel is written on behalf of. When
+	// set, a CHASM create retried with the same request ID recognizes (and
+	// replaces) this sentinel instead of treating it as a foreign reservation.
+	RequestId     string `protobuf:"bytes,4,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -755,10 +772,22 @@ func (x *CreateSentinelRequest) GetScheduleId() string {
 	return ""
 }
 
+func (x *CreateSentinelRequest) GetRequestId() string {
+	if x != nil {
+		return x.RequestId
+	}
+	return ""
+}
+
 type CreateSentinelResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Request ID of the execution occupying the key: an existing sentinel, a real
+	// scheduler created by this same request (equal to request_id, i.e. a retry
+	// that already succeeded on the CHASM path), or the sentinel just written.
+	// Empty from servers that predate this field.
+	CurrentRequestId string `protobuf:"bytes,1,opt,name=current_request_id,json=currentRequestId,proto3" json:"current_request_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *CreateSentinelResponse) Reset() {
@@ -789,6 +818,13 @@ func (x *CreateSentinelResponse) ProtoReflect() protoreflect.Message {
 // Deprecated: Use CreateSentinelResponse.ProtoReflect.Descriptor instead.
 func (*CreateSentinelResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *CreateSentinelResponse) GetCurrentRequestId() string {
+	if x != nil {
+		return x.CurrentRequestId
+	}
+	return ""
 }
 
 type MigrateToWorkflowRequest struct {
@@ -903,10 +939,11 @@ var File_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto pro
 
 const file_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto_rawDesc = "" +
 	"\n" +
-	"Ctemporal/server/chasm/lib/scheduler/proto/v1/request_response.proto\x12,temporal.server.chasm.lib.scheduler.proto.v1\x1a:temporal/server/chasm/lib/scheduler/proto/v1/message.proto\x1a6temporal/api/workflowservice/v1/request_response.proto\"\x9d\x01\n" +
+	"Ctemporal/server/chasm/lib/scheduler/proto/v1/request_response.proto\x12,temporal.server.chasm.lib.scheduler.proto.v1\x1a:temporal/server/chasm/lib/scheduler/proto/v1/message.proto\x1a6temporal/api/workflowservice/v1/request_response.proto\"\xc8\x01\n" +
 	"\x15CreateScheduleRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12a\n" +
-	"\x10frontend_request\x18\x02 \x01(\v26.temporal.api.workflowservice.v1.CreateScheduleRequestR\x0ffrontendRequest\"~\n" +
+	"\x10frontend_request\x18\x02 \x01(\v26.temporal.api.workflowservice.v1.CreateScheduleRequestR\x0ffrontendRequest\x12)\n" +
+	"\x11v1_key_request_id\x18\x03 \x01(\tR\x0ev1KeyRequestId\"~\n" +
 	"\x16CreateScheduleResponse\x12d\n" +
 	"\x11frontend_response\x18\x01 \x01(\v27.temporal.api.workflowservice.v1.CreateScheduleResponseR\x10frontendResponse\"\x9d\x01\n" +
 	"\x15UpdateScheduleRequest\x12!\n" +
@@ -937,13 +974,16 @@ const file_temporal_server_chasm_lib_scheduler_proto_v1_request_response_proto_r
 	"\x1fCreateFromMigrationStateRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12[\n" +
 	"\x05state\x18\x02 \x01(\v2E.temporal.server.chasm.lib.scheduler.proto.v1.SchedulerMigrationStateR\x05state\"\"\n" +
-	" CreateFromMigrationStateResponse\"y\n" +
+	" CreateFromMigrationStateResponse\"\x98\x01\n" +
 	"\x15CreateSentinelRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1c\n" +
 	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12\x1f\n" +
 	"\vschedule_id\x18\x03 \x01(\tR\n" +
-	"scheduleId\"\x18\n" +
-	"\x16CreateSentinelResponse\"\x99\x01\n" +
+	"scheduleId\x12\x1d\n" +
+	"\n" +
+	"request_id\x18\x04 \x01(\tR\trequestId\"F\n" +
+	"\x16CreateSentinelResponse\x12,\n" +
+	"\x12current_request_id\x18\x01 \x01(\tR\x10currentRequestId\"\x99\x01\n" +
 	"\x18MigrateToWorkflowRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
 	"\vschedule_id\x18\x02 \x01(\tR\n" +
