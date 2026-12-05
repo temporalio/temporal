@@ -2275,9 +2275,11 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 	// executeTimeSkippingTimerTask gates only on IsWorkflowExecutionRunning (a paused workflow
 	// is still RUNNING), so once 2s of real time pass it fires through pause and turns time
 	// skipping off. What it must NOT do is advance the clock of a paused workflow.
+	// The interval stays fixed: backoff would check at about 0.5s, 1.5s and the deadline and
+	// miss the 2s-3s window in which the timer task fires.
 	s.AwaitTrue(func() bool {
 		return timeSkippingInfo().GetFastForwardInfo().GetHasReached()
-	}, await.Timeout(fastForwardWait), await.PollBackoff(500*time.Millisecond), await.Messagef("the fast-forward timer task must fire through pause once its wall-clock target passes"))
+	}, await.Timeout(fastForwardWait), await.PollFixed(500*time.Millisecond), await.Messagef("the fast-forward timer task must fire through pause once its wall-clock target passes"))
 
 	tsi = timeSkippingInfo()
 	s.False(tsi.GetConfig().GetEnabled(), "the fast-forward must turn time skipping off even though the workflow is paused")
