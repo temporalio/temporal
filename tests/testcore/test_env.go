@@ -274,14 +274,11 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 		opt(&options)
 	}
 
-	// Create the test context before any expensive setup, so its fixed deadline
-	// covers setup too.
-	// Must precede decorator registration, which otherwise fixes the default timeout.
-	testcontext.Configure(t, testcontext.WithTimeout(options.testTimeout))
-	testtelemetry.AttachTestName(t)
-	// Attach version headers decorator to the test context.
-	testcontext.AttachDecorator(t, versionHeadersContextKey{}, headers.SetVersions)
-	ctx := testcontext.For(t)
+	// Setup gets its own bounded context, so that the test context's fixed deadline,
+	// which starts when it is created, does not pay for the time setup takes.
+	setupCtx, cancelSetup := context.WithTimeout(t.Context(), testcontext.DefaultTimeout())
+	defer cancelSetup()
+	setupCtx = testtelemetry.WithTestName(headers.SetVersions(setupCtx), t)
 
 	dedicatedGuard := newDedicatedClusterGuard(options.dedicatedCluster)
 	if options.dedicatedReason != "" {
@@ -314,7 +311,7 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	baseName := strings.ReplaceAll(t.Name(), "/", "-")
 	ns := namespace.Name(RandomizeStr(baseName))
 	nsID, err := base.RegisterNamespace(
-		ctx,
+		setupCtx,
 		ns,
 		1, // 1 day retention
 		enumspb.ARCHIVAL_STATE_DISABLED,
@@ -329,6 +326,14 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	if options.testVars != nil {
 		tv = options.testVars(tv)
 	}
+
+	// Create the test context now that setup is done, so the test gets its full budget.
+	// Must precede decorator registration, which otherwise fixes the default timeout.
+	testcontext.Configure(t, testcontext.WithTimeout(options.testTimeout))
+	testtelemetry.AttachTestName(t)
+	// Attach version headers decorator to the test context.
+	testcontext.AttachDecorator(t, versionHeadersContextKey{}, headers.SetVersions)
+	ctx := testcontext.For(t)
 
 	frontendClient := cluster.FrontendClient()
 	env := &TestEnv{
