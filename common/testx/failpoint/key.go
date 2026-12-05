@@ -74,6 +74,13 @@ func declaredDescription(name string) string {
 	return declaredKeys[name].description
 }
 
+func isDeclared(name string) bool {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	_, ok := declaredKeys[name]
+	return ok
+}
+
 // Switch is a failpoint key for taking an alternate branch.
 type Switch struct {
 	name string
