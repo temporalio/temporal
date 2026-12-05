@@ -217,7 +217,7 @@ func setupPausedScheduledWorkflow(
 			Execution: execution,
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED
-	}, workflowStatusWait)
+	}, await.Timeout(workflowStatusWait))
 
 	actionsAtPause, err := scheduleActionCount(ctx, env, sid)
 	require.NoError(t, err)
@@ -412,7 +412,7 @@ func setupPausedTriggeredWorkflow(
 			Execution: firstRun,
 		})
 		return dErr == nil && d.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED
-	}, workflowStatusWait)
+	}, await.Timeout(workflowStatusWait))
 
 	return &scheduledPauseFixture{
 		env:       env,

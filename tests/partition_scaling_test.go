@@ -78,7 +78,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up() {
 	defer stopTasks()
 
 	t.Log("wait until partitions 0,1 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("check that 2,3 have no tasks (leave 4,5 unloaded)")
 	s.True(scalerBacklogEmpty(env, 2, 3)())
@@ -90,7 +90,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up() {
 	})
 
 	t.Log("wait until partitions 2,3,4,5 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -100,7 +100,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up() {
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 }
 
 func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
@@ -119,7 +119,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-5 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("set to 4 partitions using scaler")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -128,7 +128,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
 	})
 
 	t.Log("wait until 4,5 see no new tasks over a 2s window")
-	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 4, 5), 15*time.Second, await.PollFixed(time.Millisecond))
+	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 4, 5), await.Timeout(15*time.Second), await.PollFixed(time.Millisecond))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -141,7 +141,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down() {
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	// We want to check that polls went to all 6 partitions directly, even though we decreased
 	// the target to 4. Note that tasks will be forwarded, so we'll still drain everything even
@@ -165,7 +165,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up_FromDC() {
 	defer stopTasks()
 
 	t.Log("wait until partitions 0,1,2 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("set to 6 partitions using scaler")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -174,7 +174,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up_FromDC() {
 	})
 
 	t.Log("wait until partitions 3,4,5 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -184,7 +184,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Up_FromDC() {
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 }
 
 func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
@@ -197,7 +197,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-5 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("set to 4 partitions using scaler")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -206,7 +206,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	})
 
 	t.Log("wait until 4,5 see no new tasks over a 2s window")
-	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 4, 5), 15*time.Second, await.PollFixed(time.Millisecond))
+	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 4, 5), await.Timeout(15*time.Second), await.PollFixed(time.Millisecond))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -219,7 +219,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3, 4, 5), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	// We want to check that polls went to all 6 partitions directly, even though we decreased
 	// the target to 4. Note that tasks will be forwarded, so we'll still drain everything even
@@ -259,7 +259,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
 		for _, v := range polls {
 			s.GreaterOrEqual(v, 10)
 		}
-	}, 15*time.Second, await.PollBackoff(time.Second))
+	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("set to 3 partitions using scaler")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -275,7 +275,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
 		polls = polls2
 		t.Log("polls(3)", diff)
 		s.Len(diff, 3)
-	}, 15*time.Second, await.PollBackoff(time.Second))
+	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 }
 
 // TestPartitionScaling_Backlog exercises backlog-count-based scaling (as opposed
@@ -303,7 +303,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Backlog() {
 	defer stopTasks()
 
 	t.Log("wait until backlog-based scaling has opened all 4 partitions (each has backlog)")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 1, 0, 1, 2, 3), 30*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 1, 0, 1, 2, 3), await.Timeout(30*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -313,7 +313,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Backlog() {
 	defer stopPolls()
 
 	t.Log("wait until all partitions drain (backlog releases, scaler shrinks target)")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), 30*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(30*time.Second), await.PollBackoff(time.Second))
 }
 
 // TestPartitionScaling_Disable_ToFewerPartitions checks that disabling the scaler falls back
@@ -337,7 +337,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToFewerPartitions()
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-3 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("disable scaler: tasks and polls should go to partition 0 only now")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -345,7 +345,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToFewerPartitions()
 	})
 
 	t.Log("wait until 1,2,3 see no new tasks over a 2s window")
-	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 1, 2, 3), 15*time.Second, await.PollFixed(time.Millisecond))
+	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 1, 2, 3), await.Timeout(15*time.Second), await.PollFixed(time.Millisecond))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -358,7 +358,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToFewerPartitions()
 	defer stopPolls()
 
 	t.Log("wait until all are drained (1,2,3 by forwarding to 0)")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("check that polls went to partition 0 only")
 	pollsByPartition := scalerCountPolls(env.Tv(), capture)
@@ -385,7 +385,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() 
 	defer stopTasks()
 
 	t.Log("wait until partition 0 has 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("disable scaler: tasks and polls should go to all 4 partitions now")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
@@ -393,7 +393,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() 
 	})
 
 	t.Log("wait until partitions 1,2,3 have 5 tasks backlog, i.e. tasks go to all 4 again")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 1, 2, 3), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("stop sending tasks")
 	stopTasks()
@@ -406,7 +406,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() 
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), 15*time.Second, await.PollBackoff(time.Second))
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	// As in TestPartitionScaling_Down, tasks get forwarded, so draining alone doesn't prove that
 	// polls reached 1,2,3 directly. Check metrics for that.

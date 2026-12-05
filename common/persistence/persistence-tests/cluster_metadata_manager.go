@@ -180,7 +180,7 @@ func (s *ClusterMetadataManagerSuite) TestClusterMembershipReadFiltersCorrectly(
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Empty(t, resp.ActiveMembers)
-	}, time.Second)
+	}, await.Timeout(time.Second))
 
 	resp, err = s.ClusterMetadataManager.GetClusterMembers(
 		s.ctx,
@@ -262,7 +262,7 @@ func (s *ClusterMetadataManagerSuite) waitForPrune(waitFor time.Duration) {
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Empty(t, resp.ActiveMembers)
-	}, waitFor, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(waitFor), await.PollBackoff(500*time.Millisecond))
 }
 
 // TestClusterMembershipUpsertInvalidExpiry verifies we cannot specify a non-positive RecordExpiry duration

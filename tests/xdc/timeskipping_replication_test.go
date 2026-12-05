@@ -102,7 +102,7 @@ func (s *timeSkippingReplicationSuite) waitForTimeSkippingInfoSynced(
 			active.GetAccumulatedSkippedDuration().AsDuration(),
 			standby.GetAccumulatedSkippedDuration().AsDuration(),
 			"accumulated skipped duration must match")
-	}, replicationWaitTime, await.PollFixed(replicationCheckInterval))
+	}, replicationAwait)
 }
 
 // startSkippingWorkflow starts a workflow on the active cluster (cluster[0]) with
@@ -174,7 +174,7 @@ func (s *timeSkippingReplicationSuite) TestBasicSkipReplicates() {
 		require.NotNil(t, info, "active must persist TimeSkippingInfo after start")
 		require.Greater(t, info.GetAccumulatedSkippedDuration().AsDuration(), 30*time.Minute,
 			"active must accumulate ~startDelay of skip on the first close transaction")
-	}, 15*time.Second)
+	}, await.Timeout(15*time.Second))
 
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 
@@ -235,7 +235,7 @@ func (s *timeSkippingReplicationSuite) TestFastForwardDisablePropagates() {
 			float64(fastForward), float64(info.GetAccumulatedSkippedDuration().AsDuration()),
 			float64(accumTol),
 			"accumulated must land at ~fastForward after the disable transition")
-	}, 30*time.Second)
+	}, await.Timeout(30*time.Second))
 
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 
@@ -312,7 +312,7 @@ func (s *timeSkippingReplicationSuite) TestStandbyTimeSkippingTimerTaskAcksOnRea
 		ff := info.GetFastForwardInfo()
 		require.NotNil(t, ff)
 		require.True(t, ff.GetHasReached(), "active must set HasReached=true")
-	}, 30*time.Second)
+	}, await.Timeout(30*time.Second))
 
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 
@@ -352,7 +352,7 @@ func (s *timeSkippingReplicationSuite) TestFailoverPreservesAccumulatedSkip() {
 		info := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID).GetTimeSkippingInfo()
 		require.NotNil(t, info)
 		require.Greater(t, info.GetAccumulatedSkippedDuration().AsDuration(), 30*time.Minute)
-	}, 15*time.Second)
+	}, await.Timeout(15*time.Second))
 	s.waitForTimeSkippingInfoSynced(ctx, nsID, wfID, runID)
 	accumBefore := s.getExecutionInfoFromCluster(ctx, 0, nsID, wfID, runID).
 		GetTimeSkippingInfo().GetAccumulatedSkippedDuration().AsDuration()

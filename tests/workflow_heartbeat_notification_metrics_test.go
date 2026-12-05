@@ -220,7 +220,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 					s.Equal(metrics.WorkflowContextScope, recordings[0].Tags["operation"])
 					s.Equal(env.Namespace().String(), recordings[0].Tags["namespace"])
 				}
-			}, 10*time.Second)
+			})
 
 			_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
 				Namespace:         env.Namespace().String(),
@@ -242,7 +242,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 				first := capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name())
 				s.Len(first, 1)
 				s.Equal("UpdateAdmitted", first[0].Tags["event_type"])
-			}, 10*time.Second)
+			})
 
 			_, err = env.TaskPoller().HandleWorkflowTask(tv, currentTask,
 				func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -305,7 +305,7 @@ func (s *WorkflowHeartbeatNotificationMetricsSuite) TestWorkflowHeartbeatNotific
 		first := capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name())
 		s.Len(first, 1)
 		s.Equal("TimerFired", first[0].Tags["event_type"])
-	}, 10*time.Second)
+	})
 
 	_, err = env.TaskPoller().HandleWorkflowTask(tv, resp.GetWorkflowTask(),
 		func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -405,11 +405,11 @@ func (s *NexusWorkflowTestSuite) TestBufferedInputMetricsWithLocalActivity(chasm
 		history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID()})
 		s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED)
 		s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED)
-	}, 10*time.Second)
+	})
 	s.Await(func(s *NexusWorkflowTestSuite) {
 		history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: childID})
 		s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED)
-	}, 10*time.Second)
+	})
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, run.GetID(), run.GetRunID(), "begin-local-activity", nil))
 	s.Rcv(localActivityStarted)
 
@@ -421,7 +421,7 @@ func (s *NexusWorkflowTestSuite) TestBufferedInputMetricsWithLocalActivity(chasm
 		if len(recordings) == 1 {
 			s.Equal("ActivityTaskCompleted", recordings[0].Tags["event_type"])
 		}
-	}, 10*time.Second)
+	})
 
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, childID, "", "finish", nil))
 	s.NoError(s.sendNexusCompletionRequest(ctx, op.CallbackURL, nexusrpc.CompleteOperationOptions{
@@ -449,7 +449,7 @@ func (s *NexusWorkflowTestSuite) TestBufferedInputMetricsWithLocalActivity(chasm
 			}
 		}
 		s.Fail("Update was not admitted behind the started Workflow Task")
-	}, 10*time.Second)
+	})
 
 	_, err = env.FrontendClient().RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{
 		Namespace:         env.Namespace().String(),
@@ -473,7 +473,7 @@ func (s *NexusWorkflowTestSuite) TestBufferedInputMetricsWithLocalActivity(chasm
 		}
 		s.Equal(expected, actual)
 		s.Len(capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name()), 1)
-	}, 10*time.Second)
+	})
 
 	// Release the Local Activity before stopping the worker.
 	finishLocalActivity()
