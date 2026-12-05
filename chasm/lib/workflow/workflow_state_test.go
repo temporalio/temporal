@@ -119,6 +119,16 @@ func TestCallbackAttachmentReferenceReadsDoNotDirtyUpdateNode(t *testing.T) {
 			require.True(t, found)
 			require.Equal(t, reference, got)
 		}},
+		{"DuplicateAttach", func(t *testing.T, wf *Workflow, ctx chasm.MutableContext) {
+			require.NoError(t, wf.AddUpdateCompletionCallbacks(ctx, timestamppb.Now(), UpdateCallbackAttachmentRequest{
+				UpdateID: "update-id", RequestID: "request-id", Callbacks: nexusCallbacks("http://callback"),
+			}))
+		}},
+		{"AttachMissWithoutCallbacks", func(t *testing.T, wf *Workflow, ctx chasm.MutableContext) {
+			require.NoError(t, wf.AddUpdateCompletionCallbacks(ctx, timestamppb.Now(), UpdateCallbackAttachmentRequest{
+				UpdateID: "update-id", RequestID: "missing-request-id",
+			}))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := newWorkflowTestTree(t, backend, cloneNodes(mutation.UpdatedNodes))
