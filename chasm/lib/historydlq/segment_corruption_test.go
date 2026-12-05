@@ -1,6 +1,7 @@
 package historydlq
 
 import (
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -94,4 +95,53 @@ func TestReadEntryUnreadable(t *testing.T) {
 	stored, err = segment.ReadEntry(ctx, testSegmentRef(ctx), refs[1])
 	require.ErrorAs(t, err, new(*serviceerror.DataLoss))
 	require.Equal(t, StoredMessage{}, stored)
+}
+
+func TestSegmentPurgeUnblocksReadsPastUnreadableEntry(t *testing.T) {
+	t.Parallel()
+	segment, ctx, refs, _ := deleteFixture(t)
+	segmentRef := testSegmentRef(ctx)
+	segment.Entries[refs[1]] = chasm.Field[*commonspb.HistoryTask]{}
+	observedCtx, logs, recordings := observeCorruption(t, ctx)
+
+	listReq := ListEntriesRequest{Segment: segmentRef, InclusiveMaxMessageID: math.MaxInt64, PageSize: 10}
+	listed, err := segment.ListEntries(observedCtx, listReq)
+	require.NoError(t, err)
+	require.Equal(t, EntryPage{MessageIDs: refs}, listed)
+	stats, err := segment.DescribeSegment(observedCtx, segmentRef)
+	require.NoError(t, err)
+	require.Equal(t, SegmentStats{PendingCount: 3, LastMessageID: refs[2]}, stats)
+	require.Empty(t, logs.All())
+
+	readReq := ReadSegmentMessagesRequest(listReq)
+	page, err := segment.ReadSegmentMessages(observedCtx, readReq)
+	require.ErrorAs(t, err, new(*serviceerror.DataLoss))
+	require.Empty(t, page)
+	require.Len(t, logs.All(), 1)
+	require.Equal(t, refs[1], logs.All()[0].ContextMap()["dlq-message-id"])
+	require.Equal(t, "ReadSegmentMessages", logs.All()[0].ContextMap()["operation"])
+
+	_, err = segment.DeleteEntries(observedCtx, deleteRequest(segmentRef, refs[1]))
+	require.NoError(t, err)
+	page, err = segment.ReadSegmentMessages(observedCtx, readReq)
+	require.NoError(t, err)
+	require.Len(t, page.Messages, 2)
+	require.Equal(t, refs[0], page.Messages[0].MessageID)
+	require.Equal(t, refs[2], page.Messages[1].MessageID)
+	require.Len(t, recordings(), 2)
+}
+
+func TestSegmentReadFailsOnCorruptPayload(t *testing.T) {
+	t.Parallel()
+	segment, ctx, segmentRef, refs := metadataFixture(t)
+	segment.Entries[refs[0]].Get(ctx).Blob = nil
+	observedCtx, logs, _ := observeCorruption(t, ctx)
+	req := ReadSegmentMessagesRequest{Segment: segmentRef, InclusiveMaxMessageID: math.MaxInt64, PageSize: 1}
+	page, err := segment.ReadSegmentMessages(observedCtx, req)
+	require.ErrorAs(t, err, new(*serviceerror.DataLoss))
+	require.Empty(t, page)
+	require.Len(t, segment.Entries, 2)
+	require.Len(t, logs.All(), 1)
+	require.Equal(t, refs[0], logs.All()[0].ContextMap()["dlq-message-id"])
+	require.Equal(t, "ReadSegmentMessages", logs.All()[0].ContextMap()["operation"])
 }
