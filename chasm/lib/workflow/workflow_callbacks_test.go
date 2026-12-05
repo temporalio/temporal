@@ -232,6 +232,23 @@ func TestValidateCallbackAddition(t *testing.T) {
 	})
 }
 
+func TestValidateCallbackAdditionLeavesEmptyCallbackMapsNil(t *testing.T) {
+	t.Parallel()
+	mutableCtx := newTestCHASMContext(t)
+	wf := newTestWorkflow()
+	update := NewWorkflowUpdate(mutableCtx, "update-id", wf.MSPointer)
+	wf.Updates = chasm.Map[string, *WorkflowUpdate]{"update-id": chasm.NewComponentField(mutableCtx, update)}
+	validator := test.NewCallbacksValidator(t, test.NewCallbacksValidatorConfig())
+
+	for _, updateID := range []string{"", "update-id"} {
+		require.NoError(t, wf.ValidateCallbackAddition(&mutableCtx.MockContext, nil, CallbackAddition{
+			UpdateID: updateID, RequestID: "request-id", Callbacks: nexusCallbacks("http://callback"),
+		}, validator))
+	}
+	require.Nil(t, wf.Callbacks)
+	require.Nil(t, update.Callbacks)
+}
+
 // In-flight callbacks belong to Updates admitted but not yet accepted. They are reserved against
 // the limits so that concurrent Updates cannot each pass admission and then jointly exceed them
 // on acceptance, but they must never be counted twice.
