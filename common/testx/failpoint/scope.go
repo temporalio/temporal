@@ -78,6 +78,13 @@ func (m Matcher) any() bool {
 	return m.dimension == Dimension{}
 }
 
+func (m Matcher) specificity() int {
+	if m.any() {
+		return 0
+	}
+	return 1
+}
+
 func (m Matcher) matches(scope Scope) bool {
 	if m.any() {
 		return true
