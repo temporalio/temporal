@@ -279,8 +279,7 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	// Must precede decorator registration, which otherwise fixes the default timeout.
 	testcontext.Configure(t, testcontext.WithTimeout(options.testTimeout))
 	testtelemetry.AttachTestName(t)
-	// Attach version headers decorator to the test context. Decorators must be
-	// attached before For hands out the context.
+	// Attach version headers decorator to the test context.
 	testcontext.AttachDecorator(t, versionHeadersContextKey{}, headers.SetVersions)
 	ctx := testcontext.For(t)
 
