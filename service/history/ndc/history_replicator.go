@@ -28,6 +28,7 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
@@ -236,6 +237,7 @@ func (r *HistoryReplicatorImpl) doApplyBackfillEvents(
 	task replicationTask,
 	action func(context.Context, historyi.MutableState, historyi.WorkflowContext, historyi.ReleaseWorkflowContextFunc, replicationTask) error,
 ) (retError error) {
+	ctx, _ = withConflictEvents(ctx, r.shardContext, wideevents.ReplTaskBackfillHistoryEvents)
 	wfContext, releaseFn, err := r.workflowCache.GetOrCreateWorkflowExecution(
 		ctx,
 		r.shardContext,
@@ -357,6 +359,8 @@ func (r *HistoryReplicatorImpl) applyBackfillEventsWithNew(
 ) (retError error) {
 	wfContext.Clear()
 	releaseFn(nil)
+	// The cleared state is applied again below; its events must not be emitted by the new run's commit.
+	conflictEventsFor(ctx).discard()
 
 	task, newTask, err := task.splitTask()
 	if err != nil {

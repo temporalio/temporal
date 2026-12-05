@@ -9,11 +9,13 @@ import (
 	"github.com/stretchr/testify/suite"
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/wideevents"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
@@ -85,6 +87,7 @@ func (s *branchMgrSuite) TearDownTest() {
 }
 
 func (s *branchMgrSuite) TestCreateNewBranch() {
+	expectArchetype(s.controller, s.mockMutableState, chasm.WorkflowArchetypeID)
 	baseBranchToken := []byte("some random base branch token")
 	baseBranchLCAEventVersion := int64(200)
 	baseBranchLCAEventID := int64(1394)
@@ -112,6 +115,7 @@ func (s *branchMgrSuite) TestCreateNewBranch() {
 	s.mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
 		RunId: s.runID,
 	}).AnyTimes()
+	s.mockMutableState.EXPECT().GetNamespaceEntry().Return(nil).AnyTimes()
 
 	shardID := s.mockShard.GetShardID()
 	s.mockExecutionManager.EXPECT().ForkHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
@@ -129,7 +133,8 @@ func (s *branchMgrSuite) TestCreateNewBranch() {
 			}, nil
 		})
 
-	newIndex, err := s.nDCBranchMgr.createNewBranch(context.Background(), baseBranchToken, baseBranchLCAEventID, newVersionHistory)
+	ctx, events := withTestConflictEvents(context.Background())
+	newIndex, err := s.nDCBranchMgr.createNewBranch(ctx, baseBranchToken, baseBranchLCAEventID, newVersionHistory)
 	s.NoError(err)
 	s.Equal(int32(1), newIndex)
 
@@ -142,6 +147,43 @@ func (s *branchMgrSuite) TestCreateNewBranch() {
 	newVersionHistory, err = versionhistory.GetVersionHistory(versionHistories, newIndex)
 	s.NoError(err)
 	s.True(compareVersionHistory.Equal(newVersionHistory))
+
+	// Forked below the base branch's tip, so the new branch diverges from it.
+	s.Require().Len(events.payloads, 1)
+	requireConflictEvent(s.T(), events.payloads[0], wideevents.ConflictResolutionPhaseBranchCreated, s.runID, map[string]any{
+		"fork_event_id": baseBranchLCAEventID,
+		"fork_version":  baseBranchLCAEventVersion,
+		"branch_index":  int32(1),
+	})
+}
+
+// A backfill that only extends the base branch forks at its tip: nothing diverged, so no event.
+func (s *branchMgrSuite) TestCreateNewBranch_AtBaseBranchTip_NoEvent() {
+	baseBranchToken := []byte("some random base branch token")
+	versionHistory := versionhistory.NewVersionHistory(baseBranchToken, []*historyspb.VersionHistoryItem{
+		versionhistory.NewVersionHistoryItem(10, 0),
+		versionhistory.NewVersionHistoryItem(50, 100),
+	})
+	versionHistories := versionhistory.NewVersionHistories(versionHistory)
+	newVersionHistory := versionhistory.CopyVersionHistory(versionHistory)
+
+	s.mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+		NamespaceId:      s.namespaceID,
+		WorkflowId:       s.workflowID,
+		VersionHistories: versionHistories,
+	}).AnyTimes()
+	s.mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
+		RunId: s.runID,
+	}).AnyTimes()
+	s.mockExecutionManager.EXPECT().ForkHistoryBranch(gomock.Any(), gomock.Any()).Return(
+		&persistence.ForkHistoryBranchResponse{NewBranchToken: []byte("some random new branch token")}, nil,
+	)
+
+	ctx, events := withTestConflictEvents(context.Background())
+	newIndex, err := s.nDCBranchMgr.createNewBranch(ctx, baseBranchToken, 50, newVersionHistory)
+	s.NoError(err)
+	s.Equal(int32(1), newIndex)
+	s.Empty(events.payloads)
 }
 
 func (s *branchMgrSuite) TestGetOrCreate_BranchAppendable_NoMissingEventInBetween() {
