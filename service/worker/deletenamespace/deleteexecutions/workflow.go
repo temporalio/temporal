@@ -1,6 +1,7 @@
 package deleteexecutions
 
 import (
+	"encoding/json"
 	"time"
 
 	"go.temporal.io/sdk/log"
@@ -138,31 +139,45 @@ func DeleteExecutionsWorkflow(ctx workflow.Context, params DeleteExecutionsParam
 	runningDeleteExecutionsSelector := workflow.NewSelector(ctx)
 	var lastDeleteExecutionsActivityErr error
 
-	// Two activities DeleteExecutionsActivity and GetNextPageTokenActivity are executed here essentially in reverse order
-	// because Get is called immediately for GetNextPageTokenActivity but not for DeleteExecutionsActivity.
-	// These activities scan visibility storage independently but GetNextPageTokenActivity considered to be quick and can be done synchronously.
-	// It reads nextPageToken and pass it DeleteExecutionsActivity. This allocates block of workflow executions to delete for
-	// DeleteExecutionsActivity which takes much longer to complete. This is why this workflow starts
-	// ConcurrentDeleteExecutionsActivities number of them and executes them concurrently on available workers.
+	// Older runs retain their independent page readers for replay compatibility.
+	var recordedPageBytes int
+	version := workflow.GetVersion(ctx, "delete-executions-same-page", workflow.DefaultVersion, 1)
 	for i := 0; i < params.Config.PagesPerExecution; i++ {
+		activityParams := DeleteExecutionsActivityParams{
+			Namespace: params.Namespace, NamespaceID: params.NamespaceID, RPS: params.Config.DeleteActivityRPS,
+			ListPageSize: params.Config.PageSize, NextPageToken: nextPageToken,
+		}
 		ctx1 := workflow.WithActivityOptions(ctx, deleteWorkflowExecutionsActivityOptions)
-		deleteExecutionsFuture := workflow.ExecuteActivity(ctx1, a.DeleteExecutionsActivity, &DeleteExecutionsActivityParams{
-			Namespace:     params.Namespace,
-			NamespaceID:   params.NamespaceID,
-			RPS:           params.Config.DeleteActivityRPS,
-			ListPageSize:  params.Config.PageSize,
-			NextPageToken: nextPageToken,
-		})
-
 		ctx2 := workflow.WithLocalActivityOptions(ctx, localActivityOptions)
-		err := workflow.ExecuteLocalActivity(ctx2, la.GetNextPageTokenActivity, GetNextPageTokenParams{
-			NamespaceID:   params.NamespaceID,
-			Namespace:     params.Namespace,
-			PageSize:      params.Config.PageSize,
-			NextPageToken: nextPageToken,
-		}).Get(ctx, &nextPageToken)
-		if err != nil {
-			return result, err
+		var deleteExecutionsFuture workflow.Future
+		if version == workflow.DefaultVersion {
+			deleteExecutionsFuture = workflow.ExecuteActivity(ctx1, a.DeleteExecutionsActivity, &activityParams)
+			err := workflow.ExecuteLocalActivity(ctx2, la.GetNextPageTokenActivity, GetNextPageTokenParams{
+				NamespaceID: params.NamespaceID, Namespace: params.Namespace,
+				PageSize: params.Config.PageSize, NextPageToken: nextPageToken,
+			}).Get(ctx, &nextPageToken)
+			if err != nil {
+				return result, err
+			}
+		} else {
+			var page ExecutionsPage
+			// Keep the recorded page below the payload limit even with long workflow IDs.
+			err := workflow.ExecuteLocalActivity(ctx2, la.GetExecutionsPageActivity, GetNextPageTokenParams{
+				NamespaceID: params.NamespaceID, Namespace: params.Namespace,
+				PageSize: min(params.Config.PageSize, defaultPageSize), NextPageToken: nextPageToken,
+			}).Get(ctx, &page)
+			if err != nil {
+				return result, err
+			}
+			encoded, err := json.Marshal(page)
+			if err != nil {
+				return result, err
+			}
+			// Each page appears in both its local activity marker and activity input.
+			recordedPageBytes += 2 * len(encoded)
+			nextPageToken = page.NextPageToken
+			activityParams.Page = &page
+			deleteExecutionsFuture = workflow.ExecuteActivity(ctx1, a.DeleteExecutionsActivity, &activityParams)
 		}
 
 		runningDeleteExecutionsActivityCount++
@@ -187,6 +202,11 @@ func DeleteExecutionsWorkflow(ctx workflow.Context, params DeleteExecutionsParam
 		}
 
 		if nextPageToken == nil {
+			break
+		}
+		// Pages now include deletion metadata, so history can fill before the
+		// configured page count is reached.
+		if version != workflow.DefaultVersion && (workflow.GetInfo(ctx).GetContinueAsNewSuggested() || workflow.GetInfo(ctx).GetCurrentHistorySize() > 10*1024*1024 || recordedPageBytes > 10*1024*1024) {
 			break
 		}
 	}

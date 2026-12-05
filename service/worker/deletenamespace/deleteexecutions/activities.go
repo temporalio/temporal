@@ -2,9 +2,11 @@ package deleteexecutions
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/sdk/activity"
@@ -48,6 +50,11 @@ type (
 		NextPageToken []byte
 	}
 
+	ExecutionsPage struct {
+		Executions    []*workflowpb.WorkflowExecutionInfo
+		NextPageToken []byte
+	}
+
 	DeleteExecutionsActivityParams struct {
 		Namespace   namespace.Name
 		NamespaceID namespace.ID
@@ -56,6 +63,7 @@ type (
 		RPS           int
 		ListPageSize  int
 		NextPageToken []byte
+		Page          *ExecutionsPage `json:",omitempty"`
 	}
 
 	DeleteExecutionsActivityResult struct {
@@ -114,6 +122,43 @@ func (a *LocalActivities) GetNextPageTokenActivity(ctx context.Context, params G
 	return resp.NextPageToken, nil
 }
 
+// GetExecutionsPageActivity returns the executions and cursor from the same read.
+// Only deletion metadata is recorded in history; memos and user search attributes
+// can be arbitrarily large and are not needed to delete an execution.
+func (a *LocalActivities) GetExecutionsPageActivity(ctx context.Context, params GetNextPageTokenParams) (ExecutionsPage, error) {
+	ctx = headers.SetCallerName(ctx, params.Namespace.String())
+	for {
+		resp, err := a.visibilityManager.ListWorkflowExecutions(ctx, &manager.ListWorkflowExecutionsRequestV2{
+			NamespaceID: params.NamespaceID, Namespace: params.Namespace, PageSize: params.PageSize,
+			NextPageToken: params.NextPageToken, Query: sadefs.QueryWithAnyNamespaceDivision(""),
+		})
+		if err != nil {
+			return ExecutionsPage{}, err
+		}
+		page := ExecutionsPage{NextPageToken: resp.NextPageToken}
+		for _, execution := range resp.Executions {
+			entry := &workflowpb.WorkflowExecutionInfo{
+				Execution: execution.GetExecution(), StartTime: execution.GetStartTime(), CloseTime: execution.GetCloseTime(),
+			}
+			if division := execution.GetSearchAttributes().GetIndexedFields()[sadefs.TemporalNamespaceDivision]; division != nil {
+				entry.SearchAttributes = &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{sadefs.TemporalNamespaceDivision: division}}
+			}
+			page.Executions = append(page.Executions, entry)
+		}
+		encoded, err := json.Marshal(page)
+		if err != nil {
+			return ExecutionsPage{}, err
+		}
+		if len(encoded) <= 512*1024 {
+			return page, nil
+		}
+		if params.PageSize <= 1 {
+			return ExecutionsPage{}, serviceerror.NewInvalidArgument("execution deletion metadata exceeds page size limit")
+		}
+		params.PageSize = max(1, params.PageSize/2)
+	}
+}
+
 func (a *Activities) DeleteExecutionsActivity(ctx context.Context, params DeleteExecutionsActivityParams) (DeleteExecutionsActivityResult, error) {
 	ctx = headers.SetCallerName(ctx, params.Namespace.String())
 	logger := log.With(a.logger,
@@ -158,18 +203,21 @@ func (a *Activities) DeleteExecutionsActivity(ctx context.Context, params Delete
 		}
 	}()
 
-	req := &manager.ListWorkflowExecutionsRequestV2{
-		NamespaceID:   params.NamespaceID,
-		Namespace:     params.Namespace,
-		PageSize:      params.ListPageSize,
-		NextPageToken: params.NextPageToken,
-		Query:         sadefs.QueryWithAnyNamespaceDivision(""),
+	var executions []*workflowpb.WorkflowExecutionInfo
+	if params.Page != nil {
+		executions = params.Page.Executions
+	} else {
+		resp, err := a.visibilityManager.ListWorkflowExecutions(ctx, &manager.ListWorkflowExecutionsRequestV2{
+			NamespaceID: params.NamespaceID, Namespace: params.Namespace, PageSize: params.ListPageSize,
+			NextPageToken: params.NextPageToken, Query: sadefs.QueryWithAnyNamespaceDivision(""),
+		})
+		if err != nil {
+			logger.Error("Unable to list all workflow executions.", tag.Error(err))
+			return result, err
+		}
+		executions = resp.Executions
 	}
-	resp, err := a.visibilityManager.ListWorkflowExecutions(ctx, req)
-	if err != nil {
-		logger.Error("Unable to list all workflow executions.", tag.Error(err))
-		return result, err
-	}
+	var err error
 	var rateLimiter *quotas.RateLimiterImpl
 	deleteRPS, cancelDeleteRPSWatch := a.deleteActivityRPS(func(newRPS int) {
 		if rateLimiter != nil {
@@ -179,7 +227,7 @@ func (a *Activities) DeleteExecutionsActivity(ctx context.Context, params Delete
 	defer cancelDeleteRPSWatch()
 	rateLimiter = quotas.NewRateLimiter(float64(deleteRPS), deleteRPS)
 
-	for _, execution := range resp.Executions {
+	for _, execution := range executions {
 		err = rateLimiter.Wait(ctx)
 		if err != nil {
 			logger.Error("Workflow executions delete rate limiter error.", tag.Error(err))
