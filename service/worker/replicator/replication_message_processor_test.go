@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/namespace/nsreplication"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/wideevents"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
@@ -67,6 +68,58 @@ func (l *replicationEventCaptureLogger) Emit(_ context.Context, record otellog.R
 
 func (l *replicationEventCaptureLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
 	return true
+}
+
+func TestNamespaceReplicationResumesAfterOwnershipHandoff(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	resolver := membership.NewMockServiceResolver(ctrl)
+	peer := adminservicemock.NewMockAdminServiceClient(ctrl)
+	host := membership.NewHostInfoFromAddress("worker-a")
+	otherHost := membership.NewHostInfoFromAddress("worker-b")
+	p := &replicationMessageProcessor{
+		hostInfo:               host,
+		serviceResolver:        resolver,
+		currentCluster:         "target",
+		sourceCluster:          "source",
+		logger:                 log.NewNoopLogger(),
+		remotePeer:             peer,
+		lastRetrievedMessageID: persistence.EmptyQueueMessageID,
+		lastProcessedMessageID: persistence.EmptyQueueMessageID,
+	}
+	fetch := func(cursor int64) *gomock.Call {
+		return peer.EXPECT().GetNamespaceReplicationMessages(gomock.Any(), protomock.Eq(
+			&adminservice.GetNamespaceReplicationMessagesRequest{
+				ClusterName:            p.currentCluster,
+				LastRetrievedMessageId: cursor,
+				LastProcessedMessageId: cursor,
+			},
+		))
+	}
+	reply := func(cursor int64) *adminservice.GetNamespaceReplicationMessagesResponse {
+		return &adminservice.GetNamespaceReplicationMessagesResponse{
+			Messages: &replicationspb.ReplicationMessages{LastRetrievedMessageId: cursor},
+		}
+	}
+
+	gomock.InOrder(
+		resolver.EXPECT().Lookup(p.sourceCluster).Return(host, nil),
+		fetch(persistence.EmptyQueueMessageID).Return(reply(10), nil),
+		resolver.EXPECT().Lookup(p.sourceCluster).Return(host, nil),
+		fetch(10).Return(reply(20), nil),
+		resolver.EXPECT().Lookup(p.sourceCluster).Return(otherHost, nil),
+		resolver.EXPECT().Lookup(p.sourceCluster).Return(host, nil),
+		fetch(persistence.EmptyQueueMessageID).Return(nil, serviceerror.NewUnavailable("checkpoint lookup failed")),
+		resolver.EXPECT().Lookup(p.sourceCluster).Return(host, nil),
+		fetch(persistence.EmptyQueueMessageID).Return(reply(100), nil),
+		resolver.EXPECT().Lookup(p.sourceCluster).Return(host, nil),
+		fetch(100).Return(reply(110), nil),
+	)
+
+	for range 6 {
+		p.handleReplicationTasks()
+	}
 }
 
 // TestRetryPolicyForTask verifies that the processor's per-task retry-policy
