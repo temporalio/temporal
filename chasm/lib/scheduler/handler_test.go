@@ -108,30 +108,36 @@ func TestSentinelHandler_MigrateToWorkflow(t *testing.T) {
 }
 
 func TestHandler_CreateSchedule_Sentinel(t *testing.T) {
-	logger := log.NewTestLogger()
-	h := scheduler.NewTestHandler(logger)
-	_, engineCtx := newTestEngineContext(t, logger)
-	_, err := chasm.StartExecution(
-		engineCtx,
-		chasm.ExecutionKey{
-			NamespaceID: namespaceID,
-			BusinessID:  scheduleID,
-		},
-		func(ctx chasm.MutableContext, _ struct{}) (*scheduler.Scheduler, error) {
-			return scheduler.NewSentinel(ctx, namespace, namespaceID, scheduleID), nil
-		},
-		struct{}{},
-	)
-	require.NoError(t, err)
-
-	_, err = h.CreateSchedule(engineCtx, &schedulerpb.CreateScheduleRequest{
-		NamespaceId: namespaceID,
-		FrontendRequest: &workflowservice.CreateScheduleRequest{
-			ScheduleId: scheduleID,
-		},
-	})
-
-	require.ErrorIs(t, err, scheduler.ErrSentinel)
+	t.Parallel()
+	for _, tc := range []struct {
+		name      string
+		requestID string
+		closed    bool
+	}{
+		{name: "conflicting sentinel"},
+		{name: "deduplicated sentinel", requestID: "create-request"},
+		{name: "deduplicated closed sentinel", requestID: "create-request", closed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logger := log.NewTestLogger()
+			h := scheduler.NewTestHandler(logger)
+			_, engineCtx := newTestEngineContext(t, logger)
+			_, err := chasm.StartExecution(engineCtx,
+				chasm.ExecutionKey{NamespaceID: namespaceID, BusinessID: scheduleID},
+				func(ctx chasm.MutableContext, _ struct{}) (*scheduler.Scheduler, error) {
+					sentinel := scheduler.NewSentinel(ctx, namespace, namespaceID, scheduleID)
+					sentinel.Closed = tc.closed
+					return sentinel, nil
+				}, struct{}{}, chasm.WithRequestID(tc.requestID))
+			require.NoError(t, err)
+			_, err = h.CreateSchedule(engineCtx, &schedulerpb.CreateScheduleRequest{
+				NamespaceId:     namespaceID,
+				FrontendRequest: &workflowservice.CreateScheduleRequest{ScheduleId: scheduleID, RequestId: "create-request"},
+			})
+			require.ErrorIs(t, err, scheduler.ErrSentinel)
+		})
+	}
 }
 
 func TestHandler_CreateFromMigrationState_Sentinel(t *testing.T) {

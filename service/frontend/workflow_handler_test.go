@@ -77,9 +77,11 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/worker/batcher"
+	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -7339,6 +7341,54 @@ func (s *WorkflowHandlerSuite) TestOnNamespaceStateChange_CancelsPollsOfSoftDele
 				s.NoError(pollCtx.Err())
 			}
 			s.NoError(otherPollCtx.Err())
+		})
+	}
+}
+
+func TestWriteSchedulerWorkflowSentinel(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                 string
+		workflowType         string
+		status               enumspb.WorkflowExecutionStatus
+		conflictingRequestID string
+		wantCreated          bool
+		wantCode             codes.Code
+	}{
+		{name: "new running dummy", workflowType: dummy.DummyWFTypeName, status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
+		{name: "legacy dummy shares client ID", workflowType: dummy.DummyWFTypeName, status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, conflictingRequestID: "client-request"},
+		{name: "closed deduplicated dummy", workflowType: dummy.DummyWFTypeName, status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, wantCode: codes.Unavailable},
+		{name: "same request real scheduler", workflowType: scheduler.WorkflowType, status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, conflictingRequestID: "client-request", wantCreated: true},
+		{name: "foreign real scheduler", workflowType: scheduler.WorkflowType, status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, conflictingRequestID: "foreign-request", wantCode: codes.AlreadyExists},
+		{name: "unknown workflow shares client ID", workflowType: "unknown", status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, conflictingRequestID: "client-request", wantCode: codes.AlreadyExists},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			history := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
+			handler := &WorkflowHandler{historyClient: history}
+			request := &workflowservice.CreateScheduleRequest{Namespace: "namespace", ScheduleId: "schedule", RequestId: "client-request"}
+			history.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *historyservice.StartWorkflowExecutionRequest, _ ...grpc.CallOption) (*historyservice.StartWorkflowExecutionResponse, error) {
+					require.NotEmpty(t, req.GetStartRequest().GetRequestId())
+					require.NotEqual(t, request.GetRequestId(), req.GetStartRequest().GetRequestId())
+					if tc.conflictingRequestID != "" {
+						return nil, serviceerror.NewWorkflowExecutionAlreadyStarted("occupied", tc.conflictingRequestID, "exact-run")
+					}
+					return &historyservice.StartWorkflowExecutionResponse{RunId: "exact-run"}, nil
+				})
+			history.EXPECT().DescribeWorkflowExecution(gomock.Any(), &historyservice.DescribeWorkflowExecutionRequest{
+				NamespaceId: "namespace-id",
+				Request: &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: "namespace", Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + "schedule", RunId: "exact-run"},
+				},
+			}).Return(&historyservice.DescribeWorkflowExecutionResponse{
+				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
+					Type: &commonpb.WorkflowType{Name: tc.workflowType}, Status: tc.status,
+				},
+			}, nil)
+			created, err := handler.writeSchedulerWorkflowSentinel(context.Background(), "namespace-id", request)
+			require.Equal(t, tc.wantCreated, created)
+			require.Equal(t, tc.wantCode, serviceerror.ToStatus(err).Code())
 		})
 	}
 }
