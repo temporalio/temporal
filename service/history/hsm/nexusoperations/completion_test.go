@@ -2,21 +2,29 @@ package nexusoperations_test
 
 import (
 	"context"
+	"encoding/base64"
 	"testing"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1/workflowservicenexus"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics/metricstest"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/service/history/hsm"
 	"go.temporal.io/server/service/history/hsm/hsmtest"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -194,4 +202,111 @@ func TestCompletionHandler_AlreadyStartedMetricsUseWorkflowTime(t *testing.T) {
 	require.Len(t, startToClose, 1)
 	require.Equal(t, 30*time.Second, startToClose[0].Value)
 	require.Empty(t, snapshot[chasmnexus.NexusOperationScheduleToStartLatency.Name()])
+}
+
+// resultFailureCompletion delivers a completion whose failure is the workflow result encoding to an operation
+// scheduled with the given endpoint, service and operation, and returns the failed event's cause.
+func resultFailureCompletion(t *testing.T, endpoint, service, operation string, opErr *nexus.OperationError) (*failurepb.Failure, error) {
+	t.Helper()
+	backend := &hsmtest.NodeBackend{}
+	node := newOperationNode(t, backend, mustNewScheduledEvent(time.Now(), &historypb.NexusOperationScheduledEventAttributes{
+		Endpoint:               endpoint,
+		Service:                service,
+		Operation:              operation,
+		ScheduleToCloseTimeout: durationpb.New(time.Hour),
+		RequestId:              "request-id",
+	}))
+	handler := nexusoperations.NewCompletionHandler(metricstest.NewCaptureHandler(), &nexusoperations.Config{})
+	err := handler.Handle(context.Background(), fakeEnv{node: node}, hsm.Ref{}, "request-id", "token", nil, nil, nil, opErr)
+	if err != nil {
+		return nil, err
+	}
+	for _, event := range backend.Events {
+		if event.GetEventType() == enumspb.EVENT_TYPE_NEXUS_OPERATION_FAILED {
+			return event.GetNexusOperationFailedEventAttributes().GetFailure().GetCause(), nil
+		}
+	}
+	require.Fail(t, "no failed event")
+	return nil, nil
+}
+
+func TestCompletionHandlerDecodesWorkflowResultFailureOnlyForTheResultOperation(t *testing.T) {
+	t.Parallel()
+
+	resultService := workflowservicenexus.TemporalAPIWorkflowserviceV1WorkflowService.ServiceName
+	original := &failurepb.Failure{
+		Message: "workflow failed", Source: "GoSDK",
+		Cause: &failurepb.Failure{Message: "inner", Source: "JavaSDK"},
+	}
+	_, resultErr, err := commonnexus.WorkflowResultFromCloseEvent(&historypb.HistoryEvent{
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+			WorkflowExecutionFailedEventAttributes: &historypb.WorkflowExecutionFailedEventAttributes{Failure: original},
+		},
+	}, 1<<20)
+	require.NoError(t, err)
+
+	// The same Nexus failure that anyone could send: the type and arbitrary details.
+	spoofed := &nexus.OperationError{State: nexus.OperationStateFailed}
+	spoofed.OriginalFailure = &nexus.Failure{
+		Metadata: map[string]string{"unwrap-error": "true"},
+		Cause: &nexus.Failure{
+			Message:  "cause",
+			Metadata: map[string]string{"type": commonnexus.WorkflowResultFailureType},
+			Details:  []byte(`{"a":1}`),
+		},
+	}
+	require.NoError(t, nexusrpc.MarkAsWrapperError(nexusrpc.DefaultFailureConverter(), spoofed))
+	spoofed.OriginalFailure.Metadata["unwrap-error"] = "true"
+
+	t.Run("trusted result operation decodes the whole failure", func(t *testing.T) {
+		t.Parallel()
+		cause, err := resultFailureCompletion(t, commonnexus.SystemEndpoint, resultService, commonnexus.GetWorkflowExecutionResultOperation, resultErr)
+		require.NoError(t, err)
+		require.True(t, proto.Equal(original, cause))
+	})
+	for name, tc := range map[string]struct{ endpoint, service, operation string }{
+		"ordinary operation":                   {"endpoint", "service", "operation"},
+		"result names on a user endpoint":      {"endpoint", resultService, commonnexus.GetWorkflowExecutionResultOperation},
+		"another system operation":             {commonnexus.SystemEndpoint, resultService, "SignalWithStartWorkflowExecution"},
+		"result operation name, other service": {commonnexus.SystemEndpoint, "service", commonnexus.GetWorkflowExecutionResultOperation},
+	} {
+		t.Run(name+" keeps the baseline conversion", func(t *testing.T) {
+			t.Parallel()
+			cause, err := resultFailureCompletion(t, tc.endpoint, tc.service, tc.operation, spoofed)
+			require.NoError(t, err)
+			require.Equal(t, "cause", cause.GetMessage())
+			require.Equal(t, "NexusFailure", cause.GetApplicationFailureInfo().GetType())
+		})
+	}
+
+	t.Run("a result failure with an unknown group is rejected and nothing is recorded", func(t *testing.T) {
+		t.Parallel()
+		// One unknown group: Go would store it, and prost counts its nesting, so no group is stored.
+		withGroup := &failurepb.Failure{Message: "outer"}
+		withGroup.ProtoReflect().SetUnknown(protowire.AppendTag(protowire.AppendTag(nil, 1000, protowire.StartGroupType), 1000, protowire.EndGroupType))
+		data, err := proto.Marshal(withGroup)
+		require.NoError(t, err)
+		grouped := &nexus.OperationError{State: nexus.OperationStateFailed}
+		grouped.OriginalFailure = &nexus.Failure{
+			Metadata: map[string]string{"unwrap-error": "true"},
+			Cause: &nexus.Failure{
+				Metadata: map[string]string{"type": commonnexus.WorkflowResultFailureType},
+				Details:  []byte(`"` + base64.StdEncoding.EncodeToString(data) + `"`),
+			},
+		}
+		_, err = resultFailureCompletion(t, commonnexus.SystemEndpoint, resultService, commonnexus.GetWorkflowExecutionResultOperation, grouped)
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+	})
+
+	t.Run("a malformed result failure is rejected and nothing is recorded", func(t *testing.T) {
+		t.Parallel()
+		malformed := &nexus.OperationError{State: nexus.OperationStateFailed}
+		malformed.OriginalFailure = &nexus.Failure{
+			Metadata: map[string]string{"unwrap-error": "true"},
+			Cause:    &nexus.Failure{Metadata: map[string]string{"type": commonnexus.WorkflowResultFailureType}, Details: []byte(`"!!"`)},
+		}
+		_, err := resultFailureCompletion(t, commonnexus.SystemEndpoint, resultService, commonnexus.GetWorkflowExecutionResultOperation, malformed)
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+	})
 }

@@ -59,15 +59,22 @@ func handleOperationError(
 	// The meaningful information is in the operation error's cause.
 	unwrapError := opErr.OriginalFailure.Metadata["unwrap-error"] == "true"
 
+	// Only the persisted operation can say that a failure carries the workflow result encoding: its type is plain
+	// metadata that any handler or callback can send. Every other operation takes the baseline conversion.
+	decodeFailure := commonnexus.NexusFailureToTemporalFailure
+	if commonnexus.IsTrustedWorkflowResultOperation(operation.Endpoint, operation.Service, operation.Operation) {
+		decodeFailure = commonnexus.WorkflowResultFailureFromNexus
+	}
+
 	if unwrapError && opErr.OriginalFailure.Cause != nil {
 		var err error
-		originalCause, err = commonnexus.NexusFailureToTemporalFailure(*opErr.OriginalFailure.Cause)
+		originalCause, err = decodeFailure(*opErr.OriginalFailure.Cause)
 		if err != nil {
 			return serviceerror.NewInvalidArgumentf("Malformed failure: %v", err)
 		}
 	} else {
 		// Transform the OperationError to either ApplicationFailure or CanceledFailure based on the operation error state.
-		originalCause, err = commonnexus.NexusFailureToTemporalFailure(*opErr.OriginalFailure)
+		originalCause, err = decodeFailure(*opErr.OriginalFailure)
 		if err != nil {
 			return serviceerror.NewInvalidArgumentf("Malformed failure: %v", err)
 		}
