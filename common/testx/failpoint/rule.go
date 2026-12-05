@@ -53,16 +53,16 @@ type RuleSet struct {
 func (s RuleSet) validate() error {
 	rules := s.Rules
 	type id struct {
-		key       KeyPattern
-		scope     Matcher
-		valueType reflect.Type
+		key   KeyPattern
+		scope Matcher
+		kind  KeyKind
 	}
 	seen := make(map[id]bool, len(rules))
 	for n, rule := range rules {
 		if err := rule.validate(); err != nil {
 			return err
 		}
-		i := id{rule.Key, rule.Scope, rule.valueType()}
+		i := id{rule.Key, rule.Scope, rule.keyKind()}
 		if seen[i] {
 			return fmt.Errorf("duplicate failpoint rule for key %q with scope %s and the same kind", rule.Key, rule.Scope)
 		}
@@ -77,12 +77,12 @@ func (s RuleSet) validate() error {
 	return nil
 }
 
-func validateExactKey(name string, valueType reflect.Type) error {
+func validateExactKey(name string, kind KeyKind) error {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	if info, ok := declaredKeys[name]; ok {
-		if info.valueType() != valueType {
-			if info.isFault {
+		if info.kind != kind {
+			if info.kind == KeyKindFault {
 				return fmt.Errorf("failpoint rule key %q is a fault key. A rule without Errors or Delay requires a switch", name)
 			}
 			return fmt.Errorf("failpoint rule key %q is a switch. A rule with Errors or Delay requires a fault key", name)
@@ -131,11 +131,11 @@ type Rule struct {
 	Delay *DelayRange
 }
 
-func (r Rule) valueType() reflect.Type {
+func (r Rule) keyKind() KeyKind {
 	if len(r.Errors) > 0 || r.Delay != nil {
-		return errorType
+		return KeyKindFault
 	}
-	return nil
+	return KeyKindSwitch
 }
 
 func (r Rule) validate() error {
@@ -143,7 +143,7 @@ func (r Rule) validate() error {
 		return errors.New("failpoint rule key must not be empty")
 	}
 	if r.Key.exact() {
-		if err := validateExactKey(string(r.Key), r.valueType()); err != nil {
+		if err := validateExactKey(string(r.Key), r.keyKind()); err != nil {
 			return err
 		}
 	}
@@ -258,5 +258,5 @@ func (r Rule) Equal(o Rule) bool {
 // shadows reports whether r decides every execution that later could, so later is never reached.
 // It compares key patterns as text, which finds exact names and some narrower patterns.
 func (r Rule) shadows(later Rule) bool {
-	return r.valueType() == later.valueType() && r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
+	return r.keyKind() == later.keyKind() && r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
 }

@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"slices"
 	"sync"
 	"testing"
 
@@ -113,4 +114,64 @@ func (s *registrySuite) TestConcurrentReadWrite() {
 	s.WaitGroup(&wg)
 	s.Same(fallback, registry.Get(testSwitch, failpoint.AnyScope))
 	s.Nil(registry.Get(testSwitch, matcher))
+}
+
+func (s *registrySuite) TestNeverExecuted() {
+	for _, tc := range []struct {
+		name    string
+		key     failpoint.AnyKey
+		execute func(*registrySuite, *failpoint.Registry)
+	}{
+		{"Trip", testSwitch, func(s *registrySuite, registry *failpoint.Registry) {
+			s.False(testSwitch.Trip(registry))
+		}},
+		{"registered Trip", scopeSwitch, func(s *registrySuite, registry *failpoint.Registry) {
+			registry.Set(failpoint.New(scopeSwitch).On(), failpoint.AnyScope)
+			s.Equal(failpoint.Keys(), registry.NeverExecuted())
+			s.True(scopeSwitch.Trip(registry))
+		}},
+		{"Fail", faultKey, func(s *registrySuite, registry *failpoint.Registry) {
+			s.NoError(faultKey.Fail(s.Context(), registry))
+		}},
+		{"FailWith", faultKey, func(s *registrySuite, registry *failpoint.Registry) {
+			s.NoError(faultKey.FailWith(s.Context(), registry, "arg"))
+		}},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			keys := failpoint.Keys()
+			s.Equal(keys, registry.NeverExecuted())
+
+			tc.execute(s, registry)
+
+			want := slices.DeleteFunc(keys, func(key failpoint.KeyInfo) bool { return key.Name == tc.key.Name() })
+			s.Equal(want, registry.NeverExecuted())
+		})
+	}
+}
+
+func (s *registrySuite) TestConfigured() {
+	for _, tc := range []struct {
+		name      string
+		configure func(*registrySuite, *failpoint.Registry) func()
+	}{
+		{"registration", func(_ *registrySuite, registry *failpoint.Registry) func() {
+			registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
+			return func() { registry.Delete(testSwitch, failpoint.AnyScope) }
+		}},
+		{"rule", func(s *registrySuite, registry *failpoint.Registry) func() {
+			set := failpoint.RuleSet{Rules: []failpoint.Rule{{Key: "test.*"}}}
+			s.NoError(registry.SetRules(set))
+			return func() { registry.ClearRules(set) }
+		}},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			s.False(registry.Configured())
+			remove := tc.configure(s, registry)
+			s.True(registry.Configured())
+			remove()
+			s.True(registry.Configured())
+		})
+	}
 }
