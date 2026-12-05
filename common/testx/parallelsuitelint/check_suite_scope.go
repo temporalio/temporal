@@ -24,7 +24,7 @@ import (
 //
 //	s.Await(func(s *suite) {
 //		s.Equal(1, 1) // expected
-//	}, time.Second, time.Millisecond)
+//	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 //
 // The fields are filled by a first pass over the package (aliases and writes) and
 // updated while walking each function body (reported and awaitParents).
@@ -187,13 +187,13 @@ func (c *suiteScopeChecker) reset(expr ast.Expr, state map[types.Object]bool) {
 //
 //   - Run or RunSequential seals the receiver and walks the callback with the receiver
 //     sealed. Calls on the receiver inside the callback are reported.
-//   - Await or Awaitf walks the callback with the receiver marked as an await parent.
+//   - Await walks the callback with the receiver marked as an await parent.
 //   - Any other suite method on a sealed receiver is reported.
 //
 // The reports differ by cause:
 //
 //	s.Run("child", func(s *suite) {}); s.T()            // sealed by Run; use the child callback suite
-//	s.Await(func(a *suite) { s.Equal(1, 1) }, d, i)     // use the callback suite inside Await
+//	s.Await(func(a *suite) { s.Equal(1, 1) }, opts...)  // use the callback suite inside Await
 func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool, suite types.Object) {
 	c.node(call.Fun, state, suite)
 	for _, arg := range call.Args {
@@ -222,7 +222,7 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		}
 		return
 	}
-	if path == suitePath && !state[obj] && (method.Name() == "Await" || method.Name() == "Awaitf") {
+	if path == suitePath && !state[obj] && method.Name() == "Await" {
 		c.awaitCallbacks(call, obj, state)
 		return
 	}
@@ -307,7 +307,7 @@ func suiteBinding(pass *analysis.Pass, fields *ast.FieldList) types.Object {
 //
 //	s.Await(func(s *suite) {
 //		s.Equal(1, 1) // expected: the attempt's suite
-//	}, time.Second, time.Millisecond)
+//	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Object, state map[types.Object]bool) {
 	for _, arg := range call.Args {
 		callback, ok := ast.Unparen(arg).(*ast.FuncLit)

@@ -42,8 +42,9 @@ cascading errors.
 
 ### Polling with await.Require
 
-For polling/retry loops in tests, use `await.Require` (or `await.Requiref`)
+For polling/retry loops in tests, use `await.Require`
 from `common/testing/await` instead of testify's `EventuallyWithT`.
+Use `await.Messagef` to include a formatted message on timeout.
 
 Use `t.Context()` inside the callback for a context derived from the parent
 context and canceled when the parent context is canceled or the await timeout
@@ -54,7 +55,7 @@ await.Require(ctx, t, func(t *await.T) {
     resp, err := client.GetStatus(t.Context())
     require.NoError(t, err)
     require.Equal(t, "ready", resp.Status)
-}, 5*time.Second, 200*time.Millisecond)
+}, await.Timeout(5*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("waiting for client %s", clientID))
 ```
 
 Use `RequireTrue` instead of testify's `Eventually` for simple local bool-returning predicates.
@@ -62,7 +63,7 @@ Use `RequireTrue` instead of testify's `Eventually` for simple local bool-return
 ```go
 await.RequireTrue(t, func() bool {
     return cache.Ready()
-}, 5*time.Second, 200*time.Millisecond)
+}, await.Timeout(5*time.Second))
 ```
 
 `RequireTrue` is the wrong tool when dealing with errors or assertions; use `Require` instead.
@@ -113,7 +114,7 @@ s.Await(func(s *MySuite) {
     resp, err := client.GetStatus(s.Context())
     s.NoError(err)
     s.Equal("ready", resp.Status)
-}, 5*time.Second, 200*time.Millisecond)
+}, await.Timeout(5*time.Second))
 ```
 
 Inside an `s.Await` callback, `s.Context()` is capped to that await's timeout.

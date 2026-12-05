@@ -83,19 +83,6 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 		require.Contains(t, tb.fatals(), "not satisfied after")
 	})
 
-	t.Run("RequireTruef includes message on timeout", func(t *testing.T) {
-		t.Parallel()
-
-		tb := newRecordingTB()
-		tb.run(func() {
-			await.RequireTruef(tb, func() bool {
-				return false
-			}, time.Second, 100*time.Millisecond, "workflow %s not ready", "wf-123")
-		})
-		require.True(t, tb.Failed())
-		require.Contains(t, tb.fatals(), "workflow wf-123 not ready")
-	})
-
 	t.Run("reports real TB misuse", func(t *testing.T) {
 		t.Parallel()
 

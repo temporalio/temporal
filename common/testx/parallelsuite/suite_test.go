@@ -123,12 +123,6 @@ func (s *awaitTrueSuite) TestAwaitTrueFalseRetry() {
 	}
 }
 
-func (s *awaitTrueSuite) TestAwaitTruef() {
-	s.AwaitTruef(func() bool {
-		return true
-	}, time.Second, time.Millisecond, "condition should pass")
-}
-
 func (s *awaitTrueSuite) TestAwaitTrueWithMessageSucceeds() {
 	s.AwaitTrue(func() bool {
 		return true

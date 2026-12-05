@@ -1,9 +1,7 @@
 package await
 
 import (
-	"fmt"
 	"testing"
-	"time"
 
 	"go.temporal.io/testx/testcontext"
 )
@@ -26,17 +24,4 @@ func RequireTrue(tb testing.TB, condition func() bool, opts ...Option) {
 			t.Fail()
 		}
 	}, newConfig().with(opts), "RequireTrue", requireTrueMisuseHint, false)
-}
-
-// RequireTruef is like [RequireTrue] but accepts a format string that is included
-// in the failure message when the condition is not satisfied before the timeout.
-// The poll interval is constant. A zero poll interval selects the default backoff
-// and a negative one panics.
-func RequireTruef(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration, msg string, args ...any) {
-	tb.Helper()
-	run(testcontext.For(tb), tb, func(t *T) {
-		if !condition() {
-			t.Fail()
-		}
-	}, legacyConfig(timeout, pollInterval, fmt.Sprintf(msg, args...)), "RequireTruef", requireTrueMisuseHint, false)
 }
