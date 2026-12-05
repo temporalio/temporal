@@ -20,6 +20,7 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	commonlinks "go.temporal.io/server/common/links"
@@ -1041,6 +1042,58 @@ func TestContextMetadata(t *testing.T) {
 		md := activity.ContextMetadata(ctx)
 		require.Nil(t, md)
 	})
+}
+
+func TestDeleteOnClose(t *testing.T) {
+	testCases := []struct {
+		name            string
+		status          activitypb.ActivityExecutionStatus
+		callbacks       chasm.Map[string, *callback.Callback]
+		deleteOnSuccess bool
+		expected        bool
+	}{
+		{
+			name:            "completed",
+			status:          activitypb.ACTIVITY_EXECUTION_STATUS_COMPLETED,
+			deleteOnSuccess: true,
+			expected:        true,
+		},
+		{
+			name:   "completed with config disabled",
+			status: activitypb.ACTIVITY_EXECUTION_STATUS_COMPLETED,
+		},
+		{
+			name:            "completed with callbacks",
+			status:          activitypb.ACTIVITY_EXECUTION_STATUS_COMPLETED,
+			callbacks:       chasm.Map[string, *callback.Callback]{"callback": {}},
+			deleteOnSuccess: true,
+		},
+		{
+			name:            "failed",
+			status:          activitypb.ACTIVITY_EXECUTION_STATUS_FAILED,
+			deleteOnSuccess: true,
+		},
+		{
+			name:            "terminated",
+			status:          activitypb.ACTIVITY_EXECUTION_STATUS_TERMINATED,
+			deleteOnSuccess: true,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &chasm.MockContext{
+				HandleNamespaceEntry: testNamespaceEntry,
+				GoCtx: context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{config: &Config{
+					DeleteOnSuccess: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.deleteOnSuccess),
+				}}),
+			}
+			activity := &Activity{
+				ActivityState: &activitypb.ActivityState{Status: tc.status},
+				Callbacks:     tc.callbacks,
+			}
+			require.Equal(t, tc.expected, activity.DeleteOnClose(ctx))
+		})
+	}
 }
 
 // TestNewStandaloneActivity_UserMetadataDualWrite verifies that user metadata

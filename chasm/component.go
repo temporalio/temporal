@@ -51,6 +51,18 @@ type RootComponent interface {
 	ContextMetadata(Context) map[string]string
 }
 
+// DeleteOnCloseComponent can be implemented by a RootComponent to delete its execution in the update that closes it,
+// instead of persisting the closed state and retaining it.
+//
+// The engine calls DeleteOnClose at the end of an UpdateComponent call that closes the execution. It only deletes
+// executions that never queued a visibility task, in single-cluster namespaces that are active in this cluster.
+// The deleted execution stays readable by run ID until it is evicted from the cache, so pollers waiting for the close
+// see the closed state. Updates to it, and reads after it's evicted, return NotFound. If the delete fails, the closed
+// execution is persisted and retained instead.
+type DeleteOnCloseComponent interface {
+	DeleteOnClose(Context) bool
+}
+
 // Embed UnimplementedComponent to get forward compatibility
 type UnimplementedComponent struct{}
 

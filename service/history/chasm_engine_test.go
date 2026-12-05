@@ -29,7 +29,9 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/primitives/timestamp"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -1848,6 +1850,354 @@ func (s *chasmEngineSuite) TestUpdateComponent_Speculative_RequestIDDedup() {
 	s.Equal(1, calls)
 }
 
+// loadClosableTestExecution expects the given number of loads of a running test execution. With a single-cluster
+// namespace and no queued visibility task, the execution is deleted when an update closes it.
+func (s *chasmEngineSuite) loadClosableTestExecution(
+	singleCluster bool,
+	visibilityNeverQueued bool,
+	loads int,
+) chasm.ComponentRef {
+	tv := testvars.New(s.T())
+	nsEntry := s.namespaceEntry
+	if singleCluster {
+		nsEntry = namespace.NewGlobalNamespaceForTest(
+			&persistencespb.NamespaceInfo{Id: tv.NamespaceID().String(), Name: tv.NamespaceName().String()},
+			&persistencespb.NamespaceConfig{Retention: timestamp.DurationFromDays(1)},
+			&persistencespb.NamespaceReplicationConfig{
+				ActiveClusterName: cluster.TestCurrentClusterName,
+				Clusters:          []string{cluster.TestCurrentClusterName},
+			},
+			tests.Version,
+		)
+		s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(nsEntry.ID()).Return(nsEntry, nil).AnyTimes()
+	}
+	ref := chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+		NamespaceID: nsEntry.ID().String(),
+		BusinessID:  tv.WorkflowID(),
+		RunID:       tv.Any().RunID(),
+	})
+	s.mockExecutionManager.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, *persistence.GetWorkflowExecutionRequest) (*persistence.GetWorkflowExecutionResponse, error) {
+			state := s.buildPersistenceMutableState(ref.ExecutionKey, &persistencespb.ActivityInfo{},
+				enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, nil)
+			state.ExecutionInfo.VisibilityNeverQueued = visibilityNeverQueued
+			return &persistence.GetWorkflowExecutionResponse{State: state}, nil
+		}).Times(loads)
+	return ref
+}
+
+func (s *chasmEngineSuite) expectExecutionDeleted(ref chasm.ComponentRef) {
+	s.expectDeleteCalls(ref, nil, nil)
+}
+
+// expectDeleteCalls expects the delete of the current record, and of the mutable state if the first delete succeeds.
+func (s *chasmEngineSuite) expectDeleteCalls(ref chasm.ComponentRef, currentErr error, mutableStateErr error) {
+	s.mockExecutionManager.EXPECT().DeleteCurrentWorkflowExecution(gomock.Any(), &persistence.DeleteCurrentWorkflowExecutionRequest{
+		ShardID:     s.mockShard.GetShardID(),
+		NamespaceID: ref.NamespaceID,
+		WorkflowID:  ref.BusinessID,
+		RunID:       ref.RunID,
+		ArchetypeID: s.archetypeID,
+	}).Return(currentErr).Times(1)
+	if currentErr != nil {
+		return
+	}
+	s.mockExecutionManager.EXPECT().DeleteWorkflowExecution(gomock.Any(), &persistence.DeleteWorkflowExecutionRequest{
+		ShardID:     s.mockShard.GetShardID(),
+		NamespaceID: ref.NamespaceID,
+		WorkflowID:  ref.BusinessID,
+		RunID:       ref.RunID,
+		ArchetypeID: s.archetypeID,
+	}).Return(mutableStateErr).Times(1)
+}
+
+func (s *chasmEngineSuite) closeTestExecution(ref chasm.ComponentRef) error {
+	_, err := s.engine.UpdateComponent(context.Background(), ref,
+		s.setActivityField(func(info *persistencespb.ActivityInfo) { info.CancelRequested = true }))
+	return err
+}
+
+func (s *chasmEngineSuite) pollUntilClosed(ctx context.Context, ref chasm.ComponentRef) error {
+	_, err := s.engine.PollComponent(ctx, ref, func(_ chasm.Context, component chasm.Component) (bool, error) {
+		return component.(*testComponent).ActivityInfo.GetCancelRequested(), nil
+	})
+	return err
+}
+
+func (s *chasmEngineSuite) awaitPollerSubscribed(key chasm.ExecutionKey) {
+	await.RequireTrue(s.T(), func() bool {
+		s.engine.notifier.lock.Lock()
+		defer s.engine.notifier.lock.Unlock()
+		_, ok := s.engine.notifier.executions[key]
+		return ok
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_DeleteOnClose() {
+	closeExecution := s.setActivityField(func(info *persistencespb.ActivityInfo) { info.CancelRequested = true })
+	testCases := []struct {
+		name                  string
+		singleCluster         bool
+		visibilityNeverQueued bool
+		updateFn              func(chasm.MutableContext, chasm.Component) error
+		expectDelete          bool
+	}{
+		{
+			name:                  "closed execution is deleted",
+			singleCluster:         true,
+			visibilityNeverQueued: true,
+			updateFn:              closeExecution,
+			expectDelete:          true,
+		},
+		{
+			name:                  "multi-cluster namespace",
+			visibilityNeverQueued: true,
+			updateFn:              closeExecution,
+		},
+		{
+			name:          "visibility task queued",
+			singleCluster: true,
+			updateFn:      closeExecution,
+		},
+		{
+			name:                  "component retains execution",
+			singleCluster:         true,
+			visibilityNeverQueued: true,
+			updateFn: s.setActivityField(func(info *persistencespb.ActivityInfo) {
+				info.ActivityId = testRetainOnCloseActivityID
+				info.CancelRequested = true
+			}),
+		},
+		{
+			name:                  "execution still running",
+			singleCluster:         true,
+			visibilityNeverQueued: true,
+			updateFn:              s.setActivityField(func(info *persistencespb.ActivityInfo) { info.ActivityId = "updated" }),
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			ref := s.loadClosableTestExecution(tc.singleCluster, tc.visibilityNeverQueued, 1)
+			if tc.expectDelete {
+				s.expectExecutionDeleted(ref)
+			} else {
+				s.expectPersistedActivityInfo(ref, &persistencespb.ActivityInfo{})
+			}
+
+			_, err := s.engine.UpdateComponent(context.Background(), ref, tc.updateFn)
+			s.NoError(err)
+		})
+	}
+}
+
+// TestUpdateComponent_DeleteOnClose_LaterRequestsKeepClosedState verifies that requests that fail on a deleted
+// execution, like a late heartbeat or a retried completion, don't evict the closed state that pollers read.
+func (s *chasmEngineSuite) TestUpdateComponent_DeleteOnClose_LaterRequestsKeepClosedState() {
+	// The execution is only loaded once, so every read below is served from the cache.
+	ref := s.loadClosableTestExecution(true, true, 1)
+	s.expectExecutionDeleted(ref)
+	notified, unsubscribe := s.engine.notifier.Subscribe(ref.ExecutionKey)
+	defer unsubscribe()
+
+	s.NoError(s.closeTestExecution(ref))
+	select {
+	case <-notified:
+	default:
+		s.Fail("delete on close didn't notify pollers")
+	}
+
+	var notFound *serviceerror.NotFound
+	_, err := s.engine.UpdateComponent(context.Background(), ref, func(chasm.MutableContext, chasm.Component) error {
+		s.Fail("update ran on a deleted execution")
+		return nil
+	})
+	s.ErrorAs(err, &notFound)
+	s.ErrorAs(s.engine.DeleteExecution(context.Background(), ref, chasm.DeleteExecutionRequest{}), &notFound)
+
+	s.True(s.readActivityInfo(ref).GetCancelRequested())
+	s.NoError(s.pollUntilClosed(context.Background(), ref))
+}
+
+// TestPollComponent_DeleteOnClose_FailedRequestAfterClose verifies that a waiting poller gets the closed state when a
+// request that fails on the deleted execution runs before or after the poller checks the execution again.
+func (s *chasmEngineSuite) TestPollComponent_DeleteOnClose_FailedRequestAfterClose() {
+	ref := s.loadClosableTestExecution(true, true, 1)
+	s.expectExecutionDeleted(ref)
+
+	pollErr := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		pollErr <- s.pollUntilClosed(ctx, ref)
+	}()
+	s.awaitPollerSubscribed(ref.ExecutionKey)
+
+	inUpdate := make(chan struct{})
+	proceed := make(chan struct{})
+	closeErr := make(chan error, 1)
+	go func() {
+		_, err := s.engine.UpdateComponent(context.Background(), ref, func(_ chasm.MutableContext, component chasm.Component) error {
+			component.(*testComponent).ActivityInfo.CancelRequested = true
+			close(inUpdate)
+			<-proceed
+			return nil
+		})
+		closeErr <- err
+	}()
+	<-inUpdate
+	lateErr := make(chan error, 1)
+	go func() {
+		_, err := s.engine.UpdateComponent(context.Background(), ref, func(chasm.MutableContext, chasm.Component) error {
+			return serviceerror.NewNotFound("activity task not found")
+		})
+		lateErr <- err
+	}()
+	close(proceed)
+
+	s.NoError(<-closeErr)
+	var notFound *serviceerror.NotFound
+	s.ErrorAs(<-lateErr, &notFound)
+	select {
+	case err := <-pollErr:
+		s.NoError(err)
+	case <-time.After(5 * time.Second):
+		s.FailNow("poll did not return after the execution was deleted on close")
+	}
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_DeleteOnClose_DeleteFails() {
+	deleteErr := serviceerror.NewUnavailable("delete failed")
+	type persistAttempt struct {
+		mode persistence.UpdateWorkflowMode
+		err  error
+	}
+	testCases := []struct {
+		name                  string
+		deleteCurrentErr      error
+		deleteMutableStateErr error
+		persists              []persistAttempt
+		expectDeleted         bool
+		expectErr             bool
+	}{
+		{
+			name:             "current record delete fails",
+			deleteCurrentErr: deleteErr,
+			persists:         []persistAttempt{{mode: persistence.UpdateWorkflowModeUpdateCurrent}},
+		},
+		{
+			name:             "current record delete fails after deleting it",
+			deleteCurrentErr: deleteErr,
+			persists: []persistAttempt{
+				{mode: persistence.UpdateWorkflowModeUpdateCurrent, err: &persistence.CurrentWorkflowConditionFailedError{}},
+				{mode: persistence.UpdateWorkflowModeIgnoreCurrent},
+			},
+		},
+		{
+			name:                  "mutable state delete fails",
+			deleteMutableStateErr: deleteErr,
+			persists:              []persistAttempt{{mode: persistence.UpdateWorkflowModeIgnoreCurrent}},
+		},
+		{
+			name:                  "mutable state delete fails after deleting it",
+			deleteMutableStateErr: deleteErr,
+			persists: []persistAttempt{
+				{mode: persistence.UpdateWorkflowModeIgnoreCurrent, err: &persistence.ConditionFailedError{}},
+			},
+			expectDeleted: true,
+		},
+		{
+			name:                  "closed execution can't be persisted",
+			deleteMutableStateErr: deleteErr,
+			persists: []persistAttempt{{
+				mode: persistence.UpdateWorkflowModeIgnoreCurrent,
+				err:  serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT, "persist failed"),
+			}},
+			expectErr: true,
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			loads := 1
+			if tc.expectErr {
+				loads = 2
+			}
+			ref := s.loadClosableTestExecution(true, true, loads)
+			s.expectDeleteCalls(ref, tc.deleteCurrentErr, tc.deleteMutableStateErr)
+			var modes []persistence.UpdateWorkflowMode
+			var retentionTasks int
+			s.mockExecutionManager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					attempt := tc.persists[len(modes)]
+					modes = append(modes, request.Mode)
+					for _, task := range request.UpdateWorkflowMutation.Tasks[tasks.CategoryTimer] {
+						if _, ok := task.(*tasks.DeleteHistoryEventTask); ok {
+							retentionTasks++
+						}
+					}
+					if attempt.err != nil {
+						return nil, attempt.err
+					}
+					return tests.UpdateWorkflowExecutionResponse, nil
+				}).Times(len(tc.persists))
+			persisted := !tc.expectDeleted && !tc.expectErr
+			if persisted {
+				s.mockEngine.EXPECT().NotifyChasmExecution(ref.ExecutionKey, gomock.Any()).Times(1)
+			}
+			notified, unsubscribe := s.engine.notifier.Subscribe(ref.ExecutionKey)
+			defer unsubscribe()
+
+			err := s.closeTestExecution(ref)
+
+			var expectedModes []persistence.UpdateWorkflowMode
+			for _, attempt := range tc.persists {
+				expectedModes = append(expectedModes, attempt.mode)
+			}
+			s.Equal(expectedModes, modes)
+			s.Equal(len(tc.persists), retentionTasks)
+			if tc.expectErr {
+				s.ErrorContains(err, "persist failed")
+				// The cached execution was cleared, so its persisted running state is loaded again.
+				s.False(s.readActivityInfo(ref).GetCancelRequested())
+				return
+			}
+			s.NoError(err)
+			s.True(s.readActivityInfo(ref).GetCancelRequested())
+
+			updateRan := false
+			_, err = s.engine.UpdateComponent(context.Background(), ref, func(chasm.MutableContext, chasm.Component) error {
+				updateRan = true
+				return errors.New("rejected")
+			})
+			if tc.expectDeleted {
+				select {
+				case <-notified:
+				default:
+					s.Fail("delete on close didn't notify pollers")
+				}
+				var notFound *serviceerror.NotFound
+				s.ErrorAs(err, &notFound)
+				s.False(updateRan)
+			} else {
+				s.ErrorContains(err, "rejected")
+				s.True(updateRan)
+			}
+		})
+	}
+}
+
+func (s *chasmEngineSuite) TestUpdateComponent_DeleteOnClose_TasksOutsideExecution() {
+	ref := s.loadClosableTestExecution(true, true, 1)
+	request := s.expectPersistedActivityInfo(ref, &persistencespb.ActivityInfo{})
+
+	_, err := s.engine.UpdateComponent(context.Background(), ref, func(ctx chasm.MutableContext, component chasm.Component) error {
+		component.(*testComponent).ActivityInfo.CancelRequested = true
+		ctx.AddTask(component, chasm.TaskAttributes{}, &commonpb.Payload{Data: []byte("side effect")})
+		return nil
+	})
+	s.NoError(err)
+	s.Equal(persistence.UpdateWorkflowModeUpdateCurrent, (*request).Mode)
+}
+
 func (s *chasmEngineSuite) TestReadComponent_Success() {
 	tv := testvars.New(s.T())
 	tv = tv.WithRunID(tv.Any().RunID())
@@ -2157,6 +2507,48 @@ func (s *chasmEngineSuite) testPollComponentWait(useEmptyRunID bool) {
 	)
 	s.NoError(err)
 	s.Equal(activityID, <-newActivityID)
+}
+
+// TestPollComponent_DeleteOnClose verifies that a poll waiting for an execution to close sees the closed state when
+// the execution is deleted on close, including a poll that doesn't specify the run ID.
+func (s *chasmEngineSuite) TestPollComponent_DeleteOnClose() {
+	for _, emptyRunID := range []bool{false, true} {
+		s.Run(fmt.Sprintf("empty run ID %t", emptyRunID), func() {
+			ref := s.loadClosableTestExecution(true, true, 1)
+			s.expectExecutionDeleted(ref)
+			pollRef := ref
+			if emptyRunID {
+				pollRef = chasm.NewComponentRef[*testComponent](chasm.ExecutionKey{
+					NamespaceID: ref.NamespaceID,
+					BusinessID:  ref.BusinessID,
+				})
+				// The current run is only looked up once, as it's deleted before the poll checks the run again.
+				s.mockExecutionManager.EXPECT().GetCurrentExecution(gomock.Any(), gomock.Any()).
+					Return(&persistence.GetCurrentExecutionResponse{RunID: ref.RunID}, nil).Times(1)
+			}
+
+			pollErr := make(chan error, 1)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				_, err := s.engine.PollComponent(ctx, pollRef, func(_ chasm.Context, component chasm.Component) (bool, error) {
+					return component.(*testComponent).ActivityInfo.GetCancelRequested(), nil
+				})
+				pollErr <- err
+			}()
+			s.awaitPollerSubscribed(ref.ExecutionKey)
+
+			_, err := s.engine.UpdateComponent(context.Background(), ref,
+				s.setActivityField(func(info *persistencespb.ActivityInfo) { info.CancelRequested = true }))
+			s.NoError(err)
+			select {
+			case err := <-pollErr:
+				s.NoError(err)
+			case <-time.After(5 * time.Second):
+				s.FailNow("poll did not return after the execution was deleted on close")
+			}
+		})
+	}
 }
 
 // TestPollComponent_ShardClosed verifies that a poll blocked waiting for notifications returns a
@@ -3860,6 +4252,8 @@ const (
 	testTransitionCount            = 10
 	testContextMetadataActivityKey = "test.activity-id"
 	testContextMetadataRequestKey  = "test.request-value"
+	// testRetainOnCloseActivityID makes a test component retain its execution when it closes.
+	testRetainOnCloseActivityID = "retain-on-close"
 )
 
 var (
@@ -3867,6 +4261,7 @@ var (
 
 	_ chasm.VisibilitySearchAttributesProvider = (*testComponent)(nil)
 	_ chasm.VisibilityMemoProvider             = (*testComponent)(nil)
+	_ chasm.DeleteOnCloseComponent             = (*testComponent)(nil)
 	_ chasm.RootComponent                      = (*testComponent)(nil)
 	_ chasm.RootComponent                      = (*testComponentNoMetadata)(nil)
 )
@@ -3884,6 +4279,10 @@ func (l *testComponent) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 		return chasm.LifecycleStateCompleted
 	}
 	return chasm.LifecycleStateRunning
+}
+
+func (l *testComponent) DeleteOnClose(_ chasm.Context) bool {
+	return l.ActivityInfo.GetActivityId() != testRetainOnCloseActivityID
 }
 
 func (l *testComponent) Terminate(
