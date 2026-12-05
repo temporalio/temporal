@@ -4076,7 +4076,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 	SpeculativeExecutionEnabled = NewNamespaceBoolSetting(
 		"frontend.speculativeExecutionEnabled",
 		true,
-		`Whether compatible workers may start speculative Activities and Timers on newly delivered Workflow Tasks.`,
+		`Whether compatible workers may start speculative Activities and Timers and defer eligible commands on newly delivered Workflow Tasks.`,
 	)
 
 	PollerAutoscalingAutoEnroll = NewNamespaceBoolSetting(

@@ -148,8 +148,12 @@ type PollWorkflowTaskQueueResponse struct {
 	WorkflowHistoryFormat v17.WorkflowHistoryFormat `protobuf:"varint,23,opt,name=workflow_history_format,json=workflowHistoryFormat,proto3,enum=temporal.api.enums.v1.WorkflowHistoryFormat" json:"workflow_history_format,omitempty"`
 	// Whether this attempt uses a worker heartbeat lease.
 	WorkflowTaskLeaseEnabled bool `protobuf:"varint,24,opt,name=workflow_task_lease_enabled,json=workflowTaskLeaseEnabled,proto3" json:"workflow_task_lease_enabled,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether History accepts deferred cancellations in this task's ordered completion.
+	SupportsDeferredCancellations bool `protobuf:"varint,25,opt,name=supports_deferred_cancellations,json=supportsDeferredCancellations,proto3" json:"supports_deferred_cancellations,omitempty"`
+	// Whether this task supports Update responses in an ordered completion prefix.
+	SupportsDeferredUpdates bool `protobuf:"varint,26,opt,name=supports_deferred_updates,json=supportsDeferredUpdates,proto3" json:"supports_deferred_updates,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *PollWorkflowTaskQueueResponse) Reset() {
@@ -343,6 +347,20 @@ func (x *PollWorkflowTaskQueueResponse) GetWorkflowTaskLeaseEnabled() bool {
 	return false
 }
 
+func (x *PollWorkflowTaskQueueResponse) GetSupportsDeferredCancellations() bool {
+	if x != nil {
+		return x.SupportsDeferredCancellations
+	}
+	return false
+}
+
+func (x *PollWorkflowTaskQueueResponse) GetSupportsDeferredUpdates() bool {
+	if x != nil {
+		return x.SupportsDeferredUpdates
+	}
+	return false
+}
+
 // PollWorkflowTaskQueueResponseWithRawHistory is wire-compatible with PollWorkflowTaskQueueResponse.
 //
 // WIRE COMPATIBILITY PATTERN:
@@ -394,8 +412,12 @@ type PollWorkflowTaskQueueResponseWithRawHistory struct {
 	WorkflowHistoryFormat v17.WorkflowHistoryFormat `protobuf:"varint,23,opt,name=workflow_history_format,json=workflowHistoryFormat,proto3,enum=temporal.api.enums.v1.WorkflowHistoryFormat" json:"workflow_history_format,omitempty"`
 	// Whether this attempt uses a worker heartbeat lease.
 	WorkflowTaskLeaseEnabled bool `protobuf:"varint,24,opt,name=workflow_task_lease_enabled,json=workflowTaskLeaseEnabled,proto3" json:"workflow_task_lease_enabled,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether History accepts deferred cancellations in this task's ordered completion.
+	SupportsDeferredCancellations bool `protobuf:"varint,25,opt,name=supports_deferred_cancellations,json=supportsDeferredCancellations,proto3" json:"supports_deferred_cancellations,omitempty"`
+	// Whether this task supports Update responses in an ordered completion prefix.
+	SupportsDeferredUpdates bool `protobuf:"varint,26,opt,name=supports_deferred_updates,json=supportsDeferredUpdates,proto3" json:"supports_deferred_updates,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *PollWorkflowTaskQueueResponseWithRawHistory) Reset() {
@@ -589,6 +611,20 @@ func (x *PollWorkflowTaskQueueResponseWithRawHistory) GetWorkflowTaskLeaseEnable
 	return false
 }
 
+func (x *PollWorkflowTaskQueueResponseWithRawHistory) GetSupportsDeferredCancellations() bool {
+	if x != nil {
+		return x.SupportsDeferredCancellations
+	}
+	return false
+}
+
+func (x *PollWorkflowTaskQueueResponseWithRawHistory) GetSupportsDeferredUpdates() bool {
+	if x != nil {
+		return x.SupportsDeferredUpdates
+	}
+	return false
+}
+
 type PollActivityTaskQueueRequest struct {
 	state           protoimpl.MessageState           `protogen:"open.v1"`
 	NamespaceId     string                           `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
@@ -675,11 +711,13 @@ type PollActivityTaskQueueResponse struct {
 	Input             *v11.Payloads          `protobuf:"bytes,5,opt,name=input,proto3" json:"input,omitempty"`
 	ScheduledTime     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=scheduled_time,json=scheduledTime,proto3" json:"scheduled_time,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "to" is used to indicate interval. --)
+	//
+	//	aip.dev/not-precedent: "to" is used to indicate interval. --)
 	ScheduleToCloseTimeout *durationpb.Duration   `protobuf:"bytes,7,opt,name=schedule_to_close_timeout,json=scheduleToCloseTimeout,proto3" json:"schedule_to_close_timeout,omitempty"`
 	StartedTime            *timestamppb.Timestamp `protobuf:"bytes,8,opt,name=started_time,json=startedTime,proto3" json:"started_time,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "to" is used to indicate interval. --)
+	//
+	//	aip.dev/not-precedent: "to" is used to indicate interval. --)
 	StartToCloseTimeout         *durationpb.Duration       `protobuf:"bytes,9,opt,name=start_to_close_timeout,json=startToCloseTimeout,proto3" json:"start_to_close_timeout,omitempty"`
 	HeartbeatTimeout            *durationpb.Duration       `protobuf:"bytes,10,opt,name=heartbeat_timeout,json=heartbeatTimeout,proto3" json:"heartbeat_timeout,omitempty"`
 	Attempt                     int32                      `protobuf:"varint,11,opt,name=attempt,proto3" json:"attempt,omitempty"`
@@ -882,7 +920,8 @@ type AddWorkflowTaskRequest struct {
 	TaskQueue        *v14.TaskQueue         `protobuf:"bytes,3,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	ScheduledEventId int64                  `protobuf:"varint,4,opt,name=scheduled_event_id,json=scheduledEventId,proto3" json:"scheduled_event_id,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "to" is used to indicate interval. --)
+	//
+	//	aip.dev/not-precedent: "to" is used to indicate interval. --)
 	ScheduleToStartTimeout *durationpb.Duration `protobuf:"bytes,5,opt,name=schedule_to_start_timeout,json=scheduleToStartTimeout,proto3" json:"schedule_to_start_timeout,omitempty"`
 	Clock                  *v19.VectorClock     `protobuf:"bytes,9,opt,name=clock,proto3" json:"clock,omitempty"`
 	// How this task should be directed by matching. (Missing means the default
@@ -1049,7 +1088,8 @@ type AddActivityTaskRequest struct {
 	TaskQueue        *v14.TaskQueue         `protobuf:"bytes,4,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	ScheduledEventId int64                  `protobuf:"varint,5,opt,name=scheduled_event_id,json=scheduledEventId,proto3" json:"scheduled_event_id,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "to" is used to indicate interval. --)
+	//
+	//	aip.dev/not-precedent: "to" is used to indicate interval. --)
 	ScheduleToStartTimeout *durationpb.Duration `protobuf:"bytes,6,opt,name=schedule_to_start_timeout,json=scheduleToStartTimeout,proto3" json:"schedule_to_start_timeout,omitempty"`
 	Clock                  *v19.VectorClock     `protobuf:"bytes,9,opt,name=clock,proto3" json:"clock,omitempty"`
 	// How this task should be directed by matching. (Missing means the default
@@ -3085,7 +3125,8 @@ type SyncDeploymentUserDataRequest struct {
 	TaskQueue   string                 `protobuf:"bytes,2,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	// Required, unless deprecated fields are used.
 	// (-- api-linter: core::0203::required=disabled
-	//     aip.dev/not-precedent: Not following Google API format --)
+	//
+	//	aip.dev/not-precedent: Not following Google API format --)
 	DeploymentName string              `protobuf:"bytes,9,opt,name=deployment_name,json=deploymentName,proto3" json:"deployment_name,omitempty"`
 	TaskQueueTypes []v17.TaskQueueType `protobuf:"varint,8,rep,packed,name=task_queue_types,json=taskQueueTypes,proto3,enum=temporal.api.enums.v1.TaskQueueType" json:"task_queue_types,omitempty"`
 	// Types that are valid to be assigned to Operation:
@@ -3098,7 +3139,8 @@ type SyncDeploymentUserDataRequest struct {
 	UpdateRoutingConfig *v113.RoutingConfig `protobuf:"bytes,10,opt,name=update_routing_config,json=updateRoutingConfig,proto3" json:"update_routing_config,omitempty"`
 	// Optional map of build id to upsert version data.
 	// (-- api-linter: core::0203::required=disabled
-	//     aip.dev/not-precedent: Not following Google API format --)
+	//
+	//	aip.dev/not-precedent: Not following Google API format --)
 	UpsertVersionsData map[string]*v111.WorkerDeploymentVersionData `protobuf:"bytes,11,rep,name=upsert_versions_data,json=upsertVersionsData,proto3" json:"upsert_versions_data,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	// List of build ids to forget from task queue.
 	ForgetVersions []string `protobuf:"bytes,12,rep,name=forget_versions,json=forgetVersions,proto3" json:"forget_versions,omitempty"`
@@ -6124,7 +6166,8 @@ type DescribeVersionedTaskQueuesResponse_VersionTaskQueue struct {
 	Type  v17.TaskQueueType      `protobuf:"varint,2,opt,name=type,proto3,enum=temporal.api.enums.v1.TaskQueueType" json:"type,omitempty"`
 	Stats *v14.TaskQueueStats    `protobuf:"bytes,3,opt,name=stats,proto3" json:"stats,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "by" is used to clarify the key. --)
+	//
+	//	aip.dev/not-precedent: "by" is used to clarify the key. --)
 	StatsByPriorityKey map[int32]*v14.TaskQueueStats `protobuf:"bytes,4,rep,name=stats_by_priority_key,json=statsByPriorityKey,proto3" json:"stats_by_priority_key,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
@@ -6336,7 +6379,7 @@ const file_temporal_server_api_matchingservice_v1_request_response_proto_rawDesc
 	"\x10forwarded_source\x18\x04 \x01(\tR\x0fforwardedSource\x12V\n" +
 	"\n" +
 	"conditions\x18\x05 \x01(\v26.temporal.server.api.matchingservice.v1.PollConditionsR\n" +
-	"conditions\"\xf6\f\n" +
+	"conditions\"\xfa\r\n" +
 	"\x1dPollWorkflowTaskQueueResponse\x12\x1d\n" +
 	"\n" +
 	"task_token\x18\x01 \x01(\fR\ttaskToken\x12X\n" +
@@ -6363,10 +6406,12 @@ const file_temporal_server_api_matchingservice_v1_request_response_proto_rawDesc
 	"\vraw_history\x18\x16 \x01(\v2 .temporal.api.history.v1.HistoryR\n" +
 	"rawHistory\x12d\n" +
 	"\x17workflow_history_format\x18\x17 \x01(\x0e2,.temporal.api.enums.v1.WorkflowHistoryFormatR\x15workflowHistoryFormat\x12=\n" +
-	"\x1bworkflow_task_lease_enabled\x18\x18 \x01(\bR\x18workflowTaskLeaseEnabled\x1a`\n" +
+	"\x1bworkflow_task_lease_enabled\x18\x18 \x01(\bR\x18workflowTaskLeaseEnabled\x12F\n" +
+	"\x1fsupports_deferred_cancellations\x18\x19 \x01(\bR\x1dsupportsDeferredCancellations\x12:\n" +
+	"\x19supports_deferred_updates\x18\x1a \x01(\bR\x17supportsDeferredUpdates\x1a`\n" +
 	"\fQueriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12:\n" +
-	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\r\x10\x0e\"\xf0\f\n" +
+	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\r\x10\x0e\"\xf4\r\n" +
 	"+PollWorkflowTaskQueueResponseWithRawHistory\x12\x1d\n" +
 	"\n" +
 	"task_token\x18\x01 \x01(\fR\ttaskToken\x12X\n" +
@@ -6393,7 +6438,9 @@ const file_temporal_server_api_matchingservice_v1_request_response_proto_rawDesc
 	"\vraw_history\x18\x16 \x03(\fR\n" +
 	"rawHistory\x12d\n" +
 	"\x17workflow_history_format\x18\x17 \x01(\x0e2,.temporal.api.enums.v1.WorkflowHistoryFormatR\x15workflowHistoryFormat\x12=\n" +
-	"\x1bworkflow_task_lease_enabled\x18\x18 \x01(\bR\x18workflowTaskLeaseEnabled\x1a`\n" +
+	"\x1bworkflow_task_lease_enabled\x18\x18 \x01(\bR\x18workflowTaskLeaseEnabled\x12F\n" +
+	"\x1fsupports_deferred_cancellations\x18\x19 \x01(\bR\x1dsupportsDeferredCancellations\x12:\n" +
+	"\x19supports_deferred_updates\x18\x1a \x01(\bR\x17supportsDeferredUpdates\x1a`\n" +
 	"\fQueriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12:\n" +
 	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\r\x10\x0e\"\xc3\x02\n" +

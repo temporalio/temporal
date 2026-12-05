@@ -160,7 +160,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -197,7 +197,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		event := &historypb.HistoryEvent{}
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.NoError(t, err)
 
 		// Verify that the user metadata is populated properly in the event object
@@ -242,7 +242,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		event := &historypb.HistoryEvent{}
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.NoError(t, err)
 
 		require.Equal(t, command.EventGroupMarkers, event.EventGroupMarkers)
@@ -266,7 +266,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		event := &historypb.HistoryEvent{}
 		tc.ms.EXPECT().AddTimerStartedEvent(tc.handler.workflowTaskCompletedID, startTimerCommandAttributes).MaxTimes(1).Return(event, nil, nil)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.NoError(t, err)
 
 		require.Nil(t, event.EventGroupMarkers)
@@ -300,7 +300,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().IsWorkflowExecutionRunning().AnyTimes().Return(true)
 		tc.ms.EXPECT().GetCronBackoffDuration().AnyTimes().Return(backoff.NoBackoff)
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.Error(t, err)
 
 		// Verify that the event is discarded anduser metadata is not attached to the event.
@@ -316,7 +316,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -341,7 +341,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().GetExecutionState().AnyTimes().Return(&persistencespb.WorkflowExecutionState{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), commandExecution{})
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -366,7 +366,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().GetExecutionInfo().AnyTimes().Return(&persistencespb.WorkflowExecutionInfo{})
 		tc.ms.EXPECT().GetExecutionState().AnyTimes().Return(&persistencespb.WorkflowExecutionState{})
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), commandExecution{})
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -394,7 +394,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		tc.ms.EXPECT().GetExecutionState().AnyTimes().Return(&persistencespb.WorkflowExecutionState{})
 		tc.ms.EXPECT().GetCompletedUpdate(gomock.Any(), "will not be found").Return(nil, serviceerror.NewNotFound(""))
 
-		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
+		_, err := tc.handler.handleCommand(context.Background(), command, newMsgList(msg), commandExecution{})
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -402,6 +402,21 @@ func TestCommandProtocolMessage(t *testing.T) {
 			tc.handler.workflowTaskFailedCause.failedCause)
 		var notfound *serviceerror.NotFound
 		require.ErrorAs(t, tc.handler.workflowTaskFailedCause.causeErr, &notfound)
+	})
+
+	t.Run("deferred rejection is invalid", func(t *testing.T) {
+		var tc testconf
+		setup(t, &tc, setupOpts{blobSizeLimit: defaultBlobSizeLimit})
+		tc.ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{})
+		msg := &protocolpb.Message{
+			Id:   "rejection",
+			Body: mustMarshalAny(t, &updatepb.Rejection{}),
+		}
+
+		_, err := tc.handler.handleCommand(
+			t.Context(), msgCommand(msg.Id), newMsgList(msg), commandExecution{deferredUpdate: true},
+		)
+		require.ErrorContains(t, err, "only update acceptance and completion may be deferred")
 	})
 
 	t.Run("deliver message failure", func(t *testing.T) {
@@ -427,7 +442,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		require.NoError(t, err)
 
 		t.Log("delivering an acceptance message to an update in the admitted state should cause a protocol error")
-		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(msg), false)
+		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(msg), commandExecution{})
 		require.NoError(t, err)
 		require.NotNil(t, tc.handler.workflowTaskFailedCause)
 		require.Equal(t,
@@ -472,7 +487,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 		require.NoError(t, err)
 		_ = upd.Send(true, &protocolpb.Message_EventId{EventId: 2208})
 
-		_, err = tc.handler.handleCommand(context.Background(), command, msgs, false)
+		_, err = tc.handler.handleCommand(context.Background(), command, msgs, commandExecution{})
 		require.NoError(t, err,
 			"delivering a acceptance message to an update in the sent state should succeed")
 		require.Nil(t, tc.handler.workflowTaskFailedCause)
@@ -504,7 +519,7 @@ func TestCommandProtocolMessage(t *testing.T) {
 			},
 		}
 
-		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(), false)
+		_, err = tc.handler.handleCommand(context.Background(), command, newMsgList(), commandExecution{})
 		require.ErrorIs(t, err, sentinelErr)
 	})
 }

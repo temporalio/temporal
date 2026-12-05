@@ -57,9 +57,10 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	workerState.PrepareOrderedWorkflowTask(workflowTask, request)
 	completionBoundary := 0
 	for i, item := range items {
-		// The worker has already applied positional cancellation requests,
-		// so inserting completion before one would shift its event ID.
-		if item.GetEvent() != nil || item.GetCancelActivityScheduledCommandPosition() != 0 {
+		// Inserting completion before an item the worker applied optimistically
+		// would shift its event ID.
+		if item.GetEvent() != nil || item.GetCancelActivityScheduledCommandPosition() != 0 ||
+			item.GetDeferredCancellation() || item.GetDeferredUpdate() {
 			completionBoundary = i + 1
 		}
 	}
@@ -101,6 +102,8 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 				attrs.ActivityTaskCancelRequestedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			case *historypb.HistoryEvent_TimerStartedEventAttributes:
 				attrs.TimerStartedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
+			case *historypb.HistoryEvent_TimerCanceledEventAttributes:
+				attrs.TimerCanceledEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			case *historypb.HistoryEvent_MarkerRecordedEventAttributes:
 				attrs.MarkerRecordedEventAttributes.WorkflowTaskCompletedEventId = event.GetEventId()
 			case *historypb.HistoryEvent_UpsertWorkflowSearchAttributesEventAttributes:
@@ -124,6 +127,26 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 		command := item.GetCommand()
 		_, activityRunsSpeculatively := speculativeActivitySchedules[position]
 		cancelPosition := item.GetCancelActivityScheduledCommandPosition()
+		if item.GetDeferredUpdate() &&
+			(command.GetCommandType() != enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE ||
+				command.GetProtocolMessageCommandAttributes() == nil || item.GetDeferredCancellation() || cancelPosition != 0) {
+			return nil, serviceerror.NewInvalidArgument("invalid deferred update response")
+		}
+		if item.GetDeferredCancellation() {
+			switch command.GetCommandType() {
+			case enumspb.COMMAND_TYPE_CANCEL_TIMER:
+				if command.GetCancelTimerCommandAttributes() == nil || cancelPosition != 0 {
+					return nil, serviceerror.NewInvalidArgument("invalid deferred timer cancellation")
+				}
+			case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
+				scheduledID := command.GetRequestCancelActivityTaskCommandAttributes().GetScheduledEventId()
+				if cancelPosition != 0 || scheduledID <= 0 || scheduledID >= workflowTask.StartedEventID {
+					return nil, serviceerror.NewInvalidArgument("deferred activity cancellation must target an earlier task")
+				}
+			default:
+				return nil, serviceerror.NewInvalidArgument("only timer and activity cancellations may be deferred")
+			}
+		}
 		if cancelPosition != 0 {
 			attrs := command.GetRequestCancelActivityTaskCommandAttributes()
 			scheduledID, generated := generatedIDs[cancelPosition]
@@ -144,12 +167,19 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			// Workflow Task. The same completed task owns every command block in
 			// this replay log until an explicit task lifecycle event appears.
 			phase = completionCommands
-			response, err := handler.handleCommand(ctx, command, msgs, activityRunsSpeculatively)
+			response, err := handler.handleCommand(ctx, command, msgs, commandExecution{
+				speculativeActivity: activityRunsSpeculatively,
+				deferredUpdate:      item.GetDeferredUpdate(),
+			})
 			if err != nil || handler.stopProcessing {
 				return nil, err
 			}
 			if response != nil {
 				if response.historyEvent != nil {
+					if item.GetDeferredCancellation() && command.GetCommandType() == enumspb.COMMAND_TYPE_CANCEL_TIMER &&
+						response.historyEvent.GetTimerCanceledEventAttributes().GetStartedEventId() >= workflowTask.StartedEventID {
+						return nil, serviceerror.NewInvalidArgument("deferred timer cancellation must target an earlier task")
+					}
 					generatedIDs[position] = response.historyEvent.GetEventId()
 					if i < completionBoundary {
 						prefixCommandEvents = append(prefixCommandEvents, response.historyEvent)
@@ -271,7 +301,11 @@ func canPrecedeOrderedCompletion(item *workflowservice.WorkflowTaskCommandOrEven
 	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, enumspb.COMMAND_TYPE_START_TIMER:
 		return true
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
-		return item.GetCancelActivityScheduledCommandPosition() != 0
+		return item.GetCancelActivityScheduledCommandPosition() != 0 || item.GetDeferredCancellation()
+	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
+		return item.GetDeferredCancellation()
+	case enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE:
+		return item.GetDeferredUpdate()
 	default:
 		return isOrderedMetadataCommand(item.GetCommand())
 	}

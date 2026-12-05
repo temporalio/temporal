@@ -314,6 +314,10 @@ message RecordWorkflowTaskStartedResponse {
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 22;
   // Whether this attempt uses a worker heartbeat lease.
   bool workflow_task_lease_enabled = 23;
+  // Whether History accepts deferred cancellations in this task's ordered completion.
+  bool supports_deferred_cancellations = 24;
+  // Whether this task supports Update responses in an ordered completion prefix.
+  bool supports_deferred_updates = 25;
 }
 
 // RecordWorkflowTaskStartedResponseWithRawHistory is wire-compatible with RecordWorkflowTaskStartedResponse.
@@ -361,6 +365,10 @@ message RecordWorkflowTaskStartedResponseWithRawHistory {
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 22;
   // Whether this attempt uses a worker heartbeat lease.
   bool workflow_task_lease_enabled = 23;
+  // Whether History accepts deferred cancellations in this task's ordered completion.
+  bool supports_deferred_cancellations = 24;
+  // Whether this task supports Update responses in an ordered completion prefix.
+  bool supports_deferred_updates = 25;
 }
 
 message RecordActivityTaskStartedRequest {

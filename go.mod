@@ -237,4 +237,4 @@ tool (
 replace go.temporal.io/testx => ./common/testx
 
 // Use the generated bindings for the speculative execution API branch.
-replace go.temporal.io/api => github.com/temporalio/api-go v1.64.4-0.20261204222642-83829aac8525
+replace go.temporal.io/api => github.com/temporalio/api-go v1.64.4-0.20261205083031-7c8f6ba36b5c

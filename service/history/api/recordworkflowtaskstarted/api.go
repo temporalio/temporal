@@ -400,25 +400,27 @@ func CreateRecordWorkflowTaskStartedResponse(
 		return nil, err
 	}
 	return &historyservice.RecordWorkflowTaskStartedResponse{
-		WorkflowType:               rawResp.WorkflowType,
-		PreviousStartedEventId:     rawResp.PreviousStartedEventId,
-		ScheduledEventId:           rawResp.ScheduledEventId,
-		StartedEventId:             rawResp.StartedEventId,
-		NextEventId:                rawResp.NextEventId,
-		Attempt:                    rawResp.Attempt,
-		StickyExecutionEnabled:     rawResp.StickyExecutionEnabled,
-		TransientWorkflowTask:      rawResp.TransientWorkflowTask,
-		WorkflowExecutionTaskQueue: rawResp.WorkflowExecutionTaskQueue,
-		BranchToken:                rawResp.BranchToken,
-		ScheduledTime:              rawResp.ScheduledTime,
-		StartedTime:                rawResp.StartedTime,
-		Queries:                    rawResp.Queries,
-		Clock:                      rawResp.Clock,
-		Messages:                   rawResp.Messages,
-		Version:                    rawResp.Version,
-		NextPageToken:              rawResp.NextPageToken,
-		WorkflowHistoryFormat:      rawResp.WorkflowHistoryFormat,
-		WorkflowTaskLeaseEnabled:   rawResp.WorkflowTaskLeaseEnabled,
+		WorkflowType:                  rawResp.WorkflowType,
+		PreviousStartedEventId:        rawResp.PreviousStartedEventId,
+		ScheduledEventId:              rawResp.ScheduledEventId,
+		StartedEventId:                rawResp.StartedEventId,
+		NextEventId:                   rawResp.NextEventId,
+		Attempt:                       rawResp.Attempt,
+		StickyExecutionEnabled:        rawResp.StickyExecutionEnabled,
+		TransientWorkflowTask:         rawResp.TransientWorkflowTask,
+		WorkflowExecutionTaskQueue:    rawResp.WorkflowExecutionTaskQueue,
+		BranchToken:                   rawResp.BranchToken,
+		ScheduledTime:                 rawResp.ScheduledTime,
+		StartedTime:                   rawResp.StartedTime,
+		Queries:                       rawResp.Queries,
+		Clock:                         rawResp.Clock,
+		Messages:                      rawResp.Messages,
+		Version:                       rawResp.Version,
+		NextPageToken:                 rawResp.NextPageToken,
+		WorkflowHistoryFormat:         rawResp.WorkflowHistoryFormat,
+		WorkflowTaskLeaseEnabled:      rawResp.WorkflowTaskLeaseEnabled,
+		SupportsDeferredCancellations: rawResp.SupportsDeferredCancellations,
+		SupportsDeferredUpdates:       rawResp.SupportsDeferredUpdates,
 	}, nil
 }
 
@@ -453,6 +455,8 @@ func CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 	response.Version = workflowTask.Version
 	response.WorkflowHistoryFormat = executionInfo.GetWorkflowHistoryFormat()
 	response.WorkflowTaskLeaseEnabled = executionInfo.GetWorkflowTaskLeaseWorkerInstanceKey() != ""
+	response.SupportsDeferredCancellations = true
+	response.SupportsDeferredUpdates = true
 	response.Clock = common.CloneProto(executionInfo.GetWorkflowTaskLeaseClock())
 	if response.WorkflowHistoryFormat == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED &&
 		executionInfo.GetLastCompletedWorkflowTaskStartedEventId() != common.EmptyEventID {

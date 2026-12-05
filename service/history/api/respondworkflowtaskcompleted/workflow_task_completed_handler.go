@@ -18,6 +18,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/serviceerror"
+	updatepb "go.temporal.io/api/update/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -189,7 +190,7 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 
 	var mutations []workflowTaskResponseMutation
 	for _, command := range commands {
-		response, err := handler.handleCommand(ctx, command, msgs, false)
+		response, err := handler.handleCommand(ctx, command, msgs, commandExecution{})
 		if err != nil || handler.stopProcessing {
 			return nil, err
 		}
@@ -274,12 +275,17 @@ func (handler *workflowTaskCompletedHandler) rejectUnprocessedUpdates(
 	// All updates which were sent on this WT are processed by worker or rejected by server.
 }
 
+type commandExecution struct {
+	speculativeActivity bool
+	deferredUpdate      bool
+}
+
 //revive:disable:cyclomatic grandfathered
 func (handler *workflowTaskCompletedHandler) handleCommand(
 	ctx context.Context,
 	command *commandpb.Command,
 	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
-	activityRunsSpeculatively bool,
+	execution commandExecution,
 ) (*handleCommandResponse, error) {
 
 	metrics.CommandCounter.With(handler.metricsHandler).
@@ -292,7 +298,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 	// all the way down but it requires a bigger refactor of the mutable state interface.
 	switch command.GetCommandType() {
 	case enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK:
-		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), activityRunsSpeculatively)
+		historyEvent, response, err = handler.handleCommandScheduleActivity(ctx, command.GetScheduleActivityTaskCommandAttributes(), execution.speculativeActivity)
 
 	case enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION:
 		historyEvent, err = handler.handleCommandCompleteWorkflow(ctx, command.GetCompleteWorkflowExecutionCommandAttributes())
@@ -307,7 +313,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent, err = handler.handleCommandStartTimer(ctx, command.GetStartTimerCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK:
-		historyEvent, err = handler.handleCommandRequestCancelActivity(ctx, command.GetRequestCancelActivityTaskCommandAttributes(), activityRunsSpeculatively)
+		historyEvent, err = handler.handleCommandRequestCancelActivity(ctx, command.GetRequestCancelActivityTaskCommandAttributes(), execution.speculativeActivity)
 
 	case enumspb.COMMAND_TYPE_CANCEL_TIMER:
 		historyEvent, err = handler.handleCommandCancelTimer(ctx, command.GetCancelTimerCommandAttributes())
@@ -334,7 +340,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		historyEvent, err = handler.handleCommandModifyWorkflowProperties(ctx, command.GetModifyWorkflowPropertiesCommandAttributes())
 
 	case enumspb.COMMAND_TYPE_PROTOCOL_MESSAGE:
-		return nil, handler.handleCommandProtocolMessage(ctx, command.GetProtocolMessageCommandAttributes(), msgs)
+		return nil, handler.handleCommandProtocolMessage(ctx, command.GetProtocolMessageCommandAttributes(), msgs, execution.deferredUpdate)
 
 	default:
 		// TODO: need to handle migration between HSM and CHASM
@@ -445,6 +451,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandProtocolMessage(
 	ctx context.Context,
 	attr *commandpb.ProtocolMessageCommandAttributes,
 	msgs *collection.IndexedTakeList[string, *protocolpb.Message],
+	deferredUpdate bool,
 ) error {
 	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceID := namespace.ID(executionInfo.NamespaceId)
@@ -462,6 +469,10 @@ func (handler *workflowTaskCompletedHandler) handleCommandProtocolMessage(
 	}
 
 	if msg, ok := msgs.Take(attr.MessageId); ok {
+		if deferredUpdate && !(msg.GetBody().MessageIs(&updatepb.Acceptance{}) ||
+			msg.GetBody().MessageIs(&updatepb.Response{})) {
+			return serviceerror.NewInvalidArgument("only update acceptance and completion may be deferred")
+		}
 		return handler.handleMessage(ctx, msg)
 	}
 	return handler.failWorkflowTask(

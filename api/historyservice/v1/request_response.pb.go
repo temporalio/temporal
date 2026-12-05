@@ -564,7 +564,8 @@ type GetMutableStateResponse struct {
 	TaskQueue              *v111.TaskQueue        `protobuf:"bytes,6,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	StickyTaskQueue        *v111.TaskQueue        `protobuf:"bytes,7,opt,name=sticky_task_queue,json=stickyTaskQueue,proto3" json:"sticky_task_queue,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "to" is used to indicate interval. --)
+	//
+	//	aip.dev/not-precedent: "to" is used to indicate interval. --)
 	StickyTaskQueueScheduleToStartTimeout *durationpb.Duration        `protobuf:"bytes,11,opt,name=sticky_task_queue_schedule_to_start_timeout,json=stickyTaskQueueScheduleToStartTimeout,proto3" json:"sticky_task_queue_schedule_to_start_timeout,omitempty"`
 	CurrentBranchToken                    []byte                      `protobuf:"bytes,13,opt,name=current_branch_token,json=currentBranchToken,proto3" json:"current_branch_token,omitempty"`
 	WorkflowState                         v112.WorkflowExecutionState `protobuf:"varint,15,opt,name=workflow_state,json=workflowState,proto3,enum=temporal.server.api.enums.v1.WorkflowExecutionState" json:"workflow_state,omitempty"`
@@ -861,7 +862,8 @@ type PollMutableStateResponse struct {
 	TaskQueue              *v111.TaskQueue        `protobuf:"bytes,6,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
 	StickyTaskQueue        *v111.TaskQueue        `protobuf:"bytes,7,opt,name=sticky_task_queue,json=stickyTaskQueue,proto3" json:"sticky_task_queue,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "to" is used to indicate interval. --)
+	//
+	//	aip.dev/not-precedent: "to" is used to indicate interval. --)
 	StickyTaskQueueScheduleToStartTimeout *durationpb.Duration        `protobuf:"bytes,11,opt,name=sticky_task_queue_schedule_to_start_timeout,json=stickyTaskQueueScheduleToStartTimeout,proto3" json:"sticky_task_queue_schedule_to_start_timeout,omitempty"`
 	CurrentBranchToken                    []byte                      `protobuf:"bytes,12,opt,name=current_branch_token,json=currentBranchToken,proto3" json:"current_branch_token,omitempty"`
 	VersionHistories                      *v19.VersionHistories       `protobuf:"bytes,14,opt,name=version_histories,json=versionHistories,proto3" json:"version_histories,omitempty"`
@@ -1373,10 +1375,10 @@ type RecordWorkflowTaskStartedResponse struct {
 	// - history.sendRawHistoryBytesToMatchingService: selects field 20 (OFF) vs field 21 (ON)
 	//
 	// Version timeline (current version: v1.29):
-	// - v1.31: This change is released. Both flags default to false for backward compatibility.
-	// - v1.32: Both flags will be enabled by default in code.
-	// - v1.33: raw_history (field 20) and history (field 18) will be deprecated and removed,
-	//          as raw_history_bytes (field 21) will be the only field used.
+	//   - v1.31: This change is released. Both flags default to false for backward compatibility.
+	//   - v1.32: Both flags will be enabled by default in code.
+	//   - v1.33: raw_history (field 20) and history (field 18) will be deprecated and removed,
+	//     as raw_history_bytes (field 21) will be the only field used.
 	//
 	// Deprecated: Marked as deprecated in temporal/server/api/historyservice/v1/request_response.proto.
 	RawHistory            *v17.History              `protobuf:"bytes,20,opt,name=raw_history,json=rawHistory,proto3" json:"raw_history,omitempty"`
@@ -1384,8 +1386,12 @@ type RecordWorkflowTaskStartedResponse struct {
 	WorkflowHistoryFormat v12.WorkflowHistoryFormat `protobuf:"varint,22,opt,name=workflow_history_format,json=workflowHistoryFormat,proto3,enum=temporal.api.enums.v1.WorkflowHistoryFormat" json:"workflow_history_format,omitempty"`
 	// Whether this attempt uses a worker heartbeat lease.
 	WorkflowTaskLeaseEnabled bool `protobuf:"varint,23,opt,name=workflow_task_lease_enabled,json=workflowTaskLeaseEnabled,proto3" json:"workflow_task_lease_enabled,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether History accepts deferred cancellations in this task's ordered completion.
+	SupportsDeferredCancellations bool `protobuf:"varint,24,opt,name=supports_deferred_cancellations,json=supportsDeferredCancellations,proto3" json:"supports_deferred_cancellations,omitempty"`
+	// Whether this task supports Update responses in an ordered completion prefix.
+	SupportsDeferredUpdates bool `protobuf:"varint,25,opt,name=supports_deferred_updates,json=supportsDeferredUpdates,proto3" json:"supports_deferred_updates,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *RecordWorkflowTaskStartedResponse) Reset() {
@@ -1573,6 +1579,20 @@ func (x *RecordWorkflowTaskStartedResponse) GetWorkflowTaskLeaseEnabled() bool {
 	return false
 }
 
+func (x *RecordWorkflowTaskStartedResponse) GetSupportsDeferredCancellations() bool {
+	if x != nil {
+		return x.SupportsDeferredCancellations
+	}
+	return false
+}
+
+func (x *RecordWorkflowTaskStartedResponse) GetSupportsDeferredUpdates() bool {
+	if x != nil {
+		return x.SupportsDeferredUpdates
+	}
+	return false
+}
+
 // RecordWorkflowTaskStartedResponseWithRawHistory is wire-compatible with RecordWorkflowTaskStartedResponse.
 //
 // WIRE COMPATIBILITY PATTERN:
@@ -1620,8 +1640,12 @@ type RecordWorkflowTaskStartedResponseWithRawHistory struct {
 	WorkflowHistoryFormat v12.WorkflowHistoryFormat `protobuf:"varint,22,opt,name=workflow_history_format,json=workflowHistoryFormat,proto3,enum=temporal.api.enums.v1.WorkflowHistoryFormat" json:"workflow_history_format,omitempty"`
 	// Whether this attempt uses a worker heartbeat lease.
 	WorkflowTaskLeaseEnabled bool `protobuf:"varint,23,opt,name=workflow_task_lease_enabled,json=workflowTaskLeaseEnabled,proto3" json:"workflow_task_lease_enabled,omitempty"`
-	unknownFields            protoimpl.UnknownFields
-	sizeCache                protoimpl.SizeCache
+	// Whether History accepts deferred cancellations in this task's ordered completion.
+	SupportsDeferredCancellations bool `protobuf:"varint,24,opt,name=supports_deferred_cancellations,json=supportsDeferredCancellations,proto3" json:"supports_deferred_cancellations,omitempty"`
+	// Whether this task supports Update responses in an ordered completion prefix.
+	SupportsDeferredUpdates bool `protobuf:"varint,25,opt,name=supports_deferred_updates,json=supportsDeferredUpdates,proto3" json:"supports_deferred_updates,omitempty"`
+	unknownFields           protoimpl.UnknownFields
+	sizeCache               protoimpl.SizeCache
 }
 
 func (x *RecordWorkflowTaskStartedResponseWithRawHistory) Reset() {
@@ -1805,6 +1829,20 @@ func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetWorkflowHistoryForm
 func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetWorkflowTaskLeaseEnabled() bool {
 	if x != nil {
 		return x.WorkflowTaskLeaseEnabled
+	}
+	return false
+}
+
+func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetSupportsDeferredCancellations() bool {
+	if x != nil {
+		return x.SupportsDeferredCancellations
+	}
+	return false
+}
+
+func (x *RecordWorkflowTaskStartedResponseWithRawHistory) GetSupportsDeferredUpdates() bool {
+	if x != nil {
+		return x.SupportsDeferredUpdates
 	}
 	return false
 }
@@ -3065,7 +3103,8 @@ type SignalWithStartWorkflowExecutionRequest struct {
 	state       protoimpl.MessageState `protogen:"open.v1"`
 	NamespaceId string                 `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	// (-- api-linter: core::0140::prepositions=disabled
-	//     aip.dev/not-precedent: "with" is needed here. --)
+	//
+	//	aip.dev/not-precedent: "with" is needed here. --)
 	SignalWithStartRequest *v1.SignalWithStartWorkflowExecutionRequest `protobuf:"bytes,2,opt,name=signal_with_start_request,json=signalWithStartRequest,proto3" json:"signal_with_start_request,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
@@ -11000,7 +11039,7 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"\x05stamp\x18\v \x01(\x05R\x05stamp\x12A\n" +
 	"\x1dtask_dispatch_revision_number\x18\f \x01(\x03R\x1ataskDispatchRevisionNumber\x12o\n" +
 	"\x19target_deployment_version\x18\r \x01(\v23.temporal.api.deployment.v1.WorkerDeploymentVersionR\x17targetDeploymentVersion\x12H\n" +
-	"\blimiters\x18\x0e \x03(\v2,.temporal.server.api.taskqueue.v1.LimiterRefR\blimiters:$\x92\xc4\x03 *\x1eworkflow_execution.workflow_idJ\x04\b\x04\x10\x05\"\xe9\v\n" +
+	"\blimiters\x18\x0e \x03(\v2,.temporal.server.api.taskqueue.v1.LimiterRefR\blimiters:$\x92\xc4\x03 *\x1eworkflow_execution.workflow_idJ\x04\b\x04\x10\x05\"\xed\f\n" +
 	"!RecordWorkflowTaskStartedResponse\x12I\n" +
 	"\rworkflow_type\x18\x01 \x01(\v2$.temporal.api.common.v1.WorkflowTypeR\fworkflowType\x129\n" +
 	"\x19previous_started_event_id\x18\x02 \x01(\x03R\x16previousStartedEventId\x12,\n" +
@@ -11024,11 +11063,13 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"rawHistory\x12*\n" +
 	"\x11raw_history_bytes\x18\x15 \x03(\fR\x0frawHistoryBytes\x12d\n" +
 	"\x17workflow_history_format\x18\x16 \x01(\x0e2,.temporal.api.enums.v1.WorkflowHistoryFormatR\x15workflowHistoryFormat\x12=\n" +
-	"\x1bworkflow_task_lease_enabled\x18\x17 \x01(\bR\x18workflowTaskLeaseEnabled\x1a`\n" +
+	"\x1bworkflow_task_lease_enabled\x18\x17 \x01(\bR\x18workflowTaskLeaseEnabled\x12F\n" +
+	"\x1fsupports_deferred_cancellations\x18\x18 \x01(\bR\x1dsupportsDeferredCancellations\x12:\n" +
+	"\x19supports_deferred_updates\x18\x19 \x01(\bR\x17supportsDeferredUpdates\x1a`\n" +
 	"\fQueriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12:\n" +
 	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\n" +
-	"\x10\v\"\xe3\v\n" +
+	"\x10\v\"\xe7\f\n" +
 	"/RecordWorkflowTaskStartedResponseWithRawHistory\x12I\n" +
 	"\rworkflow_type\x18\x01 \x01(\v2$.temporal.api.common.v1.WorkflowTypeR\fworkflowType\x129\n" +
 	"\x19previous_started_event_id\x18\x02 \x01(\x03R\x16previousStartedEventId\x12,\n" +
@@ -11052,7 +11093,9 @@ const file_temporal_server_api_historyservice_v1_request_response_proto_rawDesc 
 	"rawHistory\x12*\n" +
 	"\x11raw_history_bytes\x18\x15 \x03(\fR\x0frawHistoryBytes\x12d\n" +
 	"\x17workflow_history_format\x18\x16 \x01(\x0e2,.temporal.api.enums.v1.WorkflowHistoryFormatR\x15workflowHistoryFormat\x12=\n" +
-	"\x1bworkflow_task_lease_enabled\x18\x17 \x01(\bR\x18workflowTaskLeaseEnabled\x1a`\n" +
+	"\x1bworkflow_task_lease_enabled\x18\x17 \x01(\bR\x18workflowTaskLeaseEnabled\x12F\n" +
+	"\x1fsupports_deferred_cancellations\x18\x18 \x01(\bR\x1dsupportsDeferredCancellations\x12:\n" +
+	"\x19supports_deferred_updates\x18\x19 \x01(\bR\x17supportsDeferredUpdates\x1a`\n" +
 	"\fQueriesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12:\n" +
 	"\x05value\x18\x02 \x01(\v2$.temporal.api.query.v1.WorkflowQueryR\x05value:\x028\x01J\x04\b\n" +

@@ -58,9 +58,12 @@ Disabling leases stops new grants, including inline successors, without revoking
 or disabling worker heartbeats or commands. Enabling leases still requires worker opt-in and the
 worker heartbeat and command capabilities above.
 
-Disabling speculation tells compatible workers not to start speculative Activities or Timers on
-newly delivered Workflow Tasks. Already dispatched tasks can still finish and checkpoint. The
-setting does not change the selected history format, replay, or handoff of work already performed.
+Disabling speculation tells compatible workers not to start speculative Activities or Timers or
+defer eligible commands on newly delivered Workflow Tasks. Even with speculation enabled,
+cancellations of recorded Timers and Activities and Update acceptance and completion require
+the worker to opt in with `defer_server_commands_during_speculation`. No lease is required.
+Already dispatched tasks can still finish and checkpoint. The setting does not change the
+selected history format, replay, or handoff of work already performed.
 Workers from before this setting was introduced ignore the signal; upgrade them before using it
 as a rollout control.
 

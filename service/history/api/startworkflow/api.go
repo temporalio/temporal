@@ -1088,14 +1088,16 @@ func (s *Starter) generateResponse(
 			WorkflowType:      request.GetWorkflowType(),
 			// TODO: consider getting the ID from mutable state, this was not done to avoid adding more complexity to
 			// the code to plumb that value through.
-			PreviousStartedEventId:     0,
-			StartedEventId:             workflowTaskInfo.StartedEventID,
-			Attempt:                    workflowTaskInfo.Attempt,
-			History:                    &historypb.History{Events: historyEvents},
-			NextPageToken:              nil,
-			WorkflowExecutionTaskQueue: workflowTaskInfo.TaskQueue,
-			ScheduledTime:              timestamppb.New(workflowTaskInfo.ScheduledTime),
-			StartedTime:                timestamppb.New(workflowTaskInfo.StartedTime),
+			PreviousStartedEventId:        0,
+			StartedEventId:                workflowTaskInfo.StartedEventID,
+			Attempt:                       workflowTaskInfo.Attempt,
+			History:                       &historypb.History{Events: historyEvents},
+			NextPageToken:                 nil,
+			WorkflowExecutionTaskQueue:    workflowTaskInfo.TaskQueue,
+			ScheduledTime:                 timestamppb.New(workflowTaskInfo.ScheduledTime),
+			StartedTime:                   timestamppb.New(workflowTaskInfo.StartedTime),
+			SupportsDeferredCancellations: true,
+			SupportsDeferredUpdates:       true,
 		},
 	}, nil
 }

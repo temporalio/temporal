@@ -66,6 +66,10 @@ message PollWorkflowTaskQueueResponse {
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 23;
   // Whether this attempt uses a worker heartbeat lease.
   bool workflow_task_lease_enabled = 24;
+  // Whether History accepts deferred cancellations in this task's ordered completion.
+  bool supports_deferred_cancellations = 25;
+  // Whether this task supports Update responses in an ordered completion prefix.
+  bool supports_deferred_updates = 26;
 }
 
 // PollWorkflowTaskQueueResponseWithRawHistory is wire-compatible with PollWorkflowTaskQueueResponse.
@@ -119,6 +123,10 @@ message PollWorkflowTaskQueueResponseWithRawHistory {
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 23;
   // Whether this attempt uses a worker heartbeat lease.
   bool workflow_task_lease_enabled = 24;
+  // Whether History accepts deferred cancellations in this task's ordered completion.
+  bool supports_deferred_cancellations = 25;
+  // Whether this task supports Update responses in an ordered completion prefix.
+  bool supports_deferred_updates = 26;
 }
 
 message PollActivityTaskQueueRequest {

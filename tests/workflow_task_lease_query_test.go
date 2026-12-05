@@ -76,6 +76,8 @@ func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
 			require.NotEmpty(t, task.GetTaskToken())
 			require.Equal(t, tc.wantLease, task.GetWorkflowTaskLeaseEnabled())
 			require.Equal(t, tc.disableSpeculation, task.GetSpeculativeExecutionDisabled())
+			require.True(t, task.GetSupportsDeferredCancellations())
+			require.True(t, task.GetSupportsDeferredUpdates())
 		})
 	}
 }
@@ -116,6 +118,8 @@ func TestWorkflowTaskFeatureConfigOnInlineSuccessor(t *testing.T) {
 	require.NotEmpty(t, next.GetTaskToken())
 	require.False(t, next.GetWorkflowTaskLeaseEnabled())
 	require.True(t, next.GetSpeculativeExecutionDisabled())
+	require.True(t, next.GetSupportsDeferredCancellations())
+	require.True(t, next.GetSupportsDeferredUpdates())
 	require.Equal(t, format, next.GetWorkflowHistoryFormat())
 }
 
@@ -133,6 +137,8 @@ func TestSpeculativeExecutionConfigOnEagerStart(t *testing.T) {
 	task := started.GetEagerWorkflowTask()
 	require.NotEmpty(t, task.GetTaskToken())
 	require.True(t, task.GetSpeculativeExecutionDisabled())
+	require.True(t, task.GetSupportsDeferredCancellations())
+	require.True(t, task.GetSupportsDeferredUpdates())
 }
 
 func TestBufferedQueryNotifiesLeasedWorkflowTask(t *testing.T) {
