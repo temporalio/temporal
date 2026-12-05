@@ -217,8 +217,9 @@ func (s *notifierSuite) TestDispatchKeepsCloseNotificationUnderConcurrentReceive
 		WorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
 	}
 	closedReceived := make(chan *Notification, 1)
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		timeout := time.After(10 * time.Second)
 		for {
 			select {
 			case notification := <-channel:
@@ -226,7 +227,7 @@ func (s *notifierSuite) TestDispatchKeepsCloseNotificationUnderConcurrentReceive
 					closedReceived <- notification
 					return
 				}
-			case <-timeout:
+			case <-done:
 				return
 			}
 		}
