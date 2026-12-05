@@ -11,6 +11,11 @@
 //	})
 //	s.Equal(1, 1) // reported: the receiver is sealed by Run
 //
+// Inside a Go callback, use its suite. A plain goroutine that calls suite
+// assertions should use Go instead.
+//
+//	s.Go(func(s *suite) { s.Equal(1, 1) })
+//
 // Conventions (check_suite_conventions.go): suite receivers and callback
 // parameters are named s, assertions go through the suite, and standalone await
 // calls give way to the suite's own methods.
