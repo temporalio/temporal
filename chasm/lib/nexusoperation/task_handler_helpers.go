@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
+	"go.temporal.io/server/common/tokensign"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 )
 
@@ -374,13 +375,18 @@ func lookupEndpoint(ctx context.Context, registry commonnexus.EndpointRegistry, 
 
 // generateCallbackToken creates a callback token for the given operation reference.
 func (h *operationInvocationTaskHandler) generateCallbackToken(
+	ctx context.Context,
 	serializedRef []byte,
 	requestID string,
 ) (string, error) {
-	token, err := h.callbackTokenGenerator.Tokenize(&tokenspb.NexusOperationCompletion{
+	token, err := h.callbackTokenGenerator.Tokenize(ctx, &tokenspb.NexusOperationCompletion{
 		ComponentRef: serializedRef,
 		RequestId:    requestID,
 	})
+	if errors.Is(err, tokensign.ErrUnknownKey) {
+		// The signing key has not reached this process yet. Retry the task rather than drop it.
+		return "", fmt.Errorf("failed to sign a callback token: %w", err)
+	}
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", queueserrors.NewUnprocessableTaskError("failed to generate a callback token"), err)
 	}

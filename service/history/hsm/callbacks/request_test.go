@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	"go.uber.org/mock/gomock"
 )
 
@@ -217,7 +218,7 @@ func TestRouteSystemCallbackRequest_InvalidTokenData(t *testing.T) {
 	require.NoError(t, err)
 	r.Header.Set(commonnexus.CallbackTokenHeader, `{"v":1,"d":"!!!invalid-base64"}`)
 
-	tokenGen := commonnexus.NewCallbackTokenGenerator()
+	tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
 
 	_, err = routeSystemCallbackRequest(
 		r,
@@ -238,8 +239,8 @@ func TestRouteSystemCallbackRequest_NamespaceNotFound(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	nsRegistry := namespace.NewMockRegistry(ctrl)
 
-	tokenGen := commonnexus.NewCallbackTokenGenerator()
-	tokenStr, err := tokenGen.Tokenize(&tokenspb.NexusOperationCompletion{
+	tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
+	tokenStr, err := tokenGen.Tokenize(t.Context(), &tokenspb.NexusOperationCompletion{
 		NamespaceId: "ns-id-1",
 		WorkflowId:  "wf-1",
 		RunId:       "run-1",
@@ -283,8 +284,8 @@ func TestRouteSystemCallbackRequest_Success(t *testing.T) {
 	clusterMeta := cluster.NewMockMetadata(ctrl)
 	nsRegistry := namespace.NewMockRegistry(ctrl)
 
-	tokenGen := commonnexus.NewCallbackTokenGenerator()
-	tokenStr, err := tokenGen.Tokenize(&tokenspb.NexusOperationCompletion{
+	tokenGen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(t, nil, nil, nil))
+	tokenStr, err := tokenGen.Tokenize(t.Context(), &tokenspb.NexusOperationCompletion{
 		NamespaceId: "ns-id-1",
 		WorkflowId:  "wf-1",
 		RunId:       "run-1",

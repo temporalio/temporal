@@ -32,6 +32,7 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -2565,10 +2566,10 @@ func (s *NexusStandaloneTestSuite) TestAsyncCompletionIgnoresExecutionTransition
 	})
 	s.NoError(err)
 
-	gen := &commonnexus.CallbackTokenGenerator{}
+	gen := commonnexus.NewCallbackTokenGenerator(tokensigntest.NewSigner(s.T(), nil, nil, nil))
 	decodedToken, err := commonnexus.DecodeCallbackToken(callbackToken)
 	s.NoError(err)
-	completionToken, err := gen.DecodeCompletion(decodedToken)
+	completionToken, err := gen.DecodeCompletion(s.T().Context(), decodedToken)
 	s.NoError(err)
 
 	// Deliberately corrupt the execution transition in the callback token. Completion should still
@@ -2587,7 +2588,7 @@ func (s *NexusStandaloneTestSuite) TestAsyncCompletionIgnoresExecutionTransition
 	completionToken.ComponentRef, err = ref.Marshal()
 	s.NoError(err)
 
-	callbackToken, err = gen.Tokenize(completionToken)
+	callbackToken, err = gen.Tokenize(s.T().Context(), completionToken)
 	s.NoError(err)
 
 	c := nexusrpc.NewCompletionHTTPClient(nexusrpc.CompletionHTTPClientOptions{
