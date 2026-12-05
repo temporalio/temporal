@@ -16,7 +16,17 @@ func TestActionSuite(t *testing.T) {
 }
 
 func (s *actionSuite) TestString() {
-	s.Equal("None", failpoint.ActionNone.String())
-	s.Equal("On", failpoint.ActionOn.String())
-	s.Equal("Action(99)", failpoint.Action(99).String())
+	for _, tc := range []struct {
+		action failpoint.Action
+		want   string
+	}{
+		{action: failpoint.ActionNone, want: "None"},
+		{action: failpoint.ActionOn, want: "On"},
+		{action: failpoint.ActionPause, want: "Pause"},
+		{action: failpoint.Action(99), want: "Action(99)"},
+	} {
+		s.Run(tc.want, func(s *actionSuite) {
+			s.Equal(tc.want, tc.action.String())
+		})
+	}
 }
