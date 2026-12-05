@@ -1230,3 +1230,98 @@ func TestIsCompleted(t *testing.T) {
 		require.False(t, upd.IsCompleted())
 	})
 }
+
+// The existing update test helpers share protobuf fixtures with other tests.
+//
+//parallelize:ignore
+func TestClearThenRollback(t *testing.T) {
+	for _, clearFirst := range []bool{false, true} {
+		name := "rollback_then_clear_control"
+		if clearFirst {
+			name = "clear_then_rollback"
+		}
+		//parallelize:ignore
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			tv := testvars.New(t)
+			reg := update.NewRegistry(&mockUpdateStore{
+				VisitUpdatesFunc: func(visit func(string, *persistencespb.UpdateInfo)) {
+					visit(tv.UpdateID(), &persistencespb.UpdateInfo{
+						Value: &persistencespb.UpdateInfo_Acceptance{
+							Acceptance: &persistencespb.UpdateAcceptanceInfo{EventId: testAcceptedEventID},
+						},
+					})
+				},
+			})
+			upd := reg.Find(ctx, tv.UpdateID())
+			require.NotNil(t, upd)
+			effects := &effect.Buffer{}
+			reg.AbortAccepted(update.AbortReasonWorkflowCompleted, effects)
+			if clearFirst {
+				reg.Clear()
+				effects.Cancel(ctx)
+			} else {
+				effects.Cancel(ctx)
+				reg.Clear()
+			}
+			require.Zero(t, reg.Len())
+			acceptedReady, outcomeReady := update.FuturesForTest(upd)
+
+			status, err := upd.WaitLifecycleStage(ctx, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, 0)
+
+			require.NoError(t, err)
+			require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, status.Stage)
+			require.True(t, outcomeReady, "clearing must settle the completion future even if the pending workflow-close abort rolls back")
+			require.True(t, acceptedReady)
+			require.Equal(t, "Aborted", update.StateForTest(upd))
+		})
+	}
+}
+
+// The existing update test helpers share protobuf fixtures with other tests.
+//
+//parallelize:ignore
+func TestClearDuringProvisionalCompletion(t *testing.T) {
+	for _, transition := range []string{"accept_only_control", "previously_accepted_then_complete_control", "accept_and_complete", "reject"} {
+		//parallelize:ignore
+		t.Run(transition, func(t *testing.T) {
+			ctx := t.Context()
+			tv := testvars.New(t)
+			reg := update.NewRegistry(emptyUpdateStore)
+			upd, _, err := reg.FindOrCreate(ctx, tv.UpdateID())
+			require.NoError(t, err)
+			mustAdmit(t, mockEventStore{Controller: effect.Immediate(ctx)}, upd)
+			effects := &effect.Buffer{}
+			store := mockEventStore{Controller: effects}
+			switch transition {
+			case "accept_only_control":
+				require.NoError(t, accept(t, store, upd))
+			case "previously_accepted_then_complete_control":
+				mustAccept(t, mockEventStore{Controller: effect.Immediate(ctx)}, upd)
+				require.NoError(t, respondSuccess(t, store, upd))
+			case "accept_and_complete":
+				require.NoError(t, accept(t, store, upd))
+				require.NoError(t, respondSuccess(t, store, upd))
+			case "reject":
+				require.NoError(t, reject(t, store, upd))
+			default:
+				t.Fatalf("unknown transition %q", transition)
+			}
+			reg.Clear()
+			effects.Cancel(ctx)
+			require.Zero(t, reg.Len())
+			acceptedReady, outcomeReady := update.FuturesForTest(upd)
+
+			status, err := upd.WaitLifecycleStage(ctx, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, 0)
+
+			if transition == "previously_accepted_then_complete_control" {
+				require.NoError(t, err)
+				require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, status.Stage)
+			} else {
+				require.ErrorIs(t, err, update.AbortedByServerErr, "a cleared pre-acceptance update must tell the waiter to retry")
+			}
+			require.True(t, acceptedReady, "a terminal update must settle the acceptance future")
+			require.True(t, outcomeReady)
+		})
+	}
+}
