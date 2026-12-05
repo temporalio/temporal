@@ -45,6 +45,7 @@ var (
 
 var _ chasm.VisibilitySearchAttributesProvider = (*Activity)(nil)
 var _ chasm.DescribableComponent = (*Activity)(nil)
+var _ chasm.DeleteOnCloseComponent = (*Activity)(nil)
 var _ callback.Host = (*Activity)(nil)
 
 type ActivityStore interface {
@@ -143,6 +144,14 @@ func (a *Activity) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	default:
 		return chasm.LifecycleStateRunning
 	}
+}
+
+// DeleteOnClose implements the chasm.DeleteOnCloseComponent interface. Completion callbacks need the outcome after
+// the activity closes, so an activity with callbacks is retained.
+func (a *Activity) DeleteOnClose(ctx chasm.Context) bool {
+	return a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_COMPLETED &&
+		len(a.Callbacks) == 0 &&
+		activityContextFromChasm(ctx).config.DeleteOnSuccess(ctx.NamespaceEntry().Name().String())
 }
 
 func (a *Activity) ContextMetadata(_ chasm.Context) map[string]string {

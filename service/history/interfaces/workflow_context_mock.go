@@ -116,6 +116,20 @@ func (mr *MockWorkflowContextMockRecorder) CreateWorkflowExecution(ctx, shardCon
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateWorkflowExecution", reflect.TypeOf((*MockWorkflowContext)(nil).CreateWorkflowExecution), ctx, shardContext, createMode, prevRunID, prevLastWriteVersion, newMutableState, newWorkflow, newWorkflowEvents, transactionPolicy)
 }
 
+// DeletedOnClose mocks base method.
+func (m *MockWorkflowContext) DeletedOnClose() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeletedOnClose")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// DeletedOnClose indicates an expected call of DeletedOnClose.
+func (mr *MockWorkflowContextMockRecorder) DeletedOnClose() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeletedOnClose", reflect.TypeOf((*MockWorkflowContext)(nil).DeletedOnClose))
+}
+
 // GetArchetypeID mocks base method.
 func (m *MockWorkflowContext) GetArchetypeID() chasm.ArchetypeID {
 	m.ctrl.T.Helper()
@@ -216,6 +230,18 @@ func (m *MockWorkflowContext) Lock(ctx context.Context, lockPriority locks.Prior
 func (mr *MockWorkflowContextMockRecorder) Lock(ctx, lockPriority any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Lock", reflect.TypeOf((*MockWorkflowContext)(nil).Lock), ctx, lockPriority)
+}
+
+// MarkDeletedOnClose mocks base method.
+func (m *MockWorkflowContext) MarkDeletedOnClose() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MarkDeletedOnClose")
+}
+
+// MarkDeletedOnClose indicates an expected call of MarkDeletedOnClose.
+func (mr *MockWorkflowContextMockRecorder) MarkDeletedOnClose() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkDeletedOnClose", reflect.TypeOf((*MockWorkflowContext)(nil).MarkDeletedOnClose))
 }
 
 // PersistWorkflowEvents mocks base method.

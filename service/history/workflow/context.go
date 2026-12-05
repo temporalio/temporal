@@ -61,6 +61,7 @@ type (
 		paginationLimiter *limiter.KeyedBytesLimiter
 
 		checkRunAlreadyExists bool
+		deletedOnClose        bool
 	}
 
 	// workflowTaskIdentity identifies a specific workflow task attempt
@@ -564,6 +565,14 @@ func (c *ContextImpl) SetCheckRunAlreadyExists(verify bool) {
 
 func (c *ContextImpl) CheckRunAlreadyExists() bool {
 	return c.checkRunAlreadyExists
+}
+
+func (c *ContextImpl) MarkDeletedOnClose() {
+	c.deletedOnClose = true
+}
+
+func (c *ContextImpl) DeletedOnClose() bool {
+	return c.deletedOnClose
 }
 
 func (c *ContextImpl) CreateWorkflowExecution(

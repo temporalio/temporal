@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -31,6 +32,7 @@ import (
 	"go.temporal.io/server/service/history/deletemanager"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/fx"
@@ -523,7 +525,7 @@ func (e *ChasmEngine) applyUpdateWithLease(
 		}
 	}
 
-	e.setContextMetadata(ctx, chasmTree)
+	chasmContext := e.setContextMetadata(ctx, chasmTree)
 
 	decision := chasm.TransitionDecision{PersistNow: true}
 	if transitionOptions.Speculative || (transitionOptions.SpeculativeIf != nil && transitionOptions.SpeculativeIf()) {
@@ -535,7 +537,18 @@ func (e *ChasmEngine) applyUpdateWithLease(
 		}
 	}
 
+	deleteOnClose := false
 	if decision.PersistNow {
+		if deleteOnClose, err = e.shouldDeleteOnClose(chasmContext, shardContext, mutableState, chasmTree); err != nil {
+			return nil, err
+		}
+	}
+
+	if deleteOnClose {
+		if err := e.deleteClosedExecution(ctx, shardContext, executionLease); err != nil {
+			return nil, err
+		}
+	} else if decision.PersistNow {
 		// The write is skipped if the update has nothing to persist, e.g. when it only changed ephemeral components.
 		// Pollers aren't notified then, just as for a persisted write without CHASM node changes: no persisted state
 		// changed, so no poll predicate can change. In verify mode the write isn't skipped, but is checked to persist
@@ -561,12 +574,7 @@ func (e *ChasmEngine) applyUpdateWithLease(
 			return nil, err
 		}
 		if decision.NotifyPollers {
-			workflowKey := mutableState.GetWorkflowKey()
-			e.NotifyExecution(chasm.ExecutionKey{
-				NamespaceID: workflowKey.NamespaceID,
-				BusinessID:  workflowKey.WorkflowID,
-				RunID:       workflowKey.RunID,
-			})
+			e.notifyPollers(mutableState.GetWorkflowKey())
 		}
 	}
 
@@ -581,6 +589,183 @@ func (e *ChasmEngine) applyUpdateWithLease(
 	}
 
 	return serializedRef, nil
+}
+
+func (e *ChasmEngine) notifyPollers(workflowKey definition.WorkflowKey) {
+	e.NotifyExecution(chasm.ExecutionKey{
+		NamespaceID: workflowKey.NamespaceID,
+		BusinessID:  workflowKey.WorkflowID,
+		RunID:       workflowKey.RunID,
+	})
+}
+
+// shouldDeleteOnClose reports whether the update closes an execution whose root component asks for it to be deleted
+// on close, and the execution can be deleted without cleaning up visibility or other clusters.
+func (e *ChasmEngine) shouldDeleteOnClose(
+	chasmContext chasm.Context,
+	shardContext historyi.ShardContext,
+	mutableState historyi.MutableState,
+	chasmTree *chasm.Node,
+) (bool, error) {
+	executionInfo := mutableState.GetExecutionInfo()
+	// The execution state is updated when the transaction closes, so it is still running if this update closes it.
+	if !mutableState.IsWorkflowExecutionRunning() || !executionInfo.GetVisibilityNeverQueued() {
+		return false, nil
+	}
+	nsEntry := mutableState.GetNamespaceEntry()
+	if nsEntry.ReplicationPolicy() != namespace.ReplicationPolicyOneCluster ||
+		nsEntry.ActiveClusterName(namespace.RoutingKey{ID: executionInfo.GetWorkflowId()}) !=
+			shardContext.GetClusterMetadata().GetCurrentClusterName() {
+		return false, nil
+	}
+	rootComponent, err := chasmTree.Component(chasmContext, chasm.ComponentRef{})
+	if err != nil {
+		return false, err
+	}
+	deletable, ok := rootComponent.(chasm.DeleteOnCloseComponent)
+	return ok && rootComponent.LifecycleState(chasmContext).IsClosed() && deletable.DeleteOnClose(chasmContext), nil
+}
+
+// deleteClosedExecution closes the transaction in memory and deletes the execution instead of persisting the
+// transaction. The context keeps the closed mutable state for pollers notified of the close. If the closed
+// execution can't be deleted, it's persisted with its retention tasks instead.
+func (e *ChasmEngine) deleteClosedExecution(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	executionLease api.WorkflowLease,
+) error {
+	mutableState := executionLease.GetMutableState()
+	mutation, _, err := mutableState.CloseTransactionAsMutation(ctx, historyi.TransactionPolicyActive)
+	if err != nil {
+		return err
+	}
+	if hasTasksOutsideExecution(mutation) {
+		return persistClosedExecution(ctx, shardContext, mutableState, mutation, persistence.UpdateWorkflowModeUpdateCurrent)
+	}
+
+	branchToken, err := mutableState.GetCurrentBranchToken()
+	if err != nil {
+		return err
+	}
+	// The execution never queued a visibility task, and its namespace has no other cluster to replicate the delete to.
+	stage := tasks.DeleteWorkflowExecutionStageVisibility | tasks.DeleteWorkflowExecutionStageReplication
+	workflowKey := mutableState.GetWorkflowKey()
+	// Unlike the update it replaces, this delete isn't fenced by the shard range ID, so a host that lost the shard
+	// without noticing can still delete an execution that the new owner has changed.
+	err = shardContext.DeleteWorkflowExecution(
+		ctx,
+		workflowKey,
+		mutableState.ChasmTree().ArchetypeID(),
+		common.EmptyVersion,
+		branchToken,
+		common.EmptyEventTaskID,
+		time.Time{},
+		time.Time{},
+		time.Time{},
+		&stage,
+		false,
+	)
+	if err != nil {
+		if deleted, err := persistClosedExecutionAfterFailedDelete(ctx, shardContext, mutableState, mutation, stage); err != nil || !deleted {
+			return err
+		}
+	}
+
+	executionLease.GetContext().MarkDeletedOnClose()
+	e.notifyPollers(workflowKey)
+	return nil
+}
+
+// hasTasksOutsideExecution reports whether the mutation has tasks that can't be dropped with the execution. Tasks in
+// other categories, and timer tasks other than side-effect tasks, only maintain the execution itself, like the
+// retention tasks generated on close.
+func hasTasksOutsideExecution(mutation *persistence.WorkflowMutation) bool {
+	for category, categoryTasks := range mutation.Tasks {
+		switch category {
+		case tasks.CategoryTransfer, tasks.CategoryVisibility, tasks.CategoryOutbound, tasks.CategoryReplication:
+			if len(categoryTasks) != 0 {
+				return true
+			}
+		case tasks.CategoryTimer:
+			for _, task := range categoryTasks {
+				if _, ok := task.(*tasks.ChasmTask); ok {
+					return true
+				}
+			}
+		default:
+		}
+	}
+	return false
+}
+
+// persistClosedExecutionAfterFailedDelete persists the closed execution, so that retention deletes it. It reports
+// whether the execution turned out to be deleted already.
+func persistClosedExecutionAfterFailedDelete(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	mutableState historyi.MutableState,
+	mutation *persistence.WorkflowMutation,
+	stage tasks.DeleteWorkflowExecutionStage,
+) (bool, error) {
+	if !stage.IsProcessed(tasks.DeleteWorkflowExecutionStageCurrent) &&
+		persistClosedExecution(ctx, shardContext, mutableState, mutation, persistence.UpdateWorkflowModeUpdateCurrent) == nil {
+		return false, nil
+	}
+	// The current record may have been deleted.
+	err := persistClosedExecution(ctx, shardContext, mutableState, mutation, persistence.UpdateWorkflowModeIgnoreCurrent)
+	if err == nil {
+		return false, nil
+	}
+	if isExecutionMissing(err) {
+		return true, nil
+	}
+	return false, err
+}
+
+func persistClosedExecution(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	mutableState historyi.MutableState,
+	mutation *persistence.WorkflowMutation,
+	mode persistence.UpdateWorkflowMode,
+) error {
+	_, _, err := workflow.NewTransaction(shardContext).UpdateWorkflowExecution(
+		ctx,
+		mode,
+		mutableState.ChasmTree().ArchetypeID(),
+		mutableState.GetCurrentVersion(),
+		mutation,
+		nil,
+		nil,
+		nil,
+		nil,
+		false,
+		mutableState.IsWorkflow(),
+	)
+	return err
+}
+
+// isExecutionMissing reports whether a write failed because the execution doesn't exist. Stores report this as
+// NotFound, ConditionFailedError, or WorkflowConditionFailedError without a DB record version.
+func isExecutionMissing(err error) bool {
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+		return true
+	}
+	if _, ok := errors.AsType[*persistence.ConditionFailedError](err); ok {
+		return true
+	}
+	conditionFailedErr, ok := errors.AsType[*persistence.WorkflowConditionFailedError](err)
+	return ok && conditionFailedErr.DBRecordVersion == 0
+}
+
+// releaseIfDeletedOnClose releases the lease and returns NotFound if the execution was deleted on close. The
+// release keeps the closed mutable state cached for pollers.
+func releaseIfDeletedOnClose(executionLease api.WorkflowLease) error {
+	if !executionLease.GetContext().DeletedOnClose() {
+		return nil
+	}
+	executionLease.GetReleaseFn()(nil)
+	return consts.ErrWorkflowExecutionNotFound
 }
 
 func (e *ChasmEngine) startAndUpdateExecution(
@@ -662,6 +847,9 @@ func (e *ChasmEngine) updateComponent(
 ) (updatedRef []byte, retError error) {
 	shardContext, executionLease, err := e.getExecutionLease(ctx, ref)
 	if err != nil {
+		return nil, err
+	}
+	if err := releaseIfDeletedOnClose(executionLease); err != nil {
 		return nil, err
 	}
 
@@ -749,6 +937,9 @@ func (e *ChasmEngine) deleteExecution(
 ) (retError error) {
 	shardContext, executionLease, err := e.getExecutionLease(ctx, ref)
 	if err != nil {
+		return err
+	}
+	if err := releaseIfDeletedOnClose(executionLease); err != nil {
 		return err
 	}
 	defer func() {
@@ -914,6 +1105,8 @@ func (e *ChasmEngine) pollComponent(
 		}
 		// Predicate not satisfied; subscribe before releasing the lock.
 		workflowKey := executionLease.GetContext().GetWorkflowKey()
+		// Recheck the subscribed run by its ID, which still finds it in the cache if it is deleted on close.
+		requestRef.RunID = workflowKey.RunID
 		ch, unsubscribe = e.notifier.Subscribe(chasm.ExecutionKey{
 			NamespaceID: workflowKey.NamespaceID,
 			BusinessID:  workflowKey.WorkflowID,

@@ -57,6 +57,12 @@ type (
 		// fail if it already exists.
 		CheckRunAlreadyExists() bool
 
+		// MarkDeletedOnClose records that the execution was deleted from persistence in the transaction that closed
+		// it. Its closed mutable state stays cached for reads until the context is evicted.
+		MarkDeletedOnClose()
+		// DeletedOnClose reports whether MarkDeletedOnClose was called.
+		DeletedOnClose() bool
+
 		CreateWorkflowExecution(
 			ctx context.Context,
 			shardContext ShardContext,

@@ -259,7 +259,8 @@ func (c *WorkflowConsistencyCheckerImpl) getCurrentWorkflowLease(
 	currentRunID, err := c.GetCurrentChasmRunID(ctx, namespaceID, workflowID, archetypeID, lockPriority)
 
 	if err != nil {
-		workflowLease.GetReleaseFn()(err)
+		// Keep the cached mutable state, which is the only copy left of an execution deleted on close.
+		workflowLease.GetReleaseFn()(nil)
 		return nil, err
 	}
 	if currentRunID == workflowLease.GetContext().GetWorkflowKey().RunID {

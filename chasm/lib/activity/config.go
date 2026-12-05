@@ -26,6 +26,14 @@ var (
 		`Defers persisting worker pickup for eligible standalone activities during the PoC's 10-second recovery window.`,
 	)
 
+	DeleteOnSuccess = dynamicconfig.NewNamespaceBoolSetting(
+		"activity.deleteOnSuccess",
+		false,
+		`Deletes a standalone activity when it completes successfully, instead of persisting the completed state and
+retaining it. Only applies to activities without completion callbacks that were started with
+activity.disableVisibility in a single-cluster namespace.`,
+	)
+
 	LongPollTimeout = dynamicconfig.NewNamespaceDurationSetting(
 		"activity.longPollTimeout",
 		common.DefaultLongPollTimeout,
@@ -77,6 +85,7 @@ type Config struct {
 	BlobSizeLimitError                        dynamicconfig.IntPropertyFnWithNamespaceFilter
 	BlobSizeLimitWarn                         dynamicconfig.IntPropertyFnWithNamespaceFilter
 	BreakdownMetricsByTaskQueue               dynamicconfig.TypedPropertyFnWithTaskQueueFilter[bool]
+	DeleteOnSuccess                           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	DisableVisibility                         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCallbacks                           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableActivityEagerDispatchCheck          dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -103,6 +112,7 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		BlobSizeLimitWarn:                         dynamicconfig.BlobSizeLimitWarn.Get(dc),
 		BreakdownMetricsByTaskQueue:               dynamicconfig.MetricsBreakdownByTaskQueue.Get(dc),
 		DefaultActivityRetryPolicy:                dynamicconfig.DefaultActivityRetryPolicy.Get(dc),
+		DeleteOnSuccess:                           DeleteOnSuccess.Get(dc),
 		DisableVisibility:                         DisableVisibility.Get(dc),
 		EnableActivityEagerDispatchCheck:          dynamicconfig.EnableActivityEagerDispatchCheck.Get(dc),
 		EnableCallbacks:                           EnableCallbacks.Get(dc),

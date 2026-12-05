@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/chasm/lib/activity"
@@ -41,12 +42,14 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testcontext"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -2306,6 +2309,205 @@ func (s *standaloneActivityTestSuite) TestDeferredTaskStarted() {
 	require.NoError(t, err)
 	protorequire.ProtoEqual(t, defaultResult, description.GetOutcome().GetResult())
 	protorequire.ProtoEqual(t, task.GetStartedTime(), description.GetInfo().GetLastStartedTime())
+}
+
+func (s *standaloneActivityTestSuite) TestDeleteOnSuccess() {
+	env := s.newTestEnv(testcore.WithHistoryTaskRecorder())
+	recorder := env.GetTestCluster().GetHistoryTaskRecorder()
+	shardID := func(activityID string) int32 {
+		return common.WorkflowIDToHistoryShard(
+			env.NamespaceID().String(),
+			activityID,
+			env.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+		)
+	}
+	getPersisted := func(ctx context.Context, activityID, runID string) error {
+		_, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+			ShardID:     shardID(activityID),
+			NamespaceID: env.NamespaceID().String(),
+			WorkflowID:  activityID,
+			RunID:       runID,
+			ArchetypeID: activity.ArchetypeID,
+		})
+		return err
+	}
+	deleteHistoryEventTasks := func(activityID, runID string) int {
+		var count int
+		for _, recorded := range recorder.GetRecordedTasksByCategoryFiltered(tasks.CategoryTimer, testcore.TaskFilter{
+			NamespaceID: env.NamespaceID().String(),
+			WorkflowID:  activityID,
+			RunID:       runID,
+		}) {
+			if _, ok := recorded.Task.(*tasks.DeleteHistoryEventTask); ok {
+				count++
+			}
+		}
+		return count
+	}
+
+	for _, tc := range []struct {
+		name          string
+		handleByRunID bool
+	}{
+		{name: "SuccessIsDeleted", handleByRunID: true},
+		{name: "SuccessIsDeletedForCurrentRunHandle"},
+	} {
+		s.RunSequential(tc.name, func(s *standaloneActivityTestSuite) {
+			t := s.T()
+			ctx := s.Context()
+			defer env.OverrideDynamicConfig(activity.DisableVisibility, true)()
+			defer env.OverrideDynamicConfig(activity.DeleteOnSuccess, true)()
+			activityID := testcore.RandomizeStr(t.Name())
+			taskQueue := testcore.RandomizeStr(t.Name())
+
+			pollReceived := make(chan struct{}, 1)
+			defer env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+				grpcfaults.Scope{NamespaceID: env.NamespaceID(), NamespaceName: env.Namespace()},
+				func(_ context.Context, _ string, req any) *grpcfaults.Outcome {
+					if poll, ok := req.(*workflowservice.PollActivityExecutionRequest); ok && poll.GetActivityId() == activityID {
+						select {
+						case pollReceived <- struct{}{}:
+						default:
+						}
+					}
+					return nil
+				},
+			)()
+
+			started, err := env.SdkClient().ExecuteActivity(ctx, sdkclient.StartActivityOptions{
+				ID:                  activityID,
+				TaskQueue:           taskQueue,
+				StartToCloseTimeout: defaultStartToCloseTimeout,
+			}, env.Tv().ActivityType().GetName())
+			require.NoError(t, err)
+			runID := started.GetRunID()
+			handle := started
+			if !tc.handleByRunID {
+				handle = env.SdkClient().GetActivityHandle(sdkclient.GetActivityHandleOptions{ActivityID: activityID})
+			}
+			type getResult struct {
+				value string
+				err   error
+			}
+			resultCh := make(chan getResult, 1)
+			go func() {
+				var value string
+				err := handle.Get(ctx, &value)
+				resultCh <- getResult{value: value, err: err}
+			}()
+			select {
+			case <-pollReceived:
+			case <-ctx.Done():
+				require.FailNow(t, "the activity result was never polled")
+			}
+
+			task, err := env.pollActivityTaskQueue(ctx, taskQueue)
+			require.NoError(t, err)
+			completeRequest := &workflowservice.RespondActivityTaskCompletedRequest{
+				Namespace: env.Namespace().String(),
+				TaskToken: task.GetTaskToken(),
+				Result:    defaultResult,
+			}
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, completeRequest)
+			require.NoError(t, err)
+
+			result := <-resultCh
+			require.NoError(t, result.err)
+			require.Equal(t, "Done", result.value)
+
+			var notFound *serviceerror.NotFound
+			require.ErrorAs(t, getPersisted(ctx, activityID, runID), &notFound)
+			_, err = env.GetTestCluster().ExecutionManager().GetCurrentExecution(ctx, &persistence.GetCurrentExecutionRequest{
+				ShardID:     shardID(activityID),
+				NamespaceID: env.NamespaceID().String(),
+				WorkflowID:  activityID,
+				ArchetypeID: activity.ArchetypeID,
+			})
+			require.ErrorAs(t, err, &notFound)
+			_, err = env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+				Namespace:  env.Namespace().String(),
+				ActivityId: activityID,
+			})
+			require.ErrorAs(t, err, &notFound)
+			require.Zero(t, deleteHistoryEventTasks(activityID, runID))
+
+			_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, completeRequest)
+			require.ErrorAs(t, err, &notFound)
+
+			restart, err := env.startActivity(ctx, activityID, taskQueue)
+			require.NoError(t, err)
+			require.True(t, restart.GetStarted())
+			require.NotEqual(t, runID, restart.GetRunId())
+		})
+	}
+
+	respondCompleted := func(ctx context.Context, taskToken []byte) error {
+		_, err := env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: taskToken,
+			Result:    defaultResult,
+		})
+		return err
+	}
+	respondFailed := func(ctx context.Context, taskToken []byte) error {
+		_, err := env.FrontendClient().RespondActivityTaskFailed(ctx, &workflowservice.RespondActivityTaskFailedRequest{
+			Namespace: env.Namespace().String(),
+			TaskToken: taskToken,
+			Failure:   defaultFailure,
+		})
+		return err
+	}
+	for _, tc := range []struct {
+		name              string
+		disableVisibility bool
+		deleteOnSuccess   bool
+		respond           func(context.Context, []byte) error
+		expectedStatus    enumspb.ActivityExecutionStatus
+	}{
+		{
+			name:              "ConfigDisabled",
+			disableVisibility: true,
+			respond:           respondCompleted,
+			expectedStatus:    enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED,
+		},
+		{
+			name:            "VisibilityEnabled",
+			deleteOnSuccess: true,
+			respond:         respondCompleted,
+			expectedStatus:  enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED,
+		},
+		{
+			name:              "Failure",
+			disableVisibility: true,
+			deleteOnSuccess:   true,
+			respond:           respondFailed,
+			expectedStatus:    enumspb.ACTIVITY_EXECUTION_STATUS_FAILED,
+		},
+	} {
+		s.RunSequential(tc.name, func(s *standaloneActivityTestSuite) {
+			t := s.T()
+			ctx := s.Context()
+			defer env.OverrideDynamicConfig(activity.DisableVisibility, tc.disableVisibility)()
+			defer env.OverrideDynamicConfig(activity.DeleteOnSuccess, tc.deleteOnSuccess)()
+			activityID := testcore.RandomizeStr(t.Name())
+			taskQueue := testcore.RandomizeStr(t.Name())
+
+			start, err := env.startActivity(ctx, activityID, taskQueue)
+			require.NoError(t, err)
+			task, err := env.pollActivityTaskQueue(ctx, taskQueue)
+			require.NoError(t, err)
+			require.NoError(t, tc.respond(ctx, task.GetTaskToken()))
+
+			description, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+				Namespace:  env.Namespace().String(),
+				ActivityId: activityID,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.expectedStatus, description.GetInfo().GetStatus())
+			require.NoError(t, getPersisted(ctx, activityID, start.GetRunId()))
+			require.Equal(t, 1, deleteHistoryEventTasks(activityID, start.GetRunId()))
+		})
+	}
 }
 
 func (s *standaloneActivityTestSuite) TestFail() {

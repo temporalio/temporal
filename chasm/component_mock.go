@@ -208,3 +208,41 @@ func (mr *MockRootComponentMockRecorder) mustEmbedUnimplementedComponent() *gomo
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "mustEmbedUnimplementedComponent", reflect.TypeOf((*MockRootComponent)(nil).mustEmbedUnimplementedComponent))
 }
+
+// MockDeleteOnCloseComponent is a mock of DeleteOnCloseComponent interface.
+type MockDeleteOnCloseComponent struct {
+	ctrl     *gomock.Controller
+	recorder *MockDeleteOnCloseComponentMockRecorder
+	isgomock struct{}
+}
+
+// MockDeleteOnCloseComponentMockRecorder is the mock recorder for MockDeleteOnCloseComponent.
+type MockDeleteOnCloseComponentMockRecorder struct {
+	mock *MockDeleteOnCloseComponent
+}
+
+// NewMockDeleteOnCloseComponent creates a new mock instance.
+func NewMockDeleteOnCloseComponent(ctrl *gomock.Controller) *MockDeleteOnCloseComponent {
+	mock := &MockDeleteOnCloseComponent{ctrl: ctrl}
+	mock.recorder = &MockDeleteOnCloseComponentMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockDeleteOnCloseComponent) EXPECT() *MockDeleteOnCloseComponentMockRecorder {
+	return m.recorder
+}
+
+// DeleteOnClose mocks base method.
+func (m *MockDeleteOnCloseComponent) DeleteOnClose(arg0 Context) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeleteOnClose", arg0)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// DeleteOnClose indicates an expected call of DeleteOnClose.
+func (mr *MockDeleteOnCloseComponentMockRecorder) DeleteOnClose(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeleteOnClose", reflect.TypeOf((*MockDeleteOnCloseComponent)(nil).DeleteOnClose), arg0)
+}
