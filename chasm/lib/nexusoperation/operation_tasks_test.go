@@ -1014,7 +1014,7 @@ func (p *testStartProcessorWithInput) ProcessInput(
 ) (*chasm.NexusOperationProcessorResult, error) {
 	input.Value = "processed:" + input.Value
 	return &chasm.NexusOperationProcessorResult{
-		RoutingKey: chasm.NexusOperationRoutingKeyRandom{},
+		RoutingKey: chasm.NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: "target-wf-id"},
 	}, nil
 }
 
@@ -1114,6 +1114,7 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
 				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
 				client.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *historyservice.StartNexusOperationRequest, opts ...grpc.CallOption) (*historyservice.StartNexusOperationResponse, error) {
+					require.Equal(t, "target-wf-id", request.GetBusinessId())
 					require.Len(t, request.GetRequest().GetLinks(), 1)
 					require.Equal(t, "temporal.api.common.v1.Link.WorkflowEvent", request.GetRequest().GetLinks()[0].GetType())
 

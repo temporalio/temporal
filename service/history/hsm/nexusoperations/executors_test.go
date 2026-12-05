@@ -1533,15 +1533,18 @@ func TestProcessCancelationTask_SystemEndpoint(t *testing.T) {
 			name: "success",
 			setupHistoryClient: func(t *testing.T, ctrl *gomock.Controller) resource.HistoryClient {
 				mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
-				mockHistoryClient.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).Return(
-					&historyservice.CancelNexusOperationResponse{}, nil,
-				)
+				mockHistoryClient.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *historyservice.CancelNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.CancelNexusOperationResponse, error) {
+					if request.GetBusinessId() != "target-wf-id" {
+						return nil, fmt.Errorf("unexpected business ID: %v", request.GetBusinessId())
+					}
+					return &historyservice.CancelNexusOperationResponse{}, nil
+				})
 				return mockHistoryClient
 			},
 			setupChasmRegistry: func(t *testing.T) *chasm.Registry {
 				endpointProcessor := createTestNexusEndpointProcessor(
 					&chasm.NexusOperationProcessorResult{
-						RoutingKey: mockNexusOperationRoutingKey{shardID: 1},
+						RoutingKey: chasm.NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: "target-wf-id"},
 					},
 					nil,
 				)
@@ -1908,6 +1911,9 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 			setupHistoryClient: func(t *testing.T, ctrl *gomock.Controller) resource.HistoryClient {
 				mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
 				mockHistoryClient.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *historyservice.StartNexusOperationRequest, opts ...grpc.CallOption) (*historyservice.StartNexusOperationResponse, error) {
+					if request.GetBusinessId() != "target-wf-id" {
+						return nil, fmt.Errorf("unexpected business ID: %v", request.GetBusinessId())
+					}
 					var input testOperationProcessorInput
 					if err := payloads.Decode(&commonpb.Payloads{Payloads: []*commonpb.Payload{request.Request.Payload}}, &input); err != nil {
 						return nil, err
@@ -1930,7 +1936,7 @@ func TestProcessInvocationTask_SystemEndpoint(t *testing.T) {
 			setupChasmRegistry: func(t *testing.T) *chasm.Registry {
 				endpointProcessor := createTestNexusEndpointProcessor(
 					&chasm.NexusOperationProcessorResult{
-						RoutingKey: mockNexusOperationRoutingKey{shardID: 1},
+						RoutingKey: chasm.NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: "target-wf-id"},
 					},
 					nil,
 				)

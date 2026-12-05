@@ -30,6 +30,7 @@ import (
 	"go.temporal.io/server/common/testing/protorequire"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -666,7 +667,7 @@ func (p *testCancelProcessor) ProcessInput(
 	_ string,
 ) (*chasm.NexusOperationProcessorResult, error) {
 	return &chasm.NexusOperationProcessorResult{
-		RoutingKey: chasm.NexusOperationRoutingKeyRandom{},
+		RoutingKey: chasm.NexusOperationRoutingKeyExecution{NamespaceID: "ns-id", BusinessID: "target-wf-id"},
 	}, nil
 }
 
@@ -704,7 +705,10 @@ func TestCancellationInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
 				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
 				client.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any()).
-					Return(&historyservice.CancelNexusOperationResponse{}, nil)
+					DoAndReturn(func(_ context.Context, request *historyservice.CancelNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.CancelNexusOperationResponse, error) {
+						require.Equal(t, "target-wf-id", request.GetBusinessId())
+						return &historyservice.CancelNexusOperationResponse{}, nil
+					})
 				return client
 			},
 			expectedMetricOutcome: "successful",

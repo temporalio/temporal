@@ -1241,6 +1241,7 @@ func (e taskExecutor) startOnHistoryService(
 	resp, err := e.HistoryClient.StartNexusOperation(ctx, &historyservice.StartNexusOperationRequest{
 		NamespaceId: ns.ID().String(),
 		ShardId:     res.RoutingKey.ShardID(e.Config.NumHistoryShards),
+		BusinessId:  chasm.NexusOperationBusinessID(res.RoutingKey),
 		// NOTE: Header is not allowed for system operations.
 		Request: &nexuspb.StartOperationRequest{
 			Service:        args.service,
@@ -1314,6 +1315,7 @@ func (e taskExecutor) cancelOnHistoryService(
 	_, err = e.HistoryClient.CancelNexusOperation(ctx, &historyservice.CancelNexusOperationRequest{
 		NamespaceId: ns.ID().String(),
 		ShardId:     res.RoutingKey.ShardID(e.Config.NumHistoryShards),
+		BusinessId:  chasm.NexusOperationBusinessID(res.RoutingKey),
 		Request: &nexuspb.CancelOperationRequest{
 			Service:        args.service,
 			Operation:      args.operation,
