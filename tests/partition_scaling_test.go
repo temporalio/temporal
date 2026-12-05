@@ -415,6 +415,110 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Disable_ToMorePartitions() 
 	s.Len(pollsByPartition, 4)
 }
 
+// TestPartitionScaling_FairnessSwitch checks that partition scale state survives switching
+// between fairness and non-fairness modes. The two modes keep separate task queue metadata
+// records, and scale state is stored in metadata, so the root must merge the state from the
+// other mode's record when it switches. Otherwise it would forget about partitions that still
+// have backlog.
+func (s *PartitionScalingSuite) TestPartitionScaling_FairnessSwitch() {
+	t := s.T()
+	// default dynamic config to 1 to ensure we turn on managed scaling immediately
+	env := testcore.NewEnv(t, append(
+		scalerEnvOptions(1, scalerShrinkFast),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnableFairness, false),
+	)...)
+
+	// scaleUpThenSwitch builds a backlog on partitions [0, high) in the current mode, lowers
+	// the target to 2, and then switches fairness mode. After the switch, the read count must
+	// still cover all partitions with backlog.
+	scaleUpThenSwitch := func(high int, fairnessAfter bool) {
+		t.Logf("set to %d partitions using scaler", high)
+		env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Fixed:   int32(high),
+		})
+
+		t.Log("start sending 10 tasks/s")
+		stopTasks := scalerBackgroundTasks(env, 10)
+		defer stopTasks()
+
+		allParts := make([]int, high)
+		for i := range allParts {
+			allParts[i] = i
+		}
+		t.Logf("wait until partitions 0-%d have 3 tasks backlog", high-1)
+		s.AwaitTrue(scalerBacklogAtLeast(env, 3, allParts...), 30*time.Second, time.Second)
+
+		t.Log("stop sending tasks")
+		stopTasks()
+
+		t.Log("set to 2 partitions using scaler (others keep backlog since there are no pollers)")
+		env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Fixed:   2,
+		})
+		s.Await(func(s *PartitionScalingSuite) {
+			res, err := scalerDescribeRoot(env)
+			s.NoError(err)
+			s.Equal(int32(high), res.GetScaleInfo().GetRead())
+			s.Equal(int32(2), res.GetScaleInfo().GetWrite())
+		}, 15*time.Second, 200*time.Millisecond)
+
+		t.Log("switch fairness to", fairnessAfter)
+		env.OverrideDynamicConfig(dynamicconfig.MatchingEnableFairness, fairnessAfter)
+
+		t.Log("wait until root reloads in the new mode, draining the old one, and has applied target 2")
+		s.Await(func(s *PartitionScalingSuite) {
+			res, err := scalerDescribeRoot(env)
+			s.NoError(err)
+			var hasDraining bool
+			for _, v := range res.GetVersionsInfoInternal() {
+				for _, st := range v.GetPhysicalTaskQueueInfo().GetInternalTaskQueueStatus() {
+					hasDraining = hasDraining || st.GetDraining()
+				}
+			}
+			s.True(hasDraining)
+			s.Equal(int32(2), res.GetScaleInfo().GetWrite())
+		}, 15*time.Second, 200*time.Millisecond)
+
+		t.Log("read count should still cover all partitions with backlog")
+		res, err := scalerDescribeRoot(env)
+		s.NoError(err)
+		s.Equal(int32(high), res.GetScaleInfo().GetRead())
+
+		t.Log("start background polls")
+		stopPolls := scalerBackgroundPolls(env, 3)
+		defer stopPolls()
+
+		t.Log("wait until all are drained")
+		s.AwaitTrue(scalerBacklogEmpty(env, allParts...), 30*time.Second, time.Second)
+
+		t.Log("wait until read count drops to 2")
+		s.Await(func(s *PartitionScalingSuite) {
+			res, err := scalerDescribeRoot(env)
+			s.NoError(err)
+			s.Equal(int32(2), res.GetScaleInfo().GetRead())
+		}, 15*time.Second, 200*time.Millisecond)
+	}
+
+	// pri -> fair: fair metadata doesn't exist yet
+	scaleUpThenSwitch(6, true)
+	// fair -> pri: pri metadata exists but has stale scale state (6 partitions)
+	scaleUpThenSwitch(8, false)
+}
+
+func scalerDescribeRoot(env *testcore.TestEnv) (*adminservice.DescribeTaskQueuePartitionResponse, error) {
+	return env.AdminClient().DescribeTaskQueuePartition(testcore.NewContext(), &adminservice.DescribeTaskQueuePartitionRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     env.Tv().TaskQueue().Name,
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+		},
+		BuildIds: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+	})
+}
+
 func scalerBackgroundTasks(env *testcore.TestEnv, rate float32) func() {
 	ctx, cancel := context.WithCancel(context.Background())
 
