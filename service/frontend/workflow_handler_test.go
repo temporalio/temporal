@@ -7199,6 +7199,21 @@ func (s *WorkflowHandlerSuite) TestStickyActivityPollForwardedToMatching() {
 	s.Require().NoError(err)
 }
 
+func (s *WorkflowHandlerSuite) TestPollActivityTaskQueueReturnsScheduledEventID() {
+	wh := s.getWorkflowHandler(s.newConfig())
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.testNamespace).Return(s.testNamespaceID, nil)
+	s.mockMatchingClient.EXPECT().PollActivityTaskQueue(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&matchingservice.PollActivityTaskQueueResponse{TaskToken: []byte("token"), ScheduledEventId: 42}, nil)
+	ctx, cancel := context.WithTimeout(s.T().Context(), time.Minute)
+	defer cancel()
+	resp, err := wh.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: s.testNamespace.String(),
+		TaskQueue: &taskqueuepb.TaskQueue{Name: "activity-queue", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+	})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(42), resp.GetScheduledEventId())
+}
+
 /*
 TestWorkerSessionPolls tests the namespace gates for workflow and activity polls:
 1. Ordinary polls continue while both session worker modes are disabled.

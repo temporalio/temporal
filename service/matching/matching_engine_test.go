@@ -1858,6 +1858,7 @@ func (s *matchingEngineSuite) TestAddThenConsumeActivities() {
 		s.NoError(err)
 		scheduledEventID := resultToken.GetScheduledEventId()
 		s.Zero(scheduledEventID%3, "unexpected scheduled event ID %d", scheduledEventID)
+		s.Equal(scheduledEventID, result.ScheduledEventId)
 		s.Less(scheduledEventID, int64(taskCount*3))
 		s.False(delivered[scheduledEventID], "task with scheduled event ID %d delivered twice", scheduledEventID)
 		delivered[scheduledEventID] = true

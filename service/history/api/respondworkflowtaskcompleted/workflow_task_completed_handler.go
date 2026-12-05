@@ -769,6 +769,7 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 		WorkflowType:                handler.mutableState.GetWorkflowType(),
 		WorkflowNamespace:           handler.mutableState.GetNamespaceEntry().Name().String(),
 		Priority:                    ai.Priority,
+		ScheduledEventId:            ai.GetScheduledEventId(),
 		RetryPolicy: &commonpb.RetryPolicy{
 			InitialInterval:        ai.RetryInitialInterval,
 			BackoffCoefficient:     ai.RetryBackoffCoefficient,

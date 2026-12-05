@@ -977,6 +977,8 @@ func TestHandleEagerActivityCandidatesPartialGrant(t *testing.T) {
 	require.Len(t, response.GetActivityTasks(), 2)
 	require.Equal(t, attrs[0].GetActivityId(), response.GetActivityTasks()[0].GetActivityId())
 	require.Equal(t, attrs[2].GetActivityId(), response.GetActivityTasks()[1].GetActivityId())
+	require.Equal(t, activityInfos[0].GetScheduledEventId(), response.GetActivityTasks()[0].GetScheduledEventId())
+	require.Equal(t, activityInfos[2].GetScheduledEventId(), response.GetActivityTasks()[1].GetScheduledEventId())
 }
 
 func TestHandleEagerActivityCandidatesDispatchCheckDisabled(t *testing.T) {
