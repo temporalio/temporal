@@ -264,6 +264,7 @@ func HandlerProvider(args NewHandlerArgs, lc fx.Lifecycle) (*Handler, error) {
 		replicationTaskConverterProvider: args.ReplicationTaskConverterFactory,
 		streamReceiverMonitor:            args.StreamReceiverMonitor,
 		replicationServerRateLimiter:     args.ReplicationServerRateLimiter,
+		failpointRegistry:                args.FailpointRegistry,
 		schedulerRateLimiter:             args.SchedulerRateLimiter,
 	}
 

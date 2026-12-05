@@ -4196,6 +4196,7 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		failpoint.DecodeRules,
 		failpoint.RuleSetSpec{},
 		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
+Rules can fire switches, or fault keys with errors or delays.
 A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )

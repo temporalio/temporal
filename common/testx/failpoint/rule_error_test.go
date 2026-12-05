@@ -60,11 +60,11 @@ func (s *errorRulesSuite) TestValidation() {
 		},
 		{
 			name: "error rule on a switch key",
-			rule: errorRule("test.switch", boom), wantErr: "is a switch. A rule with Errors requires a fault key",
+			rule: errorRule("test.switch", boom), wantErr: "is a switch. A rule with Errors or Delay requires a fault key",
 		},
 		{
 			name: "switch rule on a fault key",
-			rule: failpoint.Rule{Key: "errrule.a", Probability: 1}, wantErr: "is a fault key. A rule without Errors requires a switch",
+			rule: failpoint.Rule{Key: "errrule.a", Probability: 1}, wantErr: "is a fault key. A rule without Errors or Delay requires a switch",
 		},
 		{
 			name: "error rule on an undeclared hook key",
@@ -385,7 +385,7 @@ func (s *errorRulesSuite) TestResolve() {
 		{
 			name:    "an error rule on a switch",
 			rule:    failpoint.RuleSpec{Key: "test.switch", ActivationProbability: one, Errors: map[string]*float64{"Boom": one}},
-			wantErr: "A rule with Errors requires a fault key",
+			wantErr: "A rule with Errors or Delay requires a fault key",
 		},
 	} {
 		s.Run(tc.name, func(s *errorRulesSuite) {

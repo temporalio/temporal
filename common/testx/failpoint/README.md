@@ -12,16 +12,16 @@ description of where it fires and how tests use it. These constructors panic on 
 wildcards, and empty names or descriptions.
 
 - `NewSwitch` declares an alternate branch. `Trip` reports whether to take it.
-- `NewFaultKey` declares an error injection point. `Fail(ctx, registry, scope...)` returns the
-  error from a matching registration or the first matching rule when no registration applies.
-  It returns nil if neither supplies an error or if `Block` is released. If the context ends
-  first during a block, it returns `ctx.Err()`. `FailWith(ctx, registry, arg, scope...)` behaves
-  the same because `Call` callbacks take no argument.
+- `NewFaultKey` declares a point that can return an error or wait. `Fail(ctx, registry, scope...)`
+  uses a matching registration or the first matching rule when no registration applies. It
+  returns the configured error or nil. If the context ends first during a wait, it returns
+  `ctx.Err()`. `FailWith(ctx, registry, arg, scope...)` behaves the same because `Call` callbacks
+  take no argument.
 
 The `testhooks` package uses `NewHookKey[T](name)` for test-supplied values. Hook keys stay outside
 the declared key inventory and only use test registrations. `Execute` and `ExecuteWith` return a
-value of type `T` and true for `Return` or `Call`. An absent or disabled failpoint or a released
-block gives the zero value and false. `Call` callbacks take no argument.
+value of type `T` and true for `Return` or `Call`. An absent or disabled failpoint or a completed
+wait gives the zero value and false. `Call` callbacks take no argument.
 
 Pass the optional scope as the final arguments (see below).
 
@@ -133,6 +133,7 @@ scopes with `MissedScopes()`.
 | `Return(v)` | — | `Fail` returns `v` | `Execute` returns `v` and true |
 | `Call(fn)` | runs `fn()` and returns false | returns the result of `fn() error` | returns the result of `fn() T` and true |
 | `Block()` | waits for release, then returns false | waits for release or context end | waits for release, then returns the zero value and false |
+| `Pause(d)` | waits up to `d`, then returns false | waits up to `d`, or until the context ends | waits up to `d`, then returns the zero value and false |
 
 Configuring an action replaces the previous one and releases the executions that it held.
 
@@ -179,15 +180,16 @@ err := registry.SetRules(failpoint.RuleSet{
 ```
 
 - `Key` is a declared key name or a pattern in which `*` matches any text. Rules with `Errors`
-  select fault keys. Rules without `Errors` select switches. An exact name must identify a key of
+  or `Delay` select fault keys. Other rules select switches. An exact name must identify a key of
   the corresponding kind that permits chaos. Naming an undeclared hook key is an error.
   Patterns skip `NoChaos` keys and may match no keys.
 - `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule of
-  the same kind when it covers the later rule's keys and all its scope pairs are among the later
+  the same key kind when it covers the later rule's keys and all its scope pairs are among the later
   rule's pairs. An unscoped rule covers all scopes.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.
-- `Probability` is the chance that an execution of an activated switch trips.
+- `Probability` is the chance that a switch or delay rule fires on an execution of an activated
+  key.
 - `Errors` lists `ErrorChoice{Err, Probability}` values in draw order. The rule's own `Probability`
   must be 0. Each execution of an activated key draws once and returns the first error whose
   cumulative probability exceeds the draw. The probabilities must sum to at most 1, with a small
@@ -195,7 +197,7 @@ err := registry.SetRules(failpoint.RuleSet{
   non-nil (including typed nils), and unique by Go equality.
 - The first rule that matches the key and the scope decides, even if it did not activate the key.
   A rule with an activation probability of 0 keeps a key out of the rules after it. A rule that an
-  earlier rule of the same kind always decides first, such as `billing.skipCache` after `billing.*`
+  earlier rule for the same key kind always decides first, such as `billing.skipCache` after `billing.*`
   with the same scope, is an error, so put the specific rule first.
 
 Rules apply to a key only if no failpoint is registered for it and the scope, so a test's failpoint
@@ -205,9 +207,9 @@ Every draw depends only on the seed, the key name and the execution number, so t
 the same executions. Executions are numbered per scope and the scope is not part of the draw, so
 scopes that select the same rule see the same sequence of fires.
 
-`SetRules` replaces the list and copies installed rules' `Errors` slices. A rule equal to one in
-the previous list keeps its counters, unless the seed changes. An invalid list is rejected and
-nothing changes.
+`SetRules` replaces the list and copies installed rules' `Errors` slices and `Delay` ranges.
+A rule equal to one in the previous list keeps its counters, unless the seed changes.
+An invalid list is rejected and nothing changes.
 
 ### Rules from data
 
@@ -241,8 +243,7 @@ err = registry.SetRules(set)
 ```
 
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
-  probabilities of a switch rule are required and `Resolve` returns an error for a rule that leaves
-  one out, so a missing field is never read as a probability.
+  probabilities of a switch or delay rule are required. `Resolve` rejects a rule that leaves one out.
 - `errors` is a non-empty map from error name to probability. Omit `probability` on rules with
   `errors`. An explicit `null` for `probability` is rejected. The third argument of `Resolve` is
   the catalog of names to errors, and `Resolve` returns an error for a name it lacks.
@@ -257,3 +258,18 @@ err = registry.SetRules(set)
 
 Temporal Server call sites report the namespace ID. In `testing.failpointRules`, use
 `scope: {namespaceID: <id>}` to limit a rule to that namespace.
+
+### Delay rules
+
+A delay rule makes `Fail` wait for a sampled duration. Each execution waits independently.
+
+A delay rule requires `activationProbability`, `probability`, and a `delay` range. Omit `errors`.
+Write `delay.min` and `delay.max` as duration strings. The minimum defaults to zero and must be
+nonnegative. The maximum must be positive and at least the minimum. Each fire draws uniformly
+from the inclusive range using the rule's seed.
+
+This entry in `testing.failpointRules` delays replication sends for one namespace and destination.
+
+```yaml
+{key: "replication.sendDelay", scope: {namespaceID: "...", remoteCluster: "cluster-b"}, activationProbability: 1, probability: 1, delay: {max: "10s"}}
+```

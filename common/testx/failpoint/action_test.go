@@ -17,6 +17,7 @@ func TestActionSuite(t *testing.T) {
 
 func (s *actionSuite) TestString() {
 	s.Equal("None", failpoint.ActionNone.String())
+	s.Equal("Pause", failpoint.ActionPause.String())
 	s.Equal("On", failpoint.ActionOn.String())
 	s.Equal("Action(99)", failpoint.Action(99).String())
 }
