@@ -4,7 +4,6 @@ import (
 	"context"
 	"io"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -73,7 +72,7 @@ func (s *NexusStandaloneCallbacksTestSuite) awaitCallbackInfo(
 		cbInfo = cbs[0].GetInfo()
 		s.NotNil(cbInfo)
 		s.Equal(wantState, cbInfo.GetState())
-	}, 10*time.Second)
+	})
 	return cbInfo
 }
 

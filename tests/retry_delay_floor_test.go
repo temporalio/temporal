@@ -314,7 +314,7 @@ func assertConcurrentPollRejected(ctx context.Context, t *testing.T, env *testco
 			identities = append(identities, poller.GetIdentity())
 		}
 		require.Contains(t, identities, identity)
-	}, 5*time.Second, await.PollFixed(50*time.Millisecond))
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 
 	callCtx, callCancel := context.WithTimeout(ctx, 3*time.Second)
 	defer callCancel()

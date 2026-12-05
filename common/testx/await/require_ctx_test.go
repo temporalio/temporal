@@ -24,7 +24,7 @@ func TestRequire_ImmediateSuccess(t *testing.T) {
 
 	await.Require(t.Context(), t, func(t *await.T) {
 		attempts++
-	}, time.Second)
+	}, await.Timeout(time.Second))
 
 	require.Equal(t, 1, attempts, "condition should be called exactly once")
 }
@@ -76,7 +76,7 @@ func TestRequire_RetriesUntilAttemptPasses(t *testing.T) {
 					tc.fail(t, attempt)
 					continuedAfterFailure.Store(true)
 				}
-			}, time.Second)
+			}, await.Timeout(time.Second))
 
 			require.Equal(t, int32(3), attempts.Load())
 			require.Equal(t, !tc.stops, continuedAfterFailure.Load())
@@ -93,7 +93,7 @@ func TestRequire_PropagatesParentContextValues(t *testing.T) {
 	var got any
 	await.Require(ctx, t, func(t *await.T) {
 		got = t.Context().Value(contextKey{})
-	}, time.Second)
+	}, await.Timeout(time.Second))
 
 	require.Equal(t, "value", got)
 }
@@ -110,7 +110,7 @@ func TestRequire_SetsTimeoutContextDeadline(t *testing.T) {
 	var shortCtx context.Context
 	await.Require(longCtx, t, func(t *await.T) {
 		shortCtx = t.Context()
-	}, shortTimeout)
+	}, await.Timeout(shortTimeout))
 
 	require.NotNil(t, shortCtx)
 	require.NotSame(t, longCtx, shortCtx)
@@ -140,7 +140,7 @@ func TestRequire_PollIntervalStartsAfterAttemptFinishes(t *testing.T) {
 		if attempts.Add(1) < 3 {
 			t.Error("not ready")
 		}
-	}, time.Second, await.PollBackoff(pollInterval))
+	}, await.Timeout(time.Second), await.PollBackoff(pollInterval))
 
 	require.Equal(t, int32(3), attempts.Load())
 	require.Len(t, attemptStarts, 3)
@@ -161,7 +161,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		tb.run(func() {
 			await.Require(ctx, tb, func(t *await.T) {
 				t.Error("not ready")
-			}, time.Second)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -178,7 +178,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				if t.Context().Err() != context.DeadlineExceeded {
 					t.Errorf("context error = %v", t.Context().Err())
 				}
-			}, 2*time.Second, await.PollBackoff(time.Second))
+			}, await.Timeout(2*time.Second), await.PollBackoff(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -201,7 +201,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 					firstAttemptRemaining = time.Until(deadline)
 				}
 				<-t.Context().Done()
-			}, attemptTimeout+2*pollInterval, await.PollBackoff(pollInterval))
+			}, await.Timeout(attemptTimeout+2*pollInterval), await.PollBackoff(pollInterval))
 		})
 
 		require.True(t, tb.Failed())
@@ -222,7 +222,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 			await.Require(ctx, tb, func(t *await.T) {
 				attempts.Add(1)
 				<-t.Context().Done() // block until timeout
-			}, time.Second)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -249,7 +249,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				if t.Context().Err() != context.DeadlineExceeded {
 					t.Errorf("context error = %v", t.Context().Err())
 				}
-			}, 2*time.Second, await.PollBackoff(time.Second))
+			}, await.Timeout(2*time.Second), await.PollBackoff(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -268,7 +268,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				attempts.Add(1)
 				t.Error("not ready")
 				cancel()
-			}, time.Second)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "context canceled before condition was satisfied")
@@ -290,7 +290,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				}
 				<-t.Context().Done()
 				t.Error("last attempt error")
-			}, time.Second)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -308,7 +308,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 			await.Require(ctx, tb, func(t *await.T) {
 				n := attempts.Add(1)
 				t.Errorf("attempt %d failed", n)
-			}, 400*time.Millisecond, await.PollFixed(50*time.Millisecond))
+			}, await.Timeout(400*time.Millisecond), await.PollFixed(50*time.Millisecond))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -345,7 +345,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 		require.PanicsWithValue(t, "unexpected nil pointer", func() {
 			await.Require(t.Context(), t, func(_ *await.T) {
 				panic("unexpected nil pointer")
-			}, time.Second)
+			}, await.Timeout(time.Second))
 		})
 	})
 
@@ -367,7 +367,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 				tb.run(func() {
 					await.Require(ctx, tb, func(_ *await.T) {
 						tc.misuse(tb)
-					}, time.Second)
+					}, await.Timeout(time.Second))
 				})
 				require.True(t, tb.Failed())
 				require.Contains(t, tb.fatals(), "use the *await.T")
@@ -385,7 +385,7 @@ func TestRequire_FailureScenarios(t *testing.T) {
 			tb.Errorf("previous failure")
 			await.Require(ctx, tb, func(_ *await.T) {
 				conditionCalled = true
-			}, time.Second)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Empty(t, tb.fatals())
@@ -408,7 +408,7 @@ func TestRequire_RetriesAfterSoftCancellation(t *testing.T) {
 				if attempts == 1 {
 					<-t.Context().Done() // exits as soon as soft cancel fires
 				}
-			}, 5*time.Millisecond, await.PollFixed(time.Millisecond))
+			}, await.Timeout(5*time.Millisecond), await.PollFixed(time.Millisecond))
 		})
 
 		require.Equal(t, 2, attempts)
@@ -432,7 +432,7 @@ func TestRequire_DeadlockDetected(t *testing.T) {
 	tb.run(func() {
 		await.Require(ctx, tb, func(*await.T) {
 			select {} // ignores t.Context()
-		}, awaitTimeout, await.PollFixed(50*time.Millisecond))
+		}, await.Timeout(awaitTimeout), await.PollFixed(50*time.Millisecond))
 	})
 	elapsed := time.Since(start)
 	require.True(t, tb.Failed())
@@ -453,7 +453,7 @@ func TestRequire_WaitsForInFlightAttemptOnTimeout(t *testing.T) {
 		await.Require(ctx, tb, func(t *await.T) {
 			<-t.Context().Done()
 			finished.Store(true)
-		}, time.Second, await.PollBackoff(time.Second))
+		}, await.Timeout(time.Second), await.PollBackoff(time.Second))
 	})
 	require.True(t, tb.Failed())
 	require.Contains(t, tb.fatals(), "not satisfied after")
@@ -563,7 +563,7 @@ func (r *recordingTB) logs() string {
 }
 
 func TestRequire_RejectsInvalidEnv(t *testing.T) { //nolint:parallelsuitelint // t.Setenv forbids parallel tests
-	for _, name := range []string{"AWAIT_ATTEMPT_TIMEOUT", "AWAIT_POLL_INTERVAL", "AWAIT_MAX_POLL_INTERVAL", "AWAIT_SOFT_DEADLOCK_TIMEOUT", "AWAIT_HARD_DEADLOCK_TIMEOUT"} {
+	for _, name := range []string{"AWAIT_ATTEMPT_TIMEOUT", "AWAIT_TIMEOUT", "AWAIT_POLL_INTERVAL", "AWAIT_MAX_POLL_INTERVAL", "AWAIT_SOFT_DEADLOCK_TIMEOUT", "AWAIT_HARD_DEADLOCK_TIMEOUT"} {
 		for _, value := range []string{"nope", "50", "0s", "-1s"} {
 			t.Run(name+"="+value, func(t *testing.T) {
 				t.Setenv(name, value)

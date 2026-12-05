@@ -103,7 +103,7 @@ func (s *awaitTrueSuite) TestAwaitTrue() {
 	s.AwaitTrue(func() bool {
 		attempts.Add(1)
 		return true
-	}, time.Second, await.PollFixed(time.Millisecond))
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	s.Equal(int32(1), attempts.Load())
 }
 
@@ -116,7 +116,7 @@ func (s *awaitTrueSuite) TestAwaitTrueFalseRetry() {
 			var attempts atomic.Int32
 			s.AwaitTrue(func() bool {
 				return attempts.Add(1) == 2
-			}, time.Second, opts...)
+			}, append([]await.Option{await.Timeout(time.Second)}, opts...)...)
 			s.Equal(int32(2), attempts.Load())
 		})
 	}
@@ -153,7 +153,7 @@ func (s *contextSuite) TestAwaitUsesSuiteContext() {
 				deadline, ok := s.Context().Deadline()
 				s.True(ok)
 				s.Less(time.Until(deadline), 200*time.Millisecond)
-			}, 100*time.Millisecond, opts...)
+			}, append([]await.Option{await.Timeout(100 * time.Millisecond)}, opts...)...)
 		})
 	}
 }

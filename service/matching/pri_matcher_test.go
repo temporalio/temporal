@@ -798,7 +798,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 			tm.data.lock.Lock()
 			defer tm.data.lock.Unlock()
 			return tm.data.pollers.Len() >= 2
-		}, time.Second, await.PollFixed(time.Millisecond))
+		}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 		done := make(chan taskResponse, 3)
 		for id := int64(1); id <= 3; id++ {

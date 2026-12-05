@@ -262,7 +262,7 @@ func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_WorkflowRetry() {
 		)
 		s.NoError(err)
 		s.Equal(int64(2), resp.Count)
-	}, testcore.WaitForESToSettle)
+	}, testcore.AwaitESToSettle)
 }
 
 func (s *EagerWorkflowTestSuite) TestEagerWorkflowStart_MatchingGrant() {
@@ -310,7 +310,7 @@ func (s *EagerWorkflowTestSuite) startBackloggedWorkflow(env *testcore.TestEnv) 
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(response.GetStats().GetApproximateBacklogCount(), int64(1))
-	}, 10*time.Second)
+	})
 	return backloggedWorkflowID
 }
 

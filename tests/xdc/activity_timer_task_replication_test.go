@@ -276,7 +276,7 @@ func (s *ActivityTimerTaskReplicationSuite) TestHeartbeatingActivityRecreatesSta
 			"standby mask does not record a heartbeat task")
 		firstFireTime = latestHeartbeatTask()
 		require.False(t, firstFireTime.IsZero(), "no heartbeat timeout task on the standby")
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 	s.T().Logf("first heartbeat task fires at %s", firstFireTime.Format(time.RFC3339Nano))
 
 	// As heartbeats keep arriving the deadline advances, so the standby must keep
@@ -288,7 +288,7 @@ func (s *ActivityTimerTaskReplicationSuite) TestHeartbeatingActivityRecreatesSta
 		require.True(t, secondFireTime.After(firstFireTime),
 			"heartbeat timeout task did not advance past %s; the standby is not recreating it as the deadline moves",
 			firstFireTime)
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 	s.T().Logf("heartbeat task advanced to %s (+%s)",
 		secondFireTime.Format(time.RFC3339Nano), secondFireTime.Sub(firstFireTime))
 
@@ -377,7 +377,7 @@ func (s *ActivityTimerTaskReplicationSuite) awaitStandbyAttempt(
 		for _, ai := range activityInfos {
 			require.GreaterOrEqual(t, ai.GetAttempt(), minAttempt)
 		}
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 
 	var standbyActivity *persistencespb.ActivityInfo
 	await.Require(ctx, s.T(), func(t *await.T) {
@@ -385,7 +385,7 @@ func (s *ActivityTimerTaskReplicationSuite) awaitStandbyAttempt(
 		require.NotNil(t, ai)
 		require.GreaterOrEqual(t, ai.GetAttempt(), minAttempt)
 		standbyActivity = ai
-	}, 60*time.Second, await.PollBackoff(500*time.Millisecond))
+	}, await.Timeout(60*time.Second), await.PollBackoff(500*time.Millisecond))
 	return standbyActivity
 }
 
