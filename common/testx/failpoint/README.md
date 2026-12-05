@@ -66,17 +66,17 @@ var Tenant = failpoint.NewDimension("tenant")
 if s.failpoints != nil && SkipCache.Trip(s.failpoints, Tenant.Is(tenantID)) { ... }
 ```
 
-A failpoint is registered with a matcher on one dimension (`Tenant.Matches("a")`), or with none,
-in which case it applies to every execution.
+A failpoint can be registered with a matcher such as `Tenant.Matches("acme")`. Use `a.And(b)` to
+require every pair from both matchers. A matcher can have up to four pairs, one per dimension.
 
-A call uses the first registered failpoint whose scoped matcher applies. The unscoped failpoint
-applies when no scoped matcher applies.
+Of the failpoints that match a call's scope, the one with the most pairs applies. The first
+registered wins a tie. An unscoped failpoint matches every call with zero pairs, so it applies
+when no scoped failpoint matches.
 
 A call without a scope only sees failpoints without a matcher.
 
-A failpoint for one scope takes priority over the general one, even if it is off, so an off failpoint
-leaves a tenant out of one that applies to everyone. With a general failpoint that is on, and one for
-`acme` that is off:
+A scoped failpoint takes priority over an unscoped one, even if it is off. For example, an off
+failpoint for `acme` exempts that tenant from an unscoped failpoint that is on.
 
 ```go
 failpointtest.Inject(t, registry, SkipCache).On()
@@ -99,6 +99,10 @@ fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.M
 
 // svc.Load now takes the uncached path for tenant acme.
 ```
+
+Passing multiple `failpointtest.Scoped` options requires all their matchers to match. In a shared
+test cluster, `testcore.InjectFailpointIn` supplies the namespace matcher, and any additional
+`Scoped` options further restrict it.
 
 `Inject` returns a `*failpoint.SwitchFailpoint` for a switch, a `*failpoint.Failpoint[error]` for a
 fault key, or a `*failpoint.Failpoint[T]` for a hook key. A test can fail a charge with `Return`.
@@ -176,7 +180,9 @@ err := registry.SetRules(failpoint.RuleSet{
 - `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only.
   A rule that names a fault key or an undeclared hook key is an error. A pattern never matches a
   `NoChaos` key, and a rule that names one is an error. A pattern that matches no key is valid.
-- `Scope` limits the rule to the executions its `Matcher` matches.
+- `Scope` limits the rule to the executions its `Matcher` matches. A rule shadows a later rule
+  when it covers the later rule's keys and all its scope pairs are among the later rule's pairs.
+  An unscoped rule shadows any later rule whose keys it covers.
 - `ActivationProbability` is the chance that a matching key is on. It is decided once per key and
   rule, until the rule or the seed changes.
 - `Probability` is the chance that an execution of an activated key fires.
@@ -222,9 +228,10 @@ err = registry.SetRules(set)
 - A `failpoint.Rule` with an unset probability has probability 0. In the data form, `RuleSpec`, both
   probabilities are required and `Resolve` returns an error for a rule that leaves one out, so a
   missing field is never read as a probability.
-- `scope` is a dimension name and a value. The package has no dimensions of its own: the caller
-  supplies the dimensions a scope may name, and `Resolve` returns an error for any other. A scope
-  has at most one entry.
+- `scope` maps dimension names to values. The caller supplies the dimensions a scope may name.
+  `Resolve` rejects unknown names, names mapped to the zero dimension, and multiple names for
+  the same dimension. A scope can have up to four entries, and the rule applies to the executions
+  that report all of them.
 - `Resolve` validates the list as `SetRules` does. Without a `seed`, the set has the
   fallback seed that is the second argument of `Resolve`.
 
