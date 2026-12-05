@@ -452,19 +452,22 @@ func (ms *MutableStateImpl) hasInFlightPendingChild() bool {
 }
 
 // findNextSkipTarget finds the earliest future target time among pending timers, activity retries,
-// workflow backoff, and execution timeouts, then applies the fast-forward bound. A pending task due
-// now or earlier blocks time skipping until it is processed. Call only after isWorkflowSkippable returns true.
+// workflow backoff, execution timeouts, and CHASM-owned timers, then applies the fast-forward bound.
+// A pending task due now or earlier blocks time skipping until it is processed. Call only after
+// isWorkflowSkippable returns true.
 func (ms *MutableStateImpl) findNextSkipTarget() *chasm.TimeSkippingTransition {
 	transition := chasm.NewTimeSkippingTransition(ms.Now())
 	blocked := false
-	ms.forEachTimeSkippingDeadline(func(deadline time.Time, name string) {
+	if !ms.forEachTimeSkippingDeadline(func(deadline time.Time, name string) {
 		if blocked {
 			return
 		}
 		if ms.trackFutureOrReportDueTaskForWorkflow(transition, deadline, name) {
 			blocked = true
 		}
-	})
+	}) {
+		return nil
+	}
 	if blocked {
 		return nil
 	}
@@ -482,9 +485,10 @@ func (ms *MutableStateImpl) findNextSkipTarget() *chasm.TimeSkippingTransition {
 }
 
 // forEachTimeSkippingDeadline visits user timers, activity retry backoffs, workflow
-// backoff, and run/execution timeouts. Fast-forward is applied separately because
-// reaching it also disables time skipping.
-func (ms *MutableStateImpl) forEachTimeSkippingDeadline(fn func(deadline time.Time, name string)) {
+// backoff, run/execution timeouts, and CHASM-owned timers. Fast-forward is applied
+// separately because reaching it also disables time skipping. It reports false when a
+// CHASM timer is already due or the CHASM tree cannot be read, which blocks skipping.
+func (ms *MutableStateImpl) forEachTimeSkippingDeadline(fn func(deadline time.Time, name string)) bool {
 	for _, timerInfo := range ms.GetPendingTimerInfos() {
 		fn(timerInfo.GetExpiryTime().AsTime(), "user timer")
 	}
@@ -522,6 +526,24 @@ func (ms *MutableStateImpl) forEachTimeSkippingDeadline(fn func(deadline time.Ti
 			fn(t.AsTime(), "workflow execution timeout")
 		}
 	}
+
+	// Include CHASM-owned timers in the workflow's skip target.
+	if ms.ChasmEnabled() {
+		_, chasmCtx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+		if err != nil {
+			metrics.ExecutionTimeSkippingTransitionedErrorCounter.With(ms.metricsHandler).Record(1, ms.timeSkippingMetricTags()...)
+			ms.logger.Error("failed to find CHASM workflow time skipping target", tag.Error(err))
+			return false
+		}
+		chasmTransition := ms.chasmTree.FindTimeSkippingTarget(chasmCtx)
+		if chasmTransition == nil {
+			return false
+		}
+		if target := chasmTransition.GetTargetTime(); !target.IsZero() {
+			fn(target, "chasm timer")
+		}
+	}
+	return true
 }
 
 // trackFutureOrReportDueTaskForWorkflow reports whether a due task blocks skipping and tracks a
@@ -687,7 +709,7 @@ func scheduleDeferredChildCompletionTimer(
 }
 
 // hasTimeSkippingDeadlineBefore reports whether a parent timer, timeout, backoff,
-// activity retry, or pending fast-forward is at or before limit.
+// activity retry, CHASM timer, or pending fast-forward is at or before limit.
 func (ms *MutableStateImpl) hasTimeSkippingDeadlineBefore(limit time.Time) bool {
 	if limit.IsZero() {
 		return false
@@ -699,9 +721,11 @@ func (ms *MutableStateImpl) hasTimeSkippingDeadlineBefore(limit time.Time) bool 
 		}
 		found = true
 	}
-	ms.forEachTimeSkippingDeadline(func(deadline time.Time, _ string) {
+	if !ms.forEachTimeSkippingDeadline(func(deadline time.Time, _ string) {
 		consider(deadline)
-	})
+	}) {
+		return true
+	}
 	if target, ok := ms.pendingFastForwardTarget(); ok {
 		consider(target)
 	}
@@ -907,9 +931,16 @@ func (ms *MutableStateImpl) closeTransactionHandleWorkflowTimeSkipping(
 			ms.logger.Error("failed to add workflow execution time skipping transitioned event", tag.Error(err))
 			return false
 		}
+
 		// 5. Timer tasks only need to be re-stamped when the virtual-time offset changed.
 		// A valid transition may only disable time skipping or update session state.
-		return ms.accumulatedSkippedDuration() != previousDuration
+		needTaskRegen := ms.accumulatedSkippedDuration() != previousDuration
+
+		// 6. If this workflow contains chasm components.
+		if needTaskRegen && ms.ChasmEnabled() {
+			ms.chasmTree.MarkNeedsTimeSkippingTaskRegenForWorkflows()
+		}
+		return needTaskRegen
 	case historyi.TransactionPolicyPassive:
 		return false
 	default:
@@ -1043,8 +1074,10 @@ func (ms *MutableStateImpl) flagSkipDurationUpdateInPassive(
 	prevTimeSkippingVT *persistencespb.VersionedTransition,
 	preAccumulatedSkipDuration time.Duration,
 ) {
-	if ms.IsWorkflow() {
-		// Workflow executions now re-stamp time-skipping timers via TaskRefresher.refreshTasksForTimeSkipping.
+	if ms.IsWorkflow() && !ms.ChasmEnabled() {
+		// Workflow executions now re-stamp timer tasks
+		// via chasm for those of chasm nexus operations
+		// via TaskRefresher.refreshTasksForTimeSkipping for the rest
 		return
 	}
 	currTimeSkippingVT := ms.executionInfo.GetTimeSkippingInfo().GetLastUpdateVersionedTransition()
@@ -1055,7 +1088,9 @@ func (ms *MutableStateImpl) flagSkipDurationUpdateInPassive(
 		return
 	}
 	ms.chasmTree.MarkTotalTimeSkippedUpdatedInPassive()
-	ms.addTimeSkippingFastForwardTask()
+	if !ms.IsWorkflow() {
+		ms.addTimeSkippingFastForwardTask()
+	}
 }
 
 // =============================================================================

@@ -49,6 +49,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -1648,7 +1649,7 @@ func (s *TimeSkippingPropagationTestSuite) TestTSPInCaN_ExecutionExpirationRemai
 		}
 		status = desc.WorkflowExecutionInfo.Status
 		return status != enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
-	}, 15*time.Second, 100*time.Millisecond)
+	}, await.Timeout(15*time.Second))
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT, status)
 
 	run1MS := s.getMutableState(env, wfID, run1ID)

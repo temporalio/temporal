@@ -4277,7 +4277,7 @@ func (l *testChasmLibrary) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*testComponent]("test_component",
 			chasm.WithSearchAttributes(testComponentPausedSearchAttribute),
-			chasm.WithRecordPrincipals(),
+			chasm.WithRecordPrincipals(func(*namespace.Namespace) bool { return true }),
 			chasm.WithSpeculativeOptions(l.speculativeOptions)),
 		chasm.NewRegistrableComponent[*testComponentNoMetadata]("test_component_no_metadata"),
 	}
@@ -4665,7 +4665,7 @@ func (s *chasmEngineSuite) TestNamespaceValidationNewerExecution() {
 							s.Equal(serviceerror.NewNamespaceNotActive(s.namespaceEntry.Name().String(), cluster.TestCurrentClusterName, owner), err)
 							s.Empty(resultKey)
 						case closed && !duplicate:
-							s.Equal(serviceerror.NewUnavailablef("execution write version %d is older than existing execution version %d", tests.Version, executionVersion), err)
+							s.Equal(serviceerror.NewUnavailablef("namespace %s information on this host is out of date, retry later", s.namespaceEntry.Name().String()), err)
 							s.Empty(resultKey)
 						default:
 							s.NoError(err)

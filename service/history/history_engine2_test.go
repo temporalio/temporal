@@ -2256,6 +2256,42 @@ func (s *engine2Suite) TestStartWorkflowExecution_Dedup_Running_SameAttachedRequ
 	s.Equal(s.tv.RunID(), resp.GetRunId())
 }
 
+// startWithNewerExistingVersion starts a workflow that conflicts with a run written at a version
+// newer than this host's namespace cache. owner is the cluster that version belongs to.
+func (s *engine2Suite) startWithNewerExistingVersion(owner string) error {
+	now := s.historyEngine.shardContext.GetTimeSource().Now()
+	conflictErr := makeCurrentWorkflowConditionFailedError(s.tv, timestamppb.New(now))
+	conflictErr.LastWriteVersion = tests.Version + 1
+	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, tests.Version+1).Return(owner).AnyTimes()
+	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), mock.MatchedBy(func(request *persistence.CreateWorkflowExecutionRequest) bool {
+		return request.Mode == persistence.CreateWorkflowModeBrandNew
+	})).Return(nil, conflictErr)
+
+	startRequest := makeMockStartRequest(s.tv, enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE, enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL)
+	resp, err := s.historyEngine.StartWorkflowExecution(metrics.AddMetricsContext(context.Background()), startRequest)
+	s.Nil(resp)
+	return err
+}
+
+func (s *engine2Suite) TestStartWorkflowExecution_NewerExistingVersion_OtherCluster() {
+	err := s.startWithNewerExistingVersion(cluster.TestAlternativeClusterName)
+
+	s.Equal(serviceerror.NewNamespaceNotActive(
+		tests.GlobalNamespaceEntry.Name().String(),
+		cluster.TestCurrentClusterName,
+		cluster.TestAlternativeClusterName,
+	), err)
+}
+
+func (s *engine2Suite) TestStartWorkflowExecution_NewerExistingVersion_StaleNamespaceCache() {
+	err := s.startWithNewerExistingVersion(cluster.TestCurrentClusterName)
+
+	s.Equal(serviceerror.NewUnavailablef(
+		"namespace %s information on this host is out of date, retry later",
+		tests.GlobalNamespaceEntry.Name().String(),
+	), err)
+}
+
 func (s *engine2Suite) TestStartWorkflowExecution_Dedup_Running_PolicyFail() {
 	s.setupStartWorkflowExecutionForRunning()
 
@@ -3896,7 +3932,7 @@ func (s *engine2Suite) TestVerifyFirstWorkflowTaskScheduled_ResendChildAsync() {
 	}
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 3
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -3944,7 +3980,7 @@ func (s *engine2Suite) TestVerifyFirstWorkflowTaskScheduled_ResendChildSourceNot
 	s.Require().ErrorAs(err, new(*serviceerror.NotFound))
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 3
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -4250,7 +4286,7 @@ func (s *engine2Suite) TestVerifyFirstWorkflowTaskScheduled_ResendChildDeduped()
 	}
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(eventCapture)) >= 4
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -4584,7 +4620,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentAs
 	}
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 3
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
@@ -4642,7 +4678,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentAs
 	await.RequireTrue(s.T(), func() bool {
 		missingOn, ok := s.resendScheduler.SourceNotFound(parentKey)
 		return ok && missingOn == cluster.TestCurrentClusterName
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 
 	_, err = s.historyEngine.VerifyChildExecutionCompletionRecorded(metrics.AddMetricsContext(context.Background()), request)
 	s.Require().NoError(err)
@@ -4742,7 +4778,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentAs
 	await.RequireTrue(s.T(), func() bool {
 		missingOn, ok := s.resendScheduler.SourceNotFound(parentKey)
 		return ok && missingOn == cluster.TestCurrentClusterName
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 
 	_, err = s.historyEngine.VerifyChildExecutionCompletionRecorded(metrics.AddMetricsContext(context.Background()), request)
 	s.Require().NoError(err)
@@ -5060,7 +5096,7 @@ func (s *engine2Suite) TestVerifyChildExecutionCompletionRecorded_ResendParentDe
 	released = true
 	await.RequireTrue(s.T(), func() bool {
 		return len(parentChildOutcomes(capture)) >= 4
-	}, 10*time.Second, 10*time.Millisecond)
+	}, await.PollFixed(10*time.Millisecond))
 	s.Require().Equal([]string{
 		string(wideevents.ParentChildOutcomeScheduled),
 		string(wideevents.ParentChildOutcomeStarted),
