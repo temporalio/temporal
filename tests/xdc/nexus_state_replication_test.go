@@ -46,6 +46,7 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/hsm/callbacks"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
@@ -399,6 +400,143 @@ func (s *NexusStateReplicationSuite) TestWorkflowUpdateCallbackReferenceReplicat
 	}
 }
 
+func (s *NexusStateReplicationSuite) TestWorkflowUpdateCallbackFailoverWithDifferentMirroringSettings() {
+	if !s.chasmEnabled {
+		s.T().Skip("workflow Update callback references are stored in CHASM")
+	}
+
+	ctx, cancel := context.WithTimeout(s.T().Context(), 90*time.Second)
+	defer cancel()
+	ns := s.createGlobalNamespace()
+	workflowID := "update-callback-mirroring-" + uuid.NewString()
+	const updateID, requestID = "update", "attach-callback"
+	const eventType = enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED
+	for i, cluster := range s.clusters {
+		cluster.OverrideDynamicConfig(s.T(), dynamicconfig.EnableWorkflowUpdateCallbacks, true)
+		cluster.OverrideDynamicConfig(s.T(), configs.EnableUpdateCallbackRequestIDMirroring, i != 0)
+	}
+
+	wf := func(ctx workflow.Context) error {
+		err := workflow.SetUpdateHandler(ctx, "update", func(ctx workflow.Context) (string, error) {
+			workflow.GetSignalChannel(ctx, "complete-update").Receive(ctx, nil)
+			return "xdc-ok", nil
+		})
+		if err != nil {
+			return err
+		}
+		workflow.GetSignalChannel(ctx, "stop").Receive(ctx, nil)
+		return nil
+	}
+	clients := make([]sdkclient.Client, len(s.clusters))
+	for i, cluster := range s.clusters {
+		client, err := sdkclient.Dial(sdkclient.Options{HostPort: cluster.Host().FrontendGRPCAddress(), Namespace: ns})
+		s.Require().NoError(err)
+		s.T().Cleanup(client.Close)
+		clients[i] = client
+		w := worker.New(client, workflowID, worker.Options{})
+		w.RegisterWorkflow(wf)
+		s.Require().NoError(w.Start())
+		s.T().Cleanup(w.Stop)
+	}
+
+	receiver := &updateCallbackReceiver{links: make(chan *commonpb.Link_WorkflowEvent, 1)}
+	server := httptest.NewServer(nexusrpc.NewCompletionHTTPHandler(nexusrpc.CompletionHandlerOptions{Handler: receiver}))
+	s.T().Cleanup(server.Close)
+	run, err := clients[0].ExecuteWorkflow(ctx, sdkclient.StartWorkflowOptions{ID: workflowID, TaskQueue: workflowID}, wf)
+	s.Require().NoError(err)
+	execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: run.GetRunID()}
+	request := &workflowservice.UpdateWorkflowExecutionRequest{
+		Namespace: ns, WorkflowExecution: execution,
+		WaitPolicy: &updatepb.WaitPolicy{LifecycleStage: enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED},
+		Request: &updatepb.Request{
+			Meta: &updatepb.Meta{UpdateId: updateID}, Input: &updatepb.Input{Name: "update"}, RequestId: requestID,
+			CompletionCallbacks: []*commonpb.Callback{{
+				Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: server.URL}},
+			}},
+		},
+	}
+	_, err = s.clusters[0].FrontendClient().UpdateWorkflowExecution(ctx, request)
+	s.Require().NoError(err)
+
+	assertPersistedCHASMOnly := func(ctx context.Context, t require.TestingT, clusterIndex int) int64 {
+		description, err := s.clusters[clusterIndex].AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+			Namespace: ns, Execution: execution, Archetype: chasm.WorkflowArchetype,
+		})
+		require.NoError(t, err)
+		state := description.GetDatabaseMutableState()
+		node := state.GetChasmNodes()["Updates#"+updateID]
+		require.NotNil(t, node)
+		var updateState chasmworkflowpb.UpdateState
+		require.NoError(t, serialization.Decode(node.GetData(), &updateState))
+		reference := updateState.GetCallbackAttachmentEventReferences()[requestID]
+		require.Equal(t, eventType, reference.GetEventType())
+		require.Positive(t, reference.GetEventId())
+		require.NotContains(t, state.GetExecutionState().GetRequestIds(), requestID)
+		return reference.GetEventId()
+	}
+	originalEventID := assertPersistedCHASMOnly(ctx, s.T(), 0)
+	// State-based replication carries the source's CHASM-only attachment to the standby.
+	await.Require(ctx, s.T(), func(t *await.T) {
+		require.Equal(t, originalEventID, assertPersistedCHASMOnly(t.Context(), t, 1))
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval))
+	s.T().Logf("A and B persisted CHASM reference to event %d with no legacy mirror", originalEventID)
+
+	s.failover(ns, 0, s.clusters[1].ClusterName(), 2)
+	retry, err := s.clusters[1].FrontendClient().UpdateWorkflowExecution(ctx, request)
+	s.Require().NoError(err)
+	s.Equal(enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, retry.GetStage())
+	retryBacklink := retry.GetLink().GetWorkflowEvent().GetRequestIdRef()
+	s.Equal(requestID, retryBacklink.GetRequestId())
+	s.Equal(eventType, retryBacklink.GetEventType())
+	s.Equal(originalEventID, assertPersistedCHASMOnly(ctx, s.T(), 1))
+
+	s.Require().NoError(clients[1].SignalWorkflow(ctx, workflowID, run.GetRunID(), "complete-update", nil))
+	select {
+	case backlink := <-receiver.links:
+		s.Equal(ns, backlink.GetNamespace())
+		s.Equal(workflowID, backlink.GetWorkflowId())
+		s.Equal(run.GetRunID(), backlink.GetRunId())
+		s.Equal(requestID, backlink.GetRequestIdRef().GetRequestId())
+		s.Equal(eventType, backlink.GetRequestIdRef().GetEventType())
+	case <-ctx.Done():
+		s.Require().NoError(ctx.Err(), "waiting for callback delivery on B")
+	}
+	await.Require(ctx, s.T(), func(t *await.T) {
+		describe, err := clients[1].DescribeWorkflowExecution(t.Context(), workflowID, run.GetRunID())
+		require.NoError(t, err)
+		require.Len(t, describe.GetCallbacks(), 1)
+		require.Equal(t, enumspb.CALLBACK_STATE_SUCCEEDED, describe.GetCallbacks()[0].GetState())
+		info := describe.GetWorkflowExtendedInfo().GetRequestIdInfos()[requestID]
+		require.Equal(t, originalEventID, info.GetEventId())
+		require.Equal(t, eventType, info.GetEventType())
+		require.False(t, info.GetBuffered())
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval))
+	s.EqualValues(1, receiver.count.Load())
+
+	s.Require().NoError(clients[1].SignalWorkflow(ctx, workflowID, run.GetRunID(), "stop", nil))
+	s.Require().NoError(clients[1].GetWorkflow(ctx, workflowID, run.GetRunID()).Get(ctx, nil))
+	var completedEventID int64
+	for _, event := range s.getWorkflowHistory(ctx, s.T(), 1, ns, execution) {
+		for _, options := range event.GetWorkflowExecutionOptionsUpdatedEventAttributes().GetWorkflowUpdateOptions() {
+			s.False(options.GetUpdateId() == updateID && options.GetAttachedRequestId() == requestID,
+				"retry wrote another attachment event: %d", event.GetEventId())
+		}
+		if event.GetWorkflowExecutionUpdateCompletedEventAttributes().GetMeta().GetUpdateId() == updateID {
+			s.EqualValues(2, event.GetVersion())
+			completedEventID = event.GetEventId()
+		}
+	}
+	s.Require().Positive(completedEventID)
+	await.Require(ctx, s.T(), func(t *await.T) {
+		history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 0, ns, execution)
+		require.True(t, slices.ContainsFunc(history, func(event *historypb.HistoryEvent) bool {
+			return event.GetEventId() == completedEventID && event.GetVersion() == 2 &&
+				event.GetWorkflowExecutionUpdateCompletedEventAttributes().GetMeta().GetUpdateId() == updateID
+		}), "expected B's Update completion on A")
+	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval))
+	s.T().Logf("B delivered one callback with a backlink to event %d and replicated completion event %d back to A", originalEventID, completedEventID)
+}
+
 // TestWorkflowUpdateCallbackReferenceMismatchAcrossFailover verifies that a standby
 // can apply and act on a transition with a durable legacy ID and a buffered CHASM ID.
 func (s *NexusStateReplicationSuite) TestWorkflowUpdateCallbackReferenceMismatchAcrossFailover() {
@@ -461,7 +599,7 @@ func (s *NexusStateReplicationSuite) TestWorkflowUpdateCallbackReferenceMismatch
 		}))
 	}, await.Timeout(replicationWaitTime), await.PollFixed(replicationCheckInterval))
 
-	receiver := &updateCallbackMismatchReceiver{links: make(chan *commonpb.Link_WorkflowEvent, 1)}
+	receiver := &updateCallbackReceiver{links: make(chan *commonpb.Link_WorkflowEvent, 1)}
 	httpServer := httptest.NewServer(nexusrpc.NewCompletionHTTPHandler(nexusrpc.CompletionHandlerOptions{Handler: receiver}))
 	s.T().Cleanup(httpServer.Close)
 
@@ -629,12 +767,12 @@ func (s *NexusStateReplicationSuite) TestWorkflowUpdateCallbackReferenceMismatch
 	s.T().Logf("B-to-A replication: A received UpdateCompleted event %d, version %d", completed.GetEventId(), completed.GetVersion())
 }
 
-type updateCallbackMismatchReceiver struct {
+type updateCallbackReceiver struct {
 	count atomic.Int32
 	links chan *commonpb.Link_WorkflowEvent
 }
 
-func (r *updateCallbackMismatchReceiver) CompleteOperation(_ context.Context, req *nexusrpc.CompletionRequest) error {
+func (r *updateCallbackReceiver) CompleteOperation(_ context.Context, req *nexusrpc.CompletionRequest) error {
 	if req.State != nexus.OperationStateSucceeded || len(req.Links) != 1 {
 		return fmt.Errorf("unexpected callback state or links: %s, %v", req.State, req.Links)
 	}
