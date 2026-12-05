@@ -1154,6 +1154,10 @@ func (ms *MutableStateImpl) SetHistoryBuilder(hBuilder *historybuilder.HistoryBu
 	ms.hBuilder = hBuilder
 }
 
+func (ms *MutableStateImpl) WithHistoryAttachmentMetricsSuppressed(f func() error) error {
+	return ms.hBuilder.WithAttachmentMetricsSuppressed(f)
+}
+
 func (ms *MutableStateImpl) SetBaseWorkflow(
 	baseRunID string,
 	baseRunLowestCommonAncestorEventID int64,
@@ -6108,14 +6112,6 @@ func (ms *MutableStateImpl) AddWorkflowExecutionUpdateAcceptedEvent(
 	if err := ms.ApplyWorkflowExecutionUpdateAcceptedEvent(event); err != nil {
 		return nil, err
 	}
-	// Add links from Nexus callbacks to the event.
-	callbacksLinks := make([]*commonpb.Link, 0)
-	for _, cb := range acceptedRequest.GetCompletionCallbacks() {
-		if cb.GetNexus() != nil {
-			callbacksLinks = append(callbacksLinks, cb.GetLinks()...)
-		}
-	}
-	event.Links = callbacksLinks
 	return event, nil
 }
 
@@ -8198,6 +8194,7 @@ func (ms *MutableStateImpl) CloseTransactionAsMutation(
 	if err := ms.cleanupTransaction(); err != nil {
 		return nil, nil, err
 	}
+	ms.queueAttachmentMetrics(ctx, workflowMutation, result.attachmentEvents)
 	return workflowMutation, result.workflowEventsSeq, nil
 }
 
@@ -8243,6 +8240,7 @@ func (ms *MutableStateImpl) CloseTransactionAsSnapshot(
 	if err := ms.cleanupTransaction(); err != nil {
 		return nil, nil, err
 	}
+	ms.queueAttachmentMetrics(ctx, workflowSnapshot, result.attachmentEvents)
 	return workflowSnapshot, result.workflowEventsSeq, nil
 }
 
@@ -8286,6 +8284,7 @@ func (ms *MutableStateImpl) updateMemo(
 }
 
 type closeTransactionResult struct {
+	attachmentEvents   []*historypb.HistoryEvent
 	workflowEventsSeq  []*persistence.WorkflowEvents
 	bufferEvents       []*historypb.HistoryEvent
 	clearBuffer        bool
@@ -8450,7 +8449,12 @@ func (ms *MutableStateImpl) closeTransaction(
 		ms.dbRecordVersion += 1
 	}
 
+	var attachmentEvents []*historypb.HistoryEvent
+	if transactionPolicy == historyi.TransactionPolicyActive {
+		attachmentEvents = ms.hBuilder.NewAttachmentEvents(eventBatches, bufferEvents)
+	}
 	return closeTransactionResult{
+		attachmentEvents:   attachmentEvents,
 		workflowEventsSeq:  workflowEventsSeq,
 		bufferEvents:       bufferEvents,
 		clearBuffer:        clearBuffer,

@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/service/history/api"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/workflow"
 )
 
 // startOutcome describes the run that received the signal (or was started).
@@ -311,6 +312,7 @@ func startAndSignalWithoutCurrentWorkflow(
 	newWorkflowLease api.WorkflowLease,
 	workflowIDReusePolicy enumspb.WorkflowIdReusePolicy,
 ) (startOutcome, error) {
+	ctx = workflow.WithAttachmentMetrics(ctx)
 	newWorkflow, newWorkflowEventsSeq, err := newWorkflowLease.GetMutableState().CloseTransactionAsSnapshot(
 		ctx,
 		historyi.TransactionPolicyActive,

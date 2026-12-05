@@ -86,6 +86,8 @@ func (t *TransactionImpl) CreateWorkflowExecution(
 		return 0, err
 	}
 
+	recordCommittedAttachmentMetrics(ctx, newWorkflowSnapshot)
+
 	if err := NotifyNewHistorySnapshotEvent(engine, newWorkflowSnapshot); err != nil {
 		t.logger.Error("unable to notify workflow creation", tag.Error(err))
 	}
@@ -142,6 +144,8 @@ func (t *TransactionImpl) ConflictResolveWorkflowExecution(
 	if err != nil {
 		return 0, 0, 0, err
 	}
+
+	recordCommittedAttachmentMetrics(ctx, resetWorkflowSnapshot, newWorkflowSnapshot, currentWorkflowMutation)
 
 	if err := NotifyNewHistorySnapshotEvent(engine, resetWorkflowSnapshot); err != nil {
 		t.logger.Error("unable to notify workflow reset", tag.Error(err))
@@ -207,6 +211,8 @@ func (t *TransactionImpl) UpdateWorkflowExecution(
 	if err != nil {
 		return 0, 0, err
 	}
+
+	recordCommittedAttachmentMetrics(ctx, currentWorkflowMutation, newWorkflowSnapshot)
 
 	if err := NotifyNewHistoryMutationEvent(engine, currentWorkflowMutation); err != nil {
 		t.logger.Error("unable to notify workflow mutation", tag.Error(err))
