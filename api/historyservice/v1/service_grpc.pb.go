@@ -30,6 +30,7 @@ const (
 	HistoryService_RespondWorkflowTaskFailed_FullMethodName              = "/temporal.server.api.historyservice.v1.HistoryService/RespondWorkflowTaskFailed"
 	HistoryService_IsWorkflowTaskValid_FullMethodName                    = "/temporal.server.api.historyservice.v1.HistoryService/IsWorkflowTaskValid"
 	HistoryService_RecordActivityTaskHeartbeat_FullMethodName            = "/temporal.server.api.historyservice.v1.HistoryService/RecordActivityTaskHeartbeat"
+	HistoryService_CommitWorkflowProgress_FullMethodName                 = "/temporal.server.api.historyservice.v1.HistoryService/CommitWorkflowProgress"
 	HistoryService_RespondActivityTaskCompleted_FullMethodName           = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskCompleted"
 	HistoryService_RespondActivityTaskFailed_FullMethodName              = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskFailed"
 	HistoryService_RespondActivityTaskCanceled_FullMethodName            = "/temporal.server.api.historyservice.v1.HistoryService/RespondActivityTaskCanceled"
@@ -153,6 +154,8 @@ type HistoryServiceClient interface {
 	// created for the workflow so new commands could be made.  Use the 'taskToken' provided as response of
 	// PollActivityTaskQueue API call for completion. It fails with 'EntityNotExistsError' if the taskToken is not valid
 	// anymore due to activity timeout.
+	// CommitWorkflowProgress records an activity result and its local workflow commands atomically.
+	CommitWorkflowProgress(ctx context.Context, in *CommitWorkflowProgressRequest, opts ...grpc.CallOption) (*CommitWorkflowProgressResponse, error)
 	RespondActivityTaskCompleted(ctx context.Context, in *RespondActivityTaskCompletedRequest, opts ...grpc.CallOption) (*RespondActivityTaskCompletedResponse, error)
 	// RespondActivityTaskFailed is called by application worker when it is done processing an ActivityTask.  It will
 	// result in a new 'ActivityTaskFailed' event being written to the workflow history and a new WorkflowTask
@@ -478,6 +481,15 @@ func (c *historyServiceClient) IsWorkflowTaskValid(ctx context.Context, in *IsWo
 func (c *historyServiceClient) RecordActivityTaskHeartbeat(ctx context.Context, in *RecordActivityTaskHeartbeatRequest, opts ...grpc.CallOption) (*RecordActivityTaskHeartbeatResponse, error) {
 	out := new(RecordActivityTaskHeartbeatResponse)
 	err := c.cc.Invoke(ctx, HistoryService_RecordActivityTaskHeartbeat_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *historyServiceClient) CommitWorkflowProgress(ctx context.Context, in *CommitWorkflowProgressRequest, opts ...grpc.CallOption) (*CommitWorkflowProgressResponse, error) {
+	out := new(CommitWorkflowProgressResponse)
+	err := c.cc.Invoke(ctx, "/temporal.server.api.historyservice.v1.HistoryService/CommitWorkflowProgress", in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1171,6 +1183,8 @@ type HistoryServiceServer interface {
 	// created for the workflow so new commands could be made.  Use the 'taskToken' provided as response of
 	// PollActivityTaskQueue API call for completion. It fails with 'EntityNotExistsError' if the taskToken is not valid
 	// anymore due to activity timeout.
+	// CommitWorkflowProgress records an activity result and its local workflow commands atomically.
+	CommitWorkflowProgress(context.Context, *CommitWorkflowProgressRequest) (*CommitWorkflowProgressResponse, error)
 	RespondActivityTaskCompleted(context.Context, *RespondActivityTaskCompletedRequest) (*RespondActivityTaskCompletedResponse, error)
 	// RespondActivityTaskFailed is called by application worker when it is done processing an ActivityTask.  It will
 	// result in a new 'ActivityTaskFailed' event being written to the workflow history and a new WorkflowTask
@@ -1439,6 +1453,10 @@ func (UnimplementedHistoryServiceServer) IsWorkflowTaskValid(context.Context, *I
 func (UnimplementedHistoryServiceServer) RecordActivityTaskHeartbeat(context.Context, *RecordActivityTaskHeartbeatRequest) (*RecordActivityTaskHeartbeatResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RecordActivityTaskHeartbeat not implemented")
 }
+func (UnimplementedHistoryServiceServer) CommitWorkflowProgress(context.Context, *CommitWorkflowProgressRequest) (*CommitWorkflowProgressResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CommitWorkflowProgress not implemented")
+}
+
 func (UnimplementedHistoryServiceServer) RespondActivityTaskCompleted(context.Context, *RespondActivityTaskCompletedRequest) (*RespondActivityTaskCompletedResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RespondActivityTaskCompleted not implemented")
 }
@@ -1832,6 +1850,24 @@ func _HistoryService_RecordActivityTaskHeartbeat_Handler(srv interface{}, ctx co
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(HistoryServiceServer).RecordActivityTaskHeartbeat(ctx, req.(*RecordActivityTaskHeartbeatRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _HistoryService_CommitWorkflowProgress_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CommitWorkflowProgressRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HistoryServiceServer).CommitWorkflowProgress(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/temporal.server.api.historyservice.v1.HistoryService/CommitWorkflowProgress",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HistoryServiceServer).CommitWorkflowProgress(ctx, req.(*CommitWorkflowProgressRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3114,6 +3150,10 @@ var HistoryService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RecordActivityTaskHeartbeat",
 			Handler:    _HistoryService_RecordActivityTaskHeartbeat_Handler,
+		},
+		{
+			MethodName: "CommitWorkflowProgress",
+			Handler:    _HistoryService_CommitWorkflowProgress_Handler,
 		},
 		{
 			MethodName: "RespondActivityTaskCompleted",

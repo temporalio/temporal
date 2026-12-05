@@ -249,7 +249,9 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 func (m *workflowTaskStateMachine) ApplyWorkflowTaskCompletedEvent(
 	event *historypb.HistoryEvent,
 ) error {
+	anchor := m.ms.executionInfo.WorkflowTaskStartedTime
 	m.beforeAddWorkflowTaskCompletedEvent()
+	m.ms.executionInfo.WorkflowProgressTimeAnchor = anchor
 	// no need to pass real wftScheduleToClose, as it is only needed for adjusting pending activity scheduled time
 	// which is only relevant in case of dropped matching tasks which is not applicable for rebuilt history.
 	return m.afterAddWorkflowTaskCompletedEvent(event, historyi.WorkflowTaskCompletionLimits{MaxResetPoints: math.MaxInt, MaxSearchAttributeValueSize: math.MaxInt}, 0)
@@ -820,7 +822,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 		format = enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY
 	}
 	if format != enumspb.WORKFLOW_HISTORY_FORMAT_LEGACY &&
-		format != enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
+		format != enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS &&
+		format != enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN {
 		return nil, serviceerror.NewInvalidArgument("invalid workflow history format")
 	}
 	selected := m.ms.executionInfo.GetWorkflowHistoryFormat()
@@ -844,6 +847,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	if m.skipWorkflowTaskCompletedEvent(workflowTask.Type, request) {
 		return nil, nil
 	}
+	m.ms.executionInfo.WorkflowProgressTimeAnchor = timestamppb.New(workflowTask.StartedTime)
 
 	if !workflowTaskScheduledStartedEventsCreated {
 		// Create corresponding WorkflowTaskScheduled and WorkflowTaskStarted events for transient/speculative workflow tasks.
@@ -861,7 +865,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	wftDeployment := worker_versioning.DeploymentOrVersion(request.Deployment, wftDeploymentVersion)
 
 	// Now write the completed event
-	if format == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
+	if format == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS ||
+		format == enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN {
 		completionTime := workflowTask.StartedTime
 		for _, item := range request.GetCommandsAndEvents() {
 			if item.GetEvent() != nil {

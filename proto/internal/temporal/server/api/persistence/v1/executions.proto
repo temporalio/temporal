@@ -337,6 +337,9 @@ message WorkflowExecutionInfo {
   // The history format selected by the first successful Workflow Task completion.
   // Unspecified with an earlier completion means legacy history.
   temporal.api.enums.v1.WorkflowHistoryFormat workflow_history_format = 120;
+  // Start time of the Workflow Task named by last_completed_workflow_task_started_event_id.
+  // Event-driven progress uses this server-owned time as its event timestamp anchor.
+  google.protobuf.Timestamp workflow_progress_time_anchor = 121;
 }
 
 message TimeSkippingInfo {

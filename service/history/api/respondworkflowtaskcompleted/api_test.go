@@ -18,6 +18,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -1369,6 +1370,321 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestCommandsAndEventsPendingLocalAct
 			}
 		})
 	}
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) TestCommitWorkflowProgressActivityChain() {
+	s.Run("A result schedules B without a workflow task", func() {
+		s.workflowTaskCompletedHandler.config.EnableWorkflowProgressCommit = func(string) bool { return true }
+		deploymentOptions := &deploymentpb.WorkerDeploymentOptions{
+			DeploymentName: "progress", BuildId: "build-1",
+			WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+		}
+		tv := testvars.New(s.T())
+		tv = tv.WithRunID(tv.Any().RunID())
+		s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+		_, taskToken := s.createStartedWorkflowWithStartedWFT(tv)
+		command := func(id string) *commandpb.Command {
+			return &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId: id, ActivityType: &commonpb.ActivityType{Name: "activity"},
+						TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Minute),
+					},
+				},
+			}
+		}
+		firstHistory := s.captureWrittenHistory(1)
+		first, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+				TaskToken: taskToken, Identity: "local-worker",
+				VersioningBehavior: enumspb.VERSIONING_BEHAVIOR_PINNED, DeploymentOptions: deploymentOptions,
+				WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN,
+				ElapsedSinceTaskDeliveryAtSend: durationpb.New(time.Second),
+				CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{{
+					Value:                    &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: command("A")},
+					ElapsedSinceTaskDelivery: durationpb.New(0),
+				}},
+				PendingActivities: []*workflowservice.PendingActivityHandoff{{
+					ScheduledCommandPosition: 1, Attempt: 1, RunningLocally: true,
+					StartedOffset: durationpb.New(0),
+				}},
+			},
+		})
+		s.NoError(err)
+		s.EqualHistoryEvents(`
+  4 ActivityTaskScheduled
+  5 WorkflowTaskCompleted`, <-firstHistory)
+		s.Len(first.GetActivityTasks(), 1)
+		secondHistory := s.captureWrittenHistory(1)
+		second, err := s.workflowTaskCompletedHandler.CommitWorkflowProgress(context.Background(), &historyservice.CommitWorkflowProgressRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CommitRequest: &workflowservice.CommitWorkflowProgressRequest{
+				Namespace: tv.Namespace().Name().String(), ActivityTaskToken: first.GetActivityTasks()[0].GetTaskToken(),
+				Identity: "local-worker", ExpectedNextEventId: 6, TimeAnchorEventId: 3,
+				DeploymentOptions:        deploymentOptions,
+				ActivityOutcome:          &workflowservice.CommitWorkflowProgressRequest_CompletedResult{CompletedResult: payloads.EncodeString("A done")},
+				ActivityCompletedOffset:  durationpb.New(2 * time.Second),
+				ElapsedSinceAnchorAtSend: durationpb.New(3 * time.Second),
+				Items: []*workflowservice.WorkflowProgressItem{{
+					Value:              &workflowservice.WorkflowProgressItem_Command{Command: command("B")},
+					ElapsedSinceAnchor: durationpb.New(2 * time.Second),
+				}},
+				PendingActivities: []*workflowservice.PendingActivityHandoff{{
+					ScheduledCommandPosition: 1, Attempt: 1, RunningLocally: true,
+					StartedOffset: durationpb.New(2 * time.Second),
+				}},
+			},
+		})
+		s.NoError(err)
+		committed := <-secondHistory
+		s.EqualHistoryEvents(`
+  6 ActivityTaskStarted
+  7 ActivityTaskCompleted
+  8 ActivityTaskScheduled`, committed)
+		s.Equal(int64(7), committed[2].GetLastProcessedEventId())
+		s.Zero(committed[2].GetActivityTaskScheduledEventAttributes().GetWorkflowTaskCompletedEventId())
+		s.Len(second.GetActivityTasks(), 1)
+		s.NotEmpty(second.GetActivityTasks()[0].GetTaskToken())
+
+		lastRequest := &workflowservice.CommitWorkflowProgressRequest{
+			Namespace: tv.Namespace().Name().String(), ActivityTaskToken: second.GetActivityTasks()[0].GetTaskToken(),
+			Identity: "local-worker", ExpectedNextEventId: 9, TimeAnchorEventId: 3,
+			DeploymentOptions:        deploymentOptions,
+			ActivityOutcome:          &workflowservice.CommitWorkflowProgressRequest_CompletedResult{CompletedResult: payloads.EncodeString("B done")},
+			ActivityCompletedOffset:  durationpb.New(4 * time.Second),
+			ElapsedSinceAnchorAtSend: durationpb.New(5 * time.Second),
+			Items: []*workflowservice.WorkflowProgressItem{{
+				Value: &workflowservice.WorkflowProgressItem_Command{Command: &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+						CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+					},
+				}},
+				ElapsedSinceAnchor: durationpb.New(4 * time.Second),
+			}},
+		}
+		lastHistory := s.captureWrittenHistory(1)
+		_, err = s.workflowTaskCompletedHandler.CommitWorkflowProgress(context.Background(), &historyservice.CommitWorkflowProgressRequest{
+			NamespaceId: tv.NamespaceID().String(), CommitRequest: lastRequest,
+		})
+		s.NoError(err)
+		terminal := <-lastHistory
+		s.EqualHistoryEvents(`
+  9 ActivityTaskStarted
+  10 ActivityTaskCompleted
+  11 WorkflowExecutionCompleted`, terminal)
+		s.Equal(int64(10), terminal[2].GetLastProcessedEventId())
+		s.Zero(terminal[2].GetWorkflowExecutionCompletedEventAttributes().GetWorkflowTaskCompletedEventId())
+	})
+	s.Run("fast B and timer results join A progress commit", func() {
+		s.workflowTaskCompletedHandler.config.EnableWorkflowProgressCommit = func(string) bool { return true }
+		deploymentOptions := &deploymentpb.WorkerDeploymentOptions{
+			DeploymentName: "progress", BuildId: "build-1",
+			WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+		}
+		tv := testvars.New(s.T())
+		tv = tv.WithRunID(tv.Any().RunID())
+		s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+		_, taskToken := s.createStartedWorkflowWithStartedWFT(tv)
+		schedule := func(id string) *commandpb.Command {
+			return &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+						ActivityId: id, ActivityType: &commonpb.ActivityType{Name: "activity"},
+						TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Minute),
+					},
+				},
+			}
+		}
+		initialHistory := s.captureWrittenHistory(1)
+		first, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+				TaskToken: taskToken, Identity: "local-worker",
+				VersioningBehavior: enumspb.VERSIONING_BEHAVIOR_PINNED, DeploymentOptions: deploymentOptions,
+				WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN,
+				ElapsedSinceTaskDeliveryAtSend: durationpb.New(time.Second),
+				CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{{
+					Value:                    &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: schedule("A")},
+					ElapsedSinceTaskDelivery: durationpb.New(0),
+				}},
+				PendingActivities: []*workflowservice.PendingActivityHandoff{{
+					ScheduledCommandPosition: 1, Attempt: 1, RunningLocally: true,
+					StartedOffset: durationpb.New(0),
+				}},
+			},
+		})
+		s.NoError(err)
+		<-initialHistory
+		complete := &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+			},
+		}
+		progressHistory := s.captureWrittenHistory(1)
+		_, err = s.workflowTaskCompletedHandler.CommitWorkflowProgress(context.Background(), &historyservice.CommitWorkflowProgressRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CommitRequest: &workflowservice.CommitWorkflowProgressRequest{
+				Namespace: tv.Namespace().Name().String(), ActivityTaskToken: first.GetActivityTasks()[0].GetTaskToken(),
+				Identity: "local-worker", ExpectedNextEventId: 6, TimeAnchorEventId: 3,
+				DeploymentOptions:        deploymentOptions,
+				ActivityOutcome:          &workflowservice.CommitWorkflowProgressRequest_CompletedResult{CompletedResult: payloads.EncodeString("A done")},
+				ActivityCompletedOffset:  durationpb.New(2 * time.Second),
+				ElapsedSinceAnchorAtSend: durationpb.New(5 * time.Second),
+				SdkMetadata:              &sdkpb.WorkflowTaskCompletedMetadata{LangUsedFlags: []uint32{101}},
+				Items: []*workflowservice.WorkflowProgressItem{
+					{Value: &workflowservice.WorkflowProgressItem_Command{Command: schedule("B")}, ElapsedSinceAnchor: durationpb.New(2 * time.Second)},
+					{Value: &workflowservice.WorkflowProgressItem_Event{Event: &historypb.HistoryEvent{
+						EventId: 2, EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED,
+						Attributes: &historypb.HistoryEvent_ActivityTaskStartedEventAttributes{ActivityTaskStartedEventAttributes: &historypb.ActivityTaskStartedEventAttributes{
+							ScheduledEventId: 1, Attempt: 1,
+						}},
+					}}, ElapsedSinceAnchor: durationpb.New(3 * time.Second)},
+					{Value: &workflowservice.WorkflowProgressItem_Event{Event: &historypb.HistoryEvent{
+						EventId: 3, EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+						Attributes: &historypb.HistoryEvent_ActivityTaskCompletedEventAttributes{ActivityTaskCompletedEventAttributes: &historypb.ActivityTaskCompletedEventAttributes{
+							ScheduledEventId: 1, StartedEventId: 2, Result: payloads.EncodeString("B done"),
+						}},
+					}}, ElapsedSinceAnchor: durationpb.New(3 * time.Second),
+						SdkMetadata: &sdkpb.WorkflowTaskCompletedMetadata{LangUsedFlags: []uint32{101, 102}}},
+					{Value: &workflowservice.WorkflowProgressItem_Command{Command: &commandpb.Command{
+						CommandType: enumspb.COMMAND_TYPE_START_TIMER,
+						Attributes: &commandpb.Command_StartTimerCommandAttributes{StartTimerCommandAttributes: &commandpb.StartTimerCommandAttributes{
+							TimerId: "T", StartToFireTimeout: durationpb.New(time.Second),
+						}},
+					}}, ElapsedSinceAnchor: durationpb.New(3 * time.Second)},
+					{Value: &workflowservice.WorkflowProgressItem_Event{Event: &historypb.HistoryEvent{
+						EventId: 5, EventType: enumspb.EVENT_TYPE_TIMER_FIRED,
+						Attributes: &historypb.HistoryEvent_TimerFiredEventAttributes{TimerFiredEventAttributes: &historypb.TimerFiredEventAttributes{
+							TimerId: "T", StartedEventId: 4,
+						}},
+					}}, ElapsedSinceAnchor: durationpb.New(4 * time.Second),
+						SdkMetadata: &sdkpb.WorkflowTaskCompletedMetadata{LangUsedFlags: []uint32{101, 102, 103}}},
+					{Value: &workflowservice.WorkflowProgressItem_Command{Command: complete}, ElapsedSinceAnchor: durationpb.New(4 * time.Second)},
+				},
+			},
+		})
+		s.NoError(err)
+		events := <-progressHistory
+		s.EqualHistoryEvents(`
+  6 ActivityTaskStarted
+  7 ActivityTaskCompleted
+  8 ActivityTaskScheduled
+  9 ActivityTaskStarted
+  10 ActivityTaskCompleted
+  11 TimerStarted
+  12 TimerFired
+  13 WorkflowExecutionCompleted`, events)
+		s.Equal(int64(7), events[2].GetLastProcessedEventId())
+		s.Equal(int64(10), events[5].GetLastProcessedEventId())
+		s.Equal(int64(12), events[7].GetLastProcessedEventId())
+		s.Equal(time.Second, events[6].GetEventTime().AsTime().Sub(events[5].GetEventTime().AsTime()))
+		s.Equal([]uint32{101}, events[1].GetWorkflowProgressMetadata().GetLangUsedFlags())
+		s.Equal([]uint32{101, 102}, events[4].GetWorkflowProgressMetadata().GetLangUsedFlags())
+		s.Equal([]uint32{101, 102, 103}, events[6].GetWorkflowProgressMetadata().GetLangUsedFlags())
+	})
+	s.Run("disabled rollout rejects new event-driven selection", func() {
+		tv := testvars.New(s.T())
+		tv = tv.WithRunID(tv.Any().RunID())
+		s.workflowTaskCompletedHandler.config.EnableWorkflowProgressCommit = func(name string) bool {
+			return name == "another-namespace"
+		}
+		s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+		_, taskToken := s.createStartedWorkflowWithStartedWFT(tv)
+		_, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+				TaskToken: taskToken, Identity: "local-worker",
+				WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN,
+				ElapsedSinceTaskDeliveryAtSend: durationpb.New(time.Second),
+				VersioningBehavior:             enumspb.VERSIONING_BEHAVIOR_PINNED,
+				DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
+					DeploymentName: "progress", BuildId: "build-1",
+					WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+				},
+			},
+		})
+		var disabled *serviceerror.FailedPrecondition
+		s.ErrorAs(err, &disabled)
+	})
+	s.Run("stale cursor rejects the whole batch", func() {
+		s.workflowTaskCompletedHandler.config.EnableWorkflowProgressCommit = func(string) bool { return true }
+		deploymentOptions := &deploymentpb.WorkerDeploymentOptions{
+			DeploymentName: "progress", BuildId: "build-1",
+			WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+		}
+		tv := testvars.New(s.T())
+		tv = tv.WithRunID(tv.Any().RunID())
+		s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+		_, taskToken := s.createStartedWorkflowWithStartedWFT(tv)
+		written := s.captureWrittenHistory(1)
+		first, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+				TaskToken: taskToken, Identity: "local-worker",
+				VersioningBehavior: enumspb.VERSIONING_BEHAVIOR_PINNED, DeploymentOptions: deploymentOptions,
+				WorkflowHistoryFormat:          enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN,
+				ElapsedSinceTaskDeliveryAtSend: durationpb.New(time.Second),
+				CommandsAndEvents: []*workflowservice.WorkflowTaskCommandOrEvent{{
+					Value: &workflowservice.WorkflowTaskCommandOrEvent_Command{Command: &commandpb.Command{
+						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+							ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+								ActivityId: "A", ActivityType: &commonpb.ActivityType{Name: "activity"},
+								TaskQueue: tv.TaskQueue(), StartToCloseTimeout: durationpb.New(time.Minute),
+							},
+						},
+					}},
+					ElapsedSinceTaskDelivery: durationpb.New(0),
+				}},
+				PendingActivities: []*workflowservice.PendingActivityHandoff{{
+					ScheduledCommandPosition: 1, Attempt: 1, RunningLocally: true,
+					StartedOffset: durationpb.New(0),
+				}},
+			},
+		})
+		s.NoError(err)
+		<-written
+		_, err = s.workflowTaskCompletedHandler.CommitWorkflowProgress(context.Background(), &historyservice.CommitWorkflowProgressRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CommitRequest: &workflowservice.CommitWorkflowProgressRequest{
+				Namespace: tv.Namespace().Name().String(), ActivityTaskToken: first.GetActivityTasks()[0].GetTaskToken(),
+				Identity: "local-worker", ExpectedNextEventId: 7, TimeAnchorEventId: 3,
+				DeploymentOptions:        deploymentOptions,
+				ActivityOutcome:          &workflowservice.CommitWorkflowProgressRequest_CompletedResult{CompletedResult: payloads.EncodeString("A done")},
+				ActivityCompletedOffset:  durationpb.New(2 * time.Second),
+				ElapsedSinceAnchorAtSend: durationpb.New(3 * time.Second),
+			},
+		})
+		var conflict *serviceerror.Aborted
+		s.ErrorAs(err, &conflict)
+	})
+}
+
+func (s *WorkflowTaskCompletedHandlerSuite) TestProgressPendingRetryMayBeScheduledAfterSend() {
+	request := &workflowservice.CommitWorkflowProgressRequest{
+		ActivityCompletedOffset:  durationpb.New(2 * time.Second),
+		ElapsedSinceAnchorAtSend: durationpb.New(3 * time.Second),
+		Items: []*workflowservice.WorkflowProgressItem{{
+			Value: &workflowservice.WorkflowProgressItem_Command{Command: &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			}},
+			ElapsedSinceAnchor: durationpb.New(2 * time.Second),
+		}},
+		PendingActivities: []*workflowservice.PendingActivityHandoff{{
+			ScheduledCommandPosition:  1,
+			Attempt:                   2,
+			LastAttemptCompleteOffset: durationpb.New(2500 * time.Millisecond),
+			NextAttemptScheduleOffset: durationpb.New(4 * time.Second),
+		}},
+	}
+	s.NoError(validateProgressOffsets(request))
+	request.PendingActivities[0].NextAttemptScheduleOffset = durationpb.New(time.Second)
+	s.Error(validateProgressOffsets(request))
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) TestWorkflowTaskCompletionPagination() {

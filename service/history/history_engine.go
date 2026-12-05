@@ -661,6 +661,18 @@ func (e *historyEngineImpl) RespondActivityTaskCompleted(
 	return respondactivitytaskcompleted.Invoke(ctx, req, e.shardContext, e.workflowConsistencyChecker)
 }
 
+func (e *historyEngineImpl) CommitWorkflowProgress(
+	ctx context.Context,
+	req *historyservice.CommitWorkflowProgressRequest,
+) (*historyservice.CommitWorkflowProgressResponse, error) {
+	h := respondworkflowtaskcompleted.NewWorkflowTaskCompletedHandler(
+		e.shardContext, e.tokenSerializer, e.eventNotifier, e.commandHandlerRegistry,
+		e.chasmWorkflowRegistry, e.searchAttributesValidator, e.persistenceVisibilityMgr,
+		e.workflowConsistencyChecker, e.matchingClient, e.versionCache,
+	)
+	return h.CommitWorkflowProgress(ctx, req)
+}
+
 // RespondActivityTaskFailed completes an activity task failure.
 func (e *historyEngineImpl) RespondActivityTaskFailed(
 	ctx context.Context,

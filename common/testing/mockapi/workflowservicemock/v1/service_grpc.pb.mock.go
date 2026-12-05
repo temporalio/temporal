@@ -2501,3 +2501,23 @@ func (mr *MockWorkflowServiceClientMockRecorder) ValidateWorkerDeploymentVersion
 	varargs := append([]any{ctx, in}, opts...)
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidateWorkerDeploymentVersionComputeConfig", reflect.TypeOf((*MockWorkflowServiceClient)(nil).ValidateWorkerDeploymentVersionComputeConfig), varargs...)
 }
+
+// CommitWorkflowProgress mocks base method.
+func (m *MockWorkflowServiceClient) CommitWorkflowProgress(arg0 context.Context, arg1 *workflowservice.CommitWorkflowProgressRequest, arg2 ...grpc.CallOption) (*workflowservice.CommitWorkflowProgressResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []interface{}{arg0, arg1}
+	for _, a := range arg2 {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "CommitWorkflowProgress", varargs...)
+	ret0, _ := ret[0].(*workflowservice.CommitWorkflowProgressResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CommitWorkflowProgress indicates an expected call of CommitWorkflowProgress.
+func (mr *MockWorkflowServiceClientMockRecorder) CommitWorkflowProgress(arg0, arg1 interface{}, arg2 ...interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]interface{}{arg0, arg1}, arg2...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CommitWorkflowProgress", reflect.TypeOf((*MockWorkflowServiceClient)(nil).CommitWorkflowProgress), varargs...)
+}

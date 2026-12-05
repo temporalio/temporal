@@ -70,6 +70,44 @@ func (c *clientImpl) CloseShard(
 	return response, nil
 }
 
+func (c *clientImpl) CommitWorkflowProgress(
+	ctx context.Context,
+	request *historyservice.CommitWorkflowProgressRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.CommitWorkflowProgressResponse, error) {
+	taskToken, err := c.tokenSerializer.Deserialize(request.GetCommitRequest().GetActivityTaskToken())
+	if err != nil {
+		return nil, serviceerror.NewInvalidArgument("error deserializing task token")
+	}
+	var namespaceID string
+	var businessID string
+	if len(taskToken.GetComponentRef()) > 0 {
+		ref, err := c.tokenSerializer.DeserializeChasmComponentRef(taskToken.GetComponentRef())
+		if err != nil {
+			return nil, err
+		}
+		namespaceID = ref.GetNamespaceId()
+		businessID = ref.GetBusinessId()
+	} else {
+		namespaceID = request.GetNamespaceId()
+		businessID = taskToken.GetWorkflowId()
+	}
+	shardID := c.shardIDFromWorkflowID(namespaceID, businessID)
+
+	var response *historyservice.CommitWorkflowProgressResponse
+	op := func(ctx context.Context, client historyservice.HistoryServiceClient) error {
+		var err error
+		ctx, cancel := c.createContext(ctx)
+		defer cancel()
+		response, err = client.CommitWorkflowProgress(ctx, request, opts...)
+		return err
+	}
+	if err := c.executeWithRedirect(ctx, shardID, op); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
 func (c *clientImpl) CompleteNexusOperation(
 	ctx context.Context,
 	request *historyservice.CompleteNexusOperationRequest,

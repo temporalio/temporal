@@ -696,7 +696,8 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 		&persistence.GetNamespaceResponse{
 			Namespace: &persistencespb.NamespaceDetail{
 				Info: &persistencespb.NamespaceInfo{
-					Id: "id",
+					Id:   "id",
+					Name: "ns",
 				},
 				Config:            &persistencespb.NamespaceConfig{},
 				ReplicationConfig: &persistencespb.NamespaceReplicationConfig{},
@@ -726,6 +727,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscaling)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowTaskCompletionPagination)
+	s.False(resp.NamespaceInfo.Capabilities.WorkflowProgressCommit)
 	s.Equal(int64(2*1024*1024), resp.NamespaceInfo.Limits.BlobSizeLimitError)
 	s.Equal(int64(2*1024*1024), resp.NamespaceInfo.Limits.MemoSizeLimitError)
 	s.Equal(int64(40*1024*1024), resp.NamespaceInfo.Limits.WorkflowTaskCompletionSizeLimitError)
@@ -746,6 +748,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.config.WorkerCommandsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.PollerAutoscalingAutoEnroll = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.EnableWorkflowTaskCompletionPagination = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.EnableWorkflowProgressCommit = func(namespace string) bool { return namespace == "ns" }
 	s.config.WorkflowTaskCompletionBufferSizeLimit = dc.GetIntPropertyFnFilteredByNamespace(4096)
 
 	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
@@ -764,6 +767,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
 	s.True(resp.NamespaceInfo.Capabilities.WorkflowTaskCompletionPagination)
+	s.True(resp.NamespaceInfo.Capabilities.WorkflowProgressCommit)
 	s.Equal(int64(1024), resp.NamespaceInfo.Limits.BlobSizeLimitError)
 	s.Equal(int64(512), resp.NamespaceInfo.Limits.MemoSizeLimitError)
 	s.Equal(int64(4096), resp.NamespaceInfo.Limits.WorkflowTaskCompletionSizeLimitError)

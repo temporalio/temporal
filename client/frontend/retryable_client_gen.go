@@ -11,6 +11,21 @@ import (
 	"go.temporal.io/server/common/backoff"
 )
 
+func (c *retryableClient) CommitWorkflowProgress(
+	ctx context.Context,
+	request *workflowservice.CommitWorkflowProgressRequest,
+	opts ...grpc.CallOption,
+) (*workflowservice.CommitWorkflowProgressResponse, error) {
+	var resp *workflowservice.CommitWorkflowProgressResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.CommitWorkflowProgress(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) CountActivityExecutions(
 	ctx context.Context,
 	request *workflowservice.CountActivityExecutionsRequest,

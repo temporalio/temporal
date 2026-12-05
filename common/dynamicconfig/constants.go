@@ -1996,6 +1996,11 @@ See DynamicRateLimitingParams comments for more details.`,
 		`EnableWorkflowTaskCompletionPagination enables the pagination of RespondWorkflowTaskCompleted requests.
 		When false, paginated requests (the ones with intermediate_page set to true) are rejected.`,
 	)
+	EnableWorkflowProgressCommit = NewNamespaceBoolSetting(
+		"history.enableWorkflowProgressCommit",
+		false,
+		`EnableWorkflowProgressCommit allows EVENT_DRIVEN Workflow Tasks and activity-initiated progress commits.`,
+	)
 	WorkflowTaskCompletionBufferTotalSizeLimit = NewGlobalIntSetting(
 		"history.workflowTaskCompletionBufferTotalSizeLimit",
 		1024*1024*1024,

@@ -37,6 +37,20 @@ func (c *metricClient) CloseShard(
 	return c.client.CloseShard(ctx, request, opts...)
 }
 
+func (c *metricClient) CommitWorkflowProgress(
+	ctx context.Context,
+	request *historyservice.CommitWorkflowProgressRequest,
+	opts ...grpc.CallOption,
+) (_ *historyservice.CommitWorkflowProgressResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "HistoryClientCommitWorkflowProgress")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.CommitWorkflowProgress(ctx, request, opts...)
+}
+
 func (c *metricClient) CompleteNexusOperation(
 	ctx context.Context,
 	request *historyservice.CompleteNexusOperationRequest,

@@ -54,6 +54,8 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 	}
 	defer workerState.SetWorkflowTaskEventTime(nil)
 	workerState.PrepareOrderedWorkflowTask(workflowTask, request)
+	eventDriven := request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN
+	watermark := workflowTask.StartedEventID
 	completionBoundary := 0
 	for i, item := range items {
 		if item.GetEvent() != nil {
@@ -115,6 +117,9 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			}
 			if response != nil {
 				if response.historyEvent != nil {
+					if eventDriven {
+						response.historyEvent.LastProcessedEventId = watermark
+					}
 					generatedIDs[position] = response.historyEvent.GetEventId()
 					if i < completionBoundary {
 						prefixCommandEvents = append(prefixCommandEvents, response.historyEvent)
@@ -163,6 +168,17 @@ func (handler *workflowTaskCompletedHandler) handleCommandsAndEvents(
 			return nil, err
 		}
 		if recorded != nil {
+			if eventDriven {
+				switch recorded.GetEventType() {
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED,
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT,
+					enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED,
+					enumspb.EVENT_TYPE_TIMER_FIRED:
+					recorded.WorkflowProgressMetadata = item.GetSdkMetadata()
+					watermark = recorded.GetEventId()
+				}
+			}
 			generatedIDs[position] = recorded.GetEventId()
 		}
 	}
