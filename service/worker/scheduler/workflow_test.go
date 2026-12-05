@@ -2061,6 +2061,53 @@ func (s *workflowSuite) TestUnpauseThenUpdateInSameTask() {
 	s.testUpdateAndUnpause(0, ProcessSignalsInOrder, false)
 }
 
+func (s *workflowSuite) TestUnpauseThenUpdateWhileStartPending() {
+	prevVersion := CurrentTweakablePolicies.Version
+	CurrentTweakablePolicies.Version = ProcessSignalsInOrder
+	defer func() { CurrentTweakablePolicies.Version = prevVersion }()
+
+	update := &schedulespb.FullUpdateRequest{
+		Schedule: &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(5 * time.Second)}},
+			},
+			Action: s.defaultAction("myid"),
+			State: &schedulepb.ScheduleState{
+				Paused:           true,
+				LimitedActions:   true,
+				RemainingActions: 10,
+			},
+		},
+	}
+	s.env.OnActivity(new(activities).StartWorkflow, mock.Anything, mock.Anything).
+		Maybe().AfterFn(func() time.Duration { return 2 * time.Second }).Return(
+		&schedulespb.StartWorkflowResponse{RunId: uuid.NewString(), RealStartTime: timestamppb.Now()}, nil)
+	s.env.OnActivity(new(activities).WatchWorkflow, mock.Anything, mock.Anything).Maybe().Return(
+		&schedulespb.WatchWorkflowResponse{Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED}, nil)
+
+	var paused bool
+	var described bool
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflowSkippingWorkflowTask(SignalNamePatch, &schedulepb.SchedulePatch{Unpause: "go ahead"})
+	}, 1*time.Minute)
+	s.env.RegisterDelayedCallback(func() {
+		s.env.SignalWorkflow(SignalNameUpdate, update)
+	}, 1*time.Minute+100*time.Millisecond)
+	s.env.RegisterDelayedCallback(func() {
+		paused = s.describe().GetSchedule().GetState().GetPaused()
+		described = true
+		s.env.SignalWorkflow(SignalNameForceCAN, nil)
+	}, 1*time.Minute+6*time.Second)
+
+	s.run(&schedulepb.Schedule{
+		Spec: &schedulepb.ScheduleSpec{
+			Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(5 * time.Second)}},
+		},
+	}, 100)
+	s.True(described)
+	s.True(paused, "the pausing update arrived after the unpause and must win")
+}
+
 func (s *workflowSuite) TestUpdateThenUnpauseInSameTaskAtOldVersion() {
 	s.testUpdateAndUnpause(0, RefreshCompletionDesiredTime, true)
 }
@@ -2106,7 +2153,7 @@ func (s *workflowSuite) testUpdateAndUnpause(gap time.Duration, version Schedule
 		}, 1*time.Minute+gap)
 	}
 	s.env.RegisterDelayedCallback(func() {
-		paused = s.describe().Schedule.State.Paused
+		paused = s.describe().GetSchedule().GetState().GetPaused()
 		described = true
 		s.env.SignalWorkflow(SignalNameForceCAN, nil)
 	}, 1*time.Minute+gap+500*time.Millisecond)
@@ -2154,7 +2201,7 @@ func (s *workflowSuite) testTwoPatchesInSameTask(version SchedulerWorkflowVersio
 		s.env.SignalWorkflow(SignalNamePatch, &schedulepb.SchedulePatch{Unpause: "go ahead"})
 	}, 1*time.Minute)
 	s.env.RegisterDelayedCallback(func() {
-		paused = s.describe().Schedule.State.Paused
+		paused = s.describe().GetSchedule().GetState().GetPaused()
 		s.env.SignalWorkflow(SignalNameForceCAN, nil)
 	}, 2*time.Minute)
 	s.env.OnActivity(new(activities).StartWorkflow, mock.Anything, mock.Anything).Maybe().Return(

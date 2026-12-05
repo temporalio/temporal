@@ -1768,7 +1768,20 @@ func (s *scheduler) startWorkflow(
 	}
 	for {
 		var res schedulespb.StartWorkflowResponse
-		err := workflow.ExecuteLocalActivity(ctx, s.a.StartWorkflow, req).Get(s.ctx, &res)
+		startFuture := workflow.ExecuteLocalActivity(ctx, s.a.StartWorkflow, req)
+		if s.hasMinVersion(ProcessSignalsInOrder) {
+			selector := workflow.NewSelector(s.ctx)
+			selector.AddFuture(startFuture, func(_ workflow.Future) {})
+			selector.AddReceive(workflow.GetSignalChannel(s.ctx, SignalNameUpdate), s.handleUpdateSignal)
+			selector.AddReceive(workflow.GetSignalChannel(s.ctx, SignalNamePatch), s.handlePatchSignal)
+			for !startFuture.IsReady() {
+				selector.Select(s.ctx)
+			}
+			for selector.HasPending() {
+				selector.Select(s.ctx)
+			}
+		}
+		err := startFuture.Get(s.ctx, &res)
 		var appErr *temporal.ApplicationError
 		var details rateLimitedDetails
 		if errors.As(err, &appErr) && appErr.Type() == rateLimitedErrorType && appErr.Details(&details) == nil {
