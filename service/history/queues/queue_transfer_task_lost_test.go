@@ -116,18 +116,18 @@ func (s *queueTransferTaskLostSuite) newQueueBase(
 	)
 }
 
-// TestMinKeyWatermarkRestoration_DescendingPersisted tests the critical bug scenario:
-// When a DB interruption occurs after task key assignment but before checkpoint,
-// the persisted exclusiveReaderHighWatermark may be higher than what the calculated
-// watermark says. Without the fix, tasks would be incorrectly marked as acked.
+// TestMinKeyWatermarkRestoration_PersistedLowerThanCalculated tests the normal case:
+// When the persisted watermark is lower than the calculated watermark (nextTaskID),
+// the persisted watermark should be preserved. This demonstrates correct behavior
+// after the MinKey fix - it correctly picks the lower of the two watermarks.
 //
 // This test uses RangeId=1 (realistic production value - shards start at RangeId >= 1)
 // giving nextTaskID = 1,048,576. The persisted watermark is set to 2000 which is lower,
-// so the restored watermark should be 2000 (MinKey(2000, 1048576) = 2000).
-func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_DescendingPersisted() {
-	// Scenario: DB writes persisted watermark = 2000, but actual pending tasks
-	// are at TaskID 0 (or just starting). The calculated watermark from
-	// taskKeyManager will be nextTaskID = 1,048,576 with RangeId=1.
+// so MinKey(2000, 1048576) = 2000 and the persisted watermark is preserved.
+func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_PersistedLowerThanCalculated() {
+	// Scenario: The persisted exclusiveReaderHighWatermark from DB is 2000,
+	// which is lower than the calculated watermark (nextTaskID = 1,048,576).
+	// The MinKey fix ensures the lower persisted watermark is preserved.
 	persistedWatermark := int64(2000)
 
 	persistenceState := &persistencespb.QueueState{
@@ -167,7 +167,7 @@ func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_DescendingPe
 
 	base := s.newQueueBase(mockShard, tasks.CategoryTransfer, nil)
 
-	// With RangeId=1: calculated = 1,048,576
+	// With RangeId=1, calculated watermark from taskKeyManager = 1,048,576
 	// MinKey(2000, 1048576) = 2000
 	// The persisted watermark is preserved correctly.
 	s.Equal(persistedWatermark, base.nonReadableScope.Range.InclusiveMin.TaskID,
@@ -374,57 +374,6 @@ func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_AscendingPer
 	base.Stop()
 }
 
-// TestMinKeyWatermarkRestoration_PersistedLowerThanNextTaskID tests the normal
-// operation where the persisted watermark is lower than nextTaskID.
-func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_PersistedLowerThanNextTaskID() {
-	persistedWatermark := int64(5000)
-
-	persistenceState := &persistencespb.QueueState{
-		ReaderStates: map[int64]*persistencespb.QueueReaderState{
-			DefaultReaderId: {
-				Scopes: []*persistencespb.QueueSliceScope{
-					{
-						Range: &persistencespb.QueueSliceRange{
-							InclusiveMin: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: 1},
-							ExclusiveMax: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: persistedWatermark},
-						},
-						Predicate: &persistencespb.Predicate{
-							PredicateType: enumsspb.PREDICATE_TYPE_UNIVERSAL,
-							Attributes:    &persistencespb.Predicate_UniversalPredicateAttributes{},
-						},
-					},
-				},
-			},
-		},
-		ExclusiveReaderHighWatermark: &persistencespb.TaskKey{
-			FireTime: timestamppb.New(tasks.DefaultFireTime),
-			TaskId:   persistedWatermark,
-		},
-	}
-
-	// RangeId=3: nextTaskID = 3 << 20 = 3,145,728
-	// MinKey(MaximumKey, 3145728) = 3145728
-	// MinKey(persisted=5000, calculated=3145728) = 5000
-	shardInfo := &persistencespb.ShardInfo{
-		ShardId: 0,
-		RangeId: 3,
-		QueueStates: map[int32]*persistencespb.QueueState{
-			int32(tasks.CategoryIDTransfer): persistenceState,
-		},
-	}
-
-	mockShard := shard.NewTestContext(s.controller, shardInfo, s.config)
-	mockShard.Resource.ClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
-
-	base := s.newQueueBase(mockShard, tasks.CategoryTransfer, nil)
-
-	// Persisted watermark (5000) should be preserved as it's lower than calculated (3145728)
-	s.Equal(persistedWatermark, base.nonReadableScope.Range.InclusiveMin.TaskID,
-		"Persisted watermark should be MinKey(5000, 3145728) = 5000")
-
-	base.Stop()
-}
-
 // TestMinKeyWatermarkRestoration_ImmediateCategories tests that both transfer
 // and visibility categories (both immediate types) properly apply the MinKey fix.
 func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_ImmediateCategories() {
@@ -436,14 +385,14 @@ func (s *queueTransferTaskLostSuite) TestMinKeyWatermarkRestoration_ImmediateCat
 		expectedMin int64
 	}{
 		{
-			name:        "Transfer Category with Persisted > nextTaskID",
+			name:        "Transfer Category with Persisted lower than nextTaskID",
 			category:    tasks.CategoryTransfer,
 			categoryID:  tasks.CategoryIDTransfer,
 			persisted:   2000,
 			expectedMin: 2000, // MinKey(2000, 1048576) = 2000
 		},
 		{
-			name:        "Visibility Category with Persisted > nextTaskID",
+			name:        "Visibility Category with Persisted lower than nextTaskID",
 			category:    tasks.CategoryVisibility,
 			categoryID:  tasks.CategoryIDVisibility,
 			persisted:   3000,
