@@ -28,7 +28,10 @@ type Registry struct {
 	// a lock; SetRules replaces it whole.
 	rules atomic.Pointer[ruleList]
 
+	// configured is set once a declared failpoint or a nonempty rule set is installed, and then stays set.
 	configured atomic.Bool
+	// Only the first execution of a name writes to this map, keeping repeated executions lock-free.
+	executed syncMap[string, struct{}]
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -56,7 +59,11 @@ func (r *Registry) Get[F failpointFacade](key KeyOf[F], matcher Matcher) F {
 }
 
 // lookup prefers the most specific match, then the earliest registration, even if disabled.
+// It records the execution before checking registrations.
 func (r *Registry) lookup(name string, scope Scope) entry {
+	if _, ok := r.executed.load(name); !ok {
+		r.executed.loadOrStore(name, struct{}{})
+	}
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
 		return nil
@@ -244,6 +251,18 @@ func (r *Registry) fireRule(name string, scope Scope) ruleResult {
 		}
 	}
 	return ruleResult{}
+}
+
+// NeverExecuted lists declared keys this registry has never reached, by name. Reaching a key counts even
+// when nothing fires.
+func (r *Registry) NeverExecuted() []KeyInfo {
+	var never []KeyInfo
+	for _, k := range Keys() {
+		if _, ok := r.executed.load(k.Name); !ok {
+			never = append(never, k)
+		}
+	}
+	return never
 }
 
 // Configured reports whether a declared failpoint or a nonempty rule set has ever been installed.

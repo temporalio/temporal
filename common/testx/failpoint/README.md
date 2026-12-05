@@ -11,7 +11,8 @@ Declare each switch and fault key beside the code that checks it. Give it a uniq
 description of where it fires and how tests use it. These constructors panic on duplicate names,
 wildcards, and empty names or descriptions.
 
-- `NewSwitch` declares an alternate branch. `Trip` reports whether to take it.
+- `NewSwitch` declares an alternate branch. `Trip` reports whether an `On` registration or a switch
+  rule fires. It returns false after `Call`, `Block`, or `Pause` finishes.
 - `NewFaultKey` declares a point that can return an error or wait. `Fail(ctx, registry, scope...)`
   uses a matching registration or the first matching rule when no registration applies. It
   returns the configured error or nil. If the context ends first during a wait, it returns
@@ -302,3 +303,17 @@ This entry in `testing.failpointRules` delays replication sends for one namespac
 ```yaml
 {key: "replication.sendDelay", scope: {namespaceID: "...", remoteCluster: "cluster-b"}, activationProbability: 1, probability: 1, delay: {max: "10s"}}
 ```
+
+## Inventory and coverage
+
+`failpoint.Keys()` lists declared switches and fault keys by name with their description, class,
+and kind.
+`KeyClassChaos` means the key was declared without `NoChaos`. Patterns fire eligible switch keys
+and fault keys. Check `Kind` to identify those supported by a rule.
+
+`registry.NeverExecuted()` lists the declared keys that no call reached on the registry.
+A call counts as soon as it reaches the key, even if nothing fires. The first execution records the
+key name. Later executions add one lock-free lookup and no allocation. A nil registry skips tracking.
+
+`registry.Configured()` says whether a declared failpoint or a nonempty rule set was ever installed.
+Temporal test clusters use it to decide whether to log never-executed keys during teardown.

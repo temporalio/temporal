@@ -1,7 +1,9 @@
 package failpoint_test
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -23,6 +25,22 @@ func (s *keySuite) TestKey() {
 	s.Equal("test.switch", testSwitch.String())
 	s.Equal("test key", testSwitch.Description())
 	s.Empty(failpoint.UndeclaredSwitch("test.undeclared").Description())
+}
+
+func (s *keySuite) TestKeys() {
+	keys := failpoint.Keys()
+	s.True(slices.IsSortedFunc(keys, func(a, b failpoint.KeyInfo) int { return cmp.Compare(a.Name, b.Name) }))
+	s.False(slices.ContainsFunc(keys, func(key failpoint.KeyInfo) bool { return key.Name == intKey.Name() }))
+	for _, want := range []failpoint.KeyInfo{
+		{Name: "test.switch", Description: "test key", Class: failpoint.KeyClassChaos, Kind: failpoint.KeyKindSwitch, Switch: testSwitch},
+		{Name: "test.only", Description: "test key", Class: failpoint.KeyClassNoChaos, Kind: failpoint.KeyKindSwitch, Switch: noChaosSwitch},
+		{Name: "test.error", Description: "test key", Class: failpoint.KeyClassChaos, Kind: failpoint.KeyKindFault, Fault: faultKey},
+		{Name: "errrule.nochaos", Description: "test key", Class: failpoint.KeyClassNoChaos, Kind: failpoint.KeyKindFault, Fault: noChaosFault},
+	} {
+		s.Run(want.Name, func(s *keySuite) {
+			s.Contains(keys, want)
+		})
+	}
 }
 
 func (s *keySuite) TestNewHookKey() {

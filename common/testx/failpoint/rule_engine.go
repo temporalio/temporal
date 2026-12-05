@@ -58,10 +58,9 @@ func (l *ruleList) candidates(name keyName) []candidate {
 	keysMu.Lock()
 	info := declaredKeys[string(name)]
 	keysMu.Unlock()
-	valueType := info.valueType()
 	var cs []candidate
 	for _, rule := range l.rules {
-		if rule.valueType() != valueType || !rule.Key.matches(name) || (info.noChaos && !rule.Key.exact()) {
+		if rule.keyKind() != info.kind || !rule.Key.matches(name) || (info.noChaos && !rule.Key.exact()) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
