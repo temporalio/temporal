@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,9 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
@@ -36,6 +39,7 @@ import (
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -1543,14 +1547,24 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 
 	// Inject StickyWorkerUnavailable for AddWorkflowTask on the sticky queue.
 	// This causes history to fall back to the normal queue.
-	env.InjectRequestFault(
-		func(req any) error {
-			r, ok := req.(*matchingservice.AddWorkflowTaskRequest)
-			if ok && r.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
-				return serviceerrors.NewStickyWorkerUnavailable()
-			}
-			return nil
-		})
+	var injected atomic.Bool
+	addWorkflowTask := failpointtest.Scoped(
+		failpointscope.RPCMethod.Matches(matchingservice.MatchingService_AddWorkflowTask_FullMethodName),
+	)
+	env.InjectFailpoint(grpcfaults.Request, addWorkflowTask).CallWith(func(req *matchingservice.AddWorkflowTaskRequest) error {
+		if req.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
+			injected.Store(true)
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
+		return nil
+	})
+	var stickyHandlerRan atomic.Bool
+	env.InjectFailpoint(grpcfaults.Response, addWorkflowTask).CallWith(func(result grpcfaults.Result) error {
+		if result.Request.(*matchingservice.AddWorkflowTaskRequest).GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_STICKY {
+			stickyHandlerRan.Store(true)
+		}
+		return nil
+	})
 
 	// Send an update. History tries sticky queue first, gets StickyWorkerUnavailable,
 	// and falls back to the normal queue.
@@ -1587,6 +1601,8 @@ func (s *WorkflowUpdateSuite) TestStickySpeculativeWorkflowTask_AcceptComplete_S
 	updateResult := <-updateResultCh
 	s.Equal("success-result-of-"+env.Tv().UpdateID(), testcore.DecodeString(s.T(), updateResult.GetOutcome().GetSuccess()))
 	s.EqualValues(0, res.ResetHistoryEventId)
+	s.True(injected.Load())
+	s.False(stickyHandlerRan.Load(), "matching handled the sticky AddWorkflowTask despite the injected error")
 
 	s.EqualHistoryEvents(`
 	  1 WorkflowExecutionStarted

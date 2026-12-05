@@ -1,172 +1,63 @@
 package httpfaults_test
 
 import (
-	"context"
 	"errors"
-	"io"
 	"net/http"
-	"reflect"
-	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/require"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/rpc/httpfaults"
+	"go.temporal.io/server/common/testing/failpointscope"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
 )
 
-func newRequest(t *testing.T) *http.Request {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, "http://example.com/cb1", nil)
-	require.NoError(t, err)
+type wrapSuite struct {
+	parallelsuite.Suite[*wrapSuite]
+}
+
+func TestWrapSuite(t *testing.T) {
+	parallelsuite.Run(t, &wrapSuite{})
+}
+
+func (s *wrapSuite) request(path string) *http.Request {
+	s.T().Helper()
+	req, err := http.NewRequest(http.MethodPost, "http://example.com"+path, nil)
+	s.NoError(err)
 	return req
 }
 
-type trackingBody struct {
-	io.Reader
-	closed   bool
-	closeErr error
-}
+func (s *wrapSuite) TestRuleScopedByNamespaceAndMethod() {
+	for _, key := range []failpoint.FaultKey{httpfaults.Request, httpfaults.Response} {
+		s.Run(key.Name(), func(s *wrapSuite) {
+			registry := failpoint.NewRegistry()
+			injectedErr := errors.New("injected")
+			s.NoError(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(key.Name()),
+				ActivationProbability: 1,
+				Scope:                 failpointscope.NamespaceID.Matches("target").And(failpointscope.RPCMethod.Matches("POST /a%2Fb/c")),
+				Errors:                []failpoint.ErrorChoice{{Err: injectedErr, Probability: 1}},
+			}}}))
+			original := &http.Response{StatusCode: http.StatusOK}
+			next := func(*http.Request) (*http.Response, error) { return original, nil }
+			wrapper := httpfaults.NewWrapper(registry)
 
-func (b *trackingBody) Close() error {
-	b.closed = true
-	return b.closeErr
-}
-
-func TestWrap_NilGeneratorReturnsNext(t *testing.T) {
-	t.Parallel()
-
-	next := func(*http.Request) (*http.Response, error) { return nil, nil }
-	require.Equal(
-		t,
-		reflect.ValueOf(next).Pointer(),
-		reflect.ValueOf(httpfaults.Wrap(nil, httpfaults.Scope{}, next)).Pointer(),
-	)
-}
-
-func TestWrap_RequestFault(t *testing.T) {
-	t.Parallel()
-
-	injectedErr := errors.New("injected")
-	generator := httpfaults.NewCallbackGenerator()
-	generator.RegisterRequestCallback(httpfaults.Scope{}, func(_ context.Context, operation string, req *httpfaults.Request) *httpfaults.Outcome {
-		require.Equal(t, "POST /cb1", operation)
-		require.Equal(t, "/cb1", req.Raw.URL.Path)
-		return &httpfaults.Outcome{Error: injectedErr}
-	})
-
-	called := false
-	wrapped := httpfaults.Wrap(generator, httpfaults.Scope{}, func(*http.Request) (*http.Response, error) {
-		called = true
-		return nil, nil
-	})
-	resp, err := wrapped(newRequest(t))
-
-	require.Nil(t, resp)
-	require.ErrorIs(t, err, injectedErr)
-	require.False(t, called)
-}
-
-func TestWrap_RequestFaultResponse(t *testing.T) {
-	t.Parallel()
-
-	injected := httpfaults.NewResponse(http.StatusServiceUnavailable, "injected")
-	generator := httpfaults.NewCallbackGenerator()
-	generator.RegisterRequestCallback(httpfaults.Scope{}, func(context.Context, string, *httpfaults.Request) *httpfaults.Outcome {
-		return &httpfaults.Outcome{Response: injected}
-	})
-
-	wrapped := httpfaults.Wrap(generator, httpfaults.Scope{}, func(*http.Request) (*http.Response, error) {
-		require.FailNow(t, "HTTP call should not run")
-		return nil, nil
-	})
-	resp, err := wrapped(newRequest(t))
-
-	require.NoError(t, err)
-	require.Same(t, injected, resp)
-}
-
-func TestWrap_ResponseFault(t *testing.T) {
-	t.Parallel()
-
-	body := &trackingBody{Reader: strings.NewReader("original")}
-	original := &http.Response{StatusCode: http.StatusOK, Body: body}
-	injected := httpfaults.NewResponse(http.StatusServiceUnavailable, "injected")
-	generator := httpfaults.NewCallbackGenerator()
-	generator.RegisterResponseCallback(httpfaults.Scope{}, func(
-		_ context.Context,
-		_ string,
-		_ *httpfaults.Request,
-		resp *http.Response,
-		callErr error,
-	) *httpfaults.Outcome {
-		require.Same(t, original, resp)
-		require.NoError(t, callErr)
-		return &httpfaults.Outcome{Response: injected}
-	})
-
-	wrapper := httpfaults.Wrap(generator, httpfaults.Scope{}, func(*http.Request) (*http.Response, error) {
-		return original, nil
-	})
-	resp, err := wrapper(newRequest(t))
-
-	require.NoError(t, err)
-	require.Same(t, injected, resp)
-	require.True(t, body.closed)
-	require.NoError(t, resp.Body.Close())
-}
-
-func TestWrap_ResponseFaultIncludesCloseError(t *testing.T) {
-	t.Parallel()
-
-	injectedErr := errors.New("injected")
-	closeErr := errors.New("close")
-	body := &trackingBody{closeErr: closeErr}
-	generator := httpfaults.NewCallbackGenerator()
-	generator.RegisterResponseCallback(httpfaults.Scope{}, func(context.Context, string, *httpfaults.Request, *http.Response, error) *httpfaults.Outcome {
-		return &httpfaults.Outcome{Error: injectedErr}
-	})
-	wrapper := httpfaults.Wrap(generator, httpfaults.Scope{}, func(*http.Request) (*http.Response, error) {
-		return &http.Response{Body: body}, nil
-	})
-
-	resp, err := wrapper(newRequest(t))
-
-	require.Nil(t, resp)
-	require.ErrorIs(t, err, injectedErr)
-	require.ErrorIs(t, err, closeErr)
-	require.True(t, body.closed)
-}
-
-func TestWrap_ScopedByNamespace(t *testing.T) {
-	t.Parallel()
-
-	injectedErr := errors.New("injected")
-	generator := httpfaults.NewCallbackGenerator()
-	generator.RegisterRequestCallback(httpfaults.Scope{NamespaceID: "target-ns"}, func(context.Context, string, *httpfaults.Request) *httpfaults.Outcome {
-		return &httpfaults.Outcome{Error: injectedErr}
-	})
-	next := func(*http.Request) (*http.Response, error) {
-		return httpfaults.NewResponse(http.StatusOK, "ok"), nil
+			for _, tc := range []struct {
+				name, namespace, path string
+				want                  error
+			}{
+				{name: "matching scope", namespace: "target", path: "/a%2Fb/c", want: injectedErr},
+				{name: "another namespace", namespace: "other", path: "/a%2Fb/c"},
+				{name: "another escaped path", namespace: "target", path: "/a/b%2Fc"},
+			} {
+				s.Run(tc.name, func(s *wrapSuite) {
+					resp, err := wrapper.Wrap(namespace.ID(tc.namespace), next)(s.request(tc.path))
+					s.ErrorIs(err, tc.want)
+					if tc.want == nil {
+						s.Same(original, resp)
+					}
+				})
+			}
+		})
 	}
-
-	_, err := httpfaults.Wrap(generator, httpfaults.Scope{NamespaceID: "target-ns"}, next)(newRequest(t))
-	require.ErrorIs(t, err, injectedErr)
-
-	resp, err := httpfaults.Wrap(generator, httpfaults.Scope{NamespaceID: "other-ns"}, next)(newRequest(t))
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	require.NoError(t, resp.Body.Close())
-}
-
-func TestNewResponse(t *testing.T) {
-	t.Parallel()
-
-	resp := httpfaults.NewResponse(http.StatusServiceUnavailable, "injected")
-	defer func() { require.NoError(t, resp.Body.Close()) }()
-
-	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
-	require.Equal(t, "503 Service Unavailable", resp.Status)
-	require.Equal(t, int64(len("injected")), resp.ContentLength)
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.Equal(t, "injected", string(body))
 }

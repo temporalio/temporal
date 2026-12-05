@@ -55,6 +55,13 @@ func (s *Service) Charge(ctx context.Context) error {
 Every call site checks `s.failpoints != nil` first: with failpoints off the registry is nil, so the
 call and the work of preparing its arguments, such as the scope, are skipped.
 
+The gRPC interceptor (`failpointgrpc.UnaryServerInterceptor`) and HTTP client wrapper
+(`failpointhttp.NewWrapper`) each expose `Request` and `Response` fault keys. Both use
+`FailWith` with the request context, so cancellation interrupts a fault wait. A request fault
+skips the handler or HTTP call. A response fault replaces its result and, for HTTP, closes
+any discarded response body. An optional scope function receives the original request once
+per call, along with the full method name for gRPC.
+
 ## Scope a failpoint
 
 A call site can say what it knows about an execution, such as the tenant it runs for. The package

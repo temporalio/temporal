@@ -1,39 +1,42 @@
 package grpcfaults
 
 import (
-	"context"
-
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/common/testing/failpointscope"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointgrpc"
 	"google.golang.org/grpc"
 )
 
+// Request and Response are fault keys scoped by namespace ID and full gRPC method.
+var (
+	Request  = failpointgrpc.Request
+	Response = failpointgrpc.Response
+)
+
+// Result is the argument supplied to callbacks on Response.
+type Result = failpointgrpc.Result
+
 // UnaryServerInterceptor returns a unary server interceptor that checks for
-// dynamically registered fault injection callbacks before and after the handler.
-//
-// This allows tests and configured generators to register callbacks that can
-// inspect requests/responses and inject faults on demand.
-//
-// Behavior:
-// - If no request generator is registered, the handler proceeds normally.
-// - Request callbacks are checked before the handler. A matched fault can skip the handler.
-// - Response callbacks are checked after the handler with its response and error. A matched fault can replace them.
-// - If no callbacks match, the handler's response and error are returned.
-func UnaryServerInterceptor(generator Generator) grpc.UnaryServerInterceptor {
-	if generator == nil {
-		return nil
-	}
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		// Check before the handler. A fault can short-circuit the call.
-		if outcome := generator.GenerateRequest(ctx, info.FullMethod, req); outcome != nil {
-			return outcome.Response, outcome.Error
+// failpoints before and after the handler. A nil registry needs no interceptor.
+// An optional resolveNamespaceID resolves names for requests without a namespace ID.
+func UnaryServerInterceptor(
+	registry *failpoint.Registry,
+	resolveNamespaceID func(namespace.Name) namespace.ID,
+) grpc.UnaryServerInterceptor {
+	return failpointgrpc.UnaryServerInterceptor(registry, func(method string, req any) failpoint.Scope {
+		var id namespace.ID
+		if request, ok := req.(interceptor.NamespaceIDGetter); ok {
+			id = namespace.ID(request.GetNamespaceId())
 		}
-
-		// Call the handler.
-		resp, err := handler(ctx, req)
-
-		// Check after the handler. A fault can replace the response or error.
-		if outcome := generator.GenerateResponse(ctx, info.FullMethod, req, resp, err); outcome != nil {
-			return outcome.Response, outcome.Error
+		if id == "" && resolveNamespaceID != nil {
+			if request, ok := req.(interceptor.NamespaceNameGetter); ok {
+				if name := namespace.Name(request.GetNamespace()); name != "" {
+					id = resolveNamespaceID(name)
+				}
+			}
 		}
-		return resp, err
-	}
+		return append(failpointscope.NamespaceScope(id), failpointscope.RPCMethod.Is(method))
+	})
 }
