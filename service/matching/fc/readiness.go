@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/namespace"
@@ -104,10 +105,17 @@ func NewReadiness(
 	config readinessConfig,
 ) *Readiness {
 	r := &Readiness{
-		timeSource:               timeSource,
-		concurrencyServiceClient: concurrencyServiceClient,
-		seed:                     maphash.MakeSeed(),
-		config:                   config,
+		timeSource: timeSource,
+		seed:       maphash.MakeSeed(),
+		config:     config,
+	}
+	if concurrencyServiceClient != nil {
+		r.concurrencyServiceClient = concurrency.NewBatchingClient(
+			concurrencyServiceClient,
+			config.clientBatcherOptions(),
+			timeSource,
+			r.reportConcurrencySlotsHint,
+		)
 	}
 	for i := range r.shards {
 		rs := &r.shards[i]
