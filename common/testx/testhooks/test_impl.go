@@ -3,18 +3,17 @@
 package testhooks
 
 import (
-	"sync"
+	"fmt"
+	"reflect"
 	"sync/atomic"
+
+	"go.temporal.io/testx/failpoint"
 )
 
-type hookKey struct {
-	id    keyID
-	scope any
-}
-
-type hookEntry[T any] struct {
-	value T
-	_     byte // Each registration has a distinct address even when T has zero size.
+// Key identifies a hook with value type T and scope type S.
+type Key[T any, S any] struct {
+	failpoint failpoint.HookKey[T]
+	dimension failpoint.Dimension
 }
 
 // TestHooks holds a registry of active test hooks. Create it with [NewTestHooks]
@@ -24,27 +23,33 @@ type hookEntry[T any] struct {
 // concerns into production code. In general you should prefer other ways of writing tests
 // wherever possible, and only use TestHooks sparingly, as a last resort.
 type TestHooks struct {
-	data *sync.Map
+	registry *failpoint.Registry
 }
 
 // NewTestHooks returns an empty registry.
 func NewTestHooks() TestHooks {
-	return TestHooks{data: &sync.Map{}}
+	return NewTestHooksOn(failpoint.NewRegistry())
 }
+
+func NewTestHooksOn(registry *failpoint.Registry) TestHooks {
+	return TestHooks{registry: registry}
+}
+
+func (th TestHooks) Registry() *failpoint.Registry { return th.registry }
 
 // Get gets the value of a test hook from the registry.
 //
 // TestHooks should be used sparingly, see comment on TestHooks.
 func Get[T any, S any](th TestHooks, key Key[T, S], scope S) (T, bool) {
 	var zero T
-	if th.data == nil {
+	if th.registry == nil {
 		// A zero-value TestHooks has no registered hooks.
 		return zero, false
 	}
-	if val, ok := th.data.Load(hookKey{key.id, scope}); ok {
-		return val.(*hookEntry[T]).value, true //nolint:revive
+	if key.dimension == (failpoint.Dimension{}) {
+		return key.failpoint.Execute(th.registry)
 	}
-	return zero, false
+	return key.failpoint.Execute(th.registry, key.dimension.Is(scopeString(scope)))
 }
 
 // Call calls a func() hook if present.
@@ -57,12 +62,24 @@ func Call[S any](th TestHooks, key Key[func(), S], scope S) {
 }
 
 // Set sets a test hook to a value with the given scope and returns a cleanup function to unset it.
-// The scope must be comparable.
+// The string form of the scope value must identify the scope.
 func Set[T any, S any](th TestHooks, key Key[T, S], val T, scope S) func() {
-	mk := hookKey{key.id, scope}
-	entry := &hookEntry[T]{value: val}
-	th.data.Store(mk, entry)
-	return func() { th.data.CompareAndDelete(mk, entry) }
+	matcher := failpoint.AnyScope
+	if key.dimension != (failpoint.Dimension{}) {
+		matcher = key.dimension.Matches(scopeString(scope))
+	}
+	// Each registration has a distinct address even when T has zero size.
+	fp := key.failpoint.NewFailpoint()
+	fp.Return(val)
+	th.registry.Set(fp, matcher)
+	return func() { th.registry.CompareAndDelete(fp, matcher) }
+}
+
+func scopeString(scope any) string {
+	if value := reflect.ValueOf(scope); value.Kind() == reflect.String {
+		return value.String()
+	}
+	return fmt.Sprintf("%v", scope)
 }
 
 // keyCounter provides unique IDs for keys.
@@ -70,7 +87,11 @@ var keyCounter atomic.Int64
 
 // NewKey returns a new key for a hook.
 func NewKey[T any, S any]() Key[T, S] {
-	return Key[T, S]{id: keyCounter.Add(1)}
+	key := Key[T, S]{failpoint: failpoint.NewHookKey[T](fmt.Sprintf("testhook.%d", keyCounter.Add(1)))}
+	if scopeType := reflect.TypeFor[S](); scopeType != reflect.TypeFor[globalScope]() {
+		key.dimension = failpoint.NewDimension("testhook." + scopeType.PkgPath() + "/" + scopeType.String())
+	}
+	return key
 }
 
 // Hook bundles a key and value for callers that supply the scope at runtime.

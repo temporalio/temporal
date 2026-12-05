@@ -57,6 +57,13 @@ func (s *registrySuite) TestCompareAndDelete() {
 	s.False(registry.CompareAndDelete(fp, matcher))
 }
 
+func (s *registrySuite) TestUndeclaredKeyDoesNotConfigureRegistry() {
+	registry := failpoint.NewRegistry()
+	key := failpoint.NewHookKey[int]("test.internal")
+	registry.Set(key.NewFailpoint(), failpoint.AnyScope)
+	s.False(registry.Configured())
+}
+
 func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
 	registry := failpoint.NewRegistry()
 	fp := failpoint.New(testSwitch)

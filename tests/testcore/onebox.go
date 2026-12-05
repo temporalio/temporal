@@ -124,6 +124,7 @@ const NamespaceCacheRefreshInterval = time.Second
 
 // newTemporal returns an instance that hosts full temporal in one process
 func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
+	registry := failpoint.NewRegistry()
 	impl := &temporalImpl{
 		logger:                    params.Logger,
 		serverConfig:              params.Config,
@@ -132,8 +133,8 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 		tokenProvider:             params.TokenProvider,
 		captureMetricsHandler:     params.CaptureMetricsHandler,
 		dcClient:                  dynamicconfig.NewMemoryClient(),
-		testHooks:                 testhooks.NewTestHooks(),
-		failpointRegistry:         failpoint.NewRegistry(),
+		testHooks:                 testhooks.NewTestHooksOn(registry),
+		failpointRegistry:         registry,
 		hostsByProtocolByService:  params.HostsByProtocolByService,
 		workerConfig:              params.WorkerConfig,
 		replicationStreamRecorder: NewReplicationStreamRecorder(),
@@ -153,7 +154,7 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 			config:          params.Config.ClusterMetadata,
 			mockAdminClient: params.MockAdminClient,
 		}),
-		temporal.WithTestHooks(impl.testHooks),
+		temporal.WithFailpointRegistry(registry),
 		temporal.WithAuthorizer(impl),
 		temporal.WithClaimMapper(func(*config.Config) authorization.ClaimMapper { return impl }),
 		temporal.WithAudienceGetter(func(*config.Config) authorization.JWTAudienceMapper { return nil }),
@@ -189,7 +190,6 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 			}
 		}))
 	}
-	baseServerOptions = append(baseServerOptions, temporal.WithFailpointRegistry(impl.failpointRegistry))
 	impl.baseServerOptions = append(baseServerOptions, params.AdditionalServerOptions...)
 
 	impl.clients = newClients(
