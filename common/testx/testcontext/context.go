@@ -111,21 +111,16 @@ func DefaultTimeout() time.Duration {
 // `go test -timeout` deadline. When it passes, [context.Cause] returns a
 // [*TimeoutError].
 //
-// The first call creates the test context and fixes its timeout. Later calls
-// return the same context, but an explicit different timeout fails instead
-// of being silently ignored.
+// The first call creates the test context and fixes its timeout. An explicit
+// different timeout on a later call fails the test.
 //
-// The deadline never changes, so the result is safe to cache, but it only
-// carries the decorators attached so far: [AttachDecorator] gives later calls
-// a decorated context and leaves one obtained earlier as it was. Obtain the
-// context after attaching decorators.
+// The result is stable and safe to cache. It sees decorators attached at any
+// time, including after it was obtained.
 func For(tb testing.TB, opts ...Option) context.Context {
 	tb.Helper()
 
 	st := getOrCreateContextState(tb, newConfig(opts))
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.current
+	return st.live
 }
 
 // Configure creates the test context for tb like [For], without returning it.
@@ -172,8 +167,9 @@ func newConfig(opts []Option) config {
 // AttachDecorator creates it with the default timeout. Call [Configure] with
 // [WithTimeout] first when using a custom timeout.
 //
-// A context obtained from [For] before the decorator was attached does not
-// have it; later calls do.
+// The decorator reaches contexts obtained from [For] before it was attached.
+// Decorators must only add values. Changing cancellation or the deadline fails
+// the test.
 func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.Context) context.Context) {
 	tb.Helper()
 
@@ -196,8 +192,30 @@ func AttachDecorator[K comparable](tb testing.TB, key K, decorator func(context.
 	if slices.Contains(st.decoratorKeys, any(key)) {
 		return
 	}
-	st.current = decorator(st.current)
+	decorated := decorator(st.current)
+	deadline, hasDeadline := st.current.Deadline()
+	decoratedDeadline, decoratedHasDeadline := decorated.Deadline()
+	if decorated.Done() != st.current.Done() || decoratedDeadline != deadline || decoratedHasDeadline != hasDeadline {
+		tb.Fatalf("testcontext: context decorator for key %v must only add values; it changed the context's cancellation or deadline (use Configure with WithTimeout for the deadline)", key)
+		return
+	}
+	st.current = decorated
 	st.decoratorKeys = append(st.decoratorKeys, key)
+}
+
+// liveContext is the context [For] returns. Cancellation and the deadline are
+// fixed by the base context, while Value reads the current decorated chain, so
+// decorators attached after a caller obtained the context still reach it.
+type liveContext struct {
+	context.Context // The undecorated base provides cancellation and the deadline.
+	st              *contextState
+}
+
+func (c *liveContext) Value(key any) any {
+	c.st.mu.Lock()
+	current := c.st.current
+	c.st.mu.Unlock()
+	return current.Value(key)
 }
 
 // contextState is the test context state shared by test helpers.
@@ -209,6 +227,7 @@ type contextState struct {
 	// base is the undecorated test context; immutable.
 	base   context.Context
 	cancel context.CancelFunc
+	live   *liveContext
 	// cause is the base context's deadline cause; immutable.
 	cause *TimeoutError
 
@@ -244,6 +263,7 @@ func newContextState(tb testing.TB, timeout time.Duration, explicitTimeout bool)
 	}
 	st.base = context.WithValue(ctx, ownerKey{}, st)
 	st.current = st.base
+	st.live = &liveContext{Context: st.base, st: st}
 	return st
 }
 

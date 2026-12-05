@@ -132,17 +132,21 @@ func TestWithTimeout(t *testing.T) {
 
 		synctest.Test(t, func(t *testing.T) {
 			tb := newRecordingTB()
-			tb.run(func() {
-				ctx := For(tb, WithTimeout(time.Second))
-				child, cancel := context.WithTimeout(ctx, time.Hour)
-				defer cancel()
+			t.Cleanup(tb.runCleanups)
+			ctx := For(tb, WithTimeout(time.Second))
+			cancelChild, cancel := context.WithCancel(ctx)
+			defer cancel()
+			timeoutChild, cancelTimeout := context.WithTimeout(ctx, time.Hour)
+			defer cancelTimeout()
 
-				<-child.Done()
+			<-cancelChild.Done()
+			<-timeoutChild.Done()
+			cause := context.Cause(ctx)
+			require.Equal(t, &TimeoutError{Timeout: time.Second, LimitedBy: limitExplicitTimeout}, cause)
+			for _, child := range []context.Context{cancelChild, timeoutChild} {
 				require.ErrorIs(t, child.Err(), context.DeadlineExceeded)
-				var timeoutErr *TimeoutError
-				require.ErrorAs(t, context.Cause(child), &timeoutErr)
-				require.Equal(t, &TimeoutError{Timeout: time.Second, LimitedBy: limitExplicitTimeout}, timeoutErr)
-			})
+				require.Same(t, cause, context.Cause(child))
+			}
 		})
 	})
 
@@ -303,20 +307,76 @@ func TestContextDecorators(t *testing.T) {
 		})
 	})
 
-	t.Run("new key after For reaches only later calls", func(t *testing.T) {
+	t.Run("new key after For reaches existing contexts", func(t *testing.T) {
 		t.Parallel()
 
 		type key struct{}
 
 		before := For(t)
+		derived, cancel := context.WithCancel(before)
+		defer cancel()
 		AttachDecorator(t, key{}, func(ctx context.Context) context.Context {
 			return context.WithValue(ctx, key{}, "decorated")
 		})
 
-		require.Nil(t, before.Value(key{}))
-		require.Equal(t, "decorated", For(t).Value(key{}))
+		after := For(t)
+		require.Same(t, before, after)
+		require.Equal(t, "decorated", before.Value(key{}))
+		require.Equal(t, "decorated", after.Value(key{}))
+		require.Equal(t, "decorated", derived.Value(key{}))
+		require.Equal(t, t.Name(), Name(derived))
 	})
+
+	for _, tc := range []struct {
+		name   string
+		change func(context.Context) (context.Context, context.CancelFunc)
+	}{
+		{name: "changes cancellation", change: context.WithCancel},
+		{name: "changes deadline", change: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			deadline, _ := ctx.Deadline()
+			return context.WithDeadline(ctx, deadline.Add(-time.Second))
+		}},
+		{name: "changes deadline without changing Done", change: func(ctx context.Context) (context.Context, context.CancelFunc) {
+			deadline, _ := ctx.Deadline()
+			return deadlineOverride{Context: ctx, deadline: deadline.Add(-time.Second)}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			type key struct{}
+			tb := newRecordingTB()
+			t.Cleanup(tb.runCleanups)
+			ctx := For(tb)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				AttachDecorator(tb, key{}, func(parent context.Context) context.Context {
+					changed, cancel := tc.change(parent)
+					if cancel != nil {
+						t.Cleanup(cancel)
+					}
+					return context.WithValue(changed, key{}, "invalid")
+				})
+			}()
+			<-done
+
+			require.Equal(t, "testcontext: context decorator for key {} must only add values; it changed the context's cancellation or deadline (use Configure with WithTimeout for the deadline)", tb.fatal())
+			require.Nil(t, ctx.Value(key{}))
+			AttachDecorator(tb, key{}, func(parent context.Context) context.Context {
+				return context.WithValue(parent, key{}, "valid")
+			})
+			require.Equal(t, "valid", ctx.Value(key{}))
+		})
+	}
 }
+
+type deadlineOverride struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineOverride) Deadline() (time.Time, bool) { return c.deadline, true }
 
 func TestCleanupCancelsContext(t *testing.T) {
 	t.Parallel()
