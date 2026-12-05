@@ -3,9 +3,12 @@ package parallelsuite
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -436,4 +439,172 @@ func (s *sequentialMethodsSuite) TestSequentialMethodsDoNotHoldBackOtherSuites(_
 	a, b := make(chan struct{}), make(chan struct{})
 	s.RunSequential("A", func(s *sequentialMethodsSuite) { Run(s.T(), &overlapSuite{}, a, b) })
 	s.RunSequential("B", func(s *sequentialMethodsSuite) { Run(s.T(), &overlapSuite{}, b, a) })
+}
+
+type goSuite struct{ Suite[*goSuite] }
+
+func TestGoSuite(t *testing.T) {
+	Run(t, &goSuite{})
+}
+
+func (s *goSuite) TestWorkerContextUsesTestContext() {
+	type key struct{}
+
+	tb := s.T()
+	name := tb.Name()
+	deadline, ok := s.Context().Deadline()
+	s.True(ok)
+
+	started, attached := make(chan struct{}), make(chan struct{})
+	s.Go(func(s *goSuite) {
+		before := s.Context()
+		close(started)
+		s.Rcv(attached)
+
+		s.Equal(name, testcontext.Name(before))
+		got, ok := before.Deadline()
+		s.True(ok)
+		s.Equal(deadline, got)
+		s.Nil(before.Value(key{}))
+		s.Equal("decorated", s.Context().Value(key{}))
+	})
+
+	s.Rcv(started)
+	testcontext.AttachDecorator(tb, key{}, func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, key{}, "decorated")
+	})
+	close(attached)
+}
+
+func (s *goSuite) TestWorkerAssertionReportsAtCallSite() {
+	s.Synctest(func(s *goSuite) {
+		tb := &goRecordingTB{TB: s.T()}
+		s.testState.tb = tb
+		location := make(chan string, 1)
+		continued := false
+		s.Go(func(s *goSuite) {
+			_, file, line, _ := runtime.Caller(0)
+			location <- fmt.Sprintf("%s:%d", filepath.Base(file), line+2)
+			s.Equal("want", "got")
+			continued = true
+		})
+
+		s.waitForGoroutines()
+		s.False(continued)
+		s.Len(tb.errors, 1)
+		s.Contains(tb.errors[0], <-location)
+		s.Contains(tb.errors[0], "Not equal")
+	})
+}
+
+func (s *goSuite) TestJoinBeforeMethodCleanup() {
+	checkJoinedBeforeCleanup(&s.Suite)
+}
+
+func (s *goSuite) TestJoinBeforeSubtestCleanup() {
+	s.Run("Run", func(s *goSuite) {
+		checkJoinedBeforeCleanup(&s.Suite)
+	})
+	s.RunSequential("RunSequential", func(s *goSuite) {
+		checkJoinedBeforeCleanup(&s.Suite)
+	})
+}
+
+func (s *goSuite) TestBlockingHelpersWakeOnFatalFailure() {
+	for _, tc := range []struct {
+		name string
+		wait func(*goSuite)
+		want string
+	}{
+		{
+			name: "Rcv",
+			wait: func(s *goSuite) { s.Rcv(make(chan int)) },
+			want: "context ended while waiting to receive from channel: context canceled",
+		},
+		{
+			name: "Snd",
+			wait: func(s *goSuite) { s.Snd(make(chan int), 1) },
+			want: "context ended while waiting to send to channel: context canceled",
+		},
+		{
+			name: "Join",
+			wait: func(s *goSuite) {
+				var wg sync.WaitGroup
+				wg.Add(1)
+				defer wg.Done()
+				s.Join(&wg)
+			},
+			want: "context ended while waiting for wait group: context canceled",
+		},
+	} {
+		s.Run(tc.name, func(s *goSuite) {
+			s.Synctest(func(s *goSuite) {
+				tb := &goRecordingTB{TB: s.T()}
+				s.testState.tb = tb
+
+				start := time.Now()
+				s.Go(func(s *goSuite) {
+					<-time.After(time.Second)
+					s.FailNow("worker failed")
+				})
+				tc.wait(s)
+
+				s.Equal(time.Second, time.Since(start))
+				s.Equal([]string{tc.want}, tb.fatals)
+			})
+		})
+	}
+}
+
+type goTopLevelSuite struct{ Suite[*goTopLevelSuite] }
+
+func TestGoJoinsTopLevel(t *testing.T) {
+	runGoTopLevelSuite(t, &goTopLevelSuite{})
+}
+
+func runGoTopLevelSuite(t *testing.T, root *goTopLevelSuite) {
+	Run(t, root, root)
+}
+
+func (s *goTopLevelSuite) TestJoinBeforeTopLevelCleanup(_ Sequential, root *goTopLevelSuite) {
+	checkJoinedBeforeCleanup(&root.Suite)
+}
+
+func checkJoinedBeforeCleanup[T TestingSuite](s *Suite[T]) {
+	t := s.T()
+	t.Helper()
+	finished := make(chan struct{})
+	s.Go(func(T) {
+		select {
+		case <-time.After(10 * time.Millisecond):
+			close(finished)
+		case <-t.Context().Done():
+		}
+	})
+	t.Cleanup(func() {
+		select {
+		case <-finished:
+		default:
+			t.Error("cleanup ran before the goroutine finished")
+		}
+	})
+}
+
+type goRecordingTB struct {
+	testing.TB
+	errors []string
+	fatals []string
+	failed bool
+}
+
+func (*goRecordingTB) Helper() {}
+
+func (r *goRecordingTB) Fail() { r.failed = true }
+
+func (r *goRecordingTB) Errorf(format string, args ...any) {
+	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+func (r *goRecordingTB) Fatalf(format string, args ...any) {
+	r.fatals = append(r.fatals, fmt.Sprintf(format, args...))
 }

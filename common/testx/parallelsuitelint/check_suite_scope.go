@@ -12,6 +12,7 @@ import (
 
 // suiteScopeChecker finds calls on a suite receiver after the suite started a subtest
 // or await attempt, where the receiver is sealed and the callback's suite must be used.
+// The same rule applies to callbacks started with Go.
 //
 //	func (s *suite) TestThing() {
 //		s.Run("child", func(s *suite) {
@@ -27,14 +28,15 @@ import (
 //	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 //
 // The fields are filled by a first pass over the package (aliases and writes) and
-// updated while walking each function body (reported and awaitParents).
+// updated while walking each function body (reported and callbackParents).
 type suiteScopeChecker struct {
-	pass         *analysis.Pass
-	aliases      map[types.Object]types.Object
-	handleOwners map[types.Object]types.Object
-	writes       map[types.Object]int
-	reported     map[token.Pos]bool
-	awaitParents map[types.Object]bool
+	pass            *analysis.Pass
+	aliases         map[types.Object]types.Object
+	handleOwners    map[types.Object]types.Object
+	writes          map[types.Object]int
+	reported        map[token.Pos]bool
+	callbackParents map[types.Object]string
+	goSuites        map[types.Object]bool
 }
 
 // alias counts a write to the variable on the left and, when the matching right side is
@@ -137,8 +139,8 @@ func (c *suiteScopeChecker) body(body *ast.BlockStmt, initial map[types.Object]b
 }
 
 // node applies the effects of one statement to state in evaluation order. Function
-// literals, defer and go statements are skipped here: a literal passed to Run or Await
-// is walked by call, and the others run at another time.
+// literals, defer and go statements are skipped here: a literal passed to Run, Await
+// or Go is walked by call, and the others run at another time.
 func (c *suiteScopeChecker) node(node ast.Node, state map[types.Object]bool, suite types.Object) {
 	ast.Inspect(node, func(n ast.Node) bool {
 		switch n := n.(type) {
@@ -187,7 +189,7 @@ func (c *suiteScopeChecker) reset(expr ast.Expr, state map[types.Object]bool) {
 //
 //   - Run or RunSequential seals the receiver and walks the callback with the receiver
 //     sealed. Calls on the receiver inside the callback are reported.
-//   - Await walks the callback with the receiver marked as an await parent.
+//   - Await or Go walks the callback with the receiver sealed for that callback.
 //   - Any other suite method on a sealed receiver is reported.
 //
 // The reports differ by cause:
@@ -213,7 +215,7 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		return
 	}
 	path := method.Pkg().Path()
-	if path == suitePath && !c.awaitParents[obj] && (method.Name() == "Run" || method.Name() == "RunSequential") {
+	if path == suitePath && c.callbackParents[obj] == "" && (method.Name() == "Run" || method.Name() == "RunSequential") {
 		state[obj] = true
 		for _, arg := range call.Args {
 			if fn, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
@@ -222,9 +224,16 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 		}
 		return
 	}
-	if path == suitePath && !state[obj] && method.Name() == "Await" {
-		c.awaitCallbacks(call, obj, state)
-		return
+	if path == suitePath && !state[obj] {
+		switch method.Name() {
+		case "Await":
+			c.scopedCallbacks(call, obj, state, "Await")
+			return
+		case "Go":
+			c.scopedCallbacks(call, obj, state, "Go")
+			return
+		default:
+		}
 	}
 	c.reportSealed(call, selection, state, obj)
 }
@@ -245,8 +254,8 @@ func (c *suiteScopeChecker) reportSealed(call *ast.CallExpr, selection *types.Se
 	guarded := suiteMethod(selection)
 	if guarded && !c.reported[call.Pos()] {
 		c.reported[call.Pos()] = true
-		if c.awaitParents[obj] {
-			c.pass.Reportf(call.Pos(), "use the callback suite inside Await; the parent uses a different assertion target and context")
+		if callback := c.callbackParents[obj]; callback != "" {
+			c.pass.Reportf(call.Pos(), "use the callback suite inside %s; the parent uses a different assertion target and context", callback)
 		} else {
 			c.pass.Reportf(call.Pos(), "parallelsuite receiver is sealed by Run; use the child callback suite")
 		}
@@ -302,13 +311,13 @@ func suiteBinding(pass *analysis.Pass, fields *ast.FieldList) types.Object {
 	return nil
 }
 
-// awaitCallbacks walks each callback of an Await call with the parent receiver sealed,
-// because an attempt has its own assertion target and context.
+// scopedCallbacks walks each callback of an Await or Go call with the parent receiver sealed.
+// Each attempt or goroutine has its own assertion target and context.
 //
 //	s.Await(func(s *suite) {
 //		s.Equal(1, 1) // expected: the attempt's suite
 //	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
-func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Object, state map[types.Object]bool) {
+func (c *suiteScopeChecker) scopedCallbacks(call *ast.CallExpr, parent types.Object, state map[types.Object]bool, name string) {
 	for _, arg := range call.Args {
 		callback, ok := ast.Unparen(arg).(*ast.FuncLit)
 		if !ok {
@@ -316,22 +325,58 @@ func (c *suiteScopeChecker) awaitCallbacks(call *ast.CallExpr, parent types.Obje
 		}
 		childState := maps.Clone(state)
 		childState[parent] = true
-		previous := c.awaitParents[parent]
-		c.awaitParents[parent] = true
+		previous := c.callbackParents[parent]
+		c.callbackParents[parent] = name
 		c.body(callback.Body, childState, suiteBinding(c.pass, callback.Type.Params))
-		c.awaitParents[parent] = previous
+		c.callbackParents[parent] = previous
 	}
 }
 
-// recordWrites counts how often each variable is written and records plain aliases, in
-// a pass that runs before any function body is analyzed. Increment statements add one
+func (c *suiteScopeChecker) recordGoSuite(call *ast.CallExpr) {
+	if len(call.Args) != 1 {
+		return
+	}
+	sel := suiteAccessor(c.pass, call)
+	if sel == nil || sel.Sel.Name != "Go" {
+		return
+	}
+	if callback, ok := ast.Unparen(call.Args[0]).(*ast.FuncLit); ok {
+		for _, field := range callback.Type.Params.List {
+			for _, name := range field.Names {
+				c.goSuites[c.pass.TypesInfo.Defs[name]] = true
+			}
+		}
+	}
+}
+
+func (c *suiteScopeChecker) plainGoroutine(stmt *ast.GoStmt) {
+	fn, ok := ast.Unparen(stmt.Call.Fun).(*ast.FuncLit)
+	if !ok {
+		return
+	}
+	for node := range ast.Preorder(fn.Body) {
+		call, ok := node.(*ast.CallExpr)
+		if !ok || c.reported[call.Pos()] {
+			continue
+		}
+		sel, _ := selectedFunction(c.pass, call)
+		selection := c.pass.TypesInfo.Selections[sel]
+		if selection != nil && selection.Kind() == types.MethodVal && suiteMethod(selection) && !c.goSuites[c.root(sel.X)] {
+			c.reported[call.Pos()] = true
+			c.pass.Reportf(call.Pos(), "use s.Go instead of a plain goroutine: assertions are unsafe off the test goroutine")
+		}
+	}
+}
+
+// recordBindings records each variable's writes, aliases and whether it came from a
+// Go callback before any function body is analyzed. Increment statements add one
 // write, and range variables add two so that they never count as single-assignment
 // aliases.
 //
 //	x := s       // one write: alias of s
 //	x = other    // second write: no longer an alias
 //	for _, x := range suites {} // x is never trusted
-func (c *suiteScopeChecker) recordWrites(n ast.Node) bool {
+func (c *suiteScopeChecker) recordBindings(n ast.Node) bool {
 	switch n := n.(type) {
 	case *ast.AssignStmt:
 		for i, lhs := range n.Lhs {
@@ -341,6 +386,8 @@ func (c *suiteScopeChecker) recordWrites(n ast.Node) bool {
 		for i, lhs := range n.Names {
 			c.alias(lhs, n.Values, i)
 		}
+	case *ast.CallExpr:
+		c.recordGoSuite(n)
 	case *ast.IncDecStmt:
 		if id, ok := n.X.(*ast.Ident); ok {
 			c.writes[c.pass.TypesInfo.ObjectOf(id)]++
@@ -356,19 +403,20 @@ func (c *suiteScopeChecker) recordWrites(n ast.Node) bool {
 	return true
 }
 
-// checkSuiteScope keeps suite API calls on the active subtest or await attempt.
+// checkSuiteScope keeps suite API calls on the active subtest, await attempt or goroutine.
 // A parent may start further sibling subtests after Run.
 func checkSuiteScope(pass *analysis.Pass) {
 	c := &suiteScopeChecker{
-		pass:         pass,
-		aliases:      make(map[types.Object]types.Object),
-		handleOwners: make(map[types.Object]types.Object),
-		writes:       make(map[types.Object]int),
-		reported:     make(map[token.Pos]bool),
-		awaitParents: make(map[types.Object]bool),
+		pass:            pass,
+		aliases:         make(map[types.Object]types.Object),
+		handleOwners:    make(map[types.Object]types.Object),
+		writes:          make(map[types.Object]int),
+		reported:        make(map[token.Pos]bool),
+		callbackParents: make(map[types.Object]string),
+		goSuites:        make(map[types.Object]bool),
 	}
 	for _, file := range pass.Files {
-		ast.Inspect(file, c.recordWrites)
+		ast.Inspect(file, c.recordBindings)
 	}
 	for _, file := range pass.Files {
 		for _, decl := range file.Decls {
@@ -378,6 +426,13 @@ func checkSuiteScope(pass *analysis.Pass) {
 					suite = suiteBinding(pass, fn.Type.Params)
 				}
 				c.body(fn.Body, make(map[types.Object]bool), suite)
+			}
+		}
+	}
+	for _, file := range pass.Files {
+		for node := range ast.Preorder(file) {
+			if stmt, ok := node.(*ast.GoStmt); ok {
+				c.plainGoroutine(stmt)
 			}
 		}
 	}

@@ -8,3 +8,7 @@ import (
 func (s *analyzerSuite) TestSuiteScope() {
 	analysistest.Run(s.T(), analysistest.TestData(), parallelsuitelint.Analyzer, "suitescope")
 }
+
+func (s *analyzerSuite) TestGoroutineScope() {
+	analysistest.Run(s.T(), analysistest.TestData(), parallelsuitelint.Analyzer, "suitegoroutine")
+}
