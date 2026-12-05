@@ -8264,20 +8264,123 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 	}
 }
 
-// TestQueryWorkflowStickyWithoutExclusiveDirective tests that a sticky query for a workflow without an exclusive binding
+// TestQueryWorkflowStickyWithoutSessionDirective tests that a sticky query for a workflow that is not bound to a worker
 // fails at once when the queue has no recent poller, without reading the queue's metadata, as for any sticky query.
-func TestQueryWorkflowStickyWithoutExclusiveDirective(t *testing.T) {
+func TestQueryWorkflowStickyWithoutSessionDirective(t *testing.T) {
 	t.Parallel()
 	tv := testvars.New(t)
-	for _, directive := range []*taskqueuespb.TaskSessionDirective{nil, {}} {
-		// The strict mock fails the test on any metadata read.
-		engine := &matchingEngineImpl{taskManager: persistence.NewMockTaskManager(gomock.NewController(t)), logger: log.NewTestLogger()}
-		response, err := engine.QueryWorkflow(t.Context(), &matchingservice.QueryWorkflowRequest{
-			NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), SessionDirective: directive,
+	// The strict mock fails the test on any metadata read.
+	engine := &matchingEngineImpl{taskManager: persistence.NewMockTaskManager(gomock.NewController(t)), logger: log.NewTestLogger()}
+	response, err := engine.QueryWorkflow(t.Context(), &matchingservice.QueryWorkflowRequest{
+		NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(),
+	})
+	require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+	require.Nil(t, response)
+	require.Empty(t, engine.partitions)
+}
+
+// TestMultiSessionQueryAdmission verifies that a query on a workflow bound to a multi-session worker waits for a worker
+// that heartbeats or polled recently, even after its sticky partition was unloaded, and is reported unavailable only
+// when the worker is dead, so History can move the workflow. A registry failure is not a death signal.
+func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
+	for _, tc := range []struct {
+		name      string
+		recent    bool
+		unloaded  bool
+		lookup    bool
+		lookupErr error
+		admitted  bool
+	}{
+		{name: "live worker without poll history", lookup: true, admitted: true},
+		{name: "recent poller", recent: true, admitted: true},
+		{name: "reloaded partition, worker still heartbeating", unloaded: true, lookup: true, admitted: true},
+		{name: "dead worker", lookup: true, lookupErr: serviceerror.NewNotFound("worker missing")},
+		{name: "reloaded partition, worker gone", unloaded: true, lookup: true, lookupErr: serviceerror.NewNotFound("worker missing")},
+		{name: "registry RPC failure", lookup: true, lookupErr: serviceerror.NewUnavailable("registry unavailable")},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).
+				StickyPartition(tv.StickyTaskQueue().GetName())
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NoError(t, pm.WaitUntilInitialized(ctx))
+			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+			metadata := &pollMetadata{
+				workerInstanceKey: tv.WorkerInstanceKey(),
+				sessionOptions:    multiSessionOptions(),
+				conditions:        &matchingservice.PollConditions{NoWait: true},
+			}
+			_, _, err = pm.PollTask(context.WithValue(ctx, identityKey, tv.WorkerIdentity()), metadata)
+			require.ErrorIs(t, err, errNoTasks)
+			if !tc.recent {
+				queue.RemovePoller(pollerIdentity(tv.WorkerIdentity()))
+				require.False(t, stickyWorkerAvailable(pm))
+			}
+			if tc.lookup {
+				s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), &matchingservice.DescribeWorkerRequest{
+					NamespaceId: tv.NamespaceID().String(),
+					Request:     &workflowservice.DescribeWorkerRequest{Namespace: s.ns.Name().String(), WorkerInstanceKey: partition.RpcName()},
+				}).Return(&matchingservice.DescribeWorkerResponse{}, tc.lookupErr)
+			}
+			if tc.unloaded {
+				s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
+			}
+
+			request := &matchingservice.QueryWorkflowRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(),
+				QueryRequest: &workflowservice.QueryWorkflowRequest{
+					Namespace: s.ns.Name().String(), Execution: tv.WorkflowExecution(),
+					Query: &querypb.WorkflowQuery{QueryType: "q"},
+				},
+				SessionDirective: &taskqueuespb.TaskSessionDirective{},
+			}
+			if !tc.admitted {
+				_, err := s.matchingEngine.QueryWorkflow(ctx, request)
+				if _, unavailable := errors.AsType[*serviceerror.Unavailable](tc.lookupErr); unavailable {
+					require.ErrorIs(t, err, tc.lookupErr)
+				} else {
+					require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+				}
+				return
+			}
+
+			queryResult := future.NewFuture[*matchingservice.QueryWorkflowResponse]()
+			go func() {
+				response, err := s.matchingEngine.QueryWorkflow(ctx, request)
+				queryResult.Set(response, err)
+			}()
+			await.Require(ctx, t, func(t *await.T) {
+				current, _, err := s.matchingEngine.getTaskQueuePartitionManager(t.Context(), partition, false, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.NotNil(t, current)
+				data := &current.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).matcher.data
+				data.lock.Lock()
+				defer data.lock.Unlock()
+				require.Equal(t, 1, data.tasks.Len())
+			}, 5*time.Second, 10*time.Millisecond)
+			require.False(t, queryResult.Ready())
+
+			current, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+			require.NoError(t, err)
+			task, _, err := current.PollTask(ctx, &pollMetadata{})
+			require.NoError(t, err)
+			require.NotNil(t, task)
+			require.True(t, task.isQuery())
+			task.finish(nil)
+			answer := payloads.EncodeString("answer")
+			require.NoError(t, s.matchingEngine.RespondQueryTaskCompleted(ctx, &matchingservice.RespondQueryTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskId: task.query.taskID,
+				CompletedRequest: &workflowservice.RespondQueryTaskCompletedRequest{
+					CompletedType: enumspb.QUERY_RESULT_TYPE_ANSWERED, QueryResult: answer,
+				},
+			}, metrics.NoopMetricsHandler))
+			response, err := queryResult.Get(ctx)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, answer, response.GetQueryResult())
 		})
-		require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
-		require.Nil(t, response)
-		require.Empty(t, engine.partitions)
 	}
 }
 
