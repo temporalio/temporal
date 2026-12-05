@@ -20,6 +20,7 @@ linters:
     - iotamixing
     - testifylint
     - parallelsuitelint
+    - failpointlint
   settings:
     custom:
       parallelsuitelint:
@@ -43,6 +44,9 @@ linters:
             - go.temporal.io/server/tests/testcore/...
             - go.temporal.io/server/tests/testutils/...
             - go.temporal.io/server/tools/...
+      failpointlint:
+        type: module
+        description: Require a nil check on the failpoint registry before failpoint calls.
     staticcheck:
       checks:
         - "all"

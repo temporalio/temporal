@@ -5,3 +5,6 @@ plugins:
   - module: go.temporal.io/testx/parallelsuitelint
     import: go.temporal.io/testx/parallelsuitelint/golangci
     path: ../common/testx/parallelsuitelint
+  - module: go.temporal.io/testx/failpointlint
+    import: go.temporal.io/testx/failpointlint/golangci
+    path: ../common/testx/failpointlint
