@@ -10,8 +10,10 @@ import (
 	"go.temporal.io/server/common/health"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/retrypolicy"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/testx/failpoint"
 )
 
 const (
@@ -1420,7 +1422,7 @@ Default is 0, means, namespace will be deleted immediately.`,
 	MatchingNamespaceRPS = NewNamespaceIntSetting(
 		"matching.namespaceRPS",
 		0,
-		`MatchingNamespaceRPS is namespace rate limit per second for each matching host. 
+		`MatchingNamespaceRPS is namespace rate limit per second for each matching host.
 If value less or equal to 0, will fall back to MatchingRPS`,
 	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
@@ -2014,7 +2016,7 @@ replaces a page token's branch token when it identifies the current branch but h
 	HistoryNamespaceRPS = NewNamespaceIntSetting(
 		"history.namespaceRPS",
 		0,
-		`HistoryNamespaceRPS is namespace rate limit per second for each history host. 
+		`HistoryNamespaceRPS is namespace rate limit per second for each history host.
 If value less or equal to 0, will fall back to HistoryRPS`,
 	)
 	HistoryPersistenceMaxQPS = NewGlobalIntSetting(
@@ -3529,7 +3531,7 @@ also accepted and applies to all appends. An invalid value disables the rate lim
 		true,
 		`If true, the run created by ResetWorkflowExecution is tagged with the reset request's ID, so a retry
 with the same request ID returns the existing reset run instead of creating another one. If false, the
-reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old 
+reset run inherits the request ID of the original run's start. This config exists to safely rollback to the old
 behavior, and will be removed in the future.`,
 	)
 	EnableSignalWithStartRequestIDDeduplication = NewNamespaceBoolSetting(
@@ -3972,7 +3974,7 @@ When enabled, the scavenger will delete completed workflow execution data that a
 		"worker.adminBatcherGlobalRPS",
 		0,
 		`AdminBatcherGlobalRPS controls the rps of all admin batch operations across all worker hosts.
-The configured value will be divided by the number of worker hosts to get the per host rps limit. 
+The configured value will be divided by the number of worker hosts to get the per host rps limit.
 0 means no global limit and each host will use AdminBatcherHostRPS.`,
 	)
 	WorkerParentCloseMaxConcurrentActivityExecutionSize = NewGlobalIntSetting(
@@ -4187,5 +4189,22 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 		"system.timeSkippingMaxAccumulatedDuration",
 		10*365*24*time.Hour,
 		"TimeSkippingMaxAccumulatedDuration caps the total time skipped by an execution.",
+	)
+
+	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
+		"testing.failpointRules",
+		func(value any) (failpoint.RuleSetSpec, error) {
+			spec, err := failpoint.DecodeRules(value)
+			if err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
+				return failpoint.RuleSetSpec{}, err
+			}
+			return spec, nil
+		},
+		failpoint.RuleSetSpec{},
+		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
+A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )
