@@ -20,6 +20,7 @@ import (
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/collection"
+	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/effect"
 	"go.temporal.io/server/common/failure"
@@ -879,6 +880,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			return nil, err
 		}
 	}
+
+	// Make the full command list of the completed task (including merged pages) available to
+	// whoever installed a holder with contextutil.WithTaskCompletionCommands. No-op without a holder.
+	contextutil.SetTaskCompletionCommands(ctx, commands)
 
 	return resp, nil
 }
