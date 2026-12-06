@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,6 +16,9 @@ import (
 	"github.com/stretchr/testify/require"
 	testifysuite "github.com/stretchr/testify/suite"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/internal/blocking"
+	"go.temporal.io/testx/internal/nurseryjoin"
+	"go.temporal.io/testx/nursery"
 	"go.temporal.io/testx/testcontext"
 )
 
@@ -24,7 +28,8 @@ type TestingSuite interface {
 	//nolint:revive // ctx is last so callers can pass nil to mean "no override"; SA1012 forbids passing nil as the first ctx arg.
 	copySuite(t *testing.T, parallel bool, assertT require.TestingT, ctx context.Context) TestingSuite
 	//nolint:revive // see copySuite above.
-	initSuite(t *testing.T, parallel bool, assertT require.TestingT, ctx context.Context)
+	initSuite(t *testing.T, parallel bool, assertT require.TestingT, testState *suiteTestState, ctx context.Context)
+	waitForGoroutines()
 }
 
 // AssertionsInitializer may be implemented by an embedded suite to bind
@@ -45,6 +50,13 @@ type Suite[T TestingSuite] struct {
 	runParallel bool
 	assertT     require.TestingT
 	ctx         context.Context // override set in initSuite; nil means "use the test context"
+	ownState    suiteTestState
+	testState   *suiteTestState
+}
+
+type suiteTestState struct {
+	tb     testing.TB
+	goUsed atomic.Bool
 }
 
 // copySuite creates a fresh suite instance initialized for the given *testing.T.
@@ -54,7 +66,11 @@ type Suite[T TestingSuite] struct {
 //nolint:revive // ctx is last so callers can pass nil to mean "no override"; SA1012 forbids passing nil as the first ctx arg.
 func (s *Suite[T]) copySuite(t *testing.T, parallel bool, assertT require.TestingT, ctx context.Context) TestingSuite {
 	cp := reflect.New(reflect.TypeFor[T]().Elem()).Interface().(T)
-	cp.initSuite(t, parallel, assertT, ctx)
+	var testState *suiteTestState
+	if t == s.guardT.T {
+		testState = s.testState
+	}
+	cp.initSuite(t, parallel, assertT, testState, ctx)
 	if initializer, ok := any(cp).(AssertionsInitializer); ok {
 		initializer.InitAssertions()
 	}
@@ -62,13 +78,19 @@ func (s *Suite[T]) copySuite(t *testing.T, parallel bool, assertT require.Testin
 }
 
 //nolint:revive // see copySuite above.
-func (s *Suite[T]) initSuite(t *testing.T, parallel bool, assertT require.TestingT, ctx context.Context) {
+func (s *Suite[T]) initSuite(t *testing.T, parallel bool, assertT require.TestingT, testState *suiteTestState, ctx context.Context) {
 	g := &s.guardT
 	g.name = t.Name()
 	g.T = t
 	g.hasSubtests.Store(false)
 	s.runParallel = parallel
 	s.ctx = ctx
+	if testState == nil {
+		s.ownState.tb = t
+		s.ownState.goUsed.Store(false)
+		testState = &s.ownState
+	}
+	s.testState = testState
 	if s.runParallel {
 		t.Parallel() //nolint:testifylint // parallelsuite intentionally supports parallel tests
 	}
@@ -105,7 +127,12 @@ func (s *Suite[T]) AssertionT() require.TestingT {
 
 // Context returns the test-scoped context (created from [testcontext]).
 // Inside an [Await] callback, it returns the await-scoped context.
+// Inside a [Suite.Go] callback, it returns the shared nursery context, which
+// sees decorators attached later and is canceled on the first fatal goroutine failure.
 func (s *Suite[T]) Context() context.Context {
+	if gt, ok := s.assertT.(*nursery.T); ok {
+		return gt.Context()
+	}
 	if s.ctx != nil {
 		return s.ctx
 	}
@@ -118,7 +145,11 @@ func (s *Suite[T]) Context() context.Context {
 func (s *Suite[T]) Rcv[V any](ch <-chan V) V {
 	t := s.T()
 	t.Helper()
-	return await.Rcv(t, ch)
+	if !s.testState.goUsed.Load() {
+		return await.Rcv(t, ch)
+	}
+	ctx, tb := s.goroutineWaitScope()
+	return blocking.Rcv(ctx, tb, ch)
 }
 
 // Snd waits to send value to ch.
@@ -126,14 +157,48 @@ func (s *Suite[T]) Rcv[V any](ch <-chan V) V {
 func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	t := s.T()
 	t.Helper()
-	await.Snd(t, ch, value)
+	if !s.testState.goUsed.Load() {
+		await.Snd(t, ch, value)
+		return
+	}
+	ctx, tb := s.goroutineWaitScope()
+	blocking.Snd(ctx, tb, ch, value)
 }
 
 // Join waits for wg to finish or fails the test when its context ends.
 func (s *Suite[T]) Join(wg *sync.WaitGroup) {
 	t := s.T()
 	t.Helper()
-	await.Join(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
+	if !s.testState.goUsed.Load() {
+		await.Join(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
+		return
+	}
+	ctx, tb := s.goroutineWaitScope()
+	blocking.Join(ctx, tb, wg)
+}
+
+func (s *Suite[T]) goroutineWaitScope() (context.Context, blocking.TestingT) {
+	var tb blocking.TestingT = s.testState.tb
+	if gt, ok := s.assertT.(*nursery.T); ok {
+		tb = gt
+	}
+	return nursery.Context(s.testState.tb), tb
+}
+
+// Go runs fn in a new goroutine with a suite whose assertions are safe there.
+// See [nursery.Go].
+func (s *Suite[T]) Go(fn func(T)) {
+	t := s.T()
+	s.testState.goUsed.Store(true)
+	nursery.GoSkip(s.testState.tb, 1, func(gt *nursery.T) {
+		fn(s.copySuite(t, false, gt, nil).(T))
+	})
+}
+
+func (s *Suite[T]) waitForGoroutines() {
+	if s.testState.goUsed.Load() {
+		nurseryjoin.Join(s.testState.tb)
+	}
 }
 
 // Run creates a parallel subtest. The callback receives a fresh copy of the
@@ -152,7 +217,9 @@ func (s *Suite[T]) run(name string, parallel bool, fn func(T)) bool {
 	pt := s.guardT.T // grab T before sealing
 	s.guardT.markHasSubtests()
 	return pt.Run(name, func(t *testing.T) {
-		fn(s.copySuite(t, parallel, nil, nil).(T))
+		child := s.copySuite(t, parallel, nil, nil)
+		defer child.waitForGoroutines()
+		fn(child.(T))
 	})
 }
 
@@ -162,7 +229,9 @@ func (s *Suite[T]) Synctest(fn func(T)) {
 	t := s.T()
 	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
-		fn(s.copySuite(t, false, nil, nil).(T))
+		child := s.copySuite(t, false, nil, nil)
+		defer child.waitForGoroutines()
+		fn(child.(T))
 	})
 }
 
@@ -284,7 +353,8 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 
 	// A suite with Sequential methods starts non-parallel, because Go forbids t.Setenv
 	// under a parallel ancestor, and becomes parallel after they have run.
-	s.initSuite(t, len(sequential) == 0, nil, nil)
+	s.initSuite(t, len(sequential) == 0, nil, nil, nil)
+	defer s.waitForGoroutines()
 	if initializer, ok := any(s).(AssertionsInitializer); ok {
 		initializer.InitAssertions()
 	}
@@ -293,6 +363,7 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 		for _, method := range methods {
 			t.Run(method.Name, func(t *testing.T) {
 				cpS := s.copySuite(t, isParallel, nil, nil)
+				defer cpS.waitForGoroutines()
 				callArgs := []reflect.Value{reflect.ValueOf(cpS)}
 				if sequentialMethod(method) {
 					callArgs = append(callArgs, reflect.ValueOf(Sequential{}))
