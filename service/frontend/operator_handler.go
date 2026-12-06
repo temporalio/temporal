@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/server/client/admin"
 	"go.temporal.io/server/client/frontend"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/authorization"
 	clustermetadata "go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -68,6 +69,7 @@ type (
 		nexusEndpointClient    *NexusEndpointClient
 		namespaceHandler       *namespaceHandler
 		clientBean             svc.Bean
+		authInterceptor        *authorization.Interceptor
 	}
 
 	NewOperatorHandlerImplArgs struct {
@@ -87,6 +89,7 @@ type (
 		nexusEndpointClient    *NexusEndpointClient
 		namespaceHandler       *namespaceHandler
 		clientBean             svc.Bean
+		authInterceptor        *authorization.Interceptor
 	}
 )
 
@@ -119,6 +122,7 @@ func NewOperatorHandlerImpl(
 		nexusEndpointClient:    args.nexusEndpointClient,
 		namespaceHandler:       args.namespaceHandler,
 		clientBean:             args.clientBean,
+		authInterceptor:        args.authInterceptor,
 	}
 
 	return handler
@@ -228,11 +232,39 @@ func (h *OperatorHandlerImpl) validateNamespaceIsActive(resp *workflowservice.De
 	return serviceerror.NewNamespaceNotActive(resp.GetNamespaceInfo().GetName(), currentCluster, activeCluster)
 }
 
+// authorizeClusterLevelSearchAttributeChange authorizes a change to the search attributes of the
+// whole cluster (ie: the Elasticsearch index mapping and cluster metadata) as a cluster-level call,
+// without the request's namespace: having a role on that namespace is not enough. With the default
+// authorizer, it requires the system admin role.
+func (h *OperatorHandlerImpl) authorizeClusterLevelSearchAttributeChange(
+	ctx context.Context,
+	apiName string,
+	request any,
+) error {
+	// Claims are not set when the caller didn't provide any auth info (the authorizer decides).
+	var claims *authorization.Claims
+	if mappedClaims, ok := ctx.Value(authorization.MappedClaims).(*authorization.Claims); ok {
+		claims = mappedClaims
+	}
+	_, err := h.authInterceptor.Authorize(ctx, claims, &authorization.CallTarget{
+		APIName: apiName,
+		Request: request,
+	})
+	return err
+}
+
 func (h *OperatorHandlerImpl) addSearchAttributesElasticsearch(
 	ctx context.Context,
 	request *operatorservice.AddSearchAttributesRequest,
 	visManager manager.VisibilityManager,
 ) error {
+	// Custom search attributes are added to the index mapping and cluster metadata, ie: to every
+	// namespace.
+	err := h.authorizeClusterLevelSearchAttributeChange(ctx, operatorservice.OperatorService_AddSearchAttributes_FullMethodName, request)
+	if err != nil {
+		return err
+	}
+
 	indexName := visManager.GetIndexName()
 	currentSearchAttributes, err := h.saManager.GetSearchAttributes(indexName, true)
 	if err != nil {
@@ -436,7 +468,11 @@ func (h *OperatorHandlerImpl) removeSearchAttributesInternal(
 	}
 	if request.GetNamespace() == "" {
 		// Without a namespace, only custom search attributes registered in cluster metadata can be
-		// removed.
+		// removed, ie: from every namespace.
+		err := h.authorizeClusterLevelSearchAttributeChange(ctx, operatorservice.OperatorService_RemoveSearchAttributes_FullMethodName, request)
+		if err != nil {
+			return err
+		}
 		return h.removeSearchAttributesElasticsearch(ctx, request, visManager)
 	}
 
@@ -462,6 +498,14 @@ func (h *OperatorHandlerImpl) removeSearchAttributesInternal(
 	// always set one.
 	if len(clusterLevel) > 0 && h.config.EnableElasticsearchNamespaceSearchAttributeAliases() {
 		return serviceerror.NewInvalidArgumentf(errSearchAttributeIsClusterLevelRemoveMessage, clusterLevel[0])
+	}
+	// Removing them from cluster metadata changes every namespace, not just the request's one. It's
+	// authorized before any change, so that a request that is not allowed changes nothing.
+	if len(clusterLevel) > 0 {
+		err := h.authorizeClusterLevelSearchAttributeChange(ctx, operatorservice.OperatorService_RemoveSearchAttributes_FullMethodName, request)
+		if err != nil {
+			return err
+		}
 	}
 	if len(aliases) > 0 {
 		if err := h.removeSearchAttributeAliases(ctx, request.GetNamespace(), aliases, visManager); err != nil {
