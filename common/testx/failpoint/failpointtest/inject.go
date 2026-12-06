@@ -31,8 +31,8 @@ func Scoped(matcher failpoint.Matcher) Option {
 }
 
 // Inject registers a new failpoint for key in registry and returns it for the test to configure.
-// When the test ends, it removes the failpoint, unless the test replaced it, and disables it,
-// and it fails the test if the failpoint never fired, unless it has the MayNotFire option.
+// When the test ends, it removes its registration if still current and disables the failpoint.
+// The test fails if the failpoint never fired unless MayNotFire is set.
 func Inject(
 	t testing.TB,
 	registry *failpoint.Registry,
@@ -47,13 +47,12 @@ func Inject(
 	if registry == nil {
 		t.Fatal("failpointtest.Inject: the registry is nil")
 	}
-	fp := failpoint.New(key).RecordMisses()
-	registry.Set(fp, options.matcher)
+	fp := failpoint.New(key)
+	fp.RecordMisses()
+	remove := registry.Set(fp, options.matcher)
 	t.Cleanup(func() {
-		// Remove only this registration; the test may have replaced it.
-		if registry.Get(key, options.matcher) == fp {
-			registry.Delete(key, options.matcher)
-		}
+		remove()
+		// Set disables a replaced failpoint. The test may have reconfigured it since then.
 		fp.Disable()
 		// A failpoint with the wrong key or scope would otherwise make the test pass without
 		// testing anything.
