@@ -78,10 +78,10 @@ func (s *injectSuite) TestInject() {
 	s.Run("Scoped limits the failpoint to the scope", func(s *injectSuite) {
 		registry := failpoint.NewRegistry()
 		rec := &recordingTB{TB: s.T()}
-		matcher := tenant.Matches("t1")
+		matcher := tenant.Matches("acme")
 		failpointtest.Inject(rec, registry, injectKey, failpointtest.Scoped(matcher)).On()
-		s.True(injectKey.Trip(registry, tenant.Is("t1")))
-		s.False(injectKey.Trip(registry, tenant.Is("t2")))
+		s.True(injectKey.Trip(registry, tenant.Is("acme")))
+		s.False(injectKey.Trip(registry, tenant.Is("globex")))
 
 		rec.finish()
 		s.Nil(registry.Get(injectKey, matcher))
@@ -142,38 +142,38 @@ func (s *injectSuite) TestInject() {
 		}{
 			{
 				name:    "the failpoint never fired and the key ran in another scope",
-				execute: []failpoint.ScopeValue{tenant.Is("t2")},
+				execute: []failpoint.ScopeValue{tenant.Is("globex")},
 				wantMsg: "failpoint failpointtest.inject was injected but never fired; check its key and scope\n" +
-					"  want  tenant=t1\n" +
-					"  got   tenant=t2",
+					"  want  tenant=acme\n" +
+					"  got   tenant=globex",
 			},
 			{
 				name: "the key never ran outside the scope",
 				wantMsg: "failpoint failpointtest.inject was injected but never fired; check its key and scope\n" +
-					"  want  tenant=t1\n" +
+					"  want  tenant=acme\n" +
 					"  got   (no execution with another scope was seen)",
 			},
 			{
 				name:       "MayNotFire logs instead of failing",
 				mayNotFire: true,
-				execute:    []failpoint.ScopeValue{tenant.Is("t2")},
+				execute:    []failpoint.ScopeValue{tenant.Is("globex")},
 				wantMsg: "failpoint failpointtest.inject was injected and never fired\n" +
-					"  want  tenant=t1\n" +
-					"  got   tenant=t2",
+					"  want  tenant=acme\n" +
+					"  got   tenant=globex",
 			},
 			{
 				name:    "several scopes are listed under got",
-				execute: []failpoint.ScopeValue{tenant.Is("t2"), tenant.Is("t3"), tenant.Is("t2")},
+				execute: []failpoint.ScopeValue{tenant.Is("globex"), tenant.Is("initech"), tenant.Is("globex")},
 				wantMsg: "failpoint failpointtest.inject was injected but never fired; check its key and scope\n" +
-					"  want  tenant=t1\n" +
-					"  got   tenant=t2\n" +
-					"        tenant=t3",
+					"  want  tenant=acme\n" +
+					"  got   tenant=globex\n" +
+					"        tenant=initech",
 			},
 			{
 				name:    "more than 8 scopes say that only the first are shown",
 				execute: manyTenants,
 				wantMsg: "failpoint failpointtest.inject was injected but never fired; check its key and scope\n" +
-					"  want  tenant=t1\n" +
+					"  want  tenant=acme\n" +
 					"  got   tenant=o0\n        tenant=o1\n        tenant=o2\n        tenant=o3\n" +
 					"        tenant=o4\n        tenant=o5\n        tenant=o6\n        tenant=o7\n" +
 					"        (only the first 8 distinct scopes are shown)",
@@ -182,7 +182,7 @@ func (s *injectSuite) TestInject() {
 			s.Run(tc.name, func(s *injectSuite) {
 				registry := failpoint.NewRegistry()
 				rec := &recordingTB{TB: s.T()}
-				opts := []failpointtest.Option{failpointtest.Scoped(tenant.Matches("t1"))}
+				opts := []failpointtest.Option{failpointtest.Scoped(tenant.Matches("acme"))}
 				if tc.mayNotFire {
 					opts = append(opts, failpointtest.MayNotFire())
 				}
