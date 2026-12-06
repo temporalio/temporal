@@ -1,19 +1,12 @@
 // Package failpoint injects faults at named points in code under test.
 package failpoint
 
-import (
-	"slices"
-	"sync"
-	"sync/atomic"
-)
-
-// maxMissedScopes bounds the scopes that RecordMisses remembers.
-const maxMissedScopes = 8
+import "sync"
 
 // SwitchFailpoint switches an alternate branch on at a named key in code under test. A new failpoint
 // starts off and is configured with On. Call Disable to turn it off.
 type SwitchFailpoint struct {
-	// mu guards all fields in this struct.
+	// mu guards the switch state.
 	mu sync.Mutex
 
 	key    Switch
@@ -22,49 +15,12 @@ type SwitchFailpoint struct {
 	// totalFires counts every fire of the failpoint, so tests can check that it was reached.
 	totalFires int64
 
-	// recording is whether RecordMisses was called. It is read without mu, so an execution that no
-	// registration applies to costs a failpoint that did not ask to record one atomic load.
-	recording  atomic.Bool
-	missed     []string
-	missedMore bool
+	missRecorder
 }
 
 // New creates a SwitchFailpoint with the given key.
 func New(key Switch) *SwitchFailpoint {
 	return &SwitchFailpoint{key: key}
-}
-
-// RecordMisses enables recording scopes where no registration for this key applies.
-func (f *SwitchFailpoint) RecordMisses() *SwitchFailpoint {
-	f.recording.Store(true)
-	return f
-}
-
-// MissedScopes returns distinct recorded scopes in first-seen order and reports whether more were
-// omitted.
-func (f *SwitchFailpoint) MissedScopes() (scopes []string, truncated bool) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	return slices.Clone(f.missed), f.missedMore
-}
-
-// noteMiss remembers the scope of an execution that no registration of the key applied to.
-func (f *SwitchFailpoint) noteMiss(scope Scope) {
-	if !f.recording.Load() {
-		return
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
-	text := formatScope(scope)
-	switch {
-	case slices.Contains(f.missed, text):
-	case len(f.missed) >= maxMissedScopes:
-		f.missedMore = true
-	default:
-		f.missed = append(f.missed, text)
-	}
 }
 
 // Disable turns the failpoint off.

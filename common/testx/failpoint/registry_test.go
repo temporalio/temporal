@@ -17,28 +17,113 @@ func TestRegistrySuite(t *testing.T) {
 }
 
 func (s *registrySuite) TestSetGetDelete() {
-	registry := failpoint.NewRegistry()
 	matcher := tenant.Matches("acme")
-	s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
+	s.Run("sets, gets, replaces, and deletes registrations", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
 
-	fp1 := failpoint.New(testSwitch)
-	fp2 := failpoint.New(testSwitch)
-	registry.Set(fp1, failpoint.AnyScope)
-	registry.Set(fp2, matcher)
-	s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
-	s.Same(fp2, registry.Get(testSwitch, matcher))
-	s.Nil(registry.Get(testSwitch, tenant.Matches("globex")))
+		fp1 := failpoint.New(testSwitch)
+		fp2 := failpoint.New(testSwitch).On()
+		registry.Set(fp1, failpoint.AnyScope)
+		registry.Set(fp2, matcher)
+		s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
+		s.Same(fp2, registry.Get(testSwitch, matcher))
+		s.Nil(registry.Get(testSwitch, tenant.Matches("globex")))
 
-	fp3 := failpoint.New(testSwitch)
-	registry.Set(fp3, matcher)
-	s.Same(fp3, registry.Get(testSwitch, matcher), "the same matcher replaces the registration")
+		fp3 := failpoint.New(testSwitch).On()
+		registry.Set(fp3, matcher)
+		s.Same(fp3, registry.Get(testSwitch, matcher), "the same matcher replaces the registration")
+		s.Equal(failpoint.ActionNone, fp2.State().Action)
 
-	registry.Delete(testSwitch, matcher)
-	s.Nil(registry.Get(testSwitch, matcher))
-	s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
+		registry.Delete(testSwitch, matcher)
+		s.Nil(registry.Get(testSwitch, matcher))
+		s.Equal(failpoint.ActionNone, fp3.State().Action)
+		s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
 
-	registry.Delete(testSwitch, failpoint.AnyScope)
-	s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
+		registry.Delete(testSwitch, failpoint.AnyScope)
+		s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
+	})
+
+	s.Run("removes and disables its registration once", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testSwitch).On()
+		remove := registry.Set(fp, matcher)
+
+		remove()
+		s.Nil(registry.Get(testSwitch, matcher))
+		s.Equal(failpoint.ActionNone, fp.State().Action)
+
+		registry.Set(fp.On(), matcher)
+		remove()
+		s.Same(fp, registry.Get(testSwitch, matcher))
+		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+	})
+
+	s.Run("keeps a replacement registered and enabled", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		remove := registry.Set(failpoint.New(testSwitch), matcher)
+		replacement := failpoint.New(testSwitch).On()
+		registry.Set(replacement, matcher)
+
+		remove()
+		s.Same(replacement, registry.Get(testSwitch, matcher))
+		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+	})
+
+	s.Run("registering the same failpoint twice keeps the first cleanup valid", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testSwitch).On()
+		remove := registry.Set(fp, matcher)
+		registry.Set(fp, matcher)
+		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
+
+		remove()
+		s.Nil(registry.Get(testSwitch, matcher))
+	})
+
+	s.Run("removes only its matcher for a shared failpoint", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testSwitch)
+		removeScoped := registry.Set(fp, matcher)
+		removeUnscoped := registry.Set(fp, failpoint.AnyScope)
+
+		removeScoped()
+		s.Nil(registry.Get(testSwitch, matcher))
+		s.Same(fp, registry.Get(testSwitch, failpoint.AnyScope))
+		removeUnscoped()
+		s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
+	})
+}
+
+func (s *registrySuite) TestLookupSpecificity() {
+	for _, tc := range []struct {
+		name      string
+		matchers  [2]failpoint.Matcher
+		wantFires [2]int64
+	}{
+		{
+			name:      "a scoped match beats an earlier unscoped registration",
+			matchers:  [2]failpoint.Matcher{failpoint.AnyScope, tenant.Matches("acme")},
+			wantFires: [2]int64{0, 1},
+		},
+		{
+			name:      "the first scoped match wins a tie",
+			matchers:  [2]failpoint.Matcher{region.Matches("eu"), tenant.Matches("acme")},
+			wantFires: [2]int64{1, 0},
+		},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			first := failpoint.New(testSwitch).On()
+			second := failpoint.New(testSwitch).On()
+			registry.Set(first, tc.matchers[0])
+			registry.Set(second, tc.matchers[1])
+
+			s.True(testSwitch.Trip(registry, tenant.Is("acme"), region.Is("eu")))
+			fires := [2]int64{first.TotalFires(), second.TotalFires()}
+			s.Equal(tc.wantFires, fires)
+		})
+	}
 }
 
 func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {

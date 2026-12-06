@@ -9,6 +9,11 @@ import (
 	"go.temporal.io/testx/parallelsuite"
 )
 
+var _ interface {
+	RecordMisses()
+	MissedScopes() ([]string, bool)
+} = (*failpoint.SwitchFailpoint)(nil)
+
 type failpointSuite struct {
 	parallelsuite.Suite[*failpointSuite]
 }
