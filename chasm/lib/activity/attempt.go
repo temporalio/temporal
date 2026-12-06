@@ -147,6 +147,7 @@ func (a *Activity) recordFailedAttempt(
 		attempt.CurrentRetryInterval = nil
 		attempt.CurrentRetryIntervalSource = activitypb.ACTIVITY_RETRY_INTERVAL_SOURCE_UNSPECIFIED
 	} else {
+		attempt.StartedTime = nil
 		attempt.CurrentRetryInterval = durationpb.New(retryInterval)
 		attempt.CurrentRetryIntervalSource = retryIntervalSource
 	}
