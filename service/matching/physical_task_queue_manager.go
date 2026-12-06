@@ -9,12 +9,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
@@ -55,8 +57,9 @@ const (
 
 type (
 	addTaskParams struct {
-		taskInfo    *persistencespb.TaskInfo
-		forwardInfo *taskqueuespb.TaskForwardInfo
+		taskInfo         *persistencespb.TaskInfo
+		forwardInfo      *taskqueuespb.TaskForwardInfo
+		sessionDirective *taskqueuespb.TaskSessionDirective
 	}
 	// physicalTaskQueueManagerImpl manages a set of physical queues that comprise one logical
 	// queue, corresponding to a single versioned queue of a task queue partition.
@@ -89,7 +92,8 @@ type (
 		taskValidator                   taskValidator
 		deploymentRegistrationCh        chan struct{}
 		deploymentVersionMonitorRunning atomic.Bool
-		pollerScalingRateLimiter        quotas.RateLimiter
+
+		pollerScalingRateLimiter quotas.RateLimiter
 
 		taskTrackerLock sync.Mutex
 		tasksAdded      map[priorityKey]*taskTracker
@@ -230,6 +234,8 @@ func newPhysicalTaskQueueManager(
 		partitionMgr.rateLimitManager,
 		pqMgr.onRateLimited,
 		pqMgr.MarkAlive,
+		pqMgr.ExclusiveWorkerAssigned,
+		pqMgr.AssignExclusiveWorker,
 	)
 	return pqMgr, nil
 }
@@ -459,14 +465,15 @@ func (c *physicalTaskQueueManagerImpl) PollTask(
 		task.namespace = c.partitionMgr.ns.Name()
 		task.backlogCountHint = c.backlogCountHint
 
-		if pollMetadata.forwardedFrom == "" { // track the task on the child, not where a poll was forwarded to
-			pri := priorityKey(task.getPriority().GetPriorityKey())
+		pri := priorityKey(task.getPriority().GetPriorityKey())
+		if pollMetadata.forwardedFrom == "" {
+			// Count the dispatch on the partition that received the original poll.
 			c.incTaskTracker(c.tasksDispatched, pri, 1)
-			// Mirror the !task.isForwarded() guard on tasksAdded in TrySyncMatch. A task forwarded
-			// in from a child is not counted as added here, so it is not counted as matched here.
-			if task.source == enumsspb.TASK_SOURCE_HISTORY && !task.isForwarded() {
-				c.incTaskTracker(c.tasksSyncMatched, pri, 1)
-			}
+		}
+		if task.source == enumsspb.TASK_SOURCE_HISTORY && !task.isForwarded() {
+			// Count the sync match if the task was added and matched on this partition,
+			// even if the poll was forwarded.
+			c.incTaskTracker(c.tasksSyncMatched, pri, 1)
 		}
 		return task, nil
 	}
@@ -714,6 +721,8 @@ func (c *physicalTaskQueueManagerImpl) ensureRegisteredInDeploymentVersion(
 	limit := c.config.MaxVersionsInTaskQueue()
 	// Using > instead of >= to give the Deployment a chance to delete some old versions if MatchingMaxVersionsInDeployment is also reached.
 	if worker_versioning.CountDeploymentVersions(deploymentData) > limit {
+		metrics.WorkerDeploymentLimitExceeded.With(c.partitionMgr.engine.metricsHandler).Record(1,
+			metrics.NamespaceTag(namespaceEntry.Name().String()), metrics.WorkerDeploymentLimitTypeTag(metrics.WorkerDeploymentLimitVersionsPerTaskQueue))
 		// Before retrying the error, hold the poller for some time so it does not retry immediately
 		// Parallel polls are already serialized using the lock.
 		time.Sleep(backoff)
@@ -843,6 +852,30 @@ func (c *physicalTaskQueueManagerImpl) UnloadFromPartitionManager(unloadCause un
 	c.partitionMgr.unloadPhysicalQueue(c, unloadCause)
 }
 
+func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(drained bool)) {
+	backlogDrained := func() bool {
+		for _, status := range c.backlogMgr.InternalStatus() {
+			if !status.GetBacklogDrained() {
+				return false
+			}
+		}
+		return true
+	}
+	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, onDone)
+}
+
+// unbindSession asks History to unbind the task's workflow from this queue's worker.
+func (c *physicalTaskQueueManagerImpl) unbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+	defer cancel()
+	_, err := c.partitionMgr.engine.historyClient.UnbindSession(ctx, &historyservice.UnbindSessionRequest{
+		NamespaceId: task.GetData().GetNamespaceId(),
+		Execution:   &commonpb.WorkflowExecution{WorkflowId: task.GetData().GetWorkflowId(), RunId: task.GetData().GetRunId()},
+		WorkerQueue: c.queue.Partition().RpcName(),
+	})
+	return err
+}
+
 func (c *physicalTaskQueueManagerImpl) counterFactory() counter.Counter {
 	src := rand.NewPCG(rand.Uint64(), rand.Uint64())
 	return counter.NewHybridCounter(c.config.FairnessCounter(), src)
@@ -923,8 +956,8 @@ func (c *physicalTaskQueueManagerImpl) makePollerScalingDecisionImpl(
 }
 
 // recordPollerScaleDecision emits the poller_scale_decision metric describing the direction of a
-// poller scaling decision (scale up, down, or hold) and the reason for it. It is a no-op unless the
-// opt-in dynamic config matching.enablePollerScalingDecisionMetrics is enabled for this namespace/task queue.
+// poller scaling decision (scale up, down, or hold) and the reason for it. It is a no-op when the
+// dynamic config matching.enablePollerScalingDecisionMetrics is disabled for this namespace/task queue.
 func (c *physicalTaskQueueManagerImpl) recordPollerScaleDecision(decision string, reason metrics.ReasonString) {
 	if !c.partitionMgr.config.EnablePollerScalingDecisionMetrics() {
 		return
@@ -1019,4 +1052,14 @@ func aggregateStats(stats map[int32]*taskqueuepb.TaskQueueStats) *taskqueuepb.Ta
 		taskqueue.MergeStats(result, s)
 	}
 	return result
+}
+
+func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerAssigned() bool {
+	return c.backlogMgr.getDB().ExclusiveWorkerAssigned()
+}
+
+func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker() error {
+	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
+	defer cancel()
+	return c.backlogMgr.getDB().assignExclusiveWorker(ctx)
 }

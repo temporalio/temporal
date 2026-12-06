@@ -94,6 +94,7 @@ type (
 
 		AddTasks(ctx context.Context, request *persistence.AddHistoryTasksRequest) error
 		AddSpeculativeWorkflowTaskTimeoutTask(task *tasks.WorkflowTaskTimeoutTask) error
+		AddChasmMemoryTimer(task *tasks.ChasmMemoryTimerTask) error
 		GetHistoryTasks(ctx context.Context, request *persistence.GetHistoryTasksRequest) (*persistence.GetHistoryTasksResponse, error)
 		CreateWorkflowExecution(ctx context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error)
 		UpdateWorkflowExecution(ctx context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error)
@@ -112,6 +113,7 @@ type (
 			closeExecutionVisibilityTaskID int64,
 			workflowCloseTime time.Time,
 			workflowStartTime time.Time,
+			workflowCreateTime time.Time,
 			stage *tasks.DeleteWorkflowExecutionStage,
 			retentionDelete bool,
 		) error
