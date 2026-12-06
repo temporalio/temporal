@@ -20,7 +20,7 @@ func TestRequireTrue_ImmediateSuccess(t *testing.T) {
 	await.RequireTrue(t, func() bool {
 		attempts++
 		return true
-	}, time.Second, 100*time.Millisecond)
+	}, await.Timeout(time.Second))
 
 	require.Equal(t, 1, attempts, "condition should be called exactly once")
 }
@@ -32,7 +32,7 @@ func TestRequireTrue_RetriesFalseUntilTrue(t *testing.T) {
 
 	await.RequireTrue(t, func() bool {
 		return attempts.Add(1) >= 3
-	}, time.Second, 100*time.Millisecond)
+	}, await.Timeout(time.Second))
 
 	require.Equal(t, int32(3), attempts.Load())
 }
@@ -47,7 +47,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 		tb.run(func() {
 			await.RequireTrue(tb, func() bool {
 				return false
-			}, time.Second, 100*time.Millisecond)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Contains(t, tb.fatals(), "not satisfied after")
@@ -84,7 +84,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 					await.RequireTrue(tb, func() bool {
 						tc.misuse(tb)
 						return true
-					}, time.Second, 100*time.Millisecond)
+					}, await.Timeout(time.Second))
 				})
 				require.True(t, tb.Failed())
 				require.Contains(t, tb.fatals(), "do not use test assertions")
@@ -103,7 +103,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 			await.RequireTrue(tb, func() bool {
 				conditionCalled = true
 				return true
-			}, time.Second, 100*time.Millisecond)
+			}, await.Timeout(time.Second))
 		})
 		require.True(t, tb.Failed())
 		require.Empty(t, tb.fatals())
@@ -122,7 +122,7 @@ func TestRequireTrue_DeadlockDetected(t *testing.T) {
 	tb.run(func() {
 		await.RequireTrue(tb, func() bool {
 			select {} // never returns; predicate has no way to honor cancellation
-		}, awaitTimeout, 50*time.Millisecond)
+		}, await.Timeout(awaitTimeout), await.PollFixed(50*time.Millisecond))
 	})
 	elapsed := time.Since(start)
 	require.True(t, tb.Failed())
