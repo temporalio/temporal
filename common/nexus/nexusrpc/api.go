@@ -160,6 +160,16 @@ func addNexusHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header
 	return httpHeader
 }
 
+func addEncodedUserHeaderToHTTPHeader(nexusHeader nexus.Header, httpHeader http.Header) error {
+	for k, v := range nexusHeader {
+		if !httpguts.ValidHeaderFieldName(k) {
+			return fmt.Errorf("invalid user header key %q", k)
+		}
+		httpHeader.Set(temporalUserHeaderPrefix+strings.ToLower(k), base64.RawURLEncoding.EncodeToString([]byte(v)))
+	}
+	return nil
+}
+
 func addContextTimeoutToHTTPHeader(ctx context.Context, httpHeader http.Header) http.Header {
 	deadline, ok := ctx.Deadline()
 	if !ok {

@@ -13,6 +13,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
+	"go.temporal.io/server/common/dynamicconfig"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.uber.org/mock/gomock"
@@ -29,10 +30,11 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 	errFrontendClientCalled := errors.New("frontend client called")
 
 	tests := []struct {
-		name      string
-		clusterID string
-		target    *persistencespb.NexusEndpointTarget
-		expected  error
+		name        string
+		clusterID   string
+		target      *persistencespb.NexusEndpointTarget
+		expected    error
+		wantEncoded bool
 	}{
 		{
 			name: "external without cluster ID",
@@ -64,7 +66,8 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 					Worker: &persistencespb.NexusEndpointTarget_Worker{},
 				},
 			},
-			expected: errFrontendClientCalled,
+			expected:    errFrontendClientCalled,
+			wantEncoded: true,
 		},
 		{
 			name:      "worker with cluster ID",
@@ -74,17 +77,24 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 					Worker: &persistencespb.NexusEndpointTarget_Worker{},
 				},
 			},
-			expected: errFrontendClientCalled,
+			expected:    errFrontendClientCalled,
+			wantEncoded: true,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
-			endpointTransport := testRoundTripper(func(*http.Request) (*http.Response, error) {
+			checkHeaders := func(r *http.Request) {
+				require.Equal(t, test.wantEncoded, r.Header.Get("Temporal-User-Header-x-trace") != "")
+				require.Equal(t, !test.wantEncoded, r.Header.Get("x-trace") != "")
+			}
+			endpointTransport := testRoundTripper(func(r *http.Request) (*http.Response, error) {
+				checkHeaders(r)
 				return nil, errEndpointClientCalled
 			})
-			frontendTransport := testRoundTripper(func(*http.Request) (*http.Response, error) {
+			frontendTransport := testRoundTripper(func(r *http.Request) (*http.Response, error) {
+				checkHeaders(r)
 				return nil, errFrontendClientCalled
 			})
 
@@ -113,6 +123,7 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 				rpcFactory,
 				nil,
 				testhooks.NewTestHooks(),
+				&Config{EncodeUserHeadersForWorkerTargets: dynamicconfig.GetBoolPropertyFn(true)},
 			)
 			require.NoError(t, err)
 
@@ -131,11 +142,18 @@ func TestClientProviderFactoryUsesSelectedHTTPClient(t *testing.T) {
 			)
 			require.NoError(t, err)
 
-			_, err = client.StartOperation(
+			_, err = client.StartOperationWithUserHeaders(
 				context.Background(),
 				"operation",
 				nil,
 				nexus.StartOperationOptions{},
+				nexus.Header{"x-trace": "hello"},
+			)
+			require.ErrorIs(t, err, test.expected)
+			handle, err := client.NewOperationHandle("operation", "operation-token")
+			require.NoError(t, err)
+			err = handle.CancelWithUserHeaders(
+				context.Background(), nexus.CancelOperationOptions{}, nexus.Header{"x-trace": "hello"},
 			)
 			require.ErrorIs(t, err, test.expected)
 		})
@@ -174,6 +192,7 @@ func TestClientProviderFactoryRejectsRedirects(t *testing.T) {
 				rpcFactory,
 				nil,
 				testhooks.NewTestHooks(),
+				&Config{EncodeUserHeadersForWorkerTargets: dynamicconfig.GetBoolPropertyFn(false)},
 			)
 			require.NoError(t, err)
 
