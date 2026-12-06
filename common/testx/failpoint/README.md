@@ -1,23 +1,24 @@
 # failpoint
 
-A failpoint lets a test change what code does at a named point: take another branch. Code under
-test asks a `*failpoint.Registry` whether a failpoint is on there. Without a registry, which is how
-production runs, the question costs one nil check.
+A failpoint lets a test take another branch at a named point. Call sites
+look up failpoints in a `*failpoint.Registry`. A nil registry has no failpoints or rules.
 
-## Declare a key
+## Keys
 
-Every failpoint has a key: a unique name and a description of where it fires and what tests use it
-for. A switch is either on or off and carries no value.
+| Key | Call | Result |
+| --- | --- | --- |
+| `NewSwitch(name, description)` | `Trip(registry, scope...)` | True when the switch takes its alternate branch |
 
 ```go
 var SkipCache = failpoint.NewSwitch("billing.skipCache",
 	"Fires before Load reads the cache. Tests turn it on to force the uncached path.")
 ```
 
-`NewSwitch` panics if the name is declared twice or the description is empty, so declare each key
-next to the code that checks it. The description is the key's documentation, so it needs no comment.
+`NewSwitch` requires a unique, nonempty name without wildcards and a nonempty description.
+Declare a switch next to the code that checks it. The description documents where the switch
+fires and why tests use it.
 
-Rules (see below) can fire any key at random unless it is declared `failpoint.NoChaos`, which
+Rules can fire declared switches at random unless they are declared `failpoint.NoChaos`, which
 no rule can fire. Declare a key `NoChaos` if firing it is not legal behavior of the production
 code, such as a test's synchronization point:
 
@@ -52,12 +53,13 @@ var Tenant = failpoint.NewDimension("tenant")
 if s.failpoints != nil && SkipCache.Trip(s.failpoints, Tenant.Is(tenantID)) { ... }
 ```
 
-A failpoint is registered with a matcher on one dimension (`Tenant.Is("a")`), or with none, in which
-case it applies to every execution.
+A failpoint is registered with a matcher on one dimension (`Tenant.Matches("a")`), or with
+`failpoint.AnyScope` to apply to every execution without a scoped match. Only registrations
+with the key's name and kind apply.
 
 A call with a scope uses the first of these that is registered:
 
-1. the failpoint whose matcher matches the scope,
+1. the first registered failpoint whose matcher matches the scope,
 2. the failpoint without a matcher.
 
 A call without a scope only sees failpoints without a matcher.
@@ -77,7 +79,7 @@ failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches
 | `SkipCache.Trip(registry, Tenant.Is("globex"))` | the general one | true |
 | `SkipCache.Trip(registry)` | the general one | true |
 
-## Trip it in a test
+## Configure a failpoint in a test
 
 ```go
 registry := failpoint.NewRegistry()
@@ -88,11 +90,14 @@ fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.M
 // svc.Load now takes the uncached path for tenant acme.
 ```
 
-`failpointtest.Inject` removes the failpoint when the test ends, and fails the test if the failpoint
-never fired, so a wrong key or scope can't make a test pass without testing anything. The error lists
-the scopes that the key was executed in instead, to show what the call site reported. Pass
-`failpointtest.MayNotFire()` if the test may legitimately never reach it. `fp.Disable()` turns the
-failpoint off in the middle of a test. A failpoint is off until the test calls `On`.
+`failpointtest.Inject` returns a disabled `*SwitchFailpoint`. Use `On()` to turn it on and
+`Disable()` to turn it off. `TotalFires()` counts successful fires over the lifetime of the handle.
+
+Inject removes and disables the failpoint when the test ends. The test fails if the failpoint
+never fired, with a diagnostic that lists missed scopes. Pass `failpointtest.MayNotFire()` if
+the test may never reach it. For manual registration, use `failpoint.New(key)` and
+`registry.Set(fp, matcher)`. Use `RecordMisses()` to collect missed scopes and
+`MissedScopes()` to read them.
 
 ## Chaos
 
@@ -121,8 +126,8 @@ err := registry.SetRules(failpoint.RuleSet{
   earlier rule always decides first, such as `billing.charge` after `billing.*` with the same
   scope, is an error, so put the specific rule first.
 
-Rules apply to a key only if no failpoint is registered for it and the scope, so a test's failpoint
-always wins, even one that is off. A rule never makes `failpointtest.Inject` fail.
+Rules apply to a switch only if no switch failpoint is registered for its scope. A matching
+switch failpoint always wins, even when disabled.
 
 Every draw depends only on the seed, the key name and the execution number, so the same seed fires
 the same executions. Executions are numbered per scope and the scope is not part of the draw, so

@@ -2,19 +2,11 @@ package failpoint
 
 // Exports of internals for the black-box tests in package failpoint_test.
 
-// State is the observable configuration of a failpoint.
-type State struct {
-	Key    Switch
-	Action Action
-}
-
-func (f *SwitchFailpoint) State() State {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return State{
-		Key:    f.key,
-		Action: f.action,
-	}
+// IsOn reports whether the switch is configured to trip.
+func (f *SwitchFailpoint) IsOn() bool {
+	f.fp.mu.Lock()
+	defer f.fp.mu.Unlock()
+	return f.fp.config.action == ActionReturn && f.fp.config.value
 }
 
 // UndeclaredSwitch returns a key that no NewSwitch declared, for tests of the failpoint mechanics.

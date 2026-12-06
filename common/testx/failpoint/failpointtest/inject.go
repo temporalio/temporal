@@ -30,15 +30,24 @@ func Scoped(matcher failpoint.Matcher) Option {
 	return func(o *options) { o.matcher = matcher }
 }
 
+// Injectable is a failpoint handle that Inject can register and track.
+type Injectable interface {
+	failpoint.Handle
+	Disable()
+	TotalFires() int64
+	MissedScopes() (scopes []string, truncated bool)
+	RecordMisses()
+}
+
 // Inject registers a new failpoint for key in registry and returns it for the test to configure.
 // When the test ends, it removes its registration if still current and disables the failpoint.
 // The test fails if the failpoint never fired unless MayNotFire is set.
-func Inject(
+func Inject[F Injectable](
 	t testing.TB,
 	registry *failpoint.Registry,
-	key failpoint.Switch,
+	key failpoint.KeyOf[F],
 	opts ...Option,
-) *failpoint.SwitchFailpoint {
+) F {
 	t.Helper()
 	var options options
 	for _, opt := range opts {

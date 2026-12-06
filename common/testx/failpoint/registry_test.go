@@ -33,11 +33,11 @@ func (s *registrySuite) TestSetGetDelete() {
 		fp3 := failpoint.New(testSwitch).On()
 		registry.Set(fp3, matcher)
 		s.Same(fp3, registry.Get(testSwitch, matcher), "the same matcher replaces the registration")
-		s.Equal(failpoint.ActionNone, fp2.State().Action)
+		s.False(fp2.IsOn())
 
 		registry.Delete(testSwitch, matcher)
 		s.Nil(registry.Get(testSwitch, matcher))
-		s.Equal(failpoint.ActionNone, fp3.State().Action)
+		s.False(fp3.IsOn())
 		s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
 
 		registry.Delete(testSwitch, failpoint.AnyScope)
@@ -51,7 +51,7 @@ func (s *registrySuite) TestSetGetDelete() {
 
 		remove()
 		s.Nil(registry.Get(testSwitch, matcher))
-		s.Equal(failpoint.ActionNone, fp.State().Action)
+		s.False(fp.IsOn())
 
 		registry.Set(fp.On(), matcher)
 		remove()
@@ -131,8 +131,10 @@ func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
 	fp := failpoint.New(testSwitch)
 	registry.Set(fp, failpoint.AnyScope)
 
-	s.Panics(func() { registry.Set(nil, failpoint.AnyScope) })
+	s.Panics(func() { registry.Set((*failpoint.SwitchFailpoint)(nil), failpoint.AnyScope) })
 	s.Panics(func() { registry.Set(new(failpoint.SwitchFailpoint), failpoint.AnyScope) })
+	s.Panics(func() { registry.Set((*failpoint.Failpoint[string])(nil), failpoint.AnyScope) })
+	s.Panics(func() { registry.Set(new(failpoint.Failpoint[string]), failpoint.AnyScope) })
 
 	// A zero key cannot affect a valid registration.
 	registry.Delete(failpoint.Switch{}, failpoint.AnyScope)
