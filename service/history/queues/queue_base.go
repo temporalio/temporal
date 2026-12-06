@@ -142,7 +142,22 @@ func newQueueBase(
 		}
 
 		readerScopes = queueState.readerScopes
-		exclusiveReaderHighWatermark = queueState.exclusiveReaderHighWatermark
+
+		// Fix for transfer task loss bug (issue #13237): The persisted exclusiveReaderHighWatermark
+		// may be ahead of the actual pending tasks if a DB interruption occurred after task key
+		// assignment but before the queue checkpoint. For immediate tasks (transfer, visibility),
+		// taskKeyManager.getExclusiveReaderHighReadWatermark() returns min(pending minTaskKey, nextTaskKey),
+		// which correctly reflects the actual task boundary. We take the minimum to ensure tasks
+		// are not incorrectly marked as acked.
+		// NOTE: This fix only applies to immediate task categories. For scheduled tasks (timers),
+		// the watermark is time-based, so MinKey would incorrectly pick the time-based watermark.
+		if category.Type() == tasks.CategoryTypeImmediate {
+			persistedWatermark := queueState.exclusiveReaderHighWatermark
+			calculatedWatermark := shard.GetQueueExclusiveHighReadWatermark(category)
+			exclusiveReaderHighWatermark = tasks.MinKey(persistedWatermark, calculatedWatermark)
+		} else {
+			exclusiveReaderHighWatermark = queueState.exclusiveReaderHighWatermark
+		}
 	} else {
 		ackLevel := tasks.NewKey(tasks.DefaultFireTime, 0)
 		if category.Type() == tasks.CategoryTypeImmediate {
