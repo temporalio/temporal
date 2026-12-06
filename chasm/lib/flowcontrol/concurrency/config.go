@@ -20,6 +20,25 @@ var ServerBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
 	`Batcher options for concurrency limiter requests on server. Requires server restart.`,
 )
 
+var defaultClientBatcherOptions = streambatcher.BatcherOptions{
+	MaxItems:      50,
+	MinDelay:      5 * time.Millisecond,
+	MaxDelay:      10 * time.Millisecond,
+	IdleTime:      time.Minute,
+	ClearInterval: time.Hour,
+}
+
+var MatchingClientBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
+	"flowcontrol.concurrency.matchingClientBatcher",
+	defaultClientBatcherOptions,
+	`Batcher options for concurrency limiter requests from matching. Requires server restart.`,
+)
+var HistoryClientBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
+	"flowcontrol.concurrency.historyClientBatcher",
+	defaultClientBatcherOptions,
+	`Batcher options for concurrency limiter releases from history transfer queue/CHASM activities. Requires server restart.`,
+)
+
 type WaitLongPollOptions struct {
 	// Timeout is the maximum time a single Wait call will block on the server.
 	Timeout time.Duration
