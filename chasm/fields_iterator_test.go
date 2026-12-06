@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	commonpb "go.temporal.io/api/common/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.uber.org/mock/gomock"
 )
 
@@ -240,4 +242,55 @@ func (s *fieldsIteratorSuite) TestHasVisibilityField() {
 		s.False(hasVisibilityField(reflect.TypeFor[string]()))
 		s.False(hasVisibilityField(reflect.TypeFor[int]()))
 	})
+}
+
+type otherTestComponent struct {
+	UnimplementedComponent
+
+	Data *protoMessageType
+}
+
+func (*otherTestComponent) LifecycleState(Context) LifecycleState { return LifecycleStateRunning }
+
+type schemaTestComponent struct {
+	UnimplementedComponent
+
+	Data      *protoMessageType
+	MS        MSPointer
+	Node      Field[*persistencespb.ChasmNode]
+	Child     Field[*otherTestComponent]
+	Payloads  Map[string, *commonpb.Payload]
+	Children  Map[int, *otherTestComponent]
+	Anything  Field[Component]
+	Tagged    Field[*persistencespb.ChasmNode] `name:"renamed"`
+	unmanaged string
+}
+
+func (s *fieldsIteratorSuite) TestComponentSchemaOf() {
+	schema, err := ComponentSchemaOf(reflect.TypeFor[*schemaTestComponent]())
+	s.NoError(err)
+	s.Equal(reflect.TypeFor[*protoMessageType](), schema.DataType)
+	s.Equal([]ComponentFieldSchema{
+		{Name: "Node", Kind: ComponentFieldData, ElemType: reflect.TypeFor[*persistencespb.ChasmNode]()},
+		{Name: "Child", Kind: ComponentFieldSubComponent, ElemType: reflect.TypeFor[*otherTestComponent]()},
+		{Name: "Payloads", Kind: ComponentFieldMapData, ElemType: reflect.TypeFor[*commonpb.Payload]()},
+		{Name: "Children", Kind: ComponentFieldMapSubComponent, ElemType: reflect.TypeFor[*otherTestComponent]()},
+		{Name: "Anything", Kind: ComponentFieldUntyped},
+		{Name: "renamed", Kind: ComponentFieldData, ElemType: reflect.TypeFor[*persistencespb.ChasmNode]()},
+	}, schema.Fields)
+}
+
+func (s *fieldsIteratorSuite) TestComponentSchemaOf_Errors() {
+	_, err := ComponentSchemaOf(reflect.TypeFor[*struct {
+		UnimplementedComponent
+		Child Field[*otherTestComponent]
+	}]())
+	s.ErrorContains(err, "data field")
+
+	_, err = ComponentSchemaOf(reflect.TypeFor[*struct {
+		UnimplementedComponent
+		Data  *protoMessageType
+		Plain Field[string]
+	}]())
+	s.ErrorContains(err, "Plain")
 }
