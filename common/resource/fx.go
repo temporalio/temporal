@@ -468,7 +468,7 @@ func RPCFactoryProvider(
 	factory.EnableInternodeServerKeepalive = enableServerKeepalive
 	factory.EnableInternodeClientKeepalive = enableClientKeepalive
 	logger.Debug(fmt.Sprintf("RPC factory created. enableServerKeepalive: %v, enableClientKeepalive: %v", enableServerKeepalive, enableClientKeepalive))
-	lc.Append(fx.StopHook(factory.Close))
+	lc.Append(fx.StartStopHook(factory.StartMembershipEviction, factory.Close))
 	return factory, nil
 }
 
