@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -10,7 +11,10 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/testhooks"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 )
 
@@ -50,6 +54,7 @@ func (s *WorkflowResetWithChildSuite) newTestEnv(opts ...testcore.TestOption) *t
 	env := testcore.NewEnv(s.T(), opts...)
 	env.SdkWorker().RegisterWorkflow(s.workflowWithChildren)
 	env.SdkWorker().RegisterWorkflow(s.workflowWithWaitingChild)
+	env.SdkWorker().RegisterWorkflow(s.workflowFailsAfterChildStarted)
 	env.SdkWorker().RegisterWorkflow(s.child)
 	env.SdkWorker().RegisterWorkflow(s.waitingChild)
 	env.SdkWorker().RegisterActivity(s.simpleActivity)
@@ -697,6 +702,82 @@ func (s *WorkflowResetWithChildSuite) TestResetWithChild_AfterChildTerminated() 
 		"Child workflow should have status TERMINATED")
 }
 
+// 3.d Reset point is after the child init. The parent failed while the child was running, and the child completed
+// after the parent closed and before the reset, so the original run never recorded the completion.
+// Expect the reset run to receive the completion from the already closed child.
+// Regression test for https://github.com/temporalio/temporal/issues/10639.
+func (s *WorkflowResetWithChildSuite) TestResetWithChild_ChildCompletesAfterParentFailed() {
+	env := s.newTestEnv()
+
+	// Report each child run whose CloseExecution transfer task has finished executing. That task sends the
+	// completion to the parent run recorded in the child.
+	childCloseProcessed := make(chan string, 1)
+	env.InjectHook(testhooks.NewHook(testhooks.HistoryTransferTaskInterceptor, func(task historytasks.Task, execute func()) {
+		execute()
+		if task.GetType() == enumsspb.TASK_TYPE_TRANSFER_CLOSE_EXECUTION && task.GetWorkflowID() != env.Tv().WorkflowID() {
+			select {
+			case childCloseProcessed <- task.GetRunID():
+			default:
+			}
+		}
+	}))
+
+	options := s.startWorkflowOptions(env)
+	firstRun, err := env.SdkClient().ExecuteWorkflow(s.Context(), options, s.workflowFailsAfterChildStarted)
+	s.NoError(err)
+
+	// The parent fails as soon as the child has started.
+	err = firstRun.Get(s.Context(), nil)
+	s.ErrorContains(err, "parent failed after child started")
+
+	initialChildExecutions := s.getChildWFIDsFromHistory(env, env.Tv().WorkflowID(), firstRun.GetRunID())
+	s.Len(initialChildExecutions, 1)
+	childExecution := initialChildExecutions[0]
+	resetPoint := s.getWorkflowTaskFinishEventIDAfterChildInit(env, env.Tv().WorkflowID(), firstRun.GetRunID(), childExecution.WorkflowId)
+	s.NotZero(resetPoint)
+
+	// Let the child complete now that the parent is closed.
+	err = env.SdkClient().SignalWorkflow(s.Context(), childExecution.WorkflowId, childExecution.RunId, "continue", "")
+	s.NoError(err)
+	var childResult string
+	err = env.SdkClient().GetWorkflow(s.Context(), childExecution.WorkflowId, childExecution.RunId).Get(s.Context(), &childResult)
+	s.NoError(err)
+	s.Equal("hello child", childResult)
+
+	// Wait until the child's CloseExecution task has reported to the failed parent, which drops the completion.
+	s.Equal(childExecution.RunId, s.Rcv(childCloseProcessed))
+	firstRunCount, err := s.countChildCompletedEvents(env, env.Tv().WorkflowID(), firstRun.GetRunID(), childExecution.WorkflowId)
+	s.NoError(err)
+	s.Zero(firstRunCount)
+
+	resp, err := env.SdkClient().ResetWorkflowExecution(s.Context(), &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: env.Tv().WorkflowID(),
+			RunId:      firstRun.GetRunID(),
+		},
+		Reason:                    "integration test",
+		RequestId:                 "reset-request-1",
+		WorkflowTaskFinishEventId: resetPoint,
+	})
+	s.NoError(err)
+
+	// Bound the wait so that a lost completion fails here instead of at the suite timeout.
+	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
+	defer cancel()
+	var resultAfterReset string
+	err = env.SdkClient().GetWorkflow(ctx, env.Tv().WorkflowID(), resp.GetRunId()).Get(ctx, &resultAfterReset)
+	s.NoError(err)
+	s.Equal("hello child", resultAfterReset)
+
+	resetRunCount, err := s.countChildCompletedEvents(env, env.Tv().WorkflowID(), resp.GetRunId(), childExecution.WorkflowId)
+	s.NoError(err)
+	s.Equal(1, resetRunCount)
+	firstRunCount, err = s.countChildCompletedEvents(env, env.Tv().WorkflowID(), firstRun.GetRunID(), childExecution.WorkflowId)
+	s.NoError(err)
+	s.Zero(firstRunCount)
+}
+
 func (s *WorkflowResetWithChildSuite) startWorkflowOptions(env *testcore.TestEnv) sdkclient.StartWorkflowOptions {
 	var wfOptions = sdkclient.StartWorkflowOptions{
 		ID:                       env.Tv().WorkflowID(),
@@ -764,6 +845,26 @@ func (s *WorkflowResetWithChildSuite) workflowWithWaitingChild(ctx workflow.Cont
 	if err != nil {
 		return "", err
 	}
+	return result, err
+}
+
+// workflowFailsAfterChildStarted starts a child with an ABANDON parent close policy. The original run fails once the
+// child has started. A reset run waits for the child result instead.
+func (s *WorkflowResetWithChildSuite) workflowFailsAfterChildStarted(ctx workflow.Context) (string, error) {
+	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+	})
+	childFuture := workflow.ExecuteChildWorkflow(childCtx, s.waitingChild, "hello child")
+	if err := childFuture.GetChildWorkflowExecution().Get(ctx, nil); err != nil {
+		return "", err
+	}
+
+	info := workflow.GetInfo(ctx)
+	if info.WorkflowExecution.RunID == info.OriginalRunID {
+		return "", errors.New("parent failed after child started")
+	}
+	var result string
+	err := childFuture.Get(ctx, &result)
 	return result, err
 }
 
@@ -860,6 +961,23 @@ func (s *WorkflowResetWithChildSuite) getChildWFIDsFromHistory(env *testcore.Tes
 		}
 	}
 	return childExecutions
+}
+
+// countChildCompletedEvents counts the ChildWorkflowExecutionCompleted events for childID in the history of runID.
+func (s *WorkflowResetWithChildSuite) countChildCompletedEvents(env *testcore.TestEnv, wfID string, runID string, childID string) (int, error) {
+	iter := env.SdkClient().GetWorkflowHistory(s.Context(), wfID, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	count := 0
+	for iter.HasNext() {
+		event, err := iter.Next()
+		if err != nil {
+			return 0, err
+		}
+		if event.GetEventType() == enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED &&
+			event.GetChildWorkflowExecutionCompletedEventAttributes().GetWorkflowExecution().GetWorkflowId() == childID {
+			count++
+		}
+	}
+	return count, nil
 }
 
 // verifyReusePolicy checks if a given workflow was started with REJECT_DUPLICATE
