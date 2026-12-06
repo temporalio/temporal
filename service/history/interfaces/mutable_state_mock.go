@@ -4149,3 +4149,17 @@ func (mr *MockMutableStateMockRecorder) VisitUpdates(visitor any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VisitUpdates", reflect.TypeOf((*MockMutableState)(nil).VisitUpdates), visitor)
 }
+
+// WithHistoryAttachmentMetricsSuppressed mocks base method.
+func (m *MockMutableState) WithHistoryAttachmentMetricsSuppressed(arg0 func() error) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "WithHistoryAttachmentMetricsSuppressed", arg0)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// WithHistoryAttachmentMetricsSuppressed indicates an expected call of WithHistoryAttachmentMetricsSuppressed.
+func (mr *MockMutableStateMockRecorder) WithHistoryAttachmentMetricsSuppressed(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "WithHistoryAttachmentMetricsSuppressed", reflect.TypeOf((*MockMutableState)(nil).WithHistoryAttachmentMetricsSuppressed), arg0)
+}

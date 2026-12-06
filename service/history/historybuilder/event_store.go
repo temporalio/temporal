@@ -45,7 +45,9 @@ type EventStore struct {
 	// request id to event ID mapping
 	requestIDToEventID map[string]int64
 
-	metricsHandler metrics.Handler
+	metricsHandler              metrics.Handler
+	attachmentEvents            map[*historypb.HistoryEvent]struct{}
+	attachmentMetricsSuppressed bool
 }
 
 func (b *EventStore) IsDirty() bool {
@@ -102,6 +104,8 @@ func (b *EventStore) add(
 		b.appendToLatestBatch(event)
 		batchID = b.memLatestBatch[0].EventId
 	}
+	// Only newly added events are candidates. Flushing also appends previously persisted events.
+	b.trackAttachmentEvent(event)
 	return event, batchID
 }
 
