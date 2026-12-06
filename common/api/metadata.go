@@ -57,11 +57,12 @@ const (
 )
 
 const (
-	WorkflowServicePrefix = "/temporal.api.workflowservice.v1.WorkflowService/"
-	OperatorServicePrefix = "/temporal.api.operatorservice.v1.OperatorService/"
-	HistoryServicePrefix  = "/temporal.server.api.historyservice.v1.HistoryService/"
-	AdminServicePrefix    = "/temporal.server.api.adminservice.v1.AdminService/"
-	MatchingServicePrefix = "/temporal.server.api.matchingservice.v1.MatchingService/"
+	WorkflowServicePrefix           = "/temporal.api.workflowservice.v1.WorkflowService/"
+	ActivityCollectionServicePrefix = "/temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService/"
+	OperatorServicePrefix           = "/temporal.api.operatorservice.v1.OperatorService/"
+	HistoryServicePrefix            = "/temporal.server.api.historyservice.v1.HistoryService/"
+	AdminServicePrefix              = "/temporal.server.api.adminservice.v1.AdminService/"
+	MatchingServicePrefix           = "/temporal.server.api.matchingservice.v1.MatchingService/"
 	// Technically not a gRPC service, but still using this format for metadata.
 	NexusServicePrefix = "/temporal.api.nexusservice.v1.NexusService/"
 )
@@ -222,6 +223,10 @@ var (
 // frontend (WorkflowService, OperatorService, AdminService).
 func GetMethodMetadata(fullApiName string) MethodMetadata {
 	switch {
+	case fullApiName == ActivityCollectionServicePrefix+"StartActivityCollection":
+		return MethodMetadata{Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingNone}
+	case fullApiName == ActivityCollectionServicePrefix+"PollActivityCollection":
+		return MethodMetadata{Scope: ScopeNamespace, Access: AccessReadOnly, Polling: PollingAlways}
 	case strings.HasPrefix(fullApiName, WorkflowServicePrefix):
 		return workflowServiceMetadata[MethodName(fullApiName)]
 	case strings.HasPrefix(fullApiName, OperatorServicePrefix):

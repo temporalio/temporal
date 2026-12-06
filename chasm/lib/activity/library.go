@@ -3,6 +3,7 @@ package activity
 import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm"
+	collectionpb "go.temporal.io/server/chasm/lib/activity/gen/activitycollectionpb/v1"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"google.golang.org/grpc"
 )
@@ -69,6 +70,11 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 				},
 			}),
 		),
+		chasm.NewRegistrableComponent[*ActivityCollection](
+			"collection",
+			chasm.WithExecutionType(enumspb.EXECUTION_TYPE_ACTIVITY),
+			chasm.WithBusinessIDAlias("CollectionId"),
+		),
 	}
 }
 
@@ -119,6 +125,7 @@ func newLibrary(
 
 func (l *library) RegisterServices(server *grpc.Server) {
 	server.RegisterService(&activitypb.ActivityService_ServiceDesc, l.handler)
+	collectionpb.RegisterActivityCollectionServiceServer(server, l.handler)
 }
 
 func (l *library) Tasks() []*chasm.RegistrableTask {

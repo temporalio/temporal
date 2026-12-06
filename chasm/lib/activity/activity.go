@@ -48,8 +48,7 @@ var _ chasm.DescribableComponent = (*Activity)(nil)
 var _ callback.Host = (*Activity)(nil)
 
 type ActivityStore interface {
-	// RecordCompleted applies the provided function to record activity completion
-	RecordCompleted(ctx chasm.MutableContext, applyFn func(ctx chasm.MutableContext) error) error
+	RecordActivityClosed(failed bool)
 }
 
 // Activity component represents an activity execution persistence object and can be either standalone activity or one
@@ -65,10 +64,7 @@ type Activity struct {
 	// Standalone only
 	RequestData chasm.Field[*activitypb.ActivityRequestData]
 	Outcome     chasm.Field[*activitypb.ActivityOutcome]
-	// Pointer to an implementation of the "store". For a workflow activity this would be a parent
-	// pointer back to the workflow. For a standalone activity this is nil (Activity itself
-	// implements the ActivityStore interface).
-	// TODO(saa-preview): figure out better naming.
+	// Receives terminal outcomes from an embedded activity. Unset on a root activity.
 	Store chasm.ParentPtr[ActivityStore]
 
 	// Callbacks holds completion callbacks to be invoked when this standalone activity reaches a terminal state. Nil
@@ -249,7 +245,7 @@ func (a *Activity) buildWorkerCommandTaskToken(ctx chasm.Context, _ chasm.NoValu
 
 	token := tasktoken.NewStandaloneActivityTaskToken(
 		key.NamespaceID,
-		key.BusinessID, // activityID
+		a.workerActivityID(ctx),
 		a.GetActivityType().GetName(),
 		attempt.GetCount(),
 		attempt.GetComponentRef(),
@@ -337,7 +333,7 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 			EventTime: a.GetScheduleTime(),
 			Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
 				ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-					ActivityId:             key.BusinessID,
+					ActivityId:             a.workerActivityID(ctx),
 					ActivityType:           a.GetActivityType(),
 					Input:                  requestData.GetInput(),
 					Header:                 requestData.GetHeader(),
@@ -353,6 +349,13 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	}, nil
 }
 
+func (a *Activity) workerActivityID(ctx chasm.Context) string {
+	if id := a.GetCollectionItemId(); id != "" {
+		return id
+	}
+	return ctx.ExecutionKey().BusinessID
+}
+
 // RecordCompleted applies the provided function to record activity completion.
 // For standalone activities, it also triggers any registered completion callbacks.
 func (a *Activity) RecordCompleted(ctx chasm.MutableContext, applyFn func(ctx chasm.MutableContext) error) error {
@@ -362,7 +365,14 @@ func (a *Activity) RecordCompleted(ctx chasm.MutableContext, applyFn func(ctx ch
 	if attempt, ok := a.LastAttempt.TryGet(ctx); ok && attempt.GetDeferredStart() != nil {
 		attempt.DeferredStart = nil
 	}
-	return callback.ScheduleCompletionCallbacks(ctx, a)
+	if err := callback.ScheduleCompletionCallbacks(ctx, a); err != nil {
+		return err
+	}
+	if store, ok := a.Store.TryGet(ctx); ok {
+		// Terminal attempt failures can live in LastAttempt instead of Outcome.Failed.
+		store.RecordActivityClosed(a.Outcome.Get(ctx).GetSuccessful() == nil)
+	}
+	return nil
 }
 
 // effectiveUserMetadata returns the activity's user metadata, preferring the
@@ -417,6 +427,19 @@ func (a *Activity) HandleCompleted(
 	if err := a.validateActivityTaskToken(ctx, event.Token, event.Request.GetNamespaceId(), true); err != nil {
 		return nil, err
 	}
+	if a.GetCollectionItemId() != "" && event.Request.GetCompleteRequest().GetResult().Size() > maxCollectionOutcomeBytes {
+		_, err := a.HandleFailed(ctx, RespondFailedEvent{
+			Request: &historyservice.RespondActivityTaskFailedRequest{
+				NamespaceId: event.Request.GetNamespaceId(),
+				FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{
+					Identity: event.Request.GetCompleteRequest().GetIdentity(),
+					Failure:  collectionOutcomeTooLarge("result"),
+				},
+			},
+			Token: event.Token,
+		})
+		return &historyservice.RespondActivityTaskCompletedResponse{}, err
+	}
 
 	baseHandler := a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
 	enrichedHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
@@ -446,6 +469,16 @@ func (a *Activity) HandleFailed(
 	baseHandler := a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskFailedScope)
 	enrichedHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskFailedScope)
 	failedRequest := event.Request.GetFailedRequest()
+	if a.GetCollectionItemId() != "" && failedRequest.Size() > maxCollectionOutcomeBytes {
+		failedRequest = &workflowservice.RespondActivityTaskFailedRequest{
+			Identity: failedRequest.GetIdentity(),
+			Failure:  collectionOutcomeTooLarge("failure"),
+		}
+		event.Request = &historyservice.RespondActivityTaskFailedRequest{
+			NamespaceId:   event.Request.GetNamespaceId(),
+			FailedRequest: failedRequest,
+		}
+	}
 	failure := failedRequest.GetFailure()
 
 	if details := failedRequest.GetLastHeartbeatDetails(); details != nil {
@@ -602,6 +635,9 @@ func (a *Activity) RecordHeartbeat(
 		return nil, err
 	}
 	details := input.Request.GetHeartbeatRequest().GetDetails()
+	if a.GetCollectionItemId() != "" && details.Size() > maxCollectionOutcomeBytes {
+		return nil, serviceerror.NewInvalidArgument("activity collection heartbeat details exceed 8 KiB")
+	}
 	prevHeartbeat, _ := a.LastHeartbeat.TryGet(ctx)
 	a.LastHeartbeat = chasm.NewDataField(ctx, &activitypb.ActivityHeartbeatState{
 		RecordedTime:        timestamppb.New(ctx.Now(a)),
@@ -633,16 +669,6 @@ func (a *Activity) RecordHeartbeat(
 		// no-op
 	}
 	return response, nil
-}
-
-// StoreOrSelf returns the store for the activity. If the store is not set as a field (e.g.
-// standalone activities), it returns the activity itself.
-func (a *Activity) StoreOrSelf(ctx chasm.Context) ActivityStore {
-	store, ok := a.Store.TryGet(ctx)
-	if ok {
-		return store
-	}
-	return a
 }
 
 // validateActivityTaskToken validates a task token against the current activity state.

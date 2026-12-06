@@ -169,6 +169,9 @@ message ActivityState {
 
   // Metadata about attached completion callbacks.
   temporal.server.chasm.lib.callbacks.proto.v1.CallbackMetadata callback_metadata = 25;
+
+  // Worker-visible ID for an activity embedded in a collection.
+  string collection_item_id = 26;
 }
 
 message ActivityCancelState {
