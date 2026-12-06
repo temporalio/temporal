@@ -148,6 +148,28 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 	require.Contains(t, memo.GetFields(), legacyScheduleInfoMemoKey, "source memo must not be mutated")
 }
 
+func TestLegacyToCreateFromMigrationStateRequest_PreservesZeroCatchupWindow(t *testing.T) {
+	now := time.Now().UTC()
+	schedule := newTestSchedule()
+	schedule.Policies.CatchupWindow = durationpb.New(0)
+	req := LegacyToCreateFromMigrationStateRequest(
+		schedule,
+		&schedulepb.ScheduleInfo{},
+		&schedulespb.InternalState{
+			Namespace:         "test-ns",
+			NamespaceId:       "test-ns-id",
+			ScheduleId:        "test-sched-id",
+			LastProcessedTime: timestamppb.New(now),
+		},
+		nil,
+		nil,
+		now,
+	)
+
+	require.NotNil(t, req.GetState().GetSchedulerState().GetSchedule().GetPolicies().GetCatchupWindow())
+	require.Zero(t, req.GetState().GetSchedulerState().GetSchedule().GetPolicies().GetCatchupWindow().AsDuration())
+}
+
 func TestLegacyToCreateFromMigrationStateRequest_StripsSystemSearchAttributes(t *testing.T) {
 	// CHASM manages system SAs itself; storing them in the custom SA map logs a spurious warning.
 	userSA := &commonpb.Payload{Data: []byte(`"my-value"`)}
