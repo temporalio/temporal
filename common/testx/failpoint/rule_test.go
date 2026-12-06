@@ -65,6 +65,7 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		{name: "pattern", rule: failpoint.Rule{Key: "test.*"}},
 		{name: "pattern that matches no key", rule: failpoint.Rule{Key: "nothing.*"}},
 		{name: "declared key", rule: failpoint.Rule{Key: "test.switch"}},
+		{name: "fault key", rule: failpoint.Rule{Key: "test.fault"}, wantErr: `failpoint rule key "test.fault" is not a switch`},
 		{name: "empty key", rule: failpoint.Rule{}, wantErr: "key must not be empty"},
 		{name: "activation above 1", rule: failpoint.Rule{Key: "*", ActivationProbability: 1.5}, wantErr: "probability 1.5"},
 		{name: "negative probability", rule: failpoint.Rule{Key: "*", Probability: -0.1}, wantErr: "probability -0.1"},
@@ -204,6 +205,13 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 
 		registry = failpoint.NewRegistry()
 		s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.only", ActivationProbability: 1, Probability: 1}}}), "NoChaos")
+	})
+
+	s.Run("a pattern skips a fault key", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(1, failpoint.Rule{Key: "test.*", ActivationProbability: 1, Probability: 1})
+		s.True(testSwitch.Trip(registry))
+		s.NoError(testFault.Fail(s.Context(), registry))
+		s.False(failpoint.UndeclaredSwitch(testFault.Name()).Trip(registry))
 	})
 }
 

@@ -25,9 +25,11 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence/serialization"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite" // needed to register the sqlite plugin
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testtelemetry"
 	"go.temporal.io/server/service/frontend"
@@ -35,6 +37,8 @@ import (
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/freeport"
+	"go.temporal.io/testx/parallelsuite"
+	"go.uber.org/fx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -79,10 +83,9 @@ func runAndTestServer(t *testing.T) {
 	logDetector.Start()
 
 	// Tweak matching to ensure tasks are written to persistence immediately.
-	dcClient := dynamicconfig.StaticClient{
-		dynamicconfig.MatchingNumTaskqueueWritePartitions.Key(): 1,
-		dynamicconfig.MatchingNumTaskqueueReadPartitions.Key():  1,
-	}
+	dcClient := dynamicconfig.NewMemoryClient()
+	dcClient.OverrideSetting(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1)
+	dcClient.OverrideSetting(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1)
 
 	server, err := temporal.NewServer(
 		temporal.ForServices(temporal.DefaultServices),
@@ -367,42 +370,76 @@ func SimpleWorkflow(ctx workflow.Context) (string, error) {
 	return "Hello World", nil
 }
 
-func TestFailpointRegistry(t *testing.T) {
-	t.Parallel()
+type failpointRegistrySuite struct {
+	parallelsuite.Suite[*failpointRegistrySuite]
+}
 
-	tests := []struct {
-		name         string
-		enabled      bool
-		option       *failpoint.Registry
-		wantRegistry bool
-	}{
-		{name: "disabled"},
-		{name: "enabled by the config", enabled: true, wantRegistry: true},
-		{name: "supplied by a server option", option: failpoint.NewRegistry(), wantRegistry: true},
+func TestFailpointRegistrySuite(t *testing.T) {
+	parallelsuite.Run(t, &failpointRegistrySuite{})
+}
+
+func (s *failpointRegistrySuite) TestWiring() {
+	type testCase struct {
+		name            string
+		enabled         bool
+		options         []temporal.ServerOption
+		wantRegistry    *failpoint.Registry
+		wantNewRegistry bool
+		wantWarning     bool
+	}
+	hooksEnabled := testhooks.NewTestHooks().Registry() != nil
+	explicitRegistry := failpoint.NewRegistry()
+	tests := []testCase{
+		{name: "default"},
+		{name: "enabled by the config", enabled: true, wantNewRegistry: true, wantWarning: true},
+		{name: "explicit registry", options: []temporal.ServerOption{temporal.WithFailpointRegistry(explicitRegistry)}, wantRegistry: explicitRegistry, wantWarning: true},
+		{name: "explicit nil registry", options: []temporal.ServerOption{temporal.WithFailpointRegistry(nil)}},
 	}
 	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			cfg := loadConfig(t)
+		s.Run(tc.name, func(s *failpointRegistrySuite) {
+			cfg := loadSQLiteConfig(s.T())
+			cfg.Global.Metrics = nil
 			cfg.Failpoints.Enabled = tc.enabled
-			logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+			logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 			logs := logger.StartCapture()
-			opts := []temporal.ServerOption{temporal.WithConfig(cfg), temporal.WithLogger(logger)}
-			if tc.option != nil {
-				opts = append(opts, temporal.WithFailpointRegistry(tc.option))
+			opts := append([]temporal.ServerOption{temporal.WithConfig(cfg), temporal.WithLogger(logger)}, tc.options...)
+
+			var registry *failpoint.Registry
+			var providedHooks testhooks.TestHooks
+			app := fx.New(
+				fx.NopLogger,
+				fx.Supply(opts),
+				fx.Provide(temporal.ServerOptionsProvider),
+				testhooks.Module,
+				fx.Populate(&registry, &providedHooks),
+			)
+
+			s.NoError(app.Err())
+			if tc.wantNewRegistry {
+				s.NotNil(registry)
+			} else {
+				s.Same(tc.wantRegistry, registry)
 			}
-
-			provider, err := temporal.ServerOptionsProvider(opts)
-
-			require.NoError(t, err)
-			require.Equal(t, tc.wantRegistry, provider.FailpointRegistry != nil)
-			if tc.option != nil {
-				require.Same(t, tc.option, provider.FailpointRegistry)
+			if hooksEnabled {
+				s.Same(registry, providedHooks.Registry())
+			}
+			key := testhooks.UpdateWithStartInBetweenLockAndStart
+			if registry == nil {
+				hook, ok := testhooks.Get(providedHooks, key, "")
+				s.Nil(hook)
+				s.False(ok)
+				testhooks.Call(providedHooks, key, "")
+			} else if hooksEnabled {
+				scope := namespace.ID("test-namespace")
+				called := false
+				s.T().Cleanup(testhooks.Set(testhooks.NewTestHooksOn(registry), key, func() { called = true }, scope))
+				testhooks.Call(providedHooks, key, scope)
+				s.True(called)
 			}
 			warned := slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
 				return record.Level == testlogger.Warn && strings.HasPrefix(record.Message, "FAILPOINTS ARE ENABLED")
 			})
-			require.Equal(t, tc.wantRegistry, warned)
+			s.Equal(tc.wantWarning, warned)
 		})
 	}
 }

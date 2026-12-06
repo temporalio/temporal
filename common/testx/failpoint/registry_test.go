@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -124,6 +125,28 @@ func (s *registrySuite) TestLookupSpecificity() {
 			s.Equal(tc.wantFires, fires)
 		})
 	}
+}
+
+func (s *registrySuite) TestSwitchAndFaultWithSameName() {
+	registry := failpoint.NewRegistry()
+	switchKey := failpoint.UndeclaredSwitch(testFault.Name())
+	switchFP := failpoint.New(switchKey).On()
+	registry.Set(switchFP, failpoint.AnyScope)
+	s.Nil(registry.Get(testFault, failpoint.AnyScope))
+	s.NoError(testFault.Fail(s.Context(), registry))
+
+	fault := failpoint.New(testFault)
+	faultErr := errors.New("fault error")
+	fault.Return(faultErr)
+	registry.Set(fault, failpoint.AnyScope)
+	s.Same(fault, registry.Get(testFault, failpoint.AnyScope))
+	s.Same(switchFP, registry.Get(switchKey, failpoint.AnyScope))
+	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
+	s.True(switchKey.Trip(registry))
+
+	registry.Delete(switchKey, failpoint.AnyScope)
+	s.False(switchKey.Trip(registry))
+	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
 }
 
 func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {

@@ -1,6 +1,6 @@
 # failpoint
 
-A failpoint lets a test take another branch at a named point. Call sites
+A failpoint lets a test take another branch or inject an error at a named point. Call sites
 look up failpoints in a `*failpoint.Registry`. A nil registry has no failpoints or rules.
 
 ## Keys
@@ -8,6 +8,7 @@ look up failpoints in a `*failpoint.Registry`. A nil registry has no failpoints 
 | Key | Call | Result |
 | --- | --- | --- |
 | `NewSwitch(name, description)` | `Trip(registry, scope...)` | True when the switch takes its alternate branch |
+| `NewFaultKey(name, description)` | `Fail(ctx, registry, scope...)` or `FailWith(ctx, registry, arg, scope...)` | The injected error or `nil` |
 
 ```go
 var SkipCache = failpoint.NewSwitch("billing.skipCache",
@@ -17,6 +18,9 @@ var SkipCache = failpoint.NewSwitch("billing.skipCache",
 `NewSwitch` requires a unique, nonempty name without wildcards and a nonempty description.
 Declare a switch next to the code that checks it. The description documents where the switch
 fires and why tests use it.
+
+`NewFaultKey` has the same name and description requirements. Declare it next to the call that
+can return the injected error.
 
 Rules can fire declared switches at random unless they are declared `failpoint.NoChaos`, which
 no rule can fire. Declare a key `NoChaos` if firing it is not legal behavior of the production
@@ -40,6 +44,20 @@ func (s *Service) Load(ctx context.Context) error {
 
 The `s.failpoints != nil` guard is the idiom. With failpoints off the registry is nil, so the call
 and the work of preparing its arguments, such as the scope, are skipped.
+
+For a call site that returns an error, pass its context to `Fail` or `FailWith`.
+
+```go
+var BeforeLoad = failpoint.NewFaultKey("billing.beforeLoad",
+	"Fires before Load reads the cache. Tests use it to inject a load error.")
+
+// In Load, before reading the cache:
+if s.failpoints != nil {
+	if err := BeforeLoad.Fail(ctx, s.failpoints); err != nil {
+		return err
+	}
+}
+```
 
 ## Scope a failpoint
 
@@ -90,14 +108,31 @@ fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.M
 // svc.Load now takes the uncached path for tenant acme.
 ```
 
-`failpointtest.Inject` returns a disabled `*SwitchFailpoint`. Use `On()` to turn it on and
-`Disable()` to turn it off. `TotalFires()` counts successful fires over the lifetime of the handle.
+`failpointtest.Inject` returns a disabled `*SwitchFailpoint` for a switch or a disabled
+`*Failpoint[error]` for a fault key. Use `On()` to activate a switch or `Return(err)` to inject an
+error. `Disable()` turns the failpoint off. `TotalFires()` counts fires over the lifetime of the
+handle.
 
 Inject removes and disables the failpoint when the test ends. The test fails if the failpoint
 never fired, with a diagnostic that lists missed scopes. Pass `failpointtest.MayNotFire()` if
 the test may never reach it. For manual registration, use `failpoint.New(key)` and
 `registry.Set(fp, matcher)`. Use `RecordMisses()` to collect missed scopes and
 `MissedScopes()` to read them.
+
+### Actions
+
+- `Call(fn)` runs a callback. `Fail` and `FailWith` pass the call site's context and return the
+  callback's error. `Trip` passes `context.Background()` and returns false after its callback
+  completes. Callbacks can run concurrently and can reconfigure the failpoint.
+- `CallWith(fn)` also passes the argument from `FailWith` to a typed callback. With no argument,
+  the callback receives the zero value of its argument type. An incompatible argument panics.
+- `Block()` holds executions. `Wait(ctx)` waits for an execution to reach the current block and
+  returns `ErrNotBlocking` if the block is absent or released before an execution reaches it.
+- `Pause(duration)` delays each execution for that duration.
+
+Disabling, reconfiguring, replacing, or deleting a failpoint releases its blocked and paused
+executions. When a hold finishes, `Trip` returns false and `Fail` and `FailWith` return nil.
+If the fault execution's context ends during a hold, both fault calls return `ctx.Err()`.
 
 ## Chaos
 
@@ -114,7 +149,7 @@ err := registry.SetRules(failpoint.RuleSet{
 })
 ```
 
-- `Key` is a declared key name or a pattern in which `*` matches any text. Rules fire switches only.
+- `Key` is a declared switch name or a pattern in which `*` matches any text. Patterns skip fault keys.
   A pattern never matches a `NoChaos` key, and a rule that names one is an error. A pattern that
   matches no key is valid.
 - `Scope` limits the rule to the executions its `Matcher` matches.

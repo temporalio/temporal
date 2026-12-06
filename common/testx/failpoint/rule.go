@@ -88,6 +88,9 @@ func requireDeclared(name string) error {
 	keysMu.Lock()
 	defer keysMu.Unlock()
 	if info, ok := declaredKeys[name]; ok {
+		if info.kind != kindSwitch {
+			return fmt.Errorf("failpoint rule key %q is not a switch", name)
+		}
 		if info.noChaos {
 			return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
 		}

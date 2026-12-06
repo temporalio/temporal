@@ -6,6 +6,7 @@ import "go.temporal.io/testx/failpoint"
 // key is declared once.
 var (
 	testSwitch    = failpoint.NewSwitch("test.switch", "test key")
+	testFault     = failpoint.NewFaultKey("test.fault", "test fault key")
 	scopeSwitch   = failpoint.NewSwitch("scope.a", "test key")
 	noChaosSwitch = failpoint.NewSwitch("test.only", "test key", failpoint.NoChaos)
 

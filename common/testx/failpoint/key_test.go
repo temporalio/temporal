@@ -22,6 +22,25 @@ func (s *keySuite) TestKey() {
 	s.Empty(failpoint.UndeclaredSwitch("test.undeclared").Description())
 }
 
+func (s *keySuite) TestFaultKey() {
+	s.Equal([3]string{"test.fault", "test.fault", "test fault key"},
+		[3]string{testFault.Name(), testFault.String(), testFault.Description()})
+	s.Empty(failpoint.FaultKey{}.Description())
+	for _, tc := range []struct {
+		name, key, description string
+	}{
+		{name: "duplicate switch name", key: "test.switch", description: "test key"},
+		{name: "duplicate fault name", key: "test.fault", description: "test key"},
+		{name: "empty name", description: "test key"},
+		{name: "wildcard in the name", key: "test.*", description: "test key"},
+		{name: "empty description", key: "test.undescribed.fault"},
+	} {
+		s.Run(tc.name, func(s *keySuite) {
+			s.Panics(func() { failpoint.NewFaultKey(tc.key, tc.description) })
+		})
+	}
+}
+
 func (s *keySuite) TestNewSwitchPanics() {
 	s.Run("duplicate name", func(s *keySuite) {
 		s.Panics(func() { failpoint.NewSwitch("test.switch", "test key") })

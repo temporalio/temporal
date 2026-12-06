@@ -10,6 +10,9 @@ const (
 	// configured, so its executions don't fire.
 	ActionNone Action = iota
 	ActionReturn
+	ActionCall
+	ActionBlock
+	ActionPause
 )
 
 func (a Action) String() string {
@@ -18,6 +21,12 @@ func (a Action) String() string {
 		return "None"
 	case ActionReturn:
 		return "Return"
+	case ActionCall:
+		return "Call"
+	case ActionBlock:
+		return "Block"
+	case ActionPause:
+		return "Pause"
 	default:
 		return fmt.Sprintf("Action(%d)", int32(a))
 	}

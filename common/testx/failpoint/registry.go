@@ -173,7 +173,7 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 // key after a pattern that matches it, since it could never fire.
 //
 // SetRules changes nothing and returns an error if a rule is invalid: an empty key, a probability
-// outside [0, 1], a key that is neither a pattern nor declared, or the same key and scope as
+// outside [0, 1], a key that is neither a pattern nor a declared switch, or the same key and scope as
 // another rule. A pattern that matches no key is valid. An empty RuleSet clears the rules.
 //
 // A rule equal to one in the previous list keeps its execution counters, unless the seed changes.

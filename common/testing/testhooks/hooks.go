@@ -18,7 +18,7 @@ import (
 )
 
 var Module = fx.Options(
-	fx.Provide(NewTestHooks),
+	fx.Provide(NewTestHooksOn),
 )
 
 // HistoryPassiveReplicationTestHook defines the test-only seams used to replace an
