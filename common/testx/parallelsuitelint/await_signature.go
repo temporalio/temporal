@@ -20,7 +20,7 @@ func matchesAwaitSignature(fn *types.Func, awaitType *types.Named) bool {
 	switch fn.Name() {
 	case "Rcv", "Snd":
 		return matchesAwaitChannelSignature(fn)
-	case "WaitGroup":
+	case "Join":
 		sig := fn.Signature()
 		params := sig.Params()
 		if params.Len() != 2 || sig.Results().Len() != 0 || sig.TypeParams().Len() != 0 || sig.Variadic() ||
