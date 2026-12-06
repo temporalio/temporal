@@ -2,6 +2,7 @@ package activity
 
 import (
 	"go.temporal.io/server/chasm"
+	collectionpb "go.temporal.io/server/chasm/lib/activity/gen/activitycollectionpb/v1"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common/resource"
 	"go.uber.org/fx"
@@ -30,6 +31,8 @@ var FrontendModule = fx.Module(
 	"activity-frontend",
 	fx.Provide(ConfigProvider),
 	fx.Provide(activitypb.NewActivityServiceLayeredClient),
+	fx.Provide(collectionpb.NewActivityCollectionServiceLayeredClient),
+	fx.Invoke(registerCollectionFrontend),
 	fx.Provide(NewFrontendHandler),
 	fx.Provide(resource.SearchAttributeValidatorProvider),
 	fx.Provide(newComponentOnlyLibrary),

@@ -14,6 +14,12 @@ var (
 		`Toggles standalone activity functionality on the server.`,
 	)
 
+	EnableCollectionFanout = dynamicconfig.NewNamespaceBoolSetting(
+		"activity.enableCollectionFanout",
+		false,
+		`Allows new experimental activity collections in this namespace.`,
+	)
+
 	DisableVisibility = dynamicconfig.NewNamespaceBoolSetting(
 		"activity.disableVisibility",
 		false,
@@ -79,6 +85,7 @@ type Config struct {
 	BreakdownMetricsByTaskQueue               dynamicconfig.TypedPropertyFnWithTaskQueueFilter[bool]
 	DisableVisibility                         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCallbacks                           dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableCollectionFanout                    dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableActivityEagerDispatchCheck          dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableCancelActivityWorkerCommand         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableDeferredTaskStarted                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -106,6 +113,7 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		DisableVisibility:                         DisableVisibility.Get(dc),
 		EnableActivityEagerDispatchCheck:          dynamicconfig.EnableActivityEagerDispatchCheck.Get(dc),
 		EnableCallbacks:                           EnableCallbacks.Get(dc),
+		EnableCollectionFanout:                    EnableCollectionFanout.Get(dc),
 		EnableCancelActivityWorkerCommand:         dynamicconfig.EnableCancelActivityWorkerCommand.Get(dc),
 		EnableDeferredTaskStarted:                 EnableDeferredTaskStarted.Get(dc),
 		EnabledCallbackKinds:                      EnabledCallbackKinds.Get(dc),

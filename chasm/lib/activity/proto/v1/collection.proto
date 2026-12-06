@@ -1,0 +1,101 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.activity.proto.v1;
+
+import "google/protobuf/duration.proto";
+import "temporal/api/common/v1/message.proto";
+import "temporal/api/failure/v1/message.proto";
+import "temporal/server/api/common/v1/api_category.proto";
+import "temporal/server/api/routing/v1/extension.proto";
+
+option go_package = "go.temporal.io/server/chasm/lib/activity/gen/activitycollectionpb;activitycollectionpb";
+
+// ActivityCollectionService is the experimental activity fan-out API.
+service ActivityCollectionService {
+  rpc StartActivityCollection(StartActivityCollectionRequest) returns (StartActivityCollectionResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "collection_id";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
+  rpc PollActivityCollection(PollActivityCollectionRequest) returns (PollActivityCollectionResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "collection_id";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
+  }
+}
+
+message ActivityCollectionState {
+  // Number of children that have yet to reach a terminal state.
+  int32 remaining = 1;
+  // Whether any child closed unsuccessfully.
+  bool failed = 2;
+  // Activity type shared by the items.
+  string activity_type = 3;
+  // Task queue shared by the items.
+  string task_queue = 4;
+}
+
+message ActivityCollectionItem {
+  // Activity ID delivered to the worker. It must be unique within the collection.
+  string activity_id = 1;
+  // Arguments delivered to the worker.
+  temporal.api.common.v1.Payloads input = 2;
+}
+
+message StartActivityCollectionRequest {
+  // Namespace name.
+  string namespace = 1;
+  // Namespace ID populated by Frontend for routing to History.
+  string namespace_id = 2;
+  // Business ID of the collection execution.
+  string collection_id = 3;
+  // Identifies retries of the same start.
+  string request_id = 4;
+  // Activity type registered on the worker.
+  string activity_type = 5;
+  // Task queue for all items in the collection.
+  string task_queue = 6;
+  // Bounds item lifetime, including queueing and retries.
+  google.protobuf.Duration schedule_to_close_timeout = 7;
+  // Bounds a single item attempt.
+  google.protobuf.Duration start_to_close_timeout = 8;
+  // Per-item retry policy.
+  temporal.api.common.v1.RetryPolicy retry_policy = 9;
+  // Items to schedule together.
+  repeated ActivityCollectionItem items = 10;
+  // Detects stalled attempts when items use heartbeats.
+  google.protobuf.Duration heartbeat_timeout = 11;
+}
+
+message StartActivityCollectionResponse {
+  // Run ID of the created or deduplicated collection.
+  string run_id = 1;
+}
+
+message PollActivityCollectionRequest {
+  // Namespace name.
+  string namespace = 1;
+  // Namespace ID populated by Frontend for routing to History.
+  string namespace_id = 2;
+  // Business ID of the collection execution.
+  string collection_id = 3;
+  // Run ID from the start response.
+  string run_id = 4;
+}
+
+message ActivityCollectionOutcome {
+  // Activity ID of the closed item.
+  string activity_id = 1;
+  oneof outcome {
+    // Successful return value.
+    temporal.api.common.v1.Payloads result = 2;
+    // Terminal failure, including cancellation or timeout.
+    temporal.api.failure.v1.Failure failure = 3;
+  }
+}
+
+message PollActivityCollectionResponse {
+  // Whether every item has reached a terminal state.
+  bool closed = 1;
+  // Terminal outcomes, populated when the collection is closed.
+  repeated ActivityCollectionOutcome outcomes = 2;
+}
