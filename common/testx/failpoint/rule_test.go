@@ -94,7 +94,7 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*"}, {Key: "a.*"}}})
 		s.ErrorContains(err, `duplicate failpoint rule for key "a.*"`)
 
-		s.NoError(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*", Scope: tenant.Matches("t1")}, {Key: "a.*"}}}))
+		s.NoError(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*", Scope: tenant.Matches("acme")}, {Key: "a.*"}}}))
 	})
 
 	s.Run("a rule that an earlier rule decides first is an error", func(s *rulesSuite) {
@@ -189,9 +189,9 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 		registry.Delete(testSwitch, failpoint.AnyScope)
 		s.True(testSwitch.Trip(registry), "the rule applies again")
 
-		registry.Set(failpoint.New(testSwitch), tenant.Matches("t1"))
-		s.False(testSwitch.Trip(registry, tenant.Is("t1")))
-		s.True(testSwitch.Trip(registry, tenant.Is("t2")), "a failpoint of another scope does not shadow the rule")
+		registry.Set(failpoint.New(testSwitch), tenant.Matches("acme"))
+		s.False(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(registry, tenant.Is("globex")), "a failpoint of another scope does not shadow the rule")
 	})
 
 	s.Run("a pattern never matches a NoChaos key", func(s *rulesSuite) {
@@ -214,17 +214,17 @@ func (s *rulesSuite) TestScope() {
 	s.Run("every scope has its own counter and the same sequence", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(5, rule)
 		want := sequence(s.newRulesRegistry(5, rule), key, 24)
-		s.Equal(want, sequence(registry, key, 24, tenant.Is("t1")))
-		s.Equal(want, sequence(registry, key, 24, tenant.Is("t2")))
+		s.Equal(want, sequence(registry, key, 24, tenant.Is("acme")))
+		s.Equal(want, sequence(registry, key, 24, tenant.Is("globex")))
 		s.Equal(want, sequence(registry, key, 24))
 	})
 
 	s.Run("a scope matcher limits the rule", func(s *rulesSuite) {
 		scoped := rule
-		scoped.Scope = tenant.Matches("t1")
+		scoped.Scope = tenant.Matches("acme")
 		registry := s.newRulesRegistry(5, scoped)
-		s.Contains(sequence(registry, key, 24, tenant.Is("t1")), "1")
-		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24, tenant.Is("t2")))
+		s.Contains(sequence(registry, key, 24, tenant.Is("acme")), "1")
+		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24, tenant.Is("globex")))
 		s.Equal(strings.Repeat("0", 24), sequence(registry, key, 24))
 	})
 
@@ -239,11 +239,11 @@ func (s *rulesSuite) TestScope() {
 
 	s.Run("a rule for another scope does not decide", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(5,
-			failpoint.Rule{Key: "scope.*", Scope: tenant.Matches("t1"), ActivationProbability: 0},
+			failpoint.Rule{Key: "scope.*", Scope: tenant.Matches("acme"), ActivationProbability: 0},
 			failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Probability: 1},
 		)
-		s.Equal("0000", sequence(registry, key, 4, tenant.Is("t1")))
-		s.Equal("1111", sequence(registry, key, 4, tenant.Is("t2")))
+		s.Equal("0000", sequence(registry, key, 4, tenant.Is("acme")))
+		s.Equal("1111", sequence(registry, key, 4, tenant.Is("globex")))
 	})
 }
 
@@ -360,9 +360,9 @@ func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
 	for _, key := range []failpoint.Switch{hit, miss} {
 		t.Run(key.Name(), func(t *testing.T) {
-			_ = key.Trip(registry, tenant.Is("t1"), region.Is("eu")) // Creates the state.
+			_ = key.Trip(registry, tenant.Is("acme"), region.Is("eu")) // Creates the state.
 			allocs := testing.AllocsPerRun(100, func() {
-				_ = key.Trip(registry, tenant.Is("t1"), region.Is("eu"))
+				_ = key.Trip(registry, tenant.Is("acme"), region.Is("eu"))
 			})
 			require.Zero(t, allocs)
 		})
