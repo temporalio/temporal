@@ -2,12 +2,12 @@ package workers
 
 import (
 	"context"
-	"encoding/json"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -16,7 +16,6 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/wideevents"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -345,9 +344,9 @@ func TestEmitWorkerConfigEvent(t *testing.T) {
 	require.Len(t, eventLogger.records, 1)
 	require.Equal(t, "worker_config", eventLogger.records[0].EventName())
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "ns", attrs["namespace"].AsString())
@@ -385,11 +384,11 @@ func TestEmitWorkerConfigEvent(t *testing.T) {
 	require.Equal(t, "s3", drivers[0].AsString())
 }
 
-// otelMapToStringMap converts an OTEL MapValue to a map[string]string for test assertions.
-func otelMapToStringMap(v otellog.Value) map[string]string {
+// otelMapToStringMap converts an OTEL map value to a map[string]string for test assertions.
+func otelMapToStringMap(v attribute.Value) map[string]string {
 	m := map[string]string{}
 	for _, kv := range v.AsMap() {
-		m[kv.Key] = kv.Value.AsString()
+		m[string(kv.Key)] = kv.Value.AsString()
 	}
 	return m
 }
@@ -404,9 +403,9 @@ func TestEmitWorkerConfigEventNoEnvironment(t *testing.T) {
 
 	emitWorkerConfigEvent(eventLogger, namespace.Name("ns"), hb)
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	// Without environment, os and architecture should be "unknown" (not empty)
@@ -431,9 +430,9 @@ func TestEmitWorkerConfigEventMacOS(t *testing.T) {
 		},
 	})
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "macos", attrs["os"].AsString())
@@ -460,9 +459,9 @@ func TestEmitWorkerConfigEventWindows(t *testing.T) {
 		},
 	})
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	require.Equal(t, "windows", attrs["os"].AsString())
@@ -486,9 +485,9 @@ func TestEmitWorkerConfigEventHostingEnvironmentVersion(t *testing.T) {
 		},
 	})
 
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
+	attrs := map[string]attribute.Value{}
+	eventLogger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		attrs[string(kv.Key)] = kv.Value
 		return true
 	})
 	envs := otelMapToStringMap(attrs["hosting_environments"])
@@ -502,13 +501,32 @@ func TestUnknownEnumValues(t *testing.T) {
 	require.Empty(t, crtName(workerpb.EnvironmentInfo_WindowsPlatform_Crt(999)))
 }
 
+// singleEventAttrs returns the attributes of the only recorded event, with integers as int64 and
+// strings as string.
+func singleEventAttrs(t *testing.T, logger *captureEventLogger) map[string]any {
+	t.Helper()
+	require.Len(t, logger.records, 1)
+	attrs := map[string]any{}
+	logger.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+		switch kv.Value.Type() {
+		case attribute.INT64:
+			attrs[string(kv.Key)] = kv.Value.AsInt64()
+		case attribute.STRING:
+			attrs[string(kv.Key)] = kv.Value.AsString()
+		default:
+			attrs[string(kv.Key)] = kv.Value
+		}
+		return true
+	})
+	return attrs
+}
+
 func TestEmitWorkerMetricsEvent(t *testing.T) {
 	eventLogger := &captureEventLogger{}
 	emitter := &workerMetricsEmitter{
-		handler:                   metricstest.NewCaptureHandler(),
-		config:                    WorkerMetricsConfig{},
-		eventLogger:               eventLogger,
-		enableWorkerMetricsEvents: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+		handler:     metricstest.NewCaptureHandler(),
+		config:      WorkerMetricsConfig{},
+		eventLogger: eventLogger,
 	}
 
 	hb := &workerpb.WorkerHeartbeat{
@@ -524,58 +542,55 @@ func TestEmitWorkerMetricsEvent(t *testing.T) {
 		},
 		WorkflowPollerInfo: &workerpb.WorkerPollerInfo{
 			CurrentPollers: 3,
+			TargetPollers:  5,
 		},
 		WorkflowStickyPollerInfo: &workerpb.WorkerPollerInfo{
 			CurrentPollers: 2,
+			TargetPollers:  7,
+		},
+		// An SDK too old to report a target leaves it at 0.
+		ActivityPollerInfo: &workerpb.WorkerPollerInfo{
+			CurrentPollers: 0,
+		},
+		NexusPollerInfo: &workerpb.WorkerPollerInfo{
+			CurrentPollers: 4,
+			TargetPollers:  6,
 		},
 		CurrentStickyCacheSize: 100,
 		TotalStickyCacheHit:    500,
 		TotalStickyCacheMiss:   20,
 	}
-
 	emitter.emitWorkerMetricsEvent(namespace.Name("ns"), hb)
 
-	require.Len(t, eventLogger.records, 1)
 	require.Equal(t, "worker_metrics", eventLogger.records[0].EventName())
-
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
-		return true
-	})
-	require.Equal(t, "w1", attrs["worker_instance_key"].AsString())
-
-	var stats map[string]wideevents.WorkerTaskTypeStats
-	require.NoError(t, json.Unmarshal([]byte(attrs["task_type_stats"].AsString()), &stats))
-	require.Equal(t, wideevents.WorkerTaskTypeStats{
-		TotalSlots:                 new(int32(10)),
-		UsedSlots:                  new(int32(2)),
-		CurrentPollers:             new(int32(3)),
-		CurrentStickyPollers:       new(int32(2)),
-		TotalProcessedTasks:        new(int32(1000)),
-		TotalFailedTasks:           new(int32(10)),
-		LastIntervalProcessedTasks: new(int32(50)),
-		LastIntervalFailureTasks:   new(int32(1)),
-	}, stats["workflow"])
-
-	var details struct {
-		StickyCacheSize int32 `json:"sticky_cache_size"`
-		StickyCacheHit  int32 `json:"sticky_cache_hit"`
-		StickyCacheMiss int32 `json:"sticky_cache_miss"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(attrs["details"].AsString()), &details))
-	require.Equal(t, int32(100), details.StickyCacheSize)
-	require.Equal(t, int32(500), details.StickyCacheHit)
-	require.Equal(t, int32(20), details.StickyCacheMiss)
+	// The last-interval task counts are not exported.
+	require.Equal(t, map[string]any{
+		"namespace":                       "ns",
+		"task_queue":                      "my-queue",
+		"worker_instance_key":             "w1",
+		"workflow_total_slots":            int64(10),
+		"workflow_used_slots":             int64(2),
+		"workflow_current_pollers":        int64(3),
+		"workflow_target_pollers":         int64(5),
+		"workflow_current_sticky_pollers": int64(2),
+		"workflow_target_sticky_pollers":  int64(7),
+		"activity_current_pollers":        int64(0),
+		"nexus_current_pollers":           int64(4),
+		"nexus_target_pollers":            int64(6),
+		"workflow_total_processed_tasks":  int64(1000),
+		"workflow_total_failed_tasks":     int64(10),
+		"sticky_cache_size":               int64(100),
+		"sticky_cache_hit":                int64(500),
+		"sticky_cache_miss":               int64(20),
+	}, singleEventAttrs(t, eventLogger))
 }
 
 func TestEmitWorkerMetricsEventNoSlots(t *testing.T) {
 	eventLogger := &captureEventLogger{}
 	emitter := &workerMetricsEmitter{
-		handler:                   metricstest.NewCaptureHandler(),
-		config:                    WorkerMetricsConfig{},
-		eventLogger:               eventLogger,
-		enableWorkerMetricsEvents: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+		handler:     metricstest.NewCaptureHandler(),
+		config:      WorkerMetricsConfig{},
+		eventLogger: eventLogger,
 	}
 
 	emitter.emitWorkerMetricsEvent(namespace.Name("ns"), &workerpb.WorkerHeartbeat{
@@ -584,27 +599,22 @@ func TestEmitWorkerMetricsEventNoSlots(t *testing.T) {
 	})
 
 	// Event is emitted even without slots — sticky cache data is still useful
-	require.Len(t, eventLogger.records, 1)
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
-		return true
-	})
-	require.Equal(t, "w1", attrs["worker_instance_key"].AsString())
-	var details struct {
-		StickyCacheSize int32 `json:"sticky_cache_size"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(attrs["details"].AsString()), &details))
-	require.Equal(t, int32(50), details.StickyCacheSize)
+	require.Equal(t, map[string]any{
+		"namespace":           "ns",
+		"task_queue":          "",
+		"worker_instance_key": "w1",
+		"sticky_cache_size":   int64(50),
+		"sticky_cache_hit":    int64(0),
+		"sticky_cache_miss":   int64(0),
+	}, singleEventAttrs(t, eventLogger))
 }
 
 func TestEmitWorkerMetricsEventUnknownAvailableSlots(t *testing.T) {
 	eventLogger := &captureEventLogger{}
 	emitter := &workerMetricsEmitter{
-		handler:                   metricstest.NewCaptureHandler(),
-		config:                    WorkerMetricsConfig{},
-		eventLogger:               eventLogger,
-		enableWorkerMetricsEvents: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+		handler:     metricstest.NewCaptureHandler(),
+		config:      WorkerMetricsConfig{},
+		eventLogger: eventLogger,
 	}
 
 	emitter.emitWorkerMetricsEvent(namespace.Name("ns"), &workerpb.WorkerHeartbeat{
@@ -615,25 +625,44 @@ func TestEmitWorkerMetricsEventUnknownAvailableSlots(t *testing.T) {
 		},
 	})
 
-	require.Len(t, eventLogger.records, 1)
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
-		return true
+	attrs := singleEventAttrs(t, eventLogger)
+	require.Equal(t, int64(-1), attrs["workflow_total_slots"])
+	require.Equal(t, int64(5), attrs["workflow_used_slots"])
+}
+
+// An SDK that predates target reporting, or a pool that never started, leaves
+// target_pollers at 0. That is not a real target, so no attribute is exported.
+func TestEmitWorkerMetricsEventUnreportedPollerTarget(t *testing.T) {
+	eventLogger := &captureEventLogger{}
+	emitter := &workerMetricsEmitter{
+		handler:     metricstest.NewCaptureHandler(),
+		config:      WorkerMetricsConfig{},
+		eventLogger: eventLogger,
+	}
+
+	emitter.emitWorkerMetricsEvent(namespace.Name("ns"), &workerpb.WorkerHeartbeat{
+		WorkerInstanceKey: "w1",
+		WorkflowPollerInfo: &workerpb.WorkerPollerInfo{
+			CurrentPollers: 3,
+		},
+		WorkflowStickyPollerInfo: &workerpb.WorkerPollerInfo{
+			CurrentPollers: 2,
+		},
 	})
-	var stats map[string]wideevents.WorkerTaskTypeStats
-	require.NoError(t, json.Unmarshal([]byte(attrs["task_type_stats"].AsString()), &stats))
-	require.Equal(t, new(int32(-1)), stats["workflow"].TotalSlots)
-	require.Equal(t, new(int32(5)), stats["workflow"].UsedSlots)
+
+	attrs := singleEventAttrs(t, eventLogger)
+	require.Equal(t, int64(3), attrs["workflow_current_pollers"])
+	require.Equal(t, int64(2), attrs["workflow_current_sticky_pollers"])
+	require.NotContains(t, attrs, "workflow_target_pollers")
+	require.NotContains(t, attrs, "workflow_target_sticky_pollers")
 }
 
 func TestEmitWorkerMetricsEventPollersWithoutSlots(t *testing.T) {
 	eventLogger := &captureEventLogger{}
 	emitter := &workerMetricsEmitter{
-		handler:                   metricstest.NewCaptureHandler(),
-		config:                    WorkerMetricsConfig{},
-		eventLogger:               eventLogger,
-		enableWorkerMetricsEvents: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+		handler:     metricstest.NewCaptureHandler(),
+		config:      WorkerMetricsConfig{},
+		eventLogger: eventLogger,
 	}
 
 	// Worker has pollers but no slot info for activity
@@ -641,25 +670,19 @@ func TestEmitWorkerMetricsEventPollersWithoutSlots(t *testing.T) {
 		WorkerInstanceKey: "w1",
 		ActivityPollerInfo: &workerpb.WorkerPollerInfo{
 			CurrentPollers: 5,
+			TargetPollers:  8,
 		},
 	})
 
-	require.Len(t, eventLogger.records, 1)
-	attrs := map[string]otellog.Value{}
-	eventLogger.records[0].WalkAttributes(func(kv otellog.KeyValue) bool {
-		attrs[kv.Key] = kv.Value
-		return true
-	})
-	var stats map[string]wideevents.WorkerTaskTypeStats
-	require.NoError(t, json.Unmarshal([]byte(attrs["task_type_stats"].AsString()), &stats))
-
-	// Activity should have pollers but no slot fields
-	act := stats["activity"]
-	require.Equal(t, new(int32(5)), act.CurrentPollers)
-	require.Nil(t, act.TotalSlots)
-	require.Nil(t, act.UsedSlots)
-
-	// Workflow/nexus/local_activity should be absent (no messages)
-	_, hasWorkflow := stats["workflow"]
-	require.False(t, hasWorkflow)
+	// Activity only has pollers, and the task types without messages have no attributes at all.
+	require.Equal(t, map[string]any{
+		"namespace":                "ns",
+		"task_queue":               "",
+		"worker_instance_key":      "w1",
+		"activity_current_pollers": int64(5),
+		"activity_target_pollers":  int64(8),
+		"sticky_cache_size":        int64(0),
+		"sticky_cache_hit":         int64(0),
+		"sticky_cache_miss":        int64(0),
+	}, singleEventAttrs(t, eventLogger))
 }
