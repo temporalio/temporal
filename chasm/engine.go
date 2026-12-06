@@ -109,12 +109,13 @@ const (
 )
 
 type TransitionOptions struct {
-	ReusePolicy      BusinessIDReusePolicy
-	ConflictPolicy   BusinessIDConflictPolicy
-	ConsistencyLevel RefConsistencyLevel
-	RequestID        string
-	Speculative      bool
-	AssumeNew        bool
+	ReusePolicy           BusinessIDReusePolicy
+	ConflictPolicy        BusinessIDConflictPolicy
+	ConsistencyLevel      RefConsistencyLevel
+	RequestID             string
+	Speculative           bool
+	AssumeNew             bool
+	VisibilityNeverQueued bool
 }
 
 type TransitionOption func(*TransitionOptions)
@@ -195,6 +196,14 @@ func WithSpeculative() TransitionOption {
 func WithAssumeNew() TransitionOption {
 	return func(opts *TransitionOptions) {
 		opts.AssumeNew = true
+	}
+}
+
+// WithNoInitialVisibilityTasks marks a new execution as having no visibility task history.
+// The marker is cleared if the execution queues a visibility task.
+func WithNoInitialVisibilityTasks() TransitionOption {
+	return func(opts *TransitionOptions) {
+		opts.VisibilityNeverQueued = true
 	}
 }
 
