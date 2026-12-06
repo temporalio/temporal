@@ -45,13 +45,13 @@ func (s *failpointSuite) TestChaosRules() {
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
 			Rules: []failpoint.RuleSpec{{Key: matching.SkipSyncMatch.Name(), ActivationProbability: new(1.0), Probability: new(0.0)}},
 		})
-		s.AwaitTrue(func() bool { return !tripped() }, 10*time.Second, await.PollFixed(50*time.Millisecond))
+		s.AwaitTrue(func() bool { return !tripped() }, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 	})
 
 	s.RunSequential("a rule for a key pattern replaces that", func(s *failpointSuite) {
 		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
 			Rules: []failpoint.RuleSpec{{Key: "matching.*", ActivationProbability: new(1.0), Probability: new(1.0)}},
 		})
-		s.AwaitTrue(tripped, 10*time.Second, await.PollFixed(50*time.Millisecond))
+		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 	})
 }
