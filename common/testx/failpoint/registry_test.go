@@ -1,0 +1,91 @@
+package failpoint_test
+
+import (
+	"sync"
+	"testing"
+
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
+)
+
+type registrySuite struct {
+	parallelsuite.Suite[*registrySuite]
+}
+
+func TestRegistrySuite(t *testing.T) {
+	parallelsuite.Run(t, &registrySuite{})
+}
+
+func (s *registrySuite) TestSetGetDelete() {
+	registry := failpoint.NewRegistry()
+	matcher := tenant.Matches("t1")
+	s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
+
+	fp1 := failpoint.New(testSwitch)
+	fp2 := failpoint.New(testSwitch)
+	registry.Set(fp1, failpoint.AnyScope)
+	registry.Set(fp2, matcher)
+	s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
+	s.Same(fp2, registry.Get(testSwitch, matcher))
+	s.Nil(registry.Get(testSwitch, tenant.Matches("t2")))
+
+	fp3 := failpoint.New(testSwitch)
+	registry.Set(fp3, matcher)
+	s.Same(fp3, registry.Get(testSwitch, matcher), "the same matcher replaces the registration")
+
+	registry.Delete(testSwitch, matcher)
+	s.Nil(registry.Get(testSwitch, matcher))
+	s.Same(fp1, registry.Get(testSwitch, failpoint.AnyScope))
+
+	registry.Delete(testSwitch, failpoint.AnyScope)
+	s.Nil(registry.Get(testSwitch, failpoint.AnyScope))
+}
+
+func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {
+	registry := failpoint.NewRegistry()
+	fp := failpoint.New(testSwitch)
+	registry.Set(fp, failpoint.AnyScope)
+
+	s.Panics(func() { registry.Set(nil, failpoint.AnyScope) })
+	s.Panics(func() { registry.Set(new(failpoint.SwitchFailpoint), failpoint.AnyScope) })
+
+	// A zero key cannot affect a valid registration.
+	registry.Delete(failpoint.Switch{}, failpoint.AnyScope)
+	s.Nil(registry.Get(failpoint.Switch{}, failpoint.AnyScope))
+	s.Same(fp, registry.Get(testSwitch, failpoint.AnyScope))
+}
+
+// The fallback keeps the same key visible to readers while writers replace and delete a matcher.
+func (s *registrySuite) TestConcurrentReadWrite() {
+	const iterations = 2000
+	registry := failpoint.NewRegistry()
+	fallback := failpoint.New(testSwitch)
+	registry.Set(fallback, failpoint.AnyScope)
+	fp := failpoint.New(testSwitch)
+	replacement := failpoint.New(testSwitch)
+	matcher := tenant.Matches("t1")
+
+	var wg sync.WaitGroup
+	for range 2 {
+		wg.Go(func() {
+			for range iterations {
+				registry.Set(fp, matcher)
+				registry.Set(replacement, matcher)
+				registry.Delete(testSwitch, matcher)
+			}
+		})
+		wg.Go(func() {
+			for range iterations {
+				_ = registry.Get(testSwitch, matcher)
+			}
+		})
+		wg.Go(func() {
+			for range iterations {
+				_ = testSwitch.Trip(registry, tenant.Is("t1"))
+			}
+		})
+	}
+	s.WaitGroup(&wg)
+	s.Same(fallback, registry.Get(testSwitch, failpoint.AnyScope))
+	s.Nil(registry.Get(testSwitch, matcher))
+}
