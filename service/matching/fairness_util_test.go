@@ -2,10 +2,14 @@ package matching
 
 import (
 	"hash/maphash"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/service/matching/counter"
+	"go.temporal.io/server/service/matching/simplelimiter"
 )
 
 func TestMergeFairnessWeightOverrides(t *testing.T) {
@@ -128,4 +132,36 @@ func TestDitherPass(t *testing.T) {
 		second := cntr.GetPass(key, ditherPass(seed, key, base, inc), inc)
 		require.Equal(t, first+inc, second)
 	})
+}
+
+func TestGetEffectiveWeight(t *testing.T) {
+	nan := float32(math.NaN())
+	testCases := []struct {
+		name      string
+		overrides fairnessWeightOverrides
+		weight    float32
+		want      float32
+	}{
+		{name: "unset is the default", weight: 0, want: 1},
+		{name: "negative is the default", weight: -2, want: 1},
+		{name: "tiny is raised to minWeight", weight: 1e-6, want: minWeight},
+		{name: "set is used", weight: 3, want: 3},
+		{name: "override wins", overrides: fairnessWeightOverrides{"k": 5}, weight: 3, want: 5},
+		// NaN fails every comparison, so it used to come back as NaN. In the per-key rate
+		// limiter, DivideInterval(NaN) gives a platform-dependent interval: on amd64 the key
+		// never gets a token again, on arm64 it has no limit at all.
+		{name: "NaN on the task is the default", weight: nan, want: 1},
+		{name: "NaN override is the default", overrides: fairnessWeightOverrides{"k": nan}, weight: 3, want: 1},
+	}
+	base := simplelimiter.MakeParams(10, time.Second)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := getEffectiveWeight(tc.overrides, &commonpb.Priority{FairnessKey: "k", FairnessWeight: tc.weight})
+			require.InDelta(t, tc.want, w, 1e-9)
+
+			p := base.DivideInterval(w)
+			require.True(t, p.Limited(), "weight %v must keep the per-key limit", w)
+			require.False(t, p.Never(), "weight %v must not block the key", w)
+		})
+	}
 }

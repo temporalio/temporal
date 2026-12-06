@@ -2,6 +2,7 @@ package activity
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"go.temporal.io/server/common/retrypolicy"
 	test "go.temporal.io/server/common/testing"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 const (
@@ -1407,5 +1409,26 @@ func getDefaultRetrySettings(_ string) retrypolicy.DefaultRetrySettings {
 		MaximumIntervalCoefficient: 100.0,
 		BackoffCoefficient:         2.0,
 		MaximumAttempts:            0,
+	}
+}
+
+// NaN compares false against everything, so a plain `weight < 0` check let it through.
+func TestValidateUpdateActivityExecutionOptionsRejectsNaNFairnessWeight(t *testing.T) {
+	for _, path := range []string{"priority", "priority.fairness_weight"} {
+		t.Run(path, func(t *testing.T) {
+			req := &workflowservice.UpdateActivityExecutionOptionsRequest{
+				ActivityId: defaultActivityID,
+				ActivityOptions: &activitypb.ActivityOptions{
+					Priority: &commonpb.Priority{FairnessWeight: float32(math.NaN())},
+				},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{path}},
+			}
+			err := validateAndNormalizeUpdateActivityExecutionOptionsRequest(req, getDefaultRetrySettings, defaultMaxIDLengthLimit)
+			var invalidArgErr *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgErr)
+
+			req.ActivityOptions.Priority.FairnessWeight = 2
+			require.NoError(t, validateAndNormalizeUpdateActivityExecutionOptionsRequest(req, getDefaultRetrySettings, defaultMaxIDLengthLimit))
+		})
 	}
 }
