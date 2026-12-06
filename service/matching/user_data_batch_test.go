@@ -211,7 +211,7 @@ func errKind(err error) string {
 
 func (env *udbEnv) waitTimers(n int32) {
 	env.t.Helper()
-	await.RequireTrue(env.t, func() bool { return env.ts.newTimers.Load() >= n }, 10*time.Second, time.Millisecond)
+	await.RequireTrue(env.t, func() bool { return env.ts.newTimers.Load() >= n }, await.Timeout(10*time.Second), await.PollFixed(time.Millisecond))
 	require.Equal(env.t, n, env.ts.newTimers.Load())
 }
 
