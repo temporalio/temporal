@@ -68,6 +68,43 @@ func (s *mutableStateSuite) chasmWorkflowComponent(ms *MutableStateImpl) *chasmw
 	return wf
 }
 
+func (s *mutableStateSuite) TestFlushBufferedLegacyUpdateRequestID() {
+	for _, name := range []string{"BufferedAdmission", "SharedSignalRequestID", "AlreadyDurable"} {
+		s.Run(name, func() {
+			ms := s.mutableState
+			s.Require().False(ms.ChasmEnabled())
+			s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+			const requestID = "shared-request"
+			event, err := ms.AddWorkflowExecutionUpdateAdmittedEvent(&updatepb.Request{
+				Meta:                &updatepb.Meta{UpdateId: "update-id"},
+				RequestId:           requestID,
+				CompletionCallbacks: testCompletionCallbacks(1),
+			}, enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY)
+			s.Require().NoError(err)
+			s.Require().Equal(common.BufferedEventID, event.GetEventId())
+			if name == "SharedSignalRequestID" {
+				signal, err := ms.AddWorkflowExecutionSignaled("signal", nil, "", nil, requestID, nil)
+				s.Require().NoError(err)
+				s.Require().Equal(common.BufferedEventID, signal.GetEventId())
+			}
+			const durableID int64 = 3
+			if name == "AlreadyDurable" {
+				ms.AttachRequestID(requestID, event.GetEventType(), durableID)
+			}
+
+			s.Require().NoError(ms.updatePendingEventIDs(ms.hBuilder.FlushBufferToCurrentBatch()))
+			info := ms.GetExecutionState().GetRequestIds()[requestID]
+			s.Equal(event.GetEventType(), info.GetEventType())
+			s.Require().Positive(event.GetEventId())
+			if name == "AlreadyDurable" {
+				s.Equal(durableID, info.GetEventId())
+			} else {
+				s.Equal(event.GetEventId(), info.GetEventId())
+			}
+		})
+	}
+}
+
 func (s *mutableStateSuite) TestChasmCompletionCallbacks_ValidateCallbackAddition() {
 	ms := s.enableChasmCallbacks(2)
 

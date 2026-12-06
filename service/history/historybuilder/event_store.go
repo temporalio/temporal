@@ -43,7 +43,7 @@ type EventStore struct {
 	// scheduled to started event ID mapping
 	scheduledIDToStartedID map[int64]int64
 	// request id to event ID mapping
-	requestIDToEventID map[string]int64
+	requestIDToEventID map[RequestEventKey]int64
 
 	metricsHandler metrics.Handler
 }
@@ -164,7 +164,7 @@ func (b *EventStore) SizeInBytesOfBufferedEvents() int {
 	return size
 }
 
-func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[string]int64) {
+func (b *EventStore) FlushBufferToCurrentBatch() (map[int64]int64, map[RequestEventKey]int64) {
 	if len(b.dbBufferBatch) == 0 && len(b.memBufferBatch) == 0 {
 		return b.scheduledIDToStartedID, b.requestIDToEventID
 	}
@@ -444,22 +444,28 @@ func (b *EventStore) wireEventIDs(
 				attributes.StartedEventId = startedEventID
 			}
 
+		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED:
+			requestID := event.GetWorkflowExecutionUpdateAdmittedEventAttributes().GetRequest().GetRequestId()
+			if requestID != "" {
+				b.requestIDToEventID[RequestEventKey{RequestID: requestID, EventType: event.GetEventType()}] = event.GetEventId()
+			}
+
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
 			attributes := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
 			if attributes.GetAttachedRequestId() != "" {
-				b.requestIDToEventID[attributes.AttachedRequestId] = event.GetEventId()
+				b.requestIDToEventID[RequestEventKey{RequestID: attributes.GetAttachedRequestId(), EventType: event.GetEventType()}] = event.GetEventId()
 			}
 			// Request IDs of duplicate updates are recorded per update, not on the event.
 			for _, updateOptions := range attributes.GetWorkflowUpdateOptions() {
 				if updateOptions.GetAttachedRequestId() != "" {
-					b.requestIDToEventID[updateOptions.AttachedRequestId] = event.GetEventId()
+					b.requestIDToEventID[RequestEventKey{RequestID: updateOptions.GetAttachedRequestId(), EventType: event.GetEventType()}] = event.GetEventId()
 				}
 			}
 
 		case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED:
 			attributes := event.GetWorkflowExecutionSignaledEventAttributes()
 			if attributes.GetRequestId() != "" {
-				b.requestIDToEventID[attributes.RequestId] = event.GetEventId()
+				b.requestIDToEventID[RequestEventKey{RequestID: attributes.GetRequestId(), EventType: event.GetEventType()}] = event.GetEventId()
 			}
 		}
 	}
