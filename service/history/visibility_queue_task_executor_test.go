@@ -624,94 +624,108 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution_PassesTime
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessExecution_InheritedTimeSkipping_SetsCreateTime() {
-	const initialSkip = 2 * time.Hour
-	taskQueueName := "some random task queue"
+	for _, enabled := range []bool{false, true} {
+		s.Run(strconv.FormatBool(enabled), func() {
+			s.mockShard.GetConfig().TimeSkippingSearchAttributesEnabled = dynamicconfig.GetBoolPropertyFn(enabled)
+			const initialSkip = 2 * time.Hour
+			taskQueueName := "some random task queue"
 
-	newSkippedMutableState := func() (*commonpb.WorkflowExecution, historyi.MutableState) {
-		execution := &commonpb.WorkflowExecution{WorkflowId: "some random workflow ID", RunId: uuid.NewString()}
-		mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
-		_, err := mutableState.AddWorkflowExecutionStartedEvent(
-			execution,
-			&historyservice.StartWorkflowExecutionRequest{
-				Attempt:     1,
-				NamespaceId: s.namespaceID.String(),
-				StartRequest: &workflowservice.StartWorkflowExecutionRequest{
-					WorkflowType:             &commonpb.WorkflowType{Name: "some random workflow type"},
-					TaskQueue:                &taskqueuepb.TaskQueue{Name: taskQueueName},
-					WorkflowExecutionTimeout: durationpb.New(2 * time.Second),
-					WorkflowTaskTimeout:      durationpb.New(1 * time.Second),
-				},
-				TimeSkippingStatePropagation: &commonpb.TimeSkippingStatePropagation{
-					InitialSkippedDuration: durationpb.New(initialSkip),
-				},
-			},
-		)
-		s.NoError(err)
-		s.Require().Equal(initialSkip, mutableState.GetExecutionInfo().GetTimeSkippingInfo().GetInitialSkippedDuration().AsDuration())
-		return execution, mutableState
+			newSkippedMutableState := func() (*commonpb.WorkflowExecution, historyi.MutableState) {
+				execution := &commonpb.WorkflowExecution{WorkflowId: "some random workflow ID", RunId: uuid.NewString()}
+				mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
+				_, err := mutableState.AddWorkflowExecutionStartedEvent(
+					execution,
+					&historyservice.StartWorkflowExecutionRequest{
+						Attempt:     1,
+						NamespaceId: s.namespaceID.String(),
+						StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+							WorkflowType:             &commonpb.WorkflowType{Name: "some random workflow type"},
+							TaskQueue:                &taskqueuepb.TaskQueue{Name: taskQueueName},
+							WorkflowExecutionTimeout: durationpb.New(2 * time.Second),
+							WorkflowTaskTimeout:      durationpb.New(1 * time.Second),
+						},
+						TimeSkippingStatePropagation: &commonpb.TimeSkippingStatePropagation{
+							InitialSkippedDuration: durationpb.New(initialSkip),
+						},
+					},
+				)
+				s.NoError(err)
+				s.Require().Equal(initialSkip, mutableState.GetExecutionInfo().GetTimeSkippingInfo().GetInitialSkippedDuration().AsDuration())
+				return execution, mutableState
+			}
+			requireCreateTime := func(mutableState historyi.MutableState, request *manager.VisibilityRequestBase) {
+				startTime := timestamp.TimeValue(mutableState.GetExecutionState().GetStartTime())
+				s.Equal(startTime, request.StartTime)
+				s.Equal(startTime.Add(-initialSkip), request.CreateTime)
+				if !enabled {
+					s.NotContains(request.SearchAttributes.GetIndexedFields(), sadefs.TemporalTimeSkippingState)
+					return
+				}
+				state, err := sadefs.DecodeValue(request.SearchAttributes.GetIndexedFields()[sadefs.TemporalTimeSkippingState], enumspb.INDEXED_VALUE_TYPE_KEYWORD, false)
+				s.NoError(err)
+				s.Equal("FT", state)
+			}
+
+			s.Run("Start", func() {
+				execution, mutableState := newSkippedMutableState()
+				wt := addWorkflowTaskScheduledEvent(mutableState)
+				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, wt.ScheduledEventID, wt.Version)}, nil)
+				s.mockVisibilityMgr.EXPECT().RecordWorkflowExecutionStarted(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, request *manager.RecordWorkflowExecutionStartedRequest) error {
+						requireCreateTime(mutableState, request.VisibilityRequestBase)
+						return nil
+					},
+				)
+				s.NoError(s.execute(&tasks.StartExecutionVisibilityTask{
+					WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+					Version:     s.version,
+					TaskID:      59,
+				}))
+			})
+
+			s.Run("Upsert", func() {
+				execution, mutableState := newSkippedMutableState()
+				mutableState.GetExecutionInfo().TimeSkippingInfo.AccumulatedSkippedDuration = durationpb.New(3 * time.Hour)
+				wt := addWorkflowTaskScheduledEvent(mutableState)
+				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, wt.ScheduledEventID, wt.Version)}, nil)
+				s.mockVisibilityMgr.EXPECT().UpsertWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, request *manager.UpsertWorkflowExecutionRequest) error {
+						requireCreateTime(mutableState, request.VisibilityRequestBase)
+						return nil
+					},
+				)
+				s.NoError(s.execute(&tasks.UpsertExecutionVisibilityTask{
+					WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+					TaskID:      59,
+				}))
+			})
+
+			s.Run("Close", func() {
+				execution, mutableState := newSkippedMutableState()
+				mutableState.GetExecutionInfo().TimeSkippingInfo.AccumulatedSkippedDuration = durationpb.New(4 * time.Hour)
+				wt := addWorkflowTaskScheduledEvent(mutableState)
+				event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
+				wt.StartedEventID = event.GetEventId()
+				event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
+				event = addCompleteWorkflowEvent(mutableState, event.GetEventId(), nil)
+				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, event.GetEventId(), event.GetVersion())}, nil)
+				s.mockVisibilityMgr.EXPECT().RecordWorkflowExecutionClosed(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, request *manager.RecordWorkflowExecutionClosedRequest) error {
+						requireCreateTime(mutableState, request.VisibilityRequestBase)
+						return nil
+					},
+				)
+				s.NoError(s.execute(&tasks.CloseExecutionVisibilityTask{
+					WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+					Version:     s.version,
+					TaskID:      59,
+				}))
+			})
+		})
 	}
-	requireCreateTime := func(mutableState historyi.MutableState, request *manager.VisibilityRequestBase) {
-		startTime := timestamp.TimeValue(mutableState.GetExecutionState().GetStartTime())
-		s.Equal(startTime, request.StartTime)
-		s.Equal(startTime.Add(-initialSkip), request.CreateTime)
-	}
-
-	s.Run("Start", func() {
-		execution, mutableState := newSkippedMutableState()
-		wt := addWorkflowTaskScheduledEvent(mutableState)
-		s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
-			&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, wt.ScheduledEventID, wt.Version)}, nil)
-		s.mockVisibilityMgr.EXPECT().RecordWorkflowExecutionStarted(gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ context.Context, request *manager.RecordWorkflowExecutionStartedRequest) error {
-				requireCreateTime(mutableState, request.VisibilityRequestBase)
-				return nil
-			},
-		)
-		s.NoError(s.execute(&tasks.StartExecutionVisibilityTask{
-			WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
-			Version:     s.version,
-			TaskID:      59,
-		}))
-	})
-
-	s.Run("Upsert", func() {
-		execution, mutableState := newSkippedMutableState()
-		wt := addWorkflowTaskScheduledEvent(mutableState)
-		s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
-			&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, wt.ScheduledEventID, wt.Version)}, nil)
-		s.mockVisibilityMgr.EXPECT().UpsertWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ context.Context, request *manager.UpsertWorkflowExecutionRequest) error {
-				requireCreateTime(mutableState, request.VisibilityRequestBase)
-				return nil
-			},
-		)
-		s.NoError(s.execute(&tasks.UpsertExecutionVisibilityTask{
-			WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
-			TaskID:      59,
-		}))
-	})
-
-	s.Run("Close", func() {
-		execution, mutableState := newSkippedMutableState()
-		wt := addWorkflowTaskScheduledEvent(mutableState)
-		event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
-		wt.StartedEventID = event.GetEventId()
-		event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
-		event = addCompleteWorkflowEvent(mutableState, event.GetEventId(), nil)
-		s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
-			&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, event.GetEventId(), event.GetVersion())}, nil)
-		s.mockVisibilityMgr.EXPECT().RecordWorkflowExecutionClosed(gomock.Any(), gomock.Any()).DoAndReturn(
-			func(_ context.Context, request *manager.RecordWorkflowExecutionClosedRequest) error {
-				requireCreateTime(mutableState, request.VisibilityRequestBase)
-				return nil
-			},
-		)
-		s.NoError(s.execute(&tasks.CloseExecutionVisibilityTask{
-			WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
-			Version:     s.version,
-			TaskID:      59,
-		}))
-	})
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_InheritedTimeSkipping_SetsCreateTime() {
@@ -1211,4 +1225,51 @@ func (s *visibilityQueueTaskExecutorSuite) TestCopyMapPayload() {
 	s.Equal(input, result)
 	result[key].GetData()[0] = '0'
 	s.Equal(byte('1'), val.GetData()[0])
+}
+
+func TestWithTimeSkippingSearchAttributes(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		info  *persistencespb.TimeSkippingInfo
+		state string
+	}{
+		{name: "no time-skipping info"},
+		{name: "empty time-skipping info", info: &persistencespb.TimeSkippingInfo{}, state: "FF"},
+		{name: "disabled config", info: &persistencespb.TimeSkippingInfo{Config: &commonpb.TimeSkippingConfig{}}, state: "FF"},
+		{
+			name:  "enabled before any skip",
+			info:  &persistencespb.TimeSkippingInfo{Config: &commonpb.TimeSkippingConfig{Enabled: true}},
+			state: "TF",
+		},
+		{
+			name:  "inherited skipped time without config",
+			info:  &persistencespb.TimeSkippingInfo{AccumulatedSkippedDuration: durationpb.New(time.Hour)},
+			state: "FT",
+		},
+		{
+			name:  "enabled with inherited skipped time",
+			info:  &persistencespb.TimeSkippingInfo{Config: &commonpb.TimeSkippingConfig{Enabled: true}, AccumulatedSkippedDuration: durationpb.New(time.Hour)},
+			state: "TT",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			existing := payload.EncodeString("value")
+			attributes := &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"CustomKeywordField": existing}}
+			expected := &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"CustomKeywordField": existing}}
+			if tc.info != nil {
+				expected.IndexedFields[sadefs.TemporalTimeSkippingState] = sadefs.MustEncodeValue(tc.state, enumspb.INDEXED_VALUE_TYPE_KEYWORD)
+			}
+			require.Equal(t, expected, withTimeSkippingSearchAttributes(attributes, tc.info))
+		})
+	}
+
+	t.Run("allocates search attributes", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
+			sadefs.TemporalTimeSkippingState: sadefs.MustEncodeValue("FF", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+		}}, withTimeSkippingSearchAttributes(nil, &persistencespb.TimeSkippingInfo{}))
+	})
 }
