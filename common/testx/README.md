@@ -15,4 +15,4 @@ Collection of general-purpose Go test helpers.
 - `testhooks`: typed, scoped hooks enabled with `-tags test_dep`.
 - `testlogger`: backend-independent test logging with expectations, captures, and failure diagnostics.
 - [`testrunner`](testrunner/README.md): runs `go test` through gotestsum with retries, and writes crash reports and test summaries.
-- [`testshard`](testshard/README.md): lane-scoped Go test sharding that assigns full test names using recorded timings, with a timings optimizer.
+- [`testshard`](testshard/README.md): runs a balanced share of the Go tests on each CI shard.
