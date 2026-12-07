@@ -1591,13 +1591,7 @@ func (e *matchingEngineImpl) CancelOutstandingWorkerPolls(
 		return nil, err
 	}
 	if request.WorkerInstanceKey != "" {
-		// Mark the worker as shut down before the fan-out. Matching skips that fan-out
-		// when the root partition isn't loaded, and this host still needs to refuse
-		// late polls on their way. Shutdown state is local to each matching host.
-		// Without the fan-out, other hosts don't learn about the shutdown and still
-		// accept late polls on their partitions.
-		// This also runs before active poll cancellation. Poll registration uses the
-		// opposite order, so a concurrent poll can't miss both.
+		// Reject late polls on this host even if we cannot notify the other hosts.
 		e.shutdownWorkers.Put(request.WorkerInstanceKey, struct{}{})
 	}
 	if e.config.EnableMatchingFanOutForPollCancellation(ns.String()) {
@@ -1622,20 +1616,9 @@ func (e *matchingEngineImpl) cancelOutstandingWorkerPollsForAllPartitions(
 	request *matchingservice.CancelOutstandingWorkerPollsRequest,
 	rootPartition tqid.Partition,
 ) (*matchingservice.CancelOutstandingWorkerPollsResponse, error) {
-	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, false, loadCauseOtherWrite)
+	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, true, loadCauseOtherWrite)
 	if err != nil {
 		return nil, err
-	}
-	if rootPM == nil {
-		// Root not loaded means no pending polls anywhere — child partitions loading
-		// triggers root to load via user data fetch chain.
-		e.logger.Debug("Skipping poll cancellation fan-out: root partition not loaded",
-			tag.WorkflowNamespaceID(request.GetNamespaceId()),
-			tag.TaskQueueName(rootPartition.TaskQueue().Name()),
-			tag.TaskQueueType(request.GetTaskQueueType()),
-			tag.NewStringTag("worker-instance-key", request.GetWorkerInstanceKey()),
-		)
-		return &matchingservice.CancelOutstandingWorkerPollsResponse{}, nil
 	}
 	// Ephemeral data carries the real read partition count once dynamic partitioning is active.
 	numPartitions := int(rootPM.GetUserDataManager().PartitionScale().GetRead())

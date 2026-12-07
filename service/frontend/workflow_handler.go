@@ -42,6 +42,7 @@ import (
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client/frontend"
 	matchingclient "go.temporal.io/server/client/matching"
@@ -155,6 +156,7 @@ type (
 		clusterMetadata                 cluster.Metadata
 		historyClient                   historyservice.HistoryServiceClient
 		matchingClient                  matchingservice.MatchingServiceClient
+		workerClient                    workerstatepb.WorkerServiceClient
 		workerDeploymentClient          workerdeployment.Client
 		schedulerClient                 schedulerpb.SchedulerServiceClient
 		archiverProvider                provider.ArchiverProvider
@@ -331,6 +333,7 @@ func NewWorkflowHandler(
 	clusterMetadataManager persistence.ClusterMetadataManager,
 	historyClient historyservice.HistoryServiceClient,
 	matchingClient matchingservice.MatchingServiceClient,
+	workerClient workerstatepb.WorkerServiceClient,
 	workerDeploymentClient workerdeployment.Client,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	archiverProvider provider.ArchiverProvider,
@@ -371,6 +374,7 @@ func NewWorkflowHandler(
 		clusterMetadata:                 clusterMetadata,
 		historyClient:                   historyClient,
 		matchingClient:                  matchingClient,
+		workerClient:                    workerClient,
 		workerDeploymentClient:          workerDeploymentClient,
 		schedulerClient:                 schedulerClient,
 		archiverProvider:                archiverProvider,
@@ -3225,7 +3229,9 @@ func (wh *WorkflowHandler) cancelOutstandingWorkerPolls(
 			})
 			if err != nil {
 				wh.logger.Warn("Failed to cancel outstanding polls for worker.",
+					tag.WorkflowNamespace(request.GetNamespace()),
 					tag.TaskQueueName(rootPartition.RpcName()),
+					tag.TaskQueueType(taskType),
 					tag.String("worker-instance-key", workerInstanceKey),
 					tag.Error(err))
 			} else {
@@ -5924,8 +5930,16 @@ func (wh *WorkflowHandler) StartBatchOperation(
 			!wh.IsStandaloneActivityEnabled(request.Namespace) {
 			return nil, serviceerror.NewInvalidArgumentf("The operation type %T is not supported for this namespace", op)
 		}
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation:
+		if !wh.config.EnableBatchOperationsForStandaloneNexusOperations(request.Namespace) ||
+			!wh.config.EnableChasm(request.Namespace) ||
+			!wh.config.StandaloneNexusOperationsEnabled(request.Namespace) {
+			return nil, serviceerror.NewInvalidArgumentf("The operation type %T is not supported for this namespace", op)
+		}
 	default:
-		// Other operation types are not gated by the standalone-activity batch operators check.
+		// Other operation types are not gated by the standalone batch operation checks.
 	}
 
 	if err := batcher.ValidateBatchOperation(request); err != nil {
@@ -5983,6 +5997,14 @@ func (wh *WorkflowHandler) StartBatchOperation(
 	case *workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
 		input.BatchType = enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY
 		identity = op.CancelActivitiesOperation.GetIdentity()
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation:
+		input.BatchType = enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION
+		identity = op.TerminateNexusOperationsOperation.GetIdentity()
+	case *workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
+		input.BatchType = enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION
+	case *workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation:
+		input.BatchType = enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION
+		identity = op.CancelNexusOperationsOperation.GetIdentity()
 	case *workflowservice.StartBatchOperationRequest_TerminationOperation:
 		input.BatchType = enumspb.BATCH_OPERATION_TYPE_TERMINATE
 		identity = op.TerminationOperation.GetIdentity()
@@ -6137,8 +6159,9 @@ func buildUnpauseActivityVisibilityQuery(q string, activityType string) (string,
 // snakeCaseBatchType maps a batch operation type enum to the canonical string
 // stored in the batcher workflow memo (see batcher.BatchType* constants).
 // Workflow operation strings retain their legacy values so old frontends can
-// read batches created during a rolling upgrade. Activity operation strings are
-// execution-type explicit because they did not exist before this feature.
+// read batches created during a rolling upgrade. Activity and Nexus operation
+// strings are execution-type explicit because they did not exist before the
+// execution-type split.
 func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 	//nolint:staticcheck // SA1019: legacy (non-*_WORKFLOW) enum values are deprecated but still valid input
 	switch batchType {
@@ -6166,6 +6189,12 @@ func snakeCaseBatchType(batchType enumspb.BatchOperationType) string {
 		return batcher.BatchTypeCancelActivities
 	case enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY:
 		return batcher.BatchTypeDeleteActivities
+	case enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION:
+		return batcher.BatchTypeTerminateNexusOperations
+	case enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION:
+		return batcher.BatchTypeCancelNexusOperations
+	case enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION:
+		return batcher.BatchTypeDeleteNexusOperations
 	default:
 		return ""
 	}
@@ -6184,14 +6213,7 @@ func batchOperationExecutionsFromRequest(request *workflowservice.StartBatchOper
 	if len(executions) == 0 {
 		return nil
 	}
-	executionType := enumspb.EXECUTION_TYPE_WORKFLOW
-	switch request.GetOperation().(type) {
-	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
-		*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
-		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
-		executionType = enumspb.EXECUTION_TYPE_ACTIVITY
-	default:
-	}
+	executionType := batcher.TargetExecutionTypeForRequest(request)
 	result := make([]*commonpb.Execution, 0, len(executions))
 	for _, execution := range executions {
 		result = append(result, &commonpb.Execution{
@@ -7456,6 +7478,13 @@ func batchOperationTypeFromString(operationTypeString string) enumspb.BatchOpera
 		return enumspb.BATCH_OPERATION_TYPE_CANCEL_ACTIVITY
 	case batcher.BatchTypeDeleteActivities:
 		return enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY
+	// Nexus operation batch operations.
+	case batcher.BatchTypeTerminateNexusOperations:
+		return enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION
+	case batcher.BatchTypeCancelNexusOperations:
+		return enumspb.BATCH_OPERATION_TYPE_CANCEL_NEXUS_OPERATION
+	case batcher.BatchTypeDeleteNexusOperations:
+		return enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION
 	default:
 		return enumspb.BATCH_OPERATION_TYPE_UNSPECIFIED
 	}
@@ -7757,8 +7786,10 @@ func (wh *WorkflowHandler) ListWorkflowRules(
 	return &workflowservice.ListWorkflowRulesResponse{Rules: workflowRules}, nil
 }
 
-// RecordWorkerHeartbeat receive heartbeat request from the worker
-// and forwards it to the corresponding matching service.
+// RecordWorkerHeartbeat updates the metadata registry and, when enabled,
+// forwards durable heartbeats to the worker state machine.
+// Both updates must succeed for the heartbeat to be acknowledged.
+// A failure in either update does not cancel the other.
 func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	ctx context.Context, request *workflowservice.RecordWorkerHeartbeatRequest,
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
@@ -7771,16 +7802,75 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 		return nil, err
 	}
 
+	var durableErr error
+	var wg sync.WaitGroup
+	if wh.config.EnableDurableWorkerHeartbeats(namespaceName.String()) {
+		// Renew the durable lease even if the in-memory registry update fails.
+		wg.Go(func() {
+			defer log.CapturePanic(wh.logger, &durableErr)
+			durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
+		})
+	}
+
 	_, err = wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
 		NamespaceId:       namespaceID.String(),
 		HeartbeartRequest: request,
 	})
-
+	wg.Wait()
 	if err != nil {
 		return nil, err
 	}
+	if durableErr != nil {
+		return nil, durableErr
+	}
 
 	return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
+}
+
+// recordDurableWorkerHeartbeats renews the shared lease for the workers in the request.
+func (wh *WorkflowHandler) recordDurableWorkerHeartbeats(ctx context.Context, namespaceID string, request *workflowservice.RecordWorkerHeartbeatRequest) error {
+	heartbeats := request.GetWorkerHeartbeat()
+	if len(heartbeats) == 0 {
+		return nil
+	}
+	// TODO: Move the grouping key to the root of RecordWorkerHeartbeatRequest
+	// so workers in the same request cannot have different grouping keys.
+	groupingKey := heartbeats[0].GetHostInfo().GetWorkerGroupingKey()
+	for _, heartbeat := range heartbeats[1:] {
+		if heartbeat.GetHostInfo().GetWorkerGroupingKey() != groupingKey {
+			return serviceerror.NewInvalidArgument("worker heartbeats must have the same grouping key")
+		}
+	}
+	// Handle older SDKs that don't set a grouping key.
+	if groupingKey == "" {
+		return nil
+	}
+	_, err := wh.workerClient.RecordHeartbeat(ctx, &workerstatepb.RecordHeartbeatRequest{
+		NamespaceId:       namespaceID,
+		FrontendRequest:   newLivenessHeartbeatRequest(request, groupingKey),
+		WorkerGroupingKey: groupingKey,
+	})
+	return err
+}
+
+// Only liveness is tracked for now. Omit worker metadata to reduce copying and RPC size.
+func newLivenessHeartbeatRequest(
+	request *workflowservice.RecordWorkerHeartbeatRequest,
+	groupingKey string,
+) *workflowservice.RecordWorkerHeartbeatRequest {
+	heartbeats := request.GetWorkerHeartbeat()
+	groupRequest := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:       request.GetNamespace(),
+		Identity:        request.GetIdentity(),
+		ResourceId:      groupingKey,
+		WorkerHeartbeat: make([]*workerpb.WorkerHeartbeat, 0, len(heartbeats)),
+	}
+	for _, heartbeat := range heartbeats {
+		groupRequest.WorkerHeartbeat = append(groupRequest.WorkerHeartbeat, &workerpb.WorkerHeartbeat{
+			WorkerInstanceKey: heartbeat.GetWorkerInstanceKey(),
+		})
+	}
+	return groupRequest
 }
 
 // ListWorkers retrieves a list of workers in the specified namespace that match the provided filters.

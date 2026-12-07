@@ -2761,6 +2761,148 @@ func (s *nodeSuite) TestCloseTransaction_Success() {
 	s.Empty(mutations.DeletedNodes)
 }
 
+func (s *nodeSuite) TestPrepareAndFinishCloseTransaction() {
+	baseTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name          string
+		pure          bool
+		expectedTasks int
+	}{
+		{name: "PureTimers", pure: true, expectedTasks: 1},
+		{name: "SideEffectTimers", expectedTasks: 2},
+	} {
+		s.Run(tc.name, func() {
+			s.timeSource.Update(baseTime)
+			s.nodeBackend = &MockNodeBackend{HandleNow: s.timeSource.Now}
+			root, err := s.newTestTree(nil)
+			s.NoError(err)
+			component := &TestComponent{ComponentData: &protoMessageType{}}
+			s.NoError(root.SetRootComponent(component))
+			ctx := NewMutableContext(s.T().Context(), root)
+			for _, offset := range []time.Duration{time.Hour, 3 * time.Hour} {
+				attrs := TaskAttributes{ScheduledTime: baseTime.Add(offset)}
+				if tc.pure {
+					ctx.AddTask(component, attrs, &TestPureTask{})
+				} else {
+					ctx.AddTask(component, attrs, &commonpb.Payload{})
+				}
+			}
+			if tc.pure {
+				s.testLibrary.mockPureTaskHandler.EXPECT().
+					Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
+			} else {
+				s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+					Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
+			}
+
+			s.NoError(root.PrepareCloseTransaction(s.T().Context(), true))
+			s.Zero(s.nodeBackend.NumTasksAdded(), "preparation must not generate physical tasks")
+			s.NotEmpty(root.mutation.UpdatedNodes)
+			s.NotEmpty(root.newTasks, "transaction state must remain available until finishing")
+			s.True(root.subtreeIsDirty)
+			transition := root.FindTimeSkippingTarget(NewContext(s.T().Context(), root))
+			s.Require().NotNil(transition)
+			s.Equal(baseTime.Add(time.Hour), transition.GetTargetTime(), "pending timers must be visible after preparation")
+
+			mutation, err := root.FinishCloseTransaction(s.T().Context(), true)
+			s.NoError(err)
+			s.Contains(mutation.UpdatedNodes, "")
+			s.Equal(tc.expectedTasks, s.nodeBackend.NumTasksAdded())
+			s.Nil(root.preparedCloseTransaction)
+			s.Empty(root.mutation.UpdatedNodes)
+			s.Empty(root.newTasks)
+			s.False(root.subtreeIsDirty)
+		})
+	}
+}
+
+func (s *nodeSuite) TestPrepareCloseTransactionFailure() {
+	cancelled := 0
+	s.nodeBackend.HandleCancelChasmMemoryTimers = func() { cancelled++ }
+	root, err := s.newTestTree(nil)
+	s.NoError(err)
+	component := &TestComponent{ComponentData: &protoMessageType{}}
+	s.NoError(root.SetRootComponent(component))
+	ctx := NewMutableContext(s.T().Context(), root)
+	ctx.AddTask(component, TaskAttributes{ScheduledTime: ctx.Now(component).Add(time.Hour)}, &TestPureTask{})
+	expectedErr := errors.New("task validation failed")
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(false, expectedErr)
+
+	s.ErrorIs(root.PrepareCloseTransaction(s.T().Context(), true), expectedErr)
+	s.Nil(root.preparedCloseTransaction)
+	s.Zero(s.nodeBackend.NumTasksAdded())
+	s.Equal(1, cancelled)
+	s.Empty(root.newTasks)
+	s.Empty(root.mutation.UpdatedNodes)
+}
+
+func (s *nodeSuite) TestFinishCloseTransactionFailure() {
+	cancelled := 0
+	s.nodeBackend.HandleCancelChasmMemoryTimers = func() { cancelled++ }
+	root := s.testComponentTree()
+	s.nodeBackend.HandleIsTimeSkippingFeatureEnabled = func(ArchetypeID) bool { return true }
+	s.nodeBackend.HandleGetExecutionInfo = func() *persistencespb.WorkflowExecutionInfo {
+		return &persistencespb.WorkflowExecutionInfo{TimeSkippingInfo: &persistencespb.TimeSkippingInfo{
+			Config: &commonpb.TimeSkippingConfig{Enabled: true},
+		}}
+	}
+	s.NoError(root.PrepareCloseTransaction(s.T().Context(), true))
+	s.Zero(cancelled, "successful preparation must retain in-memory timers until finishing")
+	s.logger.(*testlogger.TestLogger).Expect(testlogger.Error, "does not implement TimeSkippingRuntimeGate")
+
+	mutation, err := root.FinishCloseTransaction(s.T().Context(), true)
+	s.ErrorContains(err, "time skipping is not implemented")
+	s.Equal(NodesMutation{}, mutation)
+	s.Equal(1, cancelled)
+	s.Nil(root.preparedCloseTransaction)
+	s.Empty(root.mutation.UpdatedNodes)
+}
+
+func (s *nodeSuite) TestCloseTransactionPhaseOrdering() {
+	root, err := s.newTestTree(nil)
+	s.NoError(err)
+	logger := s.logger.(*testlogger.TestLogger)
+	logger.Expect(testlogger.Error, "CHASM close transaction is not prepared")
+	_, err = root.FinishCloseTransaction(s.T().Context(), true)
+	s.ErrorContains(err, "not prepared")
+
+	s.NoError(root.PrepareCloseTransaction(s.T().Context(), true))
+	logger.Expect(testlogger.Error, "CHASM close transaction is already prepared")
+	s.ErrorContains(root.PrepareCloseTransaction(s.T().Context(), true), "already prepared")
+	s.Nil(root.preparedCloseTransaction)
+}
+
+func (s *nodeSuite) TestPassiveCloseTransactionRejectsSpeculativeTransition() {
+	for _, phase := range []string{"Close", "Prepare"} {
+		s.Run(phase, func() {
+			root, _ := s.cleanTestComponentTree()
+			ctx := NewMutableContext(s.T().Context(), root)
+			component, err := root.Component(ctx, ComponentRef{})
+			s.NoError(err)
+			component.(*TestComponent).ComponentData = &protoMessageType{CreateRequestId: "speculative"}
+			s.NoError(root.ApplySpeculativeTransition(s.T().Context()))
+			ctx.AddTask(component, TaskAttributes{}, &TestPureTask{})
+			cancelled := 0
+			s.nodeBackend.HandleCancelChasmMemoryTimers = func() { cancelled++ }
+
+			switch phase {
+			case "Close":
+				_, err = root.CloseTransaction(s.T().Context(), false)
+			case "Prepare":
+				err = root.PrepareCloseTransaction(s.T().Context(), false)
+			default:
+				s.FailNow("unknown close transaction phase")
+			}
+			s.ErrorContains(err, "passive transaction cannot persist a pending speculative CHASM transition")
+			s.ErrorAs(err, new(*serviceerror.Unavailable))
+			s.True(root.speculativeTransitionPending)
+			s.Zero(cancelled)
+			s.NotEmpty(root.immediatePureTasks)
+		})
+	}
+}
+
 func (s *nodeSuite) TestCloseTransaction_EmptyNode() {
 	var nilSerializedNodes map[string]*persistencespb.ChasmNode
 	// Create an empty tree.
@@ -4377,14 +4519,6 @@ func (s *nodeSuite) TestApplySpeculativeTransition_PendingUntilActiveClose() {
 	s.True(pending)
 	s.Equal(int64(5), version)
 
-	// A passive close is rejected and leaves the speculative changes in place.
-	_, err = root.CloseTransaction(context.Background(), false)
-	var unavailableErr *serviceerror.Unavailable
-	s.ErrorAs(err, &unavailableErr)
-	_, pending = root.SpeculativeTransitionFailoverVersion()
-	s.True(pending)
-	s.True(root.IsDirty())
-
 	mutations, err := root.CloseTransaction(context.Background(), true)
 	s.NoError(err)
 	s.Contains(mutations.UpdatedNodes, "")
@@ -4490,6 +4624,186 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 	_, err = root.CloseTransaction(context.Background(), true)
 	s.NoError(err)
 	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
+}
+
+func (s *nodeSuite) TestScheduleMemoryWakeup_NothingToRun() {
+	root, _ := s.cleanTestComponentTree()
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	s.NoError(root.ScheduleMemoryWakeup())
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+func (s *nodeSuite) TestCloseTransaction_CancelsMemoryTimers() {
+	root, _ := s.cleanTestComponentTree()
+	cancelled := 0
+	s.nodeBackend.HandleCancelChasmMemoryTimers = func() { cancelled++ }
+
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	s.Equal(1, cancelled)
+}
+
+func (s *nodeSuite) TestAutoPersist_Disabled() {
+	root, _ := s.cleanTestComponentTree()
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(time.Hour))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_OffForNamespace() {
+	root, _ := s.cleanTestComponentTree()
+	var namespaces []string
+	s.setSpeculativeOptions(func(ns *namespace.Namespace) SpeculativeOptions {
+		namespaces = append(namespaces, ns.Name().String())
+		return SpeculativeOptions{}
+	})
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(time.Time) error {
+		s.FailNow("no timer expected")
+		return nil
+	}
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(time.Hour))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+	// The first speculative transition reads the options; the change stays pending after it.
+	s.Equal([]string{"test-namespace"}, namespaces)
+}
+
+func (s *nodeSuite) TestAutoPersist_FirstTransitionSetsDeadline() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	scheduled := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+
+	s.applySpeculativeChange(root, "a")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+
+	// A later transition before the deadline keeps the deadline.
+	s.timeSource.Update(start.Add(2 * time.Second))
+	s.applySpeculativeChange(root, "b")
+	decision, err = root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.False(decision.PersistNow)
+
+	fireTime := start.Add(5*time.Second + autoPersistWakeupBuffer)
+	s.Equal([]time.Time{fireTime, fireTime}, *scheduled)
+}
+
+func (s *nodeSuite) TestAutoPersist_TransitionAfterDeadlinePersists() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	armed := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	s.timeSource.Update(start.Add(5 * time.Second))
+	s.applySpeculativeChange(root, "b")
+	decision, err := root.SpeculativeTransitionDecision(context.Background())
+	s.NoError(err)
+	s.True(decision.PersistNow)
+	// The due transition persists now, so only the first transition arms a timer.
+	s.Len(*armed, 1)
+}
+
+func (s *nodeSuite) TestAutoPersist_WakeupPersistsWhenDue() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Second))
+	s.NoError(err)
+	s.False(result.PersistNow)
+
+	result, err = root.RunMemoryWakeup(context.Background(), start.Add(5*time.Second))
+	s.NoError(err)
+	s.True(result.PersistNow)
+}
+
+func (s *nodeSuite) TestAutoPersist_CloseStartsNewWindow() {
+	root, _ := s.cleanTestComponentTree()
+	s.enableAutoPersist(5 * time.Second)
+	scheduled := s.recordMemoryTimers()
+	start := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	s.timeSource.Update(start)
+	s.applySpeculativeChange(root, "a")
+
+	_, err := root.CloseTransaction(context.Background(), true)
+	s.NoError(err)
+	_, ok := root.nextMemoryWakeupTime()
+	s.False(ok)
+
+	// A stale timer finds nothing to persist.
+	result, err := root.RunMemoryWakeup(context.Background(), start.Add(time.Hour))
+	s.NoError(err)
+	s.False(result.PersistNow)
+
+	next := start.Add(3 * time.Second)
+	s.timeSource.Update(next)
+	s.applySpeculativeChange(root, "b")
+	s.Equal([]time.Time{
+		start.Add(5*time.Second + autoPersistWakeupBuffer),
+		next.Add(5*time.Second + autoPersistWakeupBuffer),
+	}, *scheduled)
+}
+
+// enableAutoPersist sets AutoPersist on the test library's root component for this test's registry.
+func (s *nodeSuite) enableAutoPersist(maxUnpersistedDuration time.Duration) {
+	s.setSpeculativeOptions(func(*namespace.Namespace) SpeculativeOptions {
+		return SpeculativeOptions{AutoPersist: AutoPersistOptions{MaxUnpersistedDuration: maxUnpersistedDuration}}
+	})
+}
+
+func (s *nodeSuite) setSpeculativeOptions(speculativeOptions func(*namespace.Namespace) SpeculativeOptions) {
+	rc, ok := s.registry.ComponentFor(&TestComponent{})
+	s.Require().True(ok)
+	rc.speculativeOptions = speculativeOptions
+	s.nodeBackend.HandleGetNamespaceEntry = func() *namespace.Namespace {
+		return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "test-namespace"}, nil, false, nil, 0)
+	}
+}
+
+func (s *nodeSuite) applySpeculativeChange(root *Node, requestID string) {
+	mutableContext := NewMutableContext(context.Background(), root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	component.(*TestComponent).ComponentData = &protoMessageType{CreateRequestId: requestID}
+	s.NoError(root.ApplySpeculativeTransition(context.Background()))
+}
+
+// recordMemoryTimers records the fire times the tree asks the backend to arm.
+func (s *nodeSuite) recordMemoryTimers() *[]time.Time {
+	var scheduled []time.Time
+	s.nodeBackend.HandleScheduleChasmMemoryTimer = func(fireTime time.Time) error {
+		scheduled = append(scheduled, fireTime)
+		return nil
+	}
+	return &scheduled
 }
 
 func (s *nodeSuite) TestImmediatePureTaskNowStableWithinTaskOnly() {
@@ -7073,6 +7387,25 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 
 	// TestComponent (the root of testComponentTree) does not implement TimeSkippingRuntimeGate,
 	// which is exactly what the "gate not implemented" cases below rely on.
+	s.Run("WorkflowWithoutTaskRegenMarkerIsNoOp", func() {
+		s.nodeBackend = &MockNodeBackend{}
+		featureFlagChecked := false
+		s.nodeBackend.HandleIsTimeSkippingFeatureEnabled = func(ArchetypeID) bool {
+			featureFlagChecked = true
+			return true
+		}
+		executionInfo(&persistencespb.TimeSkippingInfo{
+			Config: &commonpb.TimeSkippingConfig{Enabled: true},
+		})
+		root, err := s.newTestTree(nil)
+		s.Require().NoError(err)
+		s.Require().Equal(WorkflowArchetypeID, root.ArchetypeID())
+
+		err = root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
+		s.NoError(err)
+		s.False(featureFlagChecked)
+		s.Zero(s.nodeBackend.NumTasksAdded())
+	})
 
 	s.Run("NilTimeSkippingInfoIsSafeNoOp", func() {
 		s.nodeBackend = &MockNodeBackend{}
@@ -7081,7 +7414,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 
 		var err error
 		s.NotPanics(func() {
-			err = root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+			err = root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		})
 		s.NoError(err, "an execution without time-skipping info must be a safe no-op")
 	})
@@ -7119,7 +7452,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		// The FailOnAnyUnexpectedError logger also asserts that no error-level log is emitted.
 		var closeErr error
 		s.NotPanics(func() {
-			closeErr = child.closeTransactionHandleTimeSkipping(NewContext(context.Background(), child))
+			closeErr = child.closeTransactionHandleTimeSkipping(NewContext(context.Background(), child), true)
 		})
 		s.NoError(closeErr)
 	})
@@ -7133,7 +7466,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 
 		// Config disabled short-circuits before the gate check, so the missing
 		// TimeSkippingRuntimeGate on TestComponent must not surface as an error.
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 	})
 
@@ -7153,7 +7486,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		s.Require().True(ok)
 		tl.Expect(testlogger.Error, "does not implement TimeSkippingRuntimeGate")
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.Require().Error(err, "enabled config with no gate implementation is a misconfiguration")
 		var internalErr *serviceerror.Internal
 		s.ErrorAs(err, &internalErr, "the error must be an internal service error")
@@ -7168,7 +7501,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		var recorded *TimeSkippingTransition
 		s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 		s.Nil(recorded)
 		s.True(s.nodeBackend.GetExecutionInfo().GetTimeSkippingInfo().GetConfig().GetEnabled())
@@ -7187,7 +7520,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 			tag.Archetype(testTimeSkippingComponentName),
 		)
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 		s.True(expectedLog.Matched())
 		s.Nil(recorded, "a gate that reports not-skippable must not record a transition")
@@ -7209,15 +7542,42 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 			tag.String("chasm-task-type", testPureTaskFQN),
 		)
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 		s.True(expectedLog.Matched())
 		s.Nil(recorded, "a nil transition must be handled as no time skip")
 		s.Equal(0, s.nodeBackend.NumTasksAdded(), "timer tasks are not regenerated when a timer is already due")
 	})
 
-	s.Run("GateSkippable_RecordsTransitionAndRegeneratesTasks", func() {
+	s.Run("ActiveCleanSubtree_NoStateChange", func() {
 		root := gateRoot(true)
+		root.subtreeIsDirty = false
+		var recorded *TimeSkippingTransition
+		s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
+
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
+		s.NoError(err)
+		s.Nil(recorded)
+		s.Zero(s.nodeBackend.NumTasksAdded())
+	})
+
+	s.Run("TimerDueAfterContextCreated_NoStateChange", func() {
+		root := gateRoot(true)
+		root.subtreeIsDirty = true
+		staleCtx := NewContext(context.Background(), root)
+		s.timeSource.Update(baseTime.Add(time.Hour))
+		var recorded *TimeSkippingTransition
+		s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
+
+		err := root.closeTransactionHandleTimeSkipping(staleCtx, true)
+		s.NoError(err)
+		s.Nil(recorded)
+		s.Zero(s.nodeBackend.NumTasksAdded())
+	})
+
+	s.Run("ActiveDirtySubtree_SkipsToEarliestTimer", func() {
+		root := gateRoot(true)
+		root.subtreeIsDirty = true
 		var recorded *TimeSkippingTransition
 		s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
 		tl, ok := s.logger.(*testlogger.TestLogger)
@@ -7228,7 +7588,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 			tag.Archetype(testTimeSkippingComponentName),
 		)
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 		s.True(expectedLog.Matched())
 		s.Require().NotNil(recorded, "a skippable execution with a future timer must record a transition")
@@ -7240,6 +7600,33 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		s.Equal(baseTime.Add(time.Hour).UTC(), s.nodeBackend.LastDeletePureTaskCall(),
 			"pure-task deletion is anchored at the earliest pure scheduled time")
 	})
+
+	for _, tc := range []struct {
+		name           string
+		subtreeIsDirty bool
+		replicatedSkip bool
+		expectedTasks  int
+	}{
+		{name: "PassiveCleanWithoutReplicatedSkip"},
+		{name: "PassiveDirtyWithoutReplicatedSkip", subtreeIsDirty: true},
+		{name: "PassiveCleanWithReplicatedSkip", replicatedSkip: true, expectedTasks: 3},
+		{name: "PassiveDirtyWithReplicatedSkip", subtreeIsDirty: true, replicatedSkip: true, expectedTasks: 3},
+	} {
+		s.Run(tc.name, func() {
+			root := gateRoot(true)
+			root.subtreeIsDirty = tc.subtreeIsDirty
+			if tc.replicatedSkip {
+				root.MarkTotalTimeSkippedUpdatedInPassive()
+			}
+			var recorded *TimeSkippingTransition
+			s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
+
+			err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), false)
+			s.NoError(err)
+			s.Nil(recorded, "passive transactions must not initiate a time skip even when the execution is skippable")
+			s.Equal(tc.expectedTasks, s.nodeBackend.NumTasksAdded())
+		})
+	}
 
 	s.Run("AccumulatedDurationCap_RejectsTransition", func() {
 		root := gateRoot(true)
@@ -7255,7 +7642,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		defer metricsHandler.StopCapture(capture)
 		root.metricsHandler = metricsHandler
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 		s.Nil(recorded)
 		s.Zero(s.nodeBackend.NumTasksAdded())
@@ -7273,7 +7660,7 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 		var recorded *TimeSkippingTransition
 		s.nodeBackend.HandleRecordTimeSkippingTransition = func(tr *TimeSkippingTransition) { recorded = tr }
 
-		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root))
+		err := root.closeTransactionHandleTimeSkipping(NewContext(context.Background(), root), true)
 		s.NoError(err)
 		s.Require().NotNil(recorded)
 		s.True(recorded.IsValid())
@@ -7283,9 +7670,9 @@ func (s *nodeSuite) TestCloseTransactionHandleTimeSkipping() {
 	})
 }
 
-// TestDefaultFindNextTargetTime covers timer selection across the whole tree: the earliest future
+// TestFindTimeSkippingTarget covers timer selection across the whole tree: the earliest future
 // timer wins, and an active fast-forward caps (and disables) the skip when it is the earliest target.
-func (s *nodeSuite) TestDefaultFindNextTargetTime() {
+func (s *nodeSuite) TestFindTimeSkippingTarget() {
 	baseTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
 
 	// timerTask builds a timer-category task (non-visibility type, no destination).
@@ -7332,7 +7719,7 @@ func (s *nodeSuite) TestDefaultFindNextTargetTime() {
 
 	s.Run("NoTasksInvalidTransition", func() {
 		root := buildRoot(nil, nil)
-		tr := root.defaultFindNextTargetTime()
+		tr := root.FindTimeSkippingTarget(NewContext(context.Background(), root))
 		s.Require().NotNil(tr)
 		s.Equal(baseTime, tr.CurrentTime)
 		s.True(tr.GetTargetTime().IsZero())
@@ -7344,7 +7731,7 @@ func (s *nodeSuite) TestDefaultFindNextTargetTime() {
 			[]*persistencespb.ChasmComponentAttributes_Task{timerTask(2 * time.Hour)},
 			[]*persistencespb.ChasmComponentAttributes_Task{timerTask(time.Hour), transferTask()},
 		)
-		tr := root.defaultFindNextTargetTime()
+		tr := root.FindTimeSkippingTarget(NewContext(context.Background(), root))
 		s.Require().NotNil(tr)
 		s.True(tr.IsValid())
 		s.Equal(baseTime.Add(time.Hour), tr.GetTargetTime(), "the earliest future timer across all task lists wins")
@@ -7363,12 +7750,91 @@ func (s *nodeSuite) TestDefaultFindNextTargetTime() {
 				},
 			}
 		}
-		tr := root.defaultFindNextTargetTime()
+		tr := root.FindTimeSkippingTarget(NewContext(context.Background(), root))
 		s.Require().NotNil(tr)
 		s.True(baseTime.Add(time.Hour).Equal(tr.GetTargetTime()),
 			"an earlier fast-forward caps the skip below the later timer")
 		s.True(tr.DisabledAfterFastForward, "reaching the fast-forward target disables time skipping")
 	})
+}
+
+func (s *nodeSuite) TestPrepareCloseTransactionValidatesTimeSkippingTasks() {
+	baseTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	s.timeSource.Update(baseTime)
+	for _, tc := range []struct {
+		name          string
+		pure          bool
+		valid         bool
+		offset        time.Duration
+		paused        bool
+		validationErr error
+	}{
+		{name: "ValidPureTimer", pure: true, valid: true, offset: time.Hour},
+		{name: "InvalidPureTimer", pure: true, offset: time.Hour},
+		{name: "InvalidDuePureTimer", pure: true},
+		{name: "ValidSideEffectTimer", valid: true, offset: time.Hour},
+		{name: "InvalidSideEffectTimer", offset: time.Hour},
+		{name: "InvalidDueSideEffectTimer"},
+		{name: "PureValidationError", pure: true, validationErr: errors.New("validation failed")},
+		{name: "SideEffectValidationError", validationErr: errors.New("validation failed")},
+		{name: "PausedComponentTimer", pure: true, paused: true},
+	} {
+		s.Run(tc.name, func() {
+			attrs := &persistencespb.ChasmComponentAttributes{TypeId: testComponentTypeID}
+			task := &persistencespb.ChasmComponentAttributes_Task{
+				TypeId: testSideEffectTaskTypeID, ScheduledTime: timestamppb.New(baseTime.Add(tc.offset)),
+			}
+			if tc.pure {
+				task.TypeId = testPureTaskTypeID
+				attrs.PureTasks = []*persistencespb.ChasmComponentAttributes_Task{task}
+				if !tc.paused {
+					s.testLibrary.mockPureTaskHandler.EXPECT().
+						Validate(gomock.Any(), gomock.Any(), TaskInvocation{TaskAttributes: TaskAttributes{
+							ScheduledTime: baseTime.Add(tc.offset),
+						}}, gomock.Any()).Return(tc.valid, tc.validationErr)
+				}
+			} else {
+				attrs.SideEffectTasks = []*persistencespb.ChasmComponentAttributes_Task{task}
+				s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+					Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(tc.valid, tc.validationErr)
+			}
+			state := &protoMessageType{}
+			if tc.paused {
+				state.Status = enumspb.WORKFLOW_EXECUTION_STATUS_TIMED_OUT
+			}
+			data, err := encodeChasmBlob(state)
+			s.NoError(err)
+			serialized := &persistencespb.ChasmNode{
+				Data: data,
+				Metadata: &persistencespb.ChasmNodeMetadata{
+					Attributes: &persistencespb.ChasmNodeMetadata_ComponentAttributes{ComponentAttributes: attrs},
+				},
+			}
+			root, err := s.newTestTree(map[string]*persistencespb.ChasmNode{"": serialized})
+			s.NoError(err)
+
+			_, err = root.Component(NewMutableContext(s.T().Context(), root), ComponentRef{})
+			s.NoError(err)
+			err = root.PrepareCloseTransaction(s.T().Context(), true)
+			if tc.validationErr != nil {
+				s.ErrorIs(err, tc.validationErr)
+				s.Nil(root.preparedCloseTransaction)
+			} else {
+				s.NoError(err)
+				expectedNode := common.CloneProto(root.serializedNode)
+				transition := root.FindTimeSkippingTarget(NewContext(s.T().Context(), root))
+				s.ProtoEqual(expectedNode, root.serializedNode)
+				expected := NewTimeSkippingTransition(baseTime)
+				if tc.valid {
+					expected.TrackEarliestFutureTime(baseTime.Add(tc.offset))
+				}
+				s.Equal(expected, transition)
+				_, err = root.FinishCloseTransaction(s.T().Context(), true)
+				s.NoError(err)
+				s.False(root.IsDirty())
+			}
+		})
+	}
 }
 
 // TestRegenerateTimerTasksForTimeSkipping verifies task regeneration: every timer side-effect task
@@ -7558,6 +8024,11 @@ func (s *nodeSuite) TestCloseTransaction_MarkTotalTimeSkippedUpdatedInPassive() 
 		s.nodeBackend.HandleNow = s.timeSource.Now
 		s.timeSource.Update(baseTime)
 
+		sideEffectTaskData, err := encodeChasmBlob(&commonpb.Payload{})
+		s.NoError(err)
+		pureTaskData, err := encodeChasmBlob(&TestPureTask{})
+		s.NoError(err)
+
 		root, err := s.newTestTree(map[string]*persistencespb.ChasmNode{
 			"": {
 				Metadata: &persistencespb.ChasmNodeMetadata{
@@ -7569,6 +8040,7 @@ func (s *nodeSuite) TestCloseTransaction_MarkTotalTimeSkippedUpdatedInPassive() 
 							SideEffectTasks: []*persistencespb.ChasmComponentAttributes_Task{
 								{
 									TypeId:                    testSideEffectTaskTypeID,
+									Data:                      sideEffectTaskData,
 									ScheduledTime:             timestamppb.New(baseTime.Add(time.Hour)),
 									VersionedTransition:       &persistencespb.VersionedTransition{TransitionCount: 1},
 									VersionedTransitionOffset: 1,
@@ -7578,6 +8050,7 @@ func (s *nodeSuite) TestCloseTransaction_MarkTotalTimeSkippedUpdatedInPassive() 
 							PureTasks: []*persistencespb.ChasmComponentAttributes_Task{
 								{
 									TypeId:                    testPureTaskTypeID,
+									Data:                      pureTaskData,
 									ScheduledTime:             timestamppb.New(baseTime.Add(time.Hour)),
 									VersionedTransition:       &persistencespb.VersionedTransition{TransitionCount: 1},
 									VersionedTransitionOffset: 2,
@@ -7593,47 +8066,60 @@ func (s *nodeSuite) TestCloseTransaction_MarkTotalTimeSkippedUpdatedInPassive() 
 		return root
 	}
 
-	s.Run("WithoutFlagLeavesCreatedTasksUntouched", func() {
-		root := newTree()
-
-		_, err := root.CloseTransaction(context.Background(), true)
-		s.Require().NoError(err)
-
-		s.Equal(0, s.nodeBackend.NumTasksAdded(),
-			"already-created timer/pure tasks are not regenerated without the replication flag")
-	})
-
-	s.Run("WithFlagRegeneratesTimerAndPureTasks", func() {
-		root := newTree()
-
-		root.MarkTotalTimeSkippedUpdatedInPassive()
-		s.True(root.totalTimeSkippedUpdatedInPassive)
-
-		_, err := root.CloseTransaction(context.Background(), true)
-		s.Require().NoError(err)
-
-		s.Equal(2, s.nodeBackend.NumTasksAdded(),
-			"the timer side-effect task and the single earliest pure task are re-stamped")
-		var sideEffectTimers, pureTimers int
-		for _, task := range s.nodeBackend.TasksByCategory[tasks.CategoryTimer] {
-			switch task.(type) {
-			case *tasks.ChasmTask:
-				sideEffectTimers++
-			case *tasks.ChasmTaskPure:
-				pureTimers++
-			default:
+	for _, tc := range []struct {
+		name           string
+		isActive       bool
+		subtreeIsDirty bool
+		replicatedSkip bool
+		expectedTasks  int
+	}{
+		{name: "PassiveCleanWithoutReplicatedSkip"},
+		{name: "PassiveDirtyWithoutReplicatedSkip", subtreeIsDirty: true},
+		{name: "PassiveCleanWithReplicatedSkip", replicatedSkip: true, expectedTasks: 2},
+		{name: "PassiveDirtyWithReplicatedSkip", subtreeIsDirty: true, replicatedSkip: true, expectedTasks: 2},
+		{name: "ActiveCleanIgnoresPassiveMarker", isActive: true, replicatedSkip: true},
+		{name: "ActiveDirtyIgnoresPassiveMarker", isActive: true, subtreeIsDirty: true, replicatedSkip: true},
+	} {
+		s.Run(tc.name, func() {
+			root := newTree()
+			root.subtreeIsDirty = tc.subtreeIsDirty
+			if tc.subtreeIsDirty {
+				s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+					Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
+				s.testLibrary.mockPureTaskHandler.EXPECT().
+					Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil)
 			}
-		}
-		s.Equal(1, sideEffectTimers, "the side-effect timer physical task is regenerated")
-		s.Equal(1, pureTimers, "the single earliest pure physical task is regenerated")
+			if tc.replicatedSkip {
+				root.MarkTotalTimeSkippedUpdatedInPassive()
+			}
 
-		rootAttrs := root.serializedNode.Metadata.GetComponentAttributes()
-		s.Equal(physicalTaskStatusCreated, rootAttrs.SideEffectTasks[0].PhysicalTaskStatus)
-		s.Equal(physicalTaskStatusCreated, rootAttrs.PureTasks[0].PhysicalTaskStatus)
+			_, err := root.CloseTransaction(context.Background(), tc.isActive)
+			s.NoError(err)
+			s.False(root.totalTimeSkippedUpdatedInPassive,
+				"the flag is reset after the transaction closes")
+			s.Equal(tc.expectedTasks, s.nodeBackend.NumTasksAdded())
+			if tc.expectedTasks == 0 {
+				return
+			}
 
-		s.False(root.totalTimeSkippedUpdatedInPassive,
-			"the flag is reset after the transaction closes")
-	})
+			var sideEffectTimers, pureTimers int
+			for _, task := range s.nodeBackend.TasksByCategory[tasks.CategoryTimer] {
+				switch task.(type) {
+				case *tasks.ChasmTask:
+					sideEffectTimers++
+				case *tasks.ChasmTaskPure:
+					pureTimers++
+				default:
+				}
+			}
+			s.Equal(1, sideEffectTimers, "the side-effect timer physical task is regenerated")
+			s.Equal(1, pureTimers, "the single earliest pure physical task is regenerated")
+
+			rootAttrs := root.serializedNode.Metadata.GetComponentAttributes()
+			s.Equal(physicalTaskStatusCreated, rootAttrs.SideEffectTasks[0].PhysicalTaskStatus)
+			s.Equal(physicalTaskStatusCreated, rootAttrs.PureTasks[0].PhysicalTaskStatus)
+		})
+	}
 }
 
 func TestTransactionState_EveryFieldCovered(t *testing.T) {
@@ -7676,12 +8162,22 @@ func TestTransactionState_EveryFieldCovered(t *testing.T) {
 		{name: "total time skipped updated in passive", field: "totalTimeSkippedUpdatedInPassive", change: func(s *transactionState) {
 			s.totalTimeSkippedUpdatedInPassive = true
 		}},
+		{name: "workflow time-skipping task regeneration", field: "needsTimeSkippingTaskRegenForWorkflows", change: func(s *transactionState) {
+			s.needsTimeSkippingTaskRegenForWorkflows = true
+		}},
+		{name: "prepared close transaction", field: "preparedCloseTransaction", change: func(s *transactionState) {
+			s.preparedCloseTransaction = &preparedCloseTransaction{}
+		}},
 		{name: "speculative transition pending", field: "speculativeTransitionPending", change: func(s *transactionState) {
 			s.speculativeTransitionPending = true
 		}},
 		{name: "speculative transition failover version", field: "speculativeTransitionFailoverVersion", change: func(s *transactionState) {
 			// Only read while speculativeTransitionPending is set, which hasPendingWrites checks.
 			s.speculativeTransitionFailoverVersion = 7
+		}, ignored: true},
+		{name: "auto persist deadline", field: "autoPersistDeadline", change: func(s *transactionState) {
+			// Only read while speculativeTransitionPending is set, which hasPendingWrites checks.
+			s.autoPersistDeadline = time.Unix(1, 0)
 		}, ignored: true},
 	}
 
