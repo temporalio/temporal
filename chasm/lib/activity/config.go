@@ -17,7 +17,7 @@ var (
 	StandaloneHandoffEnabled = dynamicconfig.NewNamespaceBoolSetting(
 		"activity.standaloneAsyncHandoffEnabled",
 		false,
-		`Enables standalone activity handoff reporting and handoff options.`,
+		`Enables standalone activity handoff reporting and new opt-ins. Existing opted-in activities can still report after it is disabled.`,
 	)
 
 	WorkflowHandoffEnabled = dynamicconfig.NewNamespaceBoolSetting(

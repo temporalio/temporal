@@ -263,13 +263,17 @@ func validateOriginalOptionsRestorable(original *activitypb.ActivityOptions) err
 		return serviceerror.NewInvalidArgument("cannot restore original options: no original task queue was recorded for this activity")
 	}
 
-	noPhaseCoverage := original.GetHandoffOptions().GetStartToHandoffTimeout().AsDuration() <= 0 ||
-		original.GetHandoffOptions().GetHandoffToCloseTimeout().AsDuration() <= 0
-	if original.GetScheduleToCloseTimeout().AsDuration() <= 0 &&
-		original.GetStartToCloseTimeout().AsDuration() <= 0 && noPhaseCoverage {
+	if !hasTimeoutCoverage(original) {
 		return serviceerror.NewInvalidArgument("cannot restore original options: a positive schedule-to-close or start-to-close timeout, or both handoff phase timeouts, is required")
 	}
 	return nil
+}
+
+func hasTimeoutCoverage(options *activitypb.ActivityOptions) bool {
+	handoff := options.GetHandoffOptions()
+	return options.GetStartToCloseTimeout().AsDuration() > 0 ||
+		options.GetScheduleToCloseTimeout().AsDuration() > 0 ||
+		(handoff.GetStartToHandoffTimeout().AsDuration() > 0 && handoff.GetHandoffToCloseTimeout().AsDuration() > 0)
 }
 
 func validateAndNormalizeIDPolicy(req *workflowservice.StartActivityExecutionRequest) error {
@@ -984,8 +988,7 @@ func validateAndNormalizeHandoffOptions(options *activitypb.ActivityOptions, ret
 		}
 	}
 
-	if options.GetStartToCloseTimeout().AsDuration() <= 0 && options.GetScheduleToCloseTimeout().AsDuration() <= 0 &&
-		(handoff.GetStartToHandoffTimeout().AsDuration() <= 0 || handoff.GetHandoffToCloseTimeout().AsDuration() <= 0) {
+	if !hasTimeoutCoverage(options) {
 		return serviceerror.NewInvalidArgument("a positive start-to-close or schedule-to-close timeout, or both handoff phase timeouts, is required")
 	}
 

@@ -100,7 +100,7 @@ func dispatchTimeForRetry(attempt *activitypb.ActivityAttemptState) *timestamppb
 // created. But for SAA, if there's a start delay, then next_attempt_schedule_time is the
 // dispatch_time (non-null).
 func (a *Activity) nextAttemptDispatchTime(ctx chasm.Context, attempt *activitypb.ActivityAttemptState) *timestamppb.Timestamp {
-	if a.hasAttemptInProgress() || a.isPaused() || a.isTerminal() {
+	if a.isInStartedState() || a.isPaused() || a.isTerminal() {
 		return nil
 	}
 	if t := a.dispatchTimeForAttempt(attempt); t != nil {
@@ -239,7 +239,7 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 	startToCloseExpiredWhileScheduled := a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED &&
 		event.serverTimeoutType == enumspb.TIMEOUT_TYPE_START_TO_CLOSE && a.GetHandoffOptions() != nil &&
 		a.LastAttempt.Get(ctx).GetHandoffState().GetStartToCloseStartedTime() != nil
-	if !a.hasAttemptInProgress() && !startToCloseExpiredWhileScheduled {
+	if !a.isInStartedState() && !startToCloseExpiredWhileScheduled {
 		return enumspb.RETRY_STATE_UNSPECIFIED, serviceerror.NewInternal("activity retry has no active attempt")
 	}
 
@@ -276,16 +276,16 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 	}
 
 	retryState, retryInterval := a.shouldRetry(ctx, policy, count, event.overridingRetryInterval)
+	if retryState != enumspb.RETRY_STATE_IN_PROGRESS {
+		return retryState, nil
+	}
+
 	source := activitypb.ACTIVITY_RETRY_INTERVAL_SOURCE_RETRY_POLICY
 	if event.overridingRetryInterval > 0 {
 		source = activitypb.ACTIVITY_RETRY_INTERVAL_SOURCE_WORKER_OVERRIDE
 	}
 
 	reschedule := rescheduleEvent{retryInterval: retryInterval, retryIntervalSource: source, failure: event.failure, retryType: retryType}
-	if retryState != enumspb.RETRY_STATE_IN_PROGRESS {
-		return retryState, nil
-	}
-
 	if status == activitypb.ACTIVITY_EXECUTION_STATUS_PAUSE_REQUESTED {
 		return retryState, TransitionAttemptFailedWhilePauseRequested.Apply(a, ctx, reschedule)
 	}
@@ -398,10 +398,10 @@ func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, a
 // reissueRunningAttemptTimers also reissues a carried start-to-close window during handoff backoff.
 func (a *Activity) reissueRunningAttemptTimers(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) error {
 	if a.GetHandoffOptions() != nil {
-		return a.issueHandoffTimers(ctx, true, a.hasAttemptInProgress())
+		return a.issueHandoffTimers(ctx, true, a.isInStartedState())
 	}
 
-	if !a.hasAttemptInProgress() {
+	if !a.isInStartedState() {
 		return nil
 	}
 
@@ -474,7 +474,7 @@ func (a *Activity) issueHandoffTimers(ctx chasm.MutableContext, issueStartToClos
 	return nil
 }
 
-func (a *Activity) clearStartToCloseState(ctx chasm.MutableContext) {
+func (a *Activity) clearHandoffStartToCloseState(ctx chasm.MutableContext) {
 	if state := a.LastAttempt.Get(ctx).GetHandoffState(); state != nil {
 		state.StartToCloseStartedTime = nil
 		state.StartToCloseTaskDispatchTime = nil
@@ -507,7 +507,7 @@ func (a *Activity) startAttemptTimers(ctx chasm.MutableContext, attempt *activit
 
 func (a *Activity) resetHandoffAttempt(ctx chasm.MutableContext) {
 	attempt := a.LastAttempt.Get(ctx)
-	a.clearStartToCloseState(ctx)
+	a.clearHandoffStartToCloseState(ctx)
 	attempt.PendingRetryType = activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED
 	if a.GetHandoffOptions() != nil {
 		if attempt.HandoffState == nil {

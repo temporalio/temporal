@@ -219,7 +219,7 @@ func (h *startToCloseTimeoutTaskHandler) Validate(
 	_ chasm.TaskInvocation,
 	task *activitypb.StartToCloseTimeoutTask,
 ) (bool, error) {
-	valid := activity.hasAttemptInProgress() &&
+	valid := activity.isInStartedState() &&
 		task.Stamp == activity.LastAttempt.Get(ctx).GetStamp()
 	return valid, nil
 }
@@ -259,7 +259,7 @@ func (h *heartbeatTimeoutTaskHandler) Validate(
 	// On the i-th execution of this function, we look back into the past and determine whether the
 	// last heartbeat was received after hb_i. If so, we reject this timeout task. Otherwise, the
 	// Execute function runs and we fail the attempt.
-	if !activity.hasAttemptInProgress() {
+	if !activity.isInStartedState() {
 		return false, nil
 	}
 	// Task attempt must still match current attempt.
@@ -274,7 +274,7 @@ func (h *heartbeatTimeoutTaskHandler) Validate(
 			return false, err
 		}
 
-		return isTimeoutDue(deadlines.Heartbeat, taskAttrs.ScheduledTime), nil
+		return isDeadlineDueAt(deadlines.Heartbeat, taskAttrs.ScheduledTime), nil
 	}
 
 	// Must not have been a heartbeat since this task was created
@@ -308,7 +308,7 @@ func (a *Activity) handleTimeout(ctx chasm.MutableContext, timeoutType enumspb.T
 		return serviceerror.NewInternal("server activity timeout type is unspecified")
 	}
 
-	trackHandoffPhase := (a.GetHandoffOptions() != nil || a.GetAwaitingCompletion()) && a.hasAttemptInProgress()
+	trackHandoffPhase := (a.GetHandoffOptions() != nil || a.GetAwaitingCompletion()) && a.isInStartedState()
 	awaitingCompletion := a.GetAwaitingCompletion()
 	retryState, err := a.tryReschedule(ctx, retryEvent{
 		serverTimeoutType: timeoutType, failure: createActivityTimeoutFailure(timeoutType),
@@ -362,7 +362,7 @@ func (h *handoffStartToCloseTimeoutTaskHandler) Validate(ctx chasm.Context, a *A
 	if state.GetStartToCloseStartedTime() == nil {
 		// Worker pickup must record the start time. Fail on this invariant violation instead of
 		// silently discarding a required timeout.
-		if a.hasAttemptInProgress() {
+		if a.isInStartedState() {
 			return false, serviceerror.NewInternal("active start-to-close budget has no start time")
 		}
 
@@ -370,12 +370,12 @@ func (h *handoffStartToCloseTimeoutTaskHandler) Validate(ctx chasm.Context, a *A
 		return false, nil
 	}
 
-	deadlines, err := a.handoffDeadlines(ctx, a.hasAttemptInProgress())
+	deadlines, err := a.handoffDeadlines(ctx, a.isInStartedState())
 	if err != nil {
 		return false, err
 	}
 
-	return isTimeoutDue(deadlines.StartToClose, invocation.ScheduledTime), nil
+	return isDeadlineDueAt(deadlines.StartToClose, invocation.ScheduledTime), nil
 }
 
 func (h *handoffStartToCloseTimeoutTaskHandler) Execute(ctx chasm.MutableContext, a *Activity, _ chasm.TaskAttributes, _ *activitypb.HandoffStartToCloseTimeoutTask) error {
@@ -393,7 +393,7 @@ func (h *startToHandoffTimeoutTaskHandler) Validate(ctx chasm.Context, a *Activi
 		return false, nil
 	}
 
-	if !a.hasAttemptInProgress() || a.GetAwaitingCompletion() {
+	if !a.isInStartedState() || a.GetAwaitingCompletion() {
 		return false, nil
 	}
 
@@ -406,7 +406,7 @@ func (h *startToHandoffTimeoutTaskHandler) Validate(ctx chasm.Context, a *Activi
 		return false, err
 	}
 
-	return isTimeoutDue(deadlines.StartToHandoff, invocation.ScheduledTime), nil
+	return isDeadlineDueAt(deadlines.StartToHandoff, invocation.ScheduledTime), nil
 }
 
 func (h *startToHandoffTimeoutTaskHandler) Execute(ctx chasm.MutableContext, a *Activity, _ chasm.TaskAttributes, _ *activitypb.StartToHandoffTimeoutTask) error {
@@ -424,7 +424,7 @@ func (h *handoffToCloseTimeoutTaskHandler) Validate(ctx chasm.Context, a *Activi
 		return false, nil
 	}
 
-	if !a.hasAttemptInProgress() || !a.GetAwaitingCompletion() {
+	if !a.isInStartedState() || !a.GetAwaitingCompletion() {
 		return false, nil
 	}
 
@@ -437,13 +437,13 @@ func (h *handoffToCloseTimeoutTaskHandler) Validate(ctx chasm.Context, a *Activi
 		return false, err
 	}
 
-	return isTimeoutDue(deadlines.HandoffToClose, invocation.ScheduledTime), nil
+	return isDeadlineDueAt(deadlines.HandoffToClose, invocation.ScheduledTime), nil
 }
 
 func (h *handoffToCloseTimeoutTaskHandler) Execute(ctx chasm.MutableContext, a *Activity, _ chasm.TaskAttributes, _ *activitypb.HandoffToCloseTimeoutTask) error {
 	return a.handleTimeout(ctx, enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE)
 }
 
-func isTimeoutDue(deadline, scheduledTime time.Time) bool {
+func isDeadlineDueAt(deadline, scheduledTime time.Time) bool {
 	return !deadline.IsZero() && !deadline.After(scheduledTime)
 }
