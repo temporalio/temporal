@@ -133,14 +133,14 @@ func TestWciClientErrorToActivityError(t *testing.T) {
 			got := wciClientErrorToActivityError(tt.err)
 			appErr, ok := errors.AsType[*temporal.ApplicationError](got)
 			if !tt.wantAppError {
-				assert.False(t, ok)
-				assert.Equal(t, tt.err, got)
+				require.False(t, ok)
+				require.Equal(t, tt.err, got)
 				return
 			}
 			require.True(t, ok)
-			assert.Equal(t, tt.wantType, appErr.Type())
-			assert.True(t, appErr.NonRetryable())
-			assert.Contains(t, appErr.Message(), tt.err.Error())
+			require.Equal(t, tt.wantType, appErr.Type())
+			require.True(t, appErr.NonRetryable())
+			require.Contains(t, appErr.Message(), tt.err.Error())
 		})
 	}
 }
