@@ -94,6 +94,7 @@ type (
 		deploymentVersionMonitorRunning atomic.Bool
 
 		pollerScalingRateLimiter quotas.RateLimiter
+		taskRewriteLimiter       quotas.RateLimiter
 
 		taskTrackerLock sync.Mutex
 		tasksAdded      map[priorityKey]*taskTracker
@@ -159,6 +160,7 @@ func newPhysicalTaskQueueManager(
 		tasksSyncMatched:         make(map[priorityKey]*taskTracker),
 		tasksRateLimited:         e.newTaskTracker(),
 		pollerScalingRateLimiter: quotas.NewDefaultOutgoingRateLimiter(pollerScalingRateLimitFn),
+		taskRewriteLimiter:       newTaskRewriteLimiter(config.TaskRewriteMaxRatePerSecond),
 		deploymentRegistrationCh: make(chan struct{}, 1),
 	}
 	pqMgr.deploymentRegistrationCh <- struct{}{} // seed
@@ -192,6 +194,7 @@ func newPhysicalTaskQueueManager(
 			pqMgr.throttledLogger,
 			e.matchingRawClient,
 			taggedMetricsHandler,
+			pqMgr.taskRewriteLimiter,
 			pqMgr.counterFactory,
 			false,
 		)
@@ -208,6 +211,7 @@ func newPhysicalTaskQueueManager(
 			pqMgr.throttledLogger,
 			e.matchingRawClient,
 			taggedMetricsHandler,
+			pqMgr.taskRewriteLimiter,
 			false,
 		)
 	}
@@ -337,6 +341,7 @@ func (c *physicalTaskQueueManagerImpl) SetupDraining() {
 			log.With(c.throttledLogger, backlogTagPriorityDrain),
 			c.partitionMgr.engine.matchingRawClient,
 			c.metricsHandler,
+			c.taskRewriteLimiter,
 			true,
 		)
 	case *priBacklogManagerImpl:
@@ -350,6 +355,7 @@ func (c *physicalTaskQueueManagerImpl) SetupDraining() {
 			log.With(c.throttledLogger, backlogTagFairnessDrain),
 			c.partitionMgr.engine.matchingRawClient,
 			c.metricsHandler,
+			c.taskRewriteLimiter,
 			c.counterFactory,
 			true,
 		)

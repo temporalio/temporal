@@ -7,7 +7,12 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/util"
+	"golang.org/x/time/rate"
 )
 
 var (
@@ -53,5 +58,61 @@ func rangeIDToTaskIDBlock(rangeID int64, rangeSize int64) taskIDBlock {
 	return taskIDBlock{
 		start: (rangeID-1)*rangeSize + 1,
 		end:   rangeID * rangeSize,
+	}
+}
+
+func newTaskRewriteLimiter(ratePerSecond func() float64) *quotas.DynamicRateLimiterImpl {
+	return quotas.NewDynamicRateLimiter(quotas.NewRateBurst(func() float64 {
+		if rps := ratePerSecond(); rps > 0 {
+			return rps
+		}
+		return float64(rate.Inf)
+	}, func() int { return 1 }), time.Second)
+}
+
+func rewriteTask(
+	ctx context.Context,
+	limiter quotas.RateLimiter,
+	metricsHandler metrics.Handler,
+	cause error,
+	spool func() error,
+	finish func(error),
+) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	rewrite := func() {
+		errorType := metrics.ServiceErrorTypeTag(cause)
+		throttled, attempted := false, false
+		err := backoff.ThrottleRetryContext(ctx, func(context.Context) error {
+			reservation := limiter.Reserve()
+			if delay := reservation.Delay(); delay > 0 {
+				if !throttled {
+					metrics.TaskRewriteThrottles.With(metricsHandler).Record(1, errorType)
+					throttled = true
+				}
+				if err := util.InterruptibleSleep(ctx, delay); err != nil {
+					reservation.Cancel()
+					return err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !attempted {
+				metrics.TaskRewrites.With(metricsHandler).Record(1, errorType)
+				attempted = true
+			}
+			return spool()
+		}, persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
+		if err == nil || ctx.Err() == nil {
+			finish(err)
+		}
+	}
+	if limiter.Rate() < float64(rate.Inf) {
+		go rewrite()
+	} else {
+		rewrite()
 	}
 }

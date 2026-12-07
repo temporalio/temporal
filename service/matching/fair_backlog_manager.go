@@ -12,26 +12,28 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/future"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/softassert"
+	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type (
 	fairBacklogManagerImpl struct {
-		pqMgr      physicalTaskQueueManager
-		config     *taskQueueConfig
-		tqCtx      context.Context
-		isDraining bool
-		db         *taskQueueDB
-		taskWriter *fairTaskWriter
+		pqMgr          physicalTaskQueueManager
+		config         *taskQueueConfig
+		tqCtx          context.Context
+		isDraining     bool
+		db             *taskQueueDB
+		taskWriter     *fairTaskWriter
+		rewriteLimiter quotas.RateLimiter
 
 		subqueueLock        sync.Mutex
 		subqueues           []*fairTaskReader // subqueue index -> fairTaskReader
@@ -62,6 +64,7 @@ func newFairBacklogManager(
 	throttledLogger log.ThrottledLogger,
 	matchingClient matchingservice.MatchingServiceClient,
 	metricsHandler metrics.Handler,
+	rewriteLimiter quotas.RateLimiter,
 	counterFactory func() counter.Counter,
 	isDraining bool,
 ) *fairBacklogManagerImpl {
@@ -79,6 +82,7 @@ func newFairBacklogManager(
 		priorityBySubqueue:  make(map[subqueueIndex]priorityKey),
 		matchingClient:      matchingClient,
 		metricsHandler:      metricsHandler,
+		rewriteLimiter:      rewriteLimiter,
 		counterFactory:      counterFactory,
 		logger:              logger,
 		throttledLogger:     throttledLogger,
@@ -381,20 +385,24 @@ func (c *fairBacklogManagerImpl) InternalStatus() []*taskqueuespb.InternalTaskQu
 	return status
 }
 
-func (c *fairBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo) error {
+func (c *fairBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo, cause error, complete func()) {
 	// We cannot just remove it from persistence because then it will be lost.
 	// We handle this by writing the task back to persistence with a higher taskID.
 	// This will allow subsequent tasks to make progress, and hopefully by the time this task is picked-up
 	// again the underlying reason for failing to start will be resolved.
 	// Note the task may get written to a different subqueue than it came from.
-	metrics.TaskRewrites.With(c.metricsHandler).Record(1)
-	err := backoff.ThrottleRetryContext(c.tqCtx, func(context.Context) error {
+	rewriteTask(c.tqCtx, c.rewriteLimiter, c.metricsHandler, cause, func() error {
 		return c.SpoolTask(task)
-	}, persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
-	if err == nil {
-		return nil
-	}
+	}, func(err error) {
+		if err == nil {
+			complete()
+		} else {
+			c.handleRewriteError(err, cause)
+		}
+	})
+}
 
+func (c *fairBacklogManagerImpl) handleRewriteError(err error, cause error) {
 	// OK, we also failed to write to persistence.
 	// This should only happen in very extreme cases where persistence is completely down.
 	// We still can't lose the old task, so we just unload the entire task queue.
@@ -403,12 +411,12 @@ func (c *fairBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.Task
 	c.logger.Error("Persistent store operation failure",
 		tag.StoreOperationStopTaskQueue,
 		tag.Error(err),
+		tag.Cause(util.ErrorType(cause)),
 		tag.TaskQueueName(c.queueKey().PersistenceName()),
 		tag.TaskQueueType(c.queueKey().TaskType()))
 	// Skip final update since persistence is having problems.
 	c.skipFinalUpdate.Store(true)
 	c.pqMgr.UnloadFromPartitionManager(unloadCauseOtherError)
-	return err
 }
 
 func (c *fairBacklogManagerImpl) queueKey() *PhysicalTaskQueueKey {

@@ -1466,6 +1466,10 @@ var (
 		"task_rewrites",
 		WithDescription("Number of times tasks are rewritten to persistence after failing to process"),
 	)
+	TaskRewriteThrottles = NewCounterDef(
+		"task_rewrite_throttles",
+		WithDescription("Number of tasks that waited for a rewrite permit"),
+	)
 	TaskLagPerTaskQueueGauge               = NewGaugeDef("task_lag_per_tl")
 	NoRecentPollerTasksPerTaskQueueCounter = NewCounterDef("no_poller_tasks")
 	TaskDispatchLatencyPerTaskQueue        = NewTimerDef("task_dispatch_latency")
