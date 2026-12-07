@@ -262,6 +262,9 @@ type (
 
 		speculativeWorkflowTaskTimeoutTask *tasks.WorkflowTaskTimeoutTask
 
+		// chasmMemoryTimers are the scheduled in-memory CHASM timers, latest fire time first.
+		chasmMemoryTimers []chasmMemoryTimer
+
 		// In-memory storage for workflow task timeout tasks. These are set when timeout tasks are
 		// generated and used to delete them when the workflow task completes. Not persisted to storage.
 		wftScheduleToStartTimeoutTask *tasks.WorkflowTaskTimeoutTask
@@ -7857,6 +7860,74 @@ func (ms *MutableStateImpl) SetSpeculativeWorkflowTaskTimeoutTask(
 	return ms.shard.AddSpeculativeWorkflowTaskTimeoutTask(task)
 }
 
+// chasmMemoryTimerGracePeriod is how long past its fire time a scheduled CHASM memory timer is still
+// expected to run. Older ones may have been lost, so they no longer block scheduling.
+const chasmMemoryTimerGracePeriod = time.Second
+
+type chasmMemoryTimer struct {
+	fireTime time.Time // In the execution's logical time.
+	task     *tasks.ChasmMemoryTimerTask
+}
+
+// ScheduleChasmMemoryTimer implements chasm.NodeBackend. A fire time in the past fires now.
+func (ms *MutableStateImpl) ScheduleChasmMemoryTimer(fireTime time.Time) error {
+	now := ms.Now()
+	if fireTime.Before(now) {
+		fireTime = now
+	}
+
+	// Timers are latest first, so lost ones are at the end. A lost timer is only forgotten; it may
+	// still be running.
+	lostBefore := now.Add(-chasmMemoryTimerGracePeriod)
+	for last := len(ms.chasmMemoryTimers) - 1; last >= 0 && ms.chasmMemoryTimers[last].fireTime.Before(lostBefore); last-- {
+		ms.chasmMemoryTimers = ms.chasmMemoryTimers[:last]
+	}
+	if last := len(ms.chasmMemoryTimers) - 1; last >= 0 && !fireTime.Before(ms.chasmMemoryTimers[last].fireTime) {
+		return nil
+	}
+
+	taskID, err := ms.shard.GenerateTaskID()
+	if err != nil {
+		return err
+	}
+	task := &tasks.ChasmMemoryTimerTask{
+		WorkflowKey: ms.GetWorkflowKey(),
+		// fireTime is in the execution's logical time; the in-memory queue runs on wall-clock.
+		VisibilityTimestamp: ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(fireTime),
+		TaskID:              taskID,
+		ArchetypeID:         ms.ChasmTree().ArchetypeID(),
+	}
+	if err := ms.shard.AddChasmMemoryTimer(task); err != nil {
+		return err
+	}
+	ms.chasmMemoryTimers = append(ms.chasmMemoryTimers, chasmMemoryTimer{fireTime: fireTime, task: task})
+	return nil
+}
+
+// CancelChasmMemoryTimers implements chasm.NodeBackend.
+func (ms *MutableStateImpl) CancelChasmMemoryTimers() {
+	for _, timer := range ms.chasmMemoryTimers {
+		timer.task.Cancel()
+	}
+	ms.chasmMemoryTimers = nil
+}
+
+// RemoveDueChasmMemoryTimers forgets the fired timer and cancels the other scheduled timers due by now,
+// since the run that follows handles everything due.
+func (ms *MutableStateImpl) RemoveDueChasmMemoryTimers(fired *tasks.ChasmMemoryTimerTask) {
+	now := ms.Now()
+	ms.chasmMemoryTimers = slices.DeleteFunc(ms.chasmMemoryTimers, func(timer chasmMemoryTimer) bool {
+		if timer.task == fired {
+			return true
+		}
+		if timer.fireTime.After(now) {
+			return false
+		}
+		timer.task.Cancel()
+		return true
+	})
+}
+
 func (ms *MutableStateImpl) CheckSpeculativeWorkflowTaskTimeoutTask(
 	task *tasks.WorkflowTaskTimeoutTask,
 ) bool {
@@ -8271,6 +8342,18 @@ func (ms *MutableStateImpl) closeTransaction(
 		return closeTransactionResult{}, err
 	}
 
+	if err := ms.closeTransactionMarkChasmWorkflowDirtyOnClose(ctx, transactionPolicy); err != nil {
+		return closeTransactionResult{}, err
+	}
+	// Materialize CHASM logical tasks before selecting the workflow's skip target.
+	// Preparation may execute immediate pure tasks that add workflow history events.
+	if err := ms.chasmTree.PrepareCloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive); err != nil {
+		return closeTransactionResult{}, err
+	}
+	// Keep changes between PrepareCloseTransaction and FinishCloseTransaction focused on closing the CHASM transaction.
+	// Workflow time skipping can advance ctx.Now() between these phases. CHASM workflow components should avoid
+	// calling ctx.Now() during transaction closing.
+
 	// Save if the state is dirty before closeTransactionPrepareEvents since it flushes the buffer
 	// events, and therefore change the dirty state.
 	isStateDirty := ms.isStateDirty()
@@ -8294,13 +8377,8 @@ func (ms *MutableStateImpl) closeTransaction(
 		ms.closeTransactionStampPrincipal(ctx, workflowEventsSeq, bufferEvents)
 	}
 
-	if err := ms.closeTransactionInvalidateChasmTasksOnClose(ctx, transactionPolicy); err != nil {
-		return closeTransactionResult{}, err
-	}
-
-	// CloseTransaction() on chasmTree may update execution state & status,
-	// so must be called before closeTransactionUpdateTransitionHistory().
-	chasmNodesMutation, err := ms.chasmTree.CloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive)
+	// Finish CHASM tasks before updating transition history and building the mutation.
+	chasmNodesMutation, err := ms.chasmTree.FinishCloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive)
 	if err != nil {
 		return closeTransactionResult{}, err
 	}
@@ -8882,7 +8960,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 	return ms.closeTransactionPrepareReplicationTasks(transactionPolicy, eventBatches, clearBufferEvents)
 }
 
-// closeTransactionInvalidateChasmTasksOnClose marks the CHASM tree dirty when the workflow closes in the
+// closeTransactionMarkChasmWorkflowDirtyOnClose marks the CHASM tree dirty when the workflow closes in the
 // current transaction, so that chasmTree.CloseTransaction() revalidates tasks of non-detached sub-components
 // (e.g. Nexus operations) and removes invalid tasks from persisted component metadata so they aren't regenerated
 // on task refresh or replication. This aligns workflows with other archetypes, whose root lifecycle change dirties
@@ -8900,7 +8978,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 //   - Disabled: every dirty node is written, including the unchanged root. To avoid that write when there is
 //     nothing to revalidate, the tree is only marked dirty when there are Nexus operations, the only
 //     sub-components today whose tasks depend on the workflow being open.
-func (ms *MutableStateImpl) closeTransactionInvalidateChasmTasksOnClose(
+func (ms *MutableStateImpl) closeTransactionMarkChasmWorkflowDirtyOnClose(
 	ctx context.Context,
 	transactionPolicy historyi.TransactionPolicy,
 ) error {

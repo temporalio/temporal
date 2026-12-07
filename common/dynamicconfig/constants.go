@@ -992,6 +992,16 @@ See PeerHealthCheckSettings comments for details.`,
 		false,
 		`SendRawWorkflowHistory is whether to enable raw history retrieving`,
 	)
+	EnableElasticsearchNamespaceSearchAttributeAliases = NewGlobalBoolSetting(
+		"frontend.enableElasticsearchNamespaceSearchAttributeAliases",
+		false,
+		`EnableElasticsearchNamespaceSearchAttributeAliases makes AddSearchAttributes register custom search
+attributes of an Elasticsearch visibility store as namespace aliases of pre-allocated fields (eg: Keyword01),
+like SQL visibility stores, instead of adding them to the index mapping and cluster metadata. Namespace aliases
+are replicated, so only enable it once every cluster sharing global namespaces with this one runs a version that
+supports namespace aliases, and its history service has added the pre-allocated fields to the Elasticsearch index
+mapping at startup.`,
+	)
 	SearchAttributesNumberOfKeysLimit = NewNamespaceIntSetting(
 		"frontend.searchAttributesNumberOfKeysLimit",
 		100,
@@ -1038,13 +1048,19 @@ the Authorizer component. If false, a generic PermissionDenied error without det
 		true,
 		`EnablePrincipalHeader controls whether the authorization interceptor sets the authenticated principal
 identity as gRPC headers, which are propagated to internal services. Disabling it also disables
-EnablePrincipalPropagation.`,
+EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 	)
 	EnablePrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history, i.e. written to the history events created by the caller. Requires EnablePrincipalHeader.`,
+workflow history. Requires EnablePrincipalHeader.`,
+	)
+	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
+		"frontend.enableStandaloneActivityPrincipalPropagation",
+		true,
+		`EnableStandaloneActivityPrincipalPropagation controls whether the authenticated principal identity is recorded
+in standalone activity execution state. Requires EnablePrincipalHeader.`,
 	)
 	KeepAliveMinTime = NewGlobalDurationSetting(
 		"frontend.keepAliveMinTime",
@@ -1275,6 +1291,11 @@ Links embedded in completion callbacks are not included; they count toward callb
 		"frontend.enableBatchOperationsForStandaloneActivities",
 		false,
 		`FrontendEnableBatchOperationsForStandaloneActivities controls whether the frontend accepts the batch cancel, terminate, and delete standalone activity operation fields`,
+	)
+	FrontendEnableBatchOperationsForStandaloneNexusOperations = NewNamespaceBoolSetting(
+		"frontend.enableBatchOperationsForStandaloneNexusOperations",
+		false,
+		`FrontendEnableBatchOperationsForStandaloneNexusOperations controls whether the frontend accepts the batch cancel, terminate, and delete standalone Nexus operation fields`,
 	)
 
 	FrontendEnableUpdateWorkflowExecution = NewNamespaceBoolSetting(
@@ -2316,6 +2337,19 @@ NOTE: The outbound queue has a separate configuration: outboundQueueMaxPredicate
 		`Max number of pending task keys for which a multi-cursor slice shrinks its predicate back to exactly those
 keys.`,
 	)
+	QueueRangeCompleteBatchSize = NewGlobalIntSetting(
+		"history.queueRangeCompleteBatchSize",
+		0,
+		`Max number of completed tasks one statement deletes when a history queue cleans up its completed range.
+Only SQL persistence honors it. Each batch commits on its own, so a large range makes progress even when the whole
+cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 deletes the whole range in one statement.`,
+	)
+	QueueRangeCompleteTimeout = NewGlobalDurationSetting(
+		"history.queueRangeCompleteTimeout",
+		5*time.Second,
+		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
+A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
 		false,
@@ -2499,6 +2533,12 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 		"history.memoryTimerProcessorSchedulerWorkerCount",
 		64,
 		`MemoryTimerProcessorSchedulerWorkerCount is the number of workers in the task scheduler for in memory timer processor.`,
+	)
+	MemoryTimerProcessorChasmTimerSchedulerWorkerCount = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmTimerSchedulerWorkerCount",
+		64,
+		`MemoryTimerProcessorChasmTimerSchedulerWorkerCount is the number of workers that run CHASM memory timer tasks in
+the in memory timer processor.`,
 	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(

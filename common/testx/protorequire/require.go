@@ -6,7 +6,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/require"
-	"go.temporal.io/server/common/testing/protodiff"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/testing/protocmp"
@@ -106,7 +105,7 @@ func ProtoElementsMatch(t require.TestingT, a any, b any, msgAndArgs ...any) {
 			if used[j] {
 				continue
 			}
-			if protodiff.Equal(want, bVal.Index(j).Interface()) {
+			if cmp.Equal(want, bVal.Index(j).Interface(), protocmp.Transform()) {
 				used[j] = true
 				matched = true
 				break
@@ -125,7 +124,7 @@ func DeepEqual(t require.TestingT, a any, b any, opts ...cmp.Option) {
 	if th, ok := t.(helper); ok {
 		th.Helper()
 	}
-	if diff := protodiff.Diff(a, b, opts...); diff != "" {
+	if diff := cmp.Diff(a, b, append([]cmp.Option{protocmp.Transform()}, opts...)...); diff != "" {
 		require.Fail(t, fmt.Sprintf("Values are not deeply equal (-want +got):\n%v", diff))
 	}
 }

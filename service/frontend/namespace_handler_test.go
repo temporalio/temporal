@@ -24,6 +24,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/common/archiver"
 	"go.temporal.io/server/common/archiver/provider"
+	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
@@ -123,6 +124,8 @@ func (s *namespaceHandlerCommonSuite) SetupTest() {
 		s.mockNamespaceReplicator,
 		s.archivalMetadata,
 		s.mockArchiverProvider,
+		nil,
+		nil,
 		s.fakeClock,
 		s.config,
 		nil,
@@ -722,6 +725,8 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationNexusHandlerCallbacks)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
 	s.False(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
@@ -741,6 +746,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.config.Activity.Enabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
+	s.config.EnableBatchOperationsForStandaloneNexusOperations = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	s.config.BlobSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(1024)
 	s.config.MemoSizeLimitError = dc.GetIntPropertyFnFilteredByNamespace(512)
 	s.config.EnableCancelWorkerPollsOnShutdown = dc.GetBoolPropertyFnFilteredByNamespace(false)
@@ -761,6 +767,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.True(resp.NamespaceInfo.Capabilities.WorkflowPause)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivities)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperation)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
@@ -769,14 +776,48 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.Equal(int64(512), resp.NamespaceInfo.Limits.MemoSizeLimitError)
 	s.Equal(int64(4096), resp.NamespaceInfo.Limits.WorkflowTaskCompletionSizeLimitError)
 
+	// NexusHandler callbacks on standalone Nexus operations require both standalone Nexus operations and the
+	// NexusHandler callback kind to be enabled.
+	for _, tc := range []struct {
+		standaloneEnabled bool
+		kinds             []callbacks.Kind
+		expected          bool
+	}{
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus}, expected: false},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexus, callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: true, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: true},
+		{standaloneEnabled: false, kinds: []callbacks.Kind{callbacks.KindNexusHandler}, expected: false},
+	} {
+		s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(tc.standaloneEnabled)
+		s.config.StandaloneNexusOperationEnabledCallbackKinds = dc.GetTypedPropertyFnFilteredByNamespace(tc.kinds)
+		resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+			Namespace: "ns",
+		})
+		s.Require().NoError(err)
+		s.Equal(tc.expected, resp.GetNamespaceInfo().GetCapabilities().GetStandaloneNexusOperationNexusHandlerCallbacks(),
+			"standaloneEnabled=%v kinds=%v", tc.standaloneEnabled, tc.kinds)
+	}
+
 	s.config.Activity.StartDelayEnabled = dc.GetBoolPropertyFnFilteredByNamespace(false)
 	s.config.Activity.EnableStandaloneActivityOperatorCommands = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.StandaloneNexusOperationsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.EnableBatchOperationsForStandaloneActivities = dc.GetBoolPropertyFnFilteredByNamespace(true)
 	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
 		Namespace: "ns",
 	})
 	s.Require().NoError(err)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityStartDelay)
 	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityOperatorCommands)
+	s.True(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
+	s.True(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
+
+	s.config.EnableBatcher = dc.GetBoolPropertyFnFilteredByNamespace(false)
+	resp, err = s.handler.DescribeNamespace(context.Background(), &workflowservice.DescribeNamespaceRequest{
+		Namespace: "ns",
+	})
+	s.Require().NoError(err)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneActivityBatchOperations)
+	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
 }
 
 func (s *namespaceHandlerCommonSuite) TestRegisterNamespace_WithOneCluster() {

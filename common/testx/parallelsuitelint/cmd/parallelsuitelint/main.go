@@ -1,3 +1,4 @@
+// Command parallelsuitelint checks suite ownership and test conventions.
 package main
 
 import (
