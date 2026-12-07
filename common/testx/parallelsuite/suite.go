@@ -131,11 +131,11 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	await.Snd(t, ch, value)
 }
 
-// WaitGroup waits for wg to finish or fails the test when its context ends.
-func (s *Suite[T]) WaitGroup(wg *sync.WaitGroup) {
+// Join waits for wg to finish or fails the test when its context ends.
+func (s *Suite[T]) Join(wg *sync.WaitGroup) {
 	t := s.T()
 	t.Helper()
-	await.WaitGroup(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
+	await.Join(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
 }
 
 // Run creates a parallel subtest. The callback receives a fresh copy of the

@@ -16,4 +16,4 @@ func RequireTrue(testing.TB, func() bool, time.Duration, time.Duration)         
 func RequireTruef(testing.TB, func() bool, time.Duration, time.Duration, string, ...any)           {}
 func Rcv[V any](testing.TB, <-chan V) V                                                            { var zero V; return zero }
 func Snd[V any](testing.TB, chan<- V, V)                                                           {}
-func WaitGroup(testing.TB, *sync.WaitGroup)                                                        {}
+func Join(testing.TB, *sync.WaitGroup)                                                             {}
