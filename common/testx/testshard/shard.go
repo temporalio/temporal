@@ -93,7 +93,7 @@ func parseShardEnv() (index, total int, err error) {
 
 // SkipUnlessInTestShard skips t if its full name belongs to another shard.
 // Tests with a recorded timing use their lane's assignment. Other tests are
-// assigned by a 32-bit FNV-1a hash of their full name. Invalid configuration fails the test.
+// assigned by their full name. Invalid configuration fails the test.
 func SkipUnlessInTestShard(t *testing.T) {
 	t.Helper()
 	shard, err := FromTestEnv()
