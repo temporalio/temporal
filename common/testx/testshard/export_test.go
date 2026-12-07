@@ -1,15 +1,17 @@
 package testshard
 
+import "go.temporal.io/testx/testshard/internal/lanes"
+
 var (
-	Assign              = assign
 	AlreadySelected     = alreadySelected
+	FromEnv             = fromEnvWithoutTimings
+	FromEnvForPackage   = fromEnvForPackage
 	FromTestEnvUncached = fromTestEnv
+	ShouldRunTest       = Shard.shouldRunTest
+	SkipUnlessInShard   = skipUnlessInShard
 )
 
-// ShardWith returns the shard that FromEnvForPackage builds for a lane with the timings.
-func ShardWith(index, total int, pkg string, timings Timings) Shard {
-	return Shard{index: index, total: total, pkg: pkg, assigner: NewAssigner(total, timings)}
+// ShardWith returns the shard that fromEnvForPackage builds for a lane with the timings.
+func ShardWith(index, total int, pkg string, timings lanes.Timings) Shard {
+	return Shard{index: index, total: total, pkg: pkg, assigner: lanes.NewAssigner(total, timings)}
 }
-
-// Assigned returns the shard of every timed unit.
-func (a *Assigner) Assigned() map[string]map[string]int { return a.assigned }

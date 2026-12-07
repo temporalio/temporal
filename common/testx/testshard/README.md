@@ -16,8 +16,6 @@ timings of the lane that owns the test's package:
 testshard.SkipUnlessInTestShard(t)
 ```
 
-`SkipUnlessInShard(t)` places tests by a hash of their name alone, without a manifest.
-
 Run each shard in a separate job, using the same total and a different index:
 
 ```sh
@@ -45,7 +43,7 @@ lanes:
 ```
 
 Tests find the manifest by searching upward from their working directory, or at
-`TESTSHARD_CONFIG_FILE`. Packages not in the manifest run in full.
+`TESTSHARD_CONFIG_FILE` (the value of `testshard.ConfigFileEnv`). Packages outside the manifest run in full.
 
 ### Timings
 
@@ -78,8 +76,8 @@ With the shard count and index set, it runs only the suite methods that hash to
 the current shard, using the timings of the package's lane. Subtests stay
 with their method.
 
-Tests that don't use `parallelsuite` can call `testshard.SkipUnlessInTestShard(t)`,
-`testshard.FromTestEnv()`, or `testshard.FromEnvForPackage(importPath)`.
+For tests outside `parallelsuite`, call `testshard.SkipUnlessInTestShard(t)` or use
+`testshard.FromTestEnv()` to get the shard directly.
 
 ## Optimize
 

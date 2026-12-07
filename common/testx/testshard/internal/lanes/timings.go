@@ -1,9 +1,10 @@
-package testshard
+package lanes
 
 import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"slices"
@@ -112,6 +113,17 @@ func (a *Assigner) Loads(timings Timings) []int64 {
 		}
 	}
 	return loads
+}
+
+// Index returns the zero-based shard that a hash of the test name assigns. Count must be positive.
+//
+// It maps the hash to a shard with its high bits, because the low bits of FNV-1a only
+// depend on the low bits of the input and a plain modulo would spread similar names poorly
+// when the count is a power of two.
+func Index(name string, count int) int {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(name))
+	return int(uint64(h.Sum32()) * uint64(count) >> 32)
 }
 
 type weightedUnit struct {

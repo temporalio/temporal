@@ -4,7 +4,7 @@ import (
 	"testing"
 
 	"go.temporal.io/testx/parallelsuite"
-	"go.temporal.io/testx/testshard"
+	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
 type balanceSuite struct {
@@ -17,7 +17,7 @@ func TestBalance(t *testing.T) {
 
 func (s *balanceSuite) TestUpdateTimingsUsesMedianMilliseconds() {
 	const pkg = "example.com/one"
-	lane := testshard.Lane{Packages: []string{pkg}}
+	lane := lanes.Lane{Packages: []string{pkg}}
 	samples := map[testUnit][]float64{
 		{pkg, "TestOne"}:     {1, 1000, 2},
 		{pkg, "TestTwo"}:     {2, 4},
@@ -27,25 +27,25 @@ func (s *balanceSuite) TestUpdateTimingsUsesMedianMilliseconds() {
 	got, changed, err := updateTimings("functional", lane, 2, nil, samples, 0.1)
 	s.NoError(err)
 	s.True(changed)
-	s.Equal(testshard.Timings{pkg: {"TestOne": 2000, "TestTwo": 3000}}, got)
+	s.Equal(lanes.Timings{pkg: {"TestOne": 2000, "TestTwo": 3000}}, got)
 }
 
 func (s *balanceSuite) TestUpdateTimingsBalancesTheLaneAcrossPackages() {
 	const one, two = "example.com/one", "example.com/two"
-	lane := testshard.Lane{Packages: []string{one, two}}
+	lane := lanes.Lane{Packages: []string{one, two}}
 	samples := map[testUnit][]float64{{one, "TestOne"}: {10}, {two, "TestTwo"}: {11}}
 
 	got, changed, err := updateTimings("integration", lane, 2, nil, samples, 0.1)
 	s.NoError(err)
 	s.True(changed)
-	assigner := testshard.NewAssigner(2, got)
+	assigner := lanes.NewAssigner(2, got)
 	s.NotEqual(assigner.Shard(one, "TestOne"), assigner.Shard(two, "TestTwo"))
 }
 
 func (s *balanceSuite) TestUpdateTimingsKeepsTimingsThatStillBalance() {
 	const pkg = "example.com/one"
-	lane := testshard.Lane{Packages: []string{pkg}}
-	current := testshard.Timings{pkg: {"TestOne": 10000, "TestTwo": 10000}}
+	lane := lanes.Lane{Packages: []string{pkg}}
+	current := lanes.Timings{pkg: {"TestOne": 10000, "TestTwo": 10000}}
 	samples := map[testUnit][]float64{{pkg, "TestOne"}: {10.1}, {pkg, "TestTwo"}: {9.9}}
 
 	got, changed, err := updateTimings("functional", lane, 2, current, samples, 0.05)
@@ -56,31 +56,31 @@ func (s *balanceSuite) TestUpdateTimingsKeepsTimingsThatStillBalance() {
 
 func (s *balanceSuite) TestUpdateTimingsReplacesTimingsThatNoLongerBalance() {
 	const pkg = "example.com/one"
-	lane := testshard.Lane{Packages: []string{pkg}}
+	lane := lanes.Lane{Packages: []string{pkg}}
 	// The old table put the two heaviest tests of today on the same shard.
-	current := testshard.Timings{pkg: {"TestOne": 1000, "TestTwo": 1000, "TestThree": 1000, "TestFour": 1000}}
+	current := lanes.Timings{pkg: {"TestOne": 1000, "TestTwo": 1000, "TestThree": 1000, "TestFour": 1000}}
 	samples := map[testUnit][]float64{
 		{pkg, "TestOne"}: {1}, {pkg, "TestTwo"}: {1}, {pkg, "TestThree"}: {50}, {pkg, "TestFour"}: {50},
 	}
-	assigner := testshard.NewAssigner(2, current)
+	assigner := lanes.NewAssigner(2, current)
 	s.Equal(assigner.Shard(pkg, "TestThree"), assigner.Shard(pkg, "TestFour"), "the fixture needs the heavy tests on one shard")
 
 	got, changed, err := updateTimings("functional", lane, 2, current, samples, 0.05)
 	s.NoError(err)
 	s.True(changed)
-	updated := testshard.NewAssigner(2, got)
+	updated := lanes.NewAssigner(2, got)
 	s.NotEqual(updated.Shard(pkg, "TestThree"), updated.Shard(pkg, "TestFour"))
 }
 
 func (s *balanceSuite) TestUpdateTimingsRequiresDurationsForEveryPackage() {
-	lane := testshard.Lane{Packages: []string{"example.com/one", "example.com/two"}}
+	lane := lanes.Lane{Packages: []string{"example.com/one", "example.com/two"}}
 	_, _, err := updateTimings("functional", lane, 2, nil, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 0.1)
 	s.ErrorContains(err, `no test durations for package "example.com/two"`)
 }
 
 func (s *balanceSuite) TestUpdateTimingsDropsUnitsNestedInAnotherUnit() {
 	const pkg = "example.com/one"
-	lane := testshard.Lane{Packages: []string{pkg}}
+	lane := lanes.Lane{Packages: []string{pkg}}
 	samples := map[testUnit][]float64{
 		{pkg, "TestSuite/TestMethod"}:       {10},
 		{pkg, "TestSuite/TestMethod/inner"}: {4},
@@ -89,12 +89,12 @@ func (s *balanceSuite) TestUpdateTimingsDropsUnitsNestedInAnotherUnit() {
 
 	got, _, err := updateTimings("functional", lane, 2, nil, samples, 0.1)
 	s.NoError(err)
-	s.Equal(testshard.Timings{pkg: {"TestSuite/TestMethod": 10000, "TestSuite/TestOther": 3000}}, got)
+	s.Equal(lanes.Timings{pkg: {"TestSuite/TestMethod": 10000, "TestSuite/TestOther": 3000}}, got)
 }
 
 func (s *balanceSuite) TestBalanceRatioIsTheBusiestShardOverTheMean() {
 	const pkg = "example.com/one"
-	timings := testshard.Timings{pkg: {"A": 10, "B": 10, "C": 10}}
+	timings := lanes.Timings{pkg: {"A": 10, "B": 10, "C": 10}}
 	// With two shards, A→0, B→1, C→0. A variant where C is cheap and A is dear loads shard 0 more.
 	units := map[testUnit]float64{{pkg, "A"}: 6, {pkg, "B"}: 1, {pkg, "C"}: 1}
 

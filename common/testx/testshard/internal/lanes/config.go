@@ -1,4 +1,6 @@
-package testshard
+// Package lanes holds the lane configuration, timing table, and assignment shared by the
+// sharding runtime and optimizer. It is internal because the table format and assignment may change.
+package lanes
 
 import (
 	"errors"
@@ -14,7 +16,7 @@ import (
 // DefaultConfigFile is relative to the repository root.
 const DefaultConfigFile = ".github/test-shard.yml"
 
-// ConfigFileEnv overrides the configuration file path used by FromTestEnv and FromEnvForPackage.
+// ConfigFileEnv overrides the configuration file path used by the sharding runtime and optimizer.
 const ConfigFileEnv = "TESTSHARD_CONFIG_FILE"
 
 // Config describes the sharded CI lanes of a repository.
@@ -62,10 +64,11 @@ func ReadConfig(path string) (Config, error) {
 	return config, nil
 }
 
-var errPackageNotConfigured = errors.New("no sharding settings for package")
+// ErrPackageNotConfigured indicates that no lane owns the package.
+var ErrPackageNotConfigured = errors.New("no sharding settings for package")
 
-// packageAssigner returns the assigner of the lane that owns pkg, for the given shard count.
-func packageAssigner(pkg string, total int) (*Assigner, error) {
+// PackageAssigner returns the assigner of the lane that owns pkg, for the given shard count.
+func PackageAssigner(pkg string, total int) (*Assigner, error) {
 	if path := os.Getenv(ConfigFileEnv); path != "" {
 		return readPackageAssigner(path, pkg, total)
 	}
@@ -105,5 +108,5 @@ func readPackageAssigner(path, pkg string, total int) (*Assigner, error) {
 		}
 		return NewAssigner(total, lanes[name]), nil
 	}
-	return nil, fmt.Errorf("%w %q in %s", errPackageNotConfigured, pkg, path)
+	return nil, fmt.Errorf("%w %q in %s", ErrPackageNotConfigured, pkg, path)
 }

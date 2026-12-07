@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"go.temporal.io/testx/github"
-	"go.temporal.io/testx/testshard"
+	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
 // minImprovement is the minimum relative improvement of the busiest shard that replaces the timings.
@@ -31,7 +31,7 @@ func main() {
 
 func run(ctx context.Context, args []string) error {
 	flags := flag.NewFlagSet("optimize-test-sharding", flag.ContinueOnError)
-	file := flags.String("file", cmp.Or(os.Getenv(testshard.ConfigFileEnv), testshard.DefaultConfigFile), "Test sharding configuration file")
+	file := flags.String("file", cmp.Or(os.Getenv(lanes.ConfigFileEnv), lanes.DefaultConfigFile), "Test sharding configuration file")
 	workflow := flags.String("workflow", "", "GitHub Actions workflow name or file")
 	pattern := flags.String("artifact-pattern", "", "Glob matching artifacts containing JUnit XML (default: junit-xml--*shard*--<lane>-test)")
 	laneName := flags.String("lane", "", "Optimize only this lane (default: every lane)")
@@ -55,11 +55,11 @@ func run(ctx context.Context, args []string) error {
 	if *workflow == "" {
 		return errors.New("-workflow is required")
 	}
-	config, err := testshard.ReadConfig(*file)
+	config, err := lanes.ReadConfig(*file)
 	if err != nil {
 		return err
 	}
-	lanes, err := selectLanes(config, *laneName)
+	laneNames, err := selectLanes(config, *laneName)
 	if err != nil {
 		return err
 	}
@@ -83,15 +83,15 @@ func run(ctx context.Context, args []string) error {
 	if len(sampled) == 0 {
 		return errors.New("no successful workflow runs in the sampling window")
 	}
-	timingsFile := testshard.TimingsPath(*file)
-	current, err := testshard.ReadTimings(timingsFile)
+	timingsFile := lanes.TimingsPath(*file)
+	current, err := lanes.ReadTimings(timingsFile)
 	if err != nil {
 		return err
 	}
-	updated := make(map[string]testshard.Timings, len(current))
+	updated := make(map[string]lanes.Timings, len(current))
 	maps.Copy(updated, current)
 	changed := false
-	for _, name := range lanes {
+	for _, name := range laneNames {
 		timings, laneChanged, err := optimizeLane(ctx, repo, sampled, name, config.Lanes[name], current[name], laneOptions{
 			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
 			requireAllShards: *requireAllShards,
@@ -107,7 +107,7 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	if changed {
-		if err := testshard.WriteTimings(timingsFile, updated); err != nil {
+		if err := lanes.WriteTimings(timingsFile, updated); err != nil {
 			return err
 		}
 	}
@@ -148,7 +148,7 @@ type laneOptions struct {
 	variantWeight    string
 }
 
-func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane testshard.Lane, current testshard.Timings, opts laneOptions) (testshard.Timings, bool, error) {
+func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane lanes.Lane, current lanes.Timings, opts laneOptions) (lanes.Timings, bool, error) {
 	if _, err := path.Match(opts.pattern, ""); err != nil {
 		return nil, false, fmt.Errorf("invalid artifact pattern: %w", err)
 	}
@@ -182,7 +182,7 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 	return updateTimings(name, lane, shards, current, samples, minImprovement)
 }
 
-func selectLanes(config testshard.Config, name string) ([]string, error) {
+func selectLanes(config lanes.Config, name string) ([]string, error) {
 	if name == "" {
 		return slices.Sorted(maps.Keys(config.Lanes)), nil
 	}

@@ -4,14 +4,23 @@ package testshard
 import (
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"os"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"go.temporal.io/testx/testshard/internal/lanes"
 )
+
+// ConfigFileEnv overrides the configuration file path used by [FromTestEnv].
+const ConfigFileEnv = lanes.ConfigFileEnv
+
+// TimingsPath returns the timings file that belongs to a configuration file.
+func TimingsPath(configPath string) string {
+	return lanes.TimingsPath(configPath)
+}
 
 // Selections live until their owning test's cleanup, including all of its subtests.
 var selectedTests sync.Map
@@ -21,24 +30,24 @@ type Shard struct {
 	index    int
 	total    int
 	pkg      string
-	assigner *Assigner
+	assigner *lanes.Assigner
 }
 
-// FromEnv reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
+// fromEnvWithoutTimings reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
 // Sharding is disabled when either variable is empty.
 // The full test name is hashed with 32-bit FNV-1a.
-// FromEnv has no timings, so every test is placed by that hash.
-func FromEnv() (Shard, error) {
-	return fromEnv(func(total int) (*Assigner, error) { return NewAssigner(total, nil), nil }, "")
+// fromEnvWithoutTimings has no timings, so every test is placed by that hash.
+func fromEnvWithoutTimings() (Shard, error) {
+	return fromEnv(func(total int) (*lanes.Assigner, error) { return lanes.NewAssigner(total, nil), nil }, "")
 }
 
-// FromEnvForPackage uses the settings configured for pkg, its exact Go import path.
-// Tests with a timing in the lane's [TimingsFile] get the shard that [Assigner] gives them,
+// fromEnvForPackage uses the settings configured for pkg, its exact Go import path.
+// Tests with a timing in the lane's [lanes.TimingsFile] get the shard that [lanes.Assigner] gives them,
 // and the others are placed by a hash of their name.
-// It searches parent directories for [DefaultConfigFile] unless [ConfigFileEnv] is set.
+// It searches parent directories for [lanes.DefaultConfigFile] unless [ConfigFileEnv] is set.
 // When sharding is disabled, it does not read a manifest.
-func FromEnvForPackage(pkg string) (Shard, error) {
-	return fromEnv(func(total int) (*Assigner, error) { return packageAssigner(pkg, total) }, pkg)
+func fromEnvForPackage(pkg string) (Shard, error) {
+	return fromEnv(func(total int) (*lanes.Assigner, error) { return lanes.PackageAssigner(pkg, total) }, pkg)
 }
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
@@ -65,14 +74,14 @@ func fromTestEnv() (Shard, error) {
 	if !ok || pkg == "" {
 		return Shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
 	}
-	shard, err := FromEnvForPackage(pkg)
-	if errors.Is(err, errPackageNotConfigured) || (errors.Is(err, os.ErrNotExist) && os.Getenv(ConfigFileEnv) == "") {
+	shard, err := fromEnvForPackage(pkg)
+	if errors.Is(err, lanes.ErrPackageNotConfigured) || (errors.Is(err, os.ErrNotExist) && os.Getenv(ConfigFileEnv) == "") {
 		return Shard{}, nil
 	}
 	return shard, err
 }
 
-func fromEnv(resolve func(total int) (*Assigner, error), pkg string) (Shard, error) {
+func fromEnv(resolve func(total int) (*lanes.Assigner, error), pkg string) (Shard, error) {
 	totalStr := os.Getenv(shardCountEnv)
 	indexStr := os.Getenv(shardIndexEnv)
 	if totalStr == "" || indexStr == "" {
@@ -99,11 +108,11 @@ func fromEnv(resolve func(total int) (*Assigner, error), pkg string) (Shard, err
 	return Shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
 }
 
-// SkipUnlessInShard reads shard configuration and skips t if it belongs to another shard.
+// skipUnlessInShard reads shard configuration and skips t if it belongs to another shard.
 // Invalid configuration fails the test.
-func SkipUnlessInShard(t *testing.T) {
+func skipUnlessInShard(t *testing.T) {
 	t.Helper()
-	shard, err := FromEnv()
+	shard, err := fromEnvWithoutTimings()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,8 +130,8 @@ func SkipUnlessInTestShard(t *testing.T) {
 	shard.SkipUnlessInShard(t)
 }
 
-// ShouldRunTest reports whether the full test name should run on this shard.
-func (s Shard) ShouldRunTest(testName string) bool {
+// shouldRunTest reports whether the full test name should run on this shard.
+func (s Shard) shouldRunTest(testName string) bool {
 	return s.total == 0 || alreadySelected(testName) || s.testIndex(testName) == s.index
 }
 
@@ -144,17 +153,6 @@ func (s Shard) SkipUnlessInShard(t *testing.T) {
 
 func (s Shard) testIndex(name string) int {
 	return s.assigner.Shard(s.pkg, name)
-}
-
-// Index returns the zero-based shard that a hash of the test name assigns. Count must be positive.
-//
-// It maps the hash to a shard with its high bits, because the low bits of FNV-1a only
-// depend on the low bits of the input and a plain modulo would spread similar names poorly
-// when the count is a power of two.
-func Index(name string, count int) int {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(name))
-	return int(uint64(h.Sum32()) * uint64(count) >> 32)
 }
 
 func alreadySelected(name string) bool {
