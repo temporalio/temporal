@@ -83,6 +83,9 @@ func (v *CommandAttrValidator) ValidateActivityScheduleAttributes(
 	if attributes == nil {
 		return failedCause, serviceerror.NewInvalidArgument("ScheduleActivityTaskCommandAttributes is not set on ScheduleActivityTaskCommand.")
 	}
+	if attributes.GetHandoffOptions() != nil {
+		return failedCause, serviceerror.NewInvalidArgument("handoff options are not supported for workflow activities")
+	}
 
 	// The typescript SDK requires that the ScheduleToStart and/or the ScheduleToClose timeouts are non-nil.
 	// Since we override those using the potentially-nil run timeout we need to make sure it is always non-nil

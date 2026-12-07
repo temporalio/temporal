@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -844,6 +845,21 @@ func (s *commandAttrValidatorSuite) TestValidateStartChildExecutionAttributes_In
 			}
 		})
 	}
+}
+
+func (s *commandAttrValidatorSuite) TestValidateActivityScheduleRejectsHandoffOptions() {
+	namespaceEntry := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: s.testNamespaceID.String()}, nil, cluster.TestCurrentClusterName,
+	)
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(s.testNamespaceID).Return(namespaceEntry, nil).AnyTimes()
+	attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
+		ActivityId: "activity-id", ActivityType: &commonpb.ActivityType{Name: "activity-type"},
+		TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"}, StartToCloseTimeout: durationpb.New(time.Minute),
+		HandoffOptions: &activitypb.HandoffOptions{},
+	}
+	cause, err := s.validator.ValidateActivityScheduleAttributes(s.testNamespaceID, attributes, nil, "task-queue")
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, cause)
 }
 
 func (s *commandAttrValidatorSuite) TestValidateActivityScheduleAttributes_WorkflowTaskQueue() {
