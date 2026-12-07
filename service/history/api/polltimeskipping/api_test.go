@@ -171,7 +171,7 @@ func TestInvoke(t *testing.T) {
 			shardContext(ctrl, 20*time.Millisecond), checker, notification.NoopTimeSkippingFastForwardNotifier)
 		require.NoError(t, err)
 		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, resp.GetResponse().GetFastForwardPollingResult())
-		require.Empty(t, resp.GetResponse().GetFailedReason())
+		require.Equal(t, failedReasonExecutionEnded, resp.GetResponse().GetFailedReason())
 	})
 
 	t.Run("time skipping disabled before completion fails with the disabled reason", func(t *testing.T) {
@@ -214,7 +214,7 @@ func TestInvoke(t *testing.T) {
 			shardContext(ctrl, 20*time.Millisecond), checker, notification.NoopTimeSkippingFastForwardNotifier)
 		require.NoError(t, err)
 		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, resp.GetResponse().GetFastForwardPollingResult())
-		require.Empty(t, resp.GetResponse().GetFailedReason())
+		require.Equal(t, failedReasonExecutionEnded, resp.GetResponse().GetFailedReason())
 	})
 
 	t.Run("closed run with successor is not workflow-end and long-polls until timeout", func(t *testing.T) {
@@ -303,7 +303,7 @@ func TestWaitFastForwardNotification(t *testing.T) {
 		_, result, reason, err := waitFastForwardNotification(context.Background(), context.Background(), ch, time.Minute, testFastForwardID, pending)
 		require.NoError(t, err)
 		require.Equal(t, incomplete, result)
-		require.Empty(t, reason)
+		require.Equal(t, failedReasonExecutionEnded, reason)
 	})
 
 	t.Run("time skipping disabled fails with the disabled reason", func(t *testing.T) {
@@ -346,7 +346,7 @@ func TestWaitFastForwardNotification(t *testing.T) {
 		_, result, reason, err := waitFastForwardNotification(context.Background(), context.Background(), ch, time.Minute, testFastForwardID, pending)
 		require.NoError(t, err)
 		require.Equal(t, incomplete, result)
-		require.Empty(t, reason)
+		require.Equal(t, failedReasonExecutionEnded, reason)
 	})
 
 	t.Run("no-op wake keeps waiting until a meaningful change", func(t *testing.T) {

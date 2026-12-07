@@ -19,11 +19,12 @@ import (
 	"go.temporal.io/server/service/history/workflow"
 )
 
-// Reasons reported alongside FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED. They are part of the
+// Reasons reported when a fast-forward can no longer complete. They are part of the
 // API response, so they describe the cause in caller terms rather than naming server internals.
 const (
 	failedReasonIDMismatch           = "the requested fast_forward_id does not match the execution's current fast-forward"
 	failedReasonReset                = "the fast-forward was reset"
+	failedReasonExecutionEnded       = "the execution ended before the fast-forward completed"
 	failedReasonTimeSkippingDisabled = "time skipping was disabled before the fast-forward completed"
 )
 
@@ -66,7 +67,7 @@ func Invoke(
 		return newResponse(ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, ""), nil
 	}
 	if wfClosed {
-		return newResponse(ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, ""), nil
+		return newResponse(ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, failedReasonExecutionEnded), nil
 	}
 	if tsDisabled {
 		return newFailedResponse(ffinfo, failedReasonTimeSkippingDisabled), nil
@@ -145,7 +146,7 @@ func waitFastForwardNotification(
 			case ffinfo.GetHasCompleted():
 				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, "", nil
 			case notif.GetWorkflowExecutionCompleted():
-				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, "", nil
+				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, failedReasonExecutionEnded, nil
 			case tsDisabled:
 				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED, failedReasonTimeSkippingDisabled, nil
 			default:
