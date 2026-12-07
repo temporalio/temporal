@@ -283,6 +283,10 @@ func (s *shardingSuite) TestA(ran chan string) {
 func (s *shardingSuite) TestB(_ Sequential, ran chan string) { s.Snd(ran, "TestB") }
 func (s *shardingSuite) TestC(ran chan string)               { s.Snd(ran, "TestC") }
 
+// TestRunShardingProcess is the entry point of the child process that TestRunSharding starts, so it must
+// be a plain test function that the parent selects with -test.run.
+//
+//nolint:parallelsuitelint // child process entry point.
 func TestRunShardingProcess(t *testing.T) {
 	if os.Getenv("TESTX_SHARD_PROCESS") == "" {
 		return
@@ -312,9 +316,13 @@ func TestRunShardingProcess(t *testing.T) {
 	})
 }
 
-func TestRunSharding(t *testing.T) {
-	t.Parallel()
+type runShardingSuite struct{ Suite[*runShardingSuite] }
 
+func TestRunSharding(t *testing.T) {
+	Run(t, &runShardingSuite{})
+}
+
+func (s *runShardingSuite) TestRunSharding() {
 	for _, tc := range []struct {
 		name            string
 		total           string
@@ -337,14 +345,12 @@ func TestRunSharding(t *testing.T) {
 		{name: "duplicate subtest name", total: "4", index: "2", duplicateName: true, filter: "^TestB$", want: "TestB"},
 		{name: "method filter", total: "4", index: "1", filter: "^TestB$", want: "TestB"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
+		s.Run(tc.name, func(s *runShardingSuite) {
 			// The shard configuration comes from a manifest, as it does in CI.
 			manifestPackage := cmp.Or(tc.manifestPackage, "go.temporal.io/testx/parallelsuite")
-			configFile := filepath.Join(t.TempDir(), "test-shard.yml")
+			configFile := filepath.Join(s.T().TempDir(), "test-shard.yml")
 			config := fmt.Sprintf("lanes: {a: {packages: [%s]}}", manifestPackage)
-			require.NoError(t, os.WriteFile(configFile, []byte(config), 0600))
+			s.NoError(os.WriteFile(configFile, []byte(config), 0600))
 			units := "TestRunShardingProcess/suite/TestA: 30, TestRunShardingProcess/suite/TestB: 20, TestRunShardingProcess/suite/TestC: 10"
 			if tc.duplicateName {
 				// The second sibling named TestB is TestB#01. Timing it apart from TestB means that
@@ -352,12 +358,12 @@ func TestRunSharding(t *testing.T) {
 				units += ", TestRunShardingProcess/suite/TestB#01: 15"
 			}
 			timings := fmt.Sprintf("lanes: {a: {%s: {%s}}}", manifestPackage, units)
-			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(configFile), "test-shard.gen.yml"), []byte(timings), 0600))
+			s.NoError(os.WriteFile(filepath.Join(filepath.Dir(configFile), "test-shard.gen.yml"), []byte(timings), 0600))
 
 			// Run the suite in a child process so each case sees its own environment.
 			executable, err := os.Executable()
-			require.NoError(t, err)
-			cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
+			s.NoError(err)
+			cmd := exec.CommandContext(s.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
 			cmd.Env = append(os.Environ(),
 				"TESTX_SHARD_PROCESS=1",
 				"TESTX_SHARD_DUPLICATE_NAME="+strconv.FormatBool(tc.duplicateName),
@@ -370,11 +376,11 @@ func TestRunSharding(t *testing.T) {
 
 			output, err := cmd.CombinedOutput()
 			if tc.wantErr != "" {
-				require.Error(t, err, "%s", output)
-				require.Equal(t, 1, strings.Count(string(output), tc.wantErr), "%s", output)
+				s.Error(err, "%s", output)
+				s.Equal(1, strings.Count(string(output), tc.wantErr), "%s", output)
 				return
 			}
-			require.NoError(t, err, "%s", output)
+			s.NoError(err, "%s", output)
 		})
 	}
 }
