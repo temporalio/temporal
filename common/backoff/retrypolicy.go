@@ -72,7 +72,7 @@ type (
 
 	retrierImpl struct {
 		policy         RetryPolicy
-		timeSource     clock.TimeSource
+		now            func() time.Time
 		currentAttempt int
 		startTime      time.Time
 	}
@@ -93,10 +93,17 @@ func NewExponentialRetryPolicy(initialInterval time.Duration) *ExponentialRetryP
 
 // NewRetrier is used for creating a new instance of Retrier
 func NewRetrier(policy RetryPolicy, timeSource clock.TimeSource) Retrier {
+	now := timeSource.Now
+	// RealTimeSource.Now returns UTC timestamps, which strip Go's monotonic
+	// reading. Retry budgets measure elapsed time, not wall-clock time.
+	switch timeSource.(type) {
+	case clock.RealTimeSource, *clock.RealTimeSource:
+		now = time.Now
+	}
 	return &retrierImpl{
 		policy:         policy,
-		timeSource:     timeSource,
-		startTime:      timeSource.Now(),
+		now:            now,
+		startTime:      now(),
 		currentAttempt: 1,
 	}
 }
@@ -227,7 +234,7 @@ func (p *ConditionalRetryPolicy) ComputeNextDelay(elapsedTime time.Duration, num
 
 // Reset will set the Retrier into initial state
 func (r *retrierImpl) Reset() {
-	r.startTime = r.timeSource.Now()
+	r.startTime = r.now()
 	r.currentAttempt = 1
 }
 
@@ -241,7 +248,7 @@ func (r *retrierImpl) NextBackOff(err error) time.Duration {
 }
 
 func (r *retrierImpl) getElapsedTime() time.Duration {
-	return r.timeSource.Now().Sub(r.startTime)
+	return r.now().Sub(r.startTime)
 }
 
 var _ RetryPolicy = (*ErrorDependentRetryPolicy)(nil)
