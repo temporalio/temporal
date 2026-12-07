@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
@@ -209,7 +210,7 @@ func (s *WorkerDeploymentSuite) TestForceCAN_NoOpenWFS() {
 		WorkflowId: workflowID,
 	}
 
-	err = env.SendSignal(env.Namespace().String(), workflowExecution, workerdeployment.ForceCANSignalName, nil, env.Tv().ClientIdentity())
+	err = env.SendSignal(env.Namespace(), workflowExecution, workerdeployment.ForceCANSignalName, nil, env.Tv().ClientIdentity())
 	s.NoError(err)
 
 	// Verify if the state is intact even after a CAN
@@ -271,7 +272,7 @@ func (s *WorkerDeploymentSuite) TestForceCAN_WithOverrideState() {
 		WorkflowId: workflowID,
 	}
 
-	err = env.SendSignal(env.Namespace().String(), workflowExecution, workerdeployment.ForceCANSignalName, signalPayload, env.Tv().ClientIdentity())
+	err = env.SendSignal(env.Namespace(), workflowExecution, workerdeployment.ForceCANSignalName, signalPayload, env.Tv().ClientIdentity())
 	s.NoError(err)
 
 	// Verify that the override state is used after CAN
@@ -382,7 +383,7 @@ func (s *WorkerDeploymentSuite) TestDeploymentVersionTaskQueueFamilyLimitAllowsN
 		s.NotZero(taskQueueFamilySummary.GetBloomFilterSize())
 		s.NotZero(taskQueueFamilySummary.GetBloomFilterHashCount())
 		s.NotEmpty(taskQueueFamilySummary.GetBloomFilterWords())
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	go pollActivityFromDeployment(s.Context(), env.TestEnv, tv)
 	s.Await(func(s *WorkerDeploymentSuite) {
@@ -401,10 +402,10 @@ func (s *WorkerDeploymentSuite) TestDeploymentVersionTaskQueueFamilyLimitAllowsN
 			},
 			resp.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos(),
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 	s.Await(func(s *WorkerDeploymentSuite) {
 		s.Equal(1, metricOutcomeCount("accepted"))
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	words := make([]uint64, len(taskQueueFamilySummary.GetBloomFilterWords()))
 	for index, word := range taskQueueFamilySummary.GetBloomFilterWords() {
@@ -442,7 +443,7 @@ func (s *WorkerDeploymentSuite) TestDeploymentVersionTaskQueueFamilyLimitAllowsN
 	s.pollFromDeploymentExpectFail(env, falsePositiveTaskQueue, expectedError(falsePositiveTaskQueue))
 	s.Await(func(s *WorkerDeploymentSuite) {
 		s.Equal(1, metricOutcomeCount("false_positive"))
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	var rejectedTaskQueue *testvars.TestVars
 	for taskQueueNumber := 2; taskQueueNumber < 1000; taskQueueNumber++ {
@@ -458,7 +459,7 @@ func (s *WorkerDeploymentSuite) TestDeploymentVersionTaskQueueFamilyLimitAllowsN
 	s.Await(func(s *WorkerDeploymentSuite) {
 		s.Equal(1, metricOutcomeCount("rejected"))
 		s.Len(metricCapture.Metric(metrics.WorkerDeploymentTaskQueueFamilyBloomFilterOutcome.Name()), 3)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	registerWorkerUpdateID := func(taskQueue *testvars.TestVars) string {
 		return fmt.Sprintf(
@@ -473,7 +474,7 @@ func (s *WorkerDeploymentSuite) TestDeploymentVersionTaskQueueFamilyLimitAllowsN
 	lastRelevantRunID := currentDeploymentRunID()
 	for runID := firstRelevantRunID; ; {
 		var nextRunID string
-		for _, event := range env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+		for _, event := range env.RequireHistory(s, &commonpb.WorkflowExecution{
 			WorkflowId: deploymentWorkflowID,
 			RunId:      runID,
 		}) {
@@ -2664,7 +2665,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentCurrentVersion_NoPollers(
 			},
 			LastModifierIdentity: env.Tv().ClientIdentity(),
 		}, resp.GetWorkerDeploymentInfo())
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 
 	// that poller's task queue should have the current versioning info
 	env.waitForTaskQueueVersioningInfo(s, env.Tv().TaskQueue(), env.Tv().DeploymentVersionString(), "", 0)
@@ -2720,7 +2721,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_NoPollers(
 			},
 			LastModifierIdentity: env.Tv().ClientIdentity(),
 		}, resp.GetWorkerDeploymentInfo())
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 
 	// that poller's task queue should have the ramping version info
 	env.waitForTaskQueueVersioningInfo(s, env.Tv().TaskQueue(), worker_versioning.UnversionedVersionId, env.Tv().DeploymentVersionString(), 5)
@@ -2900,7 +2901,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// start ramping traffic back to v1
 	setRampingUpdateTime := timestamppb.Now()
@@ -2954,7 +2955,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// Set version v1 as the current version; this shall drain out v2
 	newCurrentV1UpdateTime := timestamppb.Now()
@@ -3019,7 +3020,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// Roll out a new version v3 and set it to current
 	v3CreateTime := timestamppb.Now()
@@ -3100,7 +3101,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 }
 
 // Test that rolling back to a drained version works
@@ -3261,7 +3262,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_AfterDrained() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// start ramping traffic back to v1
 	setRampingUpdateTime := timestamppb.Now()
@@ -3315,7 +3316,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_AfterDrained() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 }
 
 func (s *WorkerDeploymentSuite) TestDeleteWorkerDeployment_ValidDelete() {
@@ -3350,7 +3351,7 @@ func (s *WorkerDeploymentSuite) TestDeleteWorkerDeployment_ValidDelete() {
 		},
 	}
 
-	err = env.SendSignal(env.Namespace().String(), workflowExecution, workerdeployment.SyncDrainageSignalName, signalPayload, env.Tv().ClientIdentity())
+	err = env.SendSignal(env.Namespace(), workflowExecution, workerdeployment.SyncDrainageSignalName, signalPayload, env.Tv().ClientIdentity())
 	s.NoError(err)
 
 	// Stop the poller so it doesn't keep polling
@@ -3849,7 +3850,7 @@ func (s *WorkerDeploymentSuite) startAndValidateWorkerDeployments(
 			}
 			s.True(deploymentSummaryFound)
 		}
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 }
 
 func (s *WorkerDeploymentSuite) validateWorkerDeploymentCount(

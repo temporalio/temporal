@@ -144,7 +144,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FeatureDisabledAfterStart() {
 	s.True(tsi.GetConfig().GetEnabled())
 	s.Zero(tsi.GetSessionSkipCount())
 	s.Zero(tsi.GetAccumulatedSkippedDuration().AsDuration())
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	s.False(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED))
 	s.False(hasEventType(history, enumspb.EVENT_TYPE_TIMER_FIRED))
 
@@ -172,7 +172,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_FeatureDisabledAfterStart() {
 	tsi = s.getMutableState(env, tv.WorkflowID(), runID).State.ExecutionInfo.GetTimeSkippingInfo()
 	s.Positive(tsi.GetSessionSkipCount())
 	s.Positive(tsi.GetAccumulatedSkippedDuration().AsDuration())
-	history = env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history = env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED))
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_TIMER_FIRED))
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED))
@@ -233,7 +233,7 @@ func (s *TimeSkippingTestSuite) TestReuseWorkflowIDAfterTimeSkipping() {
 	s.NoError(err)
 	s.NotEqual(first.GetRunId(), skippedRunID)
 	s.True(hasEventType(
-		env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: first.GetRunId()}),
+		env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: first.GetRunId()}),
 		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED,
 	))
 	s.True(s.getMutableState(env, tv.WorkflowID(), skippedRunID).State.ExecutionState.GetStartTime().AsTime().After(time.Now()))
@@ -339,7 +339,7 @@ func (s *TimeSkippingTestSuite) TestTerminateExistingWorkflowAfterTimeSkipping()
 	s.NoError(err)
 	s.NotEqual(virtualRunID, realRun.GetRunId())
 	s.True(hasEventType(
-		env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: virtualRunID}),
+		env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: virtualRunID}),
 		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED,
 	))
 
@@ -871,7 +871,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_TimerAndActivity() {
 	s.NoError(err)
 
 	// Verify history.
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_TIMER_FIRED), "timer must have fired via time-skipping")
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED),
 		"time-skipping transitioned event expected")
@@ -949,7 +949,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_ActivityRetryBackoff() {
 	s.NoError(err)
 	wallElapsed := time.Since(wallStart)
 
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED),
 		"activity must complete on its retry attempt")
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED),
@@ -1027,7 +1027,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingSignalExternalBlocksSkip
 	s.NoError(err)
 	wallElapsed := time.Since(wallStart)
 
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: tvA.WorkflowID(),
 		RunId:      aResp.RunId,
 	})
@@ -1137,7 +1137,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingNexusOperationBlocksSkip
 	s.NoError(err)
 	wallElapsed := time.Since(wallStart)
 
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: tv.WorkflowID(),
 		RunId:      runID,
 	})
@@ -1329,7 +1329,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingCHASMNexusOperationBlock
 	}
 
 	ms := s.getMutableState(env.TestEnv, tv.WorkflowID(), runID)
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	scheduledEvent := s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED)
 	_, inCHASM := ms.State.ChasmNodes["Operations#"+strconv.FormatInt(scheduledEvent.EventId, 10)]
 	s.True(inCHASM, "pending Nexus operation must be stored in the CHASM tree")
@@ -1345,11 +1345,156 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_PendingCHASMNexusOperationBlock
 	})
 	s.NoError(err)
 
-	history = env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history = env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED))
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED))
 	s.Less(indexOfEventType(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED),
 		indexOfEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED))
+	s.True(hasEventType(history, enumspb.EVENT_TYPE_TIMER_FIRED))
+	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED))
+}
+
+// TestTimeSkippingCHASMNexusRetryBackoff verifies that workflow time advances to CHASM Nexus
+// invocation retry deadlines before the operation completes.
+func (s *TimeSkippingTestSuite) TestTimeSkippingCHASMNexusRetryBackoff() {
+	s.runCHASMNexusTimeSkippingScenario(0)
+}
+
+func (s *TimeSkippingTestSuite) TestTimeSkippingCHASMNexusTimeoutBeforeRetry() {
+	s.runCHASMNexusTimeSkippingScenario(30 * time.Second)
+}
+
+func (s *TimeSkippingTestSuite) TestTimeSkippingStartedCHASMNexusOperationBlocksSkip() {
+	env := newNexusTestEnv(s.T(), true,
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(chasmnexus.Enabled, true),
+		testcore.WithDynamicConfig(chasmnexus.EnableChasmWorkflowOperations, true),
+		testcore.WithDynamicConfig(chasmnexus.ChasmWorkflowOperationsRolloutPercent, 100),
+	)
+	tv := testvars.New(s.T())
+	endpoint := env.createRandomExternalNexusServer(s.Context(), s.T(), nexustest.Handler{
+		OnStartOperation: func(context.Context, string, string, *nexus.LazyValue, nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+			return &nexus.HandlerStartOperationResultAsync{OperationToken: "pending"}, nil
+		},
+	})
+	runID := s.startWorkflowWithTimeSkipping(env.TestEnv, tv, 4*time.Hour)
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err := poller.PollAndHandleWorkflowTask(tv, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{
+			{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION,
+				Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+					ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+						Endpoint: endpoint, Service: "service", Operation: "operation",
+						Input: testcore.MustToPayload(s.T(), "input"),
+					},
+				},
+			},
+			startTimerCmd("timer-1", time.Hour),
+		}}, nil
+	})
+	s.NoError(err)
+
+	// Drain the task generated by the started event so a pending workflow task cannot mask the eligibility check.
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		s.RequireHistoryEvent(task.GetHistory().GetEvents(), enumspb.EVENT_TYPE_NEXUS_OPERATION_STARTED)
+		return taskpoller.DrainWorkflowTask(task)
+	})
+	s.NoError(err)
+
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	s.RequireNoHistoryEvent(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED)
+	s.RequireNoHistoryEvent(history, enumspb.EVENT_TYPE_TIMER_FIRED)
+}
+
+func (s *TimeSkippingTestSuite) runCHASMNexusTimeSkippingScenario(operationTimeout time.Duration) {
+	s.T().Helper()
+	const retryInterval = time.Minute
+	env := newNexusTestEnv(s.T(), true,
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(chasmnexus.Enabled, true),
+		testcore.WithDynamicConfig(chasmnexus.EnableChasmWorkflowOperations, true),
+		testcore.WithDynamicConfig(chasmnexus.ChasmWorkflowOperationsRolloutPercent, 100),
+		testcore.WithDynamicConfig(chasmnexus.RetryPolicy, chasmnexus.RetryPolicyConfig{
+			InitialInterval: retryInterval,
+			MaxInterval:     retryInterval,
+		}),
+	)
+	tv := testvars.New(s.T())
+
+	var attempts atomic.Int32
+	handler := nexustest.Handler{
+		OnStartOperation: func(
+			_ context.Context,
+			_ string,
+			_ string,
+			_ *nexus.LazyValue,
+			_ nexus.StartOperationOptions,
+		) (nexus.HandlerStartOperationResult[any], error) {
+			if attempts.Add(1) <= 2 {
+				return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "intentional retryable error")
+			}
+			return &nexus.HandlerStartOperationResultSync[any]{Value: "ok"}, nil
+		},
+	}
+	endpointName := env.createRandomExternalNexusServer(s.Context(), s.T(), handler)
+	runID := s.startWorkflowWithTimeSkipping(env.TestEnv, tv, 4*time.Hour)
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+
+	operation := &commandpb.ScheduleNexusOperationCommandAttributes{
+		Endpoint:  endpointName,
+		Service:   "service",
+		Operation: "operation",
+		Input:     testcore.MustToPayload(s.T(), "input"),
+	}
+	if operationTimeout > 0 {
+		operation.ScheduleToCloseTimeout = durationpb.New(operationTimeout)
+	}
+	_, err := poller.PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{Commands: []*commandpb.Command{
+			{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION,
+				Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+					ScheduleNexusOperationCommandAttributes: operation,
+				},
+			},
+			startTimerCmd("timer-1", time.Hour),
+		}}, nil
+	})
+	s.NoError(err)
+
+	_, err = poller.PollAndHandleWorkflowTask(tv, taskpoller.DrainWorkflowTask)
+	s.NoError(err)
+	_, err = poller.PollAndHandleWorkflowTask(tv, func(_ *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Commands: []*commandpb.Command{completeWorkflowCmd()},
+		}, nil
+	})
+	s.NoError(err)
+
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{
+		WorkflowId: tv.WorkflowID(),
+		RunId:      runID,
+	})
+	terminalEventType := enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED
+	wantAttempts, wantSkips := int32(3), 2
+	if operationTimeout > 0 {
+		terminalEventType = enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT
+		wantAttempts, wantSkips = 1, 1
+	}
+	s.Equal(wantAttempts, attempts.Load())
+	scheduled := s.RequireHistoryEvent(history, enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED)
+	terminal := s.RequireHistoryEvent(history, terminalEventType)
+	skipsWhilePending := 0
+	for _, event := range timeSkippingTransitions(history) {
+		s.Greater(event.GetEventId(), scheduled.GetEventId())
+		if event.GetEventId() < terminal.GetEventId() {
+			skipsWhilePending++
+		}
+	}
+	s.Equal(wantSkips, skipsWhilePending)
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_TIMER_FIRED))
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED))
 }
@@ -1512,7 +1657,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_CanceledTimerNotUsedAsSkipTarge
 	})
 	s.NoError(err)
 
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: tv.WorkflowID(), RunId: runID,
 	})
 	timerExpiry := make(map[string]time.Time)
@@ -1681,7 +1826,7 @@ func (s *TimeSkippingTestSuite) TestWorkflowLifecycle_VirtualTimeContract() {
 	wallAfterClose := time.Now()
 
 	// ── Assertion 1/2/3: the three history events are present. ────────────────
-	history := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED), "activity must have completed")
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED), "skip transition must have happened")
 	s.True(hasEventType(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_COMPLETED), "workflow must have completed")
@@ -1937,7 +2082,7 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestTimeSkipping_ExecutionTimeo
 	s.Less(time.Since(startWall), executionTimeout,
 		"time skipping must reach the execution timeout in far less than the 5 min real timeout")
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID})
 	transitions := s.findTransitionedEvents(hist)
 	s.Len(transitions, 1, "exactly one transition: skip to the execution timeout")
 	s.False(transitions[0].GetWorkflowExecutionTimeSkippingTransitionedEventAttributes().GetDisabledAfterFastForward(),
@@ -1985,7 +2130,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkippingTransitionEventOrdersAfterOption
 	})
 	s.NoError(err)
 
-	hist := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
+	hist := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: runID})
 
 	// The transition and the OPTIONS_UPDATED that triggered it must both be present, and the
 	// OPTIONS_UPDATED must come first (the transition is the last event of the transaction).
@@ -2122,7 +2267,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 	tsi := timeSkippingInfo()
 	s.True(tsi.GetConfig().GetEnabled())
 	s.False(tsi.GetFastForwardInfo().GetHasReached(), "the fast-forward starts out pending")
-	s.False(hasEventType(env.GetHistory(env.Namespace().String(), execution), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED),
+	s.False(hasEventType(env.RequireHistory(s, execution), enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED),
 		"enabling time skipping on a paused workflow must not skip")
 
 	// (4) Pause does not hold off the fast-forward. Its timer task is wall-clock-anchored, and
@@ -2138,7 +2283,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 	s.Zero(tsi.GetAccumulatedSkippedDuration().AsDuration(),
 		"the fast-forward disable must not advance the clock of a paused workflow")
 
-	histPaused := env.GetHistory(env.Namespace().String(), execution)
+	histPaused := env.RequireHistory(s, execution)
 	s.False(hasEventType(histPaused, enumspb.EVENT_TYPE_TIMER_FIRED), "t1 must not fire while paused")
 	transitions := timeSkippingTransitions(histPaused)
 	s.Len(transitions, 1, "the only transition so far is the fast-forward disable")
@@ -2158,7 +2303,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 	tsi = timeSkippingInfo()
 	s.True(tsi.GetConfig().GetEnabled(), "time skipping must stay enabled — nothing disabled it")
 	s.Zero(tsi.GetAccumulatedSkippedDuration().AsDuration(), "a paused workflow must not skip time")
-	histStillPaused := env.GetHistory(env.Namespace().String(), execution)
+	histStillPaused := env.RequireHistory(s, execution)
 	s.False(hasEventType(histStillPaused, enumspb.EVENT_TYPE_TIMER_FIRED), "t1 must not fire while paused")
 	s.Len(timeSkippingTransitions(histStillPaused), 1, "no new transition while paused")
 
@@ -2195,7 +2340,7 @@ func (s *TimeSkippingTestSuite) TestTimeSkipping_Paused() {
 		"the post-unpause skip covers what was left of the 5min timer")
 	s.True(tsi.GetConfig().GetEnabled(), "one skip with no fast-forward and a fresh session count leaves skipping enabled")
 
-	histFinal := env.GetHistory(env.Namespace().String(), execution)
+	histFinal := env.RequireHistory(s, execution)
 	s.True(hasEventType(histFinal, enumspb.EVENT_TYPE_TIMER_FIRED), "t1 must fire once the workflow is unpaused")
 	s.True(hasEventType(histFinal, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED))
 	s.True(hasEventType(histFinal, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UNPAUSED))

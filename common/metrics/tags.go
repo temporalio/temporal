@@ -77,6 +77,7 @@ const (
 	trueValue                                      = "true"
 	errorPrefix                                    = "*"
 	ScalerShadowModeTagName                        = "scaler_shadow_mode"
+	sessionAdmissionModeTagName                    = "session_admission_mode"
 
 	queryTypeStackTrace       = "__stack_trace"
 	queryTypeOpenSessions     = "__open_sessions"
@@ -714,6 +715,14 @@ func HeaderCallsiteTag(kind string) Tag {
 
 func TimeoutTypeTag(timeoutType string) Tag {
 	return Tag{Key: timeoutTypeTagName, Value: timeoutType}
+}
+
+// SessionAdmissionModeTag is the admission mode of the worker a workflow is bound to: single or multi session.
+func SessionAdmissionModeTag(exclusive bool) Tag {
+	if exclusive {
+		return Tag{Key: sessionAdmissionModeTagName, Value: "single"}
+	}
+	return Tag{Key: sessionAdmissionModeTagName, Value: "multi"}
 }
 
 func ScalerShadowModeTag(enabled bool) Tag {

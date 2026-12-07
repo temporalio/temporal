@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -100,7 +101,7 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_CHASM_Enabled_Mid_WF() {
 		2 WorkflowTaskScheduled
 		3 WorkflowTaskStarted
 		4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), workflowExecution),
+		env.RequireHistoryFunc(s, workflowExecution),
 		5*time.Second,
 		10*time.Millisecond)
 
@@ -205,7 +206,7 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_CHASM_Disabled_Mid_WF() 
 		2 WorkflowTaskScheduled
 		3 WorkflowTaskStarted
 		4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), workflowExecution),
+		env.RequireHistoryFunc(s, workflowExecution),
 		5*time.Second,
 		10*time.Millisecond)
 
@@ -304,7 +305,7 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_MixedCallbacks() {
 		2 WorkflowTaskScheduled
 		3 WorkflowTaskStarted
 		4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), workflowExecution),
+		env.RequireHistoryFunc(s, workflowExecution),
 		5*time.Second,
 		10*time.Millisecond)
 
@@ -412,5 +413,5 @@ func (s *CallbacksMigrationSuite) TestWorkflowCallbacks_MixedCallbacks() {
 			s.Nil(callbackInfo.LastAttemptFailure)
 			s.NotNil(callbackInfo.LastAttemptCompleteTime)
 		}
-	}, 2*time.Second, 100*time.Millisecond)
+	}, await.Timeout(2*time.Second))
 }
