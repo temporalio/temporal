@@ -1449,7 +1449,7 @@ func (e *matchingEngineImpl) QueryWorkflow(
 		return nil, err
 	}
 	if sticky {
-		// History moves the workflow off a dead multi-session worker; a live one's query waits for it.
+		// History answers a dead multi-session worker's query from the normal queue; a live one's query waits for it.
 		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
 			return nil, err
 		}
@@ -4269,7 +4269,7 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 // sends the task or query elsewhere:
 //   - no session directive: an ordinary sticky worker is gone if it has not polled the queue recently.
 //   - multi-session binding: the worker is alive if it polled the queue recently, or if it still appears in the worker
-//     heartbeat registry; otherwise History unbinds the workflow.
+//     heartbeat registry; otherwise History unbinds the workflow for a task, and answers a query from the normal queue.
 //   - exclusive binding: never checked; its tasks and queries wait for their worker.
 func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager, sessionDirective *taskqueuespb.TaskSessionDirective) error {
 	switch {

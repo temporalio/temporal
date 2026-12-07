@@ -8238,7 +8238,7 @@ func TestQueryWorkflowStickyWithoutSessionDirective(t *testing.T) {
 
 // TestMultiSessionQueryAdmission verifies that a query on a workflow bound to a multi-session worker waits for a worker
 // that heartbeats or polled recently, even after its sticky partition was unloaded, and is reported unavailable only
-// when the worker is dead, so History can move the workflow. A registry failure is not a death signal.
+// when the worker is dead, so History answers it from the normal queue. A registry failure is not a death signal.
 func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
 	for _, tc := range []struct {
 		name      string
@@ -8252,6 +8252,7 @@ func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
 		{name: "recent poller", recent: true, admitted: true},
 		{name: "reloaded partition, worker still heartbeating", unloaded: true, lookup: true, admitted: true},
 		{name: "dead worker", lookup: true, lookupErr: serviceerror.NewNotFound("worker missing")},
+		{name: "namespace has no worker observations", lookup: true, lookupErr: serviceerror.NewNamespaceNotFound("empty registry")},
 		{name: "reloaded partition, worker gone", unloaded: true, lookup: true, lookupErr: serviceerror.NewNotFound("worker missing")},
 		{name: "registry RPC failure", lookup: true, lookupErr: serviceerror.NewUnavailable("registry unavailable")},
 	} {
@@ -8326,6 +8327,7 @@ func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
 			require.NoError(t, err)
 			require.NotNil(t, task)
 			require.True(t, task.isQuery())
+			protorequire.ProtoEqual(t, request, task.query.request)
 			task.finish(nil)
 			answer := payloads.EncodeString("answer")
 			require.NoError(t, s.matchingEngine.RespondQueryTaskCompleted(ctx, &matchingservice.RespondQueryTaskCompletedRequest{
@@ -8336,7 +8338,7 @@ func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
 			}, metrics.NoopMetricsHandler))
 			response, err := queryResult.Get(ctx)
 			require.NoError(t, err)
-			protorequire.ProtoEqual(t, answer, response.GetQueryResult())
+			protorequire.ProtoEqual(t, &matchingservice.QueryWorkflowResponse{QueryResult: answer}, response)
 		})
 	}
 }

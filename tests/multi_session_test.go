@@ -11,7 +11,6 @@ import (
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
-	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -788,84 +787,20 @@ func TestWorkflowSessionUpdateUnbindsFromDeadWorker(t *testing.T) {
 }
 
 /*
-TestWorkflowSessionQueryMovesOffDeadWorker tests a query on an idle workflow whose multi-session worker is dead:
+TestWorkflowSessionQueryOnDeadWorker tests a query on an idle workflow whose multi-session worker is dead:
  1. Worker A binds the session and dies: it never polls its sticky queue and records no heartbeat.
- 2. The query is sent to A's sticky queue; Matching reports A unavailable, so History unbinds the workflow and schedules
-    a workflow task on the normal queue, and the query waits on that task.
- 3. A session worker starts the task, binding the workflow to it, and answers the query with it: a new worker B, or A
-    itself once it is back and polls the normal queue.
- 4. The worker's started event records the binding, as for any binding.
+ 2. The query is sent to A's sticky queue; Matching reports A unavailable, so the query is answered from the normal queue.
+ 3. The query doesn't change the workflow: it stays bound to A until the drain or a task moves it.
 */
-func TestWorkflowSessionQueryMovesOffDeadWorker(t *testing.T) {
-	t.Parallel()
-	for _, worker := range []string{"B", "A"} {
-		t.Run("started by "+worker, func(t *testing.T) {
-			t.Parallel()
-			e := newSessionMoveEnv(t, 10*time.Second)
-			e.bindToAWith(time.Second)
-
-			results := e.queryInBackground()
-			e.awaitUnbound()
-
-			answer := payloads.EncodeString("answer")
-			err := e.pollWorkflowTask(worker, e.tv.TaskQueue(), 30*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-				require.Len(t, task.GetQueries(), 1)
-				queryResults := make(map[string]*querypb.WorkflowQueryResult)
-				for id := range task.GetQueries() {
-					queryResults[id] = &querypb.WorkflowQueryResult{ResultType: enumspb.QUERY_RESULT_TYPE_ANSWERED, Answer: answer}
-				}
-				return &workflowservice.RespondWorkflowTaskCompletedRequest{QueryResults: queryResults, StickyAttributes: e.stickyAttributes(worker, time.Second)}, nil
-			})
-			require.NoError(t, err)
-
-			result := await.Rcv(t, results)
-			require.NoError(t, result.err)
-			protorequire.ProtoEqual(t, answer, result.response.GetQueryResult())
-			protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey(worker)}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
-			requireStartedEventRecordsBinding(t, e.env, e.tv.WorkflowExecution())
-		})
-	}
-}
-
-/*
-TestWorkflowSessionQueryMovesOffSecondDeadWorker tests a query that moves its workflow twice:
- 1. Worker A binds the session and dies; the query moves the workflow off A and waits on the forced workflow task.
- 2. Session worker B starts that task, binding the workflow to B, and completes it without answering the query, so the
-    query is unblocked and sent to B's sticky queue. SDKs always answer a task's queries: leaving it unanswered is for
-    testing purposes only, standing in for B starting the task before the query is buffered on it.
- 3. B never polls there, so the query moves the workflow off B as well and waits on a new workflow task.
- 4. Session worker C starts that task, binding the workflow to C, and answers the query.
-*/
-func TestWorkflowSessionQueryMovesOffSecondDeadWorker(t *testing.T) {
+func TestWorkflowSessionQueryOnDeadWorker(t *testing.T) {
 	t.Parallel()
 	e := newSessionMoveEnv(t, 10*time.Second)
 	e.bindToAWith(time.Second)
 
 	results := e.queryInBackground()
-	e.awaitUnbound()
-	err := e.pollWorkflowTask("B", e.tv.TaskQueue(), 30*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		require.Len(t, task.GetQueries(), 1)
-		return &workflowservice.RespondWorkflowTaskCompletedRequest{StickyAttributes: e.stickyAttributes("B", time.Second)}, nil
-	})
-	require.NoError(t, err)
-	e.awaitUnbound()
-
-	answer := payloads.EncodeString("answer")
-	err = e.pollWorkflowTask("C", e.tv.TaskQueue(), 30*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-		require.Len(t, task.GetQueries(), 1)
-		queryResults := make(map[string]*querypb.WorkflowQueryResult)
-		for id := range task.GetQueries() {
-			queryResults[id] = &querypb.WorkflowQueryResult{ResultType: enumspb.QUERY_RESULT_TYPE_ANSWERED, Answer: answer}
-		}
-		return &workflowservice.RespondWorkflowTaskCompletedRequest{QueryResults: queryResults, StickyAttributes: e.stickyAttributes("C", time.Second)}, nil
-	})
-	require.NoError(t, err)
-
-	result := await.Rcv(t, results)
-	require.NoError(t, result.err)
-	protorequire.ProtoEqual(t, answer, result.response.GetQueryResult())
-	protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("C")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
-	requireStartedEventRecordsBinding(t, e.env, e.tv.WorkflowExecution())
+	e.answerLegacyQuery("B", e.tv.TaskQueue())
+	require.NoError(t, await.Rcv(t, results).err)
+	protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
 }
 
 /*
@@ -908,7 +843,8 @@ func TestWorkflowSessionQueryWaitsForLiveWorker(t *testing.T) {
 	})
 	// Matching uses the last second of the query's deadline to report that the queue had no recent poller, as for any
 	// query whose worker does not poll in time.
-	require.ErrorContains(t, err, "no poller seen for task queue recently")
+	var failedPrecondition *serviceerror.FailedPrecondition
+	require.ErrorAs(t, err, &failedPrecondition)
 	protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
 
 	results := e.queryInBackground()

@@ -733,38 +733,40 @@ func (s *engineSuite) TestQueryWorkflow_DirectlyThroughMatching() {
 }
 
 /*
-TestSessionQueryDoesNotFallback tests queries for a workflow bound to worker S, exclusively or not:
+TestSessionQuery tests queries for a workflow bound to worker S, exclusively or not:
 1. Load the persisted workflow binding and issue a query with a caller deadline.
 2. Send exactly one query to sticky queue S while preserving that deadline.
-3. Return the result or Matching error without unbinding the workflow or retrying on the normal queue. A dead
-multi-session worker is the exception, covered by TestSessionQueryMovesOffDeadWorker.
+3. Return the result or Matching error without changing the workflow. Only when a multi-session S is dead is the query
+retried on the normal queue, still without unbinding the workflow.
 */
-func (s *engineSuite) TestSessionQueryDoesNotFallback() {
+func (s *engineSuite) TestSessionQuery() {
 	s.historyEngine.matchingClient = s.mockMatchingClient
 	s.historyEngine.rawMatchingClient = s.mockMatchingClient
 	for _, exclusive := range []bool{true, false} {
 		for _, tc := range []struct {
 			name string
 			err  error
-			// A dead multi-session worker's workflow is moved off it (TestSessionQueryMovesOffDeadWorker).
-			movesNonExclusive bool
 		}{
 			{name: "success"},
-			{name: "worker unavailable", err: &serviceerrors.StickyWorkerUnavailable{}, movesNonExclusive: true},
+			{name: "worker unavailable", err: &serviceerrors.StickyWorkerUnavailable{}},
 			{name: "deadline", err: context.DeadlineExceeded},
 			{name: "cancelled", err: context.Canceled},
 			{name: "internal", err: serviceerror.NewInternal("failure")},
 		} {
-			if !exclusive && tc.movesNonExclusive {
-				continue
-			}
 			s.Run(fmt.Sprintf("exclusive=%t/%s", exclusive, tc.name), func() {
 				t := s.T()
 				execution := &commonpb.WorkflowExecution{WorkflowId: t.Name(), RunId: tests.RunID}
 				ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache, tests.LocalNamespaceEntry,
 					execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
-				addSessionBoundWorkflow(&s.Suite, ms, execution, exclusive)
-				// The workflow is never updated: a failed query does not unbind it.
+				addWorkflowExecutionStartedEvent(ms, execution, "wType", "foo", payloads.EncodeString("input"),
+					100*time.Second, 50*time.Second, 200*time.Second, "worker")
+				wt := addWorkflowTaskScheduledEvent(ms)
+				started := addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "foo", "worker")
+				addWorkflowTaskCompletedEvent(&s.Suite, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
+				s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
+				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
+				// The workflow is never updated: a failed query does not unbind it, even when it falls back to the normal queue.
+				fallsBack := !exclusive && common.IsStickyWorkerUnavailable(tc.err)
 				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
 					&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
 
@@ -782,6 +784,15 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 						require.Equal(t, callerDeadline, deadline)
 						return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, tc.err
 					}).Times(1)
+				if fallsBack {
+					s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+							require.Equal(t, "foo", req.GetTaskQueue().GetName())
+							require.Equal(t, enumspb.TASK_QUEUE_KIND_NORMAL, req.GetTaskQueue().GetKind())
+							require.Nil(t, req.GetSessionDirective())
+							return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, nil
+						}).Times(1)
+				}
 				response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
 					NamespaceId: tests.NamespaceID.String(),
 					Request: &workflowservice.QueryWorkflowRequest{
@@ -789,7 +800,10 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 						Query:     &querypb.WorkflowQuery{},
 					},
 				})
-				if tc.err != nil {
+				if fallsBack {
+					require.NoError(t, err)
+					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
+				} else if tc.err != nil {
 					require.ErrorIs(t, err, tc.err)
 					require.Nil(t, response)
 				} else {
@@ -798,200 +812,6 @@ func (s *engineSuite) TestSessionQueryDoesNotFallback() {
 				}
 			})
 		}
-	}
-}
-
-/*
-TestSessionQueryMovesOffDeadWorker tests a query on an idle workflow bound to multi-session worker S when Matching
-reports S dead:
-1. On the active cluster, History unbinds the workflow and schedules a workflow task on the normal queue, so the next
-worker to start it records its binding in history. The query then waits on that workflow task instead of being answered
-directly.
-2. If the unbind fails, or the cluster is standby and the workflow cannot change, the query is answered from the normal
-queue without moving the workflow.
-*/
-func (s *engineSuite) TestSessionQueryMovesOffDeadWorker() {
-	s.historyEngine.matchingClient = s.mockMatchingClient
-	s.historyEngine.rawMatchingClient = s.mockMatchingClient
-	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tests.StandbyNamespaceID).Return(tests.GlobalStandbyNamespaceEntry, nil).AnyTimes()
-	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, gomock.Any()).Return(cluster.TestAlternativeClusterName).AnyTimes()
-	for _, tc := range []struct {
-		name        string
-		standby     bool
-		unbindFails bool
-	}{
-		{name: "moved"},
-		{name: "unbind fails", unbindFails: true},
-		{name: "standby", standby: true},
-	} {
-		s.Run(tc.name, func() {
-			t := s.T()
-			execution := &commonpb.WorkflowExecution{WorkflowId: t.Name(), RunId: tests.RunID}
-			nsEntry := tests.LocalNamespaceEntry
-			ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache, nsEntry,
-				execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
-			if tc.standby {
-				// As workflow.TestGlobalMutableState, for a namespace that is active in another cluster.
-				nsEntry = tests.GlobalStandbyNamespaceEntry
-				ms = workflow.NewMutableState(s.mockShard, s.eventsCache, log.NewTestLogger(), nsEntry,
-					execution.GetWorkflowId(), execution.GetRunId(), time.Now().UTC())
-				ms.GetExecutionInfo().ExecutionTime = ms.GetExecutionState().StartTime
-				ms.GetExecutionInfo().TransitionHistory = workflow.UpdatedTransitionHistory(ms.GetExecutionInfo().TransitionHistory, tests.Version)
-				s.Require().NoError(ms.UpdateCurrentVersion(tests.Version, false))
-				s.Require().NoError(ms.SetHistoryTree(nil, nil, execution.GetRunId()))
-			}
-			addSessionBoundWorkflow(&s.Suite, ms, execution, false)
-			// Subtests share the mock controller, so each expectation matches only this subtest's workflow.
-			thisWorkflow := gomock.Cond(func(req *persistence.GetWorkflowExecutionRequest) bool {
-				return req.WorkflowID == execution.GetWorkflowId()
-			})
-			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), thisWorkflow).Return(
-				&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
-
-			var mutation *persistence.WorkflowMutation
-			var events []*historypb.HistoryEvent
-			// A standby cluster can't move the workflow, so its query skips the sticky queue.
-			if !tc.standby {
-				s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
-						require.Equal(t, "S", req.GetTaskQueue().GetName())
-						return nil, &serviceerrors.StickyWorkerUnavailable{}
-					}).Times(1)
-				// Exactly one write: the run after the move waits on the new workflow task.
-				s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
-						if tc.unbindFails {
-							return nil, serviceerror.NewResourceExhausted(enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT, "write failed")
-						}
-						mutation = &request.UpdateWorkflowMutation
-						for _, batch := range request.UpdateWorkflowEvents {
-							events = append(events, batch.Events...)
-						}
-						return tests.UpdateWorkflowExecutionResponse, nil
-					})
-			}
-			expectedResult := payloads.EncodeBytes([]byte{1, 2, 3})
-			answeredFromNormalQueue := tc.standby || tc.unbindFails
-			if answeredFromNormalQueue {
-				// A failed write reloads the workflow, which is still bound to S.
-				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), thisWorkflow).Return(
-					&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil).AnyTimes()
-				s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
-						require.Equal(t, "foo", req.GetTaskQueue().GetName())
-						require.Equal(t, enumspb.TASK_QUEUE_KIND_NORMAL, req.GetTaskQueue().GetKind())
-						return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, nil
-					}).Times(1)
-			}
-
-			ctx, cancel := context.WithTimeout(contextutil.WithMetadataContext(t.Context()), 2*time.Second)
-			defer cancel()
-			response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
-				NamespaceId: nsEntry.ID().String(),
-				Request:     &workflowservice.QueryWorkflowRequest{Execution: execution, Query: &querypb.WorkflowQuery{}},
-			})
-			if answeredFromNormalQueue {
-				require.NoError(t, err)
-				protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
-				return
-			}
-			// The query waits on the new workflow task, which no worker starts in this test.
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Nil(t, mutation.ExecutionInfo.GetSessionState())
-			require.Len(t, events, 1)
-			require.Equal(t, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, events[0].GetEventType())
-			require.Equal(t, "foo", events[0].GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName())
-		})
-	}
-}
-
-// TestSessionQueryRunsAgainAfterNoopUnbind tests a query whose workflow changes between its read and its unbind, so the
-// unbind is a no-op and the query runs again on the changed workflow.
-func (s *engineSuite) TestSessionQueryRunsAgainAfterNoopUnbind() {
-	s.historyEngine.matchingClient = s.mockMatchingClient
-	s.historyEngine.rawMatchingClient = s.mockMatchingClient
-	for _, tc := range []struct {
-		name string
-		// change is applied to the cached workflow while the query is on the dead worker's sticky queue.
-		change func(ms historyi.MutableState)
-		// boundToDeadB means the run after the no-op finds the workflow bound to another dead worker, and moves it off
-		// that worker too.
-		boundToDeadB bool
-	}{
-		{
-			name: "workflow task started",
-			// Set on execution info rather than through events, which would leave the cached workflow with an
-			// uncommitted transaction.
-			change: func(ms historyi.MutableState) {
-				info := ms.GetExecutionInfo()
-				info.WorkflowTaskScheduledEventId = ms.GetNextEventID()
-				info.WorkflowTaskStartedEventId = ms.GetNextEventID() + 1
-				info.WorkflowTaskAttempt = 1
-			},
-		},
-		{
-			name:         "bound to another dead worker",
-			change:       func(ms historyi.MutableState) { ms.GetExecutionInfo().StickyTaskQueue = "B" },
-			boundToDeadB: true,
-		},
-	} {
-		s.Run(tc.name, func() {
-			t := s.T()
-			execution := &commonpb.WorkflowExecution{WorkflowId: t.Name(), RunId: tests.RunID}
-			ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache, tests.LocalNamespaceEntry,
-				execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
-			addSessionBoundWorkflow(&s.Suite, ms, execution, false)
-			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
-				&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
-
-			s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
-				func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
-					require.Equal(t, "S", req.GetTaskQueue().GetName())
-					wfContext, release, err := s.workflowCache.GetOrCreateWorkflowExecution(t.Context(), s.mockShard,
-						tests.NamespaceID, execution, locks.PriorityHigh)
-					require.NoError(t, err)
-					cached, err := wfContext.LoadMutableState(t.Context(), s.mockShard)
-					require.NoError(t, err)
-					tc.change(cached)
-					release(nil)
-					return nil, &serviceerrors.StickyWorkerUnavailable{}
-				}).Times(1)
-			// Only the move off B writes the workflow; the no-op unbind off S does not.
-			var mutation *persistence.WorkflowMutation
-			var events []*historypb.HistoryEvent
-			if tc.boundToDeadB {
-				s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
-						require.Equal(t, "B", req.GetTaskQueue().GetName())
-						return nil, &serviceerrors.StickyWorkerUnavailable{}
-					}).Times(1)
-				s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
-					func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
-						mutation = &request.UpdateWorkflowMutation
-						for _, batch := range request.UpdateWorkflowEvents {
-							events = append(events, batch.Events...)
-						}
-						return tests.UpdateWorkflowExecutionResponse, nil
-					})
-			}
-
-			ctx, cancel := context.WithTimeout(contextutil.WithMetadataContext(t.Context()), 2*time.Second)
-			defer cancel()
-			response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
-				NamespaceId: tests.NamespaceID.String(),
-				Request:     &workflowservice.QueryWorkflowRequest{Execution: execution, Query: &querypb.WorkflowQuery{}},
-			})
-			// The query waits on a workflow task that no worker completes in this test: the started one, or the one
-			// scheduled on the normal queue by the move off B.
-			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Nil(t, response)
-			if tc.boundToDeadB {
-				require.Nil(t, mutation.ExecutionInfo.GetSessionState())
-				require.Len(t, events, 1)
-				require.Equal(t, enumspb.EVENT_TYPE_WORKFLOW_TASK_SCHEDULED, events[0].GetEventType())
-				require.Equal(t, "foo", events[0].GetWorkflowTaskScheduledEventAttributes().GetTaskQueue().GetName())
-			}
-		})
 	}
 }
 
@@ -7141,18 +6961,6 @@ func addWorkflowExecutionStartedEventWithParent(ms historyi.MutableState, workfl
 	)
 
 	return event
-}
-
-// addSessionBoundWorkflow builds ms as a workflow whose first workflow task completed and that is bound to the worker
-// with sticky queue "S", exclusively or not.
-func addSessionBoundWorkflow(s *suite.Suite, ms historyi.MutableState, execution *commonpb.WorkflowExecution, exclusive bool) {
-	addWorkflowExecutionStartedEvent(ms, execution, "wType", "foo", payloads.EncodeString("input"),
-		100*time.Second, 50*time.Second, 200*time.Second, "worker")
-	wt := addWorkflowTaskScheduledEvent(ms)
-	started := addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "foo", "worker")
-	addWorkflowTaskCompletedEvent(s, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
-	s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
-	ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
 }
 
 func addWorkflowExecutionStartedEvent(ms historyi.MutableState, workflowExecution *commonpb.WorkflowExecution,
