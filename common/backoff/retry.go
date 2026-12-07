@@ -54,7 +54,7 @@ func ThrottleRetryContext(
 	isRetryable IsRetryable,
 ) error {
 	var err error
-	var next time.Duration
+	var next, expiration time.Duration
 
 	if isRetryable == nil {
 		isRetryable = func(error) bool { return true }
@@ -63,14 +63,18 @@ func ThrottleRetryContext(
 	deadline, hasDeadline := ctx.Deadline()
 
 	timeSrc := clock.NewRealTimeSource()
-	r := NewRetrier(policy, timeSrc)
+	r := newRetrier(policy, timeSrc)
 	t := NewRetrier(throttleRetryPolicy, timeSrc)
 	for ctx.Err() == nil {
+		// A timer can fire late, so check the selected policy's budget again.
+		if expiration != NoInterval && r.getElapsedTime() >= expiration {
+			break
+		}
 		if err = operation(ctx); err == nil {
 			return nil
 		}
 
-		if next = r.NextBackOff(err); next == done {
+		if next, expiration = r.nextBackOffWithExpiration(err); next == done {
 			return err
 		}
 
@@ -82,6 +86,10 @@ func ThrottleRetryContext(
 			next = max(next, t.NextBackOff(err))
 		}
 
+		// The throttle delay may be longer than the ordinary retry delay.
+		if expiration != NoInterval && next >= expiration-r.getElapsedTime() {
+			break
+		}
 		if hasDeadline && timeSrc.Now().Add(next).After(deadline) {
 			break
 		}
@@ -114,7 +122,7 @@ func ThrottleRetryContextWithReturn[T any](
 	var zero T
 	var result T
 	var err error
-	var next time.Duration
+	var next, expiration time.Duration
 
 	if isRetryable == nil {
 		isRetryable = func(error) bool { return true }
@@ -123,15 +131,19 @@ func ThrottleRetryContextWithReturn[T any](
 	deadline, hasDeadline := ctx.Deadline()
 
 	timeSrc := clock.NewRealTimeSource()
-	r := NewRetrier(policy, timeSrc)
+	r := newRetrier(policy, timeSrc)
 	t := NewRetrier(throttleRetryPolicy, timeSrc)
 	for ctx.Err() == nil {
+		// A timer can fire late, so check the selected policy's budget again.
+		if expiration != NoInterval && r.getElapsedTime() >= expiration {
+			break
+		}
 		result, err = fn(ctx)
 		if err == nil {
 			return result, nil
 		}
 
-		if next = r.NextBackOff(err); next == done {
+		if next, expiration = r.nextBackOffWithExpiration(err); next == done {
 			return zero, err
 		}
 
@@ -143,6 +155,10 @@ func ThrottleRetryContextWithReturn[T any](
 			next = max(next, t.NextBackOff(err))
 		}
 
+		// The throttle delay may be longer than the ordinary retry delay.
+		if expiration != NoInterval && next >= expiration-r.getElapsedTime() {
+			break
+		}
 		if hasDeadline && timeSrc.Now().Add(next).After(deadline) {
 			break
 		}
