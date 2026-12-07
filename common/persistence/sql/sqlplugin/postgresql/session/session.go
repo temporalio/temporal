@@ -107,13 +107,17 @@ func buildDSN(
 		return "", fmt.Errorf("persistence service resolver returned no addresses for %q", cfg.ConnectAddr)
 	}
 	resolvedAddr := addrs[0]
+	// pgx follows libpq and requires spaces to be encoded as %20 in connection URIs.
+	escapedPassword := strings.ReplaceAll(url.QueryEscape(password), "+", "%20")
+	databaseName := strings.ReplaceAll(cfg.DatabaseName, " ", "%20")
+	query := strings.ReplaceAll(tlsAttrs.Encode(), "+", "%20")
 	return fmt.Sprintf(
 		dsnFmt,
 		cfg.User,
-		url.QueryEscape(password),
+		escapedPassword,
 		resolvedAddr,
-		cfg.DatabaseName,
-		tlsAttrs.Encode(),
+		databaseName,
+		query,
 	), nil
 }
 

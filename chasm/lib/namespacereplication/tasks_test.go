@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -361,9 +362,9 @@ func authoritativeEventMatches(
 	for _, record := range eventLogger.records {
 		require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
 		attributes := make(map[string]string)
-		record.WalkAttributes(func(kv otellog.KeyValue) bool {
-			if kv.Value.Kind() == otellog.KindString {
-				attributes[kv.Key] = kv.Value.AsString()
+		record.WalkAttributes(func(kv attribute.KeyValue) bool {
+			if kv.Value.Type() == attribute.STRING {
+				attributes[string(kv.Key)] = kv.Value.AsString()
 			}
 			return true
 		})
