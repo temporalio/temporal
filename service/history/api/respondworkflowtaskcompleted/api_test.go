@@ -251,6 +251,9 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestUpdateWorkflow() {
 
 		s.Nil(wfContext.(*workflow.ContextImpl).MutableState, "mutable state must be cleared")
 
+		_, acceptedErr := upd.WaitLifecycleStage(s.T().Context(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, 0)
+		s.ErrorIs(acceptedErr, update.AbortedByServerErr)
+
 		// VERIFY: Context metadata set even when write fails (transaction close is attempted)
 		contextWorkflowType, ok := contextutil.ContextMetadataGet(ctx, contextutil.MetadataKeyWorkflowType)
 		s.True(ok, "context workflow type MUST be set even when write fails")
@@ -259,6 +262,37 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestUpdateWorkflow() {
 		contextTaskQueue, ok := contextutil.ContextMetadataGet(ctx, contextutil.MetadataKeyWorkflowTaskQueue)
 		s.True(ok, "context task queue MUST be set even when write fails")
 		s.Equal(tv.TaskQueue().GetName(), contextTaskQueue)
+	})
+
+	s.Run("Write failed after accepting Update and closing workflow", func() {
+		tv := testvars.New(s.T())
+		tv = tv.WithRunID(tv.Any().RunID())
+		s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+		wfContext := s.createStartedWorkflow(tv)
+		writeErr := errors.New("injected workflow completion write failure")
+		s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, writeErr)
+		updRequestMsg, upd, serializedTaskToken := s.createSentUpdate(tv, wfContext)
+
+		commands := append(s.UpdateAcceptCommands(tv), &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+				CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+			},
+		})
+		_, err := s.workflowTaskCompletedHandler.Invoke(contextutil.WithMetadataContext(s.T().Context()), &historyservice.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+				TaskToken: serializedTaskToken,
+				Commands:  commands,
+				Messages:  s.UpdateAcceptMessages(tv, updRequestMsg),
+				Identity:  tv.Any().String(),
+			},
+		})
+		s.ErrorIs(err, writeErr)
+		s.Nil(wfContext.(*workflow.ContextImpl).MutableState)
+		status, waitErr := upd.WaitLifecycleStage(s.T().Context(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, 0)
+		s.ErrorIs(waitErr, update.AbortedByServerErr)
+		s.Nil(status)
 	})
 
 	s.Run("Write failed on sticky task queue", func() {
