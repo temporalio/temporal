@@ -67,7 +67,7 @@ func newTaskRewriteLimiter(ratePerSecond func() float64) *quotas.DynamicRateLimi
 			return rps
 		}
 		return float64(rate.Inf)
-	}, func() int { return 1 }), time.Second)
+	}, func() int { return 2 /* burst factor */ }), time.Second)
 }
 
 func rewriteTask(

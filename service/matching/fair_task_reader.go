@@ -55,8 +55,10 @@ type (
 		// evicted before it could be used to advance ackLevel.
 		evictedAcks btree.BTreeG[fairLevel]
 
-		// Track rewrites until the ack level passes their originals, even across eviction.
-		// A nil task marks a completed rewrite.
+		// Track rewrites by the original task's level across eviction from outstandingTasks.
+		// A non-nil task suppresses redispatch if the original row is reread while the rewrite
+		// is pending. A nil task marks a persisted replacement so a reread can acknowledge
+		// the original. The entry is removed when the ack level reaches the original level.
 		rewrites map[fairLevel]*internalTask
 
 		// Hold tasks written while a read is pending so we make sure to account for them in
@@ -164,13 +166,10 @@ func (tr *fairTaskReader) completeTask(task *internalTask, res taskResponse) {
 
 	tr.lock.Lock()
 
-	// We might have a race where mergeTasks tries to read a task from matcher (because new tasks
-	// came in under it), but it had already been matched and removed. In that case the
-	// removeFromMatcher will be a no-op, and we'll eventually end up here. We can tell because
-	// the task won't be present in outstandingTasks.
-	//
-	// We can't ack the task, so we'll eventually read it again and then discover that it's a
-	// duplicate when we try to RecordTaskStarted.
+	// The reader can evict a task after it has been matched. If the row is reread before the
+	// original completion arrives, the same level will point to a new task instance. Ignore
+	// stale completions so they cannot acknowledge or retry the new instance.
+	// A nil entry.task marks an acknowledged task and is checked by the assertion below.
 	level := task.fairLevel()
 	if entry, found := tr.outstandingTasks.Get(outstandingTask{level: level}); !found || (entry.task != nil && entry.task != task) {
 		metrics.TaskCompletedMissing.With(tr.backlogMgr.metricsHandler).Record(1)
