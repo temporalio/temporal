@@ -8,9 +8,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	callbackspb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	"go.temporal.io/server/common/clock"
@@ -25,6 +27,30 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// TaskSessionDirective marks a task pushed to the sticky queue of the worker its workflow is bound to, so Matching can
+// check that worker's heartbeats. A bound workflow's sticky queue is its bound worker's queue, so any sticky push of a
+// bound workflow goes there. Tasks of unbound workflows, and tasks pushed to the normal queue, carry no directive.
+func TaskSessionDirective(sessionState *persistencespb.SessionState, taskQueue *taskqueuepb.TaskQueue) *taskqueuespb.TaskSessionDirective {
+	if sessionState == nil || taskQueue.GetKind() != enumspb.TASK_QUEUE_KIND_STICKY {
+		return nil
+	}
+	return &taskqueuespb.TaskSessionDirective{
+		IsExclusiveWorkerAssigned: sessionState.GetExclusiveWorker(),
+	}
+}
+
+// IsSingleSessionDirective reports whether the directive marks a task for the single-session worker its workflow is
+// bound to.
+func IsSingleSessionDirective(directive *taskqueuespb.TaskSessionDirective) bool {
+	return directive.GetIsExclusiveWorkerAssigned()
+}
+
+// IsMultiSessionDirective reports whether the directive marks a task for the multi-session worker its workflow is bound
+// to.
+func IsMultiSessionDirective(directive *taskqueuespb.TaskSessionDirective) bool {
+	return directive != nil && !directive.GetIsExclusiveWorkerAssigned()
+}
 
 func failWorkflowTask(
 	mutableState historyi.MutableState,
@@ -261,8 +287,8 @@ func GetEffectiveVersioningBehavior(versioningInfo *workflowpb.WorkflowExecution
 	return versioningInfo.GetBehavior()
 }
 
-// shouldReapplyEvent returns true if the event should be reapplied to the workflow execution.
-func shouldReapplyEvent(stateMachineRegistry *hsm.Registry, event *historypb.HistoryEvent) bool {
+// ShouldReapplyEvent returns true if the event should be reapplied to the workflow execution.
+func ShouldReapplyEvent(stateMachineRegistry *hsm.Registry, event *historypb.HistoryEvent) bool {
 	switch event.GetEventType() { // nolint:exhaustive
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
 		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
@@ -271,9 +297,14 @@ func shouldReapplyEvent(stateMachineRegistry *hsm.Registry, event *historypb.His
 		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
 		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED:
 		return true
+	case enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+		enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED:
+		// command events are never cherry-picked; user logic reschedules the command instead
+		return false
 	}
 
 	// events registered in the hsm framework that are potentially cherry-pickable
+	// CONSIDER: also check the CHASM workflow registry once HSM nexus events are removed.
 	if _, ok := stateMachineRegistry.EventDefinition(event.GetEventType()); ok {
 		return true
 	}

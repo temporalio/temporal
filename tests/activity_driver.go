@@ -41,6 +41,7 @@ import (
 // always send start-to-close, defaulted long enough not to fire. The other timeouts are simply
 // absent when unset.
 type activityConfig struct {
+	EagerStart             bool
 	MaxAttempts            int32         // RetryPolicy MaximumAttempts; 0 = unlimited
 	RetryInterval          time.Duration // RetryPolicy InitialInterval; 0 => activityShortRetryInterval
 	BackoffCoefficient     float64       // RetryPolicy BackoffCoefficient; 0 => 1.0 (constant interval)
@@ -157,12 +158,13 @@ type activityTerminalOutcome struct {
 // ways the options alone settle that no retry can follow. Deriving it means the two cannot disagree.
 func (c activityConfig) modelConfig() model.Config {
 	return model.Config{
-		MaxAttempts:          c.MaxAttempts,
-		HasStartDelay:        c.StartDelay > 0,
-		HasScheduleToClose:   c.ScheduleToClose > 0,
-		HasScheduleToStart:   c.ScheduleToStart > 0,
-		HasHeartbeat:         c.HeartbeatTimeout > 0,
-		NonRetryableTimeouts: c.nonRetryableTimeouts(),
+		InitialAttemptStarted: c.EagerStart,
+		MaxAttempts:           c.MaxAttempts,
+		HasStartDelay:         c.StartDelay > 0,
+		HasScheduleToClose:    c.ScheduleToClose > 0,
+		HasScheduleToStart:    c.ScheduleToStart > 0,
+		HasHeartbeat:          c.HeartbeatTimeout > 0,
+		NonRetryableTimeouts:  c.nonRetryableTimeouts(),
 		// In reality, the server decides this based on how long the attempt took, and any
 		// NextRetryDelay sent by the worker. The model cannot express that. Instead it supports a
 		// fixed retry delay and the calculation here pretends that the attempt duration is zero.
@@ -405,7 +407,7 @@ func requireStateMatches(t testing.TB, a drivenActivity, e model.Event, from mod
 	await.Require(a.testContext(), t, func(t *await.T) {
 		t.Require().Equal(want, a.observedState(t),
 			"after %s from %v, the state the server reports disagrees with the model", e, from)
-	}, activityDriverTimeout, activityDriverPollInterval)
+	})
 }
 
 // expectedRunState is the PendingActivityState an open activity is reported in. The model does not
@@ -476,7 +478,7 @@ func awaitActivityTimeout(t testing.TB, a drivenActivity, e model.Event, deadlin
 		t.Require().Truef(fired,
 			"%s: activity reports timeout %s at attempt %d (terminal=%v), want %s after attempt %d",
 			e, got.timeout, got.attempt, got.terminal, want, state.startedAttempt)
-	}, max(0, time.Until(deadline)), activityDriverPollInterval)
+	}, await.Timeout(max(0, time.Until(deadline))))
 }
 
 // awaitActivityDispatchDelay waits until the server no longer reports a future dispatch deadline.
@@ -513,7 +515,7 @@ func awaitActivityDispatchDelay(
 			runState != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED ||
 			nextAttemptScheduleTime == nil
 		t.Require().Truef(settled, "%s: dispatch deadline is still pending; last observed: %+v", e, details)
-	}, max(0, time.Until(deadline)), activityDriverPollInterval)
+	}, await.Timeout(max(0, time.Until(deadline))))
 	if !activityInProgress ||
 		(runState != enumspb.PENDING_ACTIVITY_STATE_SCHEDULED &&
 			runState != enumspb.PENDING_ACTIVITY_STATE_STARTED) {

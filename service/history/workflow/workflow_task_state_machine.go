@@ -14,6 +14,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -210,6 +211,7 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 		Attempt:                     workflowTask.Attempt,
 		AttemptsSinceLastSuccess:    workflowTask.AttemptsSinceLastSuccess,
 		StartedTime:                 startedTime,
+		WorkerControlQueue:          workflowTask.WorkerControlQueue,
 		ScheduledTime:               workflowTask.ScheduledTime,
 		TaskQueue:                   workflowTask.TaskQueue,
 		OriginalScheduledTime:       workflowTask.OriginalScheduledTime,
@@ -279,8 +281,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskScheduleToStartTimeoutEvent(
 
 	if workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
 		m.ms.RemoveSpeculativeWorkflowTaskTimeoutTask()
-
-		// Create corresponding WorkflowTaskScheduled event for speculative WT.
 		scheduledEvent := m.ms.hBuilder.AddWorkflowTaskScheduledEvent(
 			m.ms.CurrentTaskQueue(),
 			durationpb.New(workflowTask.WorkflowTaskTimeout),
@@ -461,6 +461,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 	updateReg update.Registry,
 	targetDeploymentVersion *deploymentpb.WorkerDeploymentVersion,
 	targetRevisionNumber int64,
+	workerControlQueue string,
+	sessionInfo *sessionpb.SessionInfo,
 ) (*historypb.HistoryEvent, *historyi.WorkflowTaskInfo, error) {
 	opTag := tag.WorkflowActionWorkflowTaskStarted
 	workflowTask := m.GetWorkflowTaskByID(scheduledEventID)
@@ -602,10 +604,13 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 			redirectCounter,
 			suggestContinueAsNewReasons,
 			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			sessionInfo,
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		startedEventID = startedEvent.GetEventId()
 	}
+
+	workflowTask.WorkerControlQueue = workerControlQueue
 
 	workflowTask, err = m.ApplyWorkflowTaskStartedEvent(
 		workflowTask,
@@ -804,6 +809,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 			workflowTask.BuildIdRedirectCounter,
 			workflowTask.SuggestContinueAsNewReasons,
 			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		workflowTask.StartedEventID = startedEvent.GetEventId()
@@ -813,13 +819,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	if deploymentName == "" {
 		//nolint:staticcheck // SA1019 deprecated Deployment will clean up later
 		deploymentName = request.GetDeployment().GetSeriesName()
-	}
-
-	vb := request.VersioningBehavior
-	if request.DeploymentOptions != nil && request.DeploymentOptions.GetWorkerVersioningMode() != enumspb.WORKER_VERSIONING_MODE_VERSIONED {
-		// SDK has a bug that reports behavior if user has specified a default behavior without enabling versioning.
-		// Until that is fixed, we should adjust this value so the workflow works correctly.
-		vb = enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED
 	}
 
 	wftDeploymentVersion := worker_versioning.DeploymentVersionFromOptions(request.DeploymentOptions)
@@ -837,7 +836,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 		request.MeteringMetadata,
 		deploymentName,
 		wftDeployment,
-		vb,
+		request.VersioningBehavior,
 	)
 
 	override := m.ms.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride()
@@ -872,7 +871,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 		m.ms.GetExecutionInfo().GetTaskQueue(),
 		WorkflowTaskCompletionMetrics{
 			VersioningInfo: VersioningMetricContext{
-				Behavior:          vb,
+				Behavior:          request.VersioningBehavior,
 				DeploymentVersion: wftDeploymentVersion,
 			},
 			Attempt: workflowTask.Attempt,
@@ -931,6 +930,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskFailedEvent(
 			workflowTask.BuildIdRedirectCounter,
 			workflowTask.SuggestContinueAsNewReasons,
 			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		workflowTask.StartedEventID = startedEvent.GetEventId()
@@ -1004,6 +1004,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskTimedOutEvent(
 			workflowTask.BuildIdRedirectCounter,
 			workflowTask.SuggestContinueAsNewReasons,
 			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		workflowTask.StartedEventID = startedEvent.GetEventId()
@@ -1035,13 +1036,13 @@ func (m *workflowTaskStateMachine) recordTimeoutTasksForDeletion(workflowTask *h
 	// Record persisted workflow task timeout tasks for deletion after successful persistence update.
 	if task := workflowTask.ScheduleToStartTimeoutTask; task != nil {
 		key := task.GetKey()
-		if key.FireTime.Sub(workflowTask.ScheduledTime) < maxWorkflowTaskTimeoutToDelete {
+		if key.FireTime.Sub(m.ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(workflowTask.ScheduledTime)) < maxWorkflowTaskTimeoutToDelete {
 			m.ms.BestEffortDeleteTasks[tasks.CategoryTimer] = append(m.ms.BestEffortDeleteTasks[tasks.CategoryTimer], key)
 		}
 	}
 	if task := workflowTask.StartToCloseTimeoutTask; task != nil {
 		key := task.GetKey()
-		if key.FireTime.Sub(workflowTask.StartedTime) < maxWorkflowTaskTimeoutToDelete {
+		if key.FireTime.Sub(m.ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(workflowTask.StartedTime)) < maxWorkflowTaskTimeoutToDelete {
 			m.ms.BestEffortDeleteTasks[tasks.CategoryTimer] = append(m.ms.BestEffortDeleteTasks[tasks.CategoryTimer], key)
 		}
 	}
@@ -1054,11 +1055,11 @@ func (m *workflowTaskStateMachine) failWorkflowTask(
 	currentWorkflowTask := m.getWorkflowTaskInfo()
 	m.recordTimeoutTasksForDeletion(currentWorkflowTask)
 
-	// Increment attempts only if workflow task is failing on non-sticky task queue.
-	// If it was sticky task queue, clear sticky task queue first and try again before creating transient workflow task.
-	if m.ms.IsStickyTaskQueueSet() {
+	// Ordinary sticky failures get one retry on the normal queue before creating a transient task.
+	// Bound workflows keep their binding and increment attempts: an exclusive binding never changes, and a
+	// non-exclusive binding moves only when its worker is gone.
+	if m.ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure) {
 		incrementAttempt = false
-		m.ms.ClearStickyTaskQueue()
 	}
 
 	newAttemptsSinceLastSuccess := m.ms.executionInfo.WorkflowTaskAttemptsSinceLastSuccess
@@ -1165,6 +1166,7 @@ func (m *workflowTaskStateMachine) UpdateWorkflowTask(
 	if !workflowTask.StartedTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskStartedTime = timestamppb.New(workflowTask.StartedTime)
 	}
+	m.ms.executionInfo.WorkflowTaskWorkerControlQueue = workflowTask.WorkerControlQueue
 	if !workflowTask.ScheduledTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskScheduledTime = timestamppb.New(workflowTask.ScheduledTime)
 	}
@@ -1302,6 +1304,7 @@ func (m *workflowTaskStateMachine) getWorkflowTaskInfo() *historyi.WorkflowTaskI
 		Attempt:                     m.ms.executionInfo.WorkflowTaskAttempt,
 		AttemptsSinceLastSuccess:    m.ms.executionInfo.WorkflowTaskAttemptsSinceLastSuccess,
 		StartedTime:                 m.ms.executionInfo.WorkflowTaskStartedTime.AsTime(),
+		WorkerControlQueue:          m.ms.executionInfo.WorkflowTaskWorkerControlQueue,
 		ScheduledTime:               m.ms.executionInfo.WorkflowTaskScheduledTime.AsTime(),
 		TaskQueue:                   m.ms.CurrentTaskQueue(),
 		OriginalScheduledTime:       m.ms.executionInfo.WorkflowTaskOriginalScheduledTime.AsTime(),
@@ -1410,7 +1413,7 @@ func (m *workflowTaskStateMachine) afterAddWorkflowTaskCompletedEvent(
 		// If effective behavior changes we also want to reschedule the pending activities, so
 		// they go to the right matching queues.
 		wfBehaviorBefore != wfBehaviorAfter {
-		if err := m.ms.reschedulePendingActivities(wftScheduleToClose); err != nil {
+		if err := m.ms.reschedulePendingActivities(activityRescheduleForDeploymentTransition, wftScheduleToClose); err != nil {
 			return err
 		}
 	}
@@ -1565,6 +1568,10 @@ func (m *workflowTaskStateMachine) convertSpeculativeWorkflowTaskToNormal() erro
 	if wtAlreadyStarted := wt.StartedEventID != common.EmptyEventID; wtAlreadyStarted {
 		// If WT was already started then started event is written to the history and
 		// timeout timer task (for START_TO_CLOSE timeout) is created.
+		var versioningStamp *commonpb.WorkerVersionStamp
+		if wt.BuildId != "" {
+			versioningStamp = &commonpb.WorkerVersionStamp{UseVersioning: true, BuildId: wt.BuildId}
+		}
 
 		_ = m.ms.hBuilder.AddWorkflowTaskStartedEvent(
 			scheduledEvent.EventId,
@@ -1573,10 +1580,11 @@ func (m *workflowTaskStateMachine) convertSpeculativeWorkflowTaskToNormal() erro
 			wt.StartedTime,
 			wt.SuggestContinueAsNew,
 			wt.HistorySizeBytes,
-			nil,
+			versioningStamp,
 			wt.BuildIdRedirectCounter,
 			wt.SuggestContinueAsNewReasons,
 			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 

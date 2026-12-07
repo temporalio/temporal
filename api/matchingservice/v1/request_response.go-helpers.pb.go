@@ -338,6 +338,80 @@ func (this *AddActivityTaskResponse) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type GrantEagerDispatchRequest to the protobuf v3 wire format
+func (val *GrantEagerDispatchRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type GrantEagerDispatchRequest from the protobuf v3 wire format
+func (val *GrantEagerDispatchRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *GrantEagerDispatchRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two GrantEagerDispatchRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *GrantEagerDispatchRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *GrantEagerDispatchRequest
+	switch t := that.(type) {
+	case *GrantEagerDispatchRequest:
+		that1 = t
+	case GrantEagerDispatchRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type GrantEagerDispatchResponse to the protobuf v3 wire format
+func (val *GrantEagerDispatchResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type GrantEagerDispatchResponse from the protobuf v3 wire format
+func (val *GrantEagerDispatchResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *GrantEagerDispatchResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two GrantEagerDispatchResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *GrantEagerDispatchResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *GrantEagerDispatchResponse
+	switch t := that.(type) {
+	case *GrantEagerDispatchResponse:
+		that1 = t
+	case GrantEagerDispatchResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type QueryWorkflowRequest to the protobuf v3 wire format
 func (val *QueryWorkflowRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
@@ -1818,6 +1892,80 @@ func (this *ForceUnloadTaskQueuePartitionResponse) Equal(that interface{}) bool 
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type DrainSessionWorkerQueueRequest to the protobuf v3 wire format
+func (val *DrainSessionWorkerQueueRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type DrainSessionWorkerQueueRequest from the protobuf v3 wire format
+func (val *DrainSessionWorkerQueueRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *DrainSessionWorkerQueueRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two DrainSessionWorkerQueueRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *DrainSessionWorkerQueueRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *DrainSessionWorkerQueueRequest
+	switch t := that.(type) {
+	case *DrainSessionWorkerQueueRequest:
+		that1 = t
+	case DrainSessionWorkerQueueRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type DrainSessionWorkerQueueResponse to the protobuf v3 wire format
+func (val *DrainSessionWorkerQueueResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type DrainSessionWorkerQueueResponse from the protobuf v3 wire format
+func (val *DrainSessionWorkerQueueResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *DrainSessionWorkerQueueResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two DrainSessionWorkerQueueResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *DrainSessionWorkerQueueResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *DrainSessionWorkerQueueResponse
+	switch t := that.(type) {
+	case *DrainSessionWorkerQueueResponse:
+		that1 = t
+	case DrainSessionWorkerQueueResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type UpdateTaskQueueUserDataRequest to the protobuf v3 wire format
 func (val *UpdateTaskQueueUserDataRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
@@ -3179,6 +3327,43 @@ func (this *PollConditions) Equal(that interface{}) bool {
 	case *PollConditions:
 		that1 = t
 	case PollConditions:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type TaskQueueUserDataReplicationInfo to the protobuf v3 wire format
+func (val *TaskQueueUserDataReplicationInfo) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type TaskQueueUserDataReplicationInfo from the protobuf v3 wire format
+func (val *TaskQueueUserDataReplicationInfo) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *TaskQueueUserDataReplicationInfo) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two TaskQueueUserDataReplicationInfo values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *TaskQueueUserDataReplicationInfo) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *TaskQueueUserDataReplicationInfo
+	switch t := that.(type) {
+	case *TaskQueueUserDataReplicationInfo:
+		that1 = t
+	case TaskQueueUserDataReplicationInfo:
 		that1 = &t
 	default:
 		return false

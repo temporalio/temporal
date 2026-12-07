@@ -78,13 +78,27 @@ func (b *MutableStateRebuilderImpl) ApplyEvents(
 	newRunHistory []*historypb.HistoryEvent,
 	newRunID string,
 ) (historyi.MutableState, error) {
+	// Keep every persistence batch in this rebuild on the same backend if dynamic config changes mid-rebuild.
+	useChasmForNexus := b.useChasmForWorkflowNexusOperations()
+	chasmEnabled := b.mutableState.ChasmEnabled()
+
 	for i := 0; i < len(history)-1; i++ {
-		_, err := b.applyEvents(ctx, namespaceID, requestID, execution, history[i], nil, "")
+		_, err := b.applyEvents(ctx, namespaceID, requestID, execution, history[i], nil, "", chasmEnabled, useChasmForNexus)
 		if err != nil {
 			return nil, err
 		}
 	}
-	newMutableState, err := b.applyEvents(ctx, namespaceID, requestID, execution, history[len(history)-1], newRunHistory, newRunID)
+	newMutableState, err := b.applyEvents(
+		ctx,
+		namespaceID,
+		requestID,
+		execution,
+		history[len(history)-1],
+		newRunHistory,
+		newRunID,
+		chasmEnabled,
+		useChasmForNexus,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +116,17 @@ func (b *MutableStateRebuilderImpl) ApplyEvents(
 	return newMutableState, nil
 }
 
+func (b *MutableStateRebuilderImpl) useChasmForWorkflowNexusOperations() bool {
+	namespaceName := b.mutableState.GetNamespaceEntry().Name().String()
+	config := b.shard.GetConfig()
+	return nexusoperation.UseChasmForWorkflow(
+		config.EnableChasmNexusWorkflowOperations(namespaceName),
+		config.ChasmNexusWorkflowOperationsRolloutPercent(namespaceName),
+		namespaceName,
+		b.mutableState.GetExecutionInfo().WorkflowId,
+	)
+}
+
 func (b *MutableStateRebuilderImpl) applyEvents(
 	ctx context.Context,
 	namespaceID namespace.ID,
@@ -110,6 +135,8 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 	history []*historypb.HistoryEvent,
 	newRunHistory []*historypb.HistoryEvent,
 	newRunID string,
+	chasmEnabled bool,
+	useChasmForWorkflow bool,
 ) (historyi.MutableState, error) {
 
 	if len(history) == 0 {
@@ -120,8 +147,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 
 	taskGenerator := GetTaskGeneratorProvider().NewTaskGenerator(b.shard, b.mutableState)
 
-	// Need to clear the sticky task queue because workflow turned to passive.
-	b.mutableState.ClearStickyTaskQueue()
+	// Need to clear the sticky task queue because workflow turned to passive. A worker binding is kept though: it is rebuilt
+	// from history.
+	b.mutableState.ClearStickyTaskQueue(historyi.StickyClearForStateRebuild)
 	executionInfo := b.mutableState.GetExecutionInfo()
 	executionInfo.LastFirstEventId = firstEvent.GetEventId()
 
@@ -246,6 +274,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 				attributes.GetSuggestContinueAsNewReasons(),
 			)
 			if err != nil {
+				return nil, err
+			}
+			if err := b.mutableState.ApplySessionInfo(attributes.GetSessionInfo()); err != nil {
 				return nil, err
 			}
 
@@ -551,7 +582,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := taskGenerator.GenerateWorkflowCloseTasks(
 				event.GetEventTime().AsTime(),
 				false,
-				false, // skipCloseTransferTask
+				false, // skipParentVerification
 			); err != nil {
 				return nil, err
 			}
@@ -567,7 +598,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := taskGenerator.GenerateWorkflowCloseTasks(
 				event.GetEventTime().AsTime(),
 				false,
-				false, // skipCloseTransferTask
+				false, // skipParentVerification
 			); err != nil {
 				return nil, err
 			}
@@ -583,7 +614,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := taskGenerator.GenerateWorkflowCloseTasks(
 				event.GetEventTime().AsTime(),
 				false,
-				false, // skipCloseTransferTask
+				false, // skipParentVerification
 			); err != nil {
 				return nil, err
 			}
@@ -599,7 +630,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := taskGenerator.GenerateWorkflowCloseTasks(
 				event.GetEventTime().AsTime(),
 				false,
-				false, // skipCloseTransferTask
+				false, // skipParentVerification
 			); err != nil {
 				return nil, err
 			}
@@ -615,7 +646,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := taskGenerator.GenerateWorkflowCloseTasks(
 				event.GetEventTime().AsTime(),
 				false,
-				false, // skipCloseTransferTask
+				false, // skipParentVerification
 			); err != nil {
 				return nil, err
 			}
@@ -644,7 +675,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			if err := taskGenerator.GenerateWorkflowCloseTasks(
 				event.GetEventTime().AsTime(),
 				false,
-				false, // skipCloseTransferTask
+				false, // skipParentVerification
 			); err != nil {
 				return nil, err
 			}
@@ -684,7 +715,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 			}
 
 		default:
-			if err := b.applyStateMachineEvent(ctx, event); err != nil {
+			if err := b.applyStateMachineEvent(ctx, event, chasmEnabled, useChasmForWorkflow); err != nil {
 				return nil, err
 			}
 		}
@@ -721,8 +752,14 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 func (b *MutableStateRebuilderImpl) applyStateMachineEvent(
 	ctx context.Context,
 	event *historypb.HistoryEvent,
+	chasmEnabled bool,
+	useChasmForWorkflow bool,
 ) error {
-	applied, err := b.applyChasmEvent(ctx, event)
+	if !chasmEnabled {
+		return b.applyHSMEvent(event)
+	}
+
+	applied, err := b.applyChasmEvent(ctx, event, useChasmForWorkflow)
 	if err != nil {
 		return err
 	}
@@ -748,31 +785,18 @@ func (b *MutableStateRebuilderImpl) applyHSMEvent(event *historypb.HistoryEvent)
 func (b *MutableStateRebuilderImpl) applyChasmEvent(
 	ctx context.Context,
 	event *historypb.HistoryEvent,
+	useChasmForNexus bool,
 ) (bool, error) {
-	if !b.mutableState.ChasmEnabled() {
-		return false, nil
-	}
 	// Create events use the same rollout predicate as live commands so reset does
 	// not move out-of-rollout workflows to CHASM. Non-create events apply wherever
 	// the operation already lives.
-	if event.GetEventType() == enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED {
-		nsName := b.mutableState.GetNamespaceEntry().Name().String()
-		cfg := b.shard.GetConfig()
-		if !nexusoperation.UseChasmForWorkflow(
-			cfg.EnableChasmNexusWorkflowOperations(nsName),
-			cfg.ChasmNexusWorkflowOperationsRolloutPercent(nsName),
-			nsName, b.mutableState.GetExecutionInfo().WorkflowId,
-		) {
-			return false, nil
-		}
+	if event.GetEventType() == enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED && !useChasmForNexus {
+		return false, nil
 	}
-	chasmWorkflowRegistry := b.shard.ChasmWorkflowRegistry()
-	def, ok := chasmWorkflowRegistry.EventDefinitionByEventType(event.GetEventType())
+	def, ok := b.shard.ChasmWorkflowRegistry().EventDefinitionByEventType(event.GetEventType())
 	if !ok {
 		return false, nil
 	}
-	// Ensure the root CHASM workflow component exists before applying.
-	b.mutableState.EnsureChasmWorkflowComponent(ctx)
 	wf, chasmCtx, err := b.mutableState.ChasmWorkflowComponent(ctx)
 	if err != nil {
 		return false, err

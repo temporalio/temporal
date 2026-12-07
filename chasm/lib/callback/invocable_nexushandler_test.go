@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"testing"
 	"time"
 
@@ -153,9 +154,13 @@ func requireTerminalFailure(t *testing.T, cb *Callback, want string) {
 // mocked matching client, covering how each dispatch outcome maps onto the callback's state.
 func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 	cases := []struct {
-		name        string
+		name string
+		// Completion delivered by the callback. Defaults to a successful completion with no result.
+		completion  nexusrpc.CompleteOperationOptions
 		response    *matchingservice.DispatchNexusTaskResponse
 		responseErr error
+		// Set when the request must never reach matching.
+		noDispatch bool
 		// Outcome tag for the NexusHandler-specific metrics.
 		expectedOutcome outcomeTag
 		// Outcome tag for the aggregate InvocationEventCounter, InvocationAttemptsHistogram which
@@ -400,6 +405,25 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 				require.Contains(t, cb.LastAttemptFailure.GetMessage(), "SOMETHING_MADE_UP")
 			},
 		},
+		{
+			// Matching would reject the request for its size with a ResourceExhausted status, which
+			// would be retried forever and open the task queue's circuit breaker. Resending the same
+			// bytes cannot succeed, so it is never sent: the callback fails permanently with a message
+			// saying why, and nothing counts against the destination.
+			name: "request-too-large",
+			completion: nexusrpc.CompleteOperationOptions{
+				Result: &commonpb.Payload{Data: make([]byte, maxNexusHandlerDispatchRequestBytes)},
+			},
+			noDispatch:           true,
+			expectedOutcome:      outcomeRequestBuildError,
+			expectedEventOutcome: outcomeEventNonRetryableError,
+			assertOutcome: func(t *testing.T, cb *Callback, err error) {
+				require.NoError(t, err)
+				requireTerminalFailure(t, cb, "callback request is too large to deliver")
+				require.Contains(t, cb.LastAttemptFailure.GetMessage(),
+					fmt.Sprintf("exceeds the limit of %d bytes", maxNexusHandlerDispatchRequestBytes))
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -454,8 +478,10 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 
 			// Setup the mock Matching service to return the test's result.
 			matchingClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
-			matchingClient.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).
-				Return(tc.response, tc.responseErr)
+			if !tc.noDispatch {
+				matchingClient.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).
+					Return(tc.response, tc.responseErr)
+			}
 
 			nsRegistry := namespace.NewMockRegistry(ctrl)
 			nsRegistry.EXPECT().GetNamespaceByID(gomock.Any()).Return(ns, nil)
@@ -472,10 +498,11 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 				metricsHandler:    metricsHandler,
 				logger:            log.NewTestLogger(),
 				matchingClient:    matchingClient,
+				linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 			}
 
 			callback := newNexusHandlerCallback(t)
-			engineCtx, callbackRef := newInvocationTaskTest(t, handler, callback, nexusrpc.CompleteOperationOptions{})
+			engineCtx, callbackRef := newInvocationTaskTest(t, handler, callback, tc.completion)
 
 			executeErr := handler.Execute(
 				engineCtx,
@@ -645,6 +672,7 @@ func TestExecuteInvocationTaskNexusHandler_DispatchedRequest(t *testing.T) {
 				metricsHandler:    metrics.NoopMetricsHandler,
 				logger:            log.NewTestLogger(),
 				matchingClient:    matchingClient,
+				linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 			}
 
 			callback := newNexusHandlerCallback(t)
@@ -674,9 +702,17 @@ func TestExecuteInvocationTaskNexusHandler_DispatchedRequest(t *testing.T) {
 			require.Equal(t, []byte("true"), start.GetPayload().GetMetadata()[commonnexus.SystemPayloadMetadataKey])
 			require.Equal(t, []byte("binary/protobuf"), start.GetPayload().GetMetadata()["encoding"])
 			require.Equal(t, []byte("temporal.api.notificationservice.v1.OnCompleteRequest"), start.GetPayload().GetMetadata()["messageType"])
-			// The source operation is identified to the handler by the completion's links.
+			// The source operation's callback is identified to the handler by the completion's links.
+			// i.e. a Link_Callback and not a Link_Workflow.
 			require.Len(t, start.GetLinks(), 1)
-			require.Equal(t, sourceLink.URL.String(), start.GetLinks()[0].GetUrl())
+			gotLink := start.GetLinks()[0]
+			require.NotEqual(t, sourceLink.URL.String(), gotLink.GetUrl())
+			require.Equal(t, "temporal.api.common.v1.Link.Callback", gotLink.GetType())
+			require.Equal(
+				t,
+				"temporal:///namespaces/namespace-id/workflows/workflow-id/run-id/callbacks/request-id",
+				gotLink.GetUrl(),
+			)
 
 			var onComplete notificationservice.OnCompleteRequest
 			require.NoError(t, payload.Decode(start.GetPayload(), &onComplete))
@@ -706,6 +742,19 @@ func TestInvocableNexusHandlerCannotDispatch(t *testing.T) {
 			completion:  nexusrpc.CompleteOperationOptions{Result: "not-a-payload"},
 			wantMessage: "invalid result, expected a payload",
 		},
+		{
+			// Each part is within its own limit, but together they exceed what matching accepts.
+			name: "with a request larger than matching accepts",
+			callback: &callbackspb.Callback_NexusHandler{
+				TaskQueueName: testNexusHandlerTaskQueue,
+				Service:       testNexusHandlerService,
+				SourceContext: &commonpb.Payload{Data: make([]byte, 1024*1024)},
+			},
+			completion: nexusrpc.CompleteOperationOptions{
+				Result: &commonpb.Payload{Data: make([]byte, maxNexusHandlerDispatchRequestBytes-1024*1024)},
+			},
+			wantMessage: fmt.Sprintf("exceeds the limit of %d bytes", maxNexusHandlerDispatchRequestBytes),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -725,6 +774,171 @@ func TestInvocableNexusHandlerCannotDispatch(t *testing.T) {
 
 			require.IsType(t, invocationResultFail{}, result)
 			require.ErrorContains(t, result.error(), tc.wantMessage)
+		})
+	}
+}
+
+// handlerWorkflowLink returns the Link a worker returns when its completion handler starts a
+// workflow to process the completion. Returns the same link encoded in both formats.
+func handlerWorkflowLink() (*commonpb.Link, *nexuspb.Link) {
+	workflowEvent := &commonpb.Link_WorkflowEvent{
+		Namespace:  "handler-ns",
+		WorkflowId: "handler-wf-id",
+		RunId:      "handler-run-id",
+		Reference: &commonpb.Link_WorkflowEvent_EventRef{
+			EventRef: &commonpb.Link_WorkflowEvent_EventReference{
+				EventId:   1,
+				EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+			},
+		},
+	}
+
+	commonLink := &commonpb.Link{
+		Variant: &commonpb.Link_WorkflowEvent_{
+			WorkflowEvent: workflowEvent,
+		},
+	}
+	nexusLink := commonnexus.ConvertLinkWorkflowEventToNexusLink(workflowEvent)
+	nexuspbLink := commonnexus.ConvertLinksToProto([]nexus.Link{nexusLink})[0]
+
+	return commonLink, nexuspbLink
+}
+
+// TestExecuteInvocationTaskNexusHandler_RecordsHandlerLinks covers the return half of the link
+// exchange: links the worker attached to its response are recorded on the callback, so the source
+// execution can point at whatever handled its completion.
+func TestExecuteInvocationTaskNexusHandler_RecordsHandlerLinks(t *testing.T) {
+	expectedLink, responseLink := handlerWorkflowLink()
+
+	for _, tc := range []struct {
+		name     string
+		response *matchingservice.DispatchNexusTaskResponse
+		// wantLinks are the links expected on the callback afterwards.
+		wantLinks []*commonpb.Link
+		// wantErr is the delivery error, set only when the case expects the handler to reject the
+		// completion. Asserting it keeps a success case from passing on an unexpected failure.
+		wantErr string
+	}{
+		{
+			// A handler that ran the completion inline can still report what it touched.
+			name: "sync-success",
+			response: startOperationResponse(&nexuspb.StartOperationResponse{
+				Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+					SyncSuccess: &nexuspb.StartOperationResponse_Sync{
+						Links: []*nexuspb.Link{responseLink},
+					},
+				},
+			}),
+			wantLinks: []*commonpb.Link{expectedLink},
+		},
+		{
+			// The common case: the handler started a workflow to process the completion and links
+			// the caller to it.
+			name: "async-success",
+			response: startOperationResponse(&nexuspb.StartOperationResponse{
+				Variant: &nexuspb.StartOperationResponse_AsyncSuccess{
+					AsyncSuccess: &nexuspb.StartOperationResponse_Async{
+						OperationToken: "operation-token",
+						Links:          []*nexuspb.Link{responseLink},
+					},
+				},
+			}),
+			wantLinks: []*commonpb.Link{expectedLink},
+		},
+		{
+			name:      "success-without-links",
+			response:  syncSuccessResponse(),
+			wantLinks: nil,
+		},
+		{
+			// Links are supplementary, so one the server cannot parse is dropped and the delivery
+			// still counts as successful.
+			name: "unparseable-link-is-dropped",
+			response: startOperationResponse(&nexuspb.StartOperationResponse{
+				Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+					SyncSuccess: &nexuspb.StartOperationResponse_Sync{
+						Links: []*nexuspb.Link{{
+							Url:  "temporal:///nonsense",
+							Type: "temporal.api.common.v1.Link.WorkflowEvent",
+						}},
+					},
+				},
+			}),
+			wantLinks: nil,
+		},
+		{
+			// Links beyond the per-request limit (10 by default) are dropped rather than failing the
+			// delivery.
+			name: "links-beyond-limit-are-dropped",
+			response: startOperationResponse(&nexuspb.StartOperationResponse{
+				Variant: &nexuspb.StartOperationResponse_SyncSuccess{
+					SyncSuccess: &nexuspb.StartOperationResponse_Sync{
+						Links: slices.Repeat([]*nexuspb.Link{responseLink}, 11),
+					},
+				},
+			}),
+			wantLinks: slices.Repeat([]*commonpb.Link{expectedLink}, 10),
+		},
+		{
+			// A failed delivery is not a completed one, so there is nothing to link to. The
+			// callback will be retried and the next attempt's response is what counts.
+			name:      "handler-failure-records-nothing",
+			response:  handlerFailureResponse(string(nexus.HandlerErrorTypeInternal)),
+			wantLinks: nil,
+			wantErr:   "handler error (INTERNAL)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			matchingClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+			matchingClient.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).Return(tc.response, nil)
+
+			ns := test.NewNamespace(t)
+			nsRegistry := namespace.NewMockRegistry(ctrl)
+			nsRegistry.EXPECT().GetNamespaceByID(gomock.Any()).Return(ns, nil)
+
+			handler := &invocationTaskHandler{
+				config: &Config{
+					RequestTimeout: dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Second),
+					RetryPolicy: func() backoff.RetryPolicy {
+						return backoff.NewExponentialRetryPolicy(time.Second)
+					},
+				},
+				namespaceRegistry: nsRegistry,
+				metricsHandler:    metrics.NoopMetricsHandler,
+				logger:            log.NewTestLogger(),
+				matchingClient:    matchingClient,
+				linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
+			}
+
+			cb := newNexusHandlerCallback(t)
+			engineCtx, callbackRef := newInvocationTaskTest(t, handler, cb, nexusrpc.CompleteOperationOptions{})
+
+			err := handler.Execute(
+				engineCtx,
+				callbackRef,
+				chasm.TaskAttributes{Destination: testNexusHandlerDestination},
+				&callbackspb.InvocationTask{Attempt: 0},
+			)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			readCallbackState(engineCtx, t, callbackRef, func(chasmCtx chasm.Context, c *Callback) {
+				t.Helper()
+
+				protorequire.ProtoSliceEqual(t, tc.wantLinks, chasmCtx.Links(c))
+
+				// The links also have to reach the API, which is how a Describe on the source
+				// execution surfaces them.
+				info, err := c.ToAPICallbackInfo(chasmCtx)
+				require.NoError(t, err)
+				protorequire.ProtoSliceEqual(t, tc.wantLinks, info.GetCallback().GetLinks())
+			})
 		})
 	}
 }

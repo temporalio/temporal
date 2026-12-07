@@ -24,6 +24,7 @@ const (
 	MatchingService_PollActivityTaskQueue_FullMethodName                  = "/temporal.server.api.matchingservice.v1.MatchingService/PollActivityTaskQueue"
 	MatchingService_AddWorkflowTask_FullMethodName                        = "/temporal.server.api.matchingservice.v1.MatchingService/AddWorkflowTask"
 	MatchingService_AddActivityTask_FullMethodName                        = "/temporal.server.api.matchingservice.v1.MatchingService/AddActivityTask"
+	MatchingService_GrantEagerDispatch_FullMethodName                     = "/temporal.server.api.matchingservice.v1.MatchingService/GrantEagerDispatch"
 	MatchingService_QueryWorkflow_FullMethodName                          = "/temporal.server.api.matchingservice.v1.MatchingService/QueryWorkflow"
 	MatchingService_RespondQueryTaskCompleted_FullMethodName              = "/temporal.server.api.matchingservice.v1.MatchingService/RespondQueryTaskCompleted"
 	MatchingService_DispatchNexusTask_FullMethodName                      = "/temporal.server.api.matchingservice.v1.MatchingService/DispatchNexusTask"
@@ -48,6 +49,7 @@ const (
 	MatchingService_ForceLoadTaskQueuePartition_FullMethodName            = "/temporal.server.api.matchingservice.v1.MatchingService/ForceLoadTaskQueuePartition"
 	MatchingService_ForceUnloadTaskQueue_FullMethodName                   = "/temporal.server.api.matchingservice.v1.MatchingService/ForceUnloadTaskQueue"
 	MatchingService_ForceUnloadTaskQueuePartition_FullMethodName          = "/temporal.server.api.matchingservice.v1.MatchingService/ForceUnloadTaskQueuePartition"
+	MatchingService_DrainSessionWorkerQueue_FullMethodName                = "/temporal.server.api.matchingservice.v1.MatchingService/DrainSessionWorkerQueue"
 	MatchingService_UpdateTaskQueueUserData_FullMethodName                = "/temporal.server.api.matchingservice.v1.MatchingService/UpdateTaskQueueUserData"
 	MatchingService_ReplicateTaskQueueUserData_FullMethodName             = "/temporal.server.api.matchingservice.v1.MatchingService/ReplicateTaskQueueUserData"
 	MatchingService_CheckTaskQueueUserDataPropagation_FullMethodName      = "/temporal.server.api.matchingservice.v1.MatchingService/CheckTaskQueueUserDataPropagation"
@@ -80,6 +82,22 @@ type MatchingServiceClient interface {
 	// AddActivityTask is called by the history service when a workflow task is scheduled, so that it can be dispatched
 	// by the MatchingEngine.
 	AddActivityTask(ctx context.Context, in *AddActivityTaskRequest, opts ...grpc.CallOption) (*AddActivityTaskResponse, error)
+	// GrantEagerDispatch is called by the history service to ask a task queue partition whether tasks may be
+	// dispatched eagerly, meaning returned inline to the worker that is already making a call, instead of going
+	// through Add{Workflow,Activity}Task and matching's dispatch path. It covers activity tasks dispatched in a
+	// RespondWorkflowTaskCompleted response and the first workflow task dispatched in a StartWorkflowExecution
+	// response; task_queue_partition.task_queue_type distinguishes them.
+	//
+	// This RPC persists nothing and enqueues nothing: it reads the partition's state and answers per item. For each
+	// item it grants, the partition debits its whole-queue and per-fairness-key rate limiters, since the eagerly
+	// dispatched task will never reach matching again. Items it does not grant are not charged; history sends those
+	// through Add{Workflow,Activity}Task as usual, and they are limited normally at dispatch time.
+	//
+	// A grant is permission to dispatch, not a reservation that can be returned: capacity debited for a grant that
+	// history ends up not using is not refunded.
+	//
+	// History treats any failure, including Unimplemented from an older matching host, as "do not dispatch eagerly".
+	GrantEagerDispatch(ctx context.Context, in *GrantEagerDispatchRequest, opts ...grpc.CallOption) (*GrantEagerDispatchResponse, error)
 	// QueryWorkflow is called by frontend to query a workflow.
 	QueryWorkflow(ctx context.Context, in *QueryWorkflowRequest, opts ...grpc.CallOption) (*QueryWorkflowResponse, error)
 	// RespondQueryTaskCompleted is called by frontend to respond query completed.
@@ -154,6 +172,9 @@ type MatchingServiceClient interface {
 	ForceUnloadTaskQueue(ctx context.Context, in *ForceUnloadTaskQueueRequest, opts ...grpc.CallOption) (*ForceUnloadTaskQueueResponse, error)
 	// Force unloading a task queue partition.
 	ForceUnloadTaskQueuePartition(ctx context.Context, in *ForceUnloadTaskQueuePartitionRequest, opts ...grpc.CallOption) (*ForceUnloadTaskQueuePartitionResponse, error)
+	// DrainSessionWorkerQueue moves a dead multi-session worker's queued tasks to the normal task queue by unbinding their
+	// sessions in History.
+	DrainSessionWorkerQueue(ctx context.Context, in *DrainSessionWorkerQueueRequest, opts ...grpc.CallOption) (*DrainSessionWorkerQueueResponse, error)
 	// Update task queue user data in owning node for all updates in namespace.
 	// All user data updates must first go through the task queue owner using the `UpdateWorkerBuildIdCompatibility`
 	// API.
@@ -209,8 +230,8 @@ type MatchingServiceClient interface {
 	// DescribeWorker retrieves a worker information in the specified namespace that match the provided instance key.
 	// Returns an error if the namespace or worker doesn't exist.
 	DescribeWorker(ctx context.Context, in *DescribeWorkerRequest, opts ...grpc.CallOption) (*DescribeWorkerResponse, error)
-	// UpdateFairnessState changes the fairness_state stored in UserData for automatically enabling
-	// priority and fairness.
+	// Deprecated: Do not use.
+	// Deprecated. Fairness selection is controlled by dynamic configuration.
 	// (-- api-linter: core::0134::method-signature=disabled
 	//     aip.dev/not-precedent: UpdateFairnessState RPC doesn't follow Google API format. --)
 	// (-- api-linter: core::0134::response-message-name=disabled
@@ -260,6 +281,15 @@ func (c *matchingServiceClient) AddWorkflowTask(ctx context.Context, in *AddWork
 func (c *matchingServiceClient) AddActivityTask(ctx context.Context, in *AddActivityTaskRequest, opts ...grpc.CallOption) (*AddActivityTaskResponse, error) {
 	out := new(AddActivityTaskResponse)
 	err := c.cc.Invoke(ctx, MatchingService_AddActivityTask_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *matchingServiceClient) GrantEagerDispatch(ctx context.Context, in *GrantEagerDispatchRequest, opts ...grpc.CallOption) (*GrantEagerDispatchResponse, error) {
+	out := new(GrantEagerDispatchResponse)
+	err := c.cc.Invoke(ctx, MatchingService_GrantEagerDispatch_FullMethodName, in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
@@ -482,6 +512,15 @@ func (c *matchingServiceClient) ForceUnloadTaskQueuePartition(ctx context.Contex
 	return out, nil
 }
 
+func (c *matchingServiceClient) DrainSessionWorkerQueue(ctx context.Context, in *DrainSessionWorkerQueueRequest, opts ...grpc.CallOption) (*DrainSessionWorkerQueueResponse, error) {
+	out := new(DrainSessionWorkerQueueResponse)
+	err := c.cc.Invoke(ctx, MatchingService_DrainSessionWorkerQueue_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *matchingServiceClient) UpdateTaskQueueUserData(ctx context.Context, in *UpdateTaskQueueUserDataRequest, opts ...grpc.CallOption) (*UpdateTaskQueueUserDataResponse, error) {
 	out := new(UpdateTaskQueueUserDataResponse)
 	err := c.cc.Invoke(ctx, MatchingService_UpdateTaskQueueUserData_FullMethodName, in, out, opts...)
@@ -590,6 +629,7 @@ func (c *matchingServiceClient) DescribeWorker(ctx context.Context, in *Describe
 	return out, nil
 }
 
+// Deprecated: Do not use.
 func (c *matchingServiceClient) UpdateFairnessState(ctx context.Context, in *UpdateFairnessStateRequest, opts ...grpc.CallOption) (*UpdateFairnessStateResponse, error) {
 	out := new(UpdateFairnessStateResponse)
 	err := c.cc.Invoke(ctx, MatchingService_UpdateFairnessState_FullMethodName, in, out, opts...)
@@ -624,6 +664,22 @@ type MatchingServiceServer interface {
 	// AddActivityTask is called by the history service when a workflow task is scheduled, so that it can be dispatched
 	// by the MatchingEngine.
 	AddActivityTask(context.Context, *AddActivityTaskRequest) (*AddActivityTaskResponse, error)
+	// GrantEagerDispatch is called by the history service to ask a task queue partition whether tasks may be
+	// dispatched eagerly, meaning returned inline to the worker that is already making a call, instead of going
+	// through Add{Workflow,Activity}Task and matching's dispatch path. It covers activity tasks dispatched in a
+	// RespondWorkflowTaskCompleted response and the first workflow task dispatched in a StartWorkflowExecution
+	// response; task_queue_partition.task_queue_type distinguishes them.
+	//
+	// This RPC persists nothing and enqueues nothing: it reads the partition's state and answers per item. For each
+	// item it grants, the partition debits its whole-queue and per-fairness-key rate limiters, since the eagerly
+	// dispatched task will never reach matching again. Items it does not grant are not charged; history sends those
+	// through Add{Workflow,Activity}Task as usual, and they are limited normally at dispatch time.
+	//
+	// A grant is permission to dispatch, not a reservation that can be returned: capacity debited for a grant that
+	// history ends up not using is not refunded.
+	//
+	// History treats any failure, including Unimplemented from an older matching host, as "do not dispatch eagerly".
+	GrantEagerDispatch(context.Context, *GrantEagerDispatchRequest) (*GrantEagerDispatchResponse, error)
 	// QueryWorkflow is called by frontend to query a workflow.
 	QueryWorkflow(context.Context, *QueryWorkflowRequest) (*QueryWorkflowResponse, error)
 	// RespondQueryTaskCompleted is called by frontend to respond query completed.
@@ -698,6 +754,9 @@ type MatchingServiceServer interface {
 	ForceUnloadTaskQueue(context.Context, *ForceUnloadTaskQueueRequest) (*ForceUnloadTaskQueueResponse, error)
 	// Force unloading a task queue partition.
 	ForceUnloadTaskQueuePartition(context.Context, *ForceUnloadTaskQueuePartitionRequest) (*ForceUnloadTaskQueuePartitionResponse, error)
+	// DrainSessionWorkerQueue moves a dead multi-session worker's queued tasks to the normal task queue by unbinding their
+	// sessions in History.
+	DrainSessionWorkerQueue(context.Context, *DrainSessionWorkerQueueRequest) (*DrainSessionWorkerQueueResponse, error)
 	// Update task queue user data in owning node for all updates in namespace.
 	// All user data updates must first go through the task queue owner using the `UpdateWorkerBuildIdCompatibility`
 	// API.
@@ -753,8 +812,8 @@ type MatchingServiceServer interface {
 	// DescribeWorker retrieves a worker information in the specified namespace that match the provided instance key.
 	// Returns an error if the namespace or worker doesn't exist.
 	DescribeWorker(context.Context, *DescribeWorkerRequest) (*DescribeWorkerResponse, error)
-	// UpdateFairnessState changes the fairness_state stored in UserData for automatically enabling
-	// priority and fairness.
+	// Deprecated: Do not use.
+	// Deprecated. Fairness selection is controlled by dynamic configuration.
 	// (-- api-linter: core::0134::method-signature=disabled
 	//     aip.dev/not-precedent: UpdateFairnessState RPC doesn't follow Google API format. --)
 	// (-- api-linter: core::0134::response-message-name=disabled
@@ -782,6 +841,9 @@ func (UnimplementedMatchingServiceServer) AddWorkflowTask(context.Context, *AddW
 }
 func (UnimplementedMatchingServiceServer) AddActivityTask(context.Context, *AddActivityTaskRequest) (*AddActivityTaskResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method AddActivityTask not implemented")
+}
+func (UnimplementedMatchingServiceServer) GrantEagerDispatch(context.Context, *GrantEagerDispatchRequest) (*GrantEagerDispatchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GrantEagerDispatch not implemented")
 }
 func (UnimplementedMatchingServiceServer) QueryWorkflow(context.Context, *QueryWorkflowRequest) (*QueryWorkflowResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method QueryWorkflow not implemented")
@@ -854,6 +916,9 @@ func (UnimplementedMatchingServiceServer) ForceUnloadTaskQueue(context.Context, 
 }
 func (UnimplementedMatchingServiceServer) ForceUnloadTaskQueuePartition(context.Context, *ForceUnloadTaskQueuePartitionRequest) (*ForceUnloadTaskQueuePartitionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ForceUnloadTaskQueuePartition not implemented")
+}
+func (UnimplementedMatchingServiceServer) DrainSessionWorkerQueue(context.Context, *DrainSessionWorkerQueueRequest) (*DrainSessionWorkerQueueResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DrainSessionWorkerQueue not implemented")
 }
 func (UnimplementedMatchingServiceServer) UpdateTaskQueueUserData(context.Context, *UpdateTaskQueueUserDataRequest) (*UpdateTaskQueueUserDataResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method UpdateTaskQueueUserData not implemented")
@@ -978,6 +1043,24 @@ func _MatchingService_AddActivityTask_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(MatchingServiceServer).AddActivityTask(ctx, req.(*AddActivityTaskRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MatchingService_GrantEagerDispatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GrantEagerDispatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MatchingServiceServer).GrantEagerDispatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MatchingService_GrantEagerDispatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MatchingServiceServer).GrantEagerDispatch(ctx, req.(*GrantEagerDispatchRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1414,6 +1497,24 @@ func _MatchingService_ForceUnloadTaskQueuePartition_Handler(srv interface{}, ctx
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MatchingService_DrainSessionWorkerQueue_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DrainSessionWorkerQueueRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MatchingServiceServer).DrainSessionWorkerQueue(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MatchingService_DrainSessionWorkerQueue_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MatchingServiceServer).DrainSessionWorkerQueue(ctx, req.(*DrainSessionWorkerQueueRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _MatchingService_UpdateTaskQueueUserData_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(UpdateTaskQueueUserDataRequest)
 	if err := dec(in); err != nil {
@@ -1690,6 +1791,10 @@ var MatchingService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _MatchingService_AddActivityTask_Handler,
 		},
 		{
+			MethodName: "GrantEagerDispatch",
+			Handler:    _MatchingService_GrantEagerDispatch_Handler,
+		},
+		{
 			MethodName: "QueryWorkflow",
 			Handler:    _MatchingService_QueryWorkflow_Handler,
 		},
@@ -1784,6 +1889,10 @@ var MatchingService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForceUnloadTaskQueuePartition",
 			Handler:    _MatchingService_ForceUnloadTaskQueuePartition_Handler,
+		},
+		{
+			MethodName: "DrainSessionWorkerQueue",
+			Handler:    _MatchingService_DrainSessionWorkerQueue_Handler,
 		},
 		{
 			MethodName: "UpdateTaskQueueUserData",
