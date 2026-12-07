@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/log"
 	"go.uber.org/mock/gomock"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 )
@@ -161,6 +162,9 @@ func (s *defaultAuthorizerSuite) TestGetAuthorizerFromConfigNoop() {
 func (s *defaultAuthorizerSuite) TestGetAuthorizerFromConfigDefault() {
 	s.testGetAuthorizerFromConfig("default", true, reflect.TypeFor[*defaultAuthorizer]())
 }
+func (s *defaultAuthorizerSuite) TestGetAuthorizerFromConfigAudit() {
+	s.testGetAuthorizerFromConfig("audit", true, reflect.TypeFor[*auditAuthorizer]())
+}
 func (s *defaultAuthorizerSuite) TestGetAuthorizerFromConfigUnknown() {
 	s.testGetAuthorizerFromConfig("foo", false, nil)
 }
@@ -168,7 +172,7 @@ func (s *defaultAuthorizerSuite) TestGetAuthorizerFromConfigUnknown() {
 func (s *defaultAuthorizerSuite) testGetAuthorizerFromConfig(name string, valid bool, authorizerType reflect.Type) {
 
 	cfg := config.Authorization{Authorizer: name}
-	auth, err := GetAuthorizerFromConfig(&cfg)
+	auth, err := GetAuthorizerFromConfig(&cfg, log.NewNoopLogger())
 	if valid {
 		s.NoError(err)
 		s.NotNil(auth)
