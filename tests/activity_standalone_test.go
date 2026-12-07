@@ -2311,6 +2311,60 @@ func (s *standaloneActivityTestSuite) TestDeferredTaskStarted() {
 	protorequire.ProtoEqual(t, task.GetStartedTime(), description.GetInfo().GetLastStartedTime())
 }
 
+func (s *standaloneActivityTestSuite) TestDeleteOnSuccessAfterDeferredPickup() {
+	env := s.newTestEnv()
+	ctx := s.Context()
+	t := s.T()
+	env.OverrideDynamicConfig(activity.DisableVisibility, true)
+	env.OverrideDynamicConfig(activity.DeleteOnSuccess, true)
+	env.OverrideDynamicConfig(activity.EnableDeferredTaskStarted, true)
+
+	activityID := env.Tv().ActivityID()
+	taskQueue := env.Tv().TaskQueue()
+	start, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+		Namespace:              env.Namespace().String(),
+		ActivityId:             activityID,
+		ActivityType:           env.Tv().ActivityType(),
+		TaskQueue:              taskQueue,
+		RequestId:              env.Tv().RequestID(),
+		ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+	})
+	require.NoError(t, err)
+
+	getPersisted := func() (*persistence.GetWorkflowExecutionResponse, error) {
+		return env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+			ShardID: common.WorkflowIDToHistoryShard(
+				env.NamespaceID().String(),
+				activityID,
+				env.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+			),
+			NamespaceID: env.NamespaceID().String(),
+			WorkflowID:  activityID,
+			RunID:       start.GetRunId(),
+			ArchetypeID: activity.ArchetypeID,
+		})
+	}
+	scheduled, err := getPersisted()
+	require.NoError(t, err)
+
+	task, err := env.pollActivityTaskQueue(ctx, taskQueue.GetName())
+	require.NoError(t, err)
+	picked, err := getPersisted()
+	require.NoError(t, err)
+	require.Equal(t, scheduled.DBRecordVersion, picked.DBRecordVersion, "worker pickup should be deferred")
+
+	_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: task.GetTaskToken(),
+		Result:    defaultResult,
+	})
+	require.NoError(t, err)
+
+	_, err = getPersisted()
+	var notFound *serviceerror.NotFound
+	require.ErrorAs(t, err, &notFound, "a deferred pickup that completes successfully should be deleted")
+}
+
 func (s *standaloneActivityTestSuite) TestDeleteOnSuccess() {
 	env := s.newTestEnv(testcore.WithHistoryTaskRecorder())
 	recorder := env.GetTestCluster().GetHistoryTaskRecorder()
