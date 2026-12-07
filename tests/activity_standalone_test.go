@@ -2243,6 +2243,52 @@ func (s *standaloneActivityTestSuite) TestComplete() {
 	})
 }
 
+func (s *standaloneActivityTestSuite) TestVisibilityDisabled() {
+	env := s.newTestEnv()
+	ctx := s.Context()
+	t := s.T()
+	env.OverrideDynamicConfig(activity.DisableVisibility, true)
+
+	activityID := env.Tv().ActivityID()
+	taskQueue := env.Tv().TaskQueue().GetName()
+	start, err := env.startActivity(ctx, activityID, taskQueue)
+	require.NoError(t, err)
+
+	task, err := env.pollActivityTaskQueue(ctx, taskQueue)
+	require.NoError(t, err)
+	_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: task.GetTaskToken(),
+		Result:    defaultResult,
+	})
+	require.NoError(t, err)
+
+	description, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+		Namespace:      env.Namespace().String(),
+		ActivityId:     activityID,
+		RunId:          start.GetRunId(),
+		IncludeOutcome: true,
+	})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, defaultResult, description.GetOutcome().GetResult())
+
+	shardID := common.WorkflowIDToHistoryShard(
+		env.NamespaceID().String(),
+		activityID,
+		env.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+	)
+	persisted, err := env.GetTestCluster().ExecutionManager().GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+		ShardID:     shardID,
+		NamespaceID: env.NamespaceID().String(),
+		WorkflowID:  activityID,
+		RunID:       start.GetRunId(),
+		ArchetypeID: activity.ArchetypeID,
+	})
+	require.NoError(t, err)
+	require.NotContains(t, persisted.State.GetChasmNodes(), "Visibility")
+	require.True(t, persisted.State.GetExecutionInfo().GetVisibilityNeverQueued())
+}
+
 func (s *standaloneActivityTestSuite) TestFail() {
 	env := s.newTestEnv()
 	t := s.T()
