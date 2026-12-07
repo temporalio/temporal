@@ -708,6 +708,7 @@ func (a *Activity) HandleHandoff(
 		}
 	}
 
+	a.recordLastWorker(ctx, input.Request.GetFrontendRequest().GetIdentity())
 	result.NewlyRecorded = true
 	result.MetricsHandler = a.enrichedMetricsHandler(ctx, metrics.HistoryRespondActivityTaskHandoffScope)
 

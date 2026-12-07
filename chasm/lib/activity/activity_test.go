@@ -1432,6 +1432,30 @@ func TestEffectiveUserMetadata_FallsBackToLegacy(t *testing.T) {
 	require.Same(t, legacyMD, got)
 }
 
+func TestHandleHandoffRecordsLastWorkerOnce(t *testing.T) {
+	ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
+	principal := &commonpb.Principal{Type: "jwt", Name: "worker-1"}
+	ctx.GoCtx = headers.SetPrincipal(ctx.GoCtx, principal)
+	input := WithToken[*activitypb.RespondActivityTaskHandoffRequest]{
+		Token: token,
+		Request: &activitypb.RespondActivityTaskHandoffRequest{
+			NamespaceId:     token.GetNamespaceId(),
+			FrontendRequest: &workflowservice.RespondActivityTaskHandoffRequest{Identity: "worker-identity"},
+		},
+	}
+	_, err := activity.HandleHandoff(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, "worker-identity", activity.LastAttempt.Get(ctx).GetLastWorkerIdentity())
+	protorequire.ProtoEqual(t, principal, activity.LastAttempt.Get(ctx).GetLastWorkerPrincipal())
+
+	ctx.GoCtx = headers.SetPrincipal(ctx.GoCtx, &commonpb.Principal{Type: "jwt", Name: "worker-2"})
+	input.Request.FrontendRequest.Identity = "duplicate-worker"
+	_, err = activity.HandleHandoff(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, "worker-identity", activity.LastAttempt.Get(ctx).GetLastWorkerIdentity())
+	protorequire.ProtoEqual(t, principal, activity.LastAttempt.Get(ctx).GetLastWorkerPrincipal())
+}
+
 func TestHandleHandoff(t *testing.T) {
 	t.Parallel()
 
