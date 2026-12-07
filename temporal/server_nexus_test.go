@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
@@ -17,7 +19,6 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/primitives"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testvars"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -51,7 +52,7 @@ func TestNexusOverInternalFrontendMTLS(t *testing.T) {
 	callerQueue := tv.TaskQueue().Name
 	handlerQueue := tv.WithTaskQueueNumber(1).TaskQueue().Name
 	handlerID := tv.WorkflowID()
-	endpoint := tv.NexusEndpointName()
+	endpoint := "endpoint-" + uuid.NewString()
 	operation := tv.Operation()
 	finishSignal := tv.SignalName()
 	newClient := func(namespace string) client.Client {
@@ -111,13 +112,13 @@ func TestNexusOverInternalFrontendMTLS(t *testing.T) {
 
 	run, err := callerClient.ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: callerQueue}, caller, "internal-https")
 	require.NoError(t, err)
-	await.Require(ctx, t, func(t *await.T) {
-		description, err := callerClient.DescribeWorkflowExecution(t.Context(), run.GetID(), run.GetRunID())
-		require.NoError(t, err)
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		description, err := callerClient.DescribeWorkflowExecution(ctx, run.GetID(), run.GetRunID())
+		require.NoError(c, err)
 		pending := description.GetPendingNexusOperations()
-		require.Len(t, pending, 1)
-		require.Equal(t, enumspb.PENDING_NEXUS_OPERATION_STATE_STARTED, pending[0].GetState())
-	}, await.Timeout(15*time.Second), await.PollFixed(100*time.Millisecond))
+		require.Len(c, pending, 1)
+		require.Equal(c, enumspb.PENDING_NEXUS_OPERATION_STATE_STARTED, pending[0].GetState())
+	}, 15*time.Second, 100*time.Millisecond)
 
 	require.NoError(t, handlerClient.SignalWorkflow(ctx, handlerID, "", finishSignal, nil))
 	var result string
