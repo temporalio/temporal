@@ -1,0 +1,7 @@
+<testsuite name="example.com/one">
+  <testcase name="TestSuite/TestMethod" time="1">
+    <failure message="boom" />
+  </testcase>
+  <testcase name="TestSuite/TestMethod/a (retry 1) (final)" time="30" />
+  <testcase name="TestSuite/TestMethod/b (retry 1) (final)" time="30" />
+</testsuite>

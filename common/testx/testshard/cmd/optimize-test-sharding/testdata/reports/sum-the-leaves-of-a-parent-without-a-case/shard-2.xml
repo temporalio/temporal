@@ -1,0 +1,5 @@
+<testsuite name="example.com/one">
+  <testcase name="TestSuite/TestMethod/a" time="3" />
+  <testcase name="TestSuite/TestMethod/b" time="4" />
+  <testcase name="TestSuite/TestMethod/inner/c" time="2" />
+</testsuite>

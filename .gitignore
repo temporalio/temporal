@@ -14,6 +14,7 @@
 *.test
 *.xml
 !common/testx/testrunner/testdata/*.xml
+!common/testx/testshard/cmd/optimize-test-sharding/testdata/**/*.xml
 *.swp
 /*.iml
 *.cov
