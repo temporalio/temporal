@@ -37,6 +37,11 @@ func newFCManager(
 	return m
 }
 
+// TaskReady checks if a task is ready to dispatch using the flow control system, using only
+// local information at this phase. On error (not ready), cb will be registered to get a
+// callback when it may be ready. On success, a flow control transaction will be registered on
+// task.fcTx, it should eventually be Closed. Before dispatching the task the rest of the flow
+// control protocol should be followed (see fc.Readiness.NewTx).
 func (m *fcManager) TaskReady(task *internalTask, cb fc.ReadinessCallback) error {
 	tx := m.readiness.NewTx(namespace.ID(m.partition.NamespaceId()), task, cb)
 

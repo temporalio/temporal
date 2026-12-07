@@ -376,23 +376,23 @@ func (task *internalTask) setEvicted() {
 // and marks it as started. If the task is unable to marked as started, then this
 // method should be called with a non-nil error argument.
 //
-// A non-nil error rolls back the task's flow control transaction, if it has one.
-//
-// A non-nil error will generally cause a backlog task to be kept and attempted to match again,
-// but if the task should be dropped instead, pass a dropReason as err. The reason will be
-// recorded in metrics.
+// When a backlog task is being dropped rather than dispatched, use one of the values of
+// dropReason as err; it is carried on the taskResponse and counted in tasks_dropped by the
+// backlog completion callback (reader.completeTask).
 //
 // A successful dispatch (nil err) records poll_success, so each task leaves the backlog exactly
 // once across poll_success and tasks_dropped.
 func (task *internalTask) finish(err error) {
+	if err != nil {
+		task.fcTx.Rollback(context.Background())
+	}
+
 	pollSuccessMatcher := task.pollSuccessMatcher
 	task.pollSuccessMatcher = nil // clear so it's only used once; a re-dispatch sets it again
 	if pollSuccessMatcher != nil && err == nil {
 		pollSuccessMatcher.recordPollSuccess(task)
 	}
-	if err != nil {
-		task.fcTx.Rollback(context.Background())
-	}
+
 	if dr, ok := err.(dropReason); ok {
 		task.finishInternal(taskResponse{dropReason: dr})
 	} else {
@@ -402,17 +402,19 @@ func (task *internalTask) finish(err error) {
 
 // finishForward must be called after forwarding a task.
 func (task *internalTask) finishForward(forwardRes any, forwardErr error) {
-	// Don't recycle for query or nexus since forwardErr isn't a remote "start" error for those
+	// Don't rollback for query or nexus since forwardErr isn't a remote "start" error for those
 	// (they don't have RecordTaskStarted calls), it's a query/nexus error. This doesn't really
 	// matter since we don't apply rate limits there anyway.
 	if forwardErr != nil && !task.isQuery() && !task.isNexus() {
 		task.fcTx.Rollback(context.Background())
 	}
+
 	task.finishInternal(taskResponse{forwarded: true, forwardRes: forwardRes, forwardErr: forwardErr})
 }
 
 func (task *internalTask) finishInternal(res taskResponse) {
 	task.fcTx.Close()
+
 	switch {
 	case task.responseC != nil:
 		task.responseC <- res
