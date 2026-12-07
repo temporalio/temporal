@@ -384,6 +384,11 @@ func (h *nexusCompletionHandler) completeChasmOperation(
 		// Unwrap it so the caller sees the handler's original error (message, type, details, and
 		// canceled/terminated info) rather than the generic wrapper.
 		nexusFailure := nexusrpc.UnwrapFailure(req.Error.OriginalFailure)
+		// TODO(E1): this is the baseline conversion for every operation. The workflow result operation's failure
+		// encoding (commonnexus.WorkflowResultFailureType) must not be decoded here, where the operation is not loaded
+		// and its identity is unknown: carry the raw Nexus failure to the loaded operation, which checks
+		// commonnexus.IsTrustedWorkflowResultOperation and calls commonnexus.WorkflowResultFailureFromNexus. That
+		// integration must land before the result operation is registered.
 		failure, err := commonnexus.NexusFailureToTemporalFailure(*nexusFailure)
 		if err != nil {
 			logger.Error("cannot convert nexus failure from completion request", tag.Error(err))

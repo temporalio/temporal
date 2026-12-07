@@ -257,6 +257,17 @@ func newInvocationResult(
 	links []*commonpb.Link,
 	callErr error,
 ) (invocationResult, error) {
+	return newInvocationResultFor(response, links, callErr, false)
+}
+
+// newInvocationResultFor is newInvocationResult for an operation that may be the workflow result operation, which
+// the caller knows from the persisted operation (commonnexus.IsTrustedWorkflowResultOperation).
+func newInvocationResultFor(
+	response *nexusrpc.ClientStartOperationResponse[*commonpb.Payload],
+	links []*commonpb.Link,
+	callErr error,
+	workflowResult bool,
+) (invocationResult, error) {
 	if callErr == nil {
 		return invocationResultOK{response: response, links: links}, nil
 	}
@@ -299,7 +310,12 @@ func newInvocationResult(
 	}
 
 	if opErr, ok := errors.AsType[*nexus.OperationError](callErr); ok {
-		failure, err := commonnexus.OperationErrorToTemporalFailure(opErr)
+		// workflowResult comes from the persisted operation, not from the failure, which any handler can fill.
+		decode := commonnexus.OperationErrorToTemporalFailure
+		if workflowResult {
+			decode = commonnexus.WorkflowResultOperationErrorToTemporalFailure
+		}
+		failure, err := decode(opErr)
 		if err != nil {
 			return nil, err
 		}

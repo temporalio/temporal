@@ -204,7 +204,7 @@ func (h *operationInvocationTaskHandler) Execute(
 	if callErr == nil && response != nil {
 		handlerLinks = commonnexus.ConvertAndSanitizeHandlerLinks(response.Links, ns.Name().String(), h.linkValidator, h.logger)
 	}
-	result, err := newInvocationResult(response, handlerLinks, callErr)
+	result, err := newInvocationResultFor(response, handlerLinks, callErr, commonnexus.IsTrustedWorkflowResultOperation(args.endpointName, args.service, args.operation))
 	if err != nil {
 		return fmt.Errorf("failed to construct invocation result: %w", err)
 	}
