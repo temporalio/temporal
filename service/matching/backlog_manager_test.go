@@ -754,13 +754,13 @@ func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
 }
 
 func (s *BacklogManagerTestSuite) TestThrottledTaskRewriteKeepsOriginal() {
-	s.Require().Equal(50.0, s.rewriteLimiter.Rate())
+	s.Require().InDelta(50, s.rewriteLimiter.Rate(), 0)
 	s.cfgcli.OverrideSetting(dynamicconfig.MatchingTaskRewriteMaxRatePerSecond, []dynamicconfig.ConstrainedValue{
 		{Constraints: dynamicconfig.Constraints{Namespace: "test-namespace"}, Value: 0.5},
 	})
 	s.rewriteLimiter.Refresh()
-	s.Require().Equal(0.5, s.rewriteLimiter.Rate())
-	s.Equal(50.0, dynamicconfig.MatchingTaskRewriteMaxRatePerSecond.Get(s.cfgcol)("other-namespace"))
+	s.Require().InDelta(0.5, s.rewriteLimiter.Rate(), 0)
+	s.InDelta(50, dynamicconfig.MatchingTaskRewriteMaxRatePerSecond.Get(s.cfgcol)("other-namespace"), 0)
 	s.setupToCaptureTasks()
 	s.blm.Start()
 	defer s.blm.Stop()
