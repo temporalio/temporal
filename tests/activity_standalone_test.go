@@ -15700,6 +15700,35 @@ func (env *standaloneActivityEnv) pollWorkerCommand(
 }
 
 func (s *standaloneActivityTestSuite) TestHandoff() {
+	s.Run("CompletionBeforeHandoff", func(s *standaloneActivityTestSuite) {
+		env := s.newTestEnv()
+		t := s.T()
+		ctx := s.Context()
+		activityID := env.Tv().ActivityID()
+		start, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+			Namespace: env.Namespace().String(), ActivityId: activityID, ActivityType: env.Tv().ActivityType(),
+			TaskQueue: env.Tv().TaskQueue(), Identity: env.Tv().WorkerIdentity(), Input: defaultInput,
+			StartToCloseTimeout: durationpb.New(defaultStartToCloseTimeout), RequestId: env.Tv().RequestID(),
+			HandoffOptions: &activitypb.HandoffOptions{},
+		})
+		require.NoError(t, err)
+		task := env.pollActivityTaskAndValidate(ctx, t, activityID, env.Tv().TaskQueue().GetName(), start.GetRunId())
+		_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
+			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Result: defaultResult,
+		})
+		require.NoError(t, err)
+		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
+			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+		})
+		require.ErrorAs(t, err, new(*serviceerror.NotFound))
+		describe, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
+			Namespace: env.Namespace().String(), ActivityId: activityID, RunId: start.GetRunId(),
+		})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED, describe.GetInfo().GetStatus())
+		require.False(t, describe.GetInfo().GetHandedOff())
+		require.Nil(t, describe.GetInfo().GetHandoffTime())
+	})
 	s.Run("RollbackAfterRemovingHandoffOptions", func(s *standaloneActivityTestSuite) {
 		env := s.newTestEnv()
 		t := s.T()
