@@ -1,0 +1,6 @@
+# The passing parent has no case of its own, only its leaves do.
+packages: [example.com/one]
+shards: 2
+durations:
+  # TestMethod/inner is a unit too, but its time is inside TestMethod.
+  - {package: example.com/one, test: TestSuite/TestMethod, seconds: 9}

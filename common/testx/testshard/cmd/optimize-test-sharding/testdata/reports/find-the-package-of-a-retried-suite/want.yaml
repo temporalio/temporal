@@ -1,0 +1,5 @@
+# Without a classname, the package comes from the suite, which carries the attempt too.
+packages: [example.com/one]
+shards: 2
+durations:
+  - {package: example.com/one, test: TestOne, seconds: 4}
