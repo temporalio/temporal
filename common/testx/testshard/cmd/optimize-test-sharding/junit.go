@@ -6,28 +6,12 @@ import (
 	"maps"
 	"math"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 
 	"go.temporal.io/testx/junit"
+	"go.temporal.io/testx/testshard/internal/lanes"
 )
-
-// attemptSuffix is what the test runner appends to the names of a retried attempt's suites and
-// test cases. The first attempt has none.
-var attemptSuffix = regexp.MustCompile(`^(.*?)(?: \(retry (\d+)\))?(?: \(final\))?$`)
-
-// attemptName is the name of a suite or test case without its attempt suffix, and the attempt it
-// belongs to.
-type attemptName struct{ name, attempt string }
-
-func splitAttempt(name string) attemptName {
-	match := attemptSuffix.FindStringSubmatch(name)
-	return attemptName{name: match[1], attempt: match[2]}
-}
-
-// skipMessage is what testshard logs when a shard skips a test that another shard owns.
-var skipMessage = regexp.MustCompile(`Skipping (\S+) in test shard \d+/(\d+) \(it runs in \d+\)`)
 
 // reports collects what the JUnit reports of one run say about the tests of some packages.
 type reports struct {
@@ -56,7 +40,7 @@ func (r *reports) addFile(path string) error {
 		return fmt.Errorf("reading %s: %w", filepath.Base(path), err)
 	}
 	for _, suite := range report.Suites {
-		suiteName := splitAttempt(suite.Name).name
+		suiteName, _ := junit.SplitAttempt(suite.Name)
 		for _, tc := range suite.Testcases {
 			pkg := tc.Classname
 			if _, ok := r.ran[pkg]; !ok {
@@ -77,13 +61,13 @@ func (r *reports) addCase(pkg string, tc junit.Testcase) error {
 	if tc.Skipped == nil {
 		return recordDuration(r.ran[pkg], tc)
 	}
-	for _, match := range skipMessage.FindAllStringSubmatch(tc.Skipped.Message, -1) {
-		total, err := strconv.Atoi(match[2])
+	for test, shards := range lanes.ParseSkip(tc.Skipped.Message) {
+		total, err := strconv.Atoi(shards)
 		if err != nil || total < 2 || (r.shards != 0 && r.shards != total) {
-			return fmt.Errorf("reports disagree on the shard count: %d and %q", r.shards, match[2])
+			return fmt.Errorf("reports disagree on the shard count: %d and %q", r.shards, shards)
 		}
 		r.shards = total
-		r.skipped[pkg][match[1]] = true
+		r.skipped[pkg][test] = true
 	}
 	return nil
 }
@@ -178,8 +162,7 @@ func leafSeconds(ran map[string]float64) map[string]float64 {
 }
 
 func recordDuration(attempts map[string]map[string]float64, tc junit.Testcase) error {
-	split := splitAttempt(tc.Name)
-	name, attempt := split.name, split.attempt
+	name, attempt := junit.SplitAttempt(tc.Name)
 	if name == "" {
 		return nil
 	}

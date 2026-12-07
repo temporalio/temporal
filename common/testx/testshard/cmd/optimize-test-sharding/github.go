@@ -7,10 +7,7 @@ import (
 	"maps"
 	"os"
 	"path"
-	"path/filepath"
-	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"go.temporal.io/testx/github"
@@ -50,15 +47,17 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 	// same tests with the same assignment, and each gets its own sample of a unit's duration.
 	shards := 0
 	perVariant := make(map[string]map[testUnit]float64)
-	variants := groupByVariant(artifacts)
+	variants := github.GroupByVariant(artifacts)
 	for _, variant := range slices.Sorted(maps.Keys(variants)) {
-		paths, err := fetchReports(ctx, repo, dir, variants[variant])
+		paths, err := github.FetchArtifacts(ctx, repo, dir, variants[variant], func(name string) bool {
+			return strings.EqualFold(path.Ext(name), ".xml")
+		})
 		if err != nil {
 			return runResult{}, err
 		}
 		durations, variantShards, err := reportDurations(paths, packages)
 		if err == nil && requireAllShards && variantShards != 0 {
-			err = validateShardArtifacts(variants[variant], variantShards)
+			err = github.ValidateShardArtifacts(variants[variant], variantShards)
 		}
 		if err == nil {
 			shards, err = agreeOnShards(shards, variantShards)
@@ -88,28 +87,6 @@ func agreeOnShards(current, next int) (int, error) {
 		return 0, fmt.Errorf("variants disagree on the shard count: %d and %d", current, next)
 	}
 	return next, nil
-}
-
-// fetchReports downloads the JUnit reports of the artifacts into directories under dir.
-func fetchReports(ctx context.Context, repo, dir string, artifacts []github.Artifact) ([]string, error) {
-	var paths []string
-	for _, artifact := range artifacts {
-		if artifact.Expired {
-			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
-		}
-		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
-		if err := os.Mkdir(artifactDir, 0o755); err != nil {
-			return nil, err
-		}
-		files, err := github.FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, func(name string) bool {
-			return strings.EqualFold(path.Ext(name), ".xml")
-		})
-		if err != nil {
-			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
-		}
-		paths = append(paths, files...)
-	}
-	return paths, nil
 }
 
 // Ways to combine the durations that the variants of a run report for the same unit.
@@ -145,52 +122,4 @@ func combineVariants(variants map[string]map[testUnit]float64, how string) (map[
 		}
 	}
 	return units, nil
-}
-
-// groupByVariant groups the artifacts of one run by what they share besides the shard index and
-// the job: for example the database that the shards ran against.
-func groupByVariant(artifacts []github.Artifact) map[string][]github.Artifact {
-	variants := make(map[string][]github.Artifact)
-	for _, artifact := range artifacts {
-		name := artifact.Name
-		if parts := strings.Split(name, "--"); len(parts) >= 5 {
-			name = strings.Join(parts[4:], "--")
-		}
-		name = labeledShardIndex.ReplaceAllString(name, "-")
-		name = tripleDash.ReplaceAllString(name, "--")
-		variants[name] = append(variants[name], artifact)
-	}
-	return variants
-}
-
-var tripleDash = regexp.MustCompile(`-{3,}`)
-
-var (
-	labeledShardIndex  = regexp.MustCompile(`(?:^|[-_])shard[-_]?([0-9]+)(?:[-_]|$)`)
-	trailingShardIndex = regexp.MustCompile(`[-_]([0-9]+)$`)
-)
-
-func validateShardArtifacts(artifacts []github.Artifact, count int) error {
-	if len(artifacts) != count {
-		return fmt.Errorf("expected %d shard artifacts, found %d", count, len(artifacts))
-	}
-	seen := make(map[int]string, count)
-	for _, artifact := range artifacts {
-		match := labeledShardIndex.FindStringSubmatch(artifact.Name)
-		if match == nil {
-			match = trailingShardIndex.FindStringSubmatch(artifact.Name)
-		}
-		if match == nil {
-			return fmt.Errorf("artifact %q is missing a shard index", artifact.Name)
-		}
-		index, err := strconv.Atoi(match[1])
-		if err != nil || index >= count {
-			return fmt.Errorf("artifact %q has a shard index outside [0, %d)", artifact.Name, count)
-		}
-		if previous, ok := seen[index]; ok {
-			return fmt.Errorf("multiple artifacts for shard %d: %q and %q", index, previous, artifact.Name)
-		}
-		seen[index] = artifact.Name
-	}
-	return nil
 }

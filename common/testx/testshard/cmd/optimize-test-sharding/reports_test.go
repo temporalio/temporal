@@ -8,7 +8,6 @@ import (
 	"strings"
 	"testing"
 
-	"go.temporal.io/testx/github"
 	"go.temporal.io/testx/parallelsuite"
 	"gopkg.in/yaml.v3"
 )
@@ -130,21 +129,6 @@ func (s *reportsSuite) TestCombineVariantsWeighsTheSlowestOrTheAverageVariant() 
 	s.ErrorContains(err, `unknown variant weight "median"`)
 }
 
-func (s *reportsSuite) TestGroupByVariantSeparatesDatabasesButNotShardsOrJobs() {
-	artifacts := []github.Artifact{
-		{Name: "junit-xml--10--11--1--cass_es--shard0--functional-test"},
-		{Name: "junit-xml--10--12--1--cass_es--shard1--functional-test"},
-		{Name: "junit-xml--10--13--1--sqlite--shard0--functional-test"},
-		{Name: "junit-xml--10--14--1--sqlite--shard1--functional-test"},
-	}
-	groups := groupByVariant(artifacts)
-	s.Len(groups, 2)
-	for _, group := range groups {
-		s.Len(group, 2)
-		s.NoError(validateShardArtifacts(group, 2))
-	}
-}
-
 func (s *reportsSuite) TestReportDurationsRejectReportsThatDisagreeOnTheShardCount() {
 	one := s.writeReport(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">` +
 		`<skipped message="Skipping TestOne in test shard 1/2 (it runs in 2)"/></testcase></testsuite>`)
@@ -158,30 +142,4 @@ func (s *reportsSuite) TestReportDurationsRejectReportsThatDisagreeOnTheShardCou
 func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
 	_, _, err := reportDurations(nil, []string{"example.com/one"})
 	s.ErrorContains(err, "no JUnit XML files")
-}
-
-func (s *reportsSuite) TestValidateShardArtifacts() {
-	s.ErrorContains(validateShardArtifacts([]github.Artifact{
-		{Name: "cds-integration-junit-0"},
-	}, 2), "expected 2 shard artifacts, found 1")
-	s.NoError(validateShardArtifacts([]github.Artifact{
-		{Name: "cds-integration-junit-0"},
-		{Name: "cds-integration-junit-1"},
-	}, 2))
-	s.NoError(validateShardArtifacts([]github.Artifact{
-		{Name: "junit-xml--10--11--2--cass-es--shard0--functional-test"},
-		{Name: "junit-xml--10--12--2--cass-es--shard1--functional-test"},
-	}, 2))
-	s.ErrorContains(validateShardArtifacts([]github.Artifact{
-		{Name: "junit-shard0-attempt1"},
-		{Name: "junit-shard0-attempt2"},
-	}, 2), "multiple artifacts for shard 0")
-	s.ErrorContains(validateShardArtifacts([]github.Artifact{
-		{Name: "junit-0"},
-		{Name: "junit-2"},
-	}, 2), "shard index outside [0, 2)")
-	s.ErrorContains(validateShardArtifacts([]github.Artifact{
-		{Name: "junit-0"},
-		{Name: "junit-report"},
-	}, 2), "missing a shard index")
 }

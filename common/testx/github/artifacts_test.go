@@ -105,3 +105,105 @@ func (s *artifactsSuite) TestLatestAttemptArtifacts() {
 
 	s.Equal([]Artifact{other, current, unconventional}, selected) // sorted by name
 }
+
+func (s *artifactsSuite) TestGroupByVariantSeparatesDatabasesButNotShardsOrJobs() {
+	artifacts := []Artifact{
+		{Name: "junit-xml--10--11--1--cass_es--shard0--functional-test"},
+		{Name: "junit-xml--10--12--1--cass_es--shard1--functional-test"},
+		{Name: "junit-xml--10--13--1--sqlite--shard0--functional-test"},
+		{Name: "junit-xml--10--14--1--sqlite--shard1--functional-test"},
+	}
+	s.Equal(map[string][]Artifact{
+		"cass_es--functional-test": artifacts[:2],
+		"sqlite--functional-test":  artifacts[2:],
+	}, GroupByVariant(artifacts))
+}
+
+func (s *artifactsSuite) TestValidateShardArtifacts() {
+	tests := []struct {
+		name      string
+		artifacts []Artifact
+		wantErr   string
+	}{
+		{
+			name:      "missing artifact",
+			artifacts: []Artifact{{Name: "integration-junit-0"}},
+			wantErr:   "expected 2 shard artifacts, found 1",
+		},
+		{
+			name:      "trailing indices",
+			artifacts: []Artifact{{Name: "integration-junit-0"}, {Name: "integration-junit-1"}},
+		},
+		{
+			name: "labeled indices",
+			artifacts: []Artifact{
+				{Name: "junit-xml--10--11--2--cass-es--shard0--functional-test"},
+				{Name: "junit-xml--10--12--2--cass-es--shard1--functional-test"},
+			},
+		},
+		{
+			name:      "duplicate index",
+			artifacts: []Artifact{{Name: "junit-shard0-attempt1"}, {Name: "junit-shard0-attempt2"}},
+			wantErr:   `multiple artifacts for shard 0: "junit-shard0-attempt1" and "junit-shard0-attempt2"`,
+		},
+		{
+			name:      "index outside range",
+			artifacts: []Artifact{{Name: "junit-0"}, {Name: "junit-2"}},
+			wantErr:   `artifact "junit-2" has a shard index outside [0, 2)`,
+		},
+		{
+			name:      "overflowing index",
+			artifacts: []Artifact{{Name: "junit-0"}, {Name: "junit-99999999999999999999"}},
+			wantErr:   `artifact "junit-99999999999999999999" has a shard index outside [0, 2)`,
+		},
+		{
+			name:      "missing index",
+			artifacts: []Artifact{{Name: "junit-0"}, {Name: "junit-report"}},
+			wantErr:   `artifact "junit-report" is missing a shard index`,
+		},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func(s *artifactsSuite) {
+			err := ValidateShardArtifacts(tt.artifacts, 2)
+			if tt.wantErr == "" {
+				s.NoError(err)
+			} else {
+				s.EqualError(err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func (s *artifactsSuite) TestShardIndex() {
+	tests := []struct {
+		name     string
+		artifact string
+		index    int
+		ok       bool
+	}{
+		{name: "labeled index takes precedence", artifact: "junit-shard_3-10", index: 3, ok: true},
+		{name: "trailing index", artifact: "junit_2", index: 2, ok: true},
+		{name: "missing index", artifact: "junit-report"},
+		{name: "overflowing index", artifact: "junit-99999999999999999999"},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func(s *artifactsSuite) {
+			index, ok := ShardIndex(tt.artifact)
+			s.Equal(tt.ok, ok)
+			if ok {
+				s.Equal(tt.index, index)
+			}
+		})
+	}
+}
+
+func (s *artifactsSuite) TestFetchArtifactsRejectsExpiredArtifacts() {
+	dir := s.T().TempDir()
+	paths, err := FetchArtifacts(s.Context(), "owner/repo", dir, []Artifact{
+		{ID: 1, Name: "test-report", Expired: true},
+	}, func(string) bool { return true })
+	s.EqualError(err, `artifact "test-report" expired`)
+	s.Nil(paths)
+	_, err = os.Stat(filepath.Join(dir, "1"))
+	s.ErrorIs(err, os.ErrNotExist)
+}

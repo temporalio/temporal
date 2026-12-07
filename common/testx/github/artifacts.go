@@ -241,3 +241,24 @@ func FetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outp
 		return ExtractArtifactFiles(zipPath, outputDir, include)
 	}, backoff.WithBackOff(policy), backoff.WithMaxTries(artifactFetchAttempts))
 }
+
+// FetchArtifacts downloads the files selected by include into subdirectories of dir named
+// by artifact ID and returns their paths. It rejects expired artifacts.
+func FetchArtifacts(ctx context.Context, repo, dir string, artifacts []Artifact, include func(string) bool) ([]string, error) {
+	var paths []string
+	for _, artifact := range artifacts {
+		if artifact.Expired {
+			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+		}
+		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
+		if err := os.Mkdir(artifactDir, 0o755); err != nil {
+			return nil, err
+		}
+		files, err := FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, include)
+		if err != nil {
+			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+		}
+		paths = append(paths, files...)
+	}
+	return paths, nil
+}

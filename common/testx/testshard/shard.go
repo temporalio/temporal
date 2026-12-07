@@ -144,7 +144,7 @@ func (s Shard) SkipUnlessInShard(t *testing.T) {
 	}
 	index := s.testIndex(t.Name())
 	if index != s.index {
-		t.Skipf("Skipping %s in test shard %d/%d (it runs in %d)", t.Name(), s.index+1, s.total, index+1)
+		t.Skip(lanes.SkipMessage(t.Name(), s.index+1, s.total, index+1))
 	}
 	selectedTests.Store(t.Name(), struct{}{})
 	t.Cleanup(func() { selectedTests.Delete(t.Name()) })
