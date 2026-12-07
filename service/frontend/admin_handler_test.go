@@ -3378,3 +3378,73 @@ func TestStartAdminBatchOperationRejectsInvalidAllNamespacesQuery(t *testing.T) 
 		})
 	}
 }
+
+func TestMigrateScheduleToWorkflowClosedSource(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name         string
+		workflowType string
+		status       enumspb.WorkflowExecutionStatus
+		readErr      error
+		migrationErr error
+		wantSuccess  bool
+	}{
+		{name: "running scheduler", workflowType: legacyscheduler.WorkflowType, status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, wantSuccess: true},
+		{name: "missing workflow", readErr: serviceerror.NewNotFound("missing")},
+		{name: "closed scheduler", workflowType: legacyscheduler.WorkflowType, status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED},
+		{name: "running dummy", workflowType: dummy.DummyWFTypeName, status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
+		{name: "unknown workflow", workflowType: "unknown", status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
+		{name: "describe unavailable", readErr: serviceerror.NewUnavailable("read failed")},
+		{name: "different precondition failure", migrationErr: serviceerror.NewFailedPrecondition("different failure")},
+		{name: "source missing", migrationErr: serviceerror.NewNotFound("source missing")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			history := historyservicemock.NewMockHistoryServiceClient(gomock.NewController(t))
+			descReq := &historyservice.DescribeWorkflowExecutionRequest{
+				NamespaceId: "namespace-id",
+				Request: &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: "namespace", Execution: &commonpb.WorkflowExecution{WorkflowId: legacyscheduler.WorkflowIDPrefix + "schedule"},
+				},
+			}
+			initialRead := history.EXPECT().DescribeWorkflowExecution(gomock.Any(), descReq).Return(nil, serviceerror.NewNotFound("not migrated yet"))
+			migrationErr := tc.migrationErr
+			if migrationErr == nil {
+				migrationErr = serviceerror.NewFailedPrecondition(chasmscheduler.ErrClosed.(*serviceerror.FailedPrecondition).Message)
+			}
+			migrationCalled := false
+			handler := &AdminHandler{
+				historyClient: history,
+				schedulerClient: &fakeSchedulerClient{
+					migrateToWorkflowFn: func(context.Context, *schedulerpb.MigrateToWorkflowRequest) (*schedulerpb.MigrateToWorkflowResponse, error) {
+						migrationCalled = true
+						return nil, migrationErr
+					},
+				},
+			}
+			if tc.migrationErr == nil {
+				history.EXPECT().DescribeWorkflowExecution(gomock.Any(), descReq).After(initialRead).DoAndReturn(
+					func(context.Context, *historyservice.DescribeWorkflowExecutionRequest, ...grpc.CallOption) (*historyservice.DescribeWorkflowExecutionResponse, error) {
+						require.True(t, migrationCalled, "destination must be checked after the migration RPC")
+						if tc.readErr != nil {
+							return nil, tc.readErr
+						}
+						return &historyservice.DescribeWorkflowExecutionResponse{
+							WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{Type: &commonpb.WorkflowType{Name: tc.workflowType}, Status: tc.status},
+						}, nil
+					})
+			}
+			response, err := handler.migrateScheduleToWorkflow(context.Background(), &adminservice.MigrateScheduleRequest{
+				Namespace: "namespace", ScheduleId: "schedule", Identity: "test", RequestId: "retry",
+			}, "namespace-id")
+			require.True(t, migrationCalled)
+			if tc.wantSuccess {
+				require.NoError(t, err)
+				require.NotNil(t, response)
+			} else {
+				require.ErrorIs(t, err, migrationErr)
+				require.Nil(t, response)
+			}
+		})
+	}
+}

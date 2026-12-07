@@ -27,11 +27,13 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log/tag"
@@ -40,6 +42,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -983,6 +986,492 @@ func (s *ScheduleCHASMSuite) TestDescribeCatchupWindowAfterCreateAndUpdate() {
 			require.Equal(t, tc.expected, describe(t))
 		})
 	}
+}
+
+type scheduleCreatePath struct {
+	name  string
+	chasm bool
+}
+
+type ScheduleCreateRetrySuite struct {
+	parallelsuite.Suite[*ScheduleCreateRetrySuite]
+}
+
+func TestScheduleCreateRetrySuite(t *testing.T) {
+	parallelsuite.Run(t, &ScheduleCreateRetrySuite{})
+}
+
+// Each attempt writes a reservation, then a real scheduler. Exercise failures
+// at both boundaries and response loss after both writes commit.
+func (s *ScheduleCreateRetrySuite) TestFaults() {
+	for _, original := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+		for _, retry := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+			for _, failure := range []struct {
+				name           string
+				realPhase      bool
+				loseResponse   bool
+				wantSchedulers int
+				mustSucceed    bool
+			}{
+				{name: "before reservation", mustSucceed: true},
+				{name: "after reservation", realPhase: true},
+				{name: "response lost", loseResponse: true, wantSchedulers: 1, mustSucceed: true},
+			} {
+				s.Run(original.name+"/"+failure.name+"/retry "+retry.name, func(s *ScheduleCreateRetrySuite) {
+					f := newScheduleCreateRetryFixture(s)
+					const injected = "injected create failure"
+					var disable func()
+					if failure.loseResponse {
+						disable = f.env.InjectResponseFault(func(req, _ any, handlerErr error) error {
+							if _, ok := req.(*workflowservice.CreateScheduleRequest); ok && handlerErr == nil {
+								return serviceerror.NewInvalidArgument(injected)
+							}
+							return nil
+						})
+					} else {
+						disable = f.env.InjectRequestFault(func(req any) error {
+							if scheduleCreatePhase(req, original, failure.realPhase) {
+								return serviceerror.NewInvalidArgument(injected)
+							}
+							return nil
+						})
+					}
+					// A nonretryable injected error lets the test select the next frontend
+					// path explicitly while preserving the same client request ID.
+					err := f.create(original, "request")
+					disable()
+					s.ErrorContains(err, injected)
+					before := f.realSchedulers()
+					s.Equal(failure.wantSchedulers, before)
+					err = f.create(retry, "request")
+					f.requireResult(err, failure.mustSucceed, false)
+				})
+			}
+		}
+	}
+}
+
+func (s *ScheduleCreateRetrySuite) TestConflictToken() {
+	for _, original := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+		for _, retry := range []scheduleCreatePath{{name: "V1"}, {name: "V2", chasm: true}} {
+			s.Run(original.name+"/retry "+retry.name, func(s *ScheduleCreateRetrySuite) {
+				f := newScheduleCreateRetryFixture(s)
+				var mu sync.Mutex
+				creates := 0
+				unregister := f.env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+					grpcfaults.Scope{NamespaceID: f.env.NamespaceID(), NamespaceName: f.env.Namespace()},
+					func(_ context.Context, _ string, req any) *grpcfaults.Outcome {
+						switch req.(type) {
+						case *historyservice.StartWorkflowExecutionRequest, *schedulerpb.CreateSentinelRequest, *schedulerpb.CreateScheduleRequest:
+							mu.Lock()
+							creates++
+							mu.Unlock()
+						default:
+						}
+						return nil
+					})
+				s.T().Cleanup(unregister)
+				first, err := f.createResponse(original, "request")
+				s.NoError(err)
+				mu.Lock()
+				firstCreates := creates
+				mu.Unlock()
+				s.Equal(2, firstCreates)
+				repeated, err := f.createResponse(retry, "request")
+				s.NoError(err)
+				s.NotEmpty(first.GetConflictToken())
+				s.Equal(first.GetConflictToken(), repeated.GetConflictToken())
+				s.Equal(1, f.realSchedulers())
+				mu.Lock()
+				retryCreates := creates - firstCreates
+				mu.Unlock()
+				wantRetryCreates := 2
+				if !original.chasm && retry.chasm {
+					wantRetryCreates = 1
+				}
+				s.Equal(wantRetryCreates, retryCreates)
+			})
+		}
+	}
+}
+
+// These are reachable persisted states. Explicit request IDs preserve the
+// legacy encoding and exercise overlaps with the derived sentinel encoding.
+func (s *ScheduleCreateRetrySuite) TestStates() {
+	v1, v2 := scheduleCreatePath{name: "V1"}, scheduleCreatePath{name: "V2", chasm: true}
+	for _, state := range []struct {
+		name            string
+		dummy           bool
+		derivedDummyID  bool
+		closeDummy      bool
+		chasmSentinel   bool
+		realPath        *scheduleCreatePath
+		omitReservation bool
+		mustSucceed     bool
+	}{
+		{name: "empty", mustSucceed: true},
+		{name: "legacy dummy", dummy: true},
+		{name: "derived dummy", dummy: true, derivedDummyID: true},
+		{name: "closed legacy dummy", dummy: true, closeDummy: true},
+		{name: "closed derived dummy", dummy: true, derivedDummyID: true, closeDummy: true},
+		{name: "CHASM sentinel", chasmSentinel: true},
+		{name: "both reservations", dummy: true, derivedDummyID: true, chasmSentinel: true},
+		{name: "both legacy reservations", dummy: true, chasmSentinel: true},
+		{name: "closed legacy dummy and CHASM sentinel", dummy: true, closeDummy: true, chasmSentinel: true},
+		{name: "closed derived dummy and CHASM sentinel", dummy: true, derivedDummyID: true, closeDummy: true, chasmSentinel: true},
+		{name: "V1 real", realPath: &v1},
+		{name: "V2 real", realPath: &v2},
+		{name: "V1 real without reservation", realPath: &v1, omitReservation: true},
+		{name: "V2 real without reservation", realPath: &v2, omitReservation: true},
+	} {
+		for _, retry := range []scheduleCreatePath{v1, v2} {
+			for _, identity := range []struct {
+				name        string
+				ownerID     string
+				requestID   string
+				sameRequest bool
+			}{
+				{name: "same", ownerID: "request", requestID: "request", sameRequest: true},
+				{name: "foreign", ownerID: "request", requestID: "another-request"},
+				{name: "derived overlap", ownerID: "request", requestID: "schedule-sentinel:request"},
+				{name: "reverse overlap", ownerID: "schedule-sentinel:request", requestID: "request"},
+			} {
+				s.Run(state.name+"/retry "+retry.name+"/"+identity.name, func(s *ScheduleCreateRetrySuite) {
+					f := newScheduleCreateRetryFixture(s)
+					if state.dummy {
+						dummyID := identity.ownerID
+						if state.derivedDummyID {
+							dummyID = "schedule-sentinel:" + dummyID
+						}
+						f.plantDummy(dummyID)
+					}
+					if state.realPath != nil {
+						restore := func() {}
+						if state.omitReservation {
+							restore = f.env.OverrideDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, false)
+						}
+						err := f.create(*state.realPath, identity.ownerID)
+						restore()
+						s.NoError(err)
+					}
+					if state.closeDummy {
+						f.closeDummy()
+					}
+					if state.chasmSentinel {
+						_, err := f.env.GetTestCluster().SchedulerClient().CreateSentinel(s.Context(), &schedulerpb.CreateSentinelRequest{
+							NamespaceId: f.env.NamespaceID().String(), Namespace: f.env.Namespace().String(), ScheduleId: f.id,
+						})
+						s.NoError(err)
+					}
+					runsBefore := f.executionRuns()
+					before := f.realSchedulers()
+					err := f.create(retry, identity.requestID)
+					if before == 1 && !identity.sameRequest {
+						var conflict *serviceerror.WorkflowExecutionAlreadyStarted
+						s.ErrorAs(err, &conflict)
+						s.Equal(1, f.realSchedulers())
+						after := f.executionRuns()
+						for i, run := range runsBefore {
+							if run != "" {
+								s.Equal(run, after[i], "a foreign create must preserve existing executions")
+							}
+						}
+						return
+					}
+					if !identity.sameRequest && before == 0 && (state.chasmSentinel || (state.dummy && !state.closeDummy)) {
+						f.requireResult(err, false, true)
+						// A creator may use the other key space, but must preserve an
+						// existing foreign reservation even when its ID matches the client ID.
+						after := f.executionRuns()
+						for i, run := range runsBefore {
+							if run != "" {
+								s.Equal(run, after[i])
+							}
+						}
+						return
+					}
+					// Empty keys and retries of a completed create must succeed. An
+					// interrupted create may either recover immediately or ask for a retry.
+					f.requireResult(err, state.mustSucceed || before == 1, true)
+				})
+			}
+		}
+	}
+}
+
+// Hold both attempts after their reservations have committed. Exercise both
+// completion orders, including deduplication against a closed V1 dummy.
+func (s *ScheduleCreateRetrySuite) TestConcurrent() {
+	v1, v2 := scheduleCreatePath{name: "V1"}, scheduleCreatePath{name: "V2", chasm: true}
+	for _, original := range []scheduleCreatePath{v1, v2} {
+		for _, identity := range []struct {
+			name      string
+			requestID string
+			foreign   bool
+		}{
+			{name: "same request", requestID: "request"},
+			{name: "foreign request", requestID: "another-request", foreign: true},
+		} {
+			for _, reservation := range []struct {
+				name   string
+				closed bool
+			}{
+				{name: "running reservation"},
+				{name: "closed reservation", closed: true},
+			} {
+				for _, first := range []scheduleCreatePath{v1, v2} {
+					s.Run(original.name+" reserves first/"+reservation.name+"/"+identity.name+"/finish "+first.name+" first", func(s *ScheduleCreateRetrySuite) {
+						f := newScheduleCreateRetryFixture(s)
+						if reservation.closed {
+							f.plantDummy("schedule-sentinel:request")
+							f.closeDummy()
+						}
+						arrivedV1, arrivedV2 := make(chan struct{}, 1), make(chan struct{}, 1)
+						releaseV1, releaseV2 := make(chan struct{}), make(chan struct{})
+						var onceV1, onceV2 sync.Once
+						openV1 := func() { onceV1.Do(func() { close(releaseV1) }) }
+						openV2 := func() { onceV2.Do(func() { close(releaseV2) }) }
+						s.T().Cleanup(openV1)
+						s.T().Cleanup(openV2)
+						unregister := f.env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(
+							grpcfaults.Scope{NamespaceID: f.env.NamespaceID(), NamespaceName: f.env.Namespace()},
+							func(ctx context.Context, _ string, req any) *grpcfaults.Outcome {
+								var arrived chan struct{}
+								var release chan struct{}
+								switch {
+								case scheduleCreatePhase(req, v1, true):
+									arrived, release = arrivedV1, releaseV1
+								case scheduleCreatePhase(req, v2, true):
+									arrived, release = arrivedV2, releaseV2
+								default:
+									return nil
+								}
+								select {
+								case arrived <- struct{}{}:
+								default:
+								}
+								select {
+								case <-release:
+									return nil
+								case <-ctx.Done():
+									return &grpcfaults.Outcome{Error: ctx.Err()}
+								}
+							})
+						s.T().Cleanup(unregister)
+						resultV1, resultV2 := make(chan error, 1), make(chan error, 1)
+						startV1 := func() {
+							go func() { resultV1 <- f.create(v1, identity.requestID) }()
+							s.Rcv(arrivedV1)
+						}
+						startV2 := func() {
+							go func() { resultV2 <- f.create(v2, "request") }()
+							s.Rcv(arrivedV2)
+						}
+						if !original.chasm {
+							startV1()
+							startV2()
+						} else {
+							startV2()
+							startV1()
+						}
+						var errV1, errV2 error
+						if !first.chasm {
+							openV1()
+							errV1 = s.Rcv(resultV1)
+							openV2()
+							errV2 = s.Rcv(resultV2)
+						} else {
+							openV2()
+							errV2 = s.Rcv(resultV2)
+							openV1()
+							errV1 = s.Rcv(resultV1)
+						}
+						// Inspect persisted state before checking response classes so a double
+						// creation remains visible even when an attempt returns an incorrect error.
+						count := f.realSchedulers()
+						s.LessOrEqual(count, 1, "both backend schedulers must never be active")
+						for _, err := range []error{errV1, errV2} {
+							if err == nil {
+								s.Equal(1, count)
+							} else {
+								if identity.foreign {
+									if _, conflict := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); conflict {
+										continue
+									}
+								}
+								var unavailable *serviceerror.Unavailable
+								s.ErrorAs(err, &unavailable)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// The callbacks operate at the RPC boundary before each frontend phase.
+func scheduleCreatePhase(req any, path scheduleCreatePath, realPhase bool) bool {
+	if path.chasm {
+		if realPhase {
+			_, ok := req.(*schedulerpb.CreateScheduleRequest)
+			return ok
+		}
+		if start, ok := req.(*historyservice.StartWorkflowExecutionRequest); ok {
+			return start.GetStartRequest().GetWorkflowType().GetName() == dummy.DummyWFTypeName
+		}
+		return false
+	}
+	if realPhase {
+		start, ok := req.(*historyservice.StartWorkflowExecutionRequest)
+		return ok && start.GetStartRequest().GetWorkflowType().GetName() == scheduler.WorkflowType
+	}
+	_, ok := req.(*schedulerpb.CreateSentinelRequest)
+	return ok
+}
+
+type scheduleCreateRetryFixture struct {
+	parallelsuite.Scope
+	env *testcore.TestEnv
+	id  string
+}
+
+func newScheduleCreateRetryFixture(s *ScheduleCreateRetrySuite) *scheduleCreateRetryFixture {
+	s.T().Helper()
+	env := newScheduleEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerCreation, false),
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSchedulerSentinels, true))
+	return &scheduleCreateRetryFixture{Scope: s, env: env, id: env.Tv().WorkflowID()}
+}
+
+func (f *scheduleCreateRetryFixture) create(path scheduleCreatePath, requestID string) error {
+	_, err := f.createResponse(path, requestID)
+	return err
+}
+
+func (f *scheduleCreateRetryFixture) createResponse(path scheduleCreatePath, requestID string) (*workflowservice.CreateScheduleResponse, error) {
+	return f.env.FrontendClient().CreateSchedule(contextFactoryFor(path.chasm)(f.Context()), &workflowservice.CreateScheduleRequest{
+		Namespace: f.env.Namespace().String(), ScheduleId: f.id, RequestId: requestID,
+		Schedule: &schedulepb.Schedule{
+			Spec:  &schedulepb.ScheduleSpec{Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}}},
+			State: &schedulepb.ScheduleState{Paused: true},
+			Action: &schedulepb.ScheduleAction{Action: &schedulepb.ScheduleAction_StartWorkflow{
+				StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+					WorkflowId:   f.env.Tv().WithWorkflowIDNumber(1).WorkflowID(),
+					WorkflowType: f.env.Tv().WorkflowType(),
+					TaskQueue:    f.env.Tv().TaskQueue(),
+				},
+			}},
+		},
+	})
+}
+
+func (f *scheduleCreateRetryFixture) plantDummy(requestID string) {
+	f.TB().Helper()
+	_, err := f.env.GetTestCluster().HistoryClient().StartWorkflowExecution(f.Context(), common.CreateHistoryStartWorkflowRequest(
+		f.env.NamespaceID().String(), &workflowservice.StartWorkflowExecutionRequest{
+			Namespace: f.env.Namespace().String(), WorkflowId: scheduler.WorkflowIDPrefix + f.id,
+			WorkflowType: &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue}, RequestId: requestID,
+			WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+		}, nil, nil, time.Now().UTC()))
+	f.Require().NoError(err)
+}
+
+func (f *scheduleCreateRetryFixture) closeDummy() {
+	f.TB().Helper()
+	_, err := f.env.GetTestCluster().HistoryClient().TerminateWorkflowExecution(f.Context(), &historyservice.TerminateWorkflowExecutionRequest{
+		NamespaceId: f.env.NamespaceID().String(),
+		TerminateRequest: &workflowservice.TerminateWorkflowExecutionRequest{
+			Namespace: f.env.Namespace().String(), WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + f.id},
+		},
+	})
+	f.Require().NoError(err)
+}
+
+func (f *scheduleCreateRetryFixture) realSchedulers() int {
+	f.TB().Helper()
+	count := 0
+	v1, err := f.env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(f.Context(), &historyservice.DescribeWorkflowExecutionRequest{
+		NamespaceId: f.env.NamespaceID().String(),
+		Request: &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: f.env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + f.id},
+		},
+	})
+	if err != nil {
+		_, notFound := errors.AsType[*serviceerror.NotFound](err)
+		f.Require().True(notFound, "describe V1: %v", err)
+	} else if v1.GetWorkflowExecutionInfo().GetType().GetName() == scheduler.WorkflowType &&
+		v1.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+		count++
+	}
+	resp, err := f.env.AdminClient().DescribeMutableState(f.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: f.env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: f.id},
+		Archetype: string(chasm.SchedulerArchetype),
+	})
+	if err == nil {
+		state := resp.GetDatabaseMutableState()
+		node := state.GetChasmNodes()[""]
+		f.Require().NotNil(node)
+		var root schedulerpb.SchedulerState
+		f.Require().NoError(proto.Unmarshal(node.GetData().GetData(), &root))
+		if !root.GetSentinel() && state.GetExecutionState().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			count++
+		}
+	} else {
+		_, notFound := errors.AsType[*serviceerror.NotFound](err)
+		f.Require().True(notFound, "describe CHASM: %v", err)
+	}
+
+	return count
+}
+
+func (f *scheduleCreateRetryFixture) requireResult(err error, mustSucceed, allowConflict bool) {
+	f.TB().Helper()
+	count := f.realSchedulers()
+	f.Require().LessOrEqual(count, 1)
+	if err == nil {
+		f.Require().Equal(1, count, "success requires a real scheduler")
+		return
+	}
+	if mustSucceed {
+		f.Require().NoError(err)
+		return
+	}
+	if allowConflict {
+		if _, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); ok {
+			return
+		}
+	}
+	var unavailable *serviceerror.Unavailable
+	f.Require().ErrorAs(err, &unavailable, "an interrupted create must allow retry")
+}
+
+// Read running execution IDs independently of scheduler APIs, which hide sentinels.
+func (f *scheduleCreateRetryFixture) executionRuns() [2]string {
+	f.TB().Helper()
+	var runs [2]string
+	for i, execution := range []struct{ id, archetype string }{
+		{id: scheduler.WorkflowIDPrefix + f.id},
+		{id: f.id, archetype: string(chasm.SchedulerArchetype)},
+	} {
+		resp, err := f.env.AdminClient().DescribeMutableState(f.Context(), &adminservice.DescribeMutableStateRequest{
+			Namespace: f.env.Namespace().String(),
+			Execution: &commonpb.WorkflowExecution{WorkflowId: execution.id}, Archetype: execution.archetype,
+		})
+		if err != nil {
+			_, notFound := errors.AsType[*serviceerror.NotFound](err)
+			f.Require().True(notFound, "describe execution: %v", err)
+			continue
+		}
+		state := resp.GetDatabaseMutableState().GetExecutionState()
+		if state.GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
+			runs[i] = state.GetRunId()
+		}
+	}
+	return runs
 }
 
 type ScheduleV1Suite struct {
