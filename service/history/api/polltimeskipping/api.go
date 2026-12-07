@@ -24,7 +24,6 @@ import (
 const (
 	failedReasonIDMismatch           = "the requested fast_forward_id does not match the execution's current fast-forward"
 	failedReasonReset                = "the fast-forward was reset"
-	failedReasonExecutionEnded       = "the execution ended before the fast-forward completed"
 	failedReasonTimeSkippingDisabled = "time skipping was disabled before the fast-forward completed"
 )
 
@@ -67,7 +66,7 @@ func Invoke(
 		return newResponse(ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, ""), nil
 	}
 	if wfClosed {
-		return newFailedResponse(ffinfo, failedReasonExecutionEnded), nil
+		return newResponse(ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, ""), nil
 	}
 	if tsDisabled {
 		return newFailedResponse(ffinfo, failedReasonTimeSkippingDisabled), nil
@@ -146,7 +145,7 @@ func waitFastForwardNotification(
 			case ffinfo.GetHasCompleted():
 				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED, "", nil
 			case notif.GetWorkflowExecutionCompleted():
-				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED, failedReasonExecutionEnded, nil
+				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, "", nil
 			case tsDisabled:
 				return ffinfo, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED, failedReasonTimeSkippingDisabled, nil
 			default:
