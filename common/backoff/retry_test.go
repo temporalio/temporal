@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/server/common/clock"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -296,4 +297,64 @@ func TestExponentialBackoffOverflow(t *testing.T) {
 		}, 100)
 		require.Equal(t, 100*time.Second, interval)
 	})
+}
+
+type advancingRetryClock struct {
+	*clock.EventTimeSource
+	delays []time.Duration
+}
+
+func (c *advancingRetryClock) NewTimer(d time.Duration) (<-chan time.Time, clock.Timer) {
+	c.delays = append(c.delays, d)
+	ch, timer := c.EventTimeSource.NewTimer(d)
+	c.Advance(d)
+	return ch, timer
+}
+
+func (s *RetrySuite) TestRetryWithInjectedTimeSource() {
+	c := &advancingRetryClock{EventTimeSource: clock.NewEventTimeSource()}
+	attempts := 0
+	result, err := throttleRetryContextWithTimeSource(
+		context.Background(),
+		func(context.Context) (string, error) {
+			attempts++
+			if attempts < 3 {
+				return "", &someError{}
+			}
+			return "ok", nil
+		},
+		NewConstantDelayRetryPolicy(2*time.Second).WithMaximumAttempts(3),
+		nil, c,
+	)
+	s.NoError(err)
+	s.Equal("ok", result)
+	s.Equal([]time.Duration{2 * time.Second, 2 * time.Second}, c.delays)
+	s.Equal(0, c.NumTimers())
+	s.Equal(time.Unix(4, 0), c.Now())
+}
+
+type cancelingRetryClock struct {
+	*clock.EventTimeSource
+	cancel context.CancelFunc
+}
+
+func (c *cancelingRetryClock) NewTimer(d time.Duration) (<-chan time.Time, clock.Timer) {
+	ch, timer := c.EventTimeSource.NewTimer(d)
+	c.cancel()
+	return ch, timer
+}
+
+func (s *RetrySuite) TestRetryWithInjectedClockCancelsPendingTimer() {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := &cancelingRetryClock{EventTimeSource: clock.NewEventTimeSource(), cancel: cancel}
+	attempts := 0
+	last := &someError{}
+	_, err := throttleRetryContextWithTimeSource(ctx, func(context.Context) (string, error) {
+		attempts++
+		return "", last
+	}, NewConstantDelayRetryPolicy(time.Second), nil, c)
+	s.Equal(last, err)
+	s.Equal(1, attempts)
+	s.Equal(0, c.NumTimers())
 }
