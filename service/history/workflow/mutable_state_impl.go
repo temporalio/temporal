@@ -9240,7 +9240,15 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 	clearBuffer := historyMutation.DBClearBuffer
 	newEventsBatches := historyMutation.DBEventsBatches
 	ms.updatePendingEventIDs(historyMutation.ScheduledIDToStartedID, historyMutation.RequestIDToEventID)
-	_ = ms.repairSignalBacklinks(historyMutation.SignalRequestIDToEventID)
+	// Retry signal backlink repair after any earlier flush. History can be persisted if repair fails.
+	if err := ms.repairSignalBacklinks(historyMutation.SignalRequestIDToEventID); err != nil {
+		ms.logger.Warn("Unable to repair buffered signal backlinks",
+			tag.WorkflowNamespaceID(ms.executionInfo.GetNamespaceId()),
+			tag.WorkflowID(ms.executionInfo.GetWorkflowId()),
+			tag.WorkflowRunID(ms.executionState.GetRunId()),
+			tag.Error(err),
+		)
+	}
 
 	workflowEventsSeq := make([]*persistence.WorkflowEvents, len(newEventsBatches))
 	historyNodeTxnIDs, err := ms.shard.GenerateTaskIDs(len(newEventsBatches))

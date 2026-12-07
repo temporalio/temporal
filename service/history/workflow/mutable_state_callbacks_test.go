@@ -212,6 +212,30 @@ func (s *mutableStateSuite) TestRetryFlushedSignalBacklinkAtTransactionClose() {
 	s.Equal(signal.GetEventId(), wf.IncomingSignals[requestID].Get(chasmCtx).GetEventId())
 }
 
+func (s *mutableStateSuite) TestTransactionCloseLogsSignalBacklinkRepairFailure() {
+	s.mockConfig.EnableCHASMSignalBacklinks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	ms := s.enableChasmCallbacks(2)
+	s.Require().True(ms.ChasmSignalBacklinksEnabled())
+
+	signal, err := ms.AddWorkflowExecutionSignaled("signal", nil, "", nil, "signal-request", nil)
+	s.Require().NoError(err)
+	s.Require().Equal(common.BufferedEventID, signal.GetEventId())
+
+	// Keep the root unresolvable for both repair attempts.
+	treeLogger := log.NewNoopLogger()
+	ms.chasmTree = chasm.NewEmptyTree(chasm.NewRegistry(treeLogger), ms, chasm.DefaultPathEncoder, treeLogger, ms.metricsHandler)
+	logger := log.NewMockLogger(s.controller)
+	ms.logger = logger
+	ms.FlushBufferedEvents()
+	s.Require().Positive(signal.GetEventId())
+
+	logger.EXPECT().Warn("Unable to repair buffered signal backlinks", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any())
+	history, _, _, _, err := ms.closeTransactionPrepareEvents(historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.Require().Len(history, 1)
+	s.Equal([]*historypb.HistoryEvent{signal}, history[0].Events)
+}
+
 func (s *mutableStateSuite) TestChasmCompletionCallbacks_ValidateCallbackAddition() {
 	ms := s.enableChasmCallbacks(2)
 
