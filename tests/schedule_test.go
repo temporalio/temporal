@@ -396,7 +396,7 @@ func (s *ScheduleCHASMSuite) TestTimeSkippingFastForwardPropagatedToWorkflows() 
 				Interval: durationpb.New(week),
 				Phase:    durationpb.New(time.Duration(firstTick.UnixNano() % week.Nanoseconds())),
 			}}},
-			Action:   startWorkflowAction(env, testcore.RandomizeStr("sched-ff-propagation-wf"), wt),
+			Action:   env.startWorkflowAction(testcore.RandomizeStr("sched-ff-propagation-wf"), wt),
 			Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
 		},
 		InitialPatch: &schedulepb.SchedulePatch{TimeSkippingConfig: &commonpb.TimeSkippingConfig{
@@ -6494,10 +6494,10 @@ func (s *ScheduleCHASMSuite) TestOverlappingBackfillsNotCountedAsActionErrors() 
 	logs := env.StartNamespaceLogCapture()
 	sid, wid, wt := testcore.RandomizeStr("overlapping-backfills"), env.Tv().WorkflowID(), env.Tv().WorkflowType().Name
 	var runs atomic.Int32
-	registerCountingWorkflow(env, wt, &runs)
-	createSchedule(ctx, t, env, sid, &schedulepb.Schedule{
+	env.registerCountingWorkflow(wt, &runs)
+	env.createSchedule(ctx, t, sid, &schedulepb.Schedule{
 		Spec:   intervalSpec(noOpInterval),
-		Action: startWorkflowAction(env, wid, wt),
+		Action: env.startWorkflowAction(wid, wt),
 		State:  &schedulepb.ScheduleState{Paused: true},
 	})
 	describe := func(t require.TestingT) *workflowservice.DescribeScheduleResponse {
@@ -6509,7 +6509,7 @@ func (s *ScheduleCHASMSuite) TestOverlappingBackfillsNotCountedAsActionErrors() 
 	}
 
 	backfillTime := time.Now().UTC().Truncate(noOpInterval).Add(-noOpInterval)
-	patchSchedule(ctx, t, env, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+	env.patchSchedule(ctx, t, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 	var first *commonpb.WorkflowExecution
 	await.Require(ctx, t, func(t *await.T) {
 		actions := describe(t).GetInfo().GetRecentActions()
@@ -6518,7 +6518,7 @@ func (s *ScheduleCHASMSuite) TestOverlappingBackfillsNotCountedAsActionErrors() 
 	}, await.Timeout(awaitTimeout))
 	require.NoError(t, env.SdkClient().GetWorkflow(ctx, first.GetWorkflowId(), first.GetRunId()).Get(ctx, nil))
 
-	patchSchedule(ctx, t, env, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+	env.patchSchedule(ctx, t, sid, backfillPatch(backfillTime, backfillTime, enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 	await.Require(ctx, t, func(t *await.T) {
 		require.Equal(t, int64(2), describe(t).GetInfo().GetActionCount())
 		require.Equal(t, int32(2), runs.Load())
