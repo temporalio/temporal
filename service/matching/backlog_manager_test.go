@@ -824,8 +824,6 @@ func TestRewriteTaskRateLimit(t *testing.T) {
 		require.Empty(t, attempts)
 		require.Empty(t, results)
 
-		time.Sleep(time.Second)
-		synctest.Wait()
 		require.NoError(t, await.Rcv(t, results))
 		require.WithinDuration(t, start.Add(500*time.Millisecond), await.Rcv(t, attempts), time.Microsecond)
 		require.WithinDuration(t, start.Add(time.Second), await.Rcv(t, attempts), time.Microsecond)
