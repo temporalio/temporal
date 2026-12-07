@@ -1,13 +1,17 @@
 package workflow
 
 import (
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tests"
 	"go.temporal.io/server/service/history/workflow/update"
@@ -34,7 +38,10 @@ func TestIsWorkflowHeartbeatNotificationInputType(t *testing.T) {
 		{"signal", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, true},
 		{"cancellation", enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CANCEL_REQUESTED, true},
 		{"timer", enumspb.EVENT_TYPE_TIMER_FIRED, true},
-		{"activity result", enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, true},
+		{"activity completed", enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED, true},
+		{"activity failed", enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, true},
+		{"activity timed out", enumspb.EVENT_TYPE_ACTIVITY_TASK_TIMED_OUT, true},
+		{"activity canceled", enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED, true},
 		{"child workflow result", enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED, true},
 		{"nexus result", enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT, true},
 		{"child workflow started", enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_STARTED, true},
@@ -52,12 +59,122 @@ func TestIsWorkflowHeartbeatNotificationInputType(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			require.Equal(t, tc.eligible, isWorkflowHeartbeatNotificationInputType(tc.eventType))
+			require.Equal(t, tc.eligible, IsWorkflowHeartbeatNotificationInputType(tc.eventType))
 		})
 	}
 }
 
-func TestEmitWorkflowHeartbeatNotificationBufferedInputMetrics(t *testing.T) {
+func TestIsWorkflowHeartbeatNotificationEnabled(t *testing.T) {
+	t.Parallel()
+	testCases := []struct {
+		name    string
+		want    bool
+		percent int
+	}{
+		{"zero percent disables all", false, 0},
+		{"hundred percent enables all", true, 100},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			shard := historyi.NewMockShardContext(gomock.NewController(t))
+			shard.EXPECT().GetConfig().Return(&configs.Config{
+				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return tc.percent },
+			})
+			require.Equal(t, tc.want, isWorkflowHeartbeatNotificationEnabled(shard, "namespace", "workflow"))
+		})
+	}
+}
+
+func TestWorkflowHeartbeatNotificationRolloutIsSticky(t *testing.T) {
+	t.Parallel()
+	shard := historyi.NewMockShardContext(gomock.NewController(t))
+	shard.EXPECT().GetConfig().Return(&configs.Config{
+		WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 50 },
+	}).AnyTimes()
+
+	selected := 0
+	for i := range 100 {
+		workflowID := "workflow-" + strconv.Itoa(i)
+		first := isWorkflowHeartbeatNotificationEnabled(shard, "namespace", workflowID)
+		require.Equal(t, first, isWorkflowHeartbeatNotificationEnabled(shard, "namespace", workflowID))
+		if first {
+			selected++
+		}
+	}
+	require.Positive(t, selected)
+	require.Less(t, selected, 100)
+}
+
+func TestHasBufferedWorkflowHeartbeatNotificationInput(t *testing.T) {
+	t.Parallel()
+	input := &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_TIMER_FIRED}
+	newInput := &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_TIMER_FIRED}
+	nonInput := &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED}
+	newEvents := make([]*historypb.HistoryEvent, 5)
+	for i := range newEvents {
+		eventType := enumspb.EVENT_TYPE_TIMER_FIRED
+		if i%2 == 0 {
+			eventType = enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED
+		}
+		newEvents[i] = &historypb.HistoryEvent{EventType: eventType}
+	}
+	for _, tc := range []struct {
+		name      string
+		buffered  []*historypb.HistoryEvent
+		newEvents []*historypb.HistoryEvent
+		found     bool
+		checked   int
+	}{
+		{name: "empty buffer"},
+		{name: "prior input", buffered: []*historypb.HistoryEvent{input, nonInput}, found: true, checked: 1},
+		{name: "only non-input events", buffered: []*historypb.HistoryEvent{nonInput}, checked: 1},
+		{name: "only new input", buffered: []*historypb.HistoryEvent{newInput}, newEvents: []*historypb.HistoryEvent{newInput}, checked: 1},
+		{name: "prior and new inputs of the same type", buffered: []*historypb.HistoryEvent{newInput, input}, newEvents: []*historypb.HistoryEvent{newInput}, found: true, checked: 2},
+		{name: "only new events", buffered: newEvents, newEvents: newEvents, checked: 5},
+		{name: "new events before prior input", buffered: append(slices.Clone(newEvents), input), newEvents: newEvents, found: true, checked: 6},
+		{name: "new events before a long non-input prefix", buffered: append(append(slices.Clone(newEvents), slices.Repeat([]*historypb.HistoryEvent{nonInput}, 100)...), input), newEvents: newEvents, found: true, checked: 106},
+		{name: "input after a non-input prefix stops the scan", buffered: append(slices.Repeat([]*historypb.HistoryEvent{nonInput}, 6), input, nonInput), found: true, checked: 7},
+		{name: "only a long non-input prefix", buffered: slices.Repeat([]*historypb.HistoryEvent{nonInput}, 100), checked: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			checked := 0
+			ms.EXPECT().HasAnyBufferedEvent(gomock.Any()).DoAndReturn(func(filter func(*historypb.HistoryEvent) bool) bool {
+				return slices.ContainsFunc(tc.buffered, func(event *historypb.HistoryEvent) bool {
+					checked++
+					return filter(event)
+				})
+			})
+			require.Equal(t, tc.found, HasBufferedWorkflowHeartbeatNotificationInput(ms, tc.newEvents))
+			require.Equal(t, tc.checked, checked)
+		})
+	}
+}
+
+func TestHasBufferedWorkflowHeartbeatNotificationInputSequentialInputs(t *testing.T) {
+	t.Parallel()
+	var buffered []*historypb.HistoryEvent
+	for range 6 {
+		buffered = append(buffered, &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED})
+	}
+	ms := historyi.NewMockMutableState(gomock.NewController(t))
+	ms.EXPECT().HasAnyBufferedEvent(gomock.Any()).DoAndReturn(func(filter func(*historypb.HistoryEvent) bool) bool {
+		return slices.ContainsFunc(buffered, filter)
+	}).AnyTimes()
+	for i, eventType := range []enumspb.EventType{
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+		enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+		enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED,
+	} {
+		event := &historypb.HistoryEvent{EventType: eventType}
+		buffered = append(buffered, event)
+		require.Equal(t, i > 0, HasBufferedWorkflowHeartbeatNotificationInput(ms, []*historypb.HistoryEvent{event}), "input %d", i)
+	}
+}
+
+func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 	t.Parallel()
 	testCases := []struct {
 		name          string
@@ -91,7 +208,7 @@ func TestEmitWorkflowHeartbeatNotificationBufferedInputMetrics(t *testing.T) {
 			bufferedTypes: []string{"TimerFired"},
 		},
 		{
-			name:          "multiple inputs in one transaction",
+			name:          "multiple events in one transaction",
 			started:       true,
 			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_TIMER_FIRED, enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED},
 			bufferedTypes: []string{"TimerFired", "ActivityTaskCompleted"},
@@ -103,6 +220,38 @@ func TestEmitWorkflowHeartbeatNotificationBufferedInputMetrics(t *testing.T) {
 			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED},
 			priorEvents:   []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED},
 			bufferedTypes: []string{"NexusOperationCompleted"},
+			firstType:     "NexusOperationCompleted",
+		},
+		{
+			name:          "activity start before signal",
+			started:       true,
+			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED},
+			priorEvents:   []enumspb.EventType{enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED},
+			bufferedTypes: []string{"WorkflowExecutionSignaled"},
+			firstType:     "WorkflowExecutionSignaled",
+		},
+		{
+			name:          "activity start before completion",
+			started:       true,
+			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED},
+			priorEvents:   []enumspb.EventType{enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED},
+			bufferedTypes: []string{"ActivityTaskCompleted"},
+			firstType:     "ActivityTaskCompleted",
+		},
+		{
+			name:          "activity start with pending update",
+			started:       true,
+			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED},
+			priorEvents:   []enumspb.EventType{enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED},
+			pendingUpdate: true,
+			bufferedTypes: []string{"WorkflowExecutionSignaled"},
+		},
+		{
+			name:          "prior input of the same type",
+			started:       true,
+			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_TIMER_FIRED},
+			priorEvents:   []enumspb.EventType{enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED, enumspb.EVENT_TYPE_TIMER_FIRED},
+			bufferedTypes: []string{"TimerFired"},
 		},
 		{
 			name:      "workflow task not started",
@@ -118,7 +267,7 @@ func TestEmitWorkflowHeartbeatNotificationBufferedInputMetrics(t *testing.T) {
 			nilNamespace: true,
 		},
 		{
-			name:      "no eligible input",
+			name:      "no eligible event",
 			started:   true,
 			newEvents: []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_PAUSED},
 		},
@@ -127,19 +276,30 @@ func TestEmitWorkflowHeartbeatNotificationBufferedInputMetrics(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			newEvents := make([]*historypb.HistoryEvent, 0, len(tc.newEvents))
+			for _, eventType := range tc.newEvents {
+				newEvents = append(newEvents, &historypb.HistoryEvent{EventType: eventType})
+			}
+			var bufferedEvents []*historypb.HistoryEvent
+			for _, eventType := range tc.priorEvents {
+				bufferedEvents = append(bufferedEvents, &historypb.HistoryEvent{EventType: eventType})
+			}
+			bufferedEvents = append(bufferedEvents, newEvents...)
 			controller := gomock.NewController(t)
 			mutableState := historyi.NewMockMutableState(controller)
 			if len(tc.newEvents) > 0 {
 				mutableState.EXPECT().HasStartedWorkflowTask().Return(tc.started)
 			}
 			if tc.started && (len(tc.bufferedTypes) > 0 || tc.nilNamespace) {
-				mutableState.EXPECT().NumBufferedEvents().Return(len(tc.priorEvents) + len(tc.newEvents))
+				mutableState.EXPECT().HasAnyBufferedEvent(gomock.Any()).DoAndReturn(func(filter func(*historypb.HistoryEvent) bool) bool {
+					return slices.ContainsFunc(bufferedEvents, filter)
+				})
 				namespaceEntry := tests.GlobalNamespaceEntry
 				if tc.nilNamespace {
 					namespaceEntry = nil
 				}
 				mutableState.EXPECT().GetNamespaceEntry().Return(namespaceEntry)
-				if len(tc.priorEvents) == 0 || tc.firstType != "" || tc.pendingUpdate {
+				if !slices.ContainsFunc(tc.priorEvents, IsWorkflowHeartbeatNotificationInputType) {
 					mutableState.EXPECT().GetCurrentVersion().Return(int64(1))
 				}
 			}
@@ -149,16 +309,19 @@ func TestEmitWorkflowHeartbeatNotificationBufferedInputMetrics(t *testing.T) {
 			defer metricsHandler.StopCapture(capture)
 			workflowContext := &ContextImpl{
 				MutableState:   mutableState,
+				workflowKey:    definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
 				metricsHandler: metricsHandler,
 				updateRegistry: bufferedWorkflowHeartbeatNotificationUpdateRegistry{
 					hasOutgoing: tc.pendingUpdate,
 				},
 			}
-			newEvents := make([]*historypb.HistoryEvent, 0, len(tc.newEvents))
-			for _, eventType := range tc.newEvents {
-				newEvents = append(newEvents, &historypb.HistoryEvent{EventType: eventType})
+			shard := historyi.NewMockShardContext(controller)
+			if tc.firstType != "" {
+				shard.EXPECT().GetConfig().Return(&configs.Config{
+					WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 0 },
+				})
 			}
-			workflowContext.emitWorkflowHeartbeatNotificationBufferedInputMetrics(newEvents)
+			workflowContext.handleWorkflowHeartbeatNotification(shard, newEvents)
 
 			buffered := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationBufferedInput.Name())
 			require.Len(t, buffered, len(tc.bufferedTypes))

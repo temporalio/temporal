@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
@@ -12,12 +13,16 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	namespacepb "go.temporal.io/api/namespace/v1"
 	"go.temporal.io/api/operatorservice/v1"
+	replicationpb "go.temporal.io/api/replication/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/authorization"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
@@ -27,10 +32,14 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resourcetest"
 	"go.temporal.io/server/common/searchattribute"
+	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/mocksdk"
+	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/service/worker/deletenamespace"
 	delnserrors "go.temporal.io/server/service/worker/deletenamespace/errors"
 	"go.uber.org/mock/gomock"
+	expmaps "golang.org/x/exp/maps"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 )
@@ -73,7 +82,10 @@ func (s *operatorHandlerSuite) SetupTest() {
 	)
 
 	args := NewOperatorHandlerImplArgs{
-		&Config{NumHistoryShards: 4},
+		&Config{
+			NumHistoryShards: 4,
+			EnableElasticsearchNamespaceSearchAttributeAliases: dynamicconfig.GetBoolPropertyFn(false),
+		},
 		s.mockResource.Logger,
 		nil,
 		s.mockResource.GetSDKClientFactory(),
@@ -87,6 +99,26 @@ func (s *operatorHandlerSuite) SetupTest() {
 		s.mockResource.GetClientFactory(),
 		s.mockResource.NamespaceCache,
 		endpointClient,
+		newNamespaceHandler(
+			s.mockResource.Logger,
+			wideevents.NoopLogger(),
+			s.mockResource.MetadataMgr,
+			s.mockResource.NamespaceCache,
+			s.mockResource.GetClusterMetadata(),
+			nil,
+			nil,
+			nil,
+			nil,
+			nil,
+			clock.NewRealTimeSource(),
+			NewConfig(dynamicconfig.NewNoopCollection(), 4),
+			nil,
+			metrics.NoopMetricsHandler,
+			namespace.NewDefaultReplicationResolverFactory(),
+		),
+		s.mockResource.ClientBean,
+		// Authorization is not configured by default: every call is allowed.
+		s.newAuthInterceptor(authorization.NewNoopAuthorizer()),
 	}
 	s.handler = NewOperatorHandlerImpl(args)
 	s.handler.Start()
@@ -173,7 +205,6 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes() {
 				SearchAttributes: map[string]enumspb.IndexedValueType{
 					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
 				},
-				Namespace: testNamespace,
 			},
 			storeNames:                []string{esconfig.PersistenceName},
 			indexName:                 testIndexName,
@@ -190,7 +221,7 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes() {
 
 			saTypeMap := searchattribute.TestNameTypeMap()
 			if len(tc.storeNames) > 0 && tc.storeNames[0] == esconfig.PersistenceName {
-				saTypeMap = searchattribute.TestNameTypeMap()
+				saTypeMap = searchattribute.TestEsNameTypeMap()
 			}
 
 			if tc.getSearchAttributesCalled {
@@ -200,26 +231,19 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes() {
 			}
 
 			if tc.addInternalSuccess {
-				// Mock the frontend client calls for getNamespaceInfo and updateNamespaceAliases
-				s.mockResource.ClientFactory.EXPECT().
-					NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
-					Return(nil, s.mockResource.GetFrontendClient(), nil).
-					AnyTimes()
-				s.mockResource.FrontendClient.EXPECT().
-					DescribeNamespace(
+				s.mockResource.VisibilityManager.EXPECT().
+					AddSearchAttributes(
 						gomock.Any(),
-						&workflowservice.DescribeNamespaceRequest{Namespace: testNamespace},
+						&manager.AddSearchAttributesRequest{SearchAttributes: tc.request.SearchAttributes},
 					).
-					Return(&workflowservice.DescribeNamespaceResponse{
-						Config: &namespacepb.NamespaceConfig{
-							CustomSearchAttributeAliases: searchattribute.TestAliases,
-						},
-					}, nil).
-					AnyTimes()
-				s.mockResource.FrontendClient.EXPECT().
-					UpdateNamespace(gomock.Any(), gomock.Any()).
-					Return(&workflowservice.UpdateNamespaceResponse{}, nil).
-					AnyTimes()
+					Return(nil)
+				s.mockResource.SearchAttributesManager.EXPECT().
+					SaveSearchAttributes(
+						gomock.Any(),
+						tc.indexName,
+						gomock.Any(),
+					).
+					Return(nil)
 			}
 
 			_, err := s.handler.AddSearchAttributes(ctx, tc.request)
@@ -266,6 +290,19 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes_DualVisibility() {
 			addVisManager1Err: errors.New("mock error add vis manager 1"),
 			expectedErrMsg:    "mock error add vis manager 1",
 		},
+		{
+			name: "fail: failed to add search attributes to visibility manager 2",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			addVisManager1:    true,
+			addVisManager2:    true,
+			addVisManager2Err: errors.New("mock error add vis manager 2"),
+			expectedErrMsg:    "mock error add vis manager 2",
+		},
 	}
 
 	for _, tc := range testCases {
@@ -298,53 +335,39 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributes_DualVisibility() {
 				Return(searchattribute.TestNameTypeMap(), nil).
 				AnyTimes()
 
-			if tc.addVisManager1 {
-				// Mock the frontend client calls for getNamespaceInfo and updateNamespaceAliases
-				s.mockResource.ClientFactory.EXPECT().
-					NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
-					Return(nil, s.mockResource.GetFrontendClient(), nil).
-					AnyTimes()
-				s.mockResource.FrontendClient.EXPECT().
-					DescribeNamespace(
-						gomock.Any(),
-						&workflowservice.DescribeNamespaceRequest{Namespace: testNamespace},
-					).
-					Return(&workflowservice.DescribeNamespaceResponse{
+			// Both stores read the namespace aliases: the Elasticsearch store to skip names that
+			// are already aliases, and the SQL store to assign new aliases.
+			s.mockResource.ClientFactory.EXPECT().
+				NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+				Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
+			s.mockResource.FrontendClient.EXPECT().
+				DescribeNamespace(
+					gomock.Any(),
+					&workflowservice.DescribeNamespaceRequest{Namespace: testNamespace},
+				).
+				Return(
+					&workflowservice.DescribeNamespaceResponse{
 						Config: &namespacepb.NamespaceConfig{
 							CustomSearchAttributeAliases: searchattribute.TestAliases,
 						},
-					}, nil).
-					AnyTimes()
-				s.mockResource.FrontendClient.EXPECT().
-					UpdateNamespace(gomock.Any(), gomock.Any()).
-					Return(&workflowservice.UpdateNamespaceResponse{}, tc.addVisManager1Err).
-					AnyTimes()
+					},
+					nil,
+				).AnyTimes()
+
+			if tc.addVisManager1 {
+				mockVisManager1.EXPECT().AddSearchAttributes(
+					gomock.Any(),
+					&manager.AddSearchAttributesRequest{SearchAttributes: tc.request.SearchAttributes},
+				).Return(nil)
+				s.mockResource.SearchAttributesManager.EXPECT().
+					SaveSearchAttributes(gomock.Any(), testIndexName1, gomock.Any()).
+					Return(tc.addVisManager1Err)
 			}
 
-			if tc.addVisManager2 && !tc.addVisManager1 {
-				// Only set up frontend mocks if visManager1 didn't already set them up
-				s.mockResource.ClientFactory.EXPECT().
-					NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
-					Return(nil, s.mockResource.GetFrontendClient(), nil).
-					AnyTimes()
-				s.mockResource.FrontendClient.EXPECT().
-					DescribeNamespace(
-						gomock.Any(),
-						&workflowservice.DescribeNamespaceRequest{Namespace: testNamespace},
-					).
-					Return(
-						&workflowservice.DescribeNamespaceResponse{
-							Config: &namespacepb.NamespaceConfig{
-								CustomSearchAttributeAliases: searchattribute.TestAliases,
-							},
-						},
-						nil,
-					).
-					AnyTimes()
+			if tc.addVisManager2 {
 				s.mockResource.FrontendClient.EXPECT().
 					UpdateNamespace(gomock.Any(), gomock.Any()).
-					Return(&workflowservice.UpdateNamespaceResponse{}, tc.addVisManager2Err).
-					AnyTimes()
+					Return(&workflowservice.UpdateNamespaceResponse{}, tc.addVisManager2Err)
 			}
 
 			_, err := s.handler.AddSearchAttributes(ctx, tc.request)
@@ -365,8 +388,11 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 		storeName              string
 		indexName              string
 		getSearchAttributesErr error
-		addCalled              bool
-		addErr                 error
+		addEsCalled            bool
+		addEsSchemaErr         error
+		addEsMetadataErr       error
+		addSQLCalled           bool
+		addSQLErr              error
 		expectedErrMsg         string
 	}{
 		{
@@ -387,13 +413,25 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 				SearchAttributes: map[string]enumspb.IndexedValueType{
 					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
 				},
-				Namespace: testNamespace,
 			},
 			storeName:      esconfig.PersistenceName,
 			indexName:      testIndexName,
-			addCalled:      true,
-			addErr:         errors.New("mock error add es schema"),
+			addEsCalled:    true,
+			addEsSchemaErr: errors.New("mock error add es schema"),
 			expectedErrMsg: "mock error add es schema",
+		},
+		{
+			name: "fail: cannot save search attributes",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			storeName:        esconfig.PersistenceName,
+			indexName:        testIndexName,
+			addEsCalled:      true,
+			addEsMetadataErr: errors.New("mock error add es metadata"),
+			expectedErrMsg:   "mock error add es metadata",
 		},
 		{
 			name: "success: add search attributes to elasticsearch visibility",
@@ -401,11 +439,10 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 				SearchAttributes: map[string]enumspb.IndexedValueType{
 					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
 				},
-				Namespace: testNamespace,
 			},
 			storeName:      esconfig.PersistenceName,
 			indexName:      testIndexName,
-			addCalled:      true,
+			addEsCalled:    true,
 			expectedErrMsg: "",
 		},
 		{
@@ -418,8 +455,8 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 			},
 			storeName:      mysql.PluginName,
 			indexName:      testIndexName,
-			addCalled:      true,
-			addErr:         errors.New("mock error add sql mapping"),
+			addSQLCalled:   true,
+			addSQLErr:      errors.New("mock error add sql mapping"),
 			expectedErrMsg: "mock error add sql mapping",
 		},
 		{
@@ -432,7 +469,7 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 			},
 			storeName:      mysql.PluginName,
 			indexName:      testIndexName,
-			addCalled:      true,
+			addSQLCalled:   true,
 			expectedErrMsg: "",
 		},
 	}
@@ -441,35 +478,52 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 		s.Run(tc.name, func() {
 			saTypeMap := searchattribute.TestNameTypeMap()
 			if tc.storeName == esconfig.PersistenceName {
-				saTypeMap = searchattribute.TestNameTypeMap()
+				saTypeMap = searchattribute.TestEsNameTypeMap()
 			}
 
 			s.mockResource.SearchAttributesManager.EXPECT().
 				GetSearchAttributes(tc.indexName, true).
 				Return(saTypeMap, tc.getSearchAttributesErr)
+			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{tc.storeName})
 			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(tc.indexName)
 
-			if tc.addCalled {
-				// Mock the frontend client calls for getNamespaceInfo and updateNamespaceAliases
+			if tc.addEsCalled {
+				s.mockResource.VisibilityManager.EXPECT().AddSearchAttributes(
+					gomock.Any(),
+					&manager.AddSearchAttributesRequest{SearchAttributes: tc.request.SearchAttributes},
+				).Return(tc.addEsSchemaErr)
+
+				if tc.addEsSchemaErr == nil {
+					expectedNewCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
+					maps.Copy(expectedNewCustomSearchAttributes, tc.request.SearchAttributes)
+					s.mockResource.SearchAttributesManager.EXPECT().
+						SaveSearchAttributes(gomock.Any(), tc.indexName, expectedNewCustomSearchAttributes).
+						Return(tc.addEsMetadataErr)
+				}
+			}
+
+			if tc.addSQLCalled {
 				s.mockResource.ClientFactory.EXPECT().
 					NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
-					Return(nil, s.mockResource.GetFrontendClient(), nil).
-					AnyTimes()
+					Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
+
 				s.mockResource.FrontendClient.EXPECT().
 					DescribeNamespace(
 						gomock.Any(),
 						&workflowservice.DescribeNamespaceRequest{Namespace: testNamespace},
 					).
-					Return(&workflowservice.DescribeNamespaceResponse{
-						Config: &namespacepb.NamespaceConfig{
-							CustomSearchAttributeAliases: searchattribute.TestAliases,
+					Return(
+						&workflowservice.DescribeNamespaceResponse{
+							Config: &namespacepb.NamespaceConfig{
+								CustomSearchAttributeAliases: searchattribute.TestAliases,
+							},
 						},
-					}, nil).
-					AnyTimes()
+						nil,
+					)
+
 				s.mockResource.FrontendClient.EXPECT().
 					UpdateNamespace(gomock.Any(), gomock.Any()).
-					Return(&workflowservice.UpdateNamespaceResponse{}, tc.addErr).
-					AnyTimes()
+					Return(&workflowservice.UpdateNamespaceResponse{}, tc.addSQLErr)
 			}
 
 			err := s.handler.addSearchAttributesInternal(ctx, tc.request, s.mockResource.VisibilityManager)
@@ -482,14 +536,710 @@ func (s *operatorHandlerSuite) Test_AddSearchAttributesInternal() {
 	}
 }
 
-func (s *operatorHandlerSuite) Test_ListSearchAttributes() {
+func (s *operatorHandlerSuite) Test_AddSearchAttributesElasticsearch() {
+	ctx := context.Background()
+	testCases := []struct {
+		name                  string
+		request               *operatorservice.AddSearchAttributesRequest
+		passValidation        bool
+		customAttributesToAdd map[string]enumspb.IndexedValueType
+		addEsSchemaErr        error
+		addEsMetadataErr      error
+		expectedErrMsg        string
+	}{
+		{
+			name: "success",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			passValidation: true,
+			customAttributesToAdd: map[string]enumspb.IndexedValueType{
+				"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+			},
+			expectedErrMsg: "",
+		},
+		{
+			name: "success: search attribute already exists",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomKeywordField": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			expectedErrMsg: "",
+		},
+		{
+			name: "success: mix new and already exists search attributes",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr":         enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					"CustomKeywordField": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			passValidation: true,
+			customAttributesToAdd: map[string]enumspb.IndexedValueType{
+				"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+			},
+			expectedErrMsg: "",
+		},
+
+		{
+			name: "fail: cannot add elasticsearch schema",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			passValidation: true,
+			customAttributesToAdd: map[string]enumspb.IndexedValueType{
+				"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+			},
+			addEsSchemaErr: errors.New("mock error add es schema"),
+			expectedErrMsg: fmt.Sprintf(
+				errUnableToSaveSearchAttributesMessage,
+				errors.New("mock error add es schema"),
+			),
+		},
+		{
+			name: "fail: cannot save search attributes metadata",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			passValidation: true,
+			customAttributesToAdd: map[string]enumspb.IndexedValueType{
+				"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+			},
+			addEsMetadataErr: errors.New("mock error save metadata"),
+			expectedErrMsg: fmt.Sprintf(
+				errUnableToSaveSearchAttributesMessage,
+				errors.New("mock error save metadata"),
+			),
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			saTypeMap := searchattribute.TestEsNameTypeMap()
+			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+			s.mockResource.SearchAttributesManager.EXPECT().
+				GetSearchAttributes(testIndexName, true).
+				Return(saTypeMap, nil)
+
+			if tc.passValidation {
+				s.mockResource.VisibilityManager.EXPECT().AddSearchAttributes(
+					gomock.Any(),
+					&manager.AddSearchAttributesRequest{SearchAttributes: tc.customAttributesToAdd},
+				).Return(tc.addEsSchemaErr)
+
+				if tc.addEsSchemaErr == nil {
+					expectedNewCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
+					maps.Copy(expectedNewCustomSearchAttributes, tc.customAttributesToAdd)
+					s.mockResource.SearchAttributesManager.EXPECT().
+						SaveSearchAttributes(gomock.Any(), testIndexName, expectedNewCustomSearchAttributes).
+						Return(tc.addEsMetadataErr)
+				}
+			}
+
+			err := s.handler.addSearchAttributesElasticsearch(
+				ctx,
+				tc.request,
+				s.mockResource.VisibilityManager,
+			)
+			if tc.expectedErrMsg == "" {
+				s.NoError(err)
+			} else {
+				s.ErrorContains(err, tc.expectedErrMsg)
+			}
+		})
+	}
+}
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributesElasticsearch_SkipsNamespaceAliases() {
+	for _, tc := range []struct {
+		name        string
+		describeErr error
+		expectedAdd map[string]enumspb.IndexedValueType
+	}{
+		{
+			// CustomerId is already an alias of the namespace, so only NewAttr is added.
+			name:        "namespace alias",
+			expectedAdd: map[string]enumspb.IndexedValueType{"NewAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+		},
+		{
+			// The namespace is optional for cluster-level custom search attributes.
+			name:        "namespace not found",
+			describeErr: serviceerror.NewNamespaceNotFound(testNamespace),
+			expectedAdd: map[string]enumspb.IndexedValueType{
+				"NewAttr":    enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				"CustomerId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+			},
+		},
+	} {
+		s.Run(tc.name, func() {
+			saTypeMap := searchattribute.TestEsNameTypeMap()
+			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+			s.mockResource.SearchAttributesManager.EXPECT().GetSearchAttributes(testIndexName, true).Return(saTypeMap, nil)
+			s.mockResource.ClientFactory.EXPECT().
+				NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+				Return(nil, s.mockResource.GetFrontendClient(), nil)
+			s.mockResource.FrontendClient.EXPECT().
+				DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+				Return(&workflowservice.DescribeNamespaceResponse{
+					Config: &namespacepb.NamespaceConfig{
+						CustomSearchAttributeAliases: map[string]string{"Keyword01": "CustomerId"},
+					},
+				}, tc.describeErr)
+			s.mockResource.VisibilityManager.EXPECT().
+				AddSearchAttributes(gomock.Any(), &manager.AddSearchAttributesRequest{SearchAttributes: tc.expectedAdd}).
+				Return(nil)
+			expectedCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
+			maps.Copy(expectedCustomSearchAttributes, tc.expectedAdd)
+			s.mockResource.SearchAttributesManager.EXPECT().
+				SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
+				Return(nil)
+
+			err := s.handler.addSearchAttributesElasticsearch(
+				context.Background(),
+				&operatorservice.AddSearchAttributesRequest{
+					SearchAttributes: map[string]enumspb.IndexedValueType{
+						"NewAttr":    enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"CustomerId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					},
+					Namespace: testNamespace,
+				},
+				s.mockResource.VisibilityManager,
+			)
+			s.Require().NoError(err)
+		})
+	}
+}
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributesSQL() {
+	ctx := context.Background()
+	testCases := []struct {
+		name                        string
+		request                     *operatorservice.AddSearchAttributesRequest
+		customSearchAttributesToAdd []string
+		getFrontendClientErr        error
+		describeNamespaceCalled     bool
+		describeNamespaceErr        error
+		updateNamespaceCalled       bool
+		updateNamespaceErr          error
+		expectedErrMsg              string
+	}{
+		{
+			name: "success",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			customSearchAttributesToAdd: []string{"CustomAttr"},
+			describeNamespaceCalled:     true,
+			updateNamespaceCalled:       true,
+			expectedErrMsg:              "",
+		},
+		{
+			name: "success: search attribute already exists",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomKeywordField": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			describeNamespaceCalled: true,
+			expectedErrMsg:          "",
+		},
+		{
+			name: "success: mix new and already exists search attributes",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr":         enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+					"CustomKeywordField": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			customSearchAttributesToAdd: []string{"CustomAttr"},
+			describeNamespaceCalled:     true,
+			updateNamespaceCalled:       true,
+			expectedErrMsg:              "",
+		},
+
+		{
+			name: "fail: cannot get frontend client",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			getFrontendClientErr: errors.New("mock error get frontend client"),
+			expectedErrMsg:       "mock error get frontend client",
+		},
+		{
+			name: "fail: namespace not set in request",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+			},
+			expectedErrMsg: errNamespaceNotSet.Error(),
+		},
+		{
+			name: "fail: cannot describe namespace",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			describeNamespaceCalled: true,
+			describeNamespaceErr:    errors.New("mock error describe namespace"),
+			expectedErrMsg:          fmt.Sprintf(errUnableToGetNamespaceInfoMessage, testNamespace, "mock error describe namespace"),
+		},
+		{
+			name: "fail: too many search attributes",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					// there is already one keyword search attribute defined in TestNameTypeMap
+					"CustomAttr1": enumspb.INDEXED_VALUE_TYPE_INT,
+					"CustomAttr2": enumspb.INDEXED_VALUE_TYPE_INT,
+					"CustomAttr3": enumspb.INDEXED_VALUE_TYPE_INT,
+					"CustomAttr4": enumspb.INDEXED_VALUE_TYPE_INT,
+				},
+				Namespace: testNamespace,
+			},
+			describeNamespaceCalled: true,
+			expectedErrMsg: fmt.Sprintf(
+				errTooManySearchAttributesMessage,
+				3,
+				enumspb.INDEXED_VALUE_TYPE_INT,
+			),
+		},
+		{
+			name: "fail: cannot update namespace",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			customSearchAttributesToAdd: []string{"CustomAttr"},
+			describeNamespaceCalled:     true,
+			updateNamespaceCalled:       true,
+			updateNamespaceErr:          errors.New("mock error update namespace"),
+			expectedErrMsg: fmt.Sprintf(
+				errUnableToSaveSearchAttributesMessage,
+				"mock error update namespace",
+			),
+		},
+		{
+			name: "fail: update namespace race condition",
+			request: &operatorservice.AddSearchAttributesRequest{
+				SearchAttributes: map[string]enumspb.IndexedValueType{
+					"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				},
+				Namespace: testNamespace,
+			},
+			customSearchAttributesToAdd: []string{"CustomAttr"},
+			describeNamespaceCalled:     true,
+			updateNamespaceCalled:       true,
+			updateNamespaceErr:          errCustomSearchAttributeFieldAlreadyAllocated,
+			expectedErrMsg:              errRaceConditionAddingSearchAttributes.Error(),
+		},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			saTypeMap := searchattribute.TestNameTypeMap()
+			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+			s.mockResource.SearchAttributesManager.EXPECT().
+				GetSearchAttributes(testIndexName, true).
+				Return(saTypeMap, nil)
+
+			s.mockResource.ClientFactory.EXPECT().
+				NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+				Return(nil, s.mockResource.GetFrontendClient(), tc.getFrontendClientErr).AnyTimes()
+
+			if tc.describeNamespaceCalled {
+				s.mockResource.FrontendClient.EXPECT().
+					DescribeNamespace(
+						gomock.Any(),
+						&workflowservice.DescribeNamespaceRequest{Namespace: testNamespace},
+					).
+					Return(
+						&workflowservice.DescribeNamespaceResponse{
+							Config: &namespacepb.NamespaceConfig{CustomSearchAttributeAliases: searchattribute.TestAliases},
+						},
+						tc.describeNamespaceErr,
+					)
+			}
+
+			if tc.updateNamespaceCalled {
+				s.mockResource.FrontendClient.EXPECT().
+					UpdateNamespace(gomock.Any(), gomock.Any()).
+					DoAndReturn(func(
+						ctx context.Context,
+						r *workflowservice.UpdateNamespaceRequest,
+						opts ...any,
+					) (*workflowservice.UpdateNamespaceResponse, error) {
+						s.Len(r.Config.CustomSearchAttributeAliases, len(tc.customSearchAttributesToAdd))
+						aliases := expmaps.Values(r.Config.CustomSearchAttributeAliases)
+						for _, saName := range tc.customSearchAttributesToAdd {
+							s.Contains(aliases, saName)
+						}
+						return &workflowservice.UpdateNamespaceResponse{}, tc.updateNamespaceErr
+					})
+			}
+
+			err := s.handler.addSearchAttributeAliases(
+				ctx,
+				tc.request,
+				s.mockResource.VisibilityManager,
+			)
+			if tc.expectedErrMsg == "" {
+				s.NoError(err)
+			} else {
+				s.ErrorContains(err, tc.expectedErrMsg)
+			}
+		})
+	}
+}
+
+func (s *operatorHandlerSuite) Test_ListSearchAttributes_Elasticsearch() {
 	handler := s.handler
 	ctx := context.Background()
 
+	// Configure Elasticsearch: add advanced visibility store config with index name.
+	s.mockResource.VisibilityManager.EXPECT().HasStoreName(esconfig.PersistenceName).Return(true)
 	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+	s.mockResource.SearchAttributesManager.EXPECT().GetSearchAttributes(testIndexName, true).Return(searchattribute.TestEsNameTypeMap(), nil)
+	resp, err := handler.ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{})
+	s.Require().NoError(err)
+	s.NotNil(resp)
+
+	s.mockResource.SearchAttributesManager.EXPECT().GetSearchAttributes(testIndexName, true).Return(searchattribute.NameTypeMap{}, errors.New("random error"))
+	resp, err = handler.ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{})
+	s.Require().Error(err)
+	s.Nil(resp)
+}
+
+func (s *operatorHandlerSuite) Test_ListSearchAttributes_ElasticsearchHidesPreallocatedFields() {
+	ctx := context.Background()
+	customSearchAttributes := maps.Clone(searchattribute.TestEsNameTypeMap().Custom())
+	maps.Copy(customSearchAttributes, searchattribute.TestNameTypeMap().Custom())
+	saTypeMap := searchattribute.NewNameTypeMap(customSearchAttributes)
+	legacyOnly := searchattribute.TestEsNameTypeMap().Custom()
+
+	s.mockResource.VisibilityManager.EXPECT().HasStoreName(esconfig.PersistenceName).Return(true).AnyTimes()
+	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+	s.mockResource.SearchAttributesManager.EXPECT().GetSearchAttributes(testIndexName, true).Return(saTypeMap, nil).AnyTimes()
+
+	// Without a namespace, only the cluster-level custom search attributes are returned.
+	resp, err := s.handler.ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{})
+	s.Require().NoError(err)
+	s.Equal(legacyOnly, resp.GetCustomAttributes())
+
+	// With a namespace, its aliases of pre-allocated fields are returned too.
+	ns := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Name: testNamespace},
+		&persistencespb.NamespaceConfig{CustomSearchAttributeAliases: map[string]string{
+			"Keyword05": "NewAttr",
+			// Same name as a cluster-level custom search attribute: not exposed.
+			"Keyword06": "CustomKeywordField",
+			// A field that is not in cluster metadata (eg: a larger pool on another cluster): not exposed.
+			"Keyword50": "OtherAttr",
+		}},
+		s.currentClusterName,
+	)
+	s.mockResource.NamespaceCache.EXPECT().GetNamespace(namespace.Name(testNamespace)).Return(ns, nil)
+	resp, err = s.handler.ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{Namespace: testNamespace})
+	s.Require().NoError(err)
+	expected := maps.Clone(legacyOnly)
+	expected["NewAttr"] = enumspb.INDEXED_VALUE_TYPE_KEYWORD
+	s.Equal(expected, resp.GetCustomAttributes())
+
+	// A namespace that can't be read is an error.
+	s.mockResource.NamespaceCache.EXPECT().GetNamespace(namespace.Name("missing")).
+		Return(nil, serviceerror.NewNamespaceNotFound("missing"))
+	_, err = s.handler.ListSearchAttributes(ctx, &operatorservice.ListSearchAttributesRequest{Namespace: "missing"})
+	var namespaceNotFoundErr *serviceerror.NamespaceNotFound
+	s.Require().ErrorAs(err, &namespaceNotFoundErr)
+}
+
+// esTypeMapWithPreallocatedFields returns the custom search attributes of an Elasticsearch cluster
+// with legacy cluster-level search attributes and the pre-allocated fields in cluster metadata.
+func esTypeMapWithPreallocatedFields() searchattribute.NameTypeMap {
+	customSearchAttributes := maps.Clone(searchattribute.TestEsNameTypeMap().Custom())
+	maps.Copy(customSearchAttributes, searchattribute.TestNameTypeMap().Custom())
+	return searchattribute.NewNameTypeMap(customSearchAttributes)
+}
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributes_ElasticsearchNamespaceAliases() {
+	ctx := context.Background()
+	s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return true }
+
+	s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+	s.mockResource.SearchAttributesManager.EXPECT().
+		GetSearchAttributes(testIndexName, true).
+		Return(esTypeMapWithPreallocatedFields(), nil)
+	s.mockResource.ClientFactory.EXPECT().
+		NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+		Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
+	s.mockResource.FrontendClient.EXPECT().
+		DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+		Return(&workflowservice.DescribeNamespaceResponse{Config: &namespacepb.NamespaceConfig{}}, nil)
+	// The legacy cluster-level CustomKeywordField is already usable by every namespace: only
+	// NewAttr gets an alias, and nothing is added to the index mapping or cluster metadata.
+	s.mockResource.FrontendClient.EXPECT().
+		UpdateNamespace(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(
+			_ context.Context,
+			r *workflowservice.UpdateNamespaceRequest,
+			_ ...any,
+		) (*workflowservice.UpdateNamespaceResponse, error) {
+			s.Equal([]string{"NewAttr"}, expmaps.Values(r.GetConfig().GetCustomSearchAttributeAliases()))
+			for field := range r.GetConfig().GetCustomSearchAttributeAliases() {
+				s.True(sadefs.IsPreallocatedCSAFieldName(field, enumspb.INDEXED_VALUE_TYPE_KEYWORD), field)
+			}
+			return &workflowservice.UpdateNamespaceResponse{}, nil
+		})
+
+	err := s.handler.addSearchAttributesInternal(
+		ctx,
+		&operatorservice.AddSearchAttributesRequest{
+			SearchAttributes: map[string]enumspb.IndexedValueType{
+				"NewAttr":            enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+				"CustomKeywordField": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+			},
+			Namespace: testNamespace,
+		},
+		s.mockResource.VisibilityManager,
+	)
+	s.Require().NoError(err)
+}
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributes_ElasticsearchRejectsPreallocatedFieldNames() {
+	for _, namespaceAliases := range []bool{false, true} {
+		s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return namespaceAliases }
+		for _, searchAttributes := range []map[string]enumspb.IndexedValueType{
+			{"Keyword05": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+			// A different type than the pre-allocated field would conflict with its mapping.
+			{"Keyword05": enumspb.INDEXED_VALUE_TYPE_INT},
+			{"Text01": enumspb.INDEXED_VALUE_TYPE_TEXT, "CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+		} {
+			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+			// Nothing else is called: the request is rejected before any change.
+			err := s.handler.addSearchAttributesInternal(
+				context.Background(),
+				&operatorservice.AddSearchAttributesRequest{SearchAttributes: searchAttributes, Namespace: testNamespace},
+				s.mockResource.VisibilityManager,
+			)
+			s.Require().ErrorContains(err, "pre-allocated custom search attribute field name", "namespaceAliases=%v", namespaceAliases)
+			var invalidArgumentErr *serviceerror.InvalidArgument
+			s.Require().ErrorAs(err, &invalidArgumentErr)
+		}
+	}
+}
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributesSQL_AllowsPreallocatedFieldNames() {
+	// SQL visibility allows an alias with the same name as a pre-allocated field.
+	s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{mysql.PluginName})
+	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+	s.mockResource.SearchAttributesManager.EXPECT().
+		GetSearchAttributes(testIndexName, true).
+		Return(searchattribute.TestNameTypeMap(), nil)
 	s.mockResource.ClientFactory.EXPECT().
 		NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
 		Return(nil, s.mockResource.GetFrontendClient(), nil).
+		AnyTimes()
+	s.mockResource.FrontendClient.EXPECT().
+		DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+		Return(&workflowservice.DescribeNamespaceResponse{Config: &namespacepb.NamespaceConfig{}}, nil)
+	s.mockResource.FrontendClient.EXPECT().
+		UpdateNamespace(gomock.Any(), gomock.Any()).
+		Return(&workflowservice.UpdateNamespaceResponse{}, nil)
+
+	err := s.handler.addSearchAttributesInternal(
+		context.Background(),
+		&operatorservice.AddSearchAttributesRequest{
+			SearchAttributes: map[string]enumspb.IndexedValueType{"Keyword05": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+			Namespace:        testNamespace,
+		},
+		s.mockResource.VisibilityManager,
+	)
+	s.Require().NoError(err)
+}
+
+func (s *operatorHandlerSuite) Test_SearchAttributeAliases_RejectedOnStandbyCluster() {
+	ctx := context.Background()
+	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+	s.mockResource.SearchAttributesManager.EXPECT().
+		GetSearchAttributes(testIndexName, true).
+		Return(searchattribute.TestNameTypeMap(), nil).
+		Times(2)
+	s.mockResource.ClientFactory.EXPECT().
+		NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+		Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes().
+		Times(2)
+	s.mockResource.FrontendClient.EXPECT().
+		DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+		Return(&workflowservice.DescribeNamespaceResponse{
+			NamespaceInfo:     &namespacepb.NamespaceInfo{Name: testNamespace},
+			Config:            &namespacepb.NamespaceConfig{CustomSearchAttributeAliases: searchattribute.TestAliases},
+			ReplicationConfig: &replicationpb.NamespaceReplicationConfig{ActiveClusterName: "other-cluster"},
+			IsGlobalNamespace: true,
+		}, nil).
+		Times(2)
+	// No UpdateNamespace call is expected.
+
+	var notActiveErr *serviceerror.NamespaceNotActive
+	err := s.handler.addSearchAttributeAliases(
+		ctx,
+		&operatorservice.AddSearchAttributesRequest{
+			SearchAttributes: map[string]enumspb.IndexedValueType{"NewAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+			Namespace:        testNamespace,
+		},
+		s.mockResource.VisibilityManager,
+	)
+	s.Require().ErrorAs(err, &notActiveErr)
+
+	err = s.handler.removeSearchAttributeAliases(ctx, testNamespace, []string{"CustomKeywordField"}, s.mockResource.VisibilityManager)
+	s.Require().ErrorAs(err, &notActiveErr)
+}
+
+// expectNamespaceAliasesForRemove sets the expectations of removing search attributes of the
+// test namespace on an Elasticsearch visibility store with legacy cluster-level search attributes
+// and the alias Keyword05 -> NewAttr.
+func (s *operatorHandlerSuite) expectNamespaceAliasesForRemove(saTypeMap searchattribute.NameTypeMap) {
+	s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+	s.mockResource.SearchAttributesManager.EXPECT().
+		GetSearchAttributes(testIndexName, true).
+		Return(saTypeMap, nil).
+		AnyTimes()
+	s.mockResource.ClientFactory.EXPECT().
+		NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+		Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
+	s.mockResource.FrontendClient.EXPECT().
+		DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+		Return(&workflowservice.DescribeNamespaceResponse{
+			Config: &namespacepb.NamespaceConfig{
+				CustomSearchAttributeAliases: map[string]string{"Keyword05": "NewAttr"},
+			},
+		}, nil).
+		AnyTimes()
+}
+
+func (s *operatorHandlerSuite) expectRemoveNewAttrAlias() {
+	s.mockResource.FrontendClient.EXPECT().
+		UpdateNamespace(gomock.Any(), &workflowservice.UpdateNamespaceRequest{
+			Namespace: testNamespace,
+			Config: &namespacepb.NamespaceConfig{
+				CustomSearchAttributeAliases: map[string]string{"Keyword05": ""},
+			},
+		}).
+		Return(&workflowservice.UpdateNamespaceResponse{}, nil)
+}
+
+func (s *operatorHandlerSuite) expectRemoveClusterLevelCustomKeywordField(saTypeMap searchattribute.NameTypeMap) {
+	expectedCustomSearchAttributes := maps.Clone(saTypeMap.Custom())
+	delete(expectedCustomSearchAttributes, "CustomKeywordField")
+	s.mockResource.SearchAttributesManager.EXPECT().
+		SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
+		Return(nil)
+}
+
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchLegacyWithNamespace() {
+	// Without namespace aliases, a request with a namespace (eg: from the CLI, which always sets
+	// one) still removes cluster-level search attributes from cluster metadata. Namespace aliases
+	// are removed too, since they can be replicated from another cluster.
+	saTypeMap := esTypeMapWithPreallocatedFields()
+	s.expectNamespaceAliasesForRemove(saTypeMap)
+	s.expectRemoveNewAttrAlias()
+	s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+
+	err := s.handler.removeSearchAttributesInternal(
+		context.Background(),
+		&operatorservice.RemoveSearchAttributesRequest{
+			SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+			Namespace:        testNamespace,
+		},
+		s.mockResource.VisibilityManager,
+	)
+	s.Require().NoError(err)
+}
+
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchNamespaceAliases() {
+	saTypeMap := esTypeMapWithPreallocatedFields()
+	// Each subtest gets a new handler (see Run), so namespace aliases are enabled in each of them.
+	enableNamespaceAliases := func() {
+		s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return true }
+	}
+
+	s.Run("namespace aliases are removed from the namespace", func() {
+		enableNamespaceAliases()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		s.expectRemoveNewAttrAlias()
+		err := s.handler.removeSearchAttributesInternal(
+			context.Background(),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr"},
+				Namespace:        testNamespace,
+			},
+			s.mockResource.VisibilityManager,
+		)
+		s.Require().NoError(err)
+	})
+
+	s.Run("cluster-level search attributes are not removed with a namespace", func() {
+		enableNamespaceAliases()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		// Nothing is changed: neither the alias nor cluster metadata.
+		err := s.handler.removeSearchAttributesInternal(
+			context.Background(),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+				Namespace:        testNamespace,
+			},
+			s.mockResource.VisibilityManager,
+		)
+		var invalidArgumentErr *serviceerror.InvalidArgument
+		s.Require().ErrorAs(err, &invalidArgumentErr)
+		s.Require().ErrorContains(err, "CustomKeywordField")
+	})
+
+	s.Run("cluster-level search attributes are removed without a namespace", func() {
+		enableNamespaceAliases()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(saTypeMap, nil)
+		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		err := s.handler.removeSearchAttributesInternal(
+			context.Background(),
+			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
+			s.mockResource.VisibilityManager,
+		)
+		s.Require().NoError(err)
+	})
+}
+
+func (s *operatorHandlerSuite) Test_ListSearchAttributes_SQL() {
+	handler := s.handler
+	ctx := context.Background()
+
+	s.mockResource.VisibilityManager.EXPECT().HasStoreName(esconfig.PersistenceName).Return(false)
+	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+	s.mockResource.ClientFactory.EXPECT().
+		NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+		Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes().
 		AnyTimes()
 	s.mockResource.FrontendClient.EXPECT().
 		DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
@@ -510,12 +1260,6 @@ func (s *operatorHandlerSuite) Test_ListSearchAttributes() {
 	)
 	s.NoError(err)
 	s.NotNil(resp)
-	expected := searchattribute.TestNameTypeMap().Custom()
-	for field, alias := range searchattribute.TestAliases {
-		expected[alias] = expected[field]
-		delete(expected, field)
-	}
-	s.Equal(expected, resp.CustomAttributes)
 
 	s.mockResource.SearchAttributesManager.EXPECT().
 		GetSearchAttributes(testIndexName, true).
@@ -525,37 +1269,75 @@ func (s *operatorHandlerSuite) Test_ListSearchAttributes() {
 	s.Nil(resp)
 }
 
-func (s *operatorHandlerSuite) Test_ListSearchAttributes_FallsBackToFieldNamesWhenNamespaceAliasesAreStale() {
-	handler := s.handler
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_Elasticsearch() {
 	ctx := context.Background()
 
-	s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
-	s.mockResource.ClientFactory.EXPECT().
-		NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
-		Return(nil, s.mockResource.GetFrontendClient(), nil).
-		AnyTimes()
-	s.mockResource.FrontendClient.EXPECT().
-		DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
-		Return(
-			&workflowservice.DescribeNamespaceResponse{
-				Config: &namespacepb.NamespaceConfig{CustomSearchAttributeAliases: map[string]string{}},
+	type test struct {
+		Name       string
+		Request    *operatorservice.RemoveSearchAttributesRequest
+		SaveCalled bool
+		Expected   error
+	}
+	testCases := []test{
+		{
+			Name: "success",
+			Request: &operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{
+					"CustomKeywordField",
+				},
 			},
-			nil,
-		)
-	s.mockResource.SearchAttributesManager.EXPECT().
-		GetSearchAttributes(testIndexName, true).
-		Return(searchattribute.TestNameTypeMap(), nil)
+			SaveCalled: true,
+		},
+		{
+			Name: "reserved search attribute",
+			Request: &operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{
+					"WorkflowId",
+				},
+			},
+			Expected: &serviceerror.InvalidArgument{Message: "Unable to remove non-custom search attributes: WorkflowId."},
+		},
+		{
+			Name: "search attribute not found",
+			Request: &operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{
+					"ProductId",
+				},
+			},
+		},
+	}
 
-	resp, err := handler.ListSearchAttributes(
-		ctx,
-		&operatorservice.ListSearchAttributesRequest{Namespace: testNamespace},
-	)
-	s.Require().NoError(err)
-	s.NotNil(resp)
-	s.Equal(searchattribute.TestNameTypeMap().Custom(), resp.CustomAttributes)
+	for _, testCase := range testCases {
+		s.Run(testCase.Name, func() {
+			saTypeMap := searchattribute.TestEsNameTypeMap()
+			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+			s.mockResource.SearchAttributesManager.EXPECT().
+				GetSearchAttributes(testIndexName, true).
+				Return(saTypeMap, nil)
+
+			if testCase.SaveCalled {
+				expectedNewCustomSA := maps.Clone(saTypeMap.Custom())
+				for _, sa := range testCase.Request.SearchAttributes {
+					delete(expectedNewCustomSA, sa)
+				}
+				s.mockResource.SearchAttributesManager.EXPECT().
+					SaveSearchAttributes(gomock.Any(), testIndexName, expectedNewCustomSA).
+					Return(nil)
+			}
+
+			resp, err := s.handler.RemoveSearchAttributes(ctx, testCase.Request)
+			s.Equal(testCase.Expected, err)
+			if testCase.Expected != nil {
+				s.Nil(resp)
+			} else {
+				s.NotNil(resp)
+			}
+		})
+	}
 }
 
-func (s *operatorHandlerSuite) Test_RemoveSearchAttributes() {
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_SQL() {
 	ctx := context.Background()
 
 	type test struct {
@@ -598,15 +1380,14 @@ func (s *operatorHandlerSuite) Test_RemoveSearchAttributes() {
 
 	for _, testCase := range testCases {
 		s.Run(testCase.Name, func() {
-			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{mysql.PluginName}).AnyTimes()
-			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{mysql.PluginName})
+			s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
 			s.mockResource.SearchAttributesManager.EXPECT().
 				GetSearchAttributes(testIndexName, true).
 				Return(searchattribute.TestNameTypeMap(), nil)
 			s.mockResource.ClientFactory.EXPECT().
 				NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
-				Return(nil, s.mockResource.GetFrontendClient(), nil).
-				AnyTimes()
+				Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
 			s.mockResource.FrontendClient.EXPECT().
 				DescribeNamespace(
 					gomock.Any(),
@@ -1469,4 +2250,212 @@ func (s *operatorHandlerSuite) Test_AddOrUpdateRemoteCluster_SaveClusterMetadata
 	_, details := remoteClusterEventValues(s.T(), eventLogger.records)
 	s.Equal(remoteClusterMutationCreated, details["mutation"])
 	s.NotNil(details["persistence_request"])
+}
+
+func (s *operatorHandlerSuite) TestSoftDeleteNamespace_NilRequest() {
+	_, err := s.handler.SoftDeleteNamespace(context.Background(), nil)
+	s.ErrorIs(err, errRequestNotSet)
+}
+
+func (s *operatorHandlerSuite) TestSoftDeleteNamespace_Disabled() {
+	s.handler.config.EnableNamespaceSoftDelete = dynamicconfig.GetBoolPropertyFn(false)
+
+	_, err := s.handler.SoftDeleteNamespace(context.Background(), &operatorservice.SoftDeleteNamespaceRequest{Namespace: "ns"})
+	s.ErrorIs(err, errNamespaceSoftDeleteNotAllowed)
+}
+
+func (s *operatorHandlerSuite) TestSoftDeleteNamespace_ReturnsHandlerError() {
+	s.handler.config.EnableNamespaceSoftDelete = dynamicconfig.GetBoolPropertyFn(true)
+	s.mockResource.MetadataMgr.EXPECT().GetMetadata(gomock.Any()).Return(&persistence.GetMetadataResponse{}, nil)
+	s.mockResource.MetadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{Name: "ns"}).
+		Return(nil, serviceerror.NewNamespaceNotFound("ns"))
+
+	_, err := s.handler.SoftDeleteNamespace(context.Background(), &operatorservice.SoftDeleteNamespaceRequest{Namespace: "ns"})
+	var notFound *serviceerror.NamespaceNotFound
+	s.ErrorAs(err, &notFound)
+}
+
+func (s *operatorHandlerSuite) newAuthInterceptor(authorizer authorization.Authorizer) *authorization.Interceptor {
+	return authorization.NewInterceptor(
+		nil,
+		authorizer,
+		metrics.NoopMetricsHandler,
+		s.mockResource.Logger,
+		nil,
+		nil,
+		"",
+		"",
+		dynamicconfig.GetBoolPropertyFn(false),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+func contextWithClaims(claims *authorization.Claims) context.Context {
+	return context.WithValue(context.Background(), authorization.MappedClaims, claims)
+}
+
+var (
+	testNamespaceAdminClaims = &authorization.Claims{
+		Namespaces: map[string]authorization.Role{testNamespace: authorization.RoleAdmin},
+	}
+	testSystemAdminClaims = &authorization.Claims{System: authorization.RoleAdmin}
+)
+
+func (s *operatorHandlerSuite) Test_AddSearchAttributes_ElasticsearchClusterLevelAuthorization() {
+	// Each subtest gets a new handler (see Run), so the default authorizer is set in each of them.
+	useDefaultAuthorizer := func() {
+		s.handler.authInterceptor = s.newAuthInterceptor(authorization.NewDefaultAuthorizer())
+	}
+	request := &operatorservice.AddSearchAttributesRequest{
+		SearchAttributes: map[string]enumspb.IndexedValueType{"CustomAttr": enumspb.INDEXED_VALUE_TYPE_KEYWORD},
+		Namespace:        testNamespace,
+	}
+
+	for name, ctx := range map[string]context.Context{
+		"namespace admin": contextWithClaims(testNamespaceAdminClaims),
+		"no claims":       context.Background(),
+	} {
+		s.Run(name+" cannot add search attributes to the whole cluster", func() {
+			useDefaultAuthorizer()
+			s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+			// Nothing else is called: the request is rejected before any change.
+			resp, err := s.handler.AddSearchAttributes(ctx, request)
+			s.Nil(resp)
+			var permissionDeniedErr *serviceerror.PermissionDenied
+			s.Require().ErrorAs(err, &permissionDeniedErr)
+		})
+	}
+
+	s.Run("system admin can add search attributes to the whole cluster", func() {
+		useDefaultAuthorizer()
+		saTypeMap := searchattribute.TestEsNameTypeMap()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(saTypeMap, nil)
+		s.mockResource.ClientFactory.EXPECT().
+			NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+			Return(nil, s.mockResource.GetFrontendClient(), nil)
+		s.mockResource.FrontendClient.EXPECT().
+			DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+			Return(&workflowservice.DescribeNamespaceResponse{Config: &namespacepb.NamespaceConfig{}}, nil)
+		s.mockResource.VisibilityManager.EXPECT().
+			AddSearchAttributes(gomock.Any(), &manager.AddSearchAttributesRequest{
+				SearchAttributes: request.GetSearchAttributes(),
+			}).
+			Return(nil)
+		expectedCustomSearchAttributes := util.CloneMapNonNil(saTypeMap.Custom())
+		maps.Copy(expectedCustomSearchAttributes, request.GetSearchAttributes())
+		s.mockResource.SearchAttributesManager.EXPECT().
+			SaveSearchAttributes(gomock.Any(), testIndexName, expectedCustomSearchAttributes).
+			Return(nil)
+
+		_, err := s.handler.AddSearchAttributes(contextWithClaims(testSystemAdminClaims), request)
+		s.Require().NoError(err)
+	})
+
+	s.Run("namespace admin can add namespace aliases", func() {
+		useDefaultAuthorizer()
+		s.handler.config.EnableElasticsearchNamespaceSearchAttributeAliases = func() bool { return true }
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName)
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(esTypeMapWithPreallocatedFields(), nil)
+		s.mockResource.ClientFactory.EXPECT().
+			NewLocalFrontendClientWithTimeout(gomock.Any(), gomock.Any()).
+			Return(nil, s.mockResource.GetFrontendClient(), nil).AnyTimes()
+		s.mockResource.FrontendClient.EXPECT().
+			DescribeNamespace(gomock.Any(), &workflowservice.DescribeNamespaceRequest{Namespace: testNamespace}).
+			Return(&workflowservice.DescribeNamespaceResponse{Config: &namespacepb.NamespaceConfig{}}, nil)
+		s.mockResource.FrontendClient.EXPECT().
+			UpdateNamespace(gomock.Any(), gomock.Any()).
+			Return(&workflowservice.UpdateNamespaceResponse{}, nil)
+
+		_, err := s.handler.AddSearchAttributes(contextWithClaims(testNamespaceAdminClaims), request)
+		s.Require().NoError(err)
+	})
+}
+
+func (s *operatorHandlerSuite) Test_RemoveSearchAttributes_ElasticsearchClusterLevelAuthorization() {
+	saTypeMap := esTypeMapWithPreallocatedFields()
+	// Each subtest gets a new handler (see Run), so the default authorizer is set in each of them.
+	useDefaultAuthorizer := func() {
+		s.handler.authInterceptor = s.newAuthInterceptor(authorization.NewDefaultAuthorizer())
+	}
+	var permissionDeniedErr *serviceerror.PermissionDenied
+
+	s.Run("namespace admin cannot remove search attributes from the whole cluster without a namespace", func() {
+		useDefaultAuthorizer()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		// Nothing else is called: the request is rejected before any change.
+		resp, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testNamespaceAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
+		)
+		s.Nil(resp)
+		s.Require().ErrorAs(err, &permissionDeniedErr)
+	})
+
+	s.Run("namespace admin cannot remove search attributes from the whole cluster with a namespace", func() {
+		useDefaultAuthorizer()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		// Nothing is changed: neither the alias nor cluster metadata.
+		resp, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testNamespaceAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+				Namespace:        testNamespace,
+			},
+		)
+		s.Nil(resp)
+		s.Require().ErrorAs(err, &permissionDeniedErr)
+	})
+
+	s.Run("namespace admin can remove namespace aliases", func() {
+		useDefaultAuthorizer()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		s.expectRemoveNewAttrAlias()
+		_, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testNamespaceAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr"},
+				Namespace:        testNamespace,
+			},
+		)
+		s.Require().NoError(err)
+	})
+
+	s.Run("system admin can remove search attributes from the whole cluster with a namespace", func() {
+		useDefaultAuthorizer()
+		s.expectNamespaceAliasesForRemove(saTypeMap)
+		s.expectRemoveNewAttrAlias()
+		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		_, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testSystemAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{
+				SearchAttributes: []string{"NewAttr", "CustomKeywordField"},
+				Namespace:        testNamespace,
+			},
+		)
+		s.Require().NoError(err)
+	})
+
+	s.Run("system admin can remove search attributes from the whole cluster without a namespace", func() {
+		useDefaultAuthorizer()
+		s.mockResource.VisibilityManager.EXPECT().GetStoreNames().Return([]string{esconfig.PersistenceName})
+		s.mockResource.VisibilityManager.EXPECT().GetIndexName().Return(testIndexName).AnyTimes()
+		s.mockResource.SearchAttributesManager.EXPECT().
+			GetSearchAttributes(testIndexName, true).
+			Return(saTypeMap, nil)
+		s.expectRemoveClusterLevelCustomKeywordField(saTypeMap)
+		_, err := s.handler.RemoveSearchAttributes(
+			contextWithClaims(testSystemAdminClaims),
+			&operatorservice.RemoveSearchAttributesRequest{SearchAttributes: []string{"CustomKeywordField"}},
+		)
+		s.Require().NoError(err)
+	})
 }

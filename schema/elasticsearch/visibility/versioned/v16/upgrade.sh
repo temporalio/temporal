@@ -26,104 +26,20 @@ if ! curl --silent --fail --user "${ES_USER}":"${ES_PWD}" "${es_endpoint}/${ES_V
     exit 1
 fi
 
-echo "=== Step 1. Add pre-allocated custom search attributes ==="
+echo "=== Step 1. Add TemporalTimeSkippingState builtin search attributes ==="
 
 new_mapping='
 {
   "properties": {
-    "Bool01": {
-      "type": "boolean"
-    },
-    "Bool02": {
-      "type": "boolean"
-    },
-    "Bool03": {
-      "type": "boolean"
-    },
-    "Int01": {
-      "type": "long"
-    },
-    "Int02": {
-      "type": "long"
-    },
-    "Int03": {
-      "type": "long"
-    },
-    "Double01": {
-      "type": "scaled_float",
-      "scaling_factor": 10000
-    },
-    "Double02": {
-      "type": "scaled_float",
-      "scaling_factor": 10000
-    },
-    "Double03": {
-      "type": "scaled_float",
-      "scaling_factor": 10000
-    },
-    "Datetime01": {
-      "type": "date_nanos"
-    },
-    "Datetime02": {
-      "type": "date_nanos"
-    },
-    "Datetime03": {
-      "type": "date_nanos"
-    },
-    "Keyword01": {
+    "TemporalTimeSkippingState": {
       "type": "keyword"
-    },
-    "Keyword02": {
-      "type": "keyword"
-    },
-    "Keyword03": {
-      "type": "keyword"
-    },
-    "Keyword04": {
-      "type": "keyword"
-    },
-    "Keyword05": {
-      "type": "keyword"
-    },
-    "Keyword06": {
-      "type": "keyword"
-    },
-    "Keyword07": {
-      "type": "keyword"
-    },
-    "Keyword08": {
-      "type": "keyword"
-    },
-    "Keyword09": {
-      "type": "keyword"
-    },
-    "Keyword10": {
-      "type": "keyword"
-    },
-    "KeywordList01": {
-      "type": "keyword"
-    },
-    "KeywordList02": {
-      "type": "keyword"
-    },
-    "KeywordList03": {
-      "type": "keyword"
-    },
-    "Text01": {
-      "type": "text"
-    },
-    "Text02": {
-      "type": "text"
-    },
-    "Text03": {
-      "type": "text"
     }
   }
 }
 '
 
 if [ -z "${AUTO_CONFIRM}" ]; then
-    read -p "Add custom search attributes to the index ${ES_VIS_INDEX_V1}? (N/y)" -n 1 -r
+    read -p "Add TemporalTimeSkippingState builtin search attributes to the index ${ES_VIS_INDEX_V1}? (N/y)" -n 1 -r
     echo
 else
     REPLY="y"
