@@ -54,7 +54,7 @@ func fromTestEnv() (shard, error) {
 	if !ok || pkg == "" {
 		return shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
 	}
-	assigner, err := lanes.PackageAssigner(pkg, total)
+	assigner, notice, err := lanes.PackageAssigner(pkg, total)
 	if errors.Is(err, lanes.ErrNoConfig) {
 		return shard{}, fmt.Errorf("sharding was requested through %s/%s but %w (expected %s). Set %s to specify a manifest",
 			shardCountEnv, shardIndexEnv, err, lanes.DefaultConfigFile, lanes.ConfigFileEnv)
@@ -64,6 +64,9 @@ func fromTestEnv() (shard, error) {
 	}
 	if err != nil {
 		return shard{}, err
+	}
+	if notice != "" {
+		_, _ = fmt.Fprintln(os.Stderr, notice)
 	}
 	return shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
 }

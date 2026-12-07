@@ -1,10 +1,12 @@
 package testshard_test
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -112,7 +114,7 @@ func (s *shardSuite) TestTestBinaryShardUsesLaneTimings(parallelsuite.Sequential
 	s.NoError(err)
 	s.Equal(0, testshard.IndexForTest(shard, "Heavy"))
 	s.Equal(1, testshard.IndexForTest(shard, "Light"))
-	assigner, err := lanes.PackageAssigner(other, 2)
+	assigner, _, err := lanes.PackageAssigner(other, 2)
 	s.NoError(err)
 	s.Equal(1, assigner.Shard(other, "Middle"))
 
@@ -177,6 +179,38 @@ func (s *shardSuite) TestNoManifestFailsWhenShardingRequested() {
 	s.Contains(string(output), ".github/test-shard.yml")
 	s.Contains(string(output), "Set TESTSHARD_CONFIG_FILE to specify a manifest")
 	s.NotContains(string(output), "test body ran")
+}
+
+func (s *shardSuite) TestSkipUnlessInShardWithoutTimingsFile() {
+	const total = 4
+	const name = "TestShard/TestSkipUnlessInShardProcess"
+	owner := lanes.Index(name, total)
+	other := (owner + 1) % total
+	configFile := filepath.Join(s.T().TempDir(), "test-shard.yml")
+	s.NoError(os.WriteFile(configFile, []byte(testManifest), 0600))
+	for _, tc := range []struct {
+		name  string
+		index int
+		want  string
+	}{
+		{name: "owner", index: owner, want: "test body ran"},
+		{name: "other shard", index: other, want: lanes.SkipMessage(name, other+1, total, owner+1)},
+	} {
+		s.Run(tc.name, func(s *shardSuite) {
+			executable, err := os.Executable()
+			s.NoError(err)
+			cmd := exec.CommandContext(s.Context(), executable, "-test.run=^TestShard$/^TestSkipUnlessInShardProcess$", "-test.v")
+			cmd.Env = append(cmd.Environ(), "TESTX_SKIP_PROCESS=1",
+				"TESTSHARD_COUNT="+strconv.Itoa(total), "TESTSHARD_INDEX="+strconv.Itoa(tc.index), lanes.ConfigFileEnv+"="+configFile)
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			stdout, err := cmd.Output()
+			s.NoError(err, "%s%s", stderr.String(), stdout)
+			s.Contains(string(stdout), tc.want)
+			s.Equal(fmt.Sprintf("No timings file at %q. Lane %q is sharded by test name hash. Run optimize-test-sharding on recent runs to balance it.\n",
+				lanes.TimingsPath(configFile), "a"), stderr.String())
+		})
+	}
 }
 
 func (s *shardSuite) TestSkipUnlessInShard() {

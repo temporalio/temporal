@@ -76,26 +76,34 @@ var ErrPackageNotConfigured = errors.New("no sharding settings for package")
 var ErrNoConfig = errors.New("no test sharding manifest was found")
 
 // PackageAssigner returns the assigner of the lane that owns pkg, for the given shard count.
-func PackageAssigner(pkg string, total int) (*Assigner, error) {
+// It also returns a notice when a lane with multiple shards is seeding its timings.
+func PackageAssigner(pkg string, total int) (*Assigner, string, error) {
 	config, path, err := findConfig()
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	for name, lane := range config.Lanes {
 		if !slices.Contains(lane.Packages, pkg) {
 			continue
 		}
 		timingsPath := TimingsPath(path)
-		timings, err := ReadTimings(timingsPath)
-		if err != nil {
-			return nil, err
+		timings, err := readTimings(timingsPath)
+		missing := errors.Is(err, fs.ErrNotExist)
+		if err != nil && !missing {
+			return nil, "", err
 		}
-		if total > 1 && len(timings[name]) == 0 {
-			return nil, fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, timingsPath)
+		if total > 1 {
+			if missing {
+				notice := fmt.Sprintf("No timings file at %q. Lane %q is sharded by test name hash. Run optimize-test-sharding on recent runs to balance it.", timingsPath, name)
+				return NewAssigner(total, nil), notice, nil
+			}
+			if len(timings[name]) == 0 {
+				return nil, "", fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, timingsPath)
+			}
 		}
-		return NewAssigner(total, timings[name]), nil
+		return NewAssigner(total, timings[name]), "", nil
 	}
-	return nil, fmt.Errorf("%w %q in %s", ErrPackageNotConfigured, pkg, path)
+	return nil, "", fmt.Errorf("%w %q in %s", ErrPackageNotConfigured, pkg, path)
 }
 
 func findConfig() (Config, string, error) {

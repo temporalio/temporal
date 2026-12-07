@@ -36,10 +36,15 @@ type timingsFile struct {
 
 // ReadTimings loads the timings of every lane. A missing file has no timings.
 func ReadTimings(path string) (map[string]Timings, error) {
-	data, err := os.ReadFile(path)
+	timings, err := readTimings(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
+	return timings, err
+}
+
+func readTimings(path string) (map[string]Timings, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}

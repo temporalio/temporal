@@ -61,9 +61,18 @@ lanes:
 
 Every shard computes the same assignment from this file: units in descending
 duration go to the least loaded shard, with ties broken by package, full test
-name, and shard index. Weights must be positive. A lane that runs on more than
-one shard must have timings. A missing file or a lane without entries is an
-error, so every shard uses the same assignments.
+name, and shard index. Weights must be positive.
+
+### Seeding a new lane
+
+1. Add the lane and its packages to `test-shard.yml`. Set `TESTSHARD_COUNT` and
+   `TESTSHARD_INDEX` in CI.
+2. While the timings file is absent, the first runs shard tests by hashing their
+   full names and write the usual skip messages to the JUnit reports.
+3. Run `optimize-test-sharding` after the workflow has recent successful runs.
+   Commit the generated `test-shard.gen.yml`.
+4. Subsequent runs use the timings to balance the lane. With more than one
+   shard, a lane missing timings from an existing file is an error.
 
 ### parallelsuite package
 
