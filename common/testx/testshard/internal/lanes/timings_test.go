@@ -40,9 +40,9 @@ func (s *timingsSuite) TestAssignerIsDeterministic() {
 	for _, name := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
 		timings["p"][name] = 10 // Equal weights: only the tie-breaking rules decide.
 	}
-	want := lanes.NewAssigner(3, timings).Assigned()
+	want := map[string]map[string]int{"p": {"a": 0, "b": 1, "c": 2, "d": 0, "e": 1, "f": 2, "g": 0, "h": 1}}
 	for range 20 {
-		s.Equal(want, lanes.NewAssigner(3, timings).Assigned())
+		s.Equal(want, shardAssignments(lanes.NewAssigner(3, timings), timings))
 	}
 }
 
@@ -114,7 +114,7 @@ func (s *timingsSuite) TestAssignIgnoresTheOrderThatUnitsWereInserted() {
 	r := rand.New(rand.NewPCG(3, 4))
 	for range 100 {
 		timings, shards := randomTimings(r), 1+r.IntN(20)
-		want := lanes.Assign(timings, shards)
+		want := shardAssignments(lanes.NewAssigner(shards, timings), timings)
 
 		reordered := make(lanes.Timings)
 		pkgs := make([]string, 0, len(timings))
@@ -133,7 +133,7 @@ func (s *timingsSuite) TestAssignIgnoresTheOrderThatUnitsWereInserted() {
 				reordered[pkg][name] = timings[pkg][name]
 			}
 		}
-		s.Equal(want, lanes.Assign(reordered, shards))
+		s.Equal(want, shardAssignments(lanes.NewAssigner(shards, reordered), timings))
 	}
 }
 
@@ -154,4 +154,16 @@ func (s *timingsSuite) TestAssignKeepsTheBusiestShardWithinTheListSchedulingBoun
 		// busiest <= sum/shards + heaviest, multiplied through by shards to stay in integers.
 		s.LessOrEqual(slices.Max(loads)*int64(shards), sum+heaviest*int64(shards))
 	}
+}
+
+// shardAssignments returns the shard of every timed unit.
+func shardAssignments(assigner *lanes.Assigner, timings lanes.Timings) map[string]map[string]int {
+	assigned := make(map[string]map[string]int, len(timings))
+	for pkg, units := range timings {
+		assigned[pkg] = make(map[string]int, len(units))
+		for name := range units {
+			assigned[pkg][name] = assigner.Shard(pkg, name)
+		}
+	}
+	return assigned
 }

@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/parallelsuite"
 	"go.temporal.io/testx/testshard"
 	"go.temporal.io/testx/testshard/internal/lanes"
@@ -54,6 +56,58 @@ func (s *shardSuite) TestFromEnv(parallelsuite.Sequential) {
 	}
 }
 
+func (s *shardSuite) TestTestBinaryShardUsesManifestPackage(parallelsuite.Sequential) {
+	path := filepath.Join(s.T().TempDir(), "test-shard.yml")
+	s.T().Setenv(testshard.ConfigFileEnv, path)
+	s.T().Setenv("TESTSHARD_COUNT", "5")
+	s.T().Setenv("TESTSHARD_INDEX", "1")
+
+	s.NoError(os.WriteFile(path, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard]}}"), 0600))
+	timings := lanes.Timings{"go.temporal.io/testx/testshard": {"TestOne": 1}}
+	s.NoError(lanes.WriteTimings(lanes.TimingsPath(path), map[string]lanes.Timings{"a": timings}))
+	shard, err := testshard.FromTestEnvUncached()
+	s.NoError(err)
+	s.Equal(testshard.ShardWith(1, 5, "go.temporal.io/testx/testshard", timings), shard)
+
+	s.NoError(os.WriteFile(path, []byte("lanes: {a: {packages: [go.temporal.io/testx/testshard/subpackage]}}"), 0600))
+	shard, err = testshard.FromTestEnvUncached()
+	s.NoError(err)
+	s.Equal(testshard.Shard{}, shard)
+}
+
+func (s *shardSuite) TestFromEnvForPackageUsesTheLaneTimings(parallelsuite.Sequential) {
+	const one, two = "example.com/one", "example.com/two"
+	dir := s.T().TempDir()
+	config := filepath.Join(dir, "test-shard.yml")
+	s.NoError(os.WriteFile(config, []byte("lanes: {a: {packages: [example.com/one, example.com/two]}}"), 0600))
+	timings := lanes.Timings{one: {"Heavy": 100, "Light": 1}, two: {"Middle": 60}}
+	s.NoError(lanes.WriteTimings(lanes.TimingsPath(config), map[string]lanes.Timings{"a": timings}))
+	s.T().Setenv(testshard.ConfigFileEnv, config)
+	s.T().Setenv("TESTSHARD_COUNT", "2")
+
+	// The lane's packages share the shards: Heavy→0, Middle→1, Light→1.
+	for index, owns := range map[string]struct{ one, two []string }{
+		"0": {one: []string{"Heavy"}},
+		"1": {one: []string{"Light"}, two: []string{"Middle"}},
+	} {
+		s.T().Setenv("TESTSHARD_INDEX", index)
+		first, err := testshard.FromEnvForPackage(one)
+		s.NoError(err)
+		second, err := testshard.FromEnvForPackage(two)
+		s.NoError(err)
+		for _, name := range []string{"Heavy", "Light"} {
+			s.Equal(slices.Contains(owns.one, name), testshard.ShouldRunTest(first, name), "%s on shard %s", name, index)
+		}
+		s.Equal(slices.Contains(owns.two, "Middle"), testshard.ShouldRunTest(second, "Middle"), "Middle on shard %s", index)
+	}
+
+	s.T().Setenv("TESTSHARD_COUNT", "")
+	s.T().Setenv(testshard.ConfigFileEnv, "missing.yml")
+	shard, err := testshard.FromEnvForPackage(one)
+	s.NoError(err)
+	s.Equal(testshard.Shard{}, shard)
+}
+
 func (s *shardSuite) TestShouldRunTestOwner(parallelsuite.Sequential) {
 	for _, tc := range []struct {
 		name  string
@@ -77,28 +131,25 @@ func (s *shardSuite) TestShouldRunTestOwner(parallelsuite.Sequential) {
 func (s *shardSuite) TestSkipUnlessInShardInheritsSelection() {
 	selected := shardOf(0, 1, "")
 	other := shardOf(0, 4, "")
-	name := s.T().Name()
+	name := s.T().Name() + "/suite"
+	s.False(testshard.ShouldRunTest(other, name), "the other shard must not own the test")
 	s.RunSequential("suite", func(s *shardSuite) {
 		t := s.T() // Not usable after the nested Run.
 		selected.SkipUnlessInShard(t)
 		s.RunSequential("nested", func(s *shardSuite) {
 			t := s.T()
 			t.Cleanup(func() {
-				if t.Skipped() {
-					t.Error("a selected parent's descendants must stay on its shard")
-				}
+				require.False(t, t.Skipped(), "a selected parent's descendants must stay on its shard")
 			})
 			other.SkipUnlessInShard(t)
 		})
 		t.Cleanup(func() {
-			if t.Skipped() {
-				t.Error("the first sharding decision must be retained")
-			}
+			require.False(t, t.Skipped(), "the first sharding decision must be retained")
 		})
 		other.SkipUnlessInShard(t)
 	})
 	s.RunSequential("selection is removed", func(s *shardSuite) {
-		s.False(testshard.AlreadySelected(name+"/suite"), "selection must be removed when its test finishes")
+		s.False(testshard.ShouldRunTest(other, name), "selection must be removed when its test finishes")
 	})
 }
 
