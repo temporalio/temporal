@@ -2369,13 +2369,15 @@ func newContext(
 	if shardContext.GetConfig().EnableHostLevelEventsCache() {
 		shardContext.eventsCache = eventsCache
 	} else {
-		shardContext.eventsCache = events.NewShardLevelEventsCache(
+		shardEventsCache := events.NewShardLevelEventsCache(
 			shardContext.executionManager,
 			shardContext.config,
 			shardContext.metricsHandler,
 			shardContext.contextTaggedLogger,
 			false,
 		)
+		context.AfterFunc(lifecycleCtx, shardEventsCache.Stop)
+		shardContext.eventsCache = shardEventsCache
 	}
 	shardContext.initLastUpdatesTime()
 	return shardContext, nil

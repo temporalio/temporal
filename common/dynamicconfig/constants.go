@@ -2090,6 +2090,12 @@ This can help reduce effects of shard movement.`,
 		time.Hour,
 		`EventsCacheTTL is TTL of events cache. Requires service restart to take effect.`,
 	)
+	EventsCacheBackgroundEvict = NewGlobalTypedSetting(
+		"history.eventsCacheBackgroundEvict",
+		DefaultHistoryCacheBackgroundEvictSettings,
+		`EventsCacheBackgroundEvict configures background processing to purge expired entries from the events cache.
+Requires service restart to take effect.`,
+	)
 	EnableHostLevelEventsCache = NewGlobalBoolSetting(
 		"history.enableHostLevelEventsCache",
 		true,

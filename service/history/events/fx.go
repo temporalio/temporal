@@ -9,7 +9,9 @@ import (
 )
 
 var Module = fx.Options(
-	fx.Provide(func(executionManager persistence.ExecutionManager, config *configs.Config, handler metrics.Handler, logger log.Logger) Cache {
-		return NewHostLevelEventsCache(executionManager, config, handler, logger, false)
+	fx.Provide(func(lc fx.Lifecycle, executionManager persistence.ExecutionManager, config *configs.Config, handler metrics.Handler, logger log.Logger) Cache {
+		eventsCache := NewHostLevelEventsCache(executionManager, config, handler, logger, false)
+		lc.Append(fx.StopHook(eventsCache.Stop))
+		return eventsCache
 	}),
 )

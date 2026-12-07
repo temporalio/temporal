@@ -11,10 +11,13 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/testx/await"
 	"go.uber.org/mock/gomock"
 )
 
@@ -79,6 +82,8 @@ func (s *eventsCacheSuite) newTestEventsCache() *CacheImpl {
 		s.logger,
 		32,
 		time.Minute,
+		nil,
+		clock.NewRealTimeSource(),
 		false)
 }
 
@@ -346,4 +351,57 @@ func (s *eventsCacheSuite) TestEventsCacheNotSharedAcrossShardUUIDs() {
 		eventID, []byte("store_token"))
 	s.NoError(err)
 	s.Equal(persistedEvent, actualEvent)
+}
+
+func TestEventsCacheBackgroundEvict(t *testing.T) {
+	t.Parallel()
+
+	const ttl = time.Minute
+	const loopInterval = time.Second
+	key := testEventKey("namespace-id", "workflow-id", "run-id", common.FirstEventID, shardUUID)
+	event := &historypb.HistoryEvent{
+		EventId:   common.FirstEventID,
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+	}
+
+	newExpiredCache := func(t *testing.T, enabled bool) (*CacheImpl, *clock.EventTimeSource) {
+		timeSource := clock.NewEventTimeSource()
+		eventsCache := newEventsCache(
+			nil,
+			metrics.NoopMetricsHandler,
+			log.NewTestLogger(),
+			1024,
+			ttl,
+			func() dynamicconfig.CacheBackgroundEvictSettings {
+				return dynamicconfig.CacheBackgroundEvictSettings{
+					Enabled:         enabled,
+					LoopInterval:    loopInterval,
+					MaxEntryPerCall: 1,
+				}
+			},
+			timeSource,
+			false,
+		)
+		t.Cleanup(eventsCache.Stop)
+
+		eventsCache.PutEvent(key, event)
+		require.Equal(t, event.Size(), eventsCache.Size())
+		timeSource.Advance(ttl + loopInterval)
+		return eventsCache, timeSource
+	}
+
+	t.Run("Enabled", func(t *testing.T) {
+		t.Parallel()
+		eventsCache, timeSource := newExpiredCache(t, true)
+		await.Require(t.Context(), t, func(t *await.T) {
+			timeSource.Advance(loopInterval)
+			require.Zero(t, eventsCache.Size())
+		}, 2*time.Second, 100*time.Millisecond)
+	})
+
+	t.Run("Disabled", func(t *testing.T) {
+		t.Parallel()
+		eventsCache, _ := newExpiredCache(t, false)
+		require.Equal(t, event.Size(), eventsCache.Size())
+	})
 }
