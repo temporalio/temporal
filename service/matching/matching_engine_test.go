@@ -8361,7 +8361,7 @@ func (s *matchingEngineSuite) TestMultiSessionQueryAdmission() {
 				data.lock.Lock()
 				defer data.lock.Unlock()
 				require.Equal(t, 1, data.tasks.Len())
-			}, 5*time.Second, 10*time.Millisecond)
+			}, awaitQuickly)
 			require.False(t, queryResult.Ready())
 
 			current, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
