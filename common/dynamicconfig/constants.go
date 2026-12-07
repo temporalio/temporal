@@ -1048,13 +1048,19 @@ the Authorizer component. If false, a generic PermissionDenied error without det
 		true,
 		`EnablePrincipalHeader controls whether the authorization interceptor sets the authenticated principal
 identity as gRPC headers, which are propagated to internal services. Disabling it also disables
-EnablePrincipalPropagation.`,
+EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 	)
 	EnablePrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history, i.e. written to the history events created by the caller. Requires EnablePrincipalHeader.`,
+workflow history. Requires EnablePrincipalHeader.`,
+	)
+	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
+		"frontend.enableStandaloneActivityPrincipalPropagation",
+		true,
+		`EnableStandaloneActivityPrincipalPropagation controls whether the authenticated principal identity is recorded
+in standalone activity execution state. Requires EnablePrincipalHeader.`,
 	)
 	KeepAliveMinTime = NewGlobalDurationSetting(
 		"frontend.keepAliveMinTime",
@@ -2330,6 +2336,19 @@ NOTE: The outbound queue has a separate configuration: outboundQueueMaxPredicate
 		10,
 		`Max number of pending task keys for which a multi-cursor slice shrinks its predicate back to exactly those
 keys.`,
+	)
+	QueueRangeCompleteBatchSize = NewGlobalIntSetting(
+		"history.queueRangeCompleteBatchSize",
+		0,
+		`Max number of completed tasks one statement deletes when a history queue cleans up its completed range.
+Only SQL persistence honors it. Each batch commits on its own, so a large range makes progress even when the whole
+cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 deletes the whole range in one statement.`,
+	)
+	QueueRangeCompleteTimeout = NewGlobalDurationSetting(
+		"history.queueRangeCompleteTimeout",
+		5*time.Second,
+		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
+A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
 	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",

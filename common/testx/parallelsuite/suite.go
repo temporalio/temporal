@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -131,6 +132,13 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	await.Snd(t, ch, value)
 }
 
+// Join waits for wg to finish or fails the test when its context ends.
+func (s *Suite[T]) Join(wg *sync.WaitGroup) {
+	t := s.T()
+	t.Helper()
+	await.Join(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
+}
+
 // Run creates a parallel subtest. The callback receives a fresh copy of the
 // concrete suite type, initialized for the subtest's *testing.T.
 func (s *Suite[T]) Run(name string, fn func(T)) bool {
@@ -161,12 +169,19 @@ func (s *Suite[T]) Synctest(fn func(T)) {
 	})
 }
 
-// Await calls fn repeatedly until all assertions pass or timeout is reached.
-func (s *Suite[T]) Await(fn func(T), timeout, interval time.Duration) {
-	s.Awaitf(fn, timeout, interval, "")
+// Await calls fn repeatedly until all assertions pass or the timeout is reached.
+// Pass [await.Timeout] to set the timeout; the default is 10s. Polling backs off from 100ms to 2s. Pass
+// [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
+func (s *Suite[T]) Await(fn func(T), opts ...await.Option) {
+	t := s.T()
+	await.Require(s.Context(), t, func(at *await.T) {
+		fn(s.copySuite(t, false, at, at.Context()).(T))
+	}, opts...)
 }
 
 // Awaitf is like [Await] but includes a format string appended to the failure message.
+// The poll interval is constant. A zero poll interval selects the default backoff
+// and a negative one panics.
 func (s *Suite[T]) Awaitf(fn func(T), timeout, interval time.Duration, msg string, args ...any) {
 	t := s.T()
 	await.Requiref(s.Context(), t, func(at *await.T) {
@@ -174,14 +189,19 @@ func (s *Suite[T]) Awaitf(fn func(T), timeout, interval time.Duration, msg strin
 	}, timeout, interval, msg, args...)
 }
 
-// AwaitTrue calls fn repeatedly until it returns true or timeout is reached.
+// AwaitTrue calls fn repeatedly until it returns true or the timeout is reached.
 //
 // Use it for simple local predicates only. Do not use assertions or side effects; use [Await] instead.
-func (s *Suite[T]) AwaitTrue(fn func() bool, timeout, interval time.Duration) {
-	s.AwaitTruef(fn, timeout, interval, "")
+// Pass [await.Timeout] to set the timeout; the default is 10s. Polling backs off from 100ms to 2s. Pass
+// [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
+func (s *Suite[T]) AwaitTrue(fn func() bool, opts ...await.Option) {
+	t := s.T()
+	await.RequireTrue(t, fn, opts...)
 }
 
 // AwaitTruef is like [AwaitTrue] but includes a format string appended to the failure message.
+// The poll interval is constant. A zero poll interval selects the default backoff
+// and a negative one panics.
 func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, msg string, args ...any) {
 	await.RequireTruef(s.T(), fn, timeout, interval, msg, args...)
 }
