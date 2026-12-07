@@ -10,7 +10,7 @@ import (
 
 	"github.com/urfave/cli/v2"
 	"go.temporal.io/server/common/headers"
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 func isGitHubRateLimitError(err error) bool {

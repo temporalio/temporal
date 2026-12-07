@@ -217,6 +217,36 @@ func (s *batcherSuite) TestSetDefaultParams() {
 	}
 }
 
+func (s *batcherSuite) TestTargetExecutionTypeForRequest() {
+	for _, tc := range []struct {
+		name     string
+		request  *workflowservice.StartBatchOperationRequest
+		expected enumspb.ExecutionType
+	}{
+		{"nil request", nil, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"unset", &workflowservice.StartBatchOperationRequest{}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"terminate workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"signal workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_SignalOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"cancel workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancellationOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"delete workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeletionOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"reset workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_ResetOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"update workflow options", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"unpause activities on workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_UnpauseActivitiesOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"reset activities on workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_ResetActivitiesOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"update activity options on workflows", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_UpdateActivityOptionsOperation{}}, enumspb.EXECUTION_TYPE_WORKFLOW},
+		{"terminate activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"cancel activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"delete activities", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation{}}, enumspb.EXECUTION_TYPE_ACTIVITY},
+		{"terminate nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+		{"cancel nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+		{"delete nexus operations", &workflowservice.StartBatchOperationRequest{Operation: &workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation{}}, enumspb.EXECUTION_TYPE_NEXUS_OPERATION},
+	} {
+		s.Run(tc.name, func() {
+			s.Equal(tc.expected, TargetExecutionTypeForRequest(tc.request))
+		})
+	}
+}
+
 // TestBatchActivityOptions_IndependentPerCall verifies the activity options are
 // built per call and share no mutable state, so concurrent batch workflows on a
 // worker cannot race on them or pick up each other's heartbeat timeout.
