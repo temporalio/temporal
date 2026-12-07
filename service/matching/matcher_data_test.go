@@ -33,10 +33,11 @@ import (
 
 type MatcherDataSuite struct {
 	suite.Suite
-	ts               *clock.EventTimeSource
-	md               matcherData
-	fcReadiness      *fc.Readiness
-	fcManager        *fcManager
+	ts  *clock.EventTimeSource
+	md  matcherData
+	fcr *fc.Readiness
+	fcm *fcManager
+
 	rateLimitedCount atomic.Int32
 }
 
@@ -59,14 +60,14 @@ func (s *MatcherDataSuite) SetupTest() {
 	rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 	rateLimitManager.Start()
 	s.rateLimitedCount.Store(0)
-	s.fcReadiness = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
-	s.fcManager = newFCManager(taskQueue.RootPartition(), rateLimitManager, s.fcReadiness)
+	s.fcr = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	s.fcm = newFCManager(taskQueue.RootPartition(), rateLimitManager, s.fcr)
 	s.md = newMatcherData(
 		cfg,
 		logger,
 		s.ts,
 		true,
-		s.fcManager,
+		s.fcm,
 		func(syncMatchOutcome) { s.rateLimitedCount.Add(1) },
 	)
 }
@@ -231,8 +232,8 @@ func (s *MatcherDataSuite) TestMatchTaskImmediately() {
 
 func (s *MatcherDataSuite) TestMatchTaskImmediatelyRateLimited() {
 	// Set rate limit to zero — blocks all matches.
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Add a waiting poller.
 	go func() {
@@ -248,8 +249,8 @@ func (s *MatcherDataSuite) TestMatchTaskImmediatelyRateLimited() {
 
 func (s *MatcherDataSuite) TestSyncMatchRateLimitedIncrementsStats() {
 	// Set a rate limit (1 RPS, no burst) so that a single dispatch makes the limiter block.
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Consume the token with one successful sync match.
 	go func() {
@@ -277,8 +278,8 @@ func (s *MatcherDataSuite) TestSyncMatchRateLimitedIncrementsStats() {
 
 func (s *MatcherDataSuite) TestBacklogRateLimitedIncrementsStats() {
 	// Set a rate limit (1 RPS, no burst) so that a single dispatch makes the limiter block.
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Consume the token by dispatching one backlog task.
 	t1 := s.newBacklogTask(1, 0, nil)
@@ -417,8 +418,8 @@ func (s *MatcherDataSuite) TestTaskForward() {
 
 func (s *MatcherDataSuite) TestForwardedTaskSkipsFlowControlCheck() {
 	// Set rate limit to zero — blocks all matches of local tasks.
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	pollDone := make(chan *matchResult)
 	go func() { pollDone <- s.pollFakeTime(time.Second) }()
@@ -437,8 +438,8 @@ func (s *MatcherDataSuite) TestForwardedTaskSkipsFlowControlCheck() {
 
 func (s *MatcherDataSuite) TestValidatorSkipsFlowControl() {
 	// Set rate limit to zero — blocks all matches of local tasks.
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	t := s.newBacklogTask(1, 0, nil)
 	s.Require().NoError(s.md.EnqueueTaskNoWait(t))
@@ -451,8 +452,8 @@ func (s *MatcherDataSuite) TestValidatorSkipsFlowControl() {
 }
 
 func (s *MatcherDataSuite) TestRateLimitedBacklog() {
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
 
 	// register some backlog with old tasks
 	for i := range 100 {
@@ -492,8 +493,8 @@ func (s *MatcherDataSuite) TestRateLimitedBacklog() {
 }
 
 func (s *MatcherDataSuite) TestPerKeyRateLimit() {
-	s.fcManager.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
+	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(10.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(300 * time.Millisecond)
 	// register some backlog with three keys
 	keys := []string{"key1", "key2", "key3"}
 	for i := range 300 {
@@ -539,8 +540,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimit() {
 // prevent a ready task for key2 from being dispatched, even when key2's task has lower priority.
 func (s *MatcherDataSuite) TestPerKeyRateLimitDoesNotBlockOtherKeys() {
 	// Set per-key limit low (1 RPS) so consuming one token puts key1 well into the future.
-	s.fcManager.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
 
 	key1 := &commonpb.Priority{PriorityKey: 1, FairnessKey: "key1"}
 	key2 := &commonpb.Priority{PriorityKey: 2, FairnessKey: "key2"}
@@ -568,8 +569,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitDoesNotBlockOtherKeys() {
 func (s *MatcherDataSuite) TestPerKeyRateLimitCancelWakesBlockedMatch() {
 	// Set low per-key limit (1 RPS, no burst) so consuming one token for a key puts its
 	// next allowed dispatch a full second into the future.
-	s.fcManager.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
 
 	key1 := &commonpb.Priority{PriorityKey: 1, FairnessKey: "key1"}
 
@@ -615,8 +616,8 @@ func (s *MatcherDataSuite) TestPerKeyRateLimitCancelWakesBlockedMatch() {
 func (s *MatcherDataSuite) TestRateLimitCancelWakesBlockedMatch() {
 	// Set low rate limit (1 RPS, no burst) so consuming one token for a key puts its
 	// next allowed dispatch a full second into the future.
-	s.fcManager.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
-	s.fcManager.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
+	s.fcm.rateLimitManager.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	s.fcm.rateLimitManager.UpdateSimpleRateLimitWithBurstForTesting(0)
 
 	// Dispatch one key1 task to consume the key's token. For flow control, reserve but don't
 	// commit it yet.
