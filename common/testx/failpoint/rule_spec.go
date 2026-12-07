@@ -106,6 +106,7 @@ func DecodeRules(raw any) (_ RuleSetSpec, err error) {
 			return RuleSetSpec{}, nil
 		}
 		return *v, nil
+	default:
 	}
 	data, err := json.Marshal(raw)
 	if err != nil {

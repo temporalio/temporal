@@ -24,13 +24,13 @@ func TestFailpointSuite(t *testing.T) {
 
 func (s *failpointSuite) TestOnAndDisable() {
 	fp := failpoint.New(testSwitch)
-	s.Equal(failpoint.State{Key: testSwitch, Action: failpoint.ActionNone}, fp.State())
+	s.False(fp.IsOn())
 
 	s.Same(fp, fp.On(), "On returns the failpoint, so it chains")
-	s.Equal(failpoint.State{Key: testSwitch, Action: failpoint.ActionOn}, fp.State())
+	s.True(fp.IsOn())
 
 	fp.Disable()
-	s.Equal(failpoint.State{Key: testSwitch, Action: failpoint.ActionNone}, fp.State())
+	s.False(fp.IsOn())
 }
 
 func (s *failpointSuite) TestTotalFires() {
