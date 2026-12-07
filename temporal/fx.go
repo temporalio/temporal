@@ -610,6 +610,7 @@ func WorkerServiceProvider(
 func ApplyClusterMetadataConfigProvider(
 	logger log.Logger,
 	svc *config.Config,
+	dc *dynamicconfig.Collection,
 	persistenceServiceResolver resolver.ServiceResolver,
 	persistenceFactoryProvider persistenceClient.FactoryProviderFn,
 	customDataStoreFactory persistenceClient.AbstractDataStoreFactory,
@@ -672,10 +673,11 @@ func ApplyClusterMetadataConfigProvider(
 		svc.Persistence.GetVisibilityStoreConfig(),
 		svc.Persistence.GetSecondaryVisibilityStoreConfig(),
 	}
-	indexSearchAttributes := make(map[string]*persistencespb.IndexSearchAttributes)
-	for _, ds := range visDataStores {
-		indexSearchAttributes[ds.GetIndexName()] = sadefs.GetDBIndexSearchAttributes(visCSAOverride)
-	}
+	indexSearchAttributes := buildInitialIndexSearchAttributes(
+		visDataStores,
+		dynamicconfig.EnableElasticsearchNamespaceSearchAttributeAliases.Get(dc)(),
+		visCSAOverride,
+	)
 
 	clusterMetadata := svc.ClusterMetadata
 	if len(clusterMetadata.ClusterInformation) > 1 {
@@ -733,6 +735,26 @@ func ApplyClusterMetadataConfigProvider(
 		return svc.ClusterMetadata, svc.Persistence, fmt.Errorf("error while loading metadata from cluster: %w", err)
 	}
 	return svc.ClusterMetadata, svc.Persistence, nil
+}
+
+// buildInitialIndexSearchAttributes returns the pre-allocation pool for each visibility datastore
+// that consumes it: SQL and custom stores always, Elasticsearch stores only when namespace
+// aliasing is enabled.
+func buildInitialIndexSearchAttributes(
+	visDataStores []config.DataStore,
+	esNamespaceAliasesEnabled bool,
+	visCSAOverride map[enumspb.IndexedValueType]int,
+) map[string]*persistencespb.IndexSearchAttributes {
+	indexSearchAttributes := make(map[string]*persistencespb.IndexSearchAttributes)
+	for _, ds := range visDataStores {
+		if ds.Elasticsearch != nil && !esNamespaceAliasesEnabled {
+			// Without namespace aliasing, Elasticsearch search attributes are fully dynamic
+			// and never consult the SQL pre-allocation pool.
+			continue
+		}
+		indexSearchAttributes[ds.GetIndexName()] = sadefs.GetDBIndexSearchAttributes(visCSAOverride)
+	}
+	return indexSearchAttributes
 }
 
 func initCurrentClusterMetadataRecord(
