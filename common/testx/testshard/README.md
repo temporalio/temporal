@@ -42,11 +42,10 @@ lanes:
       - example.com/project/tests
 ```
 
-When sharding is requested, tests search upward from their working directory for
-the manifest. Set `TESTSHARD_CONFIG_FILE` to use a specific path. If the search
-finds no manifest, sharding is disabled and the test binary prints one warning
-to standard error. A missing file at an explicit path is an error. Packages
-outside the manifest run in full.
+When `TESTSHARD_COUNT` and `TESTSHARD_INDEX` are set, tests search upward from
+their working directory for the manifest. Set `TESTSHARD_CONFIG_FILE` to use a
+specific path. If the search finds no manifest or the file at the explicit path
+is missing, the tests fail. Packages outside the manifest run in full.
 
 ### Timings
 

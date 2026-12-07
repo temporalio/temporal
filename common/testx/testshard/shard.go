@@ -27,16 +27,18 @@ type shard struct {
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
 
-// FromTestEnv uses the current Go test binary's import path to select its lane.
-// Test binaries outside the configuration run unsharded. It caches the result
-// for the lifetime of the test binary.
-func FromTestEnv() (shard, error) {
-	return testEnvShard()
+// ValidateTestEnv checks the shard configuration for the current Go test binary
+// and caches the result for its lifetime. When TESTSHARD_COUNT and TESTSHARD_INDEX
+// are set, a missing manifest is an error. Packages outside the manifest run unsharded.
+func ValidateTestEnv() error {
+	_, err := testEnvShard()
+	return err
 }
 
 const shardCountEnv, shardIndexEnv = "TESTSHARD_COUNT", "TESTSHARD_INDEX"
 
-// fromTestEnv searches parent directories for [lanes.DefaultConfigFile] unless
+// fromTestEnv uses the current Go test binary's import path to select its lane.
+// It searches parent directories for [lanes.DefaultConfigFile] unless
 // [lanes.ConfigFileEnv] is set. When sharding is disabled, it does not read a manifest.
 func fromTestEnv() (shard, error) {
 	index, total, err := parseShardEnv()
@@ -54,8 +56,8 @@ func fromTestEnv() (shard, error) {
 	}
 	assigner, err := lanes.PackageAssigner(pkg, total)
 	if errors.Is(err, lanes.ErrNoConfig) {
-		_, _ = fmt.Fprintf(os.Stderr, "Test sharding disabled because %v\n", err)
-		return shard{}, nil
+		return shard{}, fmt.Errorf("sharding was requested through %s/%s but %w (expected %s). Set %s to specify a manifest",
+			shardCountEnv, shardIndexEnv, err, lanes.DefaultConfigFile, lanes.ConfigFileEnv)
 	}
 	if errors.Is(err, lanes.ErrPackageNotConfigured) {
 		return shard{}, nil
@@ -96,7 +98,7 @@ func parseShardEnv() (index, total int, err error) {
 // assigned by their full name. Invalid configuration fails the test.
 func SkipUnlessInTestShard(t *testing.T) {
 	t.Helper()
-	shard, err := FromTestEnv()
+	shard, err := testEnvShard()
 	if err != nil {
 		t.Fatal(err)
 	}

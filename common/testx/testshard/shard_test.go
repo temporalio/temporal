@@ -1,7 +1,6 @@
 package testshard_test
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -163,7 +162,7 @@ func (s *shardSuite) TestSkipUnlessInShardProcess() {
 	s.T().Log("test body ran")
 }
 
-func (s *shardSuite) TestNoManifestWarnsOnce() {
+func (s *shardSuite) TestNoManifestFailsWhenShardingRequested() {
 	dir, err := filepath.EvalSymlinks(s.T().TempDir())
 	s.NoError(err)
 	executable, err := os.Executable()
@@ -172,13 +171,12 @@ func (s *shardSuite) TestNoManifestWarnsOnce() {
 	cmd.Dir = dir
 	cmd.Env = append(cmd.Environ(), "TESTX_SKIP_PROCESS=1",
 		"TESTSHARD_COUNT=4", "TESTSHARD_INDEX=1", lanes.ConfigFileEnv+"=")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-
-	output, err := cmd.Output()
-	s.NoError(err, "%s\n%s", output, &stderr)
-	s.Contains(string(output), "test body ran")
-	s.Equal(fmt.Sprintf("Test sharding disabled because no test sharding manifest was found in %q or its parents\n", dir), stderr.String())
+	output, err := cmd.CombinedOutput()
+	s.Error(err, "%s", output)
+	s.Contains(string(output), fmt.Sprintf("sharding was requested through TESTSHARD_COUNT/TESTSHARD_INDEX but no test sharding manifest was found in %q or its parents", dir))
+	s.Contains(string(output), ".github/test-shard.yml")
+	s.Contains(string(output), "Set TESTSHARD_CONFIG_FILE to specify a manifest")
+	s.NotContains(string(output), "test body ran")
 }
 
 func (s *shardSuite) TestSkipUnlessInShard() {
@@ -213,7 +211,6 @@ func (s *shardSuite) TestSkipUnlessInShard() {
 			cmd.Env = append(os.Environ(), "TESTX_SKIP_PROCESS=1",
 				"TESTSHARD_COUNT="+tc.total, "TESTSHARD_INDEX="+tc.index, lanes.ConfigFileEnv+"="+configFile)
 			output, err := cmd.CombinedOutput()
-			s.NotContains(string(output), "Test sharding disabled because")
 			if tc.wantErr != "" {
 				s.Error(err, "%s", output)
 				s.Contains(string(output), tc.wantErr)

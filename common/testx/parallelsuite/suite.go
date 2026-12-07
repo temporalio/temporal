@@ -255,8 +255,7 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 	t.Helper()
 
 	// Report configuration errors once per suite.
-	_, err := testshard.FromTestEnv()
-	require.NoError(t, err)
+	require.NoError(t, testshard.ValidateTestEnv())
 
 	typ := reflect.TypeFor[T]()
 	if typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct {
