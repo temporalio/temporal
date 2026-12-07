@@ -40,7 +40,8 @@ import (
 // attempt left behind when it died between phases, then retries through the
 // other path. A retry must be idempotent: succeed, with exactly one real
 // scheduler across both key spaces.
-func TestCreateSchedule_CrossPathRetry(t *testing.T) {
+func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
+	t := s.T()
 	env := newScheduleEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
 	nsName := env.Namespace().String()
 	nsID := env.NamespaceID().String()
