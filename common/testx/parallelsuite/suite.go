@@ -206,13 +206,6 @@ func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, m
 	await.RequireTruef(s.T(), fn, timeout, interval, msg, args...)
 }
 
-func shardForTest(t *testing.T) testshard.Shard {
-	t.Helper()
-	shard, err := testshard.FromTestEnv()
-	require.NoError(t, err)
-	return shard
-}
-
 // Run discovers and runs all exported Test* methods on the given suite in parallel.
 //
 // Each method gets its own fresh suite instance initialized for the subtest's
@@ -220,10 +213,11 @@ func shardForTest(t *testing.T) testshard.Shard {
 // parallel. The [Sequential] methods of a suite run first, before the suite-level test
 // becomes parallel. Any sequential setup must happen before calling Run.
 //
-// The suite must embed [Suite] and have no other fields. Sharding follows [testshard.FromTestEnv].
+// The suite must embed [Suite] and have no other fields. Each method follows
+// [testshard.SkipUnlessInTestShard].
 func Run[T TestingSuite](t *testing.T, s T, args ...any) {
 	t.Helper()
-	run(t, s, shardForTest(t), true, args...)
+	run(t, s, true, args...)
 }
 
 // RunLegacySequential behaves like [Run] but does not mark test methods as parallel.
@@ -232,7 +226,7 @@ func Run[T TestingSuite](t *testing.T, s T, args ...any) {
 // with legacy behavior to ease migration.
 func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 	t.Helper()
-	run(t, s, shardForTest(t), false, args...)
+	run(t, s, false, args...)
 }
 
 // Sequential is a marker parameter. Declared as the first parameter of a Test
@@ -257,8 +251,12 @@ func sequentialMethod(method reflect.Method) bool {
 	return method.Type.NumIn() > 1 && method.Type.In(1) == reflect.TypeFor[Sequential]()
 }
 
-func run[T TestingSuite](t *testing.T, s T, shard testshard.Shard, methodsParallel bool, args ...any) {
+func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 	t.Helper()
+
+	// Report configuration errors once per suite.
+	_, err := testshard.FromTestEnv()
+	require.NoError(t, err)
 
 	typ := reflect.TypeFor[T]()
 	if typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct {
@@ -304,7 +302,7 @@ func run[T TestingSuite](t *testing.T, s T, shard testshard.Shard, methodsParall
 	runMethods := func(methods []reflect.Method, isParallel bool) {
 		for _, method := range methods {
 			t.Run(method.Name, func(t *testing.T) {
-				shard.SkipUnlessInShard(t)
+				testshard.SkipUnlessInTestShard(t)
 				cpS := s.copySuite(t, isParallel, nil, nil)
 				callArgs := []reflect.Value{reflect.ValueOf(cpS)}
 				if sequentialMethod(method) {

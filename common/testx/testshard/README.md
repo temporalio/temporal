@@ -42,8 +42,11 @@ lanes:
       - example.com/project/tests
 ```
 
-Tests find the manifest by searching upward from their working directory, or at
-`TESTSHARD_CONFIG_FILE` (the value of `testshard.ConfigFileEnv`). Packages outside the manifest run in full.
+When sharding is requested, tests search upward from their working directory for
+the manifest. Set `TESTSHARD_CONFIG_FILE` to use a specific path. If the search
+finds no manifest, sharding is disabled and the test binary prints one warning
+to standard error. A missing file at an explicit path is an error. Packages
+outside the manifest run in full.
 
 ### Timings
 
@@ -58,9 +61,10 @@ lanes:
 ```
 
 Every shard computes the same assignment from this file: units in descending
-duration go to the least loaded shard, with ties broken by name and index. A lane
-that runs on more than one shard must have timings: a missing file, or a lane without
-entries, is an error, so a shard cannot fall back to hashing while the others use the table.
+duration go to the least loaded shard, with ties broken by package, full test
+name, and shard index. Weights must be positive. A lane that runs on more than
+one shard must have timings. A missing file or a lane without entries is an
+error, so every shard uses the same assignments.
 
 ### parallelsuite package
 
@@ -72,12 +76,12 @@ func TestMySuite(t *testing.T) {
 }
 ```
 
-With the shard count and index set, it runs only the suite methods that hash to
-the current shard, using the timings of the package's lane. Subtests stay
-with their method.
+With the shard count and index set, it runs only the suite methods assigned to
+the current shard. The assignment uses the timing recorded for each method's
+full test name in the package's lane. Methods without a timing are assigned by
+hashing their full test names. Subtests stay with their method.
 
-For tests outside `parallelsuite`, call `testshard.SkipUnlessInTestShard(t)` or use
-`testshard.FromTestEnv()` to get the shard directly.
+For tests outside `parallelsuite`, call `testshard.SkipUnlessInTestShard(t)`.
 
 ## Optimize
 

@@ -72,8 +72,9 @@ func (s *configSuite) TestLanePackagesShareShards(parallelsuite.Sequential) {
 func (s *configSuite) TestReadConfigRejectsInvalidLanes() {
 	for name, tc := range map[string]struct{ yaml, want string }{
 		"no lanes":           {"lanes: {}", "at least one lane"},
-		"no packages":        {"lanes: {a: {shards: 2}}", "at least one package"},
-		"package in 2 lanes": {"lanes: {a: {shards: 2, packages: [p]}, b: {shards: 2, packages: [p]}}", "is in lanes"},
+		"no packages":        {"lanes: {a: {}}", "at least one package"},
+		"package in 2 lanes": {"lanes: {a: {packages: [p]}, b: {packages: [p]}}", "is in lanes"},
+		"unknown lane field": {"lanes: {a: {packages: [p], shards: 2}}", "field shards not found"},
 	} {
 		s.Run(name, func(s *configSuite) {
 			path := filepath.Join(s.T().TempDir(), "test-shard.yml")

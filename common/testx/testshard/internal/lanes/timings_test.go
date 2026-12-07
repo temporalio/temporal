@@ -80,6 +80,18 @@ func (s *timingsSuite) TestReadTimingsMissingFileHasNoTimings() {
 	s.Empty(timingTable)
 }
 
+func (s *timingsSuite) TestReadTimingsRejectsNonpositiveWeights() {
+	for name, weight := range map[string]int{"zero": 0, "negative": -1} {
+		s.Run(name, func(s *timingsSuite) {
+			path := filepath.Join(s.T().TempDir(), lanes.TimingsFile)
+			data := fmt.Sprintf("lanes: {functional: {example.com/one: {TestSuite/TestA: %d}}}", weight)
+			s.NoError(os.WriteFile(path, []byte(data), 0600))
+			_, err := lanes.ReadTimings(path)
+			s.ErrorContains(err, fmt.Sprintf(`lane "functional", package "example.com/one", test "TestSuite/TestA": weight must be positive: %d`, weight))
+		})
+	}
+}
+
 // randomTimings returns a table of up to 60 units over a few packages, with weights in [1, 1e6].
 func randomTimings(r *rand.Rand) lanes.Timings {
 	timings := make(lanes.Timings)

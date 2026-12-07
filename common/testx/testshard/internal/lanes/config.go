@@ -3,8 +3,11 @@
 package lanes
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,7 +40,9 @@ func ReadConfig(path string) (Config, error) {
 		return Config{}, err
 	}
 	var config Config
-	if err := yaml.Unmarshal(data, &config); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&config); err != nil && !errors.Is(err, io.EOF) {
 		return Config{}, fmt.Errorf("parsing %s: %w", path, err)
 	}
 	if len(config.Lanes) == 0 {
@@ -67,31 +72,12 @@ func ReadConfig(path string) (Config, error) {
 // ErrPackageNotConfigured indicates that no lane owns the package.
 var ErrPackageNotConfigured = errors.New("no sharding settings for package")
 
+// ErrNoConfig indicates that the upward search found no sharding manifest.
+var ErrNoConfig = errors.New("no test sharding manifest was found")
+
 // PackageAssigner returns the assigner of the lane that owns pkg, for the given shard count.
 func PackageAssigner(pkg string, total int) (*Assigner, error) {
-	if path := os.Getenv(ConfigFileEnv); path != "" {
-		return readPackageAssigner(path, pkg, total)
-	}
-	dir, err := os.Getwd()
-	if err != nil {
-		return nil, err
-	}
-	for {
-		path := filepath.Join(dir, DefaultConfigFile)
-		assigner, err := readPackageAssigner(path, pkg, total)
-		if !errors.Is(err, os.ErrNotExist) {
-			return assigner, err
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return nil, fmt.Errorf("cannot find %s for package %q: %w", DefaultConfigFile, pkg, os.ErrNotExist)
-		}
-		dir = parent
-	}
-}
-
-func readPackageAssigner(path, pkg string, total int) (*Assigner, error) {
-	config, err := ReadConfig(path)
+	config, path, err := findConfig()
 	if err != nil {
 		return nil, err
 	}
@@ -99,14 +85,39 @@ func readPackageAssigner(path, pkg string, total int) (*Assigner, error) {
 		if !slices.Contains(lane.Packages, pkg) {
 			continue
 		}
-		lanes, err := ReadTimings(TimingsPath(path))
+		timingsPath := TimingsPath(path)
+		timings, err := ReadTimings(timingsPath)
 		if err != nil {
 			return nil, err
 		}
-		if total > 1 && len(lanes[name]) == 0 {
-			return nil, fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, TimingsPath(path))
+		if total > 1 && len(timings[name]) == 0 {
+			return nil, fmt.Errorf("no timings for lane %q in %s: generate them with optimize-test-sharding", name, timingsPath)
 		}
-		return NewAssigner(total, lanes[name]), nil
+		return NewAssigner(total, timings[name]), nil
 	}
 	return nil, fmt.Errorf("%w %q in %s", ErrPackageNotConfigured, pkg, path)
+}
+
+func findConfig() (Config, string, error) {
+	if path := os.Getenv(ConfigFileEnv); path != "" {
+		config, err := ReadConfig(path)
+		return config, path, err
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return Config{}, "", err
+	}
+	dir := wd
+	for {
+		path := filepath.Join(dir, DefaultConfigFile)
+		config, err := ReadConfig(path)
+		if !errors.Is(err, fs.ErrNotExist) {
+			return config, path, err
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return Config{}, "", fmt.Errorf("%w in %q or its parents", ErrNoConfig, wd)
+		}
+		dir = parent
+	}
 }

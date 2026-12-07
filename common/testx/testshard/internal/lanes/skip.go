@@ -4,16 +4,12 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
-	"strings"
 )
 
 const skipMessageFormat = "Skipping %s in test shard %d/%d (it runs in %d)"
 
-var skipMessage = regexp.MustCompile(strings.NewReplacer(
-	"%s", `(\S+)`,
-	"%d/%d", `\d+/(\d+)`,
-	"%d", `\d+`,
-).Replace(regexp.QuoteMeta(skipMessageFormat)))
+// skipMessage must match [skipMessageFormat]; the round-trip test keeps them in sync.
+var skipMessage = regexp.MustCompile(`Skipping (\S+) in test shard \d+/(\d+) \(it runs in \d+\)`)
 
 // SkipMessage is what testshard logs when a shard skips a test that another shard owns.
 // Index and owner are one-based.

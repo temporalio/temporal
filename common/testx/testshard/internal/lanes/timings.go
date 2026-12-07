@@ -3,8 +3,10 @@ package lanes
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,7 +37,7 @@ type timingsFile struct {
 // ReadTimings loads the timings of every lane. A missing file has no timings.
 func ReadTimings(path string) (map[string]Timings, error) {
 	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -44,6 +46,15 @@ func ReadTimings(path string) (map[string]Timings, error) {
 	var file timingsFile
 	if err := yaml.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
+	}
+	for lane, timings := range file.Lanes {
+		for pkg, tests := range timings {
+			for name, weight := range tests {
+				if weight <= 0 {
+					return nil, fmt.Errorf("%s: lane %q, package %q, test %q: weight must be positive: %d", path, lane, pkg, name, weight)
+				}
+			}
+		}
 	}
 	return file.Lanes, nil
 }

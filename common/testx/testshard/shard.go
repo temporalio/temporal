@@ -14,40 +14,15 @@ import (
 	"go.temporal.io/testx/testshard/internal/lanes"
 )
 
-// ConfigFileEnv overrides the configuration file path used by [FromTestEnv].
-const ConfigFileEnv = lanes.ConfigFileEnv
-
-// TimingsPath returns the timings file that belongs to a configuration file.
-func TimingsPath(configPath string) string {
-	return lanes.TimingsPath(configPath)
-}
-
 // Selections live until their owning test's cleanup, including all of its subtests.
 var selectedTests sync.Map
 
-// Shard selects tests for one shard. Its zero value selects every test.
-type Shard struct {
+// shard selects tests for one shard. Its zero value selects every test.
+type shard struct {
 	index    int
 	total    int
 	pkg      string
 	assigner *lanes.Assigner
-}
-
-// fromEnvWithoutTimings reads TESTSHARD_COUNT and the zero-based TESTSHARD_INDEX.
-// Sharding is disabled when either variable is empty.
-// The full test name is hashed with 32-bit FNV-1a.
-// fromEnvWithoutTimings has no timings, so every test is placed by that hash.
-func fromEnvWithoutTimings() (Shard, error) {
-	return fromEnv(func(total int) (*lanes.Assigner, error) { return lanes.NewAssigner(total, nil), nil }, "")
-}
-
-// fromEnvForPackage uses the settings configured for pkg, its exact Go import path.
-// Tests with a timing in the lane's [lanes.TimingsFile] get the shard that [lanes.Assigner] gives them,
-// and the others are placed by a hash of their name.
-// It searches parent directories for [lanes.DefaultConfigFile] unless [ConfigFileEnv] is set.
-// When sharding is disabled, it does not read a manifest.
-func fromEnvForPackage(pkg string) (Shard, error) {
-	return fromEnv(func(total int) (*lanes.Assigner, error) { return lanes.PackageAssigner(pkg, total) }, pkg)
 }
 
 var testEnvShard = sync.OnceValues(fromTestEnv)
@@ -55,89 +30,82 @@ var testEnvShard = sync.OnceValues(fromTestEnv)
 // FromTestEnv uses the current Go test binary's import path to select its lane.
 // Test binaries outside the configuration run unsharded. It caches the result
 // for the lifetime of the test binary.
-func FromTestEnv() (Shard, error) {
+func FromTestEnv() (shard, error) {
 	return testEnvShard()
 }
 
 const shardCountEnv, shardIndexEnv = "TESTSHARD_COUNT", "TESTSHARD_INDEX"
 
-func fromTestEnv() (Shard, error) {
-	if os.Getenv(shardCountEnv) == "" || os.Getenv(shardIndexEnv) == "" {
-		return Shard{}, nil
+// fromTestEnv searches parent directories for [lanes.DefaultConfigFile] unless
+// [lanes.ConfigFileEnv] is set. When sharding is disabled, it does not read a manifest.
+func fromTestEnv() (shard, error) {
+	index, total, err := parseShardEnv()
+	if err != nil || total == 0 {
+		return shard{}, err
 	}
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
-		return Shard{}, errors.New("missing Go test binary build information")
+		return shard{}, errors.New("missing Go test binary build information")
 	}
 	// go test builds a main package whose import path ends in .test.
 	pkg, ok := strings.CutSuffix(info.Path, ".test")
 	if !ok || pkg == "" {
-		return Shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
+		return shard{}, fmt.Errorf("cannot determine test package from build path %q", info.Path)
 	}
-	shard, err := fromEnvForPackage(pkg)
-	if errors.Is(err, lanes.ErrPackageNotConfigured) || (errors.Is(err, os.ErrNotExist) && os.Getenv(ConfigFileEnv) == "") {
-		return Shard{}, nil
+	assigner, err := lanes.PackageAssigner(pkg, total)
+	if errors.Is(err, lanes.ErrNoConfig) {
+		_, _ = fmt.Fprintf(os.Stderr, "Test sharding disabled because %v\n", err)
+		return shard{}, nil
 	}
-	return shard, err
+	if errors.Is(err, lanes.ErrPackageNotConfigured) {
+		return shard{}, nil
+	}
+	if err != nil {
+		return shard{}, err
+	}
+	return shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
 }
 
-func fromEnv(resolve func(total int) (*lanes.Assigner, error), pkg string) (Shard, error) {
+// parseShardEnv reads the shard count and zero-based index. Sharding is disabled
+// when either variable is empty.
+func parseShardEnv() (index, total int, err error) {
 	totalStr := os.Getenv(shardCountEnv)
 	indexStr := os.Getenv(shardIndexEnv)
 	if totalStr == "" || indexStr == "" {
-		return Shard{}, nil
+		return 0, 0, nil
 	}
-	total, err := strconv.Atoi(totalStr)
+	total, err = strconv.Atoi(totalStr)
 	if err != nil {
-		return Shard{}, fmt.Errorf("parsing %s: %w", shardCountEnv, err)
+		return 0, 0, fmt.Errorf("parsing %s: %w", shardCountEnv, err)
 	}
 	if total < 1 {
-		return Shard{}, fmt.Errorf("%s must be positive: %d", shardCountEnv, total)
+		return 0, 0, fmt.Errorf("%s must be positive: %d", shardCountEnv, total)
 	}
-	assigner, err := resolve(total)
+	index, err = strconv.Atoi(indexStr)
 	if err != nil {
-		return Shard{}, err
-	}
-	index, err := strconv.Atoi(indexStr)
-	if err != nil {
-		return Shard{}, fmt.Errorf("parsing %s: %w", shardIndexEnv, err)
+		return 0, 0, fmt.Errorf("parsing %s: %w", shardIndexEnv, err)
 	}
 	if index < 0 || index >= total {
-		return Shard{}, fmt.Errorf("%s out of bounds: %d must be in [0, %d)", shardIndexEnv, index, total)
+		return 0, 0, fmt.Errorf("%s out of bounds: %d must be in [0, %d)", shardIndexEnv, index, total)
 	}
-	return Shard{index: index, total: total, pkg: pkg, assigner: assigner}, nil
+	return index, total, nil
 }
 
-// skipUnlessInShard reads shard configuration and skips t if it belongs to another shard.
-// Invalid configuration fails the test.
-func skipUnlessInShard(t *testing.T) {
-	t.Helper()
-	shard, err := fromEnvWithoutTimings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	shard.SkipUnlessInShard(t)
-}
-
-// SkipUnlessInTestShard uses [FromTestEnv] and skips t if it belongs to another shard.
-// Invalid configuration fails the test.
+// SkipUnlessInTestShard skips t if its full name belongs to another shard.
+// Tests with a recorded timing use their lane's assignment. Other tests are
+// assigned by a 32-bit FNV-1a hash of their full name. Invalid configuration fails the test.
 func SkipUnlessInTestShard(t *testing.T) {
 	t.Helper()
 	shard, err := FromTestEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
-	shard.SkipUnlessInShard(t)
+	shard.skipUnlessInShard(t)
 }
 
-// shouldRunTest reports whether the full test name should run on this shard.
-func (s Shard) shouldRunTest(testName string) bool {
-	return s.total == 0 || alreadySelected(testName) || s.testIndex(testName) == s.index
-}
-
-// SkipUnlessInShard skips t if its full name belongs to another shard.
+// skipUnlessInShard skips t if its full name belongs to another shard.
 // Once selected, t and its descendants retain that decision across later sharding checks.
-func (s Shard) SkipUnlessInShard(t *testing.T) {
+func (s shard) skipUnlessInShard(t *testing.T) {
 	t.Helper()
 	if s.total == 0 || alreadySelected(t.Name()) {
 		return
@@ -151,7 +119,7 @@ func (s Shard) SkipUnlessInShard(t *testing.T) {
 	t.Logf("Running %s in test shard %d/%d", t.Name(), s.index+1, s.total)
 }
 
-func (s Shard) testIndex(name string) int {
+func (s shard) testIndex(name string) int {
 	return s.assigner.Shard(s.pkg, name)
 }
 

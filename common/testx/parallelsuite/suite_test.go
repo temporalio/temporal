@@ -21,7 +21,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/testcontext"
-	"go.temporal.io/testx/testshard"
 )
 
 type validSuite struct{ Suite[*validSuite] }
@@ -281,8 +280,8 @@ func (s *shardingSuite) TestA(ran chan string) {
 	s.Snd(ran, "TestA")
 	s.Run("nested", func(s *shardingSuite) { s.Snd(ran, "nested") })
 }
-func (s *shardingSuite) TestB(ran chan string) { s.Snd(ran, "TestB") }
-func (s *shardingSuite) TestC(ran chan string) { s.Snd(ran, "TestC") }
+func (s *shardingSuite) TestB(_ Sequential, ran chan string) { s.Snd(ran, "TestB") }
+func (s *shardingSuite) TestC(ran chan string)               { s.Snd(ran, "TestC") }
 
 func TestRunShardingProcess(t *testing.T) {
 	if os.Getenv("TESTX_SHARD_PROCESS") == "" {
@@ -325,8 +324,10 @@ func TestRunSharding(t *testing.T) {
 		duplicateName   bool
 		filter          string
 		want            string
+		wantErr         string
 	}{
-		{name: "unlisted package ignores environment", total: "4", index: "invalid", manifestPackage: "example.com/other", want: "TestA TestB TestC nested"},
+		{name: "unlisted package runs unsharded", total: "4", index: "1", manifestPackage: "example.com/other", want: "TestA TestB TestC nested"},
+		{name: "unlisted package validates the index", total: "4", index: "invalid", manifestPackage: "example.com/other", wantErr: "parsing TESTSHARD_INDEX"},
 		{name: "disabled", want: "TestA TestB TestC nested"},
 		{name: "one shard", total: "1", index: "0", want: "TestA TestB TestC nested"},
 		{name: "owns nested test", total: "4", index: "0", want: "TestA nested"},
@@ -351,7 +352,7 @@ func TestRunSharding(t *testing.T) {
 				units += ", TestRunShardingProcess/suite/TestB#01: 15"
 			}
 			timings := fmt.Sprintf("lanes: {a: {%s: {%s}}}", manifestPackage, units)
-			require.NoError(t, os.WriteFile(testshard.TimingsPath(configFile), []byte(timings), 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(filepath.Dir(configFile), "test-shard.gen.yml"), []byte(timings), 0600))
 
 			// Run the suite in a child process so each case sees its own environment.
 			executable, err := os.Executable()
@@ -364,10 +365,15 @@ func TestRunSharding(t *testing.T) {
 				"TESTX_SHARD_WANT="+tc.want,
 				"TESTSHARD_COUNT="+tc.total,
 				"TESTSHARD_INDEX="+tc.index,
-				testshard.ConfigFileEnv+"="+configFile,
+				"TESTSHARD_CONFIG_FILE="+configFile,
 			)
 
 			output, err := cmd.CombinedOutput()
+			if tc.wantErr != "" {
+				require.Error(t, err, "%s", output)
+				require.Equal(t, 1, strings.Count(string(output), tc.wantErr), "%s", output)
+				return
+			}
 			require.NoError(t, err, "%s", output)
 		})
 	}
