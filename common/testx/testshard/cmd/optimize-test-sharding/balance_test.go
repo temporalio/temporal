@@ -74,8 +74,11 @@ func (s *balanceSuite) TestUpdateTimingsReplacesTimingsThatNoLongerBalance() {
 
 func (s *balanceSuite) TestUpdateTimingsRequiresDurationsForEveryPackage() {
 	lane := lanes.Lane{Packages: []string{"example.com/one", "example.com/two"}}
-	_, _, err := updateTimings("functional", lane, 2, nil, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 0.1)
+	current := lanes.Timings{"example.com/one": {"TestOne": 1000}}
+	got, changed, err := updateTimings("functional", lane, 2, current, map[testUnit][]float64{{"example.com/one", "TestOne"}: {1}}, 0.1)
 	s.ErrorContains(err, `no test durations for package "example.com/two"`)
+	s.Nil(got)
+	s.False(changed)
 }
 
 func (s *balanceSuite) TestUpdateTimingsDropsUnitsNestedInAnotherUnit() {

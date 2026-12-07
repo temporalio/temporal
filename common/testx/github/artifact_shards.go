@@ -16,19 +16,22 @@ var (
 // ShardIndex parses the zero-based shard index in an artifact name, preferring a labeled
 // index over a trailing number.
 func ShardIndex(artifactName string) (int, bool) {
-	index, err := strconv.Atoi(shardIndexText(artifactName))
+	_, text := splitArtifactShard(artifactName)
+	index, err := strconv.Atoi(text)
 	return index, err == nil
 }
 
-func shardIndexText(artifactName string) string {
-	match := labeledShardIndex.FindStringSubmatch(artifactName)
-	if match == nil {
-		match = trailingShardIndex.FindStringSubmatch(artifactName)
+func splitArtifactShard(name string) (variant, index string) {
+	if parts := strings.SplitN(name, "--", 5); len(parts) == 5 {
+		name = parts[4]
 	}
-	if match == nil {
-		return ""
+	if match := labeledShardIndex.FindStringSubmatchIndex(name); match != nil {
+		return name[:match[0]] + "-" + name[match[1]:], name[match[2]:match[3]]
 	}
-	return match[1]
+	if match := trailingShardIndex.FindStringSubmatchIndex(name); match != nil {
+		return name[:match[0]], name[match[2]:match[3]]
+	}
+	return name, ""
 }
 
 // ValidateShardArtifacts requires exactly one artifact for each of the count zero-based shards.
@@ -38,7 +41,7 @@ func ValidateShardArtifacts(artifacts []Artifact, count int) error {
 	}
 	seen := make(map[int]string, count)
 	for _, artifact := range artifacts {
-		indexText := shardIndexText(artifact.Name)
+		_, indexText := splitArtifactShard(artifact.Name)
 		if indexText == "" {
 			return fmt.Errorf("artifact %q is missing a shard index", artifact.Name)
 		}
@@ -59,11 +62,7 @@ func ValidateShardArtifacts(artifacts []Artifact, count int) error {
 func GroupByVariant(artifacts []Artifact) map[string][]Artifact {
 	variants := make(map[string][]Artifact)
 	for _, artifact := range artifacts {
-		name := artifact.Name
-		if parts := strings.SplitN(name, "--", 5); len(parts) == 5 {
-			name = parts[4]
-		}
-		name = labeledShardIndex.ReplaceAllString(name, "-")
+		name, _ := splitArtifactShard(artifact.Name)
 		name = tripleDash.ReplaceAllString(name, "--")
 		variants[name] = append(variants[name], artifact)
 	}

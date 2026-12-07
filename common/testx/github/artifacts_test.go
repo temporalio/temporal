@@ -2,7 +2,12 @@ package github
 
 import (
 	"archive/zip"
+	"bytes"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -52,22 +57,83 @@ func (s *artifactsSuite) TestExtractArtifactFiles() {
 	s.ErrorIs(err, os.ErrNotExist)
 }
 
-func (s *artifactsSuite) TestExtractArtifactFilesRejectsFilesWithTheSameBaseName() {
+func (s *artifactsSuite) TestExtractArtifactFilesOverwritesFilesWithTheSameBaseName() {
 	zipPath := filepath.Join(s.T().TempDir(), "artifact.zip")
-	zipFile, err := os.Create(zipPath)
+	s.NoError(os.WriteFile(zipPath, s.zipWithDuplicateBaseNames(), 0o600))
+
+	outputDir := s.T().TempDir()
+	paths, err := ExtractArtifactFiles(zipPath, outputDir, func(string) bool { return true })
 	s.NoError(err)
-	writer := zip.NewWriter(zipFile)
+	extracted := filepath.Join(outputDir, "junit.xml")
+	s.Equal([]string{extracted, extracted}, paths)
+	content, err := os.ReadFile(extracted)
+	s.NoError(err)
+	s.Equal("pkg-two/junit.xml", string(content))
+}
+
+func (s *artifactsSuite) TestFetchArtifactFilesRejectsDuplicateBaseNamesWithoutRetrying() {
+	s.Synctest(func(s *artifactsSuite) {
+		archive := s.zipWithDuplicateBaseNames()
+		attempts := 0
+		client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(archive)),
+			}, nil
+		})}
+		endpoint := testEndpoint("https://api.example.test", client)
+
+		paths, err := endpoint.fetchArtifactFiles(s.Context(), "owner/repo", 1, s.T().TempDir(), func(string) bool { return true })
+		s.ErrorContains(err, "have the same base name")
+		s.Nil(paths)
+		s.Equal(1, attempts)
+	})
+}
+
+func (s *artifactsSuite) TestFetchArtifactFilesRetriesOnlyTransientHTTPFailures() {
+	for _, tc := range []struct {
+		status   int
+		attempts int
+	}{
+		{status: http.StatusNotFound, attempts: 1},
+		{status: http.StatusGone, attempts: 1},
+		{status: http.StatusTooManyRequests, attempts: 3},
+		{status: http.StatusServiceUnavailable, attempts: 3},
+	} {
+		s.Run(http.StatusText(tc.status), func(s *artifactsSuite) {
+			s.Synctest(func(s *artifactsSuite) {
+				attempts := 0
+				status := fmt.Sprintf("%d %s", tc.status, http.StatusText(tc.status))
+				client := &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+					attempts++
+					return &http.Response{
+						StatusCode: tc.status,
+						Status:     status,
+						Body:       io.NopCloser(strings.NewReader("test response")),
+					}, nil
+				})}
+				endpoint := testEndpoint("https://api.example.test", client)
+
+				_, err := endpoint.fetchArtifactFiles(s.Context(), "owner/repo", 1, s.T().TempDir(), func(string) bool { return true })
+				s.ErrorContains(err, "GitHub returned "+status)
+				s.Equal(tc.attempts, attempts)
+			})
+		})
+	}
+}
+
+func (s *artifactsSuite) zipWithDuplicateBaseNames() []byte {
+	var archive bytes.Buffer
+	writer := zip.NewWriter(&archive)
 	for _, name := range []string{"pkg-one/junit.xml", "pkg-two/junit.xml"} {
 		file, err := writer.Create(name)
 		s.NoError(err)
-		_, err = file.Write([]byte(name))
+		_, err = io.WriteString(file, name)
 		s.NoError(err)
 	}
 	s.NoError(writer.Close())
-	s.NoError(zipFile.Close())
-
-	_, err = ExtractArtifactFiles(zipPath, s.T().TempDir(), func(string) bool { return true })
-	s.ErrorContains(err, "have the same base name")
+	return archive.Bytes()
 }
 
 func (s *artifactsSuite) TestParseArtifactName() {
@@ -101,9 +167,21 @@ func (s *artifactsSuite) TestLatestAttemptArtifacts() {
 	ignored := Artifact{ID: 4, Name: "junit-xml--10--job--1--unit-test"}
 	unconventional := Artifact{ID: 5, Name: "junit-xml-custom--functional-test"}
 
-	selected := LatestAttemptArtifacts([]Artifact{old, ignored, current, other, unconventional}, "junit-xml*--functional-test")
+	selected, err := LatestAttemptArtifacts([]Artifact{old, ignored, current, other, unconventional}, "junit-xml*--functional-test")
 
+	s.NoError(err)
 	s.Equal([]Artifact{other, current, unconventional}, selected) // sorted by name
+}
+
+func (s *artifactsSuite) TestLatestAttemptArtifactsRejectsInvalidPatterns() {
+	s.Run("with artifacts", func(s *artifactsSuite) {
+		_, err := LatestAttemptArtifacts([]Artifact{{Name: "unrelated"}}, "junit-xml*[")
+		s.ErrorIs(err, path.ErrBadPattern)
+	})
+	s.Run("without artifacts", func(s *artifactsSuite) {
+		_, err := LatestAttemptArtifacts(nil, "junit-xml*[")
+		s.ErrorIs(err, path.ErrBadPattern)
+	})
 }
 
 func (s *artifactsSuite) TestGroupByVariantSeparatesDatabasesButNotShardsOrJobs() {
@@ -117,6 +195,11 @@ func (s *artifactsSuite) TestGroupByVariantSeparatesDatabasesButNotShardsOrJobs(
 		"cass_es--functional-test": artifacts[:2],
 		"sqlite--functional-test":  artifacts[2:],
 	}, GroupByVariant(artifacts))
+}
+
+func (s *artifactsSuite) TestGroupByVariantWithTrailingShardIndices() {
+	artifacts := []Artifact{{Name: "x-junit-0"}, {Name: "x-junit-1"}}
+	s.Equal(map[string][]Artifact{"x-junit": artifacts}, GroupByVariant(artifacts))
 }
 
 func (s *artifactsSuite) TestValidateShardArtifacts() {

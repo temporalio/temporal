@@ -3,8 +3,10 @@ package github
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path"
 	"path/filepath"
@@ -96,10 +98,14 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 
 // DownloadArtifact downloads a single GitHub Actions artifact zip file.
 func DownloadArtifact(ctx context.Context, repo string, artifactID int64, outputDir string) (string, error) {
+	return api.downloadArtifact(ctx, repo, artifactID, outputDir)
+}
+
+func (a *apiEndpoint) downloadArtifact(ctx context.Context, repo string, artifactID int64, outputDir string) (string, error) {
 	endpoint := fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, artifactID)
 	downloadCtx, cancel := context.WithTimeout(ctx, artifactDownloadTimeout)
 	defer cancel()
-	response, err := get(downloadCtx, endpoint)
+	response, err := a.get(downloadCtx, endpoint)
 	if err != nil {
 		return "", fmt.Errorf("failed to download artifact %d: %w", artifactID, err)
 	}
@@ -129,7 +135,12 @@ func DownloadArtifact(ctx context.Context, repo string, artifactID int64, output
 }
 
 // ExtractArtifactFiles extracts files selected by include from an artifact zip.
+// Later entries with the same base name overwrite earlier ones.
 func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) ([]string, error) {
+	return extractArtifactFiles(zipPath, outputDir, include, false)
+}
+
+func extractArtifactFiles(zipPath, outputDir string, include func(string) bool, rejectDuplicates bool) ([]string, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open zip file %s: %w", zipPath, err)
@@ -155,10 +166,13 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 
 		// Create extraction path
 		extractPath := filepath.Join(outputDir, filepath.Base(f.Name))
-		if other, ok := extracted[extractPath]; ok {
-			return nil, fmt.Errorf("files %s and %s in %s have the same base name", other, f.Name, zipPath)
+		if rejectDuplicates {
+			if other, ok := extracted[extractPath]; ok {
+				err := fmt.Errorf("files %s and %s in %s have the same base name", other, f.Name, zipPath)
+				return nil, backoff.Permanent(err)
+			}
+			extracted[extractPath] = f.Name
 		}
-		extracted[extractPath] = f.Name
 
 		// Open file from zip
 		rc, err := f.Open()
@@ -196,8 +210,12 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 // LatestAttemptArtifacts returns the artifacts whose names match the glob pattern. When a job ran
 // more than once, only the artifacts of its latest run attempt are kept. Jobs are identified by
 // the artifact type and name suffix of the repository's naming convention; artifacts that do not
-// follow it are always kept. The result is sorted by name.
-func LatestAttemptArtifacts(artifacts []Artifact, pattern string) []Artifact {
+// follow it are always kept. The result is sorted by name. A malformed pattern returns an error.
+func LatestAttemptArtifacts(artifacts []Artifact, pattern string) ([]Artifact, error) {
+	if len(artifacts) == 0 {
+		_, err := path.Match(pattern, "")
+		return nil, err
+	}
 	type candidate struct {
 		artifact Artifact
 		job      string
@@ -206,7 +224,11 @@ func LatestAttemptArtifacts(artifacts []Artifact, pattern string) []Artifact {
 	var candidates []candidate
 	latest := make(map[string]int)
 	for _, artifact := range artifacts {
-		if ok, _ := path.Match(pattern, artifact.Name); !ok {
+		matches, err := path.Match(pattern, artifact.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !matches {
 			continue
 		}
 		entry := candidate{artifact: artifact}
@@ -224,21 +246,32 @@ func LatestAttemptArtifacts(artifacts []Artifact, pattern string) []Artifact {
 		}
 	}
 	slices.SortFunc(selected, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
-	return selected
+	return selected, nil
 }
 
 // FetchArtifactFiles downloads an artifact and extracts the files selected by include into
-// outputDir. Transient failures are retried with exponential backoff.
+// outputDir. It rejects selected files with duplicate base names. Transient failures are
+// retried with exponential backoff.
 func FetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
+	return api.fetchArtifactFiles(ctx, repo, artifactID, outputDir, include)
+}
+
+func (a *apiEndpoint) fetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
 	policy := backoff.NewExponentialBackOff()
 	policy.InitialInterval = artifactFetchBackoff
 	policy.Multiplier = artifactFetchFactor
 	return backoff.Retry(ctx, func() ([]string, error) {
-		zipPath, err := DownloadArtifact(ctx, repo, artifactID, outputDir)
+		zipPath, err := a.downloadArtifact(ctx, repo, artifactID, outputDir)
 		if err != nil {
+			if status, ok := errors.AsType[*responseStatusError](err); ok {
+				switch status.statusCode {
+				case http.StatusNotFound, http.StatusGone:
+					return nil, backoff.Permanent(err)
+				}
+			}
 			return nil, err
 		}
-		return ExtractArtifactFiles(zipPath, outputDir, include)
+		return extractArtifactFiles(zipPath, outputDir, include, true)
 	}, backoff.WithBackOff(policy), backoff.WithMaxTries(artifactFetchAttempts))
 }
 

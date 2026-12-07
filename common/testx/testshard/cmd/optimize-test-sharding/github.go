@@ -17,8 +17,6 @@ var errNoMatchingArtifacts = errors.New("no matching artifacts")
 
 // runResult is what one workflow run says about the sharding units of a lane.
 type runResult struct {
-	// units holds the duration of each unit in seconds, combined over the variants that ran it.
-	units map[testUnit]float64
 	// shards is the number of shards that the run had.
 	shards int
 	// variants holds the durations of each variant on its own, by variant name.
@@ -27,12 +25,15 @@ type runResult struct {
 
 // runDurations returns the durations of a run's sharding units. With requireAllShards, each
 // variant of the run must have one artifact per shard.
-func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, requireAllShards bool, variantWeight string) (runResult, error) {
+func runDurations(ctx context.Context, repo string, id int64, pattern string, packages []string, requireAllShards bool) (runResult, error) {
 	artifacts, err := github.ListRunArtifacts(ctx, repo, id)
 	if err != nil {
 		return runResult{}, err
 	}
-	artifacts = github.LatestAttemptArtifacts(artifacts, pattern)
+	artifacts, err = github.LatestAttemptArtifacts(artifacts, pattern)
+	if err != nil {
+		return runResult{}, fmt.Errorf("invalid artifact pattern %q: %w", pattern, err)
+	}
 	if len(artifacts) == 0 {
 		return runResult{}, fmt.Errorf("%w for %q", errNoMatchingArtifacts, pattern)
 	}
@@ -67,14 +68,7 @@ func runDurations(ctx context.Context, repo string, id int64, pattern string, pa
 		}
 		perVariant[variant] = durations
 	}
-	units, err := combineVariants(perVariant, variantWeight)
-	if err != nil {
-		return runResult{}, err
-	}
-	if len(units) == 0 {
-		return runResult{}, errors.New("artifacts contain no durations for the configured packages")
-	}
-	return runResult{units: units, shards: shards, variants: perVariant}, nil
+	return runResult{shards: shards, variants: perVariant}, nil
 }
 
 // agreeOnShards returns the shard count of the variants so far, once a variant with the next
@@ -98,11 +92,19 @@ const (
 	weightMean = "mean"
 )
 
-// combineVariants returns one duration per unit from the durations of each variant.
-func combineVariants(variants map[string]map[testUnit]float64, how string) (map[testUnit]float64, error) {
+type variantCombiner func(map[string]map[testUnit]float64) map[testUnit]float64
+
+func parseVariantWeight(how string) (variantCombiner, error) {
 	if how != weightMax && how != weightMean {
 		return nil, fmt.Errorf("unknown variant weight %q, want %q or %q", how, weightMax, weightMean)
 	}
+	return func(variants map[string]map[testUnit]float64) map[testUnit]float64 {
+		return combineVariants(variants, how == weightMean)
+	}, nil
+}
+
+// combineVariants returns one duration per unit from the durations of each variant.
+func combineVariants(variants map[string]map[testUnit]float64, mean bool) map[testUnit]float64 {
 	sums := make(map[testUnit]float64)
 	maxes := make(map[testUnit]float64)
 	counts := make(map[testUnit]int)
@@ -115,11 +117,11 @@ func combineVariants(variants map[string]map[testUnit]float64, how string) (map[
 	}
 	units := make(map[testUnit]float64, len(sums))
 	for unit := range sums {
-		if how == weightMax {
-			units[unit] = maxes[unit]
-		} else {
+		if mean {
 			units[unit] = sums[unit] / float64(counts[unit])
+		} else {
+			units[unit] = maxes[unit]
 		}
 	}
-	return units, nil
+	return units
 }

@@ -49,7 +49,8 @@ func run(ctx context.Context, args []string) error {
 	if *days < 1 || *runs < 1 {
 		return errors.New("-days and -runs must be positive")
 	}
-	if _, err := combineVariants(nil, *variantWeight); err != nil {
+	combine, err := parseVariantWeight(*variantWeight)
+	if err != nil {
 		return err
 	}
 	if *workflow == "" {
@@ -62,6 +63,15 @@ func run(ctx context.Context, args []string) error {
 	laneNames, err := selectLanes(config, *laneName)
 	if err != nil {
 		return err
+	}
+	for _, name := range laneNames {
+		artifactPattern := cmp.Or(*pattern, laneArtifactPattern(name))
+		if _, err := path.Match(artifactPattern, ""); err != nil {
+			return fmt.Errorf("invalid artifact pattern %q: %w", artifactPattern, err)
+		}
+		if *pattern != "" {
+			break
+		}
 	}
 	created := ">=" + time.Now().UTC().AddDate(0, 0, -*days).Format(time.DateOnly)
 	repo, err := github.CurrentRepository(ctx)
@@ -88,15 +98,13 @@ func run(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	updated := make(map[string]lanes.Timings, len(current))
-	maps.Copy(updated, current)
-	changed := false
+	updated, changed := configuredTimings(config, current)
 	for _, name := range laneNames {
 		timings, laneChanged, err := optimizeLane(ctx, repo, sampled, name, config.Lanes[name], current[name], laneOptions{
 			pattern:          cmp.Or(*pattern, laneArtifactPattern(name)),
 			requireAllShards: *requireAllShards,
 			skipEmptyRuns:    *skipEmptyRuns,
-			variantWeight:    *variantWeight,
+			combineVariants:  combine,
 		})
 		if err != nil {
 			return fmt.Errorf("lane %q: %w", name, err)
@@ -107,33 +115,19 @@ func run(ctx context.Context, args []string) error {
 		}
 	}
 	if changed {
-		if err := lanes.WriteTimings(timingsFile, updated); err != nil {
-			return err
+		return lanes.WriteTimings(timingsFile, updated)
+	}
+	return nil
+}
+
+func configuredTimings(config lanes.Config, current map[string]lanes.Timings) (map[string]lanes.Timings, bool) {
+	updated := make(map[string]lanes.Timings, len(config.Lanes))
+	for name := range config.Lanes {
+		if timings, ok := current[name]; ok {
+			updated[name] = timings
 		}
 	}
-	return writeGitHubOutputs(timingsFile, changed)
-}
-
-// writeGitHubOutputs reports the timings file and whether it changed as
-// step outputs. It does nothing outside GitHub Actions.
-func writeGitHubOutputs(file string, changed bool) error {
-	name := os.Getenv("GITHUB_OUTPUT")
-	if name == "" {
-		return nil
-	}
-	return appendOutputs(name, file, changed)
-}
-
-func appendOutputs(outputFile, file string, changed bool) error {
-	f, err := os.OpenFile(outputFile, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(f, "file=%s\nchanged=%t\n", file, changed); err != nil {
-		_ = f.Close()
-		return err
-	}
-	return f.Close()
+	return updated, len(updated) != len(current)
 }
 
 // laneArtifactPattern names the JUnit artifacts that the lane's shard jobs upload.
@@ -145,20 +139,17 @@ type laneOptions struct {
 	pattern          string
 	requireAllShards bool
 	skipEmptyRuns    bool
-	variantWeight    string
+	combineVariants  variantCombiner
 }
 
 func optimizeLane(ctx context.Context, repo string, runs []github.Run, name string, lane lanes.Lane, current lanes.Timings, opts laneOptions) (lanes.Timings, bool, error) {
-	if _, err := path.Match(opts.pattern, ""); err != nil {
-		return nil, false, fmt.Errorf("invalid artifact pattern: %w", err)
-	}
 	samples := make(map[testUnit][]float64)
 	shards := 0
 	ratios := make(map[string][]float64)
 	for _, run := range runs {
 		id := run.DatabaseID
 		log.Printf("Loading workflow run %d for lane %q", id, name)
-		result, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards, opts.variantWeight)
+		result, err := runDurations(ctx, repo, id, opts.pattern, lane.Packages, opts.requireAllShards)
 		if opts.skipEmptyRuns && errors.Is(err, errNoMatchingArtifacts) {
 			log.Printf("Skipping workflow run %d: %v", id, err)
 			continue
@@ -166,10 +157,14 @@ func optimizeLane(ctx context.Context, repo string, runs []github.Run, name stri
 		if err != nil {
 			return nil, false, fmt.Errorf("loading workflow run %d: %w", id, err)
 		}
+		units := opts.combineVariants(result.variants)
+		if len(units) == 0 {
+			return nil, false, fmt.Errorf("loading workflow run %d: artifacts contain no durations for the configured packages", id)
+		}
 		if shards == 0 {
 			shards = result.shards // The newest run decides, because the runs come newest first.
 		}
-		for unit, seconds := range result.units {
+		for unit, seconds := range units {
 			samples[unit] = append(samples[unit], seconds)
 		}
 		for variant, units := range result.variants {

@@ -37,17 +37,12 @@ func updateTimings(name string, lane lanes.Lane, shards int, current lanes.Timin
 	// Samples from before and after a change of the sharding units can hold both a unit and one
 	// nested in it. The outer unit's duration includes the inner one, and at run time the inner
 	// test follows its parent.
-	for pkg, units := range timings {
-		for unit := range units {
-			if nestedUnit(unit, func(outer string) bool { _, ok := units[outer]; return ok }) {
-				delete(units, unit)
-			}
-		}
-		timings[pkg] = units
+	for _, units := range timings {
+		pruneNestedUnits(units)
 	}
 	for _, pkg := range lane.Packages {
 		if len(timings[pkg]) == 0 {
-			return current, false, fmt.Errorf("no test durations for package %q", pkg)
+			return nil, false, fmt.Errorf("no test durations for package %q", pkg)
 		}
 	}
 	newMax := slices.Max(lanes.NewAssigner(shards, timings).Loads(timings))
@@ -62,6 +57,18 @@ func updateTimings(name string, lane lanes.Lane, shards int, current lanes.Timin
 	}
 	log.Printf("%s: new timings (busiest shard %.1fs → %.1fs)", name, float64(oldMax)/1000, float64(newMax)/1000)
 	return timings, true, nil
+}
+
+func pruneNestedUnits[V any](units map[string]V) {
+	hasUnit := func(name string) bool {
+		_, ok := units[name]
+		return ok
+	}
+	for name := range units {
+		if nestedUnit(name, hasUnit) {
+			delete(units, name)
+		}
+	}
 }
 
 func median(values []float64) float64 {

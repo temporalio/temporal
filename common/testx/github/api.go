@@ -81,10 +81,6 @@ func getJSON(ctx context.Context, path string, out any) error {
 	return api.getJSON(ctx, path, out)
 }
 
-func get(ctx context.Context, path string) (*http.Response, error) {
-	return api.get(ctx, path)
-}
-
 func (a *apiEndpoint) getJSON(ctx context.Context, path string, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, defaultTimeout)
 	defer cancel()
@@ -193,11 +189,30 @@ func waitForRetry(ctx context.Context, delay time.Duration) error {
 	}
 }
 
+type responseStatusError struct {
+	statusCode int
+	err        error
+}
+
+func (e *responseStatusError) Error() string {
+	return e.err.Error()
+}
+
+func (e *responseStatusError) Unwrap() error {
+	return e.err
+}
+
 func responseError(response *http.Response) error {
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxAPIErrorBody))
 	_ = response.Body.Close()
 	if readErr != nil {
-		return fmt.Errorf("failed to read GitHub error response: %w", readErr)
+		return &responseStatusError{
+			statusCode: response.StatusCode,
+			err:        fmt.Errorf("failed to read GitHub error response: %w", readErr),
+		}
 	}
-	return fmt.Errorf("GitHub returned %s: %s", response.Status, strings.TrimSpace(string(body)))
+	return &responseStatusError{
+		statusCode: response.StatusCode,
+		err:        fmt.Errorf("GitHub returned %s: %s", response.Status, strings.TrimSpace(string(body))),
+	}
 }

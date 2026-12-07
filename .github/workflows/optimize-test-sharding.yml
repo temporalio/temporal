@@ -43,9 +43,7 @@ jobs:
         run: |
           go run go.temporal.io/testx/testshard/cmd/optimize-test-sharding \
             -workflow run-tests.yml \
-            -lane functional \
-            -artifact-pattern 'junit-xml--*shard*--functional-test' \
-            -file .github/test-shard.yml
+            -lane functional
         env:
           GH_TOKEN: ${{ steps.generate-token.outputs.token }}
 

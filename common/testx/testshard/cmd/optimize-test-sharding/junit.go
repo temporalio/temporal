@@ -15,20 +15,25 @@ import (
 
 // reports collects what the JUnit reports of one run say about the tests of some packages.
 type reports struct {
-	// ran maps package, then attempt, then test name to the duration.
-	ran map[string]map[string]map[string]float64
+	// ran maps package, then attempt, to the recorded durations.
+	ran map[string]map[string]*attemptDurations
 	// skipped holds, by package, the names that a shard skipped because another shard owns them.
 	skipped map[string]map[string]bool
 	shards  int
 }
 
+type attemptDurations struct {
+	tests  map[string]float64
+	leaves map[string]float64
+}
+
 func newReports(packages []string) *reports {
 	r := &reports{
-		ran:     make(map[string]map[string]map[string]float64),
+		ran:     make(map[string]map[string]*attemptDurations),
 		skipped: make(map[string]map[string]bool),
 	}
 	for _, pkg := range packages {
-		r.ran[pkg] = make(map[string]map[string]float64)
+		r.ran[pkg] = make(map[string]*attemptDurations)
 		r.skipped[pkg] = make(map[string]bool)
 	}
 	return r
@@ -63,7 +68,10 @@ func (r *reports) addCase(pkg string, tc junit.Testcase) error {
 	}
 	for test, shards := range lanes.ParseSkip(tc.Skipped.Message) {
 		total, err := strconv.Atoi(shards)
-		if err != nil || total < 2 || (r.shards != 0 && r.shards != total) {
+		if err != nil || total < 2 {
+			return fmt.Errorf("invalid shard count %q in skip message", shards)
+		}
+		if r.shards != 0 && r.shards != total {
 			return fmt.Errorf("reports disagree on the shard count: %d and %q", r.shards, shards)
 		}
 		r.shards = total
@@ -77,16 +85,15 @@ func (r *reports) addCase(pkg string, tc junit.Testcase) error {
 func (r *reports) units() map[testUnit]float64 {
 	units := make(map[testUnit]float64)
 	for pkg, names := range r.skipped {
+		measured := make(map[string]float64, len(names))
 		for name := range names {
 			if seconds, ok := r.duration(pkg, name); ok {
-				units[testUnit{pkg: pkg, name: name}] = seconds
+				measured[name] = seconds
 			}
 		}
-	}
-	for unit := range units {
-		outer := func(name string) bool { _, ok := units[testUnit{pkg: unit.pkg, name: name}]; return ok }
-		if nestedUnit(unit.name, outer) {
-			delete(units, unit)
+		pruneNestedUnits(measured)
+		for name, seconds := range measured {
+			units[testUnit{pkg: pkg, name: name}] = seconds
 		}
 	}
 	return units
@@ -97,9 +104,12 @@ func (r *reports) units() map[testUnit]float64 {
 func (r *reports) duration(pkg, name string) (float64, bool) {
 	longest, found := 0.0, false
 	for _, attempt := range r.ran[pkg] {
-		seconds, ok := attempt[name]
+		seconds, ok := attempt.tests[name]
 		if !ok {
-			seconds, ok = leafSeconds(attempt)[name]
+			if attempt.leaves == nil {
+				attempt.leaves = leafSeconds(attempt.tests)
+			}
+			seconds, ok = attempt.leaves[name]
 		}
 		if ok {
 			longest, found = max(longest, seconds), true
@@ -161,7 +171,7 @@ func leafSeconds(ran map[string]float64) map[string]float64 {
 	return sums
 }
 
-func recordDuration(attempts map[string]map[string]float64, tc junit.Testcase) error {
+func recordDuration(attempts map[string]*attemptDurations, tc junit.Testcase) error {
 	name, attempt := junit.SplitAttempt(tc.Name)
 	if name == "" {
 		return nil
@@ -174,9 +184,12 @@ func recordDuration(attempts map[string]map[string]float64, tc junit.Testcase) e
 			return fmt.Errorf("invalid JUnit duration %q for %q", tc.Time, tc.Name)
 		}
 	}
-	if attempts[attempt] == nil {
-		attempts[attempt] = make(map[string]float64)
+	durations, ok := attempts[attempt]
+	if !ok {
+		durations = &attemptDurations{tests: make(map[string]float64)}
+		attempts[attempt] = durations
 	}
-	attempts[attempt][name] = max(attempts[attempt][name], seconds)
+	durations.tests[name] = max(durations.tests[name], seconds)
+	durations.leaves = nil
 	return nil
 }

@@ -117,15 +117,15 @@ func (s *reportsSuite) TestCombineVariantsWeighsTheSlowestOrTheAverageVariant() 
 		"postgres12": {{pkg, "TestSlowOnCassandra"}: 2, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6},
 	}
 
-	got, err := combineVariants(variants, weightMax)
+	combine, err := parseVariantWeight(weightMax)
 	s.NoError(err)
-	s.Equal(map[testUnit]float64{{pkg, "TestSlowOnCassandra"}: 10, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6}, got)
+	s.Equal(map[testUnit]float64{{pkg, "TestSlowOnCassandra"}: 10, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6}, combine(variants))
 
-	got, err = combineVariants(variants, weightMean)
+	combine, err = parseVariantWeight(weightMean)
 	s.NoError(err)
-	s.Equal(map[testUnit]float64{{pkg, "TestSlowOnCassandra"}: 6, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6}, got)
+	s.Equal(map[testUnit]float64{{pkg, "TestSlowOnCassandra"}: 6, {pkg, "TestEverywhere"}: 4, {pkg, "TestOnlyHere"}: 6}, combine(variants))
 
-	_, err = combineVariants(variants, "median")
+	_, err = parseVariantWeight("median")
 	s.ErrorContains(err, `unknown variant weight "median"`)
 }
 
@@ -137,6 +137,41 @@ func (s *reportsSuite) TestReportDurationsRejectReportsThatDisagreeOnTheShardCou
 
 	_, _, err := reportDurations([]string{one, other}, []string{"example.com/one"})
 	s.ErrorContains(err, "disagree on the shard count")
+}
+
+func (s *reportsSuite) TestReportDurationsRejectInvalidShardCounts() {
+	for _, count := range []string{"0", "1", "99999999999999999999"} {
+		s.Run(count, func(s *reportsSuite) {
+			path := s.writeReport(fmt.Sprintf(`<testsuite name="example.com/one"><testcase name="TestOne" time="0">
+				<skipped message="Skipping TestOne in test shard 1/%s (it runs in 2)"/></testcase></testsuite>`, count))
+
+			_, _, err := reportDurations([]string{path}, []string{"example.com/one"})
+			s.EqualError(err, fmt.Sprintf("invalid shard count %q in skip message", count))
+		})
+	}
+}
+
+func (s *reportsSuite) TestDurationAfterAddingAReport() {
+	const pkg = "example.com/one"
+	r := newReports([]string{pkg})
+	s.NoError(r.addFile(s.writeReport(`<testsuite name="example.com/one">
+		<testcase name="TestOne/child" time="3"/>
+		<testcase name="TestTwo/child" time="7"/>
+	</testsuite>`)))
+
+	seconds, ok := r.duration(pkg, "TestOne")
+	s.True(ok)
+	s.InDelta(3.0, seconds, 1e-9)
+	seconds, ok = r.duration(pkg, "TestTwo")
+	s.True(ok)
+	s.InDelta(7.0, seconds, 1e-9)
+
+	s.NoError(r.addFile(s.writeReport(`<testsuite name="example.com/one">
+		<testcase name="TestOne/child/grandchild" time="5"/>
+	</testsuite>`)))
+	seconds, ok = r.duration(pkg, "TestOne")
+	s.True(ok)
+	s.InDelta(5.0, seconds, 1e-9)
 }
 
 func (s *reportsSuite) TestReportsRequireAtLeastOneFile() {
