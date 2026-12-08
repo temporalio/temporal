@@ -139,11 +139,13 @@ func (c *ContextImpl) handleWorkflowHeartbeatNotification(
 			metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.With(inputHandler).Record(1)
 		}
 	}
+	// TODO(experimental@whn): only the first buffered input (here or an admitted Update) gets one attempt per started
+	// Workflow Task; later inputs don't retry a skipped or failed one. Revisit if the delivery rate is low.
 	if !firstBufferedInput || !IsWorkflowHeartbeatNotificationEnabled(shardCtx, namespaceName, c.workflowKey.WorkflowID) {
 		return
 	}
 	triggerEventType := filteredNewBufferedEventTypes[0]
-	notification, err := BuildWorkflowHeartbeatNotification(c.MutableState, namespaceName, triggerEventType, c.metricsHandler)
+	notification, err := BuildWorkflowHeartbeatNotification(c.MutableState, namespaceName, triggerEventType, shardCtx.GetMetricsHandler())
 	if err != nil {
 		c.logger.Warn("WHN: Unable to prepare workflow heartbeat notification", tag.Error(err))
 		return
@@ -295,7 +297,7 @@ func recordWorkflowHeartbeatNotificationResult(
 	err error,
 	latency time.Duration,
 ) {
-	metrics.WorkflowHeartbeatNotificationDeliveryLatency.With(handler).Record(latency)
+	metrics.WorkflowHeartbeatNotificationDispatchLatency.With(handler).Record(latency)
 	results := metrics.WorkflowHeartbeatNotificationResults.With(handler)
 	const (
 		dispatchTimeoutResult = "dispatch_timeout"

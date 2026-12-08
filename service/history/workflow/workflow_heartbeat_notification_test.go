@@ -386,7 +386,7 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 				"event_type": signaled,
 				"result":     tc.expectedResult,
 			}, results[0].Tags)
-			latencies := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name())
+			latencies := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name())
 			require.Len(t, latencies, 1)
 			require.Equal(t, map[string]string{"namespace": "namespace-name", "event_type": signaled}, latencies[0].Tags)
 			if tc.expectedLog != "" {
@@ -472,7 +472,7 @@ func TestSendWorkflowHeartbeatNotificationFailsBeforeDispatch(t *testing.T) {
 			require.Len(t, recordings, 1)
 			require.Equal(t, int64(1), recordings[0].Value)
 			require.Equal(t, map[string]string{"namespace": "namespace-name", "event_type": eventType, "result": "internal_error"}, recordings[0].Tags)
-			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name()))
+			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name()))
 		})
 	}
 }
@@ -903,6 +903,9 @@ func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 						return 0
 					},
 				})
+			}
+			if tc.prepareResult != "" {
+				shard.EXPECT().GetMetricsHandler().Return(metricsHandler)
 			}
 			switch tc.prepareResult {
 			case "whn_build_error":

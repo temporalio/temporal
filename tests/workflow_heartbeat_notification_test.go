@@ -381,7 +381,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeo
 		s.Len(results, 1)
 		s.Equal("dispatch_timeout", results[0].Tags["result"])
 	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
-	latencies := capture.Metric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name())
+	latencies := capture.Metric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name())
 	s.Len(latencies, 1)
 	if len(latencies) == 1 {
 		_, ok := latencies[0].Value.(time.Duration)

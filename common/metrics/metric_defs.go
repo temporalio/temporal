@@ -1414,9 +1414,9 @@ var (
 		"workflow_heartbeat_notification_results",
 		WithDescription("Results of workflow heartbeat notification attempts, including failures before dispatch, dispatch failures and timeouts, and worker responses."),
 	)
-	WorkflowHeartbeatNotificationDeliveryLatency = NewTimerDef(
-		"workflow_heartbeat_notification_delivery_latency",
-		WithDescription("End-to-end latency of delivering a workflow heartbeat notification to the worker and receiving its response."),
+	WorkflowHeartbeatNotificationDispatchLatency = NewTimerDef(
+		"workflow_heartbeat_notification_dispatch_latency",
+		WithDescription("Latency of the Matching dispatch call for a workflow heartbeat notification, including errors and timeouts."),
 	)
 
 	// Matching

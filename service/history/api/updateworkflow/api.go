@@ -60,7 +60,7 @@ type Updater struct {
 	workflowTaskStamp      int32
 	sessionState           *persistencespb.SessionState
 
-	// worklfow heartbeat notification
+	// workflow heartbeat notification
 	bufferedForWHN      bool
 	firstBufferedForWHN bool
 	whnSnapshot         *workflow.WorkflowHeartbeatNotification

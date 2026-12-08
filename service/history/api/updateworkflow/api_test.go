@@ -348,7 +348,7 @@ func TestPrepareWorkflowHeartbeatNotificationWithoutNotification(t *testing.T) {
 			updater.handleWorkflowHeartbeatNotification(t.Context(), "ns")
 
 			recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
-			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name()))
+			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name()))
 			if tc.wantResult == "" {
 				require.Empty(t, recordings)
 				return

@@ -130,6 +130,7 @@ func (d *Dispatcher) dispatchToWorker(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
+	// TODO: build the request with NewDispatchRequest so both dispatch paths stay in sync.
 	request := &workerservicepb.ExecuteCommandsRequest{
 		Commands: task.Commands,
 	}
