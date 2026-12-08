@@ -3874,9 +3874,9 @@ func (s *matchingEngineSuite) TestUnloadDuringGradualMembershipChange() {
 	s.Len(e.getTaskQueuePartitions(1000), 3, "nothing should be unloaded yet")
 	s.Zero(p3Lookups.Load())
 
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		return len(e.getTaskQueuePartitions(1000)) == 1
-	}, 5*time.Second, 10*time.Millisecond, "p2 and p3 should have been unloaded at their switch times")
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond), await.Messagef("p2 and p3 should have been unloaded at their switch times"))
 
 	tqm, _, err := e.getTaskQueuePartitionManager(context.Background(), p1, false, loadCauseUnspecified)
 	s.NoError(err)
