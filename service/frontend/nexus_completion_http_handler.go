@@ -134,10 +134,15 @@ func (h *nexusCompletionHandler) CompleteOperation(ctx context.Context, r *nexus
 		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")
 	}
 
-	completion, err := h.CallbackTokenGenerator.DecodeCompletion(token)
+	// Verify the token before using anything in it. For a signed token this also checks that it
+	// names the namespace it was minted for, so editing the namespace breaks the signature.
+	completion, err := h.CallbackTokenGenerator.DecodeCompletion(ctx, token)
 	if err != nil {
 		h.Logger.Error("failed to decode completion from token", tag.Error(err))
-		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")
+		if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
+			h.preProcessErrorsCounter.Record(1)
+		}
+		return commonnexus.CallbackTokenHandlerError(err)
 	}
 	if completion.GetRequestId() == "" {
 		return nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "invalid callback token")

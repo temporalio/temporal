@@ -287,11 +287,17 @@ func newClusterWithPersistenceTestBaseFactory(
 		}
 	}
 
+	tokenSigning, err := tokenSigningConfig()
+	if err != nil {
+		return nil, err
+	}
+
 	serverConfig := &config.Config{
 		Global: config.Global{
 			Membership: config.Membership{
 				MaxJoinDuration: time.Second,
 			},
+			TokenSigning: tokenSigning,
 		},
 		Persistence:         persistenceConfig,
 		ClusterMetadata:     clusterMetadataConfig,

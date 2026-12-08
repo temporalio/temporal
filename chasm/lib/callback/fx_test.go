@@ -14,6 +14,7 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/tokensign/tokensigntest"
 	queuescommon "go.temporal.io/server/service/history/queues/common"
 	"go.uber.org/mock/gomock"
 )
@@ -48,6 +49,7 @@ func TestHTTPCallerProviderRejectsRedirects(t *testing.T) {
 				nil,
 				testhooks.NewTestHooks(),
 				&Config{InspectSourceHeader: dynamicconfig.GetBoolPropertyFn(false)},
+				tokensigntest.NewSigner(t, nil, nil, nil),
 			)
 			require.NoError(t, err)
 
