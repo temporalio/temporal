@@ -3271,7 +3271,7 @@ func (e *matchingEngineImpl) minDispatchTaskTimeout(nsName string, request *matc
 	// short dispatch deadline: it is entirely in memory and fire-and-forget. Activity
 	// cancellation is persisted in the History task queue and keeps its longer dispatch timeout.
 	if request.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS {
-		return e.config.HighPerfMinDispatchTimeout(nsName)
+		return e.config.LatencySensitiveMinDispatchTimeout(nsName)
 	}
 	return e.config.MinDispatchTaskTimeout(nsName)
 }

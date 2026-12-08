@@ -4529,7 +4529,7 @@ func (s *matchingEngineSuite) TestPollWorkflowTaskQueueWithRateLimiterError() {
 func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 	const ctxTimeout = 2 * time.Second
 	var defaultTimeoutBuffer = nexusoperations.MinDispatchTaskTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
-	var highPerfTimeoutBuffer = dynamicconfig.MatchingHighPerfMinDispatchTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
+	var latencySensitiveTimeoutBuffer = dynamicconfig.MatchingLatencySensitiveMinDispatchTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
 
 	type testCase struct {
 		name           string
@@ -4574,7 +4574,7 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 		},
 		{
 			name:           "worker_commands_deadline_exceeded",
-			sleepTime:      ctxTimeout - highPerfTimeoutBuffer,
+			sleepTime:      ctxTimeout - latencySensitiveTimeoutBuffer,
 			workerCommands: true,
 			assertion: func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error) {
 				require.NoError(t, err)
