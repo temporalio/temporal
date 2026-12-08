@@ -237,7 +237,7 @@ func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtes
 	registry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
 	require.NoError(t, registry.Register(set.NewNilLibrary()))
-	require.NoError(t, registry.Register(newLibrary(h, config)))
+	require.NoError(t, registry.Register(newLibrary(h, config, nil)))
 	timeSource := clock.NewEventTimeSource().Update(time.Unix(1000, 0).UTC())
 	engine := chasmtest.NewEngine(t, registry,
 		chasmtest.WithTimeSource(timeSource),
