@@ -117,6 +117,12 @@ func (v *validator) validateAndNormalizeStartRequest(
 	// Callbacks
 	cbs := req.GetCompletionCallbacks()
 	if len(cbs) > 0 {
+		for _, callback := range cbs {
+			if callback.GetNexusHandler().GetIncludeCompletionSource() &&
+				(v.config.EnableCallbackTargetEncoding == nil || !v.config.EnableCallbackTargetEncoding(ns)) {
+				return serviceerror.NewFailedPrecondition("worker callback target encoding is not enabled")
+			}
+		}
 		opts := callbacks.ValidatorOptions{
 			EnabledKinds: v.config.EnabledCallbackKinds(ns),
 		}

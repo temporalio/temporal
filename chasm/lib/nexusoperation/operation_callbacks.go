@@ -3,6 +3,7 @@ package nexusoperation
 import (
 	"github.com/nexus-rpc/sdk-go/nexus"
 	commonpb "go.temporal.io/api/common/v1" //nolint:importas
+	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
@@ -76,4 +77,13 @@ func (o *Operation) GetNexusCompletion(ctx chasm.Context, _ string) (nexusrpc.Co
 	}
 	opts.Error = opErr
 	return opts, nil
+}
+
+// NexusSerializationContext identifies the durable target shared by polling and callback delivery.
+func (o *Operation) NexusSerializationContext() *nexuspb.PropagatedSerializationContext {
+	return &nexuspb.PropagatedSerializationContext{
+		Endpoint:  o.GetEndpoint(),
+		Service:   o.GetService(),
+		Operation: o.GetOperation(),
+	}
 }
