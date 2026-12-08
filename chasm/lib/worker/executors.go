@@ -1,6 +1,9 @@
 package worker
 
 import (
+	"context"
+
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 )
@@ -25,4 +28,41 @@ func (e *leaseExpiryTaskExecutor) Execute(
 	_ *workerpb.LeaseExpiryTask,
 ) error {
 	return transitionLeaseExpired.Apply(group, ctx, eventLeaseExpired{})
+}
+
+type recoverActivitiesTaskExecutor struct {
+	chasm.SideEffectTaskHandlerBase[*workerpb.RecoverActivitiesTask]
+	historyClient historyservice.HistoryServiceClient
+}
+
+func (*recoverActivitiesTaskExecutor) Validate(
+	ctx chasm.Context,
+	batch *recoveryBatch,
+	_ chasm.TaskInvocation,
+	_ *workerpb.RecoverActivitiesTask,
+) (bool, error) {
+	return batch.LifecycleState(ctx) == chasm.LifecycleStateRunning, nil
+}
+
+func (e *recoverActivitiesTaskExecutor) Execute(
+	ctx context.Context,
+	ref chasm.ComponentRef,
+	_ chasm.TaskAttributes,
+	_ *workerpb.RecoverActivitiesTask,
+) error {
+	batch, err := chasm.ReadComponent(ctx, ref, (*recoveryBatch).loadTokens, nil)
+	if err != nil {
+		return err
+	}
+	// A lost response or failed completion write can replay the exact same attempts.
+	// History uses the attempt tokens to make those replays safe.
+	_, err = e.historyClient.ForceRescheduleActivities(ctx, &historyservice.ForceRescheduleActivitiesRequest{
+		NamespaceId: ref.NamespaceID,
+		TaskTokens:  batch.GetTaskTokens(),
+	})
+	if err != nil {
+		return err
+	}
+	_, _, err = chasm.UpdateComponent(ctx, ref, (*recoveryBatch).complete, nil)
+	return err
 }

@@ -1,0 +1,14 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.worker.proto.v1;
+
+option go_package = "go.temporal.io/server/chasm/lib/worker/gen/workerpb;workerpb";
+
+// RecoveryBatchState holds the pending request for one batch of activity attempts.
+message RecoveryBatchState {
+  // Tokens acknowledged by the expired lease. An empty batch has completed.
+  repeated bytes task_tokens = 1;
+}
+
+// RecoverActivitiesTask submits a recovery batch to History.
+message RecoverActivitiesTask {}

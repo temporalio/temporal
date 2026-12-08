@@ -27,7 +27,7 @@ func TestWorkerGroupRetention(t *testing.T) {
 		},
 	})
 	config := configProvider(dynamicconfig.NewCollection(client, log.NewNoopLogger()))
-	group := newLibrary(nil, config).Components()[0]
+	group := newLibrary(nil, config, nil).Components()[0]
 	for _, tc := range []struct {
 		name       string
 		retention  time.Duration
