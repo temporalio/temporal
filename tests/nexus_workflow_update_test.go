@@ -1631,7 +1631,7 @@ func (s *NexusWorkflowUpdateTestSuite) TestWorkflowUpdateCallbackOnNexusOperatio
 	s.cancelOperation(caller, op)
 
 	// The cancel request should be delivered to the nexus handler.
-	s.AwaitTruef(cancelReceived.Load, 10*time.Second, 100*time.Millisecond, "cancel request was not delivered")
+	s.AwaitTrue(cancelReceived.Load, await.Timeout(10*time.Second), await.Messagef("cancel request was not delivered"))
 
 	// Signal the update handler to complete the update, then signal the target workflow to stop.
 	s.NoError(env.SdkClient().SignalWorkflow(ctx, cfg.childWfID, "", "complete-update", nil))

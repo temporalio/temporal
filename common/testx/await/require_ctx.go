@@ -2,7 +2,6 @@ package await
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -55,14 +54,6 @@ const postAwaitTimeoutReserve = 10 * time.Second
 func Require(ctx context.Context, tb testing.TB, condition func(*T), opts ...Option) {
 	tb.Helper()
 	run(ctx, tb, condition, newConfig().with(opts), "Require", requireMisuseHint, true)
-}
-
-// Requiref is like [Require] but adds a formatted message to the timeout
-// failure. The poll interval is constant. A zero poll interval selects the default backoff
-// and a negative one panics.
-func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration, msg string, args ...any) {
-	tb.Helper()
-	run(ctx, tb, condition, legacyConfig(timeout, pollInterval, fmt.Sprintf(msg, args...)), "Requiref", requireMisuseHint, true)
 }
 
 //revive:disable-next-line:cognitive-complexity
