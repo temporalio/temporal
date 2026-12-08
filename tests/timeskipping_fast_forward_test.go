@@ -723,15 +723,14 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_PollWakesOnWork
 	})
 	s.NoError(err)
 
-	// The notifier must wake the poll with a failure whose reason names the ended execution. The
-	// fast-forward info is still the pending (never-completed) one.
+	// The notifier must wake the poll with an incomplete result, the reason, and the pending fast-forward info.
 	select {
 	case r := <-resultCh:
 		s.NoError(r.err)
 		s.Equal(
-			enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED,
+			enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE,
 			r.resp.GetFastForwardPollingResult())
-		s.NotEmpty(r.resp.GetFailedReason(), "a failed poll must explain why")
+		s.Equal("the execution ended before the fast-forward completed", r.resp.GetFailedReason())
 		s.NotNil(r.resp.GetFastForwardInfo())
 		s.False(r.resp.GetFastForwardInfo().GetHasCompleted())
 		s.Equal("ff-id", r.resp.GetFastForwardInfo().GetFastForwardId())
@@ -748,9 +747,9 @@ func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_PollWakesOnWork
 	})
 	s.NoError(err)
 	s.Equal(
-		enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED,
+		enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE,
 		resp2.GetFastForwardPollingResult())
-	s.NotEmpty(resp2.GetFailedReason())
+	s.Equal("the execution ended before the fast-forward completed", resp2.GetFailedReason())
 }
 
 func (s *TimeSkippingFastForwardFunctionalSuite) TestFastForward_NoUserTimer() {

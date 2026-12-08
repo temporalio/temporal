@@ -163,14 +163,14 @@ func TestInvoke(t *testing.T) {
 		require.Equal(t, testFastForwardID, resp.GetResponse().GetFastForwardInfo().GetFastForwardId())
 	})
 
-	t.Run("run closed before completion fails because the execution ended", func(t *testing.T) {
+	t.Run("run closed before completion returns incomplete", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		// pending fast-forward, not running, no successor run => can never complete.
 		checker := mockConsistencyChecker{lease: mockLease{ms: mutableState(ctrl, fastForwardTSI(testFastForwardID, false), false, "")}}
 		resp, err := Invoke(context.Background(), pollReq(uuid.NewString(), testWorkflowID, testFastForwardID),
 			shardContext(ctrl, 20*time.Millisecond), checker, notification.NoopTimeSkippingFastForwardNotifier)
 		require.NoError(t, err)
-		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED, resp.GetResponse().GetFastForwardPollingResult())
+		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, resp.GetResponse().GetFastForwardPollingResult())
 		require.Equal(t, failedReasonExecutionEnded, resp.GetResponse().GetFailedReason())
 	})
 
@@ -213,7 +213,7 @@ func TestInvoke(t *testing.T) {
 		resp, err := Invoke(context.Background(), pollReq(uuid.NewString(), testWorkflowID, testFastForwardID),
 			shardContext(ctrl, 20*time.Millisecond), checker, notification.NoopTimeSkippingFastForwardNotifier)
 		require.NoError(t, err)
-		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED, resp.GetResponse().GetFastForwardPollingResult())
+		require.Equal(t, enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE, resp.GetResponse().GetFastForwardPollingResult())
 		require.Equal(t, failedReasonExecutionEnded, resp.GetResponse().GetFailedReason())
 	})
 
@@ -248,6 +248,7 @@ func TestWaitFastForwardNotification(t *testing.T) {
 	}
 	completed := enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_COMPLETED
 	failed := enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_FAILED
+	incomplete := enumspb.FAST_FORWARD_POLLING_RESULT_FAST_FORWARD_INCOMPLETE
 	pollTimeout := enumspb.FAST_FORWARD_POLLING_RESULT_POLL_TIMEOUT
 
 	t.Run("completion notification returns completed", func(t *testing.T) {
@@ -296,12 +297,12 @@ func TestWaitFastForwardNotification(t *testing.T) {
 		require.True(t, ffinfo.GetHasCompleted())
 	})
 
-	t.Run("closed run fails because the execution ended", func(t *testing.T) {
+	t.Run("run closed before completion returns incomplete", func(t *testing.T) {
 		ch := make(chan *notification.TimeSkippingFastForwardNotification, 1)
 		ch <- tsiNotif(testFastForwardID, false, true)
 		_, result, reason, err := waitFastForwardNotification(context.Background(), context.Background(), ch, time.Minute, testFastForwardID, pending)
 		require.NoError(t, err)
-		require.Equal(t, failed, result)
+		require.Equal(t, incomplete, result)
 		require.Equal(t, failedReasonExecutionEnded, reason)
 	})
 
@@ -344,7 +345,7 @@ func TestWaitFastForwardNotification(t *testing.T) {
 		}
 		_, result, reason, err := waitFastForwardNotification(context.Background(), context.Background(), ch, time.Minute, testFastForwardID, pending)
 		require.NoError(t, err)
-		require.Equal(t, failed, result)
+		require.Equal(t, incomplete, result)
 		require.Equal(t, failedReasonExecutionEnded, reason)
 	})
 
