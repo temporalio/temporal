@@ -1834,6 +1834,38 @@ func (s *activityParityTestSuite) TestHandoff() {
 			expectedOutcome     activityTerminalOutcome
 		}{
 			{
+				name:              "completion wins over pause after handoff",
+				trace:             []model.Event{model.Poll, model.Handoff, model.Pause},
+				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{ActivityPaused: true},
+				expectedRunState:  enumspb.PENDING_ACTIVITY_STATE_PAUSE_REQUESTED,
+				finish:            []model.Event{model.Complete},
+				expectedOutcome:   activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED},
+			},
+			{
+				name:              "completion wins over cancellation after handoff",
+				trace:             []model.Event{model.Poll, model.Handoff, model.RequestCancel},
+				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true},
+				expectedRunState:  enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED,
+				finish:            []model.Event{model.Complete},
+				expectedOutcome:   activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED},
+			},
+			{
+				name:              "completion wins over reset after handoff",
+				trace:             []model.Event{model.Poll, model.Handoff, model.Reset},
+				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{ActivityReset: true},
+				expectedRunState:  enumspb.PENDING_ACTIVITY_STATE_HANDED_OFF,
+				finish:            []model.Event{model.Complete},
+				expectedOutcome:   activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_COMPLETED},
+			},
+			{
+				name:              "cancellation takes precedence over pause after handoff",
+				trace:             []model.Event{model.Poll, model.Handoff, model.Pause, model.RequestCancel},
+				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{CancelRequested: true},
+				expectedRunState:  enumspb.PENDING_ACTIVITY_STATE_CANCEL_REQUESTED,
+				finish:            []model.Event{model.RespondCanceled},
+				expectedOutcome:   activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED},
+			},
+			{
 				name:              "pause requested before handoff",
 				trace:             []model.Event{model.Poll, model.Pause, model.Handoff},
 				heartbeatResponse: &workflowservice.RecordActivityTaskHeartbeatResponse{ActivityPaused: true},
@@ -2042,4 +2074,118 @@ func (s *activityParityTestSuite) TestHandoff() {
 			})
 		}
 	})
+}
+
+func (s *activityParityTestSuite) TestCompletionResultSizeLimit() {
+	s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+		t := s.T()
+		env := newActivityParityEnv(t)
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.BlobSizeLimitError, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: 1000}})
+		env.GetTestCluster().OverrideDynamicConfig(t, dynamicconfig.BlobSizeLimitWarn, []dynamicconfig.ConstrainedValue{{Constraints: dynamicconfig.Constraints{Namespace: env.Namespace().String()}, Value: 500}})
+		a := newSAADriver(t, env, activityConfig{MaxAttempts: 1}).driveTrace(t, []model.Event{model.Poll})
+		_, err := env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{Namespace: env.Namespace().String(), TaskToken: a.taskResponse().GetTaskToken(), Result: payloads.EncodeBytes(make([]byte, 2000))})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, a.terminalOutcome(t).status)
+		require.Equal(t, common.FailureReasonCompleteResultExceedsLimit, a.terminalFailureInfo(t).recordedOutcome.GetFailure().GetMessage())
+	})
+}
+
+func (s *activityParityTestSuite) TestHandoffPausePendingWhenRetryPolicyExhausted() {
+	for _, tc := range []struct {
+		name      string
+		handedOff bool
+	}{{name: "handoff-retry-exhausted"}, {name: "activity-retry-exhausted", handedOff: true}} {
+		s.Run(tc.name, func(s *activityParityTestSuite) {
+			cfg := activityConfig{MaxAttempts: 1, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 1}}}
+			trace := []model.Event{model.Poll}
+			if tc.handedOff {
+				trace = append(trace, model.Handoff)
+			}
+			trace = append(trace, model.Pause, model.FailRetryably)
+			want := activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_FAILED, retryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}
+			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+				t := s.T()
+				env := newActivityParityEnv(t)
+				require.Equal(t, want, newSAADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t))
+			})
+		})
+	}
+}
+
+func (s *activityParityTestSuite) TestSAAReportingOnlyConfiguration() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{StartToClose: time.Hour, ScheduleToClose: 2 * time.Hour, HeartbeatTimeout: time.Minute, MaxAttempts: 3, RetryInterval: time.Second}
+	d := newSAADriver(t, env, cfg)
+	withReport := d.driveTrace(t, []model.Event{model.Poll, model.Handoff})
+	withoutReport := d.driveTrace(t, []model.Event{model.Poll})
+	a, b := withReport.describe(t).GetInfo(), withoutReport.describe(t).GetInfo()
+	protorequire.ProtoEqual(t, a.GetStartToCloseTimeout(), b.GetStartToCloseTimeout())
+	protorequire.ProtoEqual(t, a.GetScheduleToCloseTimeout(), b.GetScheduleToCloseTimeout())
+	protorequire.ProtoEqual(t, a.GetHeartbeatTimeout(), b.GetHeartbeatTimeout())
+	protorequire.ProtoEqual(t, a.GetRetryPolicy(), b.GetRetryPolicy())
+	require.Nil(t, a.GetHandoffOptions())
+	require.Nil(t, b.GetHandoffOptions())
+}
+
+func (s *activityParityTestSuite) TestSAATimeoutRetryHandoffTimestamp() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{MaxAttempts: 3, RetryInterval: 5 * time.Second, HandoffOptions: &activitypb.HandoffOptions{HandoffToCloseTimeout: durationpb.New(2 * time.Second)}}
+	trace := []model.Event{model.Poll, model.Handoff, model.HandoffToCloseElapses}
+	a := newSAADriver(t, env, cfg).driveTrace(t, trace[:2])
+	before := a.handoffInfo(t).handoffTime
+	require.NotNil(t, before)
+	a.driveEvent(t, trace[2])
+	protorequire.ProtoEqual(t, before, a.handoffInfo(t).handoffTime)
+	a.driveEvent(t, model.BackoffElapses)
+	protorequire.ProtoEqual(t, before, a.handoffInfo(t).handoffTime)
+	a.driveEvent(t, model.Poll)
+	require.Nil(t, a.handoffInfo(t).handoffTime)
+}
+
+func (s *activityParityTestSuite) TestSAAScheduleTimeoutAfterHandoff() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{ScheduleToClose: 4 * time.Second, MaxAttempts: 3, HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{MaximumAttempts: 3}}}
+	trace := []model.Event{model.Poll, model.Handoff, model.ScheduleToCloseElapses}
+	a := newSAADriver(t, env, cfg).driveTrace(t, trace[:2])
+	token := a.taskResponse().GetTaskToken()
+	a.driveEvent(t, trace[2])
+	require.Equal(t, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE, a.timeoutInfo(t).outcomeTimeout)
+	require.Equal(t, enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, a.terminalOutcome(t).status)
+	_, err := env.FrontendClient().RespondActivityTaskCompleted(a.testContext(), &workflowservice.RespondActivityTaskCompletedRequest{Namespace: env.Namespace().String(), TaskToken: token})
+	require.ErrorAs(t, err, new(*serviceerror.NotFound))
+}
+
+func (s *activityParityTestSuite) TestSAACreationOptions() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	options := &activitypb.HandoffOptions{
+		StartToHandoffTimeout: durationpb.New(time.Minute), HandoffToCloseTimeout: durationpb.New(2 * time.Hour),
+		HeartbeatTimeout: durationpb.New(20 * time.Second), RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(7 * time.Second), MaximumAttempts: 3},
+	}
+	cfg := activityConfig{StartToClose: 3 * time.Hour, HandoffOptions: options}
+	a := newSAADriver(t, env, cfg).driveTrace(t, []model.Event{model.Poll})
+	task := a.taskResponse()
+	require.EqualValues(t, 1, task.GetHandoffAttempt())
+	got := task.GetHandoffOptions()
+	require.Equal(t, time.Minute, got.GetStartToHandoffTimeout().AsDuration())
+	require.Equal(t, 2*time.Hour, got.GetHandoffToCloseTimeout().AsDuration())
+	require.Equal(t, 20*time.Second, got.GetHeartbeatTimeout().AsDuration())
+	require.EqualValues(t, 3, got.GetRetryPolicy().GetMaximumAttempts())
+	require.Equal(t, 7*time.Second, got.GetRetryPolicy().GetInitialInterval().AsDuration())
+	info := a.describe(t).GetInfo()
+	require.EqualValues(t, 1, info.GetHandoffAttempt())
+	protorequire.ProtoEqual(t, got, info.GetHandoffOptions())
+}
+
+func (s *activityParityTestSuite) TestSAAStartToCloseDuringBackoffRetriesExhausted() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	cfg := activityConfig{StartToClose: 10 * time.Second, RetryInterval: time.Second, MaxAttempts: 1,
+		HandoffOptions: &activitypb.HandoffOptions{RetryPolicy: &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Minute)}}}
+	trace := []model.Event{model.Poll, model.FailRetryably, model.StartToCloseElapses}
+	a := newSAADriver(t, env, cfg).driveTrace(t, trace)
+	require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, retryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED}, a.terminalOutcome(t))
 }
