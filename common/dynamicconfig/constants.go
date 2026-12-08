@@ -1847,8 +1847,20 @@ keyspace for reduced lock contention. Changes require a restart to take effect.`
 		"matching.workerRegistryEntryTTL",
 		5*time.Minute,
 		`MatchingWorkerRegistryEntryTTL is the time after which worker heartbeat entries are considered expired
-and eligible for eviction. Workers typically heartbeat every 30-60 seconds, so 5 minutes without a
-heartbeat indicates the worker is likely dead.`,
+and eligible for eviction. It does not control Workflow Task lease expiration.`,
+	)
+	MatchingWorkflowTaskLeaseTimeout = NewGlobalDurationSetting(
+		"matching.workflowTaskLeaseTimeout",
+		15*time.Second,
+		`MatchingWorkflowTaskLeaseTimeout is how long a worker heartbeat can keep a Workflow Task lease alive
+after receipt. Set it above the worker heartbeat interval and below the worker registry entry TTL.`,
+	)
+	MatchingWorkerRegistryLeaseStartupGracePeriod = NewGlobalDurationSetting(
+		"matching.workerRegistryLeaseStartupGracePeriod",
+		25*time.Second,
+		`Time after Matching starts or takes ownership of a namespace's worker registry during which
+a missing worker registry entry is inconclusive for Workflow Task lease checks.
+This gives workers time to send their next heartbeat. Zero disables the grace period. Changes take effect on restart.`,
 	)
 	MatchingWorkerRegistryMinEvictAge = NewGlobalDurationSetting(
 		"matching.workerRegistryMinEvictAge",
@@ -1995,6 +2007,11 @@ See DynamicRateLimitingParams comments for more details.`,
 		false,
 		`EnableWorkflowTaskCompletionPagination enables the pagination of RespondWorkflowTaskCompleted requests.
 		When false, paginated requests (the ones with intermediate_page set to true) are rejected.`,
+	)
+	EnableWorkflowProgressCommit = NewNamespaceBoolSetting(
+		"history.enableWorkflowProgressCommit",
+		false,
+		`EnableWorkflowProgressCommit allows EVENT_DRIVEN Workflow Tasks and activity-initiated progress commits.`,
 	)
 	WorkflowTaskCompletionBufferTotalSizeLimit = NewGlobalIntSetting(
 		"history.workflowTaskCompletionBufferTotalSizeLimit",

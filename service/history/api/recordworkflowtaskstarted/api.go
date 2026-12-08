@@ -98,7 +98,7 @@ func Invoke(
 			if workflowTask.StartedEventID != common.EmptyEventID {
 				// If workflow task is started as part of the current request scope then return a positive response
 				if workflowTask.RequestID == requestID {
-					resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, mutableState, updateRegistry, workflowTask, req.PollRequest.GetIdentity(), false)
+					resp, err = CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, mutableState, updateRegistry, workflowTask, config, req.PollRequest.GetIdentity(), false)
 					if err != nil {
 						return nil, err
 					}
@@ -246,6 +246,7 @@ func Invoke(
 				mutableState,
 				updateRegistry,
 				workflowTask,
+				config,
 				req.PollRequest.GetIdentity(),
 				false,
 			)
@@ -392,10 +393,11 @@ func CreateRecordWorkflowTaskStartedResponse(
 	ms historyi.MutableState,
 	updateRegistry update.Registry,
 	workflowTask *historyi.WorkflowTaskInfo,
+	config *configs.Config,
 	identity string,
 	wtHeartbeat bool,
 ) (*historyservice.RecordWorkflowTaskStartedResponse, error) {
-	rawResp, err := CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, ms, updateRegistry, workflowTask, identity, wtHeartbeat)
+	rawResp, err := CreateRecordWorkflowTaskStartedResponseWithRawHistory(ctx, ms, updateRegistry, workflowTask, config, identity, wtHeartbeat)
 	if err != nil {
 		return nil, err
 	}
@@ -419,6 +421,7 @@ func CreateRecordWorkflowTaskStartedResponse(
 		NextPageToken:                 rawResp.NextPageToken,
 		WorkflowHistoryFormat:         rawResp.WorkflowHistoryFormat,
 		WorkflowTaskLeaseEnabled:      rawResp.WorkflowTaskLeaseEnabled,
+		WorkflowTaskLeaseDeadline:     rawResp.WorkflowTaskLeaseDeadline,
 		SupportsDeferredCancellations: rawResp.SupportsDeferredCancellations,
 		SupportsDeferredUpdates:       rawResp.SupportsDeferredUpdates,
 	}, nil
@@ -429,6 +432,7 @@ func CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 	ms historyi.MutableState,
 	updateRegistry update.Registry,
 	workflowTask *historyi.WorkflowTaskInfo,
+	config *configs.Config,
 	identity string,
 	wtHeartbeat bool,
 ) (*historyservice.RecordWorkflowTaskStartedResponseWithRawHistory, error) {
@@ -454,7 +458,10 @@ func CreateRecordWorkflowTaskStartedResponseWithRawHistory(
 	response.StartedTime = timestamppb.New(workflowTask.StartedTime)
 	response.Version = workflowTask.Version
 	response.WorkflowHistoryFormat = executionInfo.GetWorkflowHistoryFormat()
-	response.WorkflowTaskLeaseEnabled = executionInfo.GetWorkflowTaskLeaseWorkerInstanceKey() != ""
+	if deadline := workflow.WorkflowTaskLeaseDeadline(ms, workflowTask, config); !deadline.IsZero() {
+		response.WorkflowTaskLeaseEnabled = true
+		response.WorkflowTaskLeaseDeadline = timestamppb.New(ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(deadline))
+	}
 	response.SupportsDeferredCancellations = true
 	response.SupportsDeferredUpdates = true
 	response.Clock = common.CloneProto(executionInfo.GetWorkflowTaskLeaseClock())

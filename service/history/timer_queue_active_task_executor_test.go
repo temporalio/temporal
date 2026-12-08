@@ -1154,24 +1154,34 @@ func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskTimeout_Fire() {
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseExtendsUntilWorkerExpires() {
-	s.testWorkflowTaskLease(false, 0)
+	s.testWorkflowTaskLease(workflowTaskLeaseTestOptions{})
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseStopsExtendingForBufferedQuery() {
-	s.testWorkflowTaskLease(true, 0)
+	s.testWorkflowTaskLease(workflowTaskLeaseTestOptions{bufferQuery: true})
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseStopsExtendingAtMaximumDuration() {
-	s.testWorkflowTaskLease(false, 90*time.Second)
+	s.testWorkflowTaskLease(workflowTaskLeaseTestOptions{maxLease: 90 * time.Second})
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseMaximumShorterThanOriginalTimeout() {
-	s.testWorkflowTaskLease(false, 500*time.Millisecond)
+	s.testWorkflowTaskLease(workflowTaskLeaseTestOptions{maxLease: 500 * time.Millisecond})
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bool, maxLease time.Duration) {
-	if maxLease != 0 {
-		s.config.WorkflowTaskMaxLeaseDuration = func(string) time.Duration { return maxLease }
+func (s *timerQueueActiveTaskExecutorSuite) TestWorkflowTaskLeaseRechecksStaleRecoveryReply() {
+	s.testWorkflowTaskLease(workflowTaskLeaseTestOptions{staleRecoveryReply: true})
+}
+
+type workflowTaskLeaseTestOptions struct {
+	bufferQuery        bool
+	maxLease           time.Duration
+	staleRecoveryReply bool
+}
+
+func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(opts workflowTaskLeaseTestOptions) {
+	if opts.maxLease != 0 {
+		s.config.WorkflowTaskMaxLeaseDuration = func(string) time.Duration { return opts.maxLease }
 	}
 	tv := testvars.New(s.T())
 	tv = tv.WithRunID(tv.Any().RunID())
@@ -1205,8 +1215,9 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 	state := s.createPersistenceMutableState(ms, started.GetEventId(), started.GetVersion())
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil)
 	describe := pm.Eq(&matchingservice.DescribeWorkerRequest{
-		NamespaceId: s.namespaceID.String(),
-		Request:     &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: workerKey},
+		NamespaceId:            s.namespaceID.String(),
+		Request:                &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: workerKey},
+		CheckWorkflowTaskLease: true,
 	})
 
 	firstTimer := ms.GetWorkflowTaskStartToCloseTimeoutTask()
@@ -1215,19 +1226,26 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 	deadline := task.StartedTime.Add(s.config.WorkflowTaskMaxLeaseDuration(ms.GetNamespaceEntry().Name().String()))
 	s.WithinDuration(task.StartedTime.Add(min(time.Second, deadline.Sub(task.StartedTime))), firstTimer.VisibilityTimestamp, time.Millisecond)
 	checkAt := firstTimer.VisibilityTimestamp
-	for _, expiration := range []time.Time{s.now.Truncate(time.Second).Add(time.Minute), s.now.Truncate(time.Second).Add(2 * time.Minute)} {
+	for i, expiration := range []time.Time{s.now.Truncate(time.Second).Add(time.Minute), s.now.Truncate(time.Second).Add(2 * time.Minute)} {
 		if !checkAt.Before(deadline) {
 			break
 		}
 		s.timeSource.Update(checkAt)
-		s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(&matchingservice.DescribeWorkerResponse{
+		reply := &matchingservice.DescribeWorkerResponse{
 			WorkerLeaseExpiration: timestamppb.New(expiration),
-		}, nil)
-		// No persistence update is expected when the worker still owns the task.
+		}
+		want := expiration
+		if i == 0 && opts.staleRecoveryReply {
+			reply = &matchingservice.DescribeWorkerResponse{
+				WorkerLeaseRecoveryDeadline: timestamppb.New(checkAt.Add(-time.Millisecond)),
+			}
+			want = checkAt.Add(time.Second)
+		}
+		s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), describe).Return(reply, nil)
+		// Neither a live lease nor an inconclusive recovery reply should update persistence.
 		resp := s.timerQueueActiveTaskExecutor.Execute(s.T().Context(), executable)
 		var deferred *ctasks.TaskDeferredError
 		s.ErrorAs(resp.ExecutionErr, &deferred)
-		want := expiration
 		if deadline.Before(want) {
 			want = deadline
 		}
@@ -1242,11 +1260,11 @@ func (s *timerQueueActiveTaskExecutorSuite) testWorkflowTaskLease(bufferQuery bo
 
 	s.timeSource.Update(checkAt)
 	expiration := checkAt
-	if maxLease != 0 {
+	if opts.maxLease != 0 {
 		s.WithinDuration(deadline, checkAt, time.Millisecond)
 		expiration = expiration.Add(time.Minute)
 	}
-	if bufferQuery {
+	if opts.bufferQuery {
 		s.getMutableStateFromCache(ms.GetWorkflowKey()).GetQueryRegistry().BufferQuery(
 			&querypb.WorkflowQuery{QueryType: tv.QueryType()},
 		)

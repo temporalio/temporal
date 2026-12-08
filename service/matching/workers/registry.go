@@ -23,10 +23,16 @@ type (
 		NextPageToken []byte // Opaque token for the next page; nil if no more results.
 	}
 
+	// WorkerDescription uses Matching's receipt time, not the worker's reported heartbeat time.
+	WorkerDescription struct {
+		Heartbeat  *workerpb.WorkerHeartbeat
+		ReceivedAt time.Time
+	}
+
 	Registry interface {
 		RecordWorkerHeartbeats(nsID namespace.ID, nsName namespace.Name, principal *commonpb.Principal, workerHeartbeat []*workerpb.WorkerHeartbeat)
 		ListWorkers(nsID namespace.ID, params ListWorkersParams) (ListWorkersResponse, error)
 		CountWorkers(nsID namespace.ID, query string, includeSystemWorkers bool) (int64, error)
-		DescribeWorker(nsID namespace.ID, workerInstanceKey string) (*workerpb.WorkerHeartbeat, time.Time, error)
+		DescribeWorker(nsID namespace.ID, workerInstanceKey string) (WorkerDescription, error)
 	}
 )

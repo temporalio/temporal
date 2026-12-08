@@ -9,6 +9,16 @@ import (
 	"google.golang.org/grpc"
 )
 
+func (c *clientImpl) CommitWorkflowProgress(
+	ctx context.Context,
+	request *workflowservice.CommitWorkflowProgressRequest,
+	opts ...grpc.CallOption,
+) (*workflowservice.CommitWorkflowProgressResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.CommitWorkflowProgress(ctx, request, opts...)
+}
+
 func (c *clientImpl) CountActivityExecutions(
 	ctx context.Context,
 	request *workflowservice.CountActivityExecutionsRequest,

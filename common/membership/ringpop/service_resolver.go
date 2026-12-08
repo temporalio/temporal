@@ -73,9 +73,11 @@ type (
 
 		ringAndHosts atomic.Value // holds a ringAndHosts
 
-		refreshLock         sync.Mutex
-		lastRefreshTime     time.Time
-		scheduledRefreshMap map[int64]*time.Timer
+		refreshLock            sync.Mutex
+		lastRefreshTime        time.Time
+		scheduledRefreshMap    map[int64]*time.Timer
+		ownershipHistoryWindow time.Duration
+		ownershipHistory       []ownershipSnapshot
 
 		listenerLock sync.RWMutex
 		listeners    map[string]chan<- *membership.ChangedEvent
@@ -187,14 +189,18 @@ func (r *serviceResolver) LookupN(key string, n int) []membership.HostInfo {
 
 func (r *serviceResolver) lookupN(key string, n int, now time.Time) ([]string, map[string]*hostInfo) {
 	rh := r.loadRingAndHosts()
+	return rh.lookupN(key, n, now), rh.hosts
+}
+
+func (rh ringAndHosts) lookupN(key string, n int, now time.Time) []string {
 	if len(rh.presence) == 0 {
-		return rh.ring.LookupN(key, n), rh.hosts
+		return rh.ring.LookupN(key, n)
 	}
 	keyHash := gradualKeyHash(key)
 	return rh.ring.LookupNFiltered(key, n, func(addr string) bool {
 		p, ok := rh.presence[addr]
 		return !ok || p.present(keyHash, now)
-	}), rh.hosts
+	})
 }
 
 func (r *serviceResolver) NextLookupChange(key string, n int) time.Time {
@@ -331,7 +337,8 @@ func (r *serviceResolver) refreshLocked() (*membership.ChangedEvent, error) {
 		return nil, err
 	}
 
-	hosts, presence, nextEvent := filterMembersByTime(hosts, time.Now())
+	now := time.Now()
+	hosts, presence, nextEvent := filterMembersByTime(hosts, now)
 
 	// if we found an add/remove event, schedule another refresh right at that time
 	r.scheduleRefresh(nextEvent)
@@ -340,7 +347,7 @@ func (r *serviceResolver) refreshLocked() (*membership.ChangedEvent, error) {
 	if changedEvent == nil {
 		// Membership didn't change, but presence might have (e.g. a join window ended).
 		prev := r.loadRingAndHosts()
-		r.ringAndHosts.Store(ringAndHosts{
+		r.publishRing(now, ringAndHosts{
 			ring:     prev.ring,
 			hosts:    prev.hosts,
 			presence: presence,
@@ -351,8 +358,8 @@ func (r *serviceResolver) refreshLocked() (*membership.ChangedEvent, error) {
 	ring := newHashRing(r.replicaPoints)
 	ring.AddMembers(util.MapSlice(hosts, func(h *hostInfo) rpmembership.Member { return h })...)
 
-	r.lastRefreshTime = time.Now().UTC()
-	r.ringAndHosts.Store(ringAndHosts{
+	r.lastRefreshTime = now.UTC()
+	r.publishRing(now, ringAndHosts{
 		ring:     ring,
 		hosts:    newMembersMap,
 		presence: presence,

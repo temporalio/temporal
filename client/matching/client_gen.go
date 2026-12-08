@@ -253,12 +253,7 @@ func (c *clientImpl) CountWorkers(
 	opts ...grpc.CallOption,
 ) (*matchingservice.CountWorkersResponse, error) {
 
-	p, err := tqid.NormalPartitionFromRpcName("not-applicable", request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_UNSPECIFIED)
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := c.getClientForTaskQueuePartition(p)
+	client, err := c.getClientForTaskQueuePartition(tqid.WorkerRegistryPartition(request.GetNamespaceId()))
 	if err != nil {
 		return nil, err
 	}
@@ -370,12 +365,7 @@ func (c *clientImpl) DescribeWorker(
 	opts ...grpc.CallOption,
 ) (*matchingservice.DescribeWorkerResponse, error) {
 
-	p, err := tqid.NormalPartitionFromRpcName("not-applicable", request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_UNSPECIFIED)
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := c.getClientForTaskQueuePartition(p)
+	client, err := c.getClientForTaskQueuePartition(tqid.WorkerRegistryPartition(request.GetNamespaceId()))
 	if err != nil {
 		return nil, err
 	}
@@ -660,12 +650,7 @@ func (c *clientImpl) ListWorkers(
 	opts ...grpc.CallOption,
 ) (*matchingservice.ListWorkersResponse, error) {
 
-	p, err := tqid.NormalPartitionFromRpcName("not-applicable", request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_UNSPECIFIED)
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := c.getClientForTaskQueuePartition(p)
+	client, err := c.getClientForTaskQueuePartition(tqid.WorkerRegistryPartition(request.GetNamespaceId()))
 	if err != nil {
 		return nil, err
 	}
@@ -924,12 +909,7 @@ func (c *clientImpl) RecordWorkerHeartbeat(
 	opts ...grpc.CallOption,
 ) (*matchingservice.RecordWorkerHeartbeatResponse, error) {
 
-	p, err := tqid.NormalPartitionFromRpcName("not-applicable", request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_UNSPECIFIED)
-	if err != nil {
-		return nil, err
-	}
-
-	client, err := c.getClientForTaskQueuePartition(p)
+	client, err := c.getClientForTaskQueuePartition(tqid.WorkerRegistryPartition(request.GetNamespaceId()))
 	if err != nil {
 		return nil, err
 	}

@@ -78,6 +78,7 @@ var (
 		"GetWorkflowExecutionHistoryReverse":           {Scope: ScopeNamespace, Access: AccessReadOnly, Polling: PollingNone},
 		"PollWorkflowTaskQueue":                        {Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingAlways},
 		"RespondWorkflowTaskCompleted":                 {Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingNone},
+		"CommitWorkflowProgress":                       {Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingNone},
 		"RespondWorkflowTaskFailed":                    {Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingNone},
 		"PollActivityTaskQueue":                        {Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingAlways},
 		"RecordActivityTaskHeartbeat":                  {Scope: ScopeNamespace, Access: AccessWrite, Polling: PollingNone},

@@ -131,6 +131,7 @@ func (s *redirectionInterceptorSuite) TestGlobalAPI() {
 		"RespondActivityTaskFailed":          {},
 		"RespondActivityTaskFailedById":      {},
 		"RespondWorkflowTaskCompleted":       {},
+		"CommitWorkflowProgress":              {},
 		"RespondWorkflowTaskFailed":          {},
 		"RespondQueryTaskCompleted":          {},
 		"RespondNexusTaskCompleted":          {},

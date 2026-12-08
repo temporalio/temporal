@@ -417,15 +417,14 @@ func TestRegistryImpl_DescribeWorker(t *testing.T) {
 			r := newRegistryImpl(testDefaultRegistryParams(metrics.NoopMetricsHandler))
 			tt.setup(r)
 
-			result, _, err := r.DescribeWorker(tt.nsID, tt.workerInstanceKey)
+			result, err := r.DescribeWorker(tt.nsID, tt.workerInstanceKey)
 			if tt.expectError {
 				require.Error(t, err, "expected an error for non-existent namespace")
-				assert.Nil(t, result, "result should be nil when an error occurs")
+				assert.Zero(t, result, "result should be empty when an error occurs")
 				return
 			}
 			require.NoError(t, err, "unexpected error when listing workers")
-			assert.NotNil(t, result, "result should not be nil when worker exists")
-			assert.Equal(t, tt.workerInstanceKey, result.WorkerInstanceKey)
+			assert.Equal(t, tt.workerInstanceKey, result.Heartbeat.GetWorkerInstanceKey())
 		})
 	}
 }

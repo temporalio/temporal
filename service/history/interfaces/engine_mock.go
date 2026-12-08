@@ -1188,3 +1188,18 @@ func (mr *MockEngineMockRecorder) VerifyFirstWorkflowTaskScheduled(ctx, request 
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "VerifyFirstWorkflowTaskScheduled", reflect.TypeOf((*MockEngine)(nil).VerifyFirstWorkflowTaskScheduled), ctx, request)
 }
+
+// CommitWorkflowProgress mocks base method.
+func (m *MockEngine) CommitWorkflowProgress(ctx context.Context, request *historyservice.CommitWorkflowProgressRequest) (*historyservice.CommitWorkflowProgressResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CommitWorkflowProgress", ctx, request)
+	ret0, _ := ret[0].(*historyservice.CommitWorkflowProgressResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CommitWorkflowProgress indicates an expected call of CommitWorkflowProgress.
+func (mr *MockEngineMockRecorder) CommitWorkflowProgress(ctx, request any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CommitWorkflowProgress", reflect.TypeOf((*MockEngine)(nil).CommitWorkflowProgress), ctx, request)
+}

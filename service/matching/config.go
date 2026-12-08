@@ -63,6 +63,8 @@ type (
 		WorkerMetricsEventInterval               dynamicconfig.DurationPropertyFnWithNamespaceFilter
 		WorkerRegistryNumBuckets                 dynamicconfig.IntPropertyFn
 		WorkerRegistryEntryTTL                   dynamicconfig.DurationPropertyFn
+		WorkflowTaskLeaseTimeout                 dynamicconfig.DurationPropertyFn
+		WorkerRegistryLeaseStartupGracePeriod    dynamicconfig.DurationPropertyFn
 		WorkerRegistryMinEvictAge                dynamicconfig.DurationPropertyFn
 		WorkerRegistryMaxEntries                 dynamicconfig.IntPropertyFn
 		WorkerRegistryEvictionInterval           dynamicconfig.DurationPropertyFn
@@ -327,6 +329,8 @@ func NewConfig(
 		WorkerMetricsEventInterval:               dynamicconfig.MatchingWorkerMetricsEventInterval.Get(dc),
 		WorkerRegistryNumBuckets:                 dynamicconfig.MatchingWorkerRegistryNumBuckets.Get(dc),
 		WorkerRegistryEntryTTL:                   dynamicconfig.MatchingWorkerRegistryEntryTTL.Get(dc),
+		WorkflowTaskLeaseTimeout:                 dynamicconfig.MatchingWorkflowTaskLeaseTimeout.Get(dc),
+		WorkerRegistryLeaseStartupGracePeriod:    dynamicconfig.MatchingWorkerRegistryLeaseStartupGracePeriod.Get(dc),
 		WorkerRegistryMinEvictAge:                dynamicconfig.MatchingWorkerRegistryMinEvictAge.Get(dc),
 		WorkerRegistryMaxEntries:                 dynamicconfig.MatchingWorkerRegistryMaxEntries.Get(dc),
 		WorkerRegistryEvictionInterval:           dynamicconfig.MatchingWorkerRegistryEvictionInterval.Get(dc),

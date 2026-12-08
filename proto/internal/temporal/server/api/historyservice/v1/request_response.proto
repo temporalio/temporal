@@ -318,6 +318,8 @@ message RecordWorkflowTaskStartedResponse {
   bool supports_deferred_cancellations = 24;
   // Whether this task supports Update responses in an ordered completion prefix.
   bool supports_deferred_updates = 25;
+  // The hard lease deadline in wall-clock time, if this attempt is leased.
+  google.protobuf.Timestamp workflow_task_lease_deadline = 26;
 }
 
 // RecordWorkflowTaskStartedResponseWithRawHistory is wire-compatible with RecordWorkflowTaskStartedResponse.
@@ -369,6 +371,8 @@ message RecordWorkflowTaskStartedResponseWithRawHistory {
   bool supports_deferred_cancellations = 24;
   // Whether this task supports Update responses in an ordered completion prefix.
   bool supports_deferred_updates = 25;
+  // The hard lease deadline in wall-clock time, if this attempt is leased.
+  google.protobuf.Timestamp workflow_task_lease_deadline = 26;
 }
 
 message RecordActivityTaskStartedRequest {
@@ -481,6 +485,17 @@ message RespondActivityTaskCompletedRequest {
 }
 
 message RespondActivityTaskCompletedResponse {}
+
+message CommitWorkflowProgressRequest {
+  option (routing).task_token = "commit_request.activity_task_token";
+
+  string namespace_id = 1;
+  temporal.api.workflowservice.v1.CommitWorkflowProgressRequest commit_request = 2;
+}
+
+message CommitWorkflowProgressResponse {
+  repeated temporal.api.workflowservice.v1.PollActivityTaskQueueResponse activity_tasks = 1;
+}
 
 message RespondActivityTaskFailedRequest {
   option (routing).task_token = "failed_request.task_token";

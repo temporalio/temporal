@@ -551,6 +551,7 @@ func CreateMatchingPollWorkflowTaskQueueResponse(historyResponse *historyservice
 		RawHistory:                    historyResponse.RawHistoryBytes,
 		WorkflowHistoryFormat:         historyResponse.WorkflowHistoryFormat,
 		WorkflowTaskLeaseEnabled:      historyResponse.WorkflowTaskLeaseEnabled,
+		WorkflowTaskLeaseDeadline:     historyResponse.WorkflowTaskLeaseDeadline,
 		SupportsDeferredCancellations: historyResponse.SupportsDeferredCancellations,
 		SupportsDeferredUpdates:       historyResponse.SupportsDeferredUpdates,
 	}

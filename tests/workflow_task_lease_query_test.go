@@ -10,12 +10,15 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	querypb "go.temporal.io/api/query/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	historyspb "go.temporal.io/server/api/history/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
@@ -60,6 +63,8 @@ func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
 			if tc.disableSpeculation {
 				env.OverrideDynamicConfig(dynamicconfig.SpeculativeExecutionEnabled, false)
 			}
+			leaseDuration := 12 * time.Second
+			env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskMaxLeaseDuration, leaseDuration)
 			tv, ctx, client := env.Tv(), env.Context(), env.FrontendClient()
 			ns := env.Namespace().String()
 			_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
@@ -75,6 +80,11 @@ func TestWorkflowTaskLeaseNegotiatedOnPoll(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEmpty(t, task.GetTaskToken())
 			require.Equal(t, tc.wantLease, task.GetWorkflowTaskLeaseEnabled())
+			if tc.wantLease {
+				protorequire.ProtoEqual(t, timestamppb.New(task.GetStartedTime().AsTime().Add(leaseDuration)), task.GetWorkflowTaskLeaseDeadline())
+			} else {
+				require.Nil(t, task.GetWorkflowTaskLeaseDeadline())
+			}
 			require.Equal(t, tc.disableSpeculation, task.GetSpeculativeExecutionDisabled())
 			require.True(t, task.GetSupportsDeferredCancellations())
 			require.True(t, task.GetSupportsDeferredUpdates())
@@ -88,6 +98,8 @@ func TestWorkflowTaskFeatureConfigOnInlineSuccessor(t *testing.T) {
 		testcore.WithDynamicConfig(dynamicconfig.WorkerHeartbeatsEnabled, true),
 		testcore.WithDynamicConfig(dynamicconfig.WorkerCommandsEnabled, true),
 	)
+	leaseDuration := time.Minute
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskMaxLeaseDuration, leaseDuration)
 	tv, ctx, client := env.Tv(), env.Context(), env.FrontendClient()
 	ns := env.Namespace().String()
 	_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
@@ -105,18 +117,28 @@ func TestWorkflowTaskFeatureConfigOnInlineSuccessor(t *testing.T) {
 	require.True(t, task.GetWorkflowTaskLeaseEnabled())
 	require.False(t, task.GetSpeculativeExecutionDisabled())
 
+	format := enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS
+	complete := func(token []byte) *workflowservice.PollWorkflowTaskQueueResponse {
+		t.Helper()
+		completed, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Namespace: ns, TaskToken: token, Identity: tv.WorkerIdentity(),
+			ForceCreateNewWorkflowTask: true, ReturnNewWorkflowTask: true, WorkflowHistoryFormat: format,
+			ElapsedSinceTaskDeliveryAtSend: durationpb.New(0),
+		})
+		require.NoError(t, err)
+		next := completed.GetWorkflowTask()
+		require.NotEmpty(t, next.GetTaskToken())
+		return next
+	}
+	inline := complete(task.GetTaskToken())
+	require.True(t, inline.GetWorkflowTaskLeaseEnabled())
+	protorequire.ProtoEqual(t, timestamppb.New(inline.GetStartedTime().AsTime().Add(leaseDuration)), inline.GetWorkflowTaskLeaseDeadline())
+
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowTaskLeasesEnabled, false)
 	env.OverrideDynamicConfig(dynamicconfig.SpeculativeExecutionEnabled, false)
-	format := enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS
-	completed, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
-		Namespace: ns, TaskToken: task.GetTaskToken(), Identity: tv.WorkerIdentity(),
-		ForceCreateNewWorkflowTask: true, ReturnNewWorkflowTask: true, WorkflowHistoryFormat: format,
-		ElapsedSinceTaskDeliveryAtSend: durationpb.New(0),
-	})
-	require.NoError(t, err)
-	next := completed.GetWorkflowTask()
-	require.NotEmpty(t, next.GetTaskToken())
+	next := complete(inline.GetTaskToken())
 	require.False(t, next.GetWorkflowTaskLeaseEnabled())
+	require.Nil(t, next.GetWorkflowTaskLeaseDeadline())
 	require.True(t, next.GetSpeculativeExecutionDisabled())
 	require.True(t, next.GetSupportsDeferredCancellations())
 	require.True(t, next.GetSupportsDeferredUpdates())
@@ -136,6 +158,7 @@ func TestSpeculativeExecutionConfigOnEagerStart(t *testing.T) {
 	require.NoError(t, err)
 	task := started.GetEagerWorkflowTask()
 	require.NotEmpty(t, task.GetTaskToken())
+	require.Nil(t, task.GetWorkflowTaskLeaseDeadline())
 	require.True(t, task.GetSpeculativeExecutionDisabled())
 	require.True(t, task.GetSupportsDeferredCancellations())
 	require.True(t, task.GetSupportsDeferredUpdates())
@@ -257,6 +280,10 @@ const (
 	completeOnOriginalShard deferredWorkflowTaskOutcome = iota
 	timeOutAfterShardReload
 	completeAfterShardReload
+	completeWithLostHistoryResponse
+	workerRejoinsBeforeShardReload
+	workerRejoinsAfterShardReload
+	workerRejoinsWithLostHeartbeatResponse
 )
 
 func TestLeasedWorkflowTaskTimeoutSurvivesShardReload(t *testing.T) {
@@ -272,6 +299,28 @@ func TestCompletedLeasedWorkflowTaskDoesNotHoldTimerQueue(t *testing.T) {
 func TestCompletedLeasedWorkflowTaskReclaimsTimerAfterShardReload(t *testing.T) {
 	t.Parallel()
 	testDeferredWorkflowTaskTimeout(t, completeAfterShardReload)
+}
+
+func TestCompletedLeasedWorkflowTaskReclaimsTimerAfterLostHistoryResponse(t *testing.T) {
+	t.Parallel()
+	testDeferredWorkflowTaskTimeout(t, completeWithLostHistoryResponse)
+}
+
+func TestLeasedWorkflowTaskSurvivesColdMatchingAndShardReload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		outcome deferredWorkflowTaskOutcome
+	}{
+		{"worker heartbeats before History rechecks", workerRejoinsBeforeShardReload},
+		{"History rechecks before worker heartbeats", workerRejoinsAfterShardReload},
+		{"worker heartbeat succeeds but response is lost", workerRejoinsWithLostHeartbeatResponse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			testDeferredWorkflowTaskTimeout(t, tc.outcome)
+		})
+	}
 }
 
 func testDeferredWorkflowTaskTimeout(t *testing.T, outcome deferredWorkflowTaskOutcome) {
@@ -293,16 +342,52 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, outcome deferredWorkflowTaskO
 	tv := env.Tv()
 	ctx, client := env.Context(), env.FrontendClient()
 	ns := env.Namespace().String()
-	_, err := client.RecordWorkerHeartbeat(ctx, &workflowservice.RecordWorkerHeartbeatRequest{
-		Namespace: ns,
-		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
-			WorkerInstanceKey: tv.WorkerInstanceKey(),
-			TaskQueue:         tv.TaskQueue().GetName(),
-		}},
-	})
-	require.NoError(t, err)
+	lookupWorkerLease := func() *matchingservice.DescribeWorkerResponse {
+		t.Helper()
+		lookup, err := env.GetTestCluster().MatchingClient().DescribeWorker(ctx, &matchingservice.DescribeWorkerRequest{
+			NamespaceId:            env.NamespaceID().String(),
+			Request:                &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: tv.WorkerInstanceKey()},
+			CheckWorkflowTaskLease: true,
+		})
+		require.NoError(t, err)
+		return lookup
+	}
+	heartbeat := func() {
+		t.Helper()
+		lostResponse := outcome == workerRejoinsWithLostHeartbeatResponse
+		if lostResponse {
+			env.InjectResponseFault(func(req, _ any, err error) error {
+				if _, ok := req.(*workflowservice.RecordWorkerHeartbeatRequest); ok && err == nil {
+					return serviceerror.NewCanceled("lost worker heartbeat response")
+				}
+				return nil
+			})
+		}
+		_, err := client.RecordWorkerHeartbeat(ctx, &workflowservice.RecordWorkerHeartbeatRequest{
+			Namespace: ns,
+			WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{
+				WorkerInstanceKey: tv.WorkerInstanceKey(),
+				TaskQueue:         tv.TaskQueue().GetName(),
+			}},
+		})
+		if lostResponse {
+			require.ErrorAs(t, err, new(*serviceerror.Canceled))
+		} else {
+			require.NoError(t, err)
+		}
+	}
+	coldMatching := outcome == workerRejoinsBeforeShardReload || outcome == workerRejoinsAfterShardReload ||
+		outcome == workerRejoinsWithLostHeartbeatResponse
+	if coldMatching {
+		// Withhold the heartbeat so the real startup recovery path sees an empty registry.
+		lookup := lookupWorkerLease()
+		require.NotNil(t, lookup.GetWorkerLeaseRecoveryDeadline())
+		require.Nil(t, lookup.GetWorkerLeaseExpiration())
+	} else {
+		heartbeat()
+	}
 	capture := env.StartNamespaceMetricCapture()
-	_, err = client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+	_, err := client.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
 		Namespace:           ns,
 		WorkflowId:          tv.WorkflowID(),
 		WorkflowType:        tv.WorkflowType(),
@@ -368,11 +453,14 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, outcome deferredWorkflowTaskO
 	require.NoError(t, err)
 	require.Equal(t, original, afterCheck)
 
-	if outcome != completeOnOriginalShard {
+	if outcome == workerRejoinsBeforeShardReload {
+		heartbeat()
+	}
+	if outcome == timeOutAfterShardReload || outcome == completeAfterShardReload || coldMatching {
 		beforeReload := timeoutChecks()
 		env.CloseShard(env.NamespaceID().String(), tv.WorkflowID())
-		if outcome == completeAfterShardReload {
-			// The deferred wake-up is a minute away. A check now must come from reloading
+		if outcome != timeOutAfterShardReload {
+			// A check now must come from reloading
 			// the original timeout, not from the old in-memory deferral waking up.
 			await.RequireTrue(t, func() bool { return timeoutChecks() > beforeReload }, 10*time.Second, 20*time.Millisecond)
 			afterReload, err := timerIDs(ctx)
@@ -380,19 +468,42 @@ func testDeferredWorkflowTaskTimeout(t *testing.T, outcome deferredWorkflowTaskO
 			require.Equal(t, original, afterReload)
 		}
 	}
+	if outcome == workerRejoinsAfterShardReload || outcome == workerRejoinsWithLostHeartbeatResponse {
+		heartbeat()
+	}
+	if coldMatching {
+		lookup := lookupWorkerLease()
+		require.Nil(t, lookup.GetWorkerLeaseRecoveryDeadline())
+		require.NotNil(t, lookup.GetWorkerLeaseExpiration())
+	}
 
 	if outcome != timeOutAfterShardReload {
-		_, err := client.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		if outcome == completeWithLostHistoryResponse {
+			env.InjectResponseFault(func(req, _ any, err error) error {
+				if _, ok := req.(*historyservice.RespondWorkflowTaskCompletedRequest); ok && err == nil {
+					return serviceerror.NewUnavailable("lost History completion response")
+				}
+				return nil
+			})
+		}
+		request := &workflowservice.RespondWorkflowTaskCompletedRequest{
 			Namespace: ns, TaskToken: task.GetTaskToken(), Identity: tv.WorkerIdentity(),
-		})
-		require.NoError(t, err)
+		}
+		_, err := client.RespondWorkflowTaskCompleted(ctx, request)
+		if outcome == completeWithLostHistoryResponse {
+			require.Error(t, err)
+			_, err = client.RespondWorkflowTaskCompleted(ctx, request)
+			require.ErrorAs(t, err, new(*serviceerror.NotFound))
+		} else {
+			require.NoError(t, err)
+		}
 		// The queue must reclaim the original row well before its deferred deadline.
 		await.Require(ctx, t, func(t *await.T) {
 			ids, err := timerIDs(t.Context())
 			require.NoError(t, err)
 			require.Empty(t, ids)
 		}, 8*time.Second, 50*time.Millisecond)
-		if outcome == completeAfterShardReload {
+		if outcome == completeAfterShardReload || outcome == completeWithLostHistoryResponse || coldMatching {
 			response, err := client.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
 				Namespace: ns, Execution: task.GetWorkflowExecution(),
 			})

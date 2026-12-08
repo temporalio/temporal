@@ -2,10 +2,12 @@ package matching
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -39,14 +41,18 @@ type (
 	Handler struct {
 		matchingservice.UnimplementedMatchingServiceServer
 
-		engine            Engine
-		config            *Config
-		metricsHandler    metrics.Handler
-		logger            log.Logger
-		startWG           sync.WaitGroup
-		throttledLogger   log.Logger
-		namespaceRegistry namespace.Registry
-		workersRegistry   workers.Registry
+		engine                      Engine
+		config                      *Config
+		metricsHandler              metrics.Handler
+		logger                      log.Logger
+		startWG                     sync.WaitGroup
+		throttledLogger             log.Logger
+		namespaceRegistry           namespace.Registry
+		workersRegistry             workers.Registry
+		workerLeaseRecoveryDeadline time.Time
+		workerLeaseRecoveryGrace    time.Duration
+		workerRegistryOwnership     membership.OwnershipHistory
+		address                     string
 	}
 
 	HandlerParams struct {
@@ -91,6 +97,7 @@ var (
 func NewHandler(
 	params HandlerParams,
 ) *Handler {
+	workerRegistryOwnership, _ := params.MatchingServiceResolver.(membership.OwnershipHistory)
 	handler := &Handler{
 		config:          params.Config,
 		metricsHandler:  params.MetricsHandler,
@@ -121,8 +128,10 @@ func NewHandler(
 			params.TaskHookFactories,
 			params.PartitionScalerFactory,
 		),
-		namespaceRegistry: params.NamespaceRegistry,
-		workersRegistry:   params.WorkersRegistry,
+		namespaceRegistry:       params.NamespaceRegistry,
+		workersRegistry:         params.WorkersRegistry,
+		workerRegistryOwnership: workerRegistryOwnership,
+		address:                 params.HostInfoProvider.HostInfo().GetAddress(),
 	}
 
 	// prevent from serving requests before matching engine is started and ready
@@ -134,6 +143,8 @@ func NewHandler(
 // Start starts the handler
 func (h *Handler) Start() {
 	h.engine.Start()
+	h.workerLeaseRecoveryGrace = h.config.WorkerRegistryLeaseStartupGracePeriod()
+	h.workerLeaseRecoveryDeadline = time.Now().Add(h.workerLeaseRecoveryGrace)
 	h.startWG.Done()
 }
 
@@ -722,16 +733,65 @@ func (h *Handler) DescribeWorker(
 	_ context.Context, request *matchingservice.DescribeWorkerRequest,
 ) (_ *matchingservice.DescribeWorkerResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
+	now := time.Now()
 	nsID := namespace.ID(request.GetNamespaceId())
-	hb, expiresAt, err := h.workersRegistry.DescribeWorker(
-		nsID, request.Request.GetWorkerInstanceKey())
+	worker, err := h.workersRegistry.DescribeWorker(
+		nsID, request.GetRequest().GetWorkerInstanceKey())
+	var expiration time.Time
+	if request.GetCheckWorkflowTaskLease() {
+		_, workerMissing := errors.AsType[*serviceerror.NotFound](err)
+		_, namespaceMissing := errors.AsType[*serviceerror.NamespaceNotFound](err)
+		if err != nil && !workerMissing && !namespaceMissing {
+			return nil, err
+		}
+		if err == nil {
+			expiration = worker.ReceivedAt.Add(h.config.WorkflowTaskLeaseTimeout())
+		}
+		if !expiration.After(now) {
+			deadline, recoveryErr := h.leaseRecoveryDeadline(nsID, now, worker.ReceivedAt)
+			if recoveryErr != nil {
+				return nil, recoveryErr
+			}
+			if now.Before(deadline) {
+				return &matchingservice.DescribeWorkerResponse{
+					WorkerLeaseRecoveryDeadline: timestamppb.New(deadline),
+				}, nil
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	return &matchingservice.DescribeWorkerResponse{
+	response := &matchingservice.DescribeWorkerResponse{
 		WorkerInfo: &workerpb.WorkerInfo{
-			WorkerHeartbeat: hb,
+			WorkerHeartbeat: worker.Heartbeat,
 		},
-		WorkerLeaseExpiration: timestamppb.New(expiresAt),
-	}, nil
+	}
+	if request.GetCheckWorkflowTaskLease() {
+		response.WorkerLeaseExpiration = timestamppb.New(expiration)
+	}
+	return response, nil
+}
+
+func (h *Handler) leaseRecoveryDeadline(nsID namespace.ID, now, receivedAt time.Time) (time.Time, error) {
+	var deadline time.Time
+	if receivedAt.IsZero() {
+		deadline = h.workerLeaseRecoveryDeadline
+	}
+	if h.workerLeaseRecoveryGrace > 0 && h.workerRegistryOwnership != nil {
+		// The registry uses a root partition, whose routing key is independent of spreading.
+		key, _ := tqid.WorkerRegistryPartition(nsID.String()).RoutingKey(0)
+		owner, changedAt := h.workerRegistryOwnership.LookupOwnershipChange(key, now.Add(-h.workerLeaseRecoveryGrace), now)
+		if owner != h.address && !now.Before(deadline) {
+			// History and Matching can learn about the move in either order.
+			return time.Time{}, serviceerror.NewUnavailable("worker registry ownership has not converged")
+		}
+		// An expired heartbeat from before the move says nothing about the worker on this owner.
+		if owner == h.address && receivedAt.Before(changedAt) {
+			if movedDeadline := changedAt.Add(h.workerLeaseRecoveryGrace); movedDeadline.After(deadline) {
+				deadline = movedDeadline
+			}
+		}
+	}
+	return deadline, nil
 }

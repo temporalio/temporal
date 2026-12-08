@@ -125,6 +125,11 @@ func (factory *factory) getMonitor() *monitor {
 			factory.getJoinWindow(),
 			replicaPoints,
 		)
+		if factory.ServiceName == primitives.MatchingService {
+			if resolver := factory.monitor.rings[primitives.MatchingService]; resolver != nil {
+				resolver.ownershipHistoryWindow = dynamicconfig.MatchingWorkerRegistryLeaseStartupGracePeriod.Get(factory.DC)()
+			}
+		}
 	})
 
 	return factory.monitor

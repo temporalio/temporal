@@ -967,6 +967,80 @@ func (this *RespondActivityTaskCompletedResponse) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type CommitWorkflowProgressRequest to the protobuf v3 wire format
+func (val *CommitWorkflowProgressRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type CommitWorkflowProgressRequest from the protobuf v3 wire format
+func (val *CommitWorkflowProgressRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *CommitWorkflowProgressRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two CommitWorkflowProgressRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *CommitWorkflowProgressRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *CommitWorkflowProgressRequest
+	switch t := that.(type) {
+	case *CommitWorkflowProgressRequest:
+		that1 = t
+	case CommitWorkflowProgressRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type CommitWorkflowProgressResponse to the protobuf v3 wire format
+func (val *CommitWorkflowProgressResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type CommitWorkflowProgressResponse from the protobuf v3 wire format
+func (val *CommitWorkflowProgressResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *CommitWorkflowProgressResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two CommitWorkflowProgressResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *CommitWorkflowProgressResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *CommitWorkflowProgressResponse
+	switch t := that.(type) {
+	case *CommitWorkflowProgressResponse:
+		that1 = t
+	case CommitWorkflowProgressResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type RespondActivityTaskFailedRequest to the protobuf v3 wire format
 func (val *RespondActivityTaskFailedRequest) Marshal() ([]byte, error) {
 	return proto.Marshal(val)

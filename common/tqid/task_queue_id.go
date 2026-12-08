@@ -137,6 +137,12 @@ func NewTaskQueueFamily(namespaceId string, name string) (*TaskQueueFamily, erro
 	}, nil
 }
 
+// WorkerRegistryPartition routes every worker registry operation for a namespace to the same Matching host.
+func WorkerRegistryPartition(namespaceID string) *NormalPartition {
+	family := &TaskQueueFamily{namespaceId: namespaceID, name: "not-applicable"}
+	return family.TaskQueue(enumspb.TASK_QUEUE_TYPE_UNSPECIFIED).RootPartition()
+}
+
 // UnsafeTaskQueueFamily returns a TaskQueueFamily object without validating the task queue name.
 // This method should only be used in logs/metrics, not in the server logic (use NewTaskQueueFamily instead).
 func UnsafeTaskQueueFamily(namespaceId string, name string) *TaskQueueFamily {

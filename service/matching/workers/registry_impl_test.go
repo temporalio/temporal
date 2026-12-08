@@ -22,7 +22,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestWorkerLeaseUsesServerHeartbeatReceipt(t *testing.T) {
+func TestDescribeWorkerUsesServerHeartbeatReceipt(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		registry := newRegistryImpl(testDefaultRegistryParams(metrics.NoopMetricsHandler))
@@ -32,9 +32,9 @@ func TestWorkerLeaseUsesServerHeartbeatReceipt(t *testing.T) {
 		}
 		for range 2 {
 			registry.RecordWorkerHeartbeats("ns", "namespace", nil, []*workerpb.WorkerHeartbeat{hb})
-			_, expiresAt, err := registry.DescribeWorker("ns", hb.GetWorkerInstanceKey())
+			worker, err := registry.DescribeWorker("ns", hb.GetWorkerInstanceKey())
 			require.NoError(t, err)
-			require.Equal(t, time.Now().Add(registry.ttlFn()), expiresAt)
+			require.Equal(t, time.Now(), worker.ReceivedAt)
 			time.Sleep(time.Second) // Advance the synctest clock between heartbeats.
 		}
 	})
@@ -1045,9 +1045,9 @@ func TestWorkerMetricsEventInterval(t *testing.T) {
 		<-time.After(5 * time.Second)
 		latest := record(2)
 		require.Len(t, emittedMetricsWorkers(logger), 1)
-		description, _, err := registry.DescribeWorker("ns", "worker")
+		description, err := registry.DescribeWorker("ns", "worker")
 		require.NoError(t, err)
-		require.Same(t, latest, description, "throttling must not skip registry updates")
+		require.Same(t, latest, description.Heartbeat, "throttling must not skip registry updates")
 
 		// No second event is emitted just before the configured five-minute interval expires.
 		<-time.After(5*time.Minute - 5*time.Second - time.Nanosecond)

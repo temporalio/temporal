@@ -70,6 +70,8 @@ message PollWorkflowTaskQueueResponse {
   bool supports_deferred_cancellations = 25;
   // Whether this task supports Update responses in an ordered completion prefix.
   bool supports_deferred_updates = 26;
+  // The hard lease deadline in wall-clock time, if this attempt is leased.
+  google.protobuf.Timestamp workflow_task_lease_deadline = 27;
 }
 
 // PollWorkflowTaskQueueResponseWithRawHistory is wire-compatible with PollWorkflowTaskQueueResponse.
@@ -127,6 +129,8 @@ message PollWorkflowTaskQueueResponseWithRawHistory {
   bool supports_deferred_cancellations = 25;
   // Whether this task supports Update responses in an ordered completion prefix.
   bool supports_deferred_updates = 26;
+  // The hard lease deadline in wall-clock time, if this attempt is leased.
+  google.protobuf.Timestamp workflow_task_lease_deadline = 27;
 }
 
 message PollActivityTaskQueueRequest {
@@ -806,12 +810,16 @@ message UpdateTaskQueueConfigResponse {
 message DescribeWorkerRequest {
   string namespace_id = 1;
   temporal.api.workflowservice.v1.DescribeWorkerRequest request = 2;
+  // Allow a recovery deadline instead of a not-found error when checking a Workflow Task lease.
+  bool check_workflow_task_lease = 3;
 }
 
 message DescribeWorkerResponse {
   temporal.api.worker.v1.WorkerInfo worker_info = 1;
   // Expiration of the worker lease, based on the last heartbeat receipt time in Matching.
   google.protobuf.Timestamp worker_lease_expiration = 2;
+  // When to check again if the worker is missing during Matching startup. This is not a live lease.
+  google.protobuf.Timestamp worker_lease_recovery_deadline = 3;
 }
 
 // Deprecated. Fairness selection is controlled by dynamic configuration.

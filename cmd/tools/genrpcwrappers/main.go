@@ -403,12 +403,14 @@ func makeGetMatchingClient(reqType reflect.Type) string {
 		tq = fieldWithPath{path: "fmt.Sprintf(\"not-applicable-%d\", rand.Int())"}
 		tqt = fieldWithPath{path: "enumspb.TASK_QUEUE_TYPE_UNSPECIFIED"}
 		nsID = findOneNestedField(t, "NamespaceId", "request", 1)
-	case "UpdateTaskQueueUserDataRequest",
-		"ReplicateTaskQueueUserDataRequest",
-		"RecordWorkerHeartbeatRequest",
+	case "RecordWorkerHeartbeatRequest",
 		"ListWorkersRequest",
 		"CountWorkersRequest",
 		"DescribeWorkerRequest":
+		nsID = findOneNestedField(t, "NamespaceId", "request", 1)
+		return fmt.Sprintf("client, err := c.getClientForTaskQueuePartition(tqid.WorkerRegistryPartition(%s))", nsID.path)
+	case "UpdateTaskQueueUserDataRequest",
+		"ReplicateTaskQueueUserDataRequest":
 		// Always route these requests to the same matching node by namespace.
 		tq = fieldWithPath{path: "\"not-applicable\""}
 		tqt = fieldWithPath{path: "enumspb.TASK_QUEUE_TYPE_UNSPECIFIED"}

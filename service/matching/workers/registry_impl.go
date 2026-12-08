@@ -556,16 +556,16 @@ func paginateWorkers(workers []*workerpb.WorkerHeartbeat, pageSize int, nextPage
 	}, nil
 }
 
-func (m *registryImpl) DescribeWorker(nsID namespace.ID, workerInstanceKey string) (*workerpb.WorkerHeartbeat, time.Time, error) {
+func (m *registryImpl) DescribeWorker(nsID namespace.ID, workerInstanceKey string) (WorkerDescription, error) {
 	b := m.getBucket(nsID)
 	if b == nil {
-		return nil, time.Time{}, serviceerror.NewNotFoundf("namespace not found: %s", nsID.String())
+		return WorkerDescription{}, serviceerror.NewNotFoundf("namespace not found: %s", nsID.String())
 	}
 	hb, receivedAt, err := b.getWorkerHeartbeat(nsID, workerInstanceKey)
 	if err != nil {
-		return nil, time.Time{}, err
+		return WorkerDescription{}, err
 	}
-	return hb, receivedAt.Add(m.ttlFn()), nil
+	return WorkerDescription{Heartbeat: hb, ReceivedAt: receivedAt}, nil
 }
 
 // isSystemWorker determines if a worker is a system worker.

@@ -1,7 +1,7 @@
 # Developing speculative Activities and Timers
 
-The Server branch pins the generated Go API bindings in `go.mod`. Go downloads them
-automatically; you don't need a separate API checkout or a Go workspace to build and run the Server.
+The Server branch pins the generated Go API bindings in `go.mod`. You don't need a
+separate API checkout or Go workspace overlay.
 
 ### Run a local Server for Python
 
@@ -20,6 +20,8 @@ frontend.WorkerHeartbeatsEnabled:
 frontend.WorkerCommandsEnabled:
   - value: true
 ```
+
+To try the Activity-driven mode, also [enable progress commits for the namespace](#activity-driven-speculative-workflow-tasks).
 
 Build and start the in-memory SQLite Server:
 
@@ -70,17 +72,33 @@ as a rollout control.
 ## Workflow Task leases
 
 See the [Workflow Task lease renewal design](../architecture/workflow-task-lease-renewal.md)
-for the lease protocol, timer queue behavior, and recovery guarantees.
+for diagrams of lease negotiation, the timeout decision, and recovery when Matching ownership moves.
 
-Set `use_workflow_task_lease` on the worker, not when starting a Workflow. The Server grants the lease on each eligible polled task and reports the grant on the task itself. If there is no grant, the worker uses the configured Workflow Task timeout and normal Workflow Task heartbeating. Inline successors can inherit the binding; the initial eager-start task is unleased.
+Set `use_workflow_task_lease` on the worker, not when starting a Workflow. History
+advertises the per-task deadline from `history.workflowTaskMaxLeaseDuration` (default
+`10m`). Core checkpoints before it. Set `max_workflow_task_lease_duration` if the
+worker should checkpoint even sooner.
 
-The worker sends its normal `RecordWorkerHeartbeat` with its instance key, not a list of Workflow Task tokens. A worker must heartbeat before its first leased attempt reaches the configured Workflow Task deadline. Matching measures the lease from heartbeat receipt using the worker registry TTL. If the lease is still live at the configured deadline, History checks again at the earlier of worker lease expiry and the Workflow Task lease cap. If the lease is gone, the attempt follows the normal timeout and retry path. Worker lease state is in-memory in Matching; a registry restart or eviction can force a retry.
+Only granted tasks use a lease. The initial eager-start task is unleased, and any
+task without a grant keeps the normal Workflow Task timeout and heartbeating.
 
-For a normal Workflow Task, History defers the original timeout task in memory without updating workflow mutable state or inserting a replacement task. When a durable update ends that attempt, History retires the parked check and the next timer queue checkpoint can reclaim it. If the shard unloads first, the new owner reloads the original task and checks the current lease.
+## Activity-driven Speculative Workflow Tasks
 
-`history.workflowTaskMaxLeaseDuration` defaults to `10m` and can be overridden per namespace. The limit is measured from the start of each leased attempt. Heartbeats cannot extend an attempt past it, and a completion at or after the deadline is rejected even if the timeout task has not run. This does not change the timeout of an unleased Workflow Task.
+Enable progress commits for the test namespace in `config/dynamicconfig/development-sql.yaml`
+(off by default):
 
-History sends attempt-scoped notifications on the worker control queue for external input or invalidation. A consistent Query buffered behind a leased task also triggers a notification, without writing workflow history. If a notification does not lead to completion and work is still buffered at the next timeout check, History can time out the task so the work is not blocked indefinitely. Workflow Run and Workflow Execution timeouts are unchanged.
+```yaml
+history.enableWorkflowProgressCommit:
+  - value: true
+    constraints: { namespace: default }
+```
+
+Set `speculative_workflow_task_on_activity_completion=True` on a Python worker.
+Use a dedicated unversioned task queue with workers that support `EVENT_DRIVEN`
+history. No Worker Deployment setup is required, and Workflow code can keep using
+ordinary Activities.
+This mode disables Workflow Task leases and speculative Activities and Timers for the
+worker, even when an ineligible result falls back to ordinary completion.
 
 ## Workflow Task command boundaries
 

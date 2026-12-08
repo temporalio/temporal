@@ -56,6 +56,21 @@ func (c *retryableClient) CloseShard(
 	return resp, err
 }
 
+func (c *retryableClient) CommitWorkflowProgress(
+	ctx context.Context,
+	request *historyservice.CommitWorkflowProgressRequest,
+	opts ...grpc.CallOption,
+) (*historyservice.CommitWorkflowProgressResponse, error) {
+	var resp *historyservice.CommitWorkflowProgressResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.CommitWorkflowProgress(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) CompleteNexusOperation(
 	ctx context.Context,
 	request *historyservice.CompleteNexusOperationRequest,

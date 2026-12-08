@@ -457,6 +457,36 @@ func (h *Handler) RespondActivityTaskCompleted(ctx context.Context, request *his
 	return resp, nil
 }
 
+func (h *Handler) CommitWorkflowProgress(ctx context.Context, request *historyservice.CommitWorkflowProgressRequest) (*historyservice.CommitWorkflowProgressResponse, error) {
+	if request == nil || request.GetCommitRequest() == nil {
+		return nil, h.convertError(serviceerror.NewInvalidArgument("workflow progress request not set"))
+	}
+	token, err := h.tokenSerializer.Deserialize(request.GetCommitRequest().GetActivityTaskToken())
+	if err != nil {
+		return nil, consts.ErrDeserializingToken
+	}
+	if err := validateTaskToken(token); err != nil {
+		return nil, h.convertError(err)
+	}
+	namespaceID := namespace.ID(request.GetNamespaceId())
+	if namespaceID == "" {
+		return nil, h.convertError(errNamespaceNotSet)
+	}
+	shardContext, err := h.controller.GetShardByNamespaceWorkflow(namespaceID, token.GetWorkflowId())
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	response, err := engine.CommitWorkflowProgress(ctx, request)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	return response, nil
+}
+
 // RespondActivityTaskFailed - records failure of an activity task
 func (h *Handler) RespondActivityTaskFailed(ctx context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error) {
 	taskToken, err := h.tokenSerializer.Deserialize(request.FailedRequest.GetTaskToken())

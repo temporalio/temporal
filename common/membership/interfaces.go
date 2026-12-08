@@ -103,6 +103,12 @@ type (
 		NextLookupChange(key string, n int) time.Time
 	}
 
+	// OwnershipHistory is an optional resolver capability for services with process-local state.
+	// It reports the current owner and when it acquired the key, if that occurred after since.
+	OwnershipHistory interface {
+		LookupOwnershipChange(key string, since, now time.Time) (address string, changedAt time.Time)
+	}
+
 	HostInfoProvider interface {
 		HostInfo() HostInfo
 	}

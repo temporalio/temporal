@@ -1232,6 +1232,7 @@ func (wh *WorkflowHandler) PollWorkflowTaskQueue(ctx context.Context, request *w
 		PollerScalingDecision:         matchingResp.PollerScalingDecision,
 		WorkflowHistoryFormat:         matchingResp.WorkflowHistoryFormat,
 		WorkflowTaskLeaseEnabled:      matchingResp.WorkflowTaskLeaseEnabled,
+		WorkflowTaskLeaseDeadline:     matchingResp.WorkflowTaskLeaseDeadline,
 		SpeculativeExecutionDisabled:  !wh.config.SpeculativeExecutionEnabled(namespaceEntry.Name().String()),
 		SupportsDeferredCancellations: matchingResp.SupportsDeferredCancellations,
 		SupportsDeferredUpdates:       matchingResp.SupportsDeferredUpdates,
@@ -1746,6 +1747,56 @@ func (wh *WorkflowHandler) RespondActivityTaskCompleted(
 	}
 
 	return &workflowservice.RespondActivityTaskCompletedResponse{}, nil
+}
+
+func (wh *WorkflowHandler) CommitWorkflowProgress(
+	ctx context.Context,
+	request *workflowservice.CommitWorkflowProgressRequest,
+) (_ *workflowservice.CommitWorkflowProgressResponse, retError error) {
+	defer log.CapturePanic(wh.logger, &retError)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	token, err := wh.tokenSerializer.Deserialize(request.GetActivityTaskToken())
+	if err != nil {
+		return nil, errDeserializingToken
+	}
+	namespaceID := namespace.ID(token.GetNamespaceId())
+	namespaceEntry, err := wh.namespaceRegistry.GetNamespaceByID(namespaceID)
+	if err != nil {
+		return nil, err
+	}
+	if request.GetNamespace() != namespaceEntry.Name().String() {
+		return nil, serviceerror.NewInvalidArgument("activity token namespace does not match request namespace")
+	}
+	if wh.config.EnableWorkflowProgressCommit == nil || !wh.config.EnableWorkflowProgressCommit(namespaceEntry.Name().String()) {
+		return nil, serviceerror.NewFailedPrecondition("workflow progress commits are disabled for this namespace")
+	}
+	if len(token.GetComponentRef()) > 0 {
+		return nil, serviceerror.NewInvalidArgument("workflow progress requires a workflow activity")
+	}
+	if len(request.GetIdentity()) > wh.config.MaxIDLengthLimit() {
+		return nil, errIdentityTooLong
+	}
+	if err := common.CheckEventBlobSizeLimit(
+		request.GetCompletedResult().Size(),
+		wh.config.BlobSizeLimitWarn(namespaceEntry.Name().String()),
+		wh.config.BlobSizeLimitError(namespaceEntry.Name().String()),
+		namespaceID.String(), token.GetWorkflowId(), token.GetRunId(),
+		wh.metricsScope(ctx).WithTags(metrics.CommandTypeTag(enumspb.COMMAND_TYPE_UNSPECIFIED.String())),
+		wh.throttledLogger, "CommitWorkflowProgress",
+	); err != nil {
+		return nil, err
+	}
+	response, err := wh.historyClient.CommitWorkflowProgress(ctx, &historyservice.CommitWorkflowProgressRequest{
+		NamespaceId:   namespaceID.String(),
+		CommitRequest: request,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &workflowservice.CommitWorkflowProgressResponse{ActivityTasks: response.GetActivityTasks()}, nil
 }
 
 // RespondActivityTaskCompletedById is called by application worker when it is done processing an ActivityTask.
@@ -3589,6 +3640,7 @@ func (wh *WorkflowHandler) GetSystemInfo(ctx context.Context, request *workflows
 			Nexus:                           wh.httpEnabled,
 			ServerScaledDeployments:         true,
 			WorkflowCommandsAndEvents:       true,
+			WorkflowProgressCommit:          true,
 		},
 	}, nil
 }

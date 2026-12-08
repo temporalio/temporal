@@ -93,6 +93,11 @@ service HistoryService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
+  // CommitWorkflowProgress records an activity result and its local workflow commands atomically.
+  rpc CommitWorkflowProgress(CommitWorkflowProgressRequest) returns (CommitWorkflowProgressResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
   // RespondActivityTaskFailed is called by application worker when it is done processing an ActivityTask.  It will
   // result in a new 'ActivityTaskFailed' event being written to the workflow history and a new WorkflowTask
   // created for the workflow instance so new commands could be made.  Use the 'taskToken' provided as response of

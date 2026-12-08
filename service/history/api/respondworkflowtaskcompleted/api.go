@@ -117,7 +117,15 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 	releaseLeaseWithError := true
 
 	request := req.CompleteRequest
-	orderedCompletion := request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS
+	if request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN &&
+		(request.GetVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED ||
+			progressWorkerUsesVersioning(request.GetDeploymentOptions(), request.GetWorkerVersionStamp())) &&
+		(request.GetVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_PINNED ||
+			request.GetDeploymentOptions().GetWorkerVersioningMode() != enumspb.WORKER_VERSIONING_MODE_VERSIONED) {
+		return nil, serviceerror.NewInvalidArgument("event-driven history requires an unversioned worker or a pinned worker deployment")
+	}
+	orderedCompletion := request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS ||
+		request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN
 	if !orderedCompletion && len(request.GetCommandsAndEvents()) > 0 {
 		return nil, serviceerror.NewInvalidArgument("commands_and_events requires the ordered workflow history format")
 	}
@@ -229,6 +237,12 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		// Leave the attempt in place for the timeout task to record and retry it.
 		releaseLeaseWithError = false
 		return nil, serviceerror.NewNotFound("workflow task lease expired")
+	}
+	if request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_EVENT_DRIVEN &&
+		ms.GetExecutionInfo().GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_UNSPECIFIED &&
+		(handler.config.EnableWorkflowProgressCommit == nil || !handler.config.EnableWorkflowProgressCommit(namespaceEntry.Name().String())) {
+		releaseLeaseWithError = false
+		return nil, serviceerror.NewFailedPrecondition("event-driven workflow history is disabled for new executions")
 	}
 
 	// We don't accept the request to create a new workflow task if the workflow is paused.
@@ -377,7 +391,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		}
 	}
 	// WT wasn't timed out (due to too many heartbeats), therefore WTCompleted event should be created.
-	if !wtHeartbeatTimedOut && request.GetWorkflowHistoryFormat() != enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
+	if !wtHeartbeatTimedOut && !orderedCompletion {
 		completedEvent, err = ms.AddWorkflowTaskCompletedEvent(currentWorkflowTask, request, limits)
 		if err != nil {
 			return nil, err
@@ -486,7 +500,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			request.Messages,
 			func(msg *protocolpb.Message) string { return msg.Id },
 		)
-		if request.GetWorkflowHistoryFormat() == enumspb.WORKFLOW_HISTORY_FORMAT_COMMANDS_AND_EVENTS {
+		if orderedCompletion {
 			responseMutations, err = workflowTaskHandler.handleCommandsAndEvents(
 				ctx, request, limits, messages, currentWorkflowTask,
 			)
@@ -853,6 +867,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			ms,
 			updateRegistry,
 			newWorkflowTask,
+			handler.config,
 			request.GetIdentity(),
 			request.GetForceCreateNewWorkflowTask(),
 		)
@@ -1022,6 +1037,7 @@ func (handler *WorkflowTaskCompletedHandler) createPollWorkflowTaskQueueResponse
 	resp := &workflowservice.PollWorkflowTaskQueueResponse{
 		WorkflowHistoryFormat:         matchingResp.WorkflowHistoryFormat,
 		WorkflowTaskLeaseEnabled:      matchingResp.WorkflowTaskLeaseEnabled,
+		WorkflowTaskLeaseDeadline:     matchingResp.WorkflowTaskLeaseDeadline,
 		SupportsDeferredCancellations: matchingResp.SupportsDeferredCancellations,
 		SupportsDeferredUpdates:       matchingResp.SupportsDeferredUpdates,
 		TaskToken:                     matchingResp.TaskToken,

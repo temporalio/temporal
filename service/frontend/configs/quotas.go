@@ -105,6 +105,7 @@ var (
 		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompleted":     1,
 		"/temporal.api.workflowservice.v1.WorkflowService/RespondActivityTaskCompletedById": 1,
 		"/temporal.api.workflowservice.v1.WorkflowService/RespondWorkflowTaskCompleted":     1,
+		"/temporal.api.workflowservice.v1.WorkflowService/CommitWorkflowProgress":            1,
 		"/temporal.api.workflowservice.v1.WorkflowService/RespondQueryTaskCompleted":        1,
 		"/temporal.api.workflowservice.v1.WorkflowService/RespondNexusTaskCompleted":        1,
 		CompleteNexusOperation: 1,

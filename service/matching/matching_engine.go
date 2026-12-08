@@ -3711,6 +3711,7 @@ func (e *matchingEngineImpl) convertPollWorkflowTaskQueueResponse(
 		PollerScalingDecision:         resp.PollerScalingDecision,
 		WorkflowHistoryFormat:         resp.WorkflowHistoryFormat,
 		WorkflowTaskLeaseEnabled:      resp.WorkflowTaskLeaseEnabled,
+		WorkflowTaskLeaseDeadline:     resp.WorkflowTaskLeaseDeadline,
 		SupportsDeferredCancellations: resp.SupportsDeferredCancellations,
 		SupportsDeferredUpdates:       resp.SupportsDeferredUpdates,
 	}

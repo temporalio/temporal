@@ -9,6 +9,20 @@ import (
 	"google.golang.org/grpc"
 )
 
+func (c *metricClient) CommitWorkflowProgress(
+	ctx context.Context,
+	request *workflowservice.CommitWorkflowProgressRequest,
+	opts ...grpc.CallOption,
+) (_ *workflowservice.CommitWorkflowProgressResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "FrontendClientCommitWorkflowProgress")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.CommitWorkflowProgress(ctx, request, opts...)
+}
+
 func (c *metricClient) CountActivityExecutions(
 	ctx context.Context,
 	request *workflowservice.CountActivityExecutionsRequest,

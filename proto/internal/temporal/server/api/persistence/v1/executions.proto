@@ -346,6 +346,10 @@ message WorkflowExecutionInfo {
 
   // The clock in the leased Workflow Task's token, used to reconstruct it for notifications.
   temporal.server.api.clock.v1.VectorClock workflow_task_lease_clock = 123;
+
+  // Start time of the Workflow Task named by last_completed_workflow_task_started_event_id.
+  // Event-driven progress uses this server-owned time as its event timestamp anchor.
+  google.protobuf.Timestamp workflow_progress_time_anchor = 124;
 }
 
 message TimeSkippingInfo {
