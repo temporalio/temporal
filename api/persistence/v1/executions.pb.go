@@ -163,7 +163,8 @@ type WorkflowExecutionInfo struct {
 	WorkflowTaskStartedTime        *timestamppb.Timestamp `protobuf:"bytes,27,opt,name=workflow_task_started_time,json=workflowTaskStartedTime,proto3" json:"workflow_task_started_time,omitempty"`
 	WorkflowTaskWorkerControlQueue string                 `protobuf:"bytes,119,opt,name=workflow_task_worker_control_queue,json=workflowTaskWorkerControlQueue,proto3" json:"workflow_task_worker_control_queue,omitempty"`
 	// The shard clock in the started Workflow Task's token, so History can rebuild the same token.
-	// Nil means it is unknown, e.g. the state came from history events, which don't carry it.
+	// Nil means there is no started Workflow Task or its clock is unknown.
+	// Rebuilding mutable state from history events leaves the clock unset.
 	WorkflowTaskStartedClock                *v1.VectorClock                  `protobuf:"bytes,121,opt,name=workflow_task_started_clock,json=workflowTaskStartedClock,proto3" json:"workflow_task_started_clock,omitempty"`
 	WorkflowTaskScheduledTime               *timestamppb.Timestamp           `protobuf:"bytes,28,opt,name=workflow_task_scheduled_time,json=workflowTaskScheduledTime,proto3" json:"workflow_task_scheduled_time,omitempty"`
 	WorkflowTaskOriginalScheduledTime       *timestamppb.Timestamp           `protobuf:"bytes,30,opt,name=workflow_task_original_scheduled_time,json=workflowTaskOriginalScheduledTime,proto3" json:"workflow_task_original_scheduled_time,omitempty"`

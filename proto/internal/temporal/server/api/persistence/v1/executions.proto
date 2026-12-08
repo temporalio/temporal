@@ -89,7 +89,8 @@ message WorkflowExecutionInfo {
   google.protobuf.Timestamp workflow_task_started_time = 27;
   string workflow_task_worker_control_queue = 119;
   // The shard clock in the started Workflow Task's token, so History can rebuild the same token.
-  // Nil means it is unknown, e.g. the state came from history events, which don't carry it.
+  // Nil means there is no started Workflow Task or its clock is unknown.
+  // Rebuilding mutable state from history events leaves the clock unset.
   temporal.server.api.clock.v1.VectorClock workflow_task_started_clock = 121;
   google.protobuf.Timestamp workflow_task_scheduled_time = 28;
   google.protobuf.Timestamp workflow_task_original_scheduled_time = 30;
