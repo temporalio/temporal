@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
@@ -43,6 +44,7 @@ import (
 	"go.temporal.io/server/service/history/api/deleteworkflow"
 	"go.temporal.io/server/service/history/api/describemutablestate"
 	"go.temporal.io/server/service/history/api/describeworkflow"
+	"go.temporal.io/server/service/history/api/forcerescheduleactivities"
 	"go.temporal.io/server/service/history/api/getworkflowexecutionhistory"
 	"go.temporal.io/server/service/history/api/getworkflowexecutionhistoryreverse"
 	"go.temporal.io/server/service/history/api/getworkflowexecutionrawhistory"
@@ -659,6 +661,10 @@ func (e *historyEngineImpl) RespondWorkflowTaskFailed(
 	req *historyservice.RespondWorkflowTaskFailedRequest,
 ) error {
 	return respondworkflowtaskfailed.Invoke(ctx, req, e.shardContext, e.tokenSerializer, e.workflowConsistencyChecker)
+}
+
+func (e *historyEngineImpl) ForceRescheduleActivity(ctx context.Context, token *tokenspb.Task) error {
+	return forcerescheduleactivities.Invoke(ctx, token, e.shardContext, e.workflowConsistencyChecker)
 }
 
 // RespondActivityTaskCompleted completes an activity task.

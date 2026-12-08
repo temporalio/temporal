@@ -1502,3 +1502,14 @@ message PollWorkflowExecutionTimeSkippingResponse {
 message OrphanedChildReplacementInfo {
   repeated temporal.server.api.history.v1.VersionHistoryItem parent_current_version_history_items = 1;
 }
+
+message ForceRescheduleActivitiesRequest {
+  option (routing).custom = true;
+
+  // Namespace shared by all activity task tokens in this request.
+  string namespace_id = 1;
+  // Serialized workflow activity task tokens. A request may contain up to 100 tokens.
+  repeated bytes task_tokens = 2;
+}
+
+message ForceRescheduleActivitiesResponse {}
