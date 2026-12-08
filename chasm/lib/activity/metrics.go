@@ -74,32 +74,6 @@ func (a *Activity) completionMetricsHandler(ctx chasm.Context, operation string)
 	return withUnversionedWorkerDeploymentMetricTags(a.enrichedMetricsHandler(ctx, operation))
 }
 
-func (a *Activity) handoffPhaseMetricsHandler(ctx chasm.Context) metrics.Handler {
-	namespaceName := ctx.NamespaceEntry().Name().String()
-	taskQueue := a.GetTaskQueue().GetName()
-	breakdown := activityContextFromChasm(ctx).config.BreakdownMetricsByTaskQueue(namespaceName, taskQueue, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
-	return metrics.GetPerTaskQueueFamilyScope(ctx.MetricsHandler(), namespaceName,
-		tqid.UnsafeTaskQueueFamily(namespaceName, taskQueue), breakdown, metrics.ActivityTypeTag(a.GetActivityType().GetName()))
-}
-
-func (a *Activity) emitHandoffPhaseRetry(ctx chasm.Context, awaitingCompletion bool) {
-	handler := a.handoffPhaseMetricsHandler(ctx)
-	if awaitingCompletion {
-		metrics.ActivityExternalCompletionPhaseRetry.With(handler).Record(1)
-	} else {
-		metrics.ActivityHandoffPhaseRetry.With(handler).Record(1)
-	}
-}
-
-func (a *Activity) emitHandoffPhaseTimeout(ctx chasm.Context, awaitingCompletion bool) {
-	handler := a.handoffPhaseMetricsHandler(ctx)
-	if awaitingCompletion {
-		metrics.ActivityExternalCompletionPhaseTimeout.With(handler).Record(1)
-	} else {
-		metrics.ActivityHandoffPhaseTimeout.With(handler).Record(1)
-	}
-}
-
 func withUnversionedWorkerDeploymentMetricTags(handler metrics.Handler) metrics.Handler {
 	// TODO: Populate these labels when Standalone Activities support Worker Versioning.
 	// Until then, preserve label-key parity with Workflow Activity metrics so Prometheus does

@@ -308,8 +308,6 @@ func (a *Activity) handleTimeout(ctx chasm.MutableContext, timeoutType enumspb.T
 		return serviceerror.NewInternal("server activity timeout type is unspecified")
 	}
 
-	trackHandoffPhase := (a.GetHandoffOptions() != nil || a.GetAwaitingCompletion()) && a.isInStartedState()
-	awaitingCompletion := a.GetAwaitingCompletion()
 	retryState, err := a.tryReschedule(ctx, retryEvent{
 		serverTimeoutType: timeoutType, failure: createActivityTimeoutFailure(timeoutType),
 	})
@@ -319,23 +317,11 @@ func (a *Activity) handleTimeout(ctx chasm.MutableContext, timeoutType enumspb.T
 
 	metricsHandler := a.completionMetricsHandler(ctx, metrics.TimerActiveTaskActivityTimeoutScope)
 	if retryState == enumspb.RETRY_STATE_IN_PROGRESS {
-		if trackHandoffPhase {
-			a.emitHandoffPhaseTimeout(ctx, awaitingCompletion)
-			if a.pendingRetryType(a.LastAttempt.Get(ctx)) != activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED {
-				a.emitHandoffPhaseRetry(ctx, awaitingCompletion)
-			}
-		}
 		a.emitOnAttemptTimedOutMetrics(metricsHandler, timeoutType)
 		return nil
 	}
 
-	if err := TransitionTimedOut.Apply(a, ctx, timeoutEvent{timeoutType: timeoutType, retryState: retryState, metricsHandler: metricsHandler}); err != nil {
-		return err
-	}
-	if trackHandoffPhase {
-		a.emitHandoffPhaseTimeout(ctx, awaitingCompletion)
-	}
-	return nil
+	return TransitionTimedOut.Apply(a, ctx, timeoutEvent{timeoutType: timeoutType, retryState: retryState, metricsHandler: metricsHandler})
 }
 
 type handoffStartToCloseTimeoutTaskHandler struct{ chasm.PureTaskHandlerBase }

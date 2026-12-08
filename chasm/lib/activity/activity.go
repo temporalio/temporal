@@ -434,8 +434,6 @@ func (a *Activity) HandleFailed(
 	}
 
 	nextRetryDelay := failure.GetApplicationFailureInfo().GetNextRetryDelay().AsDuration()
-	trackHandoffPhase := (a.GetHandoffOptions() != nil || a.GetAwaitingCompletion()) && a.isInStartedState()
-	awaitingCompletion := a.GetAwaitingCompletion()
 	retryState, err := a.tryReschedule(ctx, retryEvent{
 		overridingRetryInterval: nextRetryDelay, failure: failure,
 	})
@@ -443,9 +441,6 @@ func (a *Activity) HandleFailed(
 		return nil, err
 	}
 	if retryState == enumspb.RETRY_STATE_IN_PROGRESS {
-		if trackHandoffPhase && a.pendingRetryType(a.LastAttempt.Get(ctx)) != activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED {
-			a.emitHandoffPhaseRetry(ctx, awaitingCompletion)
-		}
 		a.emitOnAttemptFailedMetrics(ctx, enrichedHandler)
 		a.recordLastWorker(ctx, failedRequest.GetIdentity())
 

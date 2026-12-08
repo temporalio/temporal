@@ -12,7 +12,6 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
@@ -91,93 +90,6 @@ func TestCompletionMetricsWorkerDeploymentLabelKeyParity(t *testing.T) {
 	require.Len(t, terminated, 1)
 	for _, expectedTag := range expectedTags {
 		require.NotContains(t, terminated[0].Tags, expectedTag.Key)
-	}
-}
-
-func TestHandoffPhaseFailureRetryMetrics(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		awaiting       bool
-		withoutOptions bool
-		terminal       bool
-		want           string
-	}{
-		{"handoff", false, false, false, "activity_handoff_phase_retry"},
-		{"completion", true, false, false, "activity_external_completion_phase_retry"},
-		{"completion without options", true, true, false, "activity_external_completion_phase_retry"},
-		{"ordinary activity", false, true, false, ""},
-		{"terminal failure", false, false, true, ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, ctx := newHandoffRetryTestActivity(t)
-			handler := metricstest.NewCaptureHandler()
-			capture := handler.StartCapture()
-			defer handler.StopCapture(capture)
-			ctx.HandleMetricsHandler = func() metrics.Handler { return handler }
-			a.AwaitingCompletion = tc.awaiting
-			if tc.withoutOptions {
-				a.HandoffOptions = nil
-			}
-			if tc.terminal {
-				policy, count := a.retryPolicyAndCount(ctx, a.retryTypeForFailure())
-				policy.MaximumAttempts = count
-			}
-			ref, err := (&persistencespb.ChasmComponentRef{NamespaceId: "namespace-id", BusinessId: "activity-id", ArchetypeId: ArchetypeID}).Marshal()
-			require.NoError(t, err)
-			attempt := a.LastAttempt.Get(ctx)
-			_, err = a.HandleFailed(ctx, RespondFailedEvent{
-				Token:   &tokenspb.Task{NamespaceId: "namespace-id", Attempt: attempt.GetCount(), ActivityAttemptStamp: attempt.GetStartedStamp(), ComponentRef: ref},
-				Request: &historyservice.RespondActivityTaskFailedRequest{NamespaceId: "namespace-id", FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{Failure: &failurepb.Failure{FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{Type: "retryable"}}}}},
-			})
-			require.NoError(t, err)
-			if tc.want == "" {
-				require.Empty(t, capture.SnapshotMetric("activity_handoff_phase_retry"))
-				require.Empty(t, capture.SnapshotMetric("activity_external_completion_phase_retry"))
-			} else {
-				require.Len(t, capture.SnapshotMetric(tc.want), 1)
-			}
-		})
-	}
-}
-
-func TestHandoffPhaseTimeoutMetrics(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		awaiting    bool
-		timeout     enumspb.TimeoutType
-		terminal    bool
-		wantTimeout string
-		wantRetry   string
-	}{
-		{"handoff timeout retry", false, enumspb.TIMEOUT_TYPE_START_TO_HANDOFF, false, "activity_handoff_phase_timeout", "activity_handoff_phase_retry"},
-		{"completion timeout retry", true, enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE, false, "activity_external_completion_phase_timeout", "activity_external_completion_phase_retry"},
-		{"handoff start to close retry", false, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, false, "activity_handoff_phase_timeout", "activity_handoff_phase_retry"},
-		{"completion start to close retry", true, enumspb.TIMEOUT_TYPE_START_TO_CLOSE, false, "activity_external_completion_phase_timeout", "activity_external_completion_phase_retry"},
-		{"handoff heartbeat terminal", false, enumspb.TIMEOUT_TYPE_HEARTBEAT, true, "activity_handoff_phase_timeout", ""},
-		{"completion heartbeat terminal", true, enumspb.TIMEOUT_TYPE_HEARTBEAT, true, "activity_external_completion_phase_timeout", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, ctx := newHandoffRetryTestActivity(t)
-			handler := metricstest.NewCaptureHandler()
-			capture := handler.StartCapture()
-			defer handler.StopCapture(capture)
-			ctx.HandleMetricsHandler = func() metrics.Handler { return handler }
-			a.AwaitingCompletion = tc.awaiting
-			if tc.terminal {
-				policy, count := a.retryPolicyAndCount(ctx, retryTypeForTimeout(true, tc.awaiting, tc.timeout))
-				policy.MaximumAttempts = count
-			}
-			require.NoError(t, a.handleTimeout(ctx, tc.timeout))
-			records := capture.SnapshotMetric(tc.wantTimeout)
-			require.Len(t, records, 1)
-			require.Equal(t, map[string]string{"namespace": "test-namespace", "activityType": "test-activity", "taskqueue": "test-queue"}, records[0].Tags)
-			if tc.wantRetry != "" {
-				require.Len(t, capture.SnapshotMetric(tc.wantRetry), 1)
-			} else {
-				require.Empty(t, capture.SnapshotMetric("activity_handoff_phase_retry"))
-				require.Empty(t, capture.SnapshotMetric("activity_external_completion_phase_retry"))
-			}
-		})
 	}
 }
 
