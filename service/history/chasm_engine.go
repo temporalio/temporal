@@ -184,24 +184,68 @@ func (e *ChasmEngine) StartExecution(
 	return result, e.convertError(err, executionRef, options.RequestID)
 }
 
+func (e *ChasmEngine) prepareStartExecution(
+	ctx context.Context,
+	ref chasm.ComponentRef,
+) (historyi.ShardContext, chasm.ArchetypeID, error) {
+	shardContext, err := e.getShardContext(ctx, ref)
+	if err != nil {
+		return nil, chasm.UnspecifiedArchetypeID, err
+	}
+
+	nsEntry, err := api.GetNamespace(shardContext, namespace.ID(ref.NamespaceID))
+	if err != nil {
+		return nil, chasm.UnspecifiedArchetypeID, err
+	}
+	if err := validateExecutionOwnership(shardContext, nsEntry, ref.BusinessID, common.EmptyVersion); err != nil {
+		return nil, chasm.UnspecifiedArchetypeID, err
+	}
+
+	archetypeID, err := ref.ArchetypeID(e.registry)
+	if err != nil {
+		return nil, chasm.UnspecifiedArchetypeID, err
+	}
+	return shardContext, archetypeID, nil
+}
+
+// validateExecutionOwnership returns NamespaceNotActive unless the current cluster owns the execution.
+// Ownership follows the newer of the namespace and execution versions, so execution state newer than
+// the namespace cache still counts. Pass common.EmptyVersion when there is no existing execution.
+func validateExecutionOwnership(
+	shardContext historyi.ShardContext,
+	nsEntry *namespace.Namespace,
+	businessID string,
+	executionVersion int64,
+) error {
+	clusterMetadata := shardContext.GetClusterMetadata()
+	activeCluster := nsEntry.ActiveClusterName(namespace.RoutingKey{ID: businessID})
+	if executionVersion > nsEntry.FailoverVersion(businessID) {
+		activeCluster = clusterMetadata.ClusterNameForFailoverVersion(nsEntry.IsGlobalNamespace(), executionVersion)
+	}
+	currentCluster := clusterMetadata.GetCurrentClusterName()
+	if activeCluster != currentCluster {
+		return serviceerror.NewNamespaceNotActive(nsEntry.Name().String(), currentCluster, activeCluster)
+	}
+	return nil
+}
+
 func (e *ChasmEngine) startExecution(
 	ctx context.Context,
 	executionRef chasm.ComponentRef,
 	startFn func(chasm.MutableContext) (chasm.RootComponent, error),
 	options chasm.TransitionOptions,
 ) (result chasm.StartExecutionResult, retErr error) {
-	shardContext, err := e.getShardContext(ctx, executionRef)
-	if err != nil {
-		return chasm.StartExecutionResult{}, err
-	}
-
-	archetypeID, err := executionRef.ArchetypeID(e.registry)
+	shardContext, archetypeID, err := e.prepareStartExecution(ctx, executionRef)
 	if err != nil {
 		return chasm.StartExecutionResult{}, err
 	}
 
 	if executionRef.RunID != "" {
 		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("setting runID is not supported for StartExecution")
+	}
+
+	if options.Speculative {
+		return chasm.StartExecutionResult{}, chasm.ErrSpeculativeStartExecution
 	}
 
 	currentExecutionReleaseFn, err := e.lockCurrentExecution(
@@ -275,10 +319,7 @@ func (e *ChasmEngine) UpdateWithStartExecution(
 	opts ...chasm.TransitionOption,
 ) (chasm.EngineUpdateWithStartExecutionResult, error) {
 	options := e.constructTransitionOptions(opts...)
-	// UpdateWithStart is a start request, so a request ID it updates an existing execution with is a
-	// start request ID, whichever option set it.
 	updateTransitionOptions := callerTransitionOptions(opts...)
-	updateTransitionOptions.RequestIDType = chasm.RequestIDTypeStart
 
 	result, err := e.updateWithStartExecution(ctx, executionRef, startFn, updateFn, options, updateTransitionOptions)
 	return result, e.convertError(err, executionRef, options.RequestID)
@@ -292,12 +333,7 @@ func (e *ChasmEngine) updateWithStartExecution(
 	options chasm.TransitionOptions,
 	updateTransitionOptions chasm.TransitionOptions,
 ) (result chasm.EngineUpdateWithStartExecutionResult, retError error) {
-	shardContext, err := e.getShardContext(ctx, executionRef)
-	if err != nil {
-		return chasm.EngineUpdateWithStartExecutionResult{}, err
-	}
-
-	archetypeID, err := executionRef.ArchetypeID(e.registry)
+	shardContext, archetypeID, err := e.prepareStartExecution(ctx, executionRef)
 	if err != nil {
 		return chasm.EngineUpdateWithStartExecutionResult{}, err
 	}
@@ -334,55 +370,25 @@ func (e *ChasmEngine) updateWithStartExecution(
 	switch err.(type) {
 	case nil:
 		mutableState := executionLease.GetMutableState()
-		// A retry that already updated (or created) this running execution returns it without running
-		// updateFn again, the same way StartExecution returns the existing run for a retried start. This
-		// runs before the conflict policy check, so a retry succeeds even under
-		// BusinessIDConflictPolicyFail.
-		if updateTransitionOptions.RequestID != "" && mutableState.IsWorkflowExecutionRunning() {
-			used, err := e.isRequestIDUsed(shardContext.GetLogger(), mutableState, updateTransitionOptions)
-			if err != nil {
-				executionLease.GetReleaseFn()(err)
-				return chasm.EngineUpdateWithStartExecutionResult{}, err
-			}
-			if used {
-				existingRef := executionRef
-				existingRef.RunID = mutableState.GetWorkflowKey().RunID
-				executionLease.GetReleaseFn()(nil)
-				serializedRef, err := existingRef.Serialize(e.registry)
-				if err != nil {
-					return chasm.EngineUpdateWithStartExecutionResult{}, err
-				}
-				return chasm.EngineUpdateWithStartExecutionResult{
-					ExecutionKey: existingRef.ExecutionKey,
-					ExecutionRef: serializedRef,
-					Created:      false,
-					Deduplicated: true,
-				}, nil
-			}
+		// Loading the lease refreshes namespace metadata and exposes the execution's version.
+		if err := validateExecutionOwnership(shardContext, mutableState.GetNamespaceEntry(), executionRef.BusinessID, mutableState.GetCurrentVersion()); err != nil {
+			executionLease.GetReleaseFn()(nil)
+			return chasm.EngineUpdateWithStartExecutionResult{}, err
 		}
-
-		if mutableState.IsWorkflowExecutionRunning() {
-			if err := runningExecutionAllowsUpdate(shardContext, executionRef, mutableState, options.ConflictPolicy); err != nil {
-				executionLease.GetReleaseFn()(nil)
-				return chasm.EngineUpdateWithStartExecutionResult{}, err
-			}
+		if executionLease.GetMutableState().IsWorkflowExecutionRunning() {
+			return e.updateRunningForUpdateWithStart(
+				ctx,
+				shardContext,
+				executionLease,
+				executionRef,
+				updateFn,
+				updateTransitionOptions,
+			)
 		}
 
 		defer func() {
 			executionLease.GetReleaseFn()(retError)
 		}()
-
-		if mutableState.IsWorkflowExecutionRunning() {
-			executionKey, newExecutionRef, err := e.updateExecution(ctx, shardContext, executionLease, executionRef, updateFn, updateTransitionOptions)
-			if err != nil {
-				return chasm.EngineUpdateWithStartExecutionResult{}, err
-			}
-			return chasm.EngineUpdateWithStartExecutionResult{
-				ExecutionKey: executionKey,
-				ExecutionRef: newExecutionRef,
-				Created:      false,
-			}, nil
-		}
 
 		return e.startNewForClosedExecution(
 			ctx,
@@ -417,23 +423,54 @@ func (e *ChasmEngine) updateWithStartExecution(
 	}
 }
 
-func (e *ChasmEngine) updateExecution(
+// Used after verified is Running and We want to update. All from a WithStart type command
+func (e *ChasmEngine) updateRunningForUpdateWithStart(
 	ctx context.Context,
 	shardContext historyi.ShardContext,
 	executionLease api.WorkflowLease,
 	executionRef chasm.ComponentRef,
 	updateFn func(chasm.MutableContext, chasm.Component) error,
 	transitionOptions chasm.TransitionOptions,
-) (chasm.ExecutionKey, []byte, error) {
-	workflowKey := executionLease.GetContext().GetWorkflowKey()
-	actualRef := executionRef
-	actualRef.RunID = workflowKey.RunID
+) (result chasm.EngineUpdateWithStartExecutionResult, retError error) {
+	mutableState := executionLease.GetMutableState()
+	runningRef := executionRef
+	runningRef.RunID = mutableState.GetWorkflowKey().RunID
 
-	serializedRef, err := e.applyUpdateWithLease(ctx, shardContext, executionLease, actualRef, updateFn, transitionOptions)
-	if err != nil {
-		return chasm.ExecutionKey{}, nil, err
+	// A retry that already updated (or created) this execution returns it without running updateFn
+	// again, the same way StartExecution returns the existing run for a retried start. This runs before
+	// the conflict policy check, so a retry succeeds even under BusinessIDConflictPolicyFail.
+	if transitionOptions.RequestID != "" && mutableState.HasRequestID(transitionOptions.RequestID) {
+		executionLease.GetReleaseFn()(nil)
+		serializedRef, err := runningRef.Serialize(e.registry)
+		if err != nil {
+			return chasm.EngineUpdateWithStartExecutionResult{}, err
+		}
+		return chasm.EngineUpdateWithStartExecutionResult{
+			ExecutionKey: runningRef.ExecutionKey,
+			ExecutionRef: serializedRef,
+			Created:      false,
+			Deduplicated: true,
+		}, nil
 	}
-	return actualRef.ExecutionKey, serializedRef, nil
+
+	if err := conflictPolicyAllowsUpdate(executionRef.BusinessID, currentExecutionInfoFromMutableState(mutableState), transitionOptions.ConflictPolicy); err != nil {
+		executionLease.GetReleaseFn()(nil)
+		return chasm.EngineUpdateWithStartExecutionResult{}, err
+	}
+
+	defer func() {
+		executionLease.GetReleaseFn()(retError)
+	}()
+
+	serializedRef, err := e.applyUpdateWithLease(ctx, shardContext, executionLease, runningRef, updateFn, transitionOptions, true)
+	if err != nil {
+		return chasm.EngineUpdateWithStartExecutionResult{}, err
+	}
+	return chasm.EngineUpdateWithStartExecutionResult{
+		ExecutionKey: runningRef.ExecutionKey,
+		ExecutionRef: serializedRef,
+		Created:      false,
+	}, nil
 }
 
 // startNewForClosedExecution handles starting a new execution when we already hold a lease on a
@@ -488,6 +525,7 @@ func (e *ChasmEngine) applyUpdateWithLease(
 	ref chasm.ComponentRef,
 	updateFn func(chasm.MutableContext, chasm.Component) error,
 	transitionOptions chasm.TransitionOptions,
+	isStartRequestID bool,
 ) ([]byte, error) {
 	mutableState := executionLease.GetMutableState()
 	chasmTree, err := chasmTreeFromMutableState(shardContext.GetLogger(), mutableState)
@@ -505,23 +543,61 @@ func (e *ChasmEngine) applyUpdateWithLease(
 		return nil, err
 	}
 
-	// Record the accepted request ID so a later reuse is deduplicated (see isRequestIDUsed).
-	// The dedup check itself runs earlier in updateComponent, before the lease work.
+	// Record the accepted request ID so a later reuse is deduplicated. The dedup check itself runs
+	// earlier, before updateFn.
 	if transitionOptions.RequestID != "" {
-		if err := e.recordRequestID(mutableState, chasmTree, transitionOptions); err != nil {
+		if isStartRequestID {
+			mutableState.AttachChasmRequestID(transitionOptions.RequestID)
+		} else if err := e.recordUpdateRequestID(mutableState, chasmTree, transitionOptions); err != nil {
 			return nil, err
 		}
 	}
 
-	// TODO: Support WithSpeculative() TransitionOption.
-
 	e.setContextMetadata(ctx, chasmTree)
 
-	if err := executionLease.GetContext().UpdateWorkflowExecutionAsActive(
-		ctx,
-		shardContext,
-	); err != nil {
-		return nil, err
+	decision := chasm.TransitionDecision{PersistNow: true}
+	if transitionOptions.Speculative {
+		if err := chasmTree.ApplySpeculativeTransition(ctx); err != nil {
+			return nil, err
+		}
+		if decision, err = chasmTree.SpeculativeTransitionDecision(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	if decision.PersistNow {
+		// The write is skipped if the update has nothing to persist, e.g. when it only changed ephemeral components.
+		// Pollers aren't notified then, just as for a persisted write without CHASM node changes: no persisted state
+		// changed, so no poll predicate can change. In verify mode the write isn't skipped, but is checked to persist
+		// nothing that skipping it would have dropped.
+		// TODO: Remove verify mode (VerifyCHASMSkipCleanUpdates and verifyOnly) once the skip is enabled by default.
+		// It's only there to validate the skip during its rollout.
+		nsName := mutableState.GetNamespaceEntry().Name().String()
+		verifyOnly := e.config.VerifyCHASMSkipCleanUpdates(nsName)
+		skipped := false
+		if verifyOnly || e.config.EnableCHASMSkipCleanUpdates(nsName) {
+			if skipped, err = mutableState.CloseTransactionIfClean(verifyOnly); err != nil {
+				return nil, err
+			}
+		}
+		if !skipped {
+			if err := executionLease.GetContext().UpdateWorkflowExecutionAsActive(ctx, shardContext); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		// The transition stays in the cached mutable state until the next normal transaction closes.
+		if err := mutableState.ValidateChasmSpeculativeTransition(); err != nil {
+			return nil, err
+		}
+		if decision.NotifyPollers {
+			workflowKey := mutableState.GetWorkflowKey()
+			e.NotifyExecution(chasm.ExecutionKey{
+				NamespaceID: workflowKey.NamespaceID,
+				BusinessID:  workflowKey.WorkflowID,
+				RunID:       workflowKey.RunID,
+			})
+		}
 	}
 
 	serializedRef, err := mutableContext.Ref(component)
@@ -596,9 +672,6 @@ func (e *ChasmEngine) startAndUpdateExecution(
 // returning the new component reference corresponding to the transition. An error is returned if
 // the state transition specified by the supplied component reference is inconsistent with execution
 // transition history.
-//
-// A request ID supplied via chasm.WithRequestID or chasm.WithStartRequestID deduplicates the update
-// (see those options); other opts are ignored on this path.
 func (e *ChasmEngine) UpdateComponent(
 	ctx context.Context,
 	ref chasm.ComponentRef,
@@ -610,21 +683,35 @@ func (e *ChasmEngine) UpdateComponent(
 	return result, e.convertError(err, ref, options.RequestID)
 }
 
+// Use this for a update only command.
 func (e *ChasmEngine) updateComponent(
 	ctx context.Context,
 	ref chasm.ComponentRef,
 	updateFn func(chasm.MutableContext, chasm.Component) error,
 	transitionOptions chasm.TransitionOptions,
 ) (updatedRef []byte, retError error) {
-	shardContext, executionLease, err := e.getExecutionLease(ctx, ref)
+	shardContext, err := e.getShardContext(ctx, ref)
 	if err != nil {
+		return nil, err
+	}
+	if _, err := api.GetNamespace(shardContext, namespace.ID(ref.NamespaceID)); err != nil {
+		return nil, err
+	}
+	_, executionLease, err := e.getExecutionLeaseInShard(ctx, shardContext, ref)
+	if err != nil {
+		return nil, err
+	}
+
+	mutableState := executionLease.GetMutableState()
+	if err := validateExecutionOwnership(shardContext, mutableState.GetNamespaceEntry(), ref.BusinessID, mutableState.GetCurrentVersion()); err != nil {
+		executionLease.GetReleaseFn()(nil)
 		return nil, err
 	}
 
 	// When a request ID has already been recorded, we know this is a retry of a successful call, so
 	// reject it as non-retryable (FailedPrecondition) without running updateFn or persisting.
 	if transitionOptions.RequestID != "" {
-		used, err := e.isRequestIDUsed(shardContext.GetLogger(), executionLease.GetMutableState(), transitionOptions)
+		used, err := e.isUpdateRequestIDUsed(shardContext.GetLogger(), executionLease.GetMutableState(), transitionOptions)
 		if err != nil {
 			executionLease.GetReleaseFn()(err)
 			return nil, err
@@ -639,22 +726,15 @@ func (e *ChasmEngine) updateComponent(
 		executionLease.GetReleaseFn()(retError)
 	}()
 
-	return e.applyUpdateWithLease(ctx, shardContext, executionLease, ref, updateFn, transitionOptions)
+	return e.applyUpdateWithLease(ctx, shardContext, executionLease, ref, updateFn, transitionOptions, false)
 }
 
-// isRequestIDUsed reports whether transitionOptions.RequestID was already recorded for the execution,
-// looking only where its RequestIDType is recorded (see recordRequestID). Start and update request IDs are
-// deduplicated independently, as StartWorkflow and SignalWorkflow request IDs are for workflows, except
-// that while history.enableChasmRequestIDDataNode is off an update request ID is recorded in the execution
-// state too. The data node is always checked, so IDs recorded in it stay honored if the flag is turned off.
-func (e *ChasmEngine) isRequestIDUsed(
+// isUpdateRequestIDUsed checks the data node and legacy execution state for an accepted update.
+func (e *ChasmEngine) isUpdateRequestIDUsed(
 	logger log.Logger,
 	mutableState historyi.MutableState,
 	transitionOptions chasm.TransitionOptions,
 ) (bool, error) {
-	if transitionOptions.RequestIDType == chasm.RequestIDTypeStart {
-		return mutableState.HasRequestID(transitionOptions.RequestID), nil
-	}
 	chasmTree, err := chasmTreeFromMutableState(logger, mutableState)
 	if err != nil {
 		return false, err
@@ -667,23 +747,23 @@ func (e *ChasmEngine) isRequestIDUsed(
 	if !e.config.EnableChasmRequestIDDataNode(nsName) {
 		return mutableState.HasRequestID(transitionOptions.RequestID), nil
 	}
-	return false, nil
+	// TODO: Remove the legacy execution-state lookup after the data-node rollout.
+	legacyRequestIDInfo := mutableState.GetExecutionState().GetRequestIds()[transitionOptions.RequestID]
+	return legacyRequestIDInfo.GetAttachTime() != nil, nil
 }
 
-// recordRequestID records an accepted request ID for UpdateComponent idempotency.
+// recordUpdateRequestID records an accepted UpdateComponent request ID.
 //
-// A chasm.RequestIDTypeStart request ID is recorded in the execution state, which is copied to the
-// current record where the start path checks for retried starts. A chasm.RequestIDTypeUpdate request ID
-// is only checked by UpdateComponent, so it is recorded in the CHASM tree's request IDs data node, which
-// is only written when an ID is added, when history.enableChasmRequestIDDataNode is on. While it is off,
-// hosts that don't keep the data node may still be running, so it is recorded in the execution state.
-func (e *ChasmEngine) recordRequestID(
+// It is only checked by UpdateComponent, so it is recorded in the CHASM tree's request IDs data node,
+// which is only written when an ID is added, when history.enableChasmRequestIDDataNode is on. While it is
+// off, hosts that don't keep the data node may still be running, so it is recorded in the execution state.
+func (e *ChasmEngine) recordUpdateRequestID(
 	mutableState historyi.MutableState,
 	chasmTree *chasm.Node,
 	transitionOptions chasm.TransitionOptions,
 ) error {
 	nsName := mutableState.GetNamespaceEntry().Name().String()
-	if transitionOptions.RequestIDType == chasm.RequestIDTypeStart || !e.config.EnableChasmRequestIDDataNode(nsName) {
+	if !e.config.EnableChasmRequestIDDataNode(nsName) {
 		mutableState.AttachChasmRequestID(transitionOptions.RequestID)
 		return nil
 	}
@@ -1016,9 +1096,11 @@ func (e *ChasmEngine) createNewExecutionWithUpdate(
 	executionRef.RunID = primitives.NewUUID().String()
 
 	executionKey := executionRef.ExecutionKey
-	nsRegistry := shardContext.GetNamespaceRegistry()
-	nsEntry, err := nsRegistry.GetNamespaceByID(namespace.ID(executionKey.NamespaceID))
+	nsEntry, err := api.GetNamespace(shardContext, namespace.ID(executionKey.NamespaceID))
 	if err != nil {
+		return newExecutionParams{}, err
+	}
+	if err := validateExecutionOwnership(shardContext, nsEntry, executionKey.BusinessID, common.EmptyVersion); err != nil {
 		return newExecutionParams{}, err
 	}
 
@@ -1149,6 +1231,15 @@ func (e *ChasmEngine) handleExecutionConflict(
 	currentRunInfo currentExecutionInfo,
 	options chasm.TransitionOptions,
 ) (chasm.StartExecutionResult, error) {
+	ref := newExecutionParams.executionRef
+	nsEntry, err := api.GetNamespace(shardContext, namespace.ID(ref.NamespaceID))
+	if err != nil {
+		return chasm.StartExecutionResult{}, err
+	}
+	// A create conflict can reveal a newer version after the candidate was prepared.
+	if err := validateExecutionOwnership(shardContext, nsEntry, ref.BusinessID, currentRunInfo.LastWriteVersion); err != nil {
+		return chasm.StartExecutionResult{}, err
+	}
 	// Check if this a retried request using requestID.
 	if _, ok := currentRunInfo.RequestIDs[options.RequestID]; ok {
 		newExecutionParams.executionRef.RunID = currentRunInfo.RunID
@@ -1162,67 +1253,16 @@ func (e *ChasmEngine) handleExecutionConflict(
 		}, nil
 	}
 
-	mutableState := newExecutionParams.mutableState
-	err := checkNamespaceActive(
-		shardContext,
-		mutableState.GetNamespaceEntry(),
-		mutableState.GetCurrentVersion(),
-		currentRunInfo.LastWriteVersion,
-	)
-	if err != nil {
-		return chasm.StartExecutionResult{}, err
-	}
-
 	switch currentRunInfo.State {
 	case enumsspb.WORKFLOW_EXECUTION_STATE_CREATED, enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING:
 		return e.handleConflictPolicy(ctx, shardContext, newExecutionParams, currentRunInfo, options.ConflictPolicy)
 	case enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED:
-		return e.handleReusePolicy(ctx, shardContext, newExecutionParams, currentRunInfo, options.ReusePolicy)
+		return e.handleReusePolicy(ctx, shardContext, nsEntry, newExecutionParams, currentRunInfo, options.ReusePolicy)
 	default:
 		return chasm.StartExecutionResult{}, serviceerror.NewInternal(
 			fmt.Sprintf("unexpected current run state when creating new execution: %v", currentRunInfo.State),
 		)
 	}
-}
-
-func checkNamespaceActive(
-	shardContext historyi.ShardContext,
-	nsEntry *namespace.Namespace,
-	localVersion int64,
-	lastWriteVersion int64,
-) error {
-	if localVersion >= lastWriteVersion {
-		return nil
-	}
-	clusterMetadata := shardContext.GetClusterMetadata()
-	return serviceerror.NewNamespaceNotActive(
-		nsEntry.Name().String(),
-		clusterMetadata.GetCurrentClusterName(),
-		clusterMetadata.ClusterNameForFailoverVersion(nsEntry.IsGlobalNamespace(), lastWriteVersion),
-	)
-}
-
-func runningExecutionAllowsUpdate(
-	shardContext historyi.ShardContext,
-	executionRef chasm.ComponentRef,
-	mutableState historyi.MutableState,
-	conflictPolicy chasm.BusinessIDConflictPolicy,
-) error {
-	nsEntry, err := shardContext.GetNamespaceRegistry().GetNamespaceByID(namespace.ID(executionRef.NamespaceID))
-	if err != nil {
-		return err
-	}
-	currentRunInfo := currentExecutionInfoFromMutableState(mutableState)
-	err = checkNamespaceActive(
-		shardContext,
-		nsEntry,
-		nsEntry.FailoverVersion(executionRef.BusinessID),
-		currentRunInfo.LastWriteVersion,
-	)
-	if err != nil {
-		return err
-	}
-	return conflictPolicyAllowsUpdate(executionRef.BusinessID, currentRunInfo, conflictPolicy)
 }
 
 // newConflictPolicyFailErr returns the error for a start that BusinessIDConflictPolicyFail rejects
@@ -1312,6 +1352,7 @@ func (e *ChasmEngine) handleConflictPolicy(
 func (e *ChasmEngine) handleReusePolicy(
 	ctx context.Context,
 	shardContext historyi.ShardContext,
+	nsEntry *namespace.Namespace,
 	newExecutionParams newExecutionParams,
 	currentRunInfo currentExecutionInfo,
 	reusePolicy chasm.BusinessIDReusePolicy,
@@ -1348,6 +1389,15 @@ func (e *ChasmEngine) handleReusePolicy(
 	default:
 		return chasm.StartExecutionResult{}, serviceerror.NewInternal(
 			fmt.Sprintf("unknown business ID reuse policy: %v", reusePolicy),
+		)
+	}
+
+	// Reject a new run whose version is older than the closed run's. The new run can be prepared
+	// before newer state for this execution is found.
+	if newExecutionParams.mutableState.GetCurrentVersion() < currentRunInfo.LastWriteVersion {
+		return chasm.StartExecutionResult{}, serviceerror.NewUnavailablef(
+			"namespace %s information on this host is out of date, retry later",
+			nsEntry.Name().String(),
 		)
 	}
 
@@ -1430,7 +1480,15 @@ func (e *ChasmEngine) getExecutionLease(
 	if err != nil {
 		return nil, nil, err
 	}
+	return e.getExecutionLeaseInShard(ctx, shardContext, ref)
+}
 
+// getExecutionLeaseInShard loads state and refreshes namespace metadata under the execution lock.
+func (e *ChasmEngine) getExecutionLeaseInShard(
+	ctx context.Context,
+	shardContext historyi.ShardContext,
+	ref chasm.ComponentRef,
+) (historyi.ShardContext, api.WorkflowLease, error) {
 	consistencyChecker := api.NewWorkflowConsistencyChecker(
 		shardContext,
 		e.executionCache,

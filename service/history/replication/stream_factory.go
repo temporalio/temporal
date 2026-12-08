@@ -9,19 +9,6 @@ import (
 )
 
 type (
-	// ManagedStreamSender is a StreamSender that can be started and waited on.
-	ManagedStreamSender interface {
-		StreamSender
-		Start()
-		Wait()
-	}
-
-	// ManagedStreamReceiver is a StreamReceiver that can be started.
-	ManagedStreamReceiver interface {
-		StreamReceiver
-		Start()
-	}
-
 	// StreamSenderFactory creates the sender side of a replication stream.
 	StreamSenderFactory interface {
 		NewStreamSender(
@@ -35,7 +22,7 @@ type (
 			clientShardKey ClusterShardKey,
 			serverShardKey ClusterShardKey,
 			config *configs.Config,
-		) ManagedStreamSender
+		) StreamSender
 	}
 
 	// StreamReceiverFactory creates the receiver side of a replication stream.
@@ -45,7 +32,7 @@ type (
 			taskConverter ExecutableTaskConverter,
 			clientShardKey ClusterShardKey,
 			serverShardKey ClusterShardKey,
-		) ManagedStreamReceiver
+		) StreamReceiver
 	}
 
 	streamSenderFactory   struct{}
@@ -73,7 +60,7 @@ func (streamSenderFactory) NewStreamSender(
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
 	config *configs.Config,
-) ManagedStreamSender {
+) StreamSender {
 	return NewStreamSender(
 		server,
 		shardContext,
@@ -93,7 +80,7 @@ func (streamReceiverFactory) NewStreamReceiver(
 	taskConverter ExecutableTaskConverter,
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
-) ManagedStreamReceiver {
+) StreamReceiver {
 	return NewStreamReceiver(
 		processToolBox,
 		taskConverter,

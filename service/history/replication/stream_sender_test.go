@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	"go.temporal.io/api/serviceerror"
@@ -1380,14 +1381,26 @@ func (s *streamSenderSuite) TestSendEventLoop_Panic_ShouldCaptureAsError() {
 	s.historyEngine.EXPECT().SubscribeReplicationNotification("target_cluster").Do(func(_ string) {
 		panic("panic")
 	})
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+	s.streamSender.metrics = metricsHandler
+
 	err := s.streamSender.sendEventLoop(enumsspb.TASK_PRIORITY_UNSPECIFIED)
 	s.Error(err) // panic is captured as error
+	s.Len(capture.Snapshot()[metrics.ReplicationStreamPanic.Name()], 1)
 }
 
 func (s *streamSenderSuite) TestRecvEventLoop_Panic_ShouldCaptureAsError() {
 	s.streamSender.shutdownChan = nil // mimic nil pointer panic
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+	s.streamSender.metrics = metricsHandler
+
 	err := s.streamSender.recvEventLoop()
 	s.Error(err) // panic is captured as error
+	s.Len(capture.Snapshot()[metrics.ReplicationStreamPanic.Name()], 1)
 }
 
 func (s *streamSenderSuite) TestSendEventLoop_StreamSendError_ShouldReturnStreamError() {
@@ -1567,9 +1580,9 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_EmitsWideEvent() {
 	s.Require().Len(capture.records, 1)
 	rec := capture.records[0]
 	s.Equal(wideevents.ReplicationLifecycleEventName, rec.EventName())
-	fields := map[string]otellog.Value{}
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal(string(wideevents.ReplicationSkipped), fields["phase"].AsString())

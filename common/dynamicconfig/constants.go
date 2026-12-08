@@ -35,11 +35,12 @@ var (
 		true,
 		`AdminEnableListHistoryTasks is the key for enabling listing history tasks`,
 	)
-	AdminEnableDescribeMutableStateRateLimit = NewGlobalBoolSetting(
-		"admin.enableDescribeMutableStateRateLimit",
-		false,
-		`AdminEnableDescribeMutableStateRateLimit gates whether AdminService.DescribeMutableState is subject to
-pod-level rate limiting. Read once at process startup: changing this value requires a restart to take effect.`,
+	AdminEnablePodLevelRateLimit = NewGlobalBoolSetting(
+		"admin.enablePodLevelRateLimit",
+		true,
+		`AdminEnablePodLevelRateLimit gates whether AdminService.DescribeMutableState, GetWorkflowExecutionRawHistory
+and GetWorkflowExecutionRawHistoryV2 are subject to pod-level rate limiting. Read once at process startup:
+changing this value requires a restart to take effect.`,
 	)
 	AdminMatchingNamespaceToPartitionDispatchRate = NewNamespaceFloatSetting(
 		"admin.matchingNamespaceToPartitionDispatchRate",
@@ -230,6 +231,11 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 		false,
 		`EnableCancelActivityWorkerCommand enables pushing activity cancellation to workers via Nexus worker commands`,
 	)
+	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
+		"history.workflowHeartbeatNotificationRolloutPercent",
+		0,
+		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.`,
+	)
 	WorkerCommandsDispatchTimeout = NewGlobalDurationSetting(
 		"system.workerCommandsDispatchTimeout",
 		5*time.Second*debug.TimeoutMultiplier,
@@ -281,6 +287,11 @@ response to a StartWorkflowExecution request and skipping the trip through match
 		"system.emitNamespaceLifecycleEvents",
 		false,
 		`EmitNamespaceLifecycleEvents controls whether services emit NamespaceLifecycle and NamespaceReplicationLifecycle wide events. Cluster-level; default off.`,
+	)
+	TaskQueueUserDataReplicationEvents = NewGlobalBoolSetting(
+		"system.taskQueueUserDataReplicationEvents",
+		false,
+		`Controls emission of task queue user data replication wide events. When enabled, every worker apply, root apply, owner write, and DLQ write is emitted, except tasks dropped because their namespace is not registered on this cluster.`,
 	)
 	PersistenceHealthSignalMetricsEnabled = NewGlobalBoolSetting(
 		"system.persistenceHealthSignalMetricsEnabled",
@@ -945,6 +956,17 @@ This config is EXPERIMENTAL and may be changed or removed in a later release.`,
 		0*time.Second,
 		`FrontendShutdownFailHealthCheckDuration is the duration of shutdown failure detection`,
 	)
+	FrontendPeerHealthCheckEnabled = NewGlobalBoolSetting(
+		"frontend.peerHealthCheckEnabled",
+		false,
+		`FrontendPeerHealthCheckEnabled enables the frontend peer health checker, which probes History and Matching hosts`,
+	)
+	FrontendPeerHealthCheckSettings = NewGlobalTypedSetting(
+		"frontend.peerHealthCheckSettings",
+		DefaultPeerHealthCheckSettings,
+		`FrontendPeerHealthCheckSettings tunes the frontend peer health checker. Unset fields keep their defaults.
+See PeerHealthCheckSettings comments for details.`,
+	)
 	FrontendMaxBadBinaries = NewNamespaceIntSetting(
 		"frontend.maxBadBinaries",
 		10,
@@ -969,6 +991,16 @@ This config is EXPERIMENTAL and may be changed or removed in a later release.`,
 		"frontend.sendRawWorkflowHistory",
 		false,
 		`SendRawWorkflowHistory is whether to enable raw history retrieving`,
+	)
+	EnableElasticsearchNamespaceSearchAttributeAliases = NewGlobalBoolSetting(
+		"frontend.enableElasticsearchNamespaceSearchAttributeAliases",
+		false,
+		`EnableElasticsearchNamespaceSearchAttributeAliases makes AddSearchAttributes register custom search
+attributes of an Elasticsearch visibility store as namespace aliases of pre-allocated fields (eg: Keyword01),
+like SQL visibility stores, instead of adding them to the index mapping and cluster metadata. Namespace aliases
+are replicated, so only enable it once every cluster sharing global namespaces with this one runs a version that
+supports namespace aliases, and its history service has added the pre-allocated fields to the Elasticsearch index
+mapping at startup.`,
 	)
 	SearchAttributesNumberOfKeysLimit = NewNamespaceIntSetting(
 		"frontend.searchAttributesNumberOfKeysLimit",
@@ -1016,13 +1048,19 @@ the Authorizer component. If false, a generic PermissionDenied error without det
 		true,
 		`EnablePrincipalHeader controls whether the authorization interceptor sets the authenticated principal
 identity as gRPC headers, which are propagated to internal services. Disabling it also disables
-EnablePrincipalPropagation.`,
+EnablePrincipalPropagation and EnableStandaloneActivityPrincipalPropagation.`,
 	)
 	EnablePrincipalPropagation = NewNamespaceBoolSetting(
 		"frontend.enablePrincipalPropagation",
 		false,
 		`EnablePrincipalPropagation controls whether the authenticated principal identity is propagated to
-workflow history, i.e. written to the history events created by the caller. Requires EnablePrincipalHeader.`,
+workflow history. Requires EnablePrincipalHeader.`,
+	)
+	EnableStandaloneActivityPrincipalPropagation = NewNamespaceBoolSetting(
+		"frontend.enableStandaloneActivityPrincipalPropagation",
+		true,
+		`EnableStandaloneActivityPrincipalPropagation controls whether the authenticated principal identity is recorded
+in standalone activity execution state. Requires EnablePrincipalHeader.`,
 	)
 	KeepAliveMinTime = NewGlobalDurationSetting(
 		"frontend.keepAliveMinTime",
@@ -1111,6 +1149,13 @@ and deployment interaction in matching and history.`,
 		false,
 		`If set to true (default is false), namespaces that are Nexus endpoint targets will be prevented from being deleted.`,
 	)
+	EnableNamespaceSoftDelete = NewGlobalBoolSetting(
+		"frontend.enableNamespaceSoftDelete",
+		false,
+		`EnableNamespaceSoftDelete enables the SoftDeleteNamespace API. History discards the tasks of a
+soft-deleted namespace, and only RestoreNamespace regenerates them, so keep this off until restore
+is available.`,
+	)
 
 	RefreshNexusEndpointsLongPollTimeout = NewGlobalDurationSetting(
 		"system.refreshNexusEndpointsLongPollTimeout",
@@ -1168,6 +1213,17 @@ dispatch type (by endpoint or by namespace + task queue) as the original request
 queue will always be used for forwarded requests. Defaults to false because Nexus endpoints do not support replication,
 so forwarding by endpoint ID will not work out of the box.`,
 	)
+	FrontendNexusEnforceJWTAudience = NewGlobalBoolSetting(
+		"frontend.nexusEnforceJWTAudience",
+		false,
+		`Controls whether the frontend Nexus HTTP handlers verify the "aud" claim of an inbound JWT bearer token against
+the server's expected audience. When true, requests whose token audience does not match fail claim extraction and are
+rejected the same way as any other invalid token: Nexus operation requests fail as unauthenticated (HTTP 401), and Nexus
+completion requests currently fail with an internal error (HTTP 500). Has no effect unless a JWT audience is configured (authorization.audience or a custom JWTAudienceMapper) and the claim mapper
+honors AuthInfo.Audience, as the default JWT claim mapper does. Requests without an Authorization header are unaffected.
+When enabling, keep this setting consistent across connected clusters: forwarded Nexus requests carry the original caller's
+token and are checked again by the receiving cluster.`,
+	)
 	FrontendCallbackURLMaxLength = NewNamespaceIntSetting(
 		"frontend.callbackURLMaxLength",
 		1000,
@@ -1197,6 +1253,12 @@ so forwarding by endpoint ID will not work out of the box.`,
 		"chasm.maxLinksPerComponent",
 		2000,
 		`MaxLinksPerComponent is the maximum number of links that can be attached to a single CHASM component (e.g. a standalone activity or standalone Nexus operation) across all start/attach calls.`,
+	)
+	TotalLinksMaxSizePerComponent = NewNamespaceIntSetting(
+		"chasm.totalLinksMaxSizePerComponent",
+		2*1024*1024,
+		`TotalLinksMaxSizePerComponent is the maximum total size, in bytes, of all links that can be attached to a single CHASM component (e.g. a standalone activity or standalone Nexus operation) across all start/attach calls.
+Links embedded in completion callbacks are not included; they count toward callback.totalMaxSizePerExecution instead.`,
 	)
 	FrontendMaxConcurrentBatchOperationPerNamespace = NewNamespaceIntSetting(
 		"frontend.MaxConcurrentBatchOperationPerNamespace",
@@ -1230,6 +1292,11 @@ so forwarding by endpoint ID will not work out of the box.`,
 		false,
 		`FrontendEnableBatchOperationsForStandaloneActivities controls whether the frontend accepts the batch cancel, terminate, and delete standalone activity operation fields`,
 	)
+	FrontendEnableBatchOperationsForStandaloneNexusOperations = NewNamespaceBoolSetting(
+		"frontend.enableBatchOperationsForStandaloneNexusOperations",
+		false,
+		`FrontendEnableBatchOperationsForStandaloneNexusOperations controls whether the frontend accepts the batch cancel, terminate, and delete standalone Nexus operation fields`,
+	)
 
 	FrontendEnableUpdateWorkflowExecution = NewNamespaceBoolSetting(
 		"frontend.enableUpdateWorkflowExecution",
@@ -1244,6 +1311,16 @@ so forwarding by endpoint ID will not work out of the box.`,
 to allow waiting on the "Accepted" lifecycle stage.`,
 	)
 
+	EnableSingleSessionWorkers = NewNamespaceBoolSetting(
+		"frontend.enableSingleSessionWorkers",
+		false,
+		`EnableSingleSessionWorkers allows workflow and activity polls with single-session worker options.`,
+	)
+	EnableMultiSessionWorkers = NewNamespaceBoolSetting(
+		"frontend.enableMultiSessionWorkers",
+		false,
+		`EnableMultiSessionWorkers allows workflow and activity polls with multi-session worker options.`,
+	)
 	FrontendEnableWorkerVersioningDataAPIs = NewNamespaceBoolSetting(
 		"frontend.workerVersioningDataAPIs",
 		false,
@@ -1280,6 +1357,26 @@ to a version that supports the DeleteExecution API.`,
 		`DeleteNamespaceDeleteActivityRPS is an RPS per every parallel delete executions activity.
 Total RPS is equal to DeleteNamespaceDeleteActivityRPS * DeleteNamespaceConcurrentDeleteExecutionsActivities.
 Default value is 100. Despite starting with 'frontend.' this setting is used by a worker and can be changed while namespace is deleted.`,
+	)
+	NamespaceRestoreConvergenceWait = NewGlobalDurationSetting(
+		"frontend.namespaceRestoreConvergenceWait",
+		5*time.Second,
+		`NamespaceRestoreConvergenceWait is how long RestoreNamespace waits for every cluster in the
+namespace's replication config to apply the restore before it returns UNAVAILABLE.`,
+	)
+	NamespaceRestoreRefreshRPS = NewNamespaceIntSetting(
+		"worker.namespaceRestoreRefreshRPS",
+		100,
+		`NamespaceRestoreRefreshRPS is the rate at which the restore job of a namespace sends refresh
+requests. Each execution is refreshed on every cluster that holds it, one request per cluster, and
+failed requests are retried. Can be changed while a restore runs, to slow a restore whose tasks
+history can't keep up with.`,
+	)
+	NamespaceRestoreRefreshConcurrency = NewGlobalIntSetting(
+		"worker.namespaceRestoreRefreshConcurrency",
+		20,
+		`NamespaceRestoreRefreshConcurrency is the number of executions a namespace restore job refreshes
+concurrently. Read at the start of each page of executions.`,
 	)
 	DeleteNamespacePageSize = NewGlobalIntSetting(
 		"frontend.deleteNamespaceDeletePageSize",
@@ -1479,6 +1576,12 @@ backlog lag, count, and age for VERSIONED queues.`,
 		"matching.forwarderMaxRatePerSecond",
 		10,
 		`MatchingForwarderMaxRatePerSecond is the max rate at which add/query can be forwarded`,
+	)
+	MatchingSessionWorkerQueueDrainMaxRatePerSecond = NewTaskQueueFloatSetting(
+		"matching.sessionWorkerQueueDrainMaxRatePerSecond",
+		100,
+		`MatchingSessionWorkerQueueDrainMaxRatePerSecond is the max rate at which a dead multi-session worker's queue asks
+History to unbind the workflows of its backlog tasks`,
 	)
 	MatchingForwarderMaxChildrenPerNode = NewTaskQueueIntSetting(
 		"matching.forwarderMaxChildrenPerNode",
@@ -1755,12 +1858,12 @@ an optional feature and also requires a metrics collection system that can handl
 	)
 	MatchingEnableWorkerConfigEvents = NewNamespaceBoolSetting(
 		"matching.enableWorkerConfigEvents",
-		false,
+		true,
 		`MatchingEnableWorkerConfigEvents controls whether to emit worker_config wide events when a worker first registers.`,
 	)
 	MatchingEnableWorkerMetricsEvents = NewNamespaceBoolSetting(
 		"matching.enableWorkerMetricsEvents",
-		false,
+		true,
 		`MatchingEnableWorkerMetricsEvents controls whether to emit worker_metrics wide events from worker heartbeats.`,
 	)
 	MatchingWorkerMetricsEventInterval = NewNamespaceDurationSetting(
@@ -2234,6 +2337,27 @@ NOTE: The outbound queue has a separate configuration: outboundQueueMaxPredicate
 		`Max number of pending task keys for which a multi-cursor slice shrinks its predicate back to exactly those
 keys.`,
 	)
+	QueueRangeCompleteBatchSize = NewGlobalIntSetting(
+		"history.queueRangeCompleteBatchSize",
+		0,
+		`Max number of completed tasks one statement deletes when a history queue cleans up its completed range.
+Only SQL persistence honors it. Each batch commits on its own, so a large range makes progress even when the whole
+cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 deletes the whole range in one statement.`,
+	)
+	QueueRangeCompleteTimeout = NewGlobalDurationSetting(
+		"history.queueRangeCompleteTimeout",
+		5*time.Second,
+		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
+A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
+	EnableQueueStateCompaction = NewGlobalBoolSetting(
+		"history.enableQueueStateCompaction",
+		false,
+		`EnableQueueStateCompaction makes the history service persist multi-cursor queue state in compact form:
+namespace IDs as 16-byte entries in a shared table, and scopes that share a predicate grouped under one copy of it.
+Applies to the transfer, timer, visibility, archival and outbound queues, and to every shard in the cluster. Every
+history host must run a version that can read the compact form before this is enabled.`,
+	)
 	QueueMoveGroupTaskCountBase = NewGlobalIntSetting(
 		"history.queueMoveGroupTaskCountBase",
 		500,
@@ -2409,6 +2533,12 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 		"history.memoryTimerProcessorSchedulerWorkerCount",
 		64,
 		`MemoryTimerProcessorSchedulerWorkerCount is the number of workers in the task scheduler for in memory timer processor.`,
+	)
+	MemoryTimerProcessorChasmTimerSchedulerWorkerCount = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmTimerSchedulerWorkerCount",
+		64,
+		`MemoryTimerProcessorChasmTimerSchedulerWorkerCount is the number of workers that run CHASM memory timer tasks in
+the in memory timer processor.`,
 	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(
@@ -2825,7 +2955,7 @@ kept in the CHASM request IDs data node and capped by history.maximumRequestIDsI
 	)
 	EnableChasmRequestIDDataNode = NewNamespaceBoolSetting(
 		"history.enableChasmRequestIDDataNode",
-		false,
+		true,
 		`EnableChasmRequestIDDataNode enables recording request IDs in CHASM updates in the request IDs data node.`,
 	)
 	MaximumRequestIDsInChasmDataNode = NewNamespaceIntSetting(
@@ -3491,6 +3621,25 @@ Requires service restart to take effect.`,
 		`EnableCHASMSkipPersistence controls whether CHASM CloseTransaction omits nodes whose serialized data is unchanged.
 This optimization should only be enabled after every cluster that may receive CHASM replication supports invalidating
 hydrated ancestor components when applying child-node mutations.`,
+	)
+
+	EnableCHASMSkipCleanUpdates = NewNamespaceBoolSetting(
+		"history.enableCHASMSkipCleanUpdates",
+		false,
+		`EnableCHASMSkipCleanUpdates controls whether a CHASM UpdateComponent call skips persisting a non-workflow
+execution when the update made no durable change, e.g. because it only changed ephemeral components or didn't change
+anything.`,
+	)
+	VerifyCHASMSkipCleanUpdates = NewNamespaceBoolSetting(
+		"history.verifyCHASMSkipCleanUpdates",
+		false,
+		`VerifyCHASMSkipCleanUpdates makes a CHASM UpdateComponent call that would skip persisting a clean update persist
+it anyway, and log a failed assertion ("CHASM transaction judged clean has changes to persist") if the write changes
+anything that skipping it would have dropped. It takes precedence over history.enableCHASMSkipCleanUpdates, and costs a
+copy of the execution info and state per transaction of a non-workflow execution.
+This setting is temporary, for the rollout of history.enableCHASMSkipCleanUpdates: turn it on first, and turn on the
+skip only after it has run for a while without logging that assertion. Functional tests run with it on. It will be
+removed once the skip is enabled by default.`,
 	)
 
 	ChasmDLQScheduledPureTaskOnValidation = NewNamespaceBoolSetting(

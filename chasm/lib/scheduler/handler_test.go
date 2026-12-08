@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -15,8 +16,6 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-// runSentinelHandlerTestCase asserts that the given operation returns
-// NotFound when invoked on a sentinel scheduler.
 func runSentinelHandlerTestCase(
 	t *testing.T,
 	callFn func(sentinel *scheduler.Scheduler, ctx chasm.MutableContext, specBuilder *legacyscheduler.SpecBuilder) error,
@@ -196,7 +195,9 @@ func TestHandler_MigrateToWorkflow_Sentinel(t *testing.T) {
 }
 
 func TestHandler_PatchSchedule_DedupsRequestID(t *testing.T) {
-	e := newSchedulerTestEngine(t, defaultSchedule())
+	schedule := defaultSchedule()
+	schedule.Policies.OverlapPolicy = enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL
+	e := newSchedulerTestEngine(t, schedule)
 	h := scheduler.NewTestHandler(e.logger)
 	patch := func(requestID string) {
 		_, err := h.PatchSchedule(e.engineCtx, &schedulerpb.PatchScheduleRequest{
@@ -223,7 +224,6 @@ func TestHandler_PatchSchedule_DedupsRequestID(t *testing.T) {
 	patch("patch-1")
 	requireBufferedStarts(1)
 
-	// A retry with the same request ID succeeds without triggering again.
 	patch("patch-1")
 	requireBufferedStarts(1)
 
