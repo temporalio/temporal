@@ -191,7 +191,7 @@ type (
 
 		newTasks           map[any][]taskWithAttributes // component value -> task & attributes
 		immediatePureTasks map[any][]taskWithAttributes // similar to newTasks, but will be executed at the end of the transaction
-		// The value reports whether a removed pure task had a physical timer.
+		// Nodes whose logical task removals must be persisted at close.
 		speculativeTaskRemovals map[*Node]bool
 
 		// Pending framework metadata writes keyed by component value. Applied to
@@ -2131,7 +2131,7 @@ func (n *Node) validateSpeculativePureTasks(ctx Context, componentTasks []taskWi
 	validTasks := componentTasks[:0]
 	for _, task := range componentTasks {
 		registeredTask, ok := n.registry.taskFor(task.task)
-		if !ok || !registeredTask.isPureTask {
+		if ok && !registeredTask.isPureTask {
 			validTasks = append(validTasks, task)
 			continue
 		}
@@ -2196,24 +2196,12 @@ func (n *Node) resolveSpeculativePureSingleton(ctx Context, rt *RegistrableTask)
 	if n.speculativeTaskRemovals == nil {
 		n.speculativeTaskRemovals = make(map[*Node]bool)
 	}
-	n.speculativeTaskRemovals[n] = n.speculativeTaskRemovals[n] ||
-		existingTask.GetPhysicalTaskStatus() == physicalTaskStatusCreated
+	n.speculativeTaskRemovals[n] = true
 	n.markSubtreeDirty()
 	return false, nil
 }
 
-// HasPendingPureTaskRemoval reports whether to close on a pure timer after removing its logical task.
-func (n *Node) HasPendingPureTaskRemoval() bool {
-	for _, hasPhysicalPureTimer := range n.speculativeTaskRemovals {
-		if hasPhysicalPureTimer {
-			return true
-		}
-	}
-	return false
-}
-
-// findAttachedNode looks up a component that is still in the tree.
-// Replacing a component in place leaves the old value in valueToNode.
+// findAttachedNode returns the component's indexed node if it still occupies its tree path.
 func (n *Node) findAttachedNode(component any) (*Node, bool) {
 	node, ok := n.valueToNode[component]
 	if !ok {
@@ -2858,7 +2846,7 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 				return err
 			}
 
-			if _, removedSpeculatively := n.speculativeTaskRemovals[node]; cleanedUp || removedSpeculatively {
+			if cleanedUp || n.speculativeTaskRemovals[node] {
 				if err := n.markMetadataUpdated(node); err != nil {
 					return err
 				}
@@ -3051,7 +3039,7 @@ func (n *Node) validateTask(
 		return false, softassert.UnexpectedInternalErr(
 			n.logger,
 			"task type for goType is not registered",
-			fmt.Errorf("%s", reflect.TypeOf(taskInstance).Name()))
+			fmt.Errorf("%T", taskInstance))
 	}
 
 	// checkPaused=true: a single ancestor walk invalidates tasks for both

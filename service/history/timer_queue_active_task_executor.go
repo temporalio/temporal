@@ -1247,9 +1247,11 @@ func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(
 		return err
 	}
 
-	// Closing also re-arms the next pure timer after a speculative task removal.
-	if processedTimers == 0 && !ms.ChasmTree().HasPendingPureTaskRemoval() {
-		return nil
+	if processedTimers == 0 {
+		// A speculative transition may have removed the task that armed this timer.
+		if _, pending := ms.ChasmTree().SpeculativeTransitionFailoverVersion(); !pending {
+			return nil
+		}
 	}
 
 	if t.config.EnableUpdateWorkflowModeIgnoreCurrent() {

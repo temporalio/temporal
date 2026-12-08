@@ -2307,39 +2307,49 @@ func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTask_Closes
 	s.Len(mockEach.ExecuteCalls, 1)
 }
 
-func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTaskClosesAfterSpeculativeRemoval() {
-	executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
-	task := &tasks.ChasmTaskPure{
-		WorkflowKey:         wakeup.WorkflowKey,
-		VisibilityTimestamp: wakeup.VisibilityTimestamp,
-		TaskID:              s.mustGenerateTaskID(),
-		ArchetypeID:         wakeup.ArchetypeID,
+func (s *timerQueueActiveTaskExecutorSuite) TestExecuteChasmPureTimerTaskWithNoDueTasks() {
+	for _, tc := range []struct {
+		name    string
+		pending bool
+	}{
+		{name: "pending speculative transition", pending: true},
+		{name: "no pending speculative transition"},
+	} {
+		s.Run(tc.name, func() {
+			executor, mockCache, wakeup := s.newChasmMemoryTimerTest()
+			task := &tasks.ChasmTaskPure{
+				WorkflowKey:         wakeup.WorkflowKey,
+				VisibilityTimestamp: wakeup.VisibilityTimestamp,
+				TaskID:              s.mustGenerateTaskID(),
+				ArchetypeID:         wakeup.ArchetypeID,
+			}
+			tree := historyi.NewMockChasmTree(s.controller)
+			ms := historyi.NewMockMutableState(s.controller)
+			ms.EXPECT().GetCurrentVersion().Return(int64(2)).AnyTimes()
+			ms.EXPECT().NextTransitionCount().Return(int64(0)).AnyTimes()
+			ms.EXPECT().GetNextEventID().Return(int64(2)).AnyTimes()
+			ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+			ms.EXPECT().GetWorkflowKey().Return(task.WorkflowKey).AnyTimes()
+			ms.EXPECT().GetExecutionState().Return(
+				&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
+			).AnyTimes()
+			ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
+			ms.EXPECT().Now().Return(s.now).AnyTimes()
+			ms.EXPECT().ToLogicalTimeWithCurrentTimeSkippingOffset(s.now).Return(s.now)
+
+			wfCtx := historyi.NewMockWorkflowContext(s.controller)
+			wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil)
+			s.expectChasmMemoryTimerLoad(mockCache, wfCtx)
+			tree.EXPECT().EachPureTask(s.now, gomock.Any()).Return(nil)
+			tree.EXPECT().SpeculativeTransitionFailoverVersion().Return(int64(0), tc.pending)
+			if tc.pending {
+				wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil)
+			}
+
+			resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
+			s.Require().NoError(resp.ExecutionErr)
+		})
 	}
-	tree := historyi.NewMockChasmTree(s.controller)
-	ms := historyi.NewMockMutableState(s.controller)
-	ms.EXPECT().GetCurrentVersion().Return(int64(2)).AnyTimes()
-	ms.EXPECT().NextTransitionCount().Return(int64(0)).AnyTimes()
-	ms.EXPECT().GetNextEventID().Return(int64(2)).AnyTimes()
-	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
-	ms.EXPECT().GetWorkflowKey().Return(task.WorkflowKey).AnyTimes()
-	ms.EXPECT().GetExecutionState().Return(
-		&persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING},
-	).AnyTimes()
-	ms.EXPECT().ChasmTree().Return(tree).AnyTimes()
-	ms.EXPECT().Now().Return(s.now).AnyTimes()
-	ms.EXPECT().ToLogicalTimeWithCurrentTimeSkippingOffset(s.now).Return(s.now)
-
-	wfCtx := historyi.NewMockWorkflowContext(s.controller)
-	wfCtx.EXPECT().LoadMutableState(gomock.Any(), s.mockShard).Return(ms, nil)
-	s.expectChasmMemoryTimerLoad(mockCache, wfCtx)
-	gomock.InOrder(
-		tree.EXPECT().EachPureTask(s.now, gomock.Any()).Return(nil),
-		tree.EXPECT().HasPendingPureTaskRemoval().Return(true),
-		wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil),
-	)
-
-	resp := executor.Execute(context.Background(), s.newTaskExecutable(task))
-	s.NoError(resp.ExecutionErr)
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TestExecuteStateMachineTimerTask_ExecutesAllAvailableTimers() {

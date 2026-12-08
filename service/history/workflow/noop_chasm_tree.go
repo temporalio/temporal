@@ -78,10 +78,6 @@ func (*noopChasmTree) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return 0, false
 }
 
-func (*noopChasmTree) HasPendingPureTaskRemoval() bool {
-	return false
-}
-
 func (*noopChasmTree) Terminate(chasm.TerminateComponentRequest, metrics.ReasonString) error {
 	return nil
 }

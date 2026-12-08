@@ -4626,6 +4626,25 @@ func (s *nodeSuite) TestApplySpeculativeTransition_KeepsNewTasks() {
 	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryTransfer], 1)
 }
 
+func (s *nodeSuite) TestApplySpeculativeTransition_RejectsUnregisteredTask() {
+	s.enableSpeculativePureTasks()
+	root, _ := s.cleanTestComponentTree()
+	logger, ok := s.logger.(*testlogger.TestLogger)
+	s.True(ok)
+	logger.Expect(testlogger.Error, "task type for goType is not registered")
+
+	ctx := context.Background()
+	mutableContext := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableContext, ComponentRef{})
+	s.NoError(err)
+	mutableContext.AddTask(component, TaskAttributes{}, &struct{}{})
+
+	err = root.ApplySpeculativeTransition(ctx)
+	internalErr, ok := errors.AsType[*serviceerror.Internal](err)
+	s.True(ok, "expected an internal error, got %v", err)
+	s.ErrorContains(internalErr, "task type for goType is not registered: *struct {}")
+}
+
 func (s *nodeSuite) TestRunMemoryWakeup_RunsScheduledPureAndKeepsSideEffects() {
 	s.enableSpeculativePureTasks()
 	root, _ := s.cleanTestComponentTree()
@@ -4734,7 +4753,6 @@ func (s *nodeSuite) TestSpeculativePureSingletonReplacesPersistedTask() {
 	replacement := &TestSingletonReplacePureTask{Data: []byte("next pure task")}
 	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, replacement)
 	s.NoError(root.ApplySpeculativeTransition(ctx))
-	s.True(root.HasPendingPureTaskRemoval())
 	s.Empty(s.nodeBackend.TasksByCategory)
 
 	due, err := root.takeDueSpeculativePureTasks(now)
@@ -4746,13 +4764,11 @@ func (s *nodeSuite) TestSpeculativePureSingletonReplacesPersistedTask() {
 		s.FailNow("superseded pure task reached its executor")
 		return false, nil
 	}))
-	s.True(root.HasPendingPureTaskRemoval())
 	mutation, err := root.CloseTransaction(ctx, true)
 	s.NoError(err)
 	componentAttr := mutation.UpdatedNodes[""].GetMetadata().GetComponentAttributes()
 	s.Require().Len(componentAttr.GetPureTasks(), 1)
 	s.Equal(testPureTaskTypeID, componentAttr.GetPureTasks()[0].GetTypeId())
-	s.False(root.HasPendingPureTaskRemoval())
 	s.Require().Len(s.nodeBackend.TasksByCategory[tasks.CategoryTimer], 1)
 	s.Equal(nextPureTime, s.nodeBackend.TasksByCategory[tasks.CategoryTimer][0].GetVisibilityTime())
 }
@@ -8387,7 +8403,7 @@ func TestTransactionState_EveryFieldCovered(t *testing.T) {
 			s.newTasks["component"] = []taskWithAttributes{{}}
 		}},
 		{name: "speculative task removals", field: "speculativeTaskRemovals", change: func(s *transactionState) {
-			s.speculativeTaskRemovals = map[*Node]bool{&Node{}: false}
+			s.speculativeTaskRemovals = map[*Node]bool{&Node{}: true}
 		}},
 		{name: "immediate pure tasks", field: "immediatePureTasks", change: func(s *transactionState) {
 			s.immediatePureTasks["component"] = []taskWithAttributes{{}}
