@@ -118,6 +118,14 @@ func PollFixed(interval time.Duration) Option {
 	}
 }
 
+// Messagef adds a formatted message to the timeout failure.
+func Messagef(format string, args ...any) Option {
+	message := fmt.Sprintf(format, args...)
+	return func(c *config) {
+		c.timeoutMsg = message
+	}
+}
+
 // pollAfter returns how long to wait after the given attempt, counting from one.
 func (c config) pollAfter(attempt int) time.Duration {
 	if c.pollFixed {

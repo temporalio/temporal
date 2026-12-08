@@ -7,7 +7,37 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/testx/await"
+	"go.temporal.io/testx/parallelsuite"
 )
+
+type requireTrueSuite struct {
+	parallelsuite.Suite[*requireTrueSuite]
+}
+
+func TestRequireTrue(t *testing.T) {
+	parallelsuite.Run(t, &requireTrueSuite{})
+}
+
+func (s *requireTrueSuite) TestMessagefOnTimeout() {
+	message := await.Messagef("workflow %s not ready", "wf-123")
+	for name, opts := range map[string][]await.Option{
+		"fixed":   {await.Timeout(7 * time.Millisecond), await.Messagef("overridden"), await.PollFixed(2 * time.Millisecond), message},
+		"backoff": {message, await.PollBackoff(2 * time.Millisecond), await.Timeout(7 * time.Millisecond)},
+	} {
+		s.Run(name, func(s *requireTrueSuite) {
+			s.Synctest(func(s *requireTrueSuite) {
+				tb := newRecordingTB()
+				tb.run(func() {
+					await.RequireTrue(tb, func() bool {
+						return false
+					}, opts...)
+				})
+				s.Contains(tb.fatals(), "workflow wf-123 not ready (not satisfied after 7ms)")
+				s.NotContains(tb.fatals(), "overridden")
+			})
+		})
+	}
+}
 
 // RequireTrue is a thin bool-predicate adapter over the same polling runner
 // covered by require_ctx_test.go, so these tests focus on adapter behavior.
