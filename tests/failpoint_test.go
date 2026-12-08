@@ -7,8 +7,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/failpointscope"
@@ -17,6 +20,7 @@ import (
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
+	"google.golang.org/grpc/codes"
 )
 
 type failpointSuite struct {
@@ -75,6 +79,37 @@ func (s *failpointSuite) TestChaosRules() {
 		})
 		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
+	})
+
+	key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+	s.RunSequential("a rule fails a persistence method before it runs", func(s *failpointSuite) {
+		env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
+			Rules: []failpoint.RuleSpec{{
+				Key:                   key.Name(),
+				Scope:                 ruleScope,
+				ActivationProbability: new(1.0),
+				FireProbability:       new(1.0),
+				Errors:                map[string]*float64{"persistence.ResourceExhausted": new(1.0)},
+			}},
+		})
+		s.Await(func(s *failpointSuite) {
+			s.ErrorAs(key.FailWith(s.Context(), registry, nil, scope...), new(*serviceerror.ResourceExhausted))
+		}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+
+		req := startWorkflowRequest(env, env.Tv().WithWorkflowID("before"))
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+		s.ErrorContains(err, "injected by a failpoint rule")
+		s.Equal(codes.ResourceExhausted, serviceerror.ToStatus(err).Code())
+
+		namespaceID := env.NamespaceID().String()
+		shardID := common.WorkflowIDToHistoryShard(namespaceID, req.GetWorkflowId(), env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+		_, err = env.GetTestCluster().ExecutionManager().GetCurrentExecution(s.Context(), &persistence.GetCurrentExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: namespaceID,
+			WorkflowID:  req.GetWorkflowId(),
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		})
+		s.ErrorAs(err, new(*serviceerror.NotFound))
 	})
 }
 
