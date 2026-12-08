@@ -33,13 +33,12 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// TestCreateSchedule_CrossPathRetry reproduces the Mixed brain failure on
-// #13253. During a rolling upgrade, gRPC retries of one CreateSchedule (same
-// RequestId) can alternate between a frontend on the V2 (CHASM) create path
-// and one on the V1 (workflow) path. Each row plants the state an earlier
-// attempt left behind when it died between phases, then retries through the
-// other path. A retry must be idempotent: succeed, with exactly one real
-// scheduler across both key spaces.
+// TestCreateSchedule_CrossPathRetry covers the Mixed brain failure on #13253.
+// During a rolling upgrade, gRPC retries of one CreateSchedule (same RequestId)
+// can alternate between a frontend on the V2 (CHASM) create path and one on the
+// V1 (workflow) path. Each row plants the state earlier attempts left behind,
+// then retries. A sentinel at the phase-2 key must fail retryably, never report
+// "already exists" or success without a scheduler.
 func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 	t := s.T()
 	env := newScheduleEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
@@ -70,7 +69,6 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 			NamespaceId: nsID,
 			Namespace:   nsName,
 			ScheduleId:  sid,
-			RequestId:   reqID,
 		})
 		require.NoError(t, err)
 	}
@@ -182,84 +180,103 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 		return func(ctx context.Context, t *testing.T, sid, _ string) { plant(ctx, t, sid, uuid.NewString()) }
 	}
 
+	type outcome int
+	const (
+		wantOK outcome = iota
+		wantUnavailable
+		wantConflict
+	)
 	type attempt struct {
 		viaV2 bool
-		// The V1 path defers with Unavailable when this request's CHASM-path
-		// attempt owns the V1 key; the SDK retries it.
-		wantUnavailable bool
+		want  outcome
 	}
-	v1Attempt, v2Attempt := attempt{viaV2: false}, attempt{viaV2: true}
-	v1Deferred := attempt{viaV2: false, wantUnavailable: true}
+	type realAt int
+	const (
+		noReal realAt = iota
+		v1Real
+		v2Real
+	)
 
 	tests := []struct {
 		name     string
 		prior    []plantFn // state left by earlier attempts, in write order
 		attempts []attempt
-		// A different request holds the ID: the create must fail as a conflict
-		// and must not displace the other request's reservation.
-		wantConflict bool
+		wantReal realAt
 	}{
-		// Same-path retries.
+		// Same-path retries dedup on the request ID.
 		{
 			name:     "V2 succeeded, response lost; retry V2",
 			prior:    []plantFn{plantV1KeySentinel, plantV2Real},
-			attempts: []attempt{v2Attempt},
+			attempts: []attempt{{viaV2: true}},
+			wantReal: v2Real,
 		},
 		{
 			name:     "V1 succeeded, response lost; retry V1",
 			prior:    []plantFn{plantCHASMSentinel, plantV1Real},
-			attempts: []attempt{v1Attempt},
+			attempts: []attempt{{viaV2: false}},
+			wantReal: v1Real,
+		},
+		{
+			name:     "V2 died after phase 1; retry V2",
+			prior:    []plantFn{plantV1KeySentinel},
+			attempts: []attempt{{viaV2: true}},
+			wantReal: v2Real,
+		},
+		{
+			name:     "V1 died after phase 1; retry V1",
+			prior:    []plantFn{plantCHASMSentinel},
+			attempts: []attempt{{viaV2: false}},
+			wantReal: v1Real,
 		},
 
-		// Cross-path retries.
-		{
-			// The #13253 Mixed brain failure.
-			name:     "V1 died after phase 1; retry V2",
-			prior:    []plantFn{plantCHASMSentinel},
-			attempts: []attempt{v2Attempt},
-		},
+		// Cross-path retries: the schedule exists, so "already exists" is true.
 		{
 			name:     "V1 succeeded, response lost; retry V2",
 			prior:    []plantFn{plantCHASMSentinel, plantV1Real},
-			attempts: []attempt{v2Attempt},
-		},
-		{
-			// Previously reported success with no real scheduler anywhere.
-			name:     "V2 died after phase 1; retry V1 then V2",
-			prior:    []plantFn{plantV1KeySentinel},
-			attempts: []attempt{v1Deferred, v2Attempt},
+			attempts: []attempt{{viaV2: true, want: wantConflict}},
+			wantReal: v1Real,
 		},
 		{
 			name:     "V2 succeeded, response lost; retry V1",
 			prior:    []plantFn{plantV1KeySentinel, plantV2Real},
-			attempts: []attempt{v1Attempt},
+			attempts: []attempt{{viaV2: false, want: wantConflict}},
+			wantReal: v2Real,
 		},
 
-		// Both earlier attempts died after phase 1. The V1 key arbitrates: it
-		// holds the CHASM path's sentinel, so the CHASM path wins.
+		// Cross-path retries blocked by a sentinel: retryable until it expires.
+		{
+			// Was "already exists" with no scheduler: the #13253 Mixed brain failure.
+			name:     "V1 died after phase 1; retry V2",
+			prior:    []plantFn{plantCHASMSentinel},
+			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
+		},
+		{
+			// Was success with no scheduler: the V1 start deduplicated onto the dummy.
+			name:     "V2 died after phase 1; retry V1 then V2",
+			prior:    []plantFn{plantV1KeySentinel},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}, {viaV2: true, want: wantUnavailable}},
+		},
 		{
 			name:     "both died after phase 1; retry V2",
 			prior:    []plantFn{plantV1KeySentinel, plantCHASMSentinel},
-			attempts: []attempt{v2Attempt},
+			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
 		},
 		{
-			name:     "both died after phase 1; retry V1 then V2",
+			name:     "both died after phase 1; retry V1",
 			prior:    []plantFn{plantV1KeySentinel, plantCHASMSentinel},
-			attempts: []attempt{v1Deferred, v2Attempt},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}},
 		},
 
-		// Guards: a different request's reservations are still conflicts.
+		// A different request's sentinels block the same way.
 		{
-			name:         "foreign CHASM sentinel; create V2",
-			prior:        []plantFn{foreign(plantCHASMSentinel)},
-			attempts:     []attempt{v2Attempt},
-			wantConflict: true,
+			name:     "foreign CHASM sentinel; create V2",
+			prior:    []plantFn{foreign(plantCHASMSentinel)},
+			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
 		},
 		{
-			name:         "foreign V1-key sentinel; create V1",
-			prior:        []plantFn{foreign(plantV1KeySentinel)},
-			attempts:     []attempt{v1Attempt},
-			wantConflict: true,
+			name:     "foreign V1-key sentinel; create V1",
+			prior:    []plantFn{foreign(plantV1KeySentinel)},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}},
 		},
 	}
 
@@ -285,87 +302,22 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 					Identity:   "test",
 					RequestId:  reqID,
 				})
-				switch {
-				case a.wantUnavailable:
-					var unavailable *serviceerror.Unavailable
-					require.ErrorAs(t, err, &unavailable, "attempt %d", i)
-				case tt.wantConflict:
+				switch a.want {
+				case wantOK:
+					require.NoError(t, err, "attempt %d", i)
+				case wantUnavailable:
+					var unavailableErr *serviceerror.Unavailable
+					require.ErrorAs(t, err, &unavailableErr, "attempt %d", i)
+				case wantConflict:
 					var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
 					require.ErrorAs(t, err, &alreadyStarted, "attempt %d", i)
 				default:
-					require.NoError(t, err, "attempt %d: retry of the same CreateSchedule request must be idempotent", i)
+					require.FailNow(t, "unknown outcome", "attempt %d", i)
 				}
 			}
 
-			v1, v2 := isV1Real(ctx, t, sid), isV2Real(ctx, t, sid)
-			if tt.wantConflict {
-				require.False(t, v1 || v2, "conflicting create must not create a scheduler; V1 real=%v, V2 real=%v", v1, v2)
-				return
-			}
-			require.NotEqual(t, v1, v2,
-				"expected exactly one real scheduler after a successful create; V1 real=%v, V2 real=%v", v1, v2)
+			require.Equal(t, tt.wantReal == v1Real, isV1Real(ctx, t, sid), "V1 real scheduler")
+			require.Equal(t, tt.wantReal == v2Real, isV2Real(ctx, t, sid), "V2 real scheduler")
 		})
 	}
-
-	// The frontend decides ownership from CreateSentinel's current_request_id.
-	createSentinel := func(ctx context.Context, sid, reqID string) (*schedulerpb.CreateSentinelResponse, error) {
-		return env.GetTestCluster().SchedulerClient().CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
-			NamespaceId: nsID,
-			Namespace:   nsName,
-			ScheduleId:  sid,
-			RequestId:   reqID,
-		})
-	}
-	sentinelTests := []struct {
-		name  string
-		prior []plantFn
-		// Maps the request's ID to the expected current_request_id.
-		want func(reqID string) string
-	}{
-		{name: "empty key", want: chasmscheduler.SentinelRequestID},
-		{name: "own sentinel", prior: []plantFn{plantCHASMSentinel}, want: chasmscheduler.SentinelRequestID},
-		{name: "own real scheduler", prior: []plantFn{plantV2Real}, want: func(r string) string { return r }},
-	}
-	for _, tt := range sentinelTests {
-		t.Run("CreateSentinel/"+tt.name, func(t *testing.T) {
-			ctx := testcore.NewContext()
-			sid := testcore.RandomizeStr("sched-sentinel-reqid")
-			reqID := uuid.NewString()
-			for _, plant := range tt.prior {
-				plant(ctx, t, sid, reqID)
-			}
-			resp, err := createSentinel(ctx, sid, reqID)
-			require.NoError(t, err)
-			require.Equal(t, tt.want(reqID), resp.GetCurrentRequestId())
-		})
-	}
-
-	t.Run("CreateSentinel/foreign sentinel", func(t *testing.T) {
-		ctx := testcore.NewContext()
-		sid := testcore.RandomizeStr("sched-sentinel-reqid")
-		otherReqID := uuid.NewString()
-		plantCHASMSentinel(ctx, t, sid, otherReqID)
-
-		resp, err := createSentinel(ctx, sid, uuid.NewString())
-		require.NoError(t, err)
-		require.Equal(t, chasmscheduler.SentinelRequestID(otherReqID), resp.GetCurrentRequestId())
-	})
-
-	t.Run("CreateSentinel/foreign real scheduler", func(t *testing.T) {
-		ctx := testcore.NewContext()
-		sid := testcore.RandomizeStr("sched-sentinel-reqid")
-		plantV2Real(ctx, t, sid, uuid.NewString())
-
-		_, err := createSentinel(ctx, sid, uuid.NewString())
-		var alreadyExists *serviceerror.AlreadyExists
-		require.ErrorAs(t, err, &alreadyExists)
-	})
-
-	t.Run("CreateSentinel/no request ID", func(t *testing.T) {
-		// The frontend must never read "" == "" as ownership.
-		ctx := testcore.NewContext()
-		resp, err := createSentinel(ctx, testcore.RandomizeStr("sched-sentinel-reqid"), "")
-		require.NoError(t, err)
-		require.Empty(t, resp.GetCurrentRequestId())
-	})
 }
