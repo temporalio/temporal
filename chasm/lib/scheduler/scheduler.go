@@ -197,17 +197,6 @@ func NewSentinel(
 	return s
 }
 
-// SentinelRequestID derives the request ID of the dummy workflow a CHASM-path
-// CreateSchedule writes at the V1 key. It differs from the request's own ID so
-// the dummy and a real V1 scheduler never dedup into each other. Returns "" for
-// an empty request ID (history then assigns a random one).
-func SentinelRequestID(requestID string) string {
-	if requestID == "" {
-		return ""
-	}
-	return "schedule-sentinel:" + requestID
-}
-
 // CreateSentinelFn is the chasm.StartExecution factory for creating sentinel
 // schedulers. Used by the V1 path to reserve the CHASM key space.
 func CreateSentinelFn(
