@@ -1064,7 +1064,8 @@ func HTTPAPIServerProvider(
 		return nil, nil
 	}
 	rpcConfig := cfg.Services[string(serviceName)].RPC
-	return NewHTTPAPIServer(
+	return newHTTPAPIServer(
+		serviceName,
 		serviceConfig,
 		rpcConfig,
 		grpcListener,
