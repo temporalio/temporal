@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"cmp"
 	"hash/fnv"
 	"io"
 	"math/rand/v2"
@@ -33,14 +34,14 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 
 func (l *ruleList) sameAs(set RuleSet) bool {
 	return l != nil && l.seed == set.Seed &&
-		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Rule == rule })
+		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Equal(rule) })
 }
 
 func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 	if l == nil || l.seed != seed {
 		return nil
 	}
-	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.Rule == rule }); i >= 0 {
+	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.Equal(rule) }); i >= 0 {
 		return l.rules[i]
 	}
 	return nil
@@ -110,7 +111,8 @@ func (c candidate) fire(seed uint64, scope Scope) bool {
 	return draw(seed, c.key.nameMix, n) < c.rule.Probability
 }
 
-// maxScopeValues is the number of scope pairs that select a counter. Further pairs are ignored.
+// The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.
+// Further pairs are ignored.
 // maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
 // their executions fire depends on arrival order.
 const (
@@ -132,7 +134,22 @@ type keyState struct {
 
 func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 	var key scopeKey
-	copy(key[:], scope)
+	if len(scope) > len(key) {
+		sorted := slices.Clone(scope)
+		slices.SortFunc(sorted, compareScopeValues)
+		copy(key[:], sorted)
+	} else {
+		n := copy(key[:], scope)
+		for i := 1; i < n; i++ {
+			value := key[i]
+			j := i
+			for j > 0 && compareScopeValues(value, key[j-1]) < 0 {
+				key[j] = key[j-1]
+				j--
+			}
+			key[j] = value
+		}
+	}
 	if c, ok := k.counters.load(key); ok {
 		return c
 	}
@@ -144,4 +161,11 @@ func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 		k.scopes.Add(1)
 	}
 	return c
+}
+
+func compareScopeValues(a, b ScopeValue) int {
+	if order := cmp.Compare(a.dimension.name, b.dimension.name); order != 0 {
+		return order
+	}
+	return cmp.Compare(a.value, b.value)
 }

@@ -24,10 +24,11 @@ func MayNotFire() Option {
 	return func(o *options) { o.mayNotFire = true }
 }
 
-// Scoped limits the failpoint to the executions that matcher matches. Without it, the failpoint
+// Scoped requires every supplied matcher to match. Without it, the failpoint
 // applies to every execution that no other failpoint of the key matches.
+// Each dimension may appear at most once across all Scoped options. Repeating a dimension panics.
 func Scoped(matcher failpoint.Matcher) Option {
-	return func(o *options) { o.matcher = matcher }
+	return func(o *options) { o.matcher = o.matcher.And(matcher) }
 }
 
 // Injectable is a failpoint handle that Inject can register and track.

@@ -3,6 +3,7 @@ package failpoint_test
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -101,19 +102,101 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		rule := func(key failpoint.KeyPattern, scope failpoint.Matcher) failpoint.Rule {
 			return failpoint.Rule{Key: key, Scope: scope, ActivationProbability: 1, Probability: 1}
 		}
+		byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
+		tenantAndRegion := byTenant.And(byRegion)
 		for _, tc := range []struct {
 			name    string
 			rules   []failpoint.Rule
 			wantErr string
 		}{
-			{"exact key after pattern", []failpoint.Rule{rule("test.*", failpoint.AnyScope), rule("test.switch", failpoint.AnyScope)}, "never reached"},
-			{"pattern after broader pattern", []failpoint.Rule{rule("*", failpoint.AnyScope), rule("test.*", failpoint.AnyScope)}, "never reached"},
-			{"same scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", tenant.Matches("a"))}, "never reached"},
-			{"any scope before a scope", []failpoint.Rule{rule("test.*", failpoint.AnyScope), rule("test.switch", tenant.Matches("a"))}, "never reached"},
-			{"exact key before pattern", []failpoint.Rule{rule("test.switch", failpoint.AnyScope), rule("test.*", failpoint.AnyScope)}, ""},
-			{"scope before any scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", failpoint.AnyScope)}, ""},
-			{"other scope", []failpoint.Rule{rule("test.*", tenant.Matches("a")), rule("test.switch", tenant.Matches("b"))}, ""},
-			{"other keys", []failpoint.Rule{rule("other.*", failpoint.AnyScope), rule("test.switch", failpoint.AnyScope)}, ""},
+			{
+				name: "exact key after pattern",
+				rules: []failpoint.Rule{
+					rule("test.*", failpoint.AnyScope),
+					rule("test.switch", failpoint.AnyScope),
+				},
+				wantErr: "never reached",
+			},
+			{
+				name: "pattern after broader pattern",
+				rules: []failpoint.Rule{
+					rule("*", failpoint.AnyScope),
+					rule("test.*", failpoint.AnyScope),
+				},
+				wantErr: "never reached",
+			},
+			{
+				name: "same scope",
+				rules: []failpoint.Rule{
+					rule("test.*", tenantAndRegion),
+					rule("test.switch", byRegion.And(byTenant)),
+				},
+				wantErr: "scope region=eu and tenant=acme is never reached",
+			},
+			{
+				name: "earlier scope is a subset",
+				rules: []failpoint.Rule{
+					rule("test.*", byTenant),
+					rule("test.switch", tenantAndRegion),
+				},
+				wantErr: "never reached",
+			},
+			{
+				name: "earlier scope is a superset",
+				rules: []failpoint.Rule{
+					rule("test.*", tenantAndRegion),
+					rule("test.switch", byTenant),
+				},
+				wantErr: "",
+			},
+			{
+				name: "same tenant with different regions",
+				rules: []failpoint.Rule{
+					rule("test.*", tenantAndRegion),
+					rule("test.switch", byTenant.And(region.Matches("us"))),
+				},
+				wantErr: "",
+			},
+			{
+				name: "any scope before a scope",
+				rules: []failpoint.Rule{
+					rule("test.*", failpoint.AnyScope),
+					rule("test.switch", tenantAndRegion),
+				},
+				wantErr: "never reached",
+			},
+			{
+				name: "exact key before pattern",
+				rules: []failpoint.Rule{
+					rule("test.switch", failpoint.AnyScope),
+					rule("test.*", failpoint.AnyScope),
+				},
+				wantErr: "",
+			},
+			{
+				name: "scope before any scope",
+				rules: []failpoint.Rule{
+					rule("test.*", tenant.Matches("acme")),
+					rule("test.switch", failpoint.AnyScope),
+				},
+				wantErr: "",
+			},
+			{
+				name: "other scope",
+				rules: []failpoint.Rule{
+					rule("test.*", tenant.Matches("acme")),
+					rule("test.switch", tenant.Matches("globex")),
+				},
+				wantErr: "",
+			},
+			{
+				name: "other keys",
+				rules: []failpoint.Rule{
+					rule("other.*", failpoint.AnyScope),
+					rule("test.switch", failpoint.AnyScope),
+				},
+				wantErr: "",
+			},
 		} {
 			s.Run(tc.name, func(s *rulesSuite) {
 				err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: tc.rules})
@@ -219,6 +302,33 @@ func (s *rulesSuite) TestScope() {
 		s.Equal(want, sequence(registry, key, 24))
 	})
 
+	for _, tc := range []struct {
+		name  string
+		scope failpoint.Scope
+	}{
+		{
+			name:  "scope order does not change the counter",
+			scope: failpoint.Scope{region.Is("eu"), tenant.Is("acme")},
+		},
+		{
+			name: "scope order does not change the counter with more than four values",
+			scope: failpoint.Scope{
+				region.Is("eu"), region.Is("us"), tenant.Is("acme"), tenant.Is("globex"), tenant.Is("initech"),
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			reversed := slices.Clone(tc.scope)
+			slices.Reverse(reversed)
+			wantReversed := slices.Clone(reversed)
+			want := sequence(s.newRulesRegistry(5, rule), key, 24, tc.scope...)
+			registry := s.newRulesRegistry(5, rule)
+			first := sequence(registry, key, 10, tc.scope...)
+			s.Equal(want, first+sequence(registry, key, 14, reversed...))
+			s.Equal(wantReversed, reversed)
+		})
+	}
+
 	s.Run("a scope matcher limits the rule", func(s *rulesSuite) {
 		scoped := rule
 		scoped.Scope = tenant.Matches("acme")
@@ -267,6 +377,33 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		changed.Probability = 0.75
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{changed}}))
 		s.Equal(sequence(s.newRulesRegistry(9, changed), key, 14), sequence(registry, key, 14))
+	})
+
+	s.Run("changing a matcher moves the rule to the new scope", func(s *rulesSuite) {
+		scoped := rule
+		scoped.Probability = 1
+		scoped.Scope = tenant.Matches("acme").And(region.Matches("eu"))
+		registry := s.newRulesRegistry(9, scoped)
+		s.True(key.Trip(registry, tenant.Is("acme"), region.Is("eu")))
+		s.False(key.Trip(registry, tenant.Is("acme"), region.Is("us")))
+
+		scoped.Scope = tenant.Matches("acme").And(region.Matches("us"))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{scoped}}))
+		s.False(key.Trip(registry, tenant.Is("acme"), region.Is("eu")))
+		s.True(key.Trip(registry, tenant.Is("acme"), region.Is("us")))
+	})
+
+	s.Run("reversing matcher conditions continues the sequence", func(s *rulesSuite) {
+		scoped := rule
+		scoped.Scope = tenant.Matches("acme").And(region.Matches("eu"))
+		scope := failpoint.Scope{tenant.Is("acme"), region.Is("eu")}
+		want := sequence(s.newRulesRegistry(9, scoped), key, 24, scope...)
+		registry := s.newRulesRegistry(9, scoped)
+		first := sequence(registry, key, 10, scope...)
+
+		scoped.Scope = region.Matches("eu").And(tenant.Matches("acme"))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{scoped}}))
+		s.Equal(want, first+sequence(registry, key, 14, scope...))
 	})
 
 	s.Run("a new seed starts over", func(s *rulesSuite) {

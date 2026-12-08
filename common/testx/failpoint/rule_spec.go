@@ -53,33 +53,33 @@ type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
 	Key string `json:"key"`
 	// Scope limits the rule to executions that report these dimension values (dimension name ->
-	// value). Empty: every execution. For now it has at most one entry, since a Matcher selects on one
-	// dimension. A value must not be empty.
+	// value). An empty scope matches every execution. Values must be nonempty.
 	Scope                 map[string]string `json:"scope"`
 	ActivationProbability *float64          `json:"activationProbability"`
 	Probability           *float64          `json:"probability"`
 }
 
 func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
-	switch len(rs.Scope) {
-	case 0:
-		return AnyScope, nil
-	case 1:
-	default:
-		return Matcher{}, fmt.Errorf("scope has %d entries, at most one is supported", len(rs.Scope))
-	}
-	for name, value := range rs.Scope {
+	var matcher Matcher
+	// Sort the names so the first validation error is deterministic.
+	for _, name := range slices.Sorted(maps.Keys(rs.Scope)) {
 		dimension, ok := dimensions[name]
 		if !ok {
 			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
 				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
 		}
+		if dimension == (Dimension{}) {
+			return Matcher{}, fmt.Errorf("scope dimension %q maps to the zero dimension", name)
+		}
+		value := rs.Scope[name]
 		if value == "" {
 			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
 		}
-		return dimension.Matches(value), nil
+		if !matcher.addCondition(dimension.Is(value)) {
+			return Matcher{}, fmt.Errorf("scope dimension %q repeats the dimension of another entry", name)
+		}
 	}
-	return Matcher{}, nil
+	return matcher, nil
 }
 
 // DecodeRules decodes raw, such as a value read from YAML, to a RuleSetSpec. Names are
@@ -108,7 +108,7 @@ func DecodeRules(raw any) (_ RuleSetSpec, err error) {
 		return *v, nil
 	default:
 	}
-	data, err := json.Marshal(raw)
+	data, err := json.Marshal(raw, json.Deterministic(true))
 	if err != nil {
 		return RuleSetSpec{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}

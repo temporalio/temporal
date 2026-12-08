@@ -436,74 +436,196 @@ func (s *failpointSuite) TestRelease() {
 }
 
 func (s *failpointSuite) TestTrip() {
+	type registration struct {
+		on       bool
+		matchers []failpoint.Matcher
+	}
+	registrationFor := func(on bool, matchers ...failpoint.Matcher) registration {
+		return registration{on: on, matchers: matchers}
+	}
+	zone, cluster, method := failpoint.NewDimension("zone"), failpoint.NewDimension("cluster"), failpoint.NewDimension("method")
+	acme, europe := tenant.Matches("acme"), region.Matches("eu")
+	z1, c1 := zone.Matches("z1"), cluster.Matches("c1")
+	unscoped := registrationFor(true)
+	acmeOn, acmeOff := registrationFor(true, acme), registrationFor(false, acme)
+	europeOn := registrationFor(true, europe)
+	acmeEuropeOn, acmeEuropeOff := registrationFor(true, acme, europe), registrationFor(false, acme, europe)
+	fourConditionsOn := registrationFor(true, acme.And(europe), z1.And(c1))
+	fiveConditionsOn := registrationFor(true, acme.And(europe), z1.And(c1).And(method.Matches("Get")))
+	acmeScope := failpoint.Scope{tenant.Is("acme")}
+	otherScope := failpoint.Scope{tenant.Is("globex")}
+	acmeEuropeScope := failpoint.Scope{region.Is("eu"), tenant.Is("acme")}
+	acmeEuropeZoneScope := failpoint.Scope{tenant.Is("acme"), region.Is("eu"), zone.Is("z1")}
+
 	for _, tc := range []struct {
 		name       string
-		registered []failpoint.Matcher
+		registered []registration
 		scope      failpoint.Scope
 		want       bool
+		wantPanic  string
 	}{
 		{
 			name: "not registered",
 		},
 		{
 			name:       "registered for any scope",
-			registered: []failpoint.Matcher{failpoint.AnyScope},
+			registered: []registration{unscoped},
+			want:       true,
+		},
+		{
+			name:       "zero dimension matches any scope",
+			registered: []registration{registrationFor(true, (failpoint.Dimension{}).Matches("ignored"))},
 			want:       true,
 		},
 		{
 			name:       "matching dimension",
-			registered: []failpoint.Matcher{tenant.Matches("acme")},
-			scope:      failpoint.Scope{tenant.Is("acme")},
+			registered: []registration{acmeOn},
+			scope:      acmeScope,
 			want:       true,
 		},
 		{
 			name:       "any scope applies to a scope that nothing matches",
-			registered: []failpoint.Matcher{failpoint.AnyScope, tenant.Matches("acme")},
-			scope:      failpoint.Scope{tenant.Is("globex")},
+			registered: []registration{unscoped, acmeOn},
+			scope:      otherScope,
 			want:       true,
 		},
 		{
 			name:       "the value of the dimension differs",
-			registered: []failpoint.Matcher{tenant.Matches("acme")},
-			scope:      failpoint.Scope{tenant.Is("globex")},
+			registered: []registration{acmeOn},
+			scope:      otherScope,
 		},
 		{
 			name:       "another dimension with the same value",
-			registered: []failpoint.Matcher{tenant.Matches("x")},
-			scope:      failpoint.Scope{region.Is("x")},
+			registered: []registration{acmeOn},
+			scope:      failpoint.Scope{region.Is("acme")},
 		},
 		{
 			name:       "a call without scope does not see scoped failpoints",
-			registered: []failpoint.Matcher{tenant.Matches("acme")},
+			registered: []registration{acmeOn},
 		},
 		{
-			name:       "the matcher matches one of several pairs",
-			registered: []failpoint.Matcher{region.Matches("eu")},
-			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("eu")},
+			name:       "the matcher matches one of several conditions",
+			registered: []registration{europeOn},
+			scope:      acmeEuropeScope,
 			want:       true,
+		},
+		{
+			name:       "disabled scope overrides earlier fallback",
+			registered: []registration{unscoped, acmeOff},
+			scope:      acmeScope,
+		},
+		{
+			name:       "disabled scope overrides later fallback",
+			registered: []registration{acmeOff, unscoped},
+			scope:      acmeScope,
+		},
+		{
+			name:       "And matches all conditions in any order",
+			registered: []registration{acmeEuropeOn},
+			scope:      acmeEuropeScope,
+			want:       true,
+		},
+		{
+			name:       "one condition differs",
+			registered: []registration{acmeEuropeOn},
+			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("us")},
+		},
+		{
+			name:       "one condition is missing",
+			registered: []registration{acmeEuropeOn},
+			scope:      acmeScope,
+		},
+		{
+			name:       "two conditions override an earlier single condition",
+			registered: []registration{acmeOff, acmeEuropeOn},
+			scope:      acmeEuropeScope,
+			want:       true,
+		},
+		{
+			name:       "two conditions override a later single condition even if disabled",
+			registered: []registration{acmeEuropeOff, acmeOn},
+			scope:      acmeEuropeScope,
+		},
+		{
+			name:       "three conditions override two",
+			registered: []registration{acmeEuropeOff, registrationFor(true, acme, europe, z1)},
+			scope:      acmeEuropeZoneScope,
+			want:       true,
+		},
+		{
+			name:       "first match wins a tie between two-condition matchers",
+			registered: []registration{registrationFor(false, acme, z1), acmeEuropeOn},
+			scope:      acmeEuropeZoneScope,
+		},
+		{
+			name:       "first match wins a tie between single conditions",
+			registered: []registration{europeOn, acmeOff},
+			scope:      acmeEuropeScope,
+			want:       true,
+		},
+		{
+			name:       "single condition applies when a condition is missing",
+			registered: []registration{acmeEuropeOff, acmeOn},
+			scope:      acmeScope,
+			want:       true,
+		},
+		{
+			name:       "fallback applies when a condition is missing",
+			registered: []registration{acmeEuropeOff, unscoped},
+			scope:      acmeScope,
+			want:       true,
+		},
+		{
+			name:       "And combines two matchers with two conditions each",
+			registered: []registration{fourConditionsOn},
+			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("eu"), zone.Is("z1"), cluster.Is("c1")},
+			want:       true,
+		},
+		{
+			name:       "And combines matchers with five conditions in total",
+			registered: []registration{fiveConditionsOn},
+			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("eu"), zone.Is("z1"), cluster.Is("c1"), method.Is("Get")},
+			want:       true,
+		},
+		{
+			name:       "all five conditions are required",
+			registered: []registration{fiveConditionsOn},
+			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("eu"), cluster.Is("c1"), method.Is("Get")},
+		},
+		{
+			name:       "And rejects a repeated dimension with the same value",
+			registered: []registration{registrationFor(true, acme, acme)},
+			wantPanic:  `failpoint: a matcher has dimension "tenant" twice`,
+		},
+		{
+			name:       "And rejects a repeated dimension with a different value",
+			registered: []registration{registrationFor(true, acme, tenant.Matches("globex"))},
+			wantPanic:  `failpoint: a matcher has dimension "tenant" twice`,
 		},
 	} {
 		s.Run(tc.name, func(s *failpointSuite) {
 			registry := failpoint.NewRegistry()
-			for _, matcher := range tc.registered {
-				fp := failpoint.New(testSwitch)
-				fp.On()
-				registry.Set(fp, matcher)
+			registerAll := func() {
+				for _, reg := range tc.registered {
+					matcher := failpoint.AnyScope
+					for _, part := range reg.matchers {
+						matcher = matcher.And(part)
+					}
+					fp := failpoint.New(testSwitch)
+					if reg.on {
+						fp.On()
+					}
+					registry.Set(fp, matcher)
+				}
 			}
+			if tc.wantPanic != "" {
+				s.PanicsWithValue(tc.wantPanic, registerAll)
+				return
+			}
+			registerAll()
 			s.Equal(tc.want, testSwitch.Trip(registry, tc.scope...))
 		})
 	}
-
-	s.Run("a matching failpoint takes precedence even if it is off", func(s *failpointSuite) {
-		registry := failpoint.NewRegistry()
-		anyScope := failpoint.New(testSwitch)
-		anyScope.On()
-		registry.Set(anyScope, failpoint.AnyScope)
-		registry.Set(failpoint.New(testSwitch), tenant.Matches("acme"))
-
-		s.False(testSwitch.Trip(registry, tenant.Is("acme")))
-		s.True(testSwitch.Trip(registry, tenant.Is("globex")))
-	})
 
 	s.Run("ignores the failpoints of other keys", func(s *failpointSuite) {
 		registry := failpoint.NewRegistry()

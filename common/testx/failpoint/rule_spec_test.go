@@ -37,14 +37,14 @@ func (s *specSuite) TestDecode() {
 				"seed": 42,
 				"rules": []any{
 					map[string]any{"key": specKey.Name(), "activationProbability": 0.5, "probability": 1},
-					map[string]any{"key": "spec.*", "scope": map[string]any{"tenant": "a"}, "probability": 1},
+					map[string]any{"key": "spec.*", "scope": map[string]any{"tenant": "acme"}, "probability": 1},
 				},
 			},
 			want: failpoint.RuleSetSpec{
 				Seed: new(uint64(42)),
 				Rules: []failpoint.RuleSpec{
 					{Key: specKey.Name(), ActivationProbability: new(0.5), Probability: new(1.0)},
-					{Key: "spec.*", Scope: map[string]string{"tenant": "a"}, Probability: new(1.0)},
+					{Key: "spec.*", Scope: map[string]string{"tenant": "acme"}, Probability: new(1.0)},
 				},
 			},
 		},
@@ -137,6 +137,20 @@ func (s *specSuite) TestDecode() {
 	}
 }
 
+func (s *specSuite) TestDecodeReportsDeterministicErrors() {
+	raw := map[string]any{"rules": []any{map[string]any{
+		"key":   specKey.Name(),
+		"scope": map[string]any{"tenant": 1, "region": false},
+	}}}
+	_, firstErr := failpoint.DecodeRules(raw)
+	s.ErrorContains(firstErr, "/rules/0/scope/region")
+	for range 19 {
+		_, err := failpoint.DecodeRules(raw)
+		s.Error(err)
+		s.Equal(firstErr.Error(), err.Error())
+	}
+}
+
 func (s *specSuite) TestResolve() {
 	tenant, region := failpoint.NewDimension("tenant"), failpoint.NewDimension("region")
 	one := new(1.0)
@@ -173,6 +187,14 @@ func (s *specSuite) TestResolve() {
 			}},
 		},
 		{
+			name:       "two dimensions with aliases in a different order",
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"account": "acme", "region": "eu"}, ActivationProbability: one, Probability: one}},
+			dimensions: map[string]failpoint.Dimension{"account": tenant, "region": region},
+			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
+				{Key: "spec.*", Scope: region.Matches("eu").And(tenant.Matches("acme")), ActivationProbability: 1, Probability: 1},
+			}},
+		},
+		{
 			name: "probabilities are kept",
 			rules: []failpoint.RuleSpec{
 				{Key: "spec.*", ActivationProbability: new(0.5), Probability: new(0.25)},
@@ -196,7 +218,7 @@ func (s *specSuite) TestResolve() {
 		},
 		{
 			name:       "no dimensions",
-			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a"}, ActivationProbability: one, Probability: one}},
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "acme"}, ActivationProbability: one, Probability: one}},
 			dimensions: map[string]failpoint.Dimension{},
 			wantErr:    `unknown scope dimension "tenant"`,
 		},
@@ -206,9 +228,16 @@ func (s *specSuite) TestResolve() {
 			wantErr: "empty value",
 		},
 		{
-			name:    "two entries",
-			rules:   []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "a", "region": "eu"}, ActivationProbability: one, Probability: one}},
-			wantErr: "at most one",
+			name:       "two names of one dimension",
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"tenant": "acme", "account": "globex"}, ActivationProbability: one, Probability: one}},
+			dimensions: map[string]failpoint.Dimension{"tenant": tenant, "account": tenant},
+			wantErr:    `scope dimension "tenant" repeats the dimension of another entry`,
+		},
+		{
+			name:       "name for the zero dimension",
+			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"account": "acme"}, ActivationProbability: one, Probability: one}},
+			dimensions: map[string]failpoint.Dimension{"account": {}},
+			wantErr:    `scope dimension "account" maps to the zero dimension`,
 		},
 		{
 			name: "names the rule that failed",
@@ -268,6 +297,22 @@ func (s *specSuite) TestResolve() {
 			s.Equal(tc.want, got)
 		})
 	}
+}
+
+func (s *specSuite) TestResolveFiveDimensions() {
+	scope := map[string]string{"tenant": "acme", "region": "eu", "cluster": "c1", "method": "Get", "zone": "z1"}
+	dimensions := make(map[string]failpoint.Dimension, len(scope))
+	for name := range scope {
+		dimensions[name] = failpoint.NewDimension(name)
+	}
+	one := new(1.0)
+	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+		Key: "spec.*", Scope: scope, ActivationProbability: one, Probability: one,
+	}}}
+
+	got, err := spec.Resolve(dimensions, 7)
+	s.NoError(err)
+	s.Equal("cluster=c1 and method=Get and region=eu and tenant=acme and zone=z1", got.Rules[0].Scope.String())
 }
 
 // trailingText is a value that marshals to a JSON document followed by garbage, which no

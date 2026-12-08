@@ -17,10 +17,16 @@ func TestScopeSuite(t *testing.T) {
 
 type tenantID string
 
+func (s *scopeSuite) TestMatcherEqual() {
+	byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
+	s.True(byTenant.And(byRegion).Equal(byRegion.And(byTenant)))
+	s.True(failpoint.AnyScope.Equal(failpoint.AnyScope.And(failpoint.AnyScope)))
+}
+
 func (s *scopeSuite) TestDimensionValuesAreComparedAsStrings() {
 	tenant := failpoint.NewDimension("scope.tenant")
 	registry := failpoint.NewRegistry()
-	registry.Set(failpoint.New(testSwitch).On(), tenant.Matches(tenantID("a")))
+	registry.Set(failpoint.New(testSwitch).On(), tenant.Matches(tenantID("acme")))
 
 	for _, tc := range []struct {
 		name  string
@@ -29,17 +35,17 @@ func (s *scopeSuite) TestDimensionValuesAreComparedAsStrings() {
 	}{
 		{
 			name:  "a string",
-			value: tenant.Is("a"),
+			value: tenant.Is("acme"),
 			want:  true,
 		},
 		{
 			name:  "a string-based type",
-			value: tenant.Is(tenantID("a")),
+			value: tenant.Is(tenantID("acme")),
 			want:  true,
 		},
 		{
 			name:  "another value",
-			value: tenant.Is(tenantID("b")),
+			value: tenant.Is(tenantID("globex")),
 			want:  false,
 		},
 	} {
