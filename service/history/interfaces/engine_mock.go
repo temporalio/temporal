@@ -19,6 +19,7 @@ import (
 	history0 "go.temporal.io/server/api/history/v1"
 	historyservice "go.temporal.io/server/api/historyservice/v1"
 	repication "go.temporal.io/server/api/replication/v1"
+	token "go.temporal.io/server/api/token/v1"
 	workflow "go.temporal.io/server/api/workflow/v1"
 	chasm "go.temporal.io/server/chasm"
 	collection "go.temporal.io/server/common/collection"
@@ -158,6 +159,20 @@ func (m *MockEngine) ExecuteMultiOperation(ctx context.Context, request *history
 func (mr *MockEngineMockRecorder) ExecuteMultiOperation(ctx, request any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteMultiOperation", reflect.TypeOf((*MockEngine)(nil).ExecuteMultiOperation), ctx, request)
+}
+
+// ForceRescheduleActivity mocks base method.
+func (m *MockEngine) ForceRescheduleActivity(ctx context.Context, arg1 *token.Task) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ForceRescheduleActivity", ctx, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ForceRescheduleActivity indicates an expected call of ForceRescheduleActivity.
+func (mr *MockEngineMockRecorder) ForceRescheduleActivity(ctx, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ForceRescheduleActivity", reflect.TypeOf((*MockEngine)(nil).ForceRescheduleActivity), ctx, arg1)
 }
 
 // GenerateLastHistoryReplicationTasks mocks base method.

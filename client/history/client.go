@@ -114,6 +114,15 @@ func (c *clientImpl) DescribeHistoryHost(
 	return response, nil
 }
 
+// ForceRescheduleActivities is not routed until the client splits each batch by shard.
+func (c *clientImpl) ForceRescheduleActivities(
+	_ context.Context,
+	_ *historyservice.ForceRescheduleActivitiesRequest,
+	_ ...grpc.CallOption,
+) (*historyservice.ForceRescheduleActivitiesResponse, error) {
+	return nil, serviceerror.NewUnimplemented("ForceRescheduleActivities is not supported by the history client")
+}
+
 func (c *clientImpl) GetReplicationMessages(
 	ctx context.Context,
 	request *historyservice.GetReplicationMessagesRequest,
