@@ -19,8 +19,8 @@ import (
 )
 
 func TestSelectStreamImplementation(t *testing.T) {
-	laneRule := func(remoteCluster string, shardIDs []int32, shardPercent int) dynamicconfig.ReplicationStreamImplementationRule {
-		return dynamicconfig.ReplicationStreamImplementationRule{
+	laneRule := func(remoteCluster string, shardIDs []int32, shardPercent int) dynamicconfig.ReplicationLaneStreamSelectionRule {
+		return dynamicconfig.ReplicationLaneStreamSelectionRule{
 			RemoteCluster:  remoteCluster,
 			Implementation: streamImplementationLane,
 			ShardIDs:       shardIDs,
@@ -29,31 +29,31 @@ func TestSelectStreamImplementation(t *testing.T) {
 	}
 	testCases := []struct {
 		name          string
-		rules         []dynamicconfig.ReplicationStreamImplementationRule
+		rules         []dynamicconfig.ReplicationLaneStreamSelectionRule
 		shardID       int32
 		expected      string
 		expectInvalid bool
 	}{
 		{name: "NoRules", shardID: 1, expected: streamImplementationLegacy},
-		{name: "ShardIDMatches", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", []int32{3, 7}, 0)}, shardID: 7, expected: streamImplementationLane},
-		{name: "ShardIDDoesNotMatch", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", []int32{3}, 0)}, shardID: 7, expected: streamImplementationLegacy},
-		{name: "OtherRemoteCluster", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("other", []int32{7}, 0)}, shardID: 7, expected: streamImplementationLegacy},
-		{name: "ShardPercentIncludesShard", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, 10)}, shardID: 52, expected: streamImplementationLane},
-		{name: "ShardPercentExcludesShard", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, 10)}, shardID: 53, expected: streamImplementationLegacy},
-		{name: "ShardPercentDoesNotRepeatEvery100Shards", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, 10)}, shardID: 110, expected: streamImplementationLegacy},
-		{name: "ShardPercent100", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, 100)}, shardID: 512, expected: streamImplementationLane},
+		{name: "ShardIDMatches", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", []int32{3, 7}, 0)}, shardID: 7, expected: streamImplementationLane},
+		{name: "ShardIDDoesNotMatch", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", []int32{3}, 0)}, shardID: 7, expected: streamImplementationLegacy},
+		{name: "OtherRemoteCluster", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("other", []int32{7}, 0)}, shardID: 7, expected: streamImplementationLegacy},
+		{name: "ShardPercentIncludesShard", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, 10)}, shardID: 52, expected: streamImplementationLane},
+		{name: "ShardPercentExcludesShard", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, 10)}, shardID: 53, expected: streamImplementationLegacy},
+		{name: "ShardPercentDoesNotRepeatEvery100Shards", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, 10)}, shardID: 110, expected: streamImplementationLegacy},
+		{name: "ShardPercent100", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, 100)}, shardID: 512, expected: streamImplementationLane},
 		{
 			name: "ExplicitLegacy",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				{RemoteCluster: "remote", Implementation: streamImplementationLegacy, ShardPercent: 100},
 			},
 			shardID:  7,
 			expected: streamImplementationLegacy,
 		},
-		{name: "EmptyRemoteCluster", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("", []int32{7}, 0)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
+		{name: "EmptyRemoteCluster", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("", []int32{7}, 0)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
 		{
 			name: "DuplicateRemoteCluster",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				laneRule("remote", []int32{7}, 0),
 				laneRule("remote", []int32{8}, 0),
 			},
@@ -63,21 +63,21 @@ func TestSelectStreamImplementation(t *testing.T) {
 		},
 		{
 			name: "UnknownImplementation",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				{RemoteCluster: "remote", Implementation: "v2", ShardIDs: []int32{7}},
 			},
 			shardID:       7,
 			expected:      streamImplementationLegacy,
 			expectInvalid: true,
 		},
-		{name: "NoShardSelection", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, 0)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
-		{name: "BothShardSelections", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", []int32{7}, 10)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
-		{name: "ShardPercentAbove100", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, 101)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
-		{name: "NegativeShardPercent", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", nil, -1)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
-		{name: "InvalidShardID", rules: []dynamicconfig.ReplicationStreamImplementationRule{laneRule("remote", []int32{0, 7}, 0)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
+		{name: "NoShardSelection", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, 0)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
+		{name: "BothShardSelections", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", []int32{7}, 10)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
+		{name: "ShardPercentAbove100", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, 101)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
+		{name: "NegativeShardPercent", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", nil, -1)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
+		{name: "InvalidShardID", rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{laneRule("remote", []int32{0, 7}, 0)}, shardID: 7, expected: streamImplementationLegacy, expectInvalid: true},
 		{
 			name: "InvalidRuleForOtherClusterDoesNotChangeSelection",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				laneRule("remote", []int32{7}, 0),
 				laneRule("other", nil, 0),
 			},
@@ -86,7 +86,7 @@ func TestSelectStreamImplementation(t *testing.T) {
 		},
 		{
 			name: "DuplicateRulesForOtherClusterDoNotChangeSelection",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				laneRule("other", []int32{7}, 0),
 				laneRule("other", []int32{8}, 0),
 				laneRule("remote", []int32{7}, 0),
@@ -96,7 +96,7 @@ func TestSelectStreamImplementation(t *testing.T) {
 		},
 		{
 			name: "EmptyRemoteClusterIsReportedWithoutChangingSelection",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				laneRule("", nil, 0),
 				laneRule("remote", []int32{7}, 0),
 			},
@@ -106,14 +106,14 @@ func TestSelectStreamImplementation(t *testing.T) {
 		},
 		{
 			name:          "DecodeErrorSelectsLegacy",
-			rules:         []dynamicconfig.ReplicationStreamImplementationRule{{RemoteCluster: "remote", DecodeError: errors.New("bad type")}},
+			rules:         []dynamicconfig.ReplicationLaneStreamSelectionRule{{RemoteCluster: "remote", DecodeError: errors.New("bad type")}},
 			shardID:       7,
 			expected:      streamImplementationLegacy,
 			expectInvalid: true,
 		},
 		{
 			name: "DecodeErrorForOtherClusterDoesNotChangeSelection",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				laneRule("remote", []int32{7}, 0),
 				{RemoteCluster: "other", DecodeError: errors.New("bad type")},
 			},
@@ -122,7 +122,7 @@ func TestSelectStreamImplementation(t *testing.T) {
 		},
 		{
 			name: "DecodeErrorWithoutRemoteClusterIsReportedWithoutChangingSelection",
-			rules: []dynamicconfig.ReplicationStreamImplementationRule{
+			rules: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 				{DecodeError: errors.New("bad type")},
 				laneRule("remote", []int32{7}, 0),
 			},
@@ -220,8 +220,8 @@ func TestStreamSenderFactory(t *testing.T) {
 	legacySender := newSender()
 	require.IsType(t, &StreamSenderImpl{}, legacySender.StreamSender)
 
-	dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
-		Sender: []dynamicconfig.ReplicationStreamImplementationRule{
+	dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
+		Sender: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 			{RemoteCluster: "remote", Implementation: streamImplementationLane, ShardIDs: []int32{7}},
 		},
 	})
@@ -255,8 +255,8 @@ func TestStreamReceiverFactory(t *testing.T) {
 	legacyReceiver := newReceiver()
 	require.IsType(t, &StreamReceiverImpl{}, legacyReceiver.StreamReceiver)
 
-	dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
-		Receiver: []dynamicconfig.ReplicationStreamImplementationRule{
+	dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
+		Receiver: []dynamicconfig.ReplicationLaneStreamSelectionRule{
 			{RemoteCluster: "remote", Implementation: streamImplementationLane, ShardIDs: []int32{7}},
 		},
 	})
@@ -319,7 +319,7 @@ func TestStreamImplementationPercentage(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			rule := dynamicconfig.ReplicationStreamImplementationRule{ShardPercent: tc.percent}
+			rule := dynamicconfig.ReplicationLaneStreamSelectionRule{ShardPercent: tc.percent}
 			selected := 0
 			for id := int32(1); id <= tc.shards; id++ {
 				if streamImplementationRuleMatchesShard(rule, id, tc.shards) {
@@ -336,7 +336,7 @@ func TestStreamImplementationPercentageOnlyAddsShards(t *testing.T) {
 	const shards = 512
 	previous := make([]bool, shards+1)
 	for percent := 1; percent <= 100; percent++ {
-		rule := dynamicconfig.ReplicationStreamImplementationRule{ShardPercent: percent}
+		rule := dynamicconfig.ReplicationLaneStreamSelectionRule{ShardPercent: percent}
 		for id := int32(1); id <= shards; id++ {
 			selected := streamImplementationRuleMatchesShard(rule, id, shards)
 			if previous[id] {
@@ -345,28 +345,28 @@ func TestStreamImplementationPercentageOnlyAddsShards(t *testing.T) {
 			previous[id] = selected
 		}
 	}
-	require.True(t, streamImplementationRuleMatchesShard(dynamicconfig.ReplicationStreamImplementationRule{ShardPercent: 100}, math.MaxInt32, math.MaxInt32))
-	require.False(t, streamImplementationRuleMatchesShard(dynamicconfig.ReplicationStreamImplementationRule{ShardPercent: 99}, math.MaxInt32, math.MaxInt32))
+	require.True(t, streamImplementationRuleMatchesShard(dynamicconfig.ReplicationLaneStreamSelectionRule{ShardPercent: 100}, math.MaxInt32, math.MaxInt32))
+	require.False(t, streamImplementationRuleMatchesShard(dynamicconfig.ReplicationLaneStreamSelectionRule{ShardPercent: 99}, math.MaxInt32, math.MaxInt32))
 }
 
 func TestStreamFactoriesScopeInvalidRules(t *testing.T) {
 	t.Parallel()
-	rule := func(remote, implementation string) dynamicconfig.ReplicationStreamImplementationRule {
-		return dynamicconfig.ReplicationStreamImplementationRule{RemoteCluster: remote, Implementation: implementation, ShardIDs: []int32{7}}
+	rule := func(remote, implementation string) dynamicconfig.ReplicationLaneStreamSelectionRule {
+		return dynamicconfig.ReplicationLaneStreamSelectionRule{RemoteCluster: remote, Implementation: implementation, ShardIDs: []int32{7}}
 	}
 	for _, role := range []string{"sender", "receiver"} {
 		t.Run(role, func(t *testing.T) {
 			t.Parallel()
 			for _, tc := range []struct {
 				name           string
-				rules          []dynamicconfig.ReplicationStreamImplementationRule
+				rules          []dynamicconfig.ReplicationLaneStreamSelectionRule
 				implementation string
 				diagnostic     bool
 			}{
-				{"InvalidOtherCluster", []dynamicconfig.ReplicationStreamImplementationRule{rule("remote", "lane"), rule("other", "typo")}, "lane", false},
-				{"EmptyCluster", []dynamicconfig.ReplicationStreamImplementationRule{rule("", "lane"), rule("remote", "lane")}, "lane", true},
-				{"InvalidMatchingCluster", []dynamicconfig.ReplicationStreamImplementationRule{rule("remote", "typo")}, "legacy", true},
-				{"LocalShardCount", []dynamicconfig.ReplicationStreamImplementationRule{{RemoteCluster: "remote", Implementation: "lane", ShardPercent: 10}}, "legacy", false},
+				{"InvalidOtherCluster", []dynamicconfig.ReplicationLaneStreamSelectionRule{rule("remote", "lane"), rule("other", "typo")}, "lane", false},
+				{"EmptyCluster", []dynamicconfig.ReplicationLaneStreamSelectionRule{rule("", "lane"), rule("remote", "lane")}, "lane", true},
+				{"InvalidMatchingCluster", []dynamicconfig.ReplicationLaneStreamSelectionRule{rule("remote", "typo")}, "legacy", true},
+				{"LocalShardCount", []dynamicconfig.ReplicationLaneStreamSelectionRule{{RemoteCluster: "remote", Implementation: "lane", ShardPercent: 10}}, "legacy", false},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					t.Parallel()
@@ -374,10 +374,10 @@ func TestStreamFactoriesScopeInvalidRules(t *testing.T) {
 					// Errors must use the service's shared throttled logger.
 					throttled := log.NewMockLogger(ctrl)
 					if tc.diagnostic {
-						throttled.EXPECT().Error("Invalid ReplicationStreamImplementation rule", gomock.Any(), gomock.Any(), gomock.Any())
+						throttled.EXPECT().Error("Invalid ReplicationLaneStreamSelection rule", gomock.Any(), gomock.Any(), gomock.Any())
 					}
 					dc := dynamicconfig.NewMemoryClient()
-					dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{Sender: tc.rules, Receiver: tc.rules})
+					dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{Sender: tc.rules, Receiver: tc.rules})
 					config := configs.NewConfig(dynamicconfig.NewCollection(dc, log.NewNoopLogger()), 32)
 					var selected string
 					var selectImplementation func() (string, error)
@@ -407,9 +407,9 @@ func TestStreamFactoriesScopeInvalidRules(t *testing.T) {
 					}
 					require.Equal(t, tc.implementation, selected)
 					// The retained selector must reread config after construction.
-					dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
-						Sender:   []dynamicconfig.ReplicationStreamImplementationRule{rule("remote", "typo")},
-						Receiver: []dynamicconfig.ReplicationStreamImplementationRule{rule("remote", "typo")},
+					dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
+						Sender:   []dynamicconfig.ReplicationLaneStreamSelectionRule{rule("remote", "typo")},
+						Receiver: []dynamicconfig.ReplicationLaneStreamSelectionRule{rule("remote", "typo")},
 					})
 					selected, err := selectImplementation()
 					require.Equal(t, streamImplementationLegacy, selected)
@@ -433,7 +433,7 @@ func TestSelectedStreamLogsLiveConfigErrors(t *testing.T) {
 			throttled := log.NewMockLogger(ctrl)
 			dc := dynamicconfig.NewMemoryClient()
 			setRules := func(rules ...any) {
-				dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, map[string]any{"Sender": rules, "Receiver": rules})
+				dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, map[string]any{"Sender": rules, "Receiver": rules})
 			}
 			config := configs.NewConfig(dynamicconfig.NewCollection(dc, log.NewNoopLogger()), 32)
 			var isValid func() bool
@@ -461,7 +461,7 @@ func TestSelectedStreamLogsLiveConfigErrors(t *testing.T) {
 				isValid = receiver.IsValid
 			}
 
-			throttled.EXPECT().Error("Invalid ReplicationStreamImplementation rule", gomock.Any(), gomock.Any(), gomock.Any())
+			throttled.EXPECT().Error("Invalid ReplicationLaneStreamSelection rule", gomock.Any(), gomock.Any(), gomock.Any())
 			setRules(badlyTypedRule)
 			require.True(t, isValid(), "a legacy stream stays legacy")
 			// The mock fails if the unchanged error is logged again.
@@ -471,7 +471,7 @@ func TestSelectedStreamLogsLiveConfigErrors(t *testing.T) {
 			require.True(t, isValid())
 
 			// The same error after a fix is a new edit, so it is logged again.
-			throttled.EXPECT().Error("Invalid ReplicationStreamImplementation rule", gomock.Any(), gomock.Any(), gomock.Any())
+			throttled.EXPECT().Error("Invalid ReplicationLaneStreamSelection rule", gomock.Any(), gomock.Any(), gomock.Any())
 			setRules(badlyTypedRule)
 			require.True(t, isValid())
 		})
@@ -482,14 +482,14 @@ func TestSelectStreamImplementationWithBadlyTypedRule(t *testing.T) {
 	t.Parallel()
 	dc := dynamicconfig.NewMemoryClient()
 	// Raw values, as a dynamic config file provides them, go through the setting's converter.
-	dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, map[string]any{
+	dc.OverrideSetting(dynamicconfig.ReplicationLaneStreamSelection, map[string]any{
 		"Sender": []any{
 			map[string]any{"RemoteCluster": "remote", "Implementation": "lane", "ShardPercent": 100},
 			map[string]any{"RemoteCluster": "other", "Implementation": "lane", "ShardPercent": "10"},
 		},
 	})
 	config := configs.NewConfig(dynamicconfig.NewCollection(dc, log.NewNoopLogger()), 4)
-	rules := config.ReplicationStreamImplementation().Sender
+	rules := config.ReplicationLaneStreamSelection().Sender
 
 	implementation, err := selectStreamImplementation(rules, "remote", 1, config.NumberOfShards)
 	require.NoError(t, err)

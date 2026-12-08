@@ -3345,11 +3345,12 @@ replicationReaderGroup abstraction, a refactor of the per-priority cursor arithm
 stream sender. Behavior is unchanged; this flag exists to allow a safe rollout of the
 refactored path. Changing it restarts replication streams.`,
 	)
-	ReplicationStreamImplementation = NewGlobalTypedSettingWithConverter(
-		"history.ReplicationStreamImplementation",
-		convertReplicationStreamImplementationSettings,
-		ReplicationStreamImplementationSettings{},
-		`ReplicationStreamImplementation selects the replication stream implementation for each stream.
+	ReplicationLaneStreamSelection = NewGlobalTypedSettingWithConverter(
+		"history.ReplicationLaneStreamSelection",
+		convertReplicationLaneStreamSelectionSettings,
+		ReplicationLaneStreamSelectionSettings{},
+		`ReplicationLaneStreamSelection selects, for each replication stream, whether it runs the lane
+stream implementation, which can carry replication lanes, or the legacy one.
 Fields: Sender and Receiver, each a list of rules. A rule has RemoteCluster, Implementation
 ("legacy" or "lane"), and either ShardIDs or ShardPercent (1-100) to select local shards.
 ShardPercent selects the lowest shard IDs, rounding up to a whole shard.

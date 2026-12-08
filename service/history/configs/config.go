@@ -352,7 +352,7 @@ type Config struct {
 	EnableReplicationTaskBatching                       dynamicconfig.BoolPropertyFn
 	EnableReplicationTaskTieredProcessing               dynamicconfig.BoolPropertyFn
 	EnableReplicationReaderGroup                        dynamicconfig.BoolPropertyFn
-	ReplicationStreamImplementation                     dynamicconfig.TypedPropertyFn[dynamicconfig.ReplicationStreamImplementationSettings]
+	ReplicationLaneStreamSelection                      dynamicconfig.TypedPropertyFn[dynamicconfig.ReplicationLaneStreamSelectionSettings]
 	ReplicationStreamReceiverLanesEnabled               dynamicconfig.BoolPropertyFn
 	ReplicationStreamSenderLanesEnabled                 dynamicconfig.BoolPropertyFn
 	ReplicationStreamSenderMaxLanes                     dynamicconfig.IntPropertyFn
@@ -719,7 +719,7 @@ func NewConfig(
 		EnableReplicationTaskBatching:                       dynamicconfig.EnableReplicationTaskBatching.Get(dc),
 		EnableReplicationTaskTieredProcessing:               dynamicconfig.EnableReplicationTaskTieredProcessing.Get(dc),
 		EnableReplicationReaderGroup:                        dynamicconfig.EnableReplicationReaderGroup.Get(dc),
-		ReplicationStreamImplementation:                     dynamicconfig.ReplicationStreamImplementation.Get(dc),
+		ReplicationLaneStreamSelection:                      dynamicconfig.ReplicationLaneStreamSelection.Get(dc),
 		ReplicationStreamReceiverLanesEnabled:               dynamicconfig.ReplicationStreamReceiverLanesEnabled.Get(dc),
 		ReplicationStreamSenderLanesEnabled:                 dynamicconfig.ReplicationStreamSenderLanesEnabled.Get(dc),
 		ReplicationStreamSenderMaxLanes:                     dynamicconfig.ReplicationStreamSenderMaxLanes.Get(dc),
