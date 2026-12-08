@@ -19,16 +19,53 @@ func new{{upFirst $decorator}} (
     }
 }
 
+// {{.Interface.Name}}Methods are the methods of {{.Interface.Name}} that fault injection wraps, by name.
+var {{.Interface.Name}}Methods = []string{
+{{- range $method := .Interface.Methods}}
+    {{- if $method.AcceptsContext }}
+        "{{$method.Name}}",
+    {{- end}}
+{{- end}}
+}
+
 {{range $method := .Interface.Methods}}
-    {{if (and $method.AcceptsContext (gt (len $method.Params) 1)) }}
-        {{ $methodIdent := (printf "%s.%s" $.Interface.Name $method.Name) }}
+    {{if $method.AcceptsContext }}
         // {{$method.Name}} wraps {{ (printf "%s.%s" $.Interface.Name $method.Name) }}.
         func (d {{$decorator}}) {{$method.Declaration}} {
-            {{- $request := (index $method.Params 1) }}
-            err = d.generator.generate("{{ $method.Name }}", {{ $request.Name }}).inject(func() error {
+            {{- $ctx := index $method.Params 0 }}
+            {{- $responses := slice $method.Results 0 (sub (len $method.Results) 1) }}
+            {{- $requestArg := "nil" }}
+            {{- if gt (len $method.Params) 1 }}
+                {{- $request := index $method.Params 1 }}
+                {{- $requestArg = $request.Name }}
+                {{- /* Enforce scope coverage for persistence request types at compile time. */}}
+                {{- if hasPrefix "*_sourcePersistence." $request.Type }}
+                    {{- $requestArg = printf "_sourcePersistence.ScopedRequest(%s)" $request.Name }}
+                {{- end }}
+            {{- end }}
+            {{- if $responses }}
+            var replaced bool
+            {{- end }}
+            {{if $responses}}replaced{{else}}_{{end}}, err = d.generator.generate({{$ctx.Name}}, "{{$method.Name}}", {{$requestArg}}).inject(func() error {
                 {{$method.ResultsNames}} = d.{{$.Interface.Name}}.{{$method.Call}}
                 return err
+            }, func() any {
+                {{- if eq (len $responses) 0 }}
+                return nil
+                {{- else if eq (len $responses) 1 }}
+                return {{(index $responses 0).Name}}
+                {{- else }}
+                return []any{ {{range $responses}}{{.Name}}, {{end}} }
+                {{- end }}
             })
+            {{- if $responses }}
+            if replaced {
+                {{- range $responses }}
+                var zero{{.Name}} {{.Type}}
+                {{- end }}
+                return {{range $responses}}zero{{.Name}}, {{end}}err
+            }
+            {{- end }}
             return
         }
     {{end}}

@@ -2,6 +2,7 @@ package temporal_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -25,6 +26,8 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/serialization"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite" // needed to register the sqlite plugin
 	"go.temporal.io/server/common/testing/await"
@@ -403,6 +406,49 @@ func TestFailpointRegistry(t *testing.T) {
 				return record.Level == testlogger.Warn && strings.HasPrefix(record.Message, "FAILPOINTS ARE ENABLED")
 			})
 			require.Equal(t, tc.wantRegistry, warned)
+		})
+	}
+}
+
+func TestStartupPersistenceFailpoints(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		store         config.DataStoreName
+		method        string
+		atServerStart bool
+	}{
+		{name: "cluster metadata", store: config.ClusterMDStoreName, method: "GetClusterMetadata"},
+		{name: "system namespace", store: config.MetadataStoreName, method: "CreateNamespace", atServerStart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := loadSQLiteConfig(t)
+			setSQLiteDatabaseName(cfg, "test-"+uuid.NewString())
+			cfg.Global.PProf.Port = 0
+			registry := failpoint.NewRegistry()
+			errInjected := errors.New("injected startup fault")
+			key := faultinjection.FailpointWrapper(tc.store, tc.method).Before()
+			fp := failpoint.New(key)
+			fp.Return(errInjected)
+			remove := registry.Set(fp, failpoint.AnyScope)
+			t.Cleanup(remove)
+
+			server, err := temporal.NewServer(
+				temporal.ForServices(nil),
+				temporal.WithConfig(cfg),
+				temporal.WithLogger(log.NewNoopLogger()),
+				temporal.WithCustomMetricsHandler(metrics.NoopMetricsHandler),
+				temporal.WithFailpointRegistry(registry),
+			)
+			if tc.atServerStart {
+				require.NoError(t, err)
+				err = server.Start()
+				if err == nil {
+					t.Cleanup(func() { require.NoError(t, server.Stop()) })
+				}
+			}
+			require.ErrorIs(t, err, errInjected)
 		})
 	}
 }

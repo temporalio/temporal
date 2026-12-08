@@ -105,7 +105,6 @@ type testOptions struct {
 	clusterOptions           []TestClusterOption
 	testVars                 func(*testvars.TestVars) *testvars.TestVars
 	historyTaskRecorder      bool
-	persistenceFaults        []PersistenceFault
 	// t is the test passed to NewEnv. This allows testOptions hooks to
 	// be able to access t, i.e., to register a t.Cleanup(...) hook in
 	// an option function

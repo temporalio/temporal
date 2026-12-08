@@ -247,49 +247,61 @@ env.InjectHTTPRequestFault(func(ctx context.Context, req *http.Request) *httpfau
 
 ### Persistence fault injection
 
-Use `testcore.InjectPersistenceFault` to return custom errors from persistence calls. The fault is
-active before the test cluster starts. You can filter it by store and method.
+Use `env.InjectFailpoint` to inject a fault into persistence calls scoped to the test's namespace.
+`faultinjection.FailpointWrapper(store, method)` selects the persistence method. Use its `Before()`
+key to return an error without running the method, or its `After()` key to replace the method's
+result with an error after it runs.
 
 ```go
-option := testcore.InjectPersistenceFault(
-    func(config.FaultInjectionTarget) error {
-        return context.DeadlineExceeded
-    },
-    testcore.WithStore(config.ShardStoreName),
-    testcore.WithMethod("UpdateShard"),
-)
-env := testcore.NewEnv(t, option)
+env := testcore.NewEnv(t)
+key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"))
 ```
 
-The test fails if no matching call reaches the faulty path. This ensures that if we end up refactoring
-the code (i.e., "UpdateShard" doesn't exist anymore), and the path isn't reachable, that the test
-that injects fault there will intentionally fail.
+`Return` injects the error on every matching call. To inject it only once, configure the failpoint
+with `Call` and use an atomic guard.
+
+```go
+env := testcore.NewEnv(t)
+key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+var injected atomic.Bool
+env.InjectFailpoint(key).Call(func(context.Context) error {
+	if injected.CompareAndSwap(false, true) {
+		return serviceerror.NewUnavailable("injected persistence failure")
+	}
+	return nil
+})
+```
+
+The `testcore.WithFailpoint` option configures a failpoint before services start on a dedicated
+cluster. It can target startup calls and calls without a namespace, such as `UpdateShard`.
+By default, the test fails if an injected failpoint never fires.
 
 ### Persistence order enforcement
 
-Use `testcore.NewPersistenceCallGate` when a test must control call order. It returns a
-`*testcore.PersistenceCallGate` and a `TestOption` that installs the gate. Matching calls block at
-the gate. Call `WaitForPersistenceCall` before you check other state. Call `Release` on the gate to
-continue the persistence operation. Call `ReleaseWithError` to return an error from the blocked
-operation. 
+Use `Block()` to hold matching calls at the selected before or after key. It returns a
+`waitBlocked` function that takes a context and reports when a call reaches the block. Use
+`Disable()` to release the blocked calls and turn off the failpoint. A blocked call can also end
+when its own context is canceled.
 
 ```go
-gate, option := testcore.NewPersistenceCallGate(
-    testcore.WithStore(config.ShardStoreName),
-    testcore.WithMethod("UpdateShard"),
+key := faultinjection.FailpointWrapper(config.ShardStoreName, "UpdateShard").Before()
+var updateShard *failpoint.Failpoint[error]
+var waitBlocked func(context.Context) error
+testcore.NewEnv(t,
+	testcore.WithHistoryShardCount(1),
+	testcore.WithFailpoint(key, func(fp *failpoint.Failpoint[error]) {
+		updateShard = fp
+		waitBlocked = fp.Block()
+	}),
 )
-env := testcore.NewEnv(t, option)
+defer updateShard.Disable()
 
-// Wait until one UpdateShard call blocks at the gate.
-testcore.WaitForPersistenceCall(t, gate, 10*time.Second)
+require.NoError(t, waitBlocked(testcontext.For(t)))
 
-// Check state, do work, make assertions, etc... while the call is blocked.
-
-// Later, release the gate manually.
-gate.Release() // Or gate.ReleaseWithError(err) to fail the blocked call.
+// Check state while UpdateShard is blocked.
+updateShard.Disable()
 ```
-
-The test fails if no matching call reaches the gate.
 
 ### testhooks package
 

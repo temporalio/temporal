@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 
@@ -10,11 +11,13 @@ import (
 	commonspb "go.temporal.io/server/api/common/v1"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/persistence/persistencetest"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc/codes"
 )
 
@@ -68,15 +71,16 @@ func (s *PurgeDLQTasksSuite) TestPurgeDLQTasks() {
 			name: "DeleteTasksUnavailableError",
 			envOptions: []testcore.TestOption{
 				testcore.WithWorkerService("purge DLQ workflow"),
-				testcore.InjectPersistenceFault(
-					func(config.FaultInjectionTarget) error {
-						if deleteTasksFaultCount.CompareAndSwap(0, 1) {
-							return serviceerror.NewUnavailable("DLQ unavailable")
-						}
-						return nil
+				testcore.WithFailpoint(
+					faultinjection.FailpointWrapper(config.QueueV2Name, "RangeDeleteMessages").Before(),
+					func(fp *failpoint.Failpoint[error]) {
+						fp.Call(func(context.Context) error {
+							if deleteTasksFaultCount.CompareAndSwap(0, 1) {
+								return serviceerror.NewUnavailable("DLQ unavailable")
+							}
+							return nil
+						})
 					},
-					testcore.WithStore(config.QueueV2Name),
-					testcore.WithMethod("RangeDeleteMessages"),
 				),
 			},
 			faultCount: &deleteTasksFaultCount,

@@ -4,7 +4,12 @@ import (
 	"testing"
 	"time"
 
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -71,4 +76,29 @@ func (s *failpointSuite) TestChaosRules() {
 		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
 	})
+}
+
+func (s *failpointSuite) TestPersistenceFailpoint() {
+	env := testcore.NewEnv(s.T())
+	tv := env.Tv()
+	other := tv.NamespaceName()
+	_, err := env.RegisterNamespace(s.Context(), other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
+	s.NoError(err)
+	start := func(name string) error {
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:    tv.RequestID(),
+			Namespace:    name,
+			WorkflowId:   tv.WorkflowID(),
+			WorkflowType: tv.WorkflowType(),
+			TaskQueue:    tv.TaskQueue(),
+		})
+		return err
+	}
+
+	key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+	env.InjectFailpoint(key).Return(serviceerror.NewUnavailable("injected persistence failure"))
+
+	var unavailable *serviceerror.Unavailable
+	s.ErrorAs(start(env.Namespace().String()), &unavailable)
+	s.NoError(start(other.String()))
 }

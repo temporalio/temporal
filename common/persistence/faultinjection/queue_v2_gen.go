@@ -31,47 +31,91 @@ func newFaultInjectionQueueV2(
 	}
 }
 
+// QueueV2Methods are the methods of QueueV2 that fault injection wraps, by name.
+var QueueV2Methods = []string{
+	"CreateQueue",
+	"EnqueueMessage",
+	"ListQueues",
+	"RangeDeleteMessages",
+	"ReadMessages",
+}
+
 // CreateQueue wraps QueueV2.CreateQueue.
 func (d faultInjectionQueueV2) CreateQueue(ctx context.Context, request *_sourcePersistence.InternalCreateQueueRequest) (ip1 *_sourcePersistence.InternalCreateQueueResponse, err error) {
-	err = d.generator.generate("CreateQueue", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "CreateQueue", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.QueueV2.CreateQueue(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalCreateQueueResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // EnqueueMessage wraps QueueV2.EnqueueMessage.
 func (d faultInjectionQueueV2) EnqueueMessage(ctx context.Context, request *_sourcePersistence.InternalEnqueueMessageRequest) (ip1 *_sourcePersistence.InternalEnqueueMessageResponse, err error) {
-	err = d.generator.generate("EnqueueMessage", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "EnqueueMessage", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.QueueV2.EnqueueMessage(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalEnqueueMessageResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // ListQueues wraps QueueV2.ListQueues.
 func (d faultInjectionQueueV2) ListQueues(ctx context.Context, request *_sourcePersistence.InternalListQueuesRequest) (ip1 *_sourcePersistence.InternalListQueuesResponse, err error) {
-	err = d.generator.generate("ListQueues", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "ListQueues", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.QueueV2.ListQueues(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalListQueuesResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // RangeDeleteMessages wraps QueueV2.RangeDeleteMessages.
 func (d faultInjectionQueueV2) RangeDeleteMessages(ctx context.Context, request *_sourcePersistence.InternalRangeDeleteMessagesRequest) (ip1 *_sourcePersistence.InternalRangeDeleteMessagesResponse, err error) {
-	err = d.generator.generate("RangeDeleteMessages", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "RangeDeleteMessages", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.QueueV2.RangeDeleteMessages(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalRangeDeleteMessagesResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // ReadMessages wraps QueueV2.ReadMessages.
 func (d faultInjectionQueueV2) ReadMessages(ctx context.Context, request *_sourcePersistence.InternalReadMessagesRequest) (ip1 *_sourcePersistence.InternalReadMessagesResponse, err error) {
-	err = d.generator.generate("ReadMessages", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "ReadMessages", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.QueueV2.ReadMessages(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalReadMessagesResponse
+		return zeroip1, err
+	}
 	return
 }

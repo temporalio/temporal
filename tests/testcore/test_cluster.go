@@ -43,6 +43,7 @@ import (
 	"go.temporal.io/server/temporal"
 	"go.temporal.io/server/temporal/environment"
 	"go.temporal.io/server/tests/testutils"
+	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/freeport"
 	"go.uber.org/multierr"
 )
@@ -79,6 +80,8 @@ type (
 		TokenProvider             auth.TokenProvider
 		TLSConfigProvider         *encryption.FixedTLSConfigProvider
 		AdditionalServerOptions   []temporal.ServerOption
+		// Failpoints register failpoints before the services start.
+		Failpoints []func(*failpoint.Registry)
 	}
 
 	TestClusterFactory interface {
@@ -264,6 +267,7 @@ func newClusterWithPersistenceTestBaseFactory(
 		testBase.VisibilityStoreFactory,
 		metrics.NoopMetricsHandler,
 		serialization.NewSerializer(),
+		nil, // This cluster setup runs before server failpoints are installed.
 	)
 	if err != nil {
 		return nil, err
@@ -332,6 +336,7 @@ func newClusterWithPersistenceTestBaseFactory(
 		EnableReplicationRecorder: clusterConfig.EnableReplicationRecorder,
 		WorkerConfig:              clusterConfig.WorkerConfig,
 		AdditionalServerOptions:   clusterConfig.AdditionalServerOptions,
+		Failpoints:                clusterConfig.Failpoints,
 	})
 	if err = host.Start(); err != nil {
 		return nil, err

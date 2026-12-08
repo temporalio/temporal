@@ -31,65 +31,110 @@ func newFaultInjectionClusterMetadataStore(
 	}
 }
 
+// ClusterMetadataStoreMethods are the methods of ClusterMetadataStore that fault injection wraps, by name.
+var ClusterMetadataStoreMethods = []string{
+	"DeleteClusterMetadata",
+	"GetClusterMembers",
+	"GetClusterMetadata",
+	"ListClusterMetadata",
+	"PruneClusterMembership",
+	"SaveClusterMetadata",
+	"UpsertClusterMembership",
+}
+
 // DeleteClusterMetadata wraps ClusterMetadataStore.DeleteClusterMetadata.
 func (d faultInjectionClusterMetadataStore) DeleteClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalDeleteClusterMetadataRequest) (err error) {
-	err = d.generator.generate("DeleteClusterMetadata", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "DeleteClusterMetadata", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.ClusterMetadataStore.DeleteClusterMetadata(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }
 
 // GetClusterMembers wraps ClusterMetadataStore.GetClusterMembers.
 func (d faultInjectionClusterMetadataStore) GetClusterMembers(ctx context.Context, request *_sourcePersistence.GetClusterMembersRequest) (gp1 *_sourcePersistence.GetClusterMembersResponse, err error) {
-	err = d.generator.generate("GetClusterMembers", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "GetClusterMembers", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		gp1, err = d.ClusterMetadataStore.GetClusterMembers(ctx, request)
 		return err
+	}, func() any {
+		return gp1
 	})
+	if replaced {
+		var zerogp1 *_sourcePersistence.GetClusterMembersResponse
+		return zerogp1, err
+	}
 	return
 }
 
 // GetClusterMetadata wraps ClusterMetadataStore.GetClusterMetadata.
 func (d faultInjectionClusterMetadataStore) GetClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalGetClusterMetadataRequest) (ip1 *_sourcePersistence.InternalGetClusterMetadataResponse, err error) {
-	err = d.generator.generate("GetClusterMetadata", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "GetClusterMetadata", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.ClusterMetadataStore.GetClusterMetadata(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalGetClusterMetadataResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // ListClusterMetadata wraps ClusterMetadataStore.ListClusterMetadata.
 func (d faultInjectionClusterMetadataStore) ListClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalListClusterMetadataRequest) (ip1 *_sourcePersistence.InternalListClusterMetadataResponse, err error) {
-	err = d.generator.generate("ListClusterMetadata", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "ListClusterMetadata", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		ip1, err = d.ClusterMetadataStore.ListClusterMetadata(ctx, request)
 		return err
+	}, func() any {
+		return ip1
 	})
+	if replaced {
+		var zeroip1 *_sourcePersistence.InternalListClusterMetadataResponse
+		return zeroip1, err
+	}
 	return
 }
 
 // PruneClusterMembership wraps ClusterMetadataStore.PruneClusterMembership.
 func (d faultInjectionClusterMetadataStore) PruneClusterMembership(ctx context.Context, request *_sourcePersistence.PruneClusterMembershipRequest) (err error) {
-	err = d.generator.generate("PruneClusterMembership", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "PruneClusterMembership", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.ClusterMetadataStore.PruneClusterMembership(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }
 
 // SaveClusterMetadata wraps ClusterMetadataStore.SaveClusterMetadata.
 func (d faultInjectionClusterMetadataStore) SaveClusterMetadata(ctx context.Context, request *_sourcePersistence.InternalSaveClusterMetadataRequest) (b1 bool, err error) {
-	err = d.generator.generate("SaveClusterMetadata", request).inject(func() error {
+	var replaced bool
+	replaced, err = d.generator.generate(ctx, "SaveClusterMetadata", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		b1, err = d.ClusterMetadataStore.SaveClusterMetadata(ctx, request)
 		return err
+	}, func() any {
+		return b1
 	})
+	if replaced {
+		var zerob1 bool
+		return zerob1, err
+	}
 	return
 }
 
 // UpsertClusterMembership wraps ClusterMetadataStore.UpsertClusterMembership.
 func (d faultInjectionClusterMetadataStore) UpsertClusterMembership(ctx context.Context, request *_sourcePersistence.UpsertClusterMembershipRequest) (err error) {
-	err = d.generator.generate("UpsertClusterMembership", request).inject(func() error {
+	_, err = d.generator.generate(ctx, "UpsertClusterMembership", _sourcePersistence.ScopedRequest(request)).inject(func() error {
 		err = d.ClusterMetadataStore.UpsertClusterMembership(ctx, request)
 		return err
+	}, func() any {
+		return nil
 	})
 	return
 }
