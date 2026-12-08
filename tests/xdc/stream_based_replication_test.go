@@ -1883,17 +1883,17 @@ func (s *streamBasedReplicationTestSuite) TestLaneReloadWhileSenderLanesOff() {
 func (s *streamBasedReplicationTestSuite) TestLaneKillSwitch_InvalidImplementationRule() {
 	s.runLaneKillSwitchDrill(func() {
 		active := s.clusters[0]
-		var senderRules, receiverRules []dynamicconfig.ReplicationStreamImplementationRule
+		var senderRules, receiverRules []dynamicconfig.ReplicationLaneStreamSelectionRule
 		for _, remote := range s.clusters[1:] {
-			senderRules = append(senderRules, dynamicconfig.ReplicationStreamImplementationRule{
+			senderRules = append(senderRules, dynamicconfig.ReplicationLaneStreamSelectionRule{
 				RemoteCluster: remote.ClusterName(), Implementation: "unknown", ShardPercent: 100,
 			})
-			receiverRules = append(receiverRules, dynamicconfig.ReplicationStreamImplementationRule{
+			receiverRules = append(receiverRules, dynamicconfig.ReplicationLaneStreamSelectionRule{
 				RemoteCluster: remote.ClusterName(), Implementation: "lane", ShardPercent: 100,
 			})
 		}
 		s.awaitStreamRestart(active, laneTestSenderOperation, func() {
-			active.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
+			active.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
 				Sender:   senderRules,
 				Receiver: receiverRules,
 			})
@@ -2019,19 +2019,19 @@ func (s *streamBasedReplicationTestSuite) awaitStreamRestart(c *testcore.TestClu
 // between cluster c and the other clusters, and returns a function that restores the previous
 // selection.
 func (s *streamBasedReplicationTestSuite) selectStreamImplementations(c *testcore.TestCluster, sender, receiver string) func() {
-	var senderRules, receiverRules []dynamicconfig.ReplicationStreamImplementationRule
+	var senderRules, receiverRules []dynamicconfig.ReplicationLaneStreamSelectionRule
 	for _, remote := range s.clusters {
 		if remote.ClusterName() == c.ClusterName() {
 			continue
 		}
-		senderRules = append(senderRules, dynamicconfig.ReplicationStreamImplementationRule{
+		senderRules = append(senderRules, dynamicconfig.ReplicationLaneStreamSelectionRule{
 			RemoteCluster: remote.ClusterName(), Implementation: sender, ShardPercent: 100,
 		})
-		receiverRules = append(receiverRules, dynamicconfig.ReplicationStreamImplementationRule{
+		receiverRules = append(receiverRules, dynamicconfig.ReplicationLaneStreamSelectionRule{
 			RemoteCluster: remote.ClusterName(), Implementation: receiver, ShardPercent: 100,
 		})
 	}
-	return c.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
+	return c.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
 		Sender:   senderRules,
 		Receiver: receiverRules,
 	})

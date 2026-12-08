@@ -56,10 +56,10 @@ func TestHistoryReplicationRateLimiterFailsClosed(t *testing.T) {
 	}
 }
 
-func TestConvertReplicationStreamImplementationSettings(t *testing.T) {
+func TestConvertReplicationLaneStreamSelectionSettings(t *testing.T) {
 	t.Parallel()
 	good := map[string]any{"RemoteCluster": "good", "Implementation": "lane", "ShardPercent": 100}
-	goodRule := ReplicationStreamImplementationRule{RemoteCluster: "good", Implementation: "lane", ShardPercent: 100}
+	goodRule := ReplicationLaneStreamSelectionRule{RemoteCluster: "good", Implementation: "lane", ShardPercent: 100}
 	bad := func(kv ...any) map[string]any {
 		rule := map[string]any{"RemoteCluster": "bad", "Implementation": "lane"}
 		for i := 0; i < len(kv); i += 2 {
@@ -82,62 +82,62 @@ func TestConvertReplicationStreamImplementationSettings(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			value := map[string]any{"Sender": []any{good, tc.bad}, "Receiver": []any{good}}
-			settings, err := convertReplicationStreamImplementationSettings(value)
+			settings, err := convertReplicationLaneStreamSelectionSettings(value)
 			require.NoError(t, err)
 			require.Len(t, settings.Sender, 2)
 			require.Equal(t, goodRule, settings.Sender[0])
 			require.Equal(t, tc.remoteCluster, settings.Sender[1].RemoteCluster)
 			require.Error(t, settings.Sender[1].DecodeError)
-			require.Equal(t, ReplicationStreamImplementationRule{RemoteCluster: tc.remoteCluster, DecodeError: settings.Sender[1].DecodeError}, settings.Sender[1])
-			require.Equal(t, []ReplicationStreamImplementationRule{goodRule}, settings.Receiver)
+			require.Equal(t, ReplicationLaneStreamSelectionRule{RemoteCluster: tc.remoteCluster, DecodeError: settings.Sender[1].DecodeError}, settings.Sender[1])
+			require.Equal(t, []ReplicationLaneStreamSelectionRule{goodRule}, settings.Receiver)
 
 			// The collection keeps the rules that decode instead of falling back to the default.
-			collection := NewCollection(StaticClient{ReplicationStreamImplementation.Key(): value}, log.NewNoopLogger())
-			require.Equal(t, goodRule, ReplicationStreamImplementation.Get(collection)().Sender[0])
+			collection := NewCollection(StaticClient{ReplicationLaneStreamSelection.Key(): value}, log.NewNoopLogger())
+			require.Equal(t, goodRule, ReplicationLaneStreamSelection.Get(collection)().Sender[0])
 		})
 	}
 
 	t.Run("DirectionNotAList", func(t *testing.T) {
 		t.Parallel()
-		settings, err := convertReplicationStreamImplementationSettings(map[string]any{"Sender": bad("ShardPercent", 10), "Receiver": []any{good}})
+		settings, err := convertReplicationLaneStreamSelectionSettings(map[string]any{"Sender": bad("ShardPercent", 10), "Receiver": []any{good}})
 		require.NoError(t, err)
 		require.Len(t, settings.Sender, 1)
 		require.Equal(t, "bad", settings.Sender[0].RemoteCluster)
 		require.ErrorContains(t, settings.Sender[0].DecodeError, "not a list")
-		require.Equal(t, []ReplicationStreamImplementationRule{goodRule}, settings.Receiver)
+		require.Equal(t, []ReplicationLaneStreamSelectionRule{goodRule}, settings.Receiver)
 	})
 	t.Run("FieldNamesIgnoreCase", func(t *testing.T) {
 		t.Parallel()
-		settings, err := convertReplicationStreamImplementationSettings(map[string]any{
+		settings, err := convertReplicationLaneStreamSelectionSettings(map[string]any{
 			"sender": []any{map[string]any{"remotecluster": "good", "implementation": "lane", "shardpercent": 100}},
 		})
 		require.NoError(t, err)
-		require.Equal(t, []ReplicationStreamImplementationRule{goodRule}, settings.Sender)
+		require.Equal(t, []ReplicationLaneStreamSelectionRule{goodRule}, settings.Sender)
 	})
 	t.Run("DecodeErrorIsNotConfigurable", func(t *testing.T) {
 		t.Parallel()
-		settings, err := convertReplicationStreamImplementationSettings(map[string]any{
+		settings, err := convertReplicationLaneStreamSelectionSettings(map[string]any{
 			"Sender": []any{map[string]any{"RemoteCluster": "good", "Implementation": "lane", "ShardPercent": 100, "DecodeError": "x"}},
 		})
 		require.NoError(t, err)
-		require.Equal(t, []ReplicationStreamImplementationRule{goodRule}, settings.Sender)
+		require.Equal(t, []ReplicationLaneStreamSelectionRule{goodRule}, settings.Sender)
 	})
 	t.Run("TypedValue", func(t *testing.T) {
 		t.Parallel()
-		typed := ReplicationStreamImplementationSettings{Sender: []ReplicationStreamImplementationRule{goodRule}}
-		settings, err := convertReplicationStreamImplementationSettings(typed)
+		typed := ReplicationLaneStreamSelectionSettings{Sender: []ReplicationLaneStreamSelectionRule{goodRule}}
+		settings, err := convertReplicationLaneStreamSelectionSettings(typed)
 		require.NoError(t, err)
 		require.Equal(t, typed, settings)
 	})
 	t.Run("Empty", func(t *testing.T) {
 		t.Parallel()
-		settings, err := convertReplicationStreamImplementationSettings(map[string]any{})
+		settings, err := convertReplicationLaneStreamSelectionSettings(map[string]any{})
 		require.NoError(t, err)
-		require.Equal(t, ReplicationStreamImplementationSettings{}, settings)
+		require.Equal(t, ReplicationLaneStreamSelectionSettings{}, settings)
 	})
 	t.Run("ValueNotAMap", func(t *testing.T) {
 		t.Parallel()
-		_, err := convertReplicationStreamImplementationSettings([]any{good})
+		_, err := convertReplicationLaneStreamSelectionSettings([]any{good})
 		require.Error(t, err)
 	})
 }
@@ -155,14 +155,14 @@ func loadYAMLFile(t *testing.T, contents string) *Collection {
 	return NewCollection(client, log.NewNoopLogger())
 }
 
-func TestReplicationStreamImplementationFromYAMLFile(t *testing.T) {
+func TestReplicationLaneStreamSelectionFromYAMLFile(t *testing.T) {
 	t.Parallel()
-	laneB := ReplicationStreamImplementationRule{RemoteCluster: "cluster-b", Implementation: "lane", ShardPercent: 100}
+	laneB := ReplicationLaneStreamSelectionRule{RemoteCluster: "cluster-b", Implementation: "lane", ShardPercent: 100}
 
 	t.Run("Valid", func(t *testing.T) {
 		t.Parallel()
 		contents := `
-history.ReplicationStreamImplementation:
+history.ReplicationLaneStreamSelection:
   - value:
       Sender:
         - RemoteCluster: cluster-b
@@ -176,28 +176,28 @@ history.ReplicationStreamImplementation:
           implementation: lane
           shardPercent: 100
 `
-		expected := ReplicationStreamImplementationSettings{
-			Sender: []ReplicationStreamImplementationRule{
+		expected := ReplicationLaneStreamSelectionSettings{
+			Sender: []ReplicationLaneStreamSelectionRule{
 				{RemoteCluster: "cluster-b", Implementation: "lane", ShardPercent: 25},
 				{RemoteCluster: "cluster-c", Implementation: "legacy", ShardIDs: []int32{1, 2, 3}},
 			},
-			Receiver: []ReplicationStreamImplementationRule{laneB},
+			Receiver: []ReplicationLaneStreamSelectionRule{laneB},
 		}
-		require.Equal(t, expected, ReplicationStreamImplementation.Get(loadYAMLFile(t, contents))())
+		require.Equal(t, expected, ReplicationLaneStreamSelection.Get(loadYAMLFile(t, contents))())
 
 		// A valid value decodes exactly as it did with ConvertStructure.
 		loaded := LoadYamlFile([]byte(contents))
 		require.NoError(t, loaded.Err())
-		raw := loaded.Map[ReplicationStreamImplementation.Key()][0].Value
-		previous, err := ConvertStructure(ReplicationStreamImplementationSettings{})(raw)
+		raw := loaded.Map[ReplicationLaneStreamSelection.Key()][0].Value
+		previous, err := ConvertStructure(ReplicationLaneStreamSelectionSettings{})(raw)
 		require.NoError(t, err)
 		require.Equal(t, expected, previous)
 	})
 
 	t.Run("BadlyTypedRules", func(t *testing.T) {
 		t.Parallel()
-		settings := ReplicationStreamImplementation.Get(loadYAMLFile(t, `
-history.ReplicationStreamImplementation:
+		settings := ReplicationLaneStreamSelection.Get(loadYAMLFile(t, `
+history.ReplicationLaneStreamSelection:
   - value:
       Sender:
         - RemoteCluster: cluster-b
@@ -222,13 +222,13 @@ history.ReplicationStreamImplementation:
 			require.Error(t, rule.DecodeError)
 			require.Empty(t, rule.Implementation)
 		}
-		require.Equal(t, []ReplicationStreamImplementationRule{laneB}, settings.Receiver)
+		require.Equal(t, []ReplicationLaneStreamSelectionRule{laneB}, settings.Receiver)
 	})
 
 	t.Run("DirectionNotAList", func(t *testing.T) {
 		t.Parallel()
-		settings := ReplicationStreamImplementation.Get(loadYAMLFile(t, `
-history.ReplicationStreamImplementation:
+		settings := ReplicationLaneStreamSelection.Get(loadYAMLFile(t, `
+history.ReplicationLaneStreamSelection:
   - value:
       Sender:
         RemoteCluster: cluster-b
@@ -242,7 +242,7 @@ history.ReplicationStreamImplementation:
 		require.Len(t, settings.Sender, 1)
 		require.Equal(t, "cluster-b", settings.Sender[0].RemoteCluster)
 		require.ErrorContains(t, settings.Sender[0].DecodeError, "not a list")
-		require.Equal(t, []ReplicationStreamImplementationRule{laneB}, settings.Receiver)
+		require.Equal(t, []ReplicationLaneStreamSelectionRule{laneB}, settings.Receiver)
 	})
 }
 
