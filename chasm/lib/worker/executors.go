@@ -15,7 +15,7 @@ func (e *leaseExpiryTaskExecutor) Validate(
 	_ chasm.TaskInvocation,
 	_ *workerpb.LeaseExpiryTask,
 ) (bool, error) {
-	return group.Status == workerpb.WORKER_GROUP_STATUS_ACTIVE, nil
+	return group.GetStatus() == workerpb.WORKER_GROUP_STATUS_ACTIVE && !group.GetLeaseDisabled(), nil
 }
 
 func (e *leaseExpiryTaskExecutor) Execute(

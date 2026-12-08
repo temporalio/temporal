@@ -7,6 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
@@ -35,6 +36,23 @@ func testDefaultRegistryParams(handler metrics.Handler) RegistryParams {
 			ExternalPayloadsEnabled: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 		},
 	}
+}
+
+func TestRecordVersionedWorkerHeartbeatsSuppressesDelayedMetadata(t *testing.T) {
+	t.Parallel()
+	r := newRegistryImpl(testDefaultRegistryParams(metrics.NoopMetricsHandler))
+	r.RecordVersionedWorkerHeartbeats("ns", "namespace", nil, "group", 2, []*workerpb.WorkerHeartbeat{
+		{WorkerInstanceKey: "worker", WorkerIdentity: "latest"},
+		{WorkerInstanceKey: "shutdown", Status: enumspb.WORKER_STATUS_SHUTDOWN},
+	})
+	r.RecordVersionedWorkerHeartbeats("ns", "namespace", nil, "group", 1, []*workerpb.WorkerHeartbeat{
+		{WorkerInstanceKey: "worker", WorkerIdentity: "stale"},
+		{WorkerInstanceKey: "shutdown"},
+	})
+	workers, err := r.ListWorkers("ns", ListWorkersParams{})
+	require.NoError(t, err)
+	require.Len(t, workers.Workers, 1)
+	require.Equal(t, "latest", workers.Workers[0].GetWorkerIdentity())
 }
 
 func TestRegistryImpl_RecordWorkerHeartbeat(t *testing.T) {

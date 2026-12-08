@@ -8,6 +8,18 @@ option go_package = "go.temporal.io/server/chasm/lib/worker/gen/workerpb;workerp
 message WorkerGroupState {
   // Lifecycle of the group.
   WorkerGroupStatus status = 2;
+
+  // The latest heartbeat version durably accepted by this group.
+  int64 accepted_heartbeat_version = 3;
+
+  // The acknowledgment returned for accepted_heartbeat_version.
+  bytes heartbeat_ack_token = 4;
+
+  // The group key used to verify acknowledgments from earlier heartbeats.
+  bytes heartbeat_ack_key = 5;
+
+  // Whether the latest heartbeat disabled lease tracking for this run.
+  bool lease_disabled = 6;
 }
 
 // WorkerGroupStatus describes the lifecycle of a worker group run.
