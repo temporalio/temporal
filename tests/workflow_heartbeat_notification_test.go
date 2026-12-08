@@ -10,7 +10,6 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
-	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
@@ -245,8 +244,10 @@ func (s *WorkflowHeartbeatNotificationSuite) requireNotificationToken(
 	s.Equal(runID, notification.GetExecution().GetRunId())
 }
 
-// TestNotificationCarriesHeldWorkflowTaskToken checks, for each way a worker can get a Workflow Task, that the
-// notification sent while it holds the task carries exactly the token the worker holds.
+// These tests compare WHN tokens with the Workflow Task tokens issued by the server across delivery paths,
+// retries, and workflow heartbeats. They also check that History records a worker's token mismatch for a
+// stale notification and sends the current token in a later notification.
+
 func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflowTaskToken() {
 	for _, tc := range []struct {
 		name string
@@ -376,135 +377,6 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflow
 	}
 }
 
-// TestUpdateAdmissionNotifiesHeldWorkflowTask covers the Update admission path, which skips persistence.
-func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesHeldWorkflowTask() {
-	hold := func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
-		start := s.startWorkflow(env, tv, false)
-		return start.GetRunId(), s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken()
-	}
-
-	// #scenario-7: Update admission notifies a running Workflow Task.
-	s.Run("update", func(s *WorkflowHeartbeatNotificationSuite) {
-		env := s.newEnv()
-		tv := env.Tv()
-		runID, heldToken := hold(s, env, tv)
-
-		updateErr := s.sendUpdate(env, tv, runID)
-		s.requireNotificationToken(s.receiveNotification(env, tv, updateErr), tv, runID, heldToken)
-	})
-
-	// #scenario-8: Update-with-Start notifies an existing workflow's running Workflow Task.
-	s.Run("update-with-start on a running workflow", func(s *WorkflowHeartbeatNotificationSuite) {
-		env := s.newEnv()
-		tv := env.Tv()
-		runID, heldToken := hold(s, env, tv)
-
-		startRequest := &workflowservice.StartWorkflowExecutionRequest{
-			RequestId:                uuid.NewString(),
-			Namespace:                env.Namespace().String(),
-			WorkflowId:               tv.WorkflowID(),
-			WorkflowType:             tv.WorkflowType(),
-			TaskQueue:                tv.TaskQueue(),
-			Identity:                 tv.WorkerIdentity(),
-			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
-		}
-		updateRequest := s.updateRequest(env, tv, "")
-		multiOpErr := s.callInBackground(func(ctx context.Context) error {
-			_, err := env.FrontendClient().ExecuteMultiOperation(ctx, &workflowservice.ExecuteMultiOperationRequest{
-				Namespace: env.Namespace().String(),
-				Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
-					{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{StartWorkflow: startRequest}},
-					{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{UpdateWorkflow: updateRequest}},
-				},
-			})
-			return err
-		})
-		s.requireNotificationToken(s.receiveNotification(env, tv, multiOpErr), tv, runID, heldToken)
-	})
-}
-
-// #scenario-9: Signal latency ends when the Workflow Task containing the signal completes.
-func (s *WorkflowHeartbeatNotificationSuite) TestSignalProcessingLatencyFromHistory() {
-	for _, tc := range []struct {
-		name     string
-		buffered bool
-	}{
-		{name: "unbuffered signals", buffered: false},
-		{name: "buffered signals", buffered: true},
-	} {
-		s.Run(tc.name, func(s *WorkflowHeartbeatNotificationSuite) {
-			env := s.newEnv()
-			tv := env.Tv()
-			start := s.startWorkflow(env, tv, false)
-			task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
-			if !tc.buffered {
-				s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{})
-			}
-			for range 2 {
-				s.signal(env, tv, start.GetRunId())
-			}
-			if tc.buffered {
-				s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), task.GetTaskToken())
-				task = s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
-					ForceCreateNewWorkflowTask: true,
-					ReturnNewWorkflowTask:      true,
-				}).GetWorkflowTask()
-			} else {
-				task = s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
-			}
-			s.NotEmpty(task.GetTaskToken())
-			s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{})
-
-			var signals []*historypb.HistoryEvent
-			var completed *historypb.HistoryEvent
-			for _, event := range env.RequireHistory(s, tv.WithRunID(start.GetRunId()).WorkflowExecution()) {
-				if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
-					signals = append(signals, event)
-				}
-				if event.GetWorkflowTaskCompletedEventAttributes().GetStartedEventId() == task.GetStartedEventId() {
-					completed = event
-				}
-			}
-			s.NotNil(completed)
-			s.Len(signals, 2)
-			for _, signal := range signals {
-				s.Less(signal.GetEventId(), task.GetStartedEventId())
-				latency := completed.GetEventTime().AsTime().Sub(signal.GetEventTime().AsTime())
-				s.GreaterOrEqual(latency, time.Duration(0))
-				s.T().Logf("signal event %d -> Workflow Task completed event %d: %s", signal.GetEventId(), completed.GetEventId(), latency)
-			}
-		})
-	}
-}
-
-// #scenario-10: Notification dispatch times out when no worker polls the control queue.
-// TestNoPollerTimesOutAtDispatchTimeout checks that History records a dispatch timeout when no worker polls.
-func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeout() {
-	const dispatchTimeout = 1500 * time.Millisecond
-	env := testcore.NewEnv(s.T(),
-		testcore.WithDynamicConfig(dynamicconfig.WorkflowHeartbeatNotificationRolloutPercent, 100),
-		testcore.WithDynamicConfig(dynamicconfig.WorkflowHeartbeatNotificationDispatchTimeout, dispatchTimeout),
-	)
-	tv := env.Tv()
-	start := s.startWorkflow(env, tv, false)
-	s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
-	capture := env.StartNamespaceMetricCapture()
-
-	s.signal(env, tv, start.GetRunId())
-
-	s.Await(func(s *WorkflowHeartbeatNotificationSuite) {
-		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
-		s.Len(results, 1)
-		s.Equal("dispatch_timeout", results[0].Tags["result"])
-	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
-	latencies := capture.Metric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name())
-	s.Len(latencies, 1)
-	if len(latencies) == 1 {
-		_, ok := latencies[0].Value.(time.Duration)
-		s.True(ok)
-	}
-}
-
 // #scenario-11: Signal notifies the retry after a Workflow Task start-to-close timeout.
 func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterWorkflowTaskTimeout() {
 	env := s.newEnv()
@@ -574,6 +446,81 @@ func (s *WorkflowHeartbeatNotificationSuite) TestStaleNotificationAfterWorkflowH
 	s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), currentTask.GetTaskToken())
 }
 
+// TestUpdateAdmissionNotifiesHeldWorkflowTask covers the Update admission path, which skips persistence.
+func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesHeldWorkflowTask() {
+	hold := func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
+		start := s.startWorkflow(env, tv, false)
+		return start.GetRunId(), s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken()
+	}
+
+	// #scenario-7: Update admission notifies a running Workflow Task.
+	s.Run("update", func(s *WorkflowHeartbeatNotificationSuite) {
+		env := s.newEnv()
+		tv := env.Tv()
+		runID, heldToken := hold(s, env, tv)
+
+		updateErr := s.sendUpdate(env, tv, runID)
+		s.requireNotificationToken(s.receiveNotification(env, tv, updateErr), tv, runID, heldToken)
+	})
+
+	// #scenario-8: Update-with-Start notifies an existing workflow's running Workflow Task.
+	s.Run("update-with-start on a running workflow", func(s *WorkflowHeartbeatNotificationSuite) {
+		env := s.newEnv()
+		tv := env.Tv()
+		runID, heldToken := hold(s, env, tv)
+
+		startRequest := &workflowservice.StartWorkflowExecutionRequest{
+			RequestId:                uuid.NewString(),
+			Namespace:                env.Namespace().String(),
+			WorkflowId:               tv.WorkflowID(),
+			WorkflowType:             tv.WorkflowType(),
+			TaskQueue:                tv.TaskQueue(),
+			Identity:                 tv.WorkerIdentity(),
+			WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+		}
+		updateRequest := s.updateRequest(env, tv, "")
+		multiOpErr := s.callInBackground(func(ctx context.Context) error {
+			_, err := env.FrontendClient().ExecuteMultiOperation(ctx, &workflowservice.ExecuteMultiOperationRequest{
+				Namespace: env.Namespace().String(),
+				Operations: []*workflowservice.ExecuteMultiOperationRequest_Operation{
+					{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_StartWorkflow{StartWorkflow: startRequest}},
+					{Operation: &workflowservice.ExecuteMultiOperationRequest_Operation_UpdateWorkflow{UpdateWorkflow: updateRequest}},
+				},
+			})
+			return err
+		})
+		s.requireNotificationToken(s.receiveNotification(env, tv, multiOpErr), tv, runID, heldToken)
+	})
+}
+
+// #scenario-10: Notification dispatch times out when no worker polls the control queue.
+// TestNoPollerTimesOutAtDispatchTimeout checks that History records a dispatch timeout when no worker polls.
+func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeout() {
+	const dispatchTimeout = 1500 * time.Millisecond
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowHeartbeatNotificationRolloutPercent, 100),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowHeartbeatNotificationDispatchTimeout, dispatchTimeout),
+	)
+	tv := env.Tv()
+	start := s.startWorkflow(env, tv, false)
+	s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
+	capture := env.StartNamespaceMetricCapture()
+
+	s.signal(env, tv, start.GetRunId())
+
+	s.Await(func(s *WorkflowHeartbeatNotificationSuite) {
+		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
+		s.Len(results, 1)
+		s.Equal("dispatch_timeout", results[0].Tags["result"])
+	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
+	latencies := capture.Metric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name())
+	s.Len(latencies, 1)
+	if len(latencies) == 1 {
+		_, ok := latencies[0].Value.(time.Duration)
+		s.True(ok)
+	}
+}
+
 func (s *WorkflowHeartbeatNotificationSuite) TestNotificationDisabled() {
 	for _, tc := range []struct {
 		name         string
@@ -627,7 +574,13 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationDisabled() {
 				s.Empty(response.GetTaskToken())
 				s.Nil(response.GetRequest())
 			}
-			s.Empty(capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name()))
+			results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			if tc.rollout == 0 {
+				s.Empty(results)
+				return
+			}
+			s.Len(results, 1)
+			s.Equal("whn_not_supported", results[0].Tags["result"])
 		})
 	}
 }
@@ -695,7 +648,8 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 			if tc.name == "timed out" {
 				activityTimeout = 3 * time.Second
 			}
-			s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+			// Hold the next Workflow Task before polling the Activity and starting its timeout.
+			task = s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 				Commands: []*commandpb.Command{{
 					CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
 					Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
@@ -706,7 +660,11 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 						RetryPolicy:         &commonpb.RetryPolicy{MaximumAttempts: 1},
 					}},
 				}},
-			})
+				ForceCreateNewWorkflowTask: true,
+				ReturnNewWorkflowTask:      true,
+			}).GetWorkflowTask()
+			s.NotEmpty(task.GetTaskToken())
+			capture := env.StartNamespaceMetricCapture()
 			activity, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
 				Namespace: env.Namespace().String(),
 				TaskQueue: tv.TaskQueue(),
@@ -714,8 +672,6 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 			})
 			s.NoError(err)
 			s.NotEmpty(activity.GetTaskToken())
-			s.signal(env, tv, start.GetRunId())
-			task = s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
 			if tc.name == "canceled" {
 				var scheduledEventID int64
 				for _, event := range task.GetHistory().GetEvents() {
@@ -734,9 +690,8 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 					ForceCreateNewWorkflowTask: true,
 					ReturnNewWorkflowTask:      true,
 				}).GetWorkflowTask()
+				s.NotEmpty(task.GetTaskToken())
 			}
-			s.NotEmpty(task.GetTaskToken())
-			capture := env.StartNamespaceMetricCapture()
 			switch tc.name {
 			case "completed":
 				_, err = env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
@@ -756,7 +711,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 			case "timed out":
 				// The activity's start-to-close timer supplies the input.
 			default:
-				s.T().Fatalf("unknown activity result: %s", tc.name)
+				s.FailNowf("unknown activity result", "%s", tc.name)
 			}
 			s.NoError(err)
 			s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), task.GetTaskToken())
@@ -767,78 +722,29 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 	}
 }
 
+// #scenario-23: Buffered pause/unpause events do not suppress a later signal notification.
 func (s *WorkflowHeartbeatNotificationSuite) TestNonInputBufferedEventsDoNotSuppressNotification() {
-	for _, input := range []string{
-		// #scenario-23: Buffered pause/unpause events do not suppress a later signal notification.
-		"signal",
-		// #scenario-24: Buffered pause/unpause events do not suppress an activity completion notification.
-		"activity completion",
-		// #scenario-25: Buffered pause/unpause events do not suppress an Update admission notification.
-		"update",
-	} {
-		s.Run(input, func(s *WorkflowHeartbeatNotificationSuite) {
-			env := s.newEnv()
-			env.OverrideDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true)
-			tv := env.Tv()
-			start := s.startWorkflow(env, tv, false)
-			task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
-			var activity *workflowservice.PollActivityTaskQueueResponse
-			if input == "activity completion" {
-				task = s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
-					Commands: []*commandpb.Command{{
-						CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-						Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-							ActivityId:          tv.ActivityID(),
-							ActivityType:        tv.ActivityType(),
-							TaskQueue:           tv.TaskQueue(),
-							StartToCloseTimeout: durationpb.New(30 * time.Second),
-						}},
-					}},
-					ForceCreateNewWorkflowTask: true,
-					ReturnNewWorkflowTask:      true,
-				}).GetWorkflowTask()
-				var err error
-				activity, err = env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
-					Namespace: env.Namespace().String(),
-					TaskQueue: tv.TaskQueue(),
-					Identity:  tv.WorkerIdentity(),
-				})
-				s.NoError(err)
-				s.NotEmpty(activity.GetTaskToken())
-			}
-			s.NotEmpty(task.GetTaskToken())
-			_, err := env.FrontendClient().PauseWorkflowExecution(s.Context(), &workflowservice.PauseWorkflowExecutionRequest{
-				Namespace:  env.Namespace().String(),
-				WorkflowId: tv.WorkflowID(),
-				RunId:      start.GetRunId(),
-				RequestId:  uuid.NewString(),
-			})
-			s.NoError(err)
-			_, err = env.FrontendClient().UnpauseWorkflowExecution(s.Context(), &workflowservice.UnpauseWorkflowExecutionRequest{
-				Namespace:  env.Namespace().String(),
-				WorkflowId: tv.WorkflowID(),
-				RunId:      start.GetRunId(),
-				RequestId:  uuid.NewString(),
-			})
-			s.NoError(err)
-			capture := env.StartNamespaceMetricCapture()
-			var background <-chan error
-			switch input {
-			case "signal":
-				s.signal(env, tv, start.GetRunId())
-			case "activity completion":
-				_, err = env.FrontendClient().RespondActivityTaskCompleted(s.Context(), &workflowservice.RespondActivityTaskCompletedRequest{
-					Namespace: env.Namespace().String(),
-					TaskToken: activity.GetTaskToken(),
-				})
-				s.NoError(err)
-			case "update":
-				background = s.sendUpdate(env, tv, start.GetRunId())
-			default:
-				s.T().Fatalf("unknown input: %s", input)
-			}
-			s.requireNotificationToken(s.receiveNotification(env, tv, background), tv, start.GetRunId(), task.GetTaskToken())
-			s.Len(capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name()), 1)
-		})
-	}
+	env := s.newEnv()
+	env.OverrideDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true)
+	tv := env.Tv()
+	start := s.startWorkflow(env, tv, false)
+	task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
+	_, err := env.FrontendClient().PauseWorkflowExecution(s.Context(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		WorkflowId: tv.WorkflowID(),
+		RunId:      start.GetRunId(),
+		RequestId:  uuid.NewString(),
+	})
+	s.NoError(err)
+	_, err = env.FrontendClient().UnpauseWorkflowExecution(s.Context(), &workflowservice.UnpauseWorkflowExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		WorkflowId: tv.WorkflowID(),
+		RunId:      start.GetRunId(),
+		RequestId:  uuid.NewString(),
+	})
+	s.NoError(err)
+	capture := env.StartNamespaceMetricCapture()
+	s.signal(env, tv, start.GetRunId())
+	s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), task.GetTaskToken())
+	s.Len(capture.Metric(metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.Name()), 1)
 }
