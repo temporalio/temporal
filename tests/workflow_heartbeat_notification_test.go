@@ -493,6 +493,42 @@ func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesHeldWork
 	})
 }
 
+func (s *WorkflowHeartbeatNotificationSuite) TestWorkflowTaskHeartbeatSource() {
+	for _, tc := range []struct {
+		name                       string
+		forceCreateNewWorkflowTask bool
+		notificationTriggered      bool
+		wantSource                 string
+	}{
+		{name: "regular heartbeat", forceCreateNewWorkflowTask: true, wantSource: "without_whn"},
+		{name: "notification-triggered heartbeat", forceCreateNewWorkflowTask: true, notificationTriggered: true, wantSource: "with_whn"},
+		{name: "regular completion"},
+		{name: "completion with only the notification flag", notificationTriggered: true},
+	} {
+		s.Run(tc.name, func(s *WorkflowHeartbeatNotificationSuite) {
+			env := s.newEnv()
+			tv := env.Tv()
+			s.startWorkflow(env, tv, false)
+			task := s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil)
+			capture := env.StartNamespaceMetricCapture()
+
+			s.completeWorkflowTask(env, task.GetTaskToken(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+				ForceCreateNewWorkflowTask:     tc.forceCreateNewWorkflowTask,
+				NotificationTriggeredHeartbeat: tc.notificationTriggered,
+			})
+
+			recordings := capture.Metric(metrics.WorkflowTaskHeartbeat.Name())
+			if tc.wantSource == "" {
+				s.Empty(recordings)
+				return
+			}
+			s.Len(recordings, 1)
+			s.Equal(int64(1), recordings[0].Value)
+			s.Equal(tc.wantSource, recordings[0].Tags["source"])
+		})
+	}
+}
+
 // #scenario-10: Notification dispatch times out when no worker polls the control queue.
 // TestNoPollerTimesOutAtDispatchTimeout checks that History records a dispatch timeout when no worker polls.
 func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeout() {
