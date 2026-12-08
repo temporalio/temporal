@@ -615,6 +615,7 @@ const (
 	TaskTypeTimerActiveTaskDeleteHistoryEvent             = "TimerActiveTaskDeleteHistoryEvent"
 	TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout = "TimerActiveTaskSpeculativeWorkflowTaskTimeout"
 	TaskTypeTimerActiveTaskChasmPureTask                  = "TimerActiveTaskChasmPureTask"
+	TaskTypeTimerActiveTaskChasmMemoryTimer               = "TimerActiveTaskChasmMemoryTimer"
 	TaskTypeTimerActiveTaskTimeSkippingTimer              = "TimerActiveTaskTimeSkippingTimer"
 	TaskTypeTimerStandbyTaskActivityTimeout               = "TimerStandbyTaskActivityTimeout"
 	TaskTypeTimerStandbyTaskWorkflowTaskTimeout           = "TimerStandbyTaskWorkflowTaskTimeout"
@@ -667,13 +668,14 @@ const scheduleSDKNoneValue = "none"
 
 // Matching task dropped reason tag values
 const (
-	DroppedTaskReasonNotFound                = "not_found"
-	DroppedTaskReasonInternalError           = "internal_error"
-	DroppedTaskReasonDataLoss                = "data_loss"
-	DroppedTaskReasonExpiredRead             = "expired_read"
-	DroppedTaskReasonExpiredMemory           = "expired_memory"
-	DroppedTaskReasonStickyWorkerUnavailable = "sticky_worker_unavailable"
-	DroppedTaskReasonInvalid                 = "invalid"
+	DroppedTaskReasonNotFound                   = "not_found"
+	DroppedTaskReasonInternalError              = "internal_error"
+	DroppedTaskReasonDataLoss                   = "data_loss"
+	DroppedTaskReasonExpiredRead                = "expired_read"
+	DroppedTaskReasonExpiredMemory              = "expired_memory"
+	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
+	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
+	DroppedTaskReasonInvalid                    = "invalid"
 )
 
 var (
@@ -806,6 +808,14 @@ var (
 	NexusRequestErrors = NewCounterDef(
 		"nexus_request_errors",
 		WithDescription("The number of Nexus requests that resulted in errors."),
+	)
+	FrontendPeerHealthCheckRound = NewCounterDef(
+		"frontend_peer_health_check_round",
+		WithDescription("The number of frontend peer health check rounds, tagged by outcome (pass, fail, unknown)."),
+	)
+	FrontendPeerHealthCheckProbe = NewCounterDef(
+		"frontend_peer_health_check_probe",
+		WithDescription("The number of frontend peer health probes, tagged by target_service and outcome (response, refused, timeout, network, unresolved, unknown)."),
 	)
 	NexusLatency = NewTimerDef(
 		"nexus_latency",
@@ -1704,6 +1714,20 @@ var (
 		WithDescription("The number of workflow executions that wasn't found by DeleteExecutions workflow"),
 	)
 
+	// Namespace restore metrics.
+	NamespaceRestoreRefreshFailureCount = NewCounterDef(
+		"namespace_restore_refresh_failure",
+		WithDescription("The number of failed attempts by a namespace restore job to refresh an execution, tagged by target cluster"),
+	)
+	NamespaceRestoreRefreshThrottledCount = NewCounterDef(
+		"namespace_restore_refresh_throttled",
+		WithDescription("The number of namespace restore refreshes history rejected because the namespace's task processing rate limit had no room, tagged by namespace"),
+	)
+	NamespaceRestoreSkippedCount = NewCounterDef(
+		"namespace_restore_skipped",
+		WithDescription("The number of executions a namespace restore job skipped on a cluster because retrying can't help, such as when their mutable state can't be read, tagged by target cluster"),
+	)
+
 	// Batcher metrics.
 	BatcherProcessorSuccess = NewCounterDef(
 		"batcher_processor_requests",
@@ -1947,6 +1971,20 @@ var (
 	VersioningDataPropagationLatency                  = NewTimerDef("versioning_data_propagation_latency")
 	SlowVersioningDataPropagationCounter              = NewCounterDef("slow_versioning_data_propagation")
 	WorkflowTargetVersionChangedCount                 = NewCounterDef("workflow_target_version_changed_count")
+
+	// Workflow sessions
+	WorkflowBoundToSessionWorkerCounter = NewCounterDef(
+		"workflow_bound_to_session_worker",
+		WithDescription("Binds of workflows to session workers, by the session admission mode of the worker: counted each time a single-session worker acquires a workflow or a multi-session worker binds an unbound one."),
+	)
+	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
+		"workflow_unbound_from_session_worker",
+		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
+	)
+	SessionWorkerQueueDrainCounter = NewCounterDef(
+		"session_worker_queue_drain",
+		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early; the drain is best effort), or start_failed."),
+	)
 
 	// Continue-as-new
 	WorkflowContinueAsNewCount        = NewCounterDef("workflow_continue_as_new_count")

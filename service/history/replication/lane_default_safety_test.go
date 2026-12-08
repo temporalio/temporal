@@ -61,7 +61,7 @@ func (s *laneStreamSenderSuite) TestLanesOffIgnoresPersistedLaneState() {
 				Scopes: []*persistencespb.QueueSliceScope{universalScope(650), universalScope(700), universalScope(900)},
 				Lanes: []*persistencespb.QueueReaderLane{{
 					LogicalKey: namespaceLaneKey("ns-a"),
-					Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700)),
+					Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
 				}},
 				ReplicationLaneDefaultCursor: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950)),
 			},
@@ -129,7 +129,7 @@ func (s *laneStreamSenderSuite) TestInitLaneRegistryRestoresPersistedLanes() {
 	persisted := s.laneTestReaderState(650, 700, 900)
 	persisted.Lanes = []*persistencespb.QueueReaderLane{{
 		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700)),
+		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
 	}}
 	persisted.ReplicationLaneDefaultCursor = shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950))
 	s.expectPersistedReaderState(persisted)

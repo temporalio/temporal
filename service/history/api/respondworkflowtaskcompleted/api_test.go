@@ -18,6 +18,7 @@ import (
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -893,6 +894,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) createSentUpdate(tv *testvars.TestVa
 		nil,
 		0,
 		"",
+		nil,
 	)
 	taskToken := &tokenspb.Task{
 		Attempt:          1,
@@ -974,6 +976,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) createPausedWorkflowWithWFT(tv *test
 		nil,
 		0,
 		"",
+		nil,
 	)
 	_, _ = ms.AddWorkflowTaskCompletedEvent(wt, &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Identity: tv.Any().String(),
@@ -993,6 +996,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) createPausedWorkflowWithWFT(tv *test
 		nil,
 		0,
 		"",
+		nil,
 	)
 	taskToken := &tokenspb.Task{
 		Attempt:          1,
@@ -1513,6 +1517,7 @@ func (s *WorkflowTaskCompletedHandlerSuite) createStartedWorkflowWithStartedWFT(
 		nil,
 		0,
 		"",
+		nil,
 	)
 
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
@@ -1546,6 +1551,189 @@ func (s *WorkflowTaskCompletedHandlerSuite) createStartedWorkflowWithStartedWFT(
 	s.NoError(err)
 
 	return wfContext, serializedTaskToken
+}
+
+/*
+TestSessionCompletionDestination tests sticky attributes on the completion of a workflow bound to a session worker:
+ 1. Start a workflow task and bind the workflow to single-session or multi-session worker queue S.
+ 2. Accept a completion naming S as its sticky queue, as SDKs complete, and one without sticky attributes, as with the
+    sticky cache disabled. Reject one requesting another destination.
+ 3. Preserve the binding and sticky destination S in every case.
+*/
+func (s *WorkflowTaskCompletedHandlerSuite) TestSessionCompletionDestination() {
+	for _, tc := range []struct {
+		mode      string
+		exclusive bool
+	}{{mode: "single-session", exclusive: true}, {mode: "multi-session"}} {
+		for _, destination := range []string{"S", "no sticky attributes", "other"} {
+			s.Run(tc.mode+"/"+destination, func() {
+				tv := testvars.New(s.T())
+				tv = tv.WithRunID(tv.Any().RunID())
+				s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+				wfContext := s.createStartedWorkflow(tv)
+				_, _, token := s.createSentUpdate(tv, wfContext)
+				ms, err := wfContext.LoadMutableState(context.Background(), s.mockShard)
+				s.Require().NoError(err)
+				if tc.exclusive {
+					s.Require().NoError(ms.BindExclusiveWorker("S"))
+				} else {
+					ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
+					ms.GetExecutionInfo().StickyTaskQueue = "S"
+				}
+				request := &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: token, Identity: "worker"}
+				if destination != "no sticky attributes" {
+					request.StickyAttributes = tv.StickyExecutionAttributes(time.Second)
+					request.StickyAttributes.WorkerTaskQueue.Name = destination
+				}
+				_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+					NamespaceId: tv.NamespaceID().String(), CompleteRequest: request,
+				})
+				if destination == "other" {
+					var invalid *serviceerror.InvalidArgument
+					s.ErrorAs(err, &invalid)
+				} else {
+					s.Require().NoError(err)
+				}
+				s.Require().NotNil(ms.GetExecutionInfo().GetSessionState())
+				s.Equal(tc.exclusive, ms.GetExecutionInfo().GetSessionState().GetExclusiveWorker())
+				s.Equal("S", ms.GetExecutionInfo().GetStickyTaskQueue())
+			})
+		}
+	}
+}
+
+/*
+TestSingleSessionAutoUpgradeCompletionFails tests the versioning behaviors a workflow bound to a single-session worker
+can complete with:
+ 1. Start a workflow task, optionally bind the workflow to the single-session worker S, and give it a versioning
+    override.
+ 2. Complete the task with the behavior and worker versioning mode of the case.
+ 3. Fail it with FEATURE_DISABLED only when the bound workflow runs as auto-upgrade: declared by a versioned worker, or
+    from an auto-upgrade override on any worker. Accept everything else.
+*/
+func (s *WorkflowTaskCompletedHandlerSuite) TestSingleSessionAutoUpgradeCompletionFails() {
+	versioned := &deploymentpb.WorkerDeploymentOptions{
+		DeploymentName: "deployment", BuildId: "build-id", WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+	}
+	unversioned := &deploymentpb.WorkerDeploymentOptions{WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_UNVERSIONED}
+	autoUpgradeOverride := &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_AutoUpgrade{AutoUpgrade: true}}
+	pinnedOverride := &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_Pinned{Pinned: &workflowpb.VersioningOverride_PinnedOverride{
+		Behavior: workflowpb.VersioningOverride_PINNED_OVERRIDE_BEHAVIOR_PINNED,
+		Version:  &deploymentpb.WorkerDeploymentVersion{DeploymentName: "deployment", BuildId: "build-id"},
+	}}}
+	for _, tc := range []struct {
+		name              string
+		unbound           bool
+		override          *workflowpb.VersioningOverride
+		behavior          enumspb.VersioningBehavior
+		deploymentOptions *deploymentpb.WorkerDeploymentOptions
+		failed            bool
+	}{
+		{name: "pinned", behavior: enumspb.VERSIONING_BEHAVIOR_PINNED, deploymentOptions: versioned},
+		{name: "unversioned", behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, deploymentOptions: unversioned},
+		{name: "auto-upgrade", behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, deploymentOptions: versioned, failed: true},
+		{name: "unbound auto-upgrade", unbound: true, behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, deploymentOptions: versioned},
+		{name: "auto-upgrade override", override: autoUpgradeOverride,
+			behavior: enumspb.VERSIONING_BEHAVIOR_PINNED, deploymentOptions: versioned, failed: true},
+		{name: "pinned override over auto-upgrade", override: pinnedOverride,
+			behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, deploymentOptions: versioned},
+		{name: "auto-upgrade override on an unversioned worker", override: autoUpgradeOverride,
+			behavior: enumspb.VERSIONING_BEHAVIOR_PINNED, deploymentOptions: unversioned, failed: true},
+	} {
+		s.Run(tc.name, func() {
+			tv := testvars.New(s.T())
+			tv = tv.WithRunID(tv.Any().RunID())
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+			wfContext, serializedTaskToken := s.createStartedWorkflowWithStartedWFT(tv)
+			ms, err := wfContext.LoadMutableState(context.Background(), s.mockShard)
+			s.Require().NoError(err)
+			if !tc.unbound {
+				s.Require().NoError(ms.BindExclusiveWorker("S"))
+			}
+			if tc.override != nil {
+				ms.GetExecutionInfo().VersioningInfo = &workflowpb.WorkflowExecutionVersioningInfo{VersioningOverride: tc.override}
+			}
+			writtenHistoryCh := s.captureWrittenHistory(1)
+
+			_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(),
+				CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken:          serializedTaskToken,
+					Identity:           tv.Any().String(),
+					VersioningBehavior: tc.behavior,
+					DeploymentOptions:  tc.deploymentOptions,
+				},
+			})
+
+			historyEvents := await.Rcv(s.T(), writtenHistoryCh)
+			if !tc.failed {
+				s.Require().NoError(err)
+				s.Require().Equal(enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, historyEvents[0].GetEventType())
+				return
+			}
+			var invalidArgument *serviceerror.InvalidArgument
+			s.Require().ErrorAs(err, &invalidArgument)
+			s.Require().Equal(enumspb.EVENT_TYPE_WORKFLOW_TASK_FAILED, historyEvents[0].GetEventType())
+			s.Require().Equal(
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_FEATURE_DISABLED,
+				historyEvents[0].GetWorkflowTaskFailedEventAttributes().GetCause(),
+			)
+		})
+	}
+}
+
+/*
+TestNonExclusiveBindingSurvivesCompletion tests that a completion never moves or drops a non-exclusive binding:
+ 1. Start a workflow task with the session and sticky queue on worker queue X.
+ 2. Complete it with matching sticky attributes, without sticky attributes,
+    or as a heartbeat that exceeds the workflow task heartbeat timeout.
+ 3. The bound worker and sticky queue stay X, with no sticky timeout.
+*/
+func (s *WorkflowTaskCompletedHandlerSuite) TestNonExclusiveBindingSurvivesCompletion() {
+	for _, tc := range []struct {
+		name              string
+		stickyName        string
+		heartbeatTimedOut bool
+	}{
+		{name: "matching sticky attributes", stickyName: "X"},
+		{name: "no sticky attributes"},
+		{name: "heartbeat timeout", stickyName: "X", heartbeatTimedOut: true},
+	} {
+		s.Run(tc.name, func() {
+			tv := testvars.New(s.T())
+			tv = tv.WithRunID(tv.Any().RunID())
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(tests.UpdateWorkflowExecutionResponse, nil).AnyTimes()
+			wfContext, token := s.createStartedWorkflowWithStartedWFT(tv)
+			ms, err := wfContext.LoadMutableState(context.Background(), s.mockShard)
+			s.Require().NoError(err)
+			ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{}
+			ms.GetExecutionInfo().StickyTaskQueue = "X"
+			request := &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: token, Identity: "worker"}
+			if tc.stickyName != "" {
+				request.StickyAttributes = tv.StickyExecutionAttributes(3 * time.Second)
+				request.StickyAttributes.WorkerTaskQueue.Name = tc.stickyName
+			}
+			if tc.heartbeatTimedOut {
+				request.ForceCreateNewWorkflowTask = true
+				original := s.workflowTaskCompletedHandler.config.WorkflowTaskHeartbeatTimeout
+				s.workflowTaskCompletedHandler.config.WorkflowTaskHeartbeatTimeout = func(string) time.Duration { return 0 }
+				defer func() { s.workflowTaskCompletedHandler.config.WorkflowTaskHeartbeatTimeout = original }()
+			}
+
+			_, err = s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(), CompleteRequest: request,
+			})
+
+			if tc.heartbeatTimedOut {
+				s.ErrorContains(err, "workflow task heartbeat timeout")
+			} else {
+				s.Require().NoError(err)
+			}
+			s.Equal("X", ms.SessionWorkerQueue())
+			s.Nil(ms.GetExecutionInfo().GetStickyScheduleToStartTimeout())
+		})
+	}
 }
 
 func (s *WorkflowTaskCompletedHandlerSuite) expectNewWorkflowTaskResponse(tv *testvars.TestVars) {

@@ -21,6 +21,7 @@ import (
 	failure "go.temporal.io/api/failure/v1"
 	history "go.temporal.io/api/history/v1"
 	nexus "go.temporal.io/api/nexus/v1"
+	session "go.temporal.io/api/session/v1"
 	taskqueue "go.temporal.io/api/taskqueue/v1"
 	update "go.temporal.io/api/update/v1"
 	worker "go.temporal.io/api/worker/v1"
@@ -949,9 +950,9 @@ func (mr *MockMutableStateMockRecorder) AddWorkflowTaskScheduledEventAsHeartbeat
 }
 
 // AddWorkflowTaskStartedEvent mocks base method.
-func (m *MockMutableState) AddWorkflowTaskStartedEvent(arg0 int64, arg1 string, arg2 *taskqueue.TaskQueue, arg3 string, arg4 *common.WorkerVersionStamp, arg5 *taskqueue0.BuildIdRedirectInfo, arg6 update0.Registry, arg7 bool, arg8 *deployment.WorkerDeploymentVersion, arg9 int64, arg10 string) (*history.HistoryEvent, *WorkflowTaskInfo, error) {
+func (m *MockMutableState) AddWorkflowTaskStartedEvent(arg0 int64, arg1 string, arg2 *taskqueue.TaskQueue, arg3 string, arg4 *common.WorkerVersionStamp, arg5 *taskqueue0.BuildIdRedirectInfo, arg6 update0.Registry, arg7 bool, arg8 *deployment.WorkerDeploymentVersion, arg9 int64, arg10 string, arg11 *session.SessionInfo) (*history.HistoryEvent, *WorkflowTaskInfo, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "AddWorkflowTaskStartedEvent", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)
+	ret := m.ctrl.Call(m, "AddWorkflowTaskStartedEvent", arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11)
 	ret0, _ := ret[0].(*history.HistoryEvent)
 	ret1, _ := ret[1].(*WorkflowTaskInfo)
 	ret2, _ := ret[2].(error)
@@ -959,9 +960,9 @@ func (m *MockMutableState) AddWorkflowTaskStartedEvent(arg0 int64, arg1 string, 
 }
 
 // AddWorkflowTaskStartedEvent indicates an expected call of AddWorkflowTaskStartedEvent.
-func (mr *MockMutableStateMockRecorder) AddWorkflowTaskStartedEvent(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10 any) *gomock.Call {
+func (mr *MockMutableStateMockRecorder) AddWorkflowTaskStartedEvent(arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddWorkflowTaskStartedEvent", reflect.TypeOf((*MockMutableState)(nil).AddWorkflowTaskStartedEvent), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddWorkflowTaskStartedEvent", reflect.TypeOf((*MockMutableState)(nil).AddWorkflowTaskStartedEvent), arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9, arg10, arg11)
 }
 
 // AddWorkflowTaskTimedOutEvent mocks base method.
@@ -1245,6 +1246,20 @@ func (m *MockMutableState) ApplyRequestCancelExternalWorkflowExecutionInitiatedE
 func (mr *MockMutableStateMockRecorder) ApplyRequestCancelExternalWorkflowExecutionInitiatedEvent(arg0, arg1, arg2 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplyRequestCancelExternalWorkflowExecutionInitiatedEvent", reflect.TypeOf((*MockMutableState)(nil).ApplyRequestCancelExternalWorkflowExecutionInitiatedEvent), arg0, arg1, arg2)
+}
+
+// ApplySessionInfo mocks base method.
+func (m *MockMutableState) ApplySessionInfo(info *session.SessionInfo) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ApplySessionInfo", info)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ApplySessionInfo indicates an expected call of ApplySessionInfo.
+func (mr *MockMutableStateMockRecorder) ApplySessionInfo(info any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ApplySessionInfo", reflect.TypeOf((*MockMutableState)(nil).ApplySessionInfo), info)
 }
 
 // ApplySignalExternalWorkflowExecutionFailedEvent mocks base method.
@@ -1721,6 +1736,20 @@ func (mr *MockMutableStateMockRecorder) AttachRequestID(requestID, eventType, ev
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AttachRequestID", reflect.TypeOf((*MockMutableState)(nil).AttachRequestID), requestID, eventType, eventID)
 }
 
+// BindExclusiveWorker mocks base method.
+func (m *MockMutableState) BindExclusiveWorker(stableIdentity string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BindExclusiveWorker", stableIdentity)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// BindExclusiveWorker indicates an expected call of BindExclusiveWorker.
+func (mr *MockMutableStateMockRecorder) BindExclusiveWorker(stableIdentity any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindExclusiveWorker", reflect.TypeOf((*MockMutableState)(nil).BindExclusiveWorker), stableIdentity)
+}
+
 // ChasmEnabled mocks base method.
 func (m *MockMutableState) ChasmEnabled() bool {
 	m.ctrl.T.Helper()
@@ -1824,15 +1853,17 @@ func (mr *MockMutableStateMockRecorder) CheckSpeculativeWorkflowTaskTimeoutTask(
 }
 
 // ClearStickyTaskQueue mocks base method.
-func (m *MockMutableState) ClearStickyTaskQueue() {
+func (m *MockMutableState) ClearStickyTaskQueue(reason StickyClearReason) bool {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "ClearStickyTaskQueue")
+	ret := m.ctrl.Call(m, "ClearStickyTaskQueue", reason)
+	ret0, _ := ret[0].(bool)
+	return ret0
 }
 
 // ClearStickyTaskQueue indicates an expected call of ClearStickyTaskQueue.
-func (mr *MockMutableStateMockRecorder) ClearStickyTaskQueue() *gomock.Call {
+func (mr *MockMutableStateMockRecorder) ClearStickyTaskQueue(reason any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearStickyTaskQueue", reflect.TypeOf((*MockMutableState)(nil).ClearStickyTaskQueue))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClearStickyTaskQueue", reflect.TypeOf((*MockMutableState)(nil).ClearStickyTaskQueue), reason)
 }
 
 // ClearTransientWorkflowTask mocks base method.
@@ -1893,6 +1924,21 @@ func (m *MockMutableState) CloseTransactionAsSnapshot(ctx context.Context, trans
 func (mr *MockMutableStateMockRecorder) CloseTransactionAsSnapshot(ctx, transactionPolicy any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransactionAsSnapshot", reflect.TypeOf((*MockMutableState)(nil).CloseTransactionAsSnapshot), ctx, transactionPolicy)
+}
+
+// CloseTransactionIfClean mocks base method.
+func (m *MockMutableState) CloseTransactionIfClean(verifyOnly bool) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CloseTransactionIfClean", verifyOnly)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CloseTransactionIfClean indicates an expected call of CloseTransactionIfClean.
+func (mr *MockMutableStateMockRecorder) CloseTransactionIfClean(verifyOnly any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransactionIfClean", reflect.TypeOf((*MockMutableState)(nil).CloseTransactionIfClean), verifyOnly)
 }
 
 // ContinueAsNewMinBackoff mocks base method.
@@ -3097,6 +3143,20 @@ func (mr *MockMutableStateMockRecorder) HasCompletedAnyWorkflowTask() *gomock.Ca
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasCompletedAnyWorkflowTask", reflect.TypeOf((*MockMutableState)(nil).HasCompletedAnyWorkflowTask))
 }
 
+// HasExclusiveBinding mocks base method.
+func (m *MockMutableState) HasExclusiveBinding() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasExclusiveBinding")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// HasExclusiveBinding indicates an expected call of HasExclusiveBinding.
+func (mr *MockMutableStateMockRecorder) HasExclusiveBinding() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasExclusiveBinding", reflect.TypeOf((*MockMutableState)(nil).HasExclusiveBinding))
+}
+
 // HasParentExecution mocks base method.
 func (m *MockMutableState) HasParentExecution() bool {
 	m.ctrl.T.Helper()
@@ -3109,6 +3169,20 @@ func (m *MockMutableState) HasParentExecution() bool {
 func (mr *MockMutableStateMockRecorder) HasParentExecution() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasParentExecution", reflect.TypeOf((*MockMutableState)(nil).HasParentExecution))
+}
+
+// HasPendingSessionActivities mocks base method.
+func (m *MockMutableState) HasPendingSessionActivities() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "HasPendingSessionActivities")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// HasPendingSessionActivities indicates an expected call of HasPendingSessionActivities.
+func (mr *MockMutableStateMockRecorder) HasPendingSessionActivities() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "HasPendingSessionActivities", reflect.TypeOf((*MockMutableState)(nil).HasPendingSessionActivities))
 }
 
 // HasPendingWorkflowTask mocks base method.
@@ -3527,6 +3601,18 @@ func (mr *MockMutableStateMockRecorder) RejectWorkflowExecutionUpdate(updateID, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RejectWorkflowExecutionUpdate", reflect.TypeOf((*MockMutableState)(nil).RejectWorkflowExecutionUpdate), updateID, arg1)
 }
 
+// RemoveDueChasmMemoryTimers mocks base method.
+func (m *MockMutableState) RemoveDueChasmMemoryTimers(fired *tasks.ChasmMemoryTimerTask) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "RemoveDueChasmMemoryTimers", fired)
+}
+
+// RemoveDueChasmMemoryTimers indicates an expected call of RemoveDueChasmMemoryTimers.
+func (mr *MockMutableStateMockRecorder) RemoveDueChasmMemoryTimers(fired any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RemoveDueChasmMemoryTimers", reflect.TypeOf((*MockMutableState)(nil).RemoveDueChasmMemoryTimers), fired)
+}
+
 // RemoveSpeculativeWorkflowTaskTimeoutTask mocks base method.
 func (m *MockMutableState) RemoveSpeculativeWorkflowTaskTimeoutTask() {
 	m.ctrl.T.Helper()
@@ -3552,6 +3638,34 @@ func (m *MockMutableState) RetryActivity(ai *persistence.ActivityInfo, arg1 *fai
 func (mr *MockMutableStateMockRecorder) RetryActivity(ai, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RetryActivity", reflect.TypeOf((*MockMutableState)(nil).RetryActivity), ai, arg1)
+}
+
+// SessionInfo mocks base method.
+func (m *MockMutableState) SessionInfo() *session.SessionInfo {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SessionInfo")
+	ret0, _ := ret[0].(*session.SessionInfo)
+	return ret0
+}
+
+// SessionInfo indicates an expected call of SessionInfo.
+func (mr *MockMutableStateMockRecorder) SessionInfo() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SessionInfo", reflect.TypeOf((*MockMutableState)(nil).SessionInfo))
+}
+
+// SessionWorkerQueue mocks base method.
+func (m *MockMutableState) SessionWorkerQueue() string {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SessionWorkerQueue")
+	ret0, _ := ret[0].(string)
+	return ret0
+}
+
+// SessionWorkerQueue indicates an expected call of SessionWorkerQueue.
+func (mr *MockMutableStateMockRecorder) SessionWorkerQueue() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SessionWorkerQueue", reflect.TypeOf((*MockMutableState)(nil).SessionWorkerQueue))
 }
 
 // SetBaseWorkflow mocks base method.
@@ -3657,9 +3771,11 @@ func (mr *MockMutableStateMockRecorder) SetSpeculativeWorkflowTaskTimeoutTask(ta
 }
 
 // SetStickyTaskQueue mocks base method.
-func (m *MockMutableState) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) {
+func (m *MockMutableState) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetStickyTaskQueue", name, scheduleToStartTimeout)
+	ret := m.ctrl.Call(m, "SetStickyTaskQueue", name, scheduleToStartTimeout)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
 // SetStickyTaskQueue indicates an expected call of SetStickyTaskQueue.
@@ -3922,6 +4038,21 @@ func (m *MockMutableState) UpdateLastRunningClock(arg0 []*persistence0.WorkflowE
 func (mr *MockMutableStateMockRecorder) UpdateLastRunningClock(arg0 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLastRunningClock", reflect.TypeOf((*MockMutableState)(nil).UpdateLastRunningClock), arg0)
+}
+
+// UpdateNonExclusiveWorkerBinding mocks base method.
+func (m *MockMutableState) UpdateNonExclusiveWorkerBinding(options *session.WorkerSessionOptions, workerInstanceKey string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateNonExclusiveWorkerBinding", options, workerInstanceKey)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateNonExclusiveWorkerBinding indicates an expected call of UpdateNonExclusiveWorkerBinding.
+func (mr *MockMutableStateMockRecorder) UpdateNonExclusiveWorkerBinding(options, workerInstanceKey any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateNonExclusiveWorkerBinding", reflect.TypeOf((*MockMutableState)(nil).UpdateNonExclusiveWorkerBinding), options, workerInstanceKey)
 }
 
 // UpdateResetRunID mocks base method.

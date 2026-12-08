@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/server/api/historyservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/chasmtest"
 	"go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common"
@@ -92,7 +93,7 @@ func TestMigrateToWorkflow_BlockedByTimeSkipping(t *testing.T) {
 }
 
 func TestMigrateToWorkflowTask_DoesNotPropagateDisabledTimeSkipping(t *testing.T) {
-	env := newTestEnv(t, withMockEngine())
+	env := newTestEnv(t)
 	env.NodeBackend.HandleGetExecutionInfo = func() *persistencespb.WorkflowExecutionInfo {
 		return &persistencespb.WorkflowExecutionInfo{
 			TimeSkippingInfo: &persistencespb.TimeSkippingInfo{
@@ -101,10 +102,6 @@ func TestMigrateToWorkflowTask_DoesNotPropagateDisabledTimeSkipping(t *testing.T
 		}
 	}
 	env.Scheduler.WorkflowMigration = &schedulerpb.WorkflowMigrationState{}
-
-	readCtx := env.ReadContext()
-	env.ExpectReadComponent(readCtx, env.Scheduler)
-	env.ExpectUpdateComponent(env.MutableContext(), env.Scheduler)
 
 	historyClient := historyservicemock.NewMockHistoryServiceClient(env.Ctrl)
 	historyClient.EXPECT().StartWorkflowExecution(gomock.Any(), gomock.Any()).
@@ -121,19 +118,16 @@ func TestMigrateToWorkflowTask_DoesNotPropagateDisabledTimeSkipping(t *testing.T
 		HistoryClient:    historyClient,
 		SaMapperProvider: searchattribute.NewTestMapperProvider(nil),
 	})
-	require.NoError(t, handler.Execute(
-		env.EngineContext(),
-		chasm.ComponentRef{},
-		chasm.TaskAttributes{},
-		&schedulerpb.SchedulerMigrateToWorkflowTask{},
-	))
+	dropped, err := chasmtest.ExecuteSideEffectTask(context.Background(), env.engine, env.Scheduler, handler,
+		chasm.TaskAttributes{}, &schedulerpb.SchedulerMigrateToWorkflowTask{})
+	require.NoError(t, err)
+	require.False(t, dropped)
 	require.True(t, env.Scheduler.Closed)
 }
 
 func TestMigrateToWorkflow_SavesPreMigrationState(t *testing.T) {
 	sched, ctx, _ := setupSchedulerForTest(t)
 
-	// Pause the schedule before migration with custom notes.
 	sched.Schedule.State.Paused = true
 	sched.Schedule.State.Notes = "user paused"
 
@@ -173,7 +167,6 @@ func TestMigrateToWorkflow_Idempotent(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Second call succeeds without error (no-op).
 	_, err = sched.MigrateToWorkflow(ctx, &schedulerpb.MigrateToWorkflowRequest{
 		NamespaceId: namespaceID,
 		ScheduleId:  scheduleID,
@@ -196,14 +189,12 @@ func TestMigrateToWorkflow_Sentinel(t *testing.T) {
 func TestPatch_UnpauseBlockedDuringMigration(t *testing.T) {
 	sched, ctx, _ := setupSchedulerForTest(t)
 
-	// Initiate migration.
 	_, err := sched.MigrateToWorkflow(ctx, &schedulerpb.MigrateToWorkflowRequest{
 		NamespaceId: namespaceID,
 		ScheduleId:  scheduleID,
 	})
 	require.NoError(t, err)
 
-	// Attempt to unpause should fail.
 	_, err = sched.Patch(ctx, &schedulerpb.PatchScheduleRequest{
 		NamespaceId: namespaceID,
 		FrontendRequest: &workflowservice.PatchScheduleRequest{
@@ -229,8 +220,7 @@ func TestPatch_RejectedDuringMigration(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Every patch mutation, including action-producing patches, must be fenced
-	// while the migration task prepares its V1 snapshot.
+	// Every patch, including action-producing ones, is fenced while the migration task prepares its V1 snapshot.
 	_, err = sched.Patch(ctx, &schedulerpb.PatchScheduleRequest{
 		NamespaceId: namespaceID,
 		FrontendRequest: &workflowservice.PatchScheduleRequest{
@@ -258,7 +248,6 @@ func TestUpdate_RejectedDuringMigration(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	// Update should be rejected outright when a migration is pending.
 	newSchedule := defaultSchedule()
 	newSchedule.State.Paused = false
 	newSchedule.State.Notes = "user unpaused"

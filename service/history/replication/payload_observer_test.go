@@ -58,7 +58,7 @@ func TestPayloadObserverTrackedReceipts(t *testing.T) {
 				clientShardKey:          ClusterShardKey{ClusterID: 2, ShardID: 7},
 				highPriorityTaskTracker: NewExecutableTaskTracker(box.Logger, box.MetricsHandler),
 				taskConverter:           NewExecutableTaskConverter(box), laneFeedback: NewNoopLaneFeedbackProvider(),
-				logger: box.Logger, lanesEnabled: true, maxLanes: 1, memberLanes: make(map[string]*memberLane),
+				logger: box.Logger, lanesEnabled: true, maxLanes: 1, memberLanes: make(map[string]*receiverLane),
 			}
 			processMessages := receiver.processMessages
 			if tc.legacy {

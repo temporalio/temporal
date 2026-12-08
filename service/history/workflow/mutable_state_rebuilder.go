@@ -147,8 +147,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 
 	taskGenerator := GetTaskGeneratorProvider().NewTaskGenerator(b.shard, b.mutableState)
 
-	// Need to clear the sticky task queue because workflow turned to passive.
-	b.mutableState.ClearStickyTaskQueue()
+	// Need to clear the sticky task queue because workflow turned to passive. A worker binding is kept though: it is rebuilt
+	// from history.
+	b.mutableState.ClearStickyTaskQueue(historyi.StickyClearForStateRebuild)
 	executionInfo := b.mutableState.GetExecutionInfo()
 	executionInfo.LastFirstEventId = firstEvent.GetEventId()
 
@@ -273,6 +274,9 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 				attributes.GetSuggestContinueAsNewReasons(),
 			)
 			if err != nil {
+				return nil, err
+			}
+			if err := b.mutableState.ApplySessionInfo(attributes.GetSessionInfo()); err != nil {
 				return nil, err
 			}
 

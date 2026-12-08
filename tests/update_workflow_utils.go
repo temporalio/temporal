@@ -66,15 +66,14 @@ func updateWorkflowRequest(
 }
 
 func sendUpdateNoErrorInternal(s testcore.Env, tv *testvars.TestVars, waitPolicy *updatepb.WaitPolicy) <-chan *workflowservice.UpdateWorkflowExecutionResponse {
-	s.T().Helper()
-	retCh := make(chan *workflowservice.UpdateWorkflowExecutionResponse)
-	syncCh := make(chan struct{})
+	t := s.T() //nolint:staticcheck // SA1019: callers provide the owning test handle through Env.
+	t.Helper()
+	updateResultCh := sendUpdateInternal(testcore.NewContext(t.Context()), s, tv, waitPolicy, true)
+
+	retCh := make(chan *workflowservice.UpdateWorkflowExecutionResponse, 1)
 	go func() {
-		urCh := sendUpdateInternal(testcore.NewContext(), s, tv, waitPolicy, true)
-		syncCh <- struct{}{}
-		retCh <- (<-urCh).response
+		retCh <- (<-updateResultCh).response
 	}()
-	<-syncCh
 	return retCh
 }
 
@@ -85,13 +84,25 @@ func sendUpdateInternal(
 	waitPolicy *updatepb.WaitPolicy,
 	requireNoError bool,
 ) <-chan updateResponseErr {
-	s.T().Helper()
+	t := s.T() //nolint:staticcheck // SA1019: callers provide the owning test handle through Env.
+	t.Helper()
 
-	updateResultCh := make(chan updateResponseErr)
+	updateResultCh := make(chan updateResponseErr, 1)
+	var updateErrors chan error
+	if requireNoError {
+		updateErrors = make(chan error, 1)
+		t.Cleanup(func() {
+			select {
+			case err := <-updateErrors:
+				require.NoError(t, err, "update %s", tv.UpdateID())
+			default:
+			}
+		})
+	}
 	go func() {
 		updateResp, updateErr := s.FrontendClient().UpdateWorkflowExecution(ctx, updateWorkflowRequest(s, tv, waitPolicy))
-		if requireNoError && updateErr != nil {
-			s.T().Errorf("Update failed: %v", updateErr)
+		if requireNoError && updateErr != nil && t.Context().Err() == nil {
+			updateErrors <- updateErr
 		}
 		updateResultCh <- updateResponseErr{response: updateResp, err: updateErr}
 	}()
