@@ -110,7 +110,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneRetirementWithContinuousWrites
 			}
 		}
 		require.NotEmpty(t, laneID, "the workflow was never sent on a lane")
-	}, 45*time.Second, 100*time.Millisecond)
+	}, await.Timeout(45*time.Second), await.PollFixed(100*time.Millisecond))
 	beforeRetirement := written.Load()
 	stopIsolation()
 	await.Require(s.T().Context(), s.T(), func(t *await.T) {
@@ -123,7 +123,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneRetirementWithContinuousWrites
 		}
 		require.True(t, retired, "the lane did not retire while its shard kept writing")
 		require.Greater(t, written.Load(), beforeRetirement)
-	}, 45*time.Second, 100*time.Millisecond)
+	}, await.Timeout(45*time.Second), await.PollFixed(100*time.Millisecond))
 	stopWriter()
 	result := await.Rcv(s.T(), done)
 	finished = true
@@ -142,7 +142,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneRetirementWithContinuousWrites
 		target, err := retirementHistory(t.Context(), standby.FrontendClient(), s.namespaceName, execution)
 		require.NoError(t, err)
 		protorequire.ProtoEqual(t, source, target)
-	}, 45*time.Second, 100*time.Millisecond)
+	}, await.Timeout(45*time.Second), await.PollFixed(100*time.Millisecond))
 }
 
 func retirementMessages(cluster *testcore.TestCluster) []*replicationspb.WorkflowReplicationMessages {
@@ -246,7 +246,7 @@ func (s *streamBasedReplicationTestSuite) laneRetirementBacklog(drainCap float64
 			}
 		}
 		require.True(t, seen, "the lane must consume its initial token before building backlog")
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 
 	const backlogSize = 64
 	executions := make([]*commonpb.WorkflowExecution, 0, backlogSize)
@@ -293,7 +293,7 @@ func (s *streamBasedReplicationTestSuite) laneRetirementBacklog(drainCap float64
 			target, err := retirementHistory(t.Context(), standby.FrontendClient(), namespaceName, execution)
 			require.NoError(t, err)
 			protorequire.ProtoEqual(t, source, target)
-		}, 30*time.Second, 100*time.Millisecond)
+		}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 	}
 	var resends int64
 	for _, recording := range capture.SnapshotMetric(metrics.ReplicationTasksBackFill.Name()) {

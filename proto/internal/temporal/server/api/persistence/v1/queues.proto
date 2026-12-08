@@ -16,17 +16,28 @@ message TaskKey {
 message QueueState {
   map<int64, QueueReaderState> reader_states = 1;
   TaskKey exclusive_reader_high_watermark = 2;
+  // Distinct 16-byte namespace IDs referenced by index from
+  // NamespaceIdPredicateAttributes.namespace_id_indexes.
+  repeated bytes namespace_id_table = 3;
 }
 
 message QueueReaderState {
   repeated QueueSliceScope scopes = 1;
+  // Each group holds one predicate and every range that carries it. Readers expand the groups
+  // into ordinary scopes and treat them as a union with `scopes`.
+  repeated QueueSlicePredicateGroup predicate_groups = 2;
   // Lanes owned by this reader in addition to its scopes. Only replication stream
   // readers use lanes. While lanes exist, the overall and HIGH-priority scopes cover
   // every lane's resume position, so readers that ignore lanes can replay all lane tasks.
-  repeated QueueReaderLane lanes = 2;
+  repeated QueueReaderLane lanes = 3;
   // Resume position of the replication HIGH priority default lane while lanes exist.
   // Unset when the reader has no lanes.
-  TaskKey replication_lane_default_cursor = 3;
+  TaskKey replication_lane_default_cursor = 4;
+}
+
+message QueueSlicePredicateGroup {
+  Predicate predicate = 1;
+  repeated QueueSliceRange ranges = 2;
 }
 
 // QueueReaderLane is a lane owned by a queue reader.

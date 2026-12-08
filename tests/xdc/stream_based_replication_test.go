@@ -171,7 +171,7 @@ func (s *streamBasedReplicationTestSuite) switchToLaneStreams() {
 			}
 			require.True(t, laneSender && laneReceiver, "clusters did not create lane stream senders and receivers")
 		}
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(200*time.Millisecond))
 }
 
 func (s *streamBasedReplicationTestSuite) TearDownSuite() {
@@ -1553,7 +1553,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneIsolation() {
 		require.True(t, s.sawLaneMessage(func(messages *replicationspb.WorkflowReplicationMessages) bool {
 			return messages.GetLaneInfo().GetLaneId() != "" && len(messages.GetReplicationTasks()) > 0
 		}), "no replication tasks were sent on a lane")
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 	// The workflow started last, while the namespace was isolated, replicates to the standby.
 	await.Require(context.Background(), s.T(), func(t *await.T) {
 		_, err := s.clusters[1].FrontendClient().DescribeWorkflowExecution(t.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
@@ -1561,7 +1561,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneIsolation() {
 			Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
 		})
 		require.NoError(t, err)
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 
 	for _, stop := range stopIsolating {
 		stop()
@@ -1570,7 +1570,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneIsolation() {
 		require.True(t, s.sawLaneMessage(func(messages *replicationspb.WorkflowReplicationMessages) bool {
 			return messages.GetLaneInfo().GetRetire()
 		}), "the lane did not retire")
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 }
 
 // sawLaneMessage reports whether any cluster recorded a replication stream message that

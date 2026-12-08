@@ -165,9 +165,9 @@ func TestSelectedStreamIsValid(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctrl := gomock.NewController(t)
-			sender := NewMockManagedStreamSender(ctrl)
+			sender := NewMockStreamSender(ctrl)
 			sender.EXPECT().IsValid().Return(tc.streamValid).AnyTimes()
-			receiver := NewMockManagedStreamReceiver(ctrl)
+			receiver := NewMockStreamReceiver(ctrl)
 			receiver.EXPECT().IsValid().Return(tc.streamValid).AnyTimes()
 			newSelector := func() *streamImplementationSelector {
 				return &streamImplementationSelector{
@@ -177,14 +177,14 @@ func TestSelectedStreamIsValid(t *testing.T) {
 			}
 
 			selectedSender := &selectedStreamSender{
-				ManagedStreamSender: sender,
-				implementation:      tc.implementation,
-				selector:            newSelector(),
+				StreamSender:   sender,
+				implementation: tc.implementation,
+				selector:       newSelector(),
 			}
 			selectedReceiver := &selectedStreamReceiver{
-				ManagedStreamReceiver: receiver,
-				implementation:        tc.implementation,
-				selector:              newSelector(),
+				StreamReceiver: receiver,
+				implementation: tc.implementation,
+				selector:       newSelector(),
 			}
 			require.Equal(t, tc.expected, selectedSender.IsValid())
 			require.Equal(t, tc.expected, selectedReceiver.IsValid())
@@ -218,7 +218,7 @@ func TestStreamSenderFactory(t *testing.T) {
 	}
 
 	legacySender := newSender()
-	require.IsType(t, &StreamSenderImpl{}, legacySender.ManagedStreamSender)
+	require.IsType(t, &StreamSenderImpl{}, legacySender.StreamSender)
 
 	dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
 		Sender: []dynamicconfig.ReplicationStreamImplementationRule{
@@ -230,7 +230,7 @@ func TestStreamSenderFactory(t *testing.T) {
 	require.Equal(t, streamImplementationLane, implementation)
 
 	laneSender := newSender()
-	require.IsType(t, &laneStreamSender{}, laneSender.ManagedStreamSender)
+	require.IsType(t, &laneStreamSender{}, laneSender.StreamSender)
 	require.Equal(t, streamImplementationLane, laneSender.implementation)
 }
 
@@ -253,7 +253,7 @@ func TestStreamReceiverFactory(t *testing.T) {
 	}
 
 	legacyReceiver := newReceiver()
-	require.IsType(t, &StreamReceiverImpl{}, legacyReceiver.ManagedStreamReceiver)
+	require.IsType(t, &StreamReceiverImpl{}, legacyReceiver.StreamReceiver)
 
 	dc.OverrideSetting(dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
 		Receiver: []dynamicconfig.ReplicationStreamImplementationRule{
@@ -265,7 +265,7 @@ func TestStreamReceiverFactory(t *testing.T) {
 	require.Equal(t, streamImplementationLane, implementation)
 
 	laneReceiver := newReceiver()
-	require.IsType(t, &laneStreamReceiver{}, laneReceiver.ManagedStreamReceiver)
+	require.IsType(t, &laneStreamReceiver{}, laneReceiver.StreamReceiver)
 	require.Equal(t, streamImplementationLane, laneReceiver.implementation)
 }
 
@@ -389,9 +389,9 @@ func TestStreamFactoriesScopeInvalidRules(t *testing.T) {
 						sender := NewStreamSenderFactory(nil).NewStreamSender(nil, shard, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config).(*selectedStreamSender)
 						selected, selectImplementation = sender.implementation, sender.selector.selectImplementation
 						if tc.implementation == "lane" {
-							require.IsType(t, &laneStreamSender{}, sender.ManagedStreamSender)
+							require.IsType(t, &laneStreamSender{}, sender.StreamSender)
 						} else {
-							require.IsType(t, &StreamSenderImpl{}, sender.ManagedStreamSender)
+							require.IsType(t, &StreamSenderImpl{}, sender.StreamSender)
 						}
 					} else {
 						metadata := cluster.NewMockMetadata(ctrl)
@@ -400,9 +400,9 @@ func TestStreamFactoriesScopeInvalidRules(t *testing.T) {
 						receiver := NewStreamReceiverFactory(NewNoopLaneFeedbackProvider()).NewStreamReceiver(toolbox, nil, NewClusterShardKey(1, 7), NewClusterShardKey(2, 1)).(*selectedStreamReceiver)
 						selected, selectImplementation = receiver.implementation, receiver.selector.selectImplementation
 						if tc.implementation == "lane" {
-							require.IsType(t, &laneStreamReceiver{}, receiver.ManagedStreamReceiver)
+							require.IsType(t, &laneStreamReceiver{}, receiver.StreamReceiver)
 						} else {
-							require.IsType(t, &StreamReceiverImpl{}, receiver.ManagedStreamReceiver)
+							require.IsType(t, &StreamReceiverImpl{}, receiver.StreamReceiver)
 						}
 					}
 					require.Equal(t, tc.implementation, selected)
@@ -445,9 +445,9 @@ func TestSelectedStreamLogsLiveConfigErrors(t *testing.T) {
 				sender := NewStreamSenderFactory(nil).NewStreamSender(nil, shard, nil, nil, nil, "remote", 1, NewClusterShardKey(2, 1), NewClusterShardKey(1, 7), config).(*selectedStreamSender)
 				require.Equal(t, streamImplementationLegacy, sender.implementation)
 				// Stand in for a started stream.
-				started := NewMockManagedStreamSender(ctrl)
+				started := NewMockStreamSender(ctrl)
 				started.EXPECT().IsValid().Return(true).AnyTimes()
-				sender.ManagedStreamSender = started
+				sender.StreamSender = started
 				isValid = sender.IsValid
 			} else {
 				metadata := cluster.NewMockMetadata(ctrl)
@@ -455,9 +455,9 @@ func TestSelectedStreamLogsLiveConfigErrors(t *testing.T) {
 				toolbox := ProcessToolBox{Config: config, ClusterMetadata: metadata, MetricsHandler: metrics.NoopMetricsHandler, Logger: log.NewNoopLogger(), ThrottledLogger: throttled}
 				receiver := NewStreamReceiverFactory(NewNoopLaneFeedbackProvider()).NewStreamReceiver(toolbox, nil, NewClusterShardKey(1, 7), NewClusterShardKey(2, 1)).(*selectedStreamReceiver)
 				require.Equal(t, streamImplementationLegacy, receiver.implementation)
-				started := NewMockManagedStreamReceiver(ctrl)
+				started := NewMockStreamReceiver(ctrl)
 				started.EXPECT().IsValid().Return(true).AnyTimes()
-				receiver.ManagedStreamReceiver = started
+				receiver.StreamReceiver = started
 				isValid = receiver.IsValid
 			}
 

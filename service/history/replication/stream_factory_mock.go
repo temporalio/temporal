@@ -18,170 +18,6 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
-// MockManagedStreamSender is a mock of ManagedStreamSender interface.
-type MockManagedStreamSender struct {
-	ctrl     *gomock.Controller
-	recorder *MockManagedStreamSenderMockRecorder
-	isgomock struct{}
-}
-
-// MockManagedStreamSenderMockRecorder is the mock recorder for MockManagedStreamSender.
-type MockManagedStreamSenderMockRecorder struct {
-	mock *MockManagedStreamSender
-}
-
-// NewMockManagedStreamSender creates a new mock instance.
-func NewMockManagedStreamSender(ctrl *gomock.Controller) *MockManagedStreamSender {
-	mock := &MockManagedStreamSender{ctrl: ctrl}
-	mock.recorder = &MockManagedStreamSenderMockRecorder{mock}
-	return mock
-}
-
-// EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockManagedStreamSender) EXPECT() *MockManagedStreamSenderMockRecorder {
-	return m.recorder
-}
-
-// IsValid mocks base method.
-func (m *MockManagedStreamSender) IsValid() bool {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "IsValid")
-	ret0, _ := ret[0].(bool)
-	return ret0
-}
-
-// IsValid indicates an expected call of IsValid.
-func (mr *MockManagedStreamSenderMockRecorder) IsValid() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsValid", reflect.TypeOf((*MockManagedStreamSender)(nil).IsValid))
-}
-
-// Key mocks base method.
-func (m *MockManagedStreamSender) Key() ClusterShardKeyPair {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Key")
-	ret0, _ := ret[0].(ClusterShardKeyPair)
-	return ret0
-}
-
-// Key indicates an expected call of Key.
-func (mr *MockManagedStreamSenderMockRecorder) Key() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Key", reflect.TypeOf((*MockManagedStreamSender)(nil).Key))
-}
-
-// Start mocks base method.
-func (m *MockManagedStreamSender) Start() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Start")
-}
-
-// Start indicates an expected call of Start.
-func (mr *MockManagedStreamSenderMockRecorder) Start() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockManagedStreamSender)(nil).Start))
-}
-
-// Stop mocks base method.
-func (m *MockManagedStreamSender) Stop() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Stop")
-}
-
-// Stop indicates an expected call of Stop.
-func (mr *MockManagedStreamSenderMockRecorder) Stop() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockManagedStreamSender)(nil).Stop))
-}
-
-// Wait mocks base method.
-func (m *MockManagedStreamSender) Wait() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Wait")
-}
-
-// Wait indicates an expected call of Wait.
-func (mr *MockManagedStreamSenderMockRecorder) Wait() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Wait", reflect.TypeOf((*MockManagedStreamSender)(nil).Wait))
-}
-
-// MockManagedStreamReceiver is a mock of ManagedStreamReceiver interface.
-type MockManagedStreamReceiver struct {
-	ctrl     *gomock.Controller
-	recorder *MockManagedStreamReceiverMockRecorder
-	isgomock struct{}
-}
-
-// MockManagedStreamReceiverMockRecorder is the mock recorder for MockManagedStreamReceiver.
-type MockManagedStreamReceiverMockRecorder struct {
-	mock *MockManagedStreamReceiver
-}
-
-// NewMockManagedStreamReceiver creates a new mock instance.
-func NewMockManagedStreamReceiver(ctrl *gomock.Controller) *MockManagedStreamReceiver {
-	mock := &MockManagedStreamReceiver{ctrl: ctrl}
-	mock.recorder = &MockManagedStreamReceiverMockRecorder{mock}
-	return mock
-}
-
-// EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockManagedStreamReceiver) EXPECT() *MockManagedStreamReceiverMockRecorder {
-	return m.recorder
-}
-
-// IsValid mocks base method.
-func (m *MockManagedStreamReceiver) IsValid() bool {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "IsValid")
-	ret0, _ := ret[0].(bool)
-	return ret0
-}
-
-// IsValid indicates an expected call of IsValid.
-func (mr *MockManagedStreamReceiverMockRecorder) IsValid() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsValid", reflect.TypeOf((*MockManagedStreamReceiver)(nil).IsValid))
-}
-
-// Key mocks base method.
-func (m *MockManagedStreamReceiver) Key() ClusterShardKeyPair {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Key")
-	ret0, _ := ret[0].(ClusterShardKeyPair)
-	return ret0
-}
-
-// Key indicates an expected call of Key.
-func (mr *MockManagedStreamReceiverMockRecorder) Key() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Key", reflect.TypeOf((*MockManagedStreamReceiver)(nil).Key))
-}
-
-// Start mocks base method.
-func (m *MockManagedStreamReceiver) Start() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Start")
-}
-
-// Start indicates an expected call of Start.
-func (mr *MockManagedStreamReceiverMockRecorder) Start() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockManagedStreamReceiver)(nil).Start))
-}
-
-// Stop mocks base method.
-func (m *MockManagedStreamReceiver) Stop() {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "Stop")
-}
-
-// Stop indicates an expected call of Stop.
-func (mr *MockManagedStreamReceiverMockRecorder) Stop() *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Stop", reflect.TypeOf((*MockManagedStreamReceiver)(nil).Stop))
-}
-
 // MockStreamSenderFactory is a mock of StreamSenderFactory interface.
 type MockStreamSenderFactory struct {
 	ctrl     *gomock.Controller
@@ -207,10 +43,10 @@ func (m *MockStreamSenderFactory) EXPECT() *MockStreamSenderFactoryMockRecorder 
 }
 
 // NewStreamSender mocks base method.
-func (m *MockStreamSenderFactory) NewStreamSender(server historyservice.HistoryService_StreamWorkflowReplicationMessagesServer, shardContext interfaces.ShardContext, historyEngine interfaces.Engine, ssRateLimiter ServerSchedulerRateLimiter, taskConverter SourceTaskConverter, clientClusterName string, clientClusterShardCount int32, clientShardKey, serverShardKey ClusterShardKey, config *configs.Config) ManagedStreamSender {
+func (m *MockStreamSenderFactory) NewStreamSender(server historyservice.HistoryService_StreamWorkflowReplicationMessagesServer, shardContext interfaces.ShardContext, historyEngine interfaces.Engine, ssRateLimiter ServerSchedulerRateLimiter, taskConverter SourceTaskConverter, clientClusterName string, clientClusterShardCount int32, clientShardKey, serverShardKey ClusterShardKey, config *configs.Config) StreamSender {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "NewStreamSender", server, shardContext, historyEngine, ssRateLimiter, taskConverter, clientClusterName, clientClusterShardCount, clientShardKey, serverShardKey, config)
-	ret0, _ := ret[0].(ManagedStreamSender)
+	ret0, _ := ret[0].(StreamSender)
 	return ret0
 }
 
@@ -245,10 +81,10 @@ func (m *MockStreamReceiverFactory) EXPECT() *MockStreamReceiverFactoryMockRecor
 }
 
 // NewStreamReceiver mocks base method.
-func (m *MockStreamReceiverFactory) NewStreamReceiver(processToolBox ProcessToolBox, taskConverter ExecutableTaskConverter, clientShardKey, serverShardKey ClusterShardKey) ManagedStreamReceiver {
+func (m *MockStreamReceiverFactory) NewStreamReceiver(processToolBox ProcessToolBox, taskConverter ExecutableTaskConverter, clientShardKey, serverShardKey ClusterShardKey) StreamReceiver {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "NewStreamReceiver", processToolBox, taskConverter, clientShardKey, serverShardKey)
-	ret0, _ := ret[0].(ManagedStreamReceiver)
+	ret0, _ := ret[0].(StreamReceiver)
 	return ret0
 }
 

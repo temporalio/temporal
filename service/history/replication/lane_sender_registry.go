@@ -97,7 +97,11 @@ func newSenderLaneRegistry(persistedDefaultCursor int64, persisted []*persistenc
 		if queues.FromPersistenceTaskKey(rangeState.GetInclusiveMin()).CompareTo(queues.FromPersistenceTaskKey(rangeState.GetExclusiveMax())) > 0 {
 			return nil, fmt.Errorf("persisted replication lane %q has an inverted range", persistedLane.GetLogicalKey())
 		}
-		scope := queues.FromPersistenceScope(persistedLane.GetScope())
+		// Lanes are saved without a namespace ID table, so their namespace IDs are always strings.
+		scope, unresolved := queues.FromPersistenceScope(persistedLane.GetScope(), nil)
+		if unresolved {
+			return nil, fmt.Errorf("persisted replication lane %q has unresolvable namespace indexes", persistedLane.GetLogicalKey())
+		}
 		filter, err := laneFilterFromScope(scope)
 		if err != nil {
 			return nil, fmt.Errorf("persisted replication lane %q: %w", persistedLane.GetLogicalKey(), err)
@@ -483,7 +487,7 @@ func (r *senderLaneRegistry) BuildReaderState(attr *replicationspb.SyncReplicati
 		scope.Range.InclusiveMin = tasks.NewImmediateKey(resume)
 		state.Lanes = append(state.Lanes, &persistencespb.QueueReaderLane{
 			LogicalKey:  logicalKey,
-			Scope:       queues.ToPersistenceScope(scope),
+			Scope:       queues.ToPersistenceScope(scope, nil),
 			PolicyState: lane.policyState,
 		})
 		state.Scopes[laneReaderOverallScopeIndex].Range.InclusiveMin.TaskId = min(

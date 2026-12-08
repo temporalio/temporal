@@ -12,7 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
-	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/attribute"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -1550,9 +1550,9 @@ func (s *laneStreamSenderSuite) TestSendTasks_SkipStuckTask_EmitsWideEvent() {
 	s.Require().Len(capture.records, 1)
 	rec := capture.records[0]
 	s.Equal(wideevents.ReplicationLifecycleEventName, rec.EventName())
-	fields := map[string]otellog.Value{}
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal(string(wideevents.ReplicationSkipped), fields["phase"].AsString())
