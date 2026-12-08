@@ -3585,14 +3585,14 @@ func (wh *WorkflowHandler) createScheduleCHASM(
 	})
 	if err != nil {
 		// The CHASM handler returns NotFound when the key is occupied by a
-		// sentinel (written by a V1-path node that raced us). Translate to
-		// WorkflowExecutionAlreadyStarted so the SDK can map it to
-		// ErrScheduleAlreadyRunning.
+		// sentinel: a V1-path create, possibly this request's own earlier
+		// attempt, is in progress or died after phase 1.
 		if isSchedulerErrorLegacyRoutable(err) {
-			wh.logger.Warn("CreateSchedule race detected: sentinel found at CHASM key",
-				tag.ScheduleID(request.ScheduleId))
-			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-				fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+			wh.logger.Warn("CreateSchedule: sentinel found at CHASM key",
+				tag.ScheduleID(request.ScheduleId),
+				tag.WorkflowNamespace(request.Namespace),
+				tag.RequestID(request.RequestId))
+			return nil, errScheduleCreationBlockedBySentinel(request.ScheduleId)
 		}
 		var alreadyExistsErr *serviceerror.AlreadyExists
 		if errors.As(err, &alreadyExistsErr) {
@@ -3715,11 +3715,14 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 				return nil, checkErr
 			}
 			if !isReal {
-				// A dummy workflow exists — a CHASM-path node raced us.
-				wh.logger.Warn("CreateSchedule race detected: sentinel found at V1 key",
-					tag.ScheduleID(request.ScheduleId))
-				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
-					fmt.Sprintf("schedule %q: concurrent creation detected", request.ScheduleId), "", "")
+				// A dummy workflow holds the V1 key: a CHASM-path create, possibly
+				// this request's own earlier attempt, is in progress or died after
+				// phase 1.
+				wh.logger.Warn("CreateSchedule: sentinel found at V1 key",
+					tag.ScheduleID(request.ScheduleId),
+					tag.WorkflowNamespace(request.Namespace),
+					tag.RequestID(request.RequestId))
+				return nil, errScheduleCreationBlockedBySentinel(request.ScheduleId)
 			}
 			return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
 				fmt.Sprintf("schedule %q is already registered", request.ScheduleId), "", "")
@@ -3733,6 +3736,17 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	}, nil
 }
 
+// errScheduleCreationBlockedBySentinel is returned when the other create path's
+// sentinel holds the phase-2 key. It is retryable, not AlreadyStarted: the
+// sentinel may be from a create that died (or from this request's own earlier
+// attempt on the other path), in which case no schedule exists, and the SDK
+// would otherwise report ErrScheduleAlreadyRunning. Creates succeed once the
+// sentinel expires.
+func errScheduleCreationBlockedBySentinel(scheduleID string) error {
+	return serviceerror.NewUnavailablef(
+		"schedule %q: another creation is in progress or was interrupted, retry later", scheduleID)
+}
+
 // writeSchedulerWorkflowSentinel starts a dummy workflow to reserve the V1
 // workflow ID space for the given schedule ID. The dummy workflow sleeps for a
 // fixed duration and then completes, releasing the reservation.
@@ -3742,12 +3756,14 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 	request *workflowservice.CreateScheduleRequest,
 ) error {
 	startReq := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:                request.Namespace,
-		WorkflowId:               scheduler.WorkflowIDPrefix + request.ScheduleId,
-		WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
-		TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
-		Identity:                 request.Identity,
-		RequestId:                request.RequestId,
+		Namespace:    request.Namespace,
+		WorkflowId:   scheduler.WorkflowIDPrefix + request.ScheduleId,
+		WorkflowType: &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+		TaskQueue:    &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+		Identity:     request.Identity,
+		// Distinct from the request's own ID, or a V1-path retry of this request
+		// would dedup onto the dummy and report success with no scheduler.
+		RequestId:                chasmscheduler.SentinelRequestID(request.RequestId),
 		WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
 		WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
 		// Set TemporalNamespaceDivision so the dummy is hidden from
