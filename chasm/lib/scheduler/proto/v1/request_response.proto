@@ -89,6 +89,11 @@ message CreateSentinelRequest {
   string namespace = 2;
 
   string schedule_id = 3;
+
+  // The CreateSchedule request ID this sentinel is written on behalf of. When
+  // set, a CHASM create retried with the same request ID recognizes (and
+  // replaces) this sentinel instead of treating it as a foreign reservation.
+  string request_id = 4;
 }
 
 message CreateSentinelResponse {}
