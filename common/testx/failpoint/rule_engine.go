@@ -2,6 +2,7 @@ package failpoint
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -12,15 +13,19 @@ import (
 type ruleList struct {
 	seed  uint64
 	rules []*ruleState
+	// Get the emitter before passing a scope so variadic scopes can stay on the stack.
+	emit func() *observerList
 	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
 	byKey syncMap[registryKey, []candidate]
+	// missMu ensures activations are queued before any execution can use the candidates.
+	missMu sync.Mutex
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
 // seed changed, since the state holds draws of the seed.
-func newRuleList(set RuleSet, prev *ruleList) *ruleList {
-	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules))}
+func newRuleList(set RuleSet, prev *ruleList, emit func() *observerList) *ruleList {
+	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules)), emit: emit}
 	for i, rule := range set.Rules {
 		if kept := prev.find(set.Seed, rule); kept != nil {
 			next.rules[i] = kept
@@ -48,16 +53,16 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 
 // decide returns the result of the first rule that matches the key and the scope. That rule decides
 // even if it did not activate the key or the draw missed its faults: no later rule gets a say.
-func (l *ruleList) decide(key registryKey, scope Scope) ruleResult {
-	for _, c := range l.candidates(key) {
+func (l *ruleList) decide(ctx context.Context, key registryKey, scope Scope) ruleResult {
+	for _, c := range l.candidates(ctx, key) {
 		if c.rule.matchesScope(scope) {
-			return c.fire(l.seed, scope)
+			return c.fire(ctx, l, key.name, scope)
 		}
 	}
 	return ruleResult{}
 }
 
-func (l *ruleList) candidates(key registryKey) []candidate {
+func (l *ruleList) candidates(ctx context.Context, key registryKey) []candidate {
 	if cs, ok := l.byKey.load(key); ok {
 		return cs
 	}
@@ -68,14 +73,23 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 	if declared && info.kind != key.kind {
 		return nil
 	}
+	l.missMu.Lock()
+	defer l.missMu.Unlock()
+	if cs, ok := l.byKey.load(key); ok {
+		return cs
+	}
 	var cs []candidate
 	for _, rule := range l.rules {
 		if !rule.matchesKey(key, declared && info.exactOnly) {
 			continue
 		}
-		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, key.name)})
+		st, created := rule.keyState(l.seed, key.name)
+		if created {
+			l.emit().enqueue(ctx, Event{Kind: EventActivation, Name: key.name, Active: st.activated}, nil, &rule.rule)
+		}
+		cs = append(cs, candidate{rule: rule, key: st})
 	}
-	cs, _ = l.byKey.loadOrStore(key, cs)
+	l.byKey.loadOrStore(key, cs)
 	return cs
 }
 
@@ -127,13 +141,14 @@ func (r *ruleState) matchesScope(scope Scope) bool {
 	return r.rule.Scope.matches(scope)
 }
 
-func (r *ruleState) keyState(seed uint64, name string) *keyState {
+// keyState returns the state of the key, and whether this call created it.
+func (r *ruleState) keyState(seed uint64, name string) (*keyState, bool) {
 	if st, ok := r.keys.load(name); ok {
-		return st
+		return st, false
 	}
 	mix := nameMix(name)
-	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
-	return st
+	st, loaded := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
+	return st, !loaded
 }
 
 // faultFor returns the fault that a pick draw falls in.
@@ -160,7 +175,8 @@ type ruleResult struct {
 	released chan struct{}
 }
 
-func (c candidate) fire(seed uint64, scope Scope) ruleResult {
+func (c candidate) fire(ctx context.Context, list *ruleList, name string, scope Scope) ruleResult {
+	seed := list.seed
 	if !c.key.activated {
 		return ruleResult{}
 	}
@@ -173,10 +189,25 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
 	}
 	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
+	action := ActionOn
+	switch {
+	case result.err != nil:
+		action = ActionError
+	case fault.Delay != nil:
+		action = ActionDelay
+	}
 	if fault.Delay != nil {
 		result.delay = sampleDelay(*fault.Delay, seed, c.key.nameMix, n)
 		result.released = c.rule.released
 	}
+	list.emit().enqueue(ctx, Event{
+		Kind:      EventFire,
+		Name:      name,
+		Execution: n,
+		Action:    action,
+		Err:       result.err,
+		Delay:     result.delay,
+	}, scope, &c.rule.rule)
 	return result
 }
 

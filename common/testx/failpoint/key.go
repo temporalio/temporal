@@ -66,11 +66,12 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	if registry == nil {
 		return false
 	}
-	if fp := lookupRegistered[bool](registry, k.registryKey(), scope); fp != nil {
-		on, _ := fp.execute(context.Background(), nil)
+	key := k.registryKey()
+	if fp := lookupRegistered[bool](registry, key, scope); fp != nil {
+		on, _ := fp.execute(context.Background(), &registry.observers, nil, scope)
 		return on
 	}
-	return registry.fireRule(k.registryKey(), scope).fired
+	return registry.fireRule(context.Background(), key, scope).fired
 }
 
 // FaultKey is the key of a failpoint that can inject an error or hold an execution.
@@ -110,14 +111,15 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 }
 
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
-	if fp := lookupRegistered[error](registry, k.registryKey(), scope); fp != nil {
-		value, err := fp.execute(ctx, arg)
+	key := k.registryKey()
+	if fp := lookupRegistered[error](registry, key, scope); fp != nil {
+		value, err := fp.execute(ctx, &registry.observers, arg, scope)
 		if err != nil {
 			return err
 		}
 		return value
 	}
-	result := registry.fireRule(k.registryKey(), scope)
+	result := registry.fireRule(ctx, key, scope)
 	if result.delay > 0 {
 		config := actionConfig[error]{
 			action:   ActionPause,

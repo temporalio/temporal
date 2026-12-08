@@ -14,6 +14,8 @@ func UndeclaredSwitch(name string) Switch {
 	return Switch{keyBase{name: name}}
 }
 
+const ObserverQueueSize = observerQueueSize
+
 // MaxScopes is the number of counters that a key and a rule keep, one for each scope.
 var MaxScopes = maxScopes
 

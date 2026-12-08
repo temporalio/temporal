@@ -38,6 +38,7 @@ import (
 	"go.temporal.io/server/tests/testutils"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/freeport"
+	"go.uber.org/fx"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -386,21 +387,53 @@ func TestFailpointRegistry(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := loadConfig(t)
+			cfg := loadSQLiteConfig(t)
 			cfg.Failpoints.Enabled = tc.enabled
 			logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
 			logs := logger.StartCapture()
-			opts := []temporal.ServerOption{temporal.WithConfig(cfg), temporal.WithLogger(logger)}
+			opts := []temporal.ServerOption{
+				temporal.WithConfig(cfg),
+				temporal.WithLogger(logger),
+				temporal.WithCustomMetricsHandler(metrics.NoopMetricsHandler),
+			}
 			if tc.option != nil {
 				opts = append(opts, temporal.WithFailpointRegistry(tc.option))
 			}
 
-			provider, err := temporal.ServerOptionsProvider(opts)
+			key := faultinjection.FailpointWrapper(config.ClusterMDStoreName, "GetClusterMetadata").Before()
+			injected := errors.New("injected construction fault")
+			var registry *failpoint.Registry
+			var fired error
+			server, err := temporal.NewServerFx(fx.Options(
+				fx.Provide(temporal.ServerOptionsProvider),
+				fx.Invoke(func(r *failpoint.Registry) {
+					registry = r
+					if r != nil {
+						fp := failpoint.New(key)
+						fp.Return(injected)
+						remove := r.Set(fp, failpoint.AnyScope)
+						defer remove()
+						fired = key.Fail(t.Context(), r)
+					}
+				}),
+			), opts...)
 
 			require.NoError(t, err)
-			require.Equal(t, tc.wantRegistry, provider.FailpointRegistry != nil)
+			require.NoError(t, server.Stop())
+			require.Equal(t, tc.wantRegistry, registry != nil)
 			if tc.option != nil {
-				require.Same(t, tc.option, provider.FailpointRegistry)
+				require.Same(t, tc.option, registry)
+			}
+			if tc.wantRegistry {
+				require.ErrorIs(t, fired, injected)
+				logs.RequireContains(t, testlogger.CapturedLogPattern{
+					Level:   testlogger.Info,
+					Message: "Failpoint fired",
+					Tags: map[string]any{
+						"failpoint-key":   key.Name(),
+						"failpoint-error": injected.Error(),
+					},
+				})
 			}
 			warned := slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
 				return record.Level == testlogger.Warn && strings.HasPrefix(record.Message, "FAILPOINTS ARE ENABLED")

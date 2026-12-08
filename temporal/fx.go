@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -90,6 +91,7 @@ type (
 		app                        *fx.App
 		startupSynchronizationMode synchronizationModeParams
 		logger                     log.Logger
+		stopFailpointObserver      func()
 	}
 
 	serverOptionsProvider struct {
@@ -162,15 +164,38 @@ var (
 func NewServerFx(topLevelModule fx.Option, opts ...ServerOption) (*ServerFx, error) {
 	var s ServerFx
 	s.app = fx.New(
+		// Observe registered failpoints before the rest of the graph initializes persistence.
+		fx.Invoke(fx.Annotate(s.observeFailpoints, fx.ParamTags(`optional:"true"`))),
 		topLevelModule,
 		fx.Supply(opts),
 		fx.Populate(&s.startupSynchronizationMode),
 		fx.Populate(&s.logger),
 	)
 	if err := s.app.Err(); err != nil {
+		s.stopObservingFailpoints()
 		return nil, err
 	}
 	return &s, nil
+}
+
+func (s *ServerFx) observeFailpoints(registry *failpoint.Registry, logger log.Logger) {
+	if registry == nil {
+		return
+	}
+	stop := registry.ObserveWithContext(failpointrules.NewObserver(logger))
+	s.stopFailpointObserver = sync.OnceFunc(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := stop(ctx); err != nil {
+			logger.Warn("Dropped failpoint events that were not logged before shutdown", tag.Error(err))
+		}
+	})
+}
+
+func (s *ServerFx) stopObservingFailpoints() {
+	if s.stopFailpointObserver != nil {
+		s.stopFailpointObserver()
+	}
 }
 
 func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
@@ -328,6 +353,7 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 func (s *ServerFx) Start() error {
 	err := s.app.Start(context.Background())
 	if err != nil {
+		s.stopObservingFailpoints()
 		return err
 	}
 
@@ -343,6 +369,7 @@ func (s *ServerFx) Start() error {
 
 // Stop stops the server.
 func (s *ServerFx) Stop() error {
+	defer s.stopObservingFailpoints()
 	return s.app.Stop(context.Background())
 }
 
