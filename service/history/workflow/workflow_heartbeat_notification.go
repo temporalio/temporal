@@ -3,18 +3,15 @@ package workflow
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
-	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
-	persistencespb "go.temporal.io/server/api/persistence/v1"
-	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -32,9 +29,12 @@ import (
 // event (WorkflowExecutionUpdateAdmitted is only written when reapplying on reset).
 const WorkflowHeartbeatNotificationUpdateAdmittedMetricTag = "UpdateAdmitted"
 
-// isWorkflowHeartbeatNotificationEnabled checks rollout.
-func isWorkflowHeartbeatNotificationEnabled(
+// IsWorkflowHeartbeatNotificationEnabled checks whether the rollout includes the workflow.
+func IsWorkflowHeartbeatNotificationEnabled(
 	shardCtx historyi.ShardContext, namespaceName, workflowID string) bool {
+	if namespaceName == "" || workflowID == "" {
+		return false
+	}
 	config := shardCtx.GetConfig()
 	rolloutPercent := config.WorkflowHeartbeatNotificationRolloutPercent(namespaceName)
 	return dynamicconfig.RolloutAccepts(
@@ -139,61 +139,98 @@ func (c *ContextImpl) handleWorkflowHeartbeatNotification(
 			metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.With(inputHandler).Record(1)
 		}
 	}
-	if firstBufferedInput {
-		notification, err := NewWorkflowHeartbeatNotification(c.MutableState, filteredNewBufferedEventTypes[0])
-		if err != nil {
-			c.logger.Error("WHN: Unable to prepare workflow heartbeat notification", tag.Error(err))
-		} else {
-			SendWorkflowHeartbeatNotification(ctx, shardCtx, notification)
-		}
+	if !firstBufferedInput || !IsWorkflowHeartbeatNotificationEnabled(shardCtx, namespaceName, c.workflowKey.WorkflowID) {
+		return
 	}
+	triggerEventType := filteredNewBufferedEventTypes[0]
+	notification, err := BuildWorkflowHeartbeatNotification(c.MutableState, namespaceName, triggerEventType, c.metricsHandler)
+	if err != nil {
+		c.logger.Warn("WHN: Unable to prepare workflow heartbeat notification", tag.Error(err))
+		return
+	}
+	if notification == nil {
+		return
+	}
+	SendWorkflowHeartbeatNotification(ctx, shardCtx, notification)
 }
 
 type WorkflowHeartbeatNotification struct {
-	workflowKey   definition.WorkflowKey
-	namespaceName string
-	controlQueue  string
-	taskToken     []byte
-	// inputEventTypeName is a history event name or UPDATE_ADMITTED for an admitted Update.
-	inputEventTypeName string
+	workflowKey      definition.WorkflowKey
+	namespaceName    string
+	controlQueue     string
+	taskToken        []byte
+	triggerEventType string
 }
 
-// NewWorkflowHeartbeatNotification snapshots the started task while the workflow lease is held.
-// It returns nil if the worker didn't register a control queue or the task token can't be rebuilt.
-func NewWorkflowHeartbeatNotification(ms historyi.MutableState, inputEventTypeName string) (*WorkflowHeartbeatNotification, error) {
+// BuildWorkflowHeartbeatNotification snapshots the started task while the workflow lease is held.
+// It returns a nil notification and nil error when the worker has no control queue and does not support WHN.
+// It records build failures and unsupported workers when handler is non-nil.
+func BuildWorkflowHeartbeatNotification(
+	ms historyi.MutableState,
+	namespaceName, triggerEventType string,
+	handler metrics.Handler,
+) (notification *WorkflowHeartbeatNotification, retErr error) {
+	defer func() {
+		if handler == nil || (retErr == nil && notification != nil) {
+			return
+		}
+		resultTag := metrics.WorkflowHeartbeatNotificationNotSupportedTag()
+		if retErr != nil {
+			resultTag = metrics.WorkflowHeartbeatNotificationBuildErrorTag()
+		}
+		metrics.WorkflowHeartbeatNotificationResults.With(handler).Record(1,
+			metrics.NamespaceTag(namespaceName),
+			metrics.EventTypeTag(triggerEventType),
+			resultTag,
+		)
+	}()
+
+	if namespaceName == "" {
+		return nil, errors.New("workflow heartbeat notification has no namespace name")
+	}
+	if triggerEventType == "" {
+		return nil, errors.New("workflow heartbeat notification has no trigger event type")
+	}
+
 	info := ms.GetExecutionInfo()
+	if info == nil {
+		return nil, errors.New("workflow execution info is missing")
+	}
+	// old SDK versions don't report control queue for whn, we don't treat it as an error
 	controlQueue := info.GetWorkflowTaskWorkerControlQueue()
 	if controlQueue == "" {
 		return nil, nil
 	}
+
 	key := ms.GetWorkflowKey()
-	taskToken := RebuildCurrentWorkflowTaskToken(key, info)
-	if taskToken == nil {
-		return nil, nil
+	taskToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, info)
+	if err != nil {
+		return nil, err
 	}
 	token, err := tasktoken.NewSerializer().Serialize(taskToken)
 	if err != nil {
 		return nil, err
 	}
+
 	return &WorkflowHeartbeatNotification{
-		workflowKey:        key,
-		namespaceName:      ms.GetNamespaceEntry().Name().String(),
-		controlQueue:       controlQueue,
-		taskToken:          token,
-		inputEventTypeName: inputEventTypeName,
+		workflowKey:      key,
+		namespaceName:    namespaceName,
+		controlQueue:     controlQueue,
+		taskToken:        token,
+		triggerEventType: triggerEventType,
 	}, nil
 }
 
 // SendWorkflowHeartbeatNotification is called after the input transaction succeeds and returns without blocking.
 // A background goroutine dispatches the notification to the worker's control queue through Matching and waits
-// asynchronously for the worker's response, up to WorkflowHeartbeatNotificationDispatchTimeout. It is best
-// effort: failures are only logged.
+// asynchronously for the worker's response, up to WorkflowHeartbeatNotificationDispatchTimeout.
+// Delivery is best effort. Dispatch outcomes are recorded in metrics.
 func SendWorkflowHeartbeatNotification(
 	ctx context.Context,
 	shardCtx historyi.ShardContext,
 	notification *WorkflowHeartbeatNotification,
 ) {
-	if notification == nil || !isWorkflowHeartbeatNotificationEnabled(shardCtx, notification.namespaceName, notification.workflowKey.WorkflowID) {
+	if notification == nil || !IsWorkflowHeartbeatNotificationEnabled(shardCtx, notification.namespaceName, notification.workflowKey.WorkflowID) {
 		return
 	}
 	// TODO(experimental@whn): consider a bounded queue instead of a goroutine per notification, to cap
@@ -204,9 +241,22 @@ func SendWorkflowHeartbeatNotification(
 	//     is longer than WorkflowHeartbeatNotificationDispatchTimeout (500ms default). Check it is fast enough.
 	//   - A dedicated ctasks.FIFOScheduler with its own worker pool, where TrySubmit drops when the queue is full.
 	go func() {
+		logger := log.With(shardCtx.GetLogger(),
+			tag.WorkflowNamespace(notification.namespaceName),
+			tag.WorkflowID(notification.workflowKey.WorkflowID),
+			tag.WorkflowRunID(notification.workflowKey.RunID),
+		)
+		var panicErr error
+		defer log.CapturePanic(logger, &panicErr)
+
+		handler := shardCtx.GetMetricsHandler().WithTags(
+			metrics.NamespaceTag(notification.namespaceName),
+			metrics.EventTypeTag(notification.triggerEventType),
+		)
 		matchingClient, err := shardCtx.GetMatchingClient()
 		if err != nil {
-			shardCtx.GetLogger().Error("WHN: Unable to get Matching client for workflow heartbeat notification", tag.Error(err))
+			metrics.WorkflowHeartbeatNotificationResults.With(handler).Record(1, metrics.StringTag("result", "internal_error"))
+			logger.Error("WHN: Unable to get Matching client for workflow heartbeat notification", tag.Error(err))
 			return
 		}
 		command := &workerpb.WorkerCommand{Type: &workerpb.WorkerCommand_WorkflowHeartbeatNotification{
@@ -218,117 +268,120 @@ func SendWorkflowHeartbeatNotification(
 				},
 			},
 		}}
-		requestData, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{Commands: []*workerpb.WorkerCommand{command}})
+		request, err := workercommands.NewDispatchRequest(notification.workflowKey.NamespaceID, notification.controlQueue, []*workerpb.WorkerCommand{command})
 		if err != nil {
-			shardCtx.GetLogger().Error("WHN: Unable to encode workflow heartbeat notification", tag.Error(err))
+			metrics.WorkflowHeartbeatNotificationResults.With(handler).Record(1, metrics.StringTag("result", "internal_error"))
+			logger.Error("WHN: Unable to encode workflow heartbeat notification", tag.Error(err))
 			return
 		}
 		// TODO(experimental@whn): relax WorkflowHeartbeatNotificationDispatchTimeout once Matching keeps a shorter
 		// buffer than the 1s Nexus MinDispatchTaskTimeout for WHN commands.
-		matchCtx, matchCancel := context.WithTimeout(
+		dispatchCtx, dispatchCancel := context.WithTimeout(
 			context.WithoutCancel(ctx),
 			shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName),
 		)
-		defer matchCancel()
+		defer dispatchCancel()
 		dispatchStart := time.Now()
-		resp, err := matchingClient.DispatchNexusTask(matchCtx, &matchingservice.DispatchNexusTaskRequest{
-			NamespaceId: notification.workflowKey.NamespaceID,
-			TaskQueue: &taskqueuepb.TaskQueue{
-				Name: notification.controlQueue,
-				Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
-			},
-			Request: &nexuspb.Request{
-				Header: map[string]string{},
-				Variant: &nexuspb.Request_StartOperation{StartOperation: &nexuspb.StartOperationRequest{
-					Service:   workercommands.ServiceName,
-					Operation: workercommands.OperationName,
-					Payload: &commonpb.Payload{
-						Metadata: map[string][]byte{"encoding": []byte("binary/protobuf")},
-						Data:     requestData,
-					},
-				}},
-			},
-		})
-		recordWorkflowHeartbeatNotificationResult(shardCtx, notification, resp, err, time.Since(dispatchStart))
+		resp, err := matchingClient.DispatchNexusTask(dispatchCtx, request)
+		recordWorkflowHeartbeatNotificationResult(handler, logger, notification, resp, err, time.Since(dispatchStart))
 	}()
 }
 
 func recordWorkflowHeartbeatNotificationResult(
-	shardCtx historyi.ShardContext,
+	handler metrics.Handler,
+	logger log.Logger,
 	notification *WorkflowHeartbeatNotification,
 	resp *matchingservice.DispatchNexusTaskResponse,
 	err error,
 	latency time.Duration,
 ) {
-	handler := shardCtx.GetMetricsHandler().WithTags(
-		metrics.NamespaceTag(notification.namespaceName),
-		metrics.EventTypeTag(notification.inputEventTypeName),
-	)
 	metrics.WorkflowHeartbeatNotificationDeliveryLatency.With(handler).Record(latency)
-	var result commonnexus.DispatchResult
-	if err == nil {
-		result = commonnexus.ClassifyStartOperationDispatch(resp)
-	}
-	resultTag := workflowHeartbeatNotificationResult(result, err)
-	var workerResult *workerpb.WorkflowHeartbeatNotificationResult
-	if result.Outcome == commonnexus.DispatchOutcomeSyncSuccess {
-		workerResult = decodeWorkflowHeartbeatNotificationResult(resp)
-		resultTag = "invalid_response"
-		if workerResult != nil {
-			resultTag = workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(workerResult.GetOutcome())]
-		}
-	}
-	metrics.WorkflowHeartbeatNotificationResults.With(handler).Record(1, metrics.StringTag("result", resultTag))
-	logger := log.With(shardCtx.GetLogger(),
-		tag.WorkflowNamespace(notification.namespaceName),
-		tag.WorkflowID(notification.workflowKey.WorkflowID),
-		tag.WorkflowRunID(notification.workflowKey.RunID),
+	results := metrics.WorkflowHeartbeatNotificationResults.With(handler)
+	const (
+		dispatchTimeoutResult = "dispatch_timeout"
+		invalidResponseResult = "invalid_response"
 	)
-	switch {
-	case err != nil:
-		logger.Error("WHN: Unable to dispatch workflow heartbeat notification", tag.Error(err))
-	case result.Outcome == commonnexus.DispatchOutcomeRequestTimeout:
-		// No worker took the notification in time, which is expected for best effort delivery.
-	case workerResult.GetOutcome() == workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH:
-		logger.Info("WHN: Workflow heartbeat notification task token mismatch",
-			tag.NewStringTag("event_type", notification.inputEventTypeName),
-			tag.NewStringTag("notification_task_token", base64.StdEncoding.EncodeToString(notification.taskToken)),
-			tag.NewStringTag("current_task_token", base64.StdEncoding.EncodeToString(workerResult.GetCurrentTaskToken())),
-		)
-	default:
-		if workerErr := commonnexus.DispatchResultToError(result); workerErr != nil {
-			logger.Error("WHN: Worker failed workflow heartbeat notification", tag.Error(workerErr))
+
+	// Handle the Matching RPC's deadline or other RPC error before inspecting the response.
+	if err != nil {
+		resultTag := "dispatch_error"
+		if common.IsContextDeadlineExceededErr(err) {
+			resultTag = dispatchTimeoutResult
 		}
+		results.Record(1, metrics.StringTag("result", resultTag))
+		logger.Warn("WHN: Unable to dispatch workflow heartbeat notification", tag.Error(err))
+		return
+	}
+
+	// Classify the outer Nexus response, which can report a Matching timeout or a worker failure.
+	dispatchResult := commonnexus.ClassifyStartOperationDispatch(resp)
+	if !dispatchResult.Outcome.Succeeded() {
+		// Matching can time out waiting for a worker to take the notification or return a response.
+		if dispatchResult.Outcome == commonnexus.DispatchOutcomeRequestTimeout {
+			results.Record(1, metrics.StringTag("result", dispatchTimeoutResult))
+			logger.Warn("WHN: Timed out waiting for a worker to receive or respond to workflow heartbeat notification")
+			return
+		}
+		results.Record(1, metrics.StringTag("result", dispatchResult.OutcomeTag().Value))
+		if workerErr := commonnexus.DispatchResultToError(dispatchResult); workerErr != nil {
+			logger.Error("WHN: Worker failed workflow heartbeat notification", tag.Error(workerErr))
+		} else {
+			logger.Error("WHN: Unexpected Nexus response for workflow heartbeat notification",
+				tag.NewStringTag("outcome", string(dispatchResult.Outcome)),
+			)
+		}
+		return
+	}
+
+	// Decode the WHN result after Nexus accepts the command. Some successful outcomes carry no payload.
+	whnResult, decodeErr := decodeWorkflowHeartbeatNotificationResult(dispatchResult.OperationResult)
+	if decodeErr != nil {
+		results.Record(1, metrics.StringTag("result", invalidResponseResult))
+		logger.Warn("WHN: Unable to decode workflow heartbeat notification result", tag.Error(decodeErr))
+		return
+	}
+	if whnResult == nil {
+		resultTag := dispatchResult.OutcomeTag().Value
+		if dispatchResult.Outcome == commonnexus.DispatchOutcomeSyncSuccess {
+			resultTag = invalidResponseResult
+		}
+		results.Record(1, metrics.StringTag("result", resultTag))
+		logger.Warn("WHN: Nexus response did not include a workflow heartbeat notification result",
+			tag.NewStringTag("outcome", string(dispatchResult.Outcome)),
+		)
+		return
+	}
+	outcome := whnResult.GetOutcome()
+	results.Record(1, metrics.StringTag("result", workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(outcome)]))
+	if outcome == workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH {
+		logger.Info("WHN: Workflow heartbeat notification task token mismatch",
+			tag.NewStringTag("notification_task_token", base64.StdEncoding.EncodeToString(notification.taskToken)),
+			tag.NewStringTag("current_task_token", base64.StdEncoding.EncodeToString(whnResult.GetCurrentTaskToken())),
+		)
 	}
 }
 
-// workflowHeartbeatNotificationResult reuses the Nexus dispatch outcome tag values for the worker's answer.
-func workflowHeartbeatNotificationResult(result commonnexus.DispatchResult, err error) string {
-	switch {
-	case err == nil:
-		return result.OutcomeTag().Value
-	case common.IsContextDeadlineExceededErr(err):
-		return "dispatch_timeout"
-	default:
-		return "dispatch_error"
-	}
-}
-
-// decodeWorkflowHeartbeatNotificationResult returns nil if the worker's sync answer isn't a single WHN result.
-func decodeWorkflowHeartbeatNotificationResult(resp *matchingservice.DispatchNexusTaskResponse) *workerpb.WorkflowHeartbeatNotificationResult {
-	payload := resp.GetResponse().GetStartOperation().GetSyncSuccess().GetPayload()
-	if payload == nil {
-		return nil
+// decodeWorkflowHeartbeatNotificationResult returns a nil result for an empty payload.
+func decodeWorkflowHeartbeatNotificationResult(payload *commonpb.Payload) (*workerpb.WorkflowHeartbeatNotificationResult, error) {
+	data := payload.GetData()
+	if len(data) == 0 {
+		return nil, nil
 	}
 	var commandResponse workerservicepb.ExecuteCommandsResponse
-	if err := proto.Unmarshal(payload.GetData(), &commandResponse); err != nil || len(commandResponse.GetResults()) != 1 {
-		return nil
+	if err := proto.Unmarshal(data, &commandResponse); err != nil {
+		return nil, err
+	}
+	if len(commandResponse.GetResults()) != 1 {
+		return nil, errors.New("worker commands response must contain exactly one result")
 	}
 	result := commandResponse.GetResults()[0].GetWorkflowHeartbeatNotification()
-	if _, ok := workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(result.GetOutcome())]; result == nil || !ok {
-		return nil
+	if result == nil {
+		return nil, errors.New("worker commands response does not contain a workflow heartbeat notification result")
 	}
-	return result
+	if _, ok := workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(result.GetOutcome())]; !ok {
+		return nil, errors.New("workflow heartbeat notification result has an unknown outcome")
+	}
+	return result, nil
 }
 
 // hasPendingUpdateForWorkflowHeartbeatNotification checks for unsent Updates in the existing, current-version Registry.
@@ -337,23 +390,4 @@ func (c *ContextImpl) hasPendingUpdateForWorkflowHeartbeatNotification() bool {
 	return c.updateRegistry != nil &&
 		c.updateRegistry.FailoverVersion() == c.MutableState.GetCurrentVersion() &&
 		c.updateRegistry.HasOutgoingMessages(false)
-}
-
-// RebuildCurrentWorkflowTaskToken rebuilds the task token given to the worker for the started workflow task.
-// It returns nil if no workflow task is started or its started clock is unknown.
-func RebuildCurrentWorkflowTaskToken(key definition.WorkflowKey, info *persistencespb.WorkflowExecutionInfo) *tokenspb.Task {
-	if info.GetWorkflowTaskStartedEventId() == common.EmptyEventID || info.GetWorkflowTaskStartedClock() == nil {
-		return nil
-	}
-	return tasktoken.NewWorkflowTaskToken(
-		key.NamespaceID,
-		key.WorkflowID,
-		key.RunID,
-		info.GetWorkflowTaskScheduledEventId(),
-		info.GetWorkflowTaskStartedEventId(),
-		common.CloneProto(info.GetWorkflowTaskStartedTime()),
-		info.GetWorkflowTaskAttempt(),
-		common.CloneProto(info.GetWorkflowTaskStartedClock()),
-		info.GetWorkflowTaskVersion(),
-	)
 }

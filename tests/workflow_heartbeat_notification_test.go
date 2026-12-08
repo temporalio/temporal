@@ -362,8 +362,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesHeldWork
 	})
 }
 
-// TestNoPollerTimesOutAtDispatchTimeout checks that Matching answers with a RequestTimeout once
-// WorkflowHeartbeatNotificationDispatchTimeout passes, so the dispatch goroutine lives about that long.
+// TestNoPollerTimesOutAtDispatchTimeout checks that History records a dispatch timeout when no worker polls.
 func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeout() {
 	const dispatchTimeout = 1500 * time.Millisecond
 	env := testcore.NewEnv(s.T(),
@@ -380,7 +379,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeo
 	s.Await(func(s *WorkflowHeartbeatNotificationSuite) {
 		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
 		s.Len(results, 1)
-		s.Equal("handler_timeout", results[0].Tags["result"])
+		s.Equal("dispatch_timeout", results[0].Tags["result"])
 	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 	latencies := capture.Metric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name())
 	s.Len(latencies, 1)

@@ -18,7 +18,9 @@ import (
 	workerpb "go.temporal.io/api/worker/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -36,55 +38,177 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestNewWorkflowHeartbeatNotification(t *testing.T) {
+func TestBuildWorkflowHeartbeatNotification(t *testing.T) {
+	t.Parallel()
 	ctrl := gomock.NewController(t)
 	ms := historyi.NewMockMutableState(ctrl)
+	key := definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id")
 	clock := &clockspb.VectorClock{ClusterId: 1, ShardId: 2, Clock: 3}
+	startedTime := &timestamppb.Timestamp{Seconds: 100}
 	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 		WorkflowTaskScheduledEventId:   5,
 		WorkflowTaskStartedEventId:     6,
-		WorkflowTaskStartedTime:        timestamppb.New(time.Date(2026, 11, 8, 12, 0, 0, 0, time.UTC)),
+		WorkflowTaskStartedTime:        startedTime,
 		WorkflowTaskAttempt:            2,
 		WorkflowTaskVersion:            9,
 		WorkflowTaskStartedClock:       clock,
 		WorkflowTaskWorkerControlQueue: "control-queue",
 	})
-	ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"))
-	ms.EXPECT().GetNamespaceEntry().Return(tests.GlobalNamespaceEntry)
+	ms.EXPECT().GetWorkflowKey().Return(key)
 
-	notification, err := NewWorkflowHeartbeatNotification(ms, enumspb.EventType_name[int32(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)])
+	const namespaceName = "namespace-name"
+	const triggerEventType = "WorkflowExecutionSignaled"
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	defer handler.StopCapture(capture)
+	notification, err := BuildWorkflowHeartbeatNotification(ms, namespaceName, triggerEventType, handler)
 	require.NoError(t, err)
-	require.Equal(t, "control-queue", notification.controlQueue)
-	token, err := tasktoken.NewSerializer().Deserialize(notification.taskToken)
+	expectedToken, err := tasktoken.NewSerializer().Serialize(&tokenspb.Task{
+		NamespaceId:      key.NamespaceID,
+		WorkflowId:       key.WorkflowID,
+		RunId:            key.RunID,
+		ScheduledEventId: 5,
+		StartedEventId:   6,
+		StartedTime:      startedTime,
+		Attempt:          2,
+		Version:          9,
+		Clock:            clock,
+	})
 	require.NoError(t, err)
-	require.Equal(t, "namespace-id", token.GetNamespaceId())
-	require.Equal(t, int64(5), token.GetScheduledEventId())
-	require.Equal(t, int64(6), token.GetStartedEventId())
-	require.True(t, proto.Equal(clock, token.GetClock()))
+	require.Equal(t, &WorkflowHeartbeatNotification{
+		workflowKey:      key,
+		namespaceName:    namespaceName,
+		controlQueue:     "control-queue",
+		taskToken:        expectedToken,
+		triggerEventType: triggerEventType,
+	}, notification)
+	require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name()))
 }
 
-func TestNewWorkflowHeartbeatNotification_StartedClockUnknown(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	ms := historyi.NewMockMutableState(ctrl)
-	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
-		WorkflowTaskScheduledEventId:   5,
-		WorkflowTaskStartedEventId:     6,
-		WorkflowTaskWorkerControlQueue: "control-queue",
-	})
-	ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"))
+func TestBuildWorkflowHeartbeatNotificationWithoutControlQueue(t *testing.T) {
+	t.Parallel()
+	ms := historyi.NewMockMutableState(gomock.NewController(t))
+	ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{WorkflowTaskStartedEventId: 6})
 
-	notification, err := NewWorkflowHeartbeatNotification(ms, enumspb.EventType_name[int32(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)])
+	notification, err := BuildWorkflowHeartbeatNotification(ms, "namespace-name", "WorkflowExecutionSignaled", nil)
+
 	require.NoError(t, err)
 	require.Nil(t, notification)
 }
 
+func TestBuildWorkflowHeartbeatNotificationRecordsResult(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		info       *persistencespb.WorkflowExecutionInfo
+		wantErr    string
+		wantResult string
+	}{
+		{
+			name:       "worker without a control queue",
+			info:       &persistencespb.WorkflowExecutionInfo{WorkflowTaskStartedEventId: 6},
+			wantResult: "whn_not_supported",
+		},
+		{
+			name:       "missing execution info",
+			wantErr:    "workflow execution info is missing",
+			wantResult: "whn_build_error",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().GetExecutionInfo().Return(tc.info)
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+
+			const namespaceName = "namespace-name"
+			const triggerEventType = "WorkflowExecutionSignaled"
+			notification, err := BuildWorkflowHeartbeatNotification(ms, namespaceName, triggerEventType, handler)
+
+			require.Nil(t, notification)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			results := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			require.Len(t, results, 1)
+			require.Equal(t, int64(1), results[0].Value)
+			require.Equal(t, map[string]string{
+				"namespace":  namespaceName,
+				"event_type": triggerEventType,
+				"result":     tc.wantResult,
+			}, results[0].Tags)
+		})
+	}
+}
+
+func TestBuildWorkflowHeartbeatNotificationMissingPrerequisites(t *testing.T) {
+	t.Parallel()
+	type fields struct {
+		info          *persistencespb.WorkflowExecutionInfo
+		key           definition.WorkflowKey
+		namespaceName string
+		trigger       string
+	}
+	for _, tc := range []struct {
+		name    string
+		clear   func(*fields)
+		wantErr string
+	}{
+		{"execution info", func(f *fields) { f.info = nil }, "workflow execution info is missing"},
+		{"started event ID", func(f *fields) { f.info.WorkflowTaskStartedEventId = 0 }, "workflow task has not started"},
+		{"started clock", func(f *fields) { f.info.WorkflowTaskStartedClock = nil }, "started clock is missing"},
+		{"namespace ID", func(f *fields) { f.key.NamespaceID = "" }, "requires a namespace ID, workflow ID, and run ID"},
+		{"workflow ID", func(f *fields) { f.key.WorkflowID = "" }, "requires a namespace ID, workflow ID, and run ID"},
+		{"run ID", func(f *fields) { f.key.RunID = "" }, "requires a namespace ID, workflow ID, and run ID"},
+		{"scheduled event ID", func(f *fields) { f.info.WorkflowTaskScheduledEventId = 0 }, "scheduled event ID is missing"},
+		{"started time", func(f *fields) { f.info.WorkflowTaskStartedTime = nil }, "started time is missing"},
+		{"attempt", func(f *fields) { f.info.WorkflowTaskAttempt = 0 }, "attempt is missing"},
+		{"namespace name", func(f *fields) { f.namespaceName = "" }, "no namespace name"},
+		{"trigger event type", func(f *fields) { f.trigger = "" }, "no trigger event type"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			prerequisites := fields{
+				info: &persistencespb.WorkflowExecutionInfo{
+					WorkflowTaskWorkerControlQueue: "control-queue",
+					WorkflowTaskScheduledEventId:   5,
+					WorkflowTaskStartedEventId:     6,
+					WorkflowTaskStartedClock:       &clockspb.VectorClock{Clock: 1},
+					WorkflowTaskStartedTime:        &timestamppb.Timestamp{Seconds: 100},
+					WorkflowTaskAttempt:            1,
+				},
+				key:           definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
+				namespaceName: "namespace-name",
+				trigger:       "WorkflowExecutionSignaled",
+			}
+			tc.clear(&prerequisites)
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().GetExecutionInfo().Return(prerequisites.info).AnyTimes()
+			ms.EXPECT().GetWorkflowKey().Return(prerequisites.key).AnyTimes()
+
+			notification, err := BuildWorkflowHeartbeatNotification(ms, prerequisites.namespaceName, prerequisites.trigger, nil)
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Nil(t, notification)
+		})
+	}
+}
+
 func TestSendWorkflowHeartbeatNotification(t *testing.T) {
+	type logEntry struct {
+		message string
+		level   string
+	}
 	for _, tc := range []struct {
 		name           string
 		resp           *matchingservice.DispatchNexusTaskResponse
 		err            error
 		expectedResult string
 		expectedLog    string
+		expectedLevel  string
 	}{
 		{
 			name:           "worker accepted",
@@ -96,28 +220,47 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			resp:           whnWorkerResponse(t, workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH, []byte("current-token")),
 			expectedResult: "OUTCOME_TASK_TOKEN_MISMATCH",
 			expectedLog:    "WHN: Workflow heartbeat notification task token mismatch",
+			expectedLevel:  "info",
 		},
 		{
 			name:           "no current task",
 			resp:           whnWorkerResponse(t, workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH, nil),
 			expectedResult: "OUTCOME_TASK_TOKEN_MISMATCH",
 			expectedLog:    "WHN: Workflow heartbeat notification task token mismatch",
+			expectedLevel:  "info",
 		},
 		{
-			name: "invalid worker response",
+			name: "empty synchronous response",
 			resp: &matchingservice.DispatchNexusTaskResponse{Outcome: &matchingservice.DispatchNexusTaskResponse_Response{
 				Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{
 					Variant: &nexuspb.StartOperationResponse_SyncSuccess{SyncSuccess: &nexuspb.StartOperationResponse_Sync{}},
 				}}},
 			}},
 			expectedResult: "invalid_response",
+			expectedLog:    "WHN: Nexus response did not include a workflow heartbeat notification result",
+			expectedLevel:  "warn",
+		},
+		{
+			name: "malformed WHN payload",
+			resp: &matchingservice.DispatchNexusTaskResponse{Outcome: &matchingservice.DispatchNexusTaskResponse_Response{
+				Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{
+					Variant: &nexuspb.StartOperationResponse_SyncSuccess{SyncSuccess: &nexuspb.StartOperationResponse_Sync{
+						Payload: &commonpb.Payload{Data: []byte{0xff}},
+					}},
+				}}},
+			}},
+			expectedResult: "invalid_response",
+			expectedLog:    "WHN: Unable to decode workflow heartbeat notification result",
+			expectedLevel:  "warn",
 		},
 		{
 			name: "matching request timeout",
 			resp: &matchingservice.DispatchNexusTaskResponse{Outcome: &matchingservice.DispatchNexusTaskResponse_RequestTimeout{
 				RequestTimeout: &matchingservice.DispatchNexusTaskResponse_Timeout{},
 			}},
-			expectedResult: "handler_timeout",
+			expectedResult: "dispatch_timeout",
+			expectedLog:    "WHN: Timed out waiting for a worker to receive or respond to workflow heartbeat notification",
+			expectedLevel:  "warn",
 		},
 		{
 			name: "worker failed",
@@ -131,18 +274,54 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			}},
 			expectedResult: "handler_error:NOT_IMPLEMENTED",
 			expectedLog:    "WHN: Worker failed workflow heartbeat notification",
+			expectedLevel:  "error",
+		},
+		{
+			name: "worker operation failed",
+			resp: &matchingservice.DispatchNexusTaskResponse{Outcome: &matchingservice.DispatchNexusTaskResponse_Response{
+				Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{
+					Variant: &nexuspb.StartOperationResponse_Failure{Failure: &failurepb.Failure{Message: "operation failed"}},
+				}}},
+			}},
+			expectedResult: "failure",
+			expectedLog:    "WHN: Worker failed workflow heartbeat notification",
+			expectedLevel:  "error",
+		},
+		{
+			name: "worker failure without details",
+			resp: &matchingservice.DispatchNexusTaskResponse{
+				Outcome: &matchingservice.DispatchNexusTaskResponse_Failure{},
+			},
+			expectedResult: "handler_error:UNKNOWN",
+			expectedLog:    "WHN: Unexpected Nexus response for workflow heartbeat notification",
+			expectedLevel:  "error",
+		},
+		{
+			name:           "nil Matching response",
+			expectedResult: "handler_error:EMPTY_OUTCOME",
+			expectedLog:    "WHN: Worker failed workflow heartbeat notification",
+			expectedLevel:  "error",
+		},
+		{
+			name:           "missing Nexus outcome",
+			resp:           &matchingservice.DispatchNexusTaskResponse{},
+			expectedResult: "handler_error:EMPTY_OUTCOME",
+			expectedLog:    "WHN: Worker failed workflow heartbeat notification",
+			expectedLevel:  "error",
 		},
 		{
 			name:           "dispatch timeout",
 			err:            context.DeadlineExceeded,
 			expectedResult: "dispatch_timeout",
 			expectedLog:    "WHN: Unable to dispatch workflow heartbeat notification",
+			expectedLevel:  "warn",
 		},
 		{
 			name:           "dispatch error",
 			err:            serviceerror.NewUnavailable("unavailable"),
 			expectedResult: "dispatch_error",
 			expectedLog:    "WHN: Unable to dispatch workflow heartbeat notification",
+			expectedLevel:  "warn",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,29 +335,41 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			capture := metricsHandler.StartCapture()
 			defer metricsHandler.StopCapture(capture)
 			shard.EXPECT().GetMetricsHandler().Return(metricsHandler).AnyTimes()
-			logs := make(chan string, 1)
+			logs := make(chan logEntry, 1)
 			logger := log.NewMockLogger(ctrl)
-			logger.EXPECT().Error(gomock.Any(), gomock.Any()).Do(func(msg string, _ ...tag.Tag) { logs <- msg }).AnyTimes()
-			logger.EXPECT().Info(gomock.Any(), gomock.Any()).Do(func(msg string, _ ...tag.Tag) { logs <- msg }).AnyTimes()
+			logger.EXPECT().Error(gomock.Any(), gomock.Any()).Do(func(msg string, _ ...tag.Tag) {
+				logs <- logEntry{message: msg, level: "error"}
+			}).AnyTimes()
+			logger.EXPECT().Warn(gomock.Any(), gomock.Any()).Do(func(msg string, _ ...tag.Tag) {
+				logs <- logEntry{message: msg, level: "warn"}
+			}).AnyTimes()
+			logger.EXPECT().Info(gomock.Any(), gomock.Any()).Do(func(msg string, _ ...tag.Tag) {
+				logs <- logEntry{message: msg, level: "info"}
+			}).AnyTimes()
 			shard.EXPECT().GetLogger().Return(logger).AnyTimes()
 			delivered := make(chan *matchingservice.DispatchNexusTaskRequest, 1)
 			shard.EXPECT().GetMatchingClient().Return(&whnMatchingClient{delivered: delivered, resp: tc.resp, err: tc.err}, nil)
 			signaled := enumspb.EventType_name[int32(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)]
 
 			SendWorkflowHeartbeatNotification(context.Background(), shard, &WorkflowHeartbeatNotification{
-				workflowKey:        definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
-				namespaceName:      "namespace-name",
-				controlQueue:       "control-queue",
-				taskToken:          []byte("task-token"),
-				inputEventTypeName: signaled,
+				workflowKey:      definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
+				namespaceName:    "namespace-name",
+				controlQueue:     "control-queue",
+				taskToken:        []byte("task-token"),
+				triggerEventType: signaled,
 			})
 
 			select {
 			case request := <-delivered:
 				require.Equal(t, "namespace-id", request.GetNamespaceId())
 				require.Equal(t, "control-queue", request.GetTaskQueue().GetName())
+				require.Equal(t, enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS, request.GetTaskQueue().GetKind())
+				start := request.GetRequest().GetStartOperation()
+				require.Equal(t, "temporal.api.nexusservices.workerservice.v1.WorkerService", start.GetService())
+				require.Equal(t, "ExecuteCommands", start.GetOperation())
+				require.Equal(t, []byte("binary/protobuf"), start.GetPayload().GetMetadata()["encoding"])
 				var commands workerservicepb.ExecuteCommandsRequest
-				require.NoError(t, proto.Unmarshal(request.GetRequest().GetStartOperation().GetPayload().GetData(), &commands))
+				require.NoError(t, proto.Unmarshal(start.GetPayload().GetData(), &commands))
 				require.Equal(t, &workerpb.WorkflowHeartbeatNotificationCommand{
 					TaskToken: []byte("task-token"),
 					Execution: &commonpb.WorkflowExecution{WorkflowId: "workflow-id", RunId: "run-id"},
@@ -199,10 +390,127 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			require.Len(t, latencies, 1)
 			require.Equal(t, map[string]string{"namespace": "namespace-name", "event_type": signaled}, latencies[0].Tags)
 			if tc.expectedLog != "" {
-				require.Equal(t, tc.expectedLog, <-logs)
+				require.Equal(t, logEntry{message: tc.expectedLog, level: tc.expectedLevel}, await.Rcv(t, logs))
 			}
 		})
 	}
+}
+
+func TestRecordWorkflowHeartbeatNotificationAsyncSuccess(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	defer handler.StopCapture(capture)
+	logger := log.NewMockLogger(gomock.NewController(t))
+	logger.EXPECT().Warn("WHN: Nexus response did not include a workflow heartbeat notification result",
+		tag.NewStringTag("outcome", "async-success"),
+	)
+	resp := &matchingservice.DispatchNexusTaskResponse{Outcome: &matchingservice.DispatchNexusTaskResponse_Response{
+		Response: &nexuspb.Response{Variant: &nexuspb.Response_StartOperation{StartOperation: &nexuspb.StartOperationResponse{
+			Variant: &nexuspb.StartOperationResponse_AsyncSuccess{AsyncSuccess: &nexuspb.StartOperationResponse_Async{
+				OperationToken: "operation-token",
+			}},
+		}}},
+	}}
+
+	recordWorkflowHeartbeatNotificationResult(handler, logger, &WorkflowHeartbeatNotification{}, resp, nil, time.Millisecond)
+
+	recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+	require.Len(t, recordings, 1)
+	require.Equal(t, map[string]string{"result": "async_success"}, recordings[0].Tags)
+}
+
+func TestSendWorkflowHeartbeatNotificationFailsBeforeDispatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		workflowID  string
+		clientErr   error
+		expectedLog string
+	}{
+		{
+			name:        "matching client unavailable",
+			workflowID:  "workflow-id",
+			clientErr:   serviceerror.NewUnavailable("matching client unavailable"),
+			expectedLog: "WHN: Unable to get Matching client for workflow heartbeat notification",
+		},
+		{
+			name:        "request encoding fails",
+			workflowID:  "\xff", // Protobuf rejects invalid UTF-8 in string fields.
+			expectedLog: "WHN: Unable to encode workflow heartbeat notification",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			shard := historyi.NewMockShardContext(ctrl)
+			shard.EXPECT().GetConfig().Return(&configs.Config{
+				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 100 },
+			})
+			shard.EXPECT().GetMatchingClient().Return(matchingservicemock.NewMockMatchingServiceClient(ctrl), tc.clientErr)
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+			shard.EXPECT().GetMetricsHandler().Return(handler)
+			logger := log.NewMockLogger(ctrl)
+			shard.EXPECT().GetLogger().Return(logger)
+			logged := make(chan struct{}, 1)
+			const eventType = "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED"
+			logger.EXPECT().Error(tc.expectedLog, tag.WorkflowNamespace("namespace-name"), tag.WorkflowID(tc.workflowID),
+				tag.WorkflowRunID("run-id"), gomock.Any(),
+			).Do(func(string, ...tag.Tag) { logged <- struct{}{} })
+
+			SendWorkflowHeartbeatNotification(t.Context(), shard, &WorkflowHeartbeatNotification{
+				workflowKey:      definition.NewWorkflowKey("namespace-id", tc.workflowID, "run-id"),
+				namespaceName:    "namespace-name",
+				controlQueue:     "control-queue",
+				triggerEventType: eventType,
+			})
+
+			await.Rcv(t, logged)
+			recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			require.Len(t, recordings, 1)
+			require.Equal(t, int64(1), recordings[0].Value)
+			require.Equal(t, map[string]string{"namespace": "namespace-name", "event_type": eventType, "result": "internal_error"}, recordings[0].Tags)
+			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name()))
+		})
+	}
+}
+
+func TestSendWorkflowHeartbeatNotificationRecoversDispatchPanic(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	shard := historyi.NewMockShardContext(ctrl)
+	shard.EXPECT().GetConfig().Return(&configs.Config{
+		WorkflowHeartbeatNotificationRolloutPercent:  func(string) int { return 100 },
+		WorkflowHeartbeatNotificationDispatchTimeout: func(string) time.Duration { return 10 * time.Second },
+	}).AnyTimes()
+	shard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler)
+	matchingClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+	shard.EXPECT().GetMatchingClient().Return(matchingClient, nil)
+	dispatched := make(chan context.Context, 1)
+	matchingClient.EXPECT().DispatchNexusTask(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *matchingservice.DispatchNexusTaskRequest, _ ...grpc.CallOption) (*matchingservice.DispatchNexusTaskResponse, error) {
+			dispatched <- ctx
+			panic("test panic during WHN dispatch")
+		},
+	)
+	logger := log.NewMockLogger(ctrl)
+	shard.EXPECT().GetLogger().Return(logger)
+	logged := make(chan struct{}, 1)
+	logger.EXPECT().Error("Panic is captured", tag.WorkflowNamespace("namespace-name"), tag.WorkflowID("workflow-id"),
+		tag.WorkflowRunID("run-id"), gomock.Any(), gomock.Any(),
+	).Do(func(string, ...tag.Tag) { logged <- struct{}{} })
+
+	SendWorkflowHeartbeatNotification(t.Context(), shard, &WorkflowHeartbeatNotification{
+		workflowKey:      definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
+		namespaceName:    "namespace-name",
+		controlQueue:     "control-queue",
+		triggerEventType: "WorkflowExecutionSignaled",
+	})
+
+	await.Rcv(t, logged)
+	require.ErrorIs(t, await.Rcv(t, dispatched).Err(), context.Canceled)
 }
 
 func TestSendWorkflowHeartbeatNotificationDisabled(t *testing.T) {
@@ -213,6 +521,7 @@ func TestSendWorkflowHeartbeatNotificationDisabled(t *testing.T) {
 	})
 	SendWorkflowHeartbeatNotification(context.Background(), shard, &WorkflowHeartbeatNotification{
 		namespaceName: "namespace-name",
+		workflowKey:   definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
 	})
 }
 
@@ -315,7 +624,25 @@ func TestIsWorkflowHeartbeatNotificationEnabled(t *testing.T) {
 			shard.EXPECT().GetConfig().Return(&configs.Config{
 				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return tc.percent },
 			})
-			require.Equal(t, tc.want, isWorkflowHeartbeatNotificationEnabled(shard, "namespace", "workflow"))
+			require.Equal(t, tc.want, IsWorkflowHeartbeatNotificationEnabled(shard, "namespace", "workflow"))
+		})
+	}
+}
+
+func TestIsWorkflowHeartbeatNotificationEnabledRequiresNamespaceAndWorkflowID(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		namespaceName string
+		workflowID    string
+	}{
+		{name: "empty namespace", workflowID: "workflow"},
+		{name: "empty workflow ID", namespaceName: "namespace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			shard := historyi.NewMockShardContext(gomock.NewController(t))
+			require.False(t, IsWorkflowHeartbeatNotificationEnabled(shard, tc.namespaceName, tc.workflowID))
 		})
 	}
 }
@@ -330,8 +657,8 @@ func TestWorkflowHeartbeatNotificationRolloutIsSticky(t *testing.T) {
 	selected := 0
 	for i := range 100 {
 		workflowID := "workflow-" + strconv.Itoa(i)
-		first := isWorkflowHeartbeatNotificationEnabled(shard, "namespace", workflowID)
-		require.Equal(t, first, isWorkflowHeartbeatNotificationEnabled(shard, "namespace", workflowID))
+		first := IsWorkflowHeartbeatNotificationEnabled(shard, "namespace", workflowID)
+		require.Equal(t, first, IsWorkflowHeartbeatNotificationEnabled(shard, "namespace", workflowID))
 		if first {
 			selected++
 		}
@@ -419,6 +746,7 @@ func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 		bufferedTypes []string
 		firstType     string
 		nilNamespace  bool
+		prepareResult string
 	}{
 		{
 			name:          "first timer result",
@@ -426,6 +754,22 @@ func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_TIMER_FIRED},
 			bufferedTypes: []string{"TimerFired"},
 			firstType:     "TimerFired",
+		},
+		{
+			name:          "notification preparation fails",
+			started:       true,
+			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_TIMER_FIRED},
+			bufferedTypes: []string{"TimerFired"},
+			firstType:     "TimerFired",
+			prepareResult: "whn_build_error",
+		},
+		{
+			name:          "worker does not support workflow heartbeat notification",
+			started:       true,
+			newEvents:     []enumspb.EventType{enumspb.EVENT_TYPE_TIMER_FIRED},
+			bufferedTypes: []string{"TimerFired"},
+			firstType:     "TimerFired",
+			prepareResult: "whn_not_supported",
 		},
 		{
 			name:          "previous signal",
@@ -551,7 +895,33 @@ func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 			}
 			shard := historyi.NewMockShardContext(controller)
 			if tc.firstType != "" {
-				mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{})
+				shard.EXPECT().GetConfig().Return(&configs.Config{
+					WorkflowHeartbeatNotificationRolloutPercent: func(string) int {
+						if tc.prepareResult != "" {
+							return 100
+						}
+						return 0
+					},
+				})
+			}
+			switch tc.prepareResult {
+			case "whn_build_error":
+				mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+					WorkflowTaskWorkerControlQueue: "control-queue",
+					WorkflowTaskScheduledEventId:   1,
+					WorkflowTaskStartedEventId:     2,
+					WorkflowTaskStartedClock:       &clockspb.VectorClock{},
+					WorkflowTaskStartedTime:        &timestamppb.Timestamp{Seconds: 100},
+					WorkflowTaskAttempt:            1,
+				})
+				mutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("namespace-id", "\xff", "run-id"))
+				logger := log.NewMockLogger(controller)
+				logger.EXPECT().Warn("WHN: Unable to prepare workflow heartbeat notification", gomock.Any())
+				workflowContext.logger = logger
+			case "whn_not_supported":
+				mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{WorkflowTaskStartedEventId: 2})
+			default:
+				require.Empty(t, tc.prepareResult)
 			}
 			workflowContext.handleWorkflowHeartbeatNotification(context.Background(), shard, newEvents)
 
@@ -567,6 +937,17 @@ func TestHandleWorkflowHeartbeatNotification(t *testing.T) {
 			} else {
 				require.Len(t, first, 1)
 				require.Equal(t, tc.firstType, first[0].Tags["event_type"])
+			}
+			results := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			if tc.prepareResult != "" {
+				require.Len(t, results, 1)
+				require.Equal(t, map[string]string{
+					"namespace":  tests.GlobalNamespaceEntry.Name().String(),
+					"event_type": tc.firstType,
+					"result":     tc.prepareResult,
+				}, results[0].Tags)
+			} else {
+				require.Empty(t, results)
 			}
 		})
 	}

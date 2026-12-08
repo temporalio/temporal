@@ -24,14 +24,18 @@ import (
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/effect"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protomock"
+	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
@@ -212,6 +216,8 @@ func TestApplyRequestCountsBufferedUpdates(t *testing.T) {
 			WorkflowTaskStartedEventId:     6,
 			WorkflowTaskWorkerControlQueue: "control-queue",
 			WorkflowTaskStartedClock:       &clockspb.VectorClock{ShardId: 1, Clock: 1},
+			WorkflowTaskStartedTime:        &timestamppb.Timestamp{Seconds: 100},
+			WorkflowTaskAttempt:            1,
 		}).AnyTimes()
 		ms.EXPECT().GetNamespaceEntry().Return(namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns"}, nil, "")).AnyTimes()
 		ms.EXPECT().IsWorkflowCloseAttempted().Return(false).AnyTimes()
@@ -234,43 +240,48 @@ func TestApplyRequestCountsBufferedUpdates(t *testing.T) {
 	applyUpdate := func(t *testing.T, registry update.Registry, ms historyi.MutableState, id string) *Updater {
 		req := createUpdateRequest(id)
 		req.Request.Request.Input = &updatepb.Input{Name: "update"}
-		updater := &Updater{req: req}
+		shard := historyi.NewMockShardContext(gomock.NewController(t))
+		shard.EXPECT().GetConfig().Return(&configs.Config{
+			WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 100 },
+		}).AnyTimes()
+		shard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
+		updater := &Updater{shardCtx: shard, req: req}
 		action, err := updater.ApplyRequest(context.Background(), registry, ms)
 		require.NoError(t, err)
 		require.True(t, action.Noop)
-		require.True(t, updater.bufferedForWorkflowHeartbeatNotification)
+		require.True(t, updater.bufferedForWHN)
 		return updater
 	}
 
 	t.Run("earlier unsent Update", func(t *testing.T) {
 		ms := newMutableState(t)
 		registry := update.NewRegistry(ms)
-		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
-		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWorkflowHeartbeatNotification)
+		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWHN)
+		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWHN)
 	})
 
 	t.Run("buffered events", func(t *testing.T) {
 		ms := newMutableState(t, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
 		registry := update.NewRegistry(ms)
-		require.False(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
+		require.False(t, applyUpdate(t, registry, ms, "first").firstBufferedForWHN)
 	})
 
 	t.Run("non-input buffered event allows first Update", func(t *testing.T) {
 		ms := newMutableState(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED)
 		registry := update.NewRegistry(ms)
-		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
-		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWorkflowHeartbeatNotification)
+		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWHN)
+		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWHN)
 	})
 
 	t.Run("re-applied request keeps the notification", func(t *testing.T) {
 		ms := newMutableState(t)
 		registry := update.NewRegistry(ms)
 		updater := applyUpdate(t, registry, ms, "first")
-		require.NotNil(t, updater.whnNotification)
+		require.NotNil(t, updater.whnSnapshot)
 		_, err := updater.ApplyRequest(context.Background(), registry, ms)
 		require.NoError(t, err)
-		require.True(t, updater.firstBufferedForWorkflowHeartbeatNotification)
-		require.NotNil(t, updater.whnNotification)
+		require.True(t, updater.firstBufferedForWHN)
+		require.NotNil(t, updater.whnSnapshot)
 	})
 
 	t.Run("duplicate request is not counted", func(t *testing.T) {
@@ -280,9 +291,91 @@ func TestApplyRequestCountsBufferedUpdates(t *testing.T) {
 		duplicate := &Updater{req: createUpdateRequest("first")}
 		_, err := duplicate.ApplyRequest(context.Background(), registry, ms)
 		require.NoError(t, err)
-		require.False(t, duplicate.bufferedForWorkflowHeartbeatNotification)
-		require.Nil(t, duplicate.whnNotification)
+		require.False(t, duplicate.bufferedForWHN)
+		require.Nil(t, duplicate.whnSnapshot)
 	})
+}
+
+func TestPrepareWorkflowHeartbeatNotificationWithoutNotification(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		rolloutPercent int
+		controlQueue   string
+		wantResult     string
+	}{
+		{name: "rollout disabled"},
+		{name: "unsupported worker", rolloutPercent: 100, wantResult: "whn_not_supported"},
+		{name: "missing started clock", rolloutPercent: 100, controlQueue: "control-queue", wantResult: "whn_build_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			ms := historyi.NewMockMutableState(ctrl)
+			ms.EXPECT().GetNamespaceEntry().Return(namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns"}, nil, ""))
+			shard := historyi.NewMockShardContext(ctrl)
+			shard.EXPECT().GetConfig().Return(&configs.Config{
+				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return tc.rolloutPercent },
+			})
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+			shard.EXPECT().GetMetricsHandler().Return(handler) // Handle records the buffered input metrics.
+			if tc.rolloutPercent > 0 {
+				ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+					WorkflowTaskStartedEventId:     6,
+					WorkflowTaskWorkerControlQueue: tc.controlQueue,
+				})
+				shard.EXPECT().GetMetricsHandler().Return(handler) // Prepare records the result metric.
+			}
+			workflowKey := definition.NewWorkflowKey("ns-id", "wf-id", "run-id")
+			if tc.controlQueue != "" {
+				ms.EXPECT().GetWorkflowKey().Return(workflowKey)
+				logger := log.NewMockLogger(ctrl)
+				shard.EXPECT().GetLogger().Return(logger)
+				logger.EXPECT().Warn("WHN: Unable to prepare workflow heartbeat notification", gomock.Any())
+			}
+			updater := &Updater{
+				shardCtx:            shard,
+				req:                 createUpdateRequest("update"),
+				wfKey:               workflowKey,
+				bufferedForWHN:      true,
+				firstBufferedForWHN: true,
+			}
+
+			updater.prepareWorkflowHeartbeatNotification(ms)
+			require.Nil(t, updater.whnSnapshot)
+			updater.handleWorkflowHeartbeatNotification(t.Context(), "ns")
+
+			recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name()))
+			if tc.wantResult == "" {
+				require.Empty(t, recordings)
+				return
+			}
+			require.Len(t, recordings, 1)
+			require.Equal(t, map[string]string{"namespace": "ns", "event_type": "UpdateAdmitted", "result": tc.wantResult}, recordings[0].Tags)
+		})
+	}
+}
+
+func TestPrepareWorkflowHeartbeatNotificationRequiresMutableStateNamespace(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	ms := historyi.NewMockMutableState(ctrl)
+	ms.EXPECT().GetNamespaceEntry().Return(nil)
+	req := createUpdateRequest("update")
+	req.Request.Namespace = "request-namespace"
+	updater := &Updater{
+		shardCtx:            historyi.NewMockShardContext(ctrl),
+		req:                 req,
+		wfKey:               definition.NewWorkflowKey("ns-id", "wf-id", "run-id"),
+		firstBufferedForWHN: true,
+	}
+
+	updater.prepareWorkflowHeartbeatNotification(ms)
+
+	require.Nil(t, updater.whnSnapshot)
 }
 
 func TestApplyRequest_MarksNewUpdateWithNexusContext(t *testing.T) {
