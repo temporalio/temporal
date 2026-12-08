@@ -2350,6 +2350,12 @@ cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 de
 		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
 A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
 	)
+	QueueRangeCompleteBelowPersistedState = NewGlobalBoolSetting(
+		"history.queueRangeCompleteBelowPersistedState",
+		false,
+		`Makes scheduled queues (timer and archival) delete completed tasks only below the queue state saved in the shard record,
+so a shard's previous owner cannot delete tasks written by its new owner. Work in progress.`,
+	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
 		false,

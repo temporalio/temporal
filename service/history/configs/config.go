@@ -121,18 +121,19 @@ type Config struct {
 	StandbyTaskMissingEventsDiscardDelay dynamicconfig.DurationPropertyFnWithTaskTypeFilter
 	ChasmStandbyTaskDiscardDelay         dynamicconfig.DurationPropertyFnWithChasmTaskTypeFilter
 
-	QueuePendingTaskCriticalCount      dynamicconfig.IntPropertyFn
-	QueueReaderStuckCriticalAttempts   dynamicconfig.IntPropertyFn
-	QueueReaderStuckShadowMode         dynamicconfig.BoolPropertyFn
-	QueueCriticalSlicesCount           dynamicconfig.IntPropertyFn
-	QueuePendingTaskMaxCount           dynamicconfig.IntPropertyFn
-	QueueMaxPredicateSize              dynamicconfig.IntPropertyFn
-	QueueShrinkPredicateMaxPendingKeys dynamicconfig.IntPropertyFn
-	QueueRangeCompleteBatchSize        dynamicconfig.IntPropertyFn
-	QueueRangeCompleteTimeout          dynamicconfig.DurationPropertyFn
-	EnableQueueStateCompaction         dynamicconfig.BoolPropertyFn
-	QueueMoveGroupTaskCountBase        dynamicconfig.IntPropertyFn
-	QueueMoveGroupTaskCountMultiplier  dynamicconfig.FloatPropertyFn
+	QueuePendingTaskCriticalCount         dynamicconfig.IntPropertyFn
+	QueueReaderStuckCriticalAttempts      dynamicconfig.IntPropertyFn
+	QueueReaderStuckShadowMode            dynamicconfig.BoolPropertyFn
+	QueueCriticalSlicesCount              dynamicconfig.IntPropertyFn
+	QueuePendingTaskMaxCount              dynamicconfig.IntPropertyFn
+	QueueMaxPredicateSize                 dynamicconfig.IntPropertyFn
+	QueueShrinkPredicateMaxPendingKeys    dynamicconfig.IntPropertyFn
+	QueueRangeCompleteBatchSize           dynamicconfig.IntPropertyFn
+	QueueRangeCompleteTimeout             dynamicconfig.DurationPropertyFn
+	QueueRangeCompleteBelowPersistedState dynamicconfig.BoolPropertyFn
+	EnableQueueStateCompaction            dynamicconfig.BoolPropertyFn
+	QueueMoveGroupTaskCountBase           dynamicconfig.IntPropertyFn
+	QueueMoveGroupTaskCountMultiplier     dynamicconfig.FloatPropertyFn
 
 	TaskDLQEnabled                 dynamicconfig.BoolPropertyFn
 	TaskDLQUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
@@ -609,18 +610,19 @@ func NewConfig(
 		StandbyTaskMissingEventsDiscardDelay: dynamicconfig.StandbyTaskMissingEventsDiscardDelay.Get(dc),
 		ChasmStandbyTaskDiscardDelay:         dynamicconfig.ChasmStandbyTaskDiscardDelay.Get(dc),
 
-		QueuePendingTaskCriticalCount:      dynamicconfig.QueuePendingTaskCriticalCount.Get(dc),
-		QueueReaderStuckCriticalAttempts:   dynamicconfig.QueueReaderStuckCriticalAttempts.Get(dc),
-		QueueReaderStuckShadowMode:         dynamicconfig.QueueReaderStuckShadowMode.Get(dc),
-		QueueCriticalSlicesCount:           dynamicconfig.QueueCriticalSlicesCount.Get(dc),
-		QueuePendingTaskMaxCount:           dynamicconfig.QueuePendingTaskMaxCount.Get(dc),
-		QueueMaxPredicateSize:              dynamicconfig.QueueMaxPredicateSize.Get(dc),
-		QueueShrinkPredicateMaxPendingKeys: dynamicconfig.QueueShrinkPredicateMaxPendingKeys.Get(dc),
-		QueueRangeCompleteBatchSize:        dynamicconfig.QueueRangeCompleteBatchSize.Get(dc),
-		QueueRangeCompleteTimeout:          dynamicconfig.QueueRangeCompleteTimeout.Get(dc),
-		EnableQueueStateCompaction:         dynamicconfig.EnableQueueStateCompaction.Get(dc),
-		QueueMoveGroupTaskCountBase:        dynamicconfig.QueueMoveGroupTaskCountBase.Get(dc),
-		QueueMoveGroupTaskCountMultiplier:  dynamicconfig.QueueMoveGroupTaskCountMultiplier.Get(dc),
+		QueuePendingTaskCriticalCount:         dynamicconfig.QueuePendingTaskCriticalCount.Get(dc),
+		QueueReaderStuckCriticalAttempts:      dynamicconfig.QueueReaderStuckCriticalAttempts.Get(dc),
+		QueueReaderStuckShadowMode:            dynamicconfig.QueueReaderStuckShadowMode.Get(dc),
+		QueueCriticalSlicesCount:              dynamicconfig.QueueCriticalSlicesCount.Get(dc),
+		QueuePendingTaskMaxCount:              dynamicconfig.QueuePendingTaskMaxCount.Get(dc),
+		QueueMaxPredicateSize:                 dynamicconfig.QueueMaxPredicateSize.Get(dc),
+		QueueShrinkPredicateMaxPendingKeys:    dynamicconfig.QueueShrinkPredicateMaxPendingKeys.Get(dc),
+		QueueRangeCompleteBatchSize:           dynamicconfig.QueueRangeCompleteBatchSize.Get(dc),
+		QueueRangeCompleteTimeout:             dynamicconfig.QueueRangeCompleteTimeout.Get(dc),
+		QueueRangeCompleteBelowPersistedState: dynamicconfig.QueueRangeCompleteBelowPersistedState.Get(dc),
+		EnableQueueStateCompaction:            dynamicconfig.EnableQueueStateCompaction.Get(dc),
+		QueueMoveGroupTaskCountBase:           dynamicconfig.QueueMoveGroupTaskCountBase.Get(dc),
+		QueueMoveGroupTaskCountMultiplier:     dynamicconfig.QueueMoveGroupTaskCountMultiplier.Get(dc),
 
 		TaskDLQEnabled:                 dynamicconfig.HistoryTaskDLQEnabled.Get(dc),
 		TaskDLQUnexpectedErrorAttempts: dynamicconfig.HistoryTaskDLQUnexpectedErrorAttempts.Get(dc),
