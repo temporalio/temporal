@@ -129,10 +129,10 @@ func (s *streamBasedReplicationTestSuite) switchToLaneStreams() {
 		s.T().Cleanup(func() { captureHandler.StopCapture(captures[i]) })
 	}
 	for _, c := range s.clusters {
-		var rules []dynamicconfig.ReplicationStreamImplementationRule
+		var rules []dynamicconfig.ReplicationLaneStreamSelectionRule
 		for _, remote := range s.clusters {
 			if remote.ClusterName() != c.ClusterName() {
-				rules = append(rules, dynamicconfig.ReplicationStreamImplementationRule{
+				rules = append(rules, dynamicconfig.ReplicationLaneStreamSelectionRule{
 					RemoteCluster:  remote.ClusterName(),
 					Implementation: "lane",
 					ShardPercent:   100,
@@ -140,7 +140,7 @@ func (s *streamBasedReplicationTestSuite) switchToLaneStreams() {
 			}
 		}
 		c.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationStreamReceiverLanesEnabled, true)
-		c.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationStreamImplementation, dynamicconfig.ReplicationStreamImplementationSettings{
+		c.OverrideDynamicConfig(s.T(), dynamicconfig.ReplicationLaneStreamSelection, dynamicconfig.ReplicationLaneStreamSelectionSettings{
 			Sender:   rules,
 			Receiver: rules,
 		})
