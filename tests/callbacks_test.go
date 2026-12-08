@@ -231,7 +231,7 @@ func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelope
 		}
 		return false
 	}, await.Timeout(20*time.Second),
-		await.PollBackoff(200*time.Millisecond),
+		await.PollFixed(200*time.Millisecond),
 		await.Messagef("scheduler must observe completion of the legacy-token action after enabling the envelope gate"))
 }
 

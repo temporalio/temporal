@@ -437,7 +437,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 			}
 		}
 		require.FailNow(at, "schedule has not recorded the expected workflow status")
-	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("run %s should reach %s and be recorded on the schedule", runID, wantStatus))
+	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("run %s should reach %s and be recorded on the schedule", runID, wantStatus))
 
 	require.False(t, pausedAfter,
 		"a %s workflow must not pause a PauseOnFailure schedule by default "+
@@ -1083,7 +1083,7 @@ func TestScheduleV1ActionDelayMetrics(t *testing.T) {
 	await.RequireTrue(t, func() bool {
 		bufferSize, running := queryBufferAndRunning()
 		return activityCalls.Load() == 1 && bufferSize == 1 && running == 1
-	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("manual action should be running with the first scheduled action buffered"))
+	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("manual action should be running with the first scheduled action buffered"))
 	close(releaseManualActivity)
 
 	// Hold the first scheduled action open past the second scheduled tick, so the second
@@ -1098,7 +1098,7 @@ func TestScheduleV1ActionDelayMetrics(t *testing.T) {
 	await.RequireTrue(t, func() bool {
 		bufferSize, running := queryBufferAndRunning()
 		return activityCalls.Load() == 2 && bufferSize == 1 && running == 1
-	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("first scheduled action should be running with the second scheduled action buffered"))
+	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("first scheduled action should be running with the second scheduled action buffered"))
 	close(releaseFirstScheduledActivity)
 
 	// Do not describe the schedule while waiting. The second scheduled action must discover
@@ -6455,7 +6455,7 @@ func testPauseDuringIdleWindow(t *testing.T, newContext contextFactory) {
 
 	// The single allowed action fires, exhausting the budget and arming idle.
 	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
-		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the one allowed action must fire before pausing"))
+		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the one allowed action must fire before pausing"))
 
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Pause: "pause-during-idle"})
 

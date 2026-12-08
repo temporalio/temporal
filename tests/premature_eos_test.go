@@ -102,7 +102,7 @@ func (s *PrematureEosTestSuite) Test_SpeculativeWFTEventsLostAfterSignalMidHisto
 		s.NoError(descErr)
 		s.NotNil(desc)
 		s.NotNil(desc.GetPendingWorkflowTask())
-	}, await.Timeout(5*time.Second), await.PollBackoff(250*time.Millisecond), await.Messagef("speculative WFT should be scheduled after sending update"))
+	}, await.Timeout(5*time.Second), await.PollFixed(250*time.Millisecond), await.Messagef("speculative WFT should be scheduled after sending update"))
 
 	// Fetch page 1 via GetWorkflowExecutionHistory — mimicking what the SDK does when a
 	// workflow is evicted from its sticky cache and must replay history from scratch.

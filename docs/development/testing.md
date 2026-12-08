@@ -55,7 +55,7 @@ await.Require(ctx, t, func(t *await.T) {
     resp, err := client.GetStatus(t.Context())
     require.NoError(t, err)
     require.Equal(t, "ready", resp.Status)
-}, await.Timeout(5*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("waiting for client %s", clientID))
+}, await.Timeout(5*time.Second), await.PollFixed(200*time.Millisecond), await.Messagef("waiting for client %s", clientID))
 ```
 
 Use `RequireTrue` instead of testify's `Eventually` for simple local bool-returning predicates.

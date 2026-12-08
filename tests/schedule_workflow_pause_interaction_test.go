@@ -197,7 +197,7 @@ func setupPausedScheduledWorkflow(
 			}
 		}
 		return false
-	}, await.Timeout(scheduleStartWait), await.PollBackoff(scheduleStartPoll), await.Messagef("schedule should start its first workflow"))
+	}, await.Timeout(scheduleStartWait), await.PollFixed(scheduleStartPoll), await.Messagef("schedule should start its first workflow"))
 
 	// Pause that workflow.
 	_, err = env.FrontendClient().PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{
