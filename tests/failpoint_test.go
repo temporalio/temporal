@@ -7,8 +7,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/testing/failpointscope"
@@ -17,6 +20,7 @@ import (
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
+	"google.golang.org/grpc/codes"
 )
 
 type failpointSuite struct {
@@ -76,6 +80,53 @@ func (s *failpointSuite) TestChaosRules() {
 		s.AwaitTrue(tripped, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
 		s.False(matching.SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(primitives.SystemNamespaceID)...))
 	})
+
+	wrapper := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution")
+	for _, tc := range []struct {
+		name       string
+		key        failpoint.FaultKey
+		errorName  string
+		wantFault  any
+		wantStatus codes.Code
+		persisted  bool
+	}{
+		{name: "before", key: wrapper.Before(), errorName: "persistence.ResourceExhausted", wantFault: new(*serviceerror.ResourceExhausted), wantStatus: codes.ResourceExhausted},
+		{name: "after", key: wrapper.After(), errorName: "persistence.Timeout", wantFault: new(*persistence.TimeoutError), wantStatus: codes.DeadlineExceeded, persisted: true},
+	} {
+		s.RunSequential(tc.name, func(s *failpointSuite) {
+			env.OverrideDynamicConfig(dynamicconfig.TestingFailpointRules, failpoint.RuleSetSpec{
+				Rules: []failpoint.RuleSpec{{
+					Key:                   tc.key.Name(),
+					Scope:                 ruleScope,
+					ActivationProbability: new(1.0),
+					FireProbability:       new(1.0),
+					Errors:                map[string]*float64{tc.errorName: new(1.0)},
+				}},
+			})
+			s.Await(func(s *failpointSuite) {
+				s.ErrorAs(tc.key.FailWith(s.Context(), registry, nil, scope...), tc.wantFault)
+			}, await.Timeout(10*time.Second), await.PollFixed(50*time.Millisecond))
+
+			req := startWorkflowRequest(env, env.Tv().WithWorkflowID(tc.name))
+			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), req)
+			s.ErrorContains(err, "injected by a failpoint rule")
+			s.Equal(tc.wantStatus, serviceerror.ToStatus(err).Code())
+
+			namespaceID := env.NamespaceID().String()
+			shardID := common.WorkflowIDToHistoryShard(namespaceID, req.GetWorkflowId(), env.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
+			_, err = env.GetTestCluster().ExecutionManager().GetCurrentExecution(s.Context(), &persistence.GetCurrentExecutionRequest{
+				ShardID:     shardID,
+				NamespaceID: namespaceID,
+				WorkflowID:  req.GetWorkflowId(),
+				ArchetypeID: chasm.WorkflowArchetypeID,
+			})
+			if tc.persisted {
+				s.NoError(err)
+			} else {
+				s.ErrorAs(err, new(*serviceerror.NotFound))
+			}
+		})
+	}
 }
 
 func (s *failpointSuite) TestPersistenceFailpoint() {

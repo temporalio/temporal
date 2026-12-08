@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
@@ -276,6 +277,41 @@ func (s *injectorSuite) TestAfterMultipleResponses() {
 	s.Nil(gotToken)
 }
 
+func (s *injectorSuite) TestShardOwnershipLostRule() {
+	wrapper := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution")
+	request := &persistence.InternalCreateWorkflowExecutionRequest{ShardID: 7}
+	for _, tc := range []struct {
+		name    string
+		key     failpoint.FaultKey
+		request *persistence.InternalCreateWorkflowExecutionRequest
+		shardID int32
+	}{
+		{name: "before write", key: wrapper.Before(), request: request, shardID: 7},
+		{name: "after write", key: wrapper.After(), request: request, shardID: 7},
+		{name: "missing request", key: wrapper.Before()},
+	} {
+		s.Run(tc.name, func(s *injectorSuite) {
+			registry := failpoint.NewRegistry()
+			s.NoError(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(tc.key.Name()),
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{Errors: []error{faultinjection.ErrRuleShardOwnershipLost}}},
+			}}}))
+			store, baseStore := s.executionStore(registry)
+			if tc.key == wrapper.After() {
+				baseStore.EXPECT().CreateWorkflowExecution(gomock.Any(), tc.request).Return(nil, nil)
+			}
+			_, err := store.CreateWorkflowExecution(s.Context(), tc.request)
+			s.Equal(&persistence.ShardOwnershipLostError{
+				ShardID: tc.shardID,
+				Msg:     faultinjection.ErrRuleShardOwnershipLost.Error(),
+			}, err)
+			s.NotSame(faultinjection.ErrRuleShardOwnershipLost, err)
+		})
+	}
+}
+
 func (s *injectorSuite) TestQueueArgument() {
 	const messageID int64 = 42
 	errInjected := errors.New("injected")
@@ -308,6 +344,42 @@ func (s *injectorSuite) TestUnknownKeyPanics() {
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
 			s.Panics(func() { faultinjection.FailpointWrapper(tc.store, tc.method) })
+		})
+	}
+}
+
+func (s *injectorSuite) TestRuleErrors() {
+	s.ErrorAs(faultinjection.ErrRuleShardOwnershipLost, new(*persistence.ShardOwnershipLostError))
+	s.ErrorAs(faultinjection.ErrRuleTimeout, new(*persistence.TimeoutError))
+	s.ErrorAs(faultinjection.ErrRuleResourceExhausted, new(*serviceerror.ResourceExhausted))
+	s.ErrorAs(faultinjection.ErrRuleUnavailable, new(*serviceerror.Unavailable))
+}
+
+func (s *injectorSuite) TestRuleErrorNames() {
+	key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "CreateWorkflowExecution").Before()
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"persistence.ResourceExhausted", faultinjection.ErrRuleResourceExhausted},
+		{"persistence.ShardOwnershipLost", faultinjection.ErrRuleShardOwnershipLost},
+		{"persistence.Timeout", faultinjection.ErrRuleTimeout},
+		{"persistence.Unavailable", faultinjection.ErrRuleUnavailable},
+	} {
+		s.Run(tc.name, func(s *injectorSuite) {
+			spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+				Key:                   key.Name(),
+				ActivationProbability: new(1.0),
+				FireProbability:       new(1.0),
+				Faults:                []failpoint.FaultSpec{{Error: failpoint.ErrorNames{tc.name}}},
+			}}}
+			set, err := spec.Resolve(nil, 0)
+			s.NoError(err)
+			s.Len(set.Rules, 1)
+			s.Len(set.Rules[0].Faults, 1)
+			errs := set.Rules[0].Faults[0].Errors
+			s.Len(errs, 1)
+			s.Same(tc.want, errs[0])
 		})
 	}
 }

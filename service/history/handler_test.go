@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/persistence"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/shard"
@@ -83,6 +84,20 @@ func TestDescribeHistoryHost(t *testing.T) {
 		ShardId: 2,
 	})
 	assert.NoError(t, err)
+}
+
+func TestConvertShardOwnershipLostWithoutShardID(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	hostInfoProvider := membership.NewMockHostInfoProvider(ctrl)
+	hostInfoProvider.EXPECT().HostInfo().Return(membership.NewHostInfoFromAddress("current-host:5678"))
+	handler := &Handler{
+		hostInfoProvider:       hostInfoProvider,
+		historyServiceResolver: membership.NewMockServiceResolver(ctrl),
+	}
+
+	err := handler.convertError(&persistence.ShardOwnershipLostError{})
+	require.Equal(t, serviceerrors.NewShardOwnershipLost("", "current-host:5678"), err)
 }
 
 func TestIsActivityTaskValidStandaloneActivity(t *testing.T) {

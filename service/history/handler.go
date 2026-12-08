@@ -2393,11 +2393,7 @@ func (h *Handler) applyChasmNexusCompletion(
 func (h *Handler) convertError(err error) error {
 	switch err := err.(type) {
 	case *persistence.ShardOwnershipLostError:
-		hostInfo := h.hostInfoProvider.HostInfo()
-		if ownerInfo, err := h.historyServiceResolver.Lookup(convert.Int32ToString(err.ShardID)); err == nil {
-			return serviceerrors.NewShardOwnershipLost(ownerInfo.GetAddress(), hostInfo.GetAddress())
-		}
-		return serviceerrors.NewShardOwnershipLost("", hostInfo.GetAddress())
+		return shardOwnershipLostError(err.ShardID, h.historyServiceResolver, h.hostInfoProvider.HostInfo())
 	case *persistence.AppendHistoryTimeoutError:
 		return serviceerror.NewUnavailable(err.Msg)
 	case *persistence.WorkflowConditionFailedError:
@@ -2411,6 +2407,15 @@ func (h *Handler) convertError(err error) error {
 	}
 
 	return err
+}
+
+func shardOwnershipLostError(shardID int32, resolver membership.ServiceResolver, currentHost membership.HostInfo) error {
+	if shardID > 0 {
+		if owner, err := resolver.Lookup(convert.Int32ToString(shardID)); err == nil {
+			return serviceerrors.NewShardOwnershipLost(owner.GetAddress(), currentHost.GetAddress())
+		}
+	}
+	return serviceerrors.NewShardOwnershipLost("", currentHost.GetAddress())
 }
 
 func validateTaskToken(taskToken *tokenspb.Task) error {

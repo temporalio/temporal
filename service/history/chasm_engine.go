@@ -12,7 +12,6 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/contextutil"
-	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/locks"
@@ -22,7 +21,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives"
-	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api"
@@ -1606,10 +1604,7 @@ func (e *ChasmEngine) convertError(
 	if solErr, ok := errors.AsType[*persistence.ShardOwnershipLostError](err); ok {
 		hostInfo := e.hostInfoProvider.HostInfo()
 		e.logger.Error("chasm ShardOwnershipLostError", tag.Error(err), tag.RequestID(requestID))
-		if ownerInfo, lookupErr := e.historyServiceResolver.Lookup(convert.Int32ToString(solErr.ShardID)); lookupErr == nil {
-			return serviceerrors.NewShardOwnershipLost(ownerInfo.GetAddress(), hostInfo.GetAddress())
-		}
-		return serviceerrors.NewShardOwnershipLost("", hostInfo.GetAddress())
+		return shardOwnershipLostError(solErr.ShardID, e.historyServiceResolver, hostInfo)
 	}
 	if _, ok := errors.AsType[*persistence.AppendHistoryTimeoutError](err); ok {
 		e.logger.Error("chasm AppendHistoryTimeoutError", tag.Error(err), tag.RequestID(requestID))
