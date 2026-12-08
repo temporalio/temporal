@@ -370,7 +370,7 @@ func (s *laneStreamReceiverSuite) TestMemberLane_WatermarkDoesNotHoldLaneLock() 
 		default:
 			return false
 		}
-	}, time.Second, 10*time.Millisecond)
+	}, await.Timeout(time.Second), await.PollFixed(10*time.Millisecond))
 
 	close(releaseLowWatermark)
 	<-snapshotDone

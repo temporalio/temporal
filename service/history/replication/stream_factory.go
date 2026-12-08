@@ -29,19 +29,6 @@ const (
 )
 
 type (
-	// ManagedStreamSender is a StreamSender that can be started and waited on.
-	ManagedStreamSender interface {
-		StreamSender
-		Start()
-		Wait()
-	}
-
-	// ManagedStreamReceiver is a StreamReceiver that can be started.
-	ManagedStreamReceiver interface {
-		StreamReceiver
-		Start()
-	}
-
 	// StreamSenderFactory creates the sender side of a replication stream.
 	StreamSenderFactory interface {
 		NewStreamSender(
@@ -55,7 +42,7 @@ type (
 			clientShardKey ClusterShardKey,
 			serverShardKey ClusterShardKey,
 			config *configs.Config,
-		) ManagedStreamSender
+		) StreamSender
 	}
 
 	// StreamReceiverFactory creates the receiver side of a replication stream.
@@ -65,7 +52,7 @@ type (
 			taskConverter ExecutableTaskConverter,
 			clientShardKey ClusterShardKey,
 			serverShardKey ClusterShardKey,
-		) ManagedStreamReceiver
+		) StreamReceiver
 	}
 
 	streamSenderFactory   struct{}
@@ -75,7 +62,7 @@ type (
 	// The stream receiver monitor then stops it, and the stream reconnects with the newly
 	// selected implementation.
 	selectedStreamSender struct {
-		ManagedStreamSender
+		StreamSender
 		implementation string
 		selector       *streamImplementationSelector
 	}
@@ -84,7 +71,7 @@ type (
 	// changes. The stream receiver monitor then replaces it with the newly selected
 	// implementation.
 	selectedStreamReceiver struct {
-		ManagedStreamReceiver
+		StreamReceiver
 		implementation string
 		selector       *streamImplementationSelector
 	}
@@ -126,7 +113,7 @@ func (streamSenderFactory) NewStreamSender(
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
 	config *configs.Config,
-) ManagedStreamSender {
+) StreamSender {
 	selector := &streamImplementationSelector{
 		selectImplementation: func() (string, error) {
 			return selectStreamImplementation(
@@ -146,7 +133,7 @@ func (streamSenderFactory) NewStreamSender(
 		metrics.ReplicationStreamImplementationTag(implementation),
 	)
 
-	var sender ManagedStreamSender
+	var sender StreamSender
 	if implementation == streamImplementationLane {
 		sender = newLaneStreamSender(
 			server,
@@ -175,9 +162,9 @@ func (streamSenderFactory) NewStreamSender(
 		)
 	}
 	return &selectedStreamSender{
-		ManagedStreamSender: sender,
-		implementation:      implementation,
-		selector:            selector,
+		StreamSender:   sender,
+		implementation: implementation,
+		selector:       selector,
 	}
 }
 
@@ -186,7 +173,7 @@ func (streamReceiverFactory) NewStreamReceiver(
 	taskConverter ExecutableTaskConverter,
 	clientShardKey ClusterShardKey,
 	serverShardKey ClusterShardKey,
-) ManagedStreamReceiver {
+) StreamReceiver {
 	remoteClusterName := processToolBox.ClusterMetadata.ClusterNameForFailoverVersion(true, int64(serverShardKey.ClusterID))
 	selector := &streamImplementationSelector{
 		selectImplementation: func() (string, error) {
@@ -207,16 +194,16 @@ func (streamReceiverFactory) NewStreamReceiver(
 		metrics.ReplicationStreamImplementationTag(implementation),
 	)
 
-	var receiver ManagedStreamReceiver
+	var receiver StreamReceiver
 	if implementation == streamImplementationLane {
 		receiver = newLaneStreamReceiver(processToolBox, taskConverter, clientShardKey, serverShardKey)
 	} else {
 		receiver = NewStreamReceiver(processToolBox, taskConverter, clientShardKey, serverShardKey)
 	}
 	return &selectedStreamReceiver{
-		ManagedStreamReceiver: receiver,
-		implementation:        implementation,
-		selector:              selector,
+		StreamReceiver: receiver,
+		implementation: implementation,
+		selector:       selector,
 	}
 }
 
@@ -224,13 +211,13 @@ func (s *selectedStreamSender) IsValid() bool {
 	// For an invalid rule the selector returns the default, legacy, so a lane stream restarts
 	// as legacy and a legacy stream is unchanged. An ignored entry leaves the selection
 	// unchanged. Either way the selector logs the error.
-	return s.selector.selected() == s.implementation && s.ManagedStreamSender.IsValid()
+	return s.selector.selected() == s.implementation && s.StreamSender.IsValid()
 }
 
 func (r *selectedStreamReceiver) IsValid() bool {
 	// As in selectedStreamSender.IsValid: for an invalid rule the selector returns the
 	// default, legacy, and logs the error.
-	return r.selector.selected() == r.implementation && r.ManagedStreamReceiver.IsValid()
+	return r.selector.selected() == r.implementation && r.StreamReceiver.IsValid()
 }
 
 // selected returns the stream's implementation from live config. It is usable even when the

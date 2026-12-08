@@ -491,7 +491,8 @@ func (s *Starter) handleConflict(
 		return resp, StartDeduped, nil
 	}
 
-	if err := s.verifyNamespaceActive(creationParams, currentWorkflowConditionFailed); err != nil {
+	newMutableState := creationParams.workflowLease.GetMutableState()
+	if err := api.NewWorkflowVersionCheck(s.shardContext, currentWorkflowConditionFailed.LastWriteVersion, newMutableState); err != nil {
 		return nil, StartErr, err
 	}
 
@@ -553,22 +554,6 @@ func (s *Starter) createAsCurrent(
 		creationParams.workflowEventBatches,
 		historyi.TransactionPolicyActive,
 	)
-}
-
-func (s *Starter) verifyNamespaceActive(
-	creationParams *creationParams,
-	currentWorkflowConditionFailed *persistence.CurrentWorkflowConditionFailedError,
-) error {
-	if creationParams.workflowLease.GetMutableState().GetCurrentVersion() < currentWorkflowConditionFailed.LastWriteVersion {
-		clusterMetadata := s.shardContext.GetClusterMetadata()
-		clusterName := clusterMetadata.ClusterNameForFailoverVersion(s.namespace.IsGlobalNamespace(), currentWorkflowConditionFailed.LastWriteVersion)
-		return serviceerror.NewNamespaceNotActive(
-			s.namespace.Name().String(),
-			clusterMetadata.GetCurrentClusterName(),
-			clusterName,
-		)
-	}
-	return nil
 }
 
 // resolveDuplicateWorkflowID determines how to resolve a duplicate workflow ID.

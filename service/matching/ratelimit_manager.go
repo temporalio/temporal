@@ -49,6 +49,10 @@ type (
 		perKeyReady     cache.Cache
 		perKeyOverrides fairnessWeightOverrides // TODO(fairness): get this from config
 		cancels         []func()
+
+		// Flow control tasks can retain this snapshot after the rate configuration changes.
+		// TODO(fc): Store only the immutable snapshot once PR X removes the legacy matcher callers.
+		wholeQueueLimitSnapshot *simplelimiter.Params
 	}
 )
 
@@ -186,6 +190,28 @@ func (r *rateLimitManager) GetEffectiveRPSAndSource() (float64, enumspb.RateLimi
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.effectiveRPS * float64(r.numReadPartitions), r.rateLimitSource
+}
+
+// GetWholeQueueLimit returns an immutable snapshot of the current whole-queue limit.
+func (r *rateLimitManager) GetWholeQueueLimit() *simplelimiter.Params {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.wholeQueueLimitSnapshot == nil || *r.wholeQueueLimitSnapshot != r.wholeQueueLimit {
+		r.wholeQueueLimitSnapshot = new(r.wholeQueueLimit)
+	}
+	return r.wholeQueueLimitSnapshot
+}
+
+func (r *rateLimitManager) GetPerKeyLimit(pri *commonpb.Priority) simplelimiter.Params {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if !r.perKeyLimit.Limited() {
+		return r.perKeyLimit
+	}
+
+	weight := getEffectiveWeight(r.perKeyOverrides, pri)
+	return r.perKeyLimit.DivideInterval(weight)
 }
 
 // Updates the API-configured RPS based on the latest user data
