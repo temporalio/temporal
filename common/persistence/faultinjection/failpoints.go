@@ -65,17 +65,18 @@ func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) f
 		return nil
 	}
 	return func(ctx context.Context, target config.FaultInjectionTarget) *fault {
+		wrapper, ok := failpointWrappers[target.Store][target.Method]
+		if !ok {
+			return nil
+		}
 		// Building the scope costs, so skip it while the registry is empty.
 		if !registry.Configured() {
+			registry.Reached(wrapper)
 			return nil
 		}
 		if otherInjection {
 			//nolint:forbidigo // using both injections is a programming error
 			panic("faultinjection: failpoints and the faultInjection config or injector cannot inject faults together; use only one")
-		}
-		wrapper, ok := failpointWrappers[target.Store][target.Method]
-		if !ok {
-			return nil
 		}
 		var rs persistence.RequestScope
 		if request, ok := target.Request.(persistence.ScopedRequest); ok {
@@ -93,6 +94,7 @@ func failpointFaultInjector(registry *failpoint.Registry, otherInjection bool) f
 		}
 		return &fault{after: func(response any, callErr error) error {
 			if !registry.Configured() {
+				registry.ReachedKey(wrapper.After())
 				return nil
 			}
 			result := failpoint.Result[any]{Request: target.Request, Response: response, Err: callErr}

@@ -3,6 +3,7 @@ package failpointgrpc_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -65,7 +66,8 @@ func (s *interceptorSuite) TestResponseFaultReplacesHandlerResult() {
 }
 
 func (s *interceptorSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult() {
-	intercept := failpointgrpc.UnaryServerInterceptor(failpoint.NewRegistry(), func(string, any) failpoint.Scope {
+	registry := failpoint.NewRegistry()
+	intercept := failpointgrpc.UnaryServerInterceptor(registry, func(string, any) failpoint.Scope {
 		s.FailNow("scope computed for an unconfigured registry")
 		return nil
 	})
@@ -74,6 +76,9 @@ func (s *interceptorSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult(
 		func(context.Context, any) (any, error) { return "response", handlerErr })
 	s.Equal("response", resp)
 	s.Same(handlerErr, err)
+	s.False(slices.ContainsFunc(registry.NeverExecuted(), func(key failpoint.KeyInfo) bool {
+		return key.Fault == failpointgrpc.Call.Before() || key.Fault == failpointgrpc.Call.After()
+	}))
 }
 
 func (s *interceptorSuite) TestDeadlineInterruptsFault() {

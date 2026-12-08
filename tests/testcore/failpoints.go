@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
@@ -65,4 +66,19 @@ func WithFailpoint[F failpointtest.Injectable](
 // other tests' failpoints.
 func FailpointRegistry(cluster *TestCluster) *failpoint.Registry {
 	return cluster.host.failpointRegistry
+}
+
+func (c *temporalImpl) logNeverExecutedFailpoints() {
+	if !c.failpointRegistry.EverConfigured() {
+		return
+	}
+	never := c.failpointRegistry.NeverExecuted()
+	if len(never) == 0 {
+		return
+	}
+	names := make([]string, len(never))
+	for i, key := range never {
+		names[i] = key.Name
+	}
+	c.logger.Info("failpoint keys never executed", tag.NewStringsTag("keys", names))
 }

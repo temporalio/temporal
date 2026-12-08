@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -53,19 +54,35 @@ func (s *injectorSuite) executionStore(registry *failpoint.Registry) (persistenc
 func (s *injectorSuite) TestWithoutFailpoints() {
 	request := &persistence.GetWorkflowExecutionRequest{NamespaceID: "ns-1"}
 	want := &persistence.InternalGetWorkflowExecutionResponse{}
+	wrapper := faultinjection.FailpointWrapper(config.ExecutionStoreName, "GetWorkflowExecution")
 	for _, tc := range []struct {
-		name     string
-		registry *failpoint.Registry
+		name                string
+		registry            *failpoint.Registry
+		configuredUntilCall bool
 	}{
 		{name: "nil registry"},
 		{name: "unconfigured registry", registry: failpoint.NewRegistry()},
+		{
+			name:                "registry cleared during call",
+			registry:            failpoint.NewRegistry(),
+			configuredUntilCall: true,
+		},
 	} {
 		s.Run(tc.name, func(s *injectorSuite) {
 			store, baseStore := s.executionStore(tc.registry)
-			baseStore.EXPECT().GetWorkflowExecution(gomock.Any(), request).Return(want, nil)
+			call := baseStore.EXPECT().GetWorkflowExecution(gomock.Any(), request).Return(want, nil)
+			if tc.configuredUntilCall {
+				remove := tc.registry.Set(failpoint.New(wrapper.After()), failpoint.AnyScope)
+				call.Do(func(context.Context, *persistence.GetWorkflowExecutionRequest) { remove() })
+			}
 			got, err := store.GetWorkflowExecution(s.Context(), request)
 			s.NoError(err)
 			s.Same(want, got)
+			if tc.registry != nil {
+				s.False(slices.ContainsFunc(tc.registry.NeverExecuted(), func(key failpoint.KeyInfo) bool {
+					return key.Fault == wrapper.Before() || key.Fault == wrapper.After()
+				}))
+			}
 		})
 	}
 }

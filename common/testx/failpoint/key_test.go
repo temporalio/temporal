@@ -1,7 +1,9 @@
 package failpoint_test
 
 import (
+	"cmp"
 	"context"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -35,6 +37,47 @@ func (s *keySuite) TestSwitch() {
 	} {
 		s.Run(tc.name+" panics", func(s *keySuite) {
 			s.Panics(func() { failpoint.NewSwitch(tc.key, tc.description) })
+		})
+	}
+}
+
+func (s *keySuite) TestKeys() {
+	s.Equal([2]string{"Wildcard", "ExactOnly"},
+		[2]string{failpoint.KeyClassWildcard.String(), failpoint.KeyClassExactOnly.String()})
+	keys := failpoint.Keys()
+	s.True(slices.IsSortedFunc(keys, func(a, b failpoint.KeyInfo) int { return cmp.Compare(a.Name, b.Name) }))
+	for _, want := range []failpoint.KeyInfo{
+		{
+			Name:        "test.switch",
+			Description: "test key",
+			Class:       failpoint.KeyClassWildcard,
+			Kind:        failpoint.KeyKindSwitch,
+			Switch:      testSwitch,
+		},
+		{
+			Name:        "test.only",
+			Description: "test key",
+			Class:       failpoint.KeyClassExactOnly,
+			Kind:        failpoint.KeyKindSwitch,
+			Switch:      exactOnlySwitch,
+		},
+		{
+			Name:        "test.fault",
+			Description: "test fault key",
+			Class:       failpoint.KeyClassWildcard,
+			Kind:        failpoint.KeyKindFault,
+			Fault:       testFault,
+		},
+		{
+			Name:        "errrule.exactonly",
+			Description: "An ExactOnly fault key for rule tests.",
+			Class:       failpoint.KeyClassExactOnly,
+			Kind:        failpoint.KeyKindFault,
+			Fault:       exactOnlyFault,
+		},
+	} {
+		s.Run(want.Name, func(s *keySuite) {
+			s.Contains(keys, want)
 		})
 	}
 }

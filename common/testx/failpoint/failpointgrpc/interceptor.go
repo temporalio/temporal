@@ -24,6 +24,7 @@ func UnaryServerInterceptor(
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		if !registry.Configured() {
+			registry.Reached(Call)
 			return handler(ctx, req)
 		}
 		var callScope failpoint.Scope

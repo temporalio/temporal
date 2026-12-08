@@ -2,6 +2,7 @@ package failpoint_test
 
 import (
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 
@@ -37,6 +38,41 @@ func (s *registrySuite) TestConfiguredAfterCleanup() {
 	s.True(registry.Configured())
 	remove()
 	s.False(registry.Configured())
+}
+
+func (s *registrySuite) TestEverConfigured() {
+	var absent *failpoint.Registry
+	s.False(absent.EverConfigured())
+
+	s.Run("registration", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		s.False(registry.EverConfigured())
+		remove := registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
+		s.True(registry.EverConfigured())
+		remove()
+		s.False(registry.Configured())
+		s.True(registry.EverConfigured())
+	})
+	s.Run("rules", func(s *registrySuite) {
+		registry := failpoint.NewRegistry()
+		s.NoError(registry.SetRules(failpoint.RuleSet{}))
+		s.Error(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{}}}))
+		s.False(registry.EverConfigured())
+
+		set := failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   "test.switch",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{}},
+			}},
+		}
+		s.NoError(registry.SetRules(set))
+		s.True(registry.EverConfigured())
+		s.True(registry.ClearRules(set))
+		s.False(registry.Configured())
+		s.True(registry.EverConfigured())
+	})
 }
 
 func (s *registrySuite) TestSetGetDelete() {
@@ -168,6 +204,93 @@ func (s *registrySuite) TestSwitchAndFaultWithSameName() {
 	// Trip uses the switch. Fail uses the fault key.
 	s.True(switchKey.Trip(registry))
 	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
+	// Removing the switch does not affect the other kinds.
+	registry.Delete(switchKey, failpoint.AnyScope)
+	s.False(switchKey.Trip(registry))
+	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
+}
+
+func (s *registrySuite) TestNeverExecuted() {
+	// Other tests declare keys while this one runs, so it looks only at the keys that it knows.
+	known := []string{testSwitch.Name(), scopeSwitch.Name(), testFault.Name()}
+	never := func(registry *failpoint.Registry) []string {
+		var names []string
+		for _, key := range registry.NeverExecuted() {
+			if slices.Contains(known, key.Name) {
+				names = append(names, key.Name)
+			}
+		}
+		return names
+	}
+	for _, tc := range []struct {
+		name    string
+		reached string
+		execute func(*registrySuite, *failpoint.Registry)
+	}{
+		{"Trip without a registration", testSwitch.Name(), func(s *registrySuite, registry *failpoint.Registry) {
+			s.False(testSwitch.Trip(registry))
+		}},
+		{"Trip with an enabled registration", scopeSwitch.Name(), func(s *registrySuite, registry *failpoint.Registry) {
+			registry.Set(failpoint.New(scopeSwitch).On(), failpoint.AnyScope)
+			s.ElementsMatch(known, never(registry))
+			s.True(scopeSwitch.Trip(registry))
+		}},
+		{"Fail", testFault.Name(), func(s *registrySuite, registry *failpoint.Registry) {
+			s.NoError(testFault.Fail(s.Context(), registry))
+		}},
+		{"FailWith", testFault.Name(), func(s *registrySuite, registry *failpoint.Registry) {
+			s.NoError(testFault.FailWith(s.Context(), registry, "arg"))
+		}},
+	} {
+		s.Run(tc.name, func(s *registrySuite) {
+			registry := failpoint.NewRegistry()
+			s.ElementsMatch(known, never(registry))
+
+			tc.execute(s, registry)
+			want := slices.DeleteFunc(slices.Clone(known), func(name string) bool { return name == tc.reached })
+			s.ElementsMatch(want, never(registry))
+		})
+	}
+}
+
+func (s *registrySuite) TestReached() {
+	registry := failpoint.NewRegistry()
+	known := []string{
+		testSwitch.Name(), testFault.Name(), testWrapper.Before().Name(), testWrapper.After().Name(), scopeSwitch.Name(),
+	}
+	never := func() []string {
+		var names []string
+		for _, key := range registry.NeverExecuted() {
+			if slices.Contains(known, key.Name) {
+				names = append(names, key.Name)
+			}
+		}
+		return names
+	}
+	s.ElementsMatch(known, never())
+
+	s.False(registry.Configured())
+	registry.Reached(testWrapper)
+	registry.ReachedKey(testSwitch)
+	registry.ReachedKey(testFault)
+	s.Equal([]string{scopeSwitch.Name()}, never())
+	s.False(registry.EverConfigured())
+
+	var absent *failpoint.Registry
+	absent.Reached(testWrapper)
+	absent.ReachedKey(testSwitch)
+}
+
+func (s *registrySuite) TestNonemptyRulesConfigureRegistry() {
+	registry := failpoint.NewRegistry()
+	s.NoError(registry.SetRules(failpoint.RuleSet{}))
+	s.False(registry.Configured())
+
+	set := failpoint.RuleSet{Rules: []failpoint.Rule{{Key: "*", FireProbability: 1, Faults: []failpoint.Fault{{}}}}}
+	s.NoError(registry.SetRules(set))
+	s.True(registry.Configured())
+	s.True(registry.ClearRules(set))
+	s.False(registry.Configured())
 }
 
 func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {

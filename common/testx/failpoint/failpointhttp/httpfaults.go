@@ -30,6 +30,7 @@ func (w Wrapper) Wrap(inner func(*http.Request) (*http.Response, error)) func(*h
 	}
 	return func(req *http.Request) (*http.Response, error) {
 		if !w.registry.Configured() {
+			w.registry.Reached(Call)
 			return inner(req)
 		}
 		ctx := req.Context()
