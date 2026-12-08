@@ -33,6 +33,9 @@ type Registry struct {
 	// rules holds the rules that SetRules set, nil when there are none. Executions read it without
 	// a lock; SetRules replaces it whole.
 	rules atomic.Pointer[ruleList]
+
+	everConfigured atomic.Bool
+	executed       syncMap[registryKey, struct{}]
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -60,8 +63,37 @@ func (r *Registry) Get[F Handle](key KeyOf[F], matcher Matcher) F {
 	return none
 }
 
+// Reached records both of wrapper's keys without looking up a failpoint or rule.
+// A nil Registry ignores the call.
+func (r *Registry) Reached(wrapper Wrapper) {
+	if r == nil {
+		return
+	}
+	r.recordReached(wrapper.Before().registryKey())
+	r.recordReached(wrapper.After().registryKey())
+}
+
+// ReachedKey records a Switch or FaultKey without looking up a failpoint or rule.
+// A nil Registry ignores the call.
+func (r *Registry) ReachedKey(key anyKey) {
+	if r == nil || key == nil {
+		return
+	}
+	r.recordReached(key.registryKey())
+}
+
+func (r *Registry) recordReached(key registryKey) {
+	if key.name != "" && (key.kind == kindSwitch || key.kind == kindFault) {
+		// After the first execution, recording is a lock-free lookup with no allocation.
+		if _, ok := r.executed.load(key); !ok {
+			r.executed.loadOrStore(key, struct{}{})
+		}
+	}
+}
+
 // lookup returns the most specific match, breaking ties by registration order, even if it is off.
 func (r *Registry) lookup(key registryKey, scope Scope) entry {
+	r.recordReached(key)
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
 		return nil
@@ -124,6 +156,7 @@ func (r *Registry) Set[F Handle](fp F, matcher Matcher) (remove func()) {
 		regs = append(slices.Clip(regs), registered)
 	}
 	next[key] = regs
+	r.everConfigured.Store(true)
 	r.failpoints.Store(&next)
 	if replaced != nil {
 		replaced.Disable()
@@ -192,6 +225,7 @@ func (r *Registry) SetRules(set RuleSet) error {
 	case len(set.Rules) == 0:
 		r.replaceRules(nil)
 	case !prev.sameAs(set):
+		r.everConfigured.Store(true)
 		r.replaceRules(newRuleList(set, prev))
 	default:
 	}
@@ -233,7 +267,26 @@ func (r *Registry) fireRule(key registryKey, scope Scope) ruleResult {
 	return list.decide(key, scope)
 }
 
+// NeverExecuted returns declared keys that no call reached on this registry, sorted by name.
+// Reaching a key counts even if no failpoint or rule fires. Reached and ReachedKey record keys
+// when a call skips the lookup.
+func (r *Registry) NeverExecuted() []KeyInfo {
+	var never []KeyInfo
+	for _, key := range Keys() {
+		if _, ok := r.executed.load(registryKey{name: key.Name, kind: keyKind(key.Kind)}); !ok {
+			never = append(never, key)
+		}
+	}
+	return never
+}
+
 // Configured reports whether the registry has any registrations or rules.
 func (r *Registry) Configured() bool {
 	return r.failpoints.Load() != nil || r.rules.Load() != nil
+}
+
+// EverConfigured reports whether a failpoint or a nonempty rule set has ever been installed,
+// even after all registrations and rules have been removed. It returns false for a nil Registry.
+func (r *Registry) EverConfigured() bool {
+	return r != nil && r.everConfigured.Load()
 }
