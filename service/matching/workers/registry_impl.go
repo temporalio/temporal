@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/server/common/authorization"
+	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -48,16 +49,23 @@ type (
 	// bucket holds part of the keyspace: a map from namespace → entries,
 	// plus a recency list for eviction.
 	bucket struct {
-		mu         sync.Mutex
-		namespaces map[namespace.ID]*nsEntries
-		order      *list.List // front = oldest, back = newest
+		mu          sync.Mutex
+		versionedMu sync.Mutex
+		namespaces  map[namespace.ID]*nsEntries
+		order       *list.List // front = oldest, back = newest
+	}
+
+	heartbeatGroupKey struct {
+		namespaceID namespace.ID
+		group       string
 	}
 
 	// registryImpl implements Registry interface. It contains all worker heartbeats.
 	// It partitions the keyspace into buckets and enforces TTL and capacity.
 	// Eviction runs in the background.
 	registryImpl struct {
-		buckets                    []*bucket                        // buckets for partitioning the keyspace
+		buckets                    []*bucket // buckets for partitioning the keyspace
+		heartbeatVersions          cache.StoppableCache
 		maxItemsFn                 dynamicconfig.IntPropertyFn      // dynamic config for maximum entries
 		ttlFn                      dynamicconfig.DurationPropertyFn // dynamic config for entry TTL
 		minEvictAgeFn              dynamicconfig.DurationPropertyFn // dynamic config for minimum evict age
@@ -264,6 +272,7 @@ func NewRegistry(lc fx.Lifecycle, params RegistryParams) Registry {
 func newRegistryImpl(params RegistryParams) *registryImpl {
 	m := &registryImpl{
 		buckets:                    make([]*bucket, params.NumBuckets()),
+		heartbeatVersions:          cache.New(max(1, params.MaxItems()), &cache.Options{TTL: params.TTL()}),
 		maxItemsFn:                 params.MaxItems,
 		ttlFn:                      params.TTL,
 		minEvictAgeFn:              params.MinEvictAge,
@@ -458,11 +467,32 @@ func (m *registryImpl) Start() {
 // Stop halts background eviction.
 func (m *registryImpl) Stop() {
 	close(m.quit)
+	m.heartbeatVersions.Stop()
 }
 
 func (m *registryImpl) RecordWorkerHeartbeats(nsID namespace.ID, nsName namespace.Name, principal *commonpb.Principal, workerHeartbeat []*workerpb.WorkerHeartbeat) {
 	m.upsertHeartbeats(nsID, nsName, principal, workerHeartbeat)
 	m.metricsEmitter.emit(nsID, nsName, workerHeartbeat)
+}
+
+func (m *registryImpl) RecordVersionedWorkerHeartbeats(
+	nsID namespace.ID,
+	nsName namespace.Name,
+	principal *commonpb.Principal,
+	group string,
+	version int64,
+	heartbeats []*workerpb.WorkerHeartbeat,
+) {
+	b := m.getBucket(nsID)
+	b.versionedMu.Lock()
+	defer b.versionedMu.Unlock()
+
+	key := heartbeatGroupKey{namespaceID: nsID, group: group}
+	if latest, ok := m.heartbeatVersions.Get(key).(int64); ok && latest >= version {
+		return
+	}
+	m.RecordWorkerHeartbeats(nsID, nsName, principal, heartbeats)
+	m.heartbeatVersions.Put(key, version)
 }
 
 func buildQueryPredicate(nsID namespace.ID, query string) (func(*workerpb.WorkerHeartbeat) bool, error) {

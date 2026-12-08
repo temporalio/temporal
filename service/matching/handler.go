@@ -2,6 +2,7 @@ package matching
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 
@@ -626,7 +627,28 @@ func (h *Handler) RecordWorkerHeartbeat(
 	nsName := h.namespaceName(nsID)
 	principal := headers.GetPrincipal(ctx)
 
-	h.workersRegistry.RecordWorkerHeartbeats(nsID, nsName, principal, request.GetHeartbeartRequest().GetWorkerHeartbeat())
+	heartbeatRequest := request.GetHeartbeartRequest()
+	heartbeats := heartbeatRequest.GetWorkerHeartbeat()
+	var metadataOnly []*workerpb.WorkerHeartbeat
+	for i, heartbeat := range heartbeats {
+		if heartbeat.GetActivityInfo() == nil {
+			continue
+		}
+		if metadataOnly == nil {
+			metadataOnly = slices.Clone(heartbeats)
+		}
+		metadataOnly[i] = common.CloneProto(heartbeat)
+		metadataOnly[i].ActivityInfo = nil
+	}
+	if metadataOnly != nil {
+		heartbeats = metadataOnly
+	}
+	version := heartbeatRequest.GetVersion().GetCurrentVersion()
+	if group := heartbeatRequest.GetResourceId(); version > 0 && group != "" {
+		h.workersRegistry.RecordVersionedWorkerHeartbeats(nsID, nsName, principal, group, version, heartbeats)
+	} else {
+		h.workersRegistry.RecordWorkerHeartbeats(nsID, nsName, principal, heartbeats)
+	}
 	return &matchingservice.RecordWorkerHeartbeatResponse{}, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -18,9 +19,10 @@ import (
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-func TestLivenessHeartbeatRequestOmitsMetadata(t *testing.T) {
+func TestDurableHeartbeatRequestOmitsMetadata(t *testing.T) {
 	t.Parallel()
 	worker := &workerpb.WorkerHeartbeat{
 		WorkerInstanceKey: "worker-1",
@@ -43,7 +45,7 @@ func TestLivenessHeartbeatRequestOmitsMetadata(t *testing.T) {
 	original := common.CloneProto(request)
 
 	// Forward the worker keys and routing information for the whole batch.
-	got := newLivenessHeartbeatRequest(request, "group-1")
+	got := newDurableHeartbeatRequest(request, "group-1")
 	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatRequest{
 		Namespace:  request.Namespace,
 		Identity:   request.Identity,
@@ -164,6 +166,74 @@ func TestWorkerHeartbeatForwardsValidBatch(t *testing.T) {
 			},
 		},
 	}, client.request)
+}
+
+func TestWorkerHeartbeatForwardsVersionedReportAndAcknowledgment(t *testing.T) {
+	t.Parallel()
+	activityInfo := &workerpb.WorkerActivityInfo{Report: &workerpb.WorkerActivityInfo_Delta{
+		Delta: &workerpb.TaskBindingDelta{Bindings: []*workerpb.TaskBinding{
+			{Operation: workerpb.TaskBinding_OPERATION_REMOVE, TaskToken: []byte("token")},
+			{Operation: workerpb.TaskBinding_OPERATION_ADD, TaskToken: []byte("token")},
+		}},
+	}}
+	request := &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:        "namespace",
+		ResourceId:       "group",
+		Version:          &workerpb.HeartbeatVersion{CurrentVersion: 2, LastAckToken: []byte("previous")},
+		HeartbeatTimeout: durationpb.New(3 * time.Minute),
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{
+			{WorkerInstanceKey: "worker", WorkerIdentity: "identity", ActivityInfo: activityInfo},
+		},
+	}
+	handler, client := newHeartbeatForwardingHandler(t, request, true)
+	ack := &workflowservice.RecordWorkerHeartbeatResponse{
+		Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
+		AckToken: []byte("latest"),
+	}
+	client.recordHeartbeat = func(context.Context, *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error) {
+		return &workerstatepb.RecordHeartbeatResponse{FrontendResponse: ack}, nil
+	}
+
+	response, err := handler.RecordWorkerHeartbeat(t.Context(), request)
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, ack, response)
+	protorequire.ProtoEqual(t, &workerstatepb.RecordHeartbeatRequest{
+		NamespaceId:       "namespace-id",
+		WorkerGroupingKey: "group",
+		FrontendRequest: &workflowservice.RecordWorkerHeartbeatRequest{
+			Namespace:        "namespace",
+			ResourceId:       "group",
+			Version:          request.GetVersion(),
+			HeartbeatTimeout: request.GetHeartbeatTimeout(),
+			WorkerHeartbeat:  []*workerpb.WorkerHeartbeat{{WorkerInstanceKey: "worker", ActivityInfo: activityInfo}},
+		},
+	}, client.request)
+}
+
+func TestWorkerHeartbeatSkipsMatchingForStaleReport(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	registry := namespace.NewMockRegistry(controller)
+	registry.EXPECT().GetNamespaceID(namespace.Name("namespace")).Return(namespace.ID("namespace-id"), nil)
+	handler := &WorkflowHandler{
+		config: &Config{
+			WorkerHeartbeatsEnabled:       func(string) bool { return true },
+			EnableDurableWorkerHeartbeats: func(string) bool { return true },
+		},
+		namespaceRegistry: registry,
+		matchingClient:    matchingservicemock.NewMockMatchingServiceClient(controller),
+		workerClient: &heartbeatTestClient{recordHeartbeat: func(context.Context, *workerstatepb.RecordHeartbeatRequest) (*workerstatepb.RecordHeartbeatResponse, error) {
+			return &workerstatepb.RecordHeartbeatResponse{FrontendResponse: &workflowservice.RecordWorkerHeartbeatResponse{}}, nil
+		}},
+	}
+	response, err := handler.RecordWorkerHeartbeat(t.Context(), &workflowservice.RecordWorkerHeartbeatRequest{
+		Namespace:       "namespace",
+		ResourceId:      "group",
+		Version:         &workerpb.HeartbeatVersion{CurrentVersion: 1},
+		WorkerHeartbeat: []*workerpb.WorkerHeartbeat{{WorkerInstanceKey: "worker"}},
+	})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, response)
 }
 
 func TestWorkerHeartbeatSkipsDurableUpdateWhenDisabled(t *testing.T) {

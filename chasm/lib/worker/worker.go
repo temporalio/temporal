@@ -3,9 +3,20 @@
 package worker
 
 import (
+	"bytes"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	workerpb "go.temporal.io/api/worker/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
+	"go.temporal.io/server/common/namespace"
 )
 
 const (
@@ -64,21 +75,137 @@ func (g *WorkerGroup) SetStateMachineState(status workerstatepb.WorkerGroupStatu
 	g.Status = status
 }
 
-// recordHeartbeat renews the shared lease.
-// TODO: When tracking activity bindings, handle ordering so that older heartbeats
-// cannot undo newer activity updates and retried heartbeats are not applied twice.
+// recordHeartbeat updates bindings, acknowledgment state, and the shared lease in one transaction.
 func (g *WorkerGroup) recordHeartbeat(
 	ctx chasm.MutableContext,
 	req *workerstatepb.RecordHeartbeatRequest,
-) (chasm.NoValue, error) {
+) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
+	heartbeat := req.GetFrontendRequest()
+	version := heartbeat.GetVersion()
+	currentVersion := version.GetCurrentVersion()
+	response := &workflowservice.RecordWorkerHeartbeatResponse{}
+	ns := ctx.NamespaceEntry()
+	if version != nil {
+		if currentVersion <= 0 {
+			return nil, serviceerror.NewInvalidArgument("heartbeat version must be positive")
+		}
+		if ns.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster {
+			return nil, serviceerror.NewFailedPrecondition("versioned worker heartbeats require a single-cluster namespace")
+		}
+		if replay, ok := heartbeatReplay(g.WorkerGroupState, currentVersion); ok {
+			return replay, nil
+		}
+		if lastAck := version.GetLastAckToken(); len(lastAck) != 0 && !g.validHeartbeatAckToken(lastAck) {
+			return nil, serviceerror.NewFailedPrecondition("heartbeat acknowledgment does not match this worker group")
+		}
+	}
+
+	mutations, err := activityBindingMutations(heartbeat.GetWorkerHeartbeat())
+	if err != nil {
+		return nil, err
+	}
+	if version == nil && len(mutations) != 0 {
+		return nil, serviceerror.NewInvalidArgument("activity bindings require a heartbeat version")
+	}
+
 	config := configFromContext(ctx)
-	// TODO: Use the heartbeat timeout validated by Frontend once SDKs send it.
-	// Use the minimum allowed timeout for now.
-	leaseDuration := config.MinHeartbeatTimeout(ctx.NamespaceEntry().Name().String())
-	// TODO: Apply the activity bindings when the server accepts versioned heartbeat reports.
-	return nil, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{
-		leaseDuration: leaseDuration,
-	})
+	leaseDuration := config.MinHeartbeatTimeout(ns.Name().String())
+	if timeout := heartbeat.GetHeartbeatTimeout(); timeout != nil {
+		if err := timeout.CheckValid(); err != nil {
+			return nil, serviceerror.NewInvalidArgument("invalid worker heartbeat timeout")
+		}
+		requested := timeout.AsDuration()
+		if requested < 0 {
+			leaseDuration = requested
+		} else {
+			leaseDuration = max(leaseDuration, requested)
+		}
+	}
+	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration}); err != nil {
+		return nil, err
+	}
+	if err := g.applyActivityBindings(ctx, mutations); err != nil {
+		return nil, err
+	}
+	if version != nil {
+		// The report is cumulative from the SDK's last ACK, which may lag the server's version.
+		if len(g.GetHeartbeatAckKey()) == 0 {
+			g.HeartbeatAckKey = []byte(rand.Text())
+		}
+		g.AcceptedHeartbeatVersion = currentVersion
+		g.HeartbeatAckToken = heartbeatAckToken(g.GetHeartbeatAckKey(), currentVersion)
+		response.Status = enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED
+		response.AckToken = bytes.Clone(g.GetHeartbeatAckToken())
+	}
+	return response, nil
+}
+
+func heartbeatReplay(state *workerstatepb.WorkerGroupState, version int64) (*workflowservice.RecordWorkerHeartbeatResponse, bool) {
+	switch {
+	case version < state.GetAcceptedHeartbeatVersion():
+		// Stale requests succeed without an ACK because the stored token belongs to a newer request.
+		return &workflowservice.RecordWorkerHeartbeatResponse{}, true
+	case version == state.GetAcceptedHeartbeatVersion():
+		return &workflowservice.RecordWorkerHeartbeatResponse{
+			Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
+			AckToken: bytes.Clone(state.GetHeartbeatAckToken()),
+		}, true
+	default:
+		return nil, false
+	}
+}
+
+func (g *WorkerGroup) validHeartbeatAckToken(token []byte) bool {
+	if len(g.GetHeartbeatAckKey()) == 0 || len(token) != 8+sha256.Size {
+		return false
+	}
+	version := int64(binary.BigEndian.Uint64(token))
+	return version > 0 && version <= g.GetAcceptedHeartbeatVersion() &&
+		hmac.Equal(token, heartbeatAckToken(g.GetHeartbeatAckKey(), version))
+}
+
+func heartbeatAckToken(key []byte, version int64) []byte {
+	token := binary.BigEndian.AppendUint64(nil, uint64(version))
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(token)
+	return mac.Sum(token)
+}
+
+func activityBindingMutations(heartbeats []*workerpb.WorkerHeartbeat) (map[string]set.Mutation[string], error) {
+	lastOperation := make(map[string]map[string]workerpb.TaskBinding_Operation)
+	for _, heartbeat := range heartbeats {
+		workerKey := heartbeat.GetWorkerInstanceKey()
+		for _, binding := range heartbeat.GetActivityInfo().GetDelta().GetBindings() {
+			operation := binding.GetOperation()
+			if operation != workerpb.TaskBinding_OPERATION_ADD && operation != workerpb.TaskBinding_OPERATION_REMOVE {
+				continue
+			}
+			token := binding.GetTaskToken()
+			if workerKey == "" || len(token) == 0 {
+				return nil, serviceerror.NewInvalidArgument("activity binding requires a worker instance key and task token")
+			}
+			operations, ok := lastOperation[workerKey]
+			if !ok {
+				operations = make(map[string]workerpb.TaskBinding_Operation)
+				lastOperation[workerKey] = operations
+			}
+			operations[string(token)] = operation
+		}
+	}
+	byWorker := make(map[string]set.Mutation[string], len(lastOperation))
+	for workerKey, operations := range lastOperation {
+		// Put each token in exactly one list so the set's remove-wins rule preserves the last operation.
+		var mutation set.Mutation[string]
+		for token, operation := range operations {
+			if operation == workerpb.TaskBinding_OPERATION_ADD {
+				mutation.Add = append(mutation.Add, token)
+			} else {
+				mutation.Remove = append(mutation.Remove, token)
+			}
+		}
+		byWorker[workerKey] = mutation
+	}
+	return byWorker, nil
 }
 
 // applyActivityBindings applies mutations by worker instance key. Empty mutations leave the
