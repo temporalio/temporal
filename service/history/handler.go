@@ -19,6 +19,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	namespacespb "go.temporal.io/server/api/namespace/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -34,6 +35,7 @@ import (
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/failure"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -409,6 +411,57 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 		return nil, h.convertError(err)
 	}
 	return response, nil
+}
+
+// ForceRescheduleActivities reschedules workflow activity attempts after their worker's lease expires.
+// Each attempt is failed with a retryable failure, as if its worker had called RespondActivityTaskFailed.
+// Like AddTasks, the request covers one shard and is rejected if any token is invalid or on another shard.
+func (h *Handler) ForceRescheduleActivities(
+	ctx context.Context,
+	request *historyservice.ForceRescheduleActivitiesRequest,
+) (*historyservice.ForceRescheduleActivitiesResponse, error) {
+	namespaceID := request.GetNamespaceId()
+	tokens, err := h.tokenSerializer.DeserializeForceRescheduleActivityTokens(namespaceID, request.GetTaskTokens())
+	if err != nil {
+		return nil, err
+	}
+	shardID := request.GetShardId()
+	for i, token := range tokens {
+		if tokenShardID := h.config.GetShardID(namespace.ID(namespaceID), token.GetWorkflowId()); tokenShardID != shardID {
+			return nil, serviceerror.NewInvalidArgumentf(
+				"Activity task token at index %d is for shard %d, not request shard %d", i, tokenShardID, shardID)
+		}
+	}
+	if len(tokens) == 0 {
+		return &historyservice.ForceRescheduleActivitiesResponse{}, nil
+	}
+
+	shardContext, err := h.controller.GetShardByID(shardID)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	engine, err := shardContext.GetEngine(ctx)
+	if err != nil {
+		return nil, h.convertError(err)
+	}
+	for _, taskToken := range request.GetTaskTokens() {
+		_, err = engine.RespondActivityTaskFailed(ctx, &historyservice.RespondActivityTaskFailedRequest{
+			NamespaceId: namespaceID,
+			FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{
+				TaskToken: taskToken,
+				Failure:   failure.NewServerFailure("Activity worker lease expired", false),
+				Identity:  consts.IdentityHistoryService,
+			},
+		})
+		// The attempt already ended, or its workflow is gone.
+		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
+			continue
+		}
+		if err != nil {
+			return nil, h.convertError(err)
+		}
+	}
+	return &historyservice.ForceRescheduleActivitiesResponse{}, nil
 }
 
 // RespondActivityTaskCompleted - records completion of an activity task
