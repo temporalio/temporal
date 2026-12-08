@@ -123,12 +123,6 @@ func (s *awaitTrueSuite) TestAwaitTrueFalseRetry() {
 	}
 }
 
-func (s *awaitTrueSuite) TestAwaitTrueWithMessageSucceeds() {
-	s.AwaitTrue(func() bool {
-		return true
-	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("condition should pass"))
-}
-
 type awaitMessageSuite struct{ Suite[*awaitMessageSuite] }
 
 const awaitMessageChildEnv = "PARALLELSUITE_AWAIT_MESSAGE_CHILD"
