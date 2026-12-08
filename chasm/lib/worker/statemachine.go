@@ -30,9 +30,15 @@ type eventLeaseExpired struct{}
 var transitionLeaseExpired = chasm.NewTransition(
 	[]workerstatepb.WorkerGroupStatus{workerstatepb.WORKER_GROUP_STATUS_ACTIVE},
 	workerstatepb.WORKER_GROUP_STATUS_INACTIVE,
-	func(_ *WorkerGroup, _ chasm.MutableContext, _ eventLeaseExpired) error {
-		// TODO: When activity tracking is added, schedule tasks on the group to
-		// reschedule activities. These tasks can continue after the group closes, within retention.
+	func(g *WorkerGroup, ctx chasm.MutableContext, _ eventLeaseExpired) error {
+		return g.scheduleActivityRecovery(ctx)
+	},
+)
+
+var transitionTerminated = chasm.NewTransition(
+	[]workerstatepb.WorkerGroupStatus{workerstatepb.WORKER_GROUP_STATUS_ACTIVE},
+	workerstatepb.WORKER_GROUP_STATUS_INACTIVE,
+	func(_ *WorkerGroup, _ chasm.MutableContext, _ chasm.NoValue) error {
 		return nil
 	},
 )
