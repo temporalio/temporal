@@ -35,6 +35,7 @@ type HistoryPassiveReplicationTestHook interface {
 // Try to avoid global scope as it requires a dedicated test cluster.
 var (
 	MatchingTaskHookFactory                     = testxhooks.NewKey[matchinghooks.TaskHookFactory, namespace.ID]()
+	MatchingDisableSyncMatch                    = testxhooks.NewKey[bool, namespace.ID]()
 	MatchingLBForceReadPartition                = testxhooks.NewKey[int, namespace.ID]()
 	MatchingLBForceWritePartition               = testxhooks.NewKey[int, namespace.ID]()
 	UpdateWithStartInBetweenLockAndStart        = testxhooks.NewKey[func(), namespace.ID]()
