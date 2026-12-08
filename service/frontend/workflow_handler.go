@@ -1479,6 +1479,7 @@ func (wh *WorkflowHandler) PollActivityTaskQueue(ctx context.Context, request *w
 		Priority:                            matchingResponse.Priority,
 		RetryPolicy:                         matchingResponse.RetryPolicy,
 		PropagatedNexusSerializationContext: matchingResponse.PropagatedNexusSerializationContext,
+		ScheduledEventId:                    matchingResponse.ScheduledEventId,
 	}, nil
 }
 
