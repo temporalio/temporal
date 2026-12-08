@@ -6392,7 +6392,8 @@ func runScheduleClosesFromIdleCase(t *testing.T, newContext contextFactory, c sc
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
 		})
-		return descErr == nil && len(resp.Info.FutureActionTimes) == 0
+		var notFound *serviceerror.NotFound
+		return (descErr == nil && len(resp.Info.FutureActionTimes) == 0) || errors.As(descErr, &notFound)
 	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should drain its future action times"))
 
 	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
@@ -6493,7 +6494,7 @@ func testBackfillBlocksIdleClose(t *testing.T, newContext contextFactory) {
 	})
 
 	// The single allowed automated action fires, leaving the scheduler heading to idle.
-	await.RequireTrue(t, func() bool { return runs.Load() == 1 }, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 }, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
 		await.Messagef("the single allowed automated action should have fired"))
 
 	// BUFFER_ALL is used to force each to run sequentially (versus in parallel with

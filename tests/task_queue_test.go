@@ -544,7 +544,7 @@ func (s *TaskQueueSuite) TestTaskQueueRateLimit_UpdateFromWorkerConfigAndAPI() {
 			return true
 		}
 		return false
-	}, await.Timeout(3*time.Second), await.Messagef("DescribeTaskQueue did not reflect override"))
+	}, await.Timeout(3*time.Second), await.PollFixed(100*time.Millisecond), await.Messagef("DescribeTaskQueue did not reflect override"))
 
 	// Launch workflows under API override
 	for i := range taskCount {
