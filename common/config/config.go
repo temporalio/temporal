@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/tokensign/localfile"
 	"google.golang.org/grpc/keepalive"
 	"gopkg.in/yaml.v3"
 )
@@ -138,6 +139,9 @@ type (
 		Metrics *metrics.Config `yaml:"metrics"`
 		// Settings for authentication and authorization
 		Authorization Authorization `yaml:"authorization"`
+		// TokenSigning configures the key file used to sign the tokens the server hands out.
+		// With no key file, tokens are not signed.
+		TokenSigning localfile.Config `yaml:"tokenSigning"`
 	}
 
 	// RootTLS contains all TLS settings for the Temporal server
