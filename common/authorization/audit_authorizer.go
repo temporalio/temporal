@@ -3,10 +3,12 @@ package authorization
 import (
 	"context"
 	"net"
+	"strings"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/api"
 	"google.golang.org/genproto/googleapis/rpc/code"
 	"google.golang.org/grpc/codes"
@@ -79,7 +81,7 @@ type (
 
 var _ Authorizer = (*auditAuthorizer)(nil)
 
-// auditedMethods are the privileged API methods that produce an audit event.
+// auditedMethods are the privileged WorkflowService methods that produce an audit event.
 var auditedMethods = map[string]struct{}{
 	"RegisterNamespace":              {},
 	"UpdateNamespace":                {},
@@ -103,8 +105,7 @@ func NewAuditAuthorizer(delegate Authorizer, sink AuditSink) Authorizer {
 func (a *auditAuthorizer) Authorize(ctx context.Context, claims *Claims, target *CallTarget) (Result, error) {
 	result, err := a.delegate.Authorize(ctx, claims, target)
 
-	action := api.MethodName(target.APIName)
-	if _, ok := auditedMethods[action]; ok {
+	if action, ok := auditedAction(target); ok {
 		a.sink.Record(AuditEvent{
 			Timestamp: time.Now().UTC(),
 			Action:    action,
@@ -115,6 +116,21 @@ func (a *auditAuthorizer) Authorize(ctx context.Context, claims *Claims, target 
 		})
 	}
 	return result, err
+}
+
+// auditedAction returns the audited method name of the call target, if it has one.
+// Commands in a workflow task response are authorized against the target namespace with the API
+// name of the matching request, but they are worker commands and not calls to that API.
+func auditedAction(target *CallTarget) (string, bool) {
+	if !strings.HasPrefix(target.APIName, api.WorkflowServicePrefix) {
+		return "", false
+	}
+	if _, ok := target.Request.(*workflowservice.RespondWorkflowTaskCompletedRequest); ok {
+		return "", false
+	}
+	action := api.MethodName(target.APIName)
+	_, ok := auditedMethods[action]
+	return action, ok
 }
 
 func authorizeCode(result Result, err error) codes.Code {

@@ -11,6 +11,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/api"
 	"google.golang.org/grpc/peer"
 )
 
@@ -119,6 +120,32 @@ func TestAuditAuthorizerDelegateError(t *testing.T) {
 	require.ErrorIs(t, err, delegateErr)
 	require.Len(t, sink.events, 1)
 	require.Equal(t, "UNAVAILABLE", sink.events[0].Result)
+}
+
+func TestAuditAuthorizerIgnoresOtherServices(t *testing.T) {
+	target := &CallTarget{APIName: api.AdminServicePrefix + "DeleteWorkflowExecution", Namespace: "ns"}
+	sink := &recordingSink{}
+	authorizer := NewAuditAuthorizer(stubAuthorizer{result: Result{Decision: DecisionAllow}}, sink)
+
+	_, err := authorizer.Authorize(context.Background(), nil, target)
+
+	require.NoError(t, err)
+	require.Empty(t, sink.events)
+}
+
+func TestAuditAuthorizerIgnoresWorkerCommands(t *testing.T) {
+	target := &CallTarget{
+		APIName:   workflowServicePrefix + "RequestCancelWorkflowExecution",
+		Namespace: "other-ns",
+		Request:   &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: "ns"},
+	}
+	sink := &recordingSink{}
+	authorizer := NewAuditAuthorizer(stubAuthorizer{result: Result{Decision: DecisionDeny}}, sink)
+
+	_, err := authorizer.Authorize(context.Background(), nil, target)
+
+	require.NoError(t, err)
+	require.Empty(t, sink.events)
 }
 
 func TestAuditAuthorizerIgnoresOtherCalls(t *testing.T) {
