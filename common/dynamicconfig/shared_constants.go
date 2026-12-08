@@ -328,18 +328,18 @@ type LatencyHealthChecksPerPercentile struct {
 	PercentileSettings []LatencyHealthCheckSettings
 }
 
-// ReplicationStreamImplementationSettings selects replication stream implementations. Streams
-// that match no rule use the legacy implementation.
-type ReplicationStreamImplementationSettings struct {
+// ReplicationLaneStreamSelectionSettings selects the replication streams that run the lane stream
+// implementation. Streams that match no rule use the legacy implementation.
+type ReplicationLaneStreamSelectionSettings struct {
 	// Sender rules apply to streams this cluster sends to remote clusters.
-	Sender []ReplicationStreamImplementationRule
+	Sender []ReplicationLaneStreamSelectionRule
 	// Receiver rules apply to streams this cluster receives from remote clusters.
-	Receiver []ReplicationStreamImplementationRule
+	Receiver []ReplicationLaneStreamSelectionRule
 }
 
-// ReplicationStreamImplementationRule selects the implementation for streams with one remote
+// ReplicationLaneStreamSelectionRule selects the implementation for streams with one remote
 // cluster on a subset of local shards.
-type ReplicationStreamImplementationRule struct {
+type ReplicationLaneStreamSelectionRule struct {
 	// RemoteCluster is the name of the remote cluster.
 	RemoteCluster string
 	// Implementation is "legacy" or "lane".
@@ -355,26 +355,26 @@ type ReplicationStreamImplementationRule struct {
 	DecodeError error `mapstructure:"-"`
 }
 
-// convertReplicationStreamImplementationSettings decodes each rule on its own. With
+// convertReplicationLaneStreamSelectionSettings decodes each rule on its own. With
 // ConvertStructure, one rule that fails to decode would make the whole value fall back to the
 // default and select legacy for every remote cluster. Here the rule keeps its RemoteCluster and
 // gets a DecodeError instead.
-func convertReplicationStreamImplementationSettings(v any) (ReplicationStreamImplementationSettings, error) {
-	if settings, ok := v.(ReplicationStreamImplementationSettings); ok {
+func convertReplicationLaneStreamSelectionSettings(v any) (ReplicationLaneStreamSelectionSettings, error) {
+	if settings, ok := v.(ReplicationLaneStreamSelectionSettings); ok {
 		return settings, nil
 	}
 	raw, err := ConvertStructure(struct{ Sender, Receiver any }{})(v)
 	if err != nil {
-		return ReplicationStreamImplementationSettings{}, err
+		return ReplicationLaneStreamSelectionSettings{}, err
 	}
-	return ReplicationStreamImplementationSettings{
-		Sender:   convertEachElement(raw.Sender, invalidStreamImplementationRule),
-		Receiver: convertEachElement(raw.Receiver, invalidStreamImplementationRule),
+	return ReplicationLaneStreamSelectionSettings{
+		Sender:   convertEachElement(raw.Sender, invalidLaneStreamSelectionRule),
+		Receiver: convertEachElement(raw.Receiver, invalidLaneStreamSelectionRule),
 	}, nil
 }
 
-func invalidStreamImplementationRule(raw any, err error) ReplicationStreamImplementationRule {
-	return ReplicationStreamImplementationRule{RemoteCluster: decodedRemoteCluster(raw), DecodeError: err}
+func invalidLaneStreamSelectionRule(raw any, err error) ReplicationLaneStreamSelectionRule {
+	return ReplicationLaneStreamSelectionRule{RemoteCluster: decodedRemoteCluster(raw), DecodeError: err}
 }
 
 // convertEachElement decodes a list one element at a time. An element that fails to decode is
@@ -425,7 +425,7 @@ type ReplicationLaneIsolationEntry struct {
 }
 
 // convertReplicationLaneIsolationEntries decodes each entry on its own, so an entry that fails to
-// decode is invalid only for its RemoteCluster, as in convertReplicationStreamImplementationSettings.
+// decode is invalid only for its RemoteCluster, as in convertReplicationLaneStreamSelectionSettings.
 func convertReplicationLaneIsolationEntries(v any) ([]ReplicationLaneIsolationEntry, error) {
 	return convertEachElement(v, func(raw any, err error) ReplicationLaneIsolationEntry {
 		return ReplicationLaneIsolationEntry{RemoteCluster: decodedRemoteCluster(raw), DecodeError: err}
