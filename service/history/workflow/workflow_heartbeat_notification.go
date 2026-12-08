@@ -237,8 +237,8 @@ func SendWorkflowHeartbeatNotification(
 	// concurrency and drop notifications when full. Options:
 	//   - The history in-memory task queue. It currently only supports timed history tasks (CategoryMemoryTimer),
 	//     so it would first need to support immediate tasks. Its timer fires at the task's exact visibility time,
-	//     but when all scheduler workers are busy it pushes the task back by 1s (workerBusyRescheduleDelay), which
-	//     is longer than WorkflowHeartbeatNotificationDispatchTimeout (500ms default). Check it is fast enough.
+	//     but when all scheduler workers are busy it pushes the task back by 1s (workerBusyRescheduleDelay).
+	//     Matching's 1s deadline buffer leaves about 500ms of the default 1500ms dispatch timeout. Check it is fast enough.
 	//   - A dedicated ctasks.FIFOScheduler with its own worker pool, where TrySubmit drops when the queue is full.
 	go func() {
 		logger := log.With(shardCtx.GetLogger(),
