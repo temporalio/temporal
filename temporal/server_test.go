@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence/serialization"
 	_ "go.temporal.io/server/common/persistence/sql/sqlplugin/sqlite" // needed to register the sqlite plugin
 	"go.temporal.io/server/common/testing/await"
@@ -367,10 +368,10 @@ func SimpleWorkflow(ctx workflow.Context) (string, error) {
 	return "Hello World", nil
 }
 
-func TestFailpointRegistry(t *testing.T) {
+func TestServerOptionsFailpointRegistry(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
+	for _, tc := range []struct {
 		name         string
 		enabled      bool
 		option       *failpoint.Registry
@@ -379,26 +380,33 @@ func TestFailpointRegistry(t *testing.T) {
 		{name: "disabled"},
 		{name: "enabled by the config", enabled: true, wantRegistry: true},
 		{name: "supplied by a server option", option: failpoint.NewRegistry(), wantRegistry: true},
-	}
-	for _, tc := range tests {
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := loadConfig(t)
+
+			cfg := loadSQLiteConfig(t)
 			cfg.Failpoints.Enabled = tc.enabled
 			logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
 			logs := logger.StartCapture()
-			opts := []temporal.ServerOption{temporal.WithConfig(cfg), temporal.WithLogger(logger)}
+			opts := []temporal.ServerOption{
+				temporal.WithConfig(cfg),
+				temporal.WithLogger(logger),
+				temporal.WithCustomMetricsHandler(metrics.NoopMetricsHandler),
+			}
 			if tc.option != nil {
 				opts = append(opts, temporal.WithFailpointRegistry(tc.option))
 			}
 
-			provider, err := temporal.ServerOptionsProvider(opts)
-
+			provided, err := temporal.ServerOptionsProvider(opts)
 			require.NoError(t, err)
-			require.Equal(t, tc.wantRegistry, provider.FailpointRegistry != nil)
+
+			// The server has a registry only when the case expects one, and it is the supplied one if there is one.
+			require.Equal(t, tc.wantRegistry, provided.FailpointRegistry != nil)
 			if tc.option != nil {
-				require.Same(t, tc.option, provider.FailpointRegistry)
+				require.Same(t, tc.option, provided.FailpointRegistry)
 			}
+
+			// The startup warning is logged if and only if the server has a registry.
 			warned := slices.ContainsFunc(logs.Snapshot(), func(record testlogger.CapturedLog) bool {
 				return record.Level == testlogger.Warn && strings.HasPrefix(record.Message, "FAILPOINTS ARE ENABLED")
 			})

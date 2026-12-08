@@ -5,8 +5,11 @@ package failpointrules
 import (
 	"context"
 	"fmt"
+	"io"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"time"
 
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
@@ -41,6 +44,7 @@ type applier struct {
 	client   dynamicconfig.Client
 	logger   log.Logger
 	watcher  *configWatcher
+	traceOut io.Writer
 
 	// The fields below are only used by applyValue, which the watcher serializes.
 
@@ -50,10 +54,12 @@ type applier struct {
 	// seed and rules are the ones last applied.
 	seed  uint64
 	rules []failpoint.Rule
+
+	stopTrace func(context.Context) error
 }
 
 func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{registry: registry, client: client, logger: logger}
+	a := &applier{registry: registry, client: client, logger: logger, traceOut: os.Stdout}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -93,6 +99,14 @@ func (a *applier) stop(context.Context) error {
 	if len(a.rules) > 0 {
 		a.registry.ClearRules(failpoint.RuleSet{Seed: a.seed, Rules: a.rules})
 	}
+	if a.stopTrace != nil {
+		// Server shutdown may supply a context without a deadline.
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		if err := a.stopTrace(ctx); err != nil {
+			a.logger.Warn("Dropped failpoint trace lines that were not written before shutdown", tag.Error(err))
+		}
+	}
 	return nil
 }
 
@@ -110,6 +124,10 @@ func (a *applier) applyValue(raw any) error {
 	// already has rules.
 	if len(rules) == 0 && len(a.rules) == 0 {
 		return nil
+	}
+	// Attach before publishing the rules so their first activations are traced.
+	if len(rules) > 0 && a.stopTrace == nil {
+		a.stopTrace = a.registry.Observe(failpoint.TraceTo(a.traceOut))
 	}
 	if err := a.registry.SetRules(set); err != nil {
 		return err
