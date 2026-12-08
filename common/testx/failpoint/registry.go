@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"sync"
@@ -33,6 +34,8 @@ type Registry struct {
 	// rules holds the rules that SetRules set, nil when there are none. Executions read it without
 	// a lock; SetRules replaces it whole.
 	rules atomic.Pointer[ruleList]
+
+	observers observerHub
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -192,7 +195,7 @@ func (r *Registry) SetRules(set RuleSet) error {
 	case len(set.Rules) == 0:
 		r.replaceRules(nil)
 	case !prev.sameAs(set):
-		r.replaceRules(newRuleList(set, prev))
+		r.replaceRules(newRuleList(set, prev, r.observers.snapshot))
 	default:
 	}
 	return nil
@@ -224,13 +227,13 @@ func (r *Registry) replaceRules(next *ruleList) {
 }
 
 // fireRule returns the result of the first rule that matches the key and the scope.
-func (r *Registry) fireRule(key registryKey, scope Scope) ruleResult {
+func (r *Registry) fireRule(ctx context.Context, key registryKey, scope Scope) ruleResult {
 	list := r.rules.Load()
 	// A zero Switch has no name, which a pattern would otherwise match.
 	if list == nil || key.name == "" {
 		return ruleResult{}
 	}
-	return list.decide(key, scope)
+	return list.decide(ctx, key, scope)
 }
 
 // Configured reports whether the registry has any registrations or rules.
