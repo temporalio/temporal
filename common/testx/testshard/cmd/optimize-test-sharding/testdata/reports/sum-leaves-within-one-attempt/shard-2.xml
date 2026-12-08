@@ -1,0 +1,5 @@
+<testsuite name="example.com/one">
+  <testcase name="TestSuite/TestMethod" time="0">
+    <skipped message="Skipping TestSuite/TestMethod in test shard 1/2 (it runs in 2)" />
+  </testcase>
+</testsuite>

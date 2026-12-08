@@ -1,0 +1,17 @@
+<testsuites>
+  <testsuite name="example.com/one">
+    <testcase name="TestSuite/TestMethod" time="0">
+      <skipped message="x.go:1: Skipping TestSuite/TestMethod in test shard 2/2 (it runs in 1)" />
+    </testcase>
+    <testcase name="TestSuite/TestOther (retry 1)" time="4" />
+    <testcase name="TestSuite/TestOther (final)" time="5" />
+    <testcase name="TestParent" time="20" />
+    <testcase name="TestParent/child" time="4" />
+    <testcase name="TestEverywhere" time="8" />
+  </testsuite>
+  <testsuite name="other">
+    <testcase classname="example.com/two" name="TestSuite/TestMethod" time="0">
+      <skipped message="Skipping TestSuite/TestMethod in test shard 2/2 (it runs in 1)" />
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -162,3 +162,23 @@ func (s *junitSuite) TestReadTestcases() {
 	s.NoError(err)
 	s.Equal([]Testcase{{Name: "TestOne"}, {Name: "TestTwo"}}, cases)
 }
+
+func (s *junitSuite) TestSplitAttempt() {
+	tests := []struct {
+		name    string
+		input   string
+		base    string
+		attempt string
+	}{
+		{name: "first attempt", input: "TestOne", base: "TestOne"},
+		{name: "retry", input: "TestOne/Subtest (retry 2)", base: "TestOne/Subtest", attempt: "2"},
+		{name: "final retry", input: "example.com/tests (retry 3) (final)", base: "example.com/tests", attempt: "3"},
+		{name: "final marker only", input: "TestOne (final)", base: "TestOne"},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func(s *junitSuite) {
+			base, attempt := SplitAttempt(tt.input)
+			s.Equal([2]string{tt.base, tt.attempt}, [2]string{base, attempt})
+		})
+	}
+}

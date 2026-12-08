@@ -1,0 +1,6 @@
+# The first attempt fails after a second without any subtests, so its parent keeps a case. The
+# retry passes, so only its leaves have cases. The unit weighs what the retry took.
+packages: [example.com/one]
+shards: 2
+durations:
+  - {package: example.com/one, test: TestSuite/TestMethod, seconds: 60}

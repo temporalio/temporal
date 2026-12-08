@@ -25,7 +25,6 @@ env:
   TEMPORAL_VERSION_CHECK_DISABLED: 1
   AWAIT_ATTEMPT_TIMEOUT: 15s
   MAX_TEST_ATTEMPTS: 3
-  SHARD_COUNT: 5 # NOTE: must match shard count in optimize-test-sharding.yml
 
 jobs:
   test-setup:
@@ -142,7 +141,7 @@ jobs:
               cmd: make functional-test-coverage
               test_timeout: 35m
               github_timeout: 40
-              sharded: true
+              shards: 5 # Number of shard jobs; each gets TESTSHARD_COUNT and TESTSHARD_INDEX.
             smoke:
               cmd: make functional-test-coverage
               test_timeout: 5m
@@ -166,7 +165,6 @@ jobs:
             jq -c -n \
               --argjson dbs "$DBS_JSON" \
               --argjson jobs "$JOBS_JSON" \
-              --argjson shard_count "$SHARD_COUNT" \
               --arg full_test_reason "$FULL_TEST_REASON" \
             '
             [
@@ -180,10 +178,15 @@ jobs:
               end) as $job |
 
               # Base entry: merge db config + job config + name
-              ($db.value + ($job.value | del(.sharded)) + {name: $db.key}) as $base |
+              ($db.value + ($job.value | del(.shards)) + {name: $db.key}) as $base |
 
               # If sharded, emit one entry per shard; otherwise emit one entry
-              if $job.value.sharded then
+              if $job.value.shards then
+                $job.value.shards as $shard_count |
+                (if ($shard_count | type) == "number" and $shard_count >= 2 and $shard_count == ($shard_count | floor)
+                  then $shard_count
+                  else error("job \($job.key) needs an integer shards of at least 2, got \($shard_count)")
+                end) as $shard_count |
                 range($shard_count) as $i |
                 $base + {
                   display_name: "shard\($i)",
@@ -423,8 +426,8 @@ jobs:
           export TEST_RUNNER_TIMEOUT="$(("$GITHUB_TIMEOUT" - 1))m"
           ./develop/github/monitor_test.sh ${{ matrix.cmd }}
         env:
-          TEST_TOTAL_SHARDS: ${{ matrix.total_shards }}
-          TEST_SHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
+          TESTSHARD_COUNT: ${{ matrix.total_shards }}
+          TESTSHARD_INDEX: ${{ matrix.total_shards && matrix.shard_index }} # guard with total_shards to avoid falsy eval of shard_index=0
           TEST_ARGS: "${{ matrix.test_args }}"
           TEMPORAL_TEST_LOG_FILE: ${{ github.workspace }}/.testoutput/debug.log
           TEMPORAL_TEST_LOG_LEVEL: warn

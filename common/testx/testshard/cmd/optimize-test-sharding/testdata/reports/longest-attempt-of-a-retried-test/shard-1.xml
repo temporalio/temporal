@@ -1,0 +1,4 @@
+<testsuite name="example.com/one">
+  <testcase name="TestFlaky" time="3" />
+  <testcase name="TestFlaky (retry 1) (final)" time="7" />
+</testsuite>

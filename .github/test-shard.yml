@@ -1,0 +1,4 @@
+lanes:
+  functional:
+    packages:
+      - go.temporal.io/server/tests

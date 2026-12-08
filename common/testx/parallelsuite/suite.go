@@ -16,6 +16,7 @@ import (
 	testifysuite "github.com/stretchr/testify/suite"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/testcontext"
+	"go.temporal.io/testx/testshard"
 )
 
 // TestingSuite is the constraint for suite types.
@@ -212,8 +213,10 @@ func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, m
 // parallel. The [Sequential] methods of a suite run first, before the suite-level test
 // becomes parallel. Any sequential setup must happen before calling Run.
 //
-// The suite must embed [Suite] and have no other fields.
+// The suite must embed [Suite] and have no other fields. Each method follows
+// [testshard.SkipUnlessInTestShard].
 func Run[T TestingSuite](t *testing.T, s T, args ...any) {
+	t.Helper()
 	run(t, s, true, args...)
 }
 
@@ -222,6 +225,7 @@ func Run[T TestingSuite](t *testing.T, s T, args ...any) {
 // Deprecated: use [Run] for new tests. This only exists for backwards-compatibility
 // with legacy behavior to ease migration.
 func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
+	t.Helper()
 	run(t, s, false, args...)
 }
 
@@ -249,6 +253,9 @@ func sequentialMethod(method reflect.Method) bool {
 
 func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 	t.Helper()
+
+	// Report configuration errors once per suite.
+	require.NoError(t, testshard.ValidateTestEnv())
 
 	typ := reflect.TypeFor[T]()
 	if typ.Kind() != reflect.Pointer || typ.Elem().Kind() != reflect.Struct {
@@ -294,6 +301,7 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 	runMethods := func(methods []reflect.Method, isParallel bool) {
 		for _, method := range methods {
 			t.Run(method.Name, func(t *testing.T) {
+				testshard.SkipUnlessInTestShard(t)
 				cpS := s.copySuite(t, isParallel, nil, nil)
 				callArgs := []reflect.Value{reflect.ValueOf(cpS)}
 				if sequentialMethod(method) {

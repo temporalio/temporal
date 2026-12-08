@@ -3,16 +3,27 @@ package github
 import (
 	"archive/zip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/cenkalti/backoff/v5"
 )
 
-const artifactDownloadTimeout = 60 * time.Second
+const (
+	artifactDownloadTimeout = 60 * time.Second
+	artifactFetchAttempts   = 3
+	artifactFetchBackoff    = 5 * time.Second
+	artifactFetchFactor     = 2
+)
 
 // Artifact represents a downloadable GitHub Actions artifact.
 type Artifact struct {
@@ -65,8 +76,8 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 		var response struct {
 			Artifacts []Artifact `json:"artifacts"`
 		}
-		path := fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=100&page=%d", repo, githubActionsRunID, page)
-		if err := getJSON(ctx, path, &response); err != nil {
+		endpoint := fmt.Sprintf("/repos/%s/actions/runs/%d/artifacts?per_page=100&page=%d", repo, githubActionsRunID, page)
+		if err := getJSON(ctx, endpoint, &response); err != nil {
 			return nil, fmt.Errorf("failed to fetch artifacts page %d for GitHub Actions run %d: %w", page, githubActionsRunID, err)
 		}
 
@@ -87,10 +98,14 @@ func ListRunArtifacts(ctx context.Context, repo string, githubActionsRunID int64
 
 // DownloadArtifact downloads a single GitHub Actions artifact zip file.
 func DownloadArtifact(ctx context.Context, repo string, artifactID int64, outputDir string) (string, error) {
-	path := fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, artifactID)
+	return api.downloadArtifact(ctx, repo, artifactID, outputDir)
+}
+
+func (a *apiEndpoint) downloadArtifact(ctx context.Context, repo string, artifactID int64, outputDir string) (string, error) {
+	endpoint := fmt.Sprintf("/repos/%s/actions/artifacts/%d/zip", repo, artifactID)
 	downloadCtx, cancel := context.WithTimeout(ctx, artifactDownloadTimeout)
 	defer cancel()
-	response, err := get(downloadCtx, path)
+	response, err := a.get(downloadCtx, endpoint)
 	if err != nil {
 		return "", fmt.Errorf("failed to download artifact %d: %w", artifactID, err)
 	}
@@ -120,7 +135,12 @@ func DownloadArtifact(ctx context.Context, repo string, artifactID int64, output
 }
 
 // ExtractArtifactFiles extracts files selected by include from an artifact zip.
+// Later entries with the same base name overwrite earlier ones.
 func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) ([]string, error) {
+	return extractArtifactFiles(zipPath, outputDir, include, false)
+}
+
+func extractArtifactFiles(zipPath, outputDir string, include func(string) bool, rejectDuplicates bool) ([]string, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open zip file %s: %w", zipPath, err)
@@ -132,6 +152,7 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 	}()
 
 	var extractedFiles []string
+	extracted := make(map[string]string)
 
 	for _, f := range r.File {
 		// Skip directories
@@ -145,6 +166,13 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 
 		// Create extraction path
 		extractPath := filepath.Join(outputDir, filepath.Base(f.Name))
+		if rejectDuplicates {
+			if other, ok := extracted[extractPath]; ok {
+				err := fmt.Errorf("files %s and %s in %s have the same base name", other, f.Name, zipPath)
+				return nil, backoff.Permanent(err)
+			}
+			extracted[extractPath] = f.Name
+		}
 
 		// Open file from zip
 		rc, err := f.Open()
@@ -177,4 +205,93 @@ func ExtractArtifactFiles(zipPath, outputDir string, include func(string) bool) 
 	}
 
 	return extractedFiles, nil
+}
+
+// LatestAttemptArtifacts returns the artifacts whose names match the glob pattern. When a job ran
+// more than once, only the artifacts of its latest run attempt are kept. Jobs are identified by
+// the artifact type and name suffix of the repository's naming convention; artifacts that do not
+// follow it are always kept. The result is sorted by name. A malformed pattern returns an error.
+func LatestAttemptArtifacts(artifacts []Artifact, pattern string) ([]Artifact, error) {
+	if len(artifacts) == 0 {
+		_, err := path.Match(pattern, "")
+		return nil, err
+	}
+	type candidate struct {
+		artifact Artifact
+		job      string
+		attempt  int
+	}
+	var candidates []candidate
+	latest := make(map[string]int)
+	for _, artifact := range artifacts {
+		matches, err := path.Match(pattern, artifact.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !matches {
+			continue
+		}
+		entry := candidate{artifact: artifact}
+		if parsed, ok := ParseArtifactName(artifact.Name); ok {
+			entry.job, entry.attempt = parsed.Type+"--"+parsed.NameSuffix, parsed.RunAttempt
+			latest[entry.job] = max(latest[entry.job], entry.attempt)
+		}
+		candidates = append(candidates, entry)
+	}
+
+	var selected []Artifact
+	for _, entry := range candidates {
+		if entry.attempt == 0 || entry.attempt == latest[entry.job] {
+			selected = append(selected, entry.artifact)
+		}
+	}
+	slices.SortFunc(selected, func(a, b Artifact) int { return strings.Compare(a.Name, b.Name) })
+	return selected, nil
+}
+
+// FetchArtifactFiles downloads an artifact and extracts the files selected by include into
+// outputDir. It rejects selected files with duplicate base names. Transient failures are
+// retried with exponential backoff.
+func FetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
+	return api.fetchArtifactFiles(ctx, repo, artifactID, outputDir, include)
+}
+
+func (a *apiEndpoint) fetchArtifactFiles(ctx context.Context, repo string, artifactID int64, outputDir string, include func(string) bool) ([]string, error) {
+	policy := backoff.NewExponentialBackOff()
+	policy.InitialInterval = artifactFetchBackoff
+	policy.Multiplier = artifactFetchFactor
+	return backoff.Retry(ctx, func() ([]string, error) {
+		zipPath, err := a.downloadArtifact(ctx, repo, artifactID, outputDir)
+		if err != nil {
+			if status, ok := errors.AsType[*responseStatusError](err); ok {
+				switch status.statusCode {
+				case http.StatusNotFound, http.StatusGone:
+					return nil, backoff.Permanent(err)
+				}
+			}
+			return nil, err
+		}
+		return extractArtifactFiles(zipPath, outputDir, include, true)
+	}, backoff.WithBackOff(policy), backoff.WithMaxTries(artifactFetchAttempts))
+}
+
+// FetchArtifacts downloads the files selected by include into subdirectories of dir named
+// by artifact ID and returns their paths. It rejects expired artifacts.
+func FetchArtifacts(ctx context.Context, repo, dir string, artifacts []Artifact, include func(string) bool) ([]string, error) {
+	var paths []string
+	for _, artifact := range artifacts {
+		if artifact.Expired {
+			return nil, fmt.Errorf("artifact %q expired", artifact.Name)
+		}
+		artifactDir := filepath.Join(dir, strconv.FormatInt(artifact.ID, 10))
+		if err := os.Mkdir(artifactDir, 0o755); err != nil {
+			return nil, err
+		}
+		files, err := FetchArtifactFiles(ctx, repo, artifact.ID, artifactDir, include)
+		if err != nil {
+			return nil, fmt.Errorf("artifact %q: %w", artifact.Name, err)
+		}
+		paths = append(paths, files...)
+	}
+	return paths, nil
 }

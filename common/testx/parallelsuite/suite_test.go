@@ -1,10 +1,17 @@
 package parallelsuite
 
 import (
+	"cmp"
 	"context"
 	"flag"
+	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -265,6 +272,117 @@ func TestGuardSeal(t *testing.T) {
 	t.Run("assertion after Run", func(t *testing.T) {
 		Run(t, &sealAfterRunSuite{})
 	})
+}
+
+type shardingSuite struct{ Suite[*shardingSuite] }
+
+func (s *shardingSuite) TestA(ran chan string) {
+	s.Snd(ran, "TestA")
+	s.Run("nested", func(s *shardingSuite) { s.Snd(ran, "nested") })
+}
+func (s *shardingSuite) TestB(_ Sequential, ran chan string) { s.Snd(ran, "TestB") }
+func (s *shardingSuite) TestC(ran chan string)               { s.Snd(ran, "TestC") }
+
+// TestRunShardingProcess is the entry point of the child process that TestRunSharding starts, so it must
+// be a plain test function that the parent selects with -test.run.
+//
+//nolint:parallelsuitelint // child process entry point.
+func TestRunShardingProcess(t *testing.T) {
+	if os.Getenv("TESTX_SHARD_PROCESS") == "" {
+		return
+	}
+
+	ran := make(chan string, 4)
+	t.Cleanup(func() {
+		close(ran)
+		got := make([]string, 0)
+		for name := range ran {
+			got = append(got, name)
+		}
+		slices.Sort(got)
+		require.Equal(t, strings.Fields(os.Getenv("TESTX_SHARD_WANT")), got)
+	})
+
+	t.Run("suite", func(t *testing.T) {
+		if os.Getenv("TESTX_SHARD_DUPLICATE_NAME") == "true" {
+			t.Run("TestB", func(*testing.T) {})
+		}
+
+		if os.Getenv("TESTX_SHARD_LEGACY") == "true" {
+			RunLegacySequential(t, &shardingSuite{}, ran) //nolint:staticcheck // SA1019: sharding must also work in the legacy runner.
+		} else {
+			Run(t, &shardingSuite{}, ran)
+		}
+	})
+}
+
+type runShardingSuite struct{ Suite[*runShardingSuite] }
+
+func TestRunSharding(t *testing.T) {
+	Run(t, &runShardingSuite{})
+}
+
+func (s *runShardingSuite) TestRunSharding() {
+	for _, tc := range []struct {
+		name            string
+		total           string
+		index           string
+		legacy          bool
+		manifestPackage string // defaults to this package
+		duplicateName   bool
+		filter          string
+		want            string
+		wantErr         string
+	}{
+		{name: "unlisted package runs unsharded", total: "4", index: "1", manifestPackage: "example.com/other", want: "TestA TestB TestC nested"},
+		{name: "unlisted package validates the index", total: "4", index: "invalid", manifestPackage: "example.com/other", wantErr: "parsing TESTSHARD_INDEX"},
+		{name: "disabled", want: "TestA TestB TestC nested"},
+		{name: "one shard", total: "1", index: "0", want: "TestA TestB TestC nested"},
+		{name: "owns nested test", total: "4", index: "0", want: "TestA nested"},
+		{name: "shard with two tests", total: "2", index: "1", want: "TestB TestC"},
+		{name: "empty shard", total: "4", index: "3"},
+		{name: "legacy", total: "4", index: "0", legacy: true, want: "TestA nested"},
+		{name: "duplicate subtest name", total: "4", index: "2", duplicateName: true, filter: "^TestB$", want: "TestB"},
+		{name: "method filter", total: "4", index: "1", filter: "^TestB$", want: "TestB"},
+	} {
+		s.Run(tc.name, func(s *runShardingSuite) {
+			// The shard configuration comes from a manifest, as it does in CI.
+			manifestPackage := cmp.Or(tc.manifestPackage, "go.temporal.io/testx/parallelsuite")
+			configFile := filepath.Join(s.T().TempDir(), "test-shard.yml")
+			config := fmt.Sprintf("lanes: {a: {packages: [%s]}}", manifestPackage)
+			s.NoError(os.WriteFile(configFile, []byte(config), 0600))
+			units := "TestRunShardingProcess/suite/TestA: 30, TestRunShardingProcess/suite/TestB: 20, TestRunShardingProcess/suite/TestC: 10"
+			if tc.duplicateName {
+				// The second sibling named TestB is TestB#01. Timing it apart from TestB means that
+				// the suite has to look it up by that name.
+				units += ", TestRunShardingProcess/suite/TestB#01: 15"
+			}
+			timings := fmt.Sprintf("lanes: {a: {%s: {%s}}}", manifestPackage, units)
+			s.NoError(os.WriteFile(filepath.Join(filepath.Dir(configFile), "test-shard.gen.yml"), []byte(timings), 0600))
+
+			// Run the suite in a child process so each case sees its own environment.
+			executable, err := os.Executable()
+			s.NoError(err)
+			cmd := exec.CommandContext(s.Context(), executable, "-test.run=^TestRunShardingProcess$", "-testify.m="+tc.filter)
+			cmd.Env = append(os.Environ(),
+				"TESTX_SHARD_PROCESS=1",
+				"TESTX_SHARD_DUPLICATE_NAME="+strconv.FormatBool(tc.duplicateName),
+				"TESTX_SHARD_LEGACY="+strconv.FormatBool(tc.legacy),
+				"TESTX_SHARD_WANT="+tc.want,
+				"TESTSHARD_COUNT="+tc.total,
+				"TESTSHARD_INDEX="+tc.index,
+				"TESTSHARD_CONFIG_FILE="+configFile,
+			)
+
+			output, err := cmd.CombinedOutput()
+			if tc.wantErr != "" {
+				s.Error(err, "%s", output)
+				s.Equal(1, strings.Count(string(output), tc.wantErr), "%s", output)
+				return
+			}
+			s.NoError(err, "%s", output)
+		})
+	}
 }
 
 type sequentialSuite struct{ Suite[*sequentialSuite] }

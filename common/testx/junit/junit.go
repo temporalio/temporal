@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 
 	junitxml "github.com/jstemmer/go-junit-report/v2/junit"
 )
@@ -22,6 +23,16 @@ type Testcase = junitxml.Testcase
 type Result = junitxml.Result
 
 var errRead = errors.New("failed to read JUnit report file")
+
+var attemptSuffix = regexp.MustCompile(`^(.*?)(?: \(retry (\d+)\))?(?: \(final\))?$`)
+
+// SplitAttempt returns the suite or test case name without its attempt suffix and the retry
+// number as text. The test runner appends the suffix to the names of a retried attempt's suites
+// and test cases. The first attempt has no suffix.
+func SplitAttempt(name string) (base, attempt string) {
+	match := attemptSuffix.FindStringSubmatch(name)
+	return match[1], match[2]
+}
 
 // Read reads a JUnit XML file with either a testsuites or testsuite root.
 func Read(path string) (*Testsuites, error) {

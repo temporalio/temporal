@@ -23,7 +23,7 @@ func TestAPI(t *testing.T) {
 
 func (s *apiSuite) TestGetJSONRetriesAfterRateLimit() {
 	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	endpoint := testHandlerEndpoint(func(writer http.ResponseWriter, request *http.Request) {
 		attempts++
 		if attempts == 1 {
 			writer.Header().Set("Retry-After", "0")
@@ -31,10 +31,7 @@ func (s *apiSuite) TestGetJSONRetriesAfterRateLimit() {
 			return
 		}
 		_, _ = writer.Write([]byte(`{}`))
-	}))
-	defer server.Close()
-
-	endpoint := testEndpoint(server.URL, server.Client())
+	})
 
 	var response map[string]any
 	s.NoError(endpoint.getJSON(context.Background(), "/test", &response))
@@ -43,14 +40,11 @@ func (s *apiSuite) TestGetJSONRetriesAfterRateLimit() {
 
 func (s *apiSuite) TestGetJSONFailsAfterRateLimitRetry() {
 	attempts := 0
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+	endpoint := testHandlerEndpoint(func(writer http.ResponseWriter, request *http.Request) {
 		attempts++
 		writer.Header().Set("Retry-After", "0")
 		writer.WriteHeader(http.StatusTooManyRequests)
-	}))
-	defer server.Close()
-
-	endpoint := testEndpoint(server.URL, server.Client())
+	})
 
 	err := endpoint.getJSON(context.Background(), "/test", &map[string]any{})
 	var rateLimitErr *RateLimitError
@@ -87,6 +81,15 @@ type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return f(request)
+}
+
+func testHandlerEndpoint(handler http.HandlerFunc) *apiEndpoint {
+	client := &http.Client{Transport: roundTripperFunc(func(request *http.Request) (*http.Response, error) {
+		recorder := httptest.NewRecorder()
+		handler(recorder, request)
+		return recorder.Result(), nil
+	})}
+	return testEndpoint("https://api.example.test", client)
 }
 
 func testEndpoint(url string, client *http.Client) *apiEndpoint {
