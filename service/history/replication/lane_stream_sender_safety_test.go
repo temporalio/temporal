@@ -77,14 +77,14 @@ func (s *streamSenderSuite) TestLegacyResumeCoversFiniteRetirement() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 150)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
 	state := &persistencespb.QueueReaderState{
-		Lanes:                        []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope)}},
+		Lanes:                        []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope, nil)}},
 		ReplicationLaneDefaultCursor: shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950)),
 	}
 	for _, floor := range []int64{150, 150, 900} {
 		state.Scopes = append(state.Scopes, queues.ToPersistenceScope(queues.NewScope(
 			queues.NewRange(tasks.NewImmediateKey(floor), tasks.NewImmediateKey(1000)),
 			predicates.Universal[tasks.Task](),
-		)))
+		), nil))
 	}
 	s.shardContext.EXPECT().GetQueueState(tasks.CategoryReplication).Return(&persistencespb.QueueState{
 		ReaderStates: map[int64]*persistencespb.QueueReaderState{readerID: state},
@@ -108,7 +108,7 @@ func (s *streamSenderSuite) TestLegacyResumeCoversFiniteRetirement() {
 func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 100)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	registry, err := newSenderLaneRegistry(200, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope)}}, log.NewNoopLogger())
+	registry, err := newSenderLaneRegistry(200, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope, nil)}}, log.NewNoopLogger())
 	s.NoError(err)
 	lane := registry.Snapshots()[0]
 	current, acquired := registry.Acquire(lane.id)
@@ -131,7 +131,7 @@ func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix
 func (s *laneStreamSenderSuite) TestRestoredEmptyRetirementPrimesItsNewReceiverTracker() {
 	scope := laneScope(namespaceLaneFilter("ns-a"), 200)
 	scope.Range.ExclusiveMax = tasks.NewImmediateKey(200)
-	registry, err := newSenderLaneRegistry(500, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope)}}, log.NewNoopLogger())
+	registry, err := newSenderLaneRegistry(500, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: queues.ToPersistenceScope(scope, nil)}}, log.NewNoopLogger())
 	s.NoError(err)
 	s.streamSender.laneRegistry = registry
 	lane := registry.Snapshots()[0]

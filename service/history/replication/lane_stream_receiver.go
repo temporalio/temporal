@@ -3,7 +3,6 @@ package replication
 import (
 	"context"
 	"fmt"
-	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,10 +44,10 @@ type laneStreamReceiver struct {
 	// memberLanes holds one tracker per replication lane, keyed by the lane ID in
 	// WorkflowReplicationMessages.lane_info and created lazily. Each lane is its own
 	// monotonic stream for the life of the stream connection. A retired lane is
-	// dropped once its pending work drains. Tasks are still scheduled at the
-	// message's priority.
+	// dropped once its pending work drains and an ack has reported its final
+	// watermark. Tasks are still scheduled at the message's priority.
 	memberLaneMu      sync.Mutex
-	memberLanes       map[string]*memberLane
+	memberLanes       map[string]*receiverLane
 	memberLanesClosed bool // set by Stop; late-created lanes are pre-cancelled
 	// pausedLanes holds the IDs of the lanes this receiver currently pauses.
 	pausedLanes    map[string]struct{}
@@ -62,6 +61,26 @@ type laneStreamReceiver struct {
 
 	slowSubmissionMu         sync.RWMutex
 	slowSubmissionTimestamps map[enumsspb.TaskPriority]time.Time
+}
+
+// receiverLane is the lane stream receiver's state of one lane.
+type receiverLane struct {
+	memberLane
+	// batches counts the batches resolved to the lane. The ack loop compares it before and
+	// after reading the lane's watermark, so it never treats a lane as drained on a
+	// watermark that misses a batch.
+	batches uint64
+}
+
+// laneWatermark is a lane's watermark in one ack.
+type laneWatermark struct {
+	WatermarkInfo
+	// drained is set on a retired lane that has completed every task. Such a lane holds
+	// nothing in flight, but its final watermark is reported until an ack carrying it
+	// has been sent.
+	drained bool
+	lane    *receiverLane
+	batches uint64
 }
 
 func newLaneStreamReceiver(
@@ -91,7 +110,7 @@ func newLaneStreamReceiver(
 		lanesEnabled:            processToolBox.Config.ReplicationStreamReceiverLanesEnabled(),
 		maxLanes:                processToolBox.Config.ReplicationStreamReceiverMaxLanes(),
 		laneFeedback:            laneFeedback,
-		memberLanes:             make(map[string]*memberLane),
+		memberLanes:             make(map[string]*receiverLane),
 		pausedLanes:             make(map[string]struct{}),
 		shutdownChan:            channel.NewShutdownOnce(),
 		logger:                  logger,
@@ -243,6 +262,7 @@ func (r *laneStreamReceiver) ackMessage(
 
 	var highPriorityWatermark, lowPriorityWatermark *replicationspb.ReplicationState
 	var laneStates map[string]*replicationspb.ReplicationState
+	var memberWms map[string]laneWatermark
 	inclusiveLowWaterMark := int64(-1)
 	var inclusiveLowWaterMarkTime time.Time
 
@@ -288,13 +308,15 @@ func (r *laneStreamReceiver) ackMessage(
 		// Fold lanes into the overall min so Scopes[0] on the sender (and thus
 		// cleanup) accounts for a lagging lane: the overall min must be the lowest
 		// point in flight across every lane. Report each lane's watermark keyed by
-		// lane ID so the sender can track each lane's progress.
-		memberWms := r.memberLaneWatermarks()
+		// lane ID so the sender can track each lane's progress. A drained retired
+		// lane holds nothing in flight, so it stays out of the min, but its final
+		// watermark is still reported: a missing lane ID does not prove drainage.
+		memberWms = r.memberLaneWatermarks()
 		if len(memberWms) > 0 {
 			laneStates = make(map[string]*replicationspb.ReplicationState, len(memberWms))
 		}
 		for laneID, wm := range memberWms {
-			if wm.Watermark < inclusiveLowWaterMark {
+			if !wm.drained && wm.Watermark < inclusiveLowWaterMark {
 				inclusiveLowWaterMark = wm.Watermark
 				inclusiveLowWaterMarkTime = wm.Timestamp
 			}
@@ -342,6 +364,7 @@ func (r *laneStreamReceiver) ackMessage(
 	if err != nil {
 		return 0, NewStreamError("stream_receiver failed to send", err)
 	}
+	r.dropDrainedLanes(memberWms)
 	metrics.ReplicationTasksRecvBacklog.With(r.MetricsHandler).Record(
 		int64(size),
 		metrics.FromClusterIDTag(r.serverShardKey.ClusterID),
@@ -518,7 +541,7 @@ func (r *laneStreamReceiver) getTaskTrackerForLane(priority enumsspb.TaskPriorit
 		if open >= r.maxLanes {
 			return nil, serviceerror.NewInvalidArgumentf("sender opened a replication lane beyond max_lanes %d with %d lanes open", r.maxLanes, open)
 		}
-		lane = &memberLane{tracker: NewExecutableTaskTracker(r.logger, r.MetricsHandler)}
+		lane = &receiverLane{memberLane: memberLane{tracker: NewExecutableTaskTracker(r.logger, r.MetricsHandler)}}
 		if r.memberLanesClosed {
 			// Lost the race with Stop(): pre-cancel so tracked tasks are
 			// cancelled rather than executed after shutdown.
@@ -536,6 +559,7 @@ func (r *laneStreamReceiver) getTaskTrackerForLane(priority enumsspb.TaskPriorit
 		r.logger.Warn("Reopened a retiring replication lane.", tag.NewStringTag("lane", laneID))
 	}
 	lane.tracking++
+	lane.batches++
 	return lane.tracker, nil
 }
 
@@ -555,8 +579,9 @@ func (r *laneStreamReceiver) openLaneCount() int {
 // finishLaneBatch completes a batch that getTaskTrackerForLane resolved to a lane,
 // called after the batch's TrackTasks: it releases the batch's hold on the lane and
 // applies the message's retire flag. A retiring lane is only dropped once it is
-// drained and no batch is mid-track — so a retired lane can never pin the overall
-// ack minimum, and a batch can never be orphaned onto a deleted lane.
+// drained, no batch is mid-track, and an ack has reported its final watermark — so a
+// retired lane can never pin the overall ack minimum, a batch can never be orphaned
+// onto a deleted lane, and the sender can always confirm the retirement boundary.
 func (r *laneStreamReceiver) finishLaneBatch(laneID string, retire bool) {
 	r.memberLaneMu.Lock()
 	defer r.memberLaneMu.Unlock()
@@ -632,40 +657,52 @@ func (r *laneStreamReceiver) highFamilyTrackingCount() int {
 }
 
 // memberLaneWatermarks snapshots the low watermark of every lane that has received at
-// least one batch, keyed by lane ID. Retired lanes are dropped once drained.
-func (r *laneStreamReceiver) memberLaneWatermarks() map[string]WatermarkInfo {
+// least one batch, keyed by lane ID. Retired lanes that have drained are marked drained,
+// and dropDrainedLanes drops them once an ack has reported them.
+func (r *laneStreamReceiver) memberLaneWatermarks() map[string]laneWatermark {
 	r.memberLaneMu.Lock()
-	lanes := make(map[string]*memberLane, len(r.memberLanes))
-	maps.Copy(lanes, r.memberLanes)
+	lanes := make(map[string]*receiverLane, len(r.memberLanes))
+	batches := make(map[string]uint64, len(r.memberLanes))
+	for laneID, lane := range r.memberLanes {
+		lanes[laneID] = lane
+		batches[laneID] = lane.batches
+	}
 	r.memberLaneMu.Unlock()
 
-	out := make(map[string]WatermarkInfo, len(lanes))
-	for ns, lane := range lanes {
+	out := make(map[string]laneWatermark, len(lanes))
+	for laneID, lane := range lanes {
 		wm := lane.tracker.LowWatermark()
 
 		r.memberLaneMu.Lock()
-		currentLane, ok := r.memberLanes[ns]
-		if !ok || currentLane != lane {
-			r.memberLaneMu.Unlock()
-			continue
-		}
-		// Drop only lanes that are retiring, drained, have tracked at least one
-		// batch (wm != nil), and have no batch between lane resolution and
-		// tracking: deleting a lane mid-batch would orphan that batch outside the
-		// ack fold.
-		if lane.retiring && lane.tracking == 0 && lane.tracker.Size() == 0 && wm != nil {
-			delete(r.memberLanes, ns)
-			delete(r.pausedLanes, ns)
-			r.memberLaneMu.Unlock()
-			r.logger.Info("Dropped a drained replication lane.", tag.NewStringTag("lane", ns), tag.NewInt64("lane-watermark", wm.Watermark))
-			continue
-		}
-		if wm != nil {
-			out[ns] = *wm
+		if currentLane, ok := r.memberLanes[laneID]; ok && currentLane == lane && wm != nil {
+			// A lane has drained when it is retiring, has no pending tasks, and no batch
+			// was resolved to it since before its watermark was read, so the watermark
+			// covers the whole lane.
+			drained := lane.retiring && lane.tracking == 0 && lane.tracker.Size() == 0 && lane.batches == batches[laneID]
+			out[laneID] = laneWatermark{WatermarkInfo: *wm, drained: drained, lane: lane, batches: batches[laneID]}
 		}
 		r.memberLaneMu.Unlock()
 	}
 	return out
+}
+
+// dropDrainedLanes drops the lanes that an ack reported as drained, after the ack was sent.
+// A lane that received another batch since is kept: dropping it then would lose that batch's
+// watermark from the acks.
+func (r *laneStreamReceiver) dropDrainedLanes(wms map[string]laneWatermark) {
+	var dropped []string
+	r.memberLaneMu.Lock()
+	for laneID, wm := range wms {
+		if lane, ok := r.memberLanes[laneID]; ok && wm.drained && lane == wm.lane && lane.batches == wm.batches {
+			delete(r.memberLanes, laneID)
+			delete(r.pausedLanes, laneID)
+			dropped = append(dropped, laneID)
+		}
+	}
+	r.memberLaneMu.Unlock()
+	for _, laneID := range dropped {
+		r.logger.Info("Dropped a drained replication lane.", tag.NewStringTag("lane", laneID), tag.NewInt64("lane-watermark", wms[laneID].Watermark))
+	}
 }
 
 func (r *laneStreamReceiver) getTaskSchedulerPriority(priority enumsspb.TaskPriority, task TrackableExecutableTask) (enumsspb.TaskPriority, error) {

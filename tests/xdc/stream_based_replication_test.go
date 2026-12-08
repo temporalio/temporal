@@ -143,7 +143,7 @@ func (s *streamBasedReplicationTestSuite) switchToLaneStreams() {
 	// bound to the suite's T would fail the suite once the suite outlasts its timeout.
 	await.Require(context.Background(), s.T(), func(t *await.T) {
 		require.True(t, s.laneStreamsCreated(captures), "clusters did not create lane stream senders and receivers")
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(200*time.Millisecond))
 }
 
 // laneStreamsCreated reports whether every capture recorded both a lane stream sender and a
@@ -1527,7 +1527,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneIsolation() {
 		require.True(t, s.sawLaneMessage(s.clusters[0], func(messages *replicationspb.WorkflowReplicationMessages) bool {
 			return messages.GetLaneInfo().GetRetire()
 		}), "the lane did not retire")
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 }
 
 // TestLaneKillSwitch_SenderLanesDisabled turns sender lanes off while a lane has a backlog.
@@ -1726,7 +1726,7 @@ func (s *streamBasedReplicationTestSuite) TestLanePause() {
 			}
 			return false
 		}), "the standby did not pause the lane")
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(200*time.Millisecond))
 	s.False(s.sawLaneAckMatching(active, func(state *replicationspb.SyncReplicationState) bool {
 		return state.GetHighPriorityState().GetFlowControlCommand() == enumsspb.REPLICATION_FLOW_CONTROL_COMMAND_PAUSE
 	}), "pausing the lane paused the default HIGH lane")
@@ -1735,7 +1735,7 @@ func (s *streamBasedReplicationTestSuite) TestLanePause() {
 	acks := s.ackCount(active)
 	await.Require(context.Background(), s.T(), func(t *await.T) {
 		require.GreaterOrEqual(t, s.ackCount(active), acks+3, "the standby stopped acking")
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(200*time.Millisecond))
 	_, err := standby.FrontendClient().DescribeWorkflowExecution(context.Background(), &workflowservice.DescribeWorkflowExecutionRequest{
 		Namespace: s.namespaceName,
 		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowIDs[len(workflowIDs)-1]},
@@ -1822,7 +1822,7 @@ func (s *streamBasedReplicationTestSuite) TestLaneInvalidConfig() {
 		require.True(t, s.sawLaneMessage(s.clusters[0], func(messages *replicationspb.WorkflowReplicationMessages) bool {
 			return messages.GetLaneInfo().GetRetire()
 		}), "the lane did not retire")
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 }
 
 // TestLegacyIgnoresStaleIsolationEntries adds isolation entries for the suite's namespace while
@@ -2012,7 +2012,7 @@ func (s *streamBasedReplicationTestSuite) awaitStreamRestart(c *testcore.TestClu
 			}
 		}
 		require.Fail(t, fmt.Sprintf("cluster %s did not restart a %s", c.ClusterName(), operation))
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(200*time.Millisecond))
 }
 
 // selectStreamImplementations selects the sender and receiver implementations for every stream
@@ -2098,7 +2098,7 @@ func (s *streamBasedReplicationTestSuite) startWorkflowsUntilLaneSendsTasks() []
 			return messages.GetLaneInfo().GetLaneId() != "" && len(messages.GetReplicationTasks()) > 0
 		}), "no replication tasks were sent on a lane")
 		require.True(t, s.sawLaneAck(active), "the standby did not ack a lane")
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 	return workflowIDs
 }
 
@@ -2127,7 +2127,7 @@ func (s *streamBasedReplicationTestSuite) requireWorkflowsReplicated(workflowIDs
 			require.NoError(t, err, "workflow %s did not replicate", workflowID)
 			protorequire.ProtoEqual(t, active, standby)
 		}
-	}, 60*time.Second, time.Second)
+	}, await.Timeout(60*time.Second), await.PollFixed(time.Second))
 }
 
 // sawLaneMessage reports whether cluster sender sent a replication stream message that

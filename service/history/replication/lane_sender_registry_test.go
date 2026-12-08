@@ -102,16 +102,22 @@ func TestSenderLaneRegistryRejectsInvalidPersistence(t *testing.T) {
 	)
 	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueReaderLane{{
 		LogicalKey: "namespace:a",
-		Scope:      queues.ToPersistenceScope(universal),
+		Scope:      queues.ToPersistenceScope(universal, nil),
 	}}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "not a namespace filter")
-	invalidRange := queues.ToPersistenceScope(laneScope(namespaceLaneFilter("a"), 100))
+	invalidRange := queues.ToPersistenceScope(laneScope(namespaceLaneFilter("a"), 100), nil)
 	invalidRange.Range.ExclusiveMax = queues.ToPersistenceTaskKey(tasks.NewImmediateKey(50))
 	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: invalidRange}}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "inverted range")
 	invalidRange.Range = nil
 	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: invalidRange}}, log.NewNoopLogger())
 	require.ErrorContains(t, err, "missing its range")
+	// Lanes are saved without a namespace ID table, so a namespace index can't be resolved.
+	indexed := queues.ToPersistenceScope(laneScope(namespaceLaneFilter("a"), 100), nil)
+	indexed.Predicate.GetNamespaceIdPredicateAttributes().NamespaceIds = nil
+	indexed.Predicate.GetNamespaceIdPredicateAttributes().NamespaceIdIndexes = []uint32{0}
+	_, err = newSenderLaneRegistry(0, []*persistencespb.QueueReaderLane{{LogicalKey: "a", Scope: indexed}}, log.NewNoopLogger())
+	require.ErrorContains(t, err, "unresolvable namespace indexes")
 }
 
 func TestSenderLaneRegistryAvoidsActiveLaneIDCollision(t *testing.T) {

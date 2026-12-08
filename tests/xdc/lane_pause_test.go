@@ -65,13 +65,13 @@ func (s *streamBasedReplicationTestSuite) TestLanePauseWithApplyBacklog() {
 			}
 			return false
 		}))
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 
 	// Receiving another ACK proves the sender finished processing the one carrying PAUSE.
 	acks := s.ackCount(active)
 	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		require.Greater(t, s.ackCount(active), acks)
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 	// Work created after PAUSE must remain on the sender while default traffic progresses.
 	pausedWorkflowID := s.startLaneTestWorkflow(s.T().Context())
 	workflowIDs = append(workflowIDs, pausedWorkflowID)
@@ -85,11 +85,11 @@ func (s *streamBasedReplicationTestSuite) TestLanePauseWithApplyBacklog() {
 			Namespace: neighbor, Execution: &commonpb.WorkflowExecution{WorkflowId: "neighbor-workflow"},
 		})
 		require.NoError(t, err)
-	}, 20*time.Second, 100*time.Millisecond)
+	}, await.Timeout(20*time.Second), await.PollFixed(100*time.Millisecond))
 	acks = s.ackCount(active)
 	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		require.GreaterOrEqual(t, s.ackCount(active), acks+3)
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 	s.Require().False(s.sawLaneMessage(active, func(message *replicationspb.WorkflowReplicationMessages) bool {
 		for _, task := range message.GetReplicationTasks() {
 			if task.GetRawTaskInfo().GetWorkflowId() == pausedWorkflowID {
@@ -114,7 +114,7 @@ func (s *streamBasedReplicationTestSuite) TestLanePauseWithApplyBacklog() {
 			}
 			return false
 		}))
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 	for _, id := range workflowIDs {
 		execution := &commonpb.WorkflowExecution{WorkflowId: id}
 		source, err := completeHistory(s.T().Context(), active.FrontendClient(), s.namespaceName, execution)
@@ -123,6 +123,6 @@ func (s *streamBasedReplicationTestSuite) TestLanePauseWithApplyBacklog() {
 			target, err := completeHistory(t.Context(), standby.FrontendClient(), s.namespaceName, execution)
 			require.NoError(t, err)
 			protorequire.ProtoEqual(t, source, target)
-		}, 30*time.Second, 100*time.Millisecond)
+		}, await.Timeout(30*time.Second), await.PollFixed(100*time.Millisecond))
 	}
 }

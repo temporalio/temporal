@@ -478,7 +478,7 @@ func (s *laneStreamSenderSuite) TestRecvLaneSyncReplicationState_WithoutLaneSupp
 	s.streamSender.isTieredStackEnabled = true
 	persistedLane := &persistencespb.QueueReaderLane{
 		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700)),
+		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
 	}
 	registry, err := newSenderLaneRegistry(950, []*persistencespb.QueueReaderLane{persistedLane}, log.NewNoopLogger())
 	s.NoError(err)
@@ -596,7 +596,7 @@ func (s *laneStreamSenderSuite) TestLaneCatchupBeginWatermark() {
 	withLanes := s.laneTestReaderState(600, 700, 600)
 	withLanes.Lanes = []*persistencespb.QueueReaderLane{{
 		LogicalKey: namespaceLaneKey("ns-a"),
-		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700)),
+		Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter("ns-a"), 700), nil),
 	}}
 	withLanes.ReplicationLaneDefaultCursor = shard.ConvertToPersistenceTaskKey(tasks.NewImmediateKey(950))
 	for _, tc := range []struct {
@@ -820,7 +820,7 @@ func (s *laneStreamSenderSuite) TestReconcileLanes_FirstAckDropsRestoredLanesOve
 	for _, namespaceID := range []namespace.ID{"ns-a", "ns-b", "ns-c"} {
 		persisted = append(persisted, &persistencespb.QueueReaderLane{
 			LogicalKey: namespaceLaneKey(namespaceID),
-			Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter(namespaceID), 100)),
+			Scope:      queues.ToPersistenceScope(laneScope(namespaceLaneFilter(namespaceID), 100), nil),
 		})
 	}
 	registry, err := newSenderLaneRegistry(100, persisted, log.NewNoopLogger())
