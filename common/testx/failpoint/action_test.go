@@ -22,6 +22,9 @@ func (s *actionSuite) TestString() {
 	}{
 		{failpoint.ActionNone, "None"},
 		{failpoint.ActionReturn, "Return"},
+		{failpoint.ActionCall, "Call"},
+		{failpoint.ActionBlock, "Block"},
+		{failpoint.ActionPause, "Pause"},
 		{failpoint.Action(99), "Action(99)"},
 	} {
 		s.Equal(tc.want, tc.action.String())
