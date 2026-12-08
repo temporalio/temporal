@@ -164,7 +164,7 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	if !c.key.activated {
 		return ruleResult{}
 	}
-	n := c.key.next(scope)
+	n := c.key.next(scope, c.rule.rule.Scope)
 	if draw(seed, c.key.nameMix, n) >= c.rule.fireCutoff {
 		return ruleResult{}
 	}
@@ -180,8 +180,8 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	return result
 }
 
-// The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.
-// Further pairs are ignored.
+// The first maxScopeValues eligible scope pairs, sorted by dimension name and then by value,
+// select a counter. Further pairs are ignored.
 // maxScopes caps the counters per key and rule. Past it, new scopes share one counter, so which of
 // their executions fire depends on arrival order.
 const (
@@ -203,20 +203,28 @@ type keyState struct {
 }
 
 // next returns the number of the next execution of the key under the scope.
-func (k *keyState) next(scope Scope) uint64 {
-	return k.counter(scopeKeyOf(scope)).Add(1)
+func (k *keyState) next(scope Scope, matcher Matcher) uint64 {
+	return k.counter(scopeKeyOf(scope, matcher)).Add(1)
 }
 
-// scopeKeyOf returns the key of the counter of a scope: its first maxScopeValues pairs, sorted. A scope
-// of more pairs is sorted before it is cut, so the same pairs select the same counter in any order.
-func scopeKeyOf(scope Scope) scopeKey {
+// scopeKeyOf returns the counter key for a scope. A value marked OnlyCountWhenMatched is eligible
+// when the rule names its dimension. The same eligible pairs select the same counter in any order.
+func scopeKeyOf(scope Scope, matcher Matcher) scopeKey {
 	var key scopeKey
-	if len(scope) > len(key) {
-		scope = slices.Clone(scope)
-		slices.SortFunc(scope, compareScopeValues)
+	values := key[:0]
+	for _, v := range scope {
+		if v.onlyCountWhenMatched {
+			if !slices.ContainsFunc(matcher.conditions, func(condition ScopeValue) bool {
+				return condition.dimension == v.dimension
+			}) {
+				continue
+			}
+			v.onlyCountWhenMatched = false
+		}
+		values = append(values, v)
 	}
-	n := copy(key[:], scope)
-	slices.SortFunc(key[:n], compareScopeValues)
+	slices.SortFunc(values, compareScopeValues)
+	copy(key[:], values)
 	return key
 }
 

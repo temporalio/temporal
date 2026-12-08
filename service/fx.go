@@ -16,8 +16,7 @@ import (
 	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/telemetry"
-	"go.temporal.io/server/common/testing/grpcfaultstest"
-	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 	"google.golang.org/grpc"
 )
@@ -53,7 +52,7 @@ type (
 		ContextMetadataInterceptor    *interceptor.ContextMetadataInterceptor `optional:"true"`
 		AdditionalInterceptors        []grpc.UnaryServerInterceptor           `optional:"true"`
 		AdditionalStreamInterceptors  []grpc.StreamServerInterceptor          `optional:"true"`
-		TestHooks                     testhooks.TestHooks
+		FailpointRegistry             *failpoint.Registry
 	}
 )
 
@@ -152,6 +151,9 @@ func GrpcServerOptionsProvider(
 	if len(params.AdditionalStreamInterceptors) > 0 {
 		streamInterceptors = append(streamInterceptors, params.AdditionalStreamInterceptors...)
 	}
+	if faultInterceptor := grpcfaults.StreamServerInterceptor(params.FailpointRegistry, nil); faultInterceptor != nil {
+		streamInterceptors = append(streamInterceptors, faultInterceptor)
+	}
 
 	return append(
 		grpcServerOptions,
@@ -180,8 +182,7 @@ func getUnaryInterceptors(params GrpcServerOptionsParams) []grpc.UnaryServerInte
 		interceptors = append(interceptors, params.ContextMetadataInterceptor.Intercept)
 	}
 
-	faultGenerator := grpcfaultstest.NewGenerator(params.TestHooks)
-	if faultInterceptor := grpcfaults.UnaryServerInterceptor(faultGenerator); faultInterceptor != nil {
+	if faultInterceptor := grpcfaults.UnaryServerInterceptor(params.FailpointRegistry, nil); faultInterceptor != nil {
 		interceptors = append(interceptors, faultInterceptor)
 	}
 

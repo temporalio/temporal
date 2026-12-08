@@ -198,50 +198,49 @@ You'll find a fully initialized task poller in any functional test suite, look f
 
 _NOTE: The previous `testcore.TaskPoller` has been deprecated and should not be used in new code._
 
-### gRPC fault injection
+### RPC fault injection
 
-The `testcore` package injects faults into gRPC calls by intercepting requests and responses.
-The fault function determines which RPCs trigger a fault and returns the error to inject.
-It returns a cleanup function that can be used to remove the fault again.
+RPC fault injection requires a failpoint registry. Test clusters supply one automatically. A
+server can enable its registry with the static `failpoints.enabled` setting. The interceptors
+bypass scope extraction until the registry has had a failpoint or a nonempty rule set installed.
 
-**Example:**
+`env.InjectFailpoint` registers a failpoint in the test's namespace and removes it at cleanup.
+The test fails if the failpoint never fires unless you pass `failpointtest.MayNotFire()`.
+Use `failpointtest.Scoped` with `failpointscope.RPCMethod.Matches` to select a full gRPC method
+or an HTTP method and escaped path.
+
+#### gRPC fault injection
 
 ```go
-env.InjectRequestFault(
-    func(req any) error {
-        if _, ok := req.(*matchingservice.AddWorkflowTaskRequest); ok {
-            return serviceerror.NewNotFound("injected fault")
-        }
-        return nil
-    })
+env.InjectFailpoint(grpcfaults.Call.Before(), failpointtest.Scoped(
+    failpointscope.RPCMethod.Matches(matchingservice.MatchingService_AddWorkflowTask_FullMethodName),
+)).Return(serviceerror.NewNotFound("injected fault"))
 ```
 
-`InjectRequestFault` runs _before_ the handler, so an injected error prevents the operation from
-executing. `InjectResponseFault` runs _after_ the handler, so an injected error can model an
-operation that executed but whose response was lost. The test fails if the fault never triggers.
-Only unary RPCs are intercepted; streaming RPCs are unaffected.
+`grpcfaults.Call.Before()` selects `grpc.before`. An error skips the unary handler.
+`grpcfaults.Call.After()` selects `grpc.after`. An error replaces the handler's result and can
+model a lost response. A `CallWith` callback returns an error and takes `context.Context` and
+the request before the call, or `grpcfaults.Result` after it. Use `any` for the request argument
+when a failpoint can match several request types. These keys apply to unary RPCs.
 
-The `env` methods scope faults to the test's namespace.
+#### HTTP fault injection
 
-### HTTP fault injection
-
-`InjectHTTPRequestFault` and `InjectHTTPResponseFault` inject faults into HTTP clients that install
-the test fault generator. Callback delivery and Nexus operation clients support these faults. The
-faults are scoped to the test namespace and are unavailable in builds without `test_dep`.
-
-Return an `httpfaults.Outcome` with one action:
-
-- `Response` returns a synthetic HTTP response.
-- `Error` returns a transport error.
+Callback delivery and Nexus operation clients support `httpfaults.Call.Before()` (`http.before`)
+and `httpfaults.Call.After()` (`http.after`). A `CallWith` callback takes `context.Context` and
+`*http.Request` before the call, or `httpfaults.Result` after it. Both callbacks return an error
+to inject a transport failure. Returning `nil` lets the request proceed or preserves the result
+of the call. Both result types expose `Request`, `Response`, and `Err`. An HTTP after callback
+can modify the returned response in place.
 
 ```go
-env.InjectHTTPRequestFault(func(ctx context.Context, req *http.Request) *httpfaults.Outcome {
-    if req.URL.Path != "/callback" {
-        return nil
+env.InjectFailpoint(httpfaults.Call.After(), failpointtest.Scoped(
+    failpointscope.RPCMethod.Matches("POST /callback"),
+)).CallWith(func(_ context.Context, result httpfaults.Result) error {
+    if result.Response != nil {
+        result.Response.StatusCode = http.StatusServiceUnavailable
+        result.Response.Status = "503 Service Unavailable"
     }
-    return &httpfaults.Outcome{
-        Response: httpfaults.NewResponse(http.StatusServiceUnavailable, "injected"),
-    }
+    return nil
 })
 ```
 

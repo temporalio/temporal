@@ -109,6 +109,83 @@ func (s *injectorSuite) TestBefore() {
 	}
 }
 
+func (s *injectorSuite) TestAppendHistoryNodesAmbientNamespace() {
+	key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "AppendHistoryNodes").Before()
+	errInjected := errors.New("injected")
+	registry := failpoint.NewRegistry()
+	s.NoError(registry.SetRules(failpoint.RuleSet{Rules: []failpoint.Rule{{
+		Key:                   failpoint.KeyPattern(key.Name()),
+		Scope:                 failpointscope.NamespaceID.Matches("ns-1"),
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{Errors: []error{errInjected}}},
+	}}}))
+	request := &persistence.InternalAppendHistoryNodesRequest{ShardID: 7}
+	store, baseStore := s.executionStore(registry)
+	s.ErrorIs(store.AppendHistoryNodes(failpoint.WithScope(s.Context(), failpointscope.NamespaceID.Is("ns-1")), request), errInjected)
+
+	baseStore.EXPECT().AppendHistoryNodes(gomock.Any(), request).Return(nil)
+	s.NoError(store.AppendHistoryNodes(failpoint.WithScope(s.Context(), failpointscope.NamespaceID.Is("ns-2")), request))
+}
+
+func (s *injectorSuite) TestRequestShardScope() {
+	request := &persistence.InternalReadHistoryBranchRequest{ShardID: 7}
+	errInjected := faultinjection.ErrRuleUnavailable
+	key := faultinjection.FailpointWrapper(config.ExecutionStoreName, "ReadHistoryBranch").Before()
+	rules, err := (failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+		Key:                   key.Name(),
+		Scope:                 map[string]string{"shardID": "7"},
+		ActivationProbability: new(1.0),
+		FireProbability:       new(1.0),
+		Faults:                []failpoint.FaultSpec{{Error: failpoint.ErrorNames{"persistence.Unavailable"}}},
+	}}}).Resolve(failpointscope.RuleDimensions, 0)
+	s.NoError(err)
+	for _, tc := range []struct {
+		name    string
+		request *persistence.InternalReadHistoryBranchRequest
+		ambient failpoint.Scope
+		want    error
+	}{
+		{
+			name:    "request shard matches",
+			request: request,
+			want:    errInjected,
+		},
+		{
+			name:    "request shard overrides ambient shard",
+			request: request,
+			ambient: failpoint.Scope{failpointscope.ShardID.Is("8")},
+			want:    errInjected,
+		},
+		{
+			name:    "another shard",
+			request: &persistence.InternalReadHistoryBranchRequest{ShardID: 8},
+			ambient: failpoint.Scope{failpointscope.ShardID.Is("7")},
+		},
+		{
+			name:    "unknown shard",
+			request: &persistence.InternalReadHistoryBranchRequest{},
+		},
+		{
+			name:    "unknown request shard falls back to ambient",
+			request: &persistence.InternalReadHistoryBranchRequest{},
+			ambient: failpoint.Scope{failpointscope.ShardID.Is("7")},
+			want:    errInjected,
+		},
+	} {
+		s.Run(tc.name, func(s *injectorSuite) {
+			registry := failpoint.NewRegistry()
+			s.NoError(registry.SetRules(rules))
+			store, baseStore := s.executionStore(registry)
+			if tc.want == nil {
+				baseStore.EXPECT().ReadHistoryBranch(gomock.Any(), tc.request).Return(nil, nil)
+			}
+			_, err := store.ReadHistoryBranch(failpoint.WithScope(s.Context(), tc.ambient...), tc.request)
+			s.ErrorIs(err, tc.want)
+		})
+	}
+}
+
 func (s *injectorSuite) TestAfter() {
 	errInjected := errors.New("injected")
 	errStore := errors.New("store failed")

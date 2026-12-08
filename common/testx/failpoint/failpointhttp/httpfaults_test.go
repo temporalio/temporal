@@ -1,0 +1,148 @@
+package failpointhttp_test
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"reflect"
+	"testing"
+	"time"
+
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointhttp"
+	"go.temporal.io/testx/failpoint/failpointtest"
+	"go.temporal.io/testx/parallelsuite"
+)
+
+type wrapSuite struct {
+	parallelsuite.Suite[*wrapSuite]
+}
+
+func TestWrapSuite(t *testing.T) {
+	parallelsuite.Run(t, &wrapSuite{})
+}
+
+func (s *wrapSuite) request() *http.Request {
+	s.T().Helper()
+	req, err := http.NewRequestWithContext(s.Context(), http.MethodPost, "http://example.com/cb1", nil)
+	s.NoError(err)
+	return req
+}
+
+type trackingBody struct {
+	io.Reader
+	closed   bool
+	closeErr error
+}
+
+func (b *trackingBody) Close() error {
+	b.closed = true
+	return b.closeErr
+}
+
+func (s *wrapSuite) TestNilRegistryReturnsNext() {
+	next := func(*http.Request) (*http.Response, error) { return nil, nil }
+	s.Equal(reflect.ValueOf(next).Pointer(), reflect.ValueOf(failpointhttp.NewWrapper(nil, nil).Wrap(next)).Pointer())
+}
+
+func (s *wrapSuite) TestRequestFaultSkipsCall() {
+	registry := failpoint.NewRegistry()
+	wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+		s.FailNow("the HTTP call ran")
+		return nil, nil
+	})
+	injectedErr := errors.New("injected")
+	req := s.request()
+	failpointtest.Inject(s.T(), registry, failpointhttp.Call.Before()).CallWith(func(ctx context.Context, arg *http.Request) error {
+		s.Same(req.Context(), ctx)
+		s.Same(req, arg)
+		return injectedErr
+	})
+
+	resp, err := wrapped(req)
+	s.ErrorIs(err, injectedErr)
+	s.Nil(resp)
+}
+
+func (s *wrapSuite) TestResponseFaultClosesBodyAndReplacesResult() {
+	registry := failpoint.NewRegistry()
+	injectedErr := errors.New("injected")
+	closeErr := errors.New("close")
+	callErr := errors.New("call")
+	body := &trackingBody{closeErr: closeErr}
+	original := &http.Response{StatusCode: http.StatusOK, Body: body}
+	req := s.request()
+	wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+		return original, callErr
+	})
+	failpointtest.Inject(s.T(), registry, failpointhttp.Call.After()).CallWith(func(ctx context.Context, result failpointhttp.Result) error {
+		s.Same(req.Context(), ctx)
+		s.Equal(failpointhttp.Result{Request: req, Response: original, Err: callErr}, result)
+		return injectedErr
+	})
+
+	resp, err := wrapped(req)
+	s.Nil(resp)
+	s.ErrorIs(err, injectedErr)
+	s.ErrorIs(err, closeErr)
+	s.True(body.closed)
+}
+
+func (s *wrapSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult() {
+	original := &http.Response{StatusCode: http.StatusOK}
+	callErr := errors.New("call")
+	wrapped := failpointhttp.NewWrapper(failpoint.NewRegistry(), func(*http.Request) failpoint.Scope {
+		s.FailNow("scope computed for an unconfigured registry")
+		return nil
+	}).Wrap(func(*http.Request) (*http.Response, error) {
+		return original, callErr
+	})
+	resp, err := wrapped(s.request())
+	s.Same(callErr, err)
+	s.Same(original, resp)
+}
+
+func (s *wrapSuite) TestDeadlineInterruptsFault() {
+	for _, key := range []failpoint.FaultKey{failpointhttp.Call.Before(), failpointhttp.Call.After()} {
+		s.Run(key.Name(), func(s *wrapSuite) {
+			s.Synctest(func(s *wrapSuite) {
+				registry := failpoint.NewRegistry()
+				failpointtest.Inject(s.T(), registry, key).Pause(time.Minute)
+				ctx, cancel := context.WithTimeout(s.Context(), time.Second)
+				defer cancel()
+
+				wrapped := failpointhttp.NewWrapper(registry, nil).Wrap(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK}, nil
+				})
+				resp, err := wrapped(s.request().WithContext(ctx))
+				s.ErrorIs(err, context.DeadlineExceeded)
+				s.Nil(resp)
+			})
+		})
+	}
+}
+
+func (s *wrapSuite) TestOriginalScopeUsedForBothStages() {
+	registry := failpoint.NewRegistry()
+	req := s.request()
+	path := failpoint.NewDimension("path")
+	scoped := failpointtest.Scoped(path.Matches("/cb1"))
+	injectedErr := errors.New("injected")
+	failpointtest.Inject(s.T(), registry, failpointhttp.Call.Before(), scoped).Return(nil)
+	failpointtest.Inject(s.T(), registry, failpointhttp.Call.After(), scoped).Return(injectedErr)
+
+	calls := 0
+	wrapper := failpointhttp.NewWrapper(registry, func(arg *http.Request) failpoint.Scope {
+		s.Same(req, arg)
+		calls++
+		return failpoint.Scope{path.Is(arg.URL.Path)}
+	})
+
+	_, err := wrapper.Wrap(func(req *http.Request) (*http.Response, error) {
+		req.URL.Path = "/routed"
+		return nil, nil
+	})(req)
+	s.ErrorIs(err, injectedErr)
+	s.Equal(1, calls)
+}

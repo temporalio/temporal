@@ -14,12 +14,14 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/faultinjection"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/rpc/grpcfaults"
 	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/matching"
 	"go.temporal.io/server/tests/testcore"
 	"go.temporal.io/testx/await"
 	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/grpc/codes"
 )
 
@@ -152,4 +154,32 @@ func (s *failpointSuite) TestPersistenceFailpoint() {
 	var unavailable *serviceerror.Unavailable
 	s.ErrorAs(start(env.Namespace().String()), &unavailable)
 	s.NoError(start(other.String()))
+}
+
+func (s *failpointSuite) TestGRPCFailpoint() {
+	env := testcore.NewEnv(s.T())
+	ctx := s.Context()
+	tv := env.Tv()
+	other := tv.NamespaceName()
+	_, err := env.RegisterNamespace(ctx, other, 1, enumspb.ARCHIVAL_STATE_DISABLED, "", "")
+	s.NoError(err)
+
+	env.InjectFailpoint(grpcfaults.Call.Before(), failpointtest.Scoped(
+		failpointscope.RPCMethod.Matches(workflowservice.WorkflowService_StartWorkflowExecution_FullMethodName),
+	)).Return(serviceerror.NewUnavailable("injected gRPC failure"))
+
+	client := env.FrontendClient()
+	start := func(namespace string) error {
+		req := startWorkflowRequest(env, tv)
+		req.Namespace = namespace
+		_, err := client.StartWorkflowExecution(ctx, req)
+		return err
+	}
+
+	err = start(env.Namespace().String())
+	s.ErrorAs(err, new(*serviceerror.Unavailable))
+	s.ErrorContains(err, "injected gRPC failure")
+	s.NoError(start(other.String()))
+	_, err = client.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{Namespace: env.Namespace().String()})
+	s.NoError(err)
 }

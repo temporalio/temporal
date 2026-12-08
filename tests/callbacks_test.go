@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,10 +26,12 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/tests/testcore"
+	"go.temporal.io/testx/failpoint/failpointtest"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -76,17 +77,14 @@ func (s *CallbacksSuite) TestHTTPFaultInjection_NexusCallbackRetriesAfterRespons
 	ch, callbackAddress := newNexusCompletionHandler(s.T())
 
 	var attempts atomic.Int32
-	env.InjectHTTPResponseFault(func(_ context.Context, req *http.Request, _ *http.Response, _ error) *httpfaults.Outcome {
-		if !strings.HasSuffix(req.URL.Path, "/cb1") {
-			return nil
-		}
-		if attempts.Add(1) == 1 {
-			return &httpfaults.Outcome{
-				Response: httpfaults.NewResponse(http.StatusServiceUnavailable, "injected"),
+	env.InjectFailpoint(httpfaults.Call.After(), failpointtest.Scoped(failpointscope.RPCMethod.Matches("POST /cb1"))).
+		CallWith(func(_ context.Context, result httpfaults.Result) error {
+			if result.Response != nil && attempts.Add(1) == 1 {
+				result.Response.StatusCode = http.StatusServiceUnavailable
+				result.Response.Status = "503 Service Unavailable"
 			}
-		}
-		return nil
-	})
+			return nil
+		})
 
 	cb := &commonpb.Callback{
 		Variant: &commonpb.Callback_Nexus_{
