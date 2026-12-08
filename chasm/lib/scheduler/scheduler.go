@@ -197,11 +197,10 @@ func NewSentinel(
 	return s
 }
 
-// SentinelRequestID derives the request ID a sentinel (in either key space) is
-// written with on behalf of a CreateSchedule request. It differs from the
-// request's own ID so a sentinel and the real schedule never dedup into each
-// other, while staying recognizable as the same request's. Returns "" for an
-// empty request ID (the engine then assigns a random one).
+// SentinelRequestID derives the request ID of the dummy workflow a CHASM-path
+// CreateSchedule writes at the V1 key. It differs from the request's own ID so
+// the dummy and a real V1 scheduler never dedup into each other. Returns "" for
+// an empty request ID (history then assigns a random one).
 func SentinelRequestID(requestID string) string {
 	if requestID == "" {
 		return ""
