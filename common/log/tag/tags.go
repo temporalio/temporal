@@ -536,6 +536,30 @@ func Counter(c int) ZapTag {
 	return NewInt("counter", c)
 }
 
+func FailpointKey(key string) ZapTag {
+	return NewStringTag("failpoint-key", key)
+}
+
+func FailpointAction(action string) ZapTag {
+	return NewStringTag("failpoint-action", action)
+}
+
+func FailpointError(err error) ZapTag {
+	return NewErrorTag("failpoint-error", err)
+}
+
+func FailpointDelay(delay time.Duration) ZapTag {
+	return NewDurationTag("failpoint-delay", delay)
+}
+
+func FailpointExecution(execution uint64) ZapTag {
+	return NewUInt64("failpoint-execution", execution)
+}
+
+func FailpointRule(pattern string) ZapTag {
+	return NewStringTag("failpoint-rule", pattern)
+}
+
 // RequestCount returns tag for RequestCount
 func RequestCount(c int) ZapTag {
 	return NewInt("request-count", c)
