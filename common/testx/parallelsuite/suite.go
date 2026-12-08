@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -130,6 +131,13 @@ func (s *Suite[T]) Snd[V any](ch chan<- V, value V) {
 	await.Snd(t, ch, value)
 }
 
+// Join waits for wg to finish or fails the test when its context ends.
+func (s *Suite[T]) Join(wg *sync.WaitGroup) {
+	t := s.T()
+	t.Helper()
+	await.Join(t, wg) //nolint:parallelsuitelint // delegate the suite shortcut to Await
+}
+
 // Run creates a parallel subtest. The callback receives a fresh copy of the
 // concrete suite type, initialized for the subtest's *testing.T.
 func (s *Suite[T]) Run(name string, fn func(T)) bool {
@@ -160,12 +168,19 @@ func (s *Suite[T]) Synctest(fn func(T)) {
 	})
 }
 
-// Await calls fn repeatedly until all assertions pass or timeout is reached.
-func (s *Suite[T]) Await(fn func(T), timeout, interval time.Duration) {
-	s.Awaitf(fn, timeout, interval, "")
+// Await calls fn repeatedly until all assertions pass or the timeout is reached.
+// Pass [await.Timeout] to set the timeout; the default is 10s. Polling backs off from 100ms to 2s. Pass
+// [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
+func (s *Suite[T]) Await(fn func(T), opts ...await.Option) {
+	t := s.T()
+	await.Require(s.Context(), t, func(at *await.T) {
+		fn(s.copySuite(t, false, at, at.Context()).(T))
+	}, opts...)
 }
 
 // Awaitf is like [Await] but includes a format string appended to the failure message.
+// The poll interval is constant. A zero poll interval selects the default backoff
+// and a negative one panics.
 func (s *Suite[T]) Awaitf(fn func(T), timeout, interval time.Duration, msg string, args ...any) {
 	t := s.T()
 	await.Requiref(s.Context(), t, func(at *await.T) {
@@ -173,14 +188,19 @@ func (s *Suite[T]) Awaitf(fn func(T), timeout, interval time.Duration, msg strin
 	}, timeout, interval, msg, args...)
 }
 
-// AwaitTrue calls fn repeatedly until it returns true or timeout is reached.
+// AwaitTrue calls fn repeatedly until it returns true or the timeout is reached.
 //
 // Use it for simple local predicates only. Do not use assertions or side effects; use [Await] instead.
-func (s *Suite[T]) AwaitTrue(fn func() bool, timeout, interval time.Duration) {
-	s.AwaitTruef(fn, timeout, interval, "")
+// Pass [await.Timeout] to set the timeout; the default is 10s. Polling backs off from 100ms to 2s. Pass
+// [await.PollBackoff] to change where it starts, or [await.PollFixed] for a constant interval.
+func (s *Suite[T]) AwaitTrue(fn func() bool, opts ...await.Option) {
+	t := s.T()
+	await.RequireTrue(t, fn, opts...)
 }
 
 // AwaitTruef is like [AwaitTrue] but includes a format string appended to the failure message.
+// The poll interval is constant. A zero poll interval selects the default backoff
+// and a negative one panics.
 func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, msg string, args ...any) {
 	await.RequireTruef(s.T(), fn, timeout, interval, msg, args...)
 }
@@ -189,7 +209,8 @@ func (s *Suite[T]) AwaitTruef(fn func() bool, timeout, interval time.Duration, m
 //
 // Each method gets its own fresh suite instance initialized for the subtest's
 // *testing.T. Both the suite-level test and each method subtest are marked as
-// parallel. Any sequential setup must happen before calling Run.
+// parallel. The [Sequential] methods of a suite run first, before the suite-level test
+// becomes parallel. Any sequential setup must happen before calling Run.
 //
 // The suite must embed [Suite] and have no other fields.
 func Run[T TestingSuite](t *testing.T, s T, args ...any) {
@@ -202,6 +223,28 @@ func Run[T TestingSuite](t *testing.T, s T, args ...any) {
 // with legacy behavior to ease migration.
 func RunLegacySequential[T TestingSuite](t *testing.T, s T, args ...any) {
 	run(t, s, false, args...)
+}
+
+// Sequential is a marker parameter. Declared as the first parameter of a Test
+// method, it runs that method without t.Parallel(), so the method can use
+// t.Setenv, t.Chdir, and other things that Go forbids in parallel tests:
+//
+//	func (s *envSuite) TestFromEnv(parallelsuite.Sequential) {
+//		s.T().Setenv("NAME", "value")
+//	}
+//
+// Go also forbids those under a parallel ancestor. So the suite-level test stays
+// non-parallel while the Sequential methods run, one after another. If the suite has
+// other methods, it then becomes parallel, so they run alongside other tests and the
+// suite does not hold them back. The test passed to [Run] and its ancestors must
+// not be parallel either, or the method's t.Setenv still panics.
+//
+// It must be the first parameter. A Sequential parameter anywhere else is rejected.
+type Sequential struct{}
+
+// sequentialMethod reports whether method declares the [Sequential] marker.
+func sequentialMethod(method reflect.Method) bool {
+	return method.Type.NumIn() > 1 && method.Type.In(1) == reflect.TypeFor[Sequential]()
 }
 
 func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
@@ -232,18 +275,40 @@ func run[T TestingSuite](t *testing.T, s T, methodsParallel bool, args ...any) {
 		argVals[i] = reflect.ValueOf(a)
 	}
 
-	s.initSuite(t, true, nil, nil)
+	var sequential, rest []reflect.Method
+	for _, method := range methods {
+		if sequentialMethod(method) {
+			sequential = append(sequential, method)
+		} else {
+			rest = append(rest, method)
+		}
+	}
+
+	// A suite with Sequential methods starts non-parallel, because Go forbids t.Setenv
+	// under a parallel ancestor, and becomes parallel after they have run.
+	s.initSuite(t, len(sequential) == 0, nil, nil)
 	if initializer, ok := any(s).(AssertionsInitializer); ok {
 		initializer.InitAssertions()
 	}
 
-	for _, method := range methods {
-		t.Run(method.Name, func(t *testing.T) {
-			cpS := s.copySuite(t, methodsParallel, nil, nil)
-			callArgs := append([]reflect.Value{reflect.ValueOf(cpS)}, argVals...)
-			method.Func.Call(callArgs)
-		})
+	runMethods := func(methods []reflect.Method, isParallel bool) {
+		for _, method := range methods {
+			t.Run(method.Name, func(t *testing.T) {
+				cpS := s.copySuite(t, isParallel, nil, nil)
+				callArgs := []reflect.Value{reflect.ValueOf(cpS)}
+				if sequentialMethod(method) {
+					callArgs = append(callArgs, reflect.ValueOf(Sequential{}))
+				}
+				method.Func.Call(append(callArgs, argVals...))
+			})
+		}
 	}
+
+	runMethods(sequential, false)
+	if len(sequential) > 0 && len(rest) > 0 {
+		t.Parallel() //nolint:testifylint // parallelsuite intentionally supports parallel tests
+	}
+	runMethods(rest, methodsParallel)
 }
 
 func validateSuiteStruct(structType reflect.Type) {
@@ -299,7 +364,6 @@ func applyTestifyMFilter(methods []reflect.Method) []reflect.Method {
 }
 
 func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect.Method {
-	expectedNumIn := 1 + len(args)
 	inheritedType := embeddedSuiteType(structType)
 
 	for method := range ptrType.Methods() {
@@ -322,6 +386,23 @@ func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect
 		}
 
 		mt := method.Type
+		for i := 2; i < mt.NumIn(); i++ {
+			if mt.In(i) == reflect.TypeFor[Sequential]() {
+				//nolint:forbidigo // Panics are fine in testing code.
+				panic(fmt.Sprintf(
+					"parallelsuite.Run: method %s.%s declares parallelsuite.Sequential as parameter %d; it must be the first parameter (%v)",
+					structType.Name(), method.Name, i, mt,
+				))
+			}
+		}
+
+		// The receiver is followed by the optional Sequential marker, then the Run args.
+		argOffset := 1
+		expectedNumIn := 1 + len(args)
+		if sequentialMethod(method) {
+			argOffset++
+			expectedNumIn++
+		}
 		if mt.NumOut() != 0 {
 			//nolint:forbidigo // Panics are fine in testing code.
 			panic(fmt.Sprintf(
@@ -338,13 +419,13 @@ func discoverTestMethods(ptrType, structType reflect.Type, args []any) []reflect
 		}
 
 		for j, a := range args {
-			paramType := mt.In(1 + j)
+			paramType := mt.In(argOffset + j)
 			argType := reflect.TypeOf(a)
 			if !argType.AssignableTo(paramType) {
 				//nolint:forbidigo // Panics are fine in testing code.
 				panic(fmt.Sprintf(
 					"parallelsuite.Run: method %s.%s parameter %d has type %v but Run arg has type %v",
-					structType.Name(), method.Name, j+1, paramType, argType,
+					structType.Name(), method.Name, argOffset+j, paramType, argType,
 				))
 			}
 		}
