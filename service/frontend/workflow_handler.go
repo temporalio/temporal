@@ -3744,30 +3744,33 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// Phase 1: Write sentinel to CHASM key space to prevent a concurrent CHASM
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		sentinelResp, err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId)
-		// RequestId must be non-empty: older history returns "" here.
-		if request.RequestId != "" && sentinelResp.GetCurrentRequestId() == request.RequestId {
-			// Cross-path retry "V2 succeeded, response lost; retry V1": an earlier
-			// attempt of this request created the real CHASM scheduler. Return
-			// success, but not initialV1CreateScheduleResponse: V2 serializes
-			// conflict tokens with a different byte order. Re-issuing the CHASM
-			// create dedups on the request ID, so it creates nothing and returns the
-			// V2-encoded response.
-			wh.logger.Info("CreateSchedule cross-path retry: CHASM scheduler already created by this request, returning success",
-				tag.ScheduleID(request.ScheduleId),
-				tag.WorkflowNamespace(request.Namespace),
-				tag.RequestID(request.RequestId))
-			res, err := wh.schedulerClient.CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
-				NamespaceId:     namespaceID.String(),
-				FrontendRequest: request,
-			})
-			if err != nil {
-				return nil, err
+		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId); err != nil {
+			if alreadyStarted, ok := errors.AsType[*serviceerror.WorkflowExecutionAlreadyStarted](err); ok {
+				// Cross-path retry "V2 succeeded, response lost; retry V1": an earlier
+				// attempt of this request created the real CHASM scheduler. Return
+				// success, but not initialV1CreateScheduleResponse: V2 serializes
+				// conflict tokens with a different byte order. Re-issuing the CHASM
+				// create dedups on the request ID, so it creates nothing and returns the
+				// V2-encoded response. Mirrors createScheduleCHASM's StartRequestId
+				// check on the V1 key.
+				if request.RequestId != "" && alreadyStarted.StartRequestId == request.RequestId {
+					wh.logger.Info("CreateSchedule cross-path retry: CHASM scheduler already created by this request, returning success",
+						tag.ScheduleID(request.ScheduleId),
+						tag.WorkflowNamespace(request.Namespace),
+						tag.RequestID(request.RequestId))
+					res, err := wh.schedulerClient.CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
+						NamespaceId:     namespaceID.String(),
+						FrontendRequest: request,
+					})
+					if err != nil {
+						return nil, err
+					}
+					return res.GetFrontendResponse(), nil
+				}
+				// Don't leak another request's IDs to the caller.
+				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyStarted.Message, "", "")
 			}
-			return res.GetFrontendResponse(), nil
-		}
-		if err != nil {
-			// Translate AlreadyExists (from CHASM handler) to
+			// Translate AlreadyExists (from older CHASM handlers) to
 			// WorkflowExecutionAlreadyStarted for SDK compatibility.
 			if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
 				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(alreadyExistsErr.Message, "", "")
@@ -3934,13 +3937,14 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 func (wh *WorkflowHandler) writeSchedulerCHASMSentinel(
 	ctx context.Context,
 	namespaceID, namespaceName, scheduleID, requestID string,
-) (*schedulerpb.CreateSentinelResponse, error) {
-	return wh.schedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
+) error {
+	_, err := wh.schedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
 		NamespaceId: namespaceID,
 		Namespace:   namespaceName,
 		ScheduleId:  scheduleID,
 		RequestId:   requestID,
 	})
+	return err
 }
 
 // isRealSchedulerInV1KeySpace checks if a running V1 scheduler workflow (not a

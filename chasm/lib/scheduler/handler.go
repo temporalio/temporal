@@ -178,13 +178,10 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 	)
 
 	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok {
-		// A real scheduler created by this same CreateSchedule request means an
-		// earlier attempt already succeeded on the CHASM path.
-		if req.RequestId != "" && alreadyStarted.CurrentRequestID == req.RequestId {
-			return &schedulerpb.CreateSentinelResponse{CurrentRequestId: alreadyStarted.CurrentRequestID}, nil
-		}
 		// If a sentinel already exists, succeed idempotently.
-		// If a real scheduler exists, fail.
+		// If a real scheduler exists, fail with the request ID that created it, so
+		// the frontend can tell when an earlier attempt of this same CreateSchedule
+		// request already succeeded on the CHASM path.
 		_, readErr := chasm.ReadComponent(
 			ctx,
 			chasm.NewComponentRef[*Scheduler](
@@ -197,20 +194,21 @@ func (h *handler) CreateSentinel(ctx context.Context, req *schedulerpb.CreateSen
 				if s.IsSentinel() {
 					return nil, nil
 				}
-				return nil, serviceerror.NewAlreadyExistsf("schedule %q is already registered", req.ScheduleId)
+				return nil, serviceerror.NewWorkflowExecutionAlreadyStarted(
+					fmt.Sprintf("schedule %q is already registered", req.ScheduleId),
+					alreadyStarted.CurrentRequestID,
+					alreadyStarted.CurrentRunID,
+				)
 			},
 			(*struct{})(nil),
 		)
-		if readErr != nil {
-			return nil, readErr
-		}
-		return &schedulerpb.CreateSentinelResponse{CurrentRequestId: alreadyStarted.CurrentRequestID}, nil
+		return &schedulerpb.CreateSentinelResponse{}, readErr
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	return &schedulerpb.CreateSentinelResponse{CurrentRequestId: SentinelRequestID(req.RequestId)}, nil
+	return &schedulerpb.CreateSentinelResponse{}, nil
 }
 
 func (h *handler) UpdateSchedule(ctx context.Context, req *schedulerpb.UpdateScheduleRequest) (resp *schedulerpb.UpdateScheduleResponse, err error) {

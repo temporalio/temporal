@@ -307,24 +307,26 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 		})
 	}
 
-	// The frontend decides ownership from CreateSentinel's current_request_id.
-	createSentinel := func(ctx context.Context, sid, reqID string) (*schedulerpb.CreateSentinelResponse, error) {
-		return env.GetTestCluster().SchedulerClient().CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
+	// The frontend decides ownership from the StartRequestId on CreateSentinel's
+	// WorkflowExecutionAlreadyStarted error.
+	createSentinel := func(ctx context.Context, sid, reqID string) error {
+		_, err := env.GetTestCluster().SchedulerClient().CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
 			NamespaceId: nsID,
 			Namespace:   nsName,
 			ScheduleId:  sid,
 			RequestId:   reqID,
 		})
+		return err
 	}
 	sentinelTests := []struct {
 		name  string
 		prior []plantFn
-		// Maps the request's ID to the expected current_request_id.
-		want func(reqID string) string
+		// Whether CreateSentinel fails because the key holds a real scheduler.
+		wantAlreadyStarted bool
 	}{
-		{name: "empty key", want: chasmscheduler.SentinelRequestID},
-		{name: "own sentinel", prior: []plantFn{plantCHASMSentinel}, want: chasmscheduler.SentinelRequestID},
-		{name: "own real scheduler", prior: []plantFn{plantV2Real}, want: func(r string) string { return r }},
+		{name: "empty key"},
+		{name: "own sentinel", prior: []plantFn{plantCHASMSentinel}},
+		{name: "own real scheduler", prior: []plantFn{plantV2Real}, wantAlreadyStarted: true},
 	}
 	for _, tt := range sentinelTests {
 		t.Run("CreateSentinel/"+tt.name, func(t *testing.T) {
@@ -334,38 +336,39 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 			for _, plant := range tt.prior {
 				plant(ctx, t, sid, reqID)
 			}
-			resp, err := createSentinel(ctx, sid, reqID)
-			require.NoError(t, err)
-			require.Equal(t, tt.want(reqID), resp.GetCurrentRequestId())
+			err := createSentinel(ctx, sid, reqID)
+			if !tt.wantAlreadyStarted {
+				require.NoError(t, err)
+				return
+			}
+			var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+			require.ErrorAs(t, err, &alreadyStarted)
+			require.Equal(t, reqID, alreadyStarted.StartRequestId)
 		})
 	}
 
 	t.Run("CreateSentinel/foreign sentinel", func(t *testing.T) {
 		ctx := testcore.NewContext()
 		sid := testcore.RandomizeStr("sched-sentinel-reqid")
-		otherReqID := uuid.NewString()
-		plantCHASMSentinel(ctx, t, sid, otherReqID)
+		plantCHASMSentinel(ctx, t, sid, uuid.NewString())
 
-		resp, err := createSentinel(ctx, sid, uuid.NewString())
-		require.NoError(t, err)
-		require.Equal(t, chasmscheduler.SentinelRequestID(otherReqID), resp.GetCurrentRequestId())
+		require.NoError(t, createSentinel(ctx, sid, uuid.NewString()))
 	})
 
 	t.Run("CreateSentinel/foreign real scheduler", func(t *testing.T) {
 		ctx := testcore.NewContext()
 		sid := testcore.RandomizeStr("sched-sentinel-reqid")
-		plantV2Real(ctx, t, sid, uuid.NewString())
+		otherReqID := uuid.NewString()
+		plantV2Real(ctx, t, sid, otherReqID)
 
-		_, err := createSentinel(ctx, sid, uuid.NewString())
-		var alreadyExists *serviceerror.AlreadyExists
-		require.ErrorAs(t, err, &alreadyExists)
+		err := createSentinel(ctx, sid, uuid.NewString())
+		var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+		require.ErrorAs(t, err, &alreadyStarted)
+		require.Equal(t, otherReqID, alreadyStarted.StartRequestId)
 	})
 
 	t.Run("CreateSentinel/no request ID", func(t *testing.T) {
-		// The frontend must never read "" == "" as ownership.
 		ctx := testcore.NewContext()
-		resp, err := createSentinel(ctx, testcore.RandomizeStr("sched-sentinel-reqid"), "")
-		require.NoError(t, err)
-		require.Empty(t, resp.GetCurrentRequestId())
+		require.NoError(t, createSentinel(ctx, testcore.RandomizeStr("sched-sentinel-reqid"), ""))
 	})
 }
