@@ -1,6 +1,6 @@
 //go:build !test_dep
 
-package testhooks
+package testonlyfailpoint
 
 import (
 	"testing"
@@ -26,4 +26,8 @@ func TestHookDisabled(t *testing.T) {
 	require.Panics(t, func() { NewHook(NewGlobalKey[int](), 42) })
 	require.Panics(t, func() { hook.Scope() })
 	require.Panics(t, func() { hook.Apply(NewTestHooks(), GlobalScope) })
+}
+
+func TestEnabled(t *testing.T) {
+	require.False(t, Enabled)
 }
