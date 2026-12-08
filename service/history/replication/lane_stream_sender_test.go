@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -1556,9 +1557,9 @@ func (s *laneStreamSenderSuite) TestSendTasks_SkipStuckTask_EmitsWideEvent() {
 	s.Require().Len(capture.records, 1)
 	rec := capture.records[0]
 	s.Equal(wideevents.ReplicationLifecycleEventName, rec.EventName())
-	fields := map[string]otellog.Value{}
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	s.Equal(string(wideevents.ReplicationSkipped), fields["phase"].AsString())
@@ -1647,9 +1648,9 @@ func (s *laneStreamSenderSuite) TestSendTasks_SkipStuckTaskOnALane_NamesTheLane(
 // lifecycleEventLane returns a lifecycle event's phase and the lane fields of its details, or nil
 // when it names no lane.
 func (s *laneStreamSenderSuite) lifecycleEventLane(rec otellog.Record) (string, map[string]any) {
-	fields := map[string]otellog.Value{}
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		fields[kv.Key] = kv.Value
+	fields := map[string]attribute.Value{}
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		fields[string(kv.Key)] = kv.Value
 		return true
 	})
 	details := map[string]any{}
