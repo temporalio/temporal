@@ -127,7 +127,6 @@ type (
 		DynamicConfigClient        dynamicconfig.Client
 		TLSConfigProvider          encryption.TLSConfigProvider
 		MetricsHandler             metrics.Handler
-		TestHooks                  testhooks.TestHooks
 		EventLoggerProvider        otellog.LoggerProvider
 		FailpointRegistry          *failpoint.Registry
 	}
@@ -152,6 +151,7 @@ var (
 		TraceExportModule,
 		chasm.Module,
 		serialization.Module,
+		testhooks.Module,
 		FxLogAdapter,
 		// The failpoint rules start before the services.
 		failpointrules.Module,
@@ -248,11 +248,6 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 		logger.Warn("FAILPOINTS ARE ENABLED: this server is not meant for production use.")
 	}
 
-	testHooks := testhooks.NewTestHooks()
-	if so.testHooks != nil {
-		testHooks = *so.testHooks
-	}
-
 	// TLSConfigProvider
 	tlsConfigProvider := so.tlsConfigProvider
 	if tlsConfigProvider == nil {
@@ -323,7 +318,6 @@ func ServerOptionsProvider(opts []ServerOption) (serverOptionsProvider, error) {
 		DynamicConfigClient:        dcClient,
 		TLSConfigProvider:          tlsConfigProvider,
 		MetricsHandler:             metricHandler,
-		TestHooks:                  testHooks,
 		EventLoggerProvider:        eventLoggerProvider,
 		FailpointRegistry:          failpointRegistry,
 	}, nil
@@ -393,7 +387,6 @@ type (
 		InstanceID                      resource.InstanceID                     `optional:"true"`
 		StaticServiceHosts              map[primitives.ServiceName]static.Hosts `optional:"true"`
 		TaskCategoryRegistry            tasks.TaskCategoryRegistry
-		TestHooks                       testhooks.TestHooks
 		FailpointRegistry               *failpoint.Registry
 	}
 )
@@ -480,9 +473,6 @@ func (params ServiceProviderParamsCommon) GetCommonServiceOptions(serviceName pr
 				return params.FailpointRegistry
 			},
 		),
-		fx.Decorate(func() testhooks.TestHooks {
-			return params.TestHooks
-		}),
 		ServiceTracingModule,
 		resource.DefaultOptions,
 		membershipModule,
