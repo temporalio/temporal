@@ -237,6 +237,8 @@ type (
 
 		// timeSkippingInfoUpdated is used to track if executionInfo.TimeSkippingInfo is updated.
 		timeSkippingInfoUpdated bool
+		// timeSkippingVisibilityUpdated defers flag visibility writes until transaction close.
+		timeSkippingVisibilityUpdated bool
 
 		// verifyCleanTransaction is set when CloseTransactionIfClean judged the transaction clean in verify mode. The
 		// transaction is then closed as usual, and closing it reports a failed assertion if it persists anything that
@@ -8361,6 +8363,9 @@ func (ms *MutableStateImpl) closeTransaction(
 	if isStateDirty {
 		regenTimerTasksForWorkflowTimeSkipping = ms.closeTransactionHandleWorkflowTimeSkipping(ctx, transactionPolicy)
 	}
+	if err := ms.closeTransactionGenerateTimeSkippingVisibilityTask(); err != nil {
+		return closeTransactionResult{}, err
+	}
 
 	// closeTransactionPrepareEvents must be called after closeTransactionHandleWorkflowTask because
 	// the latter might fail the workflow task and buffered events must be flushed afterwards.
@@ -9176,6 +9181,7 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.chasmRequestIDsAdded = false
 	ms.isResetStateUpdated = false
 	ms.timeSkippingInfoUpdated = false
+	ms.timeSkippingVisibilityUpdated = false
 	ms.verifyCleanTransaction = false
 	ms.cleanTransactionBaseline = nil
 	ms.updateInfoUpdated = make(map[string]struct{})

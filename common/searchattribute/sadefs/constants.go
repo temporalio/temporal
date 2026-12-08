@@ -119,6 +119,31 @@ const (
 	// TemporalExternalPayloadSizeBytes is the total size in bytes of all external payloads
 	// referenced in the entire history tree of the execution.
 	TemporalExternalPayloadSizeBytes = "TemporalExternalPayloadSizeBytes"
+
+	// TemporalTimeSkippingEnabled indicates whether time skipping is currently enabled.
+	TemporalTimeSkippingEnabled = "TemporalTimeSkippingEnabled"
+	// TemporalTimeSkippingHasSkippedDuration indicates whether the accumulated skipped duration is positive.
+	TemporalTimeSkippingHasSkippedDuration = "TemporalTimeSkippingHasSkippedDuration"
+	// TemporalTimeSkippingState stores enabled and has-skipped-duration as two T/F characters.
+	TemporalTimeSkippingState = "TemporalTimeSkippingState"
+)
+
+// The first character represents enabled, and the second represents positive accumulated skipped duration.
+// SQL columns reserve space beyond this layout. Extending it requires readers and query conversion
+// to support both old and new encodings before writers emit the new format.
+const (
+	// TimeSkippingStateFalse and TimeSkippingStateTrue encode the two values of each flag.
+	TimeSkippingStateFalse byte = 'F'
+	TimeSkippingStateTrue  byte = 'T'
+
+	// TimeSkippingStateDisabledUnused means time skipping is disabled and no duration has been skipped.
+	TimeSkippingStateDisabledUnused = "FF"
+	// TimeSkippingStateDisabledUsed means time skipping is disabled and duration has been skipped.
+	TimeSkippingStateDisabledUsed = "FT"
+	// TimeSkippingStateEnabledUnused means time skipping is enabled and no duration has been skipped.
+	TimeSkippingStateEnabledUnused = "TF"
+	// TimeSkippingStateEnabledUsed means time skipping is enabled and duration has been skipped.
+	TimeSkippingStateEnabledUsed = "TT"
 )
 
 var (
@@ -172,21 +197,24 @@ var (
 		BinaryChecksums:       enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
 		// This SA is deprecated as of Versioning GA. Instead, users should use one of the following SAs for different purposes:
 		// TemporalWorkflowVersioningBehavior, TemporalWorkerDeployment, TemporalWorkerDeploymentVersion, TemporalUsedWorkerDeploymentVersions.
-		BuildIds:                             enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
-		BatcherNamespace:                     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		BatcherUser:                          enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		TemporalScheduledStartTime:           enumspb.INDEXED_VALUE_TYPE_DATETIME,
-		TemporalScheduledById:                enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		TemporalSchedulePaused:               enumspb.INDEXED_VALUE_TYPE_BOOL,
-		TemporalNamespaceDivision:            enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		TemporalPauseInfo:                    enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
-		TemporalReportedProblems:             enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
-		TemporalWorkerDeploymentVersion:      enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		TemporalWorkflowVersioningBehavior:   enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		TemporalWorkerDeployment:             enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-		TemporalUsedWorkerDeploymentVersions: enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
-		TemporalExternalPayloadCount:         enumspb.INDEXED_VALUE_TYPE_INT,
-		TemporalExternalPayloadSizeBytes:     enumspb.INDEXED_VALUE_TYPE_INT,
+		BuildIds:                               enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+		BatcherNamespace:                       enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		BatcherUser:                            enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		TemporalScheduledStartTime:             enumspb.INDEXED_VALUE_TYPE_DATETIME,
+		TemporalScheduledById:                  enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		TemporalSchedulePaused:                 enumspb.INDEXED_VALUE_TYPE_BOOL,
+		TemporalNamespaceDivision:              enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		TemporalPauseInfo:                      enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+		TemporalReportedProblems:               enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+		TemporalWorkerDeploymentVersion:        enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		TemporalWorkflowVersioningBehavior:     enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		TemporalWorkerDeployment:               enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		TemporalUsedWorkerDeploymentVersions:   enumspb.INDEXED_VALUE_TYPE_KEYWORD_LIST,
+		TemporalExternalPayloadCount:           enumspb.INDEXED_VALUE_TYPE_INT,
+		TemporalExternalPayloadSizeBytes:       enumspb.INDEXED_VALUE_TYPE_INT,
+		TemporalTimeSkippingEnabled:            enumspb.INDEXED_VALUE_TYPE_BOOL,
+		TemporalTimeSkippingHasSkippedDuration: enumspb.INDEXED_VALUE_TYPE_BOOL,
+		TemporalTimeSkippingState:              enumspb.INDEXED_VALUE_TYPE_KEYWORD,
 	}
 
 	// reserved are internal field names that can't be used as search attribute names.

@@ -163,3 +163,54 @@ func ReduceExprs(
 	}
 	return res
 }
+
+// booleanComparisonMatches returns which Boolean values satisfy the comparison.
+// It returns separate flags because a condition can match neither value, only false,
+// only true, or both values (for example, > true matches neither and >= false matches both).
+// The visibility backend compares search attributes stored in their own Boolean fields directly.
+func booleanComparisonMatches(
+	operator string,
+	col *SAColumn,
+	value any,
+) (matchesFalse, matchesTrue bool, err error) {
+	switch operator {
+	case sqlparser.InStr, sqlparser.NotInStr:
+		values, ok := value.([]any)
+		if !ok {
+			return false, false, NewConverterError("%s: %s requires a list of boolean values", InvalidExpressionErrMessage, col.Alias)
+		}
+		for _, value := range values {
+			v, ok := value.(bool)
+			if !ok {
+				return false, false, NewConverterError("%s: %s requires boolean values", InvalidExpressionErrMessage, col.Alias)
+			}
+			matchesFalse = matchesFalse || !v
+			matchesTrue = matchesTrue || v
+		}
+		if operator == sqlparser.NotInStr {
+			matchesFalse, matchesTrue = !matchesFalse, !matchesTrue
+		}
+		return matchesFalse, matchesTrue, nil
+	default:
+		v, ok := value.(bool)
+		if !ok {
+			return false, false, NewConverterError("%s: %s requires a boolean value", InvalidExpressionErrMessage, col.Alias)
+		}
+		switch operator {
+		case sqlparser.EqualStr:
+			return !v, v, nil
+		case sqlparser.NotEqualStr:
+			return v, !v, nil
+		case sqlparser.LessThanStr:
+			return v, false, nil
+		case sqlparser.LessEqualStr:
+			return true, v, nil
+		case sqlparser.GreaterThanStr:
+			return false, !v, nil
+		case sqlparser.GreaterEqualStr:
+			return !v, true, nil
+		default:
+			return false, false, NewOperatorNotSupportedError(col.Alias, col.ValueType, operator)
+		}
+	}
+}

@@ -3142,3 +3142,22 @@ func TestEvalDatetimeExpr(t *testing.T) {
 		})
 	}
 }
+
+func TestTimeSkippingHasSkippedDurationInvalidQueries(t *testing.T) {
+	t.Parallel()
+	for _, filter := range []string{
+		"TemporalTimeSkippingHasSkippedDuration = 1",
+		"TemporalTimeSkippingHasSkippedDuration = '01'",
+		"TemporalTimeSkippingHasSkippedDuration > 0",
+		"TemporalTimeSkippingHasSkippedDuration BETWEEN false AND true",
+		"TemporalTimeSkippingHasSkippedDuration = (true, false)",
+		"TemporalTimeSkippingHasSkippedDuration IN ((true, false))",
+	} {
+		t.Run(filter, func(t *testing.T) {
+			t.Parallel()
+			converter := NewNilQueryConverter(testNamespaceName, searchattribute.TestNameTypeMap(), nil, metrics.NoopMetricsHandler, log.NewNoopLogger())
+			_, err := converter.Convert(filter)
+			require.Error(t, err)
+		})
+	}
+}

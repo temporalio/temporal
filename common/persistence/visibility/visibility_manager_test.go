@@ -12,7 +12,9 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin/mysql"
@@ -317,4 +319,71 @@ func (s *VisibilityManagerSuite) TestGetWorkflowExecution() {
 	// no remaining tokens
 	_, err = s.visibilityManager.GetWorkflowExecution(context.Background(), request)
 	s.Equal(persistence.ErrPersistenceSystemLimitExceeded, err)
+}
+
+// TestTimeSkippingDecodedSearchAttributes verifies public booleans are decoded without mutating stored attributes.
+func TestTimeSkippingDecodedSearchAttributes(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		state       *commonpb.Payload
+		enabled     bool
+		hasDuration bool
+		wantFlags   bool
+		wantWarning bool
+	}{
+		{name: "missing"},
+		{name: "null", state: sadefs.MustEncodeValue(nil, enumspb.INDEXED_VALUE_TYPE_KEYWORD)},
+		{name: "disabled without duration", state: sadefs.MustEncodeValue("FF", enumspb.INDEXED_VALUE_TYPE_KEYWORD), wantFlags: true},
+		{name: "disabled with duration", state: sadefs.MustEncodeValue("FT", enumspb.INDEXED_VALUE_TYPE_KEYWORD), hasDuration: true, wantFlags: true},
+		{name: "enabled without duration", state: sadefs.MustEncodeValue("TF", enumspb.INDEXED_VALUE_TYPE_KEYWORD), enabled: true, wantFlags: true},
+		{name: "enabled with duration", state: sadefs.MustEncodeValue("TT", enumspb.INDEXED_VALUE_TYPE_KEYWORD), enabled: true, hasDuration: true, wantFlags: true},
+		{name: "invalid state", state: sadefs.MustEncodeValue("01", enumspb.INDEXED_VALUE_TYPE_KEYWORD), wantWarning: true},
+		{name: "empty state", state: sadefs.MustEncodeValue("", enumspb.INDEXED_VALUE_TYPE_KEYWORD), wantWarning: true},
+		{name: "whitespace state", state: sadefs.MustEncodeValue(" ", enumspb.INDEXED_VALUE_TYPE_KEYWORD), wantWarning: true},
+		{name: "invalid payload type", state: sadefs.MustEncodeValue(true, enumspb.INDEXED_VALUE_TYPE_BOOL), wantWarning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			paused := sadefs.MustEncodeValue(false, enumspb.INDEXED_VALUE_TYPE_BOOL)
+			attributes := &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{sadefs.TemporalSchedulePaused: paused}}
+			if tc.state != nil {
+				attributes.IndexedFields[sadefs.TemporalTimeSkippingState] = tc.state
+			}
+			workflowID := testWorkflowExecution.GetWorkflowId()
+			runID := testWorkflowExecution.GetRunId()
+			logger := log.NewMockLogger(gomock.NewController(t))
+			if tc.wantWarning {
+				logger.EXPECT().Warn("Unable to decode time-skipping visibility state", tag.WorkflowID(workflowID), tag.WorkflowRunID(runID), gomock.Any())
+			}
+			metricsHandler := metricstest.NewCaptureHandler()
+			capture := metricsHandler.StartCapture()
+			visManager := newVisibilityManagerImpl(nil, logger, metricsHandler, searchattribute.NewTestMapperProvider(nil), nil, nil)
+			response, err := visManager.convertInternalListResponse(&store.InternalListExecutionsResponse{
+				Executions: []*store.InternalExecutionInfo{{
+					WorkflowID:       workflowID,
+					RunID:            runID,
+					SearchAttributes: attributes,
+				}},
+			}, testNamespace)
+			require.NoError(t, err)
+			require.Len(t, response.Executions, 1)
+			info := response.Executions[0]
+			expected := map[string]*commonpb.Payload{sadefs.TemporalSchedulePaused: paused}
+			if tc.wantFlags {
+				expected[sadefs.TemporalTimeSkippingEnabled] = sadefs.MustEncodeValue(tc.enabled, enumspb.INDEXED_VALUE_TYPE_BOOL)
+				expected[sadefs.TemporalTimeSkippingHasSkippedDuration] = sadefs.MustEncodeValue(tc.hasDuration, enumspb.INDEXED_VALUE_TYPE_BOOL)
+			}
+			require.Equal(t, expected, info.GetSearchAttributes().GetIndexedFields())
+			require.NotContains(t, attributes.IndexedFields, sadefs.TemporalTimeSkippingHasSkippedDuration)
+			require.NotContains(t, attributes.IndexedFields, sadefs.TemporalTimeSkippingEnabled)
+			recordings := capture.SnapshotMetric(metrics.ExecutionTimeSkippingTransitionedErrorCounter.Name())
+			if tc.wantWarning {
+				require.Len(t, recordings, 1)
+				require.Equal(t, int64(1), recordings[0].Value)
+			} else {
+				require.Empty(t, recordings)
+			}
+		})
+	}
 }

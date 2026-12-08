@@ -124,6 +124,7 @@ func newVisibilityManager(
 	var visManager manager.VisibilityManager = newVisibilityManagerImpl(
 		visStore,
 		params.Logger,
+		params.MetricsHandler,
 		params.SearchAttributesMapperProvider,
 		params.NamespaceRegistry,
 		params.ChasmRegistry,
