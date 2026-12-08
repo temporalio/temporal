@@ -164,7 +164,7 @@ func (s *streamBasedReplicationTestSuite) switchToLaneStreams() {
 			}
 			require.True(t, laneSender && laneReceiver, "clusters did not create lane stream senders and receivers")
 		}
-	}, 30*time.Second, 200*time.Millisecond)
+	}, await.Timeout(30*time.Second), await.PollFixed(200*time.Millisecond))
 }
 
 func (s *streamBasedReplicationTestSuite) TearDownSuite() {

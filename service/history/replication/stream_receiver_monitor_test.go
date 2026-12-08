@@ -474,7 +474,7 @@ func (s *streamReceiverMonitorSuite) TestDoReconcileOutboundStreams_UsesReceiver
 	serverKey := NewClusterShardKey(int32(cluster.TestAlternativeClusterInitialFailoverVersion), rand.Int31())
 	streamKey := ClusterShardKeyPair{Client: clientKey, Server: serverKey}
 
-	stream := NewMockManagedStreamReceiver(s.controller)
+	stream := NewMockStreamReceiver(s.controller)
 	stream.EXPECT().Start()
 	stream.EXPECT().Stop().AnyTimes()
 	receiverFactory := NewMockStreamReceiverFactory(s.controller)
