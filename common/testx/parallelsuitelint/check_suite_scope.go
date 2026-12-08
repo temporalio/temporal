@@ -233,7 +233,7 @@ func (c *suiteScopeChecker) reportWaitGroup(call *ast.CallExpr, method *types.Fu
 	if suite != nil && !state[suite] && !c.reported[call.Pos()] {
 		if replacement := c.waitGroupCall(call, method, selection, suite); replacement != "" {
 			c.reported[call.Pos()] = true
-			c.pass.Reportf(call.Pos(), "use suite WaitGroup instead of %s", replacement)
+			c.pass.Reportf(call.Pos(), "use suite Join instead of %s", replacement)
 		}
 	}
 }
@@ -266,7 +266,7 @@ func (c *suiteScopeChecker) waitGroupCall(call *ast.CallExpr, method *types.Func
 		if !isNamedType(receiver, "sync", "WaitGroup") {
 			return ""
 		}
-	case "WaitGroup":
+	case "Join":
 		if len(call.Args) != 2 || c.writes[suite] != 0 || c.handleOwners[c.root(call.Args[0])] != suite ||
 			!isAwaitFunction(method) {
 			return ""
@@ -285,7 +285,7 @@ func (c *suiteScopeChecker) waitGroupCall(call *ast.CallExpr, method *types.Func
 	if method.Name() == "Wait" {
 		return "sync.WaitGroup.Wait"
 	}
-	return "await.WaitGroup"
+	return "await.Join"
 }
 
 func suiteBinding(pass *analysis.Pass, fields *ast.FieldList) types.Object {

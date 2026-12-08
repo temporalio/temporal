@@ -183,7 +183,7 @@ func (s *sealAfterRunSuite) TestAssertionAfterRun() {
 	require.Panics(t, func() { s.Rcv(ch) })
 
 	var wg sync.WaitGroup
-	require.Panics(t, func() { s.WaitGroup(&wg) })
+	require.Panics(t, func() { s.Join(&wg) })
 }
 
 func TestRun_AcceptsSuite(t *testing.T) {
