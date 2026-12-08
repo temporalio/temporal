@@ -188,7 +188,7 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			}
 			await.RequireTrue(t, func() bool {
 				return len(capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())) == 1
-			}, time.Second, 10*time.Millisecond)
+			}, await.Timeout(time.Second), await.PollFixed(10*time.Millisecond))
 			results := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
 			require.Equal(t, map[string]string{
 				"namespace":  "namespace-name",

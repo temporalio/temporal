@@ -14,6 +14,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -242,7 +243,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflow
 					})
 					s.NoError(err)
 					s.NotEmpty(resp.GetPollers())
-				}, 10*time.Second, 100*time.Millisecond)
+				}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 				s.signal(env, tv, start.GetRunId())
 				select {
 				case result := <-stickyTask:
@@ -250,7 +251,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflow
 					s.NotEmpty(result.task.GetTaskToken())
 					return start.GetRunId(), result.task.GetTaskToken()
 				case <-pollCtx.Done():
-					s.T().Fatalf("sticky workflow task poll did not finish: %v", pollCtx.Err())
+					s.FailNowf("sticky workflow task poll did not finish", "%v", pollCtx.Err())
 					return "", nil
 				}
 			},
@@ -380,7 +381,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeo
 		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
 		s.Len(results, 1)
 		s.Equal("handler_timeout", results[0].Tags["result"])
-	}, 10*time.Second, 100*time.Millisecond)
+	}, await.Timeout(10*time.Second), await.PollFixed(100*time.Millisecond))
 	latencies := capture.Metric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name())
 	s.Len(latencies, 1)
 	if len(latencies) == 1 {
