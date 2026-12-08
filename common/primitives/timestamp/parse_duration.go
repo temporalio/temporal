@@ -3,6 +3,7 @@ package timestamp
 import (
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -54,8 +55,11 @@ func ParseDurationDefaultSeconds(s string) (time.Duration, error) {
 
 func ParseHHMMSSDuration(d string) (time.Duration, error) {
 	var hours, minutes, seconds time.Duration
-	_, err := fmt.Sscanf(d, "%d:%d:%d", &hours, &minutes, &seconds)
-	if err != nil {
+	r := strings.NewReader(d)
+	if _, err := fmt.Fscanf(r, "%d:%d:%d", &hours, &minutes, &seconds); err != nil {
+		return 0, errInvalidDuration
+	}
+	if rest, _ := io.ReadAll(r); strings.TrimSpace(string(rest)) != "" {
 		return 0, errInvalidDuration
 	}
 	if hours < 0 {
