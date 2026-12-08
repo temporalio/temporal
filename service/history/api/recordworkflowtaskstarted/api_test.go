@@ -197,6 +197,7 @@ func invokeInCluster(
 	}).AnyTimes()
 	mutableState.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
 	mutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+	mutableState.EXPECT().HasCompletedAnyWorkflowTask().Return(false).AnyTimes()
 
 	mutableState.EXPECT().GetNextEventID().Return(scheduledEventID + 1).AnyTimes()
 	mutableState.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey(testNamespaceID.String(), workflowID, runID)).AnyTimes()
@@ -288,6 +289,27 @@ func TestRecordWorkflowTaskStartedRefusesWorkerWithoutSessions(t *testing.T) {
 		ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
 		ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
 		ms.EXPECT().HasPendingSessionActivities().Return(true).AnyTimes()
+	})()
+	require.Nil(t, resp)
+	var failedPrecondition *serviceerror.FailedPrecondition
+	require.ErrorAs(t, err, &failedPrecondition)
+}
+
+/*
+TestRecordWorkflowTaskStartedRefusesSingleSessionAfterFirstWorkflowTask tests that a single-session worker cannot
+bind a workflow after its first workflow task:
+ 1. Leave the workflow unbound with a completed workflow task.
+ 2. Start its next workflow task from a single-session worker.
+ 3. Refuse with FailedPrecondition, so Matching keeps the task for another worker.
+*/
+func TestRecordWorkflowTaskStartedRefusesSingleSessionAfterFirstWorkflowTask(t *testing.T) {
+	resp, err := invoke(t, func(ms *historyi.MockMutableState) {
+		ms.EXPECT().HasExclusiveBinding().Return(false).AnyTimes()
+		ms.EXPECT().HasCompletedAnyWorkflowTask().Return(true).AnyTimes()
+	}, func(req *historyservice.RecordWorkflowTaskStartedRequest) {
+		req.PollRequest.SessionOptions = &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "S"},
+		}}
 	})()
 	require.Nil(t, resp)
 	var failedPrecondition *serviceerror.FailedPrecondition
