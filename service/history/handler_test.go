@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
@@ -27,11 +28,126 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/payload"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
+	"go.temporal.io/server/service/history/consts"
+	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
 )
+
+func TestForceRescheduleActivities(t *testing.T) {
+	t.Parallel()
+
+	const namespaceID = "test-namespace-id"
+	newToken := func(workflowID string) []byte {
+		data, err := (&tokenspb.Task{
+			NamespaceId:      namespaceID,
+			WorkflowId:       workflowID,
+			RunId:            "2292b82b-181a-41b8-b77f-257e75cf6077",
+			ScheduledEventId: 2,
+			ActivityId:       "activity",
+			Attempt:          1,
+		}).Marshal()
+		require.NoError(t, err)
+		return data
+	}
+	tokenA := newToken("workflow-a")
+	tokenB := newToken("workflow-b")
+	foreignToken, err := (&tokenspb.Task{
+		NamespaceId: "other-namespace",
+		WorkflowId:  "workflow-a",
+	}).Marshal()
+	require.NoError(t, err)
+
+	type engineCall struct {
+		taskToken []byte
+		err       error
+	}
+	for _, tc := range []struct {
+		name    string
+		tokens  [][]byte
+		shardID int32
+		calls   []engineCall
+		err     error
+	}{
+		{
+			name:   "valid",
+			tokens: [][]byte{tokenA},
+			calls:  []engineCall{{taskToken: tokenA}},
+		},
+		{
+			name:   "attempt not found",
+			tokens: [][]byte{tokenA, tokenB},
+			calls: []engineCall{
+				{taskToken: tokenA, err: consts.ErrActivityTaskNotFound},
+				{taskToken: tokenB},
+			},
+		},
+		{
+			name:   "engine error",
+			tokens: [][]byte{tokenA, tokenB},
+			calls:  []engineCall{{taskToken: tokenA, err: consts.ErrStaleState}},
+			err:    consts.ErrStaleState,
+		},
+		{name: "empty"},
+		{name: "malformed", tokens: [][]byte{tokenA, {0xff}}, err: serviceerror.NewInvalidArgument("Activity task token at index 1: cannot deserialize")},
+		{name: "another namespace", tokens: [][]byte{tokenA, foreignToken}, err: serviceerror.NewInvalidArgument("Activity task token at index 1: does not match the request namespace")},
+		{name: "another shard", tokens: [][]byte{tokenA}, shardID: 2, err: serviceerror.NewInvalidArgument("Activity task token at index 0 is for shard 1, not request shard 2")},
+		{name: "oversized", tokens: make([][]byte, tasktoken.MaxForceRescheduleActivityTokens+1), err: serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", tasktoken.MaxForceRescheduleActivityTokens)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			controller := shard.NewMockController(ctrl)
+			h := Handler{
+				config:          &configs.Config{NumberOfShards: 1},
+				controller:      controller,
+				tokenSerializer: tasktoken.NewSerializer(),
+			}
+			engine := historyi.NewMockEngine(ctrl)
+			if len(tc.calls) > 0 {
+				shardContext := historyi.NewMockShardContext(ctrl)
+				controller.EXPECT().GetShardByID(int32(1)).Return(shardContext, nil)
+				shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil)
+			}
+			for _, call := range tc.calls {
+				engine.EXPECT().RespondActivityTaskFailed(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, request *historyservice.RespondActivityTaskFailedRequest) (*historyservice.RespondActivityTaskFailedResponse, error) {
+						protorequire.ProtoEqual(t, &historyservice.RespondActivityTaskFailedRequest{
+							NamespaceId: namespaceID,
+							FailedRequest: &workflowservice.RespondActivityTaskFailedRequest{
+								TaskToken: call.taskToken,
+								Failure: &failurepb.Failure{
+									Message:     "Activity worker lease expired",
+									FailureInfo: &failurepb.Failure_ServerFailureInfo{ServerFailureInfo: &failurepb.ServerFailureInfo{}},
+								},
+								Identity: consts.IdentityHistoryService,
+							},
+						}, request)
+						return &historyservice.RespondActivityTaskFailedResponse{}, call.err
+					})
+			}
+			shardID := tc.shardID
+			if shardID == 0 {
+				shardID = 1
+			}
+			response, err := h.ForceRescheduleActivities(t.Context(), &historyservice.ForceRescheduleActivitiesRequest{
+				NamespaceId: namespaceID,
+				TaskTokens:  tc.tokens,
+				ShardId:     shardID,
+			})
+			if tc.err != nil {
+				require.Equal(t, tc.err, err)
+				return
+			}
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesResponse{}, response)
+		})
+	}
+}
 
 func TestDescribeHistoryHost(t *testing.T) {
 	ctrl := gomock.NewController(t)
