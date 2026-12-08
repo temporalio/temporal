@@ -176,7 +176,7 @@ func udbStoredOf(d *persistencespb.VersionedTaskQueueUserData) udbStored {
 }
 
 func (env *udbEnv) persisted(tq string) udbStored {
-	resp, err := env.store.TaskManager.GetTaskQueueUserData(context.Background(), &persistence.GetTaskQueueUserDataRequest{
+	resp, err := env.store.GetTaskQueueUserData(context.Background(), &persistence.GetTaskQueueUserDataRequest{
 		NamespaceID: defaultNamespaceId, TaskQueue: tq,
 	})
 	require.NoError(env.t, err)

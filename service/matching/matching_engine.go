@@ -3581,10 +3581,10 @@ func (e *matchingEngineImpl) notifyNexusEndpointsOwnershipChange() {
 
 // applyUserDataUpdateBatch writes a batch of user data updates in one persistence request and
 // returns one result per item, in the same order as batch.
-func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, batch []*userDataUpdate) []error {
+func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceID namespace.ID, batch []*userDataUpdate) []error {
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	// TODO: should use namespace name here
-	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceId.String()))
+	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceID.String()))
 	defer cancel()
 
 	// convert to map
@@ -3603,12 +3603,12 @@ func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, 
 	}
 
 	err := e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
-		NamespaceID: namespaceId.String(),
+		NamespaceID: namespaceID.String(),
 		Updates:     updatesMap,
 	})
 	for _, update := range batch {
 		if update.replicationInfo != nil {
-			e.emitUserDataReplicationTargetWrite(namespaceId, update, updatesMap[update.taskQueue] == &update.update, err)
+			e.emitUserDataReplicationTargetWrite(namespaceID, update, updatesMap[update.taskQueue] == &update.update, err)
 		}
 	}
 	for i := range results {
