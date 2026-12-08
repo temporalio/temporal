@@ -87,7 +87,15 @@ func (WorkerGroupStatus) EnumDescriptor() ([]byte, []int) {
 type WorkerGroupState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Lifecycle of the group.
-	Status        WorkerGroupStatus `protobuf:"varint,2,opt,name=status,proto3,enum=temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus" json:"status,omitempty"`
+	Status WorkerGroupStatus `protobuf:"varint,2,opt,name=status,proto3,enum=temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatus" json:"status,omitempty"`
+	// The latest heartbeat version durably accepted by this group.
+	AcceptedHeartbeatVersion int64 `protobuf:"varint,3,opt,name=accepted_heartbeat_version,json=acceptedHeartbeatVersion,proto3" json:"accepted_heartbeat_version,omitempty"`
+	// The acknowledgment returned for accepted_heartbeat_version.
+	HeartbeatAckToken []byte `protobuf:"bytes,4,opt,name=heartbeat_ack_token,json=heartbeatAckToken,proto3" json:"heartbeat_ack_token,omitempty"`
+	// The group key used to verify acknowledgments from earlier heartbeats.
+	HeartbeatAckKey []byte `protobuf:"bytes,5,opt,name=heartbeat_ack_key,json=heartbeatAckKey,proto3" json:"heartbeat_ack_key,omitempty"`
+	// Whether the latest heartbeat disabled lease tracking for this run.
+	LeaseDisabled bool `protobuf:"varint,6,opt,name=lease_disabled,json=leaseDisabled,proto3" json:"lease_disabled,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -129,13 +137,45 @@ func (x *WorkerGroupState) GetStatus() WorkerGroupStatus {
 	return WORKER_GROUP_STATUS_UNSPECIFIED
 }
 
+func (x *WorkerGroupState) GetAcceptedHeartbeatVersion() int64 {
+	if x != nil {
+		return x.AcceptedHeartbeatVersion
+	}
+	return 0
+}
+
+func (x *WorkerGroupState) GetHeartbeatAckToken() []byte {
+	if x != nil {
+		return x.HeartbeatAckToken
+	}
+	return nil
+}
+
+func (x *WorkerGroupState) GetHeartbeatAckKey() []byte {
+	if x != nil {
+		return x.HeartbeatAckKey
+	}
+	return nil
+}
+
+func (x *WorkerGroupState) GetLeaseDisabled() bool {
+	if x != nil {
+		return x.LeaseDisabled
+	}
+	return false
+}
+
 var File_temporal_server_chasm_lib_worker_proto_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_worker_proto_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"7temporal/server/chasm/lib/worker/proto/v1/message.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"h\n" +
+	"7temporal/server/chasm/lib/worker/proto/v1/message.proto\x12)temporal.server.chasm.lib.worker.proto.v1\"\xa9\x02\n" +
 	"\x10WorkerGroupState\x12T\n" +
-	"\x06status\x18\x02 \x01(\x0e2<.temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatusR\x06status*z\n" +
+	"\x06status\x18\x02 \x01(\x0e2<.temporal.server.chasm.lib.worker.proto.v1.WorkerGroupStatusR\x06status\x12<\n" +
+	"\x1aaccepted_heartbeat_version\x18\x03 \x01(\x03R\x18acceptedHeartbeatVersion\x12.\n" +
+	"\x13heartbeat_ack_token\x18\x04 \x01(\fR\x11heartbeatAckToken\x12*\n" +
+	"\x11heartbeat_ack_key\x18\x05 \x01(\fR\x0fheartbeatAckKey\x12%\n" +
+	"\x0elease_disabled\x18\x06 \x01(\bR\rleaseDisabled*z\n" +
 	"\x11WorkerGroupStatus\x12#\n" +
 	"\x1fWORKER_GROUP_STATUS_UNSPECIFIED\x10\x00\x12\x1e\n" +
 	"\x1aWORKER_GROUP_STATUS_ACTIVE\x10\x01\x12 \n" +

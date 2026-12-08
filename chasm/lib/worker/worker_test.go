@@ -7,6 +7,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
+	workerpb "go.temporal.io/api/worker/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
@@ -60,6 +62,37 @@ func TestRecordHeartbeatInactiveGroup(t *testing.T) {
 	require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
 	protorequire.ProtoEqual(t, before, group.WorkerGroupState)
 	require.Len(t, ctx.Tasks, 1)
+}
+
+func TestRecordHeartbeatAfterReload(t *testing.T) {
+	t.Parallel()
+	tree := newTestTree(t)
+	heartbeatContext := &chasm.MockMutableContext{}
+	configureHeartbeatContext(t, heartbeatContext)
+	tree.backend.HandleGetNamespaceEntry = heartbeatContext.HandleNamespaceEntry
+
+	request := newGroupHeartbeatRequest("group", "worker")
+	request.FrontendRequest.Version = &workerpb.HeartbeatVersion{CurrentVersion: 1}
+	reportBindings(request.FrontendRequest.WorkerHeartbeat[0], &workerpb.TaskBinding{
+		Operation: workerpb.TaskBinding_OPERATION_ADD,
+		TaskToken: []byte{0xff, 0x00},
+	})
+	record := func() *workflowservice.RecordWorkerHeartbeatResponse {
+		t.Helper()
+		ctx := chasm.NewMutableContext(heartbeatContext.GoCtx, tree.root)
+		component, err := tree.root.Component(ctx, chasm.ComponentRef{})
+		require.NoError(t, err)
+		response, err := component.(*WorkerGroup).recordHeartbeat(ctx, request)
+		require.NoError(t, err)
+		tree.closeTransaction()
+		return response
+	}
+
+	first := record()
+	require.NotEmpty(t, first.GetAckToken())
+	tree.reload()
+	protorequire.ProtoEqual(t, first, record())
+	require.Equal(t, map[string][]string{"worker": {"\xff\x00"}}, tree.read())
 }
 
 func configureHeartbeatContext(t *testing.T, ctx *chasm.MockMutableContext) {
