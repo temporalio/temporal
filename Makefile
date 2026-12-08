@@ -345,7 +345,9 @@ lint-code: $(GOLANGCI_LINT)
 
 $(GOLANGCI_LINT): .github/.custom-gcl.yml \
 		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
-		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
+		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum \
+		common/testx/failpointlint/*.go common/testx/failpointlint/golangci/*.go \
+		common/testx/failpointlint/go.mod common/testx/failpointlint/go.sum
 	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
 lint-yaml:
