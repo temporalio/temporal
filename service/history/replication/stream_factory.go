@@ -95,14 +95,14 @@ type (
 )
 
 // NewStreamSenderFactory returns a factory that creates the sender implementation selected by
-// the ReplicationStreamImplementation dynamic config. Lane senders get each stream's lane
+// the ReplicationLaneStreamSelection dynamic config. Lane senders get each stream's lane
 // policy from lanePolicyFactory.
 func NewStreamSenderFactory(lanePolicyFactory LaneStreamPolicyFactory) StreamSenderFactory {
 	return streamSenderFactory{lanePolicyFactory: lanePolicyFactory}
 }
 
 // NewStreamReceiverFactory returns a factory that creates the receiver implementation selected
-// by the ReplicationStreamImplementation dynamic config. Lane receivers report laneFeedback to
+// by the ReplicationLaneStreamSelection dynamic config. Lane receivers report laneFeedback to
 // their senders.
 func NewStreamReceiverFactory(laneFeedback LaneFeedbackProvider) StreamReceiverFactory {
 	return streamReceiverFactory{laneFeedback: laneFeedback}
@@ -123,7 +123,7 @@ func (f streamSenderFactory) NewStreamSender(
 	selector := &streamImplementationSelector{
 		selectImplementation: func() (string, error) {
 			return selectStreamImplementation(
-				config.ReplicationStreamImplementation().Sender,
+				config.ReplicationLaneStreamSelection().Sender,
 				clientClusterName,
 				serverShardKey.ShardID,
 				config.NumberOfShards,
@@ -185,7 +185,7 @@ func (f streamReceiverFactory) NewStreamReceiver(
 	selector := &streamImplementationSelector{
 		selectImplementation: func() (string, error) {
 			return selectStreamImplementation(
-				processToolBox.Config.ReplicationStreamImplementation().Receiver,
+				processToolBox.Config.ReplicationLaneStreamSelection().Receiver,
 				remoteClusterName,
 				clientShardKey.ShardID,
 				processToolBox.Config.NumberOfShards,
@@ -242,7 +242,7 @@ func (s *streamImplementationSelector) selected() string {
 	s.lastErr = errMessage
 	s.mu.Unlock()
 	if err != nil && isNewErr {
-		s.logger.Error("Invalid ReplicationStreamImplementation rule",
+		s.logger.Error("Invalid ReplicationLaneStreamSelection rule",
 			tag.ClusterName(s.remoteCluster), tag.NewStringTag("implementation", implementation), tag.Error(err))
 	}
 	return implementation
@@ -257,7 +257,7 @@ func (s *streamImplementationSelector) selected() string {
 //
 // Rules for other remotes do not affect this stream.
 func selectStreamImplementation(
-	rules []dynamicconfig.ReplicationStreamImplementationRule,
+	rules []dynamicconfig.ReplicationLaneStreamSelectionRule,
 	remoteCluster string,
 	shardID int32,
 	shardCount int32,
@@ -295,7 +295,7 @@ func selectStreamImplementation(
 	return streamImplementationLegacy, configErr
 }
 
-func validateStreamImplementationRule(rule dynamicconfig.ReplicationStreamImplementationRule) error {
+func validateStreamImplementationRule(rule dynamicconfig.ReplicationLaneStreamSelectionRule) error {
 	if rule.DecodeError != nil {
 		return fmt.Errorf("cannot decode rule: %w", rule.DecodeError)
 	}
@@ -316,7 +316,7 @@ func validateStreamImplementationRule(rule dynamicconfig.ReplicationStreamImplem
 	return nil
 }
 
-func streamImplementationRuleMatchesShard(rule dynamicconfig.ReplicationStreamImplementationRule, shardID, shardCount int32) bool {
+func streamImplementationRuleMatchesShard(rule dynamicconfig.ReplicationLaneStreamSelectionRule, shardID, shardCount int32) bool {
 	if len(rule.ShardIDs) > 0 {
 		return slices.Contains(rule.ShardIDs, shardID)
 	}
