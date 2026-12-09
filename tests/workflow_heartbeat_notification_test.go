@@ -248,7 +248,7 @@ func (s *WorkflowHeartbeatNotificationSuite) requireNotificationToken(
 // retries, and workflow heartbeats. They also check that History records a worker's token mismatch for a
 // stale notification and sends the current token in a later notification.
 
-func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflowTaskToken() {
+func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesTaskToken() {
 	for _, tc := range []struct {
 		name string
 		// holdWorkflowTask returns the run ID and the token of the started Workflow Task the worker holds.
@@ -344,7 +344,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflow
 		},
 		{
 			// #scenario-5: Signal notifies the inline Workflow Task returned by a workflow heartbeat.
-			name: "new workflow task returned inline",
+			name: "inline task",
 			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, false)
 				resp := s.completeWorkflowTask(env, s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken(),
@@ -358,7 +358,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflow
 		},
 		{
 			// #scenario-6: Signal notifies the Workflow Task returned by eager start.
-			name: "eager workflow start",
+			name: "eager start",
 			holdWorkflowTask: func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 				start := s.startWorkflow(env, tv, true)
 				s.NotEmpty(start.GetEagerWorkflowTask().GetTaskToken())
@@ -378,7 +378,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationCarriesHeldWorkflow
 }
 
 // #scenario-11: Signal notifies the retry after a Workflow Task start-to-close timeout.
-func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterWorkflowTaskTimeout() {
+func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterTaskTimeout() {
 	env := s.newEnv()
 	tv := env.Tv()
 	start, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
@@ -403,7 +403,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterWorkflowTaskTi
 }
 
 // #scenario-12: Each workflow heartbeat replaces the token carried by subsequent notifications.
-func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterRepeatedWorkflowHeartbeats() {
+func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterRepeatedHeartbeats() {
 	env := s.newEnv()
 	tv := env.Tv()
 	start := s.startWorkflow(env, tv, false)
@@ -422,7 +422,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationAfterRepeatedWorkfl
 }
 
 // #scenario-13: A delayed notification gets a token mismatch after the worker switches tasks.
-func (s *WorkflowHeartbeatNotificationSuite) TestStaleNotificationAfterWorkflowHeartbeat() {
+func (s *WorkflowHeartbeatNotificationSuite) TestStaleNotificationAfterHeartbeat() {
 	env := s.newEnv()
 	tv := env.Tv()
 	start := s.startWorkflow(env, tv, false)
@@ -447,7 +447,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestStaleNotificationAfterWorkflowH
 }
 
 // TestUpdateAdmissionNotifiesHeldWorkflowTask covers the Update admission path, which skips persistence.
-func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesHeldWorkflowTask() {
+func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesWorker() {
 	hold := func(s *WorkflowHeartbeatNotificationSuite, env *testcore.TestEnv, tv *testvars.TestVars) (string, []byte) {
 		start := s.startWorkflow(env, tv, false)
 		return start.GetRunId(), s.pollWorkflowTask(env, tv, tv.TaskQueue(), nil).GetTaskToken()
@@ -464,7 +464,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestUpdateAdmissionNotifiesHeldWork
 	})
 
 	// #scenario-8: Update-with-Start notifies an existing workflow's running Workflow Task.
-	s.Run("update-with-start on a running workflow", func(s *WorkflowHeartbeatNotificationSuite) {
+	s.Run("update-with-start", func(s *WorkflowHeartbeatNotificationSuite) {
 		env := s.newEnv()
 		tv := env.Tv()
 		runID, heldToken := hold(s, env, tv)
@@ -501,9 +501,9 @@ func (s *WorkflowHeartbeatNotificationSuite) TestWorkflowTaskHeartbeatSource() {
 		wantSource                 string
 	}{
 		{name: "regular heartbeat", forceCreateNewWorkflowTask: true, wantSource: "without_whn"},
-		{name: "notification-triggered heartbeat", forceCreateNewWorkflowTask: true, notificationTriggered: true, wantSource: "with_whn"},
+		{name: "notification heartbeat", forceCreateNewWorkflowTask: true, notificationTriggered: true, wantSource: "with_whn"},
 		{name: "regular completion"},
-		{name: "completion with only the notification flag", notificationTriggered: true},
+		{name: "completion with notification flag", notificationTriggered: true},
 	} {
 		s.Run(tc.name, func(s *WorkflowHeartbeatNotificationSuite) {
 			env := s.newEnv()
@@ -530,8 +530,8 @@ func (s *WorkflowHeartbeatNotificationSuite) TestWorkflowTaskHeartbeatSource() {
 }
 
 // #scenario-10: Notification dispatch times out when no worker polls the control queue.
-// TestNoPollerTimesOutAtDispatchTimeout checks that History records a dispatch timeout when no worker polls.
-func (s *WorkflowHeartbeatNotificationSuite) TestNoPollerTimesOutAtDispatchTimeout() {
+// TestDispatchTimeoutWithoutPoller checks that History records a dispatch timeout when no worker polls.
+func (s *WorkflowHeartbeatNotificationSuite) TestDispatchTimeoutWithoutPoller() {
 	const dispatchTimeout = 1500 * time.Millisecond
 	env := testcore.NewEnv(s.T(),
 		testcore.WithDynamicConfig(dynamicconfig.WorkflowHeartbeatNotificationRolloutPercent, 100),
@@ -622,7 +622,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestNotificationDisabled() {
 }
 
 // #scenario-17: A timer firing while the worker holds a Workflow Task triggers a notification.
-func (s *WorkflowHeartbeatNotificationSuite) TestTimerFiredNotifiesHeldWorkflowTask() {
+func (s *WorkflowHeartbeatNotificationSuite) TestTimerNotifiesWorker() {
 	env := s.newEnv()
 	tv := env.Tv()
 	start := s.startWorkflow(env, tv, false)
@@ -647,7 +647,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestTimerFiredNotifiesHeldWorkflowT
 }
 
 // #scenario-18: A workflow cancellation request notifies the held Workflow Task.
-func (s *WorkflowHeartbeatNotificationSuite) TestCancellationNotifiesHeldWorkflowTask() {
+func (s *WorkflowHeartbeatNotificationSuite) TestCancellationNotifiesWorker() {
 	env := s.newEnv()
 	tv := env.Tv()
 	start := s.startWorkflow(env, tv, false)
@@ -661,7 +661,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestCancellationNotifiesHeldWorkflo
 	s.requireNotificationToken(s.receiveNotification(env, tv, nil), tv, start.GetRunId(), task.GetTaskToken())
 }
 
-func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkflowTask() {
+func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesWorker() {
 	for _, tc := range []struct {
 		name      string
 		eventType string
@@ -759,7 +759,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestActivityResultNotifiesHeldWorkf
 }
 
 // #scenario-23: Buffered pause/unpause events do not suppress a later signal notification.
-func (s *WorkflowHeartbeatNotificationSuite) TestNonInputBufferedEventsDoNotSuppressNotification() {
+func (s *WorkflowHeartbeatNotificationSuite) TestNonInputEventsAllowNotification() {
 	env := s.newEnv()
 	env.OverrideDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true)
 	tv := env.Tv()
