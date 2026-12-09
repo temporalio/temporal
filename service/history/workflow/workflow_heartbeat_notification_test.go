@@ -377,10 +377,9 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			case <-time.After(time.Second):
 				t.Fatal("workflow heartbeat notification was not dispatched")
 			}
-			await.RequireTrue(t, func() bool {
-				return len(capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())) == 1
-			}, await.Timeout(time.Second), await.PollFixed(10*time.Millisecond))
+			requireWHNDispatchLifecycle(t, capture)
 			results := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			require.Len(t, results, 1)
 			require.Equal(t, map[string]string{
 				"namespace":  "namespace-name",
 				"event_type": signaled,
@@ -394,6 +393,19 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 			}
 		})
 	}
+}
+
+func requireWHNDispatchLifecycle(t *testing.T, capture *metricstest.Capture) {
+	t.Helper()
+	await.RequireTrue(t, func() bool {
+		return len(capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchInflight.Name())) == 2
+	}, await.Timeout(time.Second))
+	recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchInflight.Name())
+	require.Len(t, recordings, 2)
+	require.Equal(t, int64(1), recordings[0].Value)
+	require.Equal(t, map[string]string{"stage": "start"}, recordings[0].Tags)
+	require.Equal(t, int64(1), recordings[1].Value)
+	require.Equal(t, map[string]string{"stage": "complete"}, recordings[1].Tags)
 }
 
 func TestRecordWorkflowHeartbeatNotificationAsyncSuccess(t *testing.T) {
@@ -473,6 +485,7 @@ func TestSendWorkflowHeartbeatNotificationFailsBeforeDispatch(t *testing.T) {
 			require.Equal(t, int64(1), recordings[0].Value)
 			require.Equal(t, map[string]string{"namespace": "namespace-name", "event_type": eventType, "result": "internal_error"}, recordings[0].Tags)
 			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name()))
+			requireWHNDispatchLifecycle(t, capture)
 		})
 	}
 }
@@ -485,7 +498,10 @@ func TestSendWorkflowHeartbeatNotificationRecoversDispatchPanic(t *testing.T) {
 		WorkflowHeartbeatNotificationRolloutPercent:  func(string) int { return 100 },
 		WorkflowHeartbeatNotificationDispatchTimeout: func(string) time.Duration { return 10 * time.Second },
 	}).AnyTimes()
-	shard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler)
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	defer handler.StopCapture(capture)
+	shard.EXPECT().GetMetricsHandler().Return(handler)
 	matchingClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
 	shard.EXPECT().GetMatchingClient().Return(matchingClient, nil)
 	dispatched := make(chan context.Context, 1)
@@ -511,6 +527,7 @@ func TestSendWorkflowHeartbeatNotificationRecoversDispatchPanic(t *testing.T) {
 
 	await.Rcv(t, logged)
 	require.ErrorIs(t, await.Rcv(t, dispatched).Err(), context.Canceled)
+	requireWHNDispatchLifecycle(t, capture)
 }
 
 func TestSendWorkflowHeartbeatNotificationDisabled(t *testing.T) {
