@@ -141,6 +141,15 @@ func (d *namespaceHandler) replicationClusters(detail *persistencespb.NamespaceD
 	return d.replicationResolverFactory(detail).ClusterNames(namespace.EmptyBusinessID)
 }
 
+func (d *namespaceHandler) isMultiClusterNamespace(detail *persistencespb.NamespaceDetail, isGlobal bool) bool {
+	if !isGlobal {
+		return false
+	}
+	resolver := d.replicationResolverFactory(detail)
+	resolver.SetGlobalFlag(isGlobal)
+	return len(resolver.ClusterNames(namespace.EmptyBusinessID)) > 1
+}
+
 // RegisterNamespace register a new namespace
 //
 //nolint:revive // cognitive complexity grandfathered
@@ -411,7 +420,8 @@ func (d *namespaceHandler) ListNamespaces(
 			d.createResponse(
 				namespace.Namespace.Info,
 				namespace.Namespace.Config,
-				namespace.Namespace.ReplicationConfig)
+				namespace.Namespace.ReplicationConfig,
+				d.isMultiClusterNamespace(namespace.Namespace, namespace.IsGlobalNamespace))
 		namespaces = append(namespaces, desc)
 	}
 
@@ -448,7 +458,8 @@ func (d *namespaceHandler) DescribeNamespace(
 		FailoverVersion:   resp.Namespace.FailoverVersion,
 	}
 	response.NamespaceInfo, response.Config, response.ReplicationConfig, response.FailoverHistory =
-		d.createResponse(resp.Namespace.Info, resp.Namespace.Config, resp.Namespace.ReplicationConfig)
+		d.createResponse(resp.Namespace.Info, resp.Namespace.Config, resp.Namespace.ReplicationConfig,
+			d.isMultiClusterNamespace(resp.Namespace, resp.IsGlobalNamespace))
 	return response, nil
 }
 
@@ -477,7 +488,8 @@ func (d *namespaceHandler) describeNamespaceFromRegistry(request *workflowservic
 		FailoverVersion:   ns.FailoverVersion(namespace.EmptyBusinessID),
 	}
 	response.NamespaceInfo, response.Config, response.ReplicationConfig, response.FailoverHistory =
-		d.createResponse(ns.Info(), ns.Config(), ns.ReplicationConfig())
+		d.createResponse(ns.Info(), ns.Config(), ns.ReplicationConfig(),
+			ns.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster)
 	return response, nil
 }
 
@@ -878,7 +890,8 @@ func (d *namespaceHandler) updateNamespace(
 		IsGlobalNamespace: isGlobalNamespace,
 		FailoverVersion:   failoverVersion,
 	}
-	response.NamespaceInfo, response.Config, response.ReplicationConfig, _ = d.createResponse(info, config, replicationConfig)
+	response.NamespaceInfo, response.Config, response.ReplicationConfig, _ =
+		d.createResponse(info, config, replicationConfig, d.isMultiClusterNamespace(detail, isGlobalNamespace))
 
 	d.logger.Info("Update namespace succeeded",
 		tag.WorkflowNamespace(info.Name),
@@ -1300,13 +1313,16 @@ func (d *namespaceHandler) createResponse(
 	info *persistencespb.NamespaceInfo,
 	config *persistencespb.NamespaceConfig,
 	replicationConfig *persistencespb.NamespaceReplicationConfig,
+	multiCluster bool,
 ) (*namespacepb.NamespaceInfo, *namespacepb.NamespaceConfig, *replicationpb.NamespaceReplicationConfig, []*replicationpb.FailoverStatus) {
 	numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute := d.config.NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute(info.Name)
 
 	// Config settings for standalone Nexus operations.
-	sanoEnabled := d.config.EnableChasm(info.Name) && d.config.StandaloneNexusOperationsEnabled(info.Name)
+	chasmEnabled := d.config.EnableChasm(info.Name)
+	sanoEnabled := chasmEnabled && d.config.StandaloneNexusOperationsEnabled(info.Name)
 	sanoBatchEnabled := d.config.EnableBatchOperationsForStandaloneNexusOperations(info.Name)
 	sanoCallbackKinds := d.config.StandaloneNexusOperationEnabledCallbackKinds(info.Name)
+	workerHeartbeats := d.config.WorkerHeartbeatsEnabled(info.Name)
 
 	infoResult := &namespacepb.NamespaceInfo{
 		Name:        info.Name,
@@ -1321,7 +1337,8 @@ func (d *namespaceHandler) createResponse(
 			SyncUpdate:                                    d.config.EnableUpdateWorkflowExecution(info.Name),
 			AsyncUpdate:                                   d.config.EnableUpdateWorkflowExecutionAsyncAccepted(info.Name),
 			ReportedProblemsSearchAttribute:               numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute > 0,
-			WorkerHeartbeats:                              d.config.WorkerHeartbeatsEnabled(info.Name),
+			WorkerHeartbeats:                              workerHeartbeats,
+			AutomaticActivityRescheduling:                 workerHeartbeats && chasmEnabled && !multiCluster && d.config.EnableDurableWorkerHeartbeats(info.Name),
 			WorkflowPause:                                 d.config.WorkflowPauseEnabled(info.Name),
 			StandaloneActivities:                          d.config.Activity.Enabled(info.Name),
 			StandaloneActivityStartDelay:                  d.config.Activity.Enabled(info.Name) && d.config.Activity.StartDelayEnabled(info.Name),

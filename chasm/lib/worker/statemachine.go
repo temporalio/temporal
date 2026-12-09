@@ -16,6 +16,7 @@ var transitionActiveHeartbeat = chasm.NewTransition(
 	[]workerstatepb.WorkerGroupStatus{workerstatepb.WORKER_GROUP_STATUS_ACTIVE},
 	workerstatepb.WORKER_GROUP_STATUS_ACTIVE,
 	func(g *WorkerGroup, ctx chasm.MutableContext, event eventHeartbeatReceived) error {
+		g.LeaseDisabled = false
 		deadline := ctx.Now(g).Add(event.leaseDuration)
 		// Replace the previous expiry task so the group closes at the renewed deadline.
 		ctx.AddTask(g, chasm.TaskAttributes{ScheduledTime: deadline}, &workerstatepb.LeaseExpiryTask{})

@@ -38,6 +38,7 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
@@ -8432,6 +8433,17 @@ func (ms *MutableStateImpl) closeTransaction(
 	}
 
 	now := ms.Now()
+	// Worker heartbeat ACKs promise that lease expiry can still persist its recovery tasks.
+	// Check the projected state after CHASM serialized this transaction's nodes, including
+	// changes to existing sets. Reserve one eighth of the limit for expiry bookkeeping.
+	if transactionPolicy == historyi.TransactionPolicyActive && ms.chasmTree.ArchetypeID() == chasmworker.ArchetypeID && ms.IsWorkflowExecutionRunning() {
+		limit := ms.config.MutableStateSizeLimitError()
+		if size := ms.GetApproximatePersistedSize(); size > limit-limit/8 {
+			return closeTransactionResult{}, serviceerror.NewResourceExhaustedf(enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_STORAGE_LIMIT,
+				"worker group mutable state (%d bytes) exceeds the heartbeat budget (%d bytes)", size, limit-limit/8)
+		}
+	}
+
 	ms.closeTransactionAccrueStorageUsage(ms.withoutSkippedDuration(now))
 
 	ms.executionInfo.StateTransitionCount += 1
