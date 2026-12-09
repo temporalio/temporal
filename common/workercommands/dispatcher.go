@@ -12,6 +12,7 @@ import (
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -73,6 +74,9 @@ func (d *Dispatcher) Execute(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
+	// Workflow heartbeat notifications are worker commands that dispatch directly to avoid
+	// outbound queue delays. See service/history/workflow/workflow_heartbeat_notification.go.
+	// TODO: Unify worker command delivery mechanisms.
 	if !d.config.EnableCancelActivityWorkerCommand(namespaceName) {
 		d.logger.Info("Worker commands feature disabled, dropping task",
 			tag.WorkflowNamespace(namespaceName),
@@ -94,11 +98,39 @@ func (d *Dispatcher) Execute(
 	return d.dispatchToWorker(ctx, task, namespaceName)
 }
 
+// NewDispatchRequest builds the request to send worker commands to a worker control queue.
+func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.WorkerCommand) (*matchingservice.DispatchNexusTaskRequest, error) {
+	requestData, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode worker commands request: %w", err)
+	}
+	return &matchingservice.DispatchNexusTaskRequest{
+		NamespaceId: namespaceID,
+		TaskQueue: &taskqueuepb.TaskQueue{
+			Name: controlQueue,
+			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
+		},
+		Request: &nexuspb.Request{
+			Variant: &nexuspb.Request_StartOperation{
+				StartOperation: &nexuspb.StartOperationRequest{
+					Service:   ServiceName,
+					Operation: OperationName,
+					Payload: &commonpb.Payload{
+						Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingProto)},
+						Data:     requestData,
+					},
+				},
+			},
+		},
+	}, nil
+}
+
 func (d *Dispatcher) dispatchToWorker(
 	ctx context.Context,
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
+	// TODO: build the request with NewDispatchRequest so both dispatch paths stay in sync.
 	request := &workerservicepb.ExecuteCommandsRequest{
 		Commands: task.Commands,
 	}

@@ -34,6 +34,11 @@ func Timeout(d time.Duration) Option {
 	return await.Timeout(d)
 }
 
+// Messagef adds a formatted message to the timeout failure.
+func Messagef(format string, args ...any) Option {
+	return await.Messagef(format, args...)
+}
+
 func Rcv[T any](tb testing.TB, ch <-chan T) T {
 	tb.Helper()
 	return await.Rcv(tb, ch)
@@ -49,17 +54,7 @@ func Require(ctx context.Context, tb testing.TB, condition func(*T), opts ...Opt
 	await.Require(ctx, tb, condition, opts...)
 }
 
-func Requiref(ctx context.Context, tb testing.TB, condition func(*T), timeout, pollInterval time.Duration, msg string, args ...any) {
-	tb.Helper()
-	await.Requiref(ctx, tb, condition, timeout, pollInterval, msg, args...)
-}
-
 func RequireTrue(tb testing.TB, condition func() bool, opts ...Option) {
 	tb.Helper()
 	await.RequireTrue(tb, condition, opts...)
-}
-
-func RequireTruef(tb testing.TB, condition func() bool, timeout, pollInterval time.Duration, msg string, args ...any) {
-	tb.Helper()
-	await.RequireTruef(tb, condition, timeout, pollInterval, msg, args...)
 }

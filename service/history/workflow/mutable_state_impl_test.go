@@ -37,6 +37,7 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	chasmcallback "go.temporal.io/server/chasm/lib/callback"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -52,6 +53,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence/transitionhistory"
@@ -60,6 +62,7 @@ import (
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	serviceerror2 "go.temporal.io/server/common/serviceerror"
 	ctasks "go.temporal.io/server/common/tasks"
+	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/fakedata"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -501,9 +504,11 @@ func (s *mutableStateSuite) TestSyncExecutionInfoReplicatesWorkflowTaskStartedCl
 
 	s.NoError(s.mutableState.syncExecutionInfo(s.mutableState.executionInfo, incoming, false))
 
-	sourceToken := RebuildCurrentWorkflowTaskToken(key, incoming)
-	s.NotNil(sourceToken)
-	protorequire.ProtoEqual(s.T(), sourceToken, RebuildCurrentWorkflowTaskToken(key, s.mutableState.GetExecutionInfo()))
+	sourceToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, incoming)
+	s.NoError(err)
+	replicatedToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(key, s.mutableState.GetExecutionInfo())
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), sourceToken, replicatedToken)
 }
 
 func (s *mutableStateSuite) TestWorkflowTaskStartedClockLostOnEventReplication() {
@@ -528,7 +533,9 @@ func (s *mutableStateSuite) TestWorkflowTaskStartedClockLostOnEventReplication()
 	s.NoError(err)
 	s.NotNil(s.mutableState.GetStartedWorkflowTask())
 	s.Nil(wft.StartedClock)
-	s.Nil(RebuildCurrentWorkflowTaskToken(s.mutableState.GetWorkflowKey(), s.mutableState.GetExecutionInfo()))
+	token, err := tasktoken.RebuildCurrentWorkflowTaskToken(s.mutableState.GetWorkflowKey(), s.mutableState.GetExecutionInfo())
+	s.ErrorContains(err, "workflow task started clock is missing")
+	s.Nil(token)
 }
 
 func (s *mutableStateSuite) TestWorkflowTaskWorkerControlQueueLifecycle() {
@@ -3555,6 +3562,115 @@ func (s *mutableStateSuite) TestApplyWorkflowExecutionStartedEvent_PersistsChasm
 	}
 }
 
+func (s *mutableStateSuite) TestApplyUpdateAcceptedEventDualWritesRequestIDDuringTransition() {
+	registry := chasm.NewRegistry(s.logger)
+	s.NoError(registry.Register(&chasm.CoreLibrary{}))
+	s.NoError(registry.Register(chasmcallback.NewNilLibrary()))
+	s.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+	s.mockShard.SetChasmRegistry(registry)
+	s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockConfig.EnableCHASMWorkflowRootOnStart = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+
+	for _, tc := range []struct {
+		name                  string
+		enableCHASMCallbacks  bool
+		enableUpdateCallbacks bool
+		wantCHASMRequestID    bool
+	}{
+		{
+			name:                  "CHASM update callbacks enabled",
+			enableCHASMCallbacks:  true,
+			enableUpdateCallbacks: true,
+			wantCHASMRequestID:    true,
+		},
+		{
+			name:                  "CHASM callbacks disabled",
+			enableUpdateCallbacks: true,
+		},
+		{
+			name:                 "Update callbacks disabled",
+			enableCHASMCallbacks: true,
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.mockConfig.EnableCHASMCallbacks =
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.enableCHASMCallbacks)
+			s.mockConfig.EnableWorkflowUpdateCallbacks =
+				dynamicconfig.GetBoolPropertyFnFilteredByNamespace(tc.enableUpdateCallbacks)
+			ms := NewMutableState(
+				s.mockShard,
+				s.mockEventsCache,
+				s.logger,
+				s.namespaceEntry,
+				tests.WorkflowID,
+				tests.RunID,
+				time.Now().UTC(),
+			)
+			_, err := ms.AddWorkflowExecutionStartedEvent(
+				&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+				&historyservice.StartWorkflowExecutionRequest{StartRequest: &workflowservice.StartWorkflowExecutionRequest{}},
+			)
+			s.NoError(err)
+
+			const (
+				updateID  = "transition-update-id"
+				requestID = "transition-request-id"
+			)
+			acceptedRequest := &updatepb.Request{
+				Meta:      &updatepb.Meta{UpdateId: updateID},
+				RequestId: requestID,
+				CompletionCallbacks: []*commonpb.Callback{{
+					Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+				}},
+			}
+			_, err = ms.AddWorkflowExecutionUpdateAcceptedEvent(updateID, "message-id", 1, acceptedRequest)
+			s.NoError(err)
+
+			_, legacyRequestIDFound := ms.GetExecutionState().GetRequestIds()[requestID]
+			s.True(legacyRequestIDFound)
+			wf, chasmCtx, err := ms.ChasmWorkflowComponentReadOnly(context.Background())
+			s.NoError(err)
+			reference, found := wf.CallbackAttachmentEventReference(chasmCtx, updateID, requestID)
+			s.Equal(tc.wantCHASMRequestID, found)
+			if tc.wantCHASMRequestID {
+				s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, reference.EventType)
+			}
+
+		})
+	}
+}
+
+func (s *mutableStateSuite) TestApplyUpdateAcceptedEventAlwaysReconstructsLegacyRequestID() {
+	s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any())
+	s.mockConfig.EnableCHASMCallbacks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.mockConfig.EnableWorkflowUpdateCallbacks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+	const (
+		updateID  = "replay-update-id"
+		requestID = "replay-request-id"
+	)
+	event := &historypb.HistoryEvent{
+		EventId:   2,
+		EventTime: timestamppb.Now(),
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionUpdateAcceptedEventAttributes{
+			WorkflowExecutionUpdateAcceptedEventAttributes: &historypb.WorkflowExecutionUpdateAcceptedEventAttributes{
+				ProtocolInstanceId: updateID,
+				AcceptedRequest: &updatepb.Request{
+					Meta:      &updatepb.Meta{UpdateId: updateID},
+					RequestId: requestID,
+					CompletionCallbacks: []*commonpb.Callback{{
+						Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{Url: "http://localhost/callback"}},
+					}},
+				},
+			},
+		},
+	}
+	s.NoError(s.mutableState.ApplyWorkflowExecutionUpdateAcceptedEvent(event))
+	s.Contains(s.mutableState.GetExecutionState().GetRequestIds(), requestID)
+}
+
 // TestGetNexusUpdateCompletion_TransientReadErrorPropagated verifies that we correctly propagate
 // an update completion event read error if the event was actually recorded in-memory.
 func (s *mutableStateSuite) TestGetNexusUpdateCompletion_TransientReadErrorPropagated() {
@@ -3619,6 +3735,69 @@ func (s *mutableStateSuite) TestGetNexusUpdateCompletion_TransientReadErrorPropa
 	var unavailableErr *serviceerror.Unavailable
 	s.Equal(nexusrpc.CompleteOperationOptions{}, opts)
 	s.ErrorAs(err, &unavailableErr, "expect transientErr to be propagated back to caller")
+}
+
+func (s *mutableStateSuite) TestGetNexusUpdateCompletionPreservesOutcomeOnBacklinkReadError() {
+	ctx := s.T().Context()
+	ms := s.enableChasmCallbacks(10)
+	s.Require().NoError(s.mockShard.ChasmRegistry().Register(chasmcallback.NewNilLibrary()))
+	const updateID, requestID = "update-id", "request-id"
+
+	_, err := ms.AddWorkflowExecutionStartedEvent(
+		&commonpb.WorkflowExecution{WorkflowId: tests.WorkflowID, RunId: tests.RunID},
+		&historyservice.StartWorkflowExecutionRequest{StartRequest: &workflowservice.StartWorkflowExecutionRequest{}},
+	)
+	s.Require().NoError(err)
+	accepted, err := ms.AddWorkflowExecutionUpdateAcceptedEvent(updateID, "message-id", 1, &updatepb.Request{
+		Meta:                &updatepb.Meta{UpdateId: updateID},
+		RequestId:           requestID,
+		CompletionCallbacks: testCompletionCallbacks(1),
+	})
+	s.Require().NoError(err)
+	completed, err := ms.AddWorkflowExecutionUpdateCompletedEvent(accepted.GetEventId(), &updatepb.Response{
+		Meta:    &updatepb.Meta{UpdateId: updateID},
+		Outcome: &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: testPayloads}},
+	})
+	s.Require().NoError(err)
+	_, _, err = ms.CloseTransactionAsMutation(ctx, historyi.TransactionPolicyActive)
+	s.Require().NoError(err)
+	s.mockEventsCache.EXPECT().GetEvent(
+		gomock.Any(), gomock.Any(),
+		gomock.Cond(func(key events.EventKey) bool { return key.EventID == completed.GetEventId() }),
+		gomock.Any(), gomock.Any(),
+	).Return(completed, nil).Times(2)
+
+	// Remove the legacy mirror so only the CHASM lookup can return the reference.
+	delete(ms.executionState.RequestIds, requestID)
+	workflowLink := &commonpb.Link_WorkflowEvent{
+		Namespace:  ms.GetNamespaceEntry().Name().String(),
+		WorkflowId: ms.executionInfo.GetWorkflowId(),
+		RunId:      ms.executionState.GetRunId(),
+	}
+	attachmentLink := common.CloneProto(workflowLink)
+	attachmentLink.Reference = &commonpb.Link_WorkflowEvent_RequestIdRef{
+		RequestIdRef: &commonpb.Link_WorkflowEvent_RequestIdReference{
+			RequestId: requestID,
+			EventType: accepted.GetEventType(),
+		},
+	}
+	opts, err := ms.GetNexusUpdateCompletion(ctx, updateID, requestID)
+	s.Require().NoError(err)
+	s.Equal(testPayloads.GetPayloads()[0], opts.Result)
+	s.Require().Len(opts.Links, 1)
+	s.Equal(commonnexus.ConvertLinkWorkflowEventToNexusLink(attachmentLink), opts.Links[0])
+
+	// An empty registry cannot resolve the Workflow component, but the outcome is still available.
+	registry := chasm.NewRegistry(s.logger)
+	ms.chasmTree = chasm.NewEmptyTree(registry, ms, chasm.DefaultPathEncoder, s.logger, metrics.NoopMetricsHandler)
+	_, _, lookupErr := ms.ChasmWorkflowComponentReadOnly(ctx)
+	s.Require().Error(lookupErr)
+
+	opts, err = ms.GetNexusUpdateCompletion(ctx, updateID, requestID)
+	s.Require().NoError(err)
+	s.Equal(testPayloads.GetPayloads()[0], opts.Result)
+	s.Require().Len(opts.Links, 1)
+	s.Equal(commonnexus.ConvertLinkWorkflowEventToNexusLink(workflowLink), opts.Links[0])
 }
 
 func (s *mutableStateSuite) TestApplyActivityTaskStartedEvent() {
