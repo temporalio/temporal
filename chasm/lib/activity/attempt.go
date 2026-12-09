@@ -285,7 +285,7 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 		return enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE, nil
 	}
 
-	if status == activitypb.ACTIVITY_EXECUTION_STATUS_STARTED {
+	if status == activitypb.ACTIVITY_EXECUTION_STATUS_STARTED || startToCloseExpiredWhileScheduled {
 		if err := a.StoreOrSelf(ctx).PrepareRetry(ctx, a); err != nil {
 			return enumspb.RETRY_STATE_UNSPECIFIED, err
 		}
@@ -309,6 +309,9 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 	}
 
 	if startToCloseExpiredWhileScheduled {
+		if status == activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED {
+			return retryState, TransitionStartToCloseExpiredWhilePaused.Apply(a, ctx, reschedule)
+		}
 		return retryState, TransitionStartToCloseExpiredWhileScheduled.Apply(a, ctx, reschedule)
 	}
 
