@@ -136,11 +136,12 @@ func (b *nexusTaskHandlerBase) newInvocation(
 	return b.newInvocationHTTP(ctx, ns, endpoint, service, traceCtx)
 }
 
-// lookupEndpoint gets an endpoint from the registry, preferring to look up by ID and falling back to name lookup.
+// lookupEndpoint gets an endpoint from the registry, preferring to look up by ID and optionally falling back to name
+// lookup when EnableNexusEndpointNameFallback is enabled on the namespace.
 // The fallback is needed because endpoints may be deleted and recreated with the same name but a different ID.
 // In that case, the ID stored in the operation state becomes stale, but the name-based lookup still resolves correctly.
 // Returns a nil entry if the endpoint name is the system nexus endpoint.
-func (b *nexusTaskHandlerBase) lookupEndpoint(ctx context.Context, namespaceID namespace.ID, endpointID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
+func (b *nexusTaskHandlerBase) lookupEndpoint(ctx context.Context, ns *namespace.Namespace, endpointID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
 	// Skip endpoint lookup for system-internal operations.
 	if endpointName == commonnexus.SystemEndpoint {
 		return nil, nil
@@ -149,8 +150,10 @@ func (b *nexusTaskHandlerBase) lookupEndpoint(ctx context.Context, namespaceID n
 	entry, err := b.endpointRegistry.GetByID(ctx, endpointID)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			// Endpoint was not found by ID, fall back to name lookup.
-			return b.endpointRegistry.GetByName(ctx, namespaceID, endpointName)
+			if b.config == nil || b.config.EnableNexusEndpointNameFallback == nil || b.config.EnableNexusEndpointNameFallback(ns.Name().String()) {
+				// Endpoint was not found by ID, fall back to name lookup.
+				return b.endpointRegistry.GetByName(ctx, ns.ID(), endpointName)
+			}
 		}
 		return nil, err
 	}

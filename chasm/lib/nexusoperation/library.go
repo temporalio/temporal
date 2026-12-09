@@ -46,6 +46,7 @@ type OperationContext struct {
 type Library struct {
 	chasm.UnimplementedLibrary
 
+	config               *Config
 	destinationBlocked   DestinationBlockedFn
 	destinationThrottled DestinationThrottledFn
 	metricTagConfig      dynamicconfig.TypedPropertyFn[NexusMetricTagConfig]
@@ -65,6 +66,7 @@ type Library struct {
 type libraryParams struct {
 	fx.In
 
+	Config                                     *Config
 	Handler                                    *handler
 	OperationBackoffTaskHandler                *operationBackoffTaskHandler
 	OperationInvocationTaskHandler             *operationInvocationTaskHandler
@@ -80,6 +82,7 @@ type libraryParams struct {
 
 func newLibrary(params libraryParams) *Library {
 	return &Library{
+		config:                                     params.Config,
 		metricTagConfig:                            MetricTagConfiguration.Get(params.DynamicConfig),
 		destinationBlocked:                         params.DestinationBlocked,
 		destinationThrottled:                       params.DestinationThrottled,
@@ -106,6 +109,9 @@ func (l *Library) Components() []*chasm.RegistrableComponent {
 		chasm.NewRegistrableComponent[*Operation](
 			componentName,
 			chasm.WithExecutionType(enumspb.EXECUTION_TYPE_NEXUS_OPERATION),
+			chasm.WithRecordPrincipals(func(ns *namespace.Namespace) bool {
+				return l.config != nil && l.config.EnablePrincipalPropagation != nil && l.config.EnablePrincipalPropagation(ns.Name().String())
+			}),
 			chasm.WithSearchAttributes(
 				EndpointSearchAttribute,
 				ServiceSearchAttribute,

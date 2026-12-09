@@ -57,6 +57,25 @@ type Authorizer interface {
 
 // @@@SNIPEND
 
+type publicAuthorizerError struct {
+	error
+}
+
+// NewPublicAuthorizerError marks an error as safe to return to the caller as-is,
+// even when ExposeAuthorizerErrors is disabled. It is for rejections the caller should see,
+// not for failures in checking authorization itself, and is counted as unauthorized rather than as an authorizer failure.
+// For example, an authorizer can use it to return NotFound for a missing or hidden Nexus endpoint.
+func NewPublicAuthorizerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &publicAuthorizerError{error: err}
+}
+
+func (e *publicAuthorizerError) Unwrap() error {
+	return e.error
+}
+
 type hasNamespace interface {
 	GetNamespace() string
 }

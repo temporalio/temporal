@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
@@ -36,15 +37,16 @@ import (
 
 // cancellationTaskTestEnv holds the test infrastructure for cancellation task handler tests.
 type cancellationTaskTestEnv struct {
-	t            *testing.T
-	ctrl         *gomock.Controller
-	handler      *cancellationInvocationTaskHandler
-	op           *Operation
-	cancellation *Cancellation
-	mockEngine   *chasm.MockEngine
-	timeSource   *clock.EventTimeSource
-	taskTimeout  time.Duration
-	saveCtxErr   error
+	t              *testing.T
+	ctrl           *gomock.Controller
+	handler        *cancellationInvocationTaskHandler
+	op             *Operation
+	cancellation   *Cancellation
+	mockEngine     *chasm.MockEngine
+	timeSource     *clock.EventTimeSource
+	taskTimeout    time.Duration
+	saveCtxErr     error
+	savedPrincipal *commonpb.Principal
 }
 
 func newCancellationTaskTestEnv(
@@ -70,9 +72,10 @@ func newCancellationTaskTestEnv(
 	handler := &cancellationInvocationTaskHandler{
 		nexusTaskHandlerBase: nexusTaskHandlerBase{
 			config: &Config{
-				StateAccessBuffer:         dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
-				MinOutboundRequestTimeout: dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-				UseNewFailureWireFormat:   dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				EnablePrincipalPropagation: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+				StateAccessBuffer:          dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
+				MinOutboundRequestTimeout:  dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+				UseNewFailureWireFormat:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 				RetryPolicy: dynamicconfig.GetTypedPropertyFn[backoff.RetryPolicy](
 					backoff.NewExponentialRetryPolicy(time.Second),
 				),
@@ -128,6 +131,7 @@ func (e *cancellationTaskTestEnv) setupUpdateComponent() {
 		gomock.Any(),
 	).DoAndReturn(func(ctx context.Context, _ chasm.ComponentRef, updateFn func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
 		e.saveCtxErr = ctx.Err()
+		e.savedPrincipal = headers.GetPrincipal(ctx)
 		mockCtx := &chasm.MockMutableContext{
 			MockContext: chasm.MockContext{
 				HandleNow: func(_ chasm.Component) time.Time {
@@ -303,7 +307,7 @@ func TestCancellationLoadArgs_StandaloneFallsBackToRequestData(t *testing.T) {
 
 	args, err := cancellation.loadArgs(&chasm.MockContext{
 		HandleNow: func(chasm.Component) time.Time { return now },
-	}, nil)
+	}, false)
 	require.NoError(t, err)
 	protorequire.ProtoEqual(t, input, args.payload)
 	require.NotSame(t, &headers, &args.headers) // Confirm we make a copy.
@@ -860,6 +864,115 @@ func TestCancellationInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			timerRecordings := snap[OutboundRequestLatency.Name()]
 			require.Len(t, timerRecordings, 1)
 			require.Equal(t, tc.expectedMetricOutcome, timerRecordings[0].Tags["outcome"])
+		})
+	}
+}
+
+func TestCancellationInvocationTaskHandler_EnableEndpointNameFallback(t *testing.T) {
+	t.Parallel()
+
+	for _, fallbackEnabled := range []bool{true, false} {
+		name := "fallback=false"
+		if fallbackEnabled {
+			name = "fallback=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			listenAddr := nexustest.AllocListenAddress()
+			var cancelCalls int
+			h := nexustest.Handler{
+				OnCancelOperation: func(
+					_ context.Context,
+					_, _, _ string,
+					_ nexus.CancelOperationOptions,
+				) error {
+					cancelCalls++
+					return nil
+				},
+			}
+			nexustest.NewNexusServer(t, listenAddr, h)
+
+			var getByNameCalls int
+			endpointReg := nexustest.FakeEndpointRegistry{
+				OnGetByID: func(_ context.Context, endpointID string) (*persistencespb.NexusEndpointEntry, error) {
+					require.Equal(t, "stale-endpoint-id", endpointID)
+					return nil, serviceerror.NewNotFound("endpoint not found")
+				},
+				OnGetByName: func(_ context.Context, _ namespace.ID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
+					getByNameCalls++
+					require.Equal(t, "endpoint", endpointName)
+					return endpointEntry, nil
+				},
+			}
+
+			clientProvider := func(_ context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
+				return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
+					BaseURL:    "http://" + listenAddr,
+					Service:    service,
+					Serializer: commonnexus.PayloadSerializer,
+				})
+			}
+
+			op := &Operation{
+				OperationState: &nexusoperationpb.OperationState{
+					Status:         nexusoperationpb.OPERATION_STATUS_STARTED,
+					Endpoint:       "endpoint",
+					EndpointId:     "stale-endpoint-id",
+					Service:        "service",
+					Operation:      "operation",
+					ScheduledTime:  timestamppb.Now(),
+					StartedTime:    timestamppb.Now(),
+					RequestId:      "request-id",
+					OperationToken: "op-token",
+					Attempt:        1,
+				},
+			}
+			cancellation := newCancellation(&nexusoperationpb.CancellationState{
+				Status:  nexusoperationpb.CANCELLATION_STATUS_SCHEDULED,
+				Attempt: 1,
+			})
+
+			env := newCancellationTaskTestEnv(
+				t,
+				op,
+				cancellation,
+				InvocationData{},
+				endpointReg,
+				clientProvider,
+				metrics.NoopMetricsHandler,
+				time.Hour,
+			)
+			var checkedNamespace string
+			env.handler.config.EnableNexusEndpointNameFallback = func(nsName string) bool {
+				checkedNamespace = nsName
+				return fallbackEnabled
+			}
+
+			env.setupReadComponent()
+			env.setupUpdateComponent()
+
+			err := env.execute(&nexusoperationpb.CancellationTask{Attempt: 1})
+			require.NoError(t, err)
+			require.Equal(t, "ns-name", checkedNamespace)
+
+			if fallbackEnabled {
+				require.Equal(t, 1, getByNameCalls)
+				require.Equal(t, 1, cancelCalls)
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_SUCCEEDED, cancellation.Status)
+			} else {
+				require.Zero(t, getByNameCalls)
+				require.Zero(t, cancelCalls)
+				require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_FAILED, cancellation.Status)
+				protorequire.ProtoEqual(t, &failurepb.Failure{
+					Message: "endpoint not registered",
+					FailureInfo: &failurepb.Failure_NexusHandlerFailureInfo{
+						NexusHandlerFailureInfo: &failurepb.NexusHandlerFailureInfo{
+							Type: string(nexus.HandlerErrorTypeNotFound),
+						},
+					},
+				}, cancellation.LastAttemptFailure)
+			}
 		})
 	}
 }

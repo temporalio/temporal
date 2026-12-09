@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
@@ -713,5 +714,127 @@ func TestDescribeCallerRPSThrottled(t *testing.T) {
 			require.Equal(t, tc.wantReason, info.BlockedReason)
 			require.Equal(t, tc.wantReason, info.CancellationInfo.BlockedReason)
 		})
+	}
+}
+
+func TestStandaloneOperationRecordsSchedulerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	principal := &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")}
+	for _, tc := range []struct {
+		name          string
+		namespaceName string
+		library       *Library
+		wantPrincipal *commonpb.Principal
+	}{
+		{
+			name:          "enabled for namespace",
+			namespaceName: "enabled-ns",
+			library: newLibrary(libraryParams{
+				Config: &Config{
+					EnablePrincipalPropagation: func(ns string) bool { return ns == "enabled-ns" },
+				},
+				DynamicConfig: dynamicconfig.NewNoopCollection(),
+			}),
+			wantPrincipal: principal,
+		},
+		{
+			name:          "disabled for namespace",
+			namespaceName: "disabled-ns",
+			library: newLibrary(libraryParams{
+				Config: &Config{
+					EnablePrincipalPropagation: func(ns string) bool { return ns == "enabled-ns" },
+				},
+				DynamicConfig: dynamicconfig.NewNoopCollection(),
+			}),
+		},
+		{
+			name:          "nil library",
+			namespaceName: "enabled-ns",
+			library:       NewNilLibrary(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			logger := log.NewNoopLogger()
+			registry := chasm.NewRegistry(logger)
+			require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+			require.NoError(t, registry.Register(tc.library))
+			backend := &chasm.MockNodeBackend{
+				HandleGetNamespaceEntry: func() *namespace.Namespace {
+					return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: tc.namespaceName}, nil, false, nil, 0)
+				},
+				HandleNextTransitionCount: func() int64 { return 1 },
+				HandleGetCurrentVersion:   func() int64 { return 1 },
+				HandleCurrentVersionedTransition: func() *persistencespb.VersionedTransition {
+					return &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1}
+				},
+			}
+			root := chasm.NewEmptyTree(registry, backend, chasm.DefaultPathEncoder, logger, metrics.NoopMetricsHandler)
+			op := newTestOperation()
+			require.NoError(t, root.SetRootComponent(op))
+			mutation, err := root.CloseTransaction(headers.SetPrincipal(t.Context(), principal), true)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, tc.wantPrincipal, mutation.UpdatedNodes[""].GetMetadata().GetComponentAttributes().GetStartedByPrincipal())
+		})
+	}
+}
+
+func TestOperationLoadsSchedulerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		principal *commonpb.Principal
+	}{
+		{name: "no recorded principal"},
+		{name: "legacy principal", principal: &commonpb.Principal{Type: "users", Name: "scheduler"}},
+		{name: "with auth context", principal: &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")}},
+	} {
+		for _, scope := range []struct {
+			name       string
+			standalone bool
+			propagate  bool
+		}{
+			{name: "workflow"},
+			{name: "standalone with propagation", standalone: true, propagate: true},
+			{name: "standalone without propagation", standalone: true},
+		} {
+			t.Run(tc.name+"/"+scope.name, func(t *testing.T) {
+				t.Parallel()
+				ctx := &chasm.MockContext{
+					HandleExecutionInfo: func() chasm.ExecutionInfo {
+						require.True(t, scope.standalone)
+						return chasm.ExecutionInfo{StartedByPrincipal: tc.principal}
+					},
+					HandleNamespaceEntry: func() *namespace.Namespace {
+						return namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0)
+					},
+				}
+				op := newTestOperation()
+				op.RequestData = chasm.NewDataField(nil, &nexusoperationpb.OperationRequestData{})
+				if !scope.standalone {
+					op.Store = chasm.NewMockParentPtr[OperationStore](&mockStoreComponent{invocationData: InvocationData{Principal: tc.principal}})
+				}
+				cancellation := newCancellation(&nexusoperationpb.CancellationState{})
+				cancellation.Operation = chasm.NewMockParentPtr(op)
+
+				start, err := op.loadStartArgs(ctx, scope.propagate)
+				require.NoError(t, err)
+				cancel, err := cancellation.loadArgs(ctx, scope.propagate)
+				require.NoError(t, err)
+				expected := tc.principal
+				if scope.standalone && !scope.propagate {
+					expected = nil
+				}
+				protorequire.ProtoEqual(t, expected, start.principal)
+				protorequire.ProtoEqual(t, expected, cancel.principal)
+				if expected != nil {
+					require.NotSame(t, tc.principal, start.principal)
+					require.NotSame(t, tc.principal, cancel.principal)
+				}
+			})
+		}
 	}
 }
