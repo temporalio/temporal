@@ -1,0 +1,226 @@
+version: 0.30.0
+
+sources:
+  lintx: github.com/temporalio/lintx@v1.6.0
+  parallelsuitelint: ./common/testx/parallelsuitelint
+
+extends:
+  - lintx/presets/go
+
+exclude:
+  - "/api*"
+  - "/proto*"
+  - "/.git"
+
+formatters:
+  golangci-lint:
+    # Keep the existing gci and goimports formatting rules.
+    gofumpt: false # onelint:override lintx/go
+    goimports: true
+  # The Makefile formats the internal and CHASM protos separately.
+  lintx/buf-format: false
+  lintx/buildifier: false
+  lintx/shfmt: false
+
+linters:
+  golangci-lint:
+    checks:
+      depguard:
+        settings:
+          rules:
+            onelint:
+              deny:
+                # Keep Temporal's diagnostic for the disallowed UUID package.
+                - pkg: github.com/pborman/uuid # onelint:override lintx/go
+                  desc: "Importing github.com/pborman/uuid is disallowed; use github.com/google/uuid instead"
+      # These checks are outside Temporal's enabled golangci-lint set.
+      durationcheck: false # onelint:override lintx/go
+      errortype/analyzer:
+        analyzers:
+          errortype:
+            enforced: true
+            exclude:
+              - /common/testx/**
+      forbidigo:
+        # Temporal forbids assert.AnError along with the other assert usages.
+        exclude: # onelint:replace lintx/go
+          - path: "*.go"
+            text: "time.Sleep"
+          - path: "!*_test.go"
+            text: "time.Sleep"
+          - path: "!/tests/**/*.go"
+            text: "time.Sleep"
+          - path: "*.go"
+            text: "time.Now"
+          - path: "!/chasm/lib/**/*.go"
+            text: "time.Now"
+          - path: /chasm/lib/**/*_test.go
+            text: "time.Now"
+          # Cassandra timestamp rules only apply to cassandra persistence package
+          - path: "*.go"
+            text: "Unix|UnixMilli|UnixNano"
+          - path: "!/common/persistence/cassandra/**/*.go"
+            text: "Unix|UnixMilli|UnixNano"
+          # Allow in tests
+          - path: "*_test.go"
+            text: "Unix|UnixMilli|UnixNano"
+          - path: "*_test.go"
+            text: "panic"
+          - path: /tests/**/*.go
+            text: "panic"
+          - path: /common/testing/**
+            text: "panic"
+          - path: /chasm/lib/activity/model/**/*.go # the activity model transition function deliberately panics if it can't accept an event
+            text: "panic"
+          # ActiveInCluster definition and direct unit tests
+          - path: /common/namespace/namespace.go
+            text: "ActiveInCluster"
+          - path: /common/namespace/namespace_test.go
+            text: "ActiveInCluster"
+          - path: /common/namespace/replication_resolver.go
+            text: "ActiveInCluster"
+          - path: /common/namespace/replication_resolver_test.go
+            text: "ActiveInCluster"
+          - path: "*.go"
+            text: "context.Background"
+          - path: "!/tests/**/*_test.go" # only enforce in test files
+            text: "context.Background"
+          # Existing legacy call sites are tracked separately; keep this PR scoped
+          # to preventing new usage while migrating touched tests.
+          - path: /tests/nexus_standalone_test.go
+            text: 'Eventually|assert\.CollectT'
+          - path: /tests/nexus_workflow_test.go
+            text: 'Eventually|assert\.CollectT'
+          - text: 'use of `softassert\.\w+`'
+        settings:
+          forbid:
+            # The Temporal pattern also matches calls with a printed argument list.
+            - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)$' # onelint:override lintx/go
+              remove: true
+            - pattern: time.Sleep
+              msg: "Please use await.Require / s.Await unless there's no better option"
+            - pattern: "^panic$"
+              msg: "Please avoid using panic in application code"
+            - pattern: time\.Now
+              msg: "Using time.Now is not allowed in chasm/lib package (non-test files), use ctx.Now(component) instead"
+            - pattern: "^Unix$"
+              msg: "Do not use .Unix() for Cassandra timestamps (returns seconds). Use p.UnixMilliseconds() which returns milliseconds."
+            - pattern: "^UnixMilli$"
+              msg: "Do not use .UnixMilli() for Cassandra timestamps. Use p.UnixMilliseconds() for consistency and proper zero-time handling."
+            - pattern: "^UnixNano$"
+              msg: "Do not use .UnixNano() for Cassandra timestamps. Use p.UnixMilliseconds() which returns milliseconds."
+            - pattern: context\.Background\(\)
+              msg: "Avoid context.Background() in tests; use t.Context() to respect test timeouts and cancellation"
+            - pattern: '(^|\.)(Eventually|Eventuallyf|EventuallyWithT|EventuallyWithTf)(\(|$)'
+              msg: "Use await.Require / s.Await for assertion conditions, or await.RequireTrue / s.AwaitTrue for bool predicates, instead of testify Eventually helpers"
+            # Point to both assertion packages used by Temporal tests.
+            - pattern: 'assert\.\w+' # onelint:override lintx/go
+              msg: "Use require.X / protorequire.X instead of assert.X / protoassert.X — assert doesn't stop the test on failure."
+            - pattern: 'temporalproto\.DeepEqual'
+              msg: "temporalproto.DeepEqual treats any two values of the same plain struct type as equal. Use protorequire.DeepEqual (or protodiff.Equal) instead."
+            - pattern: '\bActiveInCluster\b'
+              msg: "ActiveInCluster is not businessID-aware. For any decision tied to a workflow / businessID, use ns.ActiveClusterName(routingKey) instead. For genuine namespace-level checks (no workflow context), suppress with //nolint:forbidigo // <justification>."
+      # Temporal has no gocheckcompilerdirectives check.
+      gocheckcompilerdirectives: false # onelint:override lintx/go
+      importas:
+        settings:
+          # Enforce the aliases below.
+          no-unaliased: true
+          # Still allow aliases outside of the rules below.
+          no-extra-aliases: false
+          alias:
+            # no pb services (or their mocks) are aliased - must be at the top!
+            - pkg: go.temporal.io(/server)?/api/(\w+)service(mock)?/v1
+              alias: "" # ie no alias - this can only be specified once! public API pbs have a suffix
+            - pkg: go.temporal.io/api/(\w+)/v1
+              alias: ${1}pb
+            # internal server pbs have their own suffix to avoid naming conflicts
+            - pkg: go.temporal.io/server/api/(\w+)/v1
+              alias: ${1}spb
+      # Temporal has no ineffassign check.
+      ineffassign: false # onelint:override lintx/go
+      # Temporal has no googlestyle check.
+      lintx/googlestyle: false # onelint:override lintx/go
+      # Temporal has no repoconventions check.
+      lintx/repoconventions: false # onelint:override lintx/go
+      # Temporal has no nilerr check.
+      nilerr: false # onelint:override lintx/go
+      parallelsuitelint/golangci:
+        analyzers:
+          parallelsuitelint:
+            settings:
+              allow-non-parallelsuite-tests:
+                - go.temporal.io/server/chasm/...
+                - go.temporal.io/server/client/...
+                - go.temporal.io/server/cmd/...
+                - go.temporal.io/server/common/...
+                - go.temporal.io/server/nexusworkflowref/...
+                - go.temporal.io/server/schema/...
+                - go.temporal.io/server/service/...
+                - go.temporal.io/server/temporal/...
+                - go.temporal.io/server/temporaltest/...
+                - go.temporal.io/server/tests/leakcheck/...
+                - go.temporal.io/server/tests/xdc/...
+                - go.temporal.io/server/tests/passivepath/...
+                - go.temporal.io/server/tests/ndc/...
+                - go.temporal.io/server/tests/testcore/...
+                - go.temporal.io/server/tests/testutils/...
+                - go.temporal.io/server/tools/...
+        plugin: true
+      revive:
+        exclude:
+          - path: /common/testing/**
+            text: "(cyclomatic|cognitive)" # false positives when using subtests
+          - path: /tests/**/*.go
+            text: "(cyclomatic|cognitive)"
+          - path: /common/testing/**
+            text: "(dot-imports|unchecked-type-assertion)" # helpful in tests
+          - path: /tests/**/*.go
+            text: "(dot-imports|unchecked-type-assertion)"
+          - path: /tools/**/*.go
+        settings:
+          rules:
+            # Rule tuning
+            - name: struct-tag
+              arguments:
+                - "validate,persistence_custom_search_attributes"
+      staticcheck:
+        exclude:
+          # These packages remain imported to read and maintain persisted HSM state.
+          - text: "SA1019: go.temporal.io/server/service/history/hsm/(callbacks|nexusoperations) is deprecated"
+          # Underscores in method names are allowed in test code.
+          - path: /common/testing/**
+            text: "ST1003: should not use underscores in Go names; (func|method) "
+          - path: /tests/**/*.go
+            text: "ST1003: should not use underscores in Go names; (func|method) "
+      # Temporal has no unused check.
+      unused: false # onelint:override lintx/go
+      # The standalone workflowcheck target checks the system workflow packages.
+      workflowcheck/analyzer: false # onelint:override lintx/go
+    new-only: true
+  lintx/actionlint: true
+  # The Makefile lints compiled proto descriptors.
+  lintx/buf-lint: false
+  lintx/hadolint: false
+  # The standalone shell-check target checks *.sh files.
+  lintx/shellcheck: false
+  onelint/tools/gofix:
+    settings:
+      # embedlit is disabled because it rewrites large parts of the codebase.
+      disable:
+        - embedlit
+  # go mod tidy remains a separate target.
+  onelint/tools/gomodtidy: false
+
+languages:
+  go:
+    build-tags: [disable_grpc_modules, test_dep]
+    modules:
+      common/testx: true
+      common/testx/parallelsuitelint: true
+      tests/mixedbrain: false
+
+targets:
+  untagged:
+    go:
+      build-tags: []
