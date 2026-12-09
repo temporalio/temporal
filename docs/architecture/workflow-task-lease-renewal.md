@@ -107,15 +107,26 @@ With a nonpositive cap, History rejects completion immediately but still relies 
 executor to retry the attempt. The Server reads the current cap at each check. Changing it
 does not move a timer already scheduled or parked.
 
-When the timeout comes due, History sends `DescribeWorker` with `check_workflow_task_lease`
-set, using the namespace and worker instance key recorded on the timeout task. The request
-goes to the Matching host that owns the namespace's worker registry. History makes the
-lookup before taking the workflow lock, then checks that the attempt is still current and
-eligible for deferral.
+When the timeout comes due, History checks worker liveness using the namespace and worker
+instance key recorded on the timeout task. On a cache miss it sends `DescribeWorker` with
+`check_workflow_task_lease` to the Matching host that owns the namespace's worker registry.
+All shards on a History host share a single in-flight lookup per worker in a namespace. Each
+caller can stop waiting independently; the shared RPC keeps its own bounded deadline.
+
+The shards also share a bounded cache of live replies. A reply is reusable until
+the earlier of `history.workflowTaskLeaseCacheTTL` (default `1s`) and the expiration Matching
+returned. Missing, expired, recovering, or failed lookups are not cached. Set the TTL to `0`
+and restart History to disable caching without disabling in-flight sharing.
+
+History makes the lookup before taking the workflow lock, then checks that the attempt is
+still current and eligible for deferral. A hit uses the original worker lease expiration;
+it does not renew the lease or change the Workflow Task's hard cap. If Matching evicts the
+worker while a cached reply is still reusable, a hit can defer the task until that previously
+observed expiration.
 
 ```mermaid
 flowchart TD
-    Due["Leased timeout becomes due"] --> Lookup["Read Matching liveness outside the workflow lock"]
+    Due["Leased timeout becomes due"] --> Lookup["Check cached liveness or call Matching outside the workflow lock"]
     Lookup --> Current{"Still the same attempt?"}
     Current -->|"No"| Ignore["Ignore the stale timeout"]
     Current -->|"Yes"| Eligible{"Same binding, below cap, and no buffered work?"}
@@ -242,7 +253,8 @@ invalidates the attempt instead tells the worker to discard it without completin
   nor renewal makes uncommitted speculative results durable.
 - Compared with repeated Workflow Task heartbeats, a lease avoids the persistence writes
   for completing the current task and starting a successor each time. One worker heartbeat
-  covers all of that worker's leases, but History still calls Matching at each lease check.
+  covers all of that worker's leases. Nearby checks on the same History host can reuse a
+  live reply or share one in-flight RPC.
   The open task still uses a worker slot, and its parked timeout counts toward timer queue
   capacity.
 

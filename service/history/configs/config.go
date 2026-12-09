@@ -295,6 +295,7 @@ type Config struct {
 	WorkflowTaskHeartbeatTimeout                     dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	WorkflowTaskLeasesEnabled                        dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	WorkflowTaskMaxLeaseDuration                     dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	WorkflowTaskLeaseCacheTTL                        dynamicconfig.DurationPropertyFn
 	WorkflowTaskCriticalAttempts                     dynamicconfig.IntPropertyFn
 	WorkflowTaskRetryMaxInterval                     dynamicconfig.DurationPropertyFn
 	EnableWorkflowTaskStampIncrementOnFailure        dynamicconfig.BoolPropertyFn
@@ -783,6 +784,7 @@ func NewConfig(
 		WorkflowTaskHeartbeatTimeout:                     dynamicconfig.WorkflowTaskHeartbeatTimeout.Get(dc),
 		WorkflowTaskLeasesEnabled:                        dynamicconfig.WorkflowTaskLeasesEnabled.Get(dc),
 		WorkflowTaskMaxLeaseDuration:                     dynamicconfig.WorkflowTaskMaxLeaseDuration.Get(dc),
+		WorkflowTaskLeaseCacheTTL:                        dynamicconfig.WorkflowTaskLeaseCacheTTL.Get(dc),
 		WorkflowTaskCriticalAttempts:                     dynamicconfig.WorkflowTaskCriticalAttempts.Get(dc),
 		WorkflowTaskRetryMaxInterval:                     dynamicconfig.WorkflowTaskRetryMaxInterval.Get(dc),
 		EnableWorkflowTaskStampIncrementOnFailure:        dynamicconfig.EnableWorkflowTaskStampIncrementOnFailure.Get(dc),

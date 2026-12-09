@@ -3000,6 +3000,11 @@ the number of children greater than or equal to this threshold`,
 		10*time.Minute,
 		`Maximum age of a leased Workflow Task attempt, even while its worker is heartbeating. Nonpositive values expire leased attempts immediately.`,
 	)
+	WorkflowTaskLeaseCacheTTL = NewGlobalDurationSetting(
+		"history.workflowTaskLeaseCacheTTL",
+		time.Second,
+		`Maximum age of a cached live-worker lease lookup on History. Nonpositive values disable the cache. Changes take effect on History restart.`,
+	)
 	WorkflowTaskCriticalAttempts = NewGlobalIntSetting(
 		"history.workflowTaskCriticalAttempt",
 		10,

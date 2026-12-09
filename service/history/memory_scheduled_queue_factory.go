@@ -23,16 +23,17 @@ type (
 	memoryScheduledQueueFactoryParams struct {
 		fx.In
 
-		NamespaceRegistry namespace.Registry
-		ClusterMetadata   cluster.Metadata
-		WorkflowCache     wcache.Cache
-		Config            *configs.Config
-		TimeSource        clock.TimeSource
-		ChasmRegistry     *chasm.Registry
-		MetricsHandler    metrics.Handler
-		TracerProvider    trace.TracerProvider
-		Logger            log.SnTaggedLogger
-		MatchingClient    resource.MatchingRawClient
+		NamespaceRegistry       namespace.Registry
+		ClusterMetadata         cluster.Metadata
+		WorkflowCache           wcache.Cache
+		Config                  *configs.Config
+		TimeSource              clock.TimeSource
+		ChasmRegistry           *chasm.Registry
+		MetricsHandler          metrics.Handler
+		TracerProvider          trace.TracerProvider
+		Logger                  log.SnTaggedLogger
+		MatchingClient          resource.MatchingRawClient
+		WorkflowTaskLeaseLookup *workflowTaskLeaseLookup
 
 		ExecutorWrapper queues.ExecutorWrapper `optional:"true"`
 	}
@@ -50,6 +51,7 @@ type (
 		tracer            trace.Tracer
 		logger            log.SnTaggedLogger
 		matchingClient    resource.MatchingRawClient
+		leaseLookup       *workflowTaskLeaseLookup
 
 		executorWrapper queues.ExecutorWrapper
 	}
@@ -84,6 +86,7 @@ func NewMemoryScheduledQueueFactory(
 		tracer:            params.TracerProvider.Tracer(telemetry.ComponentQueueMemory),
 		logger:            logger,
 		matchingClient:    params.MatchingClient,
+		leaseLookup:       params.WorkflowTaskLeaseLookup,
 		executorWrapper:   params.ExecutorWrapper,
 	}
 }
@@ -102,7 +105,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 
 	// Reuse TimerQueueActiveTaskExecutor only to executeWorkflowTaskTimeoutTask.
 	// Unused dependencies are nil.
-	var speculativeWorkflowTaskTimeoutExecutor queues.Executor = newTimerQueueActiveTaskExecutor(
+	activeExecutor := newTimerQueueActiveTaskExecutor(
 		shardCtx,
 		f.workflowCache,
 		nil,
@@ -112,6 +115,8 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		f.matchingClient,
 		nil,
 	)
+	activeExecutor.leaseLookup = f.leaseLookup
+	var speculativeWorkflowTaskTimeoutExecutor queues.Executor = activeExecutor
 	if f.executorWrapper != nil {
 		speculativeWorkflowTaskTimeoutExecutor = f.executorWrapper.Wrap(speculativeWorkflowTaskTimeoutExecutor)
 	}

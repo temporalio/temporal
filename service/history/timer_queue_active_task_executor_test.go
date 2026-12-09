@@ -197,6 +197,10 @@ func (s *timerQueueActiveTaskExecutorSuite) SetupTest() {
 		s.mockShard.Resource.GetMatchingClient(),
 		s.mockChasmEngine,
 	)
+	s.timerQueueActiveTaskExecutor.leaseLookup = &workflowTaskLeaseLookup{
+		matchingClient: s.mockMatchingClient,
+		timeSource:     s.timeSource,
+	}
 }
 
 func (s *timerQueueActiveTaskExecutorSuite) TearDownTest() {

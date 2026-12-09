@@ -47,6 +47,7 @@ var (
 	HistoryReplicationDLQWriteInterceptor       = testxhooks.NewGlobalKey[func(*persistencespb.ReplicationTaskInfo, func() error) error]()
 	HistoryChasmRuntimeProvider                 = testxhooks.NewGlobalKey[func(chasm.Engine, chasm.VisibilityManager, *chasm.Registry)]()
 	HistoryTransferTaskInterceptor              = testxhooks.NewKey[func(historytasks.Task, func()), namespace.ID]()
+	HistoryWorkflowTaskLeaseLookupJoined        = testxhooks.NewKey[func(), namespace.ID]()
 	NexusRetainTimedOutOperation                = testxhooks.NewKey[bool, namespace.Name]()
 	// HistoryPassiveReplicationTest enables the single-cluster passive replication
 	// test stack for one namespace. Production builds always report it as unset.

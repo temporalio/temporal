@@ -114,6 +114,7 @@ var Module = fx.Options(
 	fx.Provide(ServerProvider),
 	fx.Provide(NewService),
 	fx.Provide(ReplicationProgressCacheProvider),
+	fx.Provide(workflowTaskLeaseLookupProvider),
 	fx.Provide(VersionMembershipCacheProvider),
 	workerdeployment.ClientModule,
 	fx.Provide(RoutingInfoCacheProvider),
@@ -606,6 +607,30 @@ func ReplicationProgressCacheProvider(
 	c := replication.NewProgressCache(serviceConfig, logger, handler)
 	lc.Append(fx.StartStopHook(c.Start, c.Stop))
 	return c
+}
+
+func workflowTaskLeaseLookupProvider(
+	lc fx.Lifecycle,
+	serviceConfig *configs.Config,
+	matchingClient resource.MatchingRawClient,
+	timeSource clock.TimeSource,
+	metricsHandler metrics.Handler,
+	testHooks testhooks.TestHooks,
+) *workflowTaskLeaseLookup {
+	lookup := &workflowTaskLeaseLookup{
+		matchingClient: matchingClient,
+		timeSource:     timeSource,
+		testHooks:      testHooks,
+	}
+	if ttl := serviceConfig.WorkflowTaskLeaseCacheTTL(); ttl > 0 {
+		entries := commoncache.NewWithMetrics(10_000, &commoncache.Options{
+			TTL:        ttl,
+			TimeSource: timeSource,
+		}, metricsHandler.WithTags(metrics.CacheTypeTag("workflow_task_lease")))
+		lc.Append(fx.StopHook(entries.Stop))
+		lookup.cache = entries
+	}
+	return lookup
 }
 
 func VersionMembershipCacheProvider(

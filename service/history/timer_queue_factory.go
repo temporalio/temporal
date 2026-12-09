@@ -25,9 +25,10 @@ type (
 		fx.In
 
 		QueueFactoryBaseParams
-		ClientBean        client.Bean
-		MatchingRawClient resource.MatchingRawClient
-		VisibilityManager manager.VisibilityManager
+		ClientBean              client.Bean
+		MatchingRawClient       resource.MatchingRawClient
+		VisibilityManager       manager.VisibilityManager
+		WorkflowTaskLeaseLookup *workflowTaskLeaseLookup
 	}
 
 	timerQueueFactory struct {
@@ -134,6 +135,7 @@ func (f *timerQueueFactory) CreateQueue(
 		f.MatchingRawClient,
 		f.ChasmEngine,
 	)
+	activeExecutor.leaseLookup = f.WorkflowTaskLeaseLookup
 	activeExecutor.deferWorkflowTaskTimeout = rescheduler.DeferWorkflowTaskTimeout
 
 	standbyExecutor := newTimerQueueStandbyTaskExecutor(

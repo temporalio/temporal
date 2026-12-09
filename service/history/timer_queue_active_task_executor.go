@@ -10,7 +10,6 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
-	"go.temporal.io/api/workflowservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -48,6 +47,7 @@ import (
 type (
 	timerQueueActiveTaskExecutor struct {
 		*timerQueueTaskExecutorBase
+		leaseLookup              *workflowTaskLeaseLookup
 		deferWorkflowTaskTimeout func(*tasks.WorkflowTaskTimeoutTask, int64, time.Time) error
 	}
 )
@@ -392,10 +392,14 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	ctx, cancel := context.WithTimeout(ctx, taskTimeout)
 	defer cancel()
 
-	// Query Matching outside the workflow lock, leaving time to enforce the deadline if Matching stalls.
-	leaseCtx, cancelLeaseCheck := context.WithTimeout(ctx, taskTimeout/2)
-	workerLease, leaseErr := t.lookupWorkflowTaskWorkerLease(leaseCtx, task)
-	cancelLeaseCheck()
+	var leaseRecheckAt time.Time
+	var leaseErr error
+	if task.LeaseWorkerInstanceKey != "" && task.TimeoutType == enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
+		// Query Matching outside the workflow lock, leaving time to enforce the deadline if Matching stalls.
+		leaseCtx, cancelLeaseCheck := context.WithTimeout(ctx, workflowTaskLeaseLookupTimeout)
+		leaseRecheckAt, leaseErr = t.leaseLookup.lookup(leaseCtx, task.NamespaceID, task.LeaseWorkerInstanceKey)
+		cancelLeaseCheck()
+	}
 
 	weContext, release, err := getWorkflowExecutionContextForTask(ctx, t.shardContext, t.cache, task)
 	if err != nil {
@@ -460,17 +464,13 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 			!mutableState.GetQueryRegistry().HasBufferedQuery() &&
 			!weContext.UpdateRegistry(ctx).HasOutgoingMessages(false) {
 			now := t.shardContext.GetTimeSource().Now()
-			leaseRecheckAt := timestamp.TimeValue(workerLease.GetWorkerLeaseExpiration())
 			switch {
 			case leaseErr != nil:
 				// A failed lookup must not send the only durable timeout to the DLQ before the cap.
 				leaseRecheckAt = now.Add(workflowTaskLeaseLookupRetryInterval)
-			case workerLease.GetWorkerLeaseRecoveryDeadline() != nil:
-				leaseRecheckAt = workerLease.GetWorkerLeaseRecoveryDeadline().AsTime()
-				if !now.Before(leaseRecheckAt) {
-					// This reply does not establish expiry, even if it arrived after the grace period.
-					leaseRecheckAt = now.Add(time.Second)
-				}
+			case !leaseRecheckAt.IsZero() && !leaseRecheckAt.After(now):
+				// A live or recovering reply is not proof of expiry after waiting for the workflow lock.
+				leaseRecheckAt = now.Add(time.Second)
 			}
 			if remaining := min(leaseRemaining, leaseRecheckAt.Sub(now)); remaining > 0 {
 				if !task.InMemory {
@@ -533,23 +533,6 @@ func (t *timerQueueActiveTaskExecutor) executeWorkflowTaskTimeoutTask(
 	}
 
 	return t.updateWorkflowExecution(ctx, weContext, mutableState, scheduleWorkflowTask)
-}
-
-func (t *timerQueueActiveTaskExecutor) lookupWorkflowTaskWorkerLease(ctx context.Context, task *tasks.WorkflowTaskTimeoutTask) (*matchingservice.DescribeWorkerResponse, error) {
-	if task.LeaseWorkerInstanceKey == "" || task.TimeoutType != enumspb.TIMEOUT_TYPE_START_TO_CLOSE {
-		return nil, nil
-	}
-	response, err := t.matchingRawClient.DescribeWorker(ctx, &matchingservice.DescribeWorkerRequest{
-		NamespaceId:            task.NamespaceID,
-		Request:                &workflowservice.DescribeWorkerRequest{WorkerInstanceKey: task.LeaseWorkerInstanceKey},
-		CheckWorkflowTaskLease: true,
-	})
-	switch err.(type) {
-	case *serviceerror.NotFound, *serviceerror.NamespaceNotFound:
-		return nil, nil
-	default:
-		return response, err
-	}
 }
 
 func (t *timerQueueActiveTaskExecutor) executeWorkflowBackoffTimerTask(
