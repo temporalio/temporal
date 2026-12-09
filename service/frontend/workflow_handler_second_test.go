@@ -109,7 +109,7 @@ func TestListSchedulesChasmPreservesV2ScheduleIDs(t *testing.T) {
 		}}, nil,
 	)
 
-	wh := &WorkflowHandler{}
+	wh := &WorkflowHandler{config: &Config{StripV2ScheduleInfoMemo: dc.GetBoolPropertyFnFilteredByNamespace(true)}}
 	response, err := wh.listSchedulesChasm(
 		chasm.NewVisibilityManagerContext(context.Background(), chasmVisibilityManager),
 		&workflowservice.ListSchedulesRequest{MaximumPageSize: 10},
@@ -136,10 +136,11 @@ func TestListSchedulesChasmStripsScheduleInfoMemo(t *testing.T) {
 	userValue := payload.EncodeString("v")
 
 	for _, tc := range []struct {
-		name       string
-		chasmMemo  *commonpb.Payload
-		memo       map[string]*commonpb.Payload
-		wantFields map[string]*commonpb.Payload
+		name          string
+		chasmMemo     *commonpb.Payload
+		memo          map[string]*commonpb.Payload
+		stripDisabled bool
+		wantFields    map[string]*commonpb.Payload
 	}{
 		{
 			name:       "v2 migrated with leaked ScheduleInfo only",
@@ -160,6 +161,20 @@ func TestListSchedulesChasmStripsScheduleInfoMemo(t *testing.T) {
 			wantFields: map[string]*commonpb.Payload{"k": userValue},
 		},
 		{
+			name:          "v2 migrated with leaked ScheduleInfo, kill switch off",
+			chasmMemo:     v2ListInfo,
+			memo:          map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			stripDisabled: true,
+			wantFields:    map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+		},
+		{
+			name:          "v1 with ScheduleInfo, kill switch off",
+			chasmMemo:     v1ChasmMemo,
+			memo:          map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			stripDisabled: true,
+			wantFields:    map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
 			name:       "v1 with ScheduleInfo and user memo",
 			chasmMemo:  v1ChasmMemo,
 			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
@@ -176,7 +191,7 @@ func TestListSchedulesChasmStripsScheduleInfoMemo(t *testing.T) {
 				}}}, nil,
 			)
 
-			wh := &WorkflowHandler{}
+			wh := &WorkflowHandler{config: &Config{StripV2ScheduleInfoMemo: dc.GetBoolPropertyFnFilteredByNamespace(!tc.stripDisabled)}}
 			response, err := wh.listSchedulesChasm(
 				chasm.NewVisibilityManagerContext(context.Background(), chasmVisibilityManager),
 				&workflowservice.ListSchedulesRequest{MaximumPageSize: 10},
