@@ -3,6 +3,7 @@ package sqlite
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/jmoiron/sqlx"
@@ -90,4 +91,24 @@ func TestRewriteSchemaStatements_EnforcesVarcharLengthChecks(t *testing.T) {
 			require.Contains(t, err.Error(), "CHECK constraint failed")
 		})
 	}
+}
+
+func TestRewriteSchemaStatementsEnforcesVarbinaryByteLimit(t *testing.T) {
+	t.Parallel()
+
+	sqlDB, err := sqlx.Open(goSQLDriverName, ":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlDB.Close() })
+
+	db := newDB(sqlplugin.DbKindUnknown, "test", sqlDB, nil, log.NewNoopLogger())
+	for _, stmt := range db.RewriteSchemaStatements([]string{
+		`CREATE TABLE test (task_queue_id VARBINARY(272) NOT NULL);`,
+	}) {
+		require.NoError(t, db.Exec(stmt))
+	}
+
+	const insert = `INSERT INTO test (task_queue_id) VALUES (?)`
+	require.NoError(t, db.Exec(insert, make([]byte, 272)))
+	require.ErrorContains(t, db.Exec(insert, make([]byte, 273)), "CHECK constraint failed")
+	require.ErrorContains(t, db.Exec(insert, strings.Repeat("é", 137)), "CHECK constraint failed")
 }
