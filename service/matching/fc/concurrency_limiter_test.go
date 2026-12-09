@@ -62,13 +62,19 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	}}
 	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
-	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
+	task := newConcurrencyTestTask()
+	owner := &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5}
+	task.owner = owner
+	tx := r.NewTx(testNsID, task, nil)
 	defer tx.Close()
 	require.EqualValues(t, 1, getTokens(r))
 	require.NoError(t, tx.Check())
 	require.Empty(t, batches)
 
 	err := tx.Reserve(t.Context())
+	require.Len(t, batches, 1)
+	require.Len(t, batches[0].GetReserveSlotOwners(), 1)
+	protorequire.ProtoEqual(t, owner, batches[0].GetReserveSlotOwners()[0])
 	require.Len(t, batches, 1)
 	require.Zero(t, getTokens(r))
 	lim := r.getConcurrencyLimiter(testNsID, testConKey)
@@ -272,4 +278,22 @@ func getTokens(r *Readiness) int32 {
 	rs.lock.Lock()
 	defer rs.lock.Unlock()
 	return rs.concurrencyLimiters[testNsID.String()+testConKey].tokens
+}
+
+func TestConcurrencyReserveWithoutOwner(t *testing.T) {
+	t.Parallel()
+	var batches []*fcpb.ConcurrencyServiceBatchRequest
+	client := &testClient{batch: func(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+		batches = append(batches, req)
+		return &fcpb.ConcurrencyServiceBatchResponse{Generation: 1, ReserveSuccess: []bool{true}}, nil
+	}}
+	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	t.Cleanup(r.Stop)
+	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
+	defer tx.Close()
+	require.NoError(t, tx.Check())
+	require.NoError(t, tx.Reserve(t.Context()))
+	require.Len(t, batches, 1)
+	require.Len(t, batches[0].GetReserveSlots(), 1)
+	require.Empty(t, batches[0].GetReserveSlotOwners())
 }

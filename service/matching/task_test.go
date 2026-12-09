@@ -8,8 +8,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/matching/fc"
 	"go.temporal.io/server/service/matching/simplelimiter"
 )
@@ -101,4 +104,16 @@ func TestTaskFinishForwardNexusErrorRetainsToken(t *testing.T) {
 	task.finishForward(nil, errors.New("nexus failed"))
 
 	require.False(t, tokenAvailable())
+}
+
+func TestTaskSlotOwner(t *testing.T) {
+	t.Parallel()
+
+	task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
+		Data: &persistencespb.TaskInfo{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7},
+	}, nil)
+	protorequire.ProtoEqual(t, &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7}, task.SlotOwner())
+
+	// tasks without a persisted task info (e.g. queries) have no owner
+	require.Nil(t, (&internalTask{}).SlotOwner())
 }

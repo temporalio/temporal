@@ -127,6 +127,69 @@ func (x *ConcurrencyState) GetWakeStage() int32 {
 	return 0
 }
 
+// SlotOwner identifies the task that holds a slot. For an activity task, the workflow's
+// ActivityInfo with this scheduled_event_id lists the slot in its limiters while it holds it.
+type SlotOwner struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	WorkflowId string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
+	RunId      string                 `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Scheduled event id of the activity (or workflow task) that holds the slot.
+	ScheduledEventId int64 `protobuf:"varint,3,opt,name=scheduled_event_id,json=scheduledEventId,proto3" json:"scheduled_event_id,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *SlotOwner) Reset() {
+	*x = SlotOwner{}
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SlotOwner) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SlotOwner) ProtoMessage() {}
+
+func (x *SlotOwner) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SlotOwner.ProtoReflect.Descriptor instead.
+func (*SlotOwner) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *SlotOwner) GetWorkflowId() string {
+	if x != nil {
+		return x.WorkflowId
+	}
+	return ""
+}
+
+func (x *SlotOwner) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *SlotOwner) GetScheduledEventId() int64 {
+	if x != nil {
+		return x.ScheduledEventId
+	}
+	return 0
+}
+
 type ConcurrencyServiceBatchRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Namespace that the limiter exists in.
@@ -152,13 +215,16 @@ type ConcurrencyServiceBatchRequest struct {
 	ConfigUpdate *v1.ConcurrencyLimit `protobuf:"bytes,7,opt,name=config_update,json=configUpdate,proto3" json:"config_update,omitempty"`
 	// Version of config_update; only newer versions take effect.
 	ConfigUpdateVersion int64 `protobuf:"varint,8,opt,name=config_update_version,json=configUpdateVersion,proto3" json:"config_update_version,omitempty"`
-	unknownFields       protoimpl.UnknownFields
-	sizeCache           protoimpl.SizeCache
+	// Owners for reserve_slots, by index: the owner at index i is recorded on reserve_slots[i]
+	// when that slot is newly reserved. Optional; slots past the end of this list get no owner.
+	ReserveSlotOwners []*SlotOwner `protobuf:"bytes,9,rep,name=reserve_slot_owners,json=reserveSlotOwners,proto3" json:"reserve_slot_owners,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ConcurrencyServiceBatchRequest) Reset() {
 	*x = ConcurrencyServiceBatchRequest{}
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[1]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -170,7 +236,7 @@ func (x *ConcurrencyServiceBatchRequest) String() string {
 func (*ConcurrencyServiceBatchRequest) ProtoMessage() {}
 
 func (x *ConcurrencyServiceBatchRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[1]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -183,7 +249,7 @@ func (x *ConcurrencyServiceBatchRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConcurrencyServiceBatchRequest.ProtoReflect.Descriptor instead.
 func (*ConcurrencyServiceBatchRequest) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{1}
+	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *ConcurrencyServiceBatchRequest) GetNamespaceId() string {
@@ -242,6 +308,13 @@ func (x *ConcurrencyServiceBatchRequest) GetConfigUpdateVersion() int64 {
 	return 0
 }
 
+func (x *ConcurrencyServiceBatchRequest) GetReserveSlotOwners() []*SlotOwner {
+	if x != nil {
+		return x.ReserveSlotOwners
+	}
+	return nil
+}
+
 type ConcurrencyServiceBatchResponse struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Generation of limiter state.
@@ -264,7 +337,7 @@ type ConcurrencyServiceBatchResponse struct {
 
 func (x *ConcurrencyServiceBatchResponse) Reset() {
 	*x = ConcurrencyServiceBatchResponse{}
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[2]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -276,7 +349,7 @@ func (x *ConcurrencyServiceBatchResponse) String() string {
 func (*ConcurrencyServiceBatchResponse) ProtoMessage() {}
 
 func (x *ConcurrencyServiceBatchResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[2]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -289,7 +362,7 @@ func (x *ConcurrencyServiceBatchResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConcurrencyServiceBatchResponse.ProtoReflect.Descriptor instead.
 func (*ConcurrencyServiceBatchResponse) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{2}
+	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ConcurrencyServiceBatchResponse) GetGeneration() int64 {
@@ -344,7 +417,7 @@ type ConcurrencyServiceWaitRequest struct {
 
 func (x *ConcurrencyServiceWaitRequest) Reset() {
 	*x = ConcurrencyServiceWaitRequest{}
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -356,7 +429,7 @@ func (x *ConcurrencyServiceWaitRequest) String() string {
 func (*ConcurrencyServiceWaitRequest) ProtoMessage() {}
 
 func (x *ConcurrencyServiceWaitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[3]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -369,7 +442,7 @@ func (x *ConcurrencyServiceWaitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConcurrencyServiceWaitRequest.ProtoReflect.Descriptor instead.
 func (*ConcurrencyServiceWaitRequest) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{3}
+	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ConcurrencyServiceWaitRequest) GetNamespaceId() string {
@@ -422,7 +495,7 @@ type ConcurrencyServiceWaitResponse struct {
 
 func (x *ConcurrencyServiceWaitResponse) Reset() {
 	*x = ConcurrencyServiceWaitResponse{}
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[4]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -434,7 +507,7 @@ func (x *ConcurrencyServiceWaitResponse) String() string {
 func (*ConcurrencyServiceWaitResponse) ProtoMessage() {}
 
 func (x *ConcurrencyServiceWaitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[4]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -447,7 +520,7 @@ func (x *ConcurrencyServiceWaitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConcurrencyServiceWaitResponse.ProtoReflect.Descriptor instead.
 func (*ConcurrencyServiceWaitResponse) Descriptor() ([]byte, []int) {
-	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{4}
+	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ConcurrencyServiceWaitResponse) GetGeneration() int64 {
@@ -472,14 +545,17 @@ type ConcurrencyState_Slot struct {
 	// Committed slots don't expire, they must be Released.
 	Committed bool `protobuf:"varint,2,opt,name=committed,proto3" json:"committed,omitempty"`
 	// Expiry time for reserved slot.
-	Expires       *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires,proto3" json:"expires,omitempty"`
+	Expires *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires,proto3" json:"expires,omitempty"`
+	// Task holding this slot, if the caller provided one. Used to find the holder of a slot
+	// during debugging, and for reconciliation against the holder's state.
+	Owner         *SlotOwner `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ConcurrencyState_Slot) Reset() {
 	*x = ConcurrencyState_Slot{}
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[5]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -491,7 +567,7 @@ func (x *ConcurrencyState_Slot) String() string {
 func (*ConcurrencyState_Slot) ProtoMessage() {}
 
 func (x *ConcurrencyState_Slot) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[5]
+	mi := &file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -528,11 +604,18 @@ func (x *ConcurrencyState_Slot) GetExpires() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *ConcurrencyState_Slot) GetOwner() *SlotOwner {
+	if x != nil {
+		return x.Owner
+	}
+	return nil
+}
+
 var File_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDesc = "" +
 	"\n" +
-	"@temporal/server/chasm/lib/flowcontrol/proto/v1/concurrency.proto\x12.temporal.server.chasm.lib.flowcontrol.proto.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a'temporal/api/taskqueue/v1/message.proto\x1a0temporal/server/api/common/v1/api_category.proto\x1a.temporal/server/api/routing/v1/extension.proto\"\xc8\x03\n" +
+	"@temporal/server/chasm/lib/flowcontrol/proto/v1/concurrency.proto\x12.temporal.server.chasm.lib.flowcontrol.proto.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a'temporal/api/taskqueue/v1/message.proto\x1a0temporal/server/api/common/v1/api_category.proto\x1a.temporal/server/api/routing/v1/extension.proto\"\x9a\x04\n" +
 	"\x10ConcurrencyState\x12C\n" +
 	"\x06config\x18\x01 \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\x06config\x12%\n" +
 	"\x0econfig_version\x18\x02 \x01(\x03R\rconfigVersion\x12[\n" +
@@ -544,11 +627,17 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"wake_up_to\x18\x05 \x01(\x03R\bwakeUpTo\x12\x19\n" +
 	"\bwake_all\x18\x06 \x01(\bR\awakeAll\x12\x1d\n" +
 	"\n" +
-	"wake_stage\x18\a \x01(\x05R\twakeStage\x1as\n" +
+	"wake_stage\x18\a \x01(\x05R\twakeStage\x1a\xc4\x01\n" +
 	"\x04Slot\x12\x17\n" +
 	"\aslot_id\x18\x01 \x01(\tR\x06slotId\x12\x1c\n" +
 	"\tcommitted\x18\x02 \x01(\bR\tcommitted\x124\n" +
-	"\aexpires\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aexpires\"\x82\x03\n" +
+	"\aexpires\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\aexpires\x12O\n" +
+	"\x05owner\x18\x04 \x01(\v29.temporal.server.chasm.lib.flowcontrol.proto.v1.SlotOwnerR\x05owner\"q\n" +
+	"\tSlotOwner\x12\x1f\n" +
+	"\vworkflow_id\x18\x01 \x01(\tR\n" +
+	"workflowId\x12\x15\n" +
+	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12,\n" +
+	"\x12scheduled_event_id\x18\x03 \x01(\x03R\x10scheduledEventId\"\xed\x03\n" +
 	"\x1eConcurrencyServiceBatchRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
 	"\x03key\x18\x02 \x01(\tR\x03key\x12#\n" +
@@ -557,7 +646,8 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"\fcommit_slots\x18\x05 \x03(\tR\vcommitSlots\x12#\n" +
 	"\rrelease_slots\x18\x06 \x03(\tR\freleaseSlots\x12P\n" +
 	"\rconfig_update\x18\a \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\fconfigUpdate\x122\n" +
-	"\x15config_update_version\x18\b \x01(\x03R\x13configUpdateVersion\"\xc3\x01\n" +
+	"\x15config_update_version\x18\b \x01(\x03R\x13configUpdateVersion\x12i\n" +
+	"\x13reserve_slot_owners\x18\t \x03(\v29.temporal.server.chasm.lib.flowcontrol.proto.v1.SlotOwnerR\x11reserveSlotOwners\"\xc3\x01\n" +
 	"\x1fConcurrencyServiceBatchResponse\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x01 \x01(\x03R\n" +
@@ -595,31 +685,34 @@ func file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDe
 	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescData
 }
 
-var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes = make([]protoimpl.MessageInfo, 6)
+var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_goTypes = []any{
 	(*ConcurrencyState)(nil),                // 0: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState
-	(*ConcurrencyServiceBatchRequest)(nil),  // 1: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
-	(*ConcurrencyServiceBatchResponse)(nil), // 2: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
-	(*ConcurrencyServiceWaitRequest)(nil),   // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
-	(*ConcurrencyServiceWaitResponse)(nil),  // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
-	(*ConcurrencyState_Slot)(nil),           // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
-	(*v1.ConcurrencyLimit)(nil),             // 6: temporal.api.taskqueue.v1.ConcurrencyLimit
-	(*timestamppb.Timestamp)(nil),           // 7: google.protobuf.Timestamp
+	(*SlotOwner)(nil),                       // 1: temporal.server.chasm.lib.flowcontrol.proto.v1.SlotOwner
+	(*ConcurrencyServiceBatchRequest)(nil),  // 2: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
+	(*ConcurrencyServiceBatchResponse)(nil), // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
+	(*ConcurrencyServiceWaitRequest)(nil),   // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
+	(*ConcurrencyServiceWaitResponse)(nil),  // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
+	(*ConcurrencyState_Slot)(nil),           // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
+	(*v1.ConcurrencyLimit)(nil),             // 7: temporal.api.taskqueue.v1.ConcurrencyLimit
+	(*timestamppb.Timestamp)(nil),           // 8: google.protobuf.Timestamp
 }
 var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_depIdxs = []int32{
-	6, // 0: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.config:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
-	5, // 1: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.slots:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
-	6, // 2: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest.config_update:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
-	7, // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.expires:type_name -> google.protobuf.Timestamp
-	1, // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
-	3, // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
-	2, // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
-	4, // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
-	6, // [6:8] is the sub-list for method output_type
-	4, // [4:6] is the sub-list for method input_type
-	4, // [4:4] is the sub-list for extension type_name
-	4, // [4:4] is the sub-list for extension extendee
-	0, // [0:4] is the sub-list for field type_name
+	7, // 0: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.config:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
+	6, // 1: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.slots:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
+	7, // 2: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest.config_update:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
+	1, // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest.reserve_slot_owners:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.SlotOwner
+	8, // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.expires:type_name -> google.protobuf.Timestamp
+	1, // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.owner:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.SlotOwner
+	2, // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
+	4, // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
+	3, // 8: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
+	5, // 9: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
+	8, // [8:10] is the sub-list for method output_type
+	6, // [6:8] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_init() }
@@ -633,7 +726,7 @@ func file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_init(
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDesc), len(file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   6,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -18,6 +18,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/streambatcher"
+	"google.golang.org/protobuf/proto"
 )
 
 type batchKey struct {
@@ -161,8 +162,13 @@ func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.C
 
 	// apply reserves
 	for i, it := range creq.items {
-		for _, slotID := range it.req.GetReserveSlots() {
-			success := c.reserve(slotID, now, creq.reserveTimeout)
+		owners := it.req.GetReserveSlotOwners()
+		for j, slotID := range it.req.GetReserveSlots() {
+			var owner *fcpb.SlotOwner
+			if j < len(owners) && proto.Size(owners[j]) > 0 {
+				owner = owners[j] // empty owners are padding from client-side batching
+			}
+			success := c.reserve(slotID, owner, now, creq.reserveTimeout)
 			ress[i].ReserveSuccess = append(ress[i].ReserveSuccess, success)
 		}
 	}
