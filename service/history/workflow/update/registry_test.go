@@ -869,6 +869,185 @@ func TestClear(t *testing.T) {
 	require.Equal(t, 0, reg.Len(), "registry should be cleared")
 }
 
+// TestClearAfterFailedWrite covers a failed Workflow Task write. The workflow context clears the
+// registry first, then the handler cancels the effect buffer, which runs rollbacks in reverse order.
+// Callers waiting outside the workflow lock still hold the cleared Update, so its futures must be settled.
+func TestClearAfterFailedWrite(t *testing.T) {
+	tv := testvars.New(t)
+	ctx := context.Background()
+
+	newSentUpdate := func(t *testing.T) (update.Registry, *update.Update) {
+		reg := update.NewRegistry(emptyUpdateStore)
+		upd, _, err := reg.FindOrCreate(ctx, tv.UpdateID())
+		require.NoError(t, err)
+		mustAdmit(t, mockEventStore{Controller: effect.Immediate(ctx)}, upd)
+		require.NotNil(t, send(t, upd, skipAlreadySent))
+		return reg, upd
+	}
+	newAcceptedUpdate := func(t *testing.T) (update.Registry, *update.Update) {
+		reg := update.NewRegistry(&mockUpdateStore{
+			VisitUpdatesFunc: func(visitor func(updID string, updInfo *persistencespb.UpdateInfo)) {
+				visitor(tv.UpdateID(), &persistencespb.UpdateInfo{
+					Value: &persistencespb.UpdateInfo_Acceptance{
+						Acceptance: &persistencespb.UpdateAcceptanceInfo{EventId: testAcceptedEventID},
+					},
+				})
+			},
+		})
+		upd := reg.Find(ctx, tv.UpdateID())
+		require.NotNil(t, upd)
+		assertAccepted(t, upd)
+		return reg, upd
+	}
+	// failWrite mirrors the cleanup order of a failed write: registry clear, then effects rollback.
+	failWrite := func(reg update.Registry, effects *effect.Buffer) {
+		reg.Clear()
+		effects.Cancel(ctx)
+	}
+	requireSettledAborted := func(t *testing.T, upd *update.Update) {
+		t.Helper()
+		require.True(t, upd.AcceptedReady(), "accepted future must be settled")
+		require.True(t, upd.OutcomeReady(), "outcome future must be settled")
+		require.Equal(t, "Aborted", upd.State(), "stale rollback must not move a cleared Update out of Aborted")
+	}
+	// requireRetryable checks that every waiter gets the retryable error, not a soft-timeout ADMITTED status.
+	requireRetryable := func(t *testing.T, upd *update.Update) {
+		t.Helper()
+		for _, stage := range []enumspb.UpdateWorkflowExecutionLifecycleStage{
+			enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED,
+			enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
+		} {
+			status, err := upd.WaitLifecycleStage(ctx, stage, immediateTimeout)
+			require.ErrorIs(t, err, update.AbortedByServerErr, "stage %v", stage)
+			require.Nil(t, status)
+		}
+	}
+	// requirePublishedAcceptance checks that a completed-stage waiter reports the already published acceptance.
+	requirePublishedAcceptance := func(t *testing.T, upd *update.Update) {
+		t.Helper()
+		status, err := upd.WaitLifecycleStage(ctx, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, immediateTimeout)
+		require.NoError(t, err)
+		require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, status.Stage)
+		require.Nil(t, status.Outcome)
+	}
+
+	t.Run("accepted update provisionally aborted by workflow close", func(t *testing.T) {
+		reg, upd := newAcceptedUpdate(t)
+		effects := &effect.Buffer{}
+
+		reg.AbortAccepted(update.AbortReasonWorkflowCompleted, effects)
+		failWrite(reg, effects)
+
+		requireSettledAborted(t, upd)
+		requirePublishedAcceptance(t, upd)
+	})
+
+	t.Run("update accepted and completed by same task", func(t *testing.T) {
+		reg, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, accept(t, store, upd))
+		require.NoError(t, respondSuccess(t, store, upd))
+		failWrite(reg, effects)
+
+		requireSettledAborted(t, upd)
+		requireRetryable(t, upd)
+	})
+
+	t.Run("update rejected by task", func(t *testing.T) {
+		reg, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, reject(t, store, upd))
+		failWrite(reg, effects)
+
+		requireSettledAborted(t, upd)
+		requireRetryable(t, upd)
+	})
+
+	t.Run("update accepted by task that also closes workflow", func(t *testing.T) {
+		reg, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, accept(t, store, upd))
+		reg.AbortAccepted(update.AbortReasonWorkflowCompleted, effects)
+		failWrite(reg, effects)
+
+		requireSettledAborted(t, upd)
+		requireRetryable(t, upd)
+	})
+
+	t.Run("control: rollback before clear", func(t *testing.T) {
+		reg, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, accept(t, store, upd))
+		require.NoError(t, respondSuccess(t, store, upd))
+		effects.Cancel(ctx)
+		reg.Clear()
+
+		requireSettledAborted(t, upd)
+		requireRetryable(t, upd)
+	})
+
+	t.Run("control: clear during provisional acceptance", func(t *testing.T) {
+		reg, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, accept(t, store, upd))
+		failWrite(reg, effects)
+
+		requireSettledAborted(t, upd)
+		requireRetryable(t, upd)
+	})
+
+	t.Run("control: clear during completion after durable acceptance", func(t *testing.T) {
+		reg, upd := newAcceptedUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, respondSuccess(t, store, upd))
+		failWrite(reg, effects)
+
+		requireSettledAborted(t, upd)
+		requirePublishedAcceptance(t, upd)
+	})
+
+	t.Run("control: successful same-task acceptance and completion publishes outcome first", func(t *testing.T) {
+		_, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		store := mockEventStore{Controller: effects}
+
+		require.NoError(t, accept(t, store, upd))
+		require.NoError(t, respondSuccess(t, store, upd))
+
+		// An acceptance-stage waiter that wakes up must already see the outcome,
+		// whether it blocks before Apply or arrives after it.
+		type waitResult struct {
+			status *update.Status
+			err    error
+		}
+		resultCh := make(chan waitResult, 1)
+		go func() {
+			status, err := upd.WaitLifecycleStage(ctx, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, time.Minute)
+			resultCh <- waitResult{status: status, err: err}
+		}()
+		effects.Apply(ctx)
+
+		result := <-resultCh
+		require.NoError(t, result.err)
+		status := result.status
+		require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, status.Stage)
+		require.EqualExportedValues(t, successOutcome, status.Outcome)
+		assertCompleted(t, upd, successOutcome)
+	})
+}
+
 func TestFailoverVersion(t *testing.T) {
 	t.Parallel()
 

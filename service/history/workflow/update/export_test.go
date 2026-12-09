@@ -26,3 +26,9 @@ func (u *Update) ID() string { return u.id }
 func CompletedCount(r Registry) int { return r.(*registry).completedCount }
 
 func (u *Update) Abort(reason AbortReason, effects effect.Controller) { u.abort(reason, effects) }
+
+func (u *Update) State() string { return u.state.String() }
+
+func (u *Update) AcceptedReady() bool { return u.accepted.Ready() }
+
+func (u *Update) OutcomeReady() bool { return u.outcome.Ready() }

@@ -261,6 +261,43 @@ func (s *WorkflowTaskCompletedHandlerSuite) TestUpdateWorkflow() {
 		s.Equal(tv.TaskQueue().GetName(), contextTaskQueue)
 	})
 
+	s.Run("Write failed after accepting Update and completing workflow", func() {
+		tv := testvars.New(s.T())
+		tv = tv.WithRunID(tv.Any().RunID())
+		s.mockNamespaceCache.EXPECT().GetNamespaceByID(tv.NamespaceID()).Return(tv.Namespace(), nil).AnyTimes()
+		wfContext := s.createStartedWorkflow(tv)
+
+		writeErr := errors.New("write failed")
+		s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, writeErr)
+
+		updRequestMsg, upd, serializedTaskToken := s.createSentUpdate(tv, wfContext)
+		s.NotNil(upd)
+
+		_, err := s.workflowTaskCompletedHandler.Invoke(context.Background(), &historyservice.RespondWorkflowTaskCompletedRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+				TaskToken: serializedTaskToken,
+				Commands: append(s.UpdateAcceptCommands(tv), &commandpb.Command{
+					CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
+					Attributes: &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{
+						CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{},
+					},
+				}),
+				Messages: s.UpdateAcceptMessages(tv, updRequestMsg),
+				Identity: tv.Any().String(),
+			},
+		})
+		s.ErrorIs(err, writeErr)
+		s.Nil(wfContext.(*workflow.ContextImpl).MutableState, "mutable state must be cleared")
+
+		// The caller still holds the cleared Update. Acceptance was never durable, so the
+		// waiter must be released with a retryable error instead of soft-timing out at ADMITTED.
+		// A zero soft timeout makes this deterministic: only an already settled future can return the error.
+		updStatus, err := upd.WaitLifecycleStage(context.Background(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, time.Duration(0))
+		s.ErrorIs(err, update.AbortedByServerErr)
+		s.Nil(updStatus)
+	})
+
 	s.Run("Write failed on sticky task queue", func() {
 		tv := testvars.New(s.T())
 		tv = tv.WithRunID(tv.Any().RunID())
