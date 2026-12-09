@@ -31,6 +31,7 @@ jobs:
         shell: bash
         env:
           GOLANGCI_LINT_BASE_REV: ${{ github.event.pull_request.base.sha }}
+          USE_ONELINT: "false"
         run: |
           for module in common/testx common/testx/parallelsuitelint; do
             echo "::group::$module"
