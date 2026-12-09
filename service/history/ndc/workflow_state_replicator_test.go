@@ -2,6 +2,7 @@ package ndc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -39,6 +40,7 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/wideevents"
+	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -2205,6 +2207,123 @@ func (s *workflowReplicatorSuite) Test_handleFirstReplicationTask_CreateWorkflow
 	s.Error(err)
 	s.Equal(expectedErr, err)
 	s.False(continueProcess)
+}
+
+func (s *workflowReplicatorSuite) TestHandleFirstReplicationTaskDuplicateDeletesNewBranch() {
+	testCases := []struct {
+		name      string
+		deleteErr error
+	}{
+		{name: "delete succeeds"},
+		{name: "delete fails", deleteErr: serviceerror.NewUnavailable("delete failed")},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			s.mockShard.GetConfig().EmitReplicationLifecycleEvents = dynamicconfig.GetBoolPropertyFn(true)
+			eventCapture := &replicationEventCapture{}
+			workflowStateReplicator := NewWorkflowStateReplicator(
+				s.mockShard,
+				s.mockWorkflowCache,
+				nil,
+				s.serializer,
+				quotas.NoopRequestRateLimiter,
+				s.logger,
+				eventCapture,
+				testhooks.NewTestHooks(),
+			)
+			mockTransactionManager := NewMockTransactionManager(s.controller)
+			mockTaskRefresher := workflow.NewMockTaskRefresher(s.controller)
+			workflowStateReplicator.transactionMgr = mockTransactionManager
+			workflowStateReplicator.taskRefresher = mockTaskRefresher
+
+			namespaceID := uuid.NewString()
+			s.mockNamespaceCache.EXPECT().GetNamespaceName(namespace.ID(namespaceID)).Return(namespace.Name("test-namespace"), nil).AnyTimes()
+			firstBatch, err := s.serializer.SerializeEvents([]*historypb.HistoryEvent{{EventId: 1, Version: 2}})
+			s.NoError(err)
+			versionedTransitionArtifact := &replicationspb.VersionedTransitionArtifact{
+				StateAttributes: &replicationspb.VersionedTransitionArtifact_SyncWorkflowStateSnapshotAttributes{
+					SyncWorkflowStateSnapshotAttributes: &replicationspb.SyncWorkflowStateSnapshotAttributes{
+						State: &persistencespb.WorkflowMutableState{
+							ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+								WorkflowId:  s.workflowID,
+								NamespaceId: namespaceID,
+								VersionHistories: versionhistory.NewVersionHistories(versionhistory.NewVersionHistory(nil, []*historyspb.VersionHistoryItem{
+									{EventId: 1, Version: 2},
+								})),
+								WorkflowExecutionTimeout: timestamp.DurationPtr(time.Hour),
+								WorkflowRunTimeout:       timestamp.DurationPtr(time.Hour),
+							},
+							ExecutionState: &persistencespb.WorkflowExecutionState{
+								RunId:     s.runID,
+								State:     enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+								Status:    enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+								StartTime: timestamp.TimePtr(s.now),
+							},
+						},
+					},
+				},
+				EventBatches: []*commonpb.DataBlob{firstBatch},
+				IsFirstSync:  true,
+			}
+
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(namespace.ID(namespaceID)).Return(namespace.NewNamespaceForTest(
+				&persistencespb.NamespaceInfo{Name: "test-namespace"},
+				nil,
+				false,
+				nil,
+				int64(100),
+			), nil).AnyTimes()
+			var appendedBranchToken []byte
+			s.mockExecutionManager.EXPECT().AppendRawHistoryNodes(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *persistence.AppendRawHistoryNodesRequest) (*persistence.AppendHistoryNodesResponse, error) {
+					appendedBranchToken = req.BranchToken
+					return &persistence.AppendHistoryNodesResponse{}, nil
+				},
+			)
+			mockTaskRefresher.EXPECT().Refresh(gomock.Any(), gomock.Any(), false).Return(nil)
+			mockTransactionManager.EXPECT().CreateWorkflow(
+				gomock.Any(),
+				chasm.WorkflowArchetypeID,
+				gomock.AssignableToTypeOf(&WorkflowImpl{}),
+			).Return(consts.ErrDuplicate)
+			s.mockExecutionManager.EXPECT().DeleteHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, req *persistence.DeleteHistoryBranchRequest) error {
+					s.Equal(&persistence.DeleteHistoryBranchRequest{
+						ShardID:     s.mockShard.GetShardID(),
+						BranchToken: appendedBranchToken,
+					}, req)
+					return tc.deleteErr
+				},
+			)
+
+			continueProcess, err := workflowStateReplicator.handleFirstReplicationTask(
+				s.T().Context(),
+				chasm.WorkflowArchetypeID,
+				historyi.NewMockWorkflowContext(s.controller),
+				versionedTransitionArtifact,
+				"test-cluster",
+				nil,
+			)
+			s.NoError(err)
+			s.True(continueProcess)
+			s.NotEmpty(appendedBranchToken)
+			if tc.deleteErr == nil {
+				s.Empty(eventCapture.records)
+				return
+			}
+			s.Require().Len(eventCapture.records, 1)
+			fields := make(map[string]attribute.Value)
+			eventCapture.records[0].WalkAttributes(func(kv attribute.KeyValue) bool {
+				fields[string(kv.Key)] = kv.Value
+				return true
+			})
+			s.Equal(string(wideevents.ReplicationError), fields["phase"].AsString())
+			var details map[string]any
+			s.Require().NoError(json.Unmarshal([]byte(fields["details"].AsString()), &details))
+			s.Equal(wideevents.ReplOperationHistoryBranchCleanup, details["operation"])
+			s.Equal(tc.deleteErr.Error(), details["error"])
+		})
+	}
 }
 
 func (s *workflowReplicatorSuite) Test_bringLocalEventsUpToSourceCurrentBranch_CreateNewBranch() {

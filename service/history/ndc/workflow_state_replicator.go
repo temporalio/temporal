@@ -736,7 +736,7 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 	}
 
 	defer func() {
-		r.deleteNewBranchWhenError(ctx, namespace.ID(executionInfo.NamespaceId), executionInfo.WorkflowId, executionState.RunId, archetypeID, newBranchToken, retErr)
+		r.recordOrphanedBranchOnError(ctx, namespace.ID(executionInfo.NamespaceId), executionInfo.WorkflowId, executionState.RunId, archetypeID, newBranchToken, retErr)
 	}()
 
 	if mutation != nil {
@@ -764,6 +764,10 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 		),
 	)
 	if errors.Is(err, consts.ErrDuplicate) {
+		// CreateWorkflow returns ErrDuplicate when the run is already current, before it persists anything.
+		// The existing run references the branch of an earlier attempt. The branch created above has a new
+		// branch ID, so no execution references it.
+		r.deleteDuplicateFirstSyncBranch(ctx, executionInfo, executionState, newBranchToken)
 		return true, nil
 	}
 	if err == nil && captureMutableState != nil {
@@ -771,6 +775,30 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 	}
 
 	return false, err
+}
+
+func (r *WorkflowStateReplicatorImpl) deleteDuplicateFirstSyncBranch(
+	ctx context.Context,
+	executionInfo *persistencespb.WorkflowExecutionInfo,
+	executionState *persistencespb.WorkflowExecutionState,
+	branchToken []byte,
+) {
+	if len(branchToken) == 0 {
+		return
+	}
+	err := r.executionMgr.DeleteHistoryBranch(ctx, &persistence.DeleteHistoryBranchRequest{
+		ShardID:     r.shardContext.GetShardID(),
+		BranchToken: branchToken,
+	})
+	if err != nil {
+		metrics.ReplicationOrphanedHistoryBranch.With(r.shardContext.GetMetricsHandler()).Record(1)
+		r.emitReplicationError(ctx, wideevents.ReplicationLifecyclePayload{
+			TaskType:    wideevents.ReplTaskSyncVersionedTransition,
+			NamespaceID: executionInfo.GetNamespaceId(),
+			WorkflowID:  executionInfo.GetWorkflowId(),
+			RunID:       executionState.GetRunId(),
+		}, "", wideevents.ReplOperationHistoryBranchCleanup, "Failed to delete history branch of duplicate first replication task; branch may be orphaned", err, nil)
+	}
 }
 
 func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithNewRun(
@@ -926,7 +954,7 @@ func (r *WorkflowStateReplicatorImpl) getFirstHistoryEventsBatch(
 	return [][]*historypb.HistoryEvent{historyEvents}, nil
 }
 
-func (r *WorkflowStateReplicatorImpl) deleteNewBranchWhenError(
+func (r *WorkflowStateReplicatorImpl) recordOrphanedBranchOnError(
 	ctx context.Context,
 	namespaceID namespace.ID,
 	workflowID string,
@@ -1015,7 +1043,7 @@ func (r *WorkflowStateReplicatorImpl) applyMutation(
 		false,
 	)
 	defer func() {
-		r.deleteNewBranchWhenError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
+		r.recordOrphanedBranchOnError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
 	}()
 	if err != nil {
 		return err
@@ -1192,7 +1220,7 @@ func (r *WorkflowStateReplicatorImpl) applySnapshotWhenWorkflowExist(
 		false,
 	)
 	defer func() {
-		r.deleteNewBranchWhenError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
+		r.recordOrphanedBranchOnError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
 	}()
 	if err != nil {
 		return err
