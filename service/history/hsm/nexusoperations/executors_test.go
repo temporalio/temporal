@@ -29,6 +29,7 @@ import (
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -49,6 +50,7 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -2295,6 +2297,423 @@ func TestCallerRPSLimitRetriesInQueue(t *testing.T) {
 						require.Equal(t, enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BACKING_OFF, cancellation.State())
 						require.NotNil(t, cancellation.NextAttemptScheduleTime)
 						require.Equal(t, string(nexus.HandlerErrorTypeResourceExhausted), cancellation.LastAttemptFailure.GetNexusHandlerFailureInfo().GetType())
+					}
+				}
+			})
+		}
+	}
+}
+
+type principalCheckingEnv struct {
+	fakeEnv
+	t             *testing.T
+	taskPrincipal *commonpb.Principal
+}
+
+func (e principalCheckingEnv) Access(ctx context.Context, ref hsm.Ref, accessType hsm.AccessType, accessor func(*hsm.Node) error) error {
+	protorequire.ProtoEqual(e.t, e.taskPrincipal, headers.GetPrincipal(ctx))
+	return e.fakeEnv.Access(ctx, ref, accessType, accessor)
+}
+
+func TestInvocationSchedulerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	for _, cancelOperation := range []bool{false, true} {
+		name := "start"
+		if cancelOperation {
+			name = "cancel"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, tc := range []struct {
+				name      string
+				principal *commonpb.Principal
+			}{
+				{name: "with auth context", principal: &commonpb.Principal{Type: "service-account", Name: "scheduler", AuthContext: []byte("scheduler-id")}},
+				{name: "legacy principal", principal: &commonpb.Principal{Type: "service-account", Name: "scheduler"}},
+				{name: "no principal"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Parallel()
+					ctrl := gomock.NewController(t)
+					reg := newRegistry(t)
+					event := mustNewScheduledEvent(time.Now(), nil)
+					event.Principal = tc.principal
+					backend := &hsmtest.NodeBackend{Events: []*historypb.HistoryEvent{event}}
+					node := newOperationNode(t, backend, event)
+					var task hsm.Task = nexusoperations.InvocationTask{EndpointName: "endpoint"}
+					var backoffTask hsm.Task = nexusoperations.BackoffTask{}
+					if cancelOperation {
+						op, err := hsm.MachineData[nexusoperations.Operation](node)
+						require.NoError(t, err)
+						_, err = nexusoperations.TransitionStarted.Apply(op, nexusoperations.EventStarted{
+							Time:       time.Now(),
+							Attributes: &historypb.NexusOperationStartedEventAttributes{OperationToken: "op-token"},
+							Node:       node,
+						})
+						require.NoError(t, err)
+						_, err = op.Cancel(node, time.Now(), 0)
+						require.NoError(t, err)
+						node, err = node.Child([]hsm.Key{nexusoperations.CancelationMachineKey})
+						require.NoError(t, err)
+						task = nexusoperations.CancelationTask{EndpointName: "endpoint"}
+						backoffTask = nexusoperations.CancelationBackoffTask{}
+					}
+					taskPrincipal := &commonpb.Principal{Type: "user", Name: "other-caller", AuthContext: []byte("other-id")}
+					ctx := headers.SetPrincipal(t.Context(), taskPrincipal)
+					env := principalCheckingEnv{fakeEnv: fakeEnv{node: node}, t: t, taskPrincipal: taskPrincipal}
+					namespaceRegistry := namespace.NewMockRegistry(ctrl)
+					namespaceRegistry.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(
+						namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Id: "ns-id", Name: "ns-name"}, nil, false, nil, 0), nil,
+					).Times(2)
+					var nameLookups, clientCalls, httpCalls int
+					require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+						Config: &nexusoperations.Config{
+							RequestTimeout:                       dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
+							MinRequestTimeout:                    dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+							CallbackURLTemplate:                  dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
+							UseNewFailureWireFormat:              dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+							RecordCancelRequestCompletionEvents:  dynamicconfig.GetBoolPropertyFn(true),
+							EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
+							RetryPolicy: func() backoff.RetryPolicy {
+								return backoff.NewExponentialRetryPolicy(time.Second)
+							},
+						},
+						CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+						NamespaceRegistry:      namespaceRegistry,
+						MetricsHandler:         metrics.NoopMetricsHandler,
+						Logger:                 log.NewNoopLogger(),
+						EndpointRegistry: nexustest.FakeEndpointRegistry{
+							OnGetByID: func(ctx context.Context, _ string) (*persistencespb.NexusEndpointEntry, error) {
+								protorequire.ProtoEqual(t, taskPrincipal, headers.GetPrincipal(ctx))
+								return nil, serviceerror.NewNotFound("endpoint not replicated")
+							},
+							OnGetByName: func(ctx context.Context, _ namespace.ID, _ string) (*persistencespb.NexusEndpointEntry, error) {
+								nameLookups++
+								protorequire.ProtoEqual(t, taskPrincipal, headers.GetPrincipal(ctx))
+								return endpointEntry, nil
+							},
+						},
+						ClientProvider: func(ctx context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
+							clientCalls++
+							protorequire.ProtoEqual(t, tc.principal, headers.GetPrincipal(ctx))
+							return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
+								BaseURL:    "http://localhost",
+								Service:    service,
+								Serializer: commonnexus.PayloadSerializer,
+								HTTPCaller: func(req *http.Request) (*http.Response, error) {
+									httpCalls++
+									protorequire.ProtoEqual(t, tc.principal, headers.GetPrincipal(req.Context()))
+									return nil, errors.New("transport unavailable")
+								},
+							})
+						},
+					}))
+					for attempt := range 2 {
+						if attempt > 0 {
+							require.NoError(t, reg.ExecuteTimerTask(env, node, backoffTask))
+						}
+						err := reg.ExecuteImmediateTask(ctx, env, hsm.Ref{
+							WorkflowKey:     definition.NewWorkflowKey("ns-id", "wf-id", "run-id"),
+							StateMachineRef: &persistencespb.StateMachineRef{},
+						}, task)
+						var destinationDownErr *queueserrors.DestinationDownError
+						require.ErrorAs(t, err, &destinationDownErr)
+					}
+					require.Equal(t, 2, nameLookups)
+					require.Equal(t, 2, clientCalls)
+					require.Equal(t, 2, httpCalls)
+				})
+			}
+		})
+	}
+}
+
+func TestSystemEndpointInvocationOmitsSchedulerPrincipal(t *testing.T) {
+	t.Parallel()
+
+	for _, cancelOperation := range []bool{false, true} {
+		method := "start"
+		if cancelOperation {
+			method = "cancel"
+		}
+		t.Run(method, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			reg := newRegistry(t)
+
+			var historyCalls int
+			checkHistoryCallCtx := func(ctx context.Context) {
+				historyCalls++
+				require.Nil(t, headers.GetPrincipal(ctx))
+				outgoing, _ := metadata.FromOutgoingContext(headers.Propagate(ctx))
+				require.Nil(t, headers.GetPrincipal(metadata.NewIncomingContext(t.Context(), outgoing)))
+			}
+
+			event := mustNewScheduledEvent(time.Now(), &historypb.NexusOperationScheduledEventAttributes{
+				ScheduleToCloseTimeout: durationpb.New(time.Hour),
+			})
+			event.GetNexusOperationScheduledEventAttributes().Input = mustToPayload(t, testOperationProcessorInput{"test"})
+			event.GetNexusOperationScheduledEventAttributes().Endpoint = commonnexus.SystemEndpoint
+			event.Principal = &commonpb.Principal{Type: "users", Name: "scheduler", AuthContext: []byte("scheduler-id")}
+
+			backend := &hsmtest.NodeBackend{Events: []*historypb.HistoryEvent{event}}
+			node := newOperationNode(t, backend, event)
+
+			mockHistoryClient := historyservicemock.NewMockHistoryServiceClient(ctrl)
+			var task hsm.Task
+			if cancelOperation {
+				op, err := hsm.MachineData[nexusoperations.Operation](node)
+				require.NoError(t, err)
+				_, err = nexusoperations.TransitionStarted.Apply(op, nexusoperations.EventStarted{
+					Time: time.Now(),
+					Attributes: &historypb.NexusOperationStartedEventAttributes{
+						OperationToken: "system-op-token",
+					},
+					Node: node,
+				})
+				require.NoError(t, err)
+				_, err = op.Cancel(node, time.Now(), 0)
+				require.NoError(t, err)
+				node, err = node.Child([]hsm.Key{nexusoperations.CancelationMachineKey})
+				require.NoError(t, err)
+
+				task = nexusoperations.CancelationTask{EndpointName: commonnexus.SystemEndpoint}
+				mockHistoryClient.EXPECT().CancelNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *historyservice.CancelNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.CancelNexusOperationResponse, error) {
+						checkHistoryCallCtx(ctx)
+						return &historyservice.CancelNexusOperationResponse{}, nil
+					})
+			} else {
+				task = nexusoperations.InvocationTask{EndpointName: commonnexus.SystemEndpoint}
+				mockHistoryClient.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *historyservice.StartNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.StartNexusOperationResponse, error) {
+						checkHistoryCallCtx(ctx)
+						return &historyservice.StartNexusOperationResponse{
+							Response: &nexuspb.StartOperationResponse{
+								Variant: &nexuspb.StartOperationResponse_AsyncSuccess{
+									AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "system-op-token"},
+								},
+							},
+						}, nil
+					})
+			}
+
+			namespaceRegistry := namespace.NewMockRegistry(ctrl)
+			namespaceRegistry.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(
+				namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Id: "ns-id", Name: "ns-name"}, nil, false, nil, 0), nil,
+			)
+
+			chasmRegistry := &chasm.Registry{
+				NexusEndpointProcessor: createTestNexusEndpointProcessor(
+					&chasm.NexusOperationProcessorResult{
+						RoutingKey: mockNexusOperationRoutingKey{shardID: 1},
+					},
+					nil,
+				),
+			}
+
+			require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+				LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
+				Config: &nexusoperations.Config{
+					RequestTimeout:                       dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
+					MinRequestTimeout:                    dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+					CallbackURLTemplate:                  dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
+					UseNewFailureWireFormat:              dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+					RecordCancelRequestCompletionEvents:  dynamicconfig.GetBoolPropertyFn(true),
+					NumHistoryShards:                     4,
+					MaxOperationTokenLength:              dynamicconfig.GetIntPropertyFnFilteredByNamespace(1000),
+					EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
+					RetryPolicy: func() backoff.RetryPolicy {
+						return backoff.NewExponentialRetryPolicy(time.Second)
+					},
+				},
+				CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+				NamespaceRegistry:      namespaceRegistry,
+				MetricsHandler:         metrics.NoopMetricsHandler,
+				Logger:                 log.NewNoopLogger(),
+				HistoryClient:          mockHistoryClient,
+				ChasmRegistry:          chasmRegistry,
+			}))
+
+			ctx := headers.SetPrincipal(t.Context(), &commonpb.Principal{Type: "users", Name: "different-caller", AuthContext: []byte("different-id")})
+			ctx = headers.Propagate(ctx)
+			err := reg.ExecuteImmediateTask(
+				ctx,
+				fakeEnv{node: node},
+				hsm.Ref{
+					WorkflowKey:     definition.NewWorkflowKey("ns-id", "wf-id", "run-id"),
+					StateMachineRef: &persistencespb.StateMachineRef{},
+				},
+				task,
+			)
+			require.NoError(t, err)
+			require.Equal(t, 1, historyCalls)
+		})
+	}
+}
+
+func TestExecutors_EnableEndpointNameFallback(t *testing.T) {
+	t.Parallel()
+
+	for _, cancelOperation := range []bool{false, true} {
+		opKind := "invocation"
+		if cancelOperation {
+			opKind = "cancellation"
+		}
+		for _, fallbackEnabled := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/fallback=%v", opKind, fallbackEnabled), func(t *testing.T) {
+				t.Parallel()
+				ctrl := gomock.NewController(t)
+
+				listenAddr := nexustest.AllocListenAddress()
+				var startCalls, cancelCalls int
+				h := nexustest.Handler{
+					OnStartOperation: func(
+						_ context.Context,
+						_, _ string,
+						_ *nexus.LazyValue,
+						_ nexus.StartOperationOptions,
+					) (nexus.HandlerStartOperationResult[any], error) {
+						startCalls++
+						return &nexus.HandlerStartOperationResultSync[any]{Value: "ok"}, nil
+					},
+					OnCancelOperation: func(
+						_ context.Context,
+						_, _, _ string,
+						_ nexus.CancelOperationOptions,
+					) error {
+						cancelCalls++
+						return nil
+					},
+				}
+				nexustest.NewNexusServer(t, listenAddr, h)
+
+				reg := newRegistry(t)
+				event := mustNewScheduledEvent(time.Now(), &historypb.NexusOperationScheduledEventAttributes{
+					ScheduleToCloseTimeout: durationpb.New(time.Hour),
+				})
+				backend := &hsmtest.NodeBackend{Events: []*historypb.HistoryEvent{event}}
+				node := newOperationNode(t, backend, event)
+
+				var task hsm.Task
+				if cancelOperation {
+					op, err := hsm.MachineData[nexusoperations.Operation](node)
+					require.NoError(t, err)
+					_, err = nexusoperations.TransitionStarted.Apply(op, nexusoperations.EventStarted{
+						Time: time.Now(),
+						Attributes: &historypb.NexusOperationStartedEventAttributes{
+							OperationToken: "op-token",
+						},
+						Node: node,
+					})
+					require.NoError(t, err)
+					_, err = op.Cancel(node, time.Now(), 0)
+					require.NoError(t, err)
+					node, err = node.Child([]hsm.Key{nexusoperations.CancelationMachineKey})
+					require.NoError(t, err)
+					task = nexusoperations.CancelationTask{EndpointName: "endpoint"}
+				} else {
+					task = nexusoperations.InvocationTask{EndpointName: "endpoint"}
+				}
+
+				namespaceRegistry := namespace.NewMockRegistry(ctrl)
+				namespaceRegistry.EXPECT().GetNamespaceByID(namespace.ID("ns-id")).Return(
+					namespace.NewNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0), nil,
+				)
+
+				var getByNameCalls int
+				endpointReg := nexustest.FakeEndpointRegistry{
+					OnGetByID: func(_ context.Context, endpointID string) (*persistencespb.NexusEndpointEntry, error) {
+						require.Equal(t, "endpoint-id", endpointID)
+						return nil, serviceerror.NewNotFound("endpoint not found")
+					},
+					OnGetByName: func(_ context.Context, namespaceID namespace.ID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
+						getByNameCalls++
+						require.Equal(t, "ns-id", namespaceID.String())
+						require.Equal(t, "endpoint", endpointName)
+						return endpointEntry, nil
+					},
+				}
+
+				var checkedNamespace string
+				require.NoError(t, nexusoperations.RegisterExecutor(reg, nexusoperations.TaskExecutorOptions{
+					LinkValidator: test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
+					Config: &nexusoperations.Config{
+						RequestTimeout:                      dynamicconfig.GetDurationPropertyFnFilteredByDestination(time.Hour),
+						MinRequestTimeout:                   dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+						MaxOperationTokenLength:             dynamicconfig.GetIntPropertyFnFilteredByNamespace(100),
+						PayloadSizeLimit:                    dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
+						CallbackURLTemplate:                 dynamicconfig.GetStringPropertyFn("http://localhost/callback"),
+						UseNewFailureWireFormat:             dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+						RecordCancelRequestCompletionEvents: dynamicconfig.GetBoolPropertyFn(true),
+						EnableNexusEndpointNameFallback: func(nsName string) bool {
+							checkedNamespace = nsName
+							return fallbackEnabled
+						},
+						EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
+						RetryPolicy: func() backoff.RetryPolicy {
+							return backoff.NewExponentialRetryPolicy(time.Second)
+						},
+					},
+					CallbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
+					NamespaceRegistry:      namespaceRegistry,
+					MetricsHandler:         metrics.NoopMetricsHandler,
+					Logger:                 log.NewNoopLogger(),
+					EndpointRegistry:       endpointReg,
+					ClientProvider: func(_ context.Context, _ string, _ *persistencespb.NexusEndpointEntry, service string) (*nexusrpc.HTTPClient, error) {
+						return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
+							BaseURL:    "http://" + listenAddr,
+							Service:    service,
+							Serializer: commonnexus.PayloadSerializer,
+						})
+					},
+				}))
+
+				err := reg.ExecuteImmediateTask(
+					t.Context(),
+					fakeEnv{node: node},
+					hsm.Ref{
+						WorkflowKey:     definition.NewWorkflowKey("ns-id", "wf-id", "run-id"),
+						StateMachineRef: &persistencespb.StateMachineRef{},
+					},
+					task,
+				)
+				require.NoError(t, err)
+				require.Equal(t, "ns-name", checkedNamespace)
+
+				if fallbackEnabled {
+					require.Equal(t, 1, getByNameCalls)
+					if cancelOperation {
+						require.Equal(t, 1, cancelCalls)
+						c, err := hsm.MachineData[nexusoperations.Cancelation](node)
+						require.NoError(t, err)
+						require.Equal(t, enumspb.NEXUS_OPERATION_CANCELLATION_STATE_SUCCEEDED, c.State())
+					} else {
+						require.Equal(t, 1, startCalls)
+						op, err := hsm.MachineData[nexusoperations.Operation](node)
+						require.NoError(t, err)
+						require.Equal(t, enumsspb.NEXUS_OPERATION_STATE_SUCCEEDED, op.State())
+					}
+				} else {
+					require.Zero(t, getByNameCalls)
+					require.Zero(t, startCalls)
+					require.Zero(t, cancelCalls)
+					if cancelOperation {
+						c, err := hsm.MachineData[nexusoperations.Cancelation](node)
+						require.NoError(t, err)
+						require.Equal(t, enumspb.NEXUS_OPERATION_CANCELLATION_STATE_FAILED, c.State())
+						require.Equal(t, string(nexus.HandlerErrorTypeNotFound), c.LastAttemptFailure.GetNexusHandlerFailureInfo().GetType())
+						require.Equal(t, "endpoint not registered", c.LastAttemptFailure.Message)
+					} else {
+						op, err := hsm.MachineData[nexusoperations.Operation](node)
+						require.NoError(t, err)
+						require.Equal(t, enumsspb.NEXUS_OPERATION_STATE_FAILED, op.State())
+						require.Len(t, backend.Events, 2)
+						failure := backend.Events[1].GetNexusOperationFailedEventAttributes().GetFailure().GetCause()
+						require.Equal(t, string(nexus.HandlerErrorTypeNotFound), failure.GetNexusHandlerFailureInfo().GetType())
+						require.Equal(t, "endpoint not registered", failure.GetMessage())
 					}
 				}
 			})

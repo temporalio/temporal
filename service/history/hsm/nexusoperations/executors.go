@@ -187,7 +187,7 @@ func (e taskExecutor) executeInvocationTask(ctx context.Context, env hsm.Environ
 			return e.saveResult(ctx, env, ref, nil, handlerError)
 		}
 
-		endpoint, err = e.lookupEndpoint(ctx, namespace.ID(ref.WorkflowKey.NamespaceID), args.endpointID, args.endpointName)
+		endpoint, err = e.lookupEndpoint(ctx, namespace.ID(ref.WorkflowKey.NamespaceID), ns.Name(), args.endpointID, args.endpointName)
 		if err != nil {
 			if errors.As(err, new(*serviceerror.NotFound)) {
 				// The endpoint is not registered, immediately fail the invocation.
@@ -259,7 +259,8 @@ func (e taskExecutor) executeInvocationTask(ctx context.Context, env hsm.Environ
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	callCtx, cancel := context.WithTimeout(invocationCtx, callTimeout)
 	defer cancel()
 	// Set this value on the parent context so that our custom HTTP caller can mutate it since we cannot access response headers directly.
 	callCtx = context.WithValue(callCtx, commonnexus.FailureSourceContextKey, &atomic.Value{})
@@ -373,6 +374,7 @@ type startArgs struct {
 	payload                  *commonpb.Payload
 	nexusLink                nexus.Link
 	namespaceFailoverVersion int64
+	principal                *commonpb.Principal
 }
 
 func (e taskExecutor) loadOperationArgs(
@@ -407,6 +409,7 @@ func (e taskExecutor) loadOperationArgs(
 		attrs := event.GetNexusOperationScheduledEventAttributes()
 		args.payload = attrs.GetInput()
 		args.header = maps.Clone(attrs.GetNexusHeader())
+		args.principal = common.CloneProto(event.GetPrincipal())
 		args.nexusLink = commonnexus.ConvertLinkWorkflowEventToNexusLink(&commonpb.Link_WorkflowEvent{
 			Namespace:  ns.Name().String(),
 			WorkflowId: ref.WorkflowKey.WorkflowID,
@@ -758,7 +761,7 @@ func (e taskExecutor) executeCancelationTask(ctx context.Context, env hsm.Enviro
 			return e.saveCancelationResult(ctx, env, ref, handlerError, args.scheduledEventID)
 		}
 
-		endpoint, err = e.lookupEndpoint(ctx, namespace.ID(ref.WorkflowKey.NamespaceID), args.endpointID, args.endpointName)
+		endpoint, err = e.lookupEndpoint(ctx, namespace.ID(ref.WorkflowKey.NamespaceID), ns.Name(), args.endpointID, args.endpointName)
 		if err != nil {
 			if errors.As(err, new(*serviceerror.NotFound)) {
 				handlerError := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
@@ -783,7 +786,8 @@ func (e taskExecutor) executeCancelationTask(ctx context.Context, env hsm.Enviro
 		callTimeout = min(callTimeout, args.scheduleToCloseTimeout-elapsedSinceScheduled)
 		timeoutType = enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
 	}
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	callCtx, cancel := context.WithTimeout(invocationCtx, callTimeout)
 	defer cancel()
 
 	// Set this value on the parent context so that our custom HTTP caller can mutate it since we cannot access response headers directly.
@@ -884,6 +888,7 @@ type cancelArgs struct {
 	scheduledEventID                                               int64
 	headers                                                        map[string]string
 	payload                                                        *commonpb.Payload
+	principal                                                      *commonpb.Principal
 }
 
 // loadArgsForCancelation loads state from the operation state machine that's the parent of the cancelation machine the
@@ -920,6 +925,7 @@ func (e taskExecutor) loadArgsForCancelation(ctx context.Context, env hsm.Enviro
 		if err != nil {
 			return err
 		}
+		args.principal = common.CloneProto(event.GetPrincipal())
 		if attrs := event.GetNexusOperationScheduledEventAttributes(); attrs != nil {
 			args.headers = maps.Clone(attrs.GetNexusHeader())
 			args.payload = attrs.GetInput()
@@ -1003,15 +1009,18 @@ func (e taskExecutor) executeCancelationBackoffTask(env hsm.Environment, node *h
 	})
 }
 
-// lookupEndpint gets an endpoint from the registry, preferring to look up by ID and falling back to name lookup.
+// lookupEndpoint gets an endpoint from the registry, preferring to look up by ID and optionally falling back to name
+// lookup when EnableNexusEndpointNameFallback is enabled for the namespace.
 // The fallback is a temporary workaround for not implementing endpoint replication, and endpoint ID being a UUID set by
 // the system. We try to get the endpoint by name to support cases where an operator manually created an endpoint with
 // the same name in two replicas.
-func (e taskExecutor) lookupEndpoint(ctx context.Context, namespaceID namespace.ID, endpointID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
+func (e taskExecutor) lookupEndpoint(ctx context.Context, namespaceID namespace.ID, namespaceName namespace.Name, endpointID, endpointName string) (*persistencespb.NexusEndpointEntry, error) {
 	entry, err := e.EndpointRegistry.GetByID(ctx, endpointID)
 	if err != nil {
 		if errors.As(err, new(*serviceerror.NotFound)) {
-			return e.EndpointRegistry.GetByName(ctx, namespaceID, endpointName)
+			if e.Config == nil || e.Config.EnableNexusEndpointNameFallback == nil || e.Config.EnableNexusEndpointNameFallback(namespaceName.String()) {
+				return e.EndpointRegistry.GetByName(ctx, namespaceID, endpointName)
+			}
 		}
 		return nil, err
 	}

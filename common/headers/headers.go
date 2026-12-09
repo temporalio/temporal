@@ -2,6 +2,7 @@ package headers
 
 import (
 	"context"
+	"slices"
 	"strings"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -21,8 +22,9 @@ const (
 	CallerTypeHeaderName = "caller-type"
 	CallOriginHeaderName = "call-initiation"
 
-	PrincipalTypeHeaderName = "temporal-principal-type"
-	PrincipalNameHeaderName = "temporal-principal-name"
+	PrincipalTypeHeaderName        = "temporal-principal-type"
+	PrincipalNameHeaderName        = "temporal-principal-name"
+	PrincipalAuthContextHeaderName = "temporal-principal-auth-context-bin"
 
 	ExperimentHeaderName = "temporal-experiment"
 )
@@ -39,6 +41,14 @@ var (
 		CallOriginHeaderName,
 		PrincipalTypeHeaderName,
 		PrincipalNameHeaderName,
+		PrincipalAuthContextHeaderName,
+	}
+
+	// principalHeaders together describe one principal, so they are always set, stripped, and propagated as a unit.
+	principalHeaders = []string{
+		PrincipalTypeHeaderName,
+		PrincipalNameHeaderName,
+		PrincipalAuthContextHeaderName,
 	}
 )
 
@@ -58,16 +68,23 @@ func GetValues(ctx context.Context, headerNames ...string) []string {
 
 // Propagate propagates version headers from incoming context to outgoing context.
 // It copies all headers to outgoing context only if they are exist in incoming context
-// and doesn't exist in outgoing context already.
+// and doesn't exist in outgoing context already. The principal headers are copied only if
+// none of them exist in outgoing context, so a principal is never assembled from two identities.
 func Propagate(ctx context.Context) context.Context {
 	headersToAppend := make([]string, 0, len(propagateHeaders)*2)
 	mdOutgoing, mdOutgoingExist := metadata.FromOutgoingContext(ctx)
+	outgoingHasPrincipal := slices.ContainsFunc(principalHeaders, func(headerName string) bool {
+		return len(mdOutgoing.Get(headerName)) > 0
+	})
 	for _, headerName := range propagateHeaders {
+		if outgoingHasPrincipal && slices.Contains(principalHeaders, headerName) {
+			continue
+		}
 		if incomingValue := metadata.ValueFromIncomingContext(ctx, headerName); len(incomingValue) > 0 && len(mdOutgoing.Get(headerName)) == 0 {
 			headersToAppend = append(headersToAppend, headerName, incomingValue[0])
 		}
 	}
-	if headersToAppend != nil {
+	if len(headersToAppend) > 0 {
 		if mdOutgoingExist {
 			ctx = metadata.AppendToOutgoingContext(ctx, headersToAppend...)
 		} else {
@@ -122,33 +139,55 @@ func IsExperimentRequested(ctx context.Context, experiment string) bool {
 	return false
 }
 
-// StripPrincipal removes principal headers from incoming metadata to prevent
+// StripIncomingPrincipal removes principal headers from incoming metadata to prevent
 // external callers from spoofing principal identity.
-func StripPrincipal(ctx context.Context) context.Context {
+func StripIncomingPrincipal(ctx context.Context) context.Context {
 	mdIncoming, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return ctx
 	}
-	mdIncoming.Delete(PrincipalTypeHeaderName)
-	mdIncoming.Delete(PrincipalNameHeaderName)
+	for _, headerName := range principalHeaders {
+		mdIncoming.Delete(headerName)
+	}
 	return metadata.NewIncomingContext(ctx, mdIncoming)
 }
 
-// SetPrincipal sets the principal type and name headers in the incoming metadata.
+func stripOutgoingPrincipal(ctx context.Context) context.Context {
+	mdOutgoing, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		return ctx
+	}
+	for _, headerName := range principalHeaders {
+		mdOutgoing.Delete(headerName)
+	}
+	return metadata.NewOutgoingContext(ctx, mdOutgoing)
+}
+
+// SetPrincipal clears any principal in incoming and outgoing gRPC metadata, then sets principal
+// in incoming metadata for Propagate to forward. A nil principal clears both without setting a new one.
 func SetPrincipal(ctx context.Context, principal *commonpb.Principal) context.Context {
+	ctx = stripOutgoingPrincipal(StripIncomingPrincipal(ctx))
+	if principal == nil {
+		return ctx
+	}
 	return setIncomingMD(ctx, map[string]string{
-		PrincipalTypeHeaderName: principal.GetType(),
-		PrincipalNameHeaderName: principal.GetName(),
+		PrincipalTypeHeaderName:        principal.GetType(),
+		PrincipalNameHeaderName:        principal.GetName(),
+		PrincipalAuthContextHeaderName: string(principal.GetAuthContext()),
 	})
 }
 
 // GetPrincipal retrieves the principal from the context headers. Returns nil if principal is not set.
 func GetPrincipal(ctx context.Context) *commonpb.Principal {
-	values := GetValues(ctx, PrincipalTypeHeaderName, PrincipalNameHeaderName)
-	if values[0] == "" && values[1] == "" {
+	values := GetValues(ctx, PrincipalTypeHeaderName, PrincipalNameHeaderName, PrincipalAuthContextHeaderName)
+	if values[0] == "" && values[1] == "" && values[2] == "" {
 		return nil
 	}
-	return &commonpb.Principal{Type: values[0], Name: values[1]}
+	principal := &commonpb.Principal{Type: values[0], Name: values[1]}
+	if values[2] != "" {
+		principal.AuthContext = []byte(values[2])
+	}
+	return principal
 }
 
 // setIncomingMD sets the key-value pairs in the incoming metadata.

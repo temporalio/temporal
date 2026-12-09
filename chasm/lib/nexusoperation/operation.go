@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/callbacks"
 	commonlinks "go.temporal.io/server/common/links"
@@ -68,6 +69,8 @@ type InvocationData struct {
 	Header map[string]string
 	// NexusLinks are the links to the caller(s) that scheduled this operation.
 	NexusLinks []nexus.Link
+	// Principal is the authenticated caller that scheduled the operation.
+	Principal *commonpb.Principal
 }
 
 // TaskGroupName groups invocation and cancellation together for the outbound queue
@@ -83,7 +86,7 @@ type OperationStore interface {
 	OnNexusOperationCompleted(ctx chasm.MutableContext, operation *Operation, result *commonpb.Payload, links []*commonpb.Link) error
 	OnNexusOperationCancellationCompleted(ctx chasm.MutableContext, operation *Operation) error
 	OnNexusOperationCancellationFailed(ctx chasm.MutableContext, operation *Operation, cause *failurepb.Failure) error
-	// NexusOperationInvocationData loads invocation data (Input, Header, NexusLinks) from the scheduled history event.
+	// NexusOperationInvocationData loads invocation data (Input, Header, NexusLinks, Principal) from the scheduled history event.
 	NexusOperationInvocationData(ctx chasm.Context, operation *Operation) (InvocationData, error)
 	WorkflowTypeName() string
 }
@@ -350,7 +353,7 @@ func (o *Operation) HandleNexusCompletion(
 // loadStartArgs is a ReadComponent callback that loads the start arguments from the operation.
 func (o *Operation) loadStartArgs(
 	ctx chasm.Context,
-	_ chasm.NoValue,
+	propagateStandalonePrincipal bool,
 ) (startArgs, error) {
 	var (
 		invocationData InvocationData
@@ -384,6 +387,9 @@ func (o *Operation) loadStartArgs(
 				}),
 			},
 		}
+		if propagateStandalonePrincipal {
+			invocationData.Principal = ctx.ExecutionInfo().StartedByPrincipal
+		}
 	}
 
 	serializedRef, err := ctx.Ref(o)
@@ -406,6 +412,7 @@ func (o *Operation) loadStartArgs(
 		header:                 maps.Clone(invocationData.Header),
 		nexusLinks:             invocationData.NexusLinks,
 		serializedRef:          serializedRef,
+		principal:              common.CloneProto(invocationData.Principal),
 	}, nil
 }
 

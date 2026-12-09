@@ -6,8 +6,139 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	commonpb "go.temporal.io/api/common/v1"
+	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/grpc/metadata"
 )
+
+func TestPrincipalRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		principal *commonpb.Principal
+		expected  *commonpb.Principal
+	}{
+		{name: "absent principal"},
+		{name: "empty principal", principal: &commonpb.Principal{}},
+		{
+			name:      "principal without auth context",
+			principal: &commonpb.Principal{Type: "user", Name: "alice"},
+			expected:  &commonpb.Principal{Type: "user", Name: "alice"},
+		},
+		{
+			name:      "principal with binary auth context",
+			principal: &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte{0xff, 0x00, 0x80}},
+			expected:  &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte{0xff, 0x00, 0x80}},
+		},
+		{
+			name:      "auth context only",
+			principal: &commonpb.Principal{AuthContext: []byte{0xff, 0x00, 0x80}},
+			expected:  &commonpb.Principal{AuthContext: []byte{0xff, 0x00, 0x80}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := SetPrincipal(t.Context(), tt.principal)
+			protorequire.ProtoEqual(t, tt.expected, GetPrincipal(ctx))
+		})
+	}
+	ctx := SetPrincipal(t.Context(), nil)
+	require.Nil(t, GetPrincipal(ctx))
+	_, ok := metadata.FromIncomingContext(ctx)
+	require.False(t, ok)
+
+	_, ok = metadata.FromOutgoingContext(Propagate(t.Context()))
+	require.False(t, ok)
+}
+
+func TestStripIncomingPrincipal(t *testing.T) {
+	t.Parallel()
+
+	principal := &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte{0xff, 0x00, 0x80}}
+	ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(ClientNameHeaderName, "sdk"))
+	ctx = SetPrincipal(ctx, principal)
+
+	stripped := StripIncomingPrincipal(ctx)
+	require.Nil(t, GetPrincipal(stripped))
+	md, ok := metadata.FromIncomingContext(stripped)
+	require.True(t, ok)
+	require.Equal(t, metadata.Pairs(ClientNameHeaderName, "sdk"), md)
+	protorequire.ProtoEqual(t, principal, GetPrincipal(ctx))
+}
+
+func TestSetPrincipalReplacesExisting(t *testing.T) {
+	t.Parallel()
+
+	existing := &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte("alice-id")}
+	tests := []struct {
+		name      string
+		principal *commonpb.Principal
+	}{
+		{name: "nil principal"},
+		{name: "principal without auth context", principal: &commonpb.Principal{Type: "service-account", Name: "bot"}},
+		{name: "principal with auth context", principal: &commonpb.Principal{Type: "service-account", Name: "bot", AuthContext: []byte("bot-id")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs(ClientNameHeaderName, "sdk"))
+			ctx = Propagate(SetPrincipal(ctx, existing))
+			ctx = SetPrincipal(ctx, tt.principal)
+			protorequire.ProtoEqual(t, tt.principal, GetPrincipal(ctx))
+			require.Equal(t, "sdk", GetValues(ctx, ClientNameHeaderName)[0])
+
+			md, ok := metadata.FromOutgoingContext(Propagate(ctx))
+			require.True(t, ok)
+			require.Equal(t, []string{"sdk"}, md.Get(ClientNameHeaderName))
+			protorequire.ProtoEqual(t, tt.principal, GetPrincipal(metadata.NewIncomingContext(t.Context(), md)))
+		})
+	}
+}
+
+func TestPropagatePrincipal(t *testing.T) {
+	t.Parallel()
+
+	alicePrincipal := &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte{0xff, 0x00, 0x80}}
+
+	tests := []struct {
+		name     string
+		outgoing metadata.MD
+		expected *commonpb.Principal
+	}{
+		{
+			name:     "new outgoing metadata",
+			expected: alicePrincipal,
+		},
+		{
+			name:     "existing outgoing metadata without principal",
+			outgoing: metadata.Pairs(ClientNameHeaderName, "sdk"),
+			expected: alicePrincipal,
+		},
+		{
+			name:     "existing outgoing principal is not merged with incoming",
+			outgoing: metadata.Pairs(PrincipalAuthContextHeaderName, "other-id"),
+			expected: &commonpb.Principal{AuthContext: []byte("other-id")},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := SetPrincipal(t.Context(), alicePrincipal)
+			if tt.outgoing != nil {
+				ctx = metadata.NewOutgoingContext(ctx, tt.outgoing)
+			}
+			md, ok := metadata.FromOutgoingContext(Propagate(ctx))
+			require.True(t, ok)
+			ctx = metadata.NewIncomingContext(t.Context(), md)
+			protorequire.ProtoEqual(t, tt.expected, GetPrincipal(ctx))
+		})
+	}
+}
 
 func TestPropagate_CreateNewOutgoingContext(t *testing.T) {
 	t.Parallel()

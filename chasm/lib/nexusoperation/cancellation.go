@@ -10,6 +10,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/chasm"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 )
 
@@ -69,6 +70,7 @@ type cancelArgs struct {
 	startToCloseTimeout    time.Duration
 	headers                map[string]string
 	payload                *commonpb.Payload
+	principal              *commonpb.Principal
 }
 
 func (c *Cancellation) onCompleted(ctx chasm.MutableContext) error {
@@ -92,7 +94,7 @@ func (c *Cancellation) onFailed(ctx chasm.MutableContext, failure *failurepb.Fai
 // loadArgs loads the cancel arguments from the cancellation and its parent operation.
 func (c *Cancellation) loadArgs(
 	ctx chasm.Context,
-	_ chasm.NoValue,
+	propagateStandalonePrincipal bool,
 ) (cancelArgs, error) {
 	op := c.Operation.Get(ctx)
 
@@ -108,6 +110,9 @@ func (c *Cancellation) loadArgs(
 		invocationData = InvocationData{
 			Input:  requestData.GetInput(),
 			Header: requestData.GetNexusHeader(),
+		}
+		if propagateStandalonePrincipal {
+			invocationData.Principal = ctx.ExecutionInfo().StartedByPrincipal
 		}
 	}
 
@@ -125,6 +130,7 @@ func (c *Cancellation) loadArgs(
 		startToCloseTimeout:    op.GetStartToCloseTimeout().AsDuration(),
 		headers:                maps.Clone(invocationData.Header),
 		payload:                invocationData.Input,
+		principal:              common.CloneProto(invocationData.Principal),
 	}, nil
 }
 

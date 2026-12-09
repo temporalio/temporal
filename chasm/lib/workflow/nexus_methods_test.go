@@ -7,15 +7,45 @@ import (
 
 	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/nexusoperation"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/tests"
 )
+
+func TestNexusOperationInvocationDataUsesScheduledPrincipal(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		principal *commonpb.Principal
+	}{
+		{name: "no recorded principal"},
+		{name: "legacy principal", principal: &commonpb.Principal{Type: "users", Name: "worker"}},
+		{name: "with auth context", principal: &commonpb.Principal{Type: "users", Name: "worker", AuthContext: []byte("worker-id")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tcx := newTestContext(t, defaultConfig)
+			event, key := scheduleOperation(t, tcx)
+			event.Principal = tc.principal
+			tcx.backend.HandleLoadHistoryEvent = func(context.Context, []byte) (*historypb.HistoryEvent, error) {
+				return event, nil
+			}
+			op := tcx.wf.Operations[key].Get(tcx.chasmCtx)
+			data, err := tcx.wf.NexusOperationInvocationData(tcx.chasmCtx, op)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, tc.principal, data.Principal)
+		})
+	}
+}
 
 func TestBuildPendingNexusOperationInfos_CircuitBreaker(t *testing.T) {
 	for _, endpoint := range []string{"endpoint", commonnexus.SystemEndpoint} {
