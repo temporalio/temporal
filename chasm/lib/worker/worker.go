@@ -234,7 +234,7 @@ func activityBindingMutations(heartbeats []*workerpb.WorkerHeartbeat) (map[strin
 				operations = make(map[string]workerpb.TaskBinding_Operation)
 				lastOperation[workerKey] = operations
 			}
-			operations[string(token)] = operation
+			operations[taskTokenKey(token)] = operation
 		}
 	}
 	byWorker := make(map[string]set.Mutation[string], len(lastOperation))
