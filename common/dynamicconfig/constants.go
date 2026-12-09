@@ -1431,6 +1431,13 @@ Default is 0, means, namespace will be deleted immediately.`,
 		`MatchingNamespaceRPS is namespace rate limit per second for each matching host. 
 If value less or equal to 0, will fall back to MatchingRPS`,
 	)
+	MatchingMaxLoadedSingleSessionQueuesGlobal = NewGlobalIntSetting(
+		"matching.maxLoadedSingleSessionQueuesGlobal",
+		1000,
+		`Cluster-wide maximum number of loaded single-session sticky partitions per namespace.
+Each matching node enforces the limit divided by the number of matching nodes, rounded down.
+A non-positive value disables enforcement.`,
+	)
 	MatchingPersistenceMaxQPS = NewGlobalIntSetting(
 		"matching.persistenceMaxQPS",
 		3000,

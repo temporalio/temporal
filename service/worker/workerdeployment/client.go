@@ -57,7 +57,7 @@ type Client interface {
 		namespaceEntry *namespace.Namespace,
 		version string,
 		reportTaskQueueStats bool,
-	) (*deploymentpb.WorkerDeploymentVersionInfo, []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, error)
+	) (*deploymentpb.WorkerDeploymentVersionInfo, []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, int64, error)
 
 	DescribeWorkerDeployment(
 		ctx context.Context,
@@ -432,11 +432,12 @@ func (d *ClientImpl) DescribeVersion(
 ) (
 	_ *deploymentpb.WorkerDeploymentVersionInfo,
 	_ []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue,
+	_ int64,
 	retErr error,
 ) {
 	v, err := worker_versioning.WorkerDeploymentVersionFromStringV31(version)
 	if err != nil {
-		return nil, nil, serviceerror.NewInvalidArgumentf("invalid version string %q, expected format is \"<deployment_name>.<build_id>\"", version)
+		return nil, nil, 0, serviceerror.NewInvalidArgumentf("invalid version string %q, expected format is \"<deployment_name>.<build_id>\"", version)
 	}
 	deploymentName := v.GetDeploymentName()
 	buildID := v.GetBuildId()
@@ -446,25 +447,25 @@ func (d *ClientImpl) DescribeVersion(
 
 	// validate deployment name
 	if err = validateVersionWfParams(worker_versioning.WorkerDeploymentNameFieldName, deploymentName, d.maxIDLengthLimit()); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	// validate buildID
 	if err = validateVersionWfParams(worker_versioning.WorkerDeploymentBuildIDFieldName, buildID, d.maxIDLengthLimit()); err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	versionState, err := d.queryVersionState(ctx, namespaceEntry, deploymentName, buildID)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			return nil, nil, serviceerror.NewNotFound("Worker Deployment Version not found")
+			return nil, nil, 0, serviceerror.NewNotFound("Worker Deployment Version not found")
 		}
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
-	tqInfos, err := d.getTaskQueueDetails(ctx, namespaceEntry.ID(), versionState, reportTaskQueueStats)
+	tqInfos, loadedSingleSessionQueues, err := d.getTaskQueueDetails(ctx, namespaceEntry.ID(), versionState, reportTaskQueueStats)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
 
 	versionInfo := versionStateToVersionInfo(versionState, tqInfos)
@@ -474,13 +475,13 @@ func (d *ClientImpl) DescribeVersion(
 	if err != nil {
 		// WCI may not exist if no compute config was ever set.
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); !ok {
-			return nil, nil, err
+			return nil, nil, 0, err
 		}
 	} else {
 		versionInfo.ComputeConfig = wciSpecToComputeConfig(wciDesc.Spec)
 	}
 
-	return versionInfo, tqInfos, nil
+	return versionInfo, tqInfos, loadedSingleSessionQueues, nil
 }
 
 func (d *ClientImpl) queryWorkflowWithRetry(ctx context.Context, req *historyservice.QueryWorkflowRequest) (*historyservice.QueryWorkflowResponse, error) {
@@ -1737,9 +1738,9 @@ func (d *ClientImpl) getTaskQueueDetails(
 	namespaceID namespace.ID,
 	state *deploymentspb.VersionLocalState,
 	reportTaskQueueStats bool,
-) ([]*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, error) {
+) ([]*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue, int64, error) {
 	if state == nil {
-		return nil, nil
+		return nil, 0, nil
 	}
 
 	tqOutputs := []*workflowservice.DescribeWorkerDeploymentVersionResponse_VersionTaskQueue{}
@@ -1752,9 +1753,10 @@ func (d *ClientImpl) getTaskQueueDetails(
 		}
 	}
 	if len(tqOutputs) == 0 {
-		return nil, nil
+		return nil, 0, nil
 	}
 
+	var loadedSingleSessionQueues int64
 	// Only query the matching service for task queue stats if requested since it's an expensive operation.
 	if reportTaskQueueStats {
 		tqInputs := []*matchingservice.DescribeVersionedTaskQueuesRequest_VersionTaskQueue{}
@@ -1785,8 +1787,10 @@ func (d *ClientImpl) getTaskQueueDetails(
 				VersionTaskQueues: tqInputs,
 			})
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+
+		loadedSingleSessionQueues = tqResp.GetLoadedSingleSessionQueues()
 
 		tqKey := func(tqName string, tqType enumspb.TaskQueueType) string { return fmt.Sprintf("%s-%d", tqName, tqType) }
 		tqRespMap := make(map[string]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue)
@@ -1802,11 +1806,11 @@ func (d *ClientImpl) getTaskQueueDetails(
 				continue
 			}
 			// This *should* never happen, but in case it does, we should error instead of returning partial results.
-			return nil, serviceerror.NewNotFoundf("task queue %s of type %s not found in this version", tq.Name, tq.Type)
+			return nil, 0, serviceerror.NewNotFoundf("task queue %s of type %s not found in this version", tq.Name, tq.Type)
 		}
 	}
 
-	return tqOutputs, nil
+	return tqOutputs, loadedSingleSessionQueues, nil
 }
 
 func (d *ClientImpl) deploymentStateToDeploymentInfo(deploymentName string, state *deploymentspb.WorkerDeploymentLocalState) (*deploymentpb.WorkerDeploymentInfo, error) {
@@ -1887,12 +1891,12 @@ func makeDeploymentQuery(version string) string {
 
 func (d *ClientImpl) IsVersionMissingTaskQueues(ctx context.Context, namespaceEntry *namespace.Namespace, prevCurrentVersion, newVersion string) (bool, error) {
 	// Check if all the task-queues in the prevCurrentVersion are present in the newCurrentVersion (newVersion is either the new ramping version or the new current version)
-	prevCurrentVersionInfo, _, err := d.DescribeVersion(ctx, namespaceEntry, prevCurrentVersion, false)
+	prevCurrentVersionInfo, _, _, err := d.DescribeVersion(ctx, namespaceEntry, prevCurrentVersion, false)
 	if err != nil {
 		return false, describeVersionFailedPrecondition(prevCurrentVersion, err)
 	}
 
-	newVersionInfo, _, err := d.DescribeVersion(ctx, namespaceEntry, newVersion, false)
+	newVersionInfo, _, _, err := d.DescribeVersion(ctx, namespaceEntry, newVersion, false)
 	if err != nil {
 		return false, describeVersionFailedPrecondition(newVersion, err)
 	}

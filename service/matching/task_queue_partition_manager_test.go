@@ -2049,11 +2049,12 @@ type capturingTaskMatchHook struct {
 }
 
 type capturedTaskMatchDetails struct {
-	TaskQueueName        string
-	TaskQueueType        enumspb.TaskQueueType
-	SyncMatchOutcome     hooks.SyncMatchOutcome
-	DeploymentVersion    *deploymentpb.WorkerDeploymentVersion
-	SingleSessionOptions hooks.SingleSessionOptions
+	TaskQueueName             string
+	TaskQueueType             enumspb.TaskQueueType
+	SyncMatchOutcome          hooks.SyncMatchOutcome
+	DeploymentVersion         *deploymentpb.WorkerDeploymentVersion
+	SingleSessionOptions      hooks.SingleSessionOptions
+	LoadedSingleSessionQueues int64
 }
 
 func (h *capturingTaskMatchHook) Create(details *hooks.TaskHookFactoryCreateDetails) hooks.TaskHook {
@@ -2072,10 +2073,11 @@ func (h *capturingTaskMatchHook) ProcessTaskAdd(ctx context.Context, event *hook
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	details := capturedTaskMatchDetails{
-		TaskQueueName:        h.taskQueueName,
-		TaskQueueType:        h.taskQueueType,
-		SyncMatchOutcome:     event.SyncMatchOutcome,
-		SingleSessionOptions: event.SingleSessionOptions,
+		TaskQueueName:             h.taskQueueName,
+		TaskQueueType:             h.taskQueueType,
+		SyncMatchOutcome:          event.SyncMatchOutcome,
+		SingleSessionOptions:      event.SingleSessionOptions,
+		LoadedSingleSessionQueues: event.LoadedSingleSessionQueues,
 	}
 	if event.DeploymentVersion != nil {
 		details.DeploymentVersion = &deploymentpb.WorkerDeploymentVersion{

@@ -202,6 +202,7 @@ type (
 		metricsHandler                metrics.Handler
 		partitionsLock                sync.RWMutex // locks mutation of partitions
 		partitions                    map[tqid.PartitionKey]taskQueuePartitionManager
+		singleSessionPartitions       map[namespace.ID]map[tqid.PartitionKey]struct{} // guarded by partitionsLock
 		namespaceStateUnloads         sync.WaitGroup
 		gaugeMetrics                  gaugeMetrics // per-namespace task queue counters
 		config                        *Config
@@ -445,7 +446,7 @@ func (e *matchingEngineImpl) onNamespaceStateChange(ns *namespace.Namespace, del
 		}
 		stateChanged := e.namespaceStateTagValue(pm.Namespace()) != e.namespaceStateTagValue(ns)
 		if deletedFromDB || stateChanged {
-			delete(e.partitions, key)
+			e.removeTaskQueuePartitionLocked(key, ns.ID())
 			unloaded = append(unloaded, pm)
 		}
 	}
@@ -686,24 +687,45 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 	partition tqid.Partition,
 	create bool,
 	loadCause loadCause,
-) (retPM taskQueuePartitionManager, retCreated bool, retErr error) {
-	defer func() {
-		if retErr != nil || retPM == nil {
-			return
-		}
-		// Runs after the deferred partitionsLock.Unlock below, so Start is outside the lock.
-		if retCreated {
-			retPM.Start()
-			e.watchRouteChange(partition)
-		}
-		if retErr = retPM.WaitUntilInitialized(ctx); retErr != nil {
-			e.unloadTaskQueuePartition(retPM, unloadCauseInitError)
-		}
-	}()
+) (taskQueuePartitionManager, bool, error) {
+	return e.getOrLoadTaskQueuePartitionManager(ctx, partition, create, loadCause, false)
+}
 
+func (e *matchingEngineImpl) getOrLoadTaskQueuePartitionManager(
+	ctx context.Context,
+	partition tqid.Partition,
+	create bool,
+	loadCause loadCause,
+	singleSessionPoll bool,
+) (taskQueuePartitionManager, bool, error) {
+	pm, created, err := e.lookupOrCreateTaskQueuePartitionManager(partition, create, loadCause, singleSessionPoll)
+	if err != nil || pm == nil {
+		return pm, created, err
+	}
+	if created {
+		pm.Start()
+		e.watchRouteChange(partition)
+	}
+	if err := pm.WaitUntilInitialized(ctx); err != nil {
+		e.unloadTaskQueuePartition(pm, unloadCauseInitError)
+		return pm, created, err
+	}
+	return pm, created, nil
+}
+
+func (e *matchingEngineImpl) lookupOrCreateTaskQueuePartitionManager(
+	partition tqid.Partition,
+	create bool,
+	loadCause loadCause,
+	singleSessionPoll bool,
+) (taskQueuePartitionManager, bool, error) {
 	key := partition.Key()
+	namespaceID := namespace.ID(partition.NamespaceId())
 	e.partitionsLock.RLock()
 	pm, ok := e.partitions[key]
+	if ok && singleSessionPoll {
+		_, ok = e.singleSessionPartitions[namespaceID][key]
+	}
 	e.partitionsLock.RUnlock()
 	if ok {
 		return pm, false, nil
@@ -715,7 +737,6 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 
 	// Outside the lock because this may read through to persistence. It also makes the cache-only
 	// read below succeed, since a readthrough populates the cache.
-	namespaceID := namespace.ID(partition.NamespaceId())
 	if _, err := e.namespaceRegistry.GetNamespaceByID(namespaceID); err != nil {
 		return nil, false, err
 	}
@@ -725,6 +746,14 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 	defer e.partitionsLock.Unlock()
 	pm, ok = e.partitions[key]
 	if ok {
+		if singleSessionPoll {
+			if pm.Partition().Kind() != enumspb.TASK_QUEUE_KIND_STICKY {
+				return nil, false, serviceerror.NewInvalidArgument("single-session poll requires a sticky task queue partition")
+			}
+			if err := e.admitSingleSessionPartitionLocked(key, namespaceID); err != nil {
+				return nil, false, err
+			}
+		}
 		return pm, false, nil
 	}
 
@@ -738,12 +767,62 @@ func (e *matchingEngineImpl) getTaskQueuePartitionManager(
 	if err != nil {
 		return nil, false, err
 	}
+	if singleSessionPoll {
+		if err := e.admitSingleSessionPartitionLocked(key, namespaceID); err != nil {
+			return nil, false, err
+		}
+	}
 	newPM, err := e.buildTaskQueuePartitionManager(namespaceEntry, partition, loadCause)
 	if err != nil {
+		e.removeTaskQueuePartitionLocked(key, namespaceID)
 		return nil, false, err
 	}
 	e.partitions[key] = newPM
 	return newPM, true, nil
+}
+
+// admitSingleSessionPartitionLocked reserves capacity before the partition starts accepting polls.
+func (e *matchingEngineImpl) admitSingleSessionPartitionLocked(key tqid.PartitionKey, nsID namespace.ID) error {
+	partitions := e.singleSessionPartitions[nsID]
+	if _, counted := partitions[key]; counted {
+		return nil
+	}
+	globalLimit := e.config.MaxLoadedSingleSessionQueuesGlobal()
+	if globalLimit > 0 && len(partitions) >= globalLimit/max(1, e.serviceResolver.MemberCount()) {
+		return &serviceerror.ResourceExhausted{
+			Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT,
+			Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+			Message: "This matching node has reached its share of the namespace's single-session sticky partition limit.",
+		}
+	}
+	if partitions == nil {
+		if e.singleSessionPartitions == nil {
+			e.singleSessionPartitions = make(map[namespace.ID]map[tqid.PartitionKey]struct{})
+		}
+		partitions = make(map[tqid.PartitionKey]struct{})
+		e.singleSessionPartitions[nsID] = partitions
+	}
+	partitions[key] = struct{}{}
+	return nil
+}
+
+func (e *matchingEngineImpl) removeTaskQueuePartitionLocked(key tqid.PartitionKey, nsID namespace.ID) {
+	delete(e.partitions, key)
+	partitions := e.singleSessionPartitions[nsID]
+	delete(partitions, key)
+	if len(partitions) == 0 {
+		delete(e.singleSessionPartitions, nsID)
+	}
+}
+
+func (e *matchingEngineImpl) estimateLoadedSingleSessionQueues(nsID namespace.ID) int64 {
+	e.partitionsLock.RLock()
+	localCount := len(e.singleSessionPartitions[nsID])
+	e.partitionsLock.RUnlock()
+	if localCount == 0 {
+		return 0
+	}
+	return int64(localCount) * int64(e.serviceResolver.MemberCount())
 }
 
 func (e *matchingEngineImpl) buildTaskQueuePartitionManager(
@@ -1784,6 +1863,20 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 	ctx context.Context,
 	request *matchingservice.DescribeTaskQueueRequest,
 ) (*matchingservice.DescribeTaskQueueResponse, error) {
+	response, err := e.describeTaskQueue(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	if request.GetDescRequest().GetReportStats() {
+		taskqueue.SetLoadedSingleSessionQueues(response.GetDescResponse(), e.estimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())))
+	}
+	return response, nil
+}
+
+func (e *matchingEngineImpl) describeTaskQueue(
+	ctx context.Context,
+	request *matchingservice.DescribeTaskQueueRequest,
+) (*matchingservice.DescribeTaskQueueResponse, error) {
 	req := request.GetDescRequest()
 
 	// This has been deprecated.
@@ -2105,6 +2198,23 @@ func (e *matchingEngineImpl) DescribeVersionedTaskQueues(
 	ctx context.Context,
 	request *matchingservice.DescribeVersionedTaskQueuesRequest,
 ) (*matchingservice.DescribeVersionedTaskQueuesResponse, error) {
+	if len(request.GetVersionTaskQueues()) == 0 {
+		return &matchingservice.DescribeVersionedTaskQueuesResponse{}, nil
+	}
+	queues, err := e.describeVersionedTaskQueueStats(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	return &matchingservice.DescribeVersionedTaskQueuesResponse{
+		VersionTaskQueues:         queues,
+		LoadedSingleSessionQueues: e.estimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())),
+	}, nil
+}
+
+func (e *matchingEngineImpl) describeVersionedTaskQueueStats(
+	ctx context.Context,
+	request *matchingservice.DescribeVersionedTaskQueuesRequest,
+) ([]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue, error) {
 	partition, err := tqid.PartitionFromProto(request.TaskQueue, request.GetNamespaceId(), request.TaskQueueType)
 	if err != nil {
 		return nil, err
@@ -2118,10 +2228,10 @@ func (e *matchingEngineImpl) DescribeVersionedTaskQueues(
 	cacheKey := fmt.Sprintf("dvtq:%s", worker_versioning.WorkerDeploymentVersionToStringV31(request.Version))
 	if cached := pm.GetCache(cacheKey); cached != nil {
 		//revive:disable-next-line:unchecked-type-assertion
-		return cached.(*matchingservice.DescribeVersionedTaskQueuesResponse), nil
+		return cached.([]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue), nil
 	}
 
-	resp := &matchingservice.DescribeVersionedTaskQueuesResponse{}
+	queues := make([]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue, 0, len(request.VersionTaskQueues))
 	for _, tq := range request.VersionTaskQueues {
 		tqResp, err := e.matchingRawClient.DescribeTaskQueue(ctx,
 			&matchingservice.DescribeTaskQueueRequest{
@@ -2139,7 +2249,7 @@ func (e *matchingEngineImpl) DescribeVersionedTaskQueues(
 		if err != nil {
 			return nil, err
 		}
-		resp.VersionTaskQueues = append(resp.VersionTaskQueues,
+		queues = append(queues,
 			&matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue{
 				Name:               tq.Name,
 				Type:               tq.Type,
@@ -2148,8 +2258,8 @@ func (e *matchingEngineImpl) DescribeVersionedTaskQueues(
 			})
 	}
 
-	pm.PutCache(cacheKey, resp)
-	return resp, nil
+	pm.PutCache(cacheKey, queues)
+	return queues, nil
 }
 
 func (e *matchingEngineImpl) DescribeTaskQueuePartition(
@@ -3682,7 +3792,12 @@ func (e *matchingEngineImpl) pollTask(
 	partition tqid.Partition,
 	pollMetadata *pollMetadata,
 ) (*internalTask, bool, error) {
-	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, true, loadCausePoll)
+	singleSessionPoll := partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
+		pollMetadata.sessionOptions.GetSingleSession() != nil
+	if singleSessionPoll && pollMetadata.workerInstanceKey != "" && e.shutdownWorkers.Get(pollMetadata.workerInstanceKey) != nil {
+		return nil, false, errNoTasks
+	}
+	pm, _, err := e.getOrLoadTaskQueuePartitionManager(ctx, partition, true, loadCausePoll, singleSessionPoll)
 	if err != nil {
 		return nil, false, err
 	}
@@ -3825,7 +3940,7 @@ func (e *matchingEngineImpl) unloadTaskQueuePartitionByKey(
 		e.partitionsLock.Unlock()
 		return false
 	}
-	delete(e.partitions, key)
+	e.removeTaskQueuePartitionLocked(key, namespace.ID(partition.NamespaceId()))
 	e.partitionsLock.Unlock()
 	foundTQM.Stop(unloadCause)
 	return true
