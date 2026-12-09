@@ -1751,7 +1751,7 @@ func (s *standaloneActivityTestSuite) TestEagerStartFallsBackWhenMatchingDenies(
 	}
 
 	backlogged := start(backloggedActivityID, false, 1)
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		response, err := env.FrontendClient().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
 			Namespace:     env.Namespace().String(),
 			TaskQueue:     &taskqueuepb.TaskQueue{Name: taskQueue},
@@ -1759,7 +1759,7 @@ func (s *standaloneActivityTestSuite) TestEagerStartFallsBackWhenMatchingDenies(
 			ReportStats:   true,
 		})
 		return err == nil && response.GetStats().GetApproximateBacklogCount() >= 1
-	}, 10*time.Second, 100*time.Millisecond, "backlogged standalone activity never reached Matching")
+	}, await.Timeout(10*time.Second), await.Messagef("backlogged standalone activity never reached Matching"))
 
 	eager := start(eagerActivityID, true, 5)
 	require.Nil(t, eager.GetEagerActivityTask(), "Matching denial must fall back to normal dispatch")

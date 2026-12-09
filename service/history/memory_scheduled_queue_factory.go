@@ -28,6 +28,7 @@ type (
 		Config            *configs.Config
 		TimeSource        clock.TimeSource
 		ChasmRegistry     *chasm.Registry
+		ChasmEngine       chasm.Engine
 		MetricsHandler    metrics.Handler
 		TracerProvider    trace.TracerProvider
 		Logger            log.SnTaggedLogger
@@ -45,6 +46,7 @@ type (
 		workflowCache     wcache.Cache
 		timeSource        clock.TimeSource
 		chasmRegistry     *chasm.Registry
+		chasmEngine       chasm.Engine
 		metricsHandler    metrics.Handler
 		tracer            trace.Tracer
 		logger            log.SnTaggedLogger
@@ -87,6 +89,7 @@ func NewMemoryScheduledQueueFactory(
 		workflowCache:     params.WorkflowCache,
 		timeSource:        params.TimeSource,
 		chasmRegistry:     params.ChasmRegistry,
+		chasmEngine:       params.ChasmEngine,
 		metricsHandler:    metricsHandler,
 		tracer:            params.TracerProvider.Tracer(telemetry.ComponentQueueMemory),
 		logger:            logger,
@@ -118,7 +121,7 @@ func (f *memoryScheduledQueueFactory) CreateQueue(
 		f.metricsHandler,
 		shardCtx.GetConfig(),
 		nil,
-		nil,
+		f.chasmEngine,
 	)
 	if f.executorWrapper != nil {
 		speculativeTaskExecutor = f.executorWrapper.Wrap(speculativeTaskExecutor)
