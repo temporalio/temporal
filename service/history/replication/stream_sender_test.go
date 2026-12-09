@@ -110,6 +110,7 @@ func (s *streamSenderSuite) SetupTest() {
 		s.clientShardKey,
 		s.serverShardKey,
 		s.config,
+		nil,
 	)
 	s.senderFlowController = NewMockSenderFlowController(s.controller)
 	s.streamSender.flowController = s.senderFlowController
@@ -117,6 +118,28 @@ func (s *streamSenderSuite) SetupTest() {
 
 func (s *streamSenderSuite) TearDownTest() {
 	s.controller.Finish()
+}
+
+func (s *streamSenderSuite) TestRetryContextEndsWhenTheSenderStopsOrTheStreamEnds() {
+	// The sender has no failpoint registry here: the retry context behaves the same without one.
+	s.Run("the sender stops", func() {
+		retryCtx, cancel := s.streamSender.retryContext(context.Background())
+		defer cancel()
+		s.NoError(retryCtx.Err())
+
+		s.streamSender.shutdownChan.Shutdown()
+		<-retryCtx.Done()
+		s.ErrorIs(retryCtx.Err(), context.Canceled)
+	})
+	s.Run("the stream ends", func() {
+		streamCtx, endStream := context.WithCancel(context.Background())
+		retryCtx, cancel := s.streamSender.retryContext(streamCtx)
+		defer cancel()
+
+		endStream()
+		<-retryCtx.Done()
+		s.ErrorIs(retryCtx.Err(), context.Canceled)
+	})
 }
 
 func (s *streamSenderSuite) TestRecvSyncReplicationState_SingleStack_Success() {
@@ -712,6 +735,7 @@ func (s *streamSenderSuite) TestSendCatchUp_SingleStack_NoQueueState() {
 
 func (s *streamSenderSuite) TestSendLive() {
 	channel := make(chan struct{})
+	doneSending := make(chan struct{})
 	watermark0 := rand.Int63()
 	watermark1 := watermark0 + 1 + rand.Int63n(100)
 	watermark2 := watermark1 + 1 + rand.Int63n(100)
@@ -759,12 +783,14 @@ func (s *streamSenderSuite) TestSendLive() {
 		s.server.EXPECT().Send(gomock.Any()).DoAndReturn(func(resp *historyservice.StreamWorkflowReplicationMessagesResponse) error {
 			s.Equal(watermark2, resp.GetMessages().ExclusiveHighWatermark)
 			s.NotNil(resp.GetMessages().ExclusiveHighWatermarkTime)
+			close(doneSending)
 			return nil
 		}),
 	)
 	go func() {
 		channel <- struct{}{}
 		channel <- struct{}{}
+		<-doneSending
 		s.streamSender.shutdownChan.Shutdown()
 	}()
 	err := s.streamSender.sendLive(

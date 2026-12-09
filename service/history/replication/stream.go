@@ -58,10 +58,7 @@ func WrapEventLoop(
 	streamRetryPolicy := backoff.NewExponentialRetryPolicy(500 * time.Millisecond).
 		WithMaximumAttempts(dc.ReplicationStreamEventLoopRetryMaxAttempts()).
 		WithMaximumInterval(time.Second * 2)
-	ops := func() error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	ops := func(context.Context) error {
 		err := originalEventLoop()
 
 		if err != nil {
@@ -87,7 +84,7 @@ func WrapEventLoop(
 		// shutdown case
 		return nil
 	}
-	_ = backoff.ThrottleRetry(ops, streamRetryPolicy, isRetryableError)
+	_ = backoff.ThrottleRetryContext(ctx, ops, streamRetryPolicy, isRetryableError)
 }
 
 func livenessMonitor(
