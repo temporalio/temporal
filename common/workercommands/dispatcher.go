@@ -12,6 +12,7 @@ import (
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
+	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -73,6 +74,9 @@ func (d *Dispatcher) Execute(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
+	// Workflow heartbeat notifications are worker commands that dispatch directly to avoid
+	// outbound queue delays. See service/history/workflow/workflow_heartbeat_notification.go.
+	// TODO: Unify worker command delivery mechanisms.
 	if !d.config.EnableCancelActivityWorkerCommand(namespaceName) {
 		d.logger.Info("Worker commands feature disabled, dropping task",
 			tag.WorkflowNamespace(namespaceName),
@@ -94,49 +98,44 @@ func (d *Dispatcher) Execute(
 	return d.dispatchToWorker(ctx, task, namespaceName)
 }
 
+// NewDispatchRequest builds the request to send worker commands to a worker control queue.
+func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.WorkerCommand) (*matchingservice.DispatchNexusTaskRequest, error) {
+	// SDK Core decodes the binary protobuf body directly.
+	requestData, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode worker commands request: %w", err)
+	}
+	return &matchingservice.DispatchNexusTaskRequest{
+		NamespaceId: namespaceID,
+		TaskQueue: &taskqueuepb.TaskQueue{
+			Name: controlQueue,
+			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
+		},
+		Request: &nexuspb.Request{
+			Variant: &nexuspb.Request_StartOperation{
+				StartOperation: &nexuspb.StartOperationRequest{
+					Service:   ServiceName,
+					Operation: OperationName,
+					Payload: &commonpb.Payload{
+						Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingProto)},
+						Data:     requestData,
+					},
+				},
+			},
+		},
+	}, nil
+}
+
 func (d *Dispatcher) dispatchToWorker(
 	ctx context.Context,
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
-	request := &workerservicepb.ExecuteCommandsRequest{
-		Commands: task.Commands,
-	}
-	// Encode as binary/protobuf using the standard Temporal payload format.
-	// Worker commands are handled directly by SDK Core (not by lang-SDK Nexus handlers),
-	// so we use binary/protobuf which Core can decode natively via prost. The standard
-	// payload.Encode() uses json/protobuf encoding, which Core does not support because
-	// it normally delegates Nexus payload deserialization to the lang SDK.
-	requestData, err := proto.Marshal(request)
+	request, err := NewDispatchRequest(task.NamespaceID, task.Destination, task.Commands)
 	if err != nil {
-		return fmt.Errorf("failed to encode worker commands request: %w", err)
+		return err
 	}
-	requestPayload := &commonpb.Payload{
-		Metadata: map[string][]byte{
-			"encoding": []byte("binary/protobuf"),
-		},
-		Data: requestData,
-	}
-
-	nexusRequest := &nexuspb.Request{
-		Header: map[string]string{},
-		Variant: &nexuspb.Request_StartOperation{
-			StartOperation: &nexuspb.StartOperationRequest{
-				Service:   ServiceName,
-				Operation: OperationName,
-				Payload:   requestPayload,
-			},
-		},
-	}
-
-	resp, err := d.matchingClient.DispatchNexusTask(ctx, &matchingservice.DispatchNexusTaskRequest{
-		NamespaceId: task.NamespaceID,
-		TaskQueue: &taskqueuepb.TaskQueue{
-			Name: task.Destination,
-			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
-		},
-		Request: nexusRequest,
-	})
+	resp, err := d.matchingClient.DispatchNexusTask(ctx, request)
 	if err != nil {
 		d.recordCommandMetrics(task.Commands, namespaceName, "rpc_error")
 		return fmt.Errorf("failed to dispatch worker commands to control queue %s: %w", task.Destination, err)
