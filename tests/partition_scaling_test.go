@@ -256,14 +256,14 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-3 have 5 tasks backlog")
-	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3), 15*time.Second, time.Second)
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("lower legacy read and write count to 2")
 	env.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 2)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 2)
 
 	t.Log("wait until 2,3 see no new tasks over a 2s window")
-	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 2, 3), 15*time.Second, time.Millisecond)
+	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 2, 3), await.Timeout(15*time.Second), await.PollFixed(time.Millisecond))
 
 	t.Log("check that 2,3 still have backlog to drain")
 	s.True(scalerBacklogAtLeast(env, 5, 2, 3)())
@@ -279,7 +279,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
-	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), 15*time.Second, time.Second)
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	polls := scalerCountPolls(env.Tv(), capture)
 	t.Log("poll counts while draining", polls)
@@ -298,7 +298,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 		t.Log("scale info", scale.GetRead(), scale.GetWrite())
 		s.Equal(int32(2), scale.GetRead())
 		s.Equal(int32(2), scale.GetWrite())
-	}, 15*time.Second, time.Second)
+	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("wait until clients pick up the new count: polls should go to 0,1 only")
 	s.Await(func(s *PartitionScalingSuite) {
@@ -309,7 +309,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
 		s.Len(diff, 2)
 		s.Contains(diff, 0)
 		s.Contains(diff, 1)
-	}, 15*time.Second, time.Second)
+	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
 
 	t.Log("check that 2,3 got no new tasks")
 	s.True(scalerBacklogEmpty(env, 2, 3)())
