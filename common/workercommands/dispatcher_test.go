@@ -122,7 +122,9 @@ func TestExecute_DispatchSuccess(t *testing.T) {
 		"dispatch request must use TASK_QUEUE_KIND_WORKER_COMMANDS, not TASK_QUEUE_KIND_NORMAL")
 	require.Equal(t, task.Destination, capturedReq.TaskQueue.Name)
 
-	// Proxies use the metadata to identify the system payload. Workers decode the protobuf body.
+	// Verify that the dispatch request includes the metadata proxies need to
+	// recognize a system payload and that workers can still decode the original
+	// commands from the binary protobuf body.
 	payload := capturedReq.GetRequest().GetStartOperation().GetPayload()
 	require.Equal(t, map[string][]byte{
 		"encoding":                           []byte("binary/protobuf"),
