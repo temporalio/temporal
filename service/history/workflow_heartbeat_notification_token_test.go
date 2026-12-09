@@ -109,7 +109,9 @@ func (s *engine2Suite) TestWorkflowTaskTokenRebuild_RecordWorkflowTaskStarted() 
 
 	workerToken := matchingWorkflowTaskToken(we, s.recordWorkflowTaskStarted(we, scheduledEventID, "reqId"))
 	s.NotNil(workerToken.GetClock())
-	protorequire.ProtoEqual(s.T(), workerToken, workflow.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted()))
+	rebuiltToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted())
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), workerToken, rebuiltToken)
 
 	// A retry with the same request ID must hand out the same token.
 	retryToken := matchingWorkflowTaskToken(we, s.recordWorkflowTaskStarted(we, scheduledEventID, "reqId"))
@@ -143,7 +145,9 @@ func (s *engine2Suite) TestWorkflowTaskTokenRebuild_TransientWorkflowTask() {
 	workerToken := matchingWorkflowTaskToken(we, s.recordWorkflowTaskStarted(we, wt.ScheduledEventID, "reqId"))
 	s.NotNil(workerToken.GetClock())
 	s.Equal(int32(2), workerToken.GetAttempt())
-	protorequire.ProtoEqual(s.T(), workerToken, workflow.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted()))
+	rebuiltToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted())
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), workerToken, rebuiltToken)
 }
 
 func (s *engine2Suite) TestWorkflowTaskTokenRebuild_CleanSpeculativeWorkflowTaskInMemory() {
@@ -184,15 +188,17 @@ func (s *engine2Suite) TestWorkflowTaskTokenRebuild_CleanSpeculativeWorkflowTask
 
 	inMemory := s.getMutableState(tests.NamespaceID, we).GetExecutionInfo()
 	s.Equal(enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE, inMemory.GetWorkflowTaskType())
-	protorequire.ProtoEqual(s.T(), workerToken, workflow.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), inMemory))
+	rebuiltToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), inMemory)
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), workerToken, rebuiltToken)
 }
 
 func (s *engine2Suite) TestWorkflowTaskTokenRebuild_RespondWorkflowTaskCompletedReturnsNewWorkflowTask() {
 	we := &commonpb.WorkflowExecution{WorkflowId: "wId", RunId: tests.RunID}
 	ms := s.createExecutionStartedState(we, "testTaskQueue", "testIdentity", true, true)
-	completingToken, err := tasktoken.NewSerializer().Serialize(
-		workflow.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), ms.GetExecutionInfo()),
-	)
+	currentToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), ms.GetExecutionInfo())
+	s.NoError(err)
+	completingToken, err := tasktoken.NewSerializer().Serialize(currentToken)
 	s.NoError(err)
 	persisted := s.expectWorkflowTaskStartPersisted(ms)
 
@@ -213,7 +219,9 @@ func (s *engine2Suite) TestWorkflowTaskTokenRebuild_RespondWorkflowTaskCompleted
 	workerToken, err := tasktoken.NewSerializer().Deserialize(resp.GetNewWorkflowTask().GetTaskToken())
 	s.NoError(err)
 	s.NotNil(workerToken.GetClock())
-	protorequire.ProtoEqual(s.T(), workerToken, workflow.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted()))
+	rebuiltToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted())
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), workerToken, rebuiltToken)
 }
 
 func (s *engineSuite) TestWorkflowTaskTokenRebuild_EagerWorkflowStart() {
@@ -247,5 +255,7 @@ func (s *engineSuite) TestWorkflowTaskTokenRebuild_EagerWorkflowStart() {
 	s.NoError(err)
 	s.NotNil(workerToken.GetClock())
 	we := &commonpb.WorkflowExecution{WorkflowId: "test", RunId: resp.GetRunId()}
-	protorequire.ProtoEqual(s.T(), workerToken, workflow.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted))
+	rebuiltToken, err := tasktoken.RebuildCurrentWorkflowTaskToken(workflowKeyOf(we), persisted)
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), workerToken, rebuiltToken)
 }

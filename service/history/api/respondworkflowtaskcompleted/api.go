@@ -843,6 +843,19 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		return nil, serviceerror.NewInvalidArgument(wtFailedCause.Message())
 	}
 
+	if request.GetForceCreateNewWorkflowTask() {
+		source := "without_whn"
+		if request.GetNotificationTriggeredHeartbeat() {
+			source = "with_whn"
+		}
+		metrics.WorkflowTaskHeartbeat.With(handler.metricsHandler).Record(
+			1,
+			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope),
+			metrics.NamespaceTag(nsName),
+			metrics.StringTag("source", source),
+		)
+	}
+
 	resp := &historyservice.RespondWorkflowTaskCompletedResponse{}
 	//nolint:staticcheck
 	if newWorkflowTask != nil && bypassTaskGeneration {
