@@ -27,11 +27,13 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/callback"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -39,6 +41,7 @@ import (
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/primitives"
+	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -314,7 +317,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 	// wid, e.g. a timestamp suffix, so read it from the action result rather than
 	// assuming wid).
 	var exec *commonpb.WorkflowExecution
-	await.Requiref(ctx, t, func(at *await.T) {
+	await.Require(ctx, t, func(at *await.T) {
 		for _, a := range describe(at).GetInfo().GetRecentActions() {
 			if a.GetStartWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING {
 				exec = a.GetStartWorkflowResult()
@@ -323,7 +326,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 			}
 		}
 		require.FailNow(at, "schedule has not recorded the expected workflow status")
-	}, awaitTimeout, pollInterval, "schedule should fire a running workflow")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should fire a running workflow"))
 	runID := exec.GetRunId()
 
 	// Stop that run the way a user would.
@@ -353,7 +356,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 	// reading Paused from the SAME describe response as the terminal status is
 	// race-free: no later pause can slip in.
 	var pausedAfter bool
-	await.Requiref(ctx, t, func(at *await.T) {
+	await.Require(ctx, t, func(at *await.T) {
 		d := describe(at)
 		for _, a := range d.GetInfo().GetRecentActions() {
 			if a.GetStartWorkflowResult().GetRunId() == runID && a.GetStartWorkflowStatus() == wantStatus {
@@ -362,7 +365,7 @@ func testPauseOnFailureIgnoresCancelTerminate(t *testing.T, newContext contextFa
 			}
 		}
 		require.FailNow(at, "schedule has not recorded the expected workflow status")
-	}, awaitTimeout, pollInterval, "run %s should reach %s and be recorded on the schedule", runID, wantStatus)
+	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("run %s should reach %s and be recorded on the schedule", runID, wantStatus))
 
 	require.False(t, pausedAfter,
 		"a %s workflow must not pause a PauseOnFailure schedule by default "+
@@ -635,9 +638,9 @@ func testScheduleTimeSkippingWeekly(
 		require.True(at, timeSkippingInfo.GetFastForwardInfo().GetHasCompleted())
 		require.False(at, timeSkippingInfo.GetCurrentTime().AsTime().Before(now.Add(fastForwardDuration)))
 	})
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		return completed.Load() >= 4
-	}, 10*time.Second, pollInterval, "four weekly workflows should finish their one-day user timers")
+	}, await.Timeout(10*time.Second), await.PollBackoff(pollInterval), await.Messagef("four weekly workflows should finish their one-day user timers"))
 	require.Equal(t, int32(4), started.Load())
 	require.Equal(t, int32(4), completed.Load())
 	describe, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -1005,10 +1008,10 @@ func TestScheduleV1ActionDelayMetrics(t *testing.T) {
 		}
 		return response.GetInfo().GetBufferSize(), len(response.GetInfo().GetRunningWorkflows())
 	}
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		bufferSize, running := queryBufferAndRunning()
 		return activityCalls.Load() == 1 && bufferSize == 1 && running == 1
-	}, awaitTimeout, pollInterval, "manual action should be running with the first scheduled action buffered")
+	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("manual action should be running with the first scheduled action buffered"))
 	close(releaseManualActivity)
 
 	// Hold the first scheduled action open past the second scheduled tick, so the second
@@ -1020,17 +1023,17 @@ func TestScheduleV1ActionDelayMetrics(t *testing.T) {
 	// refresh-discovers-a-real-backlog branch (refreshBackdate == true in processWatcherResult) is
 	// pinned deterministically by TestRefreshCompletionDesiredTimeBacklog in workflow_test.go,
 	// which controls discovery timing directly instead of racing a real watcher.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		bufferSize, running := queryBufferAndRunning()
 		return activityCalls.Load() == 2 && bufferSize == 1 && running == 1
-	}, awaitTimeout, pollInterval, "first scheduled action should be running with the second scheduled action buffered")
+	}, await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("first scheduled action should be running with the second scheduled action buffered"))
 	close(releaseFirstScheduledActivity)
 
 	// Do not describe the schedule while waiting. The second scheduled action must discover
 	// the prior completion through processBuffer's short refresh, not a DescribeSchedule signal.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		return activityCalls.Load() == 3 && len(metricCapture.Metric(metrics.ScheduleActionDelay.Name())) == 2
-	}, awaitTimeout, pollInterval, "manual action and two scheduled actions should start")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("manual action and two scheduled actions should start"))
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace:  env.Namespace().String(),
 		ScheduleId: sid,
@@ -1104,7 +1107,7 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 	var allowAllRun *commonpb.WorkflowExecution
 	var allowAllDescribe *workflowservice.DescribeScheduleResponse
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		desc, err := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace: env.Namespace().String(), ScheduleId: sid,
 		})
@@ -1121,20 +1124,20 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 		allowAllRun = recent.GetStartWorkflowResult()
 		s.NotEmpty(allowAllRun.GetRunId())
 		allowAllDescribe = desc
-	}, awaitTimeout, pollInterval, "ALLOW_ALL Describe state should be recent, running, and not active")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ALLOW_ALL Describe state should be recent, running, and not active"))
 	require.Empty(t, allowAllDescribe.GetInfo().GetRunningWorkflows())
 	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, allowAllDescribe.GetInfo().GetRecentActions()[0].GetStartWorkflowStatus())
 
 	allowAllNominal, err := time.Parse(time.RFC3339, strings.TrimPrefix(allowAllRun.GetWorkflowId(), wid+"-"))
 	require.NoError(t, err)
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		return time.Now().UTC().Truncate(time.Second).After(allowAllNominal)
-	}, awaitTimeout, pollInterval, "next trigger should receive a distinct timestamp-based workflow ID")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("next trigger should receive a distinct timestamp-based workflow ID"))
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_SKIP))
 	var sequentialRun *commonpb.WorkflowExecution
 	var sequentialDescribe *workflowservice.DescribeScheduleResponse
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		desc, err := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace: env.Namespace().String(), ScheduleId: sid,
 		})
@@ -1153,7 +1156,7 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 			s.NotNil(recent.GetActualTime())
 		}
 		sequentialDescribe = desc
-	}, awaitTimeout, pollInterval, "ALLOW_ALL execution should not block a sequential trigger")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ALLOW_ALL execution should not block a sequential trigger"))
 	require.Equal(t, []*commonpb.WorkflowExecution{sequentialRun}, sequentialDescribe.GetInfo().GetRunningWorkflows())
 	require.ElementsMatch(t, []*commonpb.WorkflowExecution{allowAllRun, sequentialRun}, []*commonpb.WorkflowExecution{
 		sequentialDescribe.GetInfo().GetRecentActions()[0].GetStartWorkflowResult(),
@@ -1161,13 +1164,13 @@ func (s *ScheduleSuite) TestAllowAllDescribeContract(chasmEnabled bool) {
 	})
 
 	require.NoError(t, env.SdkClient().SignalWorkflow(ctx, allowAllRun.GetWorkflowId(), allowAllRun.GetRunId(), "fail", nil))
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		resp, err := env.FrontendClient().DescribeWorkflowExecution(newContext(s.Context()), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: env.Namespace().String(), Execution: allowAllRun,
 		})
 		s.NoError(err)
 		s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_FAILED, resp.GetWorkflowExecutionInfo().GetStatus())
-	}, awaitTimeout, pollInterval, "ALLOW_ALL workflow should fail")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ALLOW_ALL workflow should fail"))
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace: env.Namespace().String(), ScheduleId: sid,
@@ -1236,7 +1239,7 @@ func (s *ScheduleSuite) TestBufferSizeReportedWhenBuffered(chasmEnabled bool) {
 	require.NoError(t, err)
 
 	var lastDescribe *workflowservice.DescribeScheduleResponse
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		desc, descErr := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -1245,7 +1248,7 @@ func (s *ScheduleSuite) TestBufferSizeReportedWhenBuffered(chasmEnabled bool) {
 		lastDescribe = desc
 		s.GreaterOrEqual(desc.GetInfo().GetBufferSize(), int64(1))
 		s.GreaterOrEqual(len(desc.GetInfo().GetRunningWorkflows()), 1)
-	}, 30*time.Second, 500*time.Millisecond, "DescribeSchedule should report BufferSize >= 1 with a running workflow blocking the buffer")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("DescribeSchedule should report BufferSize >= 1 with a running workflow blocking the buffer"))
 
 	s.GreaterOrEqual(lastDescribe.GetInfo().GetBufferSize(), int64(1), "BufferSize must reflect at least one buffered start")
 	s.GreaterOrEqual(len(lastDescribe.GetInfo().GetRunningWorkflows()), 1, "expected the buffered fire to be queued behind a running workflow")
@@ -1293,17 +1296,17 @@ func (s *ScheduleSuite) TestPatchTriggerRetryDedupsRequestID(chasmEnabled bool) 
 
 	// Request IDs must be UUIDs: V1 records them as signal request IDs, which Cassandra stores as UUIDs.
 	trigger(uuid.NewString())
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		s.Equal(int32(1), runs.Load())
-	}, awaitTimeout, pollInterval, "the first trigger should start a workflow")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the first trigger should start a workflow"))
 
 	secondRequestID := uuid.NewString()
 	trigger(secondRequestID)
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		desc, err := describe()
 		s.NoError(err)
 		s.Equal(int64(1), desc.GetInfo().GetBufferSize())
-	}, awaitTimeout, pollInterval, "the second trigger should be buffered behind the running workflow")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the second trigger should be buffered behind the running workflow"))
 
 	// Retry the second trigger with the same request ID.
 	trigger(secondRequestID)
@@ -1344,7 +1347,7 @@ func (s *ScheduleCHASMSuite) TestBufferOverrunDropsActions() {
 
 	// RunningWorkflows lags the drop (it needs the async StartWorkflow to land), so
 	// assert both together rather than after the wait.
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		desc, err := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -1352,7 +1355,7 @@ func (s *ScheduleCHASMSuite) TestBufferOverrunDropsActions() {
 		s.NoError(err)
 		s.Positive(desc.GetInfo().GetBufferDropped())
 		s.GreaterOrEqual(len(desc.GetInfo().GetRunningWorkflows()), 1)
-	}, awaitTimeout, pollInterval, "expected BufferDropped > 0 with a gated workflow holding the buffer full")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("expected BufferDropped > 0 with a gated workflow holding the buffer full"))
 
 	require.Positive(t, runs.Load(), "the gated workflow should have started")
 
@@ -1477,7 +1480,7 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 	})
 
 	// Exactly one workflow runs with exactly one start buffered behind it (BUFFER_ONE caps the buffer at one).
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -1486,7 +1489,7 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 		s.Equal(int64(1), desc.GetInfo().GetBufferSize())
 		s.Len(desc.GetInfo().GetRunningWorkflows(), 1)
 		s.Equal(int32(1), runs.Load())
-	}, awaitTimeout, pollInterval, "expected exactly one running workflow with one deferred start buffered behind it")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("expected exactly one running workflow with one deferred start buffered behind it"))
 
 	// Keep the first workflow open across several more ticks. V1 evaluates the
 	// complete buffer and keeps its first entry; CHASM must do the same even after
@@ -1508,7 +1511,7 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 	// not a fresh action generated after completion. RecentActions lists the
 	// completed first tick and the still-running deferred start; with no jitter the
 	// deferred start's nominal time is exactly one interval after the first tick's.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -1526,8 +1529,8 @@ func (s *ScheduleSuite) TestBufferOneDeferredFiresAfterCompletion(chasmEnabled b
 		}
 		return first != nil && deferred != nil &&
 			deferred.GetScheduleTime().AsTime().Sub(first.GetScheduleTime().AsTime()) == fastInterval
-	}, awaitTimeout, pollInterval,
-		"deferred fire must be the start buffered one interval after the first tick, not a later fresh action")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("deferred fire must be the start buffered one interval after the first tick, not a later fresh action"))
 }
 
 func (s *ScheduleSuite) TestDeletedScheduleOperations(chasmEnabled bool) {
@@ -2259,7 +2262,7 @@ func (s *ScheduleV1Suite) TestScheduleLastCompletionResultMatchesV1() {
 		s.NoError(err, sc.name)
 
 		var execution *commonpb.WorkflowExecution
-		s.Awaitf(func(s *ScheduleV1Suite) {
+		s.Await(func(s *ScheduleV1Suite) {
 			desc, err := env.FrontendClient().DescribeSchedule(sc.newContext(ctx), &workflowservice.DescribeScheduleRequest{
 				Namespace:  env.Namespace().String(),
 				ScheduleId: sc.scheduleID,
@@ -2271,7 +2274,7 @@ func (s *ScheduleV1Suite) TestScheduleLastCompletionResultMatchesV1() {
 			wf, err := env.SdkClient().DescribeWorkflowExecution(s.Context(), execution.GetWorkflowId(), execution.GetRunId())
 			s.NoError(err)
 			s.NotEqual(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, wf.GetWorkflowExecutionInfo().GetStatus())
-		}, 20*time.Second, 100*time.Millisecond, "%s: action %d never started and closed", sc.name, i)
+		}, await.Timeout(20*time.Second), await.Messagef("%s: action %d never started and closed", sc.name, i))
 
 		var events []*historypb.HistoryEvent
 		iter := env.SdkClient().GetWorkflowHistory(ctx, execution.GetWorkflowId(), execution.GetRunId(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -2478,7 +2481,7 @@ func (s *ScheduleSuite) TestScheduleContinuesAfterWorkflowRetryFailure(chasmEnab
 	// Two FAILED actions proves the schedule kept firing past the first retry-failure.
 	var failedActions int
 	var lastDescribe *workflowservice.DescribeScheduleResponse
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		desc, descErr := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -2493,8 +2496,8 @@ func (s *ScheduleSuite) TestScheduleContinuesAfterWorkflowRetryFailure(chasmEnab
 		}
 		s.Equal(int32(1), sawRetry.Load())
 		s.GreaterOrEqual(failedActions, 2)
-	}, 30*time.Second, 500*time.Millisecond,
-		"schedule should keep recording FAILED actions after the workflow retry-fails")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond),
+		await.Messagef("schedule should keep recording FAILED actions after the workflow retry-fails"))
 
 	s.Equal(int32(1), sawRetry.Load(), "scheduled workflow should have retried (attempt > 1)")
 	s.GreaterOrEqual(failedActions, 2, "schedule should record multiple retry-failed actions")
@@ -2587,7 +2590,7 @@ func (s *ScheduleCHASMSuite) TestScheduledWorkflowContinueAsNewCompletion() {
 	// callback the scheduler records, not from visibility.)
 	const wantCompleted = 3
 	var completedWFID string
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		desc, descErr := env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -2601,8 +2604,9 @@ func (s *ScheduleCHASMSuite) TestScheduledWorkflowContinueAsNewCompletion() {
 			}
 		}
 		s.GreaterOrEqual(completed, wantCompleted)
-	}, 15*time.Second, 200*time.Millisecond,
-		"scheduler should record %d completed actions", wantCompleted)
+	}, await.Timeout(15*time.Second),
+		await.PollBackoff(200*time.Millisecond),
+		await.Messagef("scheduler should record %d completed actions", wantCompleted))
 
 	// Verify the completion callback was written into both runs of a completed action: the
 	// continued-as-new run (latest) and the original run it continued from. The header (callback
@@ -2755,7 +2759,7 @@ func (s *ScheduleSuite) TestListSchedulesRecentActionsCapped(chasmEnabled bool) 
 	// DescribeSchedule reports a wider recent-action window than the memo. Wait
 	// until it exceeds the cap, proving the two projections are independent.
 	var describeResp *workflowservice.DescribeScheduleResponse
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		var err error
 		describeResp, err = env.FrontendClient().DescribeSchedule(newContext(s.Context()), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
@@ -2763,7 +2767,7 @@ func (s *ScheduleSuite) TestListSchedulesRecentActionsCapped(chasmEnabled bool) 
 		})
 		s.NoError(err)
 		s.Greater(len(describeResp.GetInfo().GetRecentActions()), memoCap)
-	}, awaitTimeout, pollInterval, "DescribeSchedule should report more than %d recent actions", memoCap)
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("DescribeSchedule should report more than %d recent actions", memoCap))
 
 	// The ListSchedules memo must stay capped even though more actions exist.
 	listResp := getScheduleEntryFromVisibility(t, env, sid, newContext, func(ent *schedulepb.ScheduleListEntry) bool {
@@ -2833,10 +2837,10 @@ func (s *ScheduleSuite) TestUpdateIntervalTakesEffect(chasmEnabled bool) {
 	s.NoError(err)
 
 	// After updating to 1s interval, we should see runs start within a few seconds.
-	s.AwaitTruef(func() bool { return runs.Load() >= 2 },
-		10*time.Second,
-		500*time.Millisecond,
-		"expected at least 2 runs within 10s after updating interval to 1s",
+	s.AwaitTrue(func() bool { return runs.Load() >= 2 },
+		await.Timeout(10*time.Second),
+		await.PollBackoff(500*time.Millisecond),
+		await.Messagef("expected at least 2 runs within 10s after updating interval to 1s"),
 	)
 }
 
@@ -3045,33 +3049,33 @@ func (s *ScheduleSuite) TestCountSchedules(chasmEnabled bool) {
 	}
 
 	// Test basic count (all schedules)
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		countResp, err := env.FrontendClient().CountSchedules(newContext(s.Context()), &workflowservice.CountSchedulesRequest{
 			Namespace: env.Namespace().String(),
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(countResp.Count, int64(3))
-	}, 15*time.Second, 1*time.Second, "Expected at least 3 schedules")
+	}, await.Timeout(15*time.Second), await.PollBackoff(1*time.Second), await.Messagef("Expected at least 3 schedules"))
 
 	// Test count with query filter for paused schedules
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		countResp, err := env.FrontendClient().CountSchedules(newContext(s.Context()), &workflowservice.CountSchedulesRequest{
 			Namespace: env.Namespace().String(),
 			Query:     fmt.Sprintf("%s = true", sadefs.TemporalSchedulePaused),
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(countResp.Count, int64(1))
-	}, 15*time.Second, 1*time.Second, "Expected at least 1 paused schedule")
+	}, await.Timeout(15*time.Second), await.PollBackoff(1*time.Second), await.Messagef("Expected at least 1 paused schedule"))
 
 	// Test count with query filter for non-paused schedules
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		countResp, err := env.FrontendClient().CountSchedules(newContext(s.Context()), &workflowservice.CountSchedulesRequest{
 			Namespace: env.Namespace().String(),
 			Query:     fmt.Sprintf("%s = false", sadefs.TemporalSchedulePaused),
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(countResp.Count, int64(2))
-	}, 15*time.Second, 1*time.Second, "Expected at least 2 non-paused schedules")
+	}, await.Timeout(15*time.Second), await.PollBackoff(1*time.Second), await.Messagef("Expected at least 2 non-paused schedules"))
 }
 
 func (s *ScheduleSuite) TestListSchedulesPagination(chasmEnabled bool) {
@@ -3111,13 +3115,13 @@ func (s *ScheduleSuite) TestListSchedulesPagination(chasmEnabled bool) {
 	}
 
 	// Wait for all schedules to be visible.
-	s.Awaitf(func(s *ScheduleSuite) {
+	s.Await(func(s *ScheduleSuite) {
 		countResp, err := env.FrontendClient().CountSchedules(newContext(s.Context()), &workflowservice.CountSchedulesRequest{
 			Namespace: env.Namespace().String(),
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(countResp.Count, int64(numSchedules))
-	}, 15*time.Second, 1*time.Second, "Expected all schedules to be visible")
+	}, await.Timeout(15*time.Second), await.PollBackoff(1*time.Second), await.Messagef("Expected all schedules to be visible"))
 
 	// Paginate with page size 2 and collect all schedule IDs.
 	ctx := newContext(s.Context())
@@ -3996,13 +4000,13 @@ func (s *ScheduleCHASMSuite) TestCreatesWorkflowSentinel() {
 	// Verify the dummy workflow was created to reserve the V1 workflow ID.
 	sentinelWfID := scheduler.WorkflowIDPrefix + sid
 	var descResp *workflowservice.DescribeWorkflowExecutionResponse
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		descResp, err = env.FrontendClient().DescribeWorkflowExecution(newContext(s.Context()), &workflowservice.DescribeWorkflowExecutionRequest{
 			Namespace: env.Namespace().String(),
 			Execution: &commonpb.WorkflowExecution{WorkflowId: sentinelWfID},
 		})
 		s.NoError(err)
-	}, 15*time.Second, 500*time.Millisecond, "dummy sentinel workflow should exist")
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("dummy sentinel workflow should exist"))
 	s.Equal(dummy.DummyWFTypeName, descResp.WorkflowExecutionInfo.Type.Name)
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, descResp.WorkflowExecutionInfo.Status)
 
@@ -4108,7 +4112,7 @@ func (s *ScheduleV1Suite) TestCreatesCHASMSentinel() {
 	// Verify a CHASM sentinel was created to reserve the schedule ID.
 	// DescribeSchedule should return NotFound, as well as CreateSentinel
 	nsID := env.NamespaceID().String()
-	s.Awaitf(func(s *ScheduleV1Suite) {
+	s.Await(func(s *ScheduleV1Suite) {
 		_, descErr := env.GetTestCluster().SchedulerClient().DescribeSchedule(
 			newContext(s.Context()),
 			&schedulerpb.DescribeScheduleRequest{
@@ -4134,7 +4138,7 @@ func (s *ScheduleV1Suite) TestCreatesCHASMSentinel() {
 			},
 		)
 		s.ErrorAs(createErr, &notFoundErr)
-	}, 15*time.Second, 500*time.Millisecond, "CHASM sentinel should exist for V1 schedule")
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("CHASM sentinel should exist for V1 schedule"))
 
 	// Verify visibility shows exactly one schedule (not the sentinel).
 	getScheduleEntryFromVisibility(t, env, sid, newContext, nil)
@@ -4507,9 +4511,9 @@ func createSchedulerFromMigrationState(
 func awaitReattachMetric(t *testing.T, capture *testcore.NamespaceMetricCapture, outcome, reason string) {
 	t.Helper()
 	want := map[string]string{"outcome": outcome, "reason": reason}
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		return countMetric(capture, metrics.ScheduleCallbackReattach.Name(), want) >= 1
-	}, awaitTimeout, pollInterval, "re-attach should record outcome=%s reason=%s", outcome, reason)
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("re-attach should record outcome=%s reason=%s", outcome, reason))
 }
 
 func (s *ScheduleCHASMSuite) TestMigrationCallbackAttach() {
@@ -4545,7 +4549,7 @@ func (s *ScheduleCHASMSuite) TestMigrationCallbackAttach() {
 	nsID := env.NamespaceID().String()
 	createSchedulerFromMigrationState(ctx, t, env, sid, wid, wt, startResp.RunId)
 
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		descResp, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
 			newContext(s.Context()),
 			&schedulerpb.DescribeScheduleRequest{
@@ -4557,7 +4561,7 @@ func (s *ScheduleCHASMSuite) TestMigrationCallbackAttach() {
 		running := descResp.GetFrontendResponse().GetInfo().GetRunningWorkflows()
 		s.NotEmpty(running)
 		s.Equal(wid, running[0].WorkflowId)
-	}, 15*time.Second, 500*time.Millisecond, "CHASM scheduler should show running workflow")
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("CHASM scheduler should show running workflow"))
 
 	// A genuine attach: the target was running when the re-attach task ran, so the
 	// completion below is observed over a callback rather than synthesized from a
@@ -4580,7 +4584,7 @@ func (s *ScheduleCHASMSuite) TestMigrationCallbackAttach() {
 	})
 	s.NoError(err)
 
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		descResp, err := env.GetTestCluster().SchedulerClient().DescribeSchedule(
 			newContext(s.Context()),
 			&schedulerpb.DescribeScheduleRequest{
@@ -4597,7 +4601,7 @@ func (s *ScheduleCHASMSuite) TestMigrationCallbackAttach() {
 			}
 		}
 		s.FailNow("workflow completion has not reached the schedule")
-	}, 15*time.Second, 500*time.Millisecond, "CHASM scheduler should reflect workflow completion")
+	}, await.Timeout(15*time.Second), await.PollBackoff(500*time.Millisecond), await.Messagef("CHASM scheduler should reflect workflow completion"))
 
 	// The re-attached callback delivers over the same internal path as a natively
 	// started action, so the delivery must be instrumented here too.
@@ -4615,10 +4619,10 @@ func requireInternalCallbackDelivered(t *testing.T, capture *testcore.NamespaceM
 
 	// The event is recorded after the callback's own state transition commits,
 	// which is strictly after the scheduler observed the completion, so poll.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		return countMetric(capture, callback.InvocationEventCounter.Name(),
 			map[string]string{"outcome": "success", "destination": chasm.NexusCompletionHandlerURL}) >= 1
-	}, awaitTimeout, pollInterval, "a committed callback event should be recorded")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("a committed callback event should be recorded"))
 
 	deliveries := capture.Metric(callback.InternalRequestCounter.Name())
 	require.NotEmpty(t, deliveries, "internal callback delivery should be counted")
@@ -4633,10 +4637,10 @@ func requireInternalCallbackDelivered(t *testing.T, capture *testcore.NamespaceM
 
 	// Counter and latency are recorded together on every exit path, so a latency sample
 	// missing against a counted request means a path skipped the deferred record.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		return len(capture.Metric(callback.InternalRequestLatencyHistogram.Name())) ==
 			len(capture.Metric(callback.InternalRequestCounter.Name()))
-	}, awaitTimeout, pollInterval, "every counted delivery should also record a latency sample")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("every counted delivery should also record a latency sample"))
 
 	// Attempts are recorded only on a terminal event, where the total is final.
 	attempts := capture.CollectMetric(callback.InvocationAttemptsHistogram.Name(),
@@ -4679,7 +4683,7 @@ func (s *ScheduleCHASMSuite) TestCallbackCompletionMetrics() {
 
 	// A COMPLETED recent action is proof the callback landed: nothing else tells the
 	// schedule the workflow finished.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -4690,7 +4694,7 @@ func (s *ScheduleCHASMSuite) TestCallbackCompletionMetrics() {
 		actions := desc.GetInfo().GetRecentActions()
 		return len(actions) == 1 &&
 			actions[0].GetStartWorkflowStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, awaitTimeout, pollInterval, "the triggered action should be observed as completed")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the triggered action should be observed as completed"))
 	require.Equal(t, int32(1), runs.Load())
 
 	requireInternalCallbackDelivered(t, metricCapture)
@@ -4759,14 +4763,14 @@ func (s *ScheduleCHASMSuite) TestMigrationCallbackReattachSynthesized() {
 
 				// Close it before migrating, so the re-attach describes a workflow that is
 				// already finished rather than racing one that is still running.
-				await.RequireTruef(t, func() bool {
+				await.RequireTrue(t, func() bool {
 					desc, err := env.FrontendClient().DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
 						Namespace: env.Namespace().String(),
 						Execution: &commonpb.WorkflowExecution{WorkflowId: wid, RunId: runID},
 					})
 					return err == nil &&
 						desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-				}, awaitTimeout, pollInterval, "target workflow should close before migration")
+				}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("target workflow should close before migration"))
 			}
 
 			createSchedulerFromMigrationState(ctx, t, env, sid, wid, wt, runID)
@@ -5519,10 +5523,10 @@ func (s *ScheduleSuite) TestUnpauseResumesProcessing(chasmEnabled bool) {
 	s.NoError(err)
 
 	// The generator should be kicked immediately on unpause and new runs should follow.
-	s.AwaitTruef(func() bool { return runs.Load() > runsBeforeUnpause },
-		15*time.Second,
-		500*time.Millisecond,
-		"schedule should resume processing after unpause",
+	s.AwaitTrue(func() bool { return runs.Load() > runsBeforeUnpause },
+		await.Timeout(15*time.Second),
+		await.PollBackoff(500*time.Millisecond),
+		await.Messagef("schedule should resume processing after unpause"),
 	)
 }
 
@@ -5553,19 +5557,19 @@ func testPausedDropsCatchup(t *testing.T, newContext contextFactory) {
 		Action: startWorkflowAction(env, wid, wt),
 	})
 
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
 		})
 		return descErr == nil && len(desc.Info.FutureActionTimes) == 0
-	}, awaitTimeout, pollInterval,
-		"FutureActionTimes should empty out once the only calendar date passes (proves HWM advanced past it while paused)")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("FutureActionTimes should empty out once the only calendar date passes (proves HWM advanced past it while paused)"))
 
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Unpause: "drops-catchup-test"})
-	await.RequireTruef(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		awaitTimeout, pollInterval,
-		"schedule should close from idle after unpause (no future actions, no replay)")
+	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("schedule should close from idle after unpause (no future actions, no replay)"))
 }
 
 // testPausedScheduleNeverIdles verifies that a paused schedule is held open
@@ -5588,10 +5592,10 @@ func (s *ScheduleSuite) TestPausedScheduleNeverIdles(chasmEnabled bool) {
 		Action: startWorkflowAction(env, wid, wt),
 	})
 
-	await.RequireTruef(t,
+	await.RequireTrue(t,
 		func() bool { return runs.Load() >= 1 },
-		awaitTimeout, pollInterval,
-		"schedule should have fired at least once before pause",
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("schedule should have fired at least once before pause"),
 	)
 
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Pause: "never-idles-test"})
@@ -5613,10 +5617,10 @@ func (s *ScheduleSuite) TestPausedScheduleNeverIdles(chasmEnabled bool) {
 	// Also verify by unpausing and seeing actions resume.
 	runsBeforeUnpause := runs.Load()
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Unpause: "never-idles-test-resume"})
-	await.RequireTruef(t,
+	await.RequireTrue(t,
 		func() bool { return runs.Load() > runsBeforeUnpause },
-		awaitTimeout, pollInterval,
-		"paused-then-unpaused schedule should resume firing (it should not have closed)",
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("paused-then-unpaused schedule should resume firing (it should not have closed)"),
 	)
 }
 
@@ -5665,10 +5669,10 @@ func (s *ScheduleSuite) TestPausedEmptySpecStaysOpen(chasmEnabled bool) {
 		TriggerImmediately: &schedulepb.TriggerImmediatelyRequest{},
 	})
 
-	await.RequireTruef(t,
+	await.RequireTrue(t,
 		func() bool { return runs.Load() == 1 },
-		awaitTimeout, pollInterval,
-		"manual trigger after unpause should fire exactly one action",
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("manual trigger after unpause should fire exactly one action"),
 	)
 }
 
@@ -5698,20 +5702,20 @@ func testTriggerImmediatelyOnActiveSchedule(t *testing.T, newContext contextFact
 		},
 	})
 
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
 		})
 		return descErr == nil && len(desc.Info.FutureActionTimes) > 0
-	}, awaitTimeout, pollInterval, "schedule should reach active state with future actions planned")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should reach active state with future actions planned"))
 	require.Zero(t, runs.Load(), "no automated action should fire before the trigger")
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
-	await.RequireTruef(t,
+	await.RequireTrue(t,
 		func() bool { return runs.Load() == 1 },
-		awaitTimeout, pollInterval,
-		"TriggerImmediately should fire exactly one action on the active schedule",
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("TriggerImmediately should fire exactly one action on the active schedule"),
 	)
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -5750,9 +5754,9 @@ func testTriggerImmediatelyOnPausedSchedule(t *testing.T, newContext contextFact
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 
-	await.RequireTruef(t, func() bool { return runs.Load() == 1 },
-		awaitTimeout, pollInterval,
-		"TriggerImmediately must fire exactly one action despite the schedule being paused")
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("TriggerImmediately must fire exactly one action despite the schedule being paused"))
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace:  env.Namespace().String(),
@@ -5788,9 +5792,9 @@ func testTriggerImmediatelyAfterActionsExhausted(t *testing.T, newContext contex
 		"exhausted schedule must not auto-fire before the trigger")
 
 	patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
-	await.RequireTruef(t, func() bool { return runs.Load() == 1 },
-		awaitTimeout, pollInterval,
-		"TriggerImmediately must fire exactly once despite RemainingActions=0")
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("TriggerImmediately must fire exactly once despite RemainingActions=0"))
 
 	desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 		Namespace:  env.Namespace().String(),
@@ -5828,7 +5832,7 @@ func testBackfillReprocessesCompletedAction(
 	})
 
 	var completedTime time.Time
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -5843,7 +5847,7 @@ func testBackfillReprocessesCompletedAction(
 			}
 		}
 		return false
-	}, awaitTimeout, pollInterval, "the automatic action should complete")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("the automatic action should complete"))
 	require.Equal(t, int32(1), runs.Load())
 
 	if paused {
@@ -5858,7 +5862,7 @@ func testBackfillReprocessesCompletedAction(
 	))
 
 	expectedRuns := int32(2 + 2*intervalsOnEachSide)
-	await.Requiref(ctx, t, func(t *await.T) {
+	await.Require(ctx, t, func(t *await.T) {
 		desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -5868,7 +5872,7 @@ func testBackfillReprocessesCompletedAction(
 		require.Equal(t, int64(expectedRuns), desc.GetInfo().GetActionCount())
 		require.Empty(t, desc.GetInfo().GetRunningWorkflows())
 		require.Equal(t, paused, desc.GetSchedule().GetState().GetPaused())
-	}, awaitTimeout, pollInterval, "backfill should reprocess the completed action exactly once and settle")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("backfill should reprocess the completed action exactly once and settle"))
 	require.Never(t, func() bool { return runs.Load() > expectedRuns },
 		neverWindow, pollInterval,
 		"the completed action must be reprocessed once, not repeatedly")
@@ -5900,7 +5904,7 @@ func testBackfillWithBufferOneOverlap(t *testing.T, newContext contextFactory) {
 	patchSchedule(ctx, t, env, sid, backfillPatch(now.Add(-5*time.Second), now, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE))
 
 	// First backfill start runs with exactly one buffered behind it (BUFFER_ONE drops the rest).
-	await.Requiref(ctx, t, func(t *await.T) {
+	await.Require(ctx, t, func(t *await.T) {
 		desc, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -5909,13 +5913,13 @@ func testBackfillWithBufferOneOverlap(t *testing.T, newContext contextFactory) {
 		require.Equal(t, int64(1), desc.GetInfo().GetBufferSize())
 		require.Len(t, desc.GetInfo().GetRunningWorkflows(), 1)
 		require.Equal(t, int32(1), runs.Load())
-	}, awaitTimeout, pollInterval, "expected exactly one running backfill start with one deferred behind it")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("expected exactly one running backfill start with one deferred behind it"))
 
 	// Releasing the running start must re-enable the deferred one (Attempt=-1 -> 0) so it fires.
 	require.Equal(t, 1, completeRunningWorkflows(ctx, t, env, sid))
-	await.RequireTruef(t, func() bool { return runs.Load() == 2 },
-		awaitTimeout, pollInterval,
-		"deferred backfill start must fire after the running one completes (Attempt=-1 -> 0 re-enable)")
+	await.RequireTrue(t, func() bool { return runs.Load() == 2 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("deferred backfill start must fire after the running one completes (Attempt=-1 -> 0 re-enable)"))
 	require.Never(t, func() bool { return runs.Load() > 2 },
 		neverWindow, pollInterval,
 		"BUFFER_ONE must collapse the rest of the backfill ticks - only the deferred start re-enables")
@@ -5986,9 +5990,9 @@ func testBackfillWithSkipOverlap(t *testing.T, newContext contextFactory) {
 	patchSchedule(ctx, t, env, sid, backfillPatch(now.Add(-5*time.Second), now, enumspb.SCHEDULE_OVERLAP_POLICY_SKIP))
 
 	// SKIP collapses the 5-tick backfill to exactly one fire, and it stays there.
-	await.RequireTruef(t, func() bool { return runs.Load() == 1 },
-		awaitTimeout, pollInterval,
-		"SKIP backfill should fire exactly once")
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("SKIP backfill should fire exactly once"))
 	require.Never(t, func() bool { return runs.Load() > 1 },
 		neverWindow, pollInterval,
 		"SKIP backfill must collapse to a single execution, not fire all 5 ticks")
@@ -6050,8 +6054,8 @@ func (s *ScheduleCHASMSuite) TestLargeScheduleID() {
 		Action: startWorkflowAction(env, wid, wt),
 	})
 
-	s.AwaitTruef(func() bool { return runs.Load() > 0 }, awaitTimeout, pollInterval,
-		"schedule ID of length %d should start a workflow", scheduleIDLength)
+	s.AwaitTrue(func() bool { return runs.Load() > 0 }, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("schedule ID of length %d should start a workflow", scheduleIDLength))
 }
 
 func (s *ScheduleSuite) TestUpdateScheduleBlobSizeLimit(chasmEnabled bool) {
@@ -6176,8 +6180,8 @@ func (s *ScheduleCHASMSuite) TestScheduleCreationRolloutPercent() {
 		return err
 	}
 
-	s.Awaitf(func(s *ScheduleCHASMSuite) { s.NoError(describeOnCHASM(s.Context(), chasmSID)) }, 15*time.Second, 250*time.Millisecond,
-		"schedule %q bucketed into CHASM should be describable via the CHASM handler", chasmSID)
+	s.Await(func(s *ScheduleCHASMSuite) { s.NoError(describeOnCHASM(s.Context(), chasmSID)) }, await.Timeout(15*time.Second), await.PollBackoff(250*time.Millisecond),
+		await.Messagef("schedule %q bucketed into CHASM should be describable via the CHASM handler", chasmSID))
 
 	var notFoundErr *serviceerror.NotFound
 	require.ErrorAs(t, describeOnCHASM(ctx, v1SID), &notFoundErr,
@@ -6188,13 +6192,13 @@ func (s *ScheduleCHASMSuite) TestScheduleCreationRolloutPercent() {
 	// must round-trip through the frontend's fallback path. The V1 workflow
 	// takes a moment to be queryable after creation, so poll.
 	for _, sid := range []string{chasmSID, v1SID} {
-		s.Awaitf(func(s *ScheduleCHASMSuite) {
+		s.Await(func(s *ScheduleCHASMSuite) {
 			_, err := env.FrontendClient().DescribeSchedule(s.Context(), &workflowservice.DescribeScheduleRequest{
 				Namespace:  nsName,
 				ScheduleId: sid,
 			})
 			s.NoError(err)
-		}, 15*time.Second, 250*time.Millisecond, "frontend DescribeSchedule should succeed for %q", sid)
+		}, await.Timeout(15*time.Second), await.PollBackoff(250*time.Millisecond), await.Messagef("frontend DescribeSchedule should succeed for %q", sid))
 	}
 }
 
@@ -6304,23 +6308,24 @@ func runScheduleClosesFromIdleCase(t *testing.T, newContext contextFactory, c sc
 
 	// A hard action budget must land on exactly expectedRuns; time-bounded specs
 	// may emit a stray tick before close, so they only require the lower bound.
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		if c.strictRunCount {
 			return runs.Load() == c.expectedRuns
 		}
 		return runs.Load() >= c.expectedRuns
-	}, awaitTimeout, pollInterval, "schedule should fire its expected actions")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should fire its expected actions"))
 
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		resp, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
 		})
-		return descErr == nil && len(resp.Info.FutureActionTimes) == 0
-	}, awaitTimeout, pollInterval, "schedule should drain its future action times")
+		var notFound *serviceerror.NotFound
+		return (descErr == nil && len(resp.Info.FutureActionTimes) == 0) || errors.As(descErr, &notFound)
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should drain its future action times"))
 
-	await.RequireTruef(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		awaitTimeout, pollInterval, "schedule should idle-close after IdleTime")
+	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule should idle-close after IdleTime"))
 
 	if c.strictRunCount {
 		require.Equal(t, c.expectedRuns, runs.Load(), "schedule must not exceed its action budget")
@@ -6349,8 +6354,8 @@ func testManualOnlyUnpausedClosesFromIdle(t *testing.T, newContext contextFactor
 	})
 
 	// With no spec and no manual trigger, the schedule closes once its idle window elapses.
-	await.RequireTruef(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		awaitTimeout, pollInterval, "manual-only schedule should close after idle window")
+	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("manual-only schedule should close after idle window"))
 	require.Zero(t, runs.Load(), "a manual-only schedule must not fire any actions on its own")
 }
 
@@ -6377,8 +6382,8 @@ func testPauseDuringIdleWindow(t *testing.T, newContext contextFactory) {
 	})
 
 	// The single allowed action fires, exhausting the budget and arming idle.
-	await.RequireTruef(t, func() bool { return runs.Load() == 1 },
-		awaitTimeout, pollInterval, "the one allowed action must fire before pausing")
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 },
+		await.Timeout(awaitTimeout), await.PollFixed(pollInterval), await.Messagef("the one allowed action must fire before pausing"))
 
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Pause: "pause-during-idle"})
 
@@ -6388,8 +6393,8 @@ func testPauseDuringIdleWindow(t *testing.T, newContext contextFactory) {
 
 	// Unpause: the Generator re-arms idle and the schedule finally closes.
 	patchSchedule(ctx, t, env, sid, &schedulepb.SchedulePatch{Unpause: "resume-after-idle"})
-	await.RequireTruef(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		awaitTimeout, pollInterval, "schedule must close after unpause via re-armed idle task")
+	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule must close after unpause via re-armed idle task"))
 	require.Equal(t, int32(1), runs.Load(), "no extra actions should fire across pause/unpause")
 }
 
@@ -6417,8 +6422,8 @@ func testBackfillBlocksIdleClose(t *testing.T, newContext contextFactory) {
 	})
 
 	// The single allowed automated action fires, leaving the scheduler heading to idle.
-	await.RequireTruef(t, func() bool { return runs.Load() == 1 }, awaitTimeout, pollInterval,
-		"the single allowed automated action should have fired")
+	await.RequireTrue(t, func() bool { return runs.Load() == 1 }, await.Timeout(awaitTimeout), await.PollFixed(pollInterval),
+		await.Messagef("the single allowed automated action should have fired"))
 
 	// BUFFER_ALL is used to force each to run sequentially (versus in parallel with
 	// ALLOW_ALL), which is a better test to show the idle time is pushed back.
@@ -6427,13 +6432,13 @@ func testBackfillBlocksIdleClose(t *testing.T, newContext contextFactory) {
 
 	// Backfill fires despite the scheduler heading to idle; tick count in the 5s
 	// window varies with boundary alignment, so assert the lower bound.
-	await.RequireTruef(t, func() bool { return runs.Load() >= 10 },
-		awaitTimeout, pollInterval,
-		"backfill should fire actions even though the scheduler was heading to idle")
+	await.RequireTrue(t, func() bool { return runs.Load() >= 10 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("backfill should fire actions even though the scheduler was heading to idle"))
 
-	await.RequireTruef(t, func() bool { return scheduleClosed(ctx, env, sid) },
-		awaitTimeout, pollInterval,
-		"scheduler should close from idle once the backfill drains and IdleTime elapses")
+	await.RequireTrue(t, func() bool { return scheduleClosed(ctx, env, sid) },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("scheduler should close from idle once the backfill drains and IdleTime elapses"))
 }
 
 // testMultiRangeBackfillCountedExactlyOnce asserts that the `ActionCount` is
@@ -6476,7 +6481,7 @@ func testMultiRangeBackfillCountedExactlyOnce(t *testing.T, newContext contextFa
 		},
 	})
 
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -6485,8 +6490,8 @@ func testMultiRangeBackfillCountedExactlyOnce(t *testing.T, newContext contextFa
 			return false
 		}
 		return desc.Info.ActionCount == 6 && len(desc.Info.RunningWorkflows) == 0
-	}, awaitTimeout, pollInterval,
-		"backfill should fire 6 actions and complete on a paused schedule")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("backfill should fire 6 actions and complete on a paused schedule"))
 }
 
 // testBackfillOnPausedSchedule verifies that a paused schedule still processes
@@ -6517,9 +6522,9 @@ func testBackfillOnPausedSchedule(t *testing.T, newContext contextFactory) {
 	now := time.Now().UTC()
 	patchSchedule(ctx, t, env, sid, backfillPatch(now.Add(-5*time.Second), now, enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ALL))
 
-	await.RequireTruef(t, func() bool { return runs.Load() >= 5 },
-		awaitTimeout, pollInterval,
-		"backfill should fire actions on a paused schedule")
+	await.RequireTrue(t, func() bool { return runs.Load() >= 5 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("backfill should fire actions on a paused schedule"))
 }
 
 type ScheduleSuite struct {
@@ -6872,7 +6877,7 @@ func (s *ScheduleCHASMSuite) TestScheduleNextActionTimeVisibility() {
 		createTime.UTC().Format(time.RFC3339Nano),
 	)
 
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		listResp, err := env.FrontendClient().ListSchedules(newContext(s.Context()), &workflowservice.ListSchedulesRequest{
 			Namespace:       env.Namespace().String(),
 			MaximumPageSize: 100,
@@ -6885,9 +6890,9 @@ func (s *ScheduleCHASMSuite) TestScheduleNextActionTimeVisibility() {
 			}
 		}
 		s.FailNow("schedule has not appeared in visibility")
-	}, 15*time.Second, 1*time.Second,
-		"schedule %q must be returned by query %q (next action time published to visibility and in the future)",
-		v2Sid, query)
+	}, await.Timeout(15*time.Second), await.PollBackoff(1*time.Second),
+		await.Messagef("schedule %q must be returned by query %q (next action time published to visibility and in the future)",
+			v2Sid, query))
 }
 
 func (s *ScheduleCHASMSuite) TestListSchedulesPreservesV2ScheduleIDWithV1Prefix() {
@@ -6906,7 +6911,7 @@ func (s *ScheduleCHASMSuite) TestListSchedulesPreservesV2ScheduleIDWithV1Prefix(
 		})
 	}
 
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		response, err := env.FrontendClient().ListSchedules(chasmContextFactory(s.Context()), &workflowservice.ListSchedulesRequest{
 			Namespace:       env.Namespace().String(),
 			MaximumPageSize: 10,
@@ -6920,8 +6925,8 @@ func (s *ScheduleCHASMSuite) TestListSchedulesPreservesV2ScheduleIDWithV1Prefix(
 		_, foundPrefixedID := ids[prefixedID]
 		s.True(foundPlainID)
 		s.True(foundPrefixedID)
-	}, awaitTimeout, pollInterval,
-		"ListSchedules must preserve both V2 IDs %q and %q", plainID, prefixedID)
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval),
+		await.Messagef("ListSchedules must preserve both V2 IDs %q and %q", plainID, prefixedID))
 }
 
 func (s *ScheduleCHASMSuite) TestScheduleRejectsInvalidRequests() {
@@ -7242,7 +7247,7 @@ func (s *ScheduleCHASMSuite) TestMirroredIncludeExcludeSpecOnUpdate() {
 	require.NoError(t, err, "UpdateSchedule to a mirrored include/exclude spec should not hang")
 
 	// Once the mirrored spec is applied, ListMatchingTimes must surface the compute limit.
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		_, lmErr := env.FrontendClient().ListScheduleMatchingTimes(ctx, &workflowservice.ListScheduleMatchingTimesRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -7250,7 +7255,7 @@ func (s *ScheduleCHASMSuite) TestMirroredIncludeExcludeSpecOnUpdate() {
 			EndTime:    timestamppb.New(time.Now().UTC().Add(time.Hour)),
 		})
 		return lmErr != nil
-	}, awaitTimeout, pollInterval, "ListMatchingTimes should error once the mirrored spec is applied")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("ListMatchingTimes should error once the mirrored spec is applied"))
 }
 
 // TestScheduleFarFutureActionTimes verifies that a schedule firing far beyond the compute
@@ -7279,7 +7284,7 @@ func (s *ScheduleCHASMSuite) TestScheduleFarFutureActionTimes() {
 	})
 
 	var future []*timestamppb.Timestamp
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		resp, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -7289,7 +7294,7 @@ func (s *ScheduleCHASMSuite) TestScheduleFarFutureActionTimes() {
 		}
 		future = resp.GetInfo().GetFutureActionTimes()
 		return true
-	}, awaitTimeout, pollInterval, "FutureActionTimes should fill to 10 far-future entries")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("FutureActionTimes should fill to 10 far-future entries"))
 
 	for i := 1; i < len(future); i++ {
 		require.Equal(t, interval, future[i].AsTime().Sub(future[i-1].AsTime()),
@@ -7346,8 +7351,8 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 		Action: startWorkflowAction(env, wid, wt),
 	})
 
-	s.AwaitTruef(func() bool { return runs.Load() >= 3 },
-		awaitTimeout, pollInterval, "schedule with many calendars should keep dispatching actions")
+	s.AwaitTrue(func() bool { return runs.Load() >= 3 },
+		await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("schedule with many calendars should keep dispatching actions"))
 
 	describe := func() *schedulepb.ScheduleInfo {
 		resp, err := env.FrontendClient().DescribeSchedule(ctx, &workflowservice.DescribeScheduleRequest{
@@ -7359,7 +7364,7 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 	}
 
 	var baseRecent, baseFuture time.Time
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		info := describe()
 		if len(info.GetRecentActions()) == 0 || len(info.GetFutureActionTimes()) == 0 {
 			return false
@@ -7367,9 +7372,9 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 		baseRecent = info.GetRecentActions()[len(info.GetRecentActions())-1].GetActualTime().AsTime()
 		baseFuture = info.GetFutureActionTimes()[0].AsTime()
 		return true
-	}, awaitTimeout, pollInterval, "RecentActions and FutureActionTimes should be populated")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("RecentActions and FutureActionTimes should be populated"))
 
-	s.AwaitTruef(func() bool {
+	s.AwaitTrue(func() bool {
 		info := describe()
 		if len(info.GetRecentActions()) == 0 || len(info.GetFutureActionTimes()) == 0 {
 			return false
@@ -7377,7 +7382,7 @@ func (s *ScheduleCHASMSuite) TestScheduleManyCalendars() {
 		newerRecent := info.GetRecentActions()[len(info.GetRecentActions())-1].GetActualTime().AsTime().After(baseRecent)
 		advancedFuture := info.GetFutureActionTimes()[0].AsTime().After(baseFuture)
 		return newerRecent && advancedFuture
-	}, awaitTimeout, pollInterval, "RecentActions and FutureActionTimes should keep updating as actions fire")
+	}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("RecentActions and FutureActionTimes should keep updating as actions fire"))
 
 	// The excludes cancel every fire in excludeMinute, so ListMatchingTimes over it is empty
 	// (the schedule keeps firing in other minutes, asserted above).
@@ -7466,15 +7471,15 @@ func (s *ScheduleCHASMSuite) TestScheduleCountsVisibility() {
 
 	// Starting the workflow and buffering the next fire takes a few seconds on top
 	// of visibility propagation, so allow 30s for each count to become queryable.
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		s.True(matchesQuery(newContext(s.Context()), fmt.Sprintf("%s >= 1", chasmscheduler.ScheduleRunningWorkflowCountName)))
-	}, 30*time.Second, 500*time.Millisecond,
-		"schedule must be queryable by ScheduleRunningWorkflowCount >= 1")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond),
+		await.Messagef("schedule must be queryable by ScheduleRunningWorkflowCount >= 1"))
 
-	s.Awaitf(func(s *ScheduleCHASMSuite) {
+	s.Await(func(s *ScheduleCHASMSuite) {
 		s.True(matchesQuery(newContext(s.Context()), fmt.Sprintf("%s >= 1", chasmscheduler.ScheduleBufferedStartsCountName)))
-	}, 30*time.Second, 500*time.Millisecond,
-		"schedule must be queryable by ScheduleBufferedStartsCount >= 1")
+	}, await.Timeout(30*time.Second), await.PollBackoff(500*time.Millisecond),
+		await.Messagef("schedule must be queryable by ScheduleBufferedStartsCount >= 1"))
 }
 
 // TestScheduleMetricLabelsMatchAcrossBackends guards against V1 and V2 emitting
@@ -7533,12 +7538,301 @@ func (s *ScheduleV1Suite) TestScheduleMetricLabelsMatchAcrossBackends() {
 		metrics.ScheduleGenerateLatency.Name(),
 	}
 	for _, name := range shared {
-		s.AwaitTruef(func() bool {
+		s.AwaitTrue(func() bool {
 			keys := labelKeysByBackend(name)
 			return len(keys[metrics.ScheduleBackendLegacy]) > 0 && len(keys[metrics.ScheduleBackendChasm]) > 0
-		}, awaitTimeout, pollInterval, "%s should be emitted by both backends", name)
+		}, await.Timeout(awaitTimeout), await.PollBackoff(pollInterval), await.Messagef("%s should be emitted by both backends", name))
 		keys := labelKeysByBackend(name)
 		s.Equal(keys[metrics.ScheduleBackendLegacy], keys[metrics.ScheduleBackendChasm],
 			"%s label keys differ between V1 and V2", name)
+	}
+}
+
+// TestCreateSchedule_CrossPathRetry covers the Mixed brain failure on #13253.
+// During a rolling upgrade, gRPC retries of one CreateSchedule (same RequestId)
+// can alternate between a frontend on the V2 (CHASM) create path and one on the
+// V1 (workflow) path. Each row plants the state earlier attempts left behind,
+// then retries. A sentinel at the phase-2 key must fail retryably, never report
+// "already exists" or success without a scheduler.
+func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
+	t := s.T()
+	env := newScheduleEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
+	nsName := env.Namespace().String()
+	nsID := env.NamespaceID().String()
+
+	newSchedule := func() *schedulepb.Schedule {
+		return &schedulepb.Schedule{
+			Spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
+			},
+			State: &schedulepb.ScheduleState{Paused: true},
+			Action: &schedulepb.ScheduleAction{
+				Action: &schedulepb.ScheduleAction_StartWorkflow{
+					StartWorkflow: &workflowpb.NewWorkflowExecutionInfo{
+						WorkflowId:   testcore.RandomizeStr("wid"),
+						WorkflowType: &commonpb.WorkflowType{Name: "wt"},
+						TaskQueue:    &taskqueuepb.TaskQueue{Name: "tq", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+					},
+				},
+			},
+		}
+	}
+
+	// Mirrors writeSchedulerCHASMSentinel (V1 path, phase 1).
+	plantCHASMSentinel := func(ctx context.Context, t *testing.T, sid, reqID string) {
+		_, err := env.GetTestCluster().SchedulerClient().CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
+			NamespaceId: nsID,
+			Namespace:   nsName,
+			ScheduleId:  sid,
+		})
+		require.NoError(t, err)
+	}
+
+	// Mirrors writeSchedulerWorkflowSentinel (V2 path, phase 1).
+	plantV1KeySentinel := func(ctx context.Context, t *testing.T, sid, reqID string) {
+		_, err := env.GetTestCluster().HistoryClient().StartWorkflowExecution(ctx, common.CreateHistoryStartWorkflowRequest(
+			nsID,
+			&workflowservice.StartWorkflowExecutionRequest{
+				Namespace:                nsName,
+				WorkflowId:               scheduler.WorkflowIDPrefix + sid,
+				WorkflowType:             &commonpb.WorkflowType{Name: dummy.DummyWFTypeName},
+				TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+				Identity:                 "test",
+				RequestId:                chasmscheduler.SentinelRequestID(reqID),
+				WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+				WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+				SearchAttributes: &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{
+					sadefs.TemporalNamespaceDivision: payload.EncodeString("TemporalSchedulerSentinel"),
+				}},
+			},
+			nil, nil, time.Now().UTC(),
+		))
+		require.NoError(t, err)
+	}
+
+	// Mirrors createScheduleWorkflow's real start (V1 path, phase 2).
+	plantV1Real := func(ctx context.Context, t *testing.T, sid, reqID string) {
+		input, err := sdk.PreferProtoDataConverter.ToPayloads(&schedulespb.StartScheduleArgs{
+			Schedule: newSchedule(),
+			State: &schedulespb.InternalState{
+				Namespace:     nsName,
+				NamespaceId:   nsID,
+				ScheduleId:    sid,
+				ConflictToken: scheduler.InitialConflictToken,
+			},
+		})
+		require.NoError(t, err)
+		_, err = env.GetTestCluster().HistoryClient().StartWorkflowExecution(ctx, common.CreateHistoryStartWorkflowRequest(
+			nsID,
+			&workflowservice.StartWorkflowExecutionRequest{
+				Namespace:                nsName,
+				WorkflowId:               scheduler.WorkflowIDPrefix + sid,
+				WorkflowType:             &commonpb.WorkflowType{Name: scheduler.WorkflowType},
+				TaskQueue:                &taskqueuepb.TaskQueue{Name: primitives.PerNSWorkerTaskQueue},
+				Input:                    input,
+				Identity:                 "test",
+				RequestId:                reqID,
+				WorkflowIdReusePolicy:    enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE,
+				WorkflowIdConflictPolicy: enumspb.WORKFLOW_ID_CONFLICT_POLICY_FAIL,
+			},
+			nil, nil, time.Now().UTC(),
+		))
+		require.NoError(t, err)
+	}
+
+	// Mirrors createScheduleCHASM's real create (V2 path, phase 2).
+	plantV2Real := func(ctx context.Context, t *testing.T, sid, reqID string) {
+		_, err := env.GetTestCluster().SchedulerClient().CreateSchedule(ctx, &schedulerpb.CreateScheduleRequest{
+			NamespaceId: nsID,
+			FrontendRequest: &workflowservice.CreateScheduleRequest{
+				Namespace:  nsName,
+				ScheduleId: sid,
+				Schedule:   newSchedule(),
+				Identity:   "test",
+				RequestId:  reqID,
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	isV1Real := func(ctx context.Context, t *testing.T, sid string) bool {
+		resp, err := env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
+			NamespaceId: nsID,
+			Request: &workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: nsName,
+				Execution: &commonpb.WorkflowExecution{WorkflowId: scheduler.WorkflowIDPrefix + sid},
+			},
+		})
+		if _, ok := err.(*serviceerror.NotFound); ok {
+			return false
+		}
+		require.NoError(t, err)
+		info := resp.GetWorkflowExecutionInfo()
+		return info.GetType().GetName() == scheduler.WorkflowType &&
+			info.GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING
+	}
+
+	isV2Real := func(ctx context.Context, t *testing.T, sid string) bool {
+		resp, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+			Namespace: nsName,
+			Execution: &commonpb.WorkflowExecution{WorkflowId: sid},
+			Archetype: string(chasm.SchedulerArchetype),
+		})
+		if _, ok := err.(*serviceerror.NotFound); ok {
+			return false
+		}
+		require.NoError(t, err)
+		node := resp.GetDatabaseMutableState().GetChasmNodes()[""]
+		require.NotNil(t, node)
+		var state schedulerpb.SchedulerState
+		require.NoError(t, proto.Unmarshal(node.GetData().GetData(), &state))
+		return !state.GetSentinel()
+	}
+
+	type plantFn func(ctx context.Context, t *testing.T, sid, reqID string)
+	// Planted under a different request's ID: a genuinely concurrent creator.
+	foreign := func(plant plantFn) plantFn {
+		return func(ctx context.Context, t *testing.T, sid, _ string) { plant(ctx, t, sid, uuid.NewString()) }
+	}
+
+	type outcome int
+	const (
+		wantOK outcome = iota
+		wantUnavailable
+		wantConflict
+	)
+	type attempt struct {
+		viaV2 bool
+		want  outcome
+	}
+	type realAt int
+	const (
+		noReal realAt = iota
+		v1Real
+		v2Real
+	)
+
+	tests := []struct {
+		name     string
+		prior    []plantFn // state left by earlier attempts, in write order
+		attempts []attempt
+		wantReal realAt
+	}{
+		// Same-path retries dedup on the request ID.
+		{
+			name:     "V2 succeeded, response lost; retry V2",
+			prior:    []plantFn{plantV1KeySentinel, plantV2Real},
+			attempts: []attempt{{viaV2: true}},
+			wantReal: v2Real,
+		},
+		{
+			name:     "V1 succeeded, response lost; retry V1",
+			prior:    []plantFn{plantCHASMSentinel, plantV1Real},
+			attempts: []attempt{{viaV2: false}},
+			wantReal: v1Real,
+		},
+		{
+			name:     "V2 died after phase 1; retry V2",
+			prior:    []plantFn{plantV1KeySentinel},
+			attempts: []attempt{{viaV2: true}},
+			wantReal: v2Real,
+		},
+		{
+			name:     "V1 died after phase 1; retry V1",
+			prior:    []plantFn{plantCHASMSentinel},
+			attempts: []attempt{{viaV2: false}},
+			wantReal: v1Real,
+		},
+
+		// Cross-path retries: the schedule exists, so "already exists" is true.
+		{
+			name:     "V1 succeeded, response lost; retry V2",
+			prior:    []plantFn{plantCHASMSentinel, plantV1Real},
+			attempts: []attempt{{viaV2: true, want: wantConflict}},
+			wantReal: v1Real,
+		},
+		{
+			name:     "V2 succeeded, response lost; retry V1",
+			prior:    []plantFn{plantV1KeySentinel, plantV2Real},
+			attempts: []attempt{{viaV2: false, want: wantConflict}},
+			wantReal: v2Real,
+		},
+
+		// Cross-path retries blocked by a sentinel: retryable until it expires.
+		{
+			// Was "already exists" with no scheduler: the #13253 Mixed brain failure.
+			name:     "V1 died after phase 1; retry V2",
+			prior:    []plantFn{plantCHASMSentinel},
+			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
+		},
+		{
+			// Was success with no scheduler: the V1 start deduplicated onto the dummy.
+			name:     "V2 died after phase 1; retry V1 then V2",
+			prior:    []plantFn{plantV1KeySentinel},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}, {viaV2: true, want: wantUnavailable}},
+		},
+		{
+			name:     "both died after phase 1; retry V2",
+			prior:    []plantFn{plantV1KeySentinel, plantCHASMSentinel},
+			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
+		},
+		{
+			name:     "both died after phase 1; retry V1",
+			prior:    []plantFn{plantV1KeySentinel, plantCHASMSentinel},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}},
+		},
+
+		// A different request's sentinels block the same way.
+		{
+			name:     "foreign CHASM sentinel; create V2",
+			prior:    []plantFn{foreign(plantCHASMSentinel)},
+			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
+		},
+		{
+			name:     "foreign V1-key sentinel; create V1",
+			prior:    []plantFn{foreign(plantV1KeySentinel)},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testcore.NewContext()
+			sid := testcore.RandomizeStr("sched-cross-path-retry")
+			reqID := uuid.NewString()
+
+			for _, plant := range tt.prior {
+				plant(ctx, t, sid, reqID)
+			}
+
+			for i, a := range tt.attempts {
+				attemptCtx := ctx
+				if a.viaV2 {
+					attemptCtx = chasmContextFactory(ctx)
+				}
+				_, err := env.FrontendClient().CreateSchedule(attemptCtx, &workflowservice.CreateScheduleRequest{
+					Namespace:  nsName,
+					ScheduleId: sid,
+					Schedule:   newSchedule(),
+					Identity:   "test",
+					RequestId:  reqID,
+				})
+				switch a.want {
+				case wantOK:
+					require.NoError(t, err, "attempt %d", i)
+				case wantUnavailable:
+					var unavailableErr *serviceerror.Unavailable
+					require.ErrorAs(t, err, &unavailableErr, "attempt %d", i)
+				case wantConflict:
+					var alreadyStarted *serviceerror.WorkflowExecutionAlreadyStarted
+					require.ErrorAs(t, err, &alreadyStarted, "attempt %d", i)
+				default:
+					require.FailNow(t, "unknown outcome", "attempt %d", i)
+				}
+			}
+
+			require.Equal(t, tt.wantReal == v1Real, isV1Real(ctx, t, sid), "V1 real scheduler")
+			require.Equal(t, tt.wantReal == v2Real, isV2Real(ctx, t, sid), "V2 real scheduler")
+		})
 	}
 }
