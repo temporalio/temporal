@@ -7357,6 +7357,7 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 			NamespaceId: nsID,
 			Namespace:   nsName,
 			ScheduleId:  sid,
+			RequestId:   reqID,
 		})
 		require.NoError(t, err)
 	}
@@ -7532,30 +7533,36 @@ func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
 		},
 
 		// Cross-path retries blocked by a sentinel: retryable until it expires.
+		// Cross-path retries after a phase-1 death: the V2 path replaces this
+		// request's own CHASM sentinel; the V1 path defers to it.
 		{
-			// Was "already exists" with no scheduler: the #13253 Mixed brain failure.
+			// The #13253 Mixed brain failure.
 			name:     "V1 died after phase 1; retry V2",
 			prior:    []plantFn{plantCHASMSentinel},
-			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
+			attempts: []attempt{{viaV2: true}},
+			wantReal: v2Real,
 		},
 		{
 			// Was success with no scheduler: the V1 start deduplicated onto the dummy.
 			name:     "V2 died after phase 1; retry V1 then V2",
 			prior:    []plantFn{plantV1KeySentinel},
-			attempts: []attempt{{viaV2: false, want: wantUnavailable}, {viaV2: true, want: wantUnavailable}},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}, {viaV2: true}},
+			wantReal: v2Real,
 		},
 		{
 			name:     "both died after phase 1; retry V2",
 			prior:    []plantFn{plantV1KeySentinel, plantCHASMSentinel},
-			attempts: []attempt{{viaV2: true, want: wantUnavailable}},
+			attempts: []attempt{{viaV2: true}},
+			wantReal: v2Real,
 		},
 		{
-			name:     "both died after phase 1; retry V1",
+			name:     "both died after phase 1; retry V1 then V2",
 			prior:    []plantFn{plantV1KeySentinel, plantCHASMSentinel},
-			attempts: []attempt{{viaV2: false, want: wantUnavailable}},
+			attempts: []attempt{{viaV2: false, want: wantUnavailable}, {viaV2: true}},
+			wantReal: v2Real,
 		},
 
-		// A different request's sentinels block the same way.
+		// A different request's sentinels block until they expire.
 		{
 			name:     "foreign CHASM sentinel; create V2",
 			prior:    []plantFn{foreign(plantCHASMSentinel)},
