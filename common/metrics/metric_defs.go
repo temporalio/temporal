@@ -1500,7 +1500,7 @@ var (
 	)
 	DroppedTasksCounter = NewCounterDef(
 		"tasks_dropped",
-		WithDescription("Backlog/spooled tasks dropped by matching (e.g. a Record(Workflow|Activity)TaskStarted call to history failed, the task expired, or it failed validation). Sync-match tasks are excluded. Per-task-queue, tagged with `reason` identifying the failure mode and (when metrics.breakdownByFairnessKey is enabled) fairness key."),
+		WithDescription("Tasks dropped by matching instead of being dispatched (e.g. a Record(Workflow|Activity)TaskStarted call to history failed, the task expired, or it failed validation). Covers backlog tasks and sync-match tasks dropped at dispatch. Per-task-queue, tagged with `reason` identifying the failure mode and with fairness key (real keys only when metrics.breakdownByFairnessKey is enabled)."),
 	)
 	TaskCompletedMissing = NewCounterDef(
 		"task_completed_dropped",
