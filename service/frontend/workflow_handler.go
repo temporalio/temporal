@@ -5385,10 +5385,11 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 		isV1Schedule := listInfo.GetSpec() == nil
 		if isV1Schedule {
 			listInfo = wh.decodeScheduleListInfo(customMemo) // V1
-			wh.cleanScheduleMemo(customMemo)
 		} else {
 			scheduler.CleanSpec(listInfo.Spec) // done as part of decodeScheduleListInfo for V1
 		}
+		// V2 schedules migrated before #11880 persisted V1's ScheduleInfo key in their custom memo.
+		wh.cleanScheduleMemo(customMemo)
 
 		scheduleID := ex.BusinessID
 		if isV1Schedule {
