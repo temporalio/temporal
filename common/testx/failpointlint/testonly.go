@@ -51,7 +51,10 @@ func (c *checker) calledFunc(call *ast.CallExpr) *types.Func {
 		obj = c.pass.TypesInfo.Uses[f.Sel]
 	default:
 	}
-	fn, _ := obj.(*types.Func)
+	fn, ok := obj.(*types.Func)
+	if !ok {
+		return nil
+	}
 	return fn
 }
 

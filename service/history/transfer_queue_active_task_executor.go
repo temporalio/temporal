@@ -118,11 +118,12 @@ func (t *transferQueueActiveTaskExecutor) Execute(
 
 	// Tests use this hook to intercept tasks.
 	if testhooks.Enabled {
-		if hook, ok := testhooks.Get(
+		hook, ok := testhooks.Get(
 			t.testHooks,
 			testhooks.HistoryTransferTaskInterceptor,
 			namespace.ID(task.GetNamespaceID()),
-		); ok {
+		)
+		if ok {
 			var response queues.ExecuteResponse
 			hook(task, func() {
 				response = t.execute(ctx, executable, task)
