@@ -695,7 +695,7 @@ func (h *handler) RespondActivityTaskHandoff(
 
 	namespaceName := ns.Name().String()
 	if !h.config.Enabled(namespaceName) {
-		return nil, serviceerror.NewUnimplemented("standalone activity handoff is disabled")
+		return nil, serviceerror.NewUnimplemented("standalone activity is disabled")
 	}
 
 	result, _, err := chasm.UpdateComponent(ctx, token.GetComponentRef(), (*Activity).HandleHandoff,
