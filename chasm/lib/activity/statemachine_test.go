@@ -2,6 +2,7 @@ package activity
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -807,6 +808,85 @@ func TestTransitionTimedOutRetryWindowExhaustedChainsPriorFailure(t *testing.T) 
 			protorequire.ProtoEqual(t, priorFailure, terminal.GetCause())
 		})
 	}
+}
+
+type testActivityCompletionStore struct {
+	verify func()
+}
+
+func (s *testActivityCompletionStore) RecordCompleted(ctx chasm.MutableContext, applyFn func(chasm.MutableContext) error) error {
+	if err := applyFn(ctx); err != nil {
+		return err
+	}
+	s.verify()
+	return nil
+}
+
+func TestTerminalTransitionClearsHandoffStateWithParentStore(t *testing.T) {
+	a, ctx := newHandoffRetryTestActivity(t)
+	state := a.LastAttempt.Get(ctx).GetHandoffState()
+	stamp := state.GetStartToCloseStamp()
+	store := &testActivityCompletionStore{verify: func() {
+		require.NotNil(t, a.Outcome.Get(ctx).GetSuccessful())
+		require.Nil(t, state.GetStartToCloseStartedTime())
+		require.Nil(t, state.GetStartToCloseTaskDispatchTime())
+		require.Equal(t, stamp+1, state.GetStartToCloseStamp())
+	}}
+	a.Store = chasm.NewMockParentPtr[ActivityStore](store)
+	err := TransitionCompleted.Apply(a, ctx, completeEvent{
+		req:         &historyservice.RespondActivityTaskCompletedRequest{CompleteRequest: &workflowservice.RespondActivityTaskCompletedRequest{}},
+		baseHandler: metrics.NoopMetricsHandler, enrichedHandler: metrics.NoopMetricsHandler,
+	})
+	require.NoError(t, err)
+}
+
+func TestTerminalTransitionsClearHandoffState(t *testing.T) {
+	for _, name := range []string{"completed", "failed", "canceled", "terminated", "timed out"} {
+		t.Run(name, func(t *testing.T) {
+			a, ctx := newHandoffRetryTestActivity(t)
+			state := a.LastAttempt.Get(ctx).GetHandoffState()
+			stamp := state.GetStartToCloseStamp()
+			called := false
+			a.Store = chasm.NewMockParentPtr[ActivityStore](&testActivityCompletionStore{verify: func() {
+				called = true
+				require.Nil(t, state.GetStartToCloseStartedTime())
+				require.Nil(t, state.GetStartToCloseTaskDispatchTime())
+				require.Equal(t, stamp+1, state.GetStartToCloseStamp())
+			}})
+			var err error
+			switch name {
+			case "completed":
+				err = TransitionCompleted.Apply(a, ctx, completeEvent{req: &historyservice.RespondActivityTaskCompletedRequest{}, baseHandler: metrics.NoopMetricsHandler, enrichedHandler: metrics.NoopMetricsHandler})
+			case "failed":
+				err = TransitionFailed.Apply(a, ctx, failedEvent{req: &historyservice.RespondActivityTaskFailedRequest{}, baseHandler: metrics.NoopMetricsHandler, enrichedHandler: metrics.NoopMetricsHandler})
+			case "canceled":
+				a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED
+				err = TransitionCanceled.Apply(a, ctx, cancelEvent{metricsHandler: metrics.NoopMetricsHandler})
+			case "terminated":
+				err = TransitionTerminated.Apply(a, ctx, terminateEvent{metricsHandler: metrics.NoopMetricsHandler})
+			case "timed out":
+				err = TransitionTimedOut.Apply(a, ctx, timeoutEvent{timeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE, metricsHandler: metrics.NoopMetricsHandler})
+			default:
+				t.Fatalf("unexpected terminal transition %q", name)
+			}
+			require.NoError(t, err)
+			require.True(t, called)
+		})
+	}
+}
+
+func TestTerminalOutcomeFailurePreservesHandoffState(t *testing.T) {
+	a, ctx := newHandoffRetryTestActivity(t)
+	state := a.LastAttempt.Get(ctx).GetHandoffState()
+	stamp := state.GetStartToCloseStamp()
+	called := false
+	a.Store = chasm.NewMockParentPtr[ActivityStore](&testActivityCompletionStore{verify: func() { called = true }})
+	err := a.recordTerminalOutcome(ctx, func(chasm.MutableContext) error { return errors.New("outcome failed") })
+	require.ErrorContains(t, err, "outcome failed")
+	require.False(t, called)
+	require.NotNil(t, state.GetStartToCloseStartedTime())
+	require.NotNil(t, state.GetStartToCloseTaskDispatchTime())
+	require.Equal(t, stamp, state.GetStartToCloseStamp())
 }
 
 func TestTransitionCompleted(t *testing.T) {

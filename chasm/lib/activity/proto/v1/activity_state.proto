@@ -179,6 +179,7 @@ message ActivityState {
   google.protobuf.Timestamp handoff_time = 27;
 
   // Present when the activity uses separate handoff and external-completion timeout/retry settings.
+  // Initialized from the start request after validation and timeout normalization.
   temporal.api.activity.v1.HandoffOptions handoff_options = 28;
 }
 
@@ -214,7 +215,7 @@ enum ActivityRetryIntervalSource {
 
 // Identifies the retry policy and attempt counter governing a scheduled retry.
 enum ActivityRetryType {
-  // Existing records without an explicit type use the activity retry policy when a retry is pending.
+  // No retry is pending, or a pending retry was recorded without a type and uses the activity retry policy.
   ACTIVITY_RETRY_TYPE_UNSPECIFIED = 0;
   // Uses ActivityOptions.retry_policy and advances the activity attempt.
   ACTIVITY_RETRY_TYPE_ACTIVITY = 1;
@@ -306,7 +307,8 @@ message ActivityAttemptState {
   bytes component_ref = 17;
 
   message HandoffState {
-    // Handoff attempt within the current activity attempt. Defaults to zero when options are absent.
+    // Handoff attempt within the current activity attempt. Initialized to one when options are present;
+    // defaults to zero when options are absent.
     int32 count = 1;
 
     // Start of the current start-to-close window, retained across handoff retries.

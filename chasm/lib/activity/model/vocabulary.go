@@ -36,8 +36,8 @@ const (
 type AbstractState struct {
 	Status             Status
 	AttemptCount       int32
-	HandoffAttempt     int32
-	AwaitingCompletion bool
+	HandoffAttempt     int32 // Starts at one when handoff options are present.
+	AwaitingCompletion bool  // Handoff was recorded and the activity awaits completion.
 	// Tracks whether the carried start-to-close clock has started when handoff options are present.
 	HandoffStartToCloseStarted bool
 	Dispatchability            Dispatchability
@@ -53,12 +53,12 @@ type Config struct {
 	HasScheduleToStart          bool
 	HasHeartbeat                bool
 	HasStartDelay               bool
-	HandoffOptions              bool
+	HandoffOptions              bool // Fixed for a trace; option updates are not modeled.
 	HasStartToClose             bool // Used by opted-in activities; legacy traces always configure start-to-close.
 	HasStartToHandoff           bool
 	HasHandoffToClose           bool
 	HasHandoffHeartbeat         bool
-	HandoffMaxAttempts          int32
+	HandoffMaxAttempts          int32 // 0 = unlimited
 	HandoffNonRetryableTimeouts []EventType
 	MaxAttempts                 int32 // 0 = unlimited
 
@@ -88,6 +88,7 @@ const (
 	// RPC events
 	PollType EventType = iota
 	HeartbeatType
+	HandoffType
 	RespondCompletedType
 	RespondCompletedByIDType
 	RespondFailedType
@@ -107,13 +108,12 @@ const (
 	ScheduleToCloseElapsesType
 	StartToCloseElapsesType
 	HeartbeatElapsesType
+	StartToHandoffElapsesType
+	HandoffToCloseElapsesType
 
 	// Dispatch-delay timers elapsing. On elapse the delayed dispatch becomes available.
 	StartDelayElapsesType
 	BackoffElapsesType
-	HandoffType
-	StartToHandoffElapsesType
-	HandoffToCloseElapsesType
 )
 
 // Event carries the variant flags that affect the outcome.

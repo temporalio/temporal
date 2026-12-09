@@ -239,7 +239,7 @@ func (ActivityRetryIntervalSource) EnumDescriptor() ([]byte, []int) {
 type ActivityRetryType int32
 
 const (
-	// Existing records without an explicit type use the activity retry policy when a retry is pending.
+	// No retry is pending, or a pending retry was recorded without a type and uses the activity retry policy.
 	ACTIVITY_RETRY_TYPE_UNSPECIFIED ActivityRetryType = 0
 	// Uses ActivityOptions.retry_policy and advances the activity attempt.
 	ACTIVITY_RETRY_TYPE_ACTIVITY ActivityRetryType = 1
@@ -392,6 +392,7 @@ type ActivityState struct {
 	// cleared on applied reset or the next worker pickup.
 	HandoffTime *timestamppb.Timestamp `protobuf:"bytes,27,opt,name=handoff_time,json=handoffTime,proto3" json:"handoff_time,omitempty"`
 	// Present when the activity uses separate handoff and external-completion timeout/retry settings.
+	// Initialized from the start request after validation and timeout normalization.
 	HandoffOptions *v12.HandoffOptions `protobuf:"bytes,28,opt,name=handoff_options,json=handoffOptions,proto3" json:"handoff_options,omitempty"`
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
@@ -1323,7 +1324,8 @@ func (x *ActivityAttemptState_LastFailureDetails) GetFailure() *v18.Failure {
 
 type ActivityAttemptState_HandoffState struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// Handoff attempt within the current activity attempt. Defaults to zero when options are absent.
+	// Handoff attempt within the current activity attempt. Initialized to one when options are present;
+	// defaults to zero when options are absent.
 	Count int32 `protobuf:"varint,1,opt,name=count,proto3" json:"count,omitempty"`
 	// Start of the current start-to-close window, retained across handoff retries.
 	// Independent of the most recent worker pickup in ActivityAttemptState.started_time.

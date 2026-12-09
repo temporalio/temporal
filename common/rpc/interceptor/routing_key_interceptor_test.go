@@ -773,6 +773,18 @@ func TestActivityHandoffRouting(t *testing.T) {
 	require.NoError(t, err)
 
 	serializer := tasktoken.NewSerializer()
+	t.Run("malformed task token", func(t *testing.T) {
+		t.Parallel()
+		extract := WorkflowServiceExtractor(NewRoutingKeyExtractor())
+		got := extract(t.Context(), &workflowservice.RespondActivityTaskHandoffRequest{TaskToken: []byte{0xff}},
+			api.WorkflowServicePrefix+"RespondActivityTaskHandoff")
+		require.Equal(t, namespace.RoutingKey{}, got)
+	})
+	t.Run("request without task token getter", func(t *testing.T) {
+		t.Parallel()
+		got := NewRoutingKeyExtractor().Extract(struct{}{}, PatternActivityTaskToken)
+		require.Equal(t, namespace.RoutingKey{}, got)
+	})
 	for _, tc := range []struct {
 		name       string
 		token      *tokenspb.Task

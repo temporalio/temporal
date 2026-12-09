@@ -1063,7 +1063,7 @@ func TestLiveHandoffOptionsUpdate(t *testing.T) {
 				require.Equal(t, testCase.expectedTaskDispatchTime, attempt.GetHandoffState().GetStartToCloseTaskDispatchTime().AsTime())
 			}
 
-			if !a.hasAttemptInProgress() {
+			if !a.isInStartedState() {
 				for _, task := range ctx.Tasks {
 					switch task.Payload.(type) {
 					case *activitypb.StartToHandoffTimeoutTask, *activitypb.HandoffToCloseTimeoutTask, *activitypb.HeartbeatTimeoutTask:

@@ -542,3 +542,14 @@ func wfaOperatorMetricsWorkflow(ctx workflow.Context, activityTaskQueue string) 
 	}
 	return nil
 }
+
+func (s *activityParityTestSuite) TestStandaloneCompletionMetrics() {
+	t := s.T()
+	env := newActivityParityEnv(t)
+	a := newSAADriver(t, env, activityConfig{}).driveTrace(t, []model.Event{model.Poll})
+	capture := env.StartNamespaceMetricCapture()
+	require.NoError(t, a.rpc(t, model.Complete))
+	for _, name := range []string{metrics.ActivitySuccess.Name(), metrics.ActivityStartToCloseLatency.Name(), metrics.ActivityScheduleToCloseLatency.Name()} {
+		require.Len(t, capture.Metric(name), 1, name)
+	}
+}

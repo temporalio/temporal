@@ -427,3 +427,37 @@ func TestHandoffRetryPolicySelection(t *testing.T) {
 		})
 	}
 }
+
+func TestHandoffStateByResultStatus(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		status              Status
+		awaitingCompletion  bool
+		startToCloseStarted bool
+	}{
+		{Scheduled, false, true},
+		{Started, true, true},
+		{PauseRequested, true, true},
+		{CancelRequested, true, true},
+		{ResetRequested, true, true},
+		{Paused, false, false},
+		{Completed, false, false},
+		{Failed, false, false},
+		{Canceled, false, false},
+		{Terminated, false, false},
+		{TimedOut, false, false},
+	} {
+		t.Run(tc.status.String(), func(t *testing.T) {
+			t.Parallel()
+			state := AbstractState{Status: tc.status, AwaitingCompletion: true, HandoffStartToCloseStarted: true}
+			want := AbstractState{Status: tc.status, AwaitingCompletion: tc.awaitingCompletion, HandoffStartToCloseStarted: tc.startToCloseStarted}
+			event := Heartbeat
+			if tc.status == Scheduled || tc.status == Paused {
+				event = UpdateOptions
+			} else if tc.status.Terminal() {
+				event = Poll
+			}
+			require.Equal(t, Outcome{Next: want}, Transition(Config{}, state, event))
+		})
+	}
+}
