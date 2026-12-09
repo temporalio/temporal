@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	apiactivitypb "go.temporal.io/api/activity/v1" //nolint:importas
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
@@ -18,9 +19,13 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/chasmtest"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
+	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
@@ -845,4 +850,135 @@ func TestHandoffTimeoutTasks(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestSAACompetingDeadlinesWithControlledClock(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		post    bool
+		timeout enumspb.TimeoutType
+	}{
+		{"start-to-handoff", false, enumspb.TIMEOUT_TYPE_START_TO_HANDOFF},
+		{"handoff-to-close", true, enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE},
+		{"start-to-close", true, enumspb.TIMEOUT_TYPE_START_TO_CLOSE},
+		{"schedule-to-close", true, enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE},
+		{"heartbeat-before-handoff", false, enumspb.TIMEOUT_TYPE_HEARTBEAT},
+		{"heartbeat-after-handoff", true, enumspb.TIMEOUT_TYPE_HEARTBEAT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			ts := clock.NewEventTimeSource().Update(base)
+			config := &Config{BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false)}
+			registry := chasm.NewRegistry(log.NewTestLogger())
+			require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+			require.NoError(t, registry.Register(callback.NewNilLibrary()))
+			lib := &library{componentOnlyLibrary: *newComponentOnlyLibrary(config), scheduleToStartTimeoutTaskHandler: newScheduleToStartTimeoutTaskHandler(), scheduleToCloseTimeoutTaskHandler: newScheduleToCloseTimeoutTaskHandler(), startToCloseTimeoutTaskHandler: newStartToCloseTimeoutTaskHandler(), heartbeatTimeoutTaskHandler: newHeartbeatTimeoutTaskHandler(), handoffStartToCloseTimeoutTaskHandler: newHandoffStartToCloseTimeoutTaskHandler(), startToHandoffTimeoutTaskHandler: newStartToHandoffTimeoutTaskHandler(), handoffToCloseTimeoutTaskHandler: newHandoffToCloseTimeoutTaskHandler()}
+			require.NoError(t, registry.Register(lib))
+			engine := chasmtest.NewEngine(t, registry, chasmtest.WithTimeSource(ts))
+			ctx := chasm.NewEngineContext(t.Context(), engine)
+			policy := &commonpb.RetryPolicy{InitialInterval: durationpb.New(time.Second), MaximumInterval: durationpb.New(time.Minute), BackoffCoefficient: 2, MaximumAttempts: 1}
+			options := &apiactivitypb.ActivityOptions{ScheduleToCloseTimeout: durationpb.New(100 * time.Second), StartToCloseTimeout: durationpb.New(80 * time.Second), HandoffOptions: &apiactivitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(60 * time.Second), HandoffToCloseTimeout: durationpb.New(60 * time.Second), RetryPolicy: policy}}
+			switch tc.timeout {
+			case enumspb.TIMEOUT_TYPE_START_TO_HANDOFF:
+				options.HandoffOptions.StartToHandoffTimeout = durationpb.New(10 * time.Second)
+			case enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE:
+				options.HandoffOptions.HandoffToCloseTimeout = durationpb.New(10 * time.Second)
+			case enumspb.TIMEOUT_TYPE_START_TO_CLOSE:
+				options.StartToCloseTimeout = durationpb.New(10 * time.Second)
+			case enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE:
+				options.ScheduleToCloseTimeout = durationpb.New(10 * time.Second)
+			case enumspb.TIMEOUT_TYPE_HEARTBEAT:
+				if tc.post {
+					options.HeartbeatTimeout = durationpb.New(10 * time.Second)
+				} else {
+					options.HandoffOptions.HeartbeatTimeout = durationpb.New(10 * time.Second)
+				}
+			default:
+				t.Fatalf("unexpected timeout %v", tc.timeout)
+			}
+			require.NoError(t, validateAndNormalizeHandoffOptions(options, nil))
+			request := &workflowservice.StartActivityExecutionRequest{ActivityId: "activity", ActivityType: &commonpb.ActivityType{Name: "activity-type"}, TaskQueue: &taskqueuepb.TaskQueue{Name: "task-queue"}, ScheduleToCloseTimeout: options.ScheduleToCloseTimeout, StartToCloseTimeout: options.StartToCloseTimeout, HeartbeatTimeout: options.HeartbeatTimeout, HandoffOptions: options.HandoffOptions, RetryPolicy: policy}
+			key := chasm.ExecutionKey{NamespaceID: "namespace-id", BusinessID: "activity"}
+			start, err := chasm.StartExecution(ctx, key, func(mc chasm.MutableContext, _ any) (*Activity, error) {
+				a, err := NewStandaloneActivity(mc, request)
+				if err != nil {
+					return nil, err
+				}
+				err = TransitionScheduled.Apply(a, mc, nil)
+				return a, err
+			}, nil)
+			require.NoError(t, err)
+			key.RunID = start.ExecutionKey.RunID
+			ref := chasm.NewComponentRef[*Activity](key)
+			ts.Advance(time.Second)
+			_, _, err = chasm.UpdateComponent(ctx, ref, func(a *Activity, mc chasm.MutableContext, _ any) (any, error) {
+				return nil, TransitionStarted.Apply(a, mc, &historyservice.RecordActivityTaskStartedRequest{RequestId: "start", Stamp: a.LastAttempt.Get(mc).GetStamp()})
+			}, nil)
+			require.NoError(t, err)
+			if tc.post {
+				ts.Advance(time.Second)
+				_, _, err = chasm.UpdateComponent(ctx, ref, func(a *Activity, mc chasm.MutableContext, _ any) (any, error) {
+					raw, err := mc.Ref(a)
+					if err != nil {
+						return nil, err
+					}
+					attempt := a.LastAttempt.Get(mc)
+					_, err = a.HandleHandoff(mc, WithToken[*activitypb.RespondActivityTaskHandoffRequest]{Token: &tokenspb.Task{Attempt: attempt.GetCount(), ActivityAttemptStamp: attempt.GetStartedStamp(), ComponentRef: raw}, Request: &activitypb.RespondActivityTaskHandoffRequest{NamespaceId: key.NamespaceID}})
+					return nil, err
+				}, nil)
+				require.NoError(t, err)
+			}
+			deadline := base.Add(11 * time.Second)
+			if tc.timeout == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE {
+				deadline = base.Add(10 * time.Second)
+			}
+			if tc.timeout == enumspb.TIMEOUT_TYPE_HANDOFF_TO_CLOSE || tc.timeout == enumspb.TIMEOUT_TYPE_HEARTBEAT && tc.post {
+				deadline = base.Add(12 * time.Second)
+			}
+			_, err = chasm.ReadComponent(ctx, ref, func(a *Activity, mc chasm.Context, _ any) (any, error) {
+				computed, err := a.handoffDeadlines(mc, true)
+				if err != nil {
+					return nil, err
+				}
+				deadlines := []time.Time{a.scheduleToCloseDeadline(), computed.StartToClose, computed.StartToHandoff, computed.HandoffToClose, computed.Heartbeat}
+				var earliest, later int
+				for _, candidate := range deadlines {
+					if candidate.IsZero() {
+						continue
+					}
+					if candidate.Equal(deadline) {
+						earliest++
+					} else {
+						require.True(t, candidate.After(deadline), "another active timeout must not precede the selected deadline")
+						later++
+					}
+				}
+				require.Equal(t, 1, earliest, "exactly one active timeout must have the earliest deadline")
+				require.Positive(t, later, "the selected timeout must compete with another active timeout")
+				return nil, nil
+			}, nil)
+			require.NoError(t, err)
+			ts.Update(deadline.Add(-time.Nanosecond))
+			executed, err := engine.FirePureTasks(ref, ts.Now())
+			require.NoError(t, err)
+			require.Zero(t, executed)
+			ts.Update(deadline)
+			executed, err = engine.FirePureTasks(ref, ts.Now())
+			require.NoError(t, err)
+			require.Equal(t, 1, executed)
+			// Later timers must not execute after the first timeout closed the activity.
+			ts.Update(base.Add(200 * time.Second))
+			executed, err = engine.FirePureTasks(ref, ts.Now())
+			require.NoError(t, err)
+			require.Zero(t, executed)
+			_, err = chasm.ReadComponent(ctx, ref, func(a *Activity, mc chasm.Context, _ any) (any, error) {
+				require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT, a.GetStatus())
+				require.Equal(t, tc.timeout, a.outcome(mc).GetFailure().GetTimeoutFailureInfo().GetTimeoutType())
+				return nil, nil
+			}, nil)
+			require.NoError(t, err)
+		})
+	}
 }

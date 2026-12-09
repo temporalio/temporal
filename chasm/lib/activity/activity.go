@@ -124,7 +124,8 @@ func (a *Activity) isTerminal() bool {
 	}
 }
 
-func (a *Activity) hasAttemptInProgress() bool {
+// isInStartedState includes STARTED and the pending cancel, pause, and reset states.
+func (a *Activity) isInStartedState() bool {
 	switch a.GetStatus() {
 	case activitypb.ACTIVITY_EXECUTION_STATUS_STARTED,
 		activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED,
@@ -261,7 +262,7 @@ func (a *Activity) HandleStarted(ctx chasm.MutableContext, request *historyservi
 ) {
 	lastAttempt := a.LastAttempt.Get(ctx)
 	// Return the existing response for a matching retry while the attempt is still in progress.
-	if a.hasAttemptInProgress() && request.GetRequestId() == lastAttempt.GetStartRequestId() {
+	if a.isInStartedState() && request.GetRequestId() == lastAttempt.GetStartRequestId() {
 		return a.GenerateRecordActivityTaskStartedResponse(ctx, request.GetPollRequest().GetNamespace())
 	}
 	if lastAttempt.GetStamp() != request.GetStamp() {
@@ -332,14 +333,12 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	}, nil
 }
 
-// RecordCompleted applies the provided function to record activity completion.
-// For standalone activities, it also triggers any registered completion callbacks.
+// RecordCompleted applies the provided function to record activity completion and schedules callbacks.
 func (a *Activity) RecordCompleted(ctx chasm.MutableContext, applyFn func(ctx chasm.MutableContext) error) error {
 	if err := applyFn(ctx); err != nil {
 		return err
 	}
 
-	a.clearStartToCloseState(ctx)
 	return callback.ScheduleCompletionCallbacks(ctx, a)
 }
 
@@ -641,8 +640,8 @@ func (a *Activity) validateActivityTaskToken(
 ) error {
 	forceCompleteWithNoAttempt := allowForceCompleteWithNoAttempt &&
 		token.Attempt == ByIDTokenAttempt &&
-		!a.hasAttemptInProgress()
-	if !a.hasAttemptInProgress() && !forceCompleteWithNoAttempt {
+		!a.isInStartedState()
+	if !a.isInStartedState() && !forceCompleteWithNoAttempt {
 		return serviceerror.NewNotFound("activity task not found")
 	}
 	if token.Attempt != ByIDTokenAttempt && token.Attempt != a.LastAttempt.Get(ctx).GetCount() {
@@ -696,6 +695,9 @@ func (a *Activity) HandleHandoff(
 	if a.GetAwaitingCompletion() {
 		return result, nil
 	}
+	if a.GetHandoffOptions() == nil && !activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+		return nil, serviceerror.NewUnimplemented("standalone activity handoff is disabled")
+	}
 
 	a.AwaitingCompletion = true
 	a.HandoffTime = timestamppb.New(ctx.Now(a))
@@ -708,6 +710,7 @@ func (a *Activity) HandleHandoff(
 		}
 	}
 
+	a.recordLastWorker(ctx, input.Request.GetFrontendRequest().GetIdentity())
 	result.NewlyRecorded = true
 	result.MetricsHandler = a.enrichedMetricsHandler(ctx, metrics.HistoryRespondActivityTaskHandoffScope)
 

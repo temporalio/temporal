@@ -53,7 +53,7 @@ func (a *Activity) eagerActivityTaskData(
 	request eagerActivityTaskRequest,
 ) (*eagerActivityTaskData, error) {
 	attempt := a.LastAttempt.Get(ctx)
-	if !a.hasAttemptInProgress() || attempt.GetCount() != 1 || attempt.GetStartRequestId() != request.requestID {
+	if !a.isInStartedState() || attempt.GetCount() != 1 || attempt.GetStartRequestId() != request.requestID {
 		return nil, nil
 	}
 
@@ -240,7 +240,7 @@ func (a *Activity) buildActivityExecutionInfo(
 		HandoffOptions:                      a.GetHandoffOptions(),
 		HandoffTime:                         a.GetHandoffTime(),
 		Attempt:                             attempt.GetCount(),
-		HandedOff:                           a.hasAttemptInProgress() && a.GetAwaitingCompletion(),
+		HandedOff:                           a.isInStartedState() && a.GetAwaitingCompletion(),
 		CanceledReason:                      a.CancelState.GetReason(),
 		ClosedByPrincipal:                   resolvedPrincipal(executionInfo.ClosedByPrincipal),
 		CloseTime:                           closeTime,

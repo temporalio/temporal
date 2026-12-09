@@ -48,23 +48,20 @@ func Initial(cfg Config) AbstractState {
 	return s
 }
 
-// Transition is the model's total transition function: given the config, the current state, and an
-// event, it returns an Outcome.
+// Transition determines the outcome of an event and normalizes the resulting handoff state.
 func Transition(cfg Config, s AbstractState, e Event) Outcome {
-	outcome := transition(cfg, s, e)
-	next := &outcome.Next
-	if next.Status.Terminal() || next.Status == Paused {
-		next.HandoffStartToCloseStarted = false
+	outcome := initialOutcomeForEvent(cfg, s, e)
+	if outcome.Next.Status.Terminal() || outcome.Next.Status == Paused {
+		outcome.Next.HandoffStartToCloseStarted = false
 	}
-
-	if !deliveryActive(*next) {
-		next.AwaitingCompletion = false
+	if !deliveryActive(outcome.Next) {
+		outcome.Next.AwaitingCompletion = false
 	}
-
 	return outcome
 }
 
-func transition(cfg Config, s AbstractState, e Event) Outcome {
+// initialOutcomeForEvent determines the event outcome before handoff state normalization.
+func initialOutcomeForEvent(cfg Config, s AbstractState, e Event) Outcome {
 	if s.Status == Unspecified {
 		panic("unreachable")
 	}
@@ -336,7 +333,8 @@ func updateOptions(_ Config, s AbstractState, _ Event) Outcome {
 }
 
 // The events below represent timeouts (scheduleToStartElapses, scheduleToCloseElapses,
-// startToCloseElapses, heartbeatElapses) or dispatch delays (startDelayElapses, backoffElapses).
+// startToCloseElapses, heartbeatElapses, startToHandoffElapses, handoffToCloseElapses) or dispatch
+// delays (startDelayElapses, backoffElapses).
 // More precisely, they represent the end of a time window configured by the driver: whether or not
 // a timer task actually fires around that time depends on whether this nominal timeout or delay
 // should correspond to a real one in the product behavior, and on the correctness of the
@@ -373,7 +371,7 @@ func scheduleToCloseElapses(cfg Config, s AbstractState, _ Event) Outcome {
 }
 
 // startToCloseElapses and heartbeatElapses represent the end of the nominal per-attempt timeouts
-// configured by the driver. The product behavior is that either one ends the running attempt.
+// configured by the driver. A heartbeat timeout before handoff may retry within the same attempt.
 func startToCloseElapses(cfg Config, s AbstractState, e Event) Outcome {
 	handoffStartToCloseInactive := cfg.HandoffOptions &&
 		(!cfg.HasStartToClose || !s.HandoffStartToCloseStarted)

@@ -251,7 +251,7 @@ func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request
 			fmt.Sprintf("cancellation already requested with request ID %s", existingReqID))
 	}
 
-	hasAttemptInProgress := a.hasAttemptInProgress()
+	isInStartedState := a.isInStartedState()
 	originalStatus := a.GetStatus()
 
 	// Always transition to CancelRequested
@@ -262,7 +262,7 @@ func (a *Activity) handleCancellationRequested(ctx chasm.MutableContext, request
 	}
 
 	// Transition to Canceled if no attempt in progress; otherwise wait for worker response.
-	if !hasAttemptInProgress {
+	if !isInStartedState {
 		metricsHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCanceledScope)
 		err := TransitionCanceled.Apply(a, ctx, cancelEvent{
 			metricsHandler: metricsHandler,
@@ -714,7 +714,7 @@ func (a *Activity) applyRetryAndHandoffStateUpdate(
 
 	// All checks have passed; apply the handoff state and pending retry changes.
 	if hadHandoffOptions != willHaveHandoffOptions {
-		a.clearStartToCloseState(ctx)
+		a.clearHandoffStartToCloseState(ctx)
 	}
 
 	if willHaveHandoffOptions && attempt.HandoffState == nil {
@@ -762,7 +762,7 @@ func (a *Activity) handoffStateForOptionsUpdate(ctx chasm.Context, willHaveHando
 	}
 
 	state := attempt.GetHandoffState()
-	deliveryActive := a.hasAttemptInProgress()
+	deliveryActive := a.isInStartedState()
 	paused := a.GetStatus() == activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED
 	taskStartedAt := timestamp.TimeValue(attempt.GetStartedTime())
 	startToCloseStartedAt := timestamp.TimeValue(state.GetStartToCloseStartedTime())
