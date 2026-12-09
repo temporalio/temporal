@@ -24,3 +24,16 @@ func TestRegistryExt(t *testing.T) {
 	require.Equal(t, 1, inits)
 	require.NotSame(t, first, failpoint.NewRegistry().Ext(extKey{}, create))
 }
+
+func TestRegistryExtKeepsANilValue(t *testing.T) {
+	registry := failpoint.NewRegistry()
+	inits := 0
+	create := func() any {
+		inits++
+		return nil
+	}
+
+	require.Nil(t, registry.Ext(extKey{}, create))
+	require.Nil(t, registry.Ext(extKey{}, create))
+	require.Equal(t, 1, inits)
+}
