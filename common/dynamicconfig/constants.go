@@ -1082,6 +1082,14 @@ of Timeout and if no activity is seen even after that the connection is closed.`
 		true,
 		`FrontendEnableSchedules enables schedule-related RPCs in the frontend`,
 	)
+	FrontendStripV2ScheduleInfoMemo = NewNamespaceBoolSetting(
+		"frontend.stripV2ScheduleInfoMemo",
+		true,
+		`FrontendStripV2ScheduleInfoMemo removes the V1-internal ScheduleInfo memo key from V2 (CHASM) schedule
+entries in ListSchedules. V2 schedules migrated from V1 before the migration-side fix persisted that key in
+their user memo. Kill switch only: disabling it re-exposes the key for those schedules, but also stops hiding a
+user memo key literally named ScheduleInfo on V2 schedules from ListSchedules.`,
+	)
 	// [cleanup-wv-pre-release]
 	EnableDeployments = NewNamespaceBoolSetting(
 		"system.enableDeployments",
