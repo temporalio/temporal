@@ -843,6 +843,19 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		return nil, serviceerror.NewInvalidArgument(wtFailedCause.Message())
 	}
 
+	if request.GetForceCreateNewWorkflowTask() {
+		source := "without_whn"
+		if request.GetNotificationTriggeredHeartbeat() {
+			source = "with_whn"
+		}
+		metrics.WorkflowTaskHeartbeat.With(handler.metricsHandler).Record(
+			1,
+			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope),
+			metrics.NamespaceTag(nsName),
+			metrics.StringTag("source", source),
+		)
+	}
+
 	resp := &historyservice.RespondWorkflowTaskCompletedResponse{}
 	//nolint:staticcheck
 	if newWorkflowTask != nil && bypassTaskGeneration {
@@ -1057,6 +1070,9 @@ func (handler *WorkflowTaskCompletedHandler) withNewWorkflowTask(
 		response.GetStartedEventId(),
 		response.GetStartedTime(),
 		response.GetAttempt(),
+		// experimental@whn: inline new WFT tokens now carry a clock (they were nil before). When the worker
+		// returns such a token, WorkflowConsistencyChecker validates it against the shard clock, the same
+		// as a token from a Matching poll.
 		response.GetClock(),
 		response.GetVersion(),
 	)

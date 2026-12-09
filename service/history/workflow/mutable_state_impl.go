@@ -755,15 +755,22 @@ func (ms *MutableStateImpl) chasmCallbacksEnabled() bool {
 	return ms.shard.GetConfig().EnableCHASMCallbacks(ms.GetNamespaceEntry().Name().String())
 }
 
+// StoresUpdateCallbacksInChasm reports whether new Workflow Update callbacks are stored in CHASM for
+// this mutable state's namespace.
+func (ms *MutableStateImpl) StoresUpdateCallbacksInChasm() bool {
+	return ms.chasmCallbacksEnabled() &&
+		ms.config.EnableWorkflowUpdateCallbacks(ms.GetNamespaceEntry().Name().String())
+}
+
 // attachesCallbacksToChasm reports whether the completion callbacks for updateID, or the
 // workflow's own when updateID is empty, are attached to the CHASM tree. Update callbacks that
 // are not attached to CHASM are dropped. Attaching and ValidateCallbackAddition both route on
 // this, so that validation covers exactly the callbacks that get attached.
 func (ms *MutableStateImpl) attachesCallbacksToChasm(updateID string) bool {
-	if !ms.chasmCallbacksEnabled() {
-		return false
+	if updateID != "" {
+		return ms.StoresUpdateCallbacksInChasm()
 	}
-	return updateID == "" || ms.config.EnableWorkflowUpdateCallbacks(ms.GetNamespaceEntry().Name().String())
+	return ms.chasmCallbacksEnabled()
 }
 
 // ChasmSignalBacklinksEnabled returns true if CHASM-based signal requestID backlink tracking is enabled.
@@ -782,13 +789,9 @@ func (ms *MutableStateImpl) chasmWorkflowRootOnStartEnabled() bool {
 // This method is for write operations. Callers can type assert to *chasmworkflow.Workflow if needed.
 func (ms *MutableStateImpl) ChasmWorkflowComponent(ctx context.Context) (*chasmworkflow.Workflow, chasm.MutableContext, error) {
 	chasmCtx := chasm.NewMutableContext(ctx, ms.chasmTree.(*chasm.Node))
-	rootComponent, err := ms.chasmTree.ComponentByPath(chasmCtx, nil)
+	wf, err := ms.chasmWorkflowRoot(chasmCtx)
 	if err != nil {
 		return nil, nil, err
-	}
-	wf, ok := rootComponent.(*chasmworkflow.Workflow)
-	if !ok {
-		return nil, nil, serviceerror.NewInternalf("expected workflow component, but got %T", rootComponent)
 	}
 	return wf, chasmCtx, nil
 }
@@ -798,15 +801,23 @@ func (ms *MutableStateImpl) ChasmWorkflowComponent(ctx context.Context) (*chasmw
 // This method is for read-only operations.
 func (ms *MutableStateImpl) ChasmWorkflowComponentReadOnly(ctx context.Context) (*chasmworkflow.Workflow, chasm.Context, error) {
 	chasmCtx := chasm.NewContext(ctx, ms.chasmTree.(*chasm.Node))
-	rootComponent, err := ms.chasmTree.ComponentByPath(chasmCtx, nil)
+	wf, err := ms.chasmWorkflowRoot(chasmCtx)
 	if err != nil {
 		return nil, nil, err
 	}
+	return wf, chasmCtx, nil
+}
+
+func (ms *MutableStateImpl) chasmWorkflowRoot(ctx chasm.Context) (*chasmworkflow.Workflow, error) {
+	rootComponent, err := ms.chasmTree.ComponentByPath(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
 	wf, ok := rootComponent.(*chasmworkflow.Workflow)
 	if !ok {
-		return nil, nil, serviceerror.NewInternalf("expected workflow component, but got %T", rootComponent)
+		return nil, serviceerror.NewInternalf("expected workflow component, but got %T", rootComponent)
 	}
-	return wf, chasmCtx, nil
+	return wf, nil
 }
 
 func (ms *MutableStateImpl) EndpointRegistry() chasm.EndpointRegistry {
@@ -857,12 +868,20 @@ func (ms *MutableStateImpl) GetNexusUpdateCompletion(
 		WorkflowId: ms.executionInfo.WorkflowId,
 		RunId:      ms.executionState.RunId,
 	}
-	requestIDInfo, exists := ms.executionState.RequestIds[requestID]
-	if exists {
+	eventReference, exists, linkErr := ResolveCallbackAttachmentEventReference(ctx, ms, updateID, requestID)
+	if linkErr != nil {
+		// Backlink lookup is best effort. Deliver the known outcome with a workflow-level link.
+		ms.logger.Warn(
+			"unable to resolve update callback request ID link",
+			tag.NewStringTag("update-id", updateID),
+			tag.RequestID(requestID),
+			tag.Error(linkErr),
+		)
+	} else if exists {
 		link.Reference = &commonpb.Link_WorkflowEvent_RequestIdRef{
 			RequestIdRef: &commonpb.Link_WorkflowEvent_RequestIdReference{
 				RequestId: requestID,
-				EventType: requestIDInfo.GetEventType(),
+				EventType: eventReference.EventType,
 			},
 		}
 	}
@@ -1208,7 +1227,9 @@ func (ms *MutableStateImpl) FlushBufferedEvents() {
 	if ms.HasStartedWorkflowTask() {
 		return
 	}
-	ms.updatePendingEventIDs(ms.hBuilder.FlushBufferToCurrentBatch())
+	if err := ms.updatePendingEventIDs(ms.hBuilder.FlushBufferToCurrentBatch()); err != nil {
+		softassert.Fail(ms.logger, "failed to update pending event IDs", tag.Error(err))
+	}
 }
 
 func (ms *MutableStateImpl) UpdateCurrentVersion(
@@ -2805,15 +2826,19 @@ func (ms *MutableStateImpl) AttachRequestID(
 	eventType enumspb.EventType,
 	eventID int64,
 ) {
+	ms.attachRequestID(requestID, &persistencespb.RequestIDInfo{
+		EventType: eventType,
+		EventId:   eventID,
+	})
+}
+
+func (ms *MutableStateImpl) attachRequestID(requestID string, info *persistencespb.RequestIDInfo) {
 	ms.approximateSize -= ms.executionState.Size()
 	if ms.executionState.RequestIds == nil {
 		ms.executionState.RequestIds = make(map[string]*persistencespb.RequestIDInfo, 1)
 	}
-	ms.executionState.RequestIds[requestID] = &persistencespb.RequestIDInfo{
-		EventType: eventType,
-		EventId:   eventID,
-	}
-	if eventType == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+	ms.executionState.RequestIds[requestID] = info
+	if info.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
 		ms.executionState.CreateRequestId = requestID
 	}
 	ms.approximateSize += ms.executionState.Size()
@@ -3747,18 +3772,43 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUnpausedEvent(event *historypb
 	return ms.updatePauseInfoSearchAttribute()
 }
 
-func (ms *MutableStateImpl) addUpdateCallbacks(
+// applyUpdateRequestIDAndCallbacks applies the request ID and completion callbacks carried by an
+// Update event. It mirrors CHASM attachment references into legacy mutable state when enabled.
+func (ms *MutableStateImpl) applyUpdateRequestIDAndCallbacks(
 	event *historypb.HistoryEvent,
 	updateID string,
 	requestID string,
 	updateCallbacks []*commonpb.Callback,
 ) error {
-	if len(updateCallbacks) == 0 {
+	if len(updateCallbacks) == 0 || !ms.attachesCallbacksToChasm(updateID) {
+		if requestID != "" {
+			ms.AttachRequestID(requestID, event.GetEventType(), event.GetEventId())
+		}
 		return nil
 	}
-	if ms.attachesCallbacksToChasm(updateID) {
-		return ms.addUpdateCallbacksChasm(event, updateID, requestID, updateCallbacks)
+
+	reference, err := ms.addUpdateCallbacksChasm(event, updateID, requestID, updateCallbacks)
+	if err != nil {
+		return err
 	}
+	if requestID == "" || reference == nil {
+		return nil
+	}
+	mirroringEnabledForNamespace := ms.config.EnableUpdateCallbackRequestIDMirroring(ms.GetNamespaceEntry().Name().String())
+	if !mirroringEnabledForNamespace {
+		return nil
+	}
+
+	if info := ms.executionState.GetRequestIds()[requestID]; info != nil && info.GetAttachTime() == nil {
+		return nil
+	}
+	info := &persistencespb.RequestIDInfo{EventType: reference.EventType, EventId: reference.EventID}
+	if reference.EventID == common.BufferedEventID {
+		if index, found := ms.hBuilder.BufferedEventIndex(event); found {
+			info.BufferedEventPosition = index + 1
+		}
+	}
+	ms.attachRequestID(requestID, info)
 	return nil
 }
 
@@ -3767,13 +3817,32 @@ func (ms *MutableStateImpl) addUpdateCallbacksChasm(
 	updateID string,
 	requestID string,
 	updateCallbacks []*commonpb.Callback,
-) error {
+) (*chasmworkflow.CallbackAttachmentEventReference, error) {
 	wf, ctx, err := ms.ChasmWorkflowComponent(context.Background())
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	return wf.AddUpdateCompletionCallbacks(ctx, event.EventTime, updateID, requestID, updateCallbacks)
+	err = wf.AddUpdateCompletionCallbacks(
+		ctx,
+		event.EventTime,
+		chasmworkflow.UpdateCallbackAttachmentRequest{
+			EventReference: &chasmworkflow.CallbackAttachmentEventReference{
+				EventType: event.EventType,
+				EventID:   event.EventId,
+			},
+			UpdateID:  updateID,
+			RequestID: requestID,
+			Callbacks: updateCallbacks,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	reference, ok := wf.CallbackAttachmentEventReference(ctx, updateID, requestID)
+	if !ok {
+		return nil, nil
+	}
+	return &reference, nil
 }
 
 func (ms *MutableStateImpl) addCompletionCallbacks(
@@ -6084,10 +6153,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUpdateAdmittedEvent(event *his
 	// may have a nil AcceptedRequest (because the UpdateAdmitted event already
 	// contains the request), causing callbacks to be lost at acceptance time.
 	requestID := attrs.GetRequest().GetRequestId()
-	if requestID != "" {
-		ms.AttachRequestID(requestID, event.EventType, event.EventId)
-	}
-	return ms.addUpdateCallbacks(
+	return ms.applyUpdateRequestIDAndCallbacks(
 		event,
 		updateID,
 		requestID,
@@ -6167,15 +6233,13 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUpdateAcceptedEvent(
 	// exist from the admitted event.
 	if attrs.GetAcceptedRequest() != nil {
 		requestID := attrs.GetAcceptedRequest().GetRequestId()
-		if requestID != "" {
-			ms.AttachRequestID(requestID, event.EventType, event.EventId)
-		}
-		if err := ms.addUpdateCallbacks(
+		err := ms.applyUpdateRequestIDAndCallbacks(
 			event,
 			updateID,
 			requestID,
 			attrs.GetAcceptedRequest().GetCompletionCallbacks(),
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
 	}
@@ -6366,15 +6430,13 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionOptionsUpdatedEvent(event *his
 	for _, updateOptions := range attributes.GetWorkflowUpdateOptions() {
 		updateID := updateOptions.GetUpdateId()
 		requestID := updateOptions.GetAttachedRequestId()
-		if requestID != "" {
-			ms.AttachRequestID(requestID, event.EventType, event.EventId)
-		}
-		if err := ms.addUpdateCallbacks(
+		err := ms.applyUpdateRequestIDAndCallbacks(
 			event,
 			updateID,
 			requestID,
 			updateOptions.GetAttachedCompletionCallbacks(),
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
 		// If the update is already completed, fire the callbacks immediately.
@@ -9248,7 +9310,10 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 	newBufferBatch := historyMutation.DBBufferBatch
 	clearBuffer := historyMutation.DBClearBuffer
 	newEventsBatches := historyMutation.DBEventsBatches
-	ms.updatePendingEventIDs(historyMutation.ScheduledIDToStartedID, historyMutation.RequestIDToEventID)
+	err = ms.updatePendingEventIDs(historyMutation.BufferedEventIDs)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
 
 	workflowEventsSeq := make([]*persistence.WorkflowEvents, len(newEventsBatches))
 	historyNodeTxnIDs, err := ms.shard.GenerateTaskIDs(len(newEventsBatches))
@@ -9395,11 +9460,8 @@ func (ms *MutableStateImpl) dirtyHSMToReplicationTask(
 	}
 }
 
-func (ms *MutableStateImpl) updatePendingEventIDs(
-	scheduledIDToStartedID map[int64]int64,
-	requestIDToEventID map[string]int64,
-) error {
-	for scheduledEventID, startedEventID := range scheduledIDToStartedID {
+func (ms *MutableStateImpl) updatePendingEventIDs(ids historybuilder.BufferedEventIDs) error {
+	for scheduledEventID, startedEventID := range ids.ScheduledIDToStartedID {
 		if activityInfo, ok := ms.GetActivityInfo(scheduledEventID); ok {
 			activityInfo.StartedEventId = startedEventID
 			ms.updateActivityInfos[activityInfo.ScheduledEventId] = activityInfo
@@ -9412,28 +9474,61 @@ func (ms *MutableStateImpl) updatePendingEventIDs(
 			continue
 		}
 	}
-	if len(requestIDToEventID) > 0 {
-		var wf *chasmworkflow.Workflow
-		var chasmCtx chasm.MutableContext
-		var err error
-		if ms.ChasmSignalBacklinksEnabled() {
-			wf, chasmCtx, err = ms.ChasmWorkflowComponent(context.Background())
-			if err != nil {
+	// Flush and transaction close can both process these mappings. Once a reference is durable,
+	// subsequent calls leave it alone.
+	for requestID, eventID := range ids.LegacyRequestIDToEventID {
+		info := ms.executionState.GetRequestIds()[requestID]
+		if info.GetEventId() == common.BufferedEventID && info.GetBufferedEventPosition() == 0 {
+			info.EventId = eventID
+		}
+	}
+	for key, eventID := range ids.CallbackMirrorEventIDs {
+		info := ms.executionState.GetRequestIds()[key.RequestID]
+		if info.GetEventId() == common.BufferedEventID &&
+			info.GetBufferedEventPosition() == key.BufferedEventIndex+1 && info.GetEventType() == key.EventType {
+			info.EventId = eventID
+			info.BufferedEventPosition = 0
+		}
+	}
+	if len(ids.LegacyRequestIDToEventID) > 0 && ms.ChasmSignalBacklinksEnabled() {
+		wf, chasmCtx, err := ms.ChasmWorkflowComponent(context.Background())
+		if err != nil {
+			return err
+		}
+		for requestID, eventID := range ids.LegacyRequestIDToEventID {
+			if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
 				return err
 			}
 		}
+	}
+	if len(ids.UpdateCallbackEventIDs) == 0 || !ms.ChasmEnabled() {
+		return nil
+	}
+	return ms.finalizeBufferedUpdateCallbackReferences(ids.UpdateCallbackEventIDs)
+}
 
-		for requestID, eventID := range requestIDToEventID {
-			if requestIDInfo, ok := ms.executionState.RequestIds[requestID]; ok {
-				requestIDInfo.EventId = eventID
-			}
-			if wf != nil {
-				// UpdateIncomingSignalEvent is a no-op for non-signal request IDs as they won't exist in the map.
-				if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
-					return err
-				}
-			}
-		}
+func (ms *MutableStateImpl) finalizeBufferedUpdateCallbackReferences(eventIDs map[historybuilder.UpdateCallbackRequestKey]int64) error {
+	tree, ok := ms.chasmTree.(*chasm.Node)
+	if !ok {
+		return serviceerror.NewInternalf("expected CHASM node, but got %T", ms.chasmTree)
+	}
+
+	// Resolve the root read-only so only Updates whose event IDs change are marked dirty.
+	ctx := context.Background()
+	wf, err := ms.chasmWorkflowRoot(chasm.NewContext(ctx, tree))
+	if common.IsNotFoundError(err) {
+		// An event can carry callbacks even if attachment was disabled when it was applied.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	chasmCtx := chasm.NewMutableContext(ctx, tree)
+	for key, eventID := range eventIDs {
+		wf.SetCallbackAttachmentEventReferenceEventID(chasmCtx, key.UpdateID, key.RequestID, chasmworkflow.CallbackAttachmentEventReference{
+			EventType: key.EventType,
+			EventID:   eventID,
+		})
 	}
 	return nil
 }
@@ -10271,6 +10366,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			AttemptsSinceLastSuccess: incoming.WorkflowTaskAttemptsSinceLastSuccess,
 			Stamp:                    incoming.WorkflowTaskStamp,
 			StartedTime:              incoming.WorkflowTaskStartedTime.AsTime(),
+			StartedClock:             incoming.WorkflowTaskStartedClock,
 			WorkerControlQueue:       incoming.WorkflowTaskWorkerControlQueue,
 			ScheduledTime:            incoming.WorkflowTaskScheduledTime.AsTime(),
 
@@ -10310,6 +10406,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			&info.WorkflowTaskTimeout,
 			&info.WorkflowTaskAttempt,
 			&info.WorkflowTaskStartedTime,
+			&info.WorkflowTaskStartedClock,
 			&info.WorkflowTaskWorkerControlQueue,
 			&info.WorkflowTaskScheduledTime,
 			&info.WorkflowTaskOriginalScheduledTime,
