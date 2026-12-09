@@ -220,6 +220,14 @@ func (s *adminServiceProxyServer) ForceUnloadTaskQueuePartition(ctx context.Cont
 	return s.client.ForceUnloadTaskQueuePartition(s.reqCtx(ctx), in0)
 }
 
+func (s *adminServiceProxyServer) DescribeConcurrencyLimiter(ctx context.Context, in0 *adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+	return s.client.DescribeConcurrencyLimiter(s.reqCtx(ctx), in0)
+}
+
+func (s *adminServiceProxyServer) ReleaseConcurrencySlots(ctx context.Context, in0 *adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+	return s.client.ReleaseConcurrencySlots(s.reqCtx(ctx), in0)
+}
+
 func (s *adminServiceProxyServer) GetTaskQueueUserData(ctx context.Context, in0 *adminservice.GetTaskQueueUserDataRequest) (*adminservice.GetTaskQueueUserDataResponse, error) {
 	return s.client.GetTaskQueueUserData(s.reqCtx(ctx), in0)
 }

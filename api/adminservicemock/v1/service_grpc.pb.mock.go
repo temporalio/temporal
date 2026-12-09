@@ -283,6 +283,26 @@ func (mr *MockAdminServiceClientMockRecorder) DescribeCluster(ctx, in any, opts 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeCluster", reflect.TypeOf((*MockAdminServiceClient)(nil).DescribeCluster), varargs...)
 }
 
+// DescribeConcurrencyLimiter mocks base method.
+func (m *MockAdminServiceClient) DescribeConcurrencyLimiter(ctx context.Context, in *adminservice.DescribeConcurrencyLimiterRequest, opts ...grpc.CallOption) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "DescribeConcurrencyLimiter", varargs...)
+	ret0, _ := ret[0].(*adminservice.DescribeConcurrencyLimiterResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DescribeConcurrencyLimiter indicates an expected call of DescribeConcurrencyLimiter.
+func (mr *MockAdminServiceClientMockRecorder) DescribeConcurrencyLimiter(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeConcurrencyLimiter", reflect.TypeOf((*MockAdminServiceClient)(nil).DescribeConcurrencyLimiter), varargs...)
+}
+
 // DescribeDLQJob mocks base method.
 func (m *MockAdminServiceClient) DescribeDLQJob(ctx context.Context, in *adminservice.DescribeDLQJobRequest, opts ...grpc.CallOption) (*adminservice.DescribeDLQJobResponse, error) {
 	m.ctrl.T.Helper()
@@ -943,6 +963,26 @@ func (mr *MockAdminServiceClientMockRecorder) RefreshWorkflowTasks(ctx, in any, 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshWorkflowTasks", reflect.TypeOf((*MockAdminServiceClient)(nil).RefreshWorkflowTasks), varargs...)
 }
 
+// ReleaseConcurrencySlots mocks base method.
+func (m *MockAdminServiceClient) ReleaseConcurrencySlots(ctx context.Context, in *adminservice.ReleaseConcurrencySlotsRequest, opts ...grpc.CallOption) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+	m.ctrl.T.Helper()
+	varargs := []any{ctx, in}
+	for _, a := range opts {
+		varargs = append(varargs, a)
+	}
+	ret := m.ctrl.Call(m, "ReleaseConcurrencySlots", varargs...)
+	ret0, _ := ret[0].(*adminservice.ReleaseConcurrencySlotsResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ReleaseConcurrencySlots indicates an expected call of ReleaseConcurrencySlots.
+func (mr *MockAdminServiceClientMockRecorder) ReleaseConcurrencySlots(ctx, in any, opts ...any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	varargs := append([]any{ctx, in}, opts...)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseConcurrencySlots", reflect.TypeOf((*MockAdminServiceClient)(nil).ReleaseConcurrencySlots), varargs...)
+}
+
 // RemoveRemoteCluster mocks base method.
 func (m *MockAdminServiceClient) RemoveRemoteCluster(ctx context.Context, in *adminservice.RemoveRemoteClusterRequest, opts ...grpc.CallOption) (*adminservice.RemoveRemoteClusterResponse, error) {
 	m.ctrl.T.Helper()
@@ -1423,6 +1463,21 @@ func (m *MockAdminServiceServer) DescribeCluster(arg0 context.Context, arg1 *adm
 func (mr *MockAdminServiceServerMockRecorder) DescribeCluster(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeCluster", reflect.TypeOf((*MockAdminServiceServer)(nil).DescribeCluster), arg0, arg1)
+}
+
+// DescribeConcurrencyLimiter mocks base method.
+func (m *MockAdminServiceServer) DescribeConcurrencyLimiter(arg0 context.Context, arg1 *adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DescribeConcurrencyLimiter", arg0, arg1)
+	ret0, _ := ret[0].(*adminservice.DescribeConcurrencyLimiterResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DescribeConcurrencyLimiter indicates an expected call of DescribeConcurrencyLimiter.
+func (mr *MockAdminServiceServerMockRecorder) DescribeConcurrencyLimiter(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DescribeConcurrencyLimiter", reflect.TypeOf((*MockAdminServiceServer)(nil).DescribeConcurrencyLimiter), arg0, arg1)
 }
 
 // DescribeDLQJob mocks base method.
@@ -1918,6 +1973,21 @@ func (m *MockAdminServiceServer) RefreshWorkflowTasks(arg0 context.Context, arg1
 func (mr *MockAdminServiceServerMockRecorder) RefreshWorkflowTasks(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshWorkflowTasks", reflect.TypeOf((*MockAdminServiceServer)(nil).RefreshWorkflowTasks), arg0, arg1)
+}
+
+// ReleaseConcurrencySlots mocks base method.
+func (m *MockAdminServiceServer) ReleaseConcurrencySlots(arg0 context.Context, arg1 *adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ReleaseConcurrencySlots", arg0, arg1)
+	ret0, _ := ret[0].(*adminservice.ReleaseConcurrencySlotsResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ReleaseConcurrencySlots indicates an expected call of ReleaseConcurrencySlots.
+func (mr *MockAdminServiceServerMockRecorder) ReleaseConcurrencySlots(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ReleaseConcurrencySlots", reflect.TypeOf((*MockAdminServiceServer)(nil).ReleaseConcurrencySlots), arg0, arg1)
 }
 
 // RemoveRemoteCluster mocks base method.
