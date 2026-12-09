@@ -7,18 +7,28 @@ import (
 	"testing"
 
 	"github.com/jmoiron/sqlx"
-	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/log"
 	p "go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/sql/sqlplugin"
+	"go.temporal.io/server/common/testing/parallelsuite"
 )
 
-func TestRewriteSchemaStatements_EnforcesVarcharLengthChecks(t *testing.T) {
-	t.Parallel()
+type schemaRewriterSuite struct {
+	parallelsuite.Suite[*schemaRewriterSuite]
+}
+
+func TestSchemaRewriterSuite(t *testing.T) {
+	parallelsuite.Run(t, &schemaRewriterSuite{})
+}
+
+func (s *schemaRewriterSuite) TestEnforcesLengthChecks() {
+	const varbinarySchema = `CREATE TABLE test (id BIGINT NOT NULL, value VARBINARY(272), PRIMARY KEY (id));`
 
 	testCases := []struct {
 		name                 string
 		createTableStatement string
+		validValue           any
+		overlongValue        any
 	}{
 		{
 			name: "create table",
@@ -27,6 +37,8 @@ func TestRewriteSchemaStatements_EnforcesVarcharLengthChecks(t *testing.T) {
 				value VARCHAR(3),
 				PRIMARY KEY (id)
 			);`,
+			validValue:    "aéz",
+			overlongValue: "abcd",
 		},
 		{
 			name: "mixed case without semicolon",
@@ -35,6 +47,8 @@ func TestRewriteSchemaStatements_EnforcesVarcharLengthChecks(t *testing.T) {
 				value varchar(3),
 				PRIMARY KEY (id)
 			)`,
+			validValue:    "abc",
+			overlongValue: "abcd",
 		},
 		{
 			name: "temporary table",
@@ -43,6 +57,8 @@ func TestRewriteSchemaStatements_EnforcesVarcharLengthChecks(t *testing.T) {
 				value VARCHAR(3),
 				PRIMARY KEY (id)
 			);`,
+			validValue:    "abc",
+			overlongValue: "abcd",
 		},
 		{
 			name: "if not exists",
@@ -51,64 +67,50 @@ func TestRewriteSchemaStatements_EnforcesVarcharLengthChecks(t *testing.T) {
 				value VARCHAR(3),
 				PRIMARY KEY (id)
 			);`,
+			validValue:    "abc",
+			overlongValue: "abcd",
 		},
 		{
 			name:                 "single-line first varchar column",
 			createTableStatement: `CREATE TABLE test (value VARCHAR(3), id BIGINT NOT NULL, PRIMARY KEY (id));`,
+			validValue:           "abc",
+			overlongValue:        "abcd",
+		},
+		{
+			name:                 "varbinary blob",
+			createTableStatement: varbinarySchema,
+			validValue:           make([]byte, 272),
+			overlongValue:        make([]byte, 273),
+		},
+		{
+			name:                 "varbinary multibyte text",
+			createTableStatement: varbinarySchema,
+			validValue:           strings.Repeat("é", 136),
+			overlongValue:        strings.Repeat("é", 137),
 		},
 	}
 
 	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			schemaFile := filepath.Join(t.TempDir(), "schema.sql")
-			err := os.WriteFile(schemaFile, []byte(tc.createTableStatement), 0o600)
-			require.NoError(t, err)
+		s.Run(tc.name, func(s *schemaRewriterSuite) {
+			schemaFile := filepath.Join(s.T().TempDir(), "schema.sql")
+			s.NoError(os.WriteFile(schemaFile, []byte(tc.createTableStatement), 0o600))
 
 			statements, err := p.LoadAndSplitQuery([]string{schemaFile})
-			require.NoError(t, err)
+			s.NoError(err)
 
 			sqlDB, err := sqlx.Open(goSQLDriverName, ":memory:")
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = sqlDB.Close() })
+			s.NoError(err)
+			s.T().Cleanup(func() { _ = sqlDB.Close() })
 
 			db := newDB(sqlplugin.DbKindUnknown, "test", sqlDB, nil, log.NewNoopLogger())
-			statements = db.RewriteSchemaStatements(statements)
-			for _, stmt := range statements {
-				err = db.Exec(stmt)
-				require.NoError(t, err)
+			for _, stmt := range db.RewriteSchemaStatements(statements) {
+				s.NoError(db.Exec(stmt))
 			}
 
-			err = db.Exec(`INSERT INTO test (id, value) VALUES (1, NULL)`)
-			require.NoError(t, err)
-
-			err = db.Exec(`INSERT INTO test (id, value) VALUES (2, 'abc')`)
-			require.NoError(t, err)
-
-			err = db.Exec(`INSERT INTO test (id, value) VALUES (3, 'abcd')`)
-			require.Error(t, err)
-			require.Contains(t, err.Error(), "CHECK constraint failed")
+			const insert = `INSERT INTO test (id, value) VALUES (?, ?)`
+			s.NoError(db.Exec(insert, 1, nil))
+			s.NoError(db.Exec(insert, 2, tc.validValue))
+			s.ErrorContains(db.Exec(insert, 3, tc.overlongValue), "CHECK constraint failed")
 		})
 	}
-}
-
-func TestRewriteSchemaStatementsEnforcesVarbinaryByteLimit(t *testing.T) {
-	t.Parallel()
-
-	sqlDB, err := sqlx.Open(goSQLDriverName, ":memory:")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlDB.Close() })
-
-	db := newDB(sqlplugin.DbKindUnknown, "test", sqlDB, nil, log.NewNoopLogger())
-	for _, stmt := range db.RewriteSchemaStatements([]string{
-		`CREATE TABLE test (task_queue_id VARBINARY(272) NOT NULL);`,
-	}) {
-		require.NoError(t, db.Exec(stmt))
-	}
-
-	const insert = `INSERT INTO test (task_queue_id) VALUES (?)`
-	require.NoError(t, db.Exec(insert, make([]byte, 272)))
-	require.ErrorContains(t, db.Exec(insert, make([]byte, 273)), "CHECK constraint failed")
-	require.ErrorContains(t, db.Exec(insert, strings.Repeat("é", 137)), "CHECK constraint failed")
 }
