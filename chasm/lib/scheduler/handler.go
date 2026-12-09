@@ -44,10 +44,11 @@ func isSchedulerSentinel(ctx context.Context, namespaceID, scheduleID string) (b
 	)
 }
 
-// replaceOwnSentinel closes a sentinel written for the same CreateSchedule
-// request by a V1-path attempt, so the real scheduler can take the key. That
-// attempt can't finish: the caller's V2 path already holds or blocks the V1 key.
-func replaceOwnSentinel(ctx context.Context, namespaceID, scheduleID, runID string) error {
+// closeOwnSentinel closes the sentinel at runID so the caller can retry its
+// create. The caller must have verified the sentinel was written by a V1-path
+// attempt of the same CreateSchedule request; that attempt can't finish, since
+// the caller's V2 path already holds or blocks the V1 key.
+func closeOwnSentinel(ctx context.Context, namespaceID, scheduleID, runID string) error {
 	_, _, err := chasm.UpdateComponent(
 		ctx,
 		chasm.NewComponentRef[*Scheduler](chasm.ExecutionKey{
@@ -60,7 +61,7 @@ func replaceOwnSentinel(ctx context.Context, namespaceID, scheduleID, runID stri
 				return struct{}{}, serviceerror.NewAlreadyExistsf("schedule %q is already registered", scheduleID)
 			}
 			if !s.Closed {
-				s.getOrCreateEventLog(ctx).LogEvent(ctx, "sentinel closed: replaced by CHASM create from the same request")
+				s.getOrCreateEventLog(ctx).LogEvent(ctx, "sentinel closed for retry by the same request")
 				s.Closed = true
 			}
 			return struct{}{}, nil
@@ -92,11 +93,11 @@ func (h *handler) CreateSchedule(ctx context.Context, req *schedulerpb.CreateSch
 	// A V1-path attempt of this same request left its sentinel at this key.
 	if alreadyStarted, ok := errors.AsType[*chasm.ExecutionAlreadyStartedError](err); ok &&
 		requestID != "" && alreadyStarted.CurrentRequestID == SentinelRequestID(requestID) {
-		h.logger.Info("CreateSchedule: replacing CHASM sentinel written by this request",
+		h.logger.Info("CreateSchedule: closing CHASM sentinel written by this request",
 			tag.ScheduleID(req.FrontendRequest.ScheduleId),
 			tag.WorkflowNamespaceID(req.NamespaceId),
 			tag.RequestID(requestID))
-		if err = replaceOwnSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID); err == nil {
+		if err = closeOwnSentinel(ctx, req.NamespaceId, req.FrontendRequest.ScheduleId, alreadyStarted.CurrentRunID); err == nil {
 			err = start()
 		}
 	}
