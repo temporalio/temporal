@@ -315,6 +315,35 @@ func (h *Handler) Batch(ctx context.Context, req *fcpb.ConcurrencyServiceBatchRe
 	return res.res, res.err
 }
 
+// Describe returns the current limiter state without modifying it. Note that expired
+// reservations are excluded from available_slots but still included in slots, since they're
+// only removed on the next Batch.
+func (h *Handler) Describe(ctx context.Context, req *fcpb.ConcurrencyServiceDescribeRequest) (retRes *fcpb.ConcurrencyServiceDescribeResponse, retErr error) {
+	defer log.CapturePanic(h.logger, &retErr)
+
+	return chasm.ReadComponent(
+		ctx,
+		chasm.NewComponentRef[*Component](chasm.ExecutionKey{
+			NamespaceID: req.GetNamespaceId(),
+			BusinessID:  req.GetKey(),
+		}),
+		func(c *Component, cctx chasm.Context, _ *fcpb.ConcurrencyServiceDescribeRequest) (*fcpb.ConcurrencyServiceDescribeResponse, error) {
+			slots := make([]*fcpb.ConcurrencyState_Slot, len(c.GetSlots()))
+			for i, slot := range c.GetSlots() {
+				slots[i] = common.CloneProto(slot)
+			}
+			return &fcpb.ConcurrencyServiceDescribeResponse{
+				Config:         common.CloneProto(c.GetConfig()),
+				ConfigVersion:  c.GetConfigVersion(),
+				AvailableSlots: c.effectiveAvailableSlots(cctx.Now(c)),
+				Slots:          slots,
+				Generation:     c.GetGeneration(),
+			}, nil
+		},
+		req,
+	)
+}
+
 func (h *Handler) Wait(ctx context.Context, req *fcpb.ConcurrencyServiceWaitRequest) (retRes *fcpb.ConcurrencyServiceWaitResponse, retErr error) {
 	defer log.CapturePanic(h.logger, &retErr)
 

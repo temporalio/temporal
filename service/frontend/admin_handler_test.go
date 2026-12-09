@@ -37,6 +37,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -46,6 +47,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/metrics"
@@ -105,6 +107,7 @@ type (
 		mockProducer               *persistence.MockNamespaceReplicationQueue
 		mockMatchingClient         *matchingservicemock.MockMatchingServiceClient
 		mockSaMapper               *searchattribute.MockMapper
+		fakeConcurrencyClient      *fakeConcurrencyClient
 
 		namespace      namespace.Name
 		namespaceID    namespace.ID
@@ -189,6 +192,7 @@ func (s *adminHandlerSuite) SetupTest() {
 		log.NewNoopLogger(),
 	)
 
+	s.fakeConcurrencyClient = &fakeConcurrencyClient{}
 	args := NewAdminHandlerArgs{
 		persistenceConfig,
 		cfg,
@@ -218,6 +222,7 @@ func (s *adminHandlerSuite) SetupTest() {
 		nsreplication.NewNoopDataMerger(),
 		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
+		s.fakeConcurrencyClient,
 		nil, // metricsHandler
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
@@ -2046,6 +2051,146 @@ func (s *adminHandlerSuite) TestForceUnloadTaskQueuePartition() {
 	s.NoError(err)
 	s.NotNil(resp)
 	s.True(resp.WasLoaded)
+}
+
+// fakeConcurrencyClient records requests and returns canned responses.
+type fakeConcurrencyClient struct {
+	fcpb.ConcurrencyServiceClient
+
+	describeCtx  context.Context
+	describeReq  *fcpb.ConcurrencyServiceDescribeRequest
+	describeResp *fcpb.ConcurrencyServiceDescribeResponse
+	batchReq     *fcpb.ConcurrencyServiceBatchRequest
+	batchResp    *fcpb.ConcurrencyServiceBatchResponse
+	err          error
+}
+
+func (f *fakeConcurrencyClient) Describe(ctx context.Context, req *fcpb.ConcurrencyServiceDescribeRequest, _ ...grpc.CallOption) (*fcpb.ConcurrencyServiceDescribeResponse, error) {
+	f.describeCtx = ctx
+	f.describeReq = req
+	return f.describeResp, f.err
+}
+
+func (f *fakeConcurrencyClient) Batch(_ context.Context, req *fcpb.ConcurrencyServiceBatchRequest, _ ...grpc.CallOption) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+	f.batchReq = req
+	return f.batchResp, f.err
+}
+
+func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter_Validation() {
+	for _, tc := range []struct {
+		name     string
+		request  *adminservice.DescribeConcurrencyLimiterRequest
+		expected error
+	}{
+		{name: "nil request", request: nil, expected: errRequestNotSet},
+		{name: "no namespace", request: &adminservice.DescribeConcurrencyLimiterRequest{Key: "k"}, expected: errNamespaceNotSet},
+		{name: "no key", request: &adminservice.DescribeConcurrencyLimiterRequest{Namespace: s.namespace.String()}, expected: errLimiterKeyNotSet},
+	} {
+		s.Run(tc.name, func() {
+			resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), tc.request)
+			s.Equal(tc.expected, err)
+			s.Nil(resp)
+		})
+	}
+	s.Nil(s.fakeConcurrencyClient.describeReq)
+}
+
+func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
+	expires := timestamppb.New(time.Unix(1000, 0))
+	s.fakeConcurrencyClient.describeResp = &fcpb.ConcurrencyServiceDescribeResponse{
+		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10},
+		ConfigVersion:  3,
+		AvailableSlots: 8,
+		Slots: []*fcpb.ConcurrencyState_Slot{
+			{SlotId: "a", Committed: true, Owner: &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}},
+			{SlotId: "b", Expires: expires},
+		},
+		Generation: 5,
+	}
+
+	resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), &adminservice.DescribeConcurrencyLimiterRequest{
+		Namespace: s.namespace.String(),
+		Key:       "limiter",
+	})
+	s.NoError(err)
+	s.ProtoEqual(&fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: s.namespaceID.String(),
+		Key:         "limiter",
+	}, s.fakeConcurrencyClient.describeReq)
+	s.Equal(headers.CallerTypeBackgroundHigh, headers.GetCallerInfo(s.fakeConcurrencyClient.describeCtx).CallerType)
+	s.ProtoEqual(&adminservice.DescribeConcurrencyLimiterResponse{
+		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10},
+		ConfigVersion:  3,
+		AvailableSlots: 8,
+		Slots: []*adminservice.DescribeConcurrencyLimiterResponse_Slot{
+			{
+				SlotId:                "a",
+				Committed:             true,
+				OwnerExecution:        &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "run"},
+				OwnerScheduledEventId: 9,
+			},
+			{SlotId: "b", ExpireTime: expires},
+		},
+		Generation: 5,
+	}, resp)
+}
+
+func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter_Error() {
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
+	s.fakeConcurrencyClient.err = serviceerror.NewNotFound("not found")
+
+	resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), &adminservice.DescribeConcurrencyLimiterRequest{
+		Namespace: s.namespace.String(),
+		Key:       "missing",
+	})
+	s.ErrorAs(err, new(*serviceerror.NotFound))
+	s.Nil(resp)
+}
+
+func (s *adminHandlerSuite) TestReleaseConcurrencySlots_Validation() {
+	for _, tc := range []struct {
+		name     string
+		request  *adminservice.ReleaseConcurrencySlotsRequest
+		expected error
+	}{
+		{name: "nil request", request: nil, expected: errRequestNotSet},
+		{name: "no namespace", request: &adminservice.ReleaseConcurrencySlotsRequest{Key: "k", SlotIds: []string{"a"}}, expected: errNamespaceNotSet},
+		{name: "no key", request: &adminservice.ReleaseConcurrencySlotsRequest{Namespace: s.namespace.String(), SlotIds: []string{"a"}}, expected: errLimiterKeyNotSet},
+		{name: "no slot ids", request: &adminservice.ReleaseConcurrencySlotsRequest{Namespace: s.namespace.String(), Key: "k"}, expected: errSlotIDsNotSet},
+	} {
+		s.Run(tc.name, func() {
+			resp, err := s.handler.ReleaseConcurrencySlots(context.Background(), tc.request)
+			s.Equal(tc.expected, err)
+			s.Nil(resp)
+		})
+	}
+	s.Nil(s.fakeConcurrencyClient.batchReq)
+}
+
+func (s *adminHandlerSuite) TestReleaseConcurrencySlots() {
+	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
+	s.fakeConcurrencyClient.batchResp = &fcpb.ConcurrencyServiceBatchResponse{
+		Generation:         5,
+		AvailableSlotsHint: 2,
+	}
+
+	resp, err := s.handler.ReleaseConcurrencySlots(context.Background(), &adminservice.ReleaseConcurrencySlotsRequest{
+		Namespace: s.namespace.String(),
+		Key:       "limiter",
+		SlotIds:   []string{"a", "b"},
+	})
+	s.NoError(err)
+	// only release, never reserve/commit/cancel, and no config update
+	s.ProtoEqual(&fcpb.ConcurrencyServiceBatchRequest{
+		NamespaceId:  s.namespaceID.String(),
+		Key:          "limiter",
+		ReleaseSlots: []string{"a", "b"},
+	}, s.fakeConcurrencyClient.batchReq)
+	s.ProtoEqual(&adminservice.ReleaseConcurrencySlotsResponse{
+		Generation:     5,
+		AvailableSlots: 2,
+	}, resp)
 }
 
 func (s *adminHandlerSuite) TestDescribeTaskQueuePartition() {

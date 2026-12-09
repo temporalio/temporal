@@ -36,6 +36,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/chasm"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/chasm/lib/workflow"
@@ -120,6 +121,7 @@ type (
 		chasmRegistry              *chasm.Registry
 		repairPolicy               nsreplication.RepairPolicy
 		schedulerClient            schedulerpb.SchedulerServiceClient
+		concurrencyClient          fcpb.ConcurrencyServiceClient
 		metricsHandler             metrics.Handler
 		namespaceHandler           *namespaceHandler
 
@@ -158,6 +160,7 @@ type (
 		NamespaceDataMerger                 nsreplication.NamespaceDataMerger
 		RepairPolicy                        nsreplication.RepairPolicy
 		SchedulerClient                     schedulerpb.SchedulerServiceClient
+		ConcurrencyClient                   fcpb.ConcurrencyServiceClient
 		MetricsHandler                      metrics.Handler
 
 		// DEPRECATED: only history service on server side is supposed to
@@ -224,6 +227,7 @@ func NewAdminHandler(
 		chasmRegistry:              args.ChasmRegistry,
 		repairPolicy:               args.RepairPolicy,
 		schedulerClient:            args.SchedulerClient,
+		concurrencyClient:          args.ConcurrencyClient,
 		metricsHandler:             args.MetricsHandler,
 	}
 }
@@ -1939,6 +1943,112 @@ func (adh *AdminHandler) ForceUnloadTaskQueuePartition(
 	// The response returned is for multiple build Id's
 	return &adminservice.ForceUnloadTaskQueuePartitionResponse{
 		WasLoaded: resp.WasLoaded,
+	}, nil
+}
+
+// DescribeConcurrencyLimiter returns the configured limit and current slots of a flow control
+// concurrency limiter.
+func (adh *AdminHandler) DescribeConcurrencyLimiter(
+	ctx context.Context,
+	request *adminservice.DescribeConcurrencyLimiterRequest,
+) (_ *adminservice.DescribeConcurrencyLimiterResponse, err error) {
+	defer log.CapturePanic(adh.logger, &err)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if len(request.GetNamespace()) == 0 {
+		return nil, errNamespaceNotSet
+	}
+	if len(request.GetKey()) == 0 {
+		return nil, errLimiterKeyNotSet
+	}
+
+	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+	if err != nil {
+		return nil, err
+	}
+
+	// Describe takes the same execution lock as the limiter's production traffic. Use a
+	// background caller type so history acquires it at low priority and yields to that traffic.
+	ctx = headers.SetCallerType(ctx, headers.CallerTypeBackgroundHigh)
+	resp, err := adh.concurrencyClient.Describe(ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: namespaceID.String(),
+		Key:         request.GetKey(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	slots := make([]*adminservice.DescribeConcurrencyLimiterResponse_Slot, len(resp.GetSlots()))
+	for i, slot := range resp.GetSlots() {
+		slots[i] = &adminservice.DescribeConcurrencyLimiterResponse_Slot{
+			SlotId:     slot.GetSlotId(),
+			Committed:  slot.GetCommitted(),
+			ExpireTime: slot.GetExpires(),
+		}
+		if owner := slot.GetOwner(); owner != nil {
+			slots[i].OwnerExecution = &commonpb.WorkflowExecution{
+				WorkflowId: owner.GetWorkflowId(),
+				RunId:      owner.GetRunId(),
+			}
+			slots[i].OwnerScheduledEventId = owner.GetScheduledEventId()
+		}
+	}
+	return &adminservice.DescribeConcurrencyLimiterResponse{
+		Config:         resp.GetConfig(),
+		ConfigVersion:  resp.GetConfigVersion(),
+		AvailableSlots: resp.GetAvailableSlots(),
+		Slots:          slots,
+		Generation:     resp.GetGeneration(),
+	}, nil
+}
+
+// ReleaseConcurrencySlots force-releases committed slots of a flow control concurrency limiter.
+func (adh *AdminHandler) ReleaseConcurrencySlots(
+	ctx context.Context,
+	request *adminservice.ReleaseConcurrencySlotsRequest,
+) (_ *adminservice.ReleaseConcurrencySlotsResponse, err error) {
+	defer log.CapturePanic(adh.logger, &err)
+
+	if request == nil {
+		return nil, errRequestNotSet
+	}
+	if len(request.GetNamespace()) == 0 {
+		return nil, errNamespaceNotSet
+	}
+	if len(request.GetKey()) == 0 {
+		return nil, errLimiterKeyNotSet
+	}
+	if len(request.GetSlotIds()) == 0 {
+		return nil, errSlotIDsNotSet
+	}
+
+	namespaceID, err := adh.namespaceRegistry.GetNamespaceID(namespace.Name(request.GetNamespace()))
+	if err != nil {
+		return nil, err
+	}
+
+	adh.logger.Warn("Force-releasing concurrency limiter slots",
+		tag.WorkflowNamespace(request.GetNamespace()),
+		tag.Key(request.GetKey()),
+		tag.NewStringsTag("slot-ids", request.GetSlotIds()),
+	)
+
+	// Release-only batches take the UpdateComponent path, so this fails with NotFound for a
+	// mistyped key instead of creating a new limiter.
+	resp, err := adh.concurrencyClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+		NamespaceId:  namespaceID.String(),
+		Key:          request.GetKey(),
+		ReleaseSlots: request.GetSlotIds(),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &adminservice.ReleaseConcurrencySlotsResponse{
+		Generation:     resp.GetGeneration(),
+		AvailableSlots: resp.GetAvailableSlotsHint(),
 	}, nil
 }
 
