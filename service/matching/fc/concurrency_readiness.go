@@ -32,10 +32,9 @@ type concurrencyState struct {
 	// returning a token if tokens has been superseded since check.
 	tokensSeq int64
 	// invariant: {len(waiters) > 0} == {Wait goroutine is running} == {goroCancel != nil}
-	// (for now, until we add eviction)
+	// (for now, until we add suspension)
 	goroCancel         context.CancelFunc
 	waiterWakePriority wakePriority // wake priority in use by current call
-
 }
 
 func (r *Readiness) getConcurrencyLimiter(nsID namespace.ID, key string) *concurrencyState {

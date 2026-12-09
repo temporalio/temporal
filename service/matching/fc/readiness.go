@@ -70,7 +70,6 @@ type (
 		// with lock held, and syncLocked must not hold on to it.
 		syncScratch readinessSyncUpdate
 
-		// TODO(fc): clean up caches of idle/stale state
 		// TODO(fc): gauges for size of cache
 		// TODO(fc): limit active waiters, add suspended state, etc.
 	}
