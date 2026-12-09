@@ -54,6 +54,12 @@ func getCommands(
 			Subcommands: newAdminTaskQueueCommands(clientFactory),
 		},
 		{
+			Name:        "flow-control",
+			Aliases:     []string{"fc"},
+			Usage:       "Run admin operation on flow control limiters",
+			Subcommands: newAdminFlowControlCommands(clientFactory, prompterFactory),
+		},
+		{
 			Name:        "membership",
 			Aliases:     []string{"m"},
 			Usage:       "Run admin operation on membership",
@@ -1070,6 +1076,44 @@ func newAdminTaskQueueCommands(clientFactory ClientFactory) []*cli.Command {
 			},
 			Action: func(c *cli.Context) error {
 				return AdminGetTaskQueueUserData(c, clientFactory)
+			},
+		},
+	}
+}
+
+func newAdminFlowControlCommands(clientFactory ClientFactory, prompterFactory PrompterFactory) []*cli.Command {
+	return []*cli.Command{
+		{
+			Name:  "describe-concurrency-limiter",
+			Usage: "Describe the configured limit and current slots of a concurrency limiter",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:     FlagLimiterKey,
+					Usage:    "Key of the limiter within the namespace",
+					Required: true,
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminDescribeConcurrencyLimiter(c, clientFactory)
+			},
+		},
+		{
+			Name:  "release-concurrency-slots",
+			Usage: "Force-release leaked committed slots of a concurrency limiter (incident mitigation)",
+			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:     FlagLimiterKey,
+					Usage:    "Key of the limiter within the namespace",
+					Required: true,
+				},
+				&cli.StringSliceFlag{
+					Name:     FlagSlotID,
+					Usage:    "Slot ID to release (from describe-concurrency-limiter); can be repeated",
+					Required: true,
+				},
+			},
+			Action: func(c *cli.Context) error {
+				return AdminReleaseConcurrencySlots(c, clientFactory, prompterFactory(c))
 			},
 		},
 	}
