@@ -6,13 +6,11 @@ import (
 	"fmt"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
-	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
-	"go.temporal.io/sdk/converter"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -21,7 +19,6 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/tasks"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -101,7 +98,7 @@ func (d *Dispatcher) Execute(
 // NewDispatchRequest builds the request to send worker commands to a worker control queue.
 func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.WorkerCommand) (*matchingservice.DispatchNexusTaskRequest, error) {
 	// SDK Core decodes the binary protobuf body directly.
-	requestData, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
+	requestPayload, err := commonnexus.EncodeSystemPayload(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode worker commands request: %w", err)
 	}
@@ -116,10 +113,7 @@ func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.W
 				StartOperation: &nexuspb.StartOperationRequest{
 					Service:   ServiceName,
 					Operation: OperationName,
-					Payload: &commonpb.Payload{
-						Metadata: map[string][]byte{converter.MetadataEncoding: []byte(converter.MetadataEncodingProto)},
-						Data:     requestData,
-					},
+					Payload:   requestPayload,
 				},
 			},
 		},

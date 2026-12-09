@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -18,9 +19,12 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 )
 
 func testWorkerCommandsTask() *tasks.WorkerCommandsTask {
@@ -117,6 +121,17 @@ func TestExecute_DispatchSuccess(t *testing.T) {
 	require.Equal(t, enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS, capturedReq.TaskQueue.Kind,
 		"dispatch request must use TASK_QUEUE_KIND_WORKER_COMMANDS, not TASK_QUEUE_KIND_NORMAL")
 	require.Equal(t, task.Destination, capturedReq.TaskQueue.Name)
+
+	// Proxies use the metadata to identify the system payload. Workers decode the protobuf body.
+	payload := capturedReq.GetRequest().GetStartOperation().GetPayload()
+	require.Equal(t, map[string][]byte{
+		"encoding":                           []byte("binary/protobuf"),
+		"messageType":                        []byte("temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest"),
+		commonnexus.SystemPayloadMetadataKey: []byte("true"),
+	}, payload.GetMetadata())
+	var request workerservicepb.ExecuteCommandsRequest
+	require.NoError(t, proto.Unmarshal(payload.GetData(), &request))
+	protorequire.ProtoEqual(t, &workerservicepb.ExecuteCommandsRequest{Commands: task.Commands}, &request)
 
 	requireMetricValue(t, capture.Snapshot(), "success")
 }
