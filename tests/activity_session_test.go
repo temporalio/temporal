@@ -17,7 +17,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -168,6 +168,14 @@ func (s *Versioning3Suite) TestMultiSessionWorkerRejectedWithVersioning() {
 	s.Require().ErrorContains(err, "multi-session workers do not support worker versioning")
 }
 
+type EagerActivitySessionSuite struct {
+	parallelsuite.Suite[*EagerActivitySessionSuite]
+}
+
+func TestEagerActivitySessionSuite(t *testing.T) {
+	parallelsuite.Run(t, &EagerActivitySessionSuite{})
+}
+
 /*
 TestEagerActivityWithSessions tests that eager activity execution works for a workflow bound to a session worker:
  1. A multi-session or single-session worker binds the workflow with its first workflow task, which schedules a
@@ -177,8 +185,7 @@ TestEagerActivityWithSessions tests that eager activity execution works for a wo
  3. The workflow is still bound to the worker, and the activity is already started by that worker without any poll.
  4. The worker completes it from the returned task token and nothing is left pending.
 */
-func TestEagerActivityWithSessions(t *testing.T) {
-	t.Parallel()
+func (s *EagerActivitySessionSuite) TestEagerActivityWithSessions() {
 	for _, worker := range []struct {
 		name string
 		// pollRequest polls the worker's first workflow task: a multi-session worker polls the normal queue, a
@@ -218,9 +225,8 @@ func TestEagerActivityWithSessions(t *testing.T) {
 				enabled bool
 			}{{name: "dispatch check off"}, {name: "dispatch check on", enabled: true}} {
 				name := worker.name + "/" + activity.name + "/" + dispatchCheck.name
-				t.Run(name, func(t *testing.T) {
-					t.Parallel()
-					env := testcore.NewEnv(t,
+				s.Run(name, func(s *EagerActivitySessionSuite) {
+					env := testcore.NewEnv(s.T(),
 						testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
 						testcore.WithDynamicConfig(dynamicconfig.EnableMultiSessionWorkers, true),
 						testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
@@ -229,8 +235,8 @@ func TestEagerActivityWithSessions(t *testing.T) {
 						testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
 					)
 					tv := env.Tv()
-					startWithVersioningOverride(t, env, tv, nil)
-					poller := taskpoller.New(t, env.FrontendClient(), env.Namespace().String())
+					startWithVersioningOverride(s.T(), env, tv, nil)
+					poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
 
 					pollRequest := worker.pollRequest(tv)
 					command := eagerActivityDispatchTestCommand(tv, true, 0)
@@ -247,28 +253,28 @@ func TestEagerActivityWithSessions(t *testing.T) {
 						}, nil
 					}, taskpoller.WithTimeout(10*time.Second))
 					if worker.exclusive && !activity.session {
-						require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
-						require.ErrorContains(t, err, "require workflow-session placement")
-						requireWorkflowTaskFailedWith(t, env, tv.WorkflowExecution(), enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES)
+						s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+						s.ErrorContains(err, "require workflow-session placement")
+						requireWorkflowTaskFailedWith(s.T(), env, tv.WorkflowExecution(), enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES)
 						return
 					}
-					require.NoError(t, err)
-					require.Len(t, response.GetActivityTasks(), 1, "activity was not started eagerly")
+					s.NoError(err)
+					s.Len(response.GetActivityTasks(), 1, "activity was not started eagerly")
 					activityTask := response.GetActivityTasks()[0]
-					require.Equal(t, tv.ActivityID(), activityTask.GetActivityId())
+					s.Equal(tv.ActivityID(), activityTask.GetActivityId())
 
-					protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: tv.StickyTaskQueue().GetName(), ExclusiveWorker: worker.exclusive},
-						persistedBinding(t, env, tv.WorkflowExecution()))
-					started := requirePendingActivity(t, env, tv, enumspb.PENDING_ACTIVITY_STATE_STARTED)
-					require.Equal(t, boundWorker, started.GetLastWorkerIdentity())
+					s.ProtoEqual(&sessionpb.SessionInfo{WorkerQueue: tv.StickyTaskQueue().GetName(), ExclusiveWorker: worker.exclusive},
+						persistedBinding(s.T(), env, tv.WorkflowExecution()))
+					started := requirePendingActivity(s.T(), env, tv, enumspb.PENDING_ACTIVITY_STATE_STARTED)
+					s.Equal(boundWorker, started.GetLastWorkerIdentity())
 
 					_, err = poller.HandleActivityTask(tv, activityTask, taskpoller.CompleteActivityTask(tv))
-					require.NoError(t, err)
-					description, err := env.FrontendClient().DescribeWorkflowExecution(t.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
+					s.NoError(err)
+					description, err := env.FrontendClient().DescribeWorkflowExecution(s.Context(), &workflowservice.DescribeWorkflowExecutionRequest{
 						Namespace: env.Namespace().String(), Execution: tv.WorkflowExecution(),
 					})
-					require.NoError(t, err)
-					require.Empty(t, description.GetPendingActivities())
+					s.NoError(err)
+					s.Empty(description.GetPendingActivities())
 				})
 			}
 		}
@@ -286,16 +292,14 @@ both the normal activity queue and its own sticky queue. The check only reads th
  4. A sticky queue backlog does not refuse it (known limitation, MTC-1124): Y's activity starts while X's is still
     waiting, and A gets X's afterwards.
 */
-func TestEagerActivityBacklogCheckOnMultiSessionWorker(t *testing.T) {
-	t.Parallel()
+func (s *EagerActivitySessionSuite) TestEagerActivityBacklogCheckOnMultiSessionWorker() {
 	for _, backlog := range []struct {
 		name          string
 		onStickyQueue bool
 	}{{name: "normal queue backlog"}, {name: "sticky queue backlog", onStickyQueue: true}} {
 		for _, activity := range eagerActivityCases() {
-			t.Run(backlog.name+"/"+activity.name, func(t *testing.T) {
-				t.Parallel()
-				x := newSessionMoveEnv(t, 30*time.Second,
+			s.Run(backlog.name+"/"+activity.name, func(s *EagerActivitySessionSuite) {
+				x := newSessionMoveEnv(s.T(), 30*time.Second,
 					testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerExecution, true),
 					testcore.WithDynamicConfig(dynamicconfig.EnableActivityEagerDispatchCheck, true),
 					testcore.WithDynamicConfig(dynamicconfig.MatchingBacklogNegligibleAge, time.Duration(0)),
@@ -316,12 +320,12 @@ func TestEagerActivityBacklogCheckOnMultiSessionWorker(t *testing.T) {
 				if backlog.onStickyQueue {
 					x.awaitQueuedOn("A", enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 				} else {
-					await.Require(t.Context(), t, func(t *await.T) {
-						response, err := x.env.FrontendClient().DescribeTaskQueue(t.Context(), &workflowservice.DescribeTaskQueueRequest{
+					s.Await(func(s *EagerActivitySessionSuite) {
+						response, err := x.env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
 							Namespace: x.env.Namespace().String(), TaskQueue: x.tv.TaskQueue(), TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, ReportStats: true,
 						})
-						require.NoError(t, err)
-						require.Positive(t, response.GetStats().GetApproximateBacklogCount())
+						s.NoError(err)
+						s.Positive(response.GetStats().GetApproximateBacklogCount())
 					}, await.Timeout(10*time.Second))
 					// Y's refused session activity is pushed to A's sticky queue later, inside this poll's window.
 					if activity.session {
@@ -330,8 +334,8 @@ func TestEagerActivityBacklogCheckOnMultiSessionWorker(t *testing.T) {
 				}
 
 				// Y starts only now, so X's first workflow task is the only one A could have polled above.
-				y := &sessionMoveEnv{t: t, env: x.env, tv: x.tv.WithWorkflowIDNumber(2), poller: x.poller}
-				startWithVersioningOverride(t, y.env, y.tv, nil)
+				y := &sessionMoveEnv{t: s.T(), env: x.env, tv: x.tv.WithWorkflowIDNumber(2), poller: x.poller}
+				startWithVersioningOverride(s.T(), y.env, y.tv, nil)
 				eager := y.scheduleActivity("eager")
 				if activity.session {
 					eager = y.scheduleSessionActivity("eager")
@@ -339,36 +343,36 @@ func TestEagerActivityBacklogCheckOnMultiSessionWorker(t *testing.T) {
 				eager.GetScheduleActivityTaskCommandAttributes().RequestEagerExecution = true
 				// pollWorkflowTask drops the completion response, which carries the eager activity.
 				response, err := y.poller.PollWorkflowTask(y.workflowPollRequest("A", y.tv.TaskQueue())).HandleTask(y.tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
-					require.Equal(t, y.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+					s.Equal(y.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
 					return &workflowservice.RespondWorkflowTaskCompletedRequest{
 						Commands: []*commandpb.Command{eager}, StickyAttributes: y.stickyAttributes("A", time.Minute),
 					}, nil
 				}, taskpoller.WithTimeout(30*time.Second))
-				require.NoError(t, err)
-				protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: y.instanceKey("A")}, persistedBinding(t, y.env, y.tv.WorkflowExecution()))
+				s.NoError(err)
+				s.ProtoEqual(&sessionpb.SessionInfo{WorkerQueue: y.instanceKey("A")}, persistedBinding(s.T(), y.env, y.tv.WorkflowExecution()))
 
 				if !backlog.onStickyQueue {
-					require.Empty(t, response.GetActivityTasks(), "a normal queue backlog refuses the eager start")
-					requirePendingActivity(t, y.env, y.tv, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED)
+					s.Empty(response.GetActivityTasks(), "a normal queue backlog refuses the eager start")
+					requirePendingActivity(s.T(), y.env, y.tv, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED)
 					if activity.session {
 						// The refused session activity waits on A's sticky queue, not behind the normal backlog.
-						require.Equal(t, "eager", y.completeActivityAs("A", y.stickyQueue("A")).GetActivityId())
+						s.Equal("eager", y.completeActivityAs("A", y.stickyQueue("A")).GetActivityId())
 					} else {
-						require.Equal(t, "backlogged", x.completeActivityAs("A", x.tv.TaskQueue()).GetActivityId())
-						require.Equal(t, "eager", y.completeActivityAs("A", y.tv.TaskQueue()).GetActivityId())
+						s.Equal("backlogged", x.completeActivityAs("A", x.tv.TaskQueue()).GetActivityId())
+						s.Equal("eager", y.completeActivityAs("A", y.tv.TaskQueue()).GetActivityId())
 					}
 					return
 				}
 
-				require.Len(t, response.GetActivityTasks(), 1, "a sticky queue backlog is not checked, so the eager start is granted")
+				s.Len(response.GetActivityTasks(), 1, "a sticky queue backlog is not checked, so the eager start is granted")
 				eagerTask := response.GetActivityTasks()[0]
-				require.Equal(t, "eager", eagerTask.GetActivityId())
+				s.Equal("eager", eagerTask.GetActivityId())
 				// Y's activity started while X's, scheduled earlier, is still waiting on A's sticky queue.
-				requirePendingActivity(t, y.env, y.tv, enumspb.PENDING_ACTIVITY_STATE_STARTED)
-				requirePendingActivity(t, x.env, x.tv, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED)
+				requirePendingActivity(s.T(), y.env, y.tv, enumspb.PENDING_ACTIVITY_STATE_STARTED)
+				requirePendingActivity(s.T(), x.env, x.tv, enumspb.PENDING_ACTIVITY_STATE_SCHEDULED)
 				_, err = y.poller.HandleActivityTask(y.tv, eagerTask, taskpoller.CompleteActivityTask(y.tv))
-				require.NoError(t, err)
-				require.Equal(t, "backlogged", x.completeActivityAs("A", x.stickyQueue("A")).GetActivityId())
+				s.NoError(err)
+				s.Equal("backlogged", x.completeActivityAs("A", x.stickyQueue("A")).GetActivityId())
 			})
 		}
 	}
