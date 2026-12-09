@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/chasm/lib/set"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/common/namespace"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
@@ -25,8 +26,9 @@ const (
 )
 
 var (
-	Archetype                     = chasm.FullyQualifiedName(libraryName, groupComponentName)
-	_         chasm.RootComponent = (*WorkerGroup)(nil)
+	Archetype                       = chasm.FullyQualifiedName(libraryName, groupComponentName)
+	ArchetypeID                     = chasm.GenerateTypeID(Archetype)
+	_           chasm.RootComponent = (*WorkerGroup)(nil)
 )
 
 // WorkerGroup is a CHASM root whose Business ID is the SDK's worker grouping key.
@@ -82,17 +84,32 @@ func (g *WorkerGroup) recordHeartbeat(
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
 	heartbeat := req.GetFrontendRequest()
 	version := heartbeat.GetVersion()
-	currentVersion := version.GetCurrentVersion()
 	response := &workflowservice.RecordWorkerHeartbeatResponse{}
 	ns := ctx.NamespaceEntry()
-	if version != nil {
+	config := configFromContext(ctx)
+	leaseDuration := config.MinHeartbeatTimeout(ns.Name().String())
+	if timeout := heartbeat.GetHeartbeatTimeout(); timeout != nil {
+		if err := timeout.CheckValid(); err != nil {
+			return nil, serviceerror.NewInvalidArgument("invalid worker heartbeat timeout")
+		}
+		if requested := timeout.AsDuration(); requested < 0 {
+			leaseDuration = requested
+		} else {
+			leaseDuration = max(leaseDuration, requested)
+		}
+	}
+
+	singleCluster := ns.ReplicationPolicy() != namespace.ReplicationPolicyMultiCluster
+	currentVersion := version.GetCurrentVersion()
+	if singleCluster && version != nil {
 		if currentVersion <= 0 {
 			return nil, serviceerror.NewInvalidArgument("heartbeat version must be positive")
 		}
-		if ns.ReplicationPolicy() == namespace.ReplicationPolicyMultiCluster {
-			return nil, serviceerror.NewFailedPrecondition("versioned worker heartbeats require a single-cluster namespace")
-		}
 		if replay, ok := heartbeatReplay(g.WorkerGroupState, currentVersion); ok {
+			if replay.GetStatus() == enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED && leaseDuration >= 0 {
+				// A lost response can cause exact retries for longer than the lease.
+				return replay, transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration})
+			}
 			return replay, nil
 		}
 		if lastAck := version.GetLastAckToken(); len(lastAck) != 0 && !g.validHeartbeatAckToken(lastAck) {
@@ -100,6 +117,22 @@ func (g *WorkerGroup) recordHeartbeat(
 		}
 	}
 
+	if leaseDuration < 0 {
+		// Close without triggering lease-expiry recovery. Fence delayed reports,
+		// but do not acknowledge activity changes made while tracking is disabled.
+		g.Status = workerstatepb.WORKER_GROUP_STATUS_INACTIVE
+		g.LeaseDisabled = true
+		g.ActivitySets = nil
+		g.AcceptedHeartbeatVersion = max(g.GetAcceptedHeartbeatVersion(), currentVersion)
+		g.HeartbeatAckToken = nil
+		return response, nil
+	}
+	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration}); err != nil {
+		return nil, err
+	}
+	if !singleCluster {
+		return response, nil
+	}
 	mutations, err := activityBindingMutations(heartbeat.GetWorkerHeartbeat())
 	if err != nil {
 		return nil, err
@@ -107,24 +140,10 @@ func (g *WorkerGroup) recordHeartbeat(
 	if version == nil && len(mutations) != 0 {
 		return nil, serviceerror.NewInvalidArgument("activity bindings require a heartbeat version")
 	}
-
-	config := configFromContext(ctx)
-	leaseDuration := config.MinHeartbeatTimeout(ns.Name().String())
-	if timeout := heartbeat.GetHeartbeatTimeout(); timeout != nil {
-		if err := timeout.CheckValid(); err != nil {
-			return nil, serviceerror.NewInvalidArgument("invalid worker heartbeat timeout")
-		}
-		requested := timeout.AsDuration()
-		if requested < 0 {
-			leaseDuration = requested
-		} else {
-			leaseDuration = max(leaseDuration, requested)
-		}
-	}
-	if err := transitionActiveHeartbeat.Apply(g, ctx, eventHeartbeatReceived{leaseDuration: leaseDuration}); err != nil {
+	if err := g.applyActivityBindings(ctx, mutations); err != nil {
 		return nil, err
 	}
-	if err := g.applyActivityBindings(ctx, mutations); err != nil {
+	if err := g.checkBindingSizes(ctx, mutations, config.MaxBindingBytesPerWorker(ns.Name().String())); err != nil {
 		return nil, err
 	}
 	if version != nil {
@@ -140,12 +159,38 @@ func (g *WorkerGroup) recordHeartbeat(
 	return response, nil
 }
 
+// Only workers touched by this report can have grown.
+func (g *WorkerGroup) checkBindingSizes(ctx chasm.Context, mutations map[string]set.Mutation[string], limit int) error {
+	for key := range mutations {
+		field, exists := g.ActivitySets[key]
+		if !exists {
+			continue
+		}
+		keys, err := field.Get(ctx).Read(ctx)
+		if err != nil {
+			return err
+		}
+		var size int
+		for _, token := range keys {
+			size += protowire.SizeTag(1) + protowire.SizeBytes(len(token))
+		}
+		if size > limit {
+			return serviceerror.NewResourceExhaustedf(enumspb.RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_STORAGE_LIMIT,
+				"activity bindings for one worker (%d bytes) exceed the %d-byte limit", size, limit)
+		}
+	}
+	return nil
+}
+
 func heartbeatReplay(state *workerstatepb.WorkerGroupState, version int64) (*workflowservice.RecordWorkerHeartbeatResponse, bool) {
 	switch {
 	case version < state.GetAcceptedHeartbeatVersion():
 		// Stale requests succeed without an ACK because the stored token belongs to a newer request.
 		return &workflowservice.RecordWorkerHeartbeatResponse{}, true
 	case version == state.GetAcceptedHeartbeatVersion():
+		if len(state.GetHeartbeatAckToken()) == 0 {
+			return &workflowservice.RecordWorkerHeartbeatResponse{}, true
+		}
 		return &workflowservice.RecordWorkerHeartbeatResponse{
 			Status:   enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED,
 			AckToken: bytes.Clone(state.GetHeartbeatAckToken()),

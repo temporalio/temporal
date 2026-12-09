@@ -5,12 +5,15 @@ import (
 	"errors"
 
 	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/common"
 )
 
 var errReadPreviousHeartbeatState = errors.New("read the previous worker group's heartbeat state")
+
+var errNoBindingReport = errors.New("no durable binding report")
 
 type handler struct {
 	workerstatepb.UnimplementedWorkerServiceServer
@@ -34,6 +37,12 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 	var readPrevious bool
 	start := func(chasm.MutableContext, *workerstatepb.RecordHeartbeatRequest) (*WorkerGroup, error) {
 		// Read outside the start callback, where CHASM may already hold the execution lease.
+		if timeout := req.GetFrontendRequest().GetHeartbeatTimeout(); timeout.AsDuration() < 0 {
+			if err := timeout.CheckValid(); err != nil {
+				return nil, serviceerror.NewInvalidArgument("invalid worker heartbeat timeout")
+			}
+			return nil, errNoBindingReport
+		}
 		if !readPrevious {
 			return nil, errReadPreviousHeartbeatState
 		}
@@ -41,6 +50,11 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 		if previousState != nil {
 			if previousState.GetStatus() != workerstatepb.WORKER_GROUP_STATUS_INACTIVE {
 				return nil, serviceerror.NewUnavailable("worker group expired while reading its heartbeat state")
+			}
+			// A token from before opt-out cannot establish the discarded baseline.
+			// Keep the report unacknowledged until the SDK can establish a baseline.
+			if previousState.GetLeaseDisabled() && len(req.GetFrontendRequest().GetVersion().GetLastAckToken()) != 0 {
+				return nil, errNoBindingReport
 			}
 			// The expired run owns recovery for its bindings. The new run inherits only
 			// the acknowledgment state and applies the SDK's unacknowledged changes.
@@ -55,6 +69,9 @@ func (h *handler) RecordHeartbeat(ctx context.Context, req *workerstatepb.Record
 			ctx, key, start, (*WorkerGroup).recordHeartbeat, req,
 			chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyAllowDuplicate, chasm.BusinessIDConflictPolicyUseExisting),
 		)
+		if errors.Is(err, errNoBindingReport) {
+			return &workerstatepb.RecordHeartbeatResponse{FrontendResponse: &workflowservice.RecordWorkerHeartbeatResponse{}}, nil
+		}
 		if err != nil {
 			return nil, err
 		}

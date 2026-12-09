@@ -20,6 +20,11 @@ var MinWorkerHeartbeatTimeout = dynamicconfig.NewNamespaceDurationSetting(
 	`Minimum allowed worker heartbeat timeout.`,
 )
 
+var MaxBindingBytesPerWorker = dynamicconfig.NewNamespaceIntSetting(
+	"worker.maxBindingBytesPerWorker", 1024*1024,
+	"Maximum encoded activity binding bytes stored for one worker.",
+)
+
 var WorkerGroupRetention = dynamicconfig.NewNamespaceDurationSetting(
 	"worker.groupRetention",
 	24*time.Hour,
@@ -27,8 +32,9 @@ var WorkerGroupRetention = dynamicconfig.NewNamespaceDurationSetting(
 )
 
 type Config struct {
-	MinHeartbeatTimeout dynamicconfig.DurationPropertyFnWithNamespaceFilter
-	GroupRetention      dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	MaxBindingBytesPerWorker dynamicconfig.IntPropertyFnWithNamespaceFilter
+	MinHeartbeatTimeout      dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	GroupRetention           dynamicconfig.DurationPropertyFnWithNamespaceFilter
 }
 
 type configContextKey struct{}
@@ -40,7 +46,8 @@ func configFromContext(ctx chasm.Context) *Config {
 
 func configProvider(dc *dynamicconfig.Collection) *Config {
 	return &Config{
-		MinHeartbeatTimeout: MinWorkerHeartbeatTimeout.Get(dc),
-		GroupRetention:      WorkerGroupRetention.Get(dc),
+		MaxBindingBytesPerWorker: MaxBindingBytesPerWorker.Get(dc),
+		MinHeartbeatTimeout:      MinWorkerHeartbeatTimeout.Get(dc),
+		GroupRetention:           WorkerGroupRetention.Get(dc),
 	}
 }
