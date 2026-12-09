@@ -1434,6 +1434,7 @@ func TestEffectiveUserMetadata_FallsBackToLegacy(t *testing.T) {
 
 func TestHandleHandoffRecordsLastWorkerOnce(t *testing.T) {
 	ctx, activity, token := newWorkerResponseTestActivity(t, activitypb.ACTIVITY_EXECUTION_STATUS_STARTED)
+	activityContextFromChasm(ctx).config.StandaloneHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
 	principal := &commonpb.Principal{Type: "jwt", Name: "worker-1"}
 	ctx.GoCtx = headers.SetPrincipal(ctx.GoCtx, principal)
 	input := WithToken[*activitypb.RespondActivityTaskHandoffRequest]{
@@ -1478,6 +1479,7 @@ func TestHandleHandoff(t *testing.T) {
 				GoCtx: context.WithValue(t.Context(), ctxKeyActivityContext, &activityContext{
 					config: &Config{
 						BreakdownMetricsByTaskQueue: dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false),
+						StandaloneHandoffEnabled:    dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
 					},
 				}),
 			}}
@@ -1517,7 +1519,8 @@ func TestHandleHandoff(t *testing.T) {
 			require.False(t, result.NewlyRecorded)
 			require.Equal(t, defaultTime, act.GetHandoffTime().AsTime())
 
-			// A stale task token is rejected even when handoff is already recorded.
+			// A stale task token is rejected even when handoff is already recorded and the flag is disabled.
+			activityContextFromChasm(ctx).config.StandaloneHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
 			input.Token.ActivityAttemptStamp--
 			_, err = act.HandleHandoff(ctx, input)
 			require.ErrorAs(t, err, new(*serviceerror.NotFound))

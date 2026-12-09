@@ -695,6 +695,9 @@ func (a *Activity) HandleHandoff(
 	if a.GetAwaitingCompletion() {
 		return result, nil
 	}
+	if a.GetHandoffOptions() == nil && !activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String()) {
+		return nil, serviceerror.NewUnimplemented("standalone activity handoff is disabled")
+	}
 
 	a.AwaitingCompletion = true
 	a.HandoffTime = timestamppb.New(ctx.Now(a))

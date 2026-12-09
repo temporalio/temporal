@@ -15729,7 +15729,7 @@ func (s *standaloneActivityTestSuite) TestHandoff() {
 		require.False(t, describe.GetInfo().GetHandedOff())
 		require.Nil(t, describe.GetInfo().GetHandoffTime())
 	})
-	s.Run("RollbackAfterRemovingHandoffOptions", func(s *standaloneActivityTestSuite) {
+	s.Run("RollbackRejectsHandoffAfterRemovingOptions", func(s *standaloneActivityTestSuite) {
 		env := s.newTestEnv()
 		t := s.T()
 		ctx := s.Context()
@@ -15751,18 +15751,18 @@ func (s *standaloneActivityTestSuite) TestHandoff() {
 		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
 			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
 		})
-		require.NoError(t, err)
+		require.ErrorAs(t, err, new(*serviceerror.Unimplemented))
 		describe, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
 			Namespace: env.Namespace().String(), ActivityId: activityID, RunId: start.GetRunId(),
 		})
 		require.NoError(t, err)
-		require.True(t, describe.GetInfo().GetHandedOff())
+		require.False(t, describe.GetInfo().GetHandedOff())
 		_, err = env.FrontendClient().RespondActivityTaskCompleted(ctx, &workflowservice.RespondActivityTaskCompletedRequest{
 			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Result: defaultResult,
 		})
 		require.NoError(t, err)
 	})
-	s.Run("RollbackAllowsReportingWithoutHandoffOptions", func(s *standaloneActivityTestSuite) {
+	s.Run("RollbackRejectsHandoffWithoutOptions", func(s *standaloneActivityTestSuite) {
 		env := s.newTestEnv()
 		t := s.T()
 		ctx := s.Context()
@@ -15784,12 +15784,39 @@ func (s *standaloneActivityTestSuite) TestHandoff() {
 		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, &workflowservice.RespondActivityTaskHandoffRequest{
 			Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
 		})
-		require.NoError(t, err)
+		require.ErrorAs(t, err, new(*serviceerror.Unimplemented))
 		describe, err := env.FrontendClient().DescribeActivityExecution(ctx, &workflowservice.DescribeActivityExecutionRequest{
 			Namespace: env.Namespace().String(), ActivityId: activityID, RunId: start.GetRunId(),
 		})
 		require.NoError(t, err)
-		require.True(t, describe.GetInfo().GetHandedOff())
+		require.False(t, describe.GetInfo().GetHandedOff())
+	})
+
+	s.Run("RollbackAllowsDuplicateHandoffWithoutOptions", func(s *standaloneActivityTestSuite) {
+		env := s.newTestEnv()
+		t := s.T()
+		ctx := s.Context()
+		activityID := env.Tv().ActivityID()
+		start, err := env.FrontendClient().StartActivityExecution(ctx, &workflowservice.StartActivityExecutionRequest{
+			Namespace: env.Namespace().String(), ActivityId: activityID, ActivityType: env.Tv().ActivityType(),
+			TaskQueue: env.Tv().TaskQueue(), Identity: env.Tv().WorkerIdentity(), Input: defaultInput,
+			StartToCloseTimeout: durationpb.New(defaultStartToCloseTimeout), RequestId: env.Tv().RequestID(),
+		})
+		require.NoError(t, err)
+		task := env.pollActivityTaskAndValidate(ctx, t, activityID, env.Tv().TaskQueue().GetName(), start.GetRunId())
+		request := &workflowservice.RespondActivityTaskHandoffRequest{Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken()}
+		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, request)
+		require.NoError(t, err)
+		describeRequest := &workflowservice.DescribeActivityExecutionRequest{Namespace: env.Namespace().String(), ActivityId: activityID, RunId: start.GetRunId()}
+		before, err := env.FrontendClient().DescribeActivityExecution(ctx, describeRequest)
+		require.NoError(t, err)
+		require.NotNil(t, before.GetInfo().GetHandoffTime())
+		env.OverrideDynamicConfig(activity.StandaloneHandoffEnabled, false)
+		_, err = env.FrontendClient().RespondActivityTaskHandoff(ctx, request)
+		require.NoError(t, err)
+		after, err := env.FrontendClient().DescribeActivityExecution(ctx, describeRequest)
+		require.NoError(t, err)
+		require.Equal(t, before.GetInfo().GetHandoffTime(), after.GetInfo().GetHandoffTime())
 	})
 
 	s.Run("RollbackAllowsExistingHandoff", func(s *standaloneActivityTestSuite) {
