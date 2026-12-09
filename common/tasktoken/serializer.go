@@ -1,11 +1,15 @@
 package tasktoken
 
 import (
+	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 )
 
 type Serializer struct{}
+
+// MaxForceRescheduleActivityTokens is the maximum batch size for HistoryService.ForceRescheduleActivities.
+const MaxForceRescheduleActivityTokens = 100
 
 // NewSerializer creates a new instance of Serializer
 func NewSerializer() *Serializer {
@@ -23,6 +27,33 @@ func (s *Serializer) Deserialize(data []byte) (*tokenspb.Task, error) {
 	taskToken := &tokenspb.Task{}
 	err := taskToken.Unmarshal(data)
 	return taskToken, err
+}
+
+// DeserializeForceRescheduleActivityTokens validates the entire batch before it is routed or applied.
+func (s *Serializer) DeserializeForceRescheduleActivityTokens(namespaceID string, taskTokens [][]byte) ([]*tokenspb.Task, error) {
+	if namespaceID == "" {
+		return nil, serviceerror.NewInvalidArgument("Namespace ID is required")
+	}
+	if len(taskTokens) > MaxForceRescheduleActivityTokens {
+		return nil, serviceerror.NewInvalidArgumentf("At most %d activity task tokens are allowed", MaxForceRescheduleActivityTokens)
+	}
+
+	tokens := make([]*tokenspb.Task, 0, len(taskTokens))
+	for i, taskToken := range taskTokens {
+		token, err := s.Deserialize(taskToken)
+		if err != nil {
+			return nil, serviceerror.NewInvalidArgumentf("Cannot deserialize activity task token at index %d", i)
+		}
+		if token.GetNamespaceId() != namespaceID {
+			return nil, serviceerror.NewInvalidArgumentf("Activity task token at index %d does not match the request namespace", i)
+		}
+		if token.GetWorkflowId() == "" || token.GetRunId() == "" || token.GetScheduledEventId() <= 0 ||
+			token.GetActivityId() == "" || token.GetAttempt() <= 0 || len(token.GetComponentRef()) > 0 {
+			return nil, serviceerror.NewInvalidArgumentf("Expected a workflow activity task token at index %d", i)
+		}
+		tokens = append(tokens, token)
+	}
+	return tokens, nil
 }
 
 func (s *Serializer) SerializeQueryTaskToken(taskToken *tokenspb.QueryTask) ([]byte, error) {

@@ -528,4 +528,10 @@ service HistoryService {
   rpc PollWorkflowExecutionTimeSkipping(PollWorkflowExecutionTimeSkippingRequest) returns (PollWorkflowExecutionTimeSkippingResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
   }
+
+  // ForceRescheduleActivities reschedules workflow activity attempts after their worker's lease expires.
+  // Stale attempts are ignored. A failed request may have rescheduled some attempts and can be retried.
+  rpc ForceRescheduleActivities(ForceRescheduleActivitiesRequest) returns (ForceRescheduleActivitiesResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
 }

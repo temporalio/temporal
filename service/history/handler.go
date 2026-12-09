@@ -416,6 +416,33 @@ func (h *Handler) RecordWorkflowTaskStarted(ctx context.Context, request *histor
 	return response, nil
 }
 
+// ForceRescheduleActivities reschedules workflow activity attempts after their worker's lease expires.
+func (h *Handler) ForceRescheduleActivities(
+	ctx context.Context,
+	request *historyservice.ForceRescheduleActivitiesRequest,
+) (*historyservice.ForceRescheduleActivitiesResponse, error) {
+	namespaceID := request.GetNamespaceId()
+	tokens, err := h.tokenSerializer.DeserializeForceRescheduleActivityTokens(namespaceID, request.GetTaskTokens())
+	if err != nil {
+		return nil, err
+	}
+
+	for _, token := range tokens {
+		shardContext, err := h.controller.GetShardByNamespaceWorkflow(namespace.ID(namespaceID), token.GetWorkflowId())
+		if err != nil {
+			return nil, h.convertError(err)
+		}
+		engine, err := shardContext.GetEngine(ctx)
+		if err != nil {
+			return nil, h.convertError(err)
+		}
+		if err := engine.ForceRescheduleActivity(ctx, token); err != nil {
+			return nil, h.convertError(err)
+		}
+	}
+	return &historyservice.ForceRescheduleActivitiesResponse{}, nil
+}
+
 // RespondActivityTaskCompleted - records completion of an activity task
 func (h *Handler) RespondActivityTaskCompleted(ctx context.Context, request *historyservice.RespondActivityTaskCompletedRequest) (*historyservice.RespondActivityTaskCompletedResponse, error) {
 	taskToken, err := h.tokenSerializer.Deserialize(request.CompleteRequest.GetTaskToken())

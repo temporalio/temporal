@@ -29,12 +29,75 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/payload"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 )
+
+func TestForceRescheduleActivities(t *testing.T) {
+	t.Parallel()
+
+	const namespaceID = "test-namespace-id"
+	token := &tokenspb.Task{
+		NamespaceId:      namespaceID,
+		WorkflowId:       "workflow",
+		RunId:            "2292b82b-181a-41b8-b77f-257e75cf6077",
+		ScheduledEventId: 2,
+		ActivityId:       "activity",
+		Attempt:          1,
+	}
+	data, err := token.Marshal()
+	require.NoError(t, err)
+	foreignToken, err := (&tokenspb.Task{
+		NamespaceId: "other-namespace",
+		WorkflowId:  token.GetWorkflowId(),
+	}).Marshal()
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name   string
+		tokens [][]byte
+		err    string
+	}{
+		{name: "valid", tokens: [][]byte{data}},
+		{name: "empty"},
+		{name: "malformed", tokens: [][]byte{data, {0xff}}, err: "Cannot deserialize"},
+		{name: "another namespace", tokens: [][]byte{data, foreignToken}, err: "does not match the request namespace"},
+		{name: "oversized", tokens: make([][]byte, tasktoken.MaxForceRescheduleActivityTokens+1), err: "At most"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			controller := shard.NewMockController(ctrl)
+			h := Handler{controller: controller, tokenSerializer: tasktoken.NewSerializer()}
+			if tc.err == "" && len(tc.tokens) > 0 {
+				shardContext := historyi.NewMockShardContext(ctrl)
+				engine := historyi.NewMockEngine(ctrl)
+				controller.EXPECT().GetShardByNamespaceWorkflow(namespace.ID(namespaceID), token.GetWorkflowId()).Return(shardContext, nil)
+				shardContext.EXPECT().GetEngine(gomock.Any()).Return(engine, nil)
+				engine.EXPECT().ForceRescheduleActivity(gomock.Any(), gomock.Cond(func(got *tokenspb.Task) bool {
+					return proto.Equal(token, got)
+				})).Return(nil)
+			}
+			response, err := h.ForceRescheduleActivities(t.Context(), &historyservice.ForceRescheduleActivitiesRequest{
+				NamespaceId: namespaceID,
+				TaskTokens:  tc.tokens,
+			})
+			if tc.err != "" {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				require.ErrorContains(t, err, tc.err)
+				return
+			}
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, &historyservice.ForceRescheduleActivitiesResponse{}, response)
+		})
+	}
+}
 
 func TestDescribeHistoryHost(t *testing.T) {
 	ctrl := gomock.NewController(t)
