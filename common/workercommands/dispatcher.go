@@ -100,6 +100,7 @@ func (d *Dispatcher) Execute(
 
 // NewDispatchRequest builds the request to send worker commands to a worker control queue.
 func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.WorkerCommand) (*matchingservice.DispatchNexusTaskRequest, error) {
+	// SDK Core decodes the binary protobuf body directly.
 	requestData, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode worker commands request: %w", err)
@@ -130,45 +131,11 @@ func (d *Dispatcher) dispatchToWorker(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
-	// TODO: build the request with NewDispatchRequest so both dispatch paths stay in sync.
-	request := &workerservicepb.ExecuteCommandsRequest{
-		Commands: task.Commands,
-	}
-	// Encode as binary/protobuf using the standard Temporal payload format.
-	// Worker commands are handled directly by SDK Core (not by lang-SDK Nexus handlers),
-	// so we use binary/protobuf which Core can decode natively via prost. The standard
-	// payload.Encode() uses json/protobuf encoding, which Core does not support because
-	// it normally delegates Nexus payload deserialization to the lang SDK.
-	requestData, err := proto.Marshal(request)
+	request, err := NewDispatchRequest(task.NamespaceID, task.Destination, task.Commands)
 	if err != nil {
-		return fmt.Errorf("failed to encode worker commands request: %w", err)
+		return err
 	}
-	requestPayload := &commonpb.Payload{
-		Metadata: map[string][]byte{
-			"encoding": []byte("binary/protobuf"),
-		},
-		Data: requestData,
-	}
-
-	nexusRequest := &nexuspb.Request{
-		Header: map[string]string{},
-		Variant: &nexuspb.Request_StartOperation{
-			StartOperation: &nexuspb.StartOperationRequest{
-				Service:   ServiceName,
-				Operation: OperationName,
-				Payload:   requestPayload,
-			},
-		},
-	}
-
-	resp, err := d.matchingClient.DispatchNexusTask(ctx, &matchingservice.DispatchNexusTaskRequest{
-		NamespaceId: task.NamespaceID,
-		TaskQueue: &taskqueuepb.TaskQueue{
-			Name: task.Destination,
-			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
-		},
-		Request: nexusRequest,
-	})
+	resp, err := d.matchingClient.DispatchNexusTask(ctx, request)
 	if err != nil {
 		d.recordCommandMetrics(task.Commands, namespaceName, "rpc_error")
 		return fmt.Errorf("failed to dispatch worker commands to control queue %s: %w", task.Destination, err)
