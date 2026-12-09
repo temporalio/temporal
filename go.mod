@@ -1,6 +1,6 @@
 module go.temporal.io/server
 
-go 1.27.4
+go 1.27.5
 
 retract (
 	v1.30.0
