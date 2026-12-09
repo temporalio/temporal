@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -15,6 +16,9 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/streambatcher"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -84,6 +88,7 @@ func (tc *testHandlerContext) start(t *testing.T, limit int32) {
 // testUpdateFn calls updateFn with default dynamic config values.
 func testUpdateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.ConcurrencyServiceBatchResponse, error) {
 	creq.reserveTimeout = defaultReserveTimeout
+	creq.stagedWake = defaultStagedWakeOptions
 	return updateFn(c, cctx, creq)
 }
 
@@ -93,6 +98,238 @@ func (tc *testHandlerContext) apply(reqs ...*fcpb.ConcurrencyServiceBatchRequest
 		items[i] = batchReq{ctx: tc.ctx, req: req}
 	}
 	return tc.handler.applyBatch(tc.key, items)
+}
+
+func newBatchTestHandler(t *testing.T, maxItems int) *Handler {
+	t.Helper()
+	opts := streambatcher.BatcherOptions{
+		MaxItems: maxItems,
+		MinDelay: time.Second,
+		MaxDelay: time.Second,
+		IdleTime: time.Minute,
+	}
+	t.Cleanup(func() {
+		// Let the batcher workers reach their idle deadline before the bubble exits.
+		synctest.Sleep(opts.MaxDelay + opts.IdleTime)
+	})
+	return NewHandler(log.NewTestLogger(), dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+		ServerBatcherOptions.Key(): opts,
+	}, log.NewNoopLogger()))
+}
+
+func callBatchAsync(ctx context.Context, handler *Handler, req *fcpb.ConcurrencyServiceBatchRequest) <-chan batchRes {
+	result := make(chan batchRes, 1)
+	go func() {
+		res, err := handler.Batch(ctx, req)
+		result <- batchRes{res: res, err: err}
+	}()
+	return result
+}
+
+func TestHandlerBatchCoalescesRequests(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		tc := newTestHandlerContext(t)
+		tc.start(t, 2)
+		h := newBatchTestHandler(t, 2)
+
+		first := callBatchAsync(tc.ctx, h, &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId:  tc.key.namespaceID,
+			Key:          tc.key.key,
+			ReserveSlots: []string{"first"},
+		})
+		synctest.Wait() // The first request is waiting in the batch.
+		second := callBatchAsync(tc.ctx, h, &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId:  tc.key.namespaceID,
+			Key:          tc.key.key,
+			ReserveSlots: []string{"second", "third"},
+		})
+
+		// Both callers see the state after the last slot was taken, with their own results.
+		firstResult := await.Rcv(t, first)
+		require.NoError(t, firstResult.err)
+		protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceBatchResponse{
+			Generation:     1,
+			ReserveSuccess: []bool{true},
+		}, firstResult.res)
+		secondResult := await.Rcv(t, second)
+		require.NoError(t, secondResult.err)
+		protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceBatchResponse{
+			Generation:     1,
+			ReserveSuccess: []bool{true, false},
+		}, secondResult.res)
+	})
+}
+
+func TestHandlerBatchSeparatesNamespacesAndLimiterKeys(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		keys := []chasm.ExecutionKey{
+			{NamespaceID: "first-namespace", BusinessID: "first-limiter"},
+			{NamespaceID: "first-namespace", BusinessID: "second-limiter"},
+			{NamespaceID: "second-namespace", BusinessID: "first-limiter"},
+		}
+		h := newBatchTestHandler(t, len(keys))
+		calls := make(chan chasm.ExecutionKey, len(keys))
+		notFound := serviceerror.NewNotFound("limiter not found")
+		engine := chasm.NewMockEngine(gomock.NewController(t))
+		engine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, ref chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+				calls <- ref.ExecutionKey
+				return nil, notFound
+			},
+		).AnyTimes()
+		ctx := chasm.NewEngineContext(t.Context(), engine)
+
+		results := make([]<-chan batchRes, 0, len(keys))
+		for _, key := range keys {
+			results = append(results, callBatchAsync(ctx, h, &fcpb.ConcurrencyServiceBatchRequest{
+				NamespaceId: key.NamespaceID,
+				Key:         key.BusinessID,
+				CommitSlots: []string{"slot"},
+			}))
+		}
+
+		for _, result := range results {
+			res := await.Rcv(t, result)
+			require.ErrorIs(t, res.err, notFound)
+			require.Nil(t, res.res)
+		}
+		require.Len(t, calls, len(keys))
+		actual := make([]chasm.ExecutionKey, 0, len(keys))
+		for range keys {
+			actual = append(actual, await.Rcv(t, calls))
+		}
+		require.ElementsMatch(t, keys, actual)
+	})
+}
+
+func TestHandlerBatchCanceledLaterCaller(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		tc := newTestHandlerContext(t)
+		tc.start(t, 1)
+		h := newBatchTestHandler(t, 3)
+
+		first := callBatchAsync(tc.ctx, h, &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId:  tc.key.namespaceID,
+			Key:          tc.key.key,
+			ReserveSlots: []string{"live"},
+		})
+		synctest.Wait() // Put the live caller first in the shared batch.
+		ctx, cancel := context.WithCancel(tc.ctx)
+		defer cancel()
+		second := callBatchAsync(ctx, h, &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId: tc.key.namespaceID,
+			Key:         tc.key.key,
+			CommitSlots: []string{"missing"},
+		})
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+
+		// The canceled caller can return while the batch is still waiting for more items.
+		select {
+		case res := <-second:
+			require.ErrorIs(t, res.err, context.Canceled)
+			require.Nil(t, res.res)
+		default:
+			t.Fatal("canceled Batch did not return")
+		}
+		res := await.Rcv(t, first)
+		require.NoError(t, res.err)
+		protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceBatchResponse{
+			Generation:     1,
+			ReserveSuccess: []bool{true},
+		}, res.res)
+	})
+}
+
+func TestHandlerBatchCanceledFirstCaller(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newBatchTestHandler(t, 2)
+		type updateCall struct {
+			err      error
+			deadline time.Time
+		}
+		calls := make(chan updateCall, 1)
+		notFound := serviceerror.NewNotFound("limiter not found")
+		engine := chasm.NewMockEngine(gomock.NewController(t))
+		engine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+				deadline, _ := ctx.Deadline()
+				calls <- updateCall{err: ctx.Err(), deadline: deadline}
+				return nil, notFound
+			},
+		)
+		engineCtx := chasm.NewEngineContext(t.Context(), engine)
+		req := &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId: "namespace",
+			Key:         "limiter",
+			CommitSlots: []string{"slot"},
+		}
+
+		firstCtx, cancelFirst := context.WithTimeout(engineCtx, time.Minute)
+		defer cancelFirst()
+		first := callBatchAsync(firstCtx, h, req)
+		synctest.Wait() // The first request is waiting in the batch.
+		cancelFirst()
+		require.ErrorIs(t, await.Rcv(t, first).err, context.Canceled)
+		lateDeadline := time.Now().Add(time.Hour)
+		secondCtx, cancelSecond := context.WithDeadline(engineCtx, lateDeadline)
+		defer cancelSecond()
+		second := callBatchAsync(secondCtx, h, req)
+
+		// The batch runs with the latest deadline and is not canceled by the first caller.
+		require.Equal(t, updateCall{deadline: lateDeadline}, await.Rcv(t, calls))
+		require.ErrorIs(t, await.Rcv(t, second).err, notFound)
+	})
+}
+
+func TestHandlerWaiterEntries(t *testing.T) {
+	h := NewHandler(log.NewTestLogger(), dynamicconfig.NewNoopCollection())
+	key := batchKey{namespaceID: "namespace", key: "limiter"}
+	otherKey := batchKey{namespaceID: "namespace", key: "other"}
+
+	h.registerWaiter(key, 10, 2)
+	h.registerWaiter(key, 20, 2)
+	h.registerWaiter(key, 20, 1)
+	h.registerWaiter(key, 30, 1)
+	h.registerWaiter(otherKey, 5, 1)
+
+	tests := []struct {
+		wantTokens   int32
+		wantWakeUpTo int64
+		wantWakeAll  bool
+	}{
+		{wantTokens: 1, wantWakeUpTo: 10},
+		{wantTokens: 2, wantWakeUpTo: 10},
+		{wantTokens: 3, wantWakeUpTo: 20},
+		{wantTokens: 5, wantWakeUpTo: 20},
+		{wantTokens: 6, wantWakeAll: true},
+		{wantTokens: 7, wantWakeAll: true},
+	}
+	for _, tt := range tests {
+		wakeUpTo, wakeAll := h.getWakeLevel(key, tt.wantTokens)
+		require.Equal(t, tt.wantWakeUpTo, wakeUpTo)
+		require.Equal(t, tt.wantWakeAll, wakeAll)
+	}
+
+	h.unregisterWaiter(key, 20, 1)
+	wakeUpTo, wakeAll := h.getWakeLevel(key, 5)
+	require.Zero(t, wakeUpTo)
+	require.True(t, wakeAll)
+
+	h.unregisterWaiter(key, 10, 2)
+	h.unregisterWaiter(key, 20, 2)
+	h.unregisterWaiter(key, 30, 1)
+	require.NotContains(t, h.waiterShardFor(key).waiters, key)
+	require.Contains(t, h.waiterShardFor(otherKey).waiters, otherKey)
+
+	wakeUpTo, wakeAll = h.getWakeLevel(key, 1)
+	require.Zero(t, wakeUpTo)
+	require.True(t, wakeAll)
 }
 
 func TestHandlerWaitRetriesWithCurrentGeneration(t *testing.T) {
@@ -118,6 +355,7 @@ func TestHandlerWaitRetriesWithCurrentGeneration(t *testing.T) {
 	require.Zero(t, req.Generation)
 	require.Zero(t, req.WakePriority)
 	require.Zero(t, req.RequestedWakeTokens)
+	require.Empty(t, tc.handler.waiterShardFor(tc.key).waiters)
 }
 
 func TestHandlerWaitLongPollTimeoutReturnsRequestGeneration(t *testing.T) {
@@ -134,6 +372,7 @@ func TestHandlerWaitLongPollTimeoutReturnsRequestGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, res.Generation)
 	require.Zero(t, res.WakeTokens)
+	require.Empty(t, tc.handler.waiterShardFor(tc.key).waiters)
 }
 
 func TestHandlerWaitDeadlineExceededReturnsRequestGeneration(t *testing.T) {
@@ -152,6 +391,7 @@ func TestHandlerWaitDeadlineExceededReturnsRequestGeneration(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, int64(2), res.Generation)
 	require.Zero(t, res.WakeTokens)
+	require.Empty(t, h.waiterShardFor(batchKey{namespaceID: "namespace", key: "limiter"}).waiters)
 }
 
 func TestHandlerWaitUsesLongPollConfig(t *testing.T) {
@@ -212,6 +452,7 @@ func TestHandlerWaitPropagatesPollError(t *testing.T) {
 	})
 	require.ErrorIs(t, err, testErr)
 	require.Nil(t, res)
+	require.Empty(t, h.waiterShardFor(key).waiters)
 }
 
 func TestHandlerApplyBatchSlotLifecycle(t *testing.T) {
@@ -358,7 +599,9 @@ func TestUpdateFnReserveLastSlotIncrementsGeneration(t *testing.T) {
 	now := time.Now().UTC()
 	c := newTestComponent(1)
 	c.Generation = 3
+	c.WakeUpTo = 100
 	c.WakeAll = true
+	c.WakeStage = 4
 
 	ress, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{items: []batchReq{{
 		req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"new"}},
@@ -368,7 +611,9 @@ func TestUpdateFnReserveLastSlotIncrementsGeneration(t *testing.T) {
 	require.Equal(t, []bool{true}, ress[0].ReserveSuccess)
 	require.Equal(t, int64(4), ress[0].Generation)
 	require.Equal(t, int64(4), c.Generation)
+	require.Zero(t, c.WakeUpTo)
 	require.False(t, c.WakeAll)
+	require.Zero(t, c.WakeStage)
 }
 
 func TestUpdateFnFailedReserveDoesNotIncrementGeneration(t *testing.T) {
@@ -527,12 +772,14 @@ func TestUpdateFnConfigDecreaseDoesNotEvictSlots(t *testing.T) {
 		{SlotId: "second", Committed: true},
 		{SlotId: "third", Committed: true},
 	}
+	getWakeLevel := func(int32) (int64, bool) { return 0, true }
 
 	ress, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{
 		items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 1},
 			ConfigUpdateVersion: 2,
 		}}},
+		getWakeLevel: getWakeLevel,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), ress[0].Generation)
@@ -541,14 +788,16 @@ func TestUpdateFnConfigDecreaseDoesNotEvictSlots(t *testing.T) {
 
 	for _, slotID := range []string{"first", "second"} {
 		_, err = testUpdateFn(c, newTestMutableContext(now), chasmReq{
-			items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{slotID}}}},
+			items:        []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{slotID}}}},
+			getWakeLevel: getWakeLevel,
 		})
 		require.NoError(t, err)
 		require.Zero(t, c.availableSlots())
 	}
 
 	_, err = testUpdateFn(c, newTestMutableContext(now), chasmReq{
-		items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{"third"}}}},
+		items:        []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{"third"}}}},
+		getWakeLevel: getWakeLevel,
 	})
 	require.NoError(t, err)
 	require.Equal(t, int32(1), c.availableSlots())
@@ -562,17 +811,23 @@ func TestUpdateFnConfigIncreaseWakesWaiters(t *testing.T) {
 	c.ConfigVersion = 1
 	c.Generation = 1
 	c.Slots = []*fcpb.ConcurrencyState_Slot{{SlotId: "existing", Committed: true}}
+	var wantTokens int32
 
 	ress, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{
 		items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 3},
 			ConfigUpdateVersion: 2,
 		}}},
+		getWakeLevel: func(tokens int32) (int64, bool) {
+			wantTokens = tokens
+			return 0, true
+		},
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(1), ress[0].Generation)
 	require.Equal(t, int32(3), c.Config.ConcurrentTasks)
 	require.Equal(t, int64(2), c.ConfigVersion)
+	require.Equal(t, int32(2), wantTokens)
 	require.True(t, c.WakeAll)
 }
 
@@ -582,14 +837,23 @@ func TestUpdateFnAvailabilityIncreaseStartsWake(t *testing.T) {
 	c := newTestComponent(1)
 	c.Generation = 3
 	c.Slots = []*fcpb.ConcurrencyState_Slot{{SlotId: "existing", Committed: true}}
+	wantTokens := int32(0)
 
 	ress, err := testUpdateFn(c, cctx, chasmReq{
 		items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{"existing"}}}},
+		getWakeLevel: func(tokens int32) (int64, bool) {
+			wantTokens = tokens
+			return 100, false
+		},
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), ress[0].Generation)
-	require.True(t, c.WakeAll)
-	require.Empty(t, cctx.Tasks)
+	require.Equal(t, int32(1), wantTokens)
+	require.Equal(t, int64(100), c.WakeUpTo)
+	require.False(t, c.WakeAll)
+	require.Len(t, cctx.Tasks, 1)
+	require.Equal(t, now.Add(defaultStagedWakeOptions.Interval), cctx.Tasks[0].Attributes.ScheduledTime)
+	require.IsType(t, &stagedWake{}, cctx.Tasks[0].Payload)
 }
 
 func TestUpdateFnNoAvailabilityIncreaseDoesNotRestartWake(t *testing.T) {
@@ -597,14 +861,19 @@ func TestUpdateFnNoAvailabilityIncreaseDoesNotRestartWake(t *testing.T) {
 	cctx := newTestMutableContext(now)
 	c := newTestComponent(2)
 	c.Generation = 3
+	c.WakeUpTo = 100
 	c.Slots = []*fcpb.ConcurrencyState_Slot{{SlotId: "existing", Committed: true}}
 
 	ress, err := testUpdateFn(c, cctx, chasmReq{
 		items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{ReleaseSlots: []string{"missing"}}}},
+		getWakeLevel: func(int32) (int64, bool) {
+			t.Fatal("getWakeLevel called without an availability increase")
+			return 0, false
+		},
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), ress[0].Generation)
-	require.False(t, c.WakeAll)
+	require.Equal(t, int64(100), c.WakeUpTo)
 	require.Empty(t, cctx.Tasks)
 }
 
@@ -623,13 +892,19 @@ func TestUpdateFnExpirationStartsWake(t *testing.T) {
 			Expires: timestamppb.New(now.Add(time.Minute)),
 		},
 	}
+	wantTokens := int32(0)
 
 	ress, err := testUpdateFn(c, cctx, chasmReq{
 		items: []batchReq{{req: &fcpb.ConcurrencyServiceBatchRequest{CommitSlots: []string{"active"}}}},
+		getWakeLevel: func(tokens int32) (int64, bool) {
+			wantTokens = tokens
+			return 0, true
+		},
 	})
 	require.NoError(t, err)
 	require.Equal(t, int64(3), ress[0].Generation)
 	require.Equal(t, []bool{true}, ress[0].CommitSuccess)
+	require.Equal(t, int32(1), wantTokens)
 	require.Len(t, c.Slots, 1)
 	require.True(t, c.Slots[0].Committed)
 	require.True(t, c.WakeAll)

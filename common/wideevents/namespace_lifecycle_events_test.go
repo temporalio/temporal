@@ -8,13 +8,14 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/log"
 )
 
 func lagDetails(t *testing.T, rec log.Record) map[string]any {
 	t.Helper()
 	var raw string
-	rec.WalkAttributes(func(kv log.KeyValue) bool {
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
 		if kv.Key == "details" {
 			raw = kv.Value.AsString()
 		}
@@ -27,8 +28,8 @@ func lagDetails(t *testing.T, rec log.Record) map[string]any {
 
 func attrValue(rec log.Record, key string) string {
 	var out string
-	rec.WalkAttributes(func(kv log.KeyValue) bool {
-		if kv.Key == key {
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		if string(kv.Key) == key {
 			out = kv.Value.AsString()
 		}
 		return true

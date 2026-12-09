@@ -77,6 +77,7 @@ const (
 	trueValue                                      = "true"
 	errorPrefix                                    = "*"
 	ScalerShadowModeTagName                        = "scaler_shadow_mode"
+	sessionAdmissionModeTagName                    = "session_admission_mode"
 
 	queryTypeStackTrace       = "__stack_trace"
 	queryTypeOpenSessions     = "__open_sessions"
@@ -292,6 +293,16 @@ func EventTypeTag(value string) Tag {
 	return Tag{Key: eventType, Value: value}
 }
 
+// WorkflowHeartbeatNotificationBuildErrorTag marks a failed notification construction.
+func WorkflowHeartbeatNotificationBuildErrorTag() Tag {
+	return Tag{Key: "result", Value: "whn_build_error"}
+}
+
+// WorkflowHeartbeatNotificationNotSupportedTag marks a worker without a control queue.
+func WorkflowHeartbeatNotificationNotSupportedTag() Tag {
+	return Tag{Key: "result", Value: "whn_not_supported"}
+}
+
 // Returns a new service role tag.
 func ServiceRoleTag(value string) Tag {
 	if len(value) == 0 {
@@ -374,12 +385,11 @@ func PollResultTag(result string) Tag {
 	return Tag{Key: pollResultTagName, Value: result}
 }
 
+// Values of task_add_result on tasks_added. Rejected adds are counted as errors on the
+// AddWorkflowTask and AddActivityTask RPCs (service_requests, service_error_with_type).
 const (
-	TaskAddResultSyncMatch        = "sync_match"
-	TaskAddResultSyncMatchUnavail = "sync_match_unavailable"
-	TaskAddResultBacklog          = "backlog"
-	TaskAddResultThrottled        = "throttled"
-	TaskAddResultFailure          = "failure"
+	TaskAddResultSyncMatch = "sync_match"
+	TaskAddResultBacklog   = "backlog"
 )
 
 func TaskAddResultTag(result string) Tag {
@@ -713,6 +723,14 @@ func HeaderCallsiteTag(kind string) Tag {
 
 func TimeoutTypeTag(timeoutType string) Tag {
 	return Tag{Key: timeoutTypeTagName, Value: timeoutType}
+}
+
+// SessionAdmissionModeTag is the admission mode of the worker a workflow is bound to: single or multi session.
+func SessionAdmissionModeTag(exclusive bool) Tag {
+	if exclusive {
+		return Tag{Key: sessionAdmissionModeTagName, Value: "single"}
+	}
+	return Tag{Key: sessionAdmissionModeTagName, Value: "multi"}
 }
 
 func ScalerShadowModeTag(enabled bool) Tag {

@@ -11,19 +11,33 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	clockspb "go.temporal.io/server/api/clock/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
+	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
+	chasmworkflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/effect"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protomock"
+	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
@@ -43,6 +57,8 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 		setCallbacks      bool
 		setRequestID      bool
 		requestIDEventID  int64
+		chasmEventType    enumspb.EventType
+		chasmReadErr      error
 		stageAtCapture    enumspb.UpdateWorkflowExecutionLifecycleStage
 		stageAtResponse   enumspb.UpdateWorkflowExecutionLifecycleStage
 		rejected          bool
@@ -51,13 +67,16 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 	}{
 		{name: "admitted with callbacks - requestID link", stageAtResponse: admitted, stageAtCapture: admitted, setCallbacks: true, setRequestID: true, wantRequestIDLink: true},
 		{name: "admitted without callbacks - acceptedEvent link", stageAtResponse: admitted, stageAtCapture: admitted, setRequestID: true},
-		{name: "accepted with buffered callback attachment - requestID link", stageAtResponse: accepted, stageAtCapture: accepted, setCallbacks: true, setRequestID: true, requestIDEventID: common.BufferedEventID, wantRequestIDLink: true},
+		{name: "accepted with buffered callback attachment - requestID link", stageAtResponse: accepted, stageAtCapture: accepted, setCallbacks: true, setRequestID: true, chasmEventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, wantRequestIDLink: true},
 		{name: "accepted without callbacks - acceptedEvent link", stageAtResponse: accepted, stageAtCapture: accepted, setRequestID: true},
 		{name: "rejected with callbacks - workflow link", stageAtResponse: completed, stageAtCapture: admitted, rejected: true, setCallbacks: true, setRequestID: true, wantRequestIDLink: true},
 		{name: "rejected without callbacks - workflow link", stageAtResponse: completed, stageAtCapture: admitted, rejected: true, setRequestID: true},
-		{name: "completed after callback attachment - requestID link", stageAtResponse: completed, stageAtCapture: completed, setCallbacks: true, setRequestID: true, requestIDEventID: callbackAttachmentEventID, wantRequestIDLink: true},
+		{name: "completed after callback attachment - requestID link", stageAtResponse: completed, stageAtCapture: completed, setCallbacks: true, setRequestID: true, chasmEventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, wantRequestIDLink: true},
+		{name: "accepted with initial callback - requestID link", stageAtResponse: accepted, stageAtCapture: accepted, setCallbacks: true, setRequestID: true, chasmEventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED, wantRequestIDLink: true},
+		{name: "accepted with legacy callback request ID - requestID link", stageAtResponse: accepted, stageAtCapture: accepted, setCallbacks: true, setRequestID: true, requestIDEventID: callbackAttachmentEventID, wantRequestIDLink: true},
 		{name: "completed before duplicate arrives - acceptedEvent link", stageAtResponse: completed, stageAtCapture: completed, setCallbacks: true, setRequestID: true},
 		{name: "accepted after projected callback attachment - requestID link", stageAtResponse: accepted, stageAtCapture: admitted, setCallbacks: true, setRequestID: true, wantRequestIDLink: true},
+		{name: "CHASM lookup failure falls back to acceptedEvent link", stageAtResponse: accepted, stageAtCapture: admitted, setCallbacks: true, setRequestID: true, chasmReadErr: serviceerror.NewUnavailable("CHASM unavailable")},
 		{name: "no callbacks with existing mapping - acceptedEvent link", stageAtResponse: accepted, stageAtCapture: accepted, setRequestID: true, requestIDEventID: callbackAttachmentEventID},
 		{name: "accepted after admission without callbacks - acceptedEvent link", stageAtResponse: accepted, stageAtCapture: admitted, setRequestID: true},
 		{name: "completed without callbacks - acceptedEvent link", stageAtResponse: completed, stageAtCapture: completed, setRequestID: true},
@@ -105,6 +124,11 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 				req.Request.Request.CompletionCallbacks = []*commonpb.Callback{{}}
 			}
 			u := &Updater{req: req, upd: upd, wfKey: definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id")}
+			if tc.chasmReadErr != nil {
+				shardCtx := historyi.NewMockShardContext(ctrl)
+				shardCtx.EXPECT().GetLogger().Return(log.NewNoopLogger())
+				u.shardCtx = shardCtx
+			}
 			// Setup requestIDRefLink TC checks.
 			if tc.setRequestID && tc.setCallbacks {
 				state := &persistencespb.WorkflowExecutionState{}
@@ -113,8 +137,33 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 						requestID: {EventId: tc.requestIDEventID, EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED},
 					}
 				}
-				ms.EXPECT().GetExecutionState().Return(state)
-				if tc.requestIDEventID == common.EmptyEventID {
+				if tc.chasmEventType == enumspb.EVENT_TYPE_UNSPECIFIED {
+					ms.EXPECT().GetExecutionState().Return(state)
+				}
+				ms.EXPECT().ChasmEnabled().Return(true)
+				if tc.chasmReadErr != nil {
+					ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(nil, nil, tc.chasmReadErr)
+				} else {
+					wf := &chasmworkflow.Workflow{}
+					if tc.chasmEventType != enumspb.EVENT_TYPE_UNSPECIFIED {
+						updateComponent := &chasmworkflow.WorkflowUpdate{
+							UpdateState: &chasmworkflowpb.UpdateState{
+								UpdateId: updateID,
+								CallbackAttachmentEventReferences: map[string]*chasmworkflowpb.CallbackAttachmentEventReference{
+									requestID: {
+										EventType: tc.chasmEventType,
+										EventId:   42,
+									},
+								},
+							},
+						}
+						wf.Updates = chasm.Map[string, *chasmworkflow.WorkflowUpdate]{
+							updateID: chasm.NewComponentField(&chasm.MockMutableContext{}, updateComponent),
+						}
+					}
+					ms.EXPECT().ChasmWorkflowComponentReadOnly(gomock.Any()).Return(wf, &chasm.MockContext{}, nil)
+				}
+				if tc.chasmEventType == enumspb.EVENT_TYPE_UNSPECIFIED && tc.chasmReadErr == nil && tc.requestIDEventID == common.EmptyEventID {
 					info := &persistencespb.UpdateInfo{}
 					switch tc.stageAtCapture {
 					case admitted:
@@ -129,7 +178,7 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 				}
 			}
 
-			u.requestIDLink = u.captureRequestIDLink(ms)
+			u.requestIDLink = u.captureRequestIDLink(context.Background(), ms)
 			require.Equal(t, tc.wantRequestIDLink, u.requestIDLink != nil)
 			link := u.responseLink(&update.Status{Stage: tc.stageAtResponse, Outcome: outcome})
 
@@ -154,7 +203,11 @@ func TestRequestIDLinkSelectionForDuplicates(t *testing.T) {
 				ref := link.GetWorkflowEvent().GetRequestIdRef()
 				require.NotNil(t, ref)
 				require.Equal(t, requestID, ref.GetRequestId())
-				require.Equal(t, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, ref.GetEventType())
+				wantEventType := enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED
+				if tc.chasmEventType != enumspb.EVENT_TYPE_UNSPECIFIED {
+					wantEventType = tc.chasmEventType
+				}
+				require.Equal(t, wantEventType, ref.GetEventType())
 			} else {
 				ref := link.GetWorkflowEvent().GetEventRef()
 				require.NotNil(t, ref)
@@ -194,16 +247,32 @@ func TestApplyRequest_RejectsUpdateOnPausedWorkflow(t *testing.T) {
 }
 
 func TestApplyRequestCountsBufferedUpdates(t *testing.T) {
-	newMutableState := func(t *testing.T, numBufferedEvents int) *historyi.MockMutableState {
+	newMutableState := func(t *testing.T, bufferedEvents ...enumspb.EventType) *historyi.MockMutableState {
 		ms := historyi.NewMockMutableState(gomock.NewController(t))
 		ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("ns-id", "wf-id", "run-id")).AnyTimes()
 		ms.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
 		ms.EXPECT().IsWorkflowExecutionStatusPaused().Return(false).AnyTimes()
-		ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{}).AnyTimes()
+		ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+			WorkflowTaskScheduledEventId:   5,
+			WorkflowTaskStartedEventId:     6,
+			WorkflowTaskWorkerControlQueue: "control-queue",
+			WorkflowTaskStartedClock:       &clockspb.VectorClock{ShardId: 1, Clock: 1},
+			WorkflowTaskStartedTime:        &timestamppb.Timestamp{Seconds: 100},
+			WorkflowTaskAttempt:            1,
+		}).AnyTimes()
+		ms.EXPECT().GetNamespaceEntry().Return(namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns"}, nil, "")).AnyTimes()
 		ms.EXPECT().IsWorkflowCloseAttempted().Return(false).AnyTimes()
 		ms.EXPECT().HasStartedWorkflowTask().Return(true).AnyTimes()
+		ms.EXPECT().GetStartedWorkflowTask().Return(nil).AnyTimes()
 		ms.EXPECT().HasPendingWorkflowTask().Return(true).AnyTimes()
-		ms.EXPECT().NumBufferedEvents().Return(numBufferedEvents).AnyTimes()
+		ms.EXPECT().HasAnyBufferedEvent(gomock.Any()).DoAndReturn(func(filter func(*historypb.HistoryEvent) bool) bool {
+			for _, eventType := range bufferedEvents {
+				if filter(&historypb.HistoryEvent{EventType: eventType}) {
+					return true
+				}
+			}
+			return false
+		}).AnyTimes()
 		ms.EXPECT().GetCurrentVersion().Return(int64(1))
 		ms.EXPECT().VisitUpdates(gomock.Any())
 		ms.EXPECT().GetCompletedUpdate(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewNotFound("not found")).AnyTimes()
@@ -212,26 +281,142 @@ func TestApplyRequestCountsBufferedUpdates(t *testing.T) {
 	applyUpdate := func(t *testing.T, registry update.Registry, ms historyi.MutableState, id string) *Updater {
 		req := createUpdateRequest(id)
 		req.Request.Request.Input = &updatepb.Input{Name: "update"}
-		updater := &Updater{req: req}
+		shard := historyi.NewMockShardContext(gomock.NewController(t))
+		shard.EXPECT().GetConfig().Return(&configs.Config{
+			WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 100 },
+		}).AnyTimes()
+		shard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
+		updater := &Updater{shardCtx: shard, req: req}
 		action, err := updater.ApplyRequest(context.Background(), registry, ms)
 		require.NoError(t, err)
 		require.True(t, action.Noop)
-		require.True(t, updater.bufferedForWorkflowHeartbeatNotification)
+		require.True(t, updater.bufferedForWHN)
 		return updater
 	}
 
 	t.Run("earlier unsent Update", func(t *testing.T) {
-		ms := newMutableState(t, 0)
+		ms := newMutableState(t)
 		registry := update.NewRegistry(ms)
-		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
-		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWorkflowHeartbeatNotification)
+		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWHN)
+		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWHN)
 	})
 
 	t.Run("buffered events", func(t *testing.T) {
-		ms := newMutableState(t, 1)
+		ms := newMutableState(t, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED)
 		registry := update.NewRegistry(ms)
-		require.False(t, applyUpdate(t, registry, ms, "first").firstBufferedForWorkflowHeartbeatNotification)
+		require.False(t, applyUpdate(t, registry, ms, "first").firstBufferedForWHN)
 	})
+
+	t.Run("non-input buffered event allows first Update", func(t *testing.T) {
+		ms := newMutableState(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED)
+		registry := update.NewRegistry(ms)
+		require.True(t, applyUpdate(t, registry, ms, "first").firstBufferedForWHN)
+		require.False(t, applyUpdate(t, registry, ms, "second").firstBufferedForWHN)
+	})
+
+	t.Run("re-applied request keeps the notification", func(t *testing.T) {
+		ms := newMutableState(t)
+		registry := update.NewRegistry(ms)
+		updater := applyUpdate(t, registry, ms, "first")
+		require.NotNil(t, updater.whnSnapshot)
+		_, err := updater.ApplyRequest(context.Background(), registry, ms)
+		require.NoError(t, err)
+		require.True(t, updater.firstBufferedForWHN)
+		require.NotNil(t, updater.whnSnapshot)
+	})
+
+	t.Run("duplicate request is not counted", func(t *testing.T) {
+		ms := newMutableState(t)
+		registry := update.NewRegistry(ms)
+		applyUpdate(t, registry, ms, "first")
+		duplicate := &Updater{req: createUpdateRequest("first")}
+		_, err := duplicate.ApplyRequest(context.Background(), registry, ms)
+		require.NoError(t, err)
+		require.False(t, duplicate.bufferedForWHN)
+		require.Nil(t, duplicate.whnSnapshot)
+	})
+}
+
+func TestPrepareWorkflowHeartbeatNotificationWithoutNotification(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		rolloutPercent int
+		controlQueue   string
+		wantResult     string
+	}{
+		{name: "rollout disabled"},
+		{name: "unsupported worker", rolloutPercent: 100, wantResult: "whn_not_supported"},
+		{name: "missing started clock", rolloutPercent: 100, controlQueue: "control-queue", wantResult: "whn_build_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			ms := historyi.NewMockMutableState(ctrl)
+			ms.EXPECT().GetNamespaceEntry().Return(namespace.NewLocalNamespaceForTest(&persistencespb.NamespaceInfo{Name: "ns"}, nil, ""))
+			shard := historyi.NewMockShardContext(ctrl)
+			shard.EXPECT().GetConfig().Return(&configs.Config{
+				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return tc.rolloutPercent },
+			})
+			handler := metricstest.NewCaptureHandler()
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+			shard.EXPECT().GetMetricsHandler().Return(handler) // Handle records the buffered input metrics.
+			if tc.rolloutPercent > 0 {
+				ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+					WorkflowTaskStartedEventId:     6,
+					WorkflowTaskWorkerControlQueue: tc.controlQueue,
+				})
+				shard.EXPECT().GetMetricsHandler().Return(handler) // Prepare records the result metric.
+			}
+			workflowKey := definition.NewWorkflowKey("ns-id", "wf-id", "run-id")
+			if tc.controlQueue != "" {
+				ms.EXPECT().GetWorkflowKey().Return(workflowKey)
+				logger := log.NewMockLogger(ctrl)
+				shard.EXPECT().GetLogger().Return(logger)
+				logger.EXPECT().Warn("WHN: Unable to prepare workflow heartbeat notification", gomock.Any())
+			}
+			updater := &Updater{
+				shardCtx:            shard,
+				req:                 createUpdateRequest("update"),
+				wfKey:               workflowKey,
+				bufferedForWHN:      true,
+				firstBufferedForWHN: true,
+			}
+
+			updater.prepareWorkflowHeartbeatNotification(ms)
+			require.Nil(t, updater.whnSnapshot)
+			updater.handleWorkflowHeartbeatNotification(t.Context(), "ns")
+
+			recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
+			require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name()))
+			if tc.wantResult == "" {
+				require.Empty(t, recordings)
+				return
+			}
+			require.Len(t, recordings, 1)
+			require.Equal(t, map[string]string{"namespace": "ns", "event_type": "UpdateAdmitted", "result": tc.wantResult}, recordings[0].Tags)
+		})
+	}
+}
+
+func TestPrepareWorkflowHeartbeatNotificationRequiresMutableStateNamespace(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	ms := historyi.NewMockMutableState(ctrl)
+	ms.EXPECT().GetNamespaceEntry().Return(nil)
+	req := createUpdateRequest("update")
+	req.Request.Namespace = "request-namespace"
+	updater := &Updater{
+		shardCtx:            historyi.NewMockShardContext(ctrl),
+		req:                 req,
+		wfKey:               definition.NewWorkflowKey("ns-id", "wf-id", "run-id"),
+		firstBufferedForWHN: true,
+	}
+
+	updater.prepareWorkflowHeartbeatNotification(ms)
+
+	require.Nil(t, updater.whnSnapshot)
 }
 
 func TestApplyRequest_MarksNewUpdateWithNexusContext(t *testing.T) {
@@ -361,6 +546,7 @@ func TestApplyRequest_SkipsCallbackValidationForCompletedUpdate(t *testing.T) {
 			AcceptedEventId: acceptedEventID,
 		}, nil).AnyTimes()
 	ms.EXPECT().GetUpdateNexusSerializationContext(updateID).Return(nil).AnyTimes()
+	ms.EXPECT().ChasmEnabled().Return(false)
 	ms.EXPECT().ValidateCallbackAddition(gomock.Any(), gomock.Any()).Times(0)
 
 	updateReg := update.NewRegistry(ms)
@@ -411,4 +597,41 @@ func createUpdateRequest(updateID string) *historyservice.UpdateWorkflowExecutio
 			},
 		},
 	}
+}
+
+/*
+TestSpeculativeDispatchFallsBackWhenStickyWorkerUnavailable tests ordinary speculative dispatch fallback:
+1. Dispatch the task to sticky queue S and return StickyWorkerUnavailable from Matching.
+2. Retry dispatch on the original normal queue foo and accept the task.
+3. Reach the later namespace lookup, whose injected error confirms dispatch continued past fallback.
+*/
+func TestSpeculativeDispatchFallsBackWhenStickyWorkerUnavailable(t *testing.T) {
+	t.Parallel()
+	ctrl := gomock.NewController(t)
+	client := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+	shard := historyi.NewMockShardContext(ctrl)
+	registry := namespace.NewMockRegistry(ctrl)
+	namespaceErr := serviceerror.NewNamespaceNotFound("namespace")
+	registry.EXPECT().GetNamespaceByID(gomock.Any()).Return(nil, namespaceErr)
+	shard.EXPECT().GetNamespaceRegistry().Return(registry)
+	shard.EXPECT().NewVectorClock().Return(&clockspb.VectorClock{}, nil).AnyTimes()
+	shard.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
+	count := 0
+	client.EXPECT().AddWorkflowTask(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *matchingservice.AddWorkflowTaskRequest, _ ...grpc.CallOption) (*matchingservice.AddWorkflowTaskResponse, error) {
+			count++
+			if count == 1 {
+				require.Equal(t, "S", req.GetTaskQueue().GetName())
+				return nil, &serviceerrors.StickyWorkerUnavailable{}
+			}
+			require.Equal(t, "foo", req.GetTaskQueue().GetName())
+			return &matchingservice.AddWorkflowTaskResponse{}, nil
+		}).Times(2)
+	u := &Updater{
+		req: createUpdateRequest("update"), shardCtx: shard, matchingClient: client,
+		scheduledEventID: 5, taskQueue: &taskqueuepb.TaskQueue{Name: "S", Kind: enumspb.TASK_QUEUE_KIND_STICKY},
+		normalTaskQueueName: "foo",
+	}
+	_, err := u.OnSuccess(context.Background())
+	require.ErrorIs(t, err, namespaceErr)
 }
