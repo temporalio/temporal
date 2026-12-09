@@ -120,6 +120,9 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		req.ConfigUpdateVersion = configItem.req.GetConfigUpdateVersion()
 	}
 	for _, item := range items {
+		// TODO(fc): if this item's context is already canceled, then we should omit its
+		// Reserve/Commit requests, since the client won't get the response and they'll
+		// just time out. Cancel/Release are still worth doing for canceled clients.
 		req.ReserveSlots = append(req.ReserveSlots, item.req.GetReserveSlots()...)
 		req.CancelReservationSlots = append(req.CancelReservationSlots, item.req.GetCancelReservationSlots()...)
 		req.CommitSlots = append(req.CommitSlots, item.req.GetCommitSlots()...)
