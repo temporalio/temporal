@@ -693,6 +693,65 @@ func (s *namespaceHandlerCommonSuite) TestListNamespace() {
 	}
 }
 
+func TestDescribeNamespaceAutomaticActivityRescheduling(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		isGlobal       bool
+		clusters       []string
+		disableAPI     bool
+		disableDurable bool
+		disableChasm   bool
+		want           bool
+	}{
+		{name: "local", clusters: []string{"active"}, want: true},
+		{name: "global with one cluster", isGlobal: true, clusters: []string{"active"}, want: true},
+		{name: "multi-cluster", isGlobal: true, clusters: []string{"active", "standby"}},
+		{name: "public heartbeat disabled", clusters: []string{"active"}, disableAPI: true},
+		{name: "durable heartbeat disabled", clusters: []string{"active"}, disableDurable: true},
+		{name: "CHASM disabled", clusters: []string{"active"}, disableChasm: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			const name = "ns"
+			ctrl := gomock.NewController(t)
+			detail := &persistencespb.NamespaceDetail{
+				Info:   &persistencespb.NamespaceInfo{Name: name},
+				Config: &persistencespb.NamespaceConfig{},
+				ReplicationConfig: &persistencespb.NamespaceReplicationConfig{
+					ActiveClusterName: "active",
+					Clusters:          tc.clusters,
+				},
+			}
+			factory := namespace.NewDefaultReplicationResolverFactory()
+			ns, err := namespace.FromPersistentState(detail, factory(detail), namespace.WithGlobalFlag(tc.isGlobal))
+			require.NoError(t, err)
+			metadata := persistence.NewMockMetadataManager(ctrl)
+			metadata.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{Name: name}).Return(
+				&persistence.GetNamespaceResponse{Namespace: detail, IsGlobalNamespace: tc.isGlobal}, nil)
+			registry := namespace.NewMockRegistry(ctrl)
+			registry.EXPECT().GetNamespaceWithOptions(namespace.Name(name), namespace.GetNamespaceOptions{DisableReadthrough: true}).Return(ns, nil)
+			cfg := NewConfig(dc.NewNoopCollection(), 1024)
+			cfg.WorkerHeartbeatsEnabled = dc.GetBoolPropertyFnFilteredByNamespace(!tc.disableAPI)
+			cfg.EnableDurableWorkerHeartbeats = dc.GetBoolPropertyFnFilteredByNamespace(!tc.disableDurable)
+			cfg.EnableChasm = dc.GetBoolPropertyFnFilteredByNamespace(!tc.disableChasm)
+			handler := &namespaceHandler{
+				config: cfg, metadataMgr: metadata, namespaceRegistry: registry, replicationResolverFactory: factory,
+			}
+
+			for _, weak := range []bool{false, true} {
+				resp, err := handler.DescribeNamespace(t.Context(), &workflowservice.DescribeNamespaceRequest{
+					Namespace: name, WeakConsistency: weak,
+				})
+				require.NoError(t, err)
+				capabilities := resp.GetNamespaceInfo().GetCapabilities()
+				require.Equal(t, tc.want, capabilities.GetAutomaticActivityRescheduling(), "weak consistency: %t", weak)
+				require.Equal(t, !tc.disableAPI, capabilities.GetWorkerHeartbeats(), "weak consistency: %t", weak)
+			}
+		})
+	}
+}
+
 func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.mockMetadataMgr.EXPECT().GetNamespace(gomock.Any(), &persistence.GetNamespaceRequest{
 		Name: "ns",
