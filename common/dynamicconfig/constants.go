@@ -240,7 +240,7 @@ Keep at zero until all Matching hosts support matching.latencySensitiveMinDispat
 	WorkflowHeartbeatNotificationDispatchTimeout = NewNamespaceDurationSetting(
 		"history.workflowHeartbeatNotificationDispatchTimeout",
 		600*time.Millisecond,
-		`WorkflowHeartbeatNotificationDispatchTimeout limits how long History waits for Matching to dispatch a Workflow Task heartbeat notification and receive a worker response.
+		`WorkflowHeartbeatNotificationDispatchTimeout limits queue wait and dispatch for a Workflow Task heartbeat notification. Notifications still queued when it elapses are dropped.
 If any Matching host still uses component.nexusoperations.limit.dispatch.task.timeout.min for worker commands,
 this timeout must exceed that buffer by enough time for dispatch and response delivery.`,
 	)
@@ -2553,6 +2553,16 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 		64,
 		`MemoryTimerProcessorChasmTimerSchedulerWorkerCount is the number of workers that run CHASM memory timer tasks in
 the in memory timer processor.`,
+	)
+	MemoryImmediateProcessorMaxConcurrentTasks = NewGlobalIntSetting(
+		"history.memoryImmediateProcessorMaxConcurrentTasks",
+		512,
+		`MemoryImmediateProcessorMaxConcurrentTasks limits concurrently running in-memory immediate tasks per History host.`,
+	)
+	MemoryImmediateProcessorMaxPendingTasks = NewGlobalIntSetting(
+		"history.memoryImmediateProcessorMaxPendingTasks",
+		1024,
+		`MemoryImmediateProcessorMaxPendingTasks limits pending in-memory immediate tasks per History host. Tasks are dropped when the buffer is full. Zero disables buffering.`,
 	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(

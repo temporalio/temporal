@@ -1412,7 +1412,7 @@ var (
 	)
 	WorkflowHeartbeatNotificationResults = NewCounterDef(
 		"workflow_heartbeat_notification_results",
-		WithDescription("Results of workflow heartbeat notification attempts, including failures before dispatch, dispatch failures and timeouts, and worker responses."),
+		WithDescription("Results of workflow heartbeat notification attempts, including queue drops, failures before dispatch, dispatch failures and timeouts, and worker responses."),
 	)
 	WorkflowHeartbeatNotificationDispatchLatency = NewTimerDef(
 		"workflow_heartbeat_notification_dispatch_latency",
@@ -1420,7 +1420,7 @@ var (
 	)
 	WorkflowHeartbeatNotificationDispatchInflight = NewCounterDef(
 		"workflow_heartbeat_notification_dispatch_inflight",
-		WithDescription("Starts and completions of Workflow Heartbeat Notification dispatch goroutines, distinguished by stage."),
+		WithDescription("Starts and completions of Workflow Heartbeat Notification dispatch attempts, distinguished by stage."),
 	)
 	WorkflowTaskHeartbeat = NewCounterDef(
 		"workflow_task_heartbeat",
