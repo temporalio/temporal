@@ -7788,7 +7788,7 @@ func (wh *WorkflowHandler) ListWorkflowRules(
 
 // RecordWorkerHeartbeat updates the metadata registry and, when enabled,
 // forwards durable heartbeats to the worker state machine.
-// Versioned heartbeats are checked durably before Matching can apply metadata.
+// Matching orders versioned metadata updates independently of the durable result.
 func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 	ctx context.Context, request *workflowservice.RecordWorkerHeartbeatRequest,
 ) (*workflowservice.RecordWorkerHeartbeatResponse, error) {
@@ -7801,48 +7801,31 @@ func (wh *WorkflowHandler) RecordWorkerHeartbeat(
 		return nil, err
 	}
 
-	recordMetadata := func() error {
-		_, err := wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
-			NamespaceId:       namespaceID.String(),
-			HeartbeartRequest: request,
-		})
-		return err
-	}
-	durableEnabled := wh.config.EnableDurableWorkerHeartbeats(namespaceName.String())
-	if durableEnabled && request.GetVersion() != nil {
-		response, err := wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
-		if err != nil {
-			return nil, err
-		}
-		// A stale report succeeds without updating Matching. Matching also checks versions
-		// because a previously accepted report can arrive there after a newer one.
-		if response.GetStatus() == enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED {
-			if err := recordMetadata(); err != nil {
-				return nil, err
-			}
-		}
-		return response, nil
-	}
-
+	versioned := request.GetVersion() != nil
+	var durableResponse *workflowservice.RecordWorkerHeartbeatResponse
 	var durableErr error
 	var wg sync.WaitGroup
-	if durableEnabled {
-		// Renew the durable lease even if the in-memory registry update fails.
+	if wh.config.EnableDurableWorkerHeartbeats(namespaceName.String()) {
 		wg.Go(func() {
 			defer log.CapturePanic(wh.logger, &durableErr)
-			_, durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
+			durableResponse, durableErr = wh.recordDurableWorkerHeartbeats(ctx, namespaceID.String(), request)
 		})
 	}
 
-	err = recordMetadata()
+	_, matchingErr := wh.matchingClient.RecordWorkerHeartbeat(ctx, &matchingservice.RecordWorkerHeartbeatRequest{
+		NamespaceId:       namespaceID.String(),
+		HeartbeartRequest: request,
+	})
 	wg.Wait()
-	if err != nil {
-		return nil, err
+	if matchingErr != nil && (!versioned || durableErr == nil) {
+		return nil, matchingErr
 	}
 	if durableErr != nil {
 		return nil, durableErr
 	}
-
+	if versioned && durableResponse != nil {
+		return durableResponse, nil
+	}
 	return &workflowservice.RecordWorkerHeartbeatResponse{}, nil
 }
 
