@@ -91,7 +91,11 @@ func TestLeaseExpiryRecoveryBatches(t *testing.T) {
 			require.Len(t, tree.backend.TasksByCategory[tasks.CategoryTransfer], len(tc.wantSizes))
 
 			tree.reload()
-			require.Equal(t, bindings, tree.read())
+			if tc.wantSizes == nil {
+				require.Equal(t, bindings, tree.read())
+			} else {
+				require.Empty(t, tree.read())
+			}
 			readCtx := chasm.NewContext(t.Context(), tree.root)
 			component, err = tree.root.Component(readCtx, chasm.ComponentRef{})
 			require.NoError(t, err)

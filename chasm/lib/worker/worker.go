@@ -287,7 +287,7 @@ func (g *WorkerGroup) applyActivityBindings(
 	return nil
 }
 
-// scheduleActivityRecovery snapshots acknowledged attempts without changing their bindings.
+// scheduleActivityRecovery moves eligible bindings into durable recovery batches as the group closes.
 func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext) error {
 	var tokens [][]byte
 	namespaceID := ctx.ExecutionKey().NamespaceID
@@ -306,6 +306,8 @@ func (g *WorkerGroup) scheduleActivityRecovery(ctx chasm.MutableContext) error {
 			}
 		}
 	}
+	// After expiry the batches own recovery. Release the source nodes in this transaction.
+	g.ActivitySets = nil
 	slices.SortFunc(tokens, bytes.Compare)
 	tokens = slices.CompactFunc(tokens, bytes.Equal)
 	if len(tokens) == 0 {
