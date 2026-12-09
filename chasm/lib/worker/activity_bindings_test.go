@@ -69,8 +69,8 @@ func (tt *testTree) read() map[string][]string {
 	component, err := tt.root.Component(ctx, chasm.ComponentRef{})
 	require.NoError(tt.t, err)
 	result := make(map[string][]string)
-	for key, field := range component.(*WorkerGroup).Workers {
-		bindings, err := field.Get(ctx).ActivitySet.Get(ctx).Read(ctx)
+	for key, field := range component.(*WorkerGroup).ActivitySets {
+		bindings, err := field.Get(ctx).Read(ctx)
 		require.NoError(tt.t, err)
 		result[key] = bindings
 	}
@@ -96,12 +96,14 @@ func TestApplyActivityBindings(t *testing.T) {
 	t.Parallel()
 	tree := newTestTree(t)
 
-	// A worker's set is created on its first non-empty mutation; an empty mutation creates nothing.
+	// Only an addition for a new worker creates a set.
 	tree.update(map[string]set.Mutation[string]{
 		"worker-1": {Add: []string{"token-b", "token-a"}},
 		"worker-2": {},
+		"worker-3": {Remove: []string{"token-a"}},
 	})
 	require.Equal(t, map[string][]string{"worker-1": {"token-a", "token-b"}}, tree.read())
+	require.Equal(t, []string{"", "ActivitySets", "ActivitySets#worker-1"}, slices.Sorted(maps.Keys(tree.root.Snapshot(nil).Nodes)))
 
 	// Workers are independent: updating one leaves the other unchanged.
 	tree.update(map[string]set.Mutation[string]{
