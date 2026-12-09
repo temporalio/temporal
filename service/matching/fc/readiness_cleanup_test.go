@@ -37,6 +37,7 @@ func TestCleanupWorkerCollectsAfterIdleInterval(t *testing.T) {
 }
 
 func TestCleanupBatchCursor(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	var limiters []*localLimiterState
 	for i := range 600 {
@@ -59,6 +60,7 @@ func TestCleanupBatchCursor(t *testing.T) {
 }
 
 func TestCleanupAllocationCredits(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	state := cleanupState{nextSweep: ts.Now().Add(time.Hour)}
 	require.Equal(t, defaultCleanupOptions.IdleInterval, r.cleanupPass(&state))
@@ -85,6 +87,7 @@ func TestCleanupAllocationCredits(t *testing.T) {
 }
 
 func TestCleanupCreditsWithPinnedAllocations(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestReadiness(t, nil)
 	lim := r.getLocalLimiter(namespace.ID("ns"), "key")
 	var state cleanupState
@@ -97,6 +100,7 @@ func TestCleanupCreditsWithPinnedAllocations(t *testing.T) {
 }
 
 func TestCleanupRotatesAcrossShards(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	opts := defaultCleanupOptions
 	opts.BatchSize = 2
@@ -121,6 +125,7 @@ func TestCleanupRotatesAcrossShards(t *testing.T) {
 }
 
 func TestCleanupSnapshotsConfigAndResetsAllocations(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	reads := 0
 	r.config.concurrencyRetention = func() time.Duration {

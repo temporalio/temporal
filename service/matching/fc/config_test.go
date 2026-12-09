@@ -15,6 +15,7 @@ import (
 )
 
 func TestReadinessDynamicConfig(t *testing.T) {
+	t.Parallel()
 	client := dynamicconfig.NewMemoryClient()
 	dc := dynamicconfig.NewCollection(client, log.NewNoopLogger())
 	opts := defaultCleanupOptions
@@ -42,6 +43,7 @@ func TestReadinessDynamicConfig(t *testing.T) {
 }
 
 func TestCancellationTimeoutReleasesPin(t *testing.T) {
+	t.Parallel()
 	closed := make(chan error, 1)
 	client := &testClient{batch: func(ctx context.Context, _ *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
 		<-ctx.Done()

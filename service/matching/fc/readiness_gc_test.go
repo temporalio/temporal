@@ -35,8 +35,10 @@ func requirePins(t *testing.T, lim limiterState, pins int) {
 }
 
 func TestTransactionPins(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"finish", "rollback", "check only"} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			r, ts := newTestReadiness(t, nil)
 			lim := r.getLocalLimiter(namespace.ID("ns"), "key")
 			tx := &Tx{limiters: []txEntry{{limiterTx: newLocalLimiterTx(lim, simplelimiter.NoLimit(), 0)}}}
@@ -66,6 +68,7 @@ func TestTransactionPins(t *testing.T) {
 }
 
 func TestFailedCheckReleasesAllTransactionPins(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestReadiness(t, nil)
 	ns := namespace.ID("ns")
 	first := r.getLocalLimiter(ns, "first")
@@ -83,6 +86,7 @@ func TestFailedCheckReleasesAllTransactionPins(t *testing.T) {
 }
 
 func TestCanceledWaitRetainsPinUntilExit(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	canceled := make(chan struct{})
 	exit := make(chan struct{})
@@ -119,6 +123,7 @@ func TestCanceledWaitRetainsPinUntilExit(t *testing.T) {
 }
 
 func TestCancelReservationOwnsPinAndDeadline(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	exit := make(chan struct{})
 	client := &testClient{batch: func(ctx context.Context, _ *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
@@ -148,6 +153,7 @@ func TestCancelReservationOwnsPinAndDeadline(t *testing.T) {
 }
 
 func TestTimerPins(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	ns := namespace.ID("ns")
 	lim := r.getLocalLimiter(ns, "key")
@@ -166,6 +172,7 @@ func TestTimerPins(t *testing.T) {
 }
 
 func TestGCListMembership(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestReadiness(t, nil)
 	ns := namespace.ID("ns")
 	first := r.getLocalLimiter(ns, "first")
@@ -199,6 +206,7 @@ func TestGCListMembership(t *testing.T) {
 }
 
 func TestCleanupCandidates(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	ns := namespace.ID("ns")
 	debt := r.getLocalLimiter(ns, "debt")
@@ -228,6 +236,7 @@ func TestCleanupCandidates(t *testing.T) {
 }
 
 func TestCleanupWorkerStops(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestReadiness(t, nil)
 	r.Start()
 	r.Stop()
@@ -239,6 +248,7 @@ func TestCleanupWorkerStops(t *testing.T) {
 }
 
 func TestBlockedConcurrencyRetention(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	ns := namespace.ID("ns")
 	lim := r.getConcurrencyLimiter(ns, "key")
@@ -293,6 +303,7 @@ func (t *pendingTimer) Stop() bool {
 }
 
 func TestPendingTimerCallbackRetainsPin(t *testing.T) {
+	t.Parallel()
 	ts := &pendingTimerClock{TimeSource: clock.NewEventTimeSource().Update(time.Now())}
 	r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
@@ -317,6 +328,7 @@ func TestPendingTimerCallbackRetainsPin(t *testing.T) {
 }
 
 func TestLocalLimiterDroppableFullBurst(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	lim := r.getLocalLimiter(namespace.ID("ns"), "key")
 	params := simplelimiter.MakeParams(1, 2*time.Second)
@@ -334,6 +346,7 @@ func TestLocalLimiterDroppableFullBurst(t *testing.T) {
 }
 
 func TestLimiterIdentityAndGC(t *testing.T) {
+	t.Parallel()
 	r, _ := newTestReadiness(t, nil)
 	ns := namespace.ID("01234567-89ab-cdef-0123-456789abcdef")
 	cs := r.getConcurrencyLimiter(ns, "same-key")
@@ -350,6 +363,7 @@ func TestLimiterIdentityAndGC(t *testing.T) {
 }
 
 func TestConcurrencyRetentionSecondsWrap(t *testing.T) {
+	t.Parallel()
 	r, ts := newTestReadiness(t, nil)
 	ts.Advance(time.Duration(math.MaxInt32-20) * time.Second)
 	lim := r.getConcurrencyLimiter(namespace.ID("ns"), "key")
