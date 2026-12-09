@@ -3,13 +3,12 @@ package otherawait
 
 import (
 	"testing"
-	"time"
 
 	"go.temporal.io/testx/await"
 )
 
 type T await.T
 
-func RequireTrue(tb testing.TB, ready func() bool, timeout, interval time.Duration) {
-	await.RequireTrue(tb, ready, timeout, interval)
+func RequireTrue(tb testing.TB, ready func() bool, opts ...await.Option) {
+	await.RequireTrue(tb, ready, opts...)
 }

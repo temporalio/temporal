@@ -31,9 +31,9 @@ func callbacks(s *testSuite) {
 }
 
 func attempts(s *testSuite) {
-	s.Await(func(child *testSuite) { child.Equal(1, 1) }, time.Second, time.Millisecond)             // want "suite callback parameter must be named s"
-	s.Awaitf(func(child *testSuite) { child.Equal(1, 1) }, time.Second, time.Millisecond, "waiting") // want "suite callback parameter must be named s"
-	s.Await(func(s *testSuite) { s.Equal(1, 1) }, time.Second, time.Millisecond)
+	s.Await(func(child *testSuite) { child.Equal(1, 1) }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))                            // want "suite callback parameter must be named s"
+	s.Await(func(child *testSuite) { child.Equal(1, 1) }, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting")) // want "suite callback parameter must be named s"
+	s.Await(func(s *testSuite) { s.Equal(1, 1) }, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	s.Equal(1, 1)
 }
 
@@ -41,20 +41,20 @@ func awaiting(s, other *testSuite, t *testing.T, ctx context.Context, ch chan in
 	attempt := func(*await.T) {}
 	ready := func() bool { return true }
 
-	await.Require(s.Context(), s.T(), attempt, time.Second, time.Millisecond)                // want "use suite Await instead of await.Require"
-	await.Requiref((s).Context(), s.TB(), attempt, time.Second, time.Millisecond, "waiting") // want "use suite Awaitf instead of await.Requiref"
-	await.RequireTrue(s.TB(), ready, time.Second, time.Millisecond)                          // want "use suite AwaitTrue instead of await.RequireTrue"
-	await.RequireTruef(s.T(), ready, time.Second, time.Millisecond, "waiting")               // want "use suite AwaitTruef instead of await.RequireTruef"
-	await.Rcv[int](s.T(), ch)                                                                // want "use suite Rcv instead of await.Rcv"
-	await.Snd(s.TB(), ch, 1)                                                                 // want "use suite Snd instead of await.Snd"
+	await.Require(s.Context(), s.T(), attempt, await.Timeout(time.Second), await.PollFixed(time.Millisecond))                               // want "use suite Await instead of await.Require"
+	await.Require((s).Context(), s.TB(), attempt, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting")) // want "use suite Await instead of await.Require"
+	await.RequireTrue(s.TB(), ready, await.Timeout(time.Second), await.PollFixed(time.Millisecond))                                         // want "use suite AwaitTrue instead of await.RequireTrue"
+	await.RequireTrue(s.T(), ready, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("waiting"))               // want "use suite AwaitTrue instead of await.RequireTrue"
+	await.Rcv[int](s.T(), ch)                                                                                                               // want "use suite Rcv instead of await.Rcv"
+	await.Snd(s.TB(), ch, 1)                                                                                                                // want "use suite Snd instead of await.Snd"
 
-	await.Require(ctx, s.T(), attempt, time.Second, time.Millisecond)
-	await.Require(other.Context(), s.T(), attempt, time.Second, time.Millisecond)
-	await.Require(s.Context(), t, attempt, time.Second, time.Millisecond)
-	await.RequireTrue(t, ready, time.Second, time.Millisecond)
+	await.Require(ctx, s.T(), attempt, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
+	await.Require(other.Context(), s.T(), attempt, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
+	await.Require(s.Context(), t, attempt, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
+	await.RequireTrue(t, ready, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	await.Rcv(t, ch)
-	s.Await(func(s *testSuite) {}, time.Second, time.Millisecond)
-	s.AwaitTrue(ready, time.Second, time.Millisecond)
+	s.Await(func(s *testSuite) {}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
+	s.AwaitTrue(ready, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	s.Rcv(ch)
 }
 

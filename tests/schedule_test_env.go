@@ -425,7 +425,7 @@ func (env *ScheduleTestEnv) awaitV1SchedulerCompleted(ctx context.Context, t *te
 	t.Helper()
 
 	v1WorkflowID := scheduler.WorkflowIDPrefix + scheduleID
-	await.RequireTruef(t, func() bool {
+	await.RequireTrue(t, func() bool {
 		desc, err := env.GetTestCluster().HistoryClient().DescribeWorkflowExecution(ctx, &historyservice.DescribeWorkflowExecutionRequest{
 			NamespaceId: env.NamespaceID().String(),
 			Request: &workflowservice.DescribeWorkflowExecutionRequest{
@@ -434,7 +434,8 @@ func (env *ScheduleTestEnv) awaitV1SchedulerCompleted(ctx context.Context, t *te
 			},
 		})
 		return err == nil && desc.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
-	}, 30*time.Second, 1*time.Second, "V1 scheduler workflow should complete once migration succeeds")
+	}, await.Timeout(30*time.Second), await.PollBackoff(time.Second),
+		await.Messagef("V1 scheduler workflow should complete once migration succeeds"))
 }
 
 // requireNoOptionsUpdatedEvent asserts the workflow's history does not contain
