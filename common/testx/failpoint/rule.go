@@ -199,6 +199,9 @@ func validateExactKey(name string, kind keyKind) error {
 	if !declared {
 		return fmt.Errorf("key %q is not declared; declared keys: %s", name, strings.Join(names, ", "))
 	}
+	if info.kind == kindWrapper {
+		return fmt.Errorf("key %q names a wrapper; use %q or %q", name, name+".before", name+".after")
+	}
 	if info.kind != kind {
 		if kind == kindFault {
 			return fmt.Errorf("key %q is not a fault key", name)

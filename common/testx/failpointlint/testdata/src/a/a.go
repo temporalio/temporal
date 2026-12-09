@@ -9,6 +9,7 @@ import (
 var (
 	sw    failpoint.Switch
 	fault failpoint.FaultKey
+	wrap  failpoint.Wrapper
 )
 
 type server struct{ reg *failpoint.Registry }
@@ -352,4 +353,70 @@ func reassignedInElse(r, other *failpoint.Registry) {
 		r = other
 	}
 	sw.Trip(r) // want `must be guarded`
+}
+
+func guardedWrap(r *failpoint.Registry, call func() (int, error)) (int, error) {
+	if r != nil {
+		return wrap.Wrap(context.Background(), r, nil, call)
+	}
+	return call()
+}
+
+func unguardedWrap(r *failpoint.Registry, call func() (int, error)) (int, error) {
+	return wrap.Wrap(context.Background(), r, nil, call) // want `must be guarded`
+}
+
+func cheapWrap(ctx context.Context, r *failpoint.Registry, call func() (int, error)) (int, error) {
+	return wrap.Wrap(ctx, r, nil, call)
+}
+
+func guardedExplicitWrap(ctx context.Context, r *failpoint.Registry, call func() (int, error)) (int, error) {
+	if r != nil {
+		return wrap.Wrap[int](ctx, r, build(), call)
+	}
+	return call()
+}
+
+func unguardedExplicitWrap(ctx context.Context, r *failpoint.Registry, call func() (int, error)) (int, error) {
+	return wrap.Wrap[int](ctx, r, build(), call) // want `must be guarded by .r != nil.`
+}
+
+func guardedWrapMethodExpression(ctx context.Context, r *failpoint.Registry, call func() (int, error)) (int, error) {
+	if r != nil {
+		return failpoint.Wrapper.Wrap[int](wrap, ctx, r, build(), call)
+	}
+	return call()
+}
+
+func unguardedWrapMethodExpression(ctx context.Context, r *failpoint.Registry, call func() (int, error)) (int, error) {
+	return failpoint.Wrapper.Wrap[int](wrap, ctx, r, build(), call) // want `must be guarded by .r != nil.`
+}
+
+func cheapDo(ctx context.Context, r *failpoint.Registry) error {
+	return wrap.Do(ctx, r, nil, func() error { return nil })
+}
+
+func expensiveDo(ctx context.Context, r *failpoint.Registry, items []int) error {
+	return wrap.Do(ctx, r, len(items), func() error { return nil }) // want `must be guarded`
+}
+
+func expensiveDoCall(ctx context.Context, r *failpoint.Registry) error {
+	return wrap.Do(ctx, r, build(), func() error { return nil }) // want `must be guarded`
+}
+
+func guardedExpensiveDo(ctx context.Context, r *failpoint.Registry) error {
+	if r != nil {
+		return wrap.Do(ctx, r, build(), func() error { return nil })
+	}
+	return nil
+}
+
+func build() any { return nil }
+
+func cheapDo2(ctx context.Context, r *failpoint.Registry, w failpoint.Wrapper2[string, int], s string, n int) error {
+	return w.Do(ctx, r, s, n, func() error { return nil })
+}
+
+func expensiveDo2(ctx context.Context, r *failpoint.Registry, w failpoint.Wrapper2[string, int], n int) error {
+	return w.Do(ctx, r, build().(string), n, func() error { return nil }) // want `must be guarded`
 }

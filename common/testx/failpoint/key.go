@@ -106,6 +106,10 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 	if registry == nil {
 		return nil
 	}
+	return k.failWithScope(ctx, registry, arg, scopeWithContext(ctx, scope))
+}
+
+func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
 	if fp := lookupRegistered[error](registry, k.registryKey(), scope); fp != nil {
 		value, err := fp.execute(ctx, arg)
 		if err != nil {

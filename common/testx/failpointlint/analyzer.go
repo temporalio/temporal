@@ -59,7 +59,7 @@ func (c *checker) walk(file *ast.File, checkRegistryGuard bool) {
 			}
 			c.checkTestOnlyArgs(n)
 			if checkRegistryGuard {
-				if reg := c.registryArg(n); reg != nil && !c.guarded(reg) {
+				if reg := c.registryArg(n); reg != nil && !c.guarded(reg) && !(lazyMethods[c.calledFunc(n).Name()] && c.cheapArgs(n)) {
 					c.report(n, reg)
 				}
 			}

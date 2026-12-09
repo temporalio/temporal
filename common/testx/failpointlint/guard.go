@@ -21,6 +21,10 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 	}
 	msg := "failpoint call must be guarded by `" + types.ExprString(reg) +
 		" != nil`, so its arguments are not built when failpoints are off"
+	if lazyMethods[c.calledFunc(call).Name()] {
+		msg = "failpoint call must be guarded by `" + types.ExprString(reg) + " != nil`, or its arguments " +
+			"must be identifiers, fields, getters, constants or function literals, so they cost nothing when failpoints are off"
+	}
 	if !stable(reg) {
 		msg = "failpoint registry `" + types.ExprString(reg) + "` cannot be matched to a guard: " +
 			"assign it to a local variable and guard that variable"
@@ -28,23 +32,22 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 	c.pass.Report(analysis.Diagnostic{Pos: pos, End: call.End(), Message: msg})
 }
 
-// registryArg returns the registry argument if call is Trip, Fail or FailWith
-// from the failpoint package, matched by the *failpoint.Registry parameter so key type names do not
-// matter.
+// registryArg returns the registry argument of a checked failpoint method, matched by the
+// *failpoint.Registry parameter so key type names do not matter.
 func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
-	sel, ok := ast.Unparen(call.Fun).(*ast.SelectorExpr)
+	sel, ok := callTarget(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return nil
 	}
 	s := c.pass.TypesInfo.Selections[sel]
-	if s == nil || s.Kind() != types.MethodVal {
+	if s == nil {
 		return nil
 	}
 	fn, ok := s.Obj().(*types.Func)
 	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != failpointPath || !checkedMethods[fn.Name()] {
 		return nil
 	}
-	params := fn.Type().(*types.Signature).Params()
+	params := s.Type().(*types.Signature).Params()
 	for i := range min(params.Len(), len(call.Args)) {
 		if isRegistryPointer(params.At(i).Type()) {
 			return call.Args[i]
@@ -53,7 +56,22 @@ func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 	return nil
 }
 
-var checkedMethods = map[string]bool{"Trip": true, "Fail": true, "FailWith": true}
+var checkedMethods = map[string]bool{"Trip": true, "Fail": true, "FailWith": true, "Wrap": true, "Do": true}
+
+// lazyMethods are the calls that do nothing for a nil registry, so an unguarded call costs only the
+// work of building its arguments. They need no guard if every argument is cheap.
+var lazyMethods = map[string]bool{"Wrap": true, "Do": true}
+
+// cheapArgs reports whether the arguments of call cost nothing to build: plain expressions, and
+// function literals, whose closure the compiler keeps on the stack when it does not escape.
+func (c *checker) cheapArgs(call *ast.CallExpr) bool {
+	for _, arg := range call.Args {
+		if _, ok := ast.Unparen(arg).(*ast.FuncLit); !ok && !c.plain(arg) {
+			return false
+		}
+	}
+	return true
+}
 
 func isRegistryPointer(t types.Type) bool {
 	ptr, ok := t.(*types.Pointer)

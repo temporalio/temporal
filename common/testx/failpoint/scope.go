@@ -2,6 +2,7 @@ package failpoint
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -51,6 +52,56 @@ func (v ScopeValue) String() string {
 
 // Scope is what a call site knows about an execution.
 type Scope = []ScopeValue
+
+type scopeContextKey struct{}
+
+// WithScope returns a context with the given ambient scope values. New values override
+// inherited values of the same dimension. If a dimension appears twice, its last value wins.
+func WithScope(ctx context.Context, values ...ScopeValue) context.Context {
+	if len(values) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, scopeContextKey{}, mergeScope(contextScope(ctx), values))
+}
+
+// ScopeFrom returns a copy of the ambient scope, sorted by dimension, or nil if none is set.
+func ScopeFrom(ctx context.Context) Scope {
+	return slices.Clone(contextScope(ctx))
+}
+
+func contextScope(ctx context.Context) Scope {
+	if ctx == nil {
+		return nil
+	}
+	scope, ok := ctx.Value(scopeContextKey{}).(Scope)
+	if !ok {
+		return nil
+	}
+	return scope
+}
+
+func scopeWithContext(ctx context.Context, explicit Scope) Scope {
+	ambient := contextScope(ctx)
+	if len(ambient) == 0 {
+		return explicit
+	}
+	if len(explicit) == 0 {
+		return ambient
+	}
+	return mergeScope(ambient, explicit)
+}
+
+func mergeScope(ambient, explicit Scope) Scope {
+	values := slices.Concat(ambient, explicit)
+	// Put the last value of each dimension first so compaction keeps it.
+	slices.Reverse(values)
+	slices.SortStableFunc(values, func(a, b ScopeValue) int {
+		return cmp.Compare(a.dimension.name, b.dimension.name)
+	})
+	return slices.CompactFunc(values, func(a, b ScopeValue) bool {
+		return a.dimension == b.dimension
+	})
+}
 
 // formatScope returns the values of the scope as space-separated name=value pairs.
 func formatScope(scope Scope) string {
