@@ -87,10 +87,12 @@ func (c *BatchingClient) Batch(
 
 func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem) []clientBatchResult {
 	var reserveCount, cancelCount, commitCount, releaseCount int
+	var hasOwners bool
 	var configItem *clientBatchItem
 	for i := range items {
 		item := &items[i]
 		reserveCount += len(item.req.GetReserveSlots())
+		hasOwners = hasOwners || len(item.req.GetReserveSlotOwners()) > 0
 		cancelCount += len(item.req.GetCancelReservationSlots())
 		commitCount += len(item.req.GetCommitSlots())
 		releaseCount += len(item.req.GetReleaseSlots())
@@ -106,6 +108,9 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 	}
 	if reserveCount > 0 {
 		req.ReserveSlots = make([]string, 0, reserveCount)
+	}
+	if hasOwners {
+		req.ReserveSlotOwners = make([]*fcpb.SlotOwner, 0, reserveCount)
 	}
 	if cancelCount > 0 {
 		req.CancelReservationSlots = make([]string, 0, cancelCount)
@@ -125,6 +130,18 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		// Reserve/Commit requests, since the client won't get the response and they'll
 		// just time out. Cancel/Release are still worth doing for canceled clients.
 		req.ReserveSlots = append(req.ReserveSlots, item.req.GetReserveSlots()...)
+		if hasOwners {
+			// Owners pair with reserve_slots by index, so pad items without owners with empty
+			// owners to keep the merged lists aligned. The server ignores empty owners.
+			owners := item.req.GetReserveSlotOwners()
+			for j := range item.req.GetReserveSlots() {
+				if j < len(owners) && owners[j] != nil {
+					req.ReserveSlotOwners = append(req.ReserveSlotOwners, owners[j])
+				} else {
+					req.ReserveSlotOwners = append(req.ReserveSlotOwners, &fcpb.SlotOwner{})
+				}
+			}
+		}
 		req.CancelReservationSlots = append(req.CancelReservationSlots, item.req.GetCancelReservationSlots()...)
 		req.CommitSlots = append(req.CommitSlots, item.req.GetCommitSlots()...)
 		req.ReleaseSlots = append(req.ReleaseSlots, item.req.GetReleaseSlots()...)

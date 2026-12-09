@@ -82,7 +82,8 @@ func (c *Component) updateConfig(config *taskqueuepb.ConcurrencyLimit, version i
 	}
 }
 
-func (c *Component) reserve(slotID string, now time.Time, timeout time.Duration) bool {
+// reserve reserves slotID, recording owner (which may be nil) if the slot is newly reserved.
+func (c *Component) reserve(slotID string, owner *fcpb.SlotOwner, now time.Time, timeout time.Duration) bool {
 	if c.find(slotID) >= 0 {
 		return true // already reserved or committed, accept
 	}
@@ -94,6 +95,7 @@ func (c *Component) reserve(slotID string, now time.Time, timeout time.Duration)
 		Committed: false,
 		// Truncate is okay because expire adds a second anyway.
 		Expires: timestamppb.New(now.Add(timeout).Truncate(time.Second)),
+		Owner:   owner,
 	})
 	return true
 }

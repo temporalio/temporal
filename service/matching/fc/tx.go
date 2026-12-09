@@ -64,7 +64,7 @@ func (r *Readiness) makeLimiterTx(nsID namespace.ID, task fcTask, lim Limiter) l
 		}
 		pri := makeWakePriority(task.PriorityAndAge())
 
-		return newConcurrencyTx(cs, config, lim.ConfigVersion, pri)
+		return newConcurrencyTx(cs, config, lim.ConfigVersion, pri, task.SlotOwner())
 
 	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
 		lls := r.getLocalLimiter(nsID, lim.Key)

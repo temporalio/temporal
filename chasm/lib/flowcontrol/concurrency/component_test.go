@@ -20,20 +20,42 @@ func newTestComponent(limit int32) *Component {
 	}
 }
 
+func TestReserveRecordsOwner(t *testing.T) {
+	t.Parallel()
+	now := time.Now()
+	limiter := newTestComponent(2)
+	owner := &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5}
+
+	require.True(t, limiter.reserve("slot-1", owner, now, defaultReserveTimeout))
+	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
+
+	// a repeated reserve doesn't overwrite the recorded owner
+	require.True(t, limiter.reserve("slot-1", &fcpb.SlotOwner{WorkflowId: "other"}, now, defaultReserveTimeout))
+	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
+
+	// commit keeps the owner
+	require.True(t, limiter.commit("slot-1"))
+	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
+
+	// no owner is fine
+	require.True(t, limiter.reserve("slot-2", nil, now, defaultReserveTimeout))
+	require.Nil(t, limiter.Slots[1].GetOwner())
+}
+
 func TestSlotLifecycle(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 	limiter := newTestComponent(1)
 
-	require.True(t, limiter.reserve("slot-1", now, defaultReserveTimeout))
-	require.True(t, limiter.reserve("slot-1", now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("slot-1", nil, now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("slot-1", nil, now, defaultReserveTimeout))
 	require.Len(t, limiter.Slots, 1)
-	require.False(t, limiter.reserve("slot-2", now, defaultReserveTimeout))
+	require.False(t, limiter.reserve("slot-2", nil, now, defaultReserveTimeout))
 	require.False(t, limiter.commit("slot-2"))
 
 	require.True(t, limiter.commit("slot-1"))
 	require.True(t, limiter.commit("slot-1"))
-	require.True(t, limiter.reserve("slot-1", now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("slot-1", nil, now, defaultReserveTimeout))
 	require.Nil(t, limiter.Slots[0].Expires)
 	limiter.cancelReservation("slot-1")
 	limiter.expire(now.Add(time.Hour))
@@ -51,15 +73,15 @@ func TestCancelReservationFreesCapacity(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 	limiter := newTestComponent(1)
-	require.True(t, limiter.reserve("slot-1", now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("slot-1", nil, now, defaultReserveTimeout))
 
 	// Release only affects committed slots.
 	limiter.release("slot-1")
-	require.False(t, limiter.reserve("slot-2", now, defaultReserveTimeout))
+	require.False(t, limiter.reserve("slot-2", nil, now, defaultReserveTimeout))
 	limiter.cancelReservation("slot-1")
 	limiter.cancelReservation("slot-1")
 	require.False(t, limiter.commit("slot-1"))
-	require.True(t, limiter.reserve("slot-2", now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("slot-2", nil, now, defaultReserveTimeout))
 }
 
 func TestExpiredSlotIDCanBeReplaced(t *testing.T) {
@@ -67,12 +89,12 @@ func TestExpiredSlotIDCanBeReplaced(t *testing.T) {
 	now := time.Now()
 	limiter := newTestComponent(1)
 
-	require.True(t, limiter.reserve("expired-slot", now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("expired-slot", nil, now, defaultReserveTimeout))
 	limiter.expire(now.Add(defaultReserveTimeout - 2*time.Second))
-	require.False(t, limiter.reserve("new-slot", now, defaultReserveTimeout))
+	require.False(t, limiter.reserve("new-slot", nil, now, defaultReserveTimeout))
 	limiter.expire(now.Add(defaultReserveTimeout + 2*time.Second))
 	require.False(t, limiter.commit("expired-slot"))
-	require.True(t, limiter.reserve("new-slot", now.Add(defaultReserveTimeout), defaultReserveTimeout))
+	require.True(t, limiter.reserve("new-slot", nil, now.Add(defaultReserveTimeout), defaultReserveTimeout))
 	require.Len(t, limiter.Slots, 1)
 	require.Equal(t, "new-slot", limiter.Slots[0].GetSlotId())
 }
@@ -239,7 +261,7 @@ func TestLimitDecreaseRetainsCommittedSlots(t *testing.T) {
 	now := time.Now()
 	c := newTestComponent(2)
 	for _, id := range []string{"first", "second"} {
-		require.True(t, c.reserve(id, now, defaultReserveTimeout))
+		require.True(t, c.reserve(id, nil, now, defaultReserveTimeout))
 		require.True(t, c.commit(id))
 	}
 
@@ -247,12 +269,12 @@ func TestLimitDecreaseRetainsCommittedSlots(t *testing.T) {
 
 	require.Len(t, c.Slots, 2)
 	require.Zero(t, c.availableSlots())
-	require.False(t, c.reserve("third", now, defaultReserveTimeout))
+	require.False(t, c.reserve("third", nil, now, defaultReserveTimeout))
 	c.release("first")
 	require.Zero(t, c.availableSlots())
 	c.release("second")
 	require.Equal(t, int32(1), c.availableSlots())
-	require.True(t, c.reserve("third", now, defaultReserveTimeout))
+	require.True(t, c.reserve("third", nil, now, defaultReserveTimeout))
 }
 
 func TestPoll_SelectedWaiter(t *testing.T) {
@@ -304,3 +326,5 @@ func TestPoll_ExpirationDoesNotBypassStagingWithStoredCapacity(t *testing.T) {
 	require.False(t, ready)
 	protorequire.ProtoEqual(t, before, limiter.ConcurrencyState)
 }
+
+
