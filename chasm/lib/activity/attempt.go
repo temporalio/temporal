@@ -311,9 +311,6 @@ func (a *Activity) tryReschedule(ctx chasm.MutableContext, event retryEvent) (en
 	}
 
 	if startToCloseExpiredWhileScheduled {
-		if status == activitypb.ACTIVITY_EXECUTION_STATUS_PAUSED {
-			return retryState, TransitionStartToCloseExpiredWhilePaused.Apply(a, ctx, reschedule)
-		}
 		return retryState, TransitionStartToCloseExpiredWhileScheduled.Apply(a, ctx, reschedule)
 	}
 
