@@ -2620,7 +2620,7 @@ func (s *PartitionManagerTestSuite) TestTaskAddHooks_ForwardedNoSyncMatch_HooksN
 }
 
 func (s *PartitionManagerTestSuite) TestTasksAddedMetric_Backlog() {
-	// With no poller, the task is spooled and tasks_added is emitted once as backlog.
+	// With no poller, the task is spooled and tasks_added is emitted once with result backlog.
 	pm, capture, cleanup := s.setupPartitionManagerWithCapture(testPartitionManagerConfig{loadTime: time.Minute})
 	defer cleanup()
 

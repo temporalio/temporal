@@ -877,21 +877,24 @@ func (tm *priTaskMatcher) poll(
 
 	if !pollWasForwarded {
 		// Only record these metrics on the parent for forwarded polls
-		// A task never sat in a backlog if it came straight from history. Backlog tasks
-		// forwarded from a child are sync-match tasks here but keep their DB_BACKLOG source.
-		syncMatch := task.isQuery() || (task.isSyncMatchTask() && task.source == enumsspb.TASK_SOURCE_HISTORY)
 		// The task may still fail to start or be dropped, so poll_success is recorded by
 		// internalTask.finish once the dispatch succeeds.
-		task.recordPollSuccess = func() {
-			if syncMatch {
-				metrics.PollSuccessWithSyncPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
-			}
-			metrics.PollSuccessPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
-		}
+		task.pollSuccessMatcher = tm
 		tm.emitForwardedSourceStats(task.isForwarded(), pollMetadata.forwardedFrom)
 	}
 
 	return task, nil
+}
+
+// recordPollSuccess is called by internalTask.finish when a task this matcher handed to a poller
+// was dispatched successfully.
+func (tm *priTaskMatcher) recordPollSuccess(task *internalTask) {
+	// A task never sat in a backlog if it came straight from history. Backlog tasks
+	// forwarded from a child are sync-match tasks here but keep their DB_BACKLOG source.
+	if task.isSyncMatchTask() && task.source == enumsspb.TASK_SOURCE_HISTORY {
+		metrics.PollSuccessWithSyncPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
+	}
+	metrics.PollSuccessPerTaskQueueCounter.With(tm.metricsHandler).Record(1)
 }
 
 func (tm *priTaskMatcher) HasWaitingPoller() bool {

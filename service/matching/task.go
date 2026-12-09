@@ -80,9 +80,9 @@ type (
 		// max(taskDirectiveRevisionNumber, routingConfigRevisionNumber) for the task.
 		taskDispatchRevisionNumber    int64
 		targetWorkerDeploymentVersion *deploymentspb.WorkerDeploymentVersion
-		// recordPollSuccess records poll_success for the poller this task was handed to. It is
-		// set by the matcher and called by finish if the dispatch succeeded.
-		recordPollSuccess func()
+		// pollSuccessMatcher is the matcher that handed this task to a poller. finish has it
+		// record poll_success if the dispatch succeeded.
+		pollSuccessMatcher *priTaskMatcher
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult
@@ -382,10 +382,10 @@ func (task *internalTask) setEvicted() {
 // A successful dispatch (nil err) records poll_success, so each task leaves the backlog exactly
 // once across poll_success and tasks_dropped.
 func (task *internalTask) finish(err error) {
-	recordPollSuccess := task.recordPollSuccess
-	task.recordPollSuccess = nil // clear so it's only used once; a re-dispatch sets it again
-	if recordPollSuccess != nil && err == nil {
-		recordPollSuccess()
+	pollSuccessMatcher := task.pollSuccessMatcher
+	task.pollSuccessMatcher = nil // clear so it's only used once; a re-dispatch sets it again
+	if pollSuccessMatcher != nil && err == nil {
+		pollSuccessMatcher.recordPollSuccess(task)
 	}
 	if dr, ok := err.(dropReason); ok {
 		task.finishInternal(taskResponse{dropReason: dr}, true)

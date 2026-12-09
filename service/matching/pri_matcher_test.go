@@ -38,6 +38,8 @@ type PriMatcherSuite struct {
 	suite.Suite
 	controller *gomock.Controller
 	logger     log.Logger
+	// metricsHandler is used by newTestMatcher. It acts as a no-op until a test starts a capture.
+	metricsHandler *metricstest.CaptureHandler
 }
 
 func TestPriMatcherSuite(t *testing.T) {
@@ -48,6 +50,7 @@ func TestPriMatcherSuite(t *testing.T) {
 func (s *PriMatcherSuite) SetupTest() {
 	s.controller = gomock.NewController(s.T())
 	s.logger = testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	s.metricsHandler = metricstest.NewCaptureHandler()
 }
 
 var testMatcherTaskQueue = tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
@@ -62,8 +65,6 @@ type testMatcherOpts struct {
 	validator taskValidator
 	// config, if set, can modify the task queue config before the matcher is created.
 	config func(*taskQueueConfig)
-	// metricsHandler defaults to a no-op handler.
-	metricsHandler metrics.Handler
 }
 
 // newTestMatcher returns a priTaskMatcher for tests. It's not started: the caller should call
@@ -85,10 +86,6 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 			panic(err) // only fails for non-normal partitions
 		}
 	}
-	handler := opts.metricsHandler
-	if handler == nil {
-		handler = metrics.NoopMetricsHandler
-	}
 	rateLimitManager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	rateLimitManager.Start()
 	return newPriTaskMatcher(
@@ -99,7 +96,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.client,
 		opts.validator,
 		s.logger,
-		handler,
+		s.metricsHandler,
 		rateLimitManager,
 		func() {}, // onRateLimited
 		func() {}, // markAlive
@@ -489,15 +486,6 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 	})
 }
 
-// newCapturingMatcher returns a started matcher with a capturing metrics handler. The caller must
-// Stop the matcher inside its synctest bubble.
-func (s *PriMatcherSuite) newCapturingMatcher(ctx context.Context) (*priTaskMatcher, *metricstest.Capture) {
-	handler := metricstest.NewCaptureHandler()
-	tm := s.newTestMatcher(ctx, testMatcherOpts{metricsHandler: handler})
-	tm.Start()
-	return tm, handler.StartCapture()
-}
-
 func pollSuccessCounts(c *metricstest.Capture) (pollSuccess, pollSuccessSync int) {
 	snap := c.Snapshot()
 	return len(snap[metrics.PollSuccessPerTaskQueueCounter.Name()]),
@@ -511,8 +499,11 @@ func (s *PriMatcherSuite) TestPollSuccessRecordedOnSuccessfulDispatch() {
 	synctest.Test(s.T(), func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		tm, capture := s.newCapturingMatcher(ctx)
+		tm := s.newTestMatcher(ctx, testMatcherOpts{})
+		tm.Start()
 		defer tm.Stop()
+		capture := s.metricsHandler.StartCapture()
+		defer s.metricsHandler.StopCapture(capture)
 
 		// The root validator may take the task and send it back for reprocessing; put it back so
 		// the poll still gets it.
@@ -572,8 +563,11 @@ func (s *PriMatcherSuite) TestOfferDispatchMetrics() {
 			synctest.Test(s.T(), func(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				tm, capture := s.newCapturingMatcher(ctx)
+				tm := s.newTestMatcher(ctx, testMatcherOpts{})
+				tm.Start()
 				defer tm.Stop()
+				capture := s.metricsHandler.StartCapture()
+				defer s.metricsHandler.StopCapture(capture)
 
 				var polled *internalTask
 				var pollErr error
