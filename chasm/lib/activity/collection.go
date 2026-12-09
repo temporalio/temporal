@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	activitypb "go.temporal.io/api/activity/v1"
@@ -14,6 +15,7 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/chasm"
 	collectionpb "go.temporal.io/server/chasm/lib/activity/gen/activitycollectionpb/v1"
+	activitystatepb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/namespace"
@@ -103,6 +105,44 @@ func (c *ActivityCollection) poll(ctx chasm.Context) (*collectionpb.PollActivity
 	return response, true, nil
 }
 
+func newActivityCollection(
+	ctx chasm.MutableContext,
+	count int,
+	activityType string,
+	taskQueue string,
+) (*ActivityCollection, error) {
+	visibility, err := chasm.NewVisibilityWithData(ctx, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &ActivityCollection{
+		ActivityCollectionState: &collectionpb.ActivityCollectionState{
+			Remaining:    int32(count),
+			ActivityType: activityType,
+			TaskQueue:    taskQueue,
+		},
+		Items:      make(chasm.Map[string, *Activity], count),
+		Visibility: chasm.NewComponentField(ctx, visibility),
+	}, nil
+}
+
+func (c *ActivityCollection) scheduleItem(
+	ctx chasm.MutableContext,
+	id string,
+	request *workflowservice.StartActivityExecutionRequest,
+) error {
+	a, err := newStandaloneActivity(ctx, request, true)
+	if err != nil {
+		return err
+	}
+	a.CollectionItemId = id
+	if err := TransitionScheduled.Apply(a, ctx, nil); err != nil {
+		return err
+	}
+	c.Items[id] = chasm.NewComponentField(ctx, a)
+	return nil
+}
+
 // StartActivityCollection handles the History side of the experiment.
 func (h *handler) StartActivityCollection(ctx context.Context, req *collectionpb.StartActivityCollectionRequest) (*collectionpb.StartActivityCollectionResponse, error) {
 	if !h.config.EnableCollectionFanout(req.GetNamespace()) {
@@ -110,21 +150,12 @@ func (h *handler) StartActivityCollection(ctx context.Context, req *collectionpb
 	}
 	key := chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetCollectionId()}
 	started, err := chasm.StartExecution(ctx, key, func(ctx chasm.MutableContext, _ chasm.NoValue) (*ActivityCollection, error) {
-		visibility, err := chasm.NewVisibilityWithData(ctx, nil, nil)
+		collection, err := newActivityCollection(ctx, len(req.GetItems()), req.GetActivityType(), req.GetTaskQueue())
 		if err != nil {
 			return nil, err
 		}
-		collection := &ActivityCollection{
-			ActivityCollectionState: &collectionpb.ActivityCollectionState{
-				Remaining:    int32(len(req.GetItems())),
-				ActivityType: req.GetActivityType(),
-				TaskQueue:    req.GetTaskQueue(),
-			},
-			Items:      make(chasm.Map[string, *Activity], len(req.GetItems())),
-			Visibility: chasm.NewComponentField(ctx, visibility),
-		}
 		for _, item := range req.GetItems() {
-			a, err := newStandaloneActivity(ctx, &workflowservice.StartActivityExecutionRequest{
+			err := collection.scheduleItem(ctx, item.GetActivityId(), &workflowservice.StartActivityExecutionRequest{
 				ActivityType:           &commonpb.ActivityType{Name: req.GetActivityType()},
 				TaskQueue:              &taskqueuepb.TaskQueue{Name: req.GetTaskQueue()},
 				Input:                  item.GetInput(),
@@ -133,15 +164,10 @@ func (h *handler) StartActivityCollection(ctx context.Context, req *collectionpb
 				StartToCloseTimeout:    req.GetStartToCloseTimeout(),
 				HeartbeatTimeout:       req.GetHeartbeatTimeout(),
 				RetryPolicy:            common.CloneProto(req.GetRetryPolicy()),
-			}, true)
+			})
 			if err != nil {
 				return nil, err
 			}
-			a.CollectionItemId = item.GetActivityId()
-			if err := TransitionScheduled.Apply(a, ctx, nil); err != nil {
-				return nil, err
-			}
-			collection.Items[item.GetActivityId()] = chasm.NewComponentField(ctx, a)
 		}
 		return collection, nil
 	}, nil, chasm.WithRequestID(req.GetRequestId()),
@@ -246,4 +272,39 @@ func (h *collectionFrontend) PollActivityCollection(ctx context.Context, req *co
 	req = common.CloneProto(req)
 	req.NamespaceId = namespaceID.String()
 	return h.history.PollActivityCollection(ctx, req)
+}
+
+const (
+	serverBatchRecoveryWindow = time.Minute
+	serverBatchMaxLifetime    = 5 * time.Minute
+)
+
+// ActivityBatchLocator is the immutable reservation for one test activity ID.
+type ActivityBatchLocator struct {
+	chasm.UnimplementedComponent
+	*activitystatepb.ActivityBatchLocatorState
+}
+
+func (l *ActivityBatchLocator) LifecycleState(chasm.Context) chasm.LifecycleState {
+	if l.GetExpired() {
+		return chasm.LifecycleStateCompleted
+	}
+	return chasm.LifecycleStateRunning
+}
+
+func (*ActivityBatchLocator) ContextMetadata(chasm.Context) map[string]string {
+	return nil
+}
+
+func (l *ActivityBatchLocator) Terminate(
+	_ chasm.MutableContext,
+	_ chasm.TerminateComponentRequest,
+) (chasm.TerminateComponentResponse, error) {
+	l.expire()
+	return chasm.TerminateComponentResponse{}, nil
+}
+
+func (l *ActivityBatchLocator) expire() {
+	l.Expired = true
+	l.GetLocation().ProposedItems = nil
 }

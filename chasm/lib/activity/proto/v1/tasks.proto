@@ -73,3 +73,5 @@ message WorkerCommandDispatchTask {
 
 // CancelCommand requests the worker to cancel the running activity.
 message CancelCommand {}
+
+message ActivityBatchLocatorExpiry {}

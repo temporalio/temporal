@@ -14,6 +14,7 @@ import (
 	v1 "go.temporal.io/api/workflowservice/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -935,11 +936,524 @@ func (x *UpdateActivityExecutionOptionsResponse) GetFrontendResponse() *v1.Updat
 	return nil
 }
 
+type ReserveActivityBatchRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace of the activity.
+	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// The Activity ID whose locator is being reserved.
+	ActivityId string `protobuf:"bytes,2,opt,name=activity_id,json=activityId,proto3" json:"activity_id,omitempty"`
+	// Proposed locator to persist if the Activity ID has no owner.
+	Location      *ActivityBatchLocation `protobuf:"bytes,3,opt,name=location,proto3" json:"location,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReserveActivityBatchRequest) Reset() {
+	*x = ReserveActivityBatchRequest{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReserveActivityBatchRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReserveActivityBatchRequest) ProtoMessage() {}
+
+func (x *ReserveActivityBatchRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReserveActivityBatchRequest.ProtoReflect.Descriptor instead.
+func (*ReserveActivityBatchRequest) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *ReserveActivityBatchRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
+}
+
+func (x *ReserveActivityBatchRequest) GetActivityId() string {
+	if x != nil {
+		return x.ActivityId
+	}
+	return ""
+}
+
+func (x *ReserveActivityBatchRequest) GetLocation() *ActivityBatchLocation {
+	if x != nil {
+		return x.Location
+	}
+	return nil
+}
+
+type GetActivityBatchLocationRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace of the activity.
+	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// Activity ID to resolve.
+	ActivityId string `protobuf:"bytes,2,opt,name=activity_id,json=activityId,proto3" json:"activity_id,omitempty"`
+	// Whether to return the proposed items when this ID is the leader.
+	IncludeProposal bool `protobuf:"varint,3,opt,name=include_proposal,json=includeProposal,proto3" json:"include_proposal,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *GetActivityBatchLocationRequest) Reset() {
+	*x = GetActivityBatchLocationRequest{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetActivityBatchLocationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetActivityBatchLocationRequest) ProtoMessage() {}
+
+func (x *GetActivityBatchLocationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetActivityBatchLocationRequest.ProtoReflect.Descriptor instead.
+func (*GetActivityBatchLocationRequest) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *GetActivityBatchLocationRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
+}
+
+func (x *GetActivityBatchLocationRequest) GetActivityId() string {
+	if x != nil {
+		return x.ActivityId
+	}
+	return ""
+}
+
+func (x *GetActivityBatchLocationRequest) GetIncludeProposal() bool {
+	if x != nil {
+		return x.IncludeProposal
+	}
+	return false
+}
+
+type CommitActivityBatchRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace of the collection and its items.
+	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// Stable ID of the collection being finalized.
+	CollectionId string `protobuf:"bytes,2,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
+	// Time of the leader reservation.
+	ReservedAt *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=reserved_at,json=reservedAt,proto3" json:"reserved_at,omitempty"`
+	// The items reserved for this collection, in proposed order.
+	Items []*v1.StartActivityExecutionRequest `protobuf:"bytes,4,rep,name=items,proto3" json:"items,omitempty"`
+	// Run IDs of the item reservations, in the same order as items.
+	LocatorRunIds []string `protobuf:"bytes,5,rep,name=locator_run_ids,json=locatorRunIds,proto3" json:"locator_run_ids,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CommitActivityBatchRequest) Reset() {
+	*x = CommitActivityBatchRequest{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommitActivityBatchRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommitActivityBatchRequest) ProtoMessage() {}
+
+func (x *CommitActivityBatchRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommitActivityBatchRequest.ProtoReflect.Descriptor instead.
+func (*CommitActivityBatchRequest) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *CommitActivityBatchRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
+}
+
+func (x *CommitActivityBatchRequest) GetCollectionId() string {
+	if x != nil {
+		return x.CollectionId
+	}
+	return ""
+}
+
+func (x *CommitActivityBatchRequest) GetReservedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ReservedAt
+	}
+	return nil
+}
+
+func (x *CommitActivityBatchRequest) GetItems() []*v1.StartActivityExecutionRequest {
+	if x != nil {
+		return x.Items
+	}
+	return nil
+}
+
+func (x *CommitActivityBatchRequest) GetLocatorRunIds() []string {
+	if x != nil {
+		return x.LocatorRunIds
+	}
+	return nil
+}
+
+type CommitActivityBatchResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Run ID of the finalized collection.
+	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// True if this call created the collection.
+	Created       bool `protobuf:"varint,2,opt,name=created,proto3" json:"created,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CommitActivityBatchResponse) Reset() {
+	*x = CommitActivityBatchResponse{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CommitActivityBatchResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CommitActivityBatchResponse) ProtoMessage() {}
+
+func (x *CommitActivityBatchResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CommitActivityBatchResponse.ProtoReflect.Descriptor instead.
+func (*CommitActivityBatchResponse) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *CommitActivityBatchResponse) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *CommitActivityBatchResponse) GetCreated() bool {
+	if x != nil {
+		return x.Created
+	}
+	return false
+}
+
+type DeleteActivityBatchLocatorRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace of the locator and its collection.
+	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// Activity ID used to route to the locator shard.
+	ActivityId string `protobuf:"bytes,2,opt,name=activity_id,json=activityId,proto3" json:"activity_id,omitempty"`
+	// Exact run to remove, including after its current pointer has been deleted.
+	LocatorRunId string `protobuf:"bytes,3,opt,name=locator_run_id,json=locatorRunId,proto3" json:"locator_run_id,omitempty"`
+	// Collection that owns the reservation.
+	CollectionId  string `protobuf:"bytes,4,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteActivityBatchLocatorRequest) Reset() {
+	*x = DeleteActivityBatchLocatorRequest{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteActivityBatchLocatorRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteActivityBatchLocatorRequest) ProtoMessage() {}
+
+func (x *DeleteActivityBatchLocatorRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteActivityBatchLocatorRequest.ProtoReflect.Descriptor instead.
+func (*DeleteActivityBatchLocatorRequest) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *DeleteActivityBatchLocatorRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
+}
+
+func (x *DeleteActivityBatchLocatorRequest) GetActivityId() string {
+	if x != nil {
+		return x.ActivityId
+	}
+	return ""
+}
+
+func (x *DeleteActivityBatchLocatorRequest) GetLocatorRunId() string {
+	if x != nil {
+		return x.LocatorRunId
+	}
+	return ""
+}
+
+func (x *DeleteActivityBatchLocatorRequest) GetCollectionId() string {
+	if x != nil {
+		return x.CollectionId
+	}
+	return ""
+}
+
+type DeleteActivityBatchLocatorResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DeleteActivityBatchLocatorResponse) Reset() {
+	*x = DeleteActivityBatchLocatorResponse{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DeleteActivityBatchLocatorResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DeleteActivityBatchLocatorResponse) ProtoMessage() {}
+
+func (x *DeleteActivityBatchLocatorResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DeleteActivityBatchLocatorResponse.ProtoReflect.Descriptor instead.
+func (*DeleteActivityBatchLocatorResponse) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{25}
+}
+
+type PollActivityBatchItemRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Namespace of the collection and item.
+	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
+	// Namespace name used for polling limits.
+	Namespace string `protobuf:"bytes,2,opt,name=namespace,proto3" json:"namespace,omitempty"`
+	// Collection containing the activity.
+	CollectionId string `protobuf:"bytes,3,opt,name=collection_id,json=collectionId,proto3" json:"collection_id,omitempty"`
+	// Activity ID within the collection.
+	ActivityId string `protobuf:"bytes,4,opt,name=activity_id,json=activityId,proto3" json:"activity_id,omitempty"`
+	// Optional run ID supplied by the caller.
+	RunId string `protobuf:"bytes,5,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Whether to wait for completion. Otherwise, verify the item and return its run ID.
+	Wait          bool `protobuf:"varint,6,opt,name=wait,proto3" json:"wait,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PollActivityBatchItemRequest) Reset() {
+	*x = PollActivityBatchItemRequest{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PollActivityBatchItemRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PollActivityBatchItemRequest) ProtoMessage() {}
+
+func (x *PollActivityBatchItemRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PollActivityBatchItemRequest.ProtoReflect.Descriptor instead.
+func (*PollActivityBatchItemRequest) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *PollActivityBatchItemRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
+}
+
+func (x *PollActivityBatchItemRequest) GetNamespace() string {
+	if x != nil {
+		return x.Namespace
+	}
+	return ""
+}
+
+func (x *PollActivityBatchItemRequest) GetCollectionId() string {
+	if x != nil {
+		return x.CollectionId
+	}
+	return ""
+}
+
+func (x *PollActivityBatchItemRequest) GetActivityId() string {
+	if x != nil {
+		return x.ActivityId
+	}
+	return ""
+}
+
+func (x *PollActivityBatchItemRequest) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *PollActivityBatchItemRequest) GetWait() bool {
+	if x != nil {
+		return x.Wait
+	}
+	return false
+}
+
+type PollActivityBatchItemResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Run ID of the containing collection.
+	RunId string `protobuf:"bytes,1,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Individual activity outcome returned to the caller.
+	FrontendResponse *v1.PollActivityExecutionResponse `protobuf:"bytes,2,opt,name=frontend_response,json=frontendResponse,proto3" json:"frontend_response,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *PollActivityBatchItemResponse) Reset() {
+	*x = PollActivityBatchItemResponse{}
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PollActivityBatchItemResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PollActivityBatchItemResponse) ProtoMessage() {}
+
+func (x *PollActivityBatchItemResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PollActivityBatchItemResponse.ProtoReflect.Descriptor instead.
+func (*PollActivityBatchItemResponse) Descriptor() ([]byte, []int) {
+	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *PollActivityBatchItemResponse) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *PollActivityBatchItemResponse) GetFrontendResponse() *v1.PollActivityExecutionResponse {
+	if x != nil {
+		return x.FrontendResponse
+	}
+	return nil
+}
+
 var File_temporal_server_chasm_lib_activity_proto_v1_request_response_proto protoreflect.FileDescriptor
 
 const file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDesc = "" +
 	"\n" +
-	"Btemporal/server/chasm/lib/activity/proto/v1/request_response.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a6temporal/api/workflowservice/v1/request_response.proto\"\xad\x01\n" +
+	"Btemporal/server/chasm/lib/activity/proto/v1/request_response.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a@temporal/server/chasm/lib/activity/proto/v1/activity_state.proto\x1a\x1fgoogle/protobuf/timestamp.proto\x1a6temporal/api/workflowservice/v1/request_response.proto\"\xad\x01\n" +
 	"\x1dStartActivityExecutionRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12i\n" +
 	"\x10frontend_request\x18\x02 \x01(\v2>.temporal.api.workflowservice.v1.StartActivityExecutionRequestR\x0ffrontendRequest\"\x8e\x01\n" +
@@ -983,7 +1497,45 @@ const file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_ra
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12q\n" +
 	"\x10frontend_request\x18\x02 \x01(\v2F.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequestR\x0ffrontendRequest\"\x9e\x01\n" +
 	"&UpdateActivityExecutionOptionsResponse\x12t\n" +
-	"\x11frontend_response\x18\x01 \x01(\v2G.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponseR\x10frontendResponseBDZBgo.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypbb\x06proto3"
+	"\x11frontend_response\x18\x01 \x01(\v2G.temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponseR\x10frontendResponse\"\xc1\x01\n" +
+	"\x1bReserveActivityBatchRequest\x12!\n" +
+	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
+	"\vactivity_id\x18\x02 \x01(\tR\n" +
+	"activityId\x12^\n" +
+	"\blocation\x18\x03 \x01(\v2B.temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocationR\blocation\"\x90\x01\n" +
+	"\x1fGetActivityBatchLocationRequest\x12!\n" +
+	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
+	"\vactivity_id\x18\x02 \x01(\tR\n" +
+	"activityId\x12)\n" +
+	"\x10include_proposal\x18\x03 \x01(\bR\x0fincludeProposal\"\x9f\x02\n" +
+	"\x1aCommitActivityBatchRequest\x12!\n" +
+	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12#\n" +
+	"\rcollection_id\x18\x02 \x01(\tR\fcollectionId\x12;\n" +
+	"\vreserved_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"reservedAt\x12T\n" +
+	"\x05items\x18\x04 \x03(\v2>.temporal.api.workflowservice.v1.StartActivityExecutionRequestR\x05items\x12&\n" +
+	"\x0flocator_run_ids\x18\x05 \x03(\tR\rlocatorRunIds\"N\n" +
+	"\x1bCommitActivityBatchResponse\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12\x18\n" +
+	"\acreated\x18\x02 \x01(\bR\acreated\"\xb2\x01\n" +
+	"!DeleteActivityBatchLocatorRequest\x12!\n" +
+	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1f\n" +
+	"\vactivity_id\x18\x02 \x01(\tR\n" +
+	"activityId\x12$\n" +
+	"\x0elocator_run_id\x18\x03 \x01(\tR\flocatorRunId\x12#\n" +
+	"\rcollection_id\x18\x04 \x01(\tR\fcollectionId\"$\n" +
+	"\"DeleteActivityBatchLocatorResponse\"\xd0\x01\n" +
+	"\x1cPollActivityBatchItemRequest\x12!\n" +
+	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x1c\n" +
+	"\tnamespace\x18\x02 \x01(\tR\tnamespace\x12#\n" +
+	"\rcollection_id\x18\x03 \x01(\tR\fcollectionId\x12\x1f\n" +
+	"\vactivity_id\x18\x04 \x01(\tR\n" +
+	"activityId\x12\x15\n" +
+	"\x06run_id\x18\x05 \x01(\tR\x05runId\x12\x12\n" +
+	"\x04wait\x18\x06 \x01(\bR\x04wait\"\xa3\x01\n" +
+	"\x1dPollActivityBatchItemResponse\x12\x15\n" +
+	"\x06run_id\x18\x01 \x01(\tR\x05runId\x12k\n" +
+	"\x11frontend_response\x18\x02 \x01(\v2>.temporal.api.workflowservice.v1.PollActivityExecutionResponseR\x10frontendResponseBDZBgo.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypbb\x06proto3"
 
 var (
 	file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescOnce sync.Once
@@ -997,7 +1549,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_raw
 	return file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDescData
 }
 
-var file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_msgTypes = make([]protoimpl.MessageInfo, 28)
 var file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_goTypes = []any{
 	(*StartActivityExecutionRequest)(nil),             // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionRequest
 	(*StartActivityExecutionResponse)(nil),            // 1: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse
@@ -1019,41 +1571,55 @@ var file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_goTy
 	(*ResetActivityExecutionResponse)(nil),            // 17: temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionResponse
 	(*UpdateActivityExecutionOptionsRequest)(nil),     // 18: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest
 	(*UpdateActivityExecutionOptionsResponse)(nil),    // 19: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse
-	(*v1.StartActivityExecutionRequest)(nil),          // 20: temporal.api.workflowservice.v1.StartActivityExecutionRequest
-	(*v1.StartActivityExecutionResponse)(nil),         // 21: temporal.api.workflowservice.v1.StartActivityExecutionResponse
-	(*v1.DescribeActivityExecutionRequest)(nil),       // 22: temporal.api.workflowservice.v1.DescribeActivityExecutionRequest
-	(*v1.DescribeActivityExecutionResponse)(nil),      // 23: temporal.api.workflowservice.v1.DescribeActivityExecutionResponse
-	(*v1.PollActivityExecutionRequest)(nil),           // 24: temporal.api.workflowservice.v1.PollActivityExecutionRequest
-	(*v1.PollActivityExecutionResponse)(nil),          // 25: temporal.api.workflowservice.v1.PollActivityExecutionResponse
-	(*v1.TerminateActivityExecutionRequest)(nil),      // 26: temporal.api.workflowservice.v1.TerminateActivityExecutionRequest
-	(*v1.RequestCancelActivityExecutionRequest)(nil),  // 27: temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest
-	(*v1.DeleteActivityExecutionRequest)(nil),         // 28: temporal.api.workflowservice.v1.DeleteActivityExecutionRequest
-	(*v1.PauseActivityExecutionRequest)(nil),          // 29: temporal.api.workflowservice.v1.PauseActivityExecutionRequest
-	(*v1.UnpauseActivityExecutionRequest)(nil),        // 30: temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest
-	(*v1.ResetActivityExecutionRequest)(nil),          // 31: temporal.api.workflowservice.v1.ResetActivityExecutionRequest
-	(*v1.UpdateActivityExecutionOptionsRequest)(nil),  // 32: temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest
-	(*v1.UpdateActivityExecutionOptionsResponse)(nil), // 33: temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse
+	(*ReserveActivityBatchRequest)(nil),               // 20: temporal.server.chasm.lib.activity.proto.v1.ReserveActivityBatchRequest
+	(*GetActivityBatchLocationRequest)(nil),           // 21: temporal.server.chasm.lib.activity.proto.v1.GetActivityBatchLocationRequest
+	(*CommitActivityBatchRequest)(nil),                // 22: temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchRequest
+	(*CommitActivityBatchResponse)(nil),               // 23: temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchResponse
+	(*DeleteActivityBatchLocatorRequest)(nil),         // 24: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorRequest
+	(*DeleteActivityBatchLocatorResponse)(nil),        // 25: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorResponse
+	(*PollActivityBatchItemRequest)(nil),              // 26: temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemRequest
+	(*PollActivityBatchItemResponse)(nil),             // 27: temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemResponse
+	(*v1.StartActivityExecutionRequest)(nil),          // 28: temporal.api.workflowservice.v1.StartActivityExecutionRequest
+	(*v1.StartActivityExecutionResponse)(nil),         // 29: temporal.api.workflowservice.v1.StartActivityExecutionResponse
+	(*v1.DescribeActivityExecutionRequest)(nil),       // 30: temporal.api.workflowservice.v1.DescribeActivityExecutionRequest
+	(*v1.DescribeActivityExecutionResponse)(nil),      // 31: temporal.api.workflowservice.v1.DescribeActivityExecutionResponse
+	(*v1.PollActivityExecutionRequest)(nil),           // 32: temporal.api.workflowservice.v1.PollActivityExecutionRequest
+	(*v1.PollActivityExecutionResponse)(nil),          // 33: temporal.api.workflowservice.v1.PollActivityExecutionResponse
+	(*v1.TerminateActivityExecutionRequest)(nil),      // 34: temporal.api.workflowservice.v1.TerminateActivityExecutionRequest
+	(*v1.RequestCancelActivityExecutionRequest)(nil),  // 35: temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest
+	(*v1.DeleteActivityExecutionRequest)(nil),         // 36: temporal.api.workflowservice.v1.DeleteActivityExecutionRequest
+	(*v1.PauseActivityExecutionRequest)(nil),          // 37: temporal.api.workflowservice.v1.PauseActivityExecutionRequest
+	(*v1.UnpauseActivityExecutionRequest)(nil),        // 38: temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest
+	(*v1.ResetActivityExecutionRequest)(nil),          // 39: temporal.api.workflowservice.v1.ResetActivityExecutionRequest
+	(*v1.UpdateActivityExecutionOptionsRequest)(nil),  // 40: temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest
+	(*v1.UpdateActivityExecutionOptionsResponse)(nil), // 41: temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse
+	(*ActivityBatchLocation)(nil),                     // 42: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation
+	(*timestamppb.Timestamp)(nil),                     // 43: google.protobuf.Timestamp
 }
 var file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_depIdxs = []int32{
-	20, // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.StartActivityExecutionRequest
-	21, // 1: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.StartActivityExecutionResponse
-	22, // 2: temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.DescribeActivityExecutionRequest
-	23, // 3: temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.DescribeActivityExecutionResponse
-	24, // 4: temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.PollActivityExecutionRequest
-	25, // 5: temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.PollActivityExecutionResponse
-	26, // 6: temporal.server.chasm.lib.activity.proto.v1.TerminateActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.TerminateActivityExecutionRequest
-	27, // 7: temporal.server.chasm.lib.activity.proto.v1.RequestCancelActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest
-	28, // 8: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.DeleteActivityExecutionRequest
-	29, // 9: temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.PauseActivityExecutionRequest
-	30, // 10: temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest
-	31, // 11: temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.ResetActivityExecutionRequest
-	32, // 12: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest
-	33, // 13: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse
-	14, // [14:14] is the sub-list for method output_type
-	14, // [14:14] is the sub-list for method input_type
-	14, // [14:14] is the sub-list for extension type_name
-	14, // [14:14] is the sub-list for extension extendee
-	0,  // [0:14] is the sub-list for field type_name
+	28, // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.StartActivityExecutionRequest
+	29, // 1: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.StartActivityExecutionResponse
+	30, // 2: temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.DescribeActivityExecutionRequest
+	31, // 3: temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.DescribeActivityExecutionResponse
+	32, // 4: temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.PollActivityExecutionRequest
+	33, // 5: temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.PollActivityExecutionResponse
+	34, // 6: temporal.server.chasm.lib.activity.proto.v1.TerminateActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.TerminateActivityExecutionRequest
+	35, // 7: temporal.server.chasm.lib.activity.proto.v1.RequestCancelActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.RequestCancelActivityExecutionRequest
+	36, // 8: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.DeleteActivityExecutionRequest
+	37, // 9: temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.PauseActivityExecutionRequest
+	38, // 10: temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.UnpauseActivityExecutionRequest
+	39, // 11: temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.ResetActivityExecutionRequest
+	40, // 12: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest.frontend_request:type_name -> temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsRequest
+	41, // 13: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse
+	42, // 14: temporal.server.chasm.lib.activity.proto.v1.ReserveActivityBatchRequest.location:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation
+	43, // 15: temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchRequest.reserved_at:type_name -> google.protobuf.Timestamp
+	28, // 16: temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchRequest.items:type_name -> temporal.api.workflowservice.v1.StartActivityExecutionRequest
+	33, // 17: temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemResponse.frontend_response:type_name -> temporal.api.workflowservice.v1.PollActivityExecutionResponse
+	18, // [18:18] is the sub-list for method output_type
+	18, // [18:18] is the sub-list for method input_type
+	18, // [18:18] is the sub-list for extension type_name
+	18, // [18:18] is the sub-list for extension extendee
+	0,  // [0:18] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_init() }
@@ -1061,13 +1627,14 @@ func file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_ini
 	if File_temporal_server_chasm_lib_activity_proto_v1_request_response_proto != nil {
 		return
 	}
+	file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDesc), len(file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   20,
+			NumMessages:   28,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -441,3 +441,242 @@ var ActivityService_ServiceDesc = grpc.ServiceDesc{
 	Streams:  []grpc.StreamDesc{},
 	Metadata: "temporal/server/chasm/lib/activity/proto/v1/service.proto",
 }
+
+const (
+	ActivityBatchHistoryService_ReserveActivityBatch_FullMethodName       = "/temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService/ReserveActivityBatch"
+	ActivityBatchHistoryService_GetActivityBatchLocation_FullMethodName   = "/temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService/GetActivityBatchLocation"
+	ActivityBatchHistoryService_CommitActivityBatch_FullMethodName        = "/temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService/CommitActivityBatch"
+	ActivityBatchHistoryService_PollActivityBatchItem_FullMethodName      = "/temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService/PollActivityBatchItem"
+	ActivityBatchHistoryService_DeleteActivityBatchLocator_FullMethodName = "/temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService/DeleteActivityBatchLocator"
+)
+
+// ActivityBatchHistoryServiceClient is the client API for ActivityBatchHistoryService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type ActivityBatchHistoryServiceClient interface {
+	ReserveActivityBatch(ctx context.Context, in *ReserveActivityBatchRequest, opts ...grpc.CallOption) (*ActivityBatchLocation, error)
+	GetActivityBatchLocation(ctx context.Context, in *GetActivityBatchLocationRequest, opts ...grpc.CallOption) (*ActivityBatchLocation, error)
+	CommitActivityBatch(ctx context.Context, in *CommitActivityBatchRequest, opts ...grpc.CallOption) (*CommitActivityBatchResponse, error)
+	PollActivityBatchItem(ctx context.Context, in *PollActivityBatchItemRequest, opts ...grpc.CallOption) (*PollActivityBatchItemResponse, error)
+	DeleteActivityBatchLocator(ctx context.Context, in *DeleteActivityBatchLocatorRequest, opts ...grpc.CallOption) (*DeleteActivityBatchLocatorResponse, error)
+}
+
+type activityBatchHistoryServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewActivityBatchHistoryServiceClient(cc grpc.ClientConnInterface) ActivityBatchHistoryServiceClient {
+	return &activityBatchHistoryServiceClient{cc}
+}
+
+func (c *activityBatchHistoryServiceClient) ReserveActivityBatch(ctx context.Context, in *ReserveActivityBatchRequest, opts ...grpc.CallOption) (*ActivityBatchLocation, error) {
+	out := new(ActivityBatchLocation)
+	err := c.cc.Invoke(ctx, ActivityBatchHistoryService_ReserveActivityBatch_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *activityBatchHistoryServiceClient) GetActivityBatchLocation(ctx context.Context, in *GetActivityBatchLocationRequest, opts ...grpc.CallOption) (*ActivityBatchLocation, error) {
+	out := new(ActivityBatchLocation)
+	err := c.cc.Invoke(ctx, ActivityBatchHistoryService_GetActivityBatchLocation_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *activityBatchHistoryServiceClient) CommitActivityBatch(ctx context.Context, in *CommitActivityBatchRequest, opts ...grpc.CallOption) (*CommitActivityBatchResponse, error) {
+	out := new(CommitActivityBatchResponse)
+	err := c.cc.Invoke(ctx, ActivityBatchHistoryService_CommitActivityBatch_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *activityBatchHistoryServiceClient) PollActivityBatchItem(ctx context.Context, in *PollActivityBatchItemRequest, opts ...grpc.CallOption) (*PollActivityBatchItemResponse, error) {
+	out := new(PollActivityBatchItemResponse)
+	err := c.cc.Invoke(ctx, ActivityBatchHistoryService_PollActivityBatchItem_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *activityBatchHistoryServiceClient) DeleteActivityBatchLocator(ctx context.Context, in *DeleteActivityBatchLocatorRequest, opts ...grpc.CallOption) (*DeleteActivityBatchLocatorResponse, error) {
+	out := new(DeleteActivityBatchLocatorResponse)
+	err := c.cc.Invoke(ctx, ActivityBatchHistoryService_DeleteActivityBatchLocator_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ActivityBatchHistoryServiceServer is the server API for ActivityBatchHistoryService service.
+// All implementations must embed UnimplementedActivityBatchHistoryServiceServer
+// for forward compatibility
+type ActivityBatchHistoryServiceServer interface {
+	ReserveActivityBatch(context.Context, *ReserveActivityBatchRequest) (*ActivityBatchLocation, error)
+	GetActivityBatchLocation(context.Context, *GetActivityBatchLocationRequest) (*ActivityBatchLocation, error)
+	CommitActivityBatch(context.Context, *CommitActivityBatchRequest) (*CommitActivityBatchResponse, error)
+	PollActivityBatchItem(context.Context, *PollActivityBatchItemRequest) (*PollActivityBatchItemResponse, error)
+	DeleteActivityBatchLocator(context.Context, *DeleteActivityBatchLocatorRequest) (*DeleteActivityBatchLocatorResponse, error)
+	mustEmbedUnimplementedActivityBatchHistoryServiceServer()
+}
+
+// UnimplementedActivityBatchHistoryServiceServer must be embedded to have forward compatible implementations.
+type UnimplementedActivityBatchHistoryServiceServer struct {
+}
+
+func (UnimplementedActivityBatchHistoryServiceServer) ReserveActivityBatch(context.Context, *ReserveActivityBatchRequest) (*ActivityBatchLocation, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReserveActivityBatch not implemented")
+}
+func (UnimplementedActivityBatchHistoryServiceServer) GetActivityBatchLocation(context.Context, *GetActivityBatchLocationRequest) (*ActivityBatchLocation, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetActivityBatchLocation not implemented")
+}
+func (UnimplementedActivityBatchHistoryServiceServer) CommitActivityBatch(context.Context, *CommitActivityBatchRequest) (*CommitActivityBatchResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method CommitActivityBatch not implemented")
+}
+func (UnimplementedActivityBatchHistoryServiceServer) PollActivityBatchItem(context.Context, *PollActivityBatchItemRequest) (*PollActivityBatchItemResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PollActivityBatchItem not implemented")
+}
+func (UnimplementedActivityBatchHistoryServiceServer) DeleteActivityBatchLocator(context.Context, *DeleteActivityBatchLocatorRequest) (*DeleteActivityBatchLocatorResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DeleteActivityBatchLocator not implemented")
+}
+func (UnimplementedActivityBatchHistoryServiceServer) mustEmbedUnimplementedActivityBatchHistoryServiceServer() {
+}
+
+// UnsafeActivityBatchHistoryServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to ActivityBatchHistoryServiceServer will
+// result in compilation errors.
+type UnsafeActivityBatchHistoryServiceServer interface {
+	mustEmbedUnimplementedActivityBatchHistoryServiceServer()
+}
+
+func RegisterActivityBatchHistoryServiceServer(s grpc.ServiceRegistrar, srv ActivityBatchHistoryServiceServer) {
+	s.RegisterService(&ActivityBatchHistoryService_ServiceDesc, srv)
+}
+
+func _ActivityBatchHistoryService_ReserveActivityBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReserveActivityBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ActivityBatchHistoryServiceServer).ReserveActivityBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ActivityBatchHistoryService_ReserveActivityBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ActivityBatchHistoryServiceServer).ReserveActivityBatch(ctx, req.(*ReserveActivityBatchRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ActivityBatchHistoryService_GetActivityBatchLocation_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetActivityBatchLocationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ActivityBatchHistoryServiceServer).GetActivityBatchLocation(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ActivityBatchHistoryService_GetActivityBatchLocation_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ActivityBatchHistoryServiceServer).GetActivityBatchLocation(ctx, req.(*GetActivityBatchLocationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ActivityBatchHistoryService_CommitActivityBatch_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CommitActivityBatchRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ActivityBatchHistoryServiceServer).CommitActivityBatch(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ActivityBatchHistoryService_CommitActivityBatch_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ActivityBatchHistoryServiceServer).CommitActivityBatch(ctx, req.(*CommitActivityBatchRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ActivityBatchHistoryService_PollActivityBatchItem_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PollActivityBatchItemRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ActivityBatchHistoryServiceServer).PollActivityBatchItem(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ActivityBatchHistoryService_PollActivityBatchItem_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ActivityBatchHistoryServiceServer).PollActivityBatchItem(ctx, req.(*PollActivityBatchItemRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ActivityBatchHistoryService_DeleteActivityBatchLocator_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteActivityBatchLocatorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ActivityBatchHistoryServiceServer).DeleteActivityBatchLocator(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ActivityBatchHistoryService_DeleteActivityBatchLocator_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ActivityBatchHistoryServiceServer).DeleteActivityBatchLocator(ctx, req.(*DeleteActivityBatchLocatorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// ActivityBatchHistoryService_ServiceDesc is the grpc.ServiceDesc for ActivityBatchHistoryService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var ActivityBatchHistoryService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService",
+	HandlerType: (*ActivityBatchHistoryServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ReserveActivityBatch",
+			Handler:    _ActivityBatchHistoryService_ReserveActivityBatch_Handler,
+		},
+		{
+			MethodName: "GetActivityBatchLocation",
+			Handler:    _ActivityBatchHistoryService_GetActivityBatchLocation_Handler,
+		},
+		{
+			MethodName: "CommitActivityBatch",
+			Handler:    _ActivityBatchHistoryService_CommitActivityBatch_Handler,
+		},
+		{
+			MethodName: "PollActivityBatchItem",
+			Handler:    _ActivityBatchHistoryService_PollActivityBatchItem_Handler,
+		},
+		{
+			MethodName: "DeleteActivityBatchLocator",
+			Handler:    _ActivityBatchHistoryService_DeleteActivityBatchLocator_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "temporal/server/chasm/lib/activity/proto/v1/service.proto",
+}

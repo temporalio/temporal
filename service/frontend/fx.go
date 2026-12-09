@@ -169,6 +169,7 @@ var Module = fx.Options(
 	chasmcallback.Module,
 	namespacereplication.Module,
 	activity.FrontendModule,
+	activity.FrontendRPCModule,
 	fx.Provide(visibility.ChasmVisibilityManagerProvider),
 	fx.Provide(chasm.ChasmVisibilityInterceptorProvider),
 )

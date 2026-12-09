@@ -1,6 +1,8 @@
 package activity
 
 import (
+	"time"
+
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -30,6 +32,30 @@ var (
 		"activity.enableDeferredTaskStarted",
 		false,
 		`Defers persisting worker pickup for eligible standalone activities during the PoC's 10-second recovery window.`,
+	)
+
+	EnableServerBatching = dynamicconfig.NewNamespaceBoolSetting(
+		"activity.enableServerBatching",
+		false,
+		`Admits new standalone activity starts to the server batching experiment for IDs with the configured prefix.`,
+	)
+
+	ServerBatchActivityIDPrefix = dynamicconfig.NewNamespaceStringSetting(
+		"activity.serverBatchActivityIDPrefix",
+		"",
+		`Reserves an Activity ID prefix for server batching. Keep it configured while existing batched activities are accessible.`,
+	)
+
+	ServerBatchMaxSize = dynamicconfig.NewNamespaceIntSetting(
+		"activity.serverBatchMaxSize",
+		4,
+		`Maximum number of starts in a new Frontend batch, clamped to 1 through 16.`,
+	)
+
+	ServerBatchMaxWait = dynamicconfig.NewNamespaceDurationSetting(
+		"activity.serverBatchMaxWait",
+		50*time.Millisecond,
+		`Maximum collection wait for a new Frontend batch, clamped to 0 through 1 second.`,
 	)
 
 	LongPollTimeout = dynamicconfig.NewNamespaceDurationSetting(
@@ -100,6 +126,10 @@ type Config struct {
 	DefaultActivityRetryPolicy                dynamicconfig.TypedPropertyFnWithNamespaceFilter[retrypolicy.DefaultRetrySettings]
 	MaxUserMetadataDetailsSize                dynamicconfig.IntPropertyFnWithNamespaceFilter
 	MaxUserMetadataSummarySize                dynamicconfig.IntPropertyFnWithNamespaceFilter
+	ServerBatchActivityIDPrefix               dynamicconfig.StringPropertyFnWithNamespaceFilter
+	ServerBatchMaxSize                        dynamicconfig.IntPropertyFnWithNamespaceFilter
+	ServerBatchMaxWait                        dynamicconfig.DurationPropertyFnWithNamespaceFilter
+	EnableServerBatching                      dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	StartDelayEnabled                         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	VisibilityMaxPageSize                     dynamicconfig.IntPropertyFnWithNamespaceFilter
 }
@@ -123,6 +153,10 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		LongPollBuffer:                            LongPollBuffer.Get(dc),
 		LongPollTimeout:                           LongPollTimeout.Get(dc),
 		MaxIDLengthLimit:                          dynamicconfig.MaxIDLengthLimit.Get(dc),
+		ServerBatchActivityIDPrefix:               ServerBatchActivityIDPrefix.Get(dc),
+		ServerBatchMaxSize:                        ServerBatchMaxSize.Get(dc),
+		ServerBatchMaxWait:                        ServerBatchMaxWait.Get(dc),
+		EnableServerBatching:                      EnableServerBatching.Get(dc),
 		StartDelayEnabled:                         StartDelayEnabled.Get(dc),
 		MutableStateActivityFailureSizeLimitError: dynamicconfig.MutableStateActivityFailureSizeLimitError.Get(dc),
 		MaxUserMetadataDetailsSize:                dynamicconfig.MaxUserMetadataDetailsSize.Get(dc),

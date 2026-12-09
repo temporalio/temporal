@@ -25,13 +25,15 @@ func activityContextFromChasm(ctx chasm.Context) *activityContext {
 }
 
 const (
-	libraryName   = "activity"
-	componentName = "activity"
+	libraryName    = "activity"
+	componentName  = "activity"
+	collectionName = "collection"
 )
 
 var (
-	Archetype   = chasm.FullyQualifiedName(libraryName, componentName)
-	ArchetypeID = chasm.GenerateTypeID(Archetype)
+	Archetype             = chasm.FullyQualifiedName(libraryName, componentName)
+	ArchetypeID           = chasm.GenerateTypeID(Archetype)
+	CollectionArchetypeID = chasm.GenerateTypeID(chasm.FullyQualifiedName(libraryName, collectionName))
 )
 
 type componentOnlyLibrary struct {
@@ -71,9 +73,12 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 			}),
 		),
 		chasm.NewRegistrableComponent[*ActivityCollection](
-			"collection",
+			collectionName,
 			chasm.WithExecutionType(enumspb.EXECUTION_TYPE_ACTIVITY),
 			chasm.WithBusinessIDAlias("CollectionId"),
+		),
+		chasm.NewRegistrableComponent[*ActivityBatchLocator](
+			"batchLocator",
 		),
 	}
 }
@@ -126,10 +131,15 @@ func newLibrary(
 func (l *library) RegisterServices(server *grpc.Server) {
 	server.RegisterService(&activitypb.ActivityService_ServiceDesc, l.handler)
 	collectionpb.RegisterActivityCollectionServiceServer(server, l.handler)
+	activitypb.RegisterActivityBatchHistoryServiceServer(server, l.handler)
 }
 
 func (l *library) Tasks() []*chasm.RegistrableTask {
 	return []*chasm.RegistrableTask{
+		chasm.NewRegistrablePureTask(
+			"batchLocatorExpiry",
+			activityBatchLocatorExpiryHandler{},
+		),
 		chasm.NewRegistrableSideEffectTask(
 			"dispatch",
 			l.activityDispatchTaskHandler,

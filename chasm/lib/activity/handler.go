@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/google/uuid"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -38,17 +39,22 @@ var (
 	}
 )
 
+// DeleteBatchLocatorFn removes a locator after its owning collection expires.
+type DeleteBatchLocatorFn func(context.Context, *activitypb.DeleteActivityBatchLocatorRequest) error
+
 type handler struct {
 	activitypb.UnimplementedActivityServiceServer
 	collectionpb.UnimplementedActivityCollectionServiceServer
-	config            *Config
-	historyHandler    historyservice.HistoryServiceServer
-	callbackValidator callbacks.Validator
-	linkValidator     commonlinks.Validator
-	logger            log.Logger
-	metricsHandler    metrics.Handler
-	matchingClient    resource.MatchingClient
-	namespaceRegistry namespace.Registry
+	activitypb.UnimplementedActivityBatchHistoryServiceServer
+	config             *Config
+	historyHandler     historyservice.HistoryServiceServer
+	callbackValidator  callbacks.Validator
+	linkValidator      commonlinks.Validator
+	logger             log.Logger
+	metricsHandler     metrics.Handler
+	matchingClient     resource.MatchingClient
+	namespaceRegistry  namespace.Registry
+	deleteBatchLocator DeleteBatchLocatorFn
 }
 
 func newHandler(
@@ -60,16 +66,18 @@ func newHandler(
 	logger log.Logger,
 	matchingClient resource.MatchingClient,
 	namespaceRegistry namespace.Registry,
+	deleteBatchLocator DeleteBatchLocatorFn,
 ) *handler {
 	return &handler{
-		config:            config,
-		historyHandler:    historyHandler,
-		callbackValidator: callbackValidator,
-		linkValidator:     linkValidator,
-		logger:            logger,
-		metricsHandler:    metricsHandler,
-		matchingClient:    matchingClient,
-		namespaceRegistry: namespaceRegistry,
+		config:             config,
+		historyHandler:     historyHandler,
+		callbackValidator:  callbackValidator,
+		linkValidator:      linkValidator,
+		logger:             logger,
+		metricsHandler:     metricsHandler,
+		matchingClient:     matchingClient,
+		namespaceRegistry:  namespaceRegistry,
+		deleteBatchLocator: deleteBatchLocator,
 	}
 }
 
@@ -683,4 +691,191 @@ func (h *handler) UpdateActivityExecutionOptions(ctx context.Context, req *activ
 		return nil, err
 	}
 	return response, nil
+}
+
+func (h *handler) ReserveActivityBatch(
+	ctx context.Context,
+	req *activitypb.ReserveActivityBatchRequest,
+) (*activitypb.ActivityBatchLocation, error) {
+	location := req.GetLocation()
+	items := location.GetProposedItems()
+	leader := req.GetActivityId() == location.GetLeaderId()
+	if req.GetActivityId() == "" || location.GetLeaderId() == "" || location.GetRequestId() == "" ||
+		uuid.Validate(location.GetCollectionId()) != nil || req.Size() > maxCollectionRequestBytes+4096 {
+		return nil, serviceerror.NewInvalidArgument("invalid standalone activity batch reservation")
+	}
+	if leader {
+		if len(items) == 0 || len(items) > serverBatchMaxSize || items[0].GetActivityId() != req.GetActivityId() {
+			return nil, serviceerror.NewInvalidArgument("invalid standalone activity batch proposal")
+		}
+	} else if len(items) != 0 || location.GetReservedAt() == nil {
+		return nil, serviceerror.NewInvalidArgument("missing standalone activity batch leader reservation")
+	}
+
+	key := chasm.ExecutionKey{NamespaceID: req.GetNamespaceId(), BusinessID: req.GetActivityId()}
+	var stored *activitypb.ActivityBatchLocation
+	result, err := chasm.StartExecution(ctx, key, func(ctx chasm.MutableContext, _ chasm.NoValue) (*ActivityBatchLocator, error) {
+		stored = common.CloneProto(location)
+		stored.LocatorRunId = ""
+		if leader {
+			stored.ReservedAt = timestamppb.New(ctx.Now(nil))
+		}
+		return &ActivityBatchLocator{ActivityBatchLocatorState: &activitypb.ActivityBatchLocatorState{Location: stored}}, nil
+	}, nil,
+		chasm.WithRequestID(location.GetCollectionId()),
+		chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyRejectDuplicate, chasm.BusinessIDConflictPolicyFail),
+		chasm.WithNoInitialVisibilityTasks(),
+	)
+	if err != nil {
+		var conflict *chasm.ExecutionAlreadyStartedError
+		if !errors.As(err, &conflict) {
+			return nil, err
+		}
+	}
+	if err == nil && result.Created {
+		response := batchLocationWithoutProposal(stored)
+		response.LocatorRunId = result.ExecutionKey.RunID
+		return response, nil
+	}
+	return h.GetActivityBatchLocation(ctx, &activitypb.GetActivityBatchLocationRequest{
+		NamespaceId: req.GetNamespaceId(),
+		ActivityId:  req.GetActivityId(),
+	})
+}
+
+func (h *handler) GetActivityBatchLocation(
+	ctx context.Context,
+	req *activitypb.GetActivityBatchLocationRequest,
+) (*activitypb.ActivityBatchLocation, error) {
+	ref := chasm.NewComponentRef[*ActivityBatchLocator](chasm.ExecutionKey{
+		NamespaceID: req.GetNamespaceId(),
+		BusinessID:  req.GetActivityId(),
+	})
+	return chasm.ReadComponent(ctx, ref, func(locator *ActivityBatchLocator, ctx chasm.Context, _ chasm.NoValue) (*activitypb.ActivityBatchLocation, error) {
+		var location *activitypb.ActivityBatchLocation
+		if req.GetIncludeProposal() {
+			location = common.CloneProto(locator.GetLocation())
+		} else {
+			location = batchLocationWithoutProposal(locator.GetLocation())
+		}
+		location.LocatorRunId = ctx.ExecutionKey().RunID
+		return location, nil
+	}, nil)
+}
+
+func batchLocationWithoutProposal(location *activitypb.ActivityBatchLocation) *activitypb.ActivityBatchLocation {
+	return &activitypb.ActivityBatchLocation{
+		CollectionId: location.GetCollectionId(),
+		LeaderId:     location.GetLeaderId(),
+		RequestId:    location.GetRequestId(),
+		ReservedAt:   common.CloneProto(location.GetReservedAt()),
+	}
+}
+
+func (h *handler) CommitActivityBatch(
+	ctx context.Context,
+	req *activitypb.CommitActivityBatchRequest,
+) (*activitypb.CommitActivityBatchResponse, error) {
+	items := req.GetItems()
+	locatorRunIDs := req.GetLocatorRunIds()
+	if len(items) == 0 || len(items) > serverBatchMaxSize || len(locatorRunIDs) != len(items) || req.Size() > maxCollectionRequestBytes+4096 ||
+		uuid.Validate(req.GetCollectionId()) != nil || req.GetReservedAt() == nil {
+		return nil, serviceerror.NewInvalidArgument("invalid standalone activity batch commit")
+	}
+
+	key := chasm.ExecutionKey{
+		NamespaceID: req.GetNamespaceId(),
+		BusinessID:  req.GetCollectionId(),
+		RunID:       req.GetCollectionId(),
+	}
+	started, err := chasm.StartExecution(ctx, key, func(ctx chasm.MutableContext, _ chasm.NoValue) (*ActivityCollection, error) {
+		if ctx.Now(nil).After(req.GetReservedAt().AsTime().Add(serverBatchRecoveryWindow)) {
+			return nil, serviceerror.NewFailedPrecondition("standalone activity batch reservation has expired")
+		}
+
+		first := items[0]
+		collection, err := newActivityCollection(ctx, len(items), first.GetActivityType().GetName(), first.GetTaskQueue().GetName())
+		if err != nil {
+			return nil, err
+		}
+		collection.LocatorRunIds = make(map[string]string, len(items))
+		for i, item := range items {
+			id := item.GetActivityId()
+			if _, seen := collection.Items[id]; seen || id == "" {
+				return nil, serviceerror.NewInvalidArgument("standalone activity batch requires distinct activity IDs")
+			}
+			if err := uuid.Validate(locatorRunIDs[i]); err != nil {
+				return nil, serviceerror.NewInvalidArgument("invalid standalone activity batch reservation run ID")
+			}
+			collection.LocatorRunIds[id] = locatorRunIDs[i]
+			if err := collection.scheduleItem(ctx, id, item); err != nil {
+				return nil, err
+			}
+		}
+		return collection, nil
+	}, nil,
+		chasm.WithRequestID(req.GetCollectionId()),
+		chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyRejectDuplicate, chasm.BusinessIDConflictPolicyFail),
+	)
+	if err != nil {
+		return nil, err
+	}
+	return &activitypb.CommitActivityBatchResponse{
+		RunId:   started.ExecutionKey.RunID,
+		Created: started.Created,
+	}, nil
+}
+
+func (h *handler) PollActivityBatchItem(
+	ctx context.Context,
+	req *activitypb.PollActivityBatchItemRequest,
+) (*activitypb.PollActivityBatchItemResponse, error) {
+	ref := chasm.NewComponentRef[*ActivityCollection](chasm.ExecutionKey{
+		NamespaceID: req.GetNamespaceId(),
+		BusinessID:  req.GetCollectionId(),
+		RunID:       req.GetRunId(),
+	})
+	if !req.GetWait() {
+		return chasm.ReadComponent(ctx, ref, func(c *ActivityCollection, ctx chasm.Context, _ chasm.NoValue) (*activitypb.PollActivityBatchItemResponse, error) {
+			if _, ok := c.Items[req.GetActivityId()]; !ok {
+				return nil, serviceerror.NewNotFound("activity is not in its collection")
+			}
+			return &activitypb.PollActivityBatchItemResponse{RunId: ctx.ExecutionKey().RunID}, nil
+		}, nil)
+	}
+
+	pollCtx, cancel := contextutil.WithDeadlineBuffer(ctx, h.config.LongPollTimeout(req.GetNamespace()), h.config.LongPollBuffer(req.GetNamespace()))
+	defer cancel()
+	response, _, err := chasm.PollComponent(pollCtx, ref, func(c *ActivityCollection, ctx chasm.Context, _ chasm.NoValue) (*activitypb.PollActivityBatchItemResponse, bool, error) {
+		field, ok := c.Items[req.GetActivityId()]
+		if !ok {
+			return nil, false, serviceerror.NewNotFound("activity is not in its collection")
+		}
+		item := field.Get(ctx)
+		if !item.isTerminal() {
+			return nil, false, nil
+		}
+		return &activitypb.PollActivityBatchItemResponse{
+			RunId:            ctx.ExecutionKey().RunID,
+			FrontendResponse: item.buildPollActivityExecutionResponse(ctx).GetFrontendResponse(),
+		}, true, nil
+	}, nil)
+	if err != nil && pollCtx.Err() != nil {
+		return &activitypb.PollActivityBatchItemResponse{}, nil
+	}
+	return response, err
+}
+
+func (h *handler) DeleteActivityBatchLocator(
+	ctx context.Context,
+	req *activitypb.DeleteActivityBatchLocatorRequest,
+) (*activitypb.DeleteActivityBatchLocatorResponse, error) {
+	if req.GetNamespaceId() == "" || req.GetActivityId() == "" ||
+		uuid.Validate(req.GetLocatorRunId()) != nil || uuid.Validate(req.GetCollectionId()) != nil {
+		return nil, serviceerror.NewInvalidArgument("invalid standalone activity batch locator deletion")
+	}
+	if err := h.deleteBatchLocator(ctx, req); err != nil {
+		return nil, err
+	}
+	return &activitypb.DeleteActivityBatchLocatorResponse{}, nil
 }

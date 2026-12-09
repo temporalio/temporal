@@ -744,3 +744,299 @@ func (this *UpdateActivityExecutionOptionsResponse) Equal(that interface{}) bool
 
 	return proto.Equal(this, that1)
 }
+
+// Marshal an object of type ReserveActivityBatchRequest to the protobuf v3 wire format
+func (val *ReserveActivityBatchRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ReserveActivityBatchRequest from the protobuf v3 wire format
+func (val *ReserveActivityBatchRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ReserveActivityBatchRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ReserveActivityBatchRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ReserveActivityBatchRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ReserveActivityBatchRequest
+	switch t := that.(type) {
+	case *ReserveActivityBatchRequest:
+		that1 = t
+	case ReserveActivityBatchRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type GetActivityBatchLocationRequest to the protobuf v3 wire format
+func (val *GetActivityBatchLocationRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type GetActivityBatchLocationRequest from the protobuf v3 wire format
+func (val *GetActivityBatchLocationRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *GetActivityBatchLocationRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two GetActivityBatchLocationRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *GetActivityBatchLocationRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *GetActivityBatchLocationRequest
+	switch t := that.(type) {
+	case *GetActivityBatchLocationRequest:
+		that1 = t
+	case GetActivityBatchLocationRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type CommitActivityBatchRequest to the protobuf v3 wire format
+func (val *CommitActivityBatchRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type CommitActivityBatchRequest from the protobuf v3 wire format
+func (val *CommitActivityBatchRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *CommitActivityBatchRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two CommitActivityBatchRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *CommitActivityBatchRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *CommitActivityBatchRequest
+	switch t := that.(type) {
+	case *CommitActivityBatchRequest:
+		that1 = t
+	case CommitActivityBatchRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type CommitActivityBatchResponse to the protobuf v3 wire format
+func (val *CommitActivityBatchResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type CommitActivityBatchResponse from the protobuf v3 wire format
+func (val *CommitActivityBatchResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *CommitActivityBatchResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two CommitActivityBatchResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *CommitActivityBatchResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *CommitActivityBatchResponse
+	switch t := that.(type) {
+	case *CommitActivityBatchResponse:
+		that1 = t
+	case CommitActivityBatchResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type DeleteActivityBatchLocatorRequest to the protobuf v3 wire format
+func (val *DeleteActivityBatchLocatorRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type DeleteActivityBatchLocatorRequest from the protobuf v3 wire format
+func (val *DeleteActivityBatchLocatorRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *DeleteActivityBatchLocatorRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two DeleteActivityBatchLocatorRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *DeleteActivityBatchLocatorRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *DeleteActivityBatchLocatorRequest
+	switch t := that.(type) {
+	case *DeleteActivityBatchLocatorRequest:
+		that1 = t
+	case DeleteActivityBatchLocatorRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type DeleteActivityBatchLocatorResponse to the protobuf v3 wire format
+func (val *DeleteActivityBatchLocatorResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type DeleteActivityBatchLocatorResponse from the protobuf v3 wire format
+func (val *DeleteActivityBatchLocatorResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *DeleteActivityBatchLocatorResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two DeleteActivityBatchLocatorResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *DeleteActivityBatchLocatorResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *DeleteActivityBatchLocatorResponse
+	switch t := that.(type) {
+	case *DeleteActivityBatchLocatorResponse:
+		that1 = t
+	case DeleteActivityBatchLocatorResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type PollActivityBatchItemRequest to the protobuf v3 wire format
+func (val *PollActivityBatchItemRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type PollActivityBatchItemRequest from the protobuf v3 wire format
+func (val *PollActivityBatchItemRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *PollActivityBatchItemRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two PollActivityBatchItemRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *PollActivityBatchItemRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *PollActivityBatchItemRequest
+	switch t := that.(type) {
+	case *PollActivityBatchItemRequest:
+		that1 = t
+	case PollActivityBatchItemRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type PollActivityBatchItemResponse to the protobuf v3 wire format
+func (val *PollActivityBatchItemResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type PollActivityBatchItemResponse from the protobuf v3 wire format
+func (val *PollActivityBatchItemResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *PollActivityBatchItemResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two PollActivityBatchItemResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *PollActivityBatchItemResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *PollActivityBatchItemResponse
+	switch t := that.(type) {
+	case *PollActivityBatchItemResponse:
+		that1 = t
+	case PollActivityBatchItemResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}

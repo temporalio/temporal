@@ -31,8 +31,7 @@ var FrontendModule = fx.Module(
 	"activity-frontend",
 	fx.Provide(ConfigProvider),
 	fx.Provide(activitypb.NewActivityServiceLayeredClient),
-	fx.Provide(collectionpb.NewActivityCollectionServiceLayeredClient),
-	fx.Invoke(registerCollectionFrontend),
+	fx.Provide(activitypb.NewActivityBatchHistoryServiceLayeredClient),
 	fx.Provide(NewFrontendHandler),
 	fx.Provide(resource.SearchAttributeValidatorProvider),
 	fx.Provide(newComponentOnlyLibrary),
@@ -41,4 +40,10 @@ var FrontendModule = fx.Module(
 		// need task handlers.
 		return registry.Register(l)
 	}),
+)
+
+// FrontendRPCModule registers collection RPCs on services that expose the public Frontend API.
+var FrontendRPCModule = fx.Options(
+	fx.Provide(collectionpb.NewActivityCollectionServiceLayeredClient),
+	fx.Invoke(registerCollectionFrontend),
 )

@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package temporal.server.chasm.lib.activity.proto.v1;
 
+import "chasm/lib/activity/proto/v1/activity_state.proto";
 import "chasm/lib/activity/proto/v1/request_response.proto";
 import "temporal/server/api/common/v1/api_category.proto";
 import "temporal/server/api/routing/v1/extension.proto";
@@ -68,6 +69,34 @@ service ActivityService {
       business_id: "frontend_request.workflow_id"
       business_id: "frontend_request.activity_id"
     };
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+}
+
+// ActivityBatchHistoryService is internal to the standalone activity batching experiment.
+service ActivityBatchHistoryService {
+  rpc ReserveActivityBatch(ReserveActivityBatchRequest) returns (ActivityBatchLocation) {
+    option (temporal.server.api.routing.v1.routing).business_id = "activity_id";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
+  rpc GetActivityBatchLocation(GetActivityBatchLocationRequest) returns (ActivityBatchLocation) {
+    option (temporal.server.api.routing.v1.routing).business_id = "activity_id";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
+  rpc CommitActivityBatch(CommitActivityBatchRequest) returns (CommitActivityBatchResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "collection_id";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
+  rpc PollActivityBatchItem(PollActivityBatchItemRequest) returns (PollActivityBatchItemResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "collection_id";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
+  }
+
+  rpc DeleteActivityBatchLocator(DeleteActivityBatchLocatorRequest) returns (DeleteActivityBatchLocatorResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "activity_id";
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 }

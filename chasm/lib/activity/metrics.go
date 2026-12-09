@@ -223,3 +223,10 @@ func (a *Activity) emitOnResetMetrics(
 ) {
 	metrics.ActivityReset.With(metricsHandler).Record(1)
 }
+
+var (
+	serverBatchBufferSizeMetric = metrics.NewCounterDef("saa_server_batches_buffered")
+	serverBatchSizeMetric       = metrics.NewCounterDef("saa_server_batches_committed")
+	serverBatchWaitMetric       = metrics.NewTimerDef("saa_server_batch_buffer_wait")
+	serverBatchCommitMetric     = metrics.NewTimerDef("saa_server_batch_commit_latency")
+)
