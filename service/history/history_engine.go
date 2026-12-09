@@ -1026,11 +1026,12 @@ func (e *historyEngineImpl) ConvertReplicationTask(
 	clusterID int32,
 ) (*replicationspb.ReplicationTask, error) {
 	if testhooks.Enabled {
-		if hook, ok := testhooks.Get(
+		hook, ok := testhooks.Get(
 			e.testHooks,
 			testhooks.HistoryReplicationTaskConversionInterceptor,
 			namespace.ID(task.GetNamespaceID()),
-		); ok {
+		)
+		if ok {
 			return hook(task, func() (*replicationspb.ReplicationTask, error) {
 				return e.replicationAckMgr.ConvertTaskByCluster(ctx, task, clusterID)
 			})
