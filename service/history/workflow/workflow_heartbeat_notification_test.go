@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/history/configs"
@@ -390,7 +391,8 @@ func TestSendWorkflowHeartbeatNotification(t *testing.T) {
 					"event_type": signaled,
 					"result":     "dropped",
 				}, results[0].Tags)
-				require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDeliveryLatency.Name()))
+				require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchLatency.Name()))
+				require.Empty(t, capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationDispatchInflight.Name()))
 				return
 			}
 			select {
@@ -459,7 +461,7 @@ func TestRecordWorkflowHeartbeatNotificationAsyncSuccess(t *testing.T) {
 		}}},
 	}}
 
-	recordWorkflowHeartbeatNotificationResult(handler, logger, &WorkflowHeartbeatNotification{}, resp, nil, time.Millisecond)
+	recordWorkflowHeartbeatNotificationResult(handler, logger, &WorkflowHeartbeatNotification{}, commonnexus.ClassifyStartOperationDispatch(resp), nil, time.Millisecond)
 
 	recordings := capture.SnapshotMetric(metrics.WorkflowHeartbeatNotificationResults.Name())
 	require.Len(t, recordings, 1)
@@ -491,8 +493,10 @@ func TestSendWorkflowHeartbeatNotificationFailsBeforeDispatch(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			shard := historyi.NewMockShardContext(ctrl)
 			shard.EXPECT().GetConfig().Return(&configs.Config{
-				WorkflowHeartbeatNotificationRolloutPercent: func(string) int { return 100 },
-			})
+				WorkflowHeartbeatNotificationRolloutPercent:  func(string) int { return 100 },
+				WorkflowHeartbeatNotificationDispatchTimeout: func(string) time.Duration { return time.Second },
+			}).AnyTimes()
+			expectImmediateWHNDispatch(ctrl, shard)
 			shard.EXPECT().GetMatchingClient().Return(matchingservicemock.NewMockMatchingServiceClient(ctrl), tc.clientErr)
 			handler := metricstest.NewCaptureHandler()
 			capture := handler.StartCapture()
@@ -532,6 +536,7 @@ func TestSendWorkflowHeartbeatNotificationRecoversDispatchPanic(t *testing.T) {
 		WorkflowHeartbeatNotificationRolloutPercent:  func(string) int { return 100 },
 		WorkflowHeartbeatNotificationDispatchTimeout: func(string) time.Duration { return 10 * time.Second },
 	}).AnyTimes()
+	expectImmediateWHNDispatch(ctrl, shard)
 	handler := metricstest.NewCaptureHandler()
 	capture := handler.StartCapture()
 	defer handler.StopCapture(capture)
@@ -562,6 +567,16 @@ func TestSendWorkflowHeartbeatNotificationRecoversDispatchPanic(t *testing.T) {
 	await.Rcv(t, logged)
 	require.ErrorIs(t, await.Rcv(t, dispatched).Err(), context.Canceled)
 	requireWHNDispatchLifecycle(t, capture)
+}
+
+func expectImmediateWHNDispatch(ctrl *gomock.Controller, shard *historyi.MockShardContext) {
+	engine := historyi.NewMockEngine(ctrl)
+	shard.EXPECT().GetEngine(gomock.Any()).Return(engine, nil)
+	engine.EXPECT().NotifyNewTasks(gomock.Any()).Do(func(batch map[tasks.Category][]tasks.Task) {
+		for _, task := range batch[tasks.CategoryMemoryImmediate] {
+			task.(*tasks.MemoryImmediateTask).Run(context.Background())
+		}
+	})
 }
 
 func TestSendWorkflowHeartbeatNotificationDisabled(t *testing.T) {
@@ -1071,7 +1086,10 @@ func TestWorkflowHeartbeatNotificationQueueContext(t *testing.T) {
 	key := contextKey{}
 	requestCtx, requestCancel := context.WithCancel(context.WithValue(t.Context(), key, "request metadata"))
 	requestCancel()
-	SendWorkflowHeartbeatNotification(requestCtx, shard, &WorkflowHeartbeatNotification{namespaceName: "namespace"})
+	SendWorkflowHeartbeatNotification(requestCtx, shard, &WorkflowHeartbeatNotification{
+		workflowKey:   definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
+		namespaceName: "namespace",
+	})
 	require.NotNil(t, task)
 	queueCtx, queueCancel := context.WithCancel(t.Context())
 	defer queueCancel()
@@ -1108,5 +1126,8 @@ func TestWorkflowHeartbeatNotificationUnavailableEngine(t *testing.T) {
 	})
 	shard.EXPECT().GetEngine(gomock.Any()).Return(nil, context.Canceled)
 	shard.EXPECT().GetLogger().Return(log.NewNoopLogger())
-	SendWorkflowHeartbeatNotification(t.Context(), shard, &WorkflowHeartbeatNotification{namespaceName: "namespace"})
+	SendWorkflowHeartbeatNotification(t.Context(), shard, &WorkflowHeartbeatNotification{
+		workflowKey:   definition.NewWorkflowKey("namespace-id", "workflow-id", "run-id"),
+		namespaceName: "namespace",
+	})
 }

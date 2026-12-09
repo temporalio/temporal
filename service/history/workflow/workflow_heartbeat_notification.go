@@ -11,7 +11,6 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	workerpb "go.temporal.io/api/worker/v1"
-	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -21,6 +20,7 @@ import (
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/workercommands"
+	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 	"google.golang.org/protobuf/proto"
@@ -245,7 +245,8 @@ func SendWorkflowHeartbeatNotification(
 	}
 	// Preserve request metadata without retaining its cancellation or deadline after the RPC returns.
 	requestCtx := context.WithoutCancel(ctx)
-	timeout := shardCtx.GetConfig().WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName)
+	config := shardCtx.GetConfig()
+	timeout := config.WorkflowHeartbeatNotificationDispatchTimeout(notification.namespaceName)
 	deadline := time.Now().Add(timeout)
 	task := &tasks.MemoryImmediateTask{
 		WorkflowKey:  notification.workflowKey,
@@ -255,7 +256,7 @@ func SendWorkflowHeartbeatNotification(
 			stop := context.AfterFunc(queueCtx, cancel)
 			defer stop()
 			defer cancel()
-			dispatchWorkflowHeartbeatNotification(dispatchCtx, shardCtx, notification)
+			dispatchWorkflowHeartbeatNotification(dispatchCtx, shardCtx, notification, config)
 		},
 		AbortCallback: func() {
 			metrics.WorkflowHeartbeatNotificationResults.With(workflowHeartbeatNotificationMetricsHandler(shardCtx.GetMetricsHandler(), notification)).
@@ -269,6 +270,7 @@ func dispatchWorkflowHeartbeatNotification(
 	ctx context.Context,
 	shardCtx historyi.ShardContext,
 	notification *WorkflowHeartbeatNotification,
+	config *configs.Config,
 ) {
 	logger := log.With(shardCtx.GetLogger(),
 		tag.WorkflowNamespace(notification.namespaceName),
@@ -305,9 +307,9 @@ func dispatchWorkflowHeartbeatNotification(
 		logger.Error("WHN: Unable to encode workflow heartbeat notification", tag.Error(err))
 		return
 	}
-	dispatchStart := time.Now()
-	resp, err := matchingClient.DispatchNexusTask(ctx, request)
-	recordWorkflowHeartbeatNotificationResult(handler, logger, notification, resp, err, time.Since(dispatchStart))
+	dispatcher := workercommands.NewDispatcher(matchingClient, config, metricsHandler, logger)
+	result, latency, err := dispatcher.Dispatch(ctx, request)
+	recordWorkflowHeartbeatNotificationResult(handler, logger, notification, result, err, latency)
 }
 
 func workflowHeartbeatNotificationMetricsHandler(handler metrics.Handler, notification *WorkflowHeartbeatNotification) metrics.Handler {
@@ -321,7 +323,7 @@ func recordWorkflowHeartbeatNotificationResult(
 	handler metrics.Handler,
 	logger log.Logger,
 	notification *WorkflowHeartbeatNotification,
-	resp *matchingservice.DispatchNexusTaskResponse,
+	dispatchResult commonnexus.DispatchResult,
 	err error,
 	latency time.Duration,
 ) {
@@ -343,8 +345,7 @@ func recordWorkflowHeartbeatNotificationResult(
 		return
 	}
 
-	// Classify the outer Nexus response, which can report a Matching timeout or a worker failure.
-	dispatchResult := commonnexus.ClassifyStartOperationDispatch(resp)
+	// Handle Matching timeouts and worker failures before decoding the WHN result.
 	if !dispatchResult.Outcome.Succeeded() {
 		// Matching can time out waiting for a worker to take the notification or return a response.
 		if dispatchResult.Outcome == commonnexus.DispatchOutcomeRequestTimeout {

@@ -810,7 +810,7 @@ func (s *WorkflowHeartbeatNotificationSuite) TestImmediateQueueSaturation() {
 		results := capture.Metric(metrics.WorkflowHeartbeatNotificationResults.Name())
 		s.Len(results, 1)
 		s.Equal("dropped", results[0].Tags["result"])
-	}, 5*time.Second, 10*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 	s.respondNotification(env, first, notification.GetTaskToken(), &workerpb.WorkflowHeartbeatNotificationResult{
 		Outcome: workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_ACCEPTED,
 	})

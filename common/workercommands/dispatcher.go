@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	commonpb "go.temporal.io/api/common/v1"
@@ -74,9 +75,7 @@ func (d *Dispatcher) Execute(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
-	// Workflow heartbeat notifications are worker commands that dispatch directly to avoid
-	// outbound queue delays. See service/history/workflow/workflow_heartbeat_notification.go.
-	// TODO: Unify worker command delivery mechanisms.
+	// Workflow heartbeat notifications use the in-memory immediate queue. See service/history/workflow/workflow_heartbeat_notification.go.
 	if !d.config.EnableCancelActivityWorkerCommand(namespaceName) {
 		d.logger.Info("Worker commands feature disabled, dropping task",
 			tag.WorkflowNamespace(namespaceName),
@@ -100,6 +99,7 @@ func (d *Dispatcher) Execute(
 
 // NewDispatchRequest builds the request to send worker commands to a worker control queue.
 func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.WorkerCommand) (*matchingservice.DispatchNexusTaskRequest, error) {
+	// Encode as binary protobuf so SDK Core can decode the command directly.
 	requestData, err := proto.Marshal(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
 	if err != nil {
 		return nil, fmt.Errorf("failed to encode worker commands request: %w", err)
@@ -111,6 +111,7 @@ func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.W
 			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
 		},
 		Request: &nexuspb.Request{
+			Header: map[string]string{},
 			Variant: &nexuspb.Request_StartOperation{
 				StartOperation: &nexuspb.StartOperationRequest{
 					Service:   ServiceName,
@@ -125,56 +126,37 @@ func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.W
 	}, nil
 }
 
+// Dispatch sends a worker command request and classifies the worker's Nexus response.
+// The caller owns the deadline and decides how to handle failures.
+func (d *Dispatcher) Dispatch(
+	ctx context.Context,
+	request *matchingservice.DispatchNexusTaskRequest,
+) (commonnexus.DispatchResult, time.Duration, error) {
+	started := time.Now()
+	response, err := d.matchingClient.DispatchNexusTask(ctx, request)
+	elapsed := time.Since(started)
+	if err != nil {
+		return commonnexus.DispatchResult{}, elapsed, err
+	}
+	return commonnexus.ClassifyStartOperationDispatch(response), elapsed, nil
+}
+
 func (d *Dispatcher) dispatchToWorker(
 	ctx context.Context,
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
-	// TODO: build the request with NewDispatchRequest so both dispatch paths stay in sync.
-	request := &workerservicepb.ExecuteCommandsRequest{
-		Commands: task.Commands,
-	}
-	// Encode as binary/protobuf using the standard Temporal payload format.
-	// Worker commands are handled directly by SDK Core (not by lang-SDK Nexus handlers),
-	// so we use binary/protobuf which Core can decode natively via prost. The standard
-	// payload.Encode() uses json/protobuf encoding, which Core does not support because
-	// it normally delegates Nexus payload deserialization to the lang SDK.
-	requestData, err := proto.Marshal(request)
+	request, err := NewDispatchRequest(task.NamespaceID, task.Destination, task.Commands)
 	if err != nil {
-		return fmt.Errorf("failed to encode worker commands request: %w", err)
+		return err
 	}
-	requestPayload := &commonpb.Payload{
-		Metadata: map[string][]byte{
-			"encoding": []byte("binary/protobuf"),
-		},
-		Data: requestData,
-	}
-
-	nexusRequest := &nexuspb.Request{
-		Header: map[string]string{},
-		Variant: &nexuspb.Request_StartOperation{
-			StartOperation: &nexuspb.StartOperationRequest{
-				Service:   ServiceName,
-				Operation: OperationName,
-				Payload:   requestPayload,
-			},
-		},
-	}
-
-	resp, err := d.matchingClient.DispatchNexusTask(ctx, &matchingservice.DispatchNexusTaskRequest{
-		NamespaceId: task.NamespaceID,
-		TaskQueue: &taskqueuepb.TaskQueue{
-			Name: task.Destination,
-			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
-		},
-		Request: nexusRequest,
-	})
+	result, _, err := d.Dispatch(ctx, request)
 	if err != nil {
 		d.recordCommandMetrics(task.Commands, namespaceName, "rpc_error")
 		return fmt.Errorf("failed to dispatch worker commands to control queue %s: %w", task.Destination, err)
 	}
 
-	nexusErr := commonnexus.MatchingDispatchResponseToError(resp)
+	nexusErr := commonnexus.DispatchResultToError(result)
 	if nexusErr == nil {
 		d.recordCommandMetrics(task.Commands, namespaceName, "success")
 		return nil
@@ -186,7 +168,7 @@ func (d *Dispatcher) dispatchToWorker(
 func (d *Dispatcher) handleError(nexusErr error, task *tasks.WorkerCommandsTask, namespaceName string) error {
 	if handlerErr, ok := errors.AsType[*nexus.HandlerError](nexusErr); ok {
 		// Handler-level error (transport, timeout, internal). These are constructed by
-		// MatchingDispatchResponseToError for non-worker-returned failures.
+		// DispatchResultToError for non-worker-returned failures.
 		if handlerErr.Type == nexus.HandlerErrorTypeUpstreamTimeout {
 			d.logger.Debug("No worker polling control queue, dropping command",
 				tag.NewStringTag("control_queue", task.Destination))
