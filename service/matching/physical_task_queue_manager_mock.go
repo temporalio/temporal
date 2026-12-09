@@ -104,6 +104,32 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) DispatchQueryTask(ctx, task 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DispatchQueryTask", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).DispatchQueryTask), ctx, task)
 }
 
+// DrainSessionWorkerQueueAsync mocks base method.
+func (m *MockphysicalTaskQueueManager) DrainSessionWorkerQueueAsync(onDone func(bool)) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "DrainSessionWorkerQueueAsync", onDone)
+}
+
+// DrainSessionWorkerQueueAsync indicates an expected call of DrainSessionWorkerQueueAsync.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) DrainSessionWorkerQueueAsync(onDone any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DrainSessionWorkerQueueAsync", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).DrainSessionWorkerQueueAsync), onDone)
+}
+
+// ExclusiveWorkerAssigned mocks base method.
+func (m *MockphysicalTaskQueueManager) ExclusiveWorkerAssigned() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ExclusiveWorkerAssigned")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// ExclusiveWorkerAssigned indicates an expected call of ExclusiveWorkerAssigned.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) ExclusiveWorkerAssigned() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerAssigned", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).ExclusiveWorkerAssigned))
+}
+
 // FinishedDraining mocks base method.
 func (m *MockphysicalTaskQueueManager) FinishedDraining() {
 	m.ctrl.T.Helper()

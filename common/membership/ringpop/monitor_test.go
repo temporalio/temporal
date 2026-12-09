@@ -153,9 +153,9 @@ func (s *RpoSuite) TestScheduledUpdates() {
 	s.NoError(err)
 
 	start = time.Now()
-	_, err = testService.rings[1].EvictSelfAt(start.Add(2 * time.Second))
+	_, err = testService.rings[1].EvictSelfAt(start.Add(2*time.Second), 0)
 	s.NoError(err)
-	_, err = testService.rings[0].EvictSelfAt(start.Add(4 * time.Second))
+	_, err = testService.rings[0].EvictSelfAt(start.Add(4*time.Second), 0)
 	s.NoError(err)
 
 	waitAndCheckMembers([]string{testService.hostAddrs[0], testService.hostAddrs[2]})
@@ -165,6 +165,54 @@ func (s *RpoSuite) TestScheduledUpdates() {
 	s.Greater(time.Since(start), 3*time.Second)
 
 	testService.Stop()
+}
+
+func (s *RpoSuite) TestGradualLeave() {
+	serviceName := primitives.MatchingService
+	testService := newTestCluster(s.T(), "rpm-test", 3, "127.0.0.1", "", serviceName, "127.0.0.1", nil, nil, false)
+	s.NotNil(testService, "Failed to create test service")
+	defer testService.Stop()
+
+	r, err := testService.rings[1].GetResolver(serviceName)
+	s.NoError(err)
+	await.RequireTrue(s.T(), func() bool { return len(r.Members()) == 3 }, await.Timeout(15*time.Second))
+
+	leaver := testService.hostAddrs[0]
+	keysOnLeaver := func(keys []string) []string {
+		return util.FilterSlice(keys, func(key string) bool {
+			h, err := r.Lookup(key)
+			return err == nil && h.GetAddress() == leaver
+		})
+	}
+	keys := make([]string, 1000)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("key-%d", i)
+	}
+	keys = keysOnLeaver(keys)
+	s.NotEmpty(keys)
+
+	// Times are whole seconds, so round up to make sure the window starts after the labels
+	// have propagated.
+	const window = 4 * time.Second
+	stopAt := time.Now().Add(3 * time.Second).Truncate(time.Second).Add(time.Second)
+	_, err = testService.rings[0].EvictSelfAt(stopAt, window)
+	s.NoError(err)
+
+	// Once the labels have propagated, the observer knows when keys will move.
+	await.RequireTrue(s.T(), func() bool {
+		return !r.NextLookupChange(keys[0], 1).IsZero()
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
+	s.Len(keysOnLeaver(keys), len(keys), "nothing moves before the window")
+
+	// Partway through the window, some keys have moved and some haven't.
+	time.Sleep(time.Until(stopAt.Add(window / 2))) //nolint:forbidigo
+	remaining := len(keysOnLeaver(keys))
+	s.Positive(remaining)
+	s.Less(remaining, len(keys))
+
+	// After the window, the leaver is gone.
+	await.RequireTrue(s.T(), func() bool { return len(r.Members()) == 2 }, await.Timeout(window+5*time.Second))
+	s.Empty(keysOnLeaver(keys))
 }
 
 func (s *RpoSuite) TestEvictBeforeStart() {
@@ -180,7 +228,7 @@ func (s *RpoSuite) TestEvictBeforeStart() {
 
 	await.RequireTrue(s.T(), func() bool {
 		return len(r.Members()) == 2
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 	// We're asserting that host 2 never shows up, so there's no condition to wait for. Give its
 	// labels time to propagate if it (incorrectly) joined.
 	time.Sleep(2 * time.Second) //nolint:forbidigo
@@ -194,7 +242,7 @@ func (s *RpoSuite) TestEvictBeforeStart() {
 
 	// Evicting again is still a no-op success.
 	s.NoError(testService.rings[2].EvictSelf())
-	waitTime, err := testService.rings[2].EvictSelfAt(time.Now().Add(5 * time.Second))
+	waitTime, err := testService.rings[2].EvictSelfAt(time.Now().Add(5*time.Second), 0)
 	s.NoError(err)
 	s.Zero(waitTime)
 }
@@ -264,14 +312,14 @@ func (s *RpoSuite) TestStopEvictsSelf() {
 	s.NoError(err)
 	await.RequireTrue(s.T(), func() bool {
 		return len(r.Members()) == 3
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 
 	// Stop host 2 without calling EvictSelf first. Peers should drop it via its self-eviction
 	// gossip, well before failure detection (ping + ping-req + suspect timeouts, >10s) would.
 	testService.rings[2].Stop()
 	await.RequireTrue(s.T(), func() bool {
 		return len(r.Members()) == 2
-	}, 3*time.Second, 100*time.Millisecond)
+	}, await.Timeout(3*time.Second))
 	addrs := util.MapSlice(r.Members(), func(h membership.HostInfo) string { return h.GetAddress() })
 	s.NotContains(addrs, testService.hostAddrs[2])
 }

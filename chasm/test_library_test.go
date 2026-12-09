@@ -3,6 +3,7 @@ package chasm
 
 import (
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/server/common/namespace"
 	"go.uber.org/mock/gomock"
 )
 
@@ -49,7 +50,7 @@ func (l *TestLibrary) Components() []*RegistrableComponent {
 			WithExecutionType(enumspb.EXECUTION_TYPE_WORKFLOW),
 			WithBusinessIDAlias("TestBusinessId"),
 			WithSearchAttributes(TestComponentStartTimeSearchAttribute),
-			WithRecordPrincipals(),
+			WithRecordPrincipals(func(*namespace.Namespace) bool { return true }),
 		),
 		NewRegistrableComponent[*TestTimeSkippingImplComponent](testTimeSkippingComponentName),
 		NewRegistrableComponent[*TestSubComponent1](testSubComponent1Name),

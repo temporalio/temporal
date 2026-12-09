@@ -13,9 +13,12 @@ import (
 	"github.com/stretchr/testify/suite"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
@@ -32,10 +35,12 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/worker/workerdeployment"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -203,7 +208,7 @@ func TestReaderSignaling(t *testing.T) {
 		"Spool task should signal taskReader")
 
 	clearNotifications()
-	poller, _ := runOneShotPoller(context.Background(), tqMgr)
+	poller, _ := runOneShotPoller(context.Background(), t, tqMgr, makePollMetadata(rpsInf))
 	defer poller.Cancel()
 
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
@@ -227,10 +232,11 @@ func makePollMetadata(rps float64) *pollMetadata {
 
 // runOneShotPoller spawns a goroutine to call tqMgr.PollTask on the provided tqMgr.
 // The second return value is a channel of either error or *internalTask.
-func runOneShotPoller(ctx context.Context, tqm physicalTaskQueueManager) (*goro.Handle, chan any) {
+func runOneShotPoller(ctx context.Context, t testing.TB, tqm *physicalTaskQueueManagerImpl, metadata *pollMetadata) (*goro.Handle, chan any) {
+	t.Helper()
 	out := make(chan any, 1)
 	handle := goro.NewHandle(ctx).Go(func(ctx context.Context) error {
-		task, err := tqm.PollTask(ctx, makePollMetadata(rpsInf))
+		task, err := tqm.PollTask(ctx, metadata)
 		if task == nil {
 			out <- err
 			return nil
@@ -239,9 +245,7 @@ func runOneShotPoller(ctx context.Context, tqm physicalTaskQueueManager) (*goro.
 		out <- task
 		return nil
 	})
-	// tqMgr.PollTask() needs some time to attach the goro started above to the
-	// internal task channel. Sorry for this but it appears unavoidable.
-	time.Sleep(10 * time.Millisecond)
+	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	return handle, out
 }
 
@@ -256,6 +260,137 @@ func (s *PhysicalTaskQueueManagerTestSuite) getTaskManager() *testTaskManager {
 		return s.tqMgr.partitionMgr.engine.fairTaskManager.(*testTaskManager)
 	}
 	return s.tqMgr.partitionMgr.engine.taskManager.(*testTaskManager)
+}
+
+/*
+TestSingleSessionAcquisitionPoll tests acquisition through the physical queue manager:
+1. Poll an unassigned sticky queue and let the matcher forward to the normal queue.
+2. Return a workflow task, an empty response, or an RPC error, including a NoWait poll.
+3. Only a successful task acquisition records assignment; RangeID and the loaded queue stay unchanged.
+4. The poll refreshes the physical queue's idle timer.
+*/
+func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
+	for _, tc := range []struct {
+		name   string
+		empty  bool
+		noWait bool
+		err    error
+	}{
+		{name: "workflow task"},
+		{name: "empty poll", empty: true},
+		{name: "no wait", noWait: true},
+		{name: "rpc failure", err: serviceerror.NewUnavailable("matching unavailable")},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			tv := testvars.New(t)
+			queue := s.tqMgr
+			partition := queue.partitionMgr.partition.TaskQueue().StickyPartition(tv.StickyTaskQueue().GetName())
+			queue.partitionMgr.partition = partition
+			queue.queue = UnversionedQueueKey(partition)
+			queue.backlogMgr.getDB().queue = queue.queue
+			_, err := queue.backlogMgr.getDB().RenewLease(t.Context())
+			require.NoError(t, err)
+			initialRangeID := queue.backlogMgr.getDB().RangeID()
+			queue.partitionMgr.engine.partitions[partition.Key()] = queue.partitionMgr
+			client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+			queue.matchingClient = client
+			queue.matcher.partition = partition
+			queue.matcher.client = client
+			metadata := &pollMetadata{
+				sessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+					SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: partition.RpcName()},
+				}},
+				deploymentOptions:      tv.WorkerDeploymentOptions(true),
+				workerInstanceKey:      tv.WorkerInstanceKey(),
+				workerControlTaskQueue: tv.Any().String(),
+				conditions:             &matchingservice.PollConditions{NoWait: tc.noWait},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			ctx = context.WithValue(ctx, identityKey, tv.WorkerIdentity())
+			ctx = context.WithValue(ctx, pollerIDKey, tv.Any().String())
+			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			if tc.empty {
+				response.TaskToken = nil
+			}
+			client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).Return(response, tc.err)
+			clock := clock.NewEventTimeSource()
+			idle := false
+			queue.liveness = newLiveness(clock, func() time.Duration { return time.Minute }, func() { idle = true })
+			queue.liveness.Start()
+			defer queue.liveness.Stop()
+			clock.Advance(30 * time.Second)
+			task, err := queue.PollTask(ctx, metadata)
+			switch {
+			case tc.err != nil:
+				require.ErrorIs(t, err, tc.err)
+			case tc.empty:
+				require.ErrorIs(t, err, errNoTasks)
+			default:
+				require.NoError(t, err)
+				require.Same(t, response, task.pollWorkflowTaskQueueResponse())
+			}
+			require.Equal(t, initialRangeID, queue.backlogMgr.getDB().RangeID())
+			require.Same(t, queue.partitionMgr, queue.partitionMgr.engine.partitions[partition.Key()], "assignment must not unload the partition")
+			require.NoError(t, queue.tqCtx.Err())
+			require.Equal(t, !tc.empty && tc.err == nil, queue.ExclusiveWorkerAssigned())
+			clock.Advance(30 * time.Second)
+			require.False(t, idle, "the acquisition poll must refresh the sticky queue's idle timer")
+			clock.Advance(30 * time.Second)
+			require.True(t, idle)
+		})
+	}
+}
+
+/*
+TestSingleSessionAcquisitionPollCancellation tests cancellation through the physical queue manager:
+1. Begin acquisition and block the forwarded normal-queue poll.
+2. Cancel the caller or stop the sticky queue's context.
+3. Verify the forwarded poll ends with cancellation.
+*/
+// Caller cancellation or the sticky task queue shutting down should cancel the long poll
+func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPollCancellation() {
+	for _, sourceStops := range []bool{false, true} {
+		name := "caller cancels"
+		if sourceStops {
+			name = "sticky queue stops"
+		}
+		s.Run(name, func() {
+			t := s.T()
+			queue := s.tqMgr
+			queue.partitionMgr.partition = queue.partitionMgr.partition.TaskQueue().StickyPartition("session")
+			queue.queue = UnversionedQueueKey(queue.partitionMgr.partition)
+			client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+			queue.matchingClient = client
+			queue.matcher.partition = queue.partitionMgr.partition
+			queue.matcher.client = client
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			entered := make(chan struct{})
+			client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(callCtx context.Context, _ *matchingservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+					close(entered)
+					<-callCtx.Done()
+					return nil, callCtx.Err()
+				})
+			done := make(chan error, 1)
+			go func() {
+				_, err := queue.PollTask(ctx, &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+					Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"}},
+				}})
+				done <- err
+			}()
+			await.Rcv(t, entered)
+			if sourceStops {
+				queue.tqCtxCancel()
+				require.NoError(t, ctx.Err())
+			} else {
+				cancel()
+			}
+			require.ErrorIs(t, await.Rcv(t, done), context.Canceled)
+		})
+	}
 }
 
 // TestRecordTaskAdd_FairnessKeyTag verifies the inflow counter tasks_added carries the
@@ -384,7 +519,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestTQMDoesNotDoFinalUpdateOnOwnersh
 	// capture the resulting write count as our baseline.
 	await.RequireTrue(s.T(), func() bool {
 		return s.tqMgr.getDrainBacklogMgr() == nil
-	}, 5*time.Second, 20*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(20*time.Millisecond))
 	baseline := tm.getUpdateCount(s.physicalTaskQueueKey)
 
 	// simulate stolen lock
@@ -412,7 +547,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestTQMInterruptsPollOnClose() {
 	pollStart := time.Now()
 	pollCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, pollCh := runOneShotPoller(pollCtx, s.tqMgr)
+	_, pollCh := runOneShotPoller(pollCtx, s.T(), s.tqMgr, makePollMetadata(rpsInf))
 
 	s.tqMgr.Stop(unloadCauseUnspecified) // should interrupt poller
 
@@ -464,18 +599,18 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingUpAddRateExceedsDispa
 }
 
 func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingUpUsesDefaultRatioThreshold() {
-	// The default add-to-dispatch ratio threshold is 1.2, so a ratio just below it should not
-	// scale up while a ratio just above it should.
+	// defaultTestConfig pins the add-to-dispatch ratio threshold to 1.2, so a ratio just below it
+	// should not scale up while a ratio just above it should.
 	rl := quotas.NewMockRateLimiter(s.controller)
 	rl.EXPECT().AllowN(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 	s.tqMgr.pollerScalingRateLimiter = rl
 
-	// 110/100 = 1.1, below the 1.2 default.
+	// 110/100 = 1.1, below the 1.2 threshold.
 	belowThreshold := &taskqueuepb.TaskQueueStats{TasksAddRate: 110, TasksDispatchRate: 100}
 	decision := s.tqMgr.makePollerScalingDecisionImpl(time.Now(), pollScalingTask(enumsspb.TASK_SOURCE_HISTORY, time.Now()), func() *taskqueuepb.TaskQueueStats { return belowThreshold })
 	s.Nil(decision)
 
-	// 130/100 = 1.3, above the 1.2 default.
+	// 130/100 = 1.3, above the 1.2 threshold.
 	aboveThreshold := &taskqueuepb.TaskQueueStats{TasksAddRate: 130, TasksDispatchRate: 100}
 	decision = s.tqMgr.makePollerScalingDecisionImpl(time.Now(), pollScalingTask(enumsspb.TASK_SOURCE_HISTORY, time.Now()), func() *taskqueuepb.TaskQueueStats { return aboveThreshold })
 	s.NotNil(decision)
@@ -487,14 +622,14 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingUpRatioThresholdIsCon
 	rl.EXPECT().AllowN(gomock.Any(), gomock.Any()).Return(true).AnyTimes()
 	s.tqMgr.pollerScalingRateLimiter = rl
 
-	// 100/10 = 10, which would scale up under the default 1.2 threshold. Raising the threshold
+	// 100/10 = 10, which would scale up under the test config's 1.2 threshold. Raising the threshold
 	// above the actual ratio should suppress the scale-up.
 	highRatio := &taskqueuepb.TaskQueueStats{TasksAddRate: 100, TasksDispatchRate: 10}
 	s.tqMgr.partitionMgr.config.PollerScalingTaskAddToDispatchRatio = func() float64 { return 20 }
 	decision := s.tqMgr.makePollerScalingDecisionImpl(time.Now(), pollScalingTask(enumsspb.TASK_SOURCE_HISTORY, time.Now()), func() *taskqueuepb.TaskQueueStats { return highRatio })
 	s.Nil(decision)
 
-	// 110/100 = 1.1, which would not scale up under the default 1.2 threshold. Lowering the
+	// 110/100 = 1.1, which would not scale up under the test config's 1.2 threshold. Lowering the
 	// threshold below the actual ratio should trigger a scale-up.
 	lowRatio := &taskqueuepb.TaskQueueStats{TasksAddRate: 110, TasksDispatchRate: 100}
 	s.tqMgr.partitionMgr.config.PollerScalingTaskAddToDispatchRatio = func() float64 { return 1.0 }
@@ -651,7 +786,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingDecisionsAreRateLimit
 	s.Nil(decision)
 }
 
-// enablePollerScaleDecisionMetrics swaps in a capturing metrics handler and turns on the opt-in
+// enablePollerScaleDecisionMetrics swaps in a capturing metrics handler and turns on the
 // poller_scale_decision metric for the manager under test, returning the handler for assertions.
 func (s *PhysicalTaskQueueManagerTestSuite) enablePollerScaleDecisionMetrics() *metricstest.CaptureHandler {
 	handler := metricstest.NewCaptureHandler()
@@ -748,10 +883,10 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingDecisionMetricNoSigna
 	s.Empty(capture.Snapshot()[metrics.PollerScaleDecisionCounter.Name()])
 }
 
-func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingDecisionMetricDisabledByDefault() {
-	// The opt-in config defaults to false, so no metric should be emitted.
+func (s *PhysicalTaskQueueManagerTestSuite) TestPollScalingDecisionMetricNotEmittedWhenDisabled() {
 	handler := metricstest.NewCaptureHandler()
 	s.tqMgr.metricsHandler = handler
+	s.tqMgr.partitionMgr.config.EnablePollerScalingDecisionMetrics = func() bool { return false }
 	capture := handler.StartCapture()
 	defer handler.StopCapture(capture)
 
@@ -863,35 +998,59 @@ func TestDrainCompletionNoReloadDraining(t *testing.T) {
 		"no new UpdateTaskQueue calls should be made to drained table after reload")
 }
 
-// syncMatchOneTask offers a task to a waiting local poller and blocks until PollTask has returned,
-// which is when the task trackers are updated.
-func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(forwardInfo *taskqueuespb.TaskForwardInfo) {
-	poller, pollResult := runOneShotPoller(context.Background(), s.tqMgr)
+// syncMatchOneTask waits for PollTask to return so the task trackers are up to date.
+func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(metadata *pollMetadata, forwardInfo *taskqueuespb.TaskForwardInfo) {
+	ctx := s.T().Context()
+	poller, pollResult := runOneShotPoller(ctx, s.T(), s.tqMgr, metadata)
 	defer poller.Cancel()
 
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
 		CreateTime: timestamppb.New(time.Now()),
 	}, forwardInfo, 0, nil)
 
-	outcome, _, err := s.tqMgr.TrySyncMatch(context.Background(), task)
+	outcome, _, err := s.tqMgr.TrySyncMatch(ctx, task)
 	s.Require().NoError(err)
 	s.Require().Equal(syncMatchSuccess, outcome)
-	s.Require().IsType(&internalTask{}, <-pollResult, "poller should have received the task")
+	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
 }
 
 func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateCountsLocallyAddedTasks() {
 	// Counterpart to TestSyncMatchRateExcludesForwardedTasks: a locally added task is counted.
-	s.syncMatchOneTask(nil)
+	s.syncMatchOneTask(makePollMetadata(rpsInf), nil)
 
 	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
 	s.Positive(addRate)
 	s.Positive(syncMatchRate)
 }
 
+// A task added at the root can match a poll forwarded from a child.
+// Counting both the add and the match at the root keeps the v2 ratio from asking for another poller.
+func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateCountsMatchesOnForwardedPolls() {
+	s.useSignalsV2ForPollerScaling(true)
+	s.tqMgr.partitionMgr.config.PollerScalingTaskAddToDispatchRatio = func() float64 { return 1.2 }
+	ts := s.freezePollScalingTime()
+	metadata := makePollMetadata(rpsInf)
+	metadata.forwardedFrom = "/_sys/" + taskQueueName + "/1"
+
+	// Add the task at the root and match it with the poll from child partition 1.
+	s.syncMatchOneTask(metadata, nil)
+
+	// Advance one second so each event contributes one task per second to its rate.
+	ts.Update(ts.Now().Add(time.Second))
+
+	addRate, syncMatchRate := s.tqMgr.getAggregateRates()
+	s.Require().InDelta(1, addRate, 1e-6)
+	s.Require().InDelta(addRate, syncMatchRate, 1e-6)
+	s.Require().False(s.tqMgr.ratioSignalFiring(nil))
+	// The child that forwarded the poll records the dispatch.
+	stats := s.tqMgr.GetStatsByPriority(true)
+	s.Require().Zero(stats[int32(s.tqMgr.config.DefaultPriorityKey)].GetTasksDispatchRate())
+}
+
 func (s *PhysicalTaskQueueManagerTestSuite) TestSyncMatchRateExcludesForwardedTasks() {
 	// TrySyncMatch does not count a forwarded task as added on this partition, so a match of one
 	// must not count toward the sync match rate either.
-	s.syncMatchOneTask(&taskqueuespb.TaskForwardInfo{
+	s.syncMatchOneTask(makePollMetadata(rpsInf), &taskqueuespb.TaskForwardInfo{
 		SourcePartition: "/_sys/" + taskQueueName + "/1",
 		TaskSource:      enumsspb.TASK_SOURCE_HISTORY,
 	})
@@ -1197,6 +1356,68 @@ func TestDeploymentVersionMonitorNotStartedWhenVersionAppearsAfterRegistration(t
 	require.False(t, tqMgr.deploymentVersionMonitorRunning.Load())
 }
 
+// Count only registrations rejected by matching's task queue version limit.
+// At the limit, registration must still reach the deployment client so it can forget old versions.
+func TestTaskQueueVersionLimitReachedMetricIsEmitted(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		overLimit bool
+	}{
+		{name: "at limit allows registration"},
+		{name: "over limit records rejection", overLimit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			deployment := &deploymentpb.Deployment{SeriesName: "deployment", BuildId: "new-build"}
+			ns, tqMgr, deploymentClient := setupVersionedTQManager(t, deployment, nil)
+			tqMgr.partitionMgr.engine.config.MaxVersionsInTaskQueue = dynamicconfig.GetIntPropertyFnFilteredByNamespace(1)
+			handler := metricstest.NewCaptureHandler()
+			tqMgr.partitionMgr.engine.metricsHandler = handler
+			capture := handler.StartCapture()
+			defer handler.StopCapture(capture)
+
+			// The poller's new build is absent; existing drained versions still count toward the limit.
+			data := userDataWithDeploymentVersion(deployment.SeriesName, "old-build")
+			versions := data.Data.PerType[int32(enumspb.TASK_QUEUE_TYPE_WORKFLOW)].DeploymentData.DeploymentsData[deployment.SeriesName].Versions
+			versions["old-build"].Status = enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED
+			if tc.overLimit {
+				versions["other-build"] = &deploymentspb.WorkerDeploymentVersionData{Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_DRAINED}
+			}
+			tqMgr.partitionMgr.userDataManager.(*mockUserDataManager).data = data
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			// Cancel when registration is called so the test doesn't wait for user data.
+			deploymentClient.onRegister = cancel
+
+			err := tqMgr.ensureRegisteredInDeploymentVersion(ctx, ns, &pollMetadata{
+				deploymentOptions: &deploymentpb.WorkerDeploymentOptions{
+					WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
+					DeploymentName:       deployment.SeriesName,
+					BuildId:              deployment.BuildId,
+				},
+			})
+
+			recordings := capture.SnapshotMetric(metrics.WorkerDeploymentLimitExceeded.Name())
+			if tc.overLimit {
+				var exhausted *serviceerror.ResourceExhausted
+				require.ErrorAs(t, err, &exhausted)
+				require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_WORKER_DEPLOYMENT_LIMITS, exhausted.Cause)
+				require.False(t, deploymentClient.called)
+				require.Len(t, recordings, 1)
+				require.Equal(t, int64(1), recordings[0].Value)
+				require.Equal(t, map[string]string{"namespace": ns.Name().String(), "limit_type": "versions_per_task_queue"}, recordings[0].Tags)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				require.True(t, deploymentClient.called)
+				require.Empty(t, recordings)
+			}
+		})
+	}
+}
+
 // setupVersionedTQManager creates a physicalTaskQueueManagerImpl for a versioned
 // deployment with empty user data and a fake deployment client.
 func setupVersionedTQManager(
@@ -1284,4 +1505,10 @@ func userDataWithDeploymentVersion(deploymentName, buildID string) *persistences
 			},
 		},
 	}
+}
+
+func multiSessionOptions() *sessionpb.WorkerSessionOptions {
+	return &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_MultiSession{
+		MultiSession: &sessionpb.MultiSessionOptions{},
+	}}
 }

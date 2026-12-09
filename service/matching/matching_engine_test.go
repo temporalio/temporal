@@ -2,6 +2,7 @@ package matching
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -20,15 +21,21 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
+	"go.opentelemetry.io/otel/attribute"
+	otellog "go.opentelemetry.io/otel/log"
+	"go.opentelemetry.io/otel/log/embedded"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
@@ -64,13 +71,16 @@ import (
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/searchattribute"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protoassert"
+	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
+	"go.temporal.io/server/common/wideevents"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/hsm/nexusoperations"
@@ -80,6 +90,203 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
+
+type userDataReplicationEventLogger struct {
+	embedded.Logger
+	records chan otellog.Record
+}
+
+func (l *userDataReplicationEventLogger) Emit(_ context.Context, record otellog.Record) {
+	l.records <- record
+}
+
+func (l *userDataReplicationEventLogger) Enabled(context.Context, otellog.EnabledParameters) bool {
+	return true
+}
+
+func readUserDataReplicationEvent(t *testing.T, logger *userDataReplicationEventLogger, phase string) map[string]any {
+	t.Helper()
+	record := await.Rcv(t, logger.records)
+	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
+	fields := make(map[string]string)
+	record.WalkAttributes(func(attr attribute.KeyValue) bool {
+		fields[string(attr.Key)] = attr.Value.AsString()
+		return true
+	})
+	require.Equal(t, phase, fields["phase"])
+	var details map[string]any
+	decoder := json.NewDecoder(strings.NewReader(fields["details"]))
+	decoder.UseNumber()
+	require.NoError(t, decoder.Decode(&details))
+	return details
+}
+
+func TestTaskQueueUserDataReplicationWriteAfterCallerCancellation(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	store := persistence.NewMockTaskManager(controller)
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 2)}
+	engine := &matchingEngineImpl{
+		taskManager: store,
+		eventLogger: logger,
+		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
+	}
+	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+		engine.applyUserDataUpdateBatch,
+		streambatcher.BatcherOptions{MaxItems: 1, MinDelay: time.Millisecond, MaxDelay: time.Millisecond, IdleTime: time.Millisecond},
+		clock.NewRealTimeSource(),
+	)
+	started, release := make(chan struct{}), make(chan struct{})
+	finishWrite := sync.OnceFunc(func() { close(release) })
+	defer finishWrite()
+	gomock.InOrder(
+		store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
+				close(started)
+				<-release
+				*request.Updates["queue"].Applied = true
+				return nil
+			}),
+		store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
+				update := request.Updates["queue"]
+				*update.Conflicting = true
+				*update.ConflictVersion = 393
+				return &persistence.ConditionFailedError{Msg: "version 392 != 393"}
+			}),
+	)
+	update := func(ctx context.Context, callID string) error {
+		_, err := engine.UpdateTaskQueueUserData(ctx, &matchingservice.UpdateTaskQueueUserDataRequest{
+			NamespaceId: "namespace-id",
+			TaskQueue:   "queue",
+			UserData:    &persistencespb.VersionedTaskQueueUserData{Version: 392},
+			ReplicationInfo: &matchingservice.TaskQueueUserDataReplicationInfo{
+				Namespace: "payments", SourceCluster: "source", TargetCluster: "target",
+				SourceTaskId: 42, DeliveryId: "delivery", WorkerAttempt: 1, CallId: callID,
+			},
+		})
+		return err
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	callerResult := make(chan error, 1)
+	go func() { callerResult <- update(ctx, "earlier") }()
+	await.Rcv(t, started)
+	cancel()
+	require.ErrorIs(t, await.Rcv(t, callerResult), context.Canceled)
+	finishWrite()
+
+	committed := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "committed", committed["outcome"])
+	require.Equal(t, "earlier", committed["call_id"])
+	require.Equal(t, json.Number("393"), committed["committed_storage_version"])
+
+	_, invalidArgument := errors.AsType[*serviceerror.InvalidArgument](update(t.Context(), "later"))
+	require.True(t, invalidArgument)
+	conflict := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "conditional_write_conflict", conflict["outcome"])
+	require.Equal(t, "later", conflict["call_id"])
+	require.Equal(t, json.Number("392"), conflict["expected_storage_version"])
+	require.Equal(t, json.Number("393"), conflict["observed_storage_version"])
+	require.Equal(t, committed["delivery_id"], conflict["delivery_id"])
+	require.Equal(t, committed["source_task_id"], conflict["source_task_id"])
+}
+
+func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
+	t.Parallel()
+
+	store := persistence.NewMockTaskManager(gomock.NewController(t))
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 4)}
+	engine := &matchingEngineImpl{
+		taskManager: store,
+		eventLogger: logger,
+		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
+	}
+	input := func(queue, callID string) *userDataUpdate {
+		var applied, conflicting bool
+		conflictVersion := int64(-1)
+		return &userDataUpdate{
+			taskQueue:       queue,
+			replicationInfo: &matchingservice.TaskQueueUserDataReplicationInfo{CallId: callID},
+			update: persistence.SingleTaskQueueUserDataUpdate{
+				UserData: &persistencespb.VersionedTaskQueueUserData{Version: 392},
+				Applied:  &applied, Conflicting: &conflicting, ConflictVersion: &conflictVersion,
+			},
+		}
+	}
+	overwritten := input("queue", "overwritten")
+	conflicting := input("queue", "conflict")
+	unknown := input("other-queue", "unknown")
+	committed := input("committed-queue", "committed")
+	batchErr := &persistence.ConditionFailedError{Msg: "version 392 != 393"}
+	store.EXPECT().UpdateTaskQueueUserData(gomock.Any(), gomock.Any()).
+		DoAndReturn(func(_ context.Context, request *persistence.UpdateTaskQueueUserDataRequest) error {
+			*request.Updates["queue"].Conflicting = true
+			*request.Updates["queue"].ConflictVersion = 393
+			*request.Updates["committed-queue"].Applied = true
+			return batchErr
+		})
+
+	require.ErrorIs(t, engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed}), batchErr)
+	details := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "overwritten_in_batch", details["outcome"])
+	require.Equal(t, "overwritten", details["call_id"])
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "conditional_write_conflict", details["outcome"])
+	require.Equal(t, "conflict", details["call_id"])
+	require.Equal(t, json.Number("393"), details["observed_storage_version"])
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "unknown", details["outcome"])
+	require.Equal(t, "unknown", details["call_id"])
+	require.NotContains(t, details, "observed_storage_version")
+	details = readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
+	require.Equal(t, "committed", details["outcome"])
+	require.Equal(t, "committed", details["call_id"])
+	require.Equal(t, json.Number("393"), details["committed_storage_version"])
+}
+
+func TestTaskQueueUserDataReplicationRootCallCorrelation(t *testing.T) {
+	t.Parallel()
+
+	controller := gomock.NewController(t)
+	host := membership.NewMockHostInfoProvider(controller)
+	host.EXPECT().HostInfo().Return(membership.NewHostInfoFromAddress("root")).Times(2)
+	registry := namespace.NewMockRegistry(controller)
+	lookupErr := serviceerror.NewUnavailable("namespace lookup failed")
+	registry.EXPECT().GetNamespaceByID(namespace.ID("namespace-id")).Return(nil, lookupErr).Times(2)
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 2)}
+	engine := &matchingEngineImpl{
+		eventLogger:       logger,
+		hostInfoProvider:  host,
+		namespaceRegistry: registry,
+		config:            &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
+	}
+	request := &matchingservice.ApplyTaskQueueUserDataReplicationEventRequest{
+		NamespaceId: "namespace-id",
+		TaskQueue:   "queue",
+		ReplicationInfo: &matchingservice.TaskQueueUserDataReplicationInfo{
+			SourceCluster: "source", TargetCluster: "target", SourceTaskId: 42,
+			DeliveryId: "delivery", WorkerAttempt: 1,
+		},
+	}
+	for range 2 {
+		_, err := engine.ApplyTaskQueueUserDataReplicationEvent(t.Context(), request)
+		require.ErrorIs(t, err, lookupErr)
+	}
+
+	first := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataRootApply)
+	second := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataRootApply)
+	require.NotEqual(t, first["call_id"], second["call_id"])
+	for _, event := range []map[string]any{first, second} {
+		require.Equal(t, "delivery", event["delivery_id"])
+		require.Equal(t, json.Number("1"), event["worker_attempt"])
+		require.Equal(t, "namespace_lookup", event["failure_stage"])
+		require.Equal(t, "Unavailable", event["error_code"])
+		require.NotContains(t, event, "owner_rpc_outcome")
+		require.NotContains(t, event, "deployment_merge")
+	}
+}
 
 type (
 	matchingEngineSuite struct {
@@ -246,7 +453,7 @@ func newMatchingEngine(
 			loadedTaskQueuePartitionCount: make(map[taskQueueCounterKey]int),
 			loadedPhysicalTaskQueueCount:  make(map[taskQueueCounterKey]int),
 		},
-		queryResults:        collection.NewSyncMap[string, chan *queryResult](),
+		queryResults:        collection.NewSyncMap[taskResultKey, chan *queryResult](),
 		logger:              logger,
 		throttledLogger:     log.ThrottledLogger(logger),
 		metricsHandler:      metrics.NoopMetricsHandler,
@@ -257,6 +464,7 @@ func newMatchingEngine(
 		hostInfoProvider:    mockHostInfoProvider,
 		serviceResolver:     mockServiceResolver,
 		membershipChangedCh: make(chan *membership.ChangedEvent, 1),
+		routeChecksCh:       make(chan struct{}, 1),
 		clusterMeta:         clustertest.NewMetadataForTest(cluster.NewTestClusterMetadataConfig(false, true)),
 		timeSource:          clock.NewRealTimeSource(),
 		visibilityManager:   mockVisibilityManager,
@@ -591,7 +799,7 @@ func (s *matchingEngineSuite) testFailAddTaskWithHistoryError(
 		}
 		return false
 	}
-	await.RequireTrue(s.T(), pollerReady, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), pollerReady, awaitQuickly)
 
 	recordWorkflowTaskStartedResponse := &historyservice.RecordWorkflowTaskStartedResponse{
 		PreviousStartedEventId:     scheduledEventID,
@@ -1369,6 +1577,255 @@ func (s *matchingEngineSuite) TestQueryWorkflowDoesNotLoadSticky() {
 	s.Empty(s.matchingEngine.partitions)
 }
 
+/*
+TestQueryWorkflowAssignedStickyWithoutPollers tests queries while the session worker is absent:
+ 1. Prepare assigned and ordinary sticky queues, both loaded and unloaded, without pollers.
+ 2. Verify ordinary sticky queues return StickyWorkerUnavailable.
+ 3. Verify queries with an exclusive session directive load the queue if needed and hold the query until a poller
+    arrives, trusting the directive without reading the queue's metadata.
+ 4. Poll the query, answer it, and verify the waiting caller receives the answer.
+*/
+func (s *matchingEngineSuite) TestQueryWorkflowAssignedStickyWithoutPollers() {
+	for _, tc := range []struct {
+		name             string
+		assigned, loaded bool
+		directive        bool // History sends an exclusive session directive
+	}{
+		{name: "assigned unloaded", assigned: true, directive: true},
+		{name: "assigned loaded", assigned: true, loaded: true, directive: true},
+		{name: "directive without persisted assignment", directive: true},
+		{name: "ordinary unloaded"},
+		{name: "ordinary loaded", loaded: true},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).
+				StickyPartition(tv.StickyTaskQueue().GetName())
+			if tc.assigned {
+				pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+				require.NoError(t, err)
+				queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+				require.NoError(t, queue.AssignExclusiveWorker())
+				if !tc.loaded {
+					s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
+				}
+			}
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, tc.loaded, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.Equal(t, tc.loaded, pm != nil)
+			require.False(t, stickyWorkerAvailable(pm))
+
+			request := &matchingservice.QueryWorkflowRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(),
+				QueryRequest: &workflowservice.QueryWorkflowRequest{
+					Namespace: s.ns.Name().String(), Execution: tv.WorkflowExecution(),
+					Query: &querypb.WorkflowQuery{QueryType: "q"},
+				},
+			}
+			if tc.directive {
+				request.SessionDirective = &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true}
+			}
+			if !tc.directive {
+				_, err := s.matchingEngine.QueryWorkflow(ctx, request)
+				require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+				pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.Equal(t, tc.loaded, pm != nil)
+				return
+			}
+
+			queryResult := future.NewFuture[*matchingservice.QueryWorkflowResponse]()
+			go func() {
+				response, err := s.matchingEngine.QueryWorkflow(ctx, request)
+				queryResult.Set(response, err)
+			}()
+			await.Require(ctx, t, func(t *await.T) {
+				pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(t.Context(), partition, false, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.NotNil(t, pm)
+				require.False(t, stickyWorkerAvailable(pm))
+				data := &pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).matcher.data
+				data.lock.Lock()
+				defer data.lock.Unlock()
+				require.Equal(t, 1, data.tasks.Len())
+			}, awaitQuickly)
+			require.False(t, queryResult.Ready())
+
+			pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+			require.NoError(t, err)
+			task, _, err := pm.PollTask(ctx, &pollMetadata{})
+			require.NoError(t, err)
+			require.NotNil(t, task)
+			require.True(t, task.isQuery())
+			protorequire.ProtoEqual(t, request, task.query.request)
+			task.finish(nil)
+			answer := payloads.EncodeString("answer")
+			require.NoError(t, s.matchingEngine.RespondQueryTaskCompleted(ctx, &matchingservice.RespondQueryTaskCompletedRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskId: task.query.taskID,
+				CompletedRequest: &workflowservice.RespondQueryTaskCompletedRequest{
+					CompletedType: enumspb.QUERY_RESULT_TYPE_ANSWERED, QueryResult: answer,
+				},
+			}, metrics.NoopMetricsHandler))
+			response, err := queryResult.Get(ctx)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, &matchingservice.QueryWorkflowResponse{QueryResult: answer}, response)
+		})
+	}
+}
+
+func (s *matchingEngineSuite) TestRespondQueryTaskCompleted_RejectsOtherNamespace() {
+	tqName := "query-tq"
+	taskQueue := &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	execution := &commonpb.WorkflowExecution{WorkflowId: "wf1", RunId: uuid.NewString()}
+
+	type queryOutcome struct {
+		resp *matchingservice.QueryWorkflowResponse
+		err  error
+	}
+	queryDone := make(chan queryOutcome, 1)
+	go func() {
+		resp, err := s.matchingEngine.QueryWorkflow(context.Background(), &matchingservice.QueryWorkflowRequest{
+			NamespaceId: namespaceID,
+			TaskQueue:   taskQueue,
+			QueryRequest: &workflowservice.QueryWorkflowRequest{
+				Namespace: "ns",
+				Execution: execution,
+				Query:     &querypb.WorkflowQuery{QueryType: "q"},
+			},
+		})
+		queryDone <- queryOutcome{resp: resp, err: err}
+	}()
+
+	s.mockHistoryClient.EXPECT().GetMutableState(gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(&historyservice.GetMutableStateResponse{
+			StickyTaskQueue: &taskqueuepb.TaskQueue{Name: tqName},
+		}, nil).Times(1)
+	var pollResp *matchingservice.PollWorkflowTaskQueueResponseWithRawHistory
+	await.Require(context.Background(), s.T(), func(t *await.T) {
+		var err error
+		pollResp, err = s.matchingEngine.PollWorkflowTaskQueue(t.Context(), &matchingservice.PollWorkflowTaskQueueRequest{
+			NamespaceId: namespaceID,
+			PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
+				TaskQueue: taskQueue,
+				Identity:  "identity",
+			},
+		}, metrics.NoopMetricsHandler)
+		require.NoError(t, err)
+		require.NotNil(t, pollResp.GetQuery())
+	}, awaitQuickly)
+
+	queryToken, err := s.matchingEngine.tokenSerializer.DeserializeQueryTaskToken(pollResp.GetTaskToken())
+	s.NoError(err)
+
+	completed := &workflowservice.RespondQueryTaskCompletedRequest{
+		CompletedType: enumspb.QUERY_RESULT_TYPE_ANSWERED,
+		QueryResult:   payloads.EncodeString("answer"),
+	}
+	respond := func(nsID string) error {
+		return s.matchingEngine.RespondQueryTaskCompleted(context.Background(), &matchingservice.RespondQueryTaskCompletedRequest{
+			NamespaceId:      nsID,
+			TaskQueue:        taskQueue,
+			TaskId:           queryToken.GetTaskId(),
+			CompletedRequest: completed,
+		}, metrics.NoopMetricsHandler)
+	}
+
+	s.ErrorAs(respond(uuid.NewString()), new(*serviceerror.NotFound))
+
+	s.NoError(respond(namespaceID))
+	outcome := await.Rcv(s.T(), queryDone)
+	s.NoError(outcome.err)
+	protorequire.ProtoEqual(s.T(), completed.GetQueryResult(), outcome.resp.GetQueryResult())
+}
+
+func (s *matchingEngineSuite) TestRespondNexusTask_RejectsOtherNamespace() {
+	for _, kind := range []enumspb.TaskQueueKind{
+		enumspb.TASK_QUEUE_KIND_NORMAL,
+		enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
+	} {
+		for _, method := range []string{"completed", "failed"} {
+			s.Run(kind.String()+"/"+method, func() {
+				s.matchingEngine.nexusResults = collection.NewSyncMap[taskResultKey, chan *nexusResult]()
+				s.matchingEngine.outstandingPollers = collection.NewSyncMap[string, context.CancelFunc]()
+				s.matchingEngine.shutdownWorkers = cache.New(100, &cache.Options{TTL: 30 * time.Second})
+				taskQueue := &taskqueuepb.TaskQueue{Name: "nexus-tq-" + uuid.NewString(), Kind: kind}
+
+				type dispatchOutcome struct {
+					resp *matchingservice.DispatchNexusTaskResponse
+					err  error
+				}
+				dispatchDone := make(chan dispatchOutcome, 1)
+				go func() {
+					resp, err := s.matchingEngine.DispatchNexusTask(context.Background(), &matchingservice.DispatchNexusTaskRequest{
+						NamespaceId: namespaceID,
+						TaskQueue:   taskQueue,
+						Request:     &nexuspb.Request{},
+					})
+					dispatchDone <- dispatchOutcome{resp: resp, err: err}
+				}()
+
+				var pollResp *matchingservice.PollNexusTaskQueueResponse
+				await.Require(context.Background(), s.T(), func(t *await.T) {
+					var err error
+					pollResp, err = s.matchingEngine.PollNexusTaskQueue(t.Context(), &matchingservice.PollNexusTaskQueueRequest{
+						NamespaceId: namespaceID,
+						Request: &workflowservice.PollNexusTaskQueueRequest{
+							TaskQueue: taskQueue,
+							Identity:  "identity",
+						},
+					}, metrics.NoopMetricsHandler)
+					require.NoError(t, err)
+					require.NotNil(t, pollResp.GetResponse())
+				}, awaitQuickly)
+
+				nexusToken, err := s.matchingEngine.tokenSerializer.DeserializeNexusTaskToken(pollResp.GetResponse().GetTaskToken())
+				s.NoError(err)
+
+				var respond func(nsID string) error
+				var expected *matchingservice.DispatchNexusTaskResponse
+				if method == "completed" {
+					completed := &workflowservice.RespondNexusTaskCompletedRequest{Response: &nexuspb.Response{}}
+					respond = func(nsID string) error {
+						_, err := s.matchingEngine.RespondNexusTaskCompleted(context.Background(), &matchingservice.RespondNexusTaskCompletedRequest{
+							NamespaceId: nsID,
+							TaskQueue:   taskQueue,
+							TaskId:      nexusToken.GetTaskId(),
+							Request:     completed,
+						}, metrics.NoopMetricsHandler)
+						return err
+					}
+					expected = &matchingservice.DispatchNexusTaskResponse{
+						Outcome: &matchingservice.DispatchNexusTaskResponse_Response{Response: completed.GetResponse()},
+					}
+				} else {
+					failed := &workflowservice.RespondNexusTaskFailedRequest{Failure: &failurepb.Failure{Message: "failed"}}
+					respond = func(nsID string) error {
+						_, err := s.matchingEngine.RespondNexusTaskFailed(context.Background(), &matchingservice.RespondNexusTaskFailedRequest{
+							NamespaceId: nsID,
+							TaskQueue:   taskQueue,
+							TaskId:      nexusToken.GetTaskId(),
+							Request:     failed,
+						}, metrics.NoopMetricsHandler)
+						return err
+					}
+					expected = &matchingservice.DispatchNexusTaskResponse{
+						Outcome: &matchingservice.DispatchNexusTaskResponse_Failure{Failure: failed.GetFailure()},
+					}
+				}
+
+				s.ErrorAs(respond(uuid.NewString()), new(*serviceerror.NotFound))
+
+				s.NoError(respond(namespaceID))
+				outcome := await.Rcv(s.T(), dispatchDone)
+				s.NoError(outcome.err)
+				protorequire.ProtoEqual(s.T(), expected, outcome.resp)
+			})
+		}
+	}
+}
+
 func (s *matchingEngineSuite) TestAddThenConsumeActivities() {
 	s.matchingEngine.config.LongPollExpirationInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(10 * time.Millisecond)
 
@@ -1437,9 +1894,11 @@ func (s *matchingEngineSuite) TestAddThenConsumeActivities() {
 			return resp, nil
 		}).AnyTimes()
 
+	// Backlog dispatch order is not guaranteed (for example, the task validator can briefly
+	// hold tasks from the head of the backlog), so check that every task is delivered exactly
+	// once instead of checking the order.
+	delivered := make(map[int64]bool, taskCount)
 	for i := int64(0); i < taskCount; {
-		scheduledEventID := i * 3
-
 		result, err := s.matchingEngine.PollActivityTaskQueue(context.Background(), &matchingservice.PollActivityTaskQueueRequest{
 			NamespaceId: namespaceID,
 			PollRequest: &workflowservice.PollActivityTaskQueueRequest{
@@ -1463,6 +1922,15 @@ func (s *matchingEngineSuite) TestAddThenConsumeActivities() {
 		s.True(validateTimeRange(result.StartedTime.AsTime(), time.Minute))
 		s.Equal(time.Second*50, result.StartToCloseTimeout.AsDuration())
 		s.Equal(time.Second*10, result.HeartbeatTimeout.AsDuration())
+
+		resultToken, err := s.matchingEngine.tokenSerializer.Deserialize(result.TaskToken)
+		s.NoError(err)
+		scheduledEventID := resultToken.GetScheduledEventId()
+		s.Zero(scheduledEventID%3, "unexpected scheduled event ID %d", scheduledEventID)
+		s.Less(scheduledEventID, int64(taskCount*3))
+		s.False(delivered[scheduledEventID], "task with scheduled event ID %d delivered twice", scheduledEventID)
+		delivered[scheduledEventID] = true
+
 		taskToken := &tokenspb.Task{
 			Attempt:          1,
 			NamespaceId:      namespaceID,
@@ -1472,11 +1940,10 @@ func (s *matchingEngineSuite) TestAddThenConsumeActivities() {
 			ActivityId:       activityID,
 			ActivityType:     activityTypeName,
 		}
-
-		serializedToken, _ := s.matchingEngine.tokenSerializer.Serialize(taskToken)
-		s.Equal(serializedToken, result.TaskToken)
+		protorequire.ProtoEqual(s.T(), taskToken, resultToken)
 		i++
 	}
+	s.Len(delivered, taskCount)
 	s.expectEmptyBacklog(tlID)
 	expectedRange := int64((taskCount + 1) / rangeSize)
 	// Due to conflicts some ids are skipped and more real ranges are used.
@@ -2699,6 +3166,37 @@ func (s *matchingEngineSuite) seedTaskQueueUserData(taskQueue string, data *pers
 	}))
 }
 
+func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventEmitsDeploymentMerge() {
+	logger := &userDataReplicationEventLogger{records: make(chan otellog.Record, 1)}
+	s.matchingEngine.eventLogger = logger
+	s.matchingEngine.config.TaskQueueUserDataReplicationEvents = dynamicconfig.GetBoolPropertyFn(true)
+	taskQueue := testvars.New(s.T()).TaskQueue().GetName()
+	s.seedTaskQueueUserData(taskQueue, deploymentMergeTestSnapshot(10, &persistencespb.WorkerDeploymentData{
+		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"cached-only": {RevisionNumber: 1}},
+	}))
+	incoming := deploymentMergeTestSnapshot(20, &persistencespb.WorkerDeploymentData{
+		Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{"incoming-only": {RevisionNumber: 2}},
+	})
+
+	result := s.applyTaskQueueUserDataReplicationEvent(taskQueue, incoming)
+	protorequire.ProtoEqual(s.T(), incoming, result)
+	details := readUserDataReplicationEvent(s.T(), logger, wideevents.TaskQueueUserDataRootApply)
+	s.Equal(map[string]any{
+		"counts": map[string]any{"added_from_incoming": json.Number("1"), "cached_only_dropped": json.Number("1")},
+		"entries": []any{
+			map[string]any{
+				"task_queue_type": "TASK_QUEUE_TYPE_WORKFLOW", "kind": "version", "deployment": "payments",
+				"build_id": "cached-only", "cached_revision": json.Number("1"), "outcome": "cached_only_dropped",
+			},
+			map[string]any{
+				"task_queue_type": "TASK_QUEUE_TYPE_WORKFLOW", "kind": "version", "deployment": "payments",
+				"build_id": "incoming-only", "incoming_revision": json.Number("2"), "result_revision": json.Number("2"), "outcome": "added_from_incoming",
+			},
+		},
+		"truncated": false,
+	}, details["deployment_merge"])
+}
+
 func (s *matchingEngineSuite) TestApplyTaskQueueUserDataReplicationEventAcceptsClocklessData() {
 	deploymentData := &persistencespb.TaskQueueUserData{
 		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
@@ -2998,13 +3496,13 @@ func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_FromNoth
 			},
 		})
 		require.NoError(t, err)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 
 	await.Require(ctx, s.T(), func(t *await.T) {
 		res, err := pollFuture.Get(t.Context())
 		require.NoError(t, err)
 		require.NotNil(t, res.UserData.Data.VersioningData)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_From2to3() {
@@ -3058,14 +3556,14 @@ func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_From2to3
 			},
 		})
 		require.NoError(t, err)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 
 	await.Require(ctx, s.T(), func(t *await.T) {
 		res, err := pollFuture.Get(t.Context())
 		require.NoError(t, err)
 		require.True(t, hlc.Greater(res.UserData.Data.Clock, userData.Data.Clock))
 		require.NotNil(t, res.UserData.Data.VersioningData)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_Closes() {
@@ -3298,11 +3796,17 @@ func (m mockRoutingMatchingClient) Route(p tqid.Partition) (string, error) {
 	return hosts[n%len(hosts)].GetAddress(), nil
 }
 
+func (m mockRoutingMatchingClient) NextRouteChange(p tqid.Partition) time.Time {
+	key, n := p.RoutingKey(0)
+	return m.sr.NextLookupChange(key, n+1)
+}
+
 func (s *matchingEngineSuite) TestUnloadOnMembershipChange() {
 	// need to create a new engine for this test to customize mockServiceResolver
 	s.mockServiceResolver = membership.NewMockServiceResolver(s.controller)
 	s.mockServiceResolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).AnyTimes()
 	s.mockServiceResolver.EXPECT().RemoveListener(gomock.Any()).AnyTimes()
+	s.mockServiceResolver.EXPECT().NextLookupChange(gomock.Any(), gomock.Any()).Return(time.Time{}).AnyTimes()
 
 	// add Route to MockMatchingServiceClient
 	routingClient := mockRoutingMatchingClient{
@@ -3360,6 +3864,143 @@ func (s *matchingEngineSuite) TestUnloadOnMembershipChange() {
 	}
 	s.True(isLoaded(p1))
 	s.False(isLoaded(p2))
+}
+
+func (s *matchingEngineSuite) TestUnloadDuringGradualMembershipChange() {
+	// need to create a new engine for this test to customize mockServiceResolver
+	s.mockServiceResolver = membership.NewMockServiceResolver(s.controller)
+	s.mockServiceResolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).AnyTimes()
+	s.mockServiceResolver.EXPECT().RemoveListener(gomock.Any()).AnyTimes()
+
+	routingClient := mockRoutingMatchingClient{
+		MockMatchingServiceClient: s.mockMatchingClient,
+		sr:                        s.mockServiceResolver,
+	}
+
+	self := s.mockHostInfoProvider.HostInfo()
+	other := membership.NewHostInfoFromAddress("other")
+
+	config := s.newConfig()
+	config.MembershipUnloadDelay = dynamicconfig.GetDurationPropertyFn(10 * time.Millisecond)
+
+	e := newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager, s.mockHistoryClient,
+		s.logger, s.mockNamespaceCache, routingClient, s.mockVisibilityManager,
+		s.mockHostInfoProvider, s.mockServiceResolver, s.mockNexusEndpointManager)
+	e.Start()
+	defer e.Stop()
+
+	newPartition := func() tqid.Partition {
+		p, err := tqid.NormalPartitionFromRpcName("makeToast", uuid.NewString(), enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		s.NoError(err)
+		return p
+	}
+	load := func(p tqid.Partition) {
+		_, _, err := e.getTaskQueuePartitionManager(context.Background(), p, true, loadCauseUnspecified)
+		s.NoError(err)
+	}
+
+	s.mockServiceResolver.EXPECT().Lookup(nexusEndpointsTablePartitionRoutingKey).Return(self, nil).AnyTimes()
+	s.mockServiceResolver.EXPECT().NextLookupChange(nexusEndpointsTablePartitionRoutingKey, 1).Return(time.Time{}).AnyTimes()
+
+	// p2 and p3 move away partway through a gradual change, without a membership changed
+	// event. p1 doesn't move.
+	var gradual atomic.Bool
+	now := time.Now()
+	expectPartition := func(p tqid.Partition, switchAt time.Time, lookups *atomic.Int32) {
+		moved := func() bool { return !switchAt.IsZero() && !time.Now().Before(switchAt) }
+		key, n := p.RoutingKey(0)
+		s.mockServiceResolver.EXPECT().NextLookupChange(key, n+1).DoAndReturn(func(string, int) time.Time {
+			if !gradual.Load() || switchAt.IsZero() || moved() {
+				return time.Time{}
+			}
+			return switchAt
+		}).AnyTimes()
+		s.mockServiceResolver.EXPECT().LookupN(key, n+1).DoAndReturn(func(string, int) []membership.HostInfo {
+			lookups.Add(1)
+			if moved() {
+				return []membership.HostInfo{other}
+			}
+			return []membership.HostInfo{self}
+		}).AnyTimes()
+	}
+	p1, p2, p3 := newPartition(), newPartition(), newPartition()
+	var p1Lookups, p2Lookups, p3Lookups atomic.Int32
+	expectPartition(p1, time.Time{}, &p1Lookups)
+	expectPartition(p2, now.Add(time.Second), &p2Lookups)
+	expectPartition(p3, now.Add(1500*time.Millisecond), &p3Lookups)
+
+	load(p1)
+	load(p2)
+
+	// one event for the start of the gradual change, which finds p2's switch time
+	gradual.Store(true)
+	e.membershipChangedCh <- nil
+	await.RequireTrue(s.T(), func() bool { return p1Lookups.Load() > 0 }, await.Timeout(time.Second), await.PollFixed(10*time.Millisecond))
+
+	// p3 is loaded after that, so it's found by the load path
+	load(p3)
+
+	s.Len(e.getTaskQueuePartitions(1000), 3, "nothing should be unloaded yet")
+	s.Zero(p3Lookups.Load())
+
+	await.RequireTrue(s.T(), func() bool {
+		return len(e.getTaskQueuePartitions(1000)) == 1
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond), await.Messagef("p2 and p3 should have been unloaded at their switch times"))
+
+	tqm, _, err := e.getTaskQueuePartitionManager(context.Background(), p1, false, loadCauseUnspecified)
+	s.NoError(err)
+	s.NotNil(tqm)
+	s.Equal(int32(1), p1Lookups.Load(), "p1 should only have been checked on the membership event")
+}
+
+func (s *matchingEngineSuite) TestNexusEndpointsOwnershipDuringGradualMembershipChange() {
+	// need to create a new engine for this test to customize mockServiceResolver
+	s.mockServiceResolver = membership.NewMockServiceResolver(s.controller)
+	s.mockServiceResolver.EXPECT().AddListener(gomock.Any(), gomock.Any()).AnyTimes()
+	s.mockServiceResolver.EXPECT().RemoveListener(gomock.Any()).AnyTimes()
+
+	routingClient := mockRoutingMatchingClient{
+		MockMatchingServiceClient: s.mockMatchingClient,
+		sr:                        s.mockServiceResolver,
+	}
+
+	self := s.mockHostInfoProvider.HostInfo()
+	other := membership.NewHostInfoFromAddress("other")
+
+	config := s.newConfig()
+	config.MembershipUnloadDelay = dynamicconfig.GetDurationPropertyFn(10 * time.Millisecond)
+
+	e := newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager, s.mockHistoryClient,
+		s.logger, s.mockNamespaceCache, routingClient, s.mockVisibilityManager,
+		s.mockHostInfoProvider, s.mockServiceResolver, s.mockNexusEndpointManager)
+	e.Start()
+	defer e.Stop()
+
+	// The endpoints table moves away partway through a gradual change, without a membership
+	// changed event.
+	switchAt := time.Now().Add(500 * time.Millisecond)
+	moved := func() bool { return !time.Now().Before(switchAt) }
+	s.mockServiceResolver.EXPECT().Lookup(nexusEndpointsTablePartitionRoutingKey).DoAndReturn(func(string) (membership.HostInfo, error) {
+		if moved() {
+			return other, nil
+		}
+		return self, nil
+	}).AnyTimes()
+	s.mockServiceResolver.EXPECT().NextLookupChange(nexusEndpointsTablePartitionRoutingKey, 1).DoAndReturn(func(string, int) time.Time {
+		if moved() {
+			return time.Time{}
+		}
+		return switchAt
+	}).AnyTimes()
+
+	isOwner, ownershipLostCh, err := e.checkNexusEndpointsOwnership()
+	s.NoError(err)
+	s.True(isOwner)
+
+	// one event for the start of the gradual change, which finds the switch time
+	e.membershipChangedCh <- nil
+
+	await.Rcv(s.T(), ownershipLostCh)
 }
 
 func (s *matchingEngineSuite) TaskQueueMetricValidator(capture *metricstest.Capture, familyCounterLength int, familyCounter float64, queueCounterLength int, queueCounter float64, queuePartitionCounterLength int, queuePartitionCounter float64) {
@@ -3713,7 +4354,7 @@ func (s *matchingEngineSuite) expectEmptyBacklog(ptq *PhysicalTaskQueueKey) {
 	pqMgr := s.getPhysicalTaskQueueManagerImplFromKey(ptq)
 	await.Require(context.Background(), s.T(), func(t *await.T) {
 		t.Require().Zero(totalApproximateBacklogCount(pqMgr.backlogMgr))
-	}, 5*time.Second, 10*time.Millisecond)
+	}, awaitQuickly)
 }
 
 func (s *matchingEngineSuite) addConsumeAllWorkflowTasksNonConcurrently(taskCount int) {
@@ -3957,11 +4598,13 @@ func (s *matchingEngineSuite) TestPollWorkflowTaskQueueWithRateLimiterError() {
 func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 	const ctxTimeout = 2 * time.Second
 	var defaultTimeoutBuffer = nexusoperations.MinDispatchTaskTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
+	var latencySensitiveTimeoutBuffer = dynamicconfig.MatchingLatencySensitiveMinDispatchTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
 
 	type testCase struct {
-		name      string
-		sleepTime time.Duration
-		assertion func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error)
+		name           string
+		sleepTime      time.Duration
+		workerCommands bool
+		assertion      func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error)
 	}
 
 	testCases := []testCase{
@@ -3989,6 +4632,24 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 				require.NotNil(t, response.GetResponse())
 			},
 		},
+		{
+			name:           "worker_commands_buffer_replaces_default",
+			sleepTime:      ctxTimeout - defaultTimeoutBuffer,
+			workerCommands: true,
+			assertion: func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error) {
+				require.NoError(t, err)
+				require.NotNil(t, response.GetResponse())
+			},
+		},
+		{
+			name:           "worker_commands_deadline_exceeded",
+			sleepTime:      ctxTimeout - latencySensitiveTimeoutBuffer,
+			workerCommands: true,
+			assertion: func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error) {
+				require.NoError(t, err)
+				require.NotNil(t, response.GetRequestTimeout())
+			},
+		},
 	}
 
 	testFn := func(t *testing.T, tc testCase) {
@@ -4004,6 +4665,9 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 						"request-timeout": "2s",
 					},
 				},
+			}
+			if tc.workerCommands {
+				nexusRequest.TaskQueue.Kind = enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS
 			}
 
 			mockPartitionManager := NewMocktaskQueuePartitionManager(s.controller)
@@ -4030,9 +4694,10 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 				},
 			).Times(1)
 
-			partition := newRootPartition("my-nsid", "my-tq", enumspb.TASK_QUEUE_TYPE_NEXUS)
+			partition, err := tqid.PartitionFromProto(nexusRequest.GetTaskQueue(), "my-nsid", enumspb.TASK_QUEUE_TYPE_NEXUS)
+			require.NoError(t, err)
 			s.matchingEngine.partitions[partition.Key()] = mockPartitionManager
-			s.matchingEngine.nexusResults = collection.NewSyncMap[string, chan *nexusResult]()
+			s.matchingEngine.nexusResults = collection.NewSyncMap[taskResultKey, chan *nexusResult]()
 
 			ctx, cancel := context.WithTimeout(context.Background(), ctxTimeout)
 			defer cancel()
@@ -4109,7 +4774,7 @@ func (s *matchingEngineSuite) TestPollNexusTaskQueue_TaskTokenContainsTaskQueueK
 			s.matchingEngine.partitionsLock.Lock()
 			s.matchingEngine.partitions[partition.Key()] = mockPM
 			s.matchingEngine.partitionsLock.Unlock()
-			s.matchingEngine.nexusResults = collection.NewSyncMap[string, chan *nexusResult]()
+			s.matchingEngine.nexusResults = collection.NewSyncMap[taskResultKey, chan *nexusResult]()
 			s.matchingEngine.outstandingPollers = collection.NewSyncMap[string, context.CancelFunc]()
 			s.matchingEngine.shutdownWorkers = cache.New(100, &cache.Options{TTL: 30 * time.Second})
 
@@ -5175,6 +5840,7 @@ type testQueuePersistenceStats struct {
 	createTaskCount      int
 	createTaskBatchCount int
 	getTasksCount        int
+	getTaskQueueCount    int
 	getUserDataCount     int
 	createCount          int
 	updateCount          int
@@ -5276,6 +5942,7 @@ func (m *testTaskManager) GetTaskQueue(
 	tlm := m.getQueueData(request.TaskQueue, request.NamespaceID, request.TaskType)
 	tlm.Lock()
 	defer tlm.Unlock()
+	tlm.getTaskQueueCount++
 
 	if tlm.rangeID == 0 {
 		return nil, serviceerror.NewNotFound("task queue not found")
@@ -6102,6 +6769,10 @@ func defaultTestConfig() *Config {
 	config.MaxTaskDeleteBatchSize = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(1)
 	// Always update metadata on append in tests so backlog count assertions are exact.
 	config.MetadataUpdateOnAppendInterval = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(0)
+	config.UseSignalsV2ForPollerScaling = dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false)
+	config.PollerScalingTaskAddToDispatchRatio = dynamicconfig.GetFloatPropertyFnFilteredByTaskQueue(1.2)
+	config.PollerScalingWaitTime = dynamicconfig.GetDurationPropertyFnFilteredByTaskQueue(time.Second)
+	config.EnablePollerScalingDecisionMetrics = dynamicconfig.GetBoolPropertyFnFilteredByTaskQueue(false)
 	return config
 }
 
@@ -6327,6 +6998,102 @@ func TestCancelOutstandingWorkerPolls(t *testing.T) {
 
 		require.NoError(t, err)
 		require.NotNil(t, engine.shutdownWorkers.Get(workerKey), "worker should be in shutdown cache")
+	})
+
+	t.Run("fan-out: loads the root and refuses a late poll on a remote host", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		ns, registry := createMockNamespaceCache(ctrl, matchingTestNamespace)
+
+		config := defaultTestConfig()
+		config.NumTaskqueueReadPartitions = dynamicconfig.GetIntPropertyFnFilteredByTaskQueue(2)
+		rawClient := matchingservicemock.NewMockMatchingServiceClient(ctrl)
+		rawClient.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).
+			Return(&matchingservice.GetTaskQueueUserDataResponse{}, nil).AnyTimes()
+		rawClient.EXPECT().ForceLoadTaskQueuePartition(gomock.Any(), gomock.Any()).
+			Return(&matchingservice.ForceLoadTaskQueuePartitionResponse{}, nil).AnyTimes()
+		rootEngine := createTestMatchingEngine(log.NewNoopLogger(), ctrl, config, &routingMatchingClient{
+			MockMatchingServiceClient: rawClient,
+			routeFn: func(partition tqid.Partition) (string, error) {
+				if partition.IsRoot() {
+					return "self", nil
+				}
+				return "child-host", nil
+			},
+		}, registry)
+		rootEngine.shutdownWorkers = cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL})
+		rootEngine.Start()
+		t.Cleanup(rootEngine.Stop)
+
+		taskQueue := testvars.New(t).TaskQueue()
+		taskType := enumspb.TASK_QUEUE_TYPE_NEXUS
+		tq := tqid.UnsafeTaskQueueFamily(ns.ID().String(), taskQueue.GetName()).TaskQueue(taskType)
+		child := tq.NormalPartition(1)
+		childPM := NewMocktaskQueuePartitionManager(ctrl)
+		childPM.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
+		childPM.EXPECT().LongPollExpirationInterval().Return(time.Minute)
+		childEngine := &matchingEngineImpl{
+			namespaceRegistry:     registry,
+			logger:                log.NewNoopLogger(),
+			timeSource:            clock.NewRealTimeSource(),
+			workerInstancePollers: workerPollerTracker{pollers: make(map[string]map[string]context.CancelFunc)},
+			shutdownWorkers:       cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
+			partitions:            map[tqid.PartitionKey]taskQueuePartitionManager{child.Key(): childPM},
+		}
+
+		rawClient.EXPECT().CancelOutstandingWorkerPollsPartition(gomock.Any(), gomock.Any()).
+			DoAndReturn(func(ctx context.Context, req *matchingservice.CancelOutstandingWorkerPollsPartitionRequest, _ ...grpc.CallOption) (*matchingservice.CancelOutstandingWorkerPollsPartitionResponse, error) {
+				return childEngine.CancelOutstandingWorkerPollsPartition(ctx, req)
+			})
+
+		require.Empty(t, rootEngine.getTaskQueuePartitions(1))
+		workerKey := "test-worker"
+		_, err := rootEngine.CancelOutstandingWorkerPolls(t.Context(), &matchingservice.CancelOutstandingWorkerPollsRequest{
+			NamespaceId:       ns.ID().String(),
+			TaskQueue:         taskQueue,
+			TaskQueueType:     taskType,
+			WorkerInstanceKey: workerKey,
+		})
+		require.NoError(t, err)
+		rootPM, _, err := rootEngine.getTaskQueuePartitionManager(t.Context(), tq.RootPartition(), false, loadCauseOtherRead)
+		require.NoError(t, err)
+		require.NotNil(t, rootPM)
+
+		resp, err := childEngine.PollNexusTaskQueue(t.Context(), &matchingservice.PollNexusTaskQueueRequest{
+			NamespaceId: ns.ID().String(),
+			Request: &workflowservice.PollNexusTaskQueueRequest{
+				Namespace:         ns.Name().String(),
+				TaskQueue:         &taskqueuepb.TaskQueue{Name: child.RpcName(), Kind: taskQueue.GetKind()},
+				WorkerInstanceKey: workerKey,
+			},
+		}, metrics.NoopMetricsHandler)
+		require.NoError(t, err)
+		protorequire.ProtoEqual(t, &matchingservice.PollNexusTaskQueueResponse{}, resp)
+	})
+
+	t.Run("fan-out: records shutdown even if loading the root fails", func(t *testing.T) {
+		t.Parallel()
+		ctrl := gomock.NewController(t)
+		registry := namespace.NewMockRegistry(ctrl)
+		nsID := namespace.ID("test-namespace-id")
+		loadErr := errors.New("could not load namespace")
+		registry.EXPECT().GetNamespaceName(nsID).Return(namespace.Name("test-namespace"), nil)
+		registry.EXPECT().GetNamespaceByID(nsID).Return(nil, loadErr)
+		engine := &matchingEngineImpl{
+			config:            defaultTestConfig(),
+			namespaceRegistry: registry,
+			shutdownWorkers:   cache.New(shutdownWorkersCacheMaxSize, &cache.Options{TTL: shutdownWorkersCacheTTL}),
+		}
+
+		workerKey := "test-worker"
+		_, err := engine.CancelOutstandingWorkerPolls(t.Context(), &matchingservice.CancelOutstandingWorkerPollsRequest{
+			NamespaceId:       nsID.String(),
+			TaskQueue:         testvars.New(t).TaskQueue(),
+			TaskQueueType:     enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			WorkerInstanceKey: workerKey,
+		})
+		require.ErrorIs(t, err, loadErr)
+		require.NotNil(t, engine.shutdownWorkers.Get(workerKey))
 	})
 
 	t.Run("partition API adds worker to shutdown cache", func(t *testing.T) {
@@ -7083,4 +7850,698 @@ func TestFairnessConfigOverridesPersistedV0(t *testing.T) {
 	require.NoError(t, err)
 
 	require.True(t, pm.config.EnableFairness)
+}
+
+func (s *matchingEngineSuite) TestStickyActivityBacklogSurvivesUnload() {
+	s.testStickyActivityRouting(false, false)
+}
+
+func (s *matchingEngineSuite) TestStickyActivityVersionedBacklogSurvivesUnload() {
+	s.testStickyActivityRouting(true, false)
+}
+
+func (s *matchingEngineSuite) TestStickyActivityRejectsMismatchedDeployment() {
+	s.testStickyActivityRouting(true, true)
+}
+
+func (s *matchingEngineSuite) testStickyActivityRouting(versioned, mismatchedDeployment bool) {
+	s.T().Helper()
+	tv := testvars.New(s.T()).WithNamespaceID(s.ns.ID()).WithBuildIDNumber(1)
+	current := tv
+	var directive *taskqueuespb.TaskVersionDirective
+	if versioned {
+		if mismatchedDeployment {
+			current = tv.WithBuildIDNumber(2)
+		}
+		userData := &persistencespb.VersionedTaskQueueUserData{Version: 1, Data: &persistencespb.TaskQueueUserData{
+			PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+				int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {
+					DeploymentData: &persistencespb.DeploymentData{
+						DeploymentsData: map[string]*persistencespb.WorkerDeploymentData{
+							tv.DeploymentSeries(): {
+								RoutingConfig: &deploymentpb.RoutingConfig{
+									CurrentDeploymentVersion:  current.ExternalDeploymentVersion(),
+									CurrentVersionChangedTime: timestamppb.Now(), RevisionNumber: 1,
+								},
+								Versions: map[string]*deploymentspb.WorkerDeploymentVersionData{
+									current.BuildID(): {RevisionNumber: 1, UpdateTime: timestamppb.Now()},
+								},
+							},
+						},
+					},
+				},
+			},
+		}}
+		matchingClient := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+		matchingClient.EXPECT().GetTaskQueueUserData(gomock.Any(), gomock.Any()).
+			Return(&matchingservice.GetTaskQueueUserDataResponse{UserData: userData}, nil).AnyTimes()
+		s.matchingEngine.Stop()
+		s.mockMatchingClient = matchingClient
+		s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+		s.matchingEngine.Start()
+		directive = &taskqueuespb.TaskVersionDirective{
+			Behavior:          enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE,
+			DeploymentVersion: tv.DeploymentVersion(),
+			RevisionNumber:    1,
+		}
+	}
+	queue := &taskqueuepb.TaskQueue{
+		Name: "sticky-activity-worker", NormalName: tv.TaskQueue().GetName(), Kind: enumspb.TASK_QUEUE_KIND_STICKY,
+	}
+	partition, err := tqid.PartitionFromProto(queue, tv.NamespaceID().String(), enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	s.Require().NoError(err)
+	key := UnversionedQueueKey(partition)
+	// A recent poll keeps the sticky worker available; without it the push would fall back to the normal queue.
+	stickyManager, _, err := s.matchingEngine.getTaskQueuePartitionManager(s.T().Context(), partition, true, loadCauseUnspecified)
+	s.Require().NoError(err)
+	s.Require().NoError(stickyManager.WaitUntilInitialized(s.T().Context()))
+	_, _, err = stickyManager.PollTask(context.WithValue(s.T().Context(), identityKey, tv.WorkerIdentity()), &pollMetadata{
+		conditions: &matchingservice.PollConditions{NoWait: true},
+	})
+	s.Require().ErrorIs(err, errNoTasks)
+	_, syncMatch, err := s.matchingEngine.AddActivityTask(s.T().Context(), &matchingservice.AddActivityTaskRequest{
+		NamespaceId: tv.NamespaceID().String(), Execution: tv.WorkflowExecution(),
+		TaskQueue: queue, ScheduledEventId: 5, ScheduleToStartTimeout: durationpb.New(time.Minute), VersionDirective: directive,
+	})
+	queueManager, _, loadErr := s.matchingEngine.getTaskQueuePartitionManager(s.T().Context(), partition, false, loadCauseUnspecified)
+	s.Require().NoError(loadErr)
+	if versioned {
+		userData, _, userDataErr := queueManager.GetUserDataManager().GetUserData()
+		s.Require().NoError(userDataErr)
+		currentVersion, _, _, _, _, _, _, _ := worker_versioning.CalculateTaskQueueVersioningInfo(
+			userData.GetData().GetPerType()[int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY)].GetDeploymentData(),
+		)
+		protorequire.ProtoEqual(s.T(), current.DeploymentVersion(), currentVersion)
+	}
+	if mismatchedDeployment {
+		s.Require().ErrorAs(err, new(*serviceerrors.StickyWorkerUnavailable))
+		s.Require().False(syncMatch)
+		s.Require().Zero(s.v1TaskManager.getTaskCount(key))
+		s.Require().Zero(s.v1TaskManager.getTaskCount(newUnversionedRootQueueKey(tv.NamespaceID().String(), queue.NormalName, enumspb.TASK_QUEUE_TYPE_ACTIVITY)))
+		return
+	}
+	s.Require().NoError(err)
+	s.Require().False(syncMatch)
+	s.Require().Equal(1, s.v1TaskManager.getTaskCount(key))
+	s.Require().Zero(s.v1TaskManager.getTaskCount(newUnversionedRootQueueKey(tv.NamespaceID().String(), queue.NormalName, enumspb.TASK_QUEUE_TYPE_ACTIVITY)))
+	s.Require().Zero(s.v1TaskManager.getTaskCount(UnversionedQueueKey(newTestTaskQueue(tv.NamespaceID().String(), queue.NormalName, enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(queue.Name))))
+	s.Require().Zero(s.v1TaskManager.getTaskCount(UnversionedQueueKey(newTestTaskQueue(tv.NamespaceID().String(), queue.NormalName, enumspb.TASK_QUEUE_TYPE_ACTIVITY).StickyPartition("other-worker"))))
+
+	s.matchingEngine.unloadTaskQueuePartition(queueManager, unloadCauseUnspecified)
+
+	s.mockHistoryClient.EXPECT().RecordActivityTaskStarted(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, req *historyservice.RecordActivityTaskStartedRequest, _ ...grpc.CallOption) (*historyservice.RecordActivityTaskStartedResponse, error) {
+			return &historyservice.RecordActivityTaskStartedResponse{
+				Attempt: 1, StartedTime: timestamppb.Now(),
+				ScheduledEvent: newActivityTaskScheduledEvent(req.ScheduledEventId, 4, &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId: "session-activity", ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+					StartToCloseTimeout: durationpb.New(time.Minute),
+				}),
+			}, nil
+		})
+	pollRequest := &workflowservice.PollActivityTaskQueueRequest{TaskQueue: queue, Identity: tv.WorkerIdentity()}
+	if versioned {
+		pollRequest.DeploymentOptions = tv.WorkerDeploymentOptions(true)
+	}
+	response, err := s.matchingEngine.PollActivityTaskQueue(s.T().Context(), &matchingservice.PollActivityTaskQueueRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		PollRequest: pollRequest,
+	}, metrics.NoopMetricsHandler)
+	s.Require().NoError(err)
+	s.Require().NotNil(response)
+	s.Require().Equal("session-activity", response.GetActivityId())
+	s.Require().NotEmpty(response.GetTaskToken())
+}
+
+/*
+TestSingleSessionOfflineWorkflowAdmission tests workflow task admission without a session worker:
+1. Prepare assigned, ordinary, and missing sticky queue metadata, with queues loaded or unloaded.
+2. Add a workflow task with exclusive session context where assigned and verify ordinary queues reject tasks without pollers.
+3. Verify assigned queues load if needed and persist the task only in their sticky backlog.
+4. Unload and reload the assigned queue, then verify a session poll receives the persisted task.
+*/
+func (s *matchingEngineSuite) TestSingleSessionOfflineWorkflowAdmission() {
+	for _, tc := range []struct {
+		name                      string
+		assigned, loaded, missing bool
+	}{
+		{name: "assigned unloaded", assigned: true},
+		{name: "assigned loaded without pollers", assigned: true, loaded: true},
+		{name: "ordinary unloaded"},
+		{name: "ordinary loaded without pollers", loaded: true},
+		{name: "metadata missing", missing: true},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+			queue := UnversionedQueueKey(partition)
+			if !tc.missing {
+				info := &persistencespb.TaskQueueInfo{
+					NamespaceId: queue.NamespaceId(), Name: queue.PersistenceName(), TaskType: queue.TaskType(),
+					Kind: enumspb.TASK_QUEUE_KIND_STICKY, LastUpdateTime: timestamppb.Now(),
+					ExpiryTime: timestamppb.New(time.Now().Add(time.Hour)),
+				}
+				_, err := s.v1TaskManager.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{
+					RangeID: 1, TaskQueueInfo: info,
+				})
+				require.NoError(t, err)
+				if tc.assigned {
+					info = common.CloneProto(info)
+					info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+					info.ExpiryTime = nil
+					_, err = s.v1TaskManager.UpdateTaskQueue(ctx, &persistence.UpdateTaskQueueRequest{
+						RangeID: 2, PrevRangeID: 1, TaskQueueInfo: info,
+					})
+					require.NoError(t, err)
+				}
+			}
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, tc.loaded, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.False(t, stickyWorkerAvailable(pm))
+
+			request := &matchingservice.AddWorkflowTaskRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+				ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute),
+			}
+			if tc.assigned {
+				request.SessionDirective = &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true}
+			}
+			_, syncMatch, err := s.matchingEngine.AddWorkflowTask(ctx, request)
+			require.False(t, syncMatch)
+			require.Zero(t, s.v1TaskManager.getTaskCount(newUnversionedRootQueueKey(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW)))
+			if !tc.assigned {
+				require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+				require.Zero(t, s.v1TaskManager.getTaskCount(queue))
+				pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.Equal(t, tc.loaded, pm != nil)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue))
+			pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NotNil(t, pm)
+			require.False(t, stickyWorkerAvailable(pm))
+			s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
+			pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+			require.NoError(t, err)
+			task, _, err := pm.PollTask(ctx, &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+				Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+					SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tv.StickyTaskQueue().GetName()},
+				},
+			}})
+			require.NoError(t, err)
+			require.NotNil(t, task)
+			require.Equal(t, tv.WorkflowID(), task.event.GetData().GetWorkflowId())
+			require.Equal(t, int64(7), task.event.GetData().GetScheduledEventId())
+			task.finish(nil)
+		})
+	}
+}
+
+/*
+TestDescribeStickyTaskQueueStats tests the sticky backlog a worker controller reads for an absent single-session worker:
+ 1. Spool one exclusive session task to a sticky queue without pollers, and assign the queue to a single-session worker.
+ 2. Describe the sticky queue with ReportStats and its normal name: it reports that backlog, from the sticky partition.
+ 3. Unload the sticky queue and describe it again: the describe loads it and reports the same backlog.
+ 4. A sticky queue not assigned to a single-session worker, and a non-root normal partition, reject ReportStats.
+*/
+func (s *matchingEngineSuite) TestDescribeStickyTaskQueueStats() {
+	describe := func(ctx context.Context, tv *testvars.TestVars, queue *taskqueuepb.TaskQueue, taskType enumspb.TaskQueueType) (*workflowservice.DescribeTaskQueueResponse, error) {
+		resp, err := s.matchingEngine.DescribeTaskQueue(ctx, &matchingservice.DescribeTaskQueueRequest{
+			NamespaceId: tv.NamespaceID().String(),
+			DescRequest: &workflowservice.DescribeTaskQueueRequest{TaskQueue: queue, TaskQueueType: taskType, ReportStats: true},
+		})
+		return resp.GetDescResponse(), err
+	}
+	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+		s.Run(taskType.String(), func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+			sessionDirective := &taskqueuespb.TaskSessionDirective{
+				IsExclusiveWorkerAssigned: true,
+			}
+			var syncMatch bool
+			var err error
+			if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+				_, syncMatch, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+					NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+					ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), SessionDirective: sessionDirective,
+				})
+			} else {
+				_, syncMatch, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+					NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+					ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), SessionDirective: sessionDirective,
+				})
+			}
+			require.NoError(t, err)
+			require.False(t, syncMatch)
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NoError(t, pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).AssignExclusiveWorker())
+
+			resp, err := describe(ctx, tv, tv.StickyTaskQueue(), taskType)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), resp.GetStats().GetApproximateBacklogCount())
+
+			s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
+			resp, err = describe(ctx, tv, tv.StickyTaskQueue(), taskType)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), resp.GetStats().GetApproximateBacklogCount())
+		})
+	}
+	s.Run("sticky queue without a single-session worker", func() {
+		t := s.T()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		_, err := describe(t.Context(), tv, tv.StickyTaskQueue(), enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+		require.ErrorContains(t, err, "sticky task queue assigned to a single-session worker")
+	})
+	s.Run("non-root normal partition", func() {
+		t := s.T()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).NormalPartition(1)
+		_, err := describe(t.Context(), tv, &taskqueuepb.TaskQueue{Name: partition.RpcName(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL}, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+		require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+		require.ErrorContains(t, err, "only supported for the root partition")
+	})
+}
+
+// TestDrainExpiredSessionWorker tests that only a multi-session worker's expiry drains its workflow and activity queues.
+func TestDrainExpiredSessionWorker(t *testing.T) {
+	t.Parallel()
+	client := matchingservicemock.NewMockMatchingServiceClient(gomock.NewController(t))
+	drain := getSessionWorkerQueuesDrainer(client, log.NewNoopLogger())
+
+	drain("ns", &workerpb.WorkerHeartbeat{TaskQueue: "tq"})
+	// A single-session worker's queue is exclusively assigned, so its tasks wait for its replacement.
+	drain("ns", &workerpb.WorkerHeartbeat{WorkerInstanceKey: "worker-queue", TaskQueue: "tq", SessionOptions: &sessionpb.WorkerSessionOptions{
+		Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{}},
+	}})
+
+	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+		client.EXPECT().DrainSessionWorkerQueue(gomock.Any(), protomock.Eq(&matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: "ns",
+			TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+				TaskQueue: "tq", TaskQueueType: taskType,
+				PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: "worker-queue"},
+			},
+		})).Return(&matchingservice.DrainSessionWorkerQueueResponse{}, nil)
+	}
+	drain("ns", &workerpb.WorkerHeartbeat{WorkerInstanceKey: "worker-queue", TaskQueue: "tq", SessionOptions: &sessionpb.WorkerSessionOptions{
+		Admission: &sessionpb.WorkerSessionOptions_MultiSession{MultiSession: &sessionpb.MultiSessionOptions{}},
+	}})
+}
+
+/*
+TestDrainSessionWorkerQueue tests draining a dead multi-session worker's sticky queue. The task-type cases add tasks
+with the exclusive directive only to skip the bound-worker liveness check; their queue is not exclusively assigned.
+ 1. A task queued on the worker's sticky queue is handed to History to unbind its workflow, then dropped, and the
+    partition unloads once nothing is left.
+ 2. While the drain runs, new tasks are refused with StickyWorkerUnavailable.
+ 3. A queue that was never persisted is loaded, drained with nothing to unbind, and unloaded.
+ 4. When History will not release a task's workflow (it is bound to a single-session worker, or this cluster is
+    standby), the drain stops: the task stays queued and new tasks are admitted again.
+ 5. A drain rate of 0 stops the drain before any unbind: the task stays queued.
+ 6. An exclusively assigned queue is left alone: its tasks wait for the single-session worker's replacement, so nothing
+    is unbound or dropped and new tasks are still admitted.
+*/
+func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
+	addTask := func(ctx context.Context, tv *testvars.TestVars, taskType enumspb.TaskQueueType) error {
+		// The exclusive directive skips the bound-worker liveness check; it assigns nothing in persistence.
+		sessionDirective := &taskqueuespb.TaskSessionDirective{
+			IsExclusiveWorkerAssigned: true,
+		}
+		var err error
+		if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+			_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+				ScheduledEventId: 7, SessionDirective: sessionDirective,
+			})
+		} else {
+			_, _, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+				ScheduledEventId: 7, SessionDirective: sessionDirective,
+			})
+		}
+		return err
+	}
+	stickyPartition := func(tv *testvars.TestVars, taskType enumspb.TaskQueueType) *taskqueuespb.TaskQueuePartition {
+		return &taskqueuespb.TaskQueuePartition{
+			TaskQueue: tv.TaskQueue().GetName(), TaskQueueType: taskType,
+			PartitionId: &taskqueuespb.TaskQueuePartition_StickyName{StickyName: tv.StickyTaskQueue().GetName()},
+		}
+	}
+	loaded := func(ctx context.Context, tv *testvars.TestVars, taskType enumspb.TaskQueueType) taskQueuePartitionManager {
+		partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+		pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+		s.Require().NoError(err)
+		return pm
+	}
+
+	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+		s.Run(taskType.String(), func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			// The engine reads its metrics handler from background goroutines, so a capturing engine is built
+			// before it starts rather than swapped in.
+			metricsHandler := metricstest.NewCaptureHandler()
+			capture := metricsHandler.StartCapture()
+			defer metricsHandler.StopCapture(capture)
+			s.matchingEngine.Stop()
+			s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+			s.matchingEngine.metricsHandler = metricsHandler
+			s.matchingEngine.Start()
+			require.NoError(t, addTask(ctx, tv, taskType))
+
+			release := make(chan struct{})
+			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), protomock.Eq(&historyservice.UnbindSessionRequest{
+				NamespaceId: tv.NamespaceID().String(), Execution: tv.WorkflowExecution(), WorkerQueue: tv.StickyTaskQueue().GetName(),
+			})).DoAndReturn(func(context.Context, *historyservice.UnbindSessionRequest, ...grpc.CallOption) (*historyservice.UnbindSessionResponse, error) {
+				<-release
+				return &historyservice.UnbindSessionResponse{}, nil
+			})
+
+			_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, taskType),
+			})
+			require.NoError(t, err)
+
+			err = addTask(ctx, tv, taskType)
+			require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+
+			close(release)
+			await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, await.PollFixed(50*time.Millisecond))
+			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
+			require.Len(t, recordings, 1, "a completed drain is counted once")
+			require.Equal(t, sessionWorkerQueueDrainCompleted, recordings[0].Tags["outcome"])
+			require.Equal(t, s.ns.Name().String(), recordings[0].Tags["namespace"])
+		})
+	}
+
+	s.Run("never persisted", func() {
+		t := s.T()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(t.Context(), &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		})
+		require.NoError(t, err)
+		await.RequireTrue(t, func() bool { return loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, await.PollFixed(50*time.Millisecond))
+	})
+
+	for _, tc := range []struct {
+		name      string
+		unbindErr error
+	}{
+		{name: "single-session binding stops the drain", unbindErr: serviceerror.NewFailedPrecondition("single-session")},
+		{name: "standby cluster stops the drain", unbindErr: serviceerror.NewNamespaceNotActive("ns", "standby", "active")},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			metricsHandler := metricstest.NewCaptureHandler()
+			capture := metricsHandler.StartCapture()
+			defer metricsHandler.StopCapture(capture)
+			s.matchingEngine.Stop()
+			s.matchingEngine = s.newMatchingEngine(s.newConfig(), s.v1TaskManager, s.fairTaskManager)
+			s.matchingEngine.metricsHandler = metricsHandler
+			s.matchingEngine.Start()
+			require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Return(nil, tc.unbindErr)
+
+			_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+			})
+			require.NoError(t, err)
+
+			await.RequireTrue(t, func() bool {
+				return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
+			}, await.PollFixed(50*time.Millisecond))
+			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
+			require.Len(t, recordings, 1)
+			require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
+			// A stopped drain keeps the task queued, and the queue takes tasks again.
+			pm := loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+			require.NotNil(t, pm)
+			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+			require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+			require.Equal(t, 2, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+		})
+	}
+
+	s.Run("zero drain rate stops the drain", func() {
+		t := s.T()
+		ctx := t.Context()
+		tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+		metricsHandler := metricstest.NewCaptureHandler()
+		capture := metricsHandler.StartCapture()
+		defer metricsHandler.StopCapture(capture)
+		config := s.newConfig()
+		config.SessionWorkerQueueDrainMaxRatePerSecond = dynamicconfig.GetFloatPropertyFnFilteredByTaskQueue(0)
+		s.matchingEngine.Stop()
+		s.matchingEngine = s.newMatchingEngine(config, s.v1TaskManager, s.fairTaskManager)
+		s.matchingEngine.metricsHandler = metricsHandler
+		s.matchingEngine.Start()
+		require.NoError(t, addTask(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+		s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+
+		_, err := s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
+		})
+		require.NoError(t, err)
+
+		await.RequireTrue(t, func() bool {
+			return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
+		}, await.PollFixed(50*time.Millisecond))
+		recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
+		require.Len(t, recordings, 1)
+		require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
+		// No unbind was sent, so the task stays queued.
+		pm := loaded(ctx, tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+		require.NotNil(t, pm)
+		queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+		require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+	})
+
+	for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+		s.Run("exclusive assignment/"+taskType.String(), func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NoError(t, pm.WaitUntilInitialized(ctx))
+			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+			require.NoError(t, queue.AssignExclusiveWorker())
+			require.NoError(t, addTask(ctx, tv, taskType))
+			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
+
+			_, err = s.matchingEngine.DrainSessionWorkerQueue(ctx, &matchingservice.DrainSessionWorkerQueueRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, taskType),
+			})
+			require.NoError(t, err)
+
+			require.NoError(t, addTask(ctx, tv, taskType))
+			require.Equal(t, 2, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+			require.Same(t, pm, loaded(ctx, tv, taskType))
+		})
+	}
+}
+
+// TestQueryWorkflowStickyWithoutExclusiveDirective tests that a sticky query for a workflow without an exclusive binding
+// fails at once when the queue has no recent poller, without reading the queue's metadata, as for any sticky query.
+func TestQueryWorkflowStickyWithoutExclusiveDirective(t *testing.T) {
+	t.Parallel()
+	tv := testvars.New(t)
+	for _, directive := range []*taskqueuespb.TaskSessionDirective{nil, {}} {
+		// The strict mock fails the test on any metadata read.
+		engine := &matchingEngineImpl{taskManager: persistence.NewMockTaskManager(gomock.NewController(t)), logger: log.NewTestLogger()}
+		response, err := engine.QueryWorkflow(t.Context(), &matchingservice.QueryWorkflowRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), SessionDirective: directive,
+		})
+		require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+		require.Nil(t, response)
+		require.Empty(t, engine.partitions)
+	}
+}
+
+// TestMultiSessionTaskAdmission verifies heartbeat lookup is an additive admission path for a busy multi-session worker,
+// for workflow and activity tasks alike. History names the bound worker's instance key in the session directive, so the
+// lookup also works after the sticky partition was unloaded or moved and has forgotten its pollers. Ordinary and
+// exclusive destinations retain their existing rules, and lookup failures must not become worker-death signals.
+func (s *matchingEngineSuite) TestMultiSessionTaskAdmission() {
+	for _, tc := range []struct {
+		name      string
+		mode      string // how the worker polled its sticky queue
+		directive string // the session directive history sends with the task
+		unloaded  bool
+		recent    bool
+		lookup    bool
+		lookupErr error
+		admitted  bool
+	}{
+		{name: "live worker without poll history", mode: "multi-session", directive: "non-exclusive", lookup: true, admitted: true},
+		{name: "missing worker", mode: "multi-session", directive: "non-exclusive", lookup: true, lookupErr: serviceerror.NewNotFound("worker missing")},
+		{name: "namespace has no worker observations", mode: "multi-session", directive: "non-exclusive", lookup: true, lookupErr: serviceerror.NewNamespaceNotFound("empty registry")},
+		{name: "registry RPC failure", mode: "multi-session", directive: "non-exclusive", lookup: true, lookupErr: serviceerror.NewUnavailable("registry unavailable")},
+		{name: "ordinary sticky worker", mode: "ordinary"},
+		{name: "exclusive worker without heartbeat", mode: "exclusive", directive: "exclusive", admitted: true},
+		{name: "exclusive worker missing directive", mode: "exclusive"},
+		{name: "recent multi-session poller", mode: "multi-session", directive: "non-exclusive", recent: true, admitted: true},
+		{name: "reloaded partition, worker still heartbeating", mode: "multi-session", directive: "non-exclusive", unloaded: true, lookup: true, admitted: true},
+		{name: "reloaded partition, worker gone", mode: "multi-session", directive: "non-exclusive", unloaded: true, lookup: true, lookupErr: serviceerror.NewNotFound("worker missing")},
+	} {
+		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
+			s.Run(taskType.String()+"/"+tc.name, func() {
+				t := s.T()
+				ctx := t.Context()
+				tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+				partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+				pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+				require.NoError(t, err)
+				require.NoError(t, pm.WaitUntilInitialized(ctx))
+				queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+				metadata := &pollMetadata{workerInstanceKey: tv.WorkerInstanceKey(), conditions: &matchingservice.PollConditions{NoWait: true}}
+				switch tc.mode {
+				case "multi-session":
+					metadata.sessionOptions = multiSessionOptions()
+				case "exclusive":
+					require.NoError(t, queue.AssignExclusiveWorker())
+					metadata.sessionOptions = &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+						SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: partition.RpcName()},
+					}}
+				default:
+					require.Equal(t, "ordinary", tc.mode)
+				}
+				pollCtx := context.WithValue(ctx, identityKey, tv.WorkerIdentity())
+				_, _, err = pm.PollTask(pollCtx, metadata)
+				require.ErrorIs(t, err, errNoTasks)
+				if !tc.recent {
+					// Poll history can disappear independently while the worker continues heartbeating.
+					queue.RemovePoller(pollerIdentity(tv.WorkerIdentity()))
+					require.False(t, stickyWorkerAvailable(pm))
+				}
+				if tc.lookup {
+					s.mockMatchingClient.EXPECT().DescribeWorker(gomock.Any(), &matchingservice.DescribeWorkerRequest{
+						NamespaceId: tv.NamespaceID().String(),
+						Request:     &workflowservice.DescribeWorkerRequest{Namespace: s.ns.Name().String(), WorkerInstanceKey: partition.RpcName()},
+					}).Return(&matchingservice.DescribeWorkerResponse{}, tc.lookupErr)
+				}
+
+				var sessionDirective *taskqueuespb.TaskSessionDirective
+				if tc.directive != "" {
+					sessionDirective = &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: tc.directive == "exclusive"}
+				}
+				if tc.unloaded {
+					s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
+				}
+				var syncMatch bool
+				if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+					_, syncMatch, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+						NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+						ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), SessionDirective: sessionDirective,
+					})
+				} else {
+					_, syncMatch, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+						NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+						ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), SessionDirective: sessionDirective,
+					})
+				}
+				if tc.unloaded {
+					current, _, loadErr := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+					require.NoError(t, loadErr)
+					require.NotNil(t, current)
+					require.NotSame(t, pm, current)
+				}
+				require.False(t, syncMatch)
+				if tc.admitted {
+					require.NoError(t, err)
+					require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+				} else {
+					if _, unavailable := errors.AsType[*serviceerror.Unavailable](tc.lookupErr); unavailable {
+						require.ErrorIs(t, err, tc.lookupErr)
+					} else {
+						require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+					}
+					require.Zero(t, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+				}
+				normal := newUnversionedRootQueueKey(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType)
+				require.Zero(t, s.v1TaskManager.getTaskCount(normal)+s.fairTaskManager.getTaskCount(normal))
+			})
+		}
+	}
+}
+
+// TestSingleSessionWorkflowAdmissionUsesRequestContext verifies exclusive tasks load and spool without a redundant assignment read.
+// Persisted assignment alone cannot admit a task whose request omits the exclusive-session directive.
+func (s *matchingEngineSuite) TestSingleSessionWorkflowAdmissionUsesRequestContext() {
+	for _, tc := range []struct {
+		name                string
+		loaded, withContext bool
+		metadataReads       int
+	}{
+		{name: "context loaded", loaded: true, withContext: true},
+		{name: "context unloaded", withContext: true, metadataReads: 1},
+		{name: "missing directive loaded", loaded: true},
+		{name: "missing directive unloaded"},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			ctx := t.Context()
+			tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+			require.NoError(t, err)
+			require.NoError(t, pm.WaitUntilInitialized(ctx))
+			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
+			require.NoError(t, queue.AssignExclusiveWorker())
+			require.False(t, stickyWorkerAvailable(pm))
+			if !tc.loaded {
+				s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
+			}
+			data := s.v1TaskManager.getQueueDataByKey(queue.queue)
+			readsBefore := data.persistenceStats().getTaskQueueCount
+			request := &matchingservice.AddWorkflowTaskRequest{
+				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+				ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute),
+			}
+			if tc.withContext {
+				request.SessionDirective = &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true}
+			}
+			_, syncMatch, err := s.matchingEngine.AddWorkflowTask(ctx, request)
+			if tc.withContext {
+				require.NoError(t, err)
+			} else {
+				require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+			}
+			require.False(t, syncMatch)
+			require.Equal(t, tc.metadataReads, data.persistenceStats().getTaskQueueCount-readsBefore)
+			expectedTasks := 0
+			if tc.withContext {
+				expectedTasks = 1
+			}
+			require.Equal(t, expectedTasks, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+			current, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
+			require.NoError(t, err)
+			if !tc.loaded && !tc.withContext {
+				require.Nil(t, current)
+				return
+			}
+			require.NotNil(t, current)
+			if tc.loaded {
+				require.Same(t, pm, current)
+			} else {
+				require.NotSame(t, pm, current)
+			}
+		})
+	}
 }

@@ -88,6 +88,8 @@ type (
 	replicationTaskInfo struct {
 		isForceReplication bool
 		workflowStatus     enumspb.WorkflowExecutionStatus
+		// sourceClusterName is the cluster that sent the replicated state.
+		sourceClusterName string
 	}
 )
 
@@ -142,6 +144,7 @@ func (r *WorkflowStateReplicatorImpl) SyncWorkflowState(
 	ctx = withReplicationTaskInfo(ctx, replicationTaskInfo{
 		isForceReplication: request.GetIsForceReplication(),
 		workflowStatus:     executionState.GetStatus(),
+		sourceClusterName:  request.GetRemoteCluster(),
 	})
 
 	// SyncWorkflowState is not used by new state-based replication stack,
@@ -309,6 +312,7 @@ func (r *WorkflowStateReplicatorImpl) ReplicateVersionedTransition(
 	ctx = withReplicationTaskInfo(ctx, replicationTaskInfo{
 		isForceReplication: versionedTransitionArtifact.GetIsForceReplication(),
 		workflowStatus:     executionState.GetStatus(),
+		sourceClusterName:  sourceClusterName,
 	})
 
 	namespaceID := namespace.ID(executionInfo.GetNamespaceId())
@@ -2034,17 +2038,27 @@ func (r *WorkflowStateReplicatorImpl) backfillHistory(
 		}()
 	}
 
-	// Get the last batch node id to check if the history data is already in DB.
+	// Source branch IDs can refer to a losing history locally after conflict resolution.
+	// Only reuse existing batches if they belong to the source's version history.
 	localHistoryIterator := collection.NewPagingIterator(r.getHistoryFromLocalPaginationFn(
 		ctx,
 		backfillBranchToken,
 		lastEventItem.EventId,
 	))
 	var lastBatchNodeID int64
+	localHistoryMismatch := false
+LocalHistoryLoop:
 	for localHistoryIterator.HasNext() {
 		localHistoryBatch, err := localHistoryIterator.Next()
 		switch err.(type) {
 		case nil:
+			for _, event := range localHistoryBatch.GetEvents() {
+				version, err := versionhistory.GetVersionHistoryEventVersion(currentVersionHistory, event.GetEventId())
+				if err != nil || version != event.GetVersion() {
+					localHistoryMismatch = true
+					break LocalHistoryLoop
+				}
+			}
 			if len(localHistoryBatch.GetEvents()) > 0 {
 				lastBatchNodeID = localHistoryBatch.GetEvents()[0].GetEventId()
 			}
@@ -2052,6 +2066,18 @@ func (r *WorkflowStateReplicatorImpl) backfillHistory(
 		default:
 			return err
 		}
+	}
+	if localHistoryMismatch {
+		// Preserve the existing branch for other runs and copy the complete source
+		// history into an independent branch without source ancestors.
+		backfillBranchToken, err = r.shardContext.GetExecutionManager().GetHistoryBranchUtil().NewHistoryBranch(
+			namespaceID.String(), workflowID, runID, branchInfo.GetTreeId(), nil, nil,
+			0, 0, 0,
+		)
+		if err != nil {
+			return err
+		}
+		lastBatchNodeID = 0
 	}
 
 	remoteHistoryIterator := collection.NewPagingIterator(r.getHistoryFromRemotePaginationFn(
@@ -2096,6 +2122,7 @@ func (r *WorkflowStateReplicatorImpl) backfillHistory(
 	sortedAncestors := sortAncestors(historyBranch.GetAncestors())
 	sortedAncestorsIdx := 0
 	var ancestors []*persistencespb.HistoryBranchRange
+	expectedEventID := common.FirstEventID
 
 BackfillLoop:
 	for remoteHistoryIterator.HasNext() {
@@ -2104,14 +2131,29 @@ BackfillLoop:
 			return err
 		}
 
-		if isStateBased {
-			// If backfill suceeds but later event reapply fails, during task's next retry,
-			// we still need to reapply events that have been stored in local DB.
-			events, err := r.historySerializer.DeserializeEvents(historyBlob.rawHistory)
+		// The remote read can come back short or with a gap without returning an error, for example when the
+		// source moves the branch to another storage tier between pages. Persisting mutable state on top of such
+		// a history would lose events permanently, so every event is checked and the task retries instead.
+		batch, err := r.historySerializer.DeserializeEvents(historyBlob.rawHistory)
+		if err != nil {
+			return err
+		}
+		for _, event := range batch {
+			if event.GetEventId() != expectedEventID {
+				return serviceerror.NewInternalf("Backfill history is not contiguous. Expected event %v, but got %v", expectedEventID, event.GetEventId())
+			}
+			version, err := versionhistory.GetVersionHistoryEventVersion(currentVersionHistory, event.GetEventId())
 			if err != nil {
 				return err
 			}
-			for _, event := range events {
+			if version != event.GetVersion() {
+				return serviceerror.NewInternalf("Backfill event version does not match. Expected %v, but got %v", version, event.GetVersion())
+			}
+			expectedEventID++
+
+			if isStateBased {
+				// If backfill suceeds but later event reapply fails, during task's next retry,
+				// we still need to reapply events that have been stored in local DB.
 				mutableState.AddReapplyCandidateEvent(event)
 				r.addEventToCache(mutableState.GetWorkflowKey(), event)
 			}
@@ -2194,6 +2236,10 @@ BackfillLoop:
 		}
 		prevTxnID = txnID
 		prevBranchID = branchID
+	}
+
+	if expectedEventID != lastEventItem.GetEventId()+1 {
+		return serviceerror.NewInternalf("Backfill history ended early. Expected events up to %v, but got up to %v", lastEventItem.GetEventId(), expectedEventID-1)
 	}
 
 	mutableState.GetExecutionInfo().LastFirstEventTxnId = prevTxnID

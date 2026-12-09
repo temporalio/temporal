@@ -36,8 +36,8 @@ type (
 		// MarkAlive updates the liveness timer to keep this physicalTaskQueueManager alive.
 		MarkAlive()
 		// TrySyncMatch tries to match task to a local or remote poller. Returns a syncMatchOutcome
-		// indicating success or the reason the match failed, and whether the task was forwarded
-		// to another partition (regardless of whether it matched there).
+		// indicating success or the reason the match failed, and a boolean indicating whether the
+		// task was forwarded to another partition (regardless of whether it matched there).
 		TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, bool, error)
 		// SpoolTask spools a task to persistence to be matched asynchronously when a poller is available.
 		SpoolTask(taskInfo *persistencespb.TaskInfo) error
@@ -62,6 +62,11 @@ type (
 		NonNegligibleBacklogPriority() priorityKey
 		GetInternalTaskQueueStatus() []*taskqueuespb.InternalTaskQueueStatus
 		UnloadFromPartitionManager(unloadCause)
+		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
+		// whether it emptied.
+		DrainSessionWorkerQueueAsync(onDone func(drained bool))
+		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
+		ExclusiveWorkerAssigned() bool
 		QueueKey() *PhysicalTaskQueueKey
 		// MakePollerScalingDecision makes a decision on whether to scale pollers up or down based on the current state
 		// of the task queue and the task about to be returned.
@@ -71,7 +76,7 @@ type (
 		UpdateRemotePriorityBacklogs(remotePriorityBacklogSet)
 		// RecordTaskAdd records a task added to this physical queue using the queue's tagged
 		// metrics handler, so all per-physical-queue labels are included. Only call it on the
-		// partition that received the task, for tasks that were actually added.
+		// partition that received the task, for tasks that were successfully added.
 		RecordTaskAdd(result string, forwarded bool, behavior enumspb.VersioningBehavior, fairnessKey string)
 	}
 )
