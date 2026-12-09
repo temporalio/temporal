@@ -9,6 +9,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
@@ -133,7 +134,9 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 		hb.scheduledIDToStartedID[71] = 42
 		hb.requestIDToEventID["request-id-1"] = 7
 
-		scheduled, requestIDToEventID := hb.FlushBufferToCurrentBatch()
+		flushed := hb.FlushBufferToCurrentBatch()
+		scheduled := flushed.ScheduledIDToStartedID
+		requestIDToEventID := flushed.LegacyRequestIDToEventID
 		if len(scheduled) != len(hb.scheduledIDToStartedID) {
 			t.Errorf("wrong scheduled2started map")
 		}
@@ -215,8 +218,8 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 			t.Errorf("expected 2 event in memBufferBatch got %d", len(hb.memBufferBatch))
 		}
 
-		scheduledToStartedIds, requestIDToEventID := hb.FlushBufferToCurrentBatch()
-		assertEventsWired(scheduledToStartedIds, requestIDToEventID)
+		flushed := hb.FlushBufferToCurrentBatch()
+		assertEventsWired(flushed.ScheduledIDToStartedID, flushed.LegacyRequestIDToEventID)
 		if len(hb.memLatestBatch) != 3 {
 			t.Errorf("wrong size of memLatestBatch expected 3 got %d", len(hb.memLatestBatch))
 		}
@@ -234,7 +237,7 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 			t.Fatalf("expected signal to be buffered, got event id %d", signalEvent.EventId)
 		}
 
-		_, requestIDToEventID := hb.FlushBufferToCurrentBatch()
+		requestIDToEventID := hb.FlushBufferToCurrentBatch().LegacyRequestIDToEventID
 
 		if signalEvent.EventId != nextEventID {
 			t.Errorf("expected signal event id %d after flush, got %d", nextEventID, signalEvent.EventId)
@@ -261,9 +264,52 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 		)
 		require.Equal(t, common.BufferedEventID, optionsEvent.EventId, "options updated event should be buffered")
 
-		_, requestIDToEventID := hb.FlushBufferToCurrentBatch()
+		requestIDToEventID := hb.FlushBufferToCurrentBatch().LegacyRequestIDToEventID
 		require.Equal(t, nextEventID, optionsEvent.EventId, "options event must be updated after flushing buffer")
 		require.Equal(t, nextEventID, requestIDToEventID["update-request-id"], "requestID must be present in requestIDToEventID after flush")
+	})
+
+	t.Run("update callback event IDs are wired by event type", func(t *testing.T) {
+		t.Parallel()
+
+		const updateID, requestID = "update-id", "update-request-id"
+		hb := newHistoryBuilderFromConfig(builderConfig{nextEventId: 12})
+		callbacks := []*commonpb.Callback{{}}
+		options := hb.AddWorkflowExecutionOptionsUpdatedEvent(
+			nil, false, "", nil, nil, "", nil, nil, false,
+			[]*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate{{
+				UpdateId:                    updateID,
+				AttachedRequestId:           requestID,
+				AttachedCompletionCallbacks: callbacks,
+			}},
+		)
+		admitted, _ := hb.AddWorkflowExecutionUpdateAdmittedEvent(&updatepb.Request{
+			Meta:                &updatepb.Meta{UpdateId: updateID},
+			RequestId:           requestID,
+			CompletionCallbacks: callbacks,
+		}, enumspb.UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY)
+		require.Equal(t, common.BufferedEventID, options.GetEventId())
+		require.Equal(t, common.BufferedEventID, admitted.GetEventId())
+
+		index, found := hb.BufferedEventIndex(options)
+		require.True(t, found)
+		require.Zero(t, index)
+		index, found = hb.BufferedEventIndex(admitted)
+		require.True(t, found)
+		require.Equal(t, int32(1), index)
+
+		flushed := hb.FlushBufferToCurrentBatch()
+		_, found = hb.BufferedEventIndex(options)
+		require.False(t, found)
+		require.Equal(t, map[string]int64{requestID: 12}, flushed.LegacyRequestIDToEventID)
+		require.Equal(t, map[CallbackMirrorEventKey]int64{
+			{RequestID: requestID, EventType: options.GetEventType(), BufferedEventIndex: 0}:  12,
+			{RequestID: requestID, EventType: admitted.GetEventType(), BufferedEventIndex: 1}: 13,
+		}, flushed.CallbackMirrorEventIDs)
+		require.Equal(t, map[UpdateCallbackRequestKey]int64{
+			{UpdateID: updateID, RequestID: requestID, EventType: options.GetEventType()}:  12,
+			{UpdateID: updateID, RequestID: requestID, EventType: admitted.GetEventType()}: 13,
+		}, flushed.UpdateCallbackEventIDs)
 	})
 
 	t.Run("when there is ACTIVITY_TASK_COMPLETED event will move it to the end", func(t *testing.T) {
@@ -294,7 +340,7 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch(t *testing.T) {
 		hb := newSUT()
 		hb.AddActivityTaskStartedEvent(eventConfig{scheduledId: 42})
 		hb.AddActivityTaskCanceledEvent()
-		scheduledToStarted, _ := hb.FlushBufferToCurrentBatch()
+		scheduledToStarted := hb.FlushBufferToCurrentBatch().ScheduledIDToStartedID
 		scheduled, ok := scheduledToStarted[42]
 		if !ok {
 			t.Fatalf("event not in map %v", scheduled)
@@ -1034,7 +1080,7 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch_WiringEvents(t *testing.T) {
 		timedOut := sut.AddActivityTaskTimedOutEvent(eventConfig{scheduledId: 2, startedId: 26})
 		canceled := sut.AddActivityTaskCanceledEvent(eventConfig{scheduledId: 2})
 
-		scheduledToStarted, _ := sut.FlushBufferToCurrentBatch()
+		scheduledToStarted := sut.FlushBufferToCurrentBatch().ScheduledIDToStartedID
 
 		if scheduledToStarted[2] != started.EventId {
 			t.Errorf(
@@ -1085,7 +1131,7 @@ func TestHistoryBuilder_FlushBufferToCurrentBatch_WiringEvents(t *testing.T) {
 		canceled := sut.AddChildWorkflowExecutionCanceledEvent(eventConfig{initiatedId: 42, startedId: 98})
 		terminated := sut.AddChildWorkflowExecutionTerminatedEvent(eventConfig{initiatedId: 42, startedId: 100})
 
-		scheduledToStarted, _ := sut.FlushBufferToCurrentBatch()
+		scheduledToStarted := sut.FlushBufferToCurrentBatch().ScheduledIDToStartedID
 
 		if scheduledToStarted[42] != started.EventId {
 			t.Errorf(
