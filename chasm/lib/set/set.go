@@ -8,6 +8,7 @@ import (
 
 	"go.temporal.io/server/chasm"
 	setpb "go.temporal.io/server/chasm/lib/set/gen/setpb/v1"
+	"go.temporal.io/server/common/util"
 )
 
 // Mutation is a batch of changes to a Set.
@@ -19,6 +20,18 @@ type Mutation[K comparable] struct {
 // IsEmpty reports whether the mutation neither adds nor removes any key.
 func (m Mutation[K]) IsEmpty() bool {
 	return len(m.Add) == 0 && len(m.Remove) == 0
+}
+
+// KeyFunc identifies an element by the key the set should store.
+// Use the same extractor when adding and removing elements.
+type KeyFunc[E any, K comparable] func(E) K
+
+// Mutation extracts the keys from both lists. The set only needs the resulting keys.
+func (key KeyFunc[E, K]) Mutation(add, remove []E) Mutation[K] {
+	return Mutation[K]{
+		Add:    util.MapSlice(add, key),
+		Remove: util.MapSlice(remove, key),
+	}
 }
 
 // Set is a CHASM component holding a set of keys.

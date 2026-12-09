@@ -108,14 +108,22 @@ func TestStringSetUnchangedUpdateKeepsState(t *testing.T) {
 	require.Equal(t, []string{"a", "b", "c"}, keys)
 }
 
-// TestStringSetPersistsArbitraryBytes covers keys such as task tokens, which are not valid UTF-8
-// and so could not be stored in a proto string field.
-func TestStringSetPersistsArbitraryBytes(t *testing.T) {
+func TestStringSetPersistsExtractedKeys(t *testing.T) {
 	t.Parallel()
+	type binding struct {
+		token []byte
+		label string
+	}
+	var tokenKey KeyFunc[binding, string] = func(b binding) string { return string(b.token) }
+
 	ctx := &chasm.MockMutableContext{}
 	set := newStringSet()
-	keys := []string{"\x00\x01", "\xff\xfe"}
-	require.NoError(t, set.Update(ctx, Mutation[string]{Add: keys}))
+	add := []binding{
+		{[]byte{0xff, 0xfe}, "first"},
+		{[]byte{0x00, 0x01}, "second"},
+		{[]byte{0xff, 0xfe}, "same token, different label"},
+	}
+	require.NoError(t, set.Update(ctx, tokenKey.Mutation(add, nil)))
 
 	blob, err := proto.Marshal(set.StringSetState)
 	require.NoError(t, err)
@@ -123,7 +131,13 @@ func TestStringSetPersistsArbitraryBytes(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(blob, decoded.StringSetState))
 	read, err := decoded.Read(ctx)
 	require.NoError(t, err)
-	require.Equal(t, keys, read)
+	require.Equal(t, []string{"\x00\x01", "\xff\xfe"}, read)
+
+	remove := []binding{{token: []byte{0xff, 0xfe}}}
+	require.NoError(t, decoded.Update(ctx, tokenKey.Mutation(nil, remove)))
+	read, err = decoded.Read(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"\x00\x01"}, read)
 }
 
 func TestLibraryRegistersStringSet(t *testing.T) {
