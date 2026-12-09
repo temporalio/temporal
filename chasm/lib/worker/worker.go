@@ -81,6 +81,9 @@ func (g *WorkerGroup) recordHeartbeat(
 	})
 }
 
+// taskTokenKey preserves the raw bytes of an activity attempt's token as its set key.
+var taskTokenKey set.KeyFunc[[]byte, string] = func(token []byte) string { return string(token) }
+
 // applyActivityBindings applies mutations by worker instance key. Empty mutations leave the
 // worker's nodes untouched.
 func (g *WorkerGroup) applyActivityBindings(
