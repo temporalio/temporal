@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -825,4 +826,65 @@ func TestCalculateHandoffDeadlines(t *testing.T) {
 			require.Equal(t, testCase.expected, actual)
 		})
 	}
+}
+
+type prepareRetryRecordingStore struct {
+	*Activity
+	calls int
+	err   error
+}
+
+func (s *prepareRetryRecordingStore) PrepareRetry(ctx chasm.MutableContext, a *Activity) error {
+	s.calls++
+	return s.err
+}
+
+func TestPrepareRetryDuringScheduledHandoffTimeout(t *testing.T) {
+	t.Run("successful retry", func(t *testing.T) {
+		a, ctx := newHandoffRetryTestActivity(t)
+		owner := &prepareRetryRecordingStore{Activity: a}
+		a.Store = chasm.NewMockParentPtr[ActivityStore](owner)
+		now := ctx.Now(a)
+		ctx.HandleNow = func(chasm.Component) time.Time { return now }
+		attempt := a.LastAttempt.Get(ctx)
+		initialAttempt := attempt.GetCount()
+		deadline := attempt.GetHandoffState().GetStartToCloseStartedTime().AsTime().Add(a.GetStartToCloseTimeout().AsDuration())
+		timeoutTask := &activitypb.HandoffStartToCloseTimeoutTask{Stamp: attempt.GetHandoffState().GetStartToCloseStamp()}
+
+		retryState, err := a.tryReschedule(ctx, retryEvent{overridingRetryInterval: 90 * time.Second, failure: &failurepb.Failure{Message: "submission failed"}})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.RETRY_STATE_IN_PROGRESS, retryState)
+		require.Equal(t, activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED, a.GetStatus())
+		require.Equal(t, 1, owner.calls, "started handoff retry invokes the hook")
+
+		now = deadline
+		handler := newHandoffStartToCloseTimeoutTaskHandler()
+		attrs := chasm.TaskAttributes{ScheduledTime: now}
+		valid, err := handler.Validate(ctx, a, chasm.TaskInvocation{TaskAttributes: attrs}, timeoutTask)
+		require.NoError(t, err)
+		require.True(t, valid)
+		require.NoError(t, handler.Execute(ctx, a, attrs, timeoutTask))
+		require.Equal(t, initialAttempt+1, attempt.GetCount())
+		require.Equal(t, activitypb.ACTIVITY_RETRY_TYPE_ACTIVITY, attempt.GetPendingRetryType())
+		require.Equal(t, 2, owner.calls, "scheduled timeout invokes the hook before activity retry")
+	})
+	t.Run("hook error", func(t *testing.T) {
+		a, ctx := newHandoffRetryTestActivity(t)
+		a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+		hookErr := errors.New("prepare retry failed")
+		owner := &prepareRetryRecordingStore{Activity: a, err: hookErr}
+		a.Store = chasm.NewMockParentPtr[ActivityStore](owner)
+		attempt := a.LastAttempt.Get(ctx)
+		originalCount, originalStamp := attempt.GetCount(), attempt.GetStamp()
+
+		_, err := a.tryReschedule(ctx, retryEvent{
+			serverTimeoutType: enumspb.TIMEOUT_TYPE_START_TO_CLOSE,
+			failure:           createActivityTimeoutFailure(enumspb.TIMEOUT_TYPE_START_TO_CLOSE),
+		})
+		require.ErrorIs(t, err, hookErr)
+		require.Equal(t, 1, owner.calls)
+		require.Equal(t, originalCount, attempt.GetCount())
+		require.Equal(t, originalStamp, attempt.GetStamp())
+		require.Empty(t, ctx.Tasks)
+	})
 }
