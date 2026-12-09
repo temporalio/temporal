@@ -553,6 +553,90 @@ func TestHandlerApplyBatchWithoutReserveRequiresExistingComponent(t *testing.T) 
 	require.Nil(t, ress[1].res)
 }
 
+func TestHandlerDescribe(t *testing.T) {
+	tc := newTestHandlerContext(t)
+	owner := &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5}
+
+	ress := tc.apply(&fcpb.ConcurrencyServiceBatchRequest{
+		ReserveSlots:        []string{"committed", "reserved", "expiring"},
+		ReserveSlotOwners:   []*fcpb.SlotOwner{owner},
+		ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 5},
+		ConfigUpdateVersion: 7,
+	})
+	require.NoError(t, ress[0].err)
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{CommitSlots: []string{"committed"}})
+	require.NoError(t, ress[0].err)
+	tc.timeSource.Update(tc.timeSource.Now().Add(defaultReserveTimeout + time.Second))
+	ress = tc.apply(&fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"reserved"}})
+	require.NoError(t, ress[0].err)
+	expires := tc.timeSource.Now().Add(defaultReserveTimeout)
+
+	res, err := tc.handler.Describe(tc.ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: tc.key.namespaceID,
+		Key:         tc.key.key,
+	})
+	require.NoError(t, err)
+	protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceDescribeResponse{
+		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 5},
+		ConfigVersion:  7,
+		AvailableSlots: 3,
+		Slots: []*fcpb.ConcurrencyState_Slot{
+			{SlotId: "committed", Committed: true, Owner: owner},
+			{SlotId: "reserved", Expires: timestamppb.New(expires)},
+		},
+		Generation: res.GetGeneration(),
+	}, res)
+
+	// an expired reservation is still listed until the next Batch, but doesn't use a slot
+	tc.timeSource.Update(tc.timeSource.Now().Add(defaultReserveTimeout + time.Second))
+	res, err = tc.handler.Describe(tc.ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: tc.key.namespaceID,
+		Key:         tc.key.key,
+	})
+	require.NoError(t, err)
+	require.Len(t, res.GetSlots(), 2)
+	require.Equal(t, int32(4), res.GetAvailableSlots())
+}
+
+func TestHandlerDescribeDoesNotModifyState(t *testing.T) {
+	tc := newTestHandlerContext(t)
+	tc.start(t, 1)
+	ress := tc.apply(&fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"slot"}})
+	require.NoError(t, ress[0].err)
+	generation := ress[0].res.GetGeneration()
+
+	tc.timeSource.Update(tc.timeSource.Now().Add(defaultReserveTimeout + time.Second))
+	res, err := tc.handler.Describe(tc.ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: tc.key.namespaceID,
+		Key:         tc.key.key,
+	})
+	require.NoError(t, err)
+	require.Equal(t, generation, res.GetGeneration())
+	require.Equal(t, int32(1), res.GetAvailableSlots())
+
+	// mutating the response must not affect stored state
+	res.Slots[0].SlotId = "changed"
+	res.Config.ConcurrentTasks = 100
+	res, err = tc.handler.Describe(tc.ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: tc.key.namespaceID,
+		Key:         tc.key.key,
+	})
+	require.NoError(t, err)
+	require.Equal(t, "slot", res.GetSlots()[0].GetSlotId())
+	require.Equal(t, int32(1), res.GetConfig().GetConcurrentTasks())
+}
+
+func TestHandlerDescribeMissingLimiter(t *testing.T) {
+	tc := newTestHandlerContext(t)
+
+	res, err := tc.handler.Describe(tc.ctx, &fcpb.ConcurrencyServiceDescribeRequest{
+		NamespaceId: tc.key.namespaceID,
+		Key:         "missing",
+	})
+	require.ErrorAs(t, err, new(*serviceerror.NotFound))
+	require.Nil(t, res)
+}
+
 func TestInitFn(t *testing.T) {
 	tests := []struct {
 		name        string
