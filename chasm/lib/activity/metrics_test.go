@@ -78,6 +78,7 @@ func TestCompletionMetricsWorkerDeploymentLabelKeyParity(t *testing.T) {
 		recordings := capture.Snapshot()[metricName]
 		require.NotEmpty(t, recordings, "expected %s to be emitted", metricName)
 		for _, recording := range recordings {
+			require.Equal(t, WorkflowTypeTag, recording.Tags[metrics.WorkflowTypeTag("").Key], "%s workflow type", metricName)
 			for _, expectedTag := range expectedTags {
 				require.Contains(t, recording.Tags, expectedTag.Key, "%s is missing label %s", metricName, expectedTag.Key)
 				require.Equal(t, expectedTag.Value, recording.Tags[expectedTag.Key])
