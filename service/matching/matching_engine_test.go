@@ -933,6 +933,73 @@ func (s *matchingEngineSuite) TestPollWorkflowTaskQueues() {
 	s.Equal(expectedResp, resp)
 }
 
+// TestForwardedStickyWorkflowPollUsesStickyBacklogHint checks that the worker gets
+// the sticky queue's backlog hint when a normal partition supplies the task.
+func TestForwardedStickyWorkflowPollUsesStickyBacklogHint(t *testing.T) {
+	t.Parallel()
+
+	// Give the normal partition a distinct hint so the test catches it being
+	// returned to the worker on a sticky poll.
+	const forwardedResponseBacklogHint int64 = 100
+	for _, tc := range []struct {
+		name                      string
+		sticky                    bool
+		pollingQueueBacklogHint   int64
+		workerResponseBacklogHint int64
+	}{
+		{name: "empty sticky queue reports zero", sticky: true, workerResponseBacklogHint: 0},
+		{name: "sticky queue reports its own backlog", sticky: true, pollingQueueBacklogHint: 5, workerResponseBacklogHint: 5},
+		{name: "forwarded normal poll keeps the remote hint", pollingQueueBacklogHint: 5, workerResponseBacklogHint: forwardedResponseBacklogHint},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tv := testvars.New(t)
+			queue := tv.TaskQueue()
+			if tc.sticky {
+				queue = tv.StickyTaskQueue()
+			}
+			partition, err := tqid.PartitionFromProto(queue, tv.NamespaceID().String(), enumspb.TASK_QUEUE_TYPE_WORKFLOW)
+			require.NoError(t, err)
+
+			// The normal partition starts the task and puts its own backlog hint in the response.
+			forwardedResponse := &matchingservice.PollWorkflowTaskQueueResponse{
+				TaskToken:        []byte("forwarded-task-token"),
+				BacklogCountHint: forwardedResponseBacklogHint,
+			}
+			task := newInternalStartedTask(&startedTaskInfo{workflowTaskInfo: forwardedResponse})
+			// The queue manager that received the worker's poll attaches its own backlog callback.
+			task.backlogCountHint = func() int64 { return tc.pollingQueueBacklogHint }
+
+			partitionManager := NewMocktaskQueuePartitionManager(gomock.NewController(t))
+			partitionManager.EXPECT().WaitUntilInitialized(gomock.Any()).Return(nil)
+			partitionManager.EXPECT().LongPollExpirationInterval().Return(time.Minute)
+			partitionManager.EXPECT().PollTask(gomock.Any(), gomock.Any()).Return(task, false, nil)
+
+			engine := &matchingEngineImpl{
+				timeSource: clock.NewRealTimeSource(),
+				partitions: map[tqid.PartitionKey]taskQueuePartitionManager{
+					partition.Key(): partitionManager,
+				},
+			}
+			response, err := engine.PollWorkflowTaskQueue(t.Context(), &matchingservice.PollWorkflowTaskQueueRequest{
+				NamespaceId: tv.NamespaceID().String(),
+				PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
+					Namespace: tv.NamespaceName().String(),
+					TaskQueue: queue,
+					Identity:  tv.WorkerIdentity(),
+				},
+			}, metrics.NoopMetricsHandler)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, &matchingservice.PollWorkflowTaskQueueResponseWithRawHistory{
+				TaskToken:        forwardedResponse.GetTaskToken(),
+				BacklogCountHint: tc.workerResponseBacklogHint,
+			}, response)
+			require.Equal(t, forwardedResponseBacklogHint, forwardedResponse.GetBacklogCountHint())
+		})
+	}
+}
+
 func (s *matchingEngineSuite) TestPollWorkflowTaskQueues_NamespaceHandover() {
 	namespaceID := uuid.NewString()
 	taskQueue := &taskqueuepb.TaskQueue{Name: "queue", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
