@@ -124,6 +124,7 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 
 	timeSource.Advance(30 * time.Second)
 	protorequire.ProtoEqual(t, third, send(3, first.GetAckToken(), addB, removeB, removeA, addA))
+	timeSource.Advance(5 * time.Second)
 	protorequire.ProtoEqual(t, &workflowservice.RecordWorkerHeartbeatResponse{}, send(2, first.GetAckToken(), addB))
 
 	groupKey := chasm.ExecutionKey{NamespaceID: request.GetNamespaceId(), BusinessID: request.GetWorkerGroupingKey()}
@@ -138,13 +139,17 @@ func TestRecordHeartbeatHandlerVersionOrdering(t *testing.T) {
 	}
 	require.Equal(t, []string{"a"}, readBindings())
 
-	// Replays did not renew the lease, and the positive override replaced the namespace default.
+	// The exact retry renewed the lease. A stale version received afterwards must not extend it.
 	old := readHeartbeatGroup(ctx, t, groupKey)
 	timeSource.Advance(30 * time.Second)
 	_, err := engine.FirePureTasks(ref, timeSource.Now())
 	require.NoError(t, err)
 	require.Equal(t, chasm.LifecycleStateRunning, readHeartbeatGroup(ctx, t, groupKey).state)
 	timeSource.Update(deadline)
+	_, err = engine.FirePureTasks(ref, timeSource.Now())
+	require.NoError(t, err)
+	require.Equal(t, chasm.LifecycleStateRunning, readHeartbeatGroup(ctx, t, groupKey).state)
+	timeSource.Advance(30 * time.Second)
 	_, err = engine.FirePureTasks(ref, timeSource.Now())
 	require.NoError(t, err)
 	require.Equal(t, chasm.LifecycleStateCompleted, readHeartbeatGroup(ctx, t, groupKey).state)
@@ -177,10 +182,12 @@ func TestRecordHeartbeatHandlerDisablesAndReenablesLease(t *testing.T) {
 		request.FrontendRequest.HeartbeatTimeout = durationpb.New(timeout)
 		response, err := h.RecordHeartbeat(ctx, request)
 		require.NoError(t, err)
-		require.Equal(t, enumspb.WORKER_HEARTBEAT_STATUS_ACCEPTED, response.GetFrontendResponse().GetStatus())
+
 		return response.GetFrontendResponse()
 	}
+	require.Empty(t, send(1, nil, -time.Second).GetAckToken())
 	first := send(1, nil, time.Second)
+	require.NotEmpty(t, first.GetAckToken())
 	groupKey := chasm.ExecutionKey{NamespaceID: request.GetNamespaceId(), BusinessID: request.GetWorkerGroupingKey()}
 	ref := chasm.NewComponentRef[*WorkerGroup](groupKey)
 
@@ -194,20 +201,15 @@ func TestRecordHeartbeatHandlerDisablesAndReenablesLease(t *testing.T) {
 		Operation: workerpb.TaskBinding_OPERATION_ADD,
 		TaskToken: []byte("a"),
 	})
-	disabled := send(2, first.GetAckToken(), -time.Second)
-	timeSource.Advance(time.Minute)
-	_, err = engine.FirePureTasks(ref, timeSource.Now())
-	require.NoError(t, err)
-	require.Equal(t, chasm.LifecycleStateRunning, readHeartbeatGroup(ctx, t, groupKey).state)
-	tokens, err := chasm.ReadComponent(ctx, ref, func(g *WorkerGroup, ctx chasm.Context, _ chasm.NoValue) ([]string, error) {
-		return g.ActivitySets["worker"].Get(ctx).Read(ctx)
-	}, nil)
-	require.NoError(t, err)
-	require.Equal(t, []string{"a"}, tokens)
-
-	// Zero restores the configured duration and schedules an expiry.
-	reportBindings(request.FrontendRequest.WorkerHeartbeat[0])
-	send(3, disabled.GetAckToken(), 0)
+	require.Empty(t, send(2, first.GetAckToken(), -time.Second).GetAckToken())
+	group := readHeartbeatGroup(ctx, t, groupKey)
+	require.Equal(t, chasm.LifecycleStateCompleted, group.state)
+	require.Empty(t, group.component.ActivitySets)
+	require.Empty(t, send(2, first.GetAckToken(), -time.Second).GetAckToken())
+	require.Empty(t, send(3, first.GetAckToken(), 0).GetAckToken())
+	require.Same(t, group.component, readHeartbeatGroup(ctx, t, groupKey).component)
+	// A report with no previously acknowledged baseline can start a fresh run.
+	require.NotEmpty(t, send(3, nil, 0).GetAckToken())
 	timeSource.Advance(time.Minute)
 	_, err = engine.FirePureTasks(ref, timeSource.Now())
 	require.NoError(t, err)
@@ -228,8 +230,9 @@ func newHeartbeatTestHandler(t *testing.T) (*handler, context.Context, *chasmtes
 	t.Helper()
 	h := newHandler()
 	config := &Config{
-		MinHeartbeatTimeout: dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Minute),
-		GroupRetention:      dynamicconfig.GetDurationPropertyFnFilteredByNamespace(24 * time.Hour),
+		MaxBindingBytesPerWorker: func(string) int { return 1 << 20 },
+		MinHeartbeatTimeout:      dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Minute),
+		GroupRetention:           dynamicconfig.GetDurationPropertyFnFilteredByNamespace(24 * time.Hour),
 	}
 	registry := chasm.NewRegistry(log.NewTestLogger())
 	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
