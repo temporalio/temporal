@@ -191,6 +191,21 @@ func (c *retryableClient) DescribeCluster(
 	return resp, err
 }
 
+func (c *retryableClient) DescribeConcurrencyLimiter(
+	ctx context.Context,
+	request *adminservice.DescribeConcurrencyLimiterRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+	var resp *adminservice.DescribeConcurrencyLimiterResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.DescribeConcurrencyLimiter(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
 func (c *retryableClient) DescribeDLQJob(
 	ctx context.Context,
 	request *adminservice.DescribeDLQJobRequest,
@@ -680,6 +695,21 @@ func (c *retryableClient) RefreshWorkflowTasks(
 	op := func(ctx context.Context) error {
 		var err error
 		resp, err = c.client.RefreshWorkflowTasks(ctx, request, opts...)
+		return err
+	}
+	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)
+	return resp, err
+}
+
+func (c *retryableClient) ReleaseConcurrencySlots(
+	ctx context.Context,
+	request *adminservice.ReleaseConcurrencySlotsRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+	var resp *adminservice.ReleaseConcurrencySlotsResponse
+	op := func(ctx context.Context) error {
+		var err error
+		resp, err = c.client.ReleaseConcurrencySlots(ctx, request, opts...)
 		return err
 	}
 	err := backoff.ThrottleRetryContext(ctx, op, c.policy, c.isRetryable)

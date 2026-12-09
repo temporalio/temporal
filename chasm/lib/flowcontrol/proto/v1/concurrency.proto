@@ -128,6 +128,26 @@ message ConcurrencyServiceWaitResponse {
   int32 wake_tokens = 2;
 }
 
+message ConcurrencyServiceDescribeRequest {
+  // Namespace that the limiter exists in.
+  string namespace_id = 1;
+  // Key to identify the limiter within the namespace.
+  string key = 2;
+}
+
+message ConcurrencyServiceDescribeResponse {
+  // Current limit and its version.
+  temporal.api.taskqueue.v1.ConcurrencyLimit config = 1;
+  int64 config_version = 2;
+  // Slots available as of the server's current time, i.e. not counting expired reservations.
+  int32 available_slots = 3;
+  // Slots reserved or committed, including reservations that have expired but have not yet
+  // been removed (they're removed lazily on the next Batch).
+  repeated ConcurrencyState.Slot slots = 4;
+  // Generation of limiter state.
+  int64 generation = 5;
+}
+
 service ConcurrencyService {
   // Batch applies a batch of operations to one limiter. A limiter lives within one
   // namespace and is identified by a key.
@@ -152,5 +172,12 @@ service ConcurrencyService {
   rpc Wait(ConcurrencyServiceWaitRequest) returns (ConcurrencyServiceWaitResponse) {
     option (temporal.server.api.routing.v1.routing).business_id = "key";
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
+  }
+
+  // Describe returns the current state of one limiter. It's read-only, but it takes the same
+  // execution lock as Batch, so it's intended for admin/debugging use, not for hot paths.
+  rpc Describe(ConcurrencyServiceDescribeRequest) returns (ConcurrencyServiceDescribeResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "key";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 }

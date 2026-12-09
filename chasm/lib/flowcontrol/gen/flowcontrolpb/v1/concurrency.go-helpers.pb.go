@@ -189,3 +189,77 @@ func (this *ConcurrencyServiceWaitResponse) Equal(that interface{}) bool {
 
 	return proto.Equal(this, that1)
 }
+
+// Marshal an object of type ConcurrencyServiceDescribeRequest to the protobuf v3 wire format
+func (val *ConcurrencyServiceDescribeRequest) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ConcurrencyServiceDescribeRequest from the protobuf v3 wire format
+func (val *ConcurrencyServiceDescribeRequest) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ConcurrencyServiceDescribeRequest) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ConcurrencyServiceDescribeRequest values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ConcurrencyServiceDescribeRequest) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ConcurrencyServiceDescribeRequest
+	switch t := that.(type) {
+	case *ConcurrencyServiceDescribeRequest:
+		that1 = t
+	case ConcurrencyServiceDescribeRequest:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type ConcurrencyServiceDescribeResponse to the protobuf v3 wire format
+func (val *ConcurrencyServiceDescribeResponse) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ConcurrencyServiceDescribeResponse from the protobuf v3 wire format
+func (val *ConcurrencyServiceDescribeResponse) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ConcurrencyServiceDescribeResponse) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ConcurrencyServiceDescribeResponse values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ConcurrencyServiceDescribeResponse) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ConcurrencyServiceDescribeResponse
+	switch t := that.(type) {
+	case *ConcurrencyServiceDescribeResponse:
+		that1 = t
+	case ConcurrencyServiceDescribeResponse:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}

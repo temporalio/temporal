@@ -741,6 +741,51 @@ message ForceUnloadTaskQueuePartitionResponse {
   bool was_loaded = 1;
 }
 
+message DescribeConcurrencyLimiterRequest {
+  string namespace = 1;
+  // Key of the limiter within the namespace.
+  string key = 2;
+}
+
+message DescribeConcurrencyLimiterResponse {
+  // Configured limit (total slots) and its version.
+  temporal.api.taskqueue.v1.ConcurrencyLimit config = 1;
+  int64 config_version = 2;
+  // Slots available now, not counting expired reservations.
+  int32 available_slots = 3;
+  // Slots reserved or committed. May include expired reservations that haven't been removed yet.
+  repeated Slot slots = 4;
+  // Generation of limiter state.
+  int64 generation = 5;
+
+  message Slot {
+    string slot_id = 1;
+    // Committed slots must be released; reserved slots expire on their own.
+    bool committed = 2;
+    // Expiry time for a reserved slot.
+    // (-- api-linter: core::0214::resource-expiry=disabled
+    //     aip.dev/not-precedent: Response field; there is no ttl input. --)
+    google.protobuf.Timestamp expire_time = 3;
+    // Task holding the slot, if known.
+    temporal.server.api.taskqueue.v1.SlotOwner owner = 4;
+  }
+}
+
+message ReleaseConcurrencySlotsRequest {
+  string namespace = 1;
+  // Key of the limiter within the namespace.
+  string key = 2;
+  // Committed slots to release. Releasing a slot that isn't committed is a no-op.
+  repeated string slot_ids = 3;
+}
+
+message ReleaseConcurrencySlotsResponse {
+  // Generation of limiter state after the release.
+  int64 generation = 1;
+  // Slots available after the release.
+  int32 available_slots = 2;
+}
+
 message GetTaskQueueUserDataRequest {
   string namespace = 1;
   string task_queue = 2;
