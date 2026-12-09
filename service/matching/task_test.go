@@ -5,6 +5,9 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common/testing/protorequire"
 )
 
 func TestTaskFinishResult(t *testing.T) {
@@ -52,4 +55,16 @@ func TestTaskFinishResult(t *testing.T) {
 	got, ok = task.getResponse()
 	require.True(t, ok)
 	require.Equal(t, taskResponse{forwarded: true, forwardErr: forwardErr}, got)
+}
+
+func TestTaskSlotOwner(t *testing.T) {
+	t.Parallel()
+
+	task := newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
+		Data: &persistencespb.TaskInfo{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7},
+	}, nil)
+	protorequire.ProtoEqual(t, &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 7}, task.SlotOwner())
+
+	// tasks without a persisted task info (e.g. queries) have no owner
+	require.Nil(t, (&internalTask{}).SlotOwner())
 }

@@ -678,6 +678,53 @@ func TestUpdateFnPreservesPerRequestResults(t *testing.T) {
 	require.Equal(t, int64(1), ress[1].Generation)
 }
 
+func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
+	now := time.Now().UTC()
+	c := newTestComponent(5)
+	ownerA := &fcpb.SlotOwner{WorkflowId: "wf-a", RunId: "run-a", ScheduledEventId: 1}
+	ownerB := &fcpb.SlotOwner{WorkflowId: "wf-b", RunId: "run-b", ScheduledEventId: 2}
+	ownerC := &fcpb.SlotOwner{WorkflowId: "wf-c", RunId: "run-c", ScheduledEventId: 3}
+
+	_, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{items: []batchReq{
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:      []string{"a", "b"},
+			ReserveSlotOwners: []*fcpb.SlotOwner{ownerA, ownerB},
+		}},
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			// owners list shorter than slots: "d" gets no owner
+			ReserveSlots:      []string{"c", "d"},
+			ReserveSlotOwners: []*fcpb.SlotOwner{ownerC},
+		}},
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"e"},
+		}},
+	}})
+	require.NoError(t, err)
+
+	owners := map[string]*fcpb.SlotOwner{}
+	for _, slot := range c.GetSlots() {
+		owners[slot.GetSlotId()] = slot.GetOwner()
+	}
+	require.Len(t, owners, 5)
+	protorequire.ProtoEqual(t, ownerA, owners["a"])
+	protorequire.ProtoEqual(t, ownerB, owners["b"])
+	protorequire.ProtoEqual(t, ownerC, owners["c"])
+	require.Nil(t, owners["d"])
+	require.Nil(t, owners["e"])
+}
+
+func TestUpdateFnIgnoresEmptyOwnerPadding(t *testing.T) {
+	c := newTestComponent(2)
+	_, err := testUpdateFn(c, newTestMutableContext(time.Now().UTC()), chasmReq{items: []batchReq{
+		{req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots:      []string{"a"},
+			ReserveSlotOwners: []*fcpb.SlotOwner{{}},
+		}},
+	}})
+	require.NoError(t, err)
+	require.Nil(t, c.GetSlots()[0].GetOwner())
+}
+
 func TestUpdateFnCancelAndReleaseFreeCapacityBeforeReserve(t *testing.T) {
 	now := time.Now().UTC()
 	c := newTestComponent(2)

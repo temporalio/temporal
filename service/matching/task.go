@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -292,6 +293,18 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
+}
+
+// SlotOwner implements fc.fcTask interface.
+func (task *internalTask) SlotOwner() *fcpb.SlotOwner {
+	if task.event == nil {
+		return nil
+	}
+	return &fcpb.SlotOwner{
+		WorkflowId:       task.event.Data.GetWorkflowId(),
+		RunId:            task.event.Data.GetRunId(),
+		ScheduledEventId: task.event.Data.GetScheduledEventId(),
+	}
 }
 
 func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {

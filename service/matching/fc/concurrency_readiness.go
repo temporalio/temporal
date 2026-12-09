@@ -96,17 +96,22 @@ func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
 func (cs *concurrencyState) reserve(
 	ctx context.Context,
 	slotID string,
+	owner *fcpb.SlotOwner,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 ) error {
 	// TODO(fc): consider doing this from history to make invalid tasks cheaper to invalidate
-	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+	req := &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:         cs.namespaceID().String(),
 		Key:                 cs.limiterKey(),
 		ReserveSlots:        []string{slotID},
 		ConfigUpdate:        configUpdate,
 		ConfigUpdateVersion: configUpdateVersion,
-	})
+	}
+	if owner != nil {
+		req.ReserveSlotOwners = []*fcpb.SlotOwner{owner}
+	}
+	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, req)
 	if err != nil {
 		return err
 	}

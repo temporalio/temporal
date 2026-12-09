@@ -314,3 +314,61 @@ func TestBatchingClientDoesNotCombineDifferentLimiters(t *testing.T) {
 		"other-namespace/first",
 	}, gotKeys)
 }
+
+func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
+	var sent *fcpb.ConcurrencyServiceBatchRequest
+	client := NewBatchingClient(
+		&testClient{batch: func(
+			_ context.Context,
+			req *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			sent = req
+			return &fcpb.ConcurrencyServiceBatchResponse{ReserveSuccess: make([]bool, len(req.ReserveSlots))}, nil
+		}},
+		streambatcher.BatcherOptions{MaxItems: 10, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: time.Minute},
+		clock.NewRealTimeSource(),
+		nil,
+	)
+	ownerA := &fcpb.SlotOwner{WorkflowId: "wf-a"}
+	ownerC := &fcpb.SlotOwner{WorkflowId: "wf-c"}
+	results := client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*fcpb.SlotOwner{ownerA},
+		}},
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"b"}}},
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
+			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*fcpb.SlotOwner{ownerC},
+		}},
+	})
+	for _, r := range results {
+		require.NoError(t, r.err)
+	}
+	require.Equal(t, []string{"a", "b", "c", "d"}, sent.GetReserveSlots())
+	require.Len(t, sent.GetReserveSlotOwners(), 4)
+	require.Equal(t, "wf-a", sent.GetReserveSlotOwners()[0].GetWorkflowId())
+	require.Empty(t, sent.GetReserveSlotOwners()[1].GetWorkflowId())
+	require.Equal(t, "wf-c", sent.GetReserveSlotOwners()[2].GetWorkflowId())
+	require.Empty(t, sent.GetReserveSlotOwners()[3].GetWorkflowId())
+}
+
+func TestBatchingClientOmitsOwnersWhenNoneSet(t *testing.T) {
+	var sent *fcpb.ConcurrencyServiceBatchRequest
+	client := NewBatchingClient(
+		&testClient{batch: func(
+			_ context.Context,
+			req *fcpb.ConcurrencyServiceBatchRequest,
+			_ ...grpc.CallOption,
+		) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			sent = req
+			return &fcpb.ConcurrencyServiceBatchResponse{ReserveSuccess: make([]bool, len(req.ReserveSlots))}, nil
+		}},
+		streambatcher.BatcherOptions{MaxItems: 10, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: time.Minute},
+		clock.NewRealTimeSource(),
+		nil,
+	)
+	client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
+		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"a"}}},
+	})
+	require.Nil(t, sent.GetReserveSlotOwners())
+}
