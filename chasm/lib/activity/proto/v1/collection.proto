@@ -32,6 +32,8 @@ message ActivityCollectionState {
   string activity_type = 3;
   // Task queue shared by the items.
   string task_queue = 4;
+  // Exact reservation runs by Activity ID, set for server-batched collections.
+  map<string, string> locator_run_ids = 5;
 }
 
 message ActivityCollectionItem {

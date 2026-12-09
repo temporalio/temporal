@@ -394,3 +394,24 @@ func (h *heartbeatTimeoutTaskHandler) Execute(
 		metricsHandler: metricsHandler,
 	})
 }
+
+type activityBatchLocatorExpiryHandler struct{ chasm.PureTaskHandlerBase }
+
+func (activityBatchLocatorExpiryHandler) Validate(
+	_ chasm.Context,
+	locator *ActivityBatchLocator,
+	_ chasm.TaskInvocation,
+	_ *activitypb.ActivityBatchLocatorExpiry,
+) (bool, error) {
+	return !locator.GetExpired(), nil
+}
+
+func (activityBatchLocatorExpiryHandler) Execute(
+	_ chasm.MutableContext,
+	locator *ActivityBatchLocator,
+	_ chasm.TaskAttributes,
+	_ *activitypb.ActivityBatchLocatorExpiry,
+) error {
+	locator.expire()
+	return nil
+}

@@ -340,6 +340,80 @@ func (this *ActivityOutcome) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type ActivityBatchLocation to the protobuf v3 wire format
+func (val *ActivityBatchLocation) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ActivityBatchLocation from the protobuf v3 wire format
+func (val *ActivityBatchLocation) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ActivityBatchLocation) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ActivityBatchLocation values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ActivityBatchLocation) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ActivityBatchLocation
+	switch t := that.(type) {
+	case *ActivityBatchLocation:
+		that1 = t
+	case ActivityBatchLocation:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type ActivityBatchLocatorState to the protobuf v3 wire format
+func (val *ActivityBatchLocatorState) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ActivityBatchLocatorState from the protobuf v3 wire format
+func (val *ActivityBatchLocatorState) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ActivityBatchLocatorState) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ActivityBatchLocatorState values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ActivityBatchLocatorState) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ActivityBatchLocatorState
+	switch t := that.(type) {
+	case *ActivityBatchLocatorState:
+		that1 = t
+	case ActivityBatchLocatorState:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 var (
 	ActivityExecutionStatus_shorthandValue = map[string]int32{
 		"Unspecified":     0,

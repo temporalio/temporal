@@ -11,6 +11,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -135,6 +136,16 @@ func (t *timerQueueTaskExecutorBase) executeDeleteHistoryEventTask(
 	}
 	if err := CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), closeVersion, task.Version, task); err != nil {
 		return err
+	}
+
+	if task.ArchetypeID == activity.CollectionArchetypeID {
+		engine, ok := t.chasmEngine.(*ChasmEngine)
+		if !ok {
+			return serviceerror.NewInternal("activity collection retention requires the History CHASM engine")
+		}
+		if err := engine.deleteActivityCollectionLocators(ctx, mutableState); err != nil {
+			return err
+		}
 	}
 
 	return t.deleteManager.DeleteWorkflowExecutionByRetention(

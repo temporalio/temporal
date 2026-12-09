@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package temporal.server.chasm.lib.activity.proto.v1;
 
+import "chasm/lib/activity/proto/v1/activity_state.proto";
+import "google/protobuf/timestamp.proto";
 import "temporal/api/workflowservice/v1/request_response.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypb";
@@ -92,4 +94,77 @@ message UpdateActivityExecutionOptionsRequest {
 
 message UpdateActivityExecutionOptionsResponse {
   temporal.api.workflowservice.v1.UpdateActivityExecutionOptionsResponse frontend_response = 1;
+}
+
+message ReserveActivityBatchRequest {
+  // Namespace of the activity.
+  string namespace_id = 1;
+  // The Activity ID whose locator is being reserved.
+  string activity_id = 2;
+  // Proposed locator to persist if the Activity ID has no owner.
+  ActivityBatchLocation location = 3;
+}
+
+message GetActivityBatchLocationRequest {
+  // Namespace of the activity.
+  string namespace_id = 1;
+  // Activity ID to resolve.
+  string activity_id = 2;
+  // Whether to return the proposed items when this ID is the leader.
+  bool include_proposal = 3;
+}
+
+message CommitActivityBatchRequest {
+  // Namespace of the collection and its items.
+  string namespace_id = 1;
+  // Stable ID of the collection being finalized.
+  string collection_id = 2;
+  // Time of the leader reservation.
+  google.protobuf.Timestamp reserved_at = 3;
+  // The items reserved for this collection, in proposed order.
+  repeated temporal.api.workflowservice.v1.StartActivityExecutionRequest items = 4;
+  // Run IDs of the item reservations, in the same order as items.
+  repeated string locator_run_ids = 5;
+}
+
+message CommitActivityBatchResponse {
+  // Run ID of the finalized collection.
+  string run_id = 1;
+  // True if this call created the collection.
+  bool created = 2;
+}
+
+message DeleteActivityBatchLocatorRequest {
+  // Namespace of the locator and its collection.
+  string namespace_id = 1;
+  // Activity ID used to route to the locator shard.
+  string activity_id = 2;
+  // Exact run to remove, including after its current pointer has been deleted.
+  string locator_run_id = 3;
+  // Collection that owns the reservation.
+  string collection_id = 4;
+}
+
+message DeleteActivityBatchLocatorResponse {}
+
+message PollActivityBatchItemRequest {
+  // Namespace of the collection and item.
+  string namespace_id = 1;
+  // Namespace name used for polling limits.
+  string namespace = 2;
+  // Collection containing the activity.
+  string collection_id = 3;
+  // Activity ID within the collection.
+  string activity_id = 4;
+  // Optional run ID supplied by the caller.
+  string run_id = 5;
+  // Whether to wait for completion. Otherwise, verify the item and return its run ID.
+  bool wait = 6;
+}
+
+message PollActivityBatchItemResponse {
+  // Run ID of the containing collection.
+  string run_id = 1;
+  // Individual activity outcome returned to the caller.
+  temporal.api.workflowservice.v1.PollActivityExecutionResponse frontend_response = 2;
 }

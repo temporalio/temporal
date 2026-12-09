@@ -303,6 +303,43 @@ func (this *CancelCommand) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type ActivityBatchLocatorExpiry to the protobuf v3 wire format
+func (val *ActivityBatchLocatorExpiry) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ActivityBatchLocatorExpiry from the protobuf v3 wire format
+func (val *ActivityBatchLocatorExpiry) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ActivityBatchLocatorExpiry) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ActivityBatchLocatorExpiry values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ActivityBatchLocatorExpiry) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ActivityBatchLocatorExpiry
+	switch t := that.(type) {
+	case *ActivityBatchLocatorExpiry:
+		that1 = t
+	case ActivityBatchLocatorExpiry:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 var (
 	DispatchReason_shorthandValue = map[string]int32{
 		"Unspecified": 0,

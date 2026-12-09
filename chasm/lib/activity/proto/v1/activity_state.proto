@@ -13,6 +13,7 @@ import "temporal/api/failure/v1/message.proto";
 import "temporal/api/nexus/v1/message.proto";
 import "temporal/api/sdk/v1/user_metadata.proto";
 import "temporal/api/taskqueue/v1/message.proto";
+import "temporal/api/workflowservice/v1/request_response.proto";
 
 option go_package = "go.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypb";
 
@@ -343,4 +344,26 @@ message ActivityOutcome {
 
   // The retry state associated with an unsuccessful activity execution.
   temporal.api.enums.v1.RetryState retry_state = 3;
+}
+
+message ActivityBatchLocation {
+  // The collection allowed to dispatch this item.
+  string collection_id = 1;
+  // Activity ID at which the proposed membership is stored.
+  string leader_id = 2;
+  // Idempotency key of the activity start that reserved this ID.
+  string request_id = 3;
+  // Time the leader was reserved. A missing collection may only be created within the recovery window.
+  google.protobuf.Timestamp reserved_at = 4;
+  // Validated starts for the batch. Stored only at the leader's Activity ID.
+  repeated temporal.api.workflowservice.v1.StartActivityExecutionRequest proposed_items = 5;
+  // Run ID of the reservation, populated when returning the location.
+  string locator_run_id = 6;
+}
+
+message ActivityBatchLocatorState {
+  // The durable reservation and, for the leader, its recovery proposal.
+  ActivityBatchLocation location = 1;
+  // Whether the recovery proposal can be discarded and retention can begin.
+  bool expired = 2;
 }

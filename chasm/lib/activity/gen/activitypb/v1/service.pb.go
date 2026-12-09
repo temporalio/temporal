@@ -27,7 +27,7 @@ var File_temporal_server_chasm_lib_activity_proto_v1_service_proto protoreflect.
 
 const file_temporal_server_chasm_lib_activity_proto_v1_service_proto_rawDesc = "" +
 	"\n" +
-	"9temporal/server/chasm/lib/activity/proto/v1/service.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1aBtemporal/server/chasm/lib/activity/proto/v1/request_response.proto\x1a0temporal/server/api/common/v1/api_category.proto\x1a.temporal/server/api/routing/v1/extension.proto2\x80\x13\n" +
+	"9temporal/server/chasm/lib/activity/proto/v1/service.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a@temporal/server/chasm/lib/activity/proto/v1/activity_state.proto\x1aBtemporal/server/chasm/lib/activity/proto/v1/request_response.proto\x1a0temporal/server/api/common/v1/api_category.proto\x1a.temporal/server/api/routing/v1/extension.proto2\x80\x13\n" +
 	"\x0fActivityService\x12\xdb\x01\n" +
 	"\x16StartActivityExecution\x12J.temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionRequest\x1aK.temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse\"(\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\x1e\x1a\x1cfrontend_request.activity_id\x12\xe4\x01\n" +
 	"\x19DescribeActivityExecution\x12M.temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionRequest\x1aN.temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse\"(\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\x1e\x1a\x1cfrontend_request.activity_id\x12\xd8\x01\n" +
@@ -38,7 +38,13 @@ const file_temporal_server_chasm_lib_activity_proto_v1_service_proto_rawDesc = "
 	"\x16PauseActivityExecution\x12J.temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionRequest\x1aK.temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionResponse\"F\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18<\x1a\x1cfrontend_request.workflow_id\x1a\x1cfrontend_request.activity_id\x12\xff\x01\n" +
 	"\x18UnpauseActivityExecution\x12L.temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionRequest\x1aM.temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionResponse\"F\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18<\x1a\x1cfrontend_request.workflow_id\x1a\x1cfrontend_request.activity_id\x12\xf9\x01\n" +
 	"\x16ResetActivityExecution\x12J.temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionRequest\x1aK.temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionResponse\"F\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18<\x1a\x1cfrontend_request.workflow_id\x1a\x1cfrontend_request.activity_id\x12\x91\x02\n" +
-	"\x1eUpdateActivityExecutionOptions\x12R.temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest\x1aS.temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse\"F\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18<\x1a\x1cfrontend_request.workflow_id\x1a\x1cfrontend_request.activity_idBDZBgo.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypbb\x06proto3"
+	"\x1eUpdateActivityExecutionOptions\x12R.temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest\x1aS.temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse\"F\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18<\x1a\x1cfrontend_request.workflow_id\x1a\x1cfrontend_request.activity_id2\x90\b\n" +
+	"\x1bActivityBatchHistoryService\x12\xbd\x01\n" +
+	"\x14ReserveActivityBatch\x12H.temporal.server.chasm.lib.activity.proto.v1.ReserveActivityBatchRequest\x1aB.temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation\"\x17\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\r\x1a\vactivity_id\x12\xc5\x01\n" +
+	"\x18GetActivityBatchLocation\x12L.temporal.server.chasm.lib.activity.proto.v1.GetActivityBatchLocationRequest\x1aB.temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation\"\x17\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\r\x1a\vactivity_id\x12\xc3\x01\n" +
+	"\x13CommitActivityBatch\x12G.temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchRequest\x1aH.temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchResponse\"\x19\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\x0f\x1a\rcollection_id\x12\xc9\x01\n" +
+	"\x15PollActivityBatchItem\x12I.temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemRequest\x1aJ.temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemResponse\"\x19\x8a\xb5\x18\x02\b\x02\xd2\xc3\x18\x0f\x1a\rcollection_id\x12\xd6\x01\n" +
+	"\x1aDeleteActivityBatchLocator\x12N.temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorRequest\x1aO.temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorResponse\"\x17\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\r\x1a\vactivity_idBDZBgo.temporal.io/server/chasm/lib/activity/gen/activitypb;activitypbb\x06proto3"
 
 var file_temporal_server_chasm_lib_activity_proto_v1_service_proto_goTypes = []any{
 	(*StartActivityExecutionRequest)(nil),          // 0: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionRequest
@@ -51,16 +57,25 @@ var file_temporal_server_chasm_lib_activity_proto_v1_service_proto_goTypes = []a
 	(*UnpauseActivityExecutionRequest)(nil),        // 7: temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionRequest
 	(*ResetActivityExecutionRequest)(nil),          // 8: temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionRequest
 	(*UpdateActivityExecutionOptionsRequest)(nil),  // 9: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest
-	(*StartActivityExecutionResponse)(nil),         // 10: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse
-	(*DescribeActivityExecutionResponse)(nil),      // 11: temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse
-	(*PollActivityExecutionResponse)(nil),          // 12: temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionResponse
-	(*TerminateActivityExecutionResponse)(nil),     // 13: temporal.server.chasm.lib.activity.proto.v1.TerminateActivityExecutionResponse
-	(*RequestCancelActivityExecutionResponse)(nil), // 14: temporal.server.chasm.lib.activity.proto.v1.RequestCancelActivityExecutionResponse
-	(*DeleteActivityExecutionResponse)(nil),        // 15: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityExecutionResponse
-	(*PauseActivityExecutionResponse)(nil),         // 16: temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionResponse
-	(*UnpauseActivityExecutionResponse)(nil),       // 17: temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionResponse
-	(*ResetActivityExecutionResponse)(nil),         // 18: temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionResponse
-	(*UpdateActivityExecutionOptionsResponse)(nil), // 19: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse
+	(*ReserveActivityBatchRequest)(nil),            // 10: temporal.server.chasm.lib.activity.proto.v1.ReserveActivityBatchRequest
+	(*GetActivityBatchLocationRequest)(nil),        // 11: temporal.server.chasm.lib.activity.proto.v1.GetActivityBatchLocationRequest
+	(*CommitActivityBatchRequest)(nil),             // 12: temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchRequest
+	(*PollActivityBatchItemRequest)(nil),           // 13: temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemRequest
+	(*DeleteActivityBatchLocatorRequest)(nil),      // 14: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorRequest
+	(*StartActivityExecutionResponse)(nil),         // 15: temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse
+	(*DescribeActivityExecutionResponse)(nil),      // 16: temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse
+	(*PollActivityExecutionResponse)(nil),          // 17: temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionResponse
+	(*TerminateActivityExecutionResponse)(nil),     // 18: temporal.server.chasm.lib.activity.proto.v1.TerminateActivityExecutionResponse
+	(*RequestCancelActivityExecutionResponse)(nil), // 19: temporal.server.chasm.lib.activity.proto.v1.RequestCancelActivityExecutionResponse
+	(*DeleteActivityExecutionResponse)(nil),        // 20: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityExecutionResponse
+	(*PauseActivityExecutionResponse)(nil),         // 21: temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionResponse
+	(*UnpauseActivityExecutionResponse)(nil),       // 22: temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionResponse
+	(*ResetActivityExecutionResponse)(nil),         // 23: temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionResponse
+	(*UpdateActivityExecutionOptionsResponse)(nil), // 24: temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse
+	(*ActivityBatchLocation)(nil),                  // 25: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation
+	(*CommitActivityBatchResponse)(nil),            // 26: temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchResponse
+	(*PollActivityBatchItemResponse)(nil),          // 27: temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemResponse
+	(*DeleteActivityBatchLocatorResponse)(nil),     // 28: temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorResponse
 }
 var file_temporal_server_chasm_lib_activity_proto_v1_service_proto_depIdxs = []int32{
 	0,  // 0: temporal.server.chasm.lib.activity.proto.v1.ActivityService.StartActivityExecution:input_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionRequest
@@ -73,18 +88,28 @@ var file_temporal_server_chasm_lib_activity_proto_v1_service_proto_depIdxs = []i
 	7,  // 7: temporal.server.chasm.lib.activity.proto.v1.ActivityService.UnpauseActivityExecution:input_type -> temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionRequest
 	8,  // 8: temporal.server.chasm.lib.activity.proto.v1.ActivityService.ResetActivityExecution:input_type -> temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionRequest
 	9,  // 9: temporal.server.chasm.lib.activity.proto.v1.ActivityService.UpdateActivityExecutionOptions:input_type -> temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsRequest
-	10, // 10: temporal.server.chasm.lib.activity.proto.v1.ActivityService.StartActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse
-	11, // 11: temporal.server.chasm.lib.activity.proto.v1.ActivityService.DescribeActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse
-	12, // 12: temporal.server.chasm.lib.activity.proto.v1.ActivityService.PollActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionResponse
-	13, // 13: temporal.server.chasm.lib.activity.proto.v1.ActivityService.TerminateActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.TerminateActivityExecutionResponse
-	14, // 14: temporal.server.chasm.lib.activity.proto.v1.ActivityService.RequestCancelActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.RequestCancelActivityExecutionResponse
-	15, // 15: temporal.server.chasm.lib.activity.proto.v1.ActivityService.DeleteActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.DeleteActivityExecutionResponse
-	16, // 16: temporal.server.chasm.lib.activity.proto.v1.ActivityService.PauseActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionResponse
-	17, // 17: temporal.server.chasm.lib.activity.proto.v1.ActivityService.UnpauseActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionResponse
-	18, // 18: temporal.server.chasm.lib.activity.proto.v1.ActivityService.ResetActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionResponse
-	19, // 19: temporal.server.chasm.lib.activity.proto.v1.ActivityService.UpdateActivityExecutionOptions:output_type -> temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse
-	10, // [10:20] is the sub-list for method output_type
-	0,  // [0:10] is the sub-list for method input_type
+	10, // 10: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.ReserveActivityBatch:input_type -> temporal.server.chasm.lib.activity.proto.v1.ReserveActivityBatchRequest
+	11, // 11: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.GetActivityBatchLocation:input_type -> temporal.server.chasm.lib.activity.proto.v1.GetActivityBatchLocationRequest
+	12, // 12: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.CommitActivityBatch:input_type -> temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchRequest
+	13, // 13: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.PollActivityBatchItem:input_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemRequest
+	14, // 14: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.DeleteActivityBatchLocator:input_type -> temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorRequest
+	15, // 15: temporal.server.chasm.lib.activity.proto.v1.ActivityService.StartActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityExecutionResponse
+	16, // 16: temporal.server.chasm.lib.activity.proto.v1.ActivityService.DescribeActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.DescribeActivityExecutionResponse
+	17, // 17: temporal.server.chasm.lib.activity.proto.v1.ActivityService.PollActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityExecutionResponse
+	18, // 18: temporal.server.chasm.lib.activity.proto.v1.ActivityService.TerminateActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.TerminateActivityExecutionResponse
+	19, // 19: temporal.server.chasm.lib.activity.proto.v1.ActivityService.RequestCancelActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.RequestCancelActivityExecutionResponse
+	20, // 20: temporal.server.chasm.lib.activity.proto.v1.ActivityService.DeleteActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.DeleteActivityExecutionResponse
+	21, // 21: temporal.server.chasm.lib.activity.proto.v1.ActivityService.PauseActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.PauseActivityExecutionResponse
+	22, // 22: temporal.server.chasm.lib.activity.proto.v1.ActivityService.UnpauseActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.UnpauseActivityExecutionResponse
+	23, // 23: temporal.server.chasm.lib.activity.proto.v1.ActivityService.ResetActivityExecution:output_type -> temporal.server.chasm.lib.activity.proto.v1.ResetActivityExecutionResponse
+	24, // 24: temporal.server.chasm.lib.activity.proto.v1.ActivityService.UpdateActivityExecutionOptions:output_type -> temporal.server.chasm.lib.activity.proto.v1.UpdateActivityExecutionOptionsResponse
+	25, // 25: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.ReserveActivityBatch:output_type -> temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation
+	25, // 26: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.GetActivityBatchLocation:output_type -> temporal.server.chasm.lib.activity.proto.v1.ActivityBatchLocation
+	26, // 27: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.CommitActivityBatch:output_type -> temporal.server.chasm.lib.activity.proto.v1.CommitActivityBatchResponse
+	27, // 28: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.PollActivityBatchItem:output_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityBatchItemResponse
+	28, // 29: temporal.server.chasm.lib.activity.proto.v1.ActivityBatchHistoryService.DeleteActivityBatchLocator:output_type -> temporal.server.chasm.lib.activity.proto.v1.DeleteActivityBatchLocatorResponse
+	15, // [15:30] is the sub-list for method output_type
+	0,  // [0:15] is the sub-list for method input_type
 	0,  // [0:0] is the sub-list for extension type_name
 	0,  // [0:0] is the sub-list for extension extendee
 	0,  // [0:0] is the sub-list for field type_name
@@ -95,6 +120,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_service_proto_init() {
 	if File_temporal_server_chasm_lib_activity_proto_v1_service_proto != nil {
 		return
 	}
+	file_temporal_server_chasm_lib_activity_proto_v1_activity_state_proto_init()
 	file_temporal_server_chasm_lib_activity_proto_v1_request_response_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
@@ -104,7 +130,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_service_proto_init() {
 			NumEnums:      0,
 			NumMessages:   0,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_temporal_server_chasm_lib_activity_proto_v1_service_proto_goTypes,
 		DependencyIndexes: file_temporal_server_chasm_lib_activity_proto_v1_service_proto_depIdxs,

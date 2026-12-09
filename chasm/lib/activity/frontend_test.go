@@ -9,11 +9,13 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	test "go.temporal.io/server/common/testing"
+	"go.temporal.io/server/common/testing/await"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -263,4 +265,117 @@ func TestEagerStartFallback(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, req.GetRequestEagerExecution())
 	})
+}
+
+func TestServerBatchBufferUsesSettingsFromFirstItem(t *testing.T) {
+	t.Parallel()
+	timeSource := clock.NewEventTimeSource()
+	flushed := make(chan []*serverBatchEntry, 2)
+	buffer := newServerBatchBuffer(timeSource, func(_ serverBatchKey, entries []*serverBatchEntry) {
+		flushed <- entries
+	})
+	key := serverBatchKey{namespaceID: "ns", taskQueue: "queue", activityType: "type"}
+	req := func(id string) *workflowservice.StartActivityExecutionRequest {
+		return &workflowservice.StartActivityExecutionRequest{ActivityId: id}
+	}
+
+	_, err := buffer.enqueue(t.Context(), key, req("one"), 2, 50*time.Millisecond)
+	require.NoError(t, err)
+	_, err = buffer.enqueue(t.Context(), key, req("two"), 1, time.Millisecond)
+	require.NoError(t, err)
+	first := await.Rcv(t, flushed)
+	require.Len(t, first, 2)
+	require.Equal(t, "one", first[0].request.GetActivityId())
+	require.Equal(t, "two", first[1].request.GetActivityId())
+
+	_, err = buffer.enqueue(t.Context(), key, req("three"), 4, 25*time.Millisecond)
+	require.NoError(t, err)
+	timeSource.Advance(25 * time.Millisecond)
+	second := await.Rcv(t, flushed)
+	require.Len(t, second, 1)
+	require.Equal(t, "three", second[0].request.GetActivityId())
+}
+
+func TestServerBatchBufferRejectsCancelledRequest(t *testing.T) {
+	t.Parallel()
+	buffer := newServerBatchBuffer(clock.NewEventTimeSource(), func(serverBatchKey, []*serverBatchEntry) {})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := buffer.enqueue(ctx, serverBatchKey{}, &workflowservice.StartActivityExecutionRequest{}, 1, 0)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestServerBatchBufferTimerDoesNotWaitForBufferLock(t *testing.T) {
+	t.Parallel()
+	timeSource := clock.NewEventTimeSource()
+	flushed := make(chan []*serverBatchEntry, 1)
+	buffer := newServerBatchBuffer(timeSource, func(_ serverBatchKey, entries []*serverBatchEntry) {
+		flushed <- entries
+	})
+	request := &workflowservice.StartActivityExecutionRequest{ActivityId: "one"}
+	entry, err := buffer.enqueue(t.Context(), serverBatchKey{}, request, 2, time.Millisecond)
+	require.NoError(t, err)
+
+	buffer.mu.Lock()
+	advanced := make(chan struct{})
+	go func() {
+		timeSource.Advance(time.Millisecond)
+		close(advanced)
+	}()
+	// The timeout is a deadlock watchdog. Advancing the clock must return while the lock is held.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	advancedWhileLocked := true
+	select {
+	case <-advanced:
+	case <-ctx.Done():
+		advancedWhileLocked = false
+	}
+	buffer.mu.Unlock()
+	require.True(t, advancedWhileLocked, "advancing the clock waited for the buffer lock")
+	require.Equal(t, []*serverBatchEntry{entry}, await.Rcv(t, flushed))
+}
+
+type serverBatchObservedContext struct {
+	context.Context
+	checked chan struct{}
+}
+
+func (c serverBatchObservedContext) Err() error {
+	err := c.Context.Err()
+	select {
+	case c.checked <- struct{}{}:
+	default:
+	}
+	return err
+}
+
+func TestServerBatchBufferRejectsRequestCancelledWhileWaitingForLock(t *testing.T) {
+	t.Parallel()
+	buffer := newServerBatchBuffer(clock.NewEventTimeSource(), func(serverBatchKey, []*serverBatchEntry) {})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	checked := make(chan struct{}, 1)
+	result := make(chan error, 1)
+
+	func() {
+		buffer.mu.Lock()
+		defer buffer.mu.Unlock()
+		go func() {
+			_, err := buffer.enqueue(
+				serverBatchObservedContext{Context: ctx, checked: checked},
+				serverBatchKey{},
+				&workflowservice.StartActivityExecutionRequest{ActivityId: "one"},
+				2,
+				time.Second,
+			)
+			result <- err
+		}()
+		await.Rcv(t, checked)
+		cancel()
+	}()
+
+	require.ErrorIs(t, await.Rcv(t, result), context.Canceled)
+	require.Zero(t, buffer.pendingItems)
+	require.Zero(t, buffer.pendingBytes)
 }

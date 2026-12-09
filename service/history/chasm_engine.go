@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/chasm/lib/activity"
+	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/convert"
@@ -31,9 +34,11 @@ import (
 	"go.temporal.io/server/service/history/deletemanager"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/fx"
+	"golang.org/x/sync/errgroup"
 )
 
 type (
@@ -46,6 +51,7 @@ type (
 		logger                 log.Logger
 		historyServiceResolver membership.ServiceResolver
 		hostInfoProvider       membership.HostInfoProvider
+		activityBatchClient    activitypb.ActivityBatchHistoryServiceClient
 	}
 
 	newExecutionParams struct {
@@ -71,8 +77,10 @@ var defaultTransitionOptions = chasm.TransitionOptions{
 
 var ChasmEngineModule = fx.Options(
 	fx.Provide(NewChasmNotifier),
+	fx.Provide(activitypb.NewActivityBatchHistoryServiceLayeredClient),
 	fx.Provide(newChasmEngine),
 	fx.Provide(func(impl *ChasmEngine) chasm.Engine { return impl }),
+	fx.Provide(func(impl *ChasmEngine) activity.DeleteBatchLocatorFn { return impl.deleteActivityBatchLocator }),
 	fx.Invoke(func(impl *ChasmEngine, shardController shard.Controller) {
 		impl.SetShardController(shardController)
 	}),
@@ -86,6 +94,7 @@ func newChasmEngine(
 	logger log.Logger,
 	historyServiceResolver membership.ServiceResolver,
 	hostInfoProvider membership.HostInfoProvider,
+	activityBatchClient activitypb.ActivityBatchHistoryServiceClient,
 ) *ChasmEngine {
 	return &ChasmEngine{
 		executionCache:         executionCache,
@@ -95,6 +104,7 @@ func newChasmEngine(
 		logger:                 logger,
 		historyServiceResolver: historyServiceResolver,
 		hostInfoProvider:       hostInfoProvider,
+		activityBatchClient:    activityBatchClient,
 	}
 }
 
@@ -217,7 +227,12 @@ func (e *ChasmEngine) startExecution(
 	}
 
 	if executionRef.RunID != "" {
-		return chasm.StartExecutionResult{}, serviceerror.NewUnimplemented("setting runID is not supported for StartExecution")
+		if _, err := primitives.ParseUUID(executionRef.RunID); err != nil {
+			return chasm.StartExecutionResult{}, serviceerror.NewInvalidArgument("invalid CHASM execution run ID")
+		}
+		if options.ReusePolicy != chasm.BusinessIDReusePolicyRejectDuplicate || options.ConflictPolicy != chasm.BusinessIDConflictPolicyFail {
+			return chasm.StartExecutionResult{}, serviceerror.NewInvalidArgument("setting a CHASM execution run ID requires rejecting business ID reuse and conflicts")
+		}
 	}
 
 	if options.Speculative || options.SpeculativeIf != nil {
@@ -256,6 +271,9 @@ func (e *ChasmEngine) startExecution(
 		newExecutionParams,
 	)
 	if err != nil {
+		if _, runExists := errors.AsType[*persistence.WorkflowRunAlreadyExistsError](err); runExists && executionRef.RunID != "" {
+			return e.deduplicateExplicitRunStart(ctx, newExecutionParams.executionRef, options.RequestID)
+		}
 		// Even though Created is false, it's not guaranteed the execution wasn't created.
 		// The persistence layer writes history events outside the main transaction, so on errors
 		// like network timeouts etc., the operation outcome is ambiguous.
@@ -285,6 +303,36 @@ func (e *ChasmEngine) startExecution(
 		currentRunInfo,
 		options,
 	)
+}
+
+func (e *ChasmEngine) deduplicateExplicitRunStart(
+	ctx context.Context,
+	ref chasm.ComponentRef,
+	requestID string,
+) (chasm.StartExecutionResult, error) {
+	_, lease, err := e.getExecutionLease(ctx, ref)
+	if err != nil {
+		return chasm.StartExecutionResult{}, err
+	}
+	release := lease.GetReleaseFn()
+	defer release(nil)
+
+	existingRequestID := lease.GetMutableState().GetExecutionState().GetCreateRequestId()
+	if existingRequestID != requestID {
+		return chasm.StartExecutionResult{}, chasm.NewExecutionAlreadyStartedErr(
+			"CHASM run ID already exists",
+			existingRequestID,
+			ref.RunID,
+		)
+	}
+	serializedRef, err := ref.Serialize(e.registry)
+	if err != nil {
+		return chasm.StartExecutionResult{}, err
+	}
+	return chasm.StartExecutionResult{
+		ExecutionKey: ref.ExecutionKey,
+		ExecutionRef: serializedRef,
+	}, nil
 }
 
 func (e *ChasmEngine) UpdateWithStartExecution(
@@ -813,6 +861,95 @@ func (e *ChasmEngine) deleteExecution(
 	)
 }
 
+func (e *ChasmEngine) deleteActivityCollectionLocators(ctx context.Context, mutableState historyi.MutableState) error {
+	tree, err := chasmTreeFromMutableState(e.logger, mutableState)
+	if err != nil {
+		return err
+	}
+	component, err := tree.Component(chasm.NewContext(ctx, tree), chasm.ComponentRef{})
+	if err != nil {
+		return err
+	}
+	collection, ok := component.(*activity.ActivityCollection)
+	if !ok {
+		return serviceerror.NewInternal("expected an activity collection at retention")
+	}
+
+	key := mutableState.GetWorkflowKey()
+	group, deleteCtx := errgroup.WithContext(ctx)
+	for activityID, locatorRunID := range collection.GetLocatorRunIds() {
+		group.Go(func() error {
+			_, err := e.activityBatchClient.DeleteActivityBatchLocator(deleteCtx, &activitypb.DeleteActivityBatchLocatorRequest{
+				NamespaceId:  key.NamespaceID,
+				ActivityId:   activityID,
+				LocatorRunId: locatorRunID,
+				CollectionId: key.WorkflowID,
+			})
+			return err
+		})
+	}
+	return group.Wait()
+}
+
+func (e *ChasmEngine) deleteActivityBatchLocator(
+	ctx context.Context,
+	req *activitypb.DeleteActivityBatchLocatorRequest,
+) (retErr error) {
+	ref := chasm.NewComponentRef[*activity.ActivityBatchLocator](chasm.ExecutionKey{
+		NamespaceID: req.GetNamespaceId(),
+		BusinessID:  req.GetActivityId(),
+		RunID:       req.GetLocatorRunId(),
+	})
+	shardContext, lease, err := e.getExecutionLease(ctx, ref)
+	if err != nil {
+		if _, missing := errors.AsType[*serviceerror.NotFound](err); missing {
+			return nil
+		}
+		return err
+	}
+	defer func() { lease.GetReleaseFn()(retErr) }()
+
+	mutableState := lease.GetMutableState()
+	tree, err := chasmTreeFromMutableState(e.logger, mutableState)
+	if err != nil {
+		return err
+	}
+	component, err := tree.Component(chasm.NewContext(ctx, tree), ref)
+	if err != nil {
+		return err
+	}
+	locator, ok := component.(*activity.ActivityBatchLocator)
+	if !ok || locator.GetLocation().GetCollectionId() != req.GetCollectionId() {
+		return serviceerror.NewFailedPrecondition("standalone activity batch locator belongs to another collection")
+	}
+	archetypeID, err := ref.ArchetypeID(e.registry)
+	if err != nil {
+		return err
+	}
+
+	// Locators are private to this PoC and have no history or visibility records.
+	// Remove the current pointer and exact run using the ordinary retention deletion stages.
+	stage := tasks.DeleteWorkflowExecutionStageVisibility | tasks.DeleteWorkflowExecutionStageReplication
+	err = shardContext.DeleteWorkflowExecution(
+		ctx,
+		mutableState.GetWorkflowKey(),
+		archetypeID,
+		common.EmptyVersion,
+		nil,
+		0,
+		time.Time{},
+		time.Time{},
+		time.Time{},
+		&stage,
+		true,
+	)
+	if err != nil {
+		return err
+	}
+	lease.GetContext().Clear()
+	return nil
+}
+
 // ReadComponent evaluates readFn against the current state of the component identified by the
 // supplied component reference. An error is returned if the state transition specified by the
 // component reference is inconsistent with execution transition history. opts are currently ignored.
@@ -1050,7 +1187,10 @@ func (e *ChasmEngine) createNewExecutionWithUpdate(
 	updateFn func(chasm.MutableContext, chasm.Component) error,
 	options chasm.TransitionOptions,
 ) (newExecutionParams, error) {
-	executionRef.RunID = primitives.NewUUID().String()
+	explicitRunID := executionRef.RunID != ""
+	if !explicitRunID {
+		executionRef.RunID = primitives.NewUUID().String()
+	}
 
 	executionKey := executionRef.ExecutionKey
 	nsRegistry := shardContext.GetNamespaceRegistry()
@@ -1106,25 +1246,23 @@ func (e *ChasmEngine) createNewExecutionWithUpdate(
 		)
 	}
 
+	executionContext := workflow.NewContext(
+		e.config,
+		mutableState.GetWorkflowKey(),
+		archetypeID,
+		shardContext.GetLogger(),
+		shardContext.GetThrottledLogger(),
+		shardContext.GetMetricsHandler(),
+		nil, // no pagination buffer limiter as it is a transient context
+		testhooks.TestHooks{},
+	)
+	executionContext.SetCheckRunAlreadyExists(explicitRunID)
 	return newExecutionParams{
-		executionRef: executionRef,
-		executionContext: workflow.NewContext(
-			e.config,
-			definition.NewWorkflowKey(
-				executionKey.NamespaceID,
-				executionKey.BusinessID,
-				executionKey.RunID,
-			),
-			archetypeID,
-			shardContext.GetLogger(),
-			shardContext.GetThrottledLogger(),
-			shardContext.GetMetricsHandler(),
-			nil, // no pagination buffer limiter as it is a transient context
-			testhooks.TestHooks{},
-		),
-		mutableState: mutableState,
-		snapshot:     snapshot,
-		events:       events,
+		executionRef:     executionRef,
+		executionContext: executionContext,
+		mutableState:     mutableState,
+		snapshot:         snapshot,
+		events:           events,
 	}, nil
 }
 

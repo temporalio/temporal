@@ -36,7 +36,9 @@ type ActivityCollectionState struct {
 	// Activity type shared by the items.
 	ActivityType string `protobuf:"bytes,3,opt,name=activity_type,json=activityType,proto3" json:"activity_type,omitempty"`
 	// Task queue shared by the items.
-	TaskQueue     string `protobuf:"bytes,4,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
+	TaskQueue string `protobuf:"bytes,4,opt,name=task_queue,json=taskQueue,proto3" json:"task_queue,omitempty"`
+	// Exact reservation runs by Activity ID, set for server-batched collections.
+	LocatorRunIds map[string]string `protobuf:"bytes,5,rep,name=locator_run_ids,json=locatorRunIds,proto3" json:"locator_run_ids,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -97,6 +99,13 @@ func (x *ActivityCollectionState) GetTaskQueue() string {
 		return x.TaskQueue
 	}
 	return ""
+}
+
+func (x *ActivityCollectionState) GetLocatorRunIds() map[string]string {
+	if x != nil {
+		return x.LocatorRunIds
+	}
+	return nil
 }
 
 type ActivityCollectionItem struct {
@@ -556,13 +565,17 @@ var File_temporal_server_chasm_lib_activity_proto_v1_collection_proto protorefle
 
 const file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_rawDesc = "" +
 	"\n" +
-	"<temporal/server/chasm/lib/activity/proto/v1/collection.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a\x1egoogle/protobuf/duration.proto\x1a$temporal/api/common/v1/message.proto\x1a%temporal/api/failure/v1/message.proto\x1a0temporal/server/api/common/v1/api_category.proto\x1a.temporal/server/api/routing/v1/extension.proto\"\x93\x01\n" +
+	"<temporal/server/chasm/lib/activity/proto/v1/collection.proto\x12+temporal.server.chasm.lib.activity.proto.v1\x1a\x1egoogle/protobuf/duration.proto\x1a$temporal/api/common/v1/message.proto\x1a%temporal/api/failure/v1/message.proto\x1a0temporal/server/api/common/v1/api_category.proto\x1a.temporal/server/api/routing/v1/extension.proto\"\xd6\x02\n" +
 	"\x17ActivityCollectionState\x12\x1c\n" +
 	"\tremaining\x18\x01 \x01(\x05R\tremaining\x12\x16\n" +
 	"\x06failed\x18\x02 \x01(\bR\x06failed\x12#\n" +
 	"\ractivity_type\x18\x03 \x01(\tR\factivityType\x12\x1d\n" +
 	"\n" +
-	"task_queue\x18\x04 \x01(\tR\ttaskQueue\"q\n" +
+	"task_queue\x18\x04 \x01(\tR\ttaskQueue\x12\x7f\n" +
+	"\x0flocator_run_ids\x18\x05 \x03(\v2W.temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionState.LocatorRunIdsEntryR\rlocatorRunIds\x1a@\n" +
+	"\x12LocatorRunIdsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"q\n" +
 	"\x16ActivityCollectionItem\x12\x1f\n" +
 	"\vactivity_id\x18\x01 \x01(\tR\n" +
 	"activityId\x126\n" +
@@ -614,7 +627,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_rawDescGZ
 	return file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_rawDescData
 }
 
-var file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_msgTypes = make([]protoimpl.MessageInfo, 8)
 var file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_goTypes = []any{
 	(*ActivityCollectionState)(nil),         // 0: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionState
 	(*ActivityCollectionItem)(nil),          // 1: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionItem
@@ -623,30 +636,32 @@ var file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_goTypes = 
 	(*PollActivityCollectionRequest)(nil),   // 4: temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionRequest
 	(*ActivityCollectionOutcome)(nil),       // 5: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome
 	(*PollActivityCollectionResponse)(nil),  // 6: temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionResponse
-	(*v1.Payloads)(nil),                     // 7: temporal.api.common.v1.Payloads
-	(*durationpb.Duration)(nil),             // 8: google.protobuf.Duration
-	(*v1.RetryPolicy)(nil),                  // 9: temporal.api.common.v1.RetryPolicy
-	(*v11.Failure)(nil),                     // 10: temporal.api.failure.v1.Failure
+	nil,                                     // 7: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionState.LocatorRunIdsEntry
+	(*v1.Payloads)(nil),                     // 8: temporal.api.common.v1.Payloads
+	(*durationpb.Duration)(nil),             // 9: google.protobuf.Duration
+	(*v1.RetryPolicy)(nil),                  // 10: temporal.api.common.v1.RetryPolicy
+	(*v11.Failure)(nil),                     // 11: temporal.api.failure.v1.Failure
 }
 var file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_depIdxs = []int32{
-	7,  // 0: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionItem.input:type_name -> temporal.api.common.v1.Payloads
-	8,  // 1: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.schedule_to_close_timeout:type_name -> google.protobuf.Duration
-	8,  // 2: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.start_to_close_timeout:type_name -> google.protobuf.Duration
-	9,  // 3: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.retry_policy:type_name -> temporal.api.common.v1.RetryPolicy
-	1,  // 4: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.items:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionItem
-	8,  // 5: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.heartbeat_timeout:type_name -> google.protobuf.Duration
-	7,  // 6: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome.result:type_name -> temporal.api.common.v1.Payloads
-	10, // 7: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome.failure:type_name -> temporal.api.failure.v1.Failure
-	5,  // 8: temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionResponse.outcomes:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome
-	2,  // 9: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.StartActivityCollection:input_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest
-	4,  // 10: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.PollActivityCollection:input_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionRequest
-	3,  // 11: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.StartActivityCollection:output_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionResponse
-	6,  // 12: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.PollActivityCollection:output_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionResponse
-	11, // [11:13] is the sub-list for method output_type
-	9,  // [9:11] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	7,  // 0: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionState.locator_run_ids:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionState.LocatorRunIdsEntry
+	8,  // 1: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionItem.input:type_name -> temporal.api.common.v1.Payloads
+	9,  // 2: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.schedule_to_close_timeout:type_name -> google.protobuf.Duration
+	9,  // 3: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.start_to_close_timeout:type_name -> google.protobuf.Duration
+	10, // 4: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.retry_policy:type_name -> temporal.api.common.v1.RetryPolicy
+	1,  // 5: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.items:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionItem
+	9,  // 6: temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest.heartbeat_timeout:type_name -> google.protobuf.Duration
+	8,  // 7: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome.result:type_name -> temporal.api.common.v1.Payloads
+	11, // 8: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome.failure:type_name -> temporal.api.failure.v1.Failure
+	5,  // 9: temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionResponse.outcomes:type_name -> temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionOutcome
+	2,  // 10: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.StartActivityCollection:input_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionRequest
+	4,  // 11: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.PollActivityCollection:input_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionRequest
+	3,  // 12: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.StartActivityCollection:output_type -> temporal.server.chasm.lib.activity.proto.v1.StartActivityCollectionResponse
+	6,  // 13: temporal.server.chasm.lib.activity.proto.v1.ActivityCollectionService.PollActivityCollection:output_type -> temporal.server.chasm.lib.activity.proto.v1.PollActivityCollectionResponse
+	12, // [12:14] is the sub-list for method output_type
+	10, // [10:12] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_init() }
@@ -664,7 +679,7 @@ func file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_rawDesc), len(file_temporal_server_chasm_lib_activity_proto_v1_collection_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   8,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

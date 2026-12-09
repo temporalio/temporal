@@ -140,6 +140,7 @@ func (s *chasmEngineSuite) SetupTest() {
 		s.mockShard.GetLogger(),
 		s.mockShard.Resource.HistoryServiceResolver,
 		s.mockShard.Resource.HostInfoProvider,
+		nil,
 	)
 	s.engine.SetShardController(s.mockShardController)
 }

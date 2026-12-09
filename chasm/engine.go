@@ -270,6 +270,7 @@ func WithRefConsistencyLevel(level RefConsistencyLevel) TransitionOption {
 // Parameters:
 //   - ctx: Context containing the CHASM engine (must be created via [NewEngineContext])
 //   - key: Unique identifier for the execution, used for deduplication and lookup
+//     A supplied run ID must be a UUID and requires rejecting business ID reuse and conflicts.
 //   - startFn: Factory function that creates the component and produces output.
 //     Receives a [MutableContext] for accessing engine capabilities and the input value.
 //   - input: Application-specific data passed to startFn

@@ -511,3 +511,265 @@ func (c *ActivityServiceLayeredClient) UpdateActivityExecutionOptions(
 	}
 	return backoff.ThrottleRetryContextWithReturn(ctx, call, c.retryPolicy, common.IsServiceClientTransientError)
 }
+
+// ActivityBatchHistoryServiceLayeredClient is a client for ActivityBatchHistoryService.
+type ActivityBatchHistoryServiceLayeredClient struct {
+	metricsHandler metrics.Handler
+	numShards      int32
+	redirector     history.Redirector[ActivityBatchHistoryServiceClient]
+	retryPolicy    backoff.RetryPolicy
+}
+
+// NewActivityBatchHistoryServiceLayeredClient initializes a new ActivityBatchHistoryServiceLayeredClient.
+func NewActivityBatchHistoryServiceLayeredClient(
+	lc fx.Lifecycle,
+	dc *dynamicconfig.Collection,
+	rpcFactory common.RPCFactory,
+	monitor membership.Monitor,
+	config *config.Persistence,
+	logger log.Logger,
+	metricsHandler metrics.Handler,
+) (ActivityBatchHistoryServiceClient, error) {
+	resolver, err := monitor.GetResolver(primitives.HistoryService)
+	if err != nil {
+		return nil, err
+	}
+	connections := history.NewConnectionPool(resolver, rpcFactory, NewActivityBatchHistoryServiceClient, logger, dynamicconfig.HistoryConnectionCloseDelay.Get(dc))
+	var redirector history.Redirector[ActivityBatchHistoryServiceClient]
+	if dynamicconfig.HistoryClientOwnershipCachingEnabled.Get(dc)() {
+		redirector = history.NewCachingRedirector(
+			connections,
+			resolver,
+			logger,
+			dynamicconfig.HistoryClientOwnershipCachingStaleTTL.Get(dc),
+		)
+	} else {
+		redirector = history.NewBasicRedirector(connections, resolver)
+	}
+	client := &ActivityBatchHistoryServiceLayeredClient{
+		metricsHandler: metricsHandler,
+		redirector:     redirector,
+		numShards:      config.NumHistoryShards,
+		retryPolicy:    common.CreateHistoryClientRetryPolicy(dynamicconfig.RetryUnboundedOnSystemResourceExhausted.Get(dc)),
+	}
+	lc.Append(fx.StopHook(client.Stop))
+	return client, nil
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) Stop() {
+	c.redirector.Close()
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) callReserveActivityBatchNoRetry(
+	ctx context.Context,
+	request *ReserveActivityBatchRequest,
+	opts ...grpc.CallOption,
+) (*ActivityBatchLocation, error) {
+	var response *ActivityBatchLocation
+	var err error
+	startTime := time.Now().UTC()
+	// the caller is a namespace, hence the tag below.
+	caller := headers.GetCallerInfo(ctx).CallerName
+	metricsHandler := c.metricsHandler.WithTags(
+		metrics.OperationTag("ActivityBatchHistoryService.ReserveActivityBatch"),
+		metrics.NamespaceTag(caller),
+		metrics.ServiceRoleTag(metrics.HistoryRoleTagValue),
+	)
+	metrics.ClientRequests.With(metricsHandler).Record(1)
+	defer func() {
+		if err != nil {
+			metrics.ClientFailures.With(metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
+		}
+		metrics.ClientLatency.With(metricsHandler).Record(time.Since(startTime))
+	}()
+	shardID := common.WorkflowIDToHistoryShard(request.GetNamespaceId(), request.GetActivityId(), c.numShards)
+	op := func(ctx context.Context, client ActivityBatchHistoryServiceClient) error {
+		var err error
+		ctx, cancel := context.WithTimeout(ctx, history.DefaultTimeout)
+		defer cancel()
+		response, err = client.ReserveActivityBatch(ctx, request, opts...)
+		return err
+	}
+	err = c.redirector.Execute(ctx, shardID, op)
+	return response, err
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) ReserveActivityBatch(
+	ctx context.Context,
+	request *ReserveActivityBatchRequest,
+	opts ...grpc.CallOption,
+) (*ActivityBatchLocation, error) {
+	call := func(ctx context.Context) (*ActivityBatchLocation, error) {
+		return c.callReserveActivityBatchNoRetry(ctx, request, opts...)
+	}
+	return backoff.ThrottleRetryContextWithReturn(ctx, call, c.retryPolicy, common.IsServiceClientTransientError)
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) callGetActivityBatchLocationNoRetry(
+	ctx context.Context,
+	request *GetActivityBatchLocationRequest,
+	opts ...grpc.CallOption,
+) (*ActivityBatchLocation, error) {
+	var response *ActivityBatchLocation
+	var err error
+	startTime := time.Now().UTC()
+	// the caller is a namespace, hence the tag below.
+	caller := headers.GetCallerInfo(ctx).CallerName
+	metricsHandler := c.metricsHandler.WithTags(
+		metrics.OperationTag("ActivityBatchHistoryService.GetActivityBatchLocation"),
+		metrics.NamespaceTag(caller),
+		metrics.ServiceRoleTag(metrics.HistoryRoleTagValue),
+	)
+	metrics.ClientRequests.With(metricsHandler).Record(1)
+	defer func() {
+		if err != nil {
+			metrics.ClientFailures.With(metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
+		}
+		metrics.ClientLatency.With(metricsHandler).Record(time.Since(startTime))
+	}()
+	shardID := common.WorkflowIDToHistoryShard(request.GetNamespaceId(), request.GetActivityId(), c.numShards)
+	op := func(ctx context.Context, client ActivityBatchHistoryServiceClient) error {
+		var err error
+		ctx, cancel := context.WithTimeout(ctx, history.DefaultTimeout)
+		defer cancel()
+		response, err = client.GetActivityBatchLocation(ctx, request, opts...)
+		return err
+	}
+	err = c.redirector.Execute(ctx, shardID, op)
+	return response, err
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) GetActivityBatchLocation(
+	ctx context.Context,
+	request *GetActivityBatchLocationRequest,
+	opts ...grpc.CallOption,
+) (*ActivityBatchLocation, error) {
+	call := func(ctx context.Context) (*ActivityBatchLocation, error) {
+		return c.callGetActivityBatchLocationNoRetry(ctx, request, opts...)
+	}
+	return backoff.ThrottleRetryContextWithReturn(ctx, call, c.retryPolicy, common.IsServiceClientTransientError)
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) callCommitActivityBatchNoRetry(
+	ctx context.Context,
+	request *CommitActivityBatchRequest,
+	opts ...grpc.CallOption,
+) (*CommitActivityBatchResponse, error) {
+	var response *CommitActivityBatchResponse
+	var err error
+	startTime := time.Now().UTC()
+	// the caller is a namespace, hence the tag below.
+	caller := headers.GetCallerInfo(ctx).CallerName
+	metricsHandler := c.metricsHandler.WithTags(
+		metrics.OperationTag("ActivityBatchHistoryService.CommitActivityBatch"),
+		metrics.NamespaceTag(caller),
+		metrics.ServiceRoleTag(metrics.HistoryRoleTagValue),
+	)
+	metrics.ClientRequests.With(metricsHandler).Record(1)
+	defer func() {
+		if err != nil {
+			metrics.ClientFailures.With(metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
+		}
+		metrics.ClientLatency.With(metricsHandler).Record(time.Since(startTime))
+	}()
+	shardID := common.WorkflowIDToHistoryShard(request.GetNamespaceId(), request.GetCollectionId(), c.numShards)
+	op := func(ctx context.Context, client ActivityBatchHistoryServiceClient) error {
+		var err error
+		ctx, cancel := context.WithTimeout(ctx, history.DefaultTimeout)
+		defer cancel()
+		response, err = client.CommitActivityBatch(ctx, request, opts...)
+		return err
+	}
+	err = c.redirector.Execute(ctx, shardID, op)
+	return response, err
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) CommitActivityBatch(
+	ctx context.Context,
+	request *CommitActivityBatchRequest,
+	opts ...grpc.CallOption,
+) (*CommitActivityBatchResponse, error) {
+	call := func(ctx context.Context) (*CommitActivityBatchResponse, error) {
+		return c.callCommitActivityBatchNoRetry(ctx, request, opts...)
+	}
+	return backoff.ThrottleRetryContextWithReturn(ctx, call, c.retryPolicy, common.IsServiceClientTransientError)
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) callPollActivityBatchItemNoRetry(
+	ctx context.Context,
+	request *PollActivityBatchItemRequest,
+	opts ...grpc.CallOption,
+) (*PollActivityBatchItemResponse, error) {
+	var response *PollActivityBatchItemResponse
+	var err error
+	startTime := time.Now().UTC()
+	// the caller is a namespace, hence the tag below.
+	caller := headers.GetCallerInfo(ctx).CallerName
+	metricsHandler := c.metricsHandler.WithTags(
+		metrics.OperationTag("ActivityBatchHistoryService.PollActivityBatchItem"),
+		metrics.NamespaceTag(caller),
+		metrics.ServiceRoleTag(metrics.HistoryRoleTagValue),
+	)
+	metrics.ClientRequests.With(metricsHandler).Record(1)
+	defer func() {
+		if err != nil {
+			metrics.ClientFailures.With(metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
+		}
+		metrics.ClientLatency.With(metricsHandler).Record(time.Since(startTime))
+	}()
+	shardID := common.WorkflowIDToHistoryShard(request.GetNamespaceId(), request.GetCollectionId(), c.numShards)
+	op := func(ctx context.Context, client ActivityBatchHistoryServiceClient) error {
+		var err error
+		ctx, cancel := context.WithTimeout(ctx, history.DefaultTimeout)
+		defer cancel()
+		response, err = client.PollActivityBatchItem(ctx, request, opts...)
+		return err
+	}
+	err = c.redirector.Execute(ctx, shardID, op)
+	return response, err
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) PollActivityBatchItem(
+	ctx context.Context,
+	request *PollActivityBatchItemRequest,
+	opts ...grpc.CallOption,
+) (*PollActivityBatchItemResponse, error) {
+	call := func(ctx context.Context) (*PollActivityBatchItemResponse, error) {
+		return c.callPollActivityBatchItemNoRetry(ctx, request, opts...)
+	}
+	return backoff.ThrottleRetryContextWithReturn(ctx, call, c.retryPolicy, common.IsServiceClientTransientError)
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) callDeleteActivityBatchLocatorNoRetry(
+	ctx context.Context,
+	request *DeleteActivityBatchLocatorRequest,
+	opts ...grpc.CallOption,
+) (*DeleteActivityBatchLocatorResponse, error) {
+	var response *DeleteActivityBatchLocatorResponse
+	var err error
+	startTime := time.Now().UTC()
+	// the caller is a namespace, hence the tag below.
+	caller := headers.GetCallerInfo(ctx).CallerName
+	metricsHandler := c.metricsHandler.WithTags(
+		metrics.OperationTag("ActivityBatchHistoryService.DeleteActivityBatchLocator"),
+		metrics.NamespaceTag(caller),
+		metrics.ServiceRoleTag(metrics.HistoryRoleTagValue),
+	)
+	metrics.ClientRequests.With(metricsHandler).Record(1)
+	defer func() {
+		if err != nil {
+			metrics.ClientFailures.With(metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
+		}
+		metrics.ClientLatency.With(metricsHandler).Record(time.Since(startTime))
+	}()
+	shardID := common.WorkflowIDToHistoryShard(request.GetNamespaceId(), request.GetActivityId(), c.numShards)
+	op := func(ctx context.Context, client ActivityBatchHistoryServiceClient) error {
+		var err error
+		ctx, cancel := context.WithTimeout(ctx, history.DefaultTimeout)
+		defer cancel()
+		response, err = client.DeleteActivityBatchLocator(ctx, request, opts...)
+		return err
+	}
+	err = c.redirector.Execute(ctx, shardID, op)
+	return response, err
+}
+func (c *ActivityBatchHistoryServiceLayeredClient) DeleteActivityBatchLocator(
+	ctx context.Context,
+	request *DeleteActivityBatchLocatorRequest,
+	opts ...grpc.CallOption,
+) (*DeleteActivityBatchLocatorResponse, error) {
+	call := func(ctx context.Context) (*DeleteActivityBatchLocatorResponse, error) {
+		return c.callDeleteActivityBatchLocatorNoRetry(ctx, request, opts...)
+	}
+	return backoff.ThrottleRetryContextWithReturn(ctx, call, c.retryPolicy, common.IsServiceClientTransientError)
+}
