@@ -1535,6 +1535,95 @@ func (s *PauseWorkflowExecutionSuite) TestUpdateWorkflowWhilePaused() {
 	}, await.Timeout(5*time.Second))
 }
 
+// TestRetryOfCompletedUpdateWhilePaused asserts that resubmitting a completed Update's ID to a
+// paused workflow returns the recorded result. A caller that lost the original response must not
+// get a FailedPrecondition error for an Update that already has a durable outcome. New Updates
+// are still rejected while paused.
+func (s *PauseWorkflowExecutionSuite) TestRetryOfCompletedUpdateWhilePaused() {
+	env := s.newTestEnv()
+
+	const (
+		updateName         = "pause-update-handler"
+		updateWorkflowName = "pause-completed-update-workflow"
+	)
+	updateWorkflow := func(ctx workflow.Context) (string, error) {
+		handler := func(ctx workflow.Context, arg string) (string, error) {
+			return "updated:" + arg, nil
+		}
+		if err := workflow.SetUpdateHandler(ctx, updateName, handler); err != nil {
+			return "", err
+		}
+		signalCh := workflow.GetSignalChannel(ctx, env.testEndSignal)
+		var signalPayload string
+		signalCh.Receive(ctx, &signalPayload)
+		return signalPayload, nil
+	}
+	env.SdkWorker().RegisterWorkflowWithOptions(updateWorkflow, workflow.RegisterOptions{Name: updateWorkflowName})
+
+	workflowRun, err := env.SdkClient().ExecuteWorkflow(s.Context(), sdkclient.StartWorkflowOptions{
+		ID:        testcore.RandomizeStr("pause-completed-update-wf-" + s.T().Name()),
+		TaskQueue: env.WorkerTaskQueue(),
+	}, updateWorkflowName)
+	s.NoError(err)
+	workflowID := workflowRun.GetID()
+	runID := workflowRun.GetRunID()
+	s.waitUntilFirstWorkflowTaskCompleted(env, workflowID, runID)
+
+	updateID := testcore.RandomizeStr("completed-update")
+	sendUpdate := func(id string, arg string) (string, error) {
+		handle, err := env.SdkClient().UpdateWorkflow(s.Context(), sdkclient.UpdateWorkflowOptions{
+			WorkflowID:   workflowID,
+			RunID:        runID,
+			UpdateID:     id,
+			UpdateName:   updateName,
+			Args:         []any{arg},
+			WaitForStage: sdkclient.WorkflowUpdateStageCompleted,
+		})
+		if err != nil {
+			return "", err
+		}
+		var result string
+		err = handle.Get(s.Context(), &result)
+		return result, err
+	}
+
+	result, err := sendUpdate(updateID, "before-pause")
+	s.NoError(err)
+	s.Equal("updated:before-pause", result)
+
+	_, err = env.FrontendClient().PauseWorkflowExecution(s.Context(), &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace:  env.Namespace().String(),
+		WorkflowId: workflowID,
+		RunId:      runID,
+		Identity:   env.pauseIdentity,
+		Reason:     env.pauseReason,
+		RequestId:  uuid.NewString(),
+	})
+	s.NoError(err)
+	s.Await(func(s *PauseWorkflowExecutionSuite) {
+		s.assertWorkflowIsPaused(env, workflowID, runID)
+	}, await.Timeout(5*time.Second))
+
+	// The retry uses different arguments, so a result that echoes them would mean the
+	// handler ran again instead of the server returning the recorded outcome.
+	result, err = sendUpdate(updateID, "retry-while-paused")
+	s.NoError(err)
+	s.Equal("updated:before-pause", result)
+
+	// A new Update is still rejected while the workflow is paused.
+	_, err = sendUpdate(testcore.RandomizeStr("new-update"), "new-while-paused")
+	var failedPreconditionErr *serviceerror.FailedPrecondition
+	s.ErrorAs(err, &failedPreconditionErr)
+	s.Contains(failedPreconditionErr.Error(), "Workflow is paused")
+
+	_, err = env.FrontendClient().TerminateWorkflowExecution(s.Context(), &workflowservice.TerminateWorkflowExecutionRequest{
+		Namespace:         env.Namespace().String(),
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID},
+		Reason:            "cleanup after completed Update retry test",
+	})
+	s.NoError(err)
+}
+
 // TestSignalWithStartWhilePaused asserts that a SignalWithStart targeting an
 // already-running, paused workflow succeeds at the client, the signal is
 // buffered (recorded in history without scheduling a workflow task), and the
