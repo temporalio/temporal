@@ -6,15 +6,17 @@ import (
 	"go.temporal.io/server/chasm"
 	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/resource"
 	"google.golang.org/grpc"
 )
 
 type Library struct {
 	chasm.UnimplementedLibrary
 
-	config                  *Config
-	handler                 *handler
-	leaseExpiryTaskExecutor *leaseExpiryTaskExecutor
+	config                        *Config
+	handler                       *handler
+	leaseExpiryTaskExecutor       *leaseExpiryTaskExecutor
+	recoverActivitiesTaskExecutor *recoverActivitiesTaskExecutor
 }
 
 // NewNilLibrary registers persisted component and task types for offline readers.
@@ -22,8 +24,13 @@ func NewNilLibrary() *Library {
 	return &Library{}
 }
 
-func newLibrary(handler *handler, config *Config) *Library {
-	return &Library{config: config, handler: handler, leaseExpiryTaskExecutor: &leaseExpiryTaskExecutor{}}
+func newLibrary(handler *handler, config *Config, historyClient resource.HistoryClient) *Library {
+	return &Library{
+		config:                        config,
+		handler:                       handler,
+		leaseExpiryTaskExecutor:       &leaseExpiryTaskExecutor{},
+		recoverActivitiesTaskExecutor: &recoverActivitiesTaskExecutor{historyClient: historyClient},
+	}
 }
 
 func (l *Library) Name() string {
@@ -42,6 +49,7 @@ func (l *Library) Components() []*chasm.RegistrableComponent {
 	}
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*WorkerGroup](groupComponentName, groupOptions...),
+		chasm.NewRegistrableComponent[*recoveryBatch]("recovery_batch", chasm.WithDetached()),
 	}
 }
 
@@ -51,6 +59,10 @@ func (l *Library) Tasks() []*chasm.RegistrableTask {
 			"expiry",
 			l.leaseExpiryTaskExecutor,
 			chasm.WithSingletonTask(chasm.SingletonTaskModeReplace),
+		),
+		chasm.NewRegistrableSideEffectTask(
+			"recover_activities",
+			l.recoverActivitiesTaskExecutor,
 		),
 	}
 }
