@@ -89,6 +89,11 @@ message CreateSentinelRequest {
   string namespace = 2;
 
   string schedule_id = 3;
+
+  // The CreateSchedule request this sentinel reserves the key for. The sentinel
+  // is written with SentinelRequestID(request_id), so a CHASM create retried
+  // with the same request ID can replace it.
+  string request_id = 4;
 }
 
 message CreateSentinelResponse {}
