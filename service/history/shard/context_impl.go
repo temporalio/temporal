@@ -18,6 +18,7 @@ import (
 	clockspb "go.temporal.io/server/api/clock/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -522,6 +523,24 @@ func (s *ContextImpl) AddSpeculativeWorkflowTaskTimeoutTask(
 	}
 
 	engine.NotifyNewTasks(map[tasks.Category][]tasks.Task{task.GetCategory(): []tasks.Task{task}})
+
+	return nil
+}
+
+func (s *ContextImpl) AddChasmMemoryTimer(
+	task *tasks.ChasmMemoryTimerTask,
+) error {
+	// Use a cancelled context to avoid blocking if engineFuture is not ready.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// err should never be returned here. engineFuture must always be ready.
+	engine, err := s.engineFuture.Get(cancelledCtx)
+	if err != nil {
+		return err
+	}
+
+	engine.NotifyNewTasks(map[tasks.Category][]tasks.Task{task.GetCategory(): {task}})
 
 	return nil
 }
@@ -2424,6 +2443,10 @@ func (s *ContextImpl) GetPayloadSerializer() serialization.Serializer {
 
 func (s *ContextImpl) GetHistoryClient() historyservice.HistoryServiceClient {
 	return s.historyClient
+}
+
+func (s *ContextImpl) GetMatchingClient() (matchingservice.MatchingServiceClient, error) {
+	return s.clientBean.GetMatchingClient(s.namespaceRegistry.GetNamespaceName)
 }
 
 func (s *ContextImpl) GetEventLogger() otellog.Logger {

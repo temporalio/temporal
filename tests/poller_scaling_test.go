@@ -21,6 +21,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/util"
@@ -416,7 +417,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 }
 
 // The following tests cover the hold and scale-down branches of the poller scaling decision. Each
-// opts into the poller_scale_decision metric so the reason behind a decision (or a withheld one) can
+// enables the poller_scale_decision metric so the reason behind a decision (or a withheld one) can
 // be asserted, not just its presence.
 
 func (s *PollerScalingIntegSuite) TestPollerScalingScaleDownWhenIdle() {
@@ -516,7 +517,7 @@ func (s *PollerScalingIntegSuite) TestPollerScalingHoldsWhenTaskQueueRateLimited
 		})
 		s.NoError(err)
 		s.InDelta(1, res.GetConfig().GetQueueRateLimit().GetRateLimit().GetRequestsPerSecond(), 1e-6)
-	}, 20*time.Second, 100*time.Millisecond)
+	}, await.Timeout(20*time.Second))
 
 	// Build an activity backlog by scheduling activities from a single workflow task.
 	const numActivities = 10
@@ -560,7 +561,7 @@ func (s *PollerScalingIntegSuite) TestPollerScalingHoldsWhenTaskQueueRateLimited
 		s.NoError(err)
 		s.NotEmpty(resp.GetTaskToken())
 		s.Positive(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionHold, metrics.PollerScaleReasonTaskQueueRateLimited))
-	}, 20*time.Second, 10*time.Millisecond)
+	}, await.Timeout(20*time.Second), await.PollFixed(10*time.Millisecond))
 }
 
 func (s *PollerScalingIntegSuite) TestPollerScalingNexusRatioScaleUp_SignalsV2Off() {
@@ -632,7 +633,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingNexusRatioScaleUp(useSignalsV
 			Commands:  commands,
 		})
 		s.NoError(err)
-	}, 20*time.Second, 200*time.Millisecond)
+	}, await.Timeout(20*time.Second))
 
 	// Operations are added faster than this single poller takes them, so the ratio signal fires.
 	// Poll until a decision comes back, since the operations reach matching asynchronously.
@@ -648,7 +649,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingNexusRatioScaleUp(useSignalsV
 		s.NotEmpty(resp.GetTaskToken())
 		s.NotNil(resp.GetPollerScalingDecision())
 		s.Equal(int32(1), resp.GetPollerScalingDecision().GetPollRequestDeltaSuggestion())
-	}, 30*time.Second, 100*time.Millisecond)
+	}, await.Timeout(30*time.Second))
 
 	s.GreaterOrEqual(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionUp, metrics.PollerScaleReasonRatio), 1)
 	s.Zero(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionUp, metrics.PollerScaleReasonDelay))
@@ -671,7 +672,7 @@ func (s *PollerScalingIntegSuite) startBacklog(env *testcore.TestEnv, tq string,
 		})
 		s.NoError(err)
 		s.GreaterOrEqual(res.GetStats().GetApproximateBacklogCount(), int64(n))
-	}, 20*time.Second, 100*time.Millisecond)
+	}, await.Timeout(20*time.Second))
 }
 
 func (s *PollerScalingIntegSuite) pollWorkflowTask(env *testcore.TestEnv, tq string) *workflowservice.PollWorkflowTaskQueueResponse {
@@ -716,7 +717,7 @@ func (s *PollerScalingIntegSuite) startWorkflowAfterPollerWait(env *testcore.Tes
 			found = found || p.GetIdentity() == identity
 		}
 		s.True(found)
-	}, 10*time.Second, 50*time.Millisecond)
+	}, await.PollFixed(50*time.Millisecond))
 	time.Sleep(wait) //nolint:forbidigo // the poll has to wait past PollerScalingWaitTime to look idle
 
 	_, err := env.SdkClient().ExecuteWorkflow(

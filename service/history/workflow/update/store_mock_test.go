@@ -18,7 +18,7 @@ import (
 var (
 	emptyUpdateStore = mockUpdateStore{
 		VisitUpdatesFunc: func(func(updID string, updInfo *persistencespb.UpdateInfo)) {},
-		GetUpdateOutcomeFunc: func(context.Context, string) (*updatepb.Outcome, error) {
+		GetCompletedUpdateFunc: func(context.Context, string) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error) {
 			return nil, serviceerror.NewNotFound("not found")
 		},
 	}
@@ -28,8 +28,7 @@ var (
 type mockUpdateStore struct {
 	update.UpdateStore
 	VisitUpdatesFunc               func(visitor func(updID string, updInfo *persistencespb.UpdateInfo))
-	GetUpdateOutcomeFunc           func(context.Context, string) (*updatepb.Outcome, error)
-	GetUpdateAcceptedEventIDFunc   func(context.Context, string) (int64, error)
+	GetCompletedUpdateFunc         func(context.Context, string) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error)
 	GetUpdateNexusContextFunc      func(string) *nexuspb.PropagatedSerializationContext
 	GetCurrentVersionFunc          func() int64
 	IsWorkflowExecutionRunningFunc func() bool
@@ -43,21 +42,11 @@ func (m mockUpdateStore) VisitUpdates(
 	}
 }
 
-func (m mockUpdateStore) GetUpdateOutcome(
+func (m mockUpdateStore) GetCompletedUpdate(
 	ctx context.Context,
 	updateID string,
-) (*updatepb.Outcome, error) {
-	return m.GetUpdateOutcomeFunc(ctx, updateID)
-}
-
-func (m mockUpdateStore) GetUpdateAcceptedEventID(
-	ctx context.Context,
-	updateID string,
-) (int64, error) {
-	if m.GetUpdateAcceptedEventIDFunc == nil {
-		return testAcceptedEventID, nil
-	}
-	return m.GetUpdateAcceptedEventIDFunc(ctx, updateID)
+) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error) {
+	return m.GetCompletedUpdateFunc(ctx, updateID)
 }
 
 func (m mockUpdateStore) GetUpdateNexusSerializationContext(
@@ -110,8 +99,8 @@ type mockEventStore struct {
 		workflowUpdateOptions []*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate,
 	) (*historypb.HistoryEvent, error)
 
-	CanAddEventFunc  func() bool
-	HasRequestIDFunc func(requestID string) bool
+	CanAddEventFunc           func() bool
+	HasCallbackAttachmentFunc func(updateID, requestID string) (bool, error)
 }
 
 func (m mockEventStore) AddWorkflowExecutionOptionsUpdatedEvent(
@@ -165,9 +154,12 @@ func (m mockEventStore) RejectWorkflowExecutionUpdate(_ string, _ *failurepb.Fai
 	return nil
 }
 
-func (m mockEventStore) HasRequestID(requestID string) bool {
-	if m.HasRequestIDFunc != nil {
-		return m.HasRequestIDFunc(requestID)
+func (m mockEventStore) HasCallbackAttachment(
+	updateID string,
+	requestID string,
+) (bool, error) {
+	if m.HasCallbackAttachmentFunc != nil {
+		return m.HasCallbackAttachmentFunc(updateID, requestID)
 	}
-	return false
+	return false, nil
 }

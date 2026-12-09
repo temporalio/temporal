@@ -68,6 +68,7 @@ const (
 	queryTypeTag                                   = "query_type"
 	namespaceAllValue                              = "all"
 	clientName                                     = "client_name"
+	eventType                                      = "event_type"
 	isInternal                                     = "is_internal"
 	unknownValue                                   = "_unknown_"
 	totalMetricSuffix                              = "_total"
@@ -76,6 +77,7 @@ const (
 	trueValue                                      = "true"
 	errorPrefix                                    = "*"
 	ScalerShadowModeTagName                        = "scaler_shadow_mode"
+	sessionAdmissionModeTagName                    = "session_admission_mode"
 
 	queryTypeStackTrace       = "__stack_trace"
 	queryTypeOpenSessions     = "__open_sessions"
@@ -229,6 +231,22 @@ func WorkerVersioningVersionTag(featureVersion string) Tag {
 	return Tag{Key: workerVersioningVersion, Value: featureVersion}
 }
 
+// WorkerDeploymentLimitType identifies the limit that rejected a worker deployment request.
+type WorkerDeploymentLimitType string
+
+const (
+	workerDeploymentLimitTypeTagName = "limit_type"
+
+	WorkerDeploymentLimitTaskQueuesPerVersion    WorkerDeploymentLimitType = "task_queues"
+	WorkerDeploymentLimitVersionsPerDeployment   WorkerDeploymentLimitType = "versions"
+	WorkerDeploymentLimitVersionsPerTaskQueue    WorkerDeploymentLimitType = "versions_per_task_queue"
+	WorkerDeploymentLimitDeploymentsPerNamespace WorkerDeploymentLimitType = "deployments"
+)
+
+func WorkerDeploymentLimitTypeTag(limitType WorkerDeploymentLimitType) Tag {
+	return Tag{Key: workerDeploymentLimitTypeTagName, Value: string(limitType)}
+}
+
 func WorkerDeploymentNameTag(deploymentName string, versionBreakdown bool) Tag {
 	if !versionBreakdown {
 		deploymentName = ""
@@ -265,6 +283,24 @@ func CommandTypeTag(value string) Tag {
 		value = unknownValue
 	}
 	return Tag{Key: commandType, Value: value}
+}
+
+// EventTypeTag returns a new event type tag.
+func EventTypeTag(value string) Tag {
+	if len(value) == 0 {
+		value = unknownValue
+	}
+	return Tag{Key: eventType, Value: value}
+}
+
+// WorkflowHeartbeatNotificationBuildErrorTag marks a failed notification construction.
+func WorkflowHeartbeatNotificationBuildErrorTag() Tag {
+	return Tag{Key: "result", Value: "whn_build_error"}
+}
+
+// WorkflowHeartbeatNotificationNotSupportedTag marks a worker without a control queue.
+func WorkflowHeartbeatNotificationNotSupportedTag() Tag {
+	return Tag{Key: "result", Value: "whn_not_supported"}
 }
 
 // Returns a new service role tag.
@@ -686,6 +722,14 @@ func HeaderCallsiteTag(kind string) Tag {
 
 func TimeoutTypeTag(timeoutType string) Tag {
 	return Tag{Key: timeoutTypeTagName, Value: timeoutType}
+}
+
+// SessionAdmissionModeTag is the admission mode of the worker a workflow is bound to: single or multi session.
+func SessionAdmissionModeTag(exclusive bool) Tag {
+	if exclusive {
+		return Tag{Key: sessionAdmissionModeTagName, Value: "single"}
+	}
+	return Tag{Key: sessionAdmissionModeTagName, Value: "multi"}
 }
 
 func ScalerShadowModeTag(enabled bool) Tag {
