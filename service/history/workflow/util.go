@@ -229,6 +229,24 @@ func (mse MutableStateWithEffects) CanAddEvent() bool {
 	return mse.IsWorkflowExecutionRunning()
 }
 
+// HasCallbackAttachment reports whether callbacks were already attached for requestID.
+func (mse MutableStateWithEffects) HasCallbackAttachment(updateID, requestID string) (bool, error) {
+	// TODO: Propagate the caller's context through update.EventStore. This lookup is in-memory today,
+	// but CHASM component reads may use persistence once partial loading is supported.
+	if !mse.StoresUpdateCallbacksInChasm() {
+		return mse.HasRequestID(requestID), nil
+	}
+	wf, chasmCtx, err := readCallbackWorkflow(context.Background(), mse.MutableState)
+	if err != nil {
+		return false, err
+	}
+	if wf == nil {
+		// Normal retries used the workflow-wide request ID before CHASM ownership checks.
+		return mse.HasRequestID(requestID), nil
+	}
+	return wf.HasUpdateCallbackAttachmentForRequestID(chasmCtx, updateID, requestID), nil
+}
+
 // ResolveCallbackAttachmentEventReference prefers the CHASM WorkflowUpdate reference and
 // falls back to legacy mutable state for attachments written by older servers.
 func ResolveCallbackAttachmentEventReference(
