@@ -497,6 +497,45 @@ func TestExecuteInvocationTaskNexusHandler_Outcomes(t *testing.T) {
 // TestExecuteInvocationTaskNexusHandler_DispatchedRequest covers what the worker actually receives: the task is
 // addressed to the callback's task queue, service, and operation, and its input carries the source
 // operation's outcome.
+func TestBuildOnCompleteRequest_CompletionSource(t *testing.T) {
+	callerContext := &commonpb.Payload{Metadata: map[string][]byte{"encoding": []byte("custom")}, Data: []byte("opaque caller data")}
+	outcome := &commonpb.Payload{Data: []byte("outcome")}
+	for _, tc := range []struct {
+		name    string
+		context *nexuspb.PropagatedSerializationContext
+		want    *notificationservice.NexusCompletionSource
+	}{
+		{name: "source unavailable"},
+		{
+			name:    "incomplete source",
+			context: &nexuspb.PropagatedSerializationContext{Endpoint: "endpoint", Service: "service"},
+		},
+		{
+			name:    "complete source",
+			context: &nexuspb.PropagatedSerializationContext{Endpoint: "endpoint", Service: "service", Operation: "operation"},
+			want:    &notificationservice.NexusCompletionSource{Endpoint: "endpoint", Service: "service", Operation: "operation", OperationId: "operation-id"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			handler := invocableNexusHandler{
+				callback:      &callbackspb.Callback_NexusHandler{SourceContext: callerContext},
+				completion:    nexusrpc.CompleteOperationOptions{Result: outcome},
+				sourceContext: tc.context,
+				businessID:    "operation-id",
+			}
+			request, err := handler.buildOnCompleteRequest()
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, callerContext, request.GetSourceContext())
+			protorequire.ProtoEqual(t, outcome, request.GetSuccess())
+			if tc.want == nil {
+				require.Nil(t, request.GetSource())
+			} else {
+				protorequire.ProtoEqual(t, tc.want, request.GetSource().GetNexus())
+			}
+		})
+	}
+}
+
 func TestExecuteInvocationTaskNexusHandler_DispatchedRequest(t *testing.T) {
 	sourceURL, err := url.Parse("temporal:///namespaces/ns-name/operations/op-id/runs/run-id")
 	require.NoError(t, err)

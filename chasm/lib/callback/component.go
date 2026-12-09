@@ -133,13 +133,9 @@ func (c *Callback) loadInvocationArgs(
 		}
 
 		var sourceContext *nexuspb.PropagatedSerializationContext
-		if nexusHandler.GetIncludeCompletionSource() {
-			source, ok := target.(interface {
-				NexusSerializationContext() *nexuspb.PropagatedSerializationContext
-			})
-			if !ok {
-				return nil, errors.New("callback source does not provide a Nexus serialization context")
-			}
+		if source, ok := target.(interface {
+			NexusSerializationContext() *nexuspb.PropagatedSerializationContext
+		}); ok {
 			sourceContext = source.NexusSerializationContext()
 		}
 		return invocableNexusHandler{
@@ -253,11 +249,10 @@ func (c *Callback) ToAPICallback() (*commonpb.Callback, error) {
 	case *callbackspb.Callback_NexusHandler_:
 		res.Variant = &commonpb.Callback_NexusHandler_{
 			NexusHandler: &commonpb.Callback_NexusHandler{
-				TaskQueueName:           variant.NexusHandler.GetTaskQueueName(),
-				Service:                 variant.NexusHandler.GetService(),
-				Operation:               variant.NexusHandler.GetOperation(),
-				SourceContext:           common.CloneProto(variant.NexusHandler.GetSourceContext()),
-				IncludeCompletionSource: variant.NexusHandler.GetIncludeCompletionSource(),
+				TaskQueueName: variant.NexusHandler.GetTaskQueueName(),
+				Service:       variant.NexusHandler.GetService(),
+				Operation:     variant.NexusHandler.GetOperation(),
+				SourceContext: common.CloneProto(variant.NexusHandler.GetSourceContext()),
 			},
 		}
 		return res, nil
@@ -356,11 +351,10 @@ func FromAPICallback(cb *commonpb.Callback) (*callbackspb.Callback, error) {
 	case *commonpb.Callback_NexusHandler_:
 		res.Variant = &callbackspb.Callback_NexusHandler_{
 			NexusHandler: &callbackspb.Callback_NexusHandler{
-				TaskQueueName:           variant.NexusHandler.GetTaskQueueName(),
-				Service:                 variant.NexusHandler.GetService(),
-				Operation:               variant.NexusHandler.GetOperation(),
-				SourceContext:           common.CloneProto(variant.NexusHandler.GetSourceContext()),
-				IncludeCompletionSource: variant.NexusHandler.GetIncludeCompletionSource(),
+				TaskQueueName: variant.NexusHandler.GetTaskQueueName(),
+				Service:       variant.NexusHandler.GetService(),
+				Operation:     variant.NexusHandler.GetOperation(),
+				SourceContext: common.CloneProto(variant.NexusHandler.GetSourceContext()),
 			},
 		}
 		return res, nil

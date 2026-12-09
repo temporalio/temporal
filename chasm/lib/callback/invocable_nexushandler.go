@@ -60,10 +60,7 @@ func (n invocableNexusHandler) buildOnCompleteRequest() (*notificationservice.On
 		SourceContext: n.callback.GetSourceContext(),
 	}
 
-	if n.callback.GetIncludeCompletionSource() {
-		if n.sourceContext.GetEndpoint() == "" || n.sourceContext.GetService() == "" || n.sourceContext.GetOperation() == "" {
-			return nil, errors.New("worker callback requires the original Nexus endpoint, service and operation")
-		}
+	if n.sourceContext.GetEndpoint() != "" && n.sourceContext.GetService() != "" && n.sourceContext.GetOperation() != "" {
 		onCompReq.Source = &notificationservice.CompletionSource{
 			Kind: &notificationservice.CompletionSource_Nexus{Nexus: &notificationservice.NexusCompletionSource{
 				Endpoint:    n.sourceContext.GetEndpoint(),
