@@ -25,6 +25,7 @@ func (s *actionSuite) TestString() {
 		{failpoint.ActionCall, "Call"},
 		{failpoint.ActionBlock, "Block"},
 		{failpoint.ActionPause, "Pause"},
+		{failpoint.ActionPanic, "Panic"},
 		{failpoint.Action(99), "Action(99)"},
 	} {
 		s.Run(tc.want, func(s *actionSuite) {
