@@ -24,9 +24,9 @@ var Module = fx.Invoke(register)
 // InternodeModule also authorizes failpoint RPCs on servers that lack an authorization interceptor.
 var InternodeModule = fx.Options(Module, fx.Decorate(authorizeInternodeControl))
 
-func register(server *grpc.Server, registry *failpoint.Registry) {
+func register(server *grpc.Server, registry *failpoint.Registry, logger log.Logger) {
 	if registry != nil {
-		failpointservice.RegisterFailpointServiceServer(server, newHandler(registry))
+		failpointservice.RegisterFailpointServiceServer(server, newHandler(registry, logger))
 	}
 }
 

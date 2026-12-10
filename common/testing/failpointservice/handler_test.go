@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/failpointservice/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -51,7 +53,7 @@ func TestValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			registry := failpoint.NewRegistry()
-			_, err := newHandler(registry).InjectReturn(t.Context(), &failpointservice.InjectReturnRequest{
+			_, err := newHandler(registry, log.NewNoopLogger()).InjectReturn(t.Context(), &failpointservice.InjectReturnRequest{
 				Target: tc.target, Recurrence: tc.recurrence, ErrorName: tc.errorName, ErrorMessage: tc.errorMessage,
 			})
 			require.Equal(t, tc.code, status.Code(err))
@@ -71,7 +73,7 @@ func TestValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := newHandler(failpoint.NewRegistry()).InjectPause(t.Context(), &failpointservice.InjectPauseRequest{
+			_, err := newHandler(failpoint.NewRegistry(), log.NewNoopLogger()).InjectPause(t.Context(), &failpointservice.InjectPauseRequest{
 				Target: fault, Recurrence: enumsspb.FAILPOINT_RECURRENCE_ALWAYS, Duration: tc.duration,
 			})
 			require.Equal(t, codes.InvalidArgument, status.Code(err))
@@ -86,9 +88,45 @@ func TestRulesSeedPrecision(t *testing.T) {
 	require.Equal(t, uint64(math.MaxUint64), set.Seed)
 }
 
+func TestApplyRulesLogsSeed(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		rules string
+		seed  uint64
+	}{
+		{
+			name:  "omitted seed",
+			rules: `{"rules":[{"key":"remote.switch","activationProbability":1,"fireProbability":1}]}`,
+		},
+		{
+			name:  "explicit seed",
+			rules: `{"seed":42,"rules":[{"key":"remote.switch","activationProbability":1,"fireProbability":1}]}`,
+			seed:  42,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			logger := testlogger.NewTestLogger(t, testlogger.FailOnAnyUnexpectedError)
+			logs := logger.StartCapture()
+			_, err := newHandler(failpoint.NewRegistry(), logger).ApplyRules(t.Context(), &failpointservice.ApplyRulesRequest{
+				RulesJson: tc.rules,
+			})
+			require.NoError(t, err)
+			logs.RequireContains(t, testlogger.CapturedLogPattern{
+				Level:   testlogger.Info,
+				Message: "Applied failpoint rules through FailpointService",
+				Tags: map[string]any{
+					"failpoint-seed": tc.seed,
+				},
+			})
+		})
+	}
+}
+
 func TestAwaitBlockCanceled(t *testing.T) {
 	t.Parallel()
-	handler := newHandler(failpoint.NewRegistry())
+	handler := newHandler(failpoint.NewRegistry(), log.NewNoopLogger())
 	target := &failpointservice.Target{Key: testFault.Name()}
 	_, err := handler.InjectBlock(t.Context(), &failpointservice.InjectBlockRequest{
 		Target: target, Recurrence: enumsspb.FAILPOINT_RECURRENCE_ALWAYS,
