@@ -2,9 +2,6 @@ package failpoint
 
 import (
 	"cmp"
-	"hash/fnv"
-	"io"
-	"math/rand/v2"
 	"slices"
 	"sync/atomic"
 )
@@ -78,24 +75,8 @@ func (r *ruleState) keyState(seed uint64, name keyName) *keyState {
 		return st
 	}
 	mix := nameMix(string(name))
-	st, _ := r.keys.loadOrStore(name, &keyState{activated: draw(seed, mix, 0) < r.ActivationProbability, nameMix: mix})
+	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.ActivationProbability, nameMix: mix})
 	return st
-}
-
-func nameMix(name string) uint64 {
-	h := fnv.New64a()
-	_, _ = io.WriteString(h, name)
-	return h.Sum64()
-}
-
-// draw returns a number in [0, 1) that depends only on the seed, a key name's hash and n. Draw 0
-// decides whether a rule activates the key. Draw n >= 1 decides whether the n-th execution of the
-// key fires. The scope selects an execution's counter but is not hashed, so the same seed fires the
-// same execution numbers in every scope.
-func draw(seed, mix, n uint64) float64 {
-	var pcg rand.PCG
-	pcg.Seed(seed^mix, n)
-	return float64(pcg.Uint64()>>11) / (1 << 53)
 }
 
 type candidate struct {
@@ -108,7 +89,7 @@ func (c candidate) fire(seed uint64, scope Scope) bool {
 		return false
 	}
 	n := c.key.counter(scope).Add(1)
-	return draw(seed, c.key.nameMix, n) < c.rule.Probability
+	return float64(draw(seed, c.key.nameMix, n))/drawRange < c.rule.Probability
 }
 
 // The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.
