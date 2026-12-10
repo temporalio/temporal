@@ -57,11 +57,12 @@ const (
 )
 
 const (
-	WorkflowServicePrefix = "/temporal.api.workflowservice.v1.WorkflowService/"
-	OperatorServicePrefix = "/temporal.api.operatorservice.v1.OperatorService/"
-	HistoryServicePrefix  = "/temporal.server.api.historyservice.v1.HistoryService/"
-	AdminServicePrefix    = "/temporal.server.api.adminservice.v1.AdminService/"
-	MatchingServicePrefix = "/temporal.server.api.matchingservice.v1.MatchingService/"
+	WorkflowServicePrefix  = "/temporal.api.workflowservice.v1.WorkflowService/"
+	OperatorServicePrefix  = "/temporal.api.operatorservice.v1.OperatorService/"
+	HistoryServicePrefix   = "/temporal.server.api.historyservice.v1.HistoryService/"
+	AdminServicePrefix     = "/temporal.server.api.adminservice.v1.AdminService/"
+	FailpointServicePrefix = "/temporal.server.api.failpointservice.v1.FailpointService/"
+	MatchingServicePrefix  = "/temporal.server.api.matchingservice.v1.MatchingService/"
 	// Technically not a gRPC service, but still using this format for metadata.
 	NexusServicePrefix = "/temporal.api.nexusservice.v1.NexusService/"
 )
@@ -218,8 +219,7 @@ var (
 	}
 )
 
-// GetMethodMetadata gets metadata for a given API method in one of the services exported by
-// frontend (WorkflowService, OperatorService, AdminService).
+// GetMethodMetadata returns metadata for a fully qualified API method.
 func GetMethodMetadata(fullApiName string) MethodMetadata {
 	switch {
 	case strings.HasPrefix(fullApiName, WorkflowServicePrefix):
@@ -228,6 +228,12 @@ func GetMethodMetadata(fullApiName string) MethodMetadata {
 		return operatorServiceMetadata[MethodName(fullApiName)]
 	case strings.HasPrefix(fullApiName, NexusServicePrefix):
 		return nexusServiceMetadata[MethodName(fullApiName)]
+	case strings.HasPrefix(fullApiName, FailpointServicePrefix):
+		polling := PollingNone
+		if MethodName(fullApiName) == "AwaitBlock" {
+			polling = PollingAlways
+		}
+		return MethodMetadata{Scope: ScopeCluster, Access: AccessAdmin, Polling: polling}
 	case strings.HasPrefix(fullApiName, AdminServicePrefix):
 		return MethodMetadata{Scope: ScopeCluster, Access: AccessAdmin}
 	default:

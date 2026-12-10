@@ -1,0 +1,42 @@
+syntax = "proto3";
+
+package temporal.server.api.failpointservice.v1;
+
+import "temporal/server/api/failpointservice/v1/request_response.proto";
+
+option go_package = "go.temporal.io/server/api/failpointservice/v1;failpointservice";
+
+// FailpointService controls the registry in the server process receiving the request.
+// It is for test environments only. Build with test_dep, enable failpoints, and use
+// the internal frontend gRPC endpoint.
+service FailpointService {
+  // Configures a fault key to return an error.
+  rpc InjectReturn(InjectReturnRequest) returns (InjectReturnResponse);
+
+  // Holds executions at a fault key until release or context cancellation.
+  rpc InjectBlock(InjectBlockRequest) returns (InjectBlockResponse);
+
+  // Waits for the specified block to be reached.
+  rpc AwaitBlock(AwaitBlockRequest) returns (AwaitBlockResponse);
+
+  // Configures a fault key to panic with the given message.
+  rpc InjectPanic(InjectPanicRequest) returns (InjectPanicResponse);
+
+  // Delays executions at a fault key for a bounded duration.
+  rpc InjectPause(InjectPauseRequest) returns (InjectPauseResponse);
+
+  // Turns on a switch key.
+  rpc EnableSwitch(EnableSwitchRequest) returns (EnableSwitchResponse);
+
+  // Removes the remote registration for the specified key and scope.
+  rpc DisableFailpoint(DisableFailpointRequest) returns (DisableFailpointResponse);
+
+  // Removes all remote registrations from this process.
+  rpc DisableAllFailpoints(DisableAllFailpointsRequest) returns (DisableAllFailpointsResponse);
+
+  // Lists declared keys and their matching registry entries.
+  rpc ListFailpoints(ListFailpointsRequest) returns (ListFailpointsResponse);
+
+  // Replaces the entire rule set in this process.
+  rpc ApplyRules(ApplyRulesRequest) returns (ApplyRulesResponse);
+}
