@@ -120,18 +120,18 @@ func (mr *MocktaskQueuePartitionManagerMockRecorder) DispatchQueryTask(ctx, task
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DispatchQueryTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).DispatchQueryTask), ctx, taskId, request)
 }
 
-// ExclusiveWorkerAssigned mocks base method.
-func (m *MocktaskQueuePartitionManager) ExclusiveWorkerAssigned() bool {
+// ExclusiveWorkerWorkflowID mocks base method.
+func (m *MocktaskQueuePartitionManager) ExclusiveWorkerWorkflowID() string {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "ExclusiveWorkerAssigned")
-	ret0, _ := ret[0].(bool)
+	ret := m.ctrl.Call(m, "ExclusiveWorkerWorkflowID")
+	ret0, _ := ret[0].(string)
 	return ret0
 }
 
-// ExclusiveWorkerAssigned indicates an expected call of ExclusiveWorkerAssigned.
-func (mr *MocktaskQueuePartitionManagerMockRecorder) ExclusiveWorkerAssigned() *gomock.Call {
+// ExclusiveWorkerWorkflowID indicates an expected call of ExclusiveWorkerWorkflowID.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) ExclusiveWorkerWorkflowID() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerAssigned", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).ExclusiveWorkerAssigned))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExclusiveWorkerWorkflowID", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).ExclusiveWorkerWorkflowID))
 }
 
 // GetAllPollerInfo mocks base method.

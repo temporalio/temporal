@@ -42,7 +42,7 @@ import (
 
 // StickyClearReason is why a caller clears the workflow's sticky queue. It decides whether a binding to a multi-session
 // worker is released. A workflow not bound to a session worker is always cleared, and a binding to a single-session
-// worker is never cleared.
+// worker is released only when the worker is lost before the workflow completes its first workflow task.
 type StickyClearReason int
 
 const (
@@ -60,7 +60,7 @@ const (
 	// the sticky worker did not take it. A workflow bound to a session worker never gets here: such a start is
 	// rejected, since a dead bound worker unbinds the workflow first.
 	StickyClearForStartedOffStickyQueue
-	// StickyClearForBoundWorkerLost means the workflow's bound multi-session worker no longer serves it: a worker
+	// StickyClearForBoundWorkerLost means the workflow's bound session worker no longer serves it: a worker
 	// without sessions started one of its tasks, or the bound worker is gone. The binding is released; the caller
 	// reschedules the pending work.
 	StickyClearForBoundWorkerLost
@@ -287,11 +287,14 @@ type (
 		HasPendingSessionActivities() bool
 		// HasExclusiveBinding reports whether the workflow is bound to a single-session worker.
 		HasExclusiveBinding() bool
+		// CanClearExclusiveBinding reports whether the workflow's single-session binding may be cleared: only before the
+		// workflow completes its first workflow task.
+		CanClearExclusiveBinding() bool
 		// SessionInfo returns the workflow's binding in the shape recorded on history events, or nil if it is not bound.
 		SessionInfo() *sessionpb.SessionInfo
 		// ApplySessionInfo sets the workflow's binding from a replayed history event.
 		ApplySessionInfo(info *sessionpb.SessionInfo) error
-		UpdateNonExclusiveWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
+		UpdateWorkerBinding(options *sessionpb.WorkerSessionOptions, workerInstanceKey string) (bool, error)
 		TaskQueueScheduleToStartTimeout(name string) (*taskqueuepb.TaskQueue, *durationpb.Duration)
 
 		IsWorkflowExecutionRunning() bool

@@ -395,14 +395,12 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 		return err
 	}
 	switch sessionDirective := workflow.TaskSessionDirective(sessionState, taskQueue); {
-	case workflow.IsSingleSessionDirective(sessionDirective):
-		// A single-session workflow never leaves its worker. Matching only reports that worker unavailable when the
-		// sticky queue does not belong to the task's deployment version, which is not handled yet; retry rather than
-		// send the task elsewhere.
-		// TODO (Shivam): handle exclusive bindings on versioned task queues, for workflow tasks and session activities
-		// alike (MTC-934).
-		return err
-	case workflow.IsMultiSessionDirective(sessionDirective):
+	case workflow.IsSingleSessionDirective(sessionDirective), workflow.IsMultiSessionDirective(sessionDirective):
+		// The bound worker can't take the task: a multi-session worker is dead, or a single-session worker acquired
+		// another workflow or is on another deployment version. Unbind, so the task goes to the normal queue. A final
+		// single-session binding is refused, and the task is retried.
+		// TODO (Shivam): handle final exclusive bindings on versioned task queues, for workflow tasks and session
+		// activities alike (MTC-934).
 		return unbindsession.UnbindFromDeadWorker(ctx, &historyservice.UnbindSessionRequest{
 			NamespaceId: transferTask.NamespaceID,
 			Execution:   &commonpb.WorkflowExecution{WorkflowId: transferTask.WorkflowID, RunId: transferTask.RunID},

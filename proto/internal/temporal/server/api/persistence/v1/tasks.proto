@@ -80,11 +80,13 @@ message TaskQueueInfo {
   ExclusiveWorkerAssignment exclusive_worker_assignment = 12;
 }
 
-// Presence records that an exclusive worker's sticky workflow queue has acquired a workflow.
-// Retained after workflow completion and worker replacement to prevent reuse.
-// Note: This message may grow in the recent future to include more information such as the workflowID
-// for added optimizations.
-message ExclusiveWorkerAssignment {}
+// Written to a single-session worker's sticky queue when the worker acquires a workflow. It is never cleared, even after
+// the workflow closes or the worker is replaced, so the worker never acquires another workflow.
+message ExclusiveWorkerAssignment {
+  // The workflow the single-session worker acquired. Written once and never changed: the worker is only handed tasks
+  // and queries of this workflow, and tasks of any other workflow added to its queue are refused.
+  string workflow_id = 1;
+}
 
 message SubqueueInfo {
   // Key is the information used by a splitting algorithm to decide which tasks should go in
