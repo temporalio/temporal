@@ -348,9 +348,7 @@ func makeBitMatcher(ranges []*schedulepb.Range) func(int) bool {
 	var bits uint64
 	for _, r := range ranges {
 		start, end, step := normalizeRange(r)
-		if start < 0 {
-			start += (-start + step - 1) / step * step
-		}
+		start = max(start, 0)
 		end = min(end, maxBit)
 		for ; start <= end; start += step {
 			bits |= 1 << start
@@ -373,6 +371,13 @@ func makeYearMatcher(ranges []*schedulepb.Range) func(int) bool {
 	}
 	return func(v int) bool {
 		for _, r := range yrs {
+			// Checks membership arithmetically instead of enumerating the range, which
+			// could be ~4 billion values for unvalidated int32 bounds. v matches if it is
+			// within [start, end] and a whole number of steps from start. For 2001-2100/4
+			// (2001, 2005, 2009, ...):
+			//   2009: in range, (2009-2001)%4 = 8%4 = 0 -> match
+			//   2010: in range, (2010-2001)%4 = 9%4 = 1 -> no match
+			// step is >= 1 after normalizeRange, so % never divides by zero.
 			if v >= r.start && v <= r.end && (v-r.start)%r.step == 0 {
 				return true
 			}

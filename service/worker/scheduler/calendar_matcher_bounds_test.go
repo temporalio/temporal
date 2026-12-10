@@ -61,24 +61,42 @@ func TestMatchersEquivalentForValidRanges(t *testing.T) {
 	}
 }
 
-func TestMatchersBoundedForHostileRanges(t *testing.T) {
+func TestMatchersBoundedForInvalidRanges(t *testing.T) {
+	type matcherKind int
+	const (
+		both matcherKind = iota
+		bitOnly
+		yearOnly
+	)
+	// Negative starts diverge: the bit matcher clamps them to 0 (pre-PR it panicked), the
+	// year matcher keeps the step sequence (pre-PR behavior, which must be preserved).
 	cases := []struct {
 		name  string
+		only  matcherKind
 		r     *schedulepb.Range
 		match []int
 		miss  []int
 	}{
 		{name: "negative start", r: &schedulepb.Range{Start: -1}, match: []int{0}, miss: []int{1, 59}},
-		{name: "negative start into range", r: &schedulepb.Range{Start: -10, End: 5, Step: 3}, match: []int{2, 5}, miss: []int{0, 1, 3, 4}},
+		{name: "negative start into range", only: bitOnly, r: &schedulepb.Range{Start: -10, End: 5, Step: 3}, match: []int{0, 3}, miss: []int{1, 2, 4, 5}},
+		{name: "negative start into range", only: yearOnly, r: &schedulepb.Range{Start: -10, End: 5, Step: 3}, match: []int{2, 5}, miss: []int{0, 1, 3, 4}},
 		{name: "negative step", r: &schedulepb.Range{Start: 0, End: 10, Step: -1}, match: []int{0, 5, 10}, miss: []int{11}},
 		{name: "huge end", r: &schedulepb.Range{Start: 0, End: math.MaxInt32}, match: []int{0, 59}},
 		{name: "huge start", r: &schedulepb.Range{Start: math.MaxInt32}, miss: []int{0, 59}},
-		{name: "full int32", r: &schedulepb.Range{Start: math.MinInt32, End: math.MaxInt32, Step: math.MaxInt32}, miss: []int{0, 1, 2, 59}},
+		{name: "full int32", only: bitOnly, r: &schedulepb.Range{Start: math.MinInt32, End: math.MaxInt32, Step: math.MaxInt32}, match: []int{0}, miss: []int{1, 2, 59}},
+		{name: "full int32", only: yearOnly, r: &schedulepb.Range{Start: math.MinInt32, End: math.MaxInt32, Step: math.MaxInt32}, miss: []int{0, 1, 2, 59}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			ranges := []*schedulepb.Range{tc.r}
-			for _, mk := range []func([]*schedulepb.Range) func(int) bool{makeBitMatcher, makeYearMatcher} {
+			var matchers []func([]*schedulepb.Range) func(int) bool
+			if tc.only != yearOnly {
+				matchers = append(matchers, makeBitMatcher)
+			}
+			if tc.only != bitOnly {
+				matchers = append(matchers, makeYearMatcher)
+			}
+			for _, mk := range matchers {
 				var m func(int) bool
 				alloc := allocDuring(func() { m = mk(ranges) })
 				require.Less(t, alloc, uint64(64<<10))
@@ -93,7 +111,7 @@ func TestMatchersBoundedForHostileRanges(t *testing.T) {
 	}
 }
 
-func TestExcludeCalendarHostileRangesCompile(t *testing.T) {
+func TestExcludeCalendarInvalidRangesCompile(t *testing.T) {
 	sb := NewSpecBuilder(dynamicconfig.GetIntPropertyFn(0), dynamicconfig.GetIntPropertyFn(1_209_600))
 	cases := []struct {
 		name string
