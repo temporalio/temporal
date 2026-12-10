@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 type interceptorSuite struct {
@@ -228,15 +229,19 @@ const healthWatch = "/grpc.health.v1.Health/Watch"
 // watch starts a server whose stream interceptor reads registry, and returns the client side of a
 // Watch stream, which is a server stream.
 func (s *interceptorSuite) watch(registry *failpoint.Registry) healthpb.Health_WatchClient {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	s.NoError(err)
+	listener := bufconn.Listen(1 << 20)
 	server := grpc.NewServer(grpc.ChainStreamInterceptor(grpcfaults.StreamServerInterceptor(registry, nil)))
 	healthServer := health.NewServer()
 	healthpb.RegisterHealthServer(server, healthServer)
 	go func() { _ = server.Serve(listener) }()
 	s.T().Cleanup(server.Stop)
 
-	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient("passthrough:///grpcfaults",
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}),
+	)
 	s.NoError(err)
 	s.T().Cleanup(func() { s.NoError(conn.Close()) })
 	stream, err := healthpb.NewHealthClient(conn).Watch(context.Background(), &healthpb.HealthCheckRequest{})

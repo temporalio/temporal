@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/common/testing/failpointservice"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/matching/configs"
 	"go.temporal.io/server/service/matching/workers"
@@ -47,6 +48,7 @@ var Module = fx.Options(
 	fx.Provide(NamespaceReplicationQueueProvider),
 	fx.Provide(ServiceResolverProvider),
 	fx.Provide(ServerProvider),
+	failpointservice.InternodeModule,
 	fx.Provide(NewService),
 	fx.Provide(simplePartitionScalerFactoryProvider),
 	fx.Provide(taskQueueRateLimitFractionProviderProvider),

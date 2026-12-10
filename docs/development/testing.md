@@ -209,6 +209,20 @@ The test fails if the failpoint never fires unless you pass `failpointtest.MayNo
 Use `failpointtest.Scoped` with `failpointscope.RPCMethod.Matches` to select a full gRPC method
 or an HTTP method and escaped path.
 
+#### Control a deployed test server
+
+Build the server with the `test_dep` tag and enable the registry with `failpoints.enabled: true`
+or `temporal.WithFailpointRegistry` when embedding the server. Use `common/testing/failpointclient`
+to connect directly to the gRPC listener of the service instance whose registry you want to control.
+Frontend, Internal Frontend, History, and Matching expose the control service. Instances in the same
+process share a registry. Each process in a multi-process deployment has its own registry.
+
+Use the target listener's TLS settings and authorization credentials. Failpoint RPCs are cluster-admin
+operations and bypass RPC fault injection so clients can release holds and clear rules. Worker has a
+gRPC listener for health checks and reflection. A standalone Worker process has no failpoint control
+endpoint. When Worker shares a process with one of the listed services, use that service's endpoint
+to control the shared registry.
+
 #### gRPC fault injection
 
 ```go

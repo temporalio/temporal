@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -158,6 +159,31 @@ func (m Matcher) And(other Matcher) Matcher {
 	conditions = append(conditions, left...)
 	conditions = append(conditions, right...)
 	return Matcher{conditions: conditions}
+}
+
+// MatchScope builds a matcher from named dimensions and nonempty values. Unknown names and
+// multiple names for the same dimension are rejected.
+func MatchScope(scope map[string]string, dimensions map[string]Dimension) (Matcher, error) {
+	var matcher Matcher
+	// Sort the names so the first validation error is deterministic.
+	for _, name := range slices.Sorted(maps.Keys(scope)) {
+		dimension, ok := dimensions[name]
+		if !ok {
+			return Matcher{}, fmt.Errorf("unknown scope dimension %q; known dimensions: %s",
+				name, strings.Join(slices.Sorted(maps.Keys(dimensions)), ", "))
+		}
+		if dimension == (Dimension{}) {
+			return Matcher{}, fmt.Errorf("scope dimension %q maps to the zero dimension", name)
+		}
+		value := scope[name]
+		if value == "" {
+			return Matcher{}, fmt.Errorf("scope dimension %q has an empty value", name)
+		}
+		if !matcher.addCondition(dimension.Is(value)) {
+			return Matcher{}, fmt.Errorf("scope dimension %q repeats the dimension of another entry", name)
+		}
+	}
+	return matcher, nil
 }
 
 // addCondition keeps conditions sorted by dimension for value equality. It returns false for a

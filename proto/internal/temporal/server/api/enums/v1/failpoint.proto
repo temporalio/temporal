@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package temporal.server.api.enums.v1;
+
+option go_package = "go.temporal.io/server/api/enums/v1;enums";
+
+enum FailpointRecurrence {
+  FAILPOINT_RECURRENCE_UNSPECIFIED = 0;
+  FAILPOINT_RECURRENCE_ONCE = 1;
+  FAILPOINT_RECURRENCE_ALWAYS = 2;
+}
+
+enum FailpointKeyKind {
+  FAILPOINT_KEY_KIND_UNSPECIFIED = 0;
+  FAILPOINT_KEY_KIND_SWITCH = 1;
+  FAILPOINT_KEY_KIND_FAULT = 2;
+}
+
+enum FailpointKeyClass {
+  FAILPOINT_KEY_CLASS_UNSPECIFIED = 0;
+  FAILPOINT_KEY_CLASS_CHAOS = 1;
+  FAILPOINT_KEY_CLASS_EXACT_ONLY = 2;
+}
+
+enum FailpointAction {
+  FAILPOINT_ACTION_UNSPECIFIED = 0;
+  FAILPOINT_ACTION_ON = 1;
+  FAILPOINT_ACTION_RETURN = 2;
+  FAILPOINT_ACTION_BLOCK = 3;
+  FAILPOINT_ACTION_PANIC = 4;
+  FAILPOINT_ACTION_PAUSE = 5;
+  FAILPOINT_ACTION_CALL = 6;
+}
