@@ -2125,6 +2125,14 @@ func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerWorkflowID() string {
 	return dbq.ExclusiveWorkerWorkflowID()
 }
 
+func (pm *taskQueuePartitionManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	dbq := pm.defaultQueue()
+	if dbq == nil {
+		return errDefaultQueueNotInit
+	}
+	return dbq.AssignExclusiveWorker(workflowID)
+}
+
 func (pm *taskQueuePartitionManagerImpl) unloadFromEngine(unloadCause unloadCause) {
 	pm.engine.unloadTaskQueuePartition(pm, unloadCause)
 }

@@ -681,8 +681,6 @@ func (tm *priTaskMatcher) pollForSingleSessionWorker(ctx context.Context, pollMe
 
 	// TODO(Shivam): Reconcile uncertain starts after errors, cancellation, or timeouts
 	// before allowing another acquisition. Failure handling is deferred for now.
-	// TODO (Shivam): Take from this queue's own backlog before forwarding (MTC-1151). After a lost assignment, the
-	// workflow History bound to this worker has its retry here, and it waits until the worker acquires another workflow.
 	defer tm.finishSingleSessionAcquisition()
 	acquisitionMetadata := *pollMetadata
 	acquisitionMetadata.singleSessionAcquisitionInProgress = true
@@ -694,7 +692,7 @@ func (tm *priTaskMatcher) pollForSingleSessionWorker(ctx context.Context, pollMe
 	}
 	if err := tm.assignExclusiveWorker(task.workflowExecution().GetWorkflowId()); err != nil {
 		// The worker is only handed a workflow persisted as its assignment. History started this task, so it times out
-		// and its retry, refused by this queue unless the workflow is persisted here, releases the workflow.
+		// and its retry, added to this queue, assigns the worker to the workflow unless the worker acquired another.
 		tm.logger.Warn("Failed to persist the exclusive worker assignment; dropping the acquired workflow task",
 			tag.Error(err))
 		return nil, err

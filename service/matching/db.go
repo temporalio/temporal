@@ -112,8 +112,7 @@ func newTaskQueueDB(
 	}
 }
 
-// ExclusiveWorkerWorkflowID returns the workflow this queue's single-session worker acquired, or "" if it has acquired
-// none.
+// ExclusiveWorkerWorkflowID returns the workflow this queue's single-session worker is assigned to, or "" if none.
 func (db *taskQueueDB) ExclusiveWorkerWorkflowID() string {
 	db.Lock()
 	defer db.Unlock()
@@ -124,10 +123,11 @@ func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context, workflowID str
 	db.Lock()
 	defer db.Unlock()
 	if db.exclusiveWorkerAssignment != nil {
-		// Unexpected: an acquisition only starts on an unassigned queue. This should only happen when a previous
-		// single-session acquisition did not reach persistence and a new acquisition followed it.
-		softassert.Fail(db.logger, "exclusive worker assignment requested for an already assigned task queue")
-		return serviceerror.NewInternal("task queue is already assigned to an exclusive worker: a previous single-session acquisition may not have been persisted")
+		// An acquisition and a task added for a lost assignment can race to assign the queue: the first one wins.
+		if db.exclusiveWorkerAssignment.GetWorkflowId() == workflowID {
+			return nil
+		}
+		return serviceerror.NewFailedPrecondition("task queue is already assigned to another workflow")
 	}
 	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: workflowID}
 	db.lastChange = time.Now()

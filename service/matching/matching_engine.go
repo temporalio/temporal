@@ -854,11 +854,21 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 			if err := e.checkBoundWorker(ctx, pm); err != nil {
 				return "", false, err
 			}
-		case isStickyQueueAlreadyAssigned(pm, addRequest.GetExecution().GetWorkflowId()):
-			// The worker acquired another workflow, so it was never handed this one: History unbinds it.
-			return "", false, serviceerrors.NewStickyWorkerUnavailable()
 		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+			workflowID := addRequest.GetExecution().GetWorkflowId()
+			switch pm.ExclusiveWorkerWorkflowID() {
+			case workflowID:
+				// An exclusive binding's tasks wait for their worker, so it is never checked.
+			case "":
+				// History bound the workflow to this worker, but the worker's assignment was lost. Recording it here
+				// makes the worker poll this queue, so it is handed the workflow instead of acquiring another one.
+				if err := pm.AssignExclusiveWorker(workflowID); err != nil {
+					return "", false, err
+				}
+			default:
+				// The worker acquired another workflow, so it was never handed this one: History unbinds it.
+				return "", false, serviceerrors.NewStickyWorkerUnavailable()
+			}
 		}
 	}
 

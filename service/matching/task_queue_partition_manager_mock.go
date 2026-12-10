@@ -75,6 +75,20 @@ func (mr *MocktaskQueuePartitionManagerMockRecorder) AddTask(ctx, params any) *g
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddTask", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).AddTask), ctx, params)
 }
 
+// AssignExclusiveWorker mocks base method.
+func (m *MocktaskQueuePartitionManager) AssignExclusiveWorker(workflowID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AssignExclusiveWorker", workflowID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AssignExclusiveWorker indicates an expected call of AssignExclusiveWorker.
+func (mr *MocktaskQueuePartitionManagerMockRecorder) AssignExclusiveWorker(workflowID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AssignExclusiveWorker", reflect.TypeOf((*MocktaskQueuePartitionManager)(nil).AssignExclusiveWorker), workflowID)
+}
+
 // Describe mocks base method.
 func (m *MocktaskQueuePartitionManager) Describe(ctx context.Context, buildIds map[string]bool, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive bool) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
 	m.ctrl.T.Helper()

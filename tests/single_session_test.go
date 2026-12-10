@@ -1113,6 +1113,18 @@ func (e *singleSessionEnv) pollWorkflowTaskOnS(
 	return err
 }
 
+// failAssignmentOnce fails the first write of S's assignment to the workflow, and reports whether it failed.
+func (e *singleSessionEnv) failAssignmentOnce() *atomic.Bool {
+	var failed atomic.Bool
+	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+		if workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true) {
+			return serviceerror.NewUnavailable("injected assignment write failure")
+		}
+		return nil
+	}))
+	return &failed
+}
+
 // pollWorkflowTaskOnS2 polls as S2, a single-session worker on the same normal queue with another stable identity.
 func (e *singleSessionEnv) pollWorkflowTaskOnS2(
 	deploymentOptions *deploymentpb.WorkerDeploymentOptions,
@@ -1214,20 +1226,14 @@ TestSingleSessionLostAssignmentReleasesWorkflow tests that a single-session work
 runs two workflows:
  1. S acquires workflow A, which starts A's first workflow task, but persisting S's assignment to A fails, so S is not
     handed A.
- 2. S acquires workflow B, and its assignment to B is persisted.
- 3. A's workflow task times out, and its retry, routed to S, is never delivered to S.
+ 2. Before A's workflow task times out, S acquires workflow B, and its assignment to B is persisted.
+ 3. A's workflow task times out, and its retry, routed to S, is refused, since S is assigned to B.
  4. A is unbound from S, and single-session worker S2 acquires it and is bound to it.
 */
 func TestSingleSessionLostAssignmentReleasesWorkflow(t *testing.T) {
 	t.Parallel()
-	e := startSingleSessionWorkflow(t, 2*time.Second, 0)
-	var failed atomic.Bool
-	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
-		if workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true) {
-			return serviceerror.NewUnavailable("injected assignment write failure")
-		}
-		return nil
-	}))
+	e := startSingleSessionWorkflow(t, 5*time.Second, 0)
+	failed := e.failAssignmentOnce()
 	requireNothingOnS := func() {
 		err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 			require.FailNow(t, "S must only be handed the workflow it is assigned to")
@@ -1260,6 +1266,112 @@ func TestSingleSessionLostAssignmentReleasesWorkflow(t *testing.T) {
 	require.NoError(t, err, "S2 acquires A")
 	require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
 		"A is bound to S2")
+}
+
+/*
+TestSingleSessionLostAssignmentRecoveredByRetry tests that a lost assignment is recorded again by the workflow's retry:
+ 1. S acquires workflow A, which starts A's first workflow task, but persisting S's assignment to A fails, so S is not
+    handed A.
+ 2. A's workflow task times out, and its retry, added to S's unassigned queue, assigns S to A.
+ 3. S is handed A's retry, and A stays bound to S.
+*/
+func TestSingleSessionLostAssignmentRecoveredByRetry(t *testing.T) {
+	t.Parallel()
+	e := startSingleSessionWorkflow(t, 2*time.Second, 0)
+	failed := e.failAssignmentOnce()
+	err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.FailNow(t, "S must not be handed a workflow it is not assigned to")
+		return nil, nil
+	})
+	require.Error(t, err)
+	require.True(t, failed.Load(), "S's assignment to A failed")
+
+	// S's poll that is still acquiring when the retry assigns S does not see the retry, so S polls again.
+	await.RequireTruef(t, func() bool {
+		return e.pollWorkflowTaskOnS(3*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+			require.Greater(t, task.GetAttempt(), int32(1), "expected the retry of A's workflow task")
+			return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+		}) == nil
+	}, 20*time.Second, 100*time.Millisecond, "S is handed A's retry")
+	require.Equal(t, e.tv.StickyTaskQueue().GetName(), persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
+		"A stays bound to S")
+}
+
+/*
+TestSingleSessionRetryAssignmentWinsOverAcquisition tests the race between a retry that records a lost assignment and an
+acquisition of another workflow:
+ 1. S acquires workflow A, but persisting S's assignment to A fails, so S is not handed A.
+ 2. S acquires workflow B, whose assignment write is held until A's retry has assigned S to A.
+ 3. The write for B then fails, so S is not handed B; S is handed A's retry instead.
+ 4. B's retry is refused by S's queue, so B is unbound, and single-session worker S2 acquires it and is bound to it.
+*/
+func TestSingleSessionRetryAssignmentWinsOverAcquisition(t *testing.T) {
+	t.Parallel()
+	// A's workflow task times out only after S acquires B, and B's only after A's retry assigns S.
+	e := startSingleSessionWorkflow(t, 8*time.Second, 0)
+	b := e.tv.WithWorkflowIDNumber(2)
+	var failed, holdingB atomic.Bool
+	release := make(chan struct{})
+	e.env.InjectHook(testhooks.NewHook(testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+		switch {
+		case workflowID == e.tv.WorkflowID() && failed.CompareAndSwap(false, true):
+			return serviceerror.NewUnavailable("injected assignment write failure")
+		case workflowID == b.WorkflowID():
+			holdingB.Store(true)
+			select {
+			case <-release:
+			case <-t.Context().Done():
+			}
+		default:
+		}
+		return nil
+	}))
+	err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.FailNow(t, "S must not be handed a workflow it is not assigned to")
+		return nil, nil
+	})
+	require.Error(t, err)
+	require.True(t, failed.Load(), "S's assignment to A failed")
+
+	_, err = e.env.FrontendClient().StartWorkflowExecution(t.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: e.env.Namespace().String(), WorkflowId: b.WorkflowID(), RequestId: b.Any().String(),
+		WorkflowType: b.WorkflowType(), TaskQueue: b.TaskQueue(), WorkflowRunTimeout: durationpb.New(time.Minute),
+		WorkflowTaskTimeout: durationpb.New(15 * time.Second),
+	})
+	require.NoError(t, err)
+	acquiringB := make(chan error, 1)
+	go func() {
+		acquiringB <- e.pollWorkflowTaskOnS(20*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+			return nil, context.Canceled
+		})
+	}()
+	await.RequireTruef(t, holdingB.Load, 10*time.Second, 50*time.Millisecond, "S acquires B and its assignment is held")
+	// Describing a sticky queue's stats succeeds only once it is assigned.
+	await.Require(t.Context(), t, func(t *await.T) {
+		_, err := e.env.FrontendClient().DescribeTaskQueue(t.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace: e.env.Namespace().String(), TaskQueue: e.tv.StickyTaskQueue(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, ReportStats: true,
+		})
+		require.NoError(t, err)
+	}, await.PollFixed(100*time.Millisecond))
+	close(release)
+	require.Error(t, <-acquiringB, "S's assignment to B fails, since A's retry assigned S to A")
+
+	err = e.pollWorkflowTaskOnS(10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	})
+	require.NoError(t, err, "S is handed A's retry")
+	await.RequireTruef(t, func() bool { return persistedBinding(t, e.env, b.WorkflowExecution()) == nil },
+		20*time.Second, 100*time.Millisecond, "B is unbound from S")
+	err = e.pollWorkflowTaskOnS2(nil, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		require.Equal(t, b.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())
+		return &workflowservice.RespondWorkflowTaskCompletedRequest{}, nil
+	})
+	require.NoError(t, err, "S2 acquires B")
+	require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, b.WorkflowExecution()).GetWorkerQueue(),
+		"B is bound to S2")
 }
 
 /*

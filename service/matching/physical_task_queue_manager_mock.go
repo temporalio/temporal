@@ -74,6 +74,20 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) AddSpooledTaskToMatcher(task
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddSpooledTaskToMatcher", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).AddSpooledTaskToMatcher), task)
 }
 
+// AssignExclusiveWorker mocks base method.
+func (m *MockphysicalTaskQueueManager) AssignExclusiveWorker(workflowID string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AssignExclusiveWorker", workflowID)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AssignExclusiveWorker indicates an expected call of AssignExclusiveWorker.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) AssignExclusiveWorker(workflowID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AssignExclusiveWorker", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).AssignExclusiveWorker), workflowID)
+}
+
 // DispatchNexusTask mocks base method.
 func (m *MockphysicalTaskQueueManager) DispatchNexusTask(ctx context.Context, task *internalTask) (*matchingservice.DispatchNexusTaskResponse, error) {
 	m.ctrl.T.Helper()

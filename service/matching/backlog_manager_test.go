@@ -1459,8 +1459,8 @@ func TestTaskQueueSingleSessionMetadata(t *testing.T) {
 /*
 TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
  1. Load an unassigned sticky workflow queue. A failed write leaves it unassigned; then persist its assignment.
- 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
-    changes nothing.
+ 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating it for the same workflow succeeds; for
+    another workflow it fails with FailedPrecondition and changes nothing.
  3. Reload the queue and verify its assignment is still present.
 */
 func TestSingleSessionAssignmentPersists(t *testing.T) {
@@ -1493,8 +1493,9 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
 	require.Equal(t, rangeID, persisted.RangeID, "assignment preserves the writer's allocated ID block")
 
+	require.NoError(t, db.assignExclusiveWorker(t.Context(), tv.WorkflowID()))
 	err = db.assignExclusiveWorker(t.Context(), "other-workflow")
-	require.ErrorAs(t, err, new(*serviceerror.Internal))
+	require.ErrorAs(t, err, new(*serviceerror.FailedPrecondition))
 	require.Equal(t, tv.WorkflowID(), db.ExclusiveWorkerWorkflowID(), "the assignment is never changed")
 	require.Equal(t, persisted.RangeID, db.RangeID())
 
