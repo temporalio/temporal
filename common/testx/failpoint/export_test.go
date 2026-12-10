@@ -13,3 +13,6 @@ func (f *SwitchFailpoint) IsOn() bool {
 func UndeclaredSwitch(name string) Switch {
 	return Switch{keyBase{name: name}}
 }
+
+// MaxScopes is the number of counters that a key and a rule keep, one for each scope.
+var MaxScopes = maxScopes

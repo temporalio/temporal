@@ -505,3 +505,60 @@ func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 		})
 	}
 }
+
+// Past the cap, new scopes share one counter, so the decisions of any of them are those of a single scope
+// that runs all their executions in turn.
+func (s *rulesSuite) TestScopesBeyondTheCapShareOneCounter() {
+	rule := failpoint.Rule{Key: "scope.a", ActivationProbability: 1, Probability: 0.5}
+	registry := s.newRulesRegistry(9, rule)
+	for i := range failpoint.MaxScopes {
+		scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("early-%d", i)))
+	}
+
+	reference := s.newRulesRegistry(9, rule)
+	for i := range 200 {
+		s.Equal(scopeSwitch.Trip(reference, tenant.Is("only")), scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("late-%d", i))), "execution %d", i+1)
+	}
+}
+
+// Scopes that find one slot left under the cap must not all get a counter of their own: one gets it
+// and the others share the overflow counter, so the executions that they number are those of one
+// dedicated counter and of one shared by two scopes, whatever the order they arrive in.
+func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
+	const executions = 40
+	rule := failpoint.Rule{Key: "scope.a", ActivationProbability: 1, Probability: 0.5}
+	tripped := func(registry *failpoint.Registry, scope string, n int) int {
+		count := 0
+		for range n {
+			if scopeSwitch.Trip(registry, tenant.Is(scope)) {
+				count++
+			}
+		}
+		return count
+	}
+	reference := s.newRulesRegistry(9, rule)
+	one, two := tripped(reference, "only", executions), tripped(s.newRulesRegistry(9, rule), "only", 2*executions)
+	s.NotEqual(2*one, two, "the seed must tell one counter of 2n executions from two of n")
+	want := one + two
+
+	for round := range 20 {
+		registry := s.newRulesRegistry(9, rule)
+		for i := range failpoint.MaxScopes - 1 {
+			scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("early-%d", i)))
+		}
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		counts := make([]int, 3)
+		for i := range counts {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				counts[i] = tripped(registry, fmt.Sprintf("late-%d", i), executions)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		s.Equal(want, counts[0]+counts[1]+counts[2], "round %d", round)
+	}
+}

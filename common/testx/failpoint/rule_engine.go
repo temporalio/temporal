@@ -3,6 +3,7 @@ package failpoint
 import (
 	"cmp"
 	"slices"
+	"sync"
 	"sync/atomic"
 )
 
@@ -107,11 +108,12 @@ const (
 type scopeKey [maxScopeValues]ScopeValue
 
 type keyState struct {
-	activated bool
-	nameMix   uint64
-	counters  syncMap[scopeKey, *atomic.Uint64]
-	scopes    atomic.Int64
-	overflow  atomic.Uint64
+	activated   bool
+	nameMix     uint64
+	counters    syncMap[scopeKey, *atomic.Uint64]
+	admissionMu sync.Mutex
+	scopes      int
+	overflow    atomic.Uint64
 }
 
 func (k *keyState) counter(scope Scope) *atomic.Uint64 {
@@ -135,13 +137,17 @@ func (k *keyState) counter(scope Scope) *atomic.Uint64 {
 	if c, ok := k.counters.load(key); ok {
 		return c
 	}
-	if k.scopes.Load() >= maxScopes {
+	k.admissionMu.Lock()
+	defer k.admissionMu.Unlock()
+	if c, ok := k.counters.load(key); ok {
+		return c
+	}
+	if k.scopes >= maxScopes {
 		return &k.overflow
 	}
-	c, loaded := k.counters.loadOrStore(key, new(atomic.Uint64))
-	if !loaded {
-		k.scopes.Add(1)
-	}
+	c := new(atomic.Uint64)
+	k.counters.store(key, c)
+	k.scopes++
 	return c
 }
 
