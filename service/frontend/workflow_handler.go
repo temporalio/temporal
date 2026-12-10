@@ -3734,7 +3734,7 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// Phase 1: Write sentinel to CHASM key space to prevent a concurrent CHASM
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId); err != nil {
+		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId); err != nil {
 			// Translate AlreadyExists (from CHASM handler) to
 			// WorkflowExecutionAlreadyStarted for SDK compatibility.
 			if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
@@ -3900,12 +3900,13 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 // duration via the idle task mechanism.
 func (wh *WorkflowHandler) writeSchedulerCHASMSentinel(
 	ctx context.Context,
-	namespaceID, namespaceName, scheduleID string,
+	namespaceID, namespaceName, scheduleID, requestID string,
 ) error {
 	_, err := wh.schedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
 		NamespaceId: namespaceID,
 		Namespace:   namespaceName,
 		ScheduleId:  scheduleID,
+		RequestId:   requestID,
 	})
 	return err
 }
@@ -5375,6 +5376,7 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 		return nil, err
 	}
 
+	stripV2ScheduleInfoMemo := wh.config.StripV2ScheduleInfoMemo(namespaceName.String())
 	schedules := make([]*schedulepb.ScheduleListEntry, len(resp.Executions))
 	for i, ex := range resp.Executions {
 		// Schedules returned may have either a Memo (V1) or a ChasmMemo (V2) containing
@@ -5388,6 +5390,10 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 			wh.cleanScheduleMemo(customMemo)
 		} else {
 			scheduler.CleanSpec(listInfo.Spec) // done as part of decodeScheduleListInfo for V1
+			// V2 schedules migrated before #11880 persisted V1's ScheduleInfo key in their custom memo.
+			if stripV2ScheduleInfoMemo {
+				wh.cleanScheduleMemo(customMemo)
+			}
 		}
 
 		scheduleID := ex.BusinessID
