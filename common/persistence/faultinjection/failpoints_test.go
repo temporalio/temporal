@@ -3,6 +3,7 @@ package faultinjection_test
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 
 	"go.temporal.io/server/common/config"

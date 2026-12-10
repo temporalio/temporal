@@ -40,6 +40,7 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/failpointservice"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service"
@@ -113,6 +114,7 @@ var Module = fx.Options(
 	fx.Provide(HandlerProvider),
 	fx.Provide(HistoryServiceServerProvider),
 	fx.Provide(ServerProvider),
+	failpointservice.InternodeModule,
 	fx.Provide(NewService),
 	fx.Provide(ReplicationProgressCacheProvider),
 	fx.Provide(VersionMembershipCacheProvider),

@@ -32,6 +32,7 @@ type Handle interface {
 
 type entry interface {
 	registryKey() registryKey
+	state() (Action, bool)
 	Disable()
 	isSpent() bool
 	// Returning the recorder keeps execution scopes off the heap.
@@ -250,6 +251,12 @@ func (c actionConfig[T]) hold(ctx context.Context, waiter *gateWaiter) error {
 	}
 	_, err := c.holdUntilReleased(ctx)
 	return err
+}
+
+func (f *Failpoint[T]) state() (Action, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.config.action, f.config.remaining == Once
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.
