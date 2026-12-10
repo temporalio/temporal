@@ -71,7 +71,9 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	err := tx.Reserve(t.Context())
 	require.Len(t, batches, 1)
 	require.Zero(t, getTokens(r))
-	require.EqualValues(t, generation, r.getConcurrencyLimiter(testNsID, testConKey).generation)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	require.EqualValues(t, generation, lim.generation)
 	if !allow {
 		require.ErrorAs(t, err, new(*serviceerrors.FlowControlBlocked))
 		return
@@ -153,7 +155,9 @@ func TestConcurrencyRollbackRefundsCheckToken(t *testing.T) {
 func TestConcurrencyRollbackPreservesReplacementTokens(t *testing.T) {
 	t.Parallel()
 	r, tx := checkedConcurrencyTx(t)
-	r.getConcurrencyLimiter(testNsID, testConKey).reportSlotsHint(1, 3, notifySync)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	lim.reportSlotsHint(1, 3, notifySync)
 	tx.Rollback(t.Context())
 	require.EqualValues(t, 3, getTokens(r))
 }
@@ -161,7 +165,9 @@ func TestConcurrencyRollbackPreservesReplacementTokens(t *testing.T) {
 func TestConcurrencyIgnoresOlderGenerationHint(t *testing.T) {
 	t.Parallel()
 	r, tx := checkedConcurrencyTx(t)
-	r.getConcurrencyLimiter(testNsID, testConKey).reportSlotsHint(0, 3, notifySync)
+	lim := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer lim.unpin()
+	lim.reportSlotsHint(0, 3, notifySync)
 	require.Zero(t, getTokens(r))
 	tx.Rollback(t.Context())
 	require.EqualValues(t, 1, getTokens(r))
@@ -257,6 +263,7 @@ func newConcurrencyTestTask() *testTask {
 
 func setTokens(r *Readiness, gen int64, tokens int32) {
 	cs := r.getConcurrencyLimiter(testNsID, testConKey)
+	defer cs.unpin()
 	cs.reportWaitResponse(gen, tokens, notifySync)
 }
 
