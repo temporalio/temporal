@@ -216,10 +216,12 @@ func (s *adminHandlerSuite) SetupTest() {
 		clock.NewRealTimeSource(),
 		chasmRegistry,
 		nsreplication.NewNoopDataMerger(),
+		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
 		nil, // metricsHandler
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
+		nsreplication.NewDefaultDeliveryPolicy(),
 	}
 	s.currentClusterName = "current-cluster"
 	s.mockMetadata.EXPECT().GetCurrentClusterName().Return(s.currentClusterName).AnyTimes()
@@ -234,7 +236,7 @@ func (s *adminHandlerSuite) SetupTest() {
 		s.mockResource.GetLogger(),
 		testhooks.TestHooks{},
 	)
-	s.handler = NewAdminHandler(args, namespaceDLQHandler, nsreplication.NewMockMutationTaskExecutor(s.controller))
+	s.handler = NewAdminHandler(args, namespaceDLQHandler, nsreplication.NewMockMutationTaskExecutor(s.controller), nil)
 	s.handler.Start()
 }
 
@@ -1491,6 +1493,7 @@ func (s *adminHandlerSuite) TestGetNamespace_ReturnsReplicatedFields() {
 		FailoverHistory:   transmitted.FailoverHistory,
 		IsGlobalNamespace: true,
 		RestoreInfo:       transmitted.RestoreInfo,
+		RepairScope:       &adminservice.NamespaceRepairScope{},
 	}
 	expected.Info.Id = transmitted.Id
 	s.ProtoEqual(expected, resp)
@@ -1675,7 +1678,7 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 			TargetCluster:  "test-target-cluster",
 		},
 	}
-	defaultWorkflowExecution := workflowservice.DescribeWorkflowExecutionResponse{
+	defaultWorkflowExecution := &workflowservice.DescribeWorkflowExecutionResponse{
 		WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 			Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 		},
@@ -1684,15 +1687,15 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 		name                  string
 		err                   error
 		progressQueryResponse dlq.ProgressQueryResponse
-		workflowExecution     workflowservice.DescribeWorkflowExecutionResponse
-		expectedResponse      adminservice.DescribeDLQJobResponse
+		workflowExecution     *workflowservice.DescribeWorkflowExecutionResponse
+		expectedResponse      *adminservice.DescribeDLQJobResponse
 	}{
 		{
 			name:                  "MergeRunning",
 			err:                   nil,
 			progressQueryResponse: defaultMergeQueryResponse,
 			workflowExecution:     defaultWorkflowExecution,
-			expectedResponse: adminservice.DescribeDLQJobResponse{
+			expectedResponse: &adminservice.DescribeDLQJobResponse{
 				DlqKey: &commonspb.HistoryDLQKey{
 					TaskCategory:  1,
 					SourceCluster: "test-source-cluster",
@@ -1708,12 +1711,12 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 			name:                  "MergeFinished",
 			err:                   nil,
 			progressQueryResponse: defaultMergeQueryResponse,
-			workflowExecution: workflowservice.DescribeWorkflowExecutionResponse{
+			workflowExecution: &workflowservice.DescribeWorkflowExecutionResponse{
 				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 					Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
 				},
 			},
-			expectedResponse: adminservice.DescribeDLQJobResponse{
+			expectedResponse: &adminservice.DescribeDLQJobResponse{
 				DlqKey: &commonspb.HistoryDLQKey{
 					TaskCategory:  1,
 					SourceCluster: "test-source-cluster",
@@ -1729,12 +1732,12 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 			name:                  "MergeFailed",
 			err:                   nil,
 			progressQueryResponse: defaultMergeQueryResponse,
-			workflowExecution: workflowservice.DescribeWorkflowExecutionResponse{
+			workflowExecution: &workflowservice.DescribeWorkflowExecutionResponse{
 				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 					Status: enumspb.WORKFLOW_EXECUTION_STATUS_FAILED,
 				},
 			},
-			expectedResponse: adminservice.DescribeDLQJobResponse{
+			expectedResponse: &adminservice.DescribeDLQJobResponse{
 				DlqKey: &commonspb.HistoryDLQKey{
 					TaskCategory:  1,
 					SourceCluster: "test-source-cluster",
@@ -1751,7 +1754,7 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 			err:                   nil,
 			progressQueryResponse: defaultPurgeQueryResponse,
 			workflowExecution:     defaultWorkflowExecution,
-			expectedResponse: adminservice.DescribeDLQJobResponse{
+			expectedResponse: &adminservice.DescribeDLQJobResponse{
 				DlqKey: &commonspb.HistoryDLQKey{
 					TaskCategory:  1,
 					SourceCluster: "test-source-cluster",
@@ -1790,7 +1793,7 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 			if tc.err != nil {
 				describeExpectation.Return(nil, tc.err)
 			} else {
-				describeExpectation.Return(&tc.workflowExecution, nil)
+				describeExpectation.Return(tc.workflowExecution, nil)
 			}
 			jobTokenBytes, _ := jobToken.Marshal()
 			response, err := s.handler.DescribeDLQJob(context.Background(), &adminservice.DescribeDLQJobRequest{
@@ -1801,8 +1804,7 @@ func (s *adminHandlerSuite) TestDescribeDLQJob() {
 				return
 			}
 			s.NoError(err)
-			s.NotNil(response)
-			s.EqualValues(tc.expectedResponse, *response)
+			s.ProtoEqual(tc.expectedResponse, response)
 		})
 	}
 }
@@ -1819,7 +1821,7 @@ func (s *adminHandlerSuite) TestCancelDLQJob() {
 		name              string
 		terminateErr      error
 		describeErr       error
-		workflowExecution workflowservice.DescribeWorkflowExecutionResponse
+		workflowExecution *workflowservice.DescribeWorkflowExecutionResponse
 		terminateCalls    int
 		expectedCancelled bool
 	}{
@@ -1827,7 +1829,7 @@ func (s *adminHandlerSuite) TestCancelDLQJob() {
 			name:         "SuccessForRunningWorkflow",
 			terminateErr: nil,
 			describeErr:  nil,
-			workflowExecution: workflowservice.DescribeWorkflowExecutionResponse{
+			workflowExecution: &workflowservice.DescribeWorkflowExecutionResponse{
 				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 					Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 				},
@@ -1839,7 +1841,7 @@ func (s *adminHandlerSuite) TestCancelDLQJob() {
 			name:         "SuccessForCompletedWorkflow",
 			terminateErr: nil,
 			describeErr:  nil,
-			workflowExecution: workflowservice.DescribeWorkflowExecutionResponse{
+			workflowExecution: &workflowservice.DescribeWorkflowExecutionResponse{
 				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 					Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
 				},
@@ -1851,7 +1853,7 @@ func (s *adminHandlerSuite) TestCancelDLQJob() {
 			name:         "TerminateWorkflowFailed",
 			terminateErr: serviceerror.NewNotFound("example sdk terminate workflow failure"),
 			describeErr:  nil,
-			workflowExecution: workflowservice.DescribeWorkflowExecutionResponse{
+			workflowExecution: &workflowservice.DescribeWorkflowExecutionResponse{
 				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 					Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 				},
@@ -1863,7 +1865,7 @@ func (s *adminHandlerSuite) TestCancelDLQJob() {
 			name:         "DescribeWorkflowFailed",
 			terminateErr: nil,
 			describeErr:  serviceerror.NewNotFound("example sdk describe workflow failure"),
-			workflowExecution: workflowservice.DescribeWorkflowExecutionResponse{
+			workflowExecution: &workflowservice.DescribeWorkflowExecutionResponse{
 				WorkflowExecutionInfo: &workflowpb.WorkflowExecutionInfo{
 					Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
 				},
@@ -1896,7 +1898,7 @@ func (s *adminHandlerSuite) TestCancelDLQJob() {
 			if tc.describeErr != nil {
 				describeExpectation.Return(nil, tc.describeErr)
 			} else {
-				describeExpectation.Return(&tc.workflowExecution, nil)
+				describeExpectation.Return(tc.workflowExecution, nil)
 			}
 			jobTokenBytes, _ := jobToken.Marshal()
 			response, err := s.handler.CancelDLQJob(context.Background(), &adminservice.CancelDLQJobRequest{
@@ -2998,6 +3000,16 @@ func TestCreateDelegatedBatchRequest(t *testing.T) {
 			},
 		},
 		{
+			name:      "terminate Nexus operations",
+			batchType: enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
+				op, ok := request.GetOperation().(*workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation)
+				require.True(t, ok)
+				require.Equal(t, adminRequest.GetIdentity(), op.TerminateNexusOperationsOperation.GetIdentity())
+				require.Equal(t, adminRequest.GetReason(), op.TerminateNexusOperationsOperation.GetReason())
+			},
+		},
+		{
 			name:      "delete workflows",
 			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_WORKFLOW,
 			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
@@ -3011,6 +3023,14 @@ func TestCreateDelegatedBatchRequest(t *testing.T) {
 			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_ACTIVITY,
 			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
 				_, ok := request.GetOperation().(*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation)
+				require.True(t, ok)
+			},
+		},
+		{
+			name:      "delete Nexus operations",
+			batchType: enumspb.BATCH_OPERATION_TYPE_DELETE_NEXUS_OPERATION,
+			validate: func(t *testing.T, request *workflowservice.StartBatchOperationRequest) {
+				_, ok := request.GetOperation().(*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation)
 				require.True(t, ok)
 			},
 		},
@@ -3070,6 +3090,11 @@ func TestCreateDelegatedBatchRequestConvertsExecutions(t *testing.T) {
 			name:          "activity operation",
 			batchType:     enumspb.BATCH_OPERATION_TYPE_TERMINATE_ACTIVITY,
 			executionType: enumspb.EXECUTION_TYPE_ACTIVITY,
+		},
+		{
+			name:          "Nexus operation",
+			batchType:     enumspb.BATCH_OPERATION_TYPE_TERMINATE_NEXUS_OPERATION,
+			executionType: enumspb.EXECUTION_TYPE_NEXUS_OPERATION,
 		},
 	}
 
@@ -3194,4 +3219,162 @@ func (s *adminHandlerSuite) TestCountExecutions() {
 		var invalidArg *serviceerror.InvalidArgument
 		s.ErrorAs(err, &invalidArg)
 	})
+}
+
+func TestAdminBatchWorkflowID(t *testing.T) {
+	t.Parallel()
+
+	refresh := func(namespaceName string, allNamespaces bool) *adminservice.StartAdminBatchOperationRequest {
+		return &adminservice.StartAdminBatchOperationRequest{
+			Namespace:     namespaceName,
+			JobId:         "repair",
+			AllNamespaces: allNamespaces,
+			Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+				RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+			},
+		}
+	}
+
+	t.Run("single namespace", func(t *testing.T) {
+		require.Equal(t, "ns-1:repair", adminBatchWorkflowID(refresh("ns-1", false)))
+	})
+	t.Run("all namespaces", func(t *testing.T) {
+		require.Equal(t, "all-namespaces-repair", adminBatchWorkflowID(refresh("", true)))
+	})
+	t.Run("all namespaces differs from a namespace named all-namespaces", func(t *testing.T) {
+		require.NotEqual(t,
+			adminBatchWorkflowID(refresh("all-namespaces", false)),
+			adminBatchWorkflowID(refresh("", true)),
+		)
+	})
+}
+
+func TestValidateAdminBatchOperation_AllNamespaces(t *testing.T) {
+	t.Parallel()
+
+	request := func(modify func(*adminservice.StartAdminBatchOperationRequest)) *adminservice.StartAdminBatchOperationRequest {
+		req := &adminservice.StartAdminBatchOperationRequest{
+			VisibilityQuery: "WorkflowType='MyWorkflow'",
+			JobId:           "job",
+			Reason:          "reason",
+			AllNamespaces:   true,
+			Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+				RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+			},
+		}
+		modify(req)
+		return req
+	}
+
+	testCases := []struct {
+		name    string
+		request *adminservice.StartAdminBatchOperationRequest
+		wantErr string
+	}{
+		{name: "refresh across all namespaces", request: request(func(*adminservice.StartAdminBatchOperationRequest) {})},
+		{
+			name: "delegated operation is rejected",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) {
+				r.Operation = &adminservice.StartAdminBatchOperationRequest_DelegationOperation{
+					DelegationOperation: enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
+				}
+			}),
+			wantErr: "AllNamespaces is only supported for refresh tasks operations",
+		},
+		{
+			name: "delegated operation in one namespace",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) {
+				r.AllNamespaces = false
+				r.Namespace = "ns-1"
+				r.Operation = &adminservice.StartAdminBatchOperationRequest_DelegationOperation{
+					DelegationOperation: enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW,
+				}
+			}),
+		},
+		{
+			name:    "namespace is rejected",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) { r.Namespace = "ns-1" }),
+			wantErr: "Namespace must be empty when AllNamespaces is true",
+		},
+		{
+			name: "executions instead of query",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) {
+				r.VisibilityQuery = ""
+				r.Executions = []*commonpb.WorkflowExecution{{WorkflowId: "wf"}}
+			}),
+			wantErr: "Executions must be empty when AllNamespaces is true",
+		},
+		{
+			name: "executions with query",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) {
+				r.Executions = []*commonpb.WorkflowExecution{{WorkflowId: "wf"}}
+			}),
+			wantErr: "Executions must be empty when AllNamespaces is true",
+		},
+		{
+			name:    "whitespace-only query",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) { r.VisibilityQuery = "  " }),
+			wantErr: "a query across all namespaces requires a visibility query",
+		},
+		{
+			name:    "custom search attribute in query",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) { r.VisibilityQuery = "Keyword01='x'" }),
+			wantErr: "cannot filter on custom search attributes",
+		},
+		{
+			name: "neither namespace nor all namespaces",
+			request: request(func(r *adminservice.StartAdminBatchOperationRequest) {
+				r.AllNamespaces = false
+			}),
+			wantErr: "must provide required parameters",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateAdminBatchOperation(tc.request)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			var invalidArgument *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgument)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func TestStartAdminBatchOperationRejectsInvalidAllNamespacesQuery(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name    string
+		query   string
+		wantErr string
+	}{
+		{name: "blank", query: " \t", wantErr: "requires a visibility query"},
+		{name: "raw custom field", query: "Keyword01='x'", wantErr: "cannot filter on custom search attributes"},
+		{name: "custom alias", query: "WorkflowType='w' AND CustomerId='x'", wantErr: "cannot filter on custom search attributes"},
+		{name: "ambiguous schedule alias", query: "ScheduleId='s'", wantErr: "cannot filter on custom search attributes"},
+		{name: "ambiguous predefined alias", query: "NamespaceDivision IS NULL", wantErr: "cannot filter on custom search attributes"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			handler := &AdminHandler{logger: log.NewTestLogger()}
+			resp, err := handler.StartAdminBatchOperation(t.Context(), &adminservice.StartAdminBatchOperationRequest{
+				JobId:           "repair",
+				Reason:          "refresh tasks",
+				VisibilityQuery: tc.query,
+				AllNamespaces:   true,
+				Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+					RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+				},
+			})
+			require.Nil(t, resp)
+			var invalidArgument *serviceerror.InvalidArgument
+			require.ErrorAs(t, err, &invalidArgument)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
 }

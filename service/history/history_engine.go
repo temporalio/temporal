@@ -79,6 +79,7 @@ import (
 	"go.temporal.io/server/service/history/api/signalworkflow"
 	"go.temporal.io/server/service/history/api/startworkflow"
 	"go.temporal.io/server/service/history/api/terminateworkflow"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/api/unpauseactivity"
 	"go.temporal.io/server/service/history/api/unpauseworkflow"
 	"go.temporal.io/server/service/history/api/updateactivityoptions"
@@ -106,8 +107,9 @@ import (
 
 type (
 	engineOptions struct {
-		workflowResendScheduler workflowresend.Scheduler
-		destinationThrottled    chasmnexus.DestinationThrottledFn
+		workflowResendScheduler         workflowresend.Scheduler
+		destinationThrottled            chasmnexus.DestinationThrottledFn
+		replicationReadBufferSerializer serialization.Serializer
 	}
 
 	// EngineOption adds optional history engine dependencies without adding required parameters.
@@ -177,6 +179,15 @@ func WithWorkflowResendScheduler(scheduler workflowresend.Scheduler) EngineOptio
 func WithDestinationThrottled(fn chasmnexus.DestinationThrottledFn) EngineOption {
 	return func(options *engineOptions) {
 		options.destinationThrottled = fn
+	}
+}
+
+// WithReplicationReadBufferSerializer sets the serializer the replication read buffer holds queue
+// rows with. It must round-trip every replication task type persistence returns. Defaults to the
+// engine serializer.
+func WithReplicationReadBufferSerializer(serializer serialization.Serializer) EngineOption {
+	return func(options *engineOptions) {
+		options.replicationReadBufferSerializer = serializer
 	}
 }
 
@@ -289,6 +300,10 @@ func NewEngineWithShardContext(
 	historyEngImpl.eventsReapplier = ndc.NewEventsReapplier(shard.StateMachineRegistry(), shard.ChasmWorkflowRegistry(), shard.GetMetricsHandler(), logger)
 
 	if shard.GetClusterMetadata().IsGlobalNamespaceEnabled() {
+		readBufferSerializer := serializer
+		if engineOptions.replicationReadBufferSerializer != nil {
+			readBufferSerializer = engineOptions.replicationReadBufferSerializer
+		}
 		historyEngImpl.replicationAckMgr = replication.NewAckManager(
 			shard,
 			workflowCache,
@@ -296,6 +311,7 @@ func NewEngineWithShardContext(
 			replicationProgressCache,
 			executionManager,
 			syncStateRetriever,
+			readBufferSerializer,
 			logger,
 		)
 		historyEngImpl.nDCHistoryReplicator = ndc.NewHistoryReplicator(
@@ -563,6 +579,13 @@ func (e *historyEngineImpl) ResetStickyTaskQueue(
 	resetRequest *historyservice.ResetStickyTaskQueueRequest,
 ) (*historyservice.ResetStickyTaskQueueResponse, error) {
 	return resetstickytaskqueue.Invoke(ctx, resetRequest, e.shardContext, e.workflowConsistencyChecker)
+}
+
+func (e *historyEngineImpl) UnbindSession(
+	ctx context.Context,
+	request *historyservice.UnbindSessionRequest,
+) (*historyservice.UnbindSessionResponse, error) {
+	return unbindsession.Invoke(ctx, request, e.shardContext, e.workflowConsistencyChecker)
 }
 
 // DescribeWorkflowExecution returns information about the specified workflow execution.

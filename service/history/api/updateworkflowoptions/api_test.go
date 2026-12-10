@@ -12,6 +12,7 @@ import (
 	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
@@ -358,6 +359,7 @@ func (s *updateWorkflowOptionsSuite) SetupTest() {
 
 	// mock a mutable state with an existing versioning override
 	s.currentMutableState = historyi.NewMockMutableState(s.controller)
+	s.currentMutableState.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
 	s.currentMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 		WorkflowId: tests.WorkflowID,
 		VersioningInfo: &workflowpb.WorkflowExecutionVersioningInfo{
@@ -577,6 +579,7 @@ func TestMergeAndApply(t *testing.T) {
 			ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
 				TimeSkippingInfo: &persistencespb.TimeSkippingInfo{Config: tc.initialConfig},
 			}).AnyTimes()
+			ms.EXPECT().SessionWorkerQueue().Return("").AnyTimes()
 
 			if tc.expectChanges {
 				ms.EXPECT().AddWorkflowExecutionOptionsUpdatedEvent(
@@ -603,6 +606,91 @@ func TestMergeAndApply(t *testing.T) {
 			} else {
 				require.False(t, hasChanges)
 			}
+		})
+	}
+}
+
+// TestMergeAndApplyRejectsVersioningOverrideForSessionBinding tests that a workflow bound to a worker servicing
+// sessions accepts a versioning override only when its effective version and behavior stay the same, while its other
+// options can still be updated.
+func TestMergeAndApplyRejectsVersioningOverrideForSessionBinding(t *testing.T) {
+	pinnedTo := func(buildID string) *workflowpb.VersioningOverride {
+		return &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_Pinned{Pinned: &workflowpb.VersioningOverride_PinnedOverride{
+			Behavior: workflowpb.VersioningOverride_PINNED_OVERRIDE_BEHAVIOR_PINNED,
+			Version:  &deploymentpb.WorkerDeploymentVersion{DeploymentName: "d", BuildId: buildID},
+		}}}
+	}
+	autoUpgrade := &workflowpb.VersioningOverride{Override: &workflowpb.VersioningOverride_AutoUpgrade{AutoUpgrade: true}}
+	// The worker declared the workflow pinned to build b1.
+	pinnedOnB1 := &workflowpb.WorkflowExecutionVersioningInfo{
+		Behavior:          enumspb.VERSIONING_BEHAVIOR_PINNED,
+		DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "d", BuildId: "b1"},
+	}
+	single := &persistencespb.SessionState{ExclusiveWorker: true}
+	multi := &persistencespb.SessionState{}
+	priority := &commonpb.Priority{PriorityKey: 2}
+	versioningMask := &fieldmaskpb.FieldMask{Paths: []string{"versioning_override"}}
+
+	tcs := []struct {
+		name         string
+		sessionState *persistencespb.SessionState
+		current      *workflowpb.WorkflowExecutionVersioningInfo
+		options      *workflowpb.WorkflowExecutionOptions
+		mask         *fieldmaskpb.FieldMask
+		rejected     bool
+		noChange     bool
+	}{
+		{name: "pin to the current version", sessionState: single, current: pinnedOnB1,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b1")}, mask: versioningMask},
+		{name: "pin to another version", sessionState: single, current: pinnedOnB1,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b2")}, mask: versioningMask, rejected: true},
+		{name: "auto-upgrade override on a pinned workflow", sessionState: single, current: pinnedOnB1,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: autoUpgrade}, mask: versioningMask, rejected: true},
+		{name: "remove a pinned override matching the worker", sessionState: single,
+			current: &workflowpb.WorkflowExecutionVersioningInfo{
+				Behavior: pinnedOnB1.GetBehavior(), DeploymentVersion: pinnedOnB1.GetDeploymentVersion(), VersioningOverride: pinnedTo("b1"),
+			},
+			options: &workflowpb.WorkflowExecutionOptions{}, mask: versioningMask},
+		{name: "remove a pinned override that differs from the worker", sessionState: single,
+			current: &workflowpb.WorkflowExecutionVersioningInfo{
+				Behavior: pinnedOnB1.GetBehavior(), DeploymentVersion: pinnedOnB1.GetDeploymentVersion(), VersioningOverride: pinnedTo("b2"),
+			},
+			options: &workflowpb.WorkflowExecutionOptions{}, mask: versioningMask, rejected: true},
+		{name: "unversioned multi-session binding, pin", sessionState: multi,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b1")}, mask: versioningMask, rejected: true},
+		{name: "unversioned multi-session binding, remove a missing override", sessionState: multi,
+			options: &workflowpb.WorkflowExecutionOptions{}, mask: versioningMask, noChange: true},
+		{name: "binding, priority only", sessionState: single, current: pinnedOnB1,
+			options: &workflowpb.WorkflowExecutionOptions{Priority: priority}, mask: &fieldmaskpb.FieldMask{Paths: []string{"priority"}}},
+		{name: "not bound, pin to another version", current: pinnedOnB1,
+			options: &workflowpb.WorkflowExecutionOptions{VersioningOverride: pinnedTo("b2")}, mask: versioningMask},
+	}
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := historyi.NewMockMutableState(gomock.NewController(t))
+			ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+				SessionState:   tc.sessionState,
+				VersioningInfo: tc.current,
+			}).AnyTimes()
+			workerQueue := ""
+			if tc.sessionState != nil {
+				workerQueue = "worker-queue"
+			}
+			ms.EXPECT().SessionWorkerQueue().Return(workerQueue).AnyTimes()
+			if !tc.rejected && !tc.noChange {
+				ms.EXPECT().AddWorkflowExecutionOptionsUpdatedEvent(
+					gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+					gomock.Any(), gomock.Any(), gomock.Any(),
+				).Return(&historypb.HistoryEvent{}, nil)
+			}
+
+			_, _, err := MergeAndApply(ms, tc.options, tc.mask, "")
+			if tc.rejected {
+				var invalidArgument *serviceerror.InvalidArgument
+				require.ErrorAs(t, err, &invalidArgument)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

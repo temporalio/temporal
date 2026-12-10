@@ -12,10 +12,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/workflow"
@@ -29,7 +27,6 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/primitives"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/tasks"
@@ -422,7 +419,7 @@ func (s *DLQSuite) executeDoomedWorkflow(env *dlqTestEnv) (sdkclient.WorkflowRun
 
 	// Wait for the workflow task to be added to the DLQ.
 	var found *tdbgtest.DLQMessage[*persistencespb.TransferTaskInfo]
-	await.Require(s.Context(), s.T(), func(t *await.T) {
+	s.Await(func(s *DLQSuite) {
 		dlqTasks := s.readDLQTasks(env)
 		for _, task := range dlqTasks {
 			if task.Payload.RunId == run.GetRunID() {
@@ -430,8 +427,8 @@ func (s *DLQSuite) executeDoomedWorkflow(env *dlqTestEnv) (sdkclient.WorkflowRun
 				return
 			}
 		}
-		require.Failf(t, "workflow task not found in DLQ", "run ID: %s", run.GetRunID())
-	}, 10*time.Second, 100*time.Millisecond)
+		s.Failf("workflow task not found in DLQ", "run ID: %s", run.GetRunID())
+	})
 
 	return run, found.MessageID
 }

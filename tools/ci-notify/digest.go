@@ -6,7 +6,7 @@ import (
 	"slices"
 	"time"
 
-	"go.temporal.io/server/tools/common/github"
+	"go.temporal.io/testx/github"
 )
 
 // filterCompleted removes workflow runs that are not completed

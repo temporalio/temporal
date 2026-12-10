@@ -40,6 +40,21 @@ func (m *MockMetadata) EXPECT() *MockMetadataMockRecorder {
 	return m.recorder
 }
 
+// ClusterNameForClusterID mocks base method.
+func (m *MockMetadata) ClusterNameForClusterID(clusterID int64) (string, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClusterNameForClusterID", clusterID)
+	ret0, _ := ret[0].(string)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// ClusterNameForClusterID indicates an expected call of ClusterNameForClusterID.
+func (mr *MockMetadataMockRecorder) ClusterNameForClusterID(clusterID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClusterNameForClusterID", reflect.TypeOf((*MockMetadata)(nil).ClusterNameForClusterID), clusterID)
+}
+
 // ClusterNameForFailoverVersion mocks base method.
 func (m *MockMetadata) ClusterNameForFailoverVersion(isGlobalNamespace bool, failoverVersion int64) string {
 	m.ctrl.T.Helper()
