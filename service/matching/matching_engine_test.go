@@ -77,6 +77,7 @@ import (
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
@@ -8447,6 +8448,35 @@ func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
 	require.NoError(t, err)
 	require.Equal(t, tv.WorkflowID(), response.GetWorkflowExecution().GetWorkflowId())
 	require.Equal(t, []string{tv.WorkflowID()}, started)
+}
+
+// TestSingleSessionAssignmentRaceRefused tests that a task whose assignment loses the race to another workflow is
+// refused with StickyWorkerUnavailable, so History unbinds it instead of retrying.
+func (s *matchingEngineSuite) TestSingleSessionAssignmentRaceRefused() {
+	t := s.T()
+	ctx := t.Context()
+	tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+	other := tv.WithWorkflowIDNumber(2)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+	pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+	require.NoError(t, err)
+	require.NoError(t, pm.WaitUntilInitialized(ctx))
+	s.matchingEngine.testHooks = testhooks.NewTestHooks()
+	testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+		if workflowID == tv.WorkflowID() {
+			// The worker acquires the other workflow after A's task found the queue unassigned.
+			return pm.AssignExclusiveWorker(other.WorkflowID())
+		}
+		return nil
+	}, s.ns.ID())
+
+	_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+		NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+		ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute),
+		SessionDirective: &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true},
+	})
+	require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+	require.Equal(t, other.WorkflowID(), pm.ExclusiveWorkerWorkflowID())
 }
 
 // TestSingleSessionWorkflowAdmissionUsesRequestContext verifies exclusive tasks load and spool without a redundant assignment read.

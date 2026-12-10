@@ -863,6 +863,10 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 				// History bound the workflow to this worker, but the worker's assignment was lost. Recording it here
 				// makes the worker poll this queue, so it is handed the workflow instead of acquiring another one.
 				if err := pm.AssignExclusiveWorker(workflowID); err != nil {
+					if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
+						// The worker acquired another workflow while this one was being assigned.
+						return "", false, serviceerrors.NewStickyWorkerUnavailable()
+					}
 					return "", false, err
 				}
 			default:
