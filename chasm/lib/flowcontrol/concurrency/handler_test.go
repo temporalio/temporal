@@ -584,7 +584,7 @@ func TestHandlerDescribe(t *testing.T) {
 			{SlotId: "committed", Committed: true, Owner: owner},
 			{SlotId: "reserved", Expires: timestamppb.New(expires)},
 		},
-		Generation: res.GetGeneration(),
+		Generation: ress[0].res.GetGeneration(), // same as the last Batch saw
 	}, res)
 
 	// an expired reservation is still listed until the next Batch, but doesn't use a slot
