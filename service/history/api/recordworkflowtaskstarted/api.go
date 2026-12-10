@@ -87,6 +87,14 @@ func Invoke(
 			if workflowIsExclusivelyBound && (workerStableIdentity == "" || workerStableIdentity != mutableState.SessionWorkerQueue()) {
 				return nil, serviceerrors.NewObsoleteMatchingTask("workflow is bound to another single-session destination")
 			}
+			// A single-session worker binds a workflow only on its first workflow task. Refuse a later one, so Matching keeps the
+			// task for another worker.
+			// TODO (Shivam): Remove this check once workflows bind through placement tasks on their own queue: a single-session
+			// worker would then never receive a later workflow task. Until then, a better fix is for Matching not to give non-first
+			// workflow tasks to single-session pollers while they are acquiring, rather than History refusing them here.
+			if workerIsSingleSession != nil && !workflowIsExclusivelyBound && mutableState.HasCompletedAnyWorkflowTask() {
+				return nil, serviceerror.NewFailedPrecondition("a single-session worker can bind a workflow only on its first workflow task")
+			}
 			// Sessions only support a pinned override, and only on a single-session worker. Refuse any other override
 			// before binding, so Matching keeps the task for a worker that can run it.
 			if override := mutableState.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride(); override != nil {
