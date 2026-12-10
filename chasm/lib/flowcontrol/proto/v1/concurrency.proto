@@ -38,17 +38,18 @@ message ConcurrencyState {
     // Expiry time for reserved slot.
     google.protobuf.Timestamp expires = 3;
     // Task holding this slot, if the caller provided one. Used to find the holder of a slot
-    // during debugging, and for reconciliation against the holder's state.
+    // during debugging, and for reconciliation against the holder's state. Adds roughly
+    // len(workflow_id) + 50 bytes per slot to state that's rewritten on every Batch.
     SlotOwner owner = 4;
   }
 }
 
-// SlotOwner identifies the task that holds a slot. For an activity task, the workflow's
-// ActivityInfo with this scheduled_event_id lists the slot in its limiters while it holds it.
+// SlotOwner identifies the activity task that holds a slot. While it holds the slot, the
+// workflow's ActivityInfo with this scheduled_event_id lists the slot_id in its limiters.
 message SlotOwner {
   string workflow_id = 1;
   string run_id = 2;
-  // Scheduled event id of the activity (or workflow task) that holds the slot.
+  // Scheduled event id of the activity that holds the slot.
   int64 scheduled_event_id = 3;
 }
 
@@ -80,7 +81,8 @@ message ConcurrencyServiceBatchRequest {
   int64 config_update_version = 8;
 
   // Owners for reserve_slots, by index: the owner at index i is recorded on reserve_slots[i]
-  // when that slot is newly reserved. Optional; slots past the end of this list get no owner.
+  // when that slot is newly reserved. Optional: slots past the end of this list get no owner,
+  // and extra owners are ignored.
   repeated SlotOwner reserve_slot_owners = 9;
 }
 
