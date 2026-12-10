@@ -2,7 +2,9 @@ package failpoint_test
 
 import (
 	"encoding/json/v2"
+	"maps"
 	"testing"
+	"time"
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
@@ -695,9 +697,46 @@ func (s *specSuite) TestResolveFaults() {
 			wantErr: "errors is not allowed with faults",
 		},
 		{
+			name: "a delay and an error",
+			fields: map[string]any{
+				"faults": []any{map[string]any{
+					"weight": 2,
+					"delay":  map[string]any{"max": "2s"},
+					"error":  "errrule.Boom",
+				}},
+			},
+			want: []failpoint.Fault{{
+				Weight: 2,
+				Delay:  failpoint.Delay{Max: 2 * time.Second},
+				Errors: []error{errBoom},
+			}},
+		},
+		{
+			name: "a null delay in a fault",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"delay": nil, "error": "errrule.Boom"}},
+			},
+			wantErr: "fault 0: delay must not be null",
+		},
+		{
+			name: "a fault delay without a maximum",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"delay": map[string]any{"min": "1s"}}},
+			},
+			wantErr: "fault 0: delay.max is required",
+		},
+		{
+			name: "faults with a rule-level delay",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": 1}},
+				"delay":  map[string]any{"max": "1s"},
+			},
+			wantErr: "delay is not allowed with faults",
+		},
+		{
 			name: "a fault with an unknown field",
 			fields: map[string]any{
-				"faults": []any{map[string]any{"weight": 1, "delay": "1s"}},
+				"faults": []any{map[string]any{"weight": 1, "pause": "1s"}},
 			},
 			wantErr: "unknown object member name",
 		},
@@ -781,4 +820,102 @@ func (s *specSuite) TestResolvedRuleReturnsDeclaredError() {
 	registry := failpoint.NewRegistry()
 	s.NoError(registry.SetRules(set))
 	s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
+}
+
+func (s *specSuite) TestDelayRuleFromData() {
+	for _, tc := range []struct {
+		name       string
+		delay      map[string]any
+		additional map[string]any
+		wantMin    time.Duration
+		wantErr    string
+	}{
+		{
+			name:    "explicit minimum",
+			delay:   map[string]any{"min": "1s", "max": "10s"},
+			wantMin: time.Second,
+		},
+		{
+			name:  "default minimum",
+			delay: map[string]any{"max": "10s"},
+		},
+		{
+			name:  "null minimum defaults to zero",
+			delay: map[string]any{"min": nil, "max": "10s"},
+		},
+		{
+			name:       "null delay",
+			additional: map[string]any{"delay": nil},
+			wantErr:    "delay must not be null",
+		},
+		{
+			name:    "missing maximum",
+			delay:   map[string]any{"min": "1s"},
+			wantErr: "delay.max is required",
+		},
+		{
+			name:    "invalid minimum duration",
+			delay:   map[string]any{"min": "soon", "max": "10s"},
+			wantErr: "delay.min: time: invalid duration",
+		},
+		{
+			name:    "invalid maximum duration",
+			delay:   map[string]any{"max": "soon"},
+			wantErr: "delay.max: time: invalid duration",
+		},
+		{
+			name:    "numeric duration",
+			delay:   map[string]any{"max": 10},
+			wantErr: "/rules/0/delay/max",
+		},
+		{
+			name:    "zero maximum",
+			delay:   map[string]any{"max": "0s"},
+			wantErr: "delay.max must be positive",
+		},
+		{
+			name:       "mixed with errors",
+			delay:      map[string]any{"max": "10s"},
+			additional: map[string]any{"errors": map[string]any{"errrule.Boom": 1}},
+			wantErr:    "errors is not allowed with delay",
+		},
+		{
+			name:       "null errors",
+			delay:      map[string]any{"max": "10s"},
+			additional: map[string]any{"errors": nil},
+			wantErr:    "errors must not be null",
+		},
+	} {
+		s.Run(tc.name, func(s *specSuite) {
+			const fireProbability = 0.5
+			rule := map[string]any{
+				"key":                   errorRuleKey.Name(),
+				"activationProbability": 1,
+				"fireProbability":       fireProbability,
+				"delay":                 tc.delay,
+			}
+			maps.Copy(rule, tc.additional)
+			spec, err := failpoint.DecodeRules(map[string]any{"rules": []any{rule}})
+			var set failpoint.RuleSet
+			if err == nil {
+				set, err = spec.Resolve(nil, 42)
+			}
+			if tc.wantErr != "" {
+				s.ErrorContains(err, tc.wantErr)
+				return
+			}
+			s.NoError(err)
+			s.Equal(failpoint.RuleSet{
+				Seed: 42,
+				Rules: []failpoint.Rule{{
+					Key:                   failpoint.KeyPattern(errorRuleKey.Name()),
+					ActivationProbability: 1,
+					FireProbability:       fireProbability,
+					Faults: []failpoint.Fault{{
+						Delay: failpoint.Delay{Min: tc.wantMin, Max: 10 * time.Second},
+					}},
+				}},
+			}, set)
+		})
+	}
 }

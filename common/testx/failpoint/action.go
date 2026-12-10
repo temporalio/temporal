@@ -50,12 +50,12 @@ type actionConfig[T any] struct {
 }
 
 // holdUntilReleased is what an execution does while a block or pause holds it.
-func (c actionConfig[T]) holdUntilReleased(ctx context.Context) error {
+func (c actionConfig[T]) holdUntilReleased(ctx context.Context) (released bool, err error) {
 	// A pause ends after its duration. A block has no timeout: a nil channel never fires.
 	var timeout <-chan time.Time
 	if c.action == ActionPause {
 		if c.duration <= 0 {
-			return nil
+			return false, nil
 		}
 		timer := time.NewTimer(c.duration)
 		defer timer.Stop()
@@ -65,9 +65,10 @@ func (c actionConfig[T]) holdUntilReleased(ctx context.Context) error {
 	select {
 	case <-timeout:
 	case <-c.released:
+		return true, ctx.Err()
 	case <-ctx.Done():
 	}
-	return ctx.Err()
+	return false, ctx.Err()
 }
 
 // hasArrived reports whether an execution has reached the block.

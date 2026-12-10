@@ -138,7 +138,8 @@ func (f *Failpoint[T]) execute(ctx context.Context, arg any) (T, error) {
 	case ActionCall:
 		return config.callback(ctx, arg), nil
 	case ActionBlock, ActionPause:
-		return zero, config.holdUntilReleased(ctx)
+		_, err := config.holdUntilReleased(ctx)
+		return zero, err
 	default:
 		return zero, nil
 	}

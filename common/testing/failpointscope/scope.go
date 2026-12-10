@@ -15,7 +15,9 @@ var NamespaceID = failpoint.NewDimension(NamespaceIDName)
 
 // RuleDimensions are the dimensions a failpoint rule's scope can name.
 // Use scope: {namespaceID: <id>} to limit a rule to that namespace.
-var RuleDimensions = map[string]failpoint.Dimension{NamespaceIDName: NamespaceID}
+var RuleDimensions = map[string]failpoint.Dimension{
+	NamespaceIDName: NamespaceID,
+}
 
 // NamespaceScope reports the namespace ID of an execution. An empty ID yields an empty scope.
 func NamespaceScope(id namespace.ID) failpoint.Scope {
