@@ -3,6 +3,7 @@ package contextutil
 import (
 	"context"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -56,4 +57,78 @@ func TestWithDeadlineBuffer(t *testing.T) {
 			require.WithinDuration(t, parentDeadline.Add(-timeout/2), dl, testTolerance)
 		})
 	})
+}
+
+func TestWithLatestDeadline(t *testing.T) {
+	type contextKey struct{}
+	now := time.Now()
+	early := now.Add(time.Minute)
+	late := now.Add(time.Hour)
+	newCtx := func(t *testing.T, name string, deadline time.Time) context.Context {
+		ctx := context.WithValue(t.Context(), contextKey{}, name)
+		if deadline.IsZero() {
+			return ctx
+		}
+		ctx, cancel := context.WithDeadline(ctx, deadline)
+		t.Cleanup(cancel)
+		return ctx
+	}
+	canceled := func(t *testing.T, name string, deadline time.Time) context.Context {
+		ctx, cancel := context.WithCancel(newCtx(t, name, deadline))
+		cancel()
+		return ctx
+	}
+
+	tests := []struct {
+		name         string
+		ctxs         func(t *testing.T) []context.Context
+		wantValue    string
+		wantDeadline time.Time
+	}{
+		{
+			name: "latest deadline",
+			ctxs: func(t *testing.T) []context.Context {
+				return []context.Context{newCtx(t, "early", early), newCtx(t, "late", late), newCtx(t, "early2", early)}
+			},
+			wantValue:    "late",
+			wantDeadline: late,
+		},
+		{
+			name: "canceled context with latest deadline",
+			ctxs: func(t *testing.T) []context.Context {
+				return []context.Context{newCtx(t, "early", early), canceled(t, "late", late)}
+			},
+			wantValue:    "late",
+			wantDeadline: late,
+		},
+		{
+			name: "all canceled",
+			ctxs: func(t *testing.T) []context.Context {
+				return []context.Context{canceled(t, "early", early), canceled(t, "late", late)}
+			},
+			wantValue:    "late",
+			wantDeadline: late,
+		},
+		{
+			name: "context without deadline",
+			ctxs: func(t *testing.T) []context.Context {
+				return []context.Context{newCtx(t, "late", late), canceled(t, "none", time.Time{}), newCtx(t, "none2", time.Time{})}
+			},
+			wantValue:    "none",
+			wantDeadline: time.Time{}, // no deadline
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := WithLatestDeadline(slices.Values(tt.ctxs(t)))
+			require.NoError(t, ctx.Err())
+			require.Equal(t, tt.wantValue, ctx.Value(contextKey{}))
+			deadline, ok := ctx.Deadline()
+			require.Equal(t, !tt.wantDeadline.IsZero(), ok)
+			require.Equal(t, tt.wantDeadline, deadline)
+
+			cancel()
+			require.ErrorIs(t, ctx.Err(), context.Canceled)
+		})
+	}
 }

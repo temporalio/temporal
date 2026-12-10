@@ -3,9 +3,11 @@ package chasm
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -153,6 +155,32 @@ func (r *Registry) ComponentIDFor(componentInstance any) (uint32, bool) {
 		return 0, false
 	}
 	return rc.componentID, true
+}
+
+// Components iterates over all registered components, ordered by component type ID.
+// This method should only be used by CHASM framework internal code and code generators,
+// NOT CHASM library developers.
+func (r *Registry) Components() iter.Seq2[uint32, *RegistrableComponent] {
+	return func(yield func(uint32, *RegistrableComponent) bool) {
+		for _, id := range slices.Sorted(maps.Keys(r.rcByID)) {
+			if !yield(id, r.rcByID[id]) {
+				return
+			}
+		}
+	}
+}
+
+// Tasks iterates over all registered tasks, ordered by task type ID.
+// This method should only be used by CHASM framework internal code and code generators,
+// NOT CHASM library developers.
+func (r *Registry) Tasks() iter.Seq2[uint32, *RegistrableTask] {
+	return func(yield func(uint32, *RegistrableTask) bool) {
+		for _, id := range slices.Sorted(maps.Keys(r.rtByID)) {
+			if !yield(id, r.rtByID[id]) {
+				return
+			}
+		}
+	}
 }
 
 // TaskByID returns the registrable task for a given task type ID.
