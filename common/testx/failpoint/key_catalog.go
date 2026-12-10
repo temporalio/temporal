@@ -1,0 +1,62 @@
+package failpoint
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+)
+
+var (
+	keysMu       sync.Mutex
+	declaredKeys = map[string]keyInfo{}
+)
+
+type keyKind uint8
+
+const (
+	kindUnknown keyKind = iota
+	kindSwitch
+	kindFault
+)
+
+type keyInfo struct {
+	description string
+	kind        keyKind
+	noChaos     bool
+}
+
+// KeyOption changes how a key is declared.
+type KeyOption func(*keyInfo)
+
+// NoChaos declares a key that rules never fire. Use it for a key whose firing is not legal
+// behavior of the production code, such as a test's synchronization point. A pattern skips the key
+// and a rule that names it is an error; a failpoint that a test registers still fires it.
+func NoChaos(info *keyInfo) {
+	info.noChaos = true
+}
+
+func declare(name, description string, kind keyKind, opts []KeyOption) {
+	if name == "" {
+		//nolint:forbidigo // an empty key name is a programming error
+		panic("failpoint: empty key name")
+	}
+	if strings.Contains(name, "*") {
+		//nolint:forbidigo // a name with a wildcard cannot be named exactly by a rule
+		panic(fmt.Sprintf("failpoint: key %q contains \"*\", which a rule reads as a pattern", name))
+	}
+	if description == "" {
+		//nolint:forbidigo // an undocumented key is a programming error
+		panic(fmt.Sprintf("failpoint: key %q has no description", name))
+	}
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	if _, ok := declaredKeys[name]; ok {
+		//nolint:forbidigo // duplicate key is a programming error
+		panic(fmt.Sprintf("failpoint: duplicate key %q", name))
+	}
+	info := keyInfo{description: description, kind: kind}
+	for _, opt := range opts {
+		opt(&info)
+	}
+	declaredKeys[name] = info
+}
