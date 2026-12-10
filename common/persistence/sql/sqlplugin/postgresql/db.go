@@ -79,7 +79,7 @@ func (pdb *db) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
 	}
 	tx, err := db.BeginTxx(ctx, nil)
 	if err != nil {
-		return nil, pdb.handle.ConvertError(err)
+		return nil, pdb.handle.ConvertErrorContext(ctx, err)
 	}
 	return newDB(pdb.dbKind, pdb.dbName, pdb.dbDriver, pdb.handle, tx, pdb.logger), nil
 }
@@ -131,12 +131,12 @@ func (pdb *db) Rollback() error {
 // Helper methods to hide common error handling
 func (pdb *db) ExecContext(ctx context.Context, stmt string, args ...any) (sql.Result, error) {
 	res, err := pdb.conn().ExecContext(ctx, stmt, args...)
-	return res, pdb.handle.ConvertError(err)
+	return res, pdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (pdb *db) GetContext(ctx context.Context, dest any, query string, args ...any) error {
 	err := pdb.conn().GetContext(ctx, dest, query, args...)
-	return pdb.handle.ConvertError(err)
+	return pdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (pdb *db) Select(dest any, query string, args ...any) error {
@@ -150,17 +150,17 @@ func (pdb *db) Select(dest any, query string, args ...any) error {
 
 func (pdb *db) SelectContext(ctx context.Context, dest any, query string, args ...any) error {
 	err := pdb.conn().SelectContext(ctx, dest, query, args...)
-	return pdb.handle.ConvertError(err)
+	return pdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (pdb *db) NamedExecContext(ctx context.Context, query string, arg any) (sql.Result, error) {
 	res, err := pdb.conn().NamedExecContext(ctx, query, arg)
-	return res, pdb.handle.ConvertError(err)
+	return res, pdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (pdb *db) PrepareNamedContext(ctx context.Context, query string) (*sqlx.NamedStmt, error) {
 	stmt, err := pdb.conn().PrepareNamedContext(ctx, query)
-	return stmt, pdb.handle.ConvertError(err)
+	return stmt, pdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (pdb *db) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
@@ -169,7 +169,7 @@ func (pdb *db) QueryContext(ctx context.Context, query string, args ...any) (*sq
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx, query, args...)
-	return rows, pdb.handle.ConvertError(err)
+	return rows, pdb.handle.ConvertErrorContext(ctx, err)
 }
 
 func (pdb *db) Rebind(query string) string {
