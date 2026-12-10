@@ -1,7 +1,9 @@
 package failpoint
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -18,7 +20,8 @@ type RuleSetSpec struct {
 // Resolve turns the spec into a RuleSet. dimensions maps the names a Scope may use to their
 // dimensions. The set has the spec's seed, or fallbackSeed if the spec has none. Resolve returns an
 // error if a scope is not valid for the dimensions or the rules are not valid for
-// Registry.SetRules, and the error says which rule it is.
+// Registry.SetRules, and the error says which rule it is. The errors that a rule names must be
+// declared with DeclareError.
 func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64) (RuleSet, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
@@ -52,16 +55,39 @@ func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 	if err != nil {
 		return Rule{}, err
 	}
-	return Rule{
+	rule := Rule{
 		Key:                   KeyPattern(rs.Key),
 		Scope:                 matcher,
 		ActivationProbability: activation,
 		FireProbability:       fire,
-		Faults:                []Fault{{}},
-	}, nil
+	}
+	if rs.faultsIsNull {
+		return Rule{}, errors.New("faults must not be null")
+	}
+	if rs.errorsIsNull {
+		return Rule{}, errors.New("errors must not be null")
+	}
+	switch {
+	case rs.Faults != nil:
+		if len(rs.Faults) == 0 {
+			return Rule{}, errors.New("faults must not be empty")
+		}
+		if rs.Errors != nil {
+			return Rule{}, errors.New("errors is not allowed with faults")
+		}
+		rule.Faults, err = rs.faults()
+	case rs.Errors != nil:
+		if len(rs.Errors) == 0 {
+			return Rule{}, errors.New("errors must not be empty")
+		}
+		rule.Faults, err = rs.errorFaults()
+	default:
+		rule.Faults = []Fault{{}}
+	}
+	return rule, err
 }
 
-// RuleSpec is a switch rule as data. Both probabilities are required. An omitted field in a Rule
+// RuleSpec is Rule as data. Both probabilities are required. An omitted field in a Rule
 // is 0, which never fires, so Resolve returns an error for a rule that leaves one out.
 type RuleSpec struct {
 	// Key is a declared key name or a pattern in which "*" matches any text.
@@ -71,6 +97,72 @@ type RuleSpec struct {
 	Scope                 map[string]string `json:"scope"`
 	ActivationProbability *float64          `json:"activationProbability"`
 	FireProbability       *float64          `json:"fireProbability"`
+	// Errors maps declared error names to required weights, one fault per name.
+	Errors map[string]*float64 `json:"errors,omitzero"`
+	// Faults lists the faults of the rule in draw order. Set at most one of Faults and Errors.
+	Faults []FaultSpec `json:"faults,omitzero"`
+
+	errorsIsNull bool
+	faultsIsNull bool
+}
+
+// UnmarshalJSONFrom retains explicit null errors and faults so Resolve can reject them.
+func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	type ruleSpecFields RuleSpec
+	if dec.PeekKind() == 'n' {
+		return json.UnmarshalDecode(dec, (*ruleSpecFields)(rs))
+	}
+	fields := struct {
+		*ruleSpecFields
+		Errors jsontext.Value `json:"errors"`
+		Faults jsontext.Value `json:"faults"`
+	}{ruleSpecFields: (*ruleSpecFields)(rs)}
+	if err := json.UnmarshalDecode(dec, &fields); err != nil {
+		return err
+	}
+	if len(fields.Errors) != 0 {
+		rs.errorsIsNull = fields.Errors.Kind() == 'n'
+		if err := json.Unmarshal(fields.Errors, &rs.Errors, dec.Options()); err != nil {
+			return fmt.Errorf("errors: %w", err)
+		}
+	}
+	if len(fields.Faults) != 0 {
+		rs.faultsIsNull = fields.Faults.Kind() == 'n'
+		if err := json.Unmarshal(fields.Faults, &rs.Faults, dec.Options()); err != nil {
+			return fmt.Errorf("faults: %w", err)
+		}
+	}
+	return nil
+}
+
+func (rs RuleSpec) faults() ([]Fault, error) {
+	faults := make([]Fault, len(rs.Faults))
+	for i, spec := range rs.Faults {
+		fault, err := spec.resolve()
+		if err != nil {
+			return nil, fmt.Errorf("fault %d: %w", i, err)
+		}
+		faults[i] = fault
+	}
+	return faults, nil
+}
+
+// errorFaults turns the errors of a rule spec into one fault each, in the order of their names.
+func (rs RuleSpec) errorFaults() ([]Fault, error) {
+	faults := make([]Fault, 0, len(rs.Errors))
+	// Sorted names make the draws independent of map order.
+	for _, name := range slices.Sorted(maps.Keys(rs.Errors)) {
+		errValue, err := lookupError(name)
+		if err != nil {
+			return nil, err
+		}
+		weight := rs.Errors[name]
+		if weight == nil {
+			return nil, fmt.Errorf("error %q requires a numeric weight", name)
+		}
+		faults = append(faults, Fault{Weight: *weight, Errors: []error{errValue}})
+	}
+	return faults, nil
 }
 
 func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
@@ -94,6 +186,81 @@ func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
 		}
 	}
 	return matcher, nil
+}
+
+// FaultSpec is Fault as data. Weight defaults to 1. Error is the name of a declared error or a
+// list of names, one of which the fault returns with equal odds. Omit Error to trip a switch.
+type FaultSpec struct {
+	Weight *float64   `json:"weight,omitzero"`
+	Error  ErrorNames `json:"error,omitzero"`
+}
+
+// UnmarshalJSONFrom decodes a fault object and rejects null entries in a faults list.
+func (fs *FaultSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() == 'n' {
+		return errors.New("fault must not be null")
+	}
+	type faultSpecFields FaultSpec
+	return json.UnmarshalDecode(dec, (*faultSpecFields)(fs))
+}
+
+func (fs FaultSpec) resolve() (Fault, error) {
+	fault := Fault{Weight: 1}
+	if fs.Weight != nil {
+		fault.Weight = *fs.Weight
+	}
+	if fs.Error == nil {
+		return fault, nil
+	}
+	if len(fs.Error) == 0 {
+		return Fault{}, errors.New("error must not be an empty list")
+	}
+	fault.Errors = make([]error, 0, len(fs.Error))
+	for i, name := range fs.Error {
+		errValue, err := lookupError(name)
+		if err != nil {
+			return Fault{}, err
+		}
+		if slices.Contains(fs.Error[:i], name) {
+			return Fault{}, fmt.Errorf("error %q is listed twice", name)
+		}
+		fault.Errors = append(fault.Errors, errValue)
+	}
+	return fault, nil
+}
+
+// ErrorNames is one error name or a list of names in the data form.
+type ErrorNames []string
+
+// UnmarshalJSONFrom reads a name or a list of names, and rejects null.
+func (n *ErrorNames) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	switch dec.PeekKind() {
+	case '"':
+		var name string
+		if err := json.UnmarshalDecode(dec, &name); err != nil {
+			return err
+		}
+		*n = ErrorNames{name}
+		return nil
+	case '[':
+		var elements []*string
+		if err := json.UnmarshalDecode(dec, &elements); err != nil {
+			return err
+		}
+		names := make([]string, len(elements))
+		for i, element := range elements {
+			if element == nil {
+				return fmt.Errorf("error %d must not be null", i)
+			}
+			names[i] = *element
+		}
+		*n = names
+		return nil
+	case 'n':
+		return errors.New("error must not be null")
+	default:
+		return errors.New("error must be a name or a list of names")
+	}
 }
 
 // DecodeRules decodes raw, such as a value read from YAML, to a RuleSetSpec. Names are

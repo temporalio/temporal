@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"encoding/json/v2"
 	"testing"
 
 	"go.temporal.io/testx/failpoint"
@@ -17,14 +18,24 @@ func TestSpecSuite(t *testing.T) {
 	parallelsuite.Run(t, &specSuite{})
 }
 
+// TestUnmarshalRuleSpecNull is not part of TestDecode because it needs a populated destination, which
+// DecodeRules never gives it.
+func (s *specSuite) TestUnmarshalRuleSpecNull() {
+	var spec failpoint.RuleSpec
+	s.NoError(json.Unmarshal([]byte(`{"key":"spec.test","activationProbability":1,"fireProbability":1,"scope":{"tenant":"acme"},"errors":null,"faults":[{}]}`), &spec))
+	s.NoError(json.Unmarshal([]byte(`null`), &spec))
+	s.Equal(failpoint.RuleSpec{}, spec)
+}
+
 func (s *specSuite) TestDecode() {
 	typed := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{Key: "undeclared.key"}}}
 	for _, tc := range []struct {
 		name string
 		raw  any
 		want failpoint.RuleSetSpec
-		// wantErr is whether DecodeRules rejects raw.
-		wantErr bool
+		// wantErr is whether DecodeRules rejects raw, and wantErrContains is part of its message.
+		wantErr         bool
+		wantErrContains string
 	}{
 		{
 			name: "nil",
@@ -148,30 +159,31 @@ func (s *specSuite) TestDecode() {
 			raw:     trailingText("{}"),
 			wantErr: true,
 		},
+		{
+			name: "scope entries that are not strings",
+			raw: map[string]any{"rules": []any{map[string]any{
+				"key":   specKey.Name(),
+				"scope": map[string]any{"tenant": 1, "region": false},
+			}}},
+			wantErr:         true,
+			wantErrContains: "/rules/0/scope/region",
+		},
 	} {
 		s.Run(tc.name, func(s *specSuite) {
 			got, err := failpoint.DecodeRules(tc.raw)
 			if tc.wantErr {
 				s.ErrorContains(err, "invalid failpoint rules")
+				s.ErrorContains(err, tc.wantErrContains)
+				// The same input gives the same error every time, whatever the map order.
+				for range 19 {
+					_, again := failpoint.DecodeRules(tc.raw)
+					s.EqualError(again, err.Error())
+				}
 				return
 			}
 			s.NoError(err)
 			s.Equal(tc.want, got)
 		})
-	}
-}
-
-func (s *specSuite) TestDecodeReportsDeterministicErrors() {
-	raw := map[string]any{"rules": []any{map[string]any{
-		"key":   specKey.Name(),
-		"scope": map[string]any{"tenant": 1, "region": false},
-	}}}
-	_, firstErr := failpoint.DecodeRules(raw)
-	s.ErrorContains(firstErr, "/rules/0/scope/region")
-	for range 19 {
-		_, err := failpoint.DecodeRules(raw)
-		s.Error(err)
-		s.Equal(firstErr.Error(), err.Error())
 	}
 }
 
@@ -491,3 +503,282 @@ func (s *specSuite) TestResolveFiveDimensions() {
 type trailingText string
 
 func (j trailingText) MarshalJSON() ([]byte, error) { return []byte(string(j) + " x"), nil }
+
+// TestResolveFaults covers the shorthands of a rule that name errors and the faults list.
+func (s *specSuite) TestResolveFaults() {
+	const fireProbability = 0.5
+	for _, tc := range []struct {
+		name    string
+		key     string
+		fields  map[string]any
+		want    []failpoint.Fault
+		wantErr string
+	}{
+		{
+			name: "errors sorted by name, with a zero weight",
+			fields: map[string]any{
+				"errors": map[string]any{"errrule.Boom": 0.25, "errrule.Bang": 0},
+			},
+			want: []failpoint.Fault{
+				{Weight: 0, Errors: []error{errBang}},
+				{Weight: 0.25, Errors: []error{errBoom}},
+			},
+		},
+		{
+			name: "weights can sum to more than one",
+			fields: map[string]any{
+				"errors": map[string]any{"errrule.Boom": 3, "errrule.Bang": 1},
+			},
+			want: []failpoint.Fault{
+				{Weight: 1, Errors: []error{errBang}},
+				{Weight: 3, Errors: []error{errBoom}},
+			},
+		},
+		{
+			name: "null weight in errors",
+			fields: map[string]any{
+				"errors": map[string]any{"errrule.Boom": nil},
+			},
+			wantErr: `error "errrule.Boom" requires a numeric weight`,
+		},
+		{
+			name: "negative weight in errors",
+			fields: map[string]any{
+				"errors": map[string]any{"errrule.Boom": -1},
+			},
+			wantErr: "faults[0].weight -1 must be finite and not negative",
+		},
+		{
+			name: "unknown name in errors",
+			fields: map[string]any{
+				"errors": map[string]any{"errrule.Unknown": 1},
+			},
+			wantErr: `unknown error "errrule.Unknown"; known errors:`,
+		},
+		{
+			name:    "empty errors",
+			fields:  map[string]any{"errors": map[string]any{}},
+			wantErr: "errors must not be empty",
+		},
+		{
+			name:    "null errors",
+			fields:  map[string]any{"errors": nil},
+			wantErr: "errors must not be null",
+		},
+		{
+			name: "an error name",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": 0.5, "error": "errrule.Boom"}},
+			},
+			want: []failpoint.Fault{{Weight: 0.5, Errors: []error{errBoom}}},
+		},
+		{
+			name: "a list of error names",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": 2, "error": []any{"errrule.Boom", "errrule.Bang"}}},
+			},
+			want: []failpoint.Fault{{Weight: 2, Errors: []error{errBoom, errBang}}},
+		},
+		{
+			name: "a bare fault for a switch",
+			key:  specKey.Name(),
+			fields: map[string]any{
+				"faults": []any{map[string]any{}},
+			},
+			want: []failpoint.Fault{{Weight: 1}},
+		},
+		{
+			name: "a bare fault for a fault key",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": 0.5}},
+			},
+			wantErr: `"errrule.a" is not a switch`,
+		},
+		{
+			name: "several faults in draw order",
+			fields: map[string]any{
+				"faults": []any{
+					map[string]any{"weight": 2, "error": "errrule.Boom"},
+					map[string]any{"weight": 0, "error": "errrule.Bang"},
+				},
+			},
+			want: []failpoint.Fault{
+				{Weight: 2, Errors: []error{errBoom}},
+				{Weight: 0, Errors: []error{errBang}},
+			},
+		},
+		{
+			name: "an omitted fault weight defaults to one",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": "errrule.Boom"}},
+			},
+			want: []failpoint.Fault{{Weight: 1, Errors: []error{errBoom}}},
+		},
+		{
+			name: "a null fault weight defaults to one",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": nil, "error": "errrule.Boom"}},
+			},
+			want: []failpoint.Fault{{Weight: 1, Errors: []error{errBoom}}},
+		},
+		{
+			name: "a null in the error list",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": []any{"errrule.Boom", nil}}},
+			},
+			wantErr: "error 1 must not be null",
+		},
+		{
+			name: "a null error",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": nil}},
+			},
+			wantErr: "error must not be null",
+		},
+		{
+			name: "an error that is a number",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": 3}},
+			},
+			wantErr: "error must be a name or a list of names",
+		},
+		{
+			name: "an empty error list",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": []any{}}},
+			},
+			wantErr: "error must not be an empty list",
+		},
+		{
+			name: "a duplicate in the error list",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": []any{"errrule.Boom", "errrule.Boom"}}},
+			},
+			wantErr: `error "errrule.Boom" is listed twice`,
+		},
+		{
+			name: "an unknown error",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": "errrule.Unknown"}},
+			},
+			wantErr: `unknown error "errrule.Unknown"; known errors:`,
+		},
+		{
+			name: "an unknown error in a list",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"error": []any{"errrule.Boom", "errrule.Unknown"}}},
+			},
+			wantErr: `unknown error "errrule.Unknown"`,
+		},
+		{
+			name:    "an empty list of faults",
+			fields:  map[string]any{"faults": []any{}},
+			wantErr: "faults must not be empty",
+		},
+		{
+			name:    "null faults",
+			fields:  map[string]any{"faults": nil},
+			wantErr: "faults must not be null",
+		},
+		{
+			name:    "a null in the fault list",
+			key:     specKey.Name(),
+			fields:  map[string]any{"faults": []any{nil}},
+			wantErr: "fault must not be null",
+		},
+		{
+			name: "faults with errors",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": 1}},
+				"errors": map[string]any{"errrule.Boom": 1},
+			},
+			wantErr: "errors is not allowed with faults",
+		},
+		{
+			name: "a fault with an unknown field",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"weight": 1, "delay": "1s"}},
+			},
+			wantErr: "unknown object member name",
+		},
+		{
+			name: "a fault with an old probability field",
+			fields: map[string]any{
+				"faults": []any{map[string]any{"probability": 1, "error": "errrule.Boom"}},
+			},
+			wantErr: "unknown object member name",
+		},
+	} {
+		s.Run(tc.name, func(s *specSuite) {
+			key := tc.key
+			if key == "" {
+				key = errorRuleKey.Name()
+			}
+			tc.fields["key"] = key
+			tc.fields["activationProbability"] = 1
+			tc.fields["fireProbability"] = fireProbability
+			spec, err := failpoint.DecodeRules(map[string]any{"rules": []any{tc.fields}})
+			var set failpoint.RuleSet
+			if err == nil {
+				set, err = spec.Resolve(nil, 1)
+			}
+			if tc.wantErr != "" {
+				s.ErrorContains(err, tc.wantErr)
+				return
+			}
+			s.NoError(err)
+			s.Equal(failpoint.RuleSet{
+				Seed: 1,
+				Rules: []failpoint.Rule{{
+					Key:                   failpoint.KeyPattern(key),
+					ActivationProbability: 1,
+					FireProbability:       fireProbability,
+					Faults:                tc.want,
+				}},
+			}, set)
+		})
+	}
+}
+
+func (s *specSuite) TestErrorRulesRequireFireProbability() {
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+	}{
+		{
+			name:   "errors shorthand with missing fire probability",
+			fields: map[string]any{"errors": map[string]any{"errrule.Boom": 1}},
+		},
+		{
+			name: "explicit faults with null fire probability",
+			fields: map[string]any{
+				"faults":          []any{map[string]any{"error": "errrule.Boom"}},
+				"FireProbability": nil,
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *specSuite) {
+			tc.fields["key"] = errorRuleKey.Name()
+			tc.fields["activationProbability"] = 1
+			spec, err := failpoint.DecodeRules(map[string]any{"rules": []any{tc.fields}})
+			s.NoError(err)
+			_, err = spec.Resolve(nil, 1)
+			s.ErrorContains(err, "fireProbability is required")
+		})
+	}
+}
+
+func (s *specSuite) TestResolvedRuleReturnsDeclaredError() {
+	spec, err := failpoint.DecodeRules(map[string]any{"rules": []any{map[string]any{
+		"key":                   errorRuleKey.Name(),
+		"activationProbability": 1,
+		"fireProbability":       1,
+		"errors":                map[string]any{"errrule.Boom": 1},
+	}}})
+	s.NoError(err)
+	set, err := spec.Resolve(nil, 1)
+	s.NoError(err)
+	registry := failpoint.NewRegistry()
+	s.NoError(registry.SetRules(set))
+	s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
+}

@@ -197,7 +197,7 @@ func errorValueProblem(err error) string {
 	switch value.Kind() {
 	case reflect.Chan, reflect.Func, reflect.Map, reflect.Pointer, reflect.Slice:
 		if value.IsNil() {
-			return fmt.Sprintf("has a typed-nil error of type %T", err)
+			return fmt.Sprintf("is a typed-nil error of type %T", err)
 		}
 	default:
 	}
