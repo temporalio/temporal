@@ -31,7 +31,6 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
-	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/tests/testcore"
@@ -129,23 +128,27 @@ func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringActivit
 	var activityFinishedAt time.Time
 	var workflowFinishedAt time.Time
 
+	const expectedActivityAttempts = 3 // activity should be executed 3 times
 	var activityCompleted atomic.Int32
 	var wg sync.WaitGroup
+	wg.Add(1)
+	releaseActivityWait := sync.OnceFunc(wg.Done)
+	defer releaseActivityWait() // Release the waiter if the expected activity never finishes.
 
 	// we need schedule_to_close timeout to fire when 3rd retry is running
 	// with 2 sec run time and 1 sec between retries 3rd retry will start around 2+1+2+1=6 sec
 	// with 2 sec run time it will finish at 8 sec
 	// schedule to close is set to 7 sec. This way schedule to close timeout should fire.
 	activityFunction := func() (string, error) {
-		defer wg.Done()
 		activityErr := errors.New("bad-luck-please-retry") //nolint:err113
 		time.Sleep(2 * time.Second)                        //nolint:forbidigo
-		activityCompleted.Add(1)
-		activityFinishedAt = time.Now().UTC()
+		if activityCompleted.Add(1) == expectedActivityAttempts {
+			activityFinishedAt = time.Now().UTC()
+			releaseActivityWait()
+		}
 		return "", activityErr
 	}
 
-	wg.Add(3) // activity should be executed 3 times
 	workflowFn := func(ctx workflow.Context) (string, error) {
 		var ret string
 		err := workflow.ExecuteActivity(workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
@@ -180,8 +183,8 @@ func (s *ActivityClientTestSuite) TestActivityScheduleToClose_FiredDuringActivit
 
 	// we expect activities to be executed 3 times. Wait for the last activity to finish
 	workflowFinishedAt = time.Now().UTC()
-	wg.Wait() // Wait for activity to finish
-	s.Equal(int32(3), activityCompleted.Load())
+	s.Join(&wg) // Wait for activity to finish
+	s.Equal(int32(expectedActivityAttempts), activityCompleted.Load())
 	s.True(activityFinishedAt.After(workflowFinishedAt))
 }
 
@@ -485,7 +488,7 @@ func (s *ActivityTestSuite) TestActivityHeartBeatWorkflow_Success() {
 	s.Equal(1, activityExecutedCount)
 
 	// go over history and verify that the activity task scheduled event has header on it
-	events := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	events := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: id,
 		RunId:      we.GetRunId(),
 	})
@@ -684,7 +687,7 @@ func (s *ActivityTestSuite) TestActivityRetry() {
 		env.Logger.Info("Processing workflow task:", tag.Counter(i))
 		_, err := poller.PollAndProcessWorkflowTask(testcore.WithRetries(1))
 		if err != nil {
-			s.PrintHistoryEvents(env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+			s.PrintHistoryEvents(env.RequireHistory(s, &commonpb.WorkflowExecution{
 				WorkflowId: tv.WorkflowID(),
 				RunId:      we.GetRunId(),
 			}))
@@ -982,10 +985,30 @@ func (s *ActivityTestSuite) TestTryActivityCancellationFromWorkflow() {
 		}}, nil
 	}
 
+	// Hold the activity after it starts so cancellation targets a running task.
+	// Release it only after the cancellation command is recorded, making its next
+	// heartbeat deterministically observe CancelRequested.
+	activityStartedCh := make(chan *workflowservice.PollActivityTaskQueueResponse, 1)
+	continueActivityCh := make(chan struct{})
+	type activityPollResult struct {
+		err      error
+		canceled bool
+	}
+	activityPollResultCh := make(chan activityPollResult, 1)
+	var continueActivityOnce sync.Once
+	continueActivity := func() {
+		continueActivityOnce.Do(func() {
+			close(continueActivityCh)
+		})
+	}
+	defer continueActivity()
+
+	var activityHandlerErr error
 	activityCanceled := false
 	atHandler := func(task *workflowservice.PollActivityTaskQueueResponse) (*commonpb.Payloads, bool, error) {
-		s.Equal(id, task.WorkflowExecution.GetWorkflowId())
-		s.Equal(activityName, task.ActivityType.GetName())
+		activityStartedCh <- task
+		<-continueActivityCh
+
 		for i := range 10 {
 			env.Logger.Info("Heartbeating for activity", tag.ActivityID(task.ActivityId), tag.Counter(i))
 			response, err := env.FrontendClient().RecordActivityTaskHeartbeat(s.Context(),
@@ -998,7 +1021,10 @@ func (s *ActivityTestSuite) TestTryActivityCancellationFromWorkflow() {
 				activityCanceled = true
 				return payloads.EncodeString("Activity Cancelled"), true, nil
 			}
-			s.NoError(err)
+			if err != nil {
+				activityHandlerErr = err
+				return nil, false, err
+			}
 			time.Sleep(10 * time.Millisecond) //nolint:forbidigo
 		}
 		return payloads.EncodeString("Activity Result"), false, nil
@@ -1018,36 +1044,48 @@ func (s *ActivityTestSuite) TestTryActivityCancellationFromWorkflow() {
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.True(err == nil || errors.Is(err, testcore.ErrNoTasks))
 
-	cancelCh := make(chan struct{})
 	go func() {
-		env.Logger.Info("Trying to cancel the task in a different thread")
-		// Send signal so that worker can send an activity cancel
-		_, err1 := env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
-			Namespace: env.Namespace().String(),
-			WorkflowExecution: &commonpb.WorkflowExecution{
-				WorkflowId: id,
-				RunId:      we.RunId,
-			},
-			SignalName: "my signal",
-			Input:      nil,
-			Identity:   identity,
-		})
-		s.NoError(err1)
-
-		scheduleActivity = false
-		requestCancellation = true
-		_, err2 := poller.PollAndProcessWorkflowTask()
-		s.NoError(err2)
-		close(cancelCh)
+		pollErr := poller.PollAndProcessActivityTask(false)
+		if activityHandlerErr != nil {
+			pollErr = errors.Join(pollErr, activityHandlerErr)
+		}
+		activityPollResultCh <- activityPollResult{err: pollErr, canceled: activityCanceled}
 	}()
 
-	env.Logger.Info("Start activity.")
-	err = poller.PollAndProcessActivityTask(false)
-	s.True(err == nil || errors.Is(err, testcore.ErrNoTasks))
+	var activityTask *workflowservice.PollActivityTaskQueueResponse
+	ctx := s.Context()
+	select {
+	case activityTask = <-activityStartedCh:
+	case result := <-activityPollResultCh:
+		s.NoError(result.err)
+		s.FailNow("activity poll completed before the activity started")
+	case <-ctx.Done():
+		s.FailNowf("activity poll did not start before the test context ended", "error: %v", ctx.Err())
+	}
+	s.Equal(id, activityTask.WorkflowExecution.GetWorkflowId())
+	s.Equal(activityName, activityTask.ActivityType.GetName())
 
-	env.Logger.Info("Waiting for cancel to complete.", tag.WorkflowRunID(we.RunId))
-	await.Rcv(s.T(), cancelCh)
-	s.True(activityCanceled, "Activity was not cancelled.")
+	_, err = env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: id,
+			RunId:      we.RunId,
+		},
+		SignalName: "my signal",
+		Input:      nil,
+		Identity:   identity,
+	})
+	s.NoError(err)
+
+	scheduleActivity = false
+	requestCancellation = true
+	_, err = poller.PollAndProcessWorkflowTask()
+	s.NoError(err)
+	continueActivity()
+
+	result := s.Rcv(activityPollResultCh)
+	s.NoError(result.err)
+	s.True(result.canceled, "Activity was not cancelled.")
 	env.Logger.Info("Activity cancelled.", tag.WorkflowRunID(we.RunId))
 }
 
@@ -1549,6 +1587,6 @@ func (s *ActivityClientTestSuite) TestActivity_AttemptsExceeded() {
 	s.ErrorAs(activityError, &applicationErr)
 	s.Equal("non-retryable-error", applicationErr.Message())
 
-	history := env.GetHistory(string(env.Namespace()), &commonpb.WorkflowExecution{WorkflowId: workflowRun.GetID()})
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: workflowRun.GetID()})
 	s.ContainsHistory(`ActivityTaskFailed`, &historypb.History{Events: history})
 }

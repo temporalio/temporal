@@ -13,6 +13,17 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+// SentinelRequestID derives the request ID of the dummy workflow a CHASM-path
+// CreateSchedule writes at the V1 key. It differs from the request's own ID so
+// the dummy and a real V1 scheduler never dedup into each other. Returns "" for
+// an empty request ID (history then assigns a random one).
+func SentinelRequestID(requestID string) string {
+	if requestID == "" {
+		return ""
+	}
+	return "schedule-sentinel:" + requestID
+}
+
 func generateRequestID(scheduler *Scheduler, backfillID string, nominal, actual time.Time) string {
 	return schedulerinternal.GenerateRequestID(
 		scheduler.NamespaceId,
@@ -42,10 +53,17 @@ func newTaggedLogger(baseLogger log.Logger, scheduler *Scheduler) log.Logger {
 
 // newTaggedMetricsHandler returns a metrics handler tagged with the Scheduler's namespace and backend.
 func newTaggedMetricsHandler(baseHandler metrics.Handler, scheduler *Scheduler) metrics.Handler {
-	return baseHandler.WithTags(
-		metrics.NamespaceTag(scheduler.Namespace),
+	return newNamespaceTaggedMetricsHandler(baseHandler, scheduler.Namespace)
+}
+
+// newNamespaceTaggedMetricsHandler carries the V1-compatible label set; see
+// metrics.ScheduleSDKCompatTags.
+func newNamespaceTaggedMetricsHandler(baseHandler metrics.Handler, namespace string) metrics.Handler {
+	return baseHandler.WithTags(append(
+		metrics.ScheduleSDKCompatTags(),
+		metrics.NamespaceTag(namespace),
 		metrics.StringTag(metrics.ScheduleBackendTag, metrics.ScheduleBackendChasm),
-	)
+	)...)
 }
 
 // Outcomes for task-lifecycle counters (e.g. ScheduleIdleTask). Mutually
@@ -65,6 +83,16 @@ const (
 // ReasonTag, so the fired path sets this sentinel to keep the label set
 // identical.
 const reasonNone metrics.ReasonString = "none"
+
+// Outcomes and reasons for ScheduleCallbackReattach. not_found synthesizes a
+// completion, so it is recorded distinctly from already_closed.
+const (
+	outcomeReattachAttached  = "attached"
+	outcomeReattachCompleted = "completed"
+
+	reasonReattachNotFound      metrics.ReasonString = "not_found"
+	reasonReattachAlreadyClosed metrics.ReasonString = "already_closed"
+)
 
 // validateTaskHighWaterMark validates a component's lastProcessedTime against a
 // task timestamp. A task is valid if its scheduled time is after the high water mark.

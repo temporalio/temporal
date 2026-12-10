@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -17,9 +19,12 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 )
 
 func testWorkerCommandsTask() *tasks.WorkerCommandsTask {
@@ -47,6 +52,7 @@ func TestExecute_FeatureFlagOff_DropsTask(t *testing.T) {
 	d := &Dispatcher{
 		config: &configs.Config{
 			EnableCancelActivityWorkerCommand: func(string) bool { return false },
+			WorkerCommandsDispatchTimeout:     func() time.Duration { return 10 * time.Second },
 		},
 		logger: log.NewNoopLogger(),
 	}
@@ -60,6 +66,7 @@ func TestExecute_EmptyCommands_DropsTask(t *testing.T) {
 	d := &Dispatcher{
 		config: &configs.Config{
 			EnableCancelActivityWorkerCommand: func(string) bool { return true },
+			WorkerCommandsDispatchTimeout:     func() time.Duration { return 10 * time.Second },
 		},
 		logger: log.NewNoopLogger(),
 	}
@@ -81,6 +88,7 @@ func TestExecute_DispatchSuccess(t *testing.T) {
 		matchingClient: mockClient,
 		config: &configs.Config{
 			EnableCancelActivityWorkerCommand: func(string) bool { return true },
+			WorkerCommandsDispatchTimeout:     func() time.Duration { return 10 * time.Second },
 		},
 		metricsHandler: metricsHandler,
 		logger:         log.NewNoopLogger(),
@@ -114,6 +122,19 @@ func TestExecute_DispatchSuccess(t *testing.T) {
 		"dispatch request must use TASK_QUEUE_KIND_WORKER_COMMANDS, not TASK_QUEUE_KIND_NORMAL")
 	require.Equal(t, task.Destination, capturedReq.TaskQueue.Name)
 
+	// Verify that the dispatch request includes the metadata proxies need to
+	// recognize a system payload and that workers can still decode the original
+	// commands from the binary protobuf body.
+	payload := capturedReq.GetRequest().GetStartOperation().GetPayload()
+	require.Equal(t, map[string][]byte{
+		"encoding":                           []byte("binary/protobuf"),
+		"messageType":                        []byte("temporal.api.nexusservices.workerservice.v1.ExecuteCommandsRequest"),
+		commonnexus.SystemPayloadMetadataKey: []byte("true"),
+	}, payload.GetMetadata())
+	var request workerservicepb.ExecuteCommandsRequest
+	require.NoError(t, proto.Unmarshal(payload.GetData(), &request))
+	protorequire.ProtoEqual(t, &workerservicepb.ExecuteCommandsRequest{Commands: task.Commands}, &request)
+
 	requireMetricValue(t, capture.Snapshot(), "success")
 }
 
@@ -128,6 +149,7 @@ func TestExecute_DispatchRPCError(t *testing.T) {
 		matchingClient: mockClient,
 		config: &configs.Config{
 			EnableCancelActivityWorkerCommand: func(string) bool { return true },
+			WorkerCommandsDispatchTimeout:     func() time.Duration { return 10 * time.Second },
 		},
 		metricsHandler: metricsHandler,
 		logger:         log.NewNoopLogger(),
@@ -155,6 +177,7 @@ func TestExecute_UpstreamTimeout(t *testing.T) {
 		matchingClient: mockClient,
 		config: &configs.Config{
 			EnableCancelActivityWorkerCommand: func(string) bool { return true },
+			WorkerCommandsDispatchTimeout:     func() time.Duration { return 10 * time.Second },
 		},
 		metricsHandler: metricsHandler,
 		logger:         log.NewNoopLogger(),
@@ -169,11 +192,7 @@ func TestExecute_UpstreamTimeout(t *testing.T) {
 
 	task := testWorkerCommandsTask()
 	err := d.Execute(context.Background(), task, "test-namespace")
-	require.Error(t, err)
-
-	var he *nexus.HandlerError
-	require.ErrorAs(t, err, &he)
-	require.Equal(t, nexus.HandlerErrorTypeUpstreamTimeout, he.Type)
+	require.NoError(t, err, "upstream timeout should not be retried — worker is likely gone")
 
 	requireMetricValue(t, capture.Snapshot(), "no_poller")
 }
@@ -197,7 +216,7 @@ func TestHandleError_WorkerError_ReturnNil(t *testing.T) {
 	requireMetricValue(t, capture.Snapshot(), "worker_error")
 }
 
-func TestHandleError_UpstreamTimeout_ReturnRetryable(t *testing.T) {
+func TestHandleError_UpstreamTimeout_ReturnNil(t *testing.T) {
 	metricsHandler := metricstest.NewCaptureHandler()
 	capture := metricsHandler.StartCapture()
 	defer metricsHandler.StopCapture(capture)
@@ -210,11 +229,7 @@ func TestHandleError_UpstreamTimeout_ReturnRetryable(t *testing.T) {
 	handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeUpstreamTimeout, "upstream timeout")
 	task := testWorkerCommandsTask()
 	err := d.handleError(handlerErr, task, "test-namespace")
-	require.Error(t, err, "upstream timeout should be retried")
-
-	var he *nexus.HandlerError
-	require.ErrorAs(t, err, &he)
-	require.Equal(t, nexus.HandlerErrorTypeUpstreamTimeout, he.Type)
+	require.NoError(t, err, "upstream timeout should not be retried — worker is likely gone")
 
 	requireMetricValue(t, capture.Snapshot(), "no_poller")
 }

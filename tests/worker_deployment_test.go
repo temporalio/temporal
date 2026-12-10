@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bits-and-blooms/bloom/v3"
+	"github.com/dgryski/go-farm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
@@ -19,6 +21,8 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testvars"
@@ -206,7 +210,7 @@ func (s *WorkerDeploymentSuite) TestForceCAN_NoOpenWFS() {
 		WorkflowId: workflowID,
 	}
 
-	err = env.SendSignal(env.Namespace().String(), workflowExecution, workerdeployment.ForceCANSignalName, nil, env.Tv().ClientIdentity())
+	err = env.SendSignal(env.Namespace(), workflowExecution, workerdeployment.ForceCANSignalName, nil, env.Tv().ClientIdentity())
 	s.NoError(err)
 
 	// Verify if the state is intact even after a CAN
@@ -268,7 +272,7 @@ func (s *WorkerDeploymentSuite) TestForceCAN_WithOverrideState() {
 		WorkflowId: workflowID,
 	}
 
-	err = env.SendSignal(env.Namespace().String(), workflowExecution, workerdeployment.ForceCANSignalName, signalPayload, env.Tv().ClientIdentity())
+	err = env.SendSignal(env.Namespace(), workflowExecution, workerdeployment.ForceCANSignalName, signalPayload, env.Tv().ClientIdentity())
 	s.NoError(err)
 
 	// Verify that the override state is used after CAN
@@ -313,6 +317,188 @@ func (s *WorkerDeploymentSuite) TestDeploymentVersionLimits() {
 
 	// pollers of the second TQ in the same deployment version should be rejected
 	s.pollFromDeploymentExpectFail(env, secondDeploymentVersionOne.WithTaskQueueNumber(2), expectedErrorMaxTaskQueues)
+}
+
+func (s *WorkerDeploymentSuite) TestDeploymentVersionTaskQueueFamilyLimitAllowsNewType() {
+	env := s.newTestEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingMaxTaskQueuesInDeploymentVersion, 1),
+	)
+	tv := env.Tv()
+
+	go s.pollFromDeployment(env, tv)
+	s.ensureCreateVersionWithExpectedTaskQueues(env, tv, 1)
+
+	deploymentWorkflowID := workerdeployment.GenerateDeploymentWorkflowID(tv.DeploymentSeries())
+	metricCapture := env.StartNamespaceMetricCapture()
+	metricOutcomeCount := func(outcome string) int {
+		count := 0
+		for _, recording := range metricCapture.Metric(metrics.WorkerDeploymentTaskQueueFamilyBloomFilterOutcome.Name()) {
+			if recording.Tags["outcome"] == outcome {
+				count++
+			}
+		}
+		return count
+	}
+
+	expectedError := func(taskQueue *testvars.TestVars) string {
+		return fmt.Sprintf(
+			"cannot add task queue %v since maximum number of task queues (1) have been registered in deployment",
+			taskQueue.TaskQueue().GetName(),
+		)
+	}
+
+	// The first over-limit registration reaches the Version workflow and populates the lazy summary cache.
+	firstRejectedTaskQueue := tv.WithTaskQueueNumber(2)
+	s.pollFromDeploymentExpectFail(env, firstRejectedTaskQueue, expectedError(firstRejectedTaskQueue))
+
+	var taskQueueFamilySummary *deploymentspb.TaskQueueFamilySummary
+	s.Await(func(s *WorkerDeploymentSuite) {
+		queryResult, err := env.SdkClient().QueryWorkflow(
+			s.Context(),
+			deploymentWorkflowID,
+			"",
+			workerdeployment.QueryDescribeDeployment,
+		)
+		if err != nil {
+			s.NoError(err)
+			return
+		}
+
+		var queryResponse deploymentspb.QueryDescribeWorkerDeploymentResponse
+		if err := queryResult.Get(&queryResponse); err != nil {
+			s.NoError(err)
+			return
+		}
+		versionSummary := queryResponse.GetState().GetVersions()[tv.DeploymentVersionString()]
+		if versionSummary == nil {
+			s.NotNil(versionSummary)
+			return
+		}
+		taskQueueFamilySummary = versionSummary.GetTaskQueueFamilySummary()
+		if taskQueueFamilySummary == nil {
+			s.NotNil(taskQueueFamilySummary)
+			return
+		}
+		s.Equal(int32(1), taskQueueFamilySummary.GetCount())
+		s.NotZero(taskQueueFamilySummary.GetBloomFilterSize())
+		s.NotZero(taskQueueFamilySummary.GetBloomFilterHashCount())
+		s.NotEmpty(taskQueueFamilySummary.GetBloomFilterWords())
+	})
+
+	go pollActivityFromDeployment(s.Context(), env.TestEnv, tv)
+	s.Await(func(s *WorkerDeploymentSuite) {
+		resp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(
+			s.Context(),
+			&workflowservice.DescribeWorkerDeploymentVersionRequest{
+				Namespace:         env.Namespace().String(),
+				DeploymentVersion: tv.ExternalDeploymentVersion(),
+			},
+		)
+		s.NoError(err)
+		s.ProtoElementsMatch(
+			[]*deploymentpb.WorkerDeploymentVersionInfo_VersionTaskQueueInfo{
+				{Name: tv.TaskQueue().GetName(), Type: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+				{Name: tv.TaskQueue().GetName(), Type: enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+			},
+			resp.GetWorkerDeploymentVersionInfo().GetTaskQueueInfos(),
+		)
+	})
+	s.Await(func(s *WorkerDeploymentSuite) {
+		s.Equal(1, metricOutcomeCount("accepted"))
+	})
+
+	words := make([]uint64, len(taskQueueFamilySummary.GetBloomFilterWords()))
+	for index, word := range taskQueueFamilySummary.GetBloomFilterWords() {
+		words[index] = uint64(word)
+	}
+	filter := bloom.FromWithM(
+		words,
+		uint(taskQueueFamilySummary.GetBloomFilterSize()),
+		uint(taskQueueFamilySummary.GetBloomFilterHashCount()),
+	)
+	var falsePositiveTaskQueue *testvars.TestVars
+	for taskQueueNumber := 2; taskQueueNumber < 1000; taskQueueNumber++ {
+		candidate := tv.WithTaskQueueNumber(taskQueueNumber)
+		if filter.TestString(candidate.TaskQueue().GetName()) {
+			falsePositiveTaskQueue = candidate
+			break
+		}
+	}
+	s.NotNil(falsePositiveTaskQueue, "expected to find a Bloom filter false positive")
+	currentDeploymentRunID := func() string {
+		describeResponse, err := env.FrontendClient().DescribeWorkflowExecution(
+			s.Context(),
+			&workflowservice.DescribeWorkflowExecutionRequest{
+				Namespace: env.Namespace().String(),
+				Execution: &commonpb.WorkflowExecution{WorkflowId: deploymentWorkflowID},
+			},
+		)
+		s.NoError(err)
+		runID := describeResponse.GetWorkflowExecutionInfo().GetExecution().GetRunId()
+		s.NotEmpty(runID)
+		return runID
+	}
+	firstRelevantRunID := currentDeploymentRunID()
+
+	s.pollFromDeploymentExpectFail(env, falsePositiveTaskQueue, expectedError(falsePositiveTaskQueue))
+	s.Await(func(s *WorkerDeploymentSuite) {
+		s.Equal(1, metricOutcomeCount("false_positive"))
+	})
+
+	var rejectedTaskQueue *testvars.TestVars
+	for taskQueueNumber := 2; taskQueueNumber < 1000; taskQueueNumber++ {
+		candidate := tv.WithTaskQueueNumber(taskQueueNumber)
+		if !filter.TestString(candidate.TaskQueue().GetName()) {
+			rejectedTaskQueue = candidate
+			break
+		}
+	}
+	s.NotNil(rejectedTaskQueue, "expected to find a task queue that is definitely absent from the Bloom filter")
+
+	s.pollFromDeploymentExpectFail(env, rejectedTaskQueue, expectedError(rejectedTaskQueue))
+	s.Await(func(s *WorkerDeploymentSuite) {
+		s.Equal(1, metricOutcomeCount("rejected"))
+		s.Len(metricCapture.Metric(metrics.WorkerDeploymentTaskQueueFamilyBloomFilterOutcome.Name()), 3)
+	})
+
+	registerWorkerUpdateID := func(taskQueue *testvars.TestVars) string {
+		return fmt.Sprintf(
+			"%s%v-%v-%d",
+			workerdeployment.AutoCreateRequestIDPrefix,
+			farm.Fingerprint64([]byte(taskQueue.BuildID())),
+			farm.Fingerprint64([]byte(taskQueue.TaskQueue().GetName())),
+			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		)
+	}
+	acceptedUpdateIDs := make(map[string]bool)
+	lastRelevantRunID := currentDeploymentRunID()
+	for runID := firstRelevantRunID; ; {
+		var nextRunID string
+		for _, event := range env.RequireHistory(s, &commonpb.WorkflowExecution{
+			WorkflowId: deploymentWorkflowID,
+			RunId:      runID,
+		}) {
+			if accepted := event.GetWorkflowExecutionUpdateAcceptedEventAttributes(); accepted != nil {
+				acceptedUpdateIDs[accepted.GetProtocolInstanceId()] = true
+			}
+			if continuedAsNew := event.GetWorkflowExecutionContinuedAsNewEventAttributes(); continuedAsNew != nil {
+				nextRunID = continuedAsNew.GetNewExecutionRunId()
+			}
+		}
+		if runID == lastRelevantRunID {
+			break
+		}
+		s.NotEmpty(nextRunID, "expected Deployment workflow run %q to continue as new", runID)
+		runID = nextRunID
+	}
+	s.True(
+		acceptedUpdateIDs[registerWorkerUpdateID(falsePositiveTaskQueue)],
+		"expected the Bloom false-positive registration update to be accepted",
+	)
+	s.False(
+		acceptedUpdateIDs[registerWorkerUpdateID(rejectedTaskQueue)],
+		"task queue registration update was accepted by the Deployment workflow",
+	)
 }
 
 func (s *WorkerDeploymentSuite) TestNamespaceDeploymentsLimit() {
@@ -2479,7 +2665,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentCurrentVersion_NoPollers(
 			},
 			LastModifierIdentity: env.Tv().ClientIdentity(),
 		}, resp.GetWorkerDeploymentInfo())
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 
 	// that poller's task queue should have the current versioning info
 	env.waitForTaskQueueVersioningInfo(s, env.Tv().TaskQueue(), env.Tv().DeploymentVersionString(), "", 0)
@@ -2535,7 +2721,7 @@ func (s *WorkerDeploymentSuite) TestSetWorkerDeploymentRampingVersion_NoPollers(
 			},
 			LastModifierIdentity: env.Tv().ClientIdentity(),
 		}, resp.GetWorkerDeploymentInfo())
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 
 	// that poller's task queue should have the ramping version info
 	env.waitForTaskQueueVersioningInfo(s, env.Tv().TaskQueue(), worker_versioning.UnversionedVersionId, env.Tv().DeploymentVersionString(), 5)
@@ -2715,7 +2901,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// start ramping traffic back to v1
 	setRampingUpdateTime := timestamppb.Now()
@@ -2769,7 +2955,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// Set version v1 as the current version; this shall drain out v2
 	newCurrentV1UpdateTime := timestamppb.Now()
@@ -2834,7 +3020,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// Roll out a new version v3 and set it to current
 	v3CreateTime := timestamppb.Now()
@@ -2915,7 +3101,7 @@ func (s *WorkerDeploymentSuite) TestDrainRollbackedVersion() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 }
 
 // Test that rolling back to a drained version works
@@ -3076,7 +3262,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_AfterDrained() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 
 	// start ramping traffic back to v1
 	setRampingUpdateTime := timestamppb.Now()
@@ -3130,7 +3316,7 @@ func (s *WorkerDeploymentSuite) TestSetRampingVersion_AfterDrained() {
 				LastModifierIdentity: tv2.ClientIdentity(),
 			},
 		})
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 }
 
 func (s *WorkerDeploymentSuite) TestDeleteWorkerDeployment_ValidDelete() {
@@ -3165,7 +3351,7 @@ func (s *WorkerDeploymentSuite) TestDeleteWorkerDeployment_ValidDelete() {
 		},
 	}
 
-	err = env.SendSignal(env.Namespace().String(), workflowExecution, workerdeployment.SyncDrainageSignalName, signalPayload, env.Tv().ClientIdentity())
+	err = env.SendSignal(env.Namespace(), workflowExecution, workerdeployment.SyncDrainageSignalName, signalPayload, env.Tv().ClientIdentity())
 	s.NoError(err)
 
 	// Stop the poller so it doesn't keep polling
@@ -3664,7 +3850,7 @@ func (s *WorkerDeploymentSuite) startAndValidateWorkerDeployments(
 			}
 			s.True(deploymentSummaryFound)
 		}
-	}, time.Second*10, time.Millisecond*1000)
+	}, await.PollBackoff(time.Millisecond*1000))
 }
 
 func (s *WorkerDeploymentSuite) validateWorkerDeploymentCount(

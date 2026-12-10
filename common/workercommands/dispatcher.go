@@ -4,17 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
-	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	workerservicepb "go.temporal.io/api/nexusservices/workerservice/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
-	"go.temporal.io/server/common/debug"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -22,13 +19,9 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/tasks"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
-	DispatchTimeout = time.Second * 10 * debug.TimeoutMultiplier
-	MaxTaskAttempts = 3
-
 	// Nexus service and operation names for worker commands.
 	// TODO: Replace with workerservicepb.WorkerService.ServiceName and
 	// workerservicepb.WorkerService.ExecuteCommands.Name() once the Nexus service
@@ -41,17 +34,15 @@ const (
 //
 // Failure scenarios:
 //   - No worker polling: matching returns RequestTimeout -> *nexus.HandlerError{Type: UpstreamTimeout}.
-//     Retryable -- worker may come up later.
+//     Not retried — if no poller appeared within the dispatch timeout, the worker is likely gone.
 //   - Worker crashes after receiving the task: matching blocks waiting for a response until
 //     context deadline, then returns RequestTimeout. Indistinguishable from "no worker polling".
-//     Safe to retry because commands are idempotent (e.g., cancelling a missing activity is a
-//     no-op success per the worker contract).
 //   - Transport/RPC failure: *nexus.HandlerError. Retryable.
 //   - Worker failure (worker explicitly returns error): *temporal.ApplicationError or
 //     *temporal.CanceledError. Permanent — the worker contract requires success for all
 //     defined commands, so this indicates a bug or version incompatibility.
 //
-// Callers are responsible for enforcing retry limits (see MaxTaskAttempts).
+// Callers are responsible for enforcing retry limits (see WorkerCommandsMaxAttempts dynamic config).
 // These commands are best-effort — the activity will eventually time out anyway —
 // so excessive retries waste resources.
 type Dispatcher struct {
@@ -80,6 +71,9 @@ func (d *Dispatcher) Execute(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
+	// Workflow heartbeat notifications are worker commands that dispatch directly to avoid
+	// outbound queue delays. See service/history/workflow/workflow_heartbeat_notification.go.
+	// TODO: Unify worker command delivery mechanisms.
 	if !d.config.EnableCancelActivityWorkerCommand(namespaceName) {
 		d.logger.Info("Worker commands feature disabled, dropping task",
 			tag.WorkflowNamespace(namespaceName),
@@ -95,10 +89,35 @@ func (d *Dispatcher) Execute(
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, DispatchTimeout)
+	ctx, cancel := context.WithTimeout(ctx, d.config.WorkerCommandsDispatchTimeout())
 	defer cancel()
 
 	return d.dispatchToWorker(ctx, task, namespaceName)
+}
+
+// NewDispatchRequest builds the request to send worker commands to a worker control queue.
+func NewDispatchRequest(namespaceID, controlQueue string, commands []*workerpb.WorkerCommand) (*matchingservice.DispatchNexusTaskRequest, error) {
+	// SDK Core decodes the binary protobuf body directly.
+	requestPayload, err := commonnexus.EncodeSystemPayload(&workerservicepb.ExecuteCommandsRequest{Commands: commands})
+	if err != nil {
+		return nil, fmt.Errorf("failed to encode worker commands request: %w", err)
+	}
+	return &matchingservice.DispatchNexusTaskRequest{
+		NamespaceId: namespaceID,
+		TaskQueue: &taskqueuepb.TaskQueue{
+			Name: controlQueue,
+			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
+		},
+		Request: &nexuspb.Request{
+			Variant: &nexuspb.Request_StartOperation{
+				StartOperation: &nexuspb.StartOperationRequest{
+					Service:   ServiceName,
+					Operation: OperationName,
+					Payload:   requestPayload,
+				},
+			},
+		},
+	}, nil
 }
 
 func (d *Dispatcher) dispatchToWorker(
@@ -106,44 +125,11 @@ func (d *Dispatcher) dispatchToWorker(
 	task *tasks.WorkerCommandsTask,
 	namespaceName string,
 ) error {
-	request := &workerservicepb.ExecuteCommandsRequest{
-		Commands: task.Commands,
-	}
-	// Encode as binary/protobuf using the standard Temporal payload format.
-	// Worker commands are handled directly by SDK Core (not by lang-SDK Nexus handlers),
-	// so we use binary/protobuf which Core can decode natively via prost. The standard
-	// payload.Encode() uses json/protobuf encoding, which Core does not support because
-	// it normally delegates Nexus payload deserialization to the lang SDK.
-	requestData, err := proto.Marshal(request)
+	request, err := NewDispatchRequest(task.NamespaceID, task.Destination, task.Commands)
 	if err != nil {
-		return fmt.Errorf("failed to encode worker commands request: %w", err)
+		return err
 	}
-	requestPayload := &commonpb.Payload{
-		Metadata: map[string][]byte{
-			"encoding": []byte("binary/protobuf"),
-		},
-		Data: requestData,
-	}
-
-	nexusRequest := &nexuspb.Request{
-		Header: map[string]string{},
-		Variant: &nexuspb.Request_StartOperation{
-			StartOperation: &nexuspb.StartOperationRequest{
-				Service:   ServiceName,
-				Operation: OperationName,
-				Payload:   requestPayload,
-			},
-		},
-	}
-
-	resp, err := d.matchingClient.DispatchNexusTask(ctx, &matchingservice.DispatchNexusTaskRequest{
-		NamespaceId: task.NamespaceID,
-		TaskQueue: &taskqueuepb.TaskQueue{
-			Name: task.Destination,
-			Kind: enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS,
-		},
-		Request: nexusRequest,
-	})
+	resp, err := d.matchingClient.DispatchNexusTask(ctx, request)
 	if err != nil {
 		d.recordCommandMetrics(task.Commands, namespaceName, "rpc_error")
 		return fmt.Errorf("failed to dispatch worker commands to control queue %s: %w", task.Destination, err)
@@ -163,10 +149,12 @@ func (d *Dispatcher) handleError(nexusErr error, task *tasks.WorkerCommandsTask,
 		// Handler-level error (transport, timeout, internal). These are constructed by
 		// MatchingDispatchResponseToError for non-worker-returned failures.
 		if handlerErr.Type == nexus.HandlerErrorTypeUpstreamTimeout {
-			d.logger.Warn("No worker polling control queue",
+			d.logger.Debug("No worker polling control queue, dropping command",
 				tag.NewStringTag("control_queue", task.Destination))
 			d.recordCommandMetrics(task.Commands, namespaceName, "no_poller")
-			return nexusErr
+			// Don't retry — if no poller appeared within the dispatch timeout, the worker
+			// is likely gone.
+			return nil
 		}
 
 		if !handlerErr.Retryable() {

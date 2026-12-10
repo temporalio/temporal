@@ -99,6 +99,14 @@ func (q failingQuery) Iter() gocql.Iter {
 	return failingIter{}
 }
 
+func (q failingQuery) PageSize(int) gocql.Query {
+	return q
+}
+
+func (q failingQuery) PageState([]byte) gocql.Query {
+	return q
+}
+
 func (q failingQuery) Scan(...any) error {
 	return assert.AnError
 }
@@ -273,6 +281,51 @@ func TestCassandraTaskQueueUserDataSuite(t *testing.T) {
 	suite.Run(t, s)
 }
 
+func TestCassandraTaskQueueUserDataConflictVersion(t *testing.T) {
+	t.Parallel()
+
+	testData, tearDown := setUpCassandraTest(t)
+	defer tearDown()
+	taskStore, err := testData.Factory.NewTaskStore()
+	require.NoError(t, err)
+	taskManager := persistence.NewTaskManager(taskStore, serialization.NewSerializer())
+	namespaceID := uuid.NewString()
+	initial := &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{}}
+	require.NoError(t, taskManager.UpdateTaskQueueUserData(t.Context(), &persistence.UpdateTaskQueueUserDataRequest{
+		NamespaceID: namespaceID,
+		Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+			"conflicting": {UserData: initial},
+			"other":       {UserData: initial},
+		},
+	}))
+
+	const missingVersion = int64(-1)
+	conflictVersion, otherVersion := missingVersion, missingVersion
+	var conflicting, otherApplied bool
+	err = taskManager.UpdateTaskQueueUserData(t.Context(), &persistence.UpdateTaskQueueUserDataRequest{
+		NamespaceID: namespaceID,
+		Updates: map[string]*persistence.SingleTaskQueueUserDataUpdate{
+			"conflicting": {
+				UserData:        &persistencespb.VersionedTaskQueueUserData{Version: 2, Data: initial.GetData()},
+				Conflicting:     &conflicting,
+				ConflictVersion: &conflictVersion,
+			},
+			"other": {
+				UserData:        &persistencespb.VersionedTaskQueueUserData{Version: 1, Data: initial.GetData()},
+				Applied:         &otherApplied,
+				ConflictVersion: &otherVersion,
+			},
+		},
+	})
+
+	var conflict *persistence.ConditionFailedError
+	require.ErrorAs(t, err, &conflict)
+	require.True(t, conflicting)
+	require.Equal(t, int64(1), conflictVersion)
+	require.False(t, otherApplied)
+	require.Equal(t, missingVersion, otherVersion)
+}
+
 func TestCassandraHistoryV2Persistence(t *testing.T) {
 	t.Parallel()
 	s := new(persistencetests.HistoryV2PersistenceSuite)
@@ -429,6 +482,10 @@ func testCassandraQueueV2QueryErrors(t *testing.T, cluster *cassandra.TestCluste
 		t.Parallel()
 		testCassandraQueueV2ErrListQueuesGetMaxMessageIDQuery(t, cluster)
 	})
+	t.Run("ListQueuesGetQueueNamesQuery", func(t *testing.T) {
+		t.Parallel()
+		testCassandraQueueV2ErrListQueuesGetQueueNamesQuery(t, cluster)
+	})
 	t.Run("RangeDeleteMessagesGetMaxMessageIDQuery", func(t *testing.T) {
 		t.Parallel()
 		testCassandraQueueV2ErrRangeDeleteMessagesGetMaxMessageIDQuery(t, cluster)
@@ -524,6 +581,23 @@ func testCassandraQueueV2ErrListQueuesGetMaxMessageIDQuery(t *testing.T, cluster
 	assert.ErrorAs(t, err, new(*serviceerror.Unavailable))
 	assert.ErrorContains(t, err, assert.AnError.Error())
 	assert.ErrorContains(t, err, "QueueV2GetMaxMessageID")
+}
+
+func testCassandraQueueV2ErrListQueuesGetQueueNamesQuery(t *testing.T, cluster *cassandra.TestCluster) {
+	q := newQueueV2Store(failingSession{
+		Session:        cluster.GetSession(),
+		failingQueries: []string{cassandra.TemplateGetQueueNamesQuery},
+	})
+	ctx := context.Background()
+	queueType := persistence.QueueTypeHistoryDLQ
+	_, err := q.ListQueues(ctx, &persistence.InternalListQueuesRequest{
+		QueueType: queueType,
+		PageSize:  100,
+	})
+	require.Error(t, err)
+	require.ErrorAs(t, err, new(*serviceerror.Unavailable))
+	require.ErrorContains(t, err, "assert.AnError")
+	require.ErrorContains(t, err, "QueueV2ListQueues")
 }
 
 func testCassandraQueueV2MultiplePartitions(t *testing.T, cluster *cassandra.TestCluster) {

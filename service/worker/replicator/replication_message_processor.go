@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -35,6 +36,9 @@ const (
 	taskProcessorErrorRetryBackoffCoefficient = 1
 	taskProcessorErrorRetryMaxAttampts        = 5
 
+	taskQueueUserDataSkipLocalNamespace    = "local_namespace"
+	taskQueueUserDataSkipNamespaceNotFound = "namespace_not_found"
+
 	// Namespace replication tasks (failover, register, update) are gated on the
 	// cluster-global namespace metadata CAS, which can churn under contention.
 	// Allow more attempts than other task types so a brief CAS burst or storage
@@ -48,6 +52,7 @@ func newReplicationMessageProcessor(
 	logger log.Logger,
 	eventLogger otellog.Logger,
 	emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn,
+	userDataReplicationEvents dynamicconfig.BoolPropertyFn,
 	eventDataProvider wideevents.NamespaceReplicationTaskEventDataProvider,
 	remotePeer adminservice.AdminServiceClient,
 	metricsHandler metrics.Handler,
@@ -88,11 +93,13 @@ func newReplicationMessageProcessor(
 		logger:                       logger,
 		eventLogger:                  eventLogger,
 		emitNamespaceLifecycleEvents: emitNamespaceLifecycleEvents,
+		userDataReplicationEvents:    userDataReplicationEvents,
 		eventDataProvider:            eventDataProvider,
 		remotePeer:                   remotePeer,
 		namespaceTaskExecutor:        namespaceTaskExecutor,
 		customTaskHandler:            customTaskHandler,
 		metricsHandler:               metricsHandler.WithTags(metrics.OperationTag(metrics.NamespaceReplicationTaskScope)),
+		applyOutcomeMetricsHandler:   metricsHandler,
 		retryPolicyForTask:           retryPolicyForTask,
 		lastProcessedMessageID:       -1,
 		lastRetrievedMessageID:       -1,
@@ -113,11 +120,13 @@ type (
 		logger                       log.Logger
 		eventLogger                  otellog.Logger
 		emitNamespaceLifecycleEvents dynamicconfig.BoolPropertyFn
+		userDataReplicationEvents    dynamicconfig.BoolPropertyFn
 		eventDataProvider            wideevents.NamespaceReplicationTaskEventDataProvider
 		remotePeer                   adminservice.AdminServiceClient
 		namespaceTaskExecutor        nsreplication.TaskExecutor
 		customTaskHandler            func(ctx context.Context, task *replicationspb.ReplicationTask) error
 		metricsHandler               metrics.Handler
+		applyOutcomeMetricsHandler   metrics.Handler
 		retryPolicyForTask           func(*replicationspb.ReplicationTask) backoff.RetryPolicy
 		lastProcessedMessageID       int64
 		lastRetrievedMessageID       int64
@@ -125,6 +134,19 @@ type (
 		namespaceReplicationQueue    persistence.NamespaceReplicationQueue
 		matchingClient               matchingservice.MatchingServiceClient
 		namespaceRegistry            namespace.Registry
+	}
+
+	taskQueueUserDataDeliveryKey struct{}
+
+	taskQueueUserDataDelivery struct {
+		info           *matchingservice.TaskQueueUserDataReplicationInfo
+		attrs          *replicationspb.TaskQueueUserDataAttributes
+		fetchedAt      time.Time
+		startedAt      time.Time
+		visibilityTime time.Time
+		stage          string
+		skipReason     string
+		firstError     error
 	}
 )
 
@@ -183,13 +205,24 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 		return
 	}
 
+	fetchedAt := time.Now().UTC()
 	p.logger.Debug("Successfully fetched namespace replication tasks", tag.Counter(len(response.Messages.ReplicationTasks)))
 
 	// TODO: specify a timeout for processing namespace replication tasks
 	taskCtx := headers.SetCallerInfo(context.TODO(), headers.SystemPreemptableCallerInfo)
 	for taskIndex := range response.Messages.ReplicationTasks {
 		task := response.Messages.ReplicationTasks[taskIndex]
+		taskMetricsCtx := nsreplication.WithTaskMetricsContext(taskCtx, nsreplication.TaskMetricsContext{
+			SourceCluster:  p.sourceCluster,
+			TargetCluster:  p.currentCluster,
+			Transport:      nsreplication.LegacyMetricsTransport,
+			VisibilityTime: task.GetVisibilityTime(),
+		})
 		eventData, emitEvents := p.namespaceReplicationEventData(task)
+		userDataDelivery := p.newTaskQueueUserDataDelivery(task, fetchedAt)
+		if userDataDelivery != nil {
+			taskMetricsCtx = context.WithValue(taskMetricsCtx, taskQueueUserDataDeliveryKey{}, userDataDelivery)
+		}
 		if emitEvents {
 			p.emitNamespaceReplicationEvent(
 				eventData,
@@ -201,33 +234,58 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 		}
 
 		attemptCount := 0
+		sourceTaskID := task.GetSourceTaskId()
 		policy := p.retryPolicyForTask(task)
 		err := backoff.ThrottleRetry(func() error {
 			attemptCount++
-			attemptCtx := taskCtx
+			attemptCtx := taskMetricsCtx
+			if userDataDelivery != nil {
+				userDataDelivery.info.WorkerAttempt = int32(attemptCount)
+			}
 			if emitEvents {
-				attemptCtx = wideevents.SetNamespaceReplicationTaskContext(taskCtx, wideevents.NamespaceReplicationTaskContext{
+				attemptCtx = wideevents.SetNamespaceReplicationTaskContext(attemptCtx, wideevents.NamespaceReplicationTaskContext{
 					SourceCluster: p.sourceCluster,
 					TargetCluster: p.currentCluster,
-					SourceTaskID:  task.GetSourceTaskId(),
+					SourceTaskID:  &sourceTaskID,
 					AttemptCount:  attemptCount,
 					EventData:     eventData,
 				})
 			}
-			return p.handleReplicationTask(attemptCtx, task)
+			attemptErr := p.handleReplicationTask(attemptCtx, task)
+			if userDataDelivery != nil && userDataDelivery.firstError == nil {
+				userDataDelivery.firstError = attemptErr
+			}
+			return attemptErr
 		}, policy, isTransientRetryableError)
 
+		if userDataDelivery != nil {
+			p.emitTaskQueueUserDataApplyResult(userDataDelivery, err)
+		}
 		if err != nil {
 			metrics.ReplicatorFailures.With(p.metricsHandler).Record(1, metrics.ReplicationTaskTypeTag(task.TaskType))
 			p.logger.Error("Failed to apply replication tasks", tag.Error(err))
 
-			dlqErr := backoff.ThrottleRetry(func() error {
-				return p.putNamespaceReplicationTaskToDLQ(taskCtx, task)
-			}, policy, isTransientRetryableError)
+			dlqErr := p.writeNamespaceReplicationDLQ(
+				taskCtx, task, policy, userDataDelivery, len(response.Messages.ReplicationTasks)-taskIndex-1,
+			)
 			if dlqErr != nil {
 				p.logger.Error("Failed to put replication tasks to DLQ", tag.Error(dlqErr))
 				metrics.ReplicatorDLQFailures.With(p.metricsHandler).Record(1)
 				return
+			}
+			if task.GetTaskType() == enumsspb.REPLICATION_TASK_TYPE_NAMESPACE_TASK {
+				nsreplication.RecordLegacyTerminalFailure(
+					taskMetricsCtx,
+					p.applyOutcomeMetricsHandler,
+					task.GetNamespaceTaskAttributes(),
+				)
+			} else if task.GetTaskType() == enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA {
+				recordTaskQueueUserDataOutcome(
+					taskMetricsCtx,
+					p.applyOutcomeMetricsHandler,
+					task.GetTaskQueueUserDataAttributes(),
+					taskQueueUserDataMetricsOutcomeTerminalFailure,
+				)
 			}
 
 			if emitEvents {
@@ -244,6 +302,147 @@ func (p *replicationMessageProcessor) handleReplicationTasks() {
 
 	p.lastProcessedMessageID = response.Messages.GetLastRetrievedMessageId()
 	p.lastRetrievedMessageID = response.Messages.GetLastRetrievedMessageId()
+}
+
+func (p *replicationMessageProcessor) newTaskQueueUserDataDelivery(
+	task *replicationspb.ReplicationTask,
+	fetchedAt time.Time,
+) *taskQueueUserDataDelivery {
+	if task.GetTaskType() != enumsspb.REPLICATION_TASK_TYPE_TASK_QUEUE_USER_DATA ||
+		p.eventLogger == nil || p.userDataReplicationEvents == nil || !p.userDataReplicationEvents() {
+		return nil
+	}
+	delivery := &taskQueueUserDataDelivery{
+		info: &matchingservice.TaskQueueUserDataReplicationInfo{
+			SourceCluster: p.sourceCluster,
+			TargetCluster: p.currentCluster,
+			SourceTaskId:  task.GetSourceTaskId(),
+			DeliveryId:    uuid.NewString(),
+		},
+		attrs:     task.GetTaskQueueUserDataAttributes(),
+		fetchedAt: fetchedAt,
+		startedAt: time.Now().UTC(),
+	}
+	if visibilityTime := task.GetVisibilityTime(); visibilityTime != nil && visibilityTime.IsValid() {
+		delivery.visibilityTime = visibilityTime.AsTime()
+	}
+	return delivery
+}
+
+func (p *replicationMessageProcessor) emitTaskQueueUserDataApplyResult(
+	delivery *taskQueueUserDataDelivery,
+	err error,
+) {
+	var outcome string
+	switch {
+	case err != nil:
+		outcome = "failed"
+	case delivery.skipReason == taskQueueUserDataSkipNamespaceNotFound:
+		// Every cluster connected to the source receives the task, and clusters without the namespace drop it.
+		// The not_admitted outcome metric counts these.
+		return
+	case delivery.skipReason != "":
+		outcome = "skipped"
+	default:
+		outcome = "acknowledged"
+	}
+
+	details := map[string]any{
+		"outcome":          outcome,
+		"attempt_count":    delivery.info.GetWorkerAttempt(),
+		"batch_fetched_at": delivery.fetchedAt,
+		"processing_start": delivery.startedAt,
+	}
+	if !delivery.visibilityTime.IsZero() {
+		details["visibility_time"] = delivery.visibilityTime
+	}
+	if delivery.skipReason != "" {
+		details["skip_reason"] = delivery.skipReason
+	}
+	if delivery.firstError != nil {
+		details["first_error_code"] = wideevents.TaskQueueUserDataReplicationErrorCode(delivery.firstError).String()
+	}
+	if err != nil {
+		details["failure_stage"] = delivery.stage
+		if isTransientRetryableError(err) {
+			details["retry_stop_reason"] = "retry_policy_exhausted"
+		} else {
+			details["retry_stop_reason"] = "non_retryable_error"
+		}
+	}
+	wideevents.Emit(p.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
+		Phase:       wideevents.TaskQueueUserDataApplyResult,
+		NamespaceID: delivery.attrs.GetNamespaceId(),
+		TaskQueue:   delivery.attrs.GetTaskQueueName(),
+		Info:        delivery.info,
+		Details:     details,
+		Error:       err,
+	})
+}
+
+func (p *replicationMessageProcessor) writeNamespaceReplicationDLQ(
+	ctx context.Context,
+	task *replicationspb.ReplicationTask,
+	policy backoff.RetryPolicy,
+	delivery *taskQueueUserDataDelivery,
+	remainingTasks int,
+) error {
+	var observation *persistence.NamespaceReplicationDLQWriteObservation
+	var attemptCount int
+	var earlierUnknown bool
+	var unknown bool
+	err := backoff.ThrottleRetry(func() error {
+		attemptCtx := ctx
+		if delivery != nil {
+			attemptCount++
+			earlierUnknown = earlierUnknown || unknown
+			observation = &persistence.NamespaceReplicationDLQWriteObservation{Stage: "namespace_lookup"}
+			attemptCtx = persistence.WithNamespaceReplicationDLQWriteObservation(ctx, observation)
+		}
+		err := p.putNamespaceReplicationTaskToDLQ(attemptCtx, task, observation)
+		unknown = observation != nil && observation.Stage == persistence.NamespaceReplicationDLQStageEnqueue &&
+			wideevents.TaskQueueUserDataReplicationOutcomeUnknown(err)
+		return err
+	}, policy, isTransientRetryableError)
+	if delivery == nil {
+		return err
+	}
+	details := map[string]any{
+		"attempt_count":                      attemptCount,
+		"earlier_worker_dlq_attempt_unknown": earlierUnknown,
+	}
+	switch {
+	case err == nil:
+		details["outcome"] = "acknowledged"
+	case unknown:
+		details["outcome"] = "unknown"
+	default:
+		details["outcome"] = "failed"
+	}
+	if err != nil {
+		details["failure_stage"] = observation.Stage
+		details["remaining_tasks_in_batch"] = remainingTasks
+	} else if observation.MessageID != nil {
+		details["dlq_message_id"] = *observation.MessageID
+		ackCtx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+		ackLevel, ackErr := p.namespaceReplicationQueue.GetDLQAckLevel(ackCtx)
+		cancel()
+		if ackErr == nil {
+			details["observed_dlq_ack_level"] = ackLevel
+			details["above_observed_dlq_ack_level"] = *observation.MessageID > ackLevel
+		} else {
+			details["dlq_ack_lookup_error_code"] = wideevents.TaskQueueUserDataReplicationErrorCode(ackErr).String()
+		}
+	}
+	wideevents.Emit(p.eventLogger, wideevents.TaskQueueUserDataReplicationEvent{
+		Phase:       wideevents.TaskQueueUserDataDLQWrite,
+		NamespaceID: delivery.attrs.GetNamespaceId(),
+		TaskQueue:   delivery.attrs.GetTaskQueueName(),
+		Info:        delivery.info,
+		Details:     details,
+		Error:       err,
+	})
+	return err
 }
 
 func (p *replicationMessageProcessor) emitNamespaceReplicationEvent(
@@ -276,6 +475,7 @@ func (p *replicationMessageProcessor) namespaceReplicationEventData(
 func (p *replicationMessageProcessor) putNamespaceReplicationTaskToDLQ(
 	ctx context.Context,
 	task *replicationspb.ReplicationTask,
+	observation *persistence.NamespaceReplicationDLQWriteObservation,
 ) error {
 	switch task.TaskType {
 	case enumsspb.REPLICATION_TASK_TYPE_NAMESPACE_TASK:
@@ -288,6 +488,9 @@ func (p *replicationMessageProcessor) putNamespaceReplicationTaskToDLQ(
 		ns, err := p.namespaceRegistry.GetNamespaceByID(namespace.ID(task.GetTaskQueueUserDataAttributes().GetNamespaceId()))
 		if err != nil {
 			return err
+		}
+		if observation != nil {
+			observation.Stage = persistence.NamespaceReplicationDLQStageEnqueue
 		}
 		metrics.NamespaceReplicationEnqueueDLQCount.With(p.metricsHandler).
 			Record(1,
@@ -347,27 +550,74 @@ func (p *replicationMessageProcessor) handleTaskQueueUserDataReplicationTask(
 	ctx context.Context,
 	attrs *replicationspb.TaskQueueUserDataAttributes,
 ) error {
-	_, err := p.namespaceRegistry.GetNamespaceByID(namespace.ID(attrs.GetNamespaceId()))
+	delivery, observed := ctx.Value(taskQueueUserDataDeliveryKey{}).(*taskQueueUserDataDelivery)
+	if observed {
+		delivery.stage = "namespace_lookup"
+	}
+	namespaceEntry, err := p.namespaceRegistry.GetNamespaceByID(namespace.ID(attrs.GetNamespaceId()))
 	switch err.(type) {
 	case nil:
+		if observed {
+			delivery.info.Namespace = namespaceEntry.Name().String()
+		}
+		if !namespaceEntry.IsGlobalNamespace() {
+			if observed {
+				delivery.skipReason = taskQueueUserDataSkipLocalNamespace
+			}
+			p.logger.Warn(
+				"Task queue user data replication task skipped because namespace is local",
+				tag.WorkflowNamespaceID(attrs.GetNamespaceId()),
+				tag.TaskQueueName(attrs.GetTaskQueueName()),
+				tag.SourceCluster(p.sourceCluster),
+			)
+			recordTaskQueueUserDataOutcome(
+				ctx,
+				p.applyOutcomeMetricsHandler,
+				attrs,
+				taskQueueUserDataMetricsOutcomeNotAdmitted,
+			)
+			return nil
+		}
 	case *serviceerror.NamespaceNotFound:
+		if observed {
+			delivery.skipReason = taskQueueUserDataSkipNamespaceNotFound
+		}
 		// The namespace in the request isn't registered on this cluster, drop the replication task.
 		// This is okay and enables using the cluster-global replication queue to replicate different namespaces to
 		// different sets of clusters.
 		// When this cluster is added to the list of replicated clusters for this namespace on the origin cluster, the
 		// force replication workflow should be triggered to seed the namespace replication queue with all task queue
 		// user data entries for the namespace.
+		recordTaskQueueUserDataOutcome(
+			ctx,
+			p.applyOutcomeMetricsHandler,
+			attrs,
+			taskQueueUserDataMetricsOutcomeNotAdmitted,
+		)
 		return nil
 	default:
 		// return the original err
 		return err
 	}
 
-	_, err = p.matchingClient.ApplyTaskQueueUserDataReplicationEvent(ctx, &matchingservice.ApplyTaskQueueUserDataReplicationEventRequest{
+	request := &matchingservice.ApplyTaskQueueUserDataReplicationEventRequest{
 		NamespaceId: attrs.GetNamespaceId(),
 		TaskQueue:   attrs.GetTaskQueueName(),
 		UserData:    attrs.GetUserData(),
-	})
+	}
+	if observed {
+		delivery.stage = "matching_apply_rpc"
+		request.ReplicationInfo = common.CloneProto(delivery.info)
+	}
+	_, err = p.matchingClient.ApplyTaskQueueUserDataReplicationEvent(ctx, request)
+	if err == nil {
+		recordTaskQueueUserDataOutcome(
+			ctx,
+			p.applyOutcomeMetricsHandler,
+			attrs,
+			taskQueueUserDataMetricsOutcomeApplied,
+		)
+	}
 	return err
 }
 

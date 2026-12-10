@@ -40,7 +40,8 @@ const (
 	WorkerDeploymentWorkflowType        = "temporal-sys-worker-deployment-workflow"
 
 	// Namespace division
-	WorkerDeploymentNamespaceDivision = "TemporalWorkerDeployment"
+	WorkerDeploymentNamespaceDivision   = "TemporalWorkerDeployment"
+	workerDeploymentWorkflowPriorityKey = 1
 
 	// Updates
 	RegisterWorkerInDeploymentVersion = "register-task-queue-worker"    // for Worker Deployment Version wf
@@ -90,6 +91,10 @@ const (
 	errVersionIsDraining          = "errVersionIsDraining"
 	errVersionHasPollers          = "errVersionHasPollersSuffix"
 
+	taskQueueFamilyBloomFilterOutcomeAccepted      = "accepted"
+	taskQueueFamilyBloomFilterOutcomeFalsePositive = "false_positive"
+	taskQueueFamilyBloomFilterOutcomeRejected      = "rejected"
+
 	errFailedPrecondition   = "FailedPrecondition"
 	errInvalidComputeConfig = "errInvalidComputeConfig"
 
@@ -120,6 +125,11 @@ var (
 		enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING.String(),
 	)
 )
+
+func isMaxTaskQueuesInVersionError(err error) bool {
+	applicationError, ok := errors.AsType[*temporal.ApplicationError](err)
+	return ok && applicationError.Type() == errMaxTaskQueuesInVersionType
+}
 
 var (
 	defaultActivityOptions = workflow.ActivityOptions{
@@ -430,6 +440,7 @@ func makeStartRequest(
 		SearchAttributes:         buildSearchAttributes(),
 		Memo:                     memo,
 		Identity:                 identity,
+		Priority:                 &commonpb.Priority{PriorityKey: workerDeploymentWorkflowPriorityKey},
 	}
 }
 

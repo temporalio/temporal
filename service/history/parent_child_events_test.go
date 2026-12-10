@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"sync"
 
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	"go.temporal.io/server/common/wideevents"
@@ -37,10 +38,10 @@ func (c *parentChildEventCapture) snapshot() []otellog.Record {
 	return records
 }
 
-func wideEventAttributes(record otellog.Record) map[string]otellog.Value {
-	attributes := make(map[string]otellog.Value, record.AttributesLen())
-	record.WalkAttributes(func(attribute otellog.KeyValue) bool {
-		attributes[attribute.Key] = attribute.Value
+func wideEventAttributes(record otellog.Record) map[string]attribute.Value {
+	attributes := make(map[string]attribute.Value, record.AttributesLen())
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		attributes[string(kv.Key)] = kv.Value
 		return true
 	})
 	return attributes
@@ -61,6 +62,17 @@ func parentChildRecords(capture *parentChildEventCapture) []otellog.Record {
 	for _, record := range capture.snapshot() {
 		if record.EventName() == wideevents.ReplicationLifecycleEventName &&
 			wideEventDetails(record)["event_type"] == wideevents.ParentChildLifecycleEventType {
+			records = append(records, record)
+		}
+	}
+	return records
+}
+
+func standbyTaskErrorRecords(capture *parentChildEventCapture) []otellog.Record {
+	var records []otellog.Record
+	for _, record := range capture.snapshot() {
+		if record.EventName() == wideevents.ReplicationLifecycleEventName &&
+			wideEventDetails(record)["operation"] == wideevents.ReplOperationStandbyTaskExecution {
 			records = append(records, record)
 		}
 	}

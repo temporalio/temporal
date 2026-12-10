@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
@@ -21,6 +22,8 @@ import (
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type statusWorkflowClient struct {
@@ -108,6 +111,7 @@ func TestScheduleStatus_CountError(t *testing.T) {
 // registered returns NotFound, matching a real server's response for a nonexistent execution.
 type describeMutableStateAdminClient struct {
 	adminservice.AdminServiceClient
+	errors    map[string]error
 	responses map[string]*adminservice.DescribeMutableStateResponse // workflowID -> response
 
 	requests []*adminservice.DescribeMutableStateRequest
@@ -119,6 +123,9 @@ func (c *describeMutableStateAdminClient) DescribeMutableState(
 	_ ...grpc.CallOption,
 ) (*adminservice.DescribeMutableStateResponse, error) {
 	c.requests = append(c.requests, req)
+	if err := c.errors[req.GetExecution().GetWorkflowId()]; err != nil {
+		return nil, err
+	}
 	if resp, ok := c.responses[req.GetExecution().GetWorkflowId()]; ok {
 		return resp, nil
 	}
@@ -137,8 +144,20 @@ func chasmSchedulerStateResponse(t *testing.T, sentinel bool) *adminservice.Desc
 			ChasmNodes: map[string]*persistencespb.ChasmNode{
 				"": {Data: blob},
 			},
+			ExecutionState: runningState(),
 		},
 	}
+}
+
+// runningState is the execution state every live schedule and sentinel has; fixtures must set it
+// because a closed record stays describable until retention deletes it, and only the status
+// distinguishes the two.
+func runningState() *persistencespb.WorkflowExecutionState {
+	return &persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING}
+}
+
+func completedState() *persistencespb.WorkflowExecutionState {
+	return &persistencespb.WorkflowExecutionState{Status: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED}
 }
 
 // workflowTypeResponse builds a DescribeMutableState response for a plain workflow execution of
@@ -147,7 +166,19 @@ func chasmSchedulerStateResponse(t *testing.T, sentinel bool) *adminservice.Desc
 func workflowTypeResponse(typeName string) *adminservice.DescribeMutableStateResponse {
 	return &adminservice.DescribeMutableStateResponse{
 		DatabaseMutableState: &persistencespb.WorkflowMutableState{
-			ExecutionInfo: &persistencespb.WorkflowExecutionInfo{WorkflowTypeName: typeName},
+			ExecutionInfo:  &persistencespb.WorkflowExecutionInfo{WorkflowTypeName: typeName},
+			ExecutionState: runningState(),
+		},
+	}
+}
+
+// closedWorkflowTypeResponse is the same execution after it completed: still describable, but no
+// longer holding the workflow ID. An expired dummy sentinel looks exactly like this.
+func closedWorkflowTypeResponse(typeName string) *adminservice.DescribeMutableStateResponse {
+	return &adminservice.DescribeMutableStateResponse{
+		DatabaseMutableState: &persistencespb.WorkflowMutableState{
+			ExecutionInfo:  &persistencespb.WorkflowExecutionInfo{WorkflowTypeName: typeName},
+			ExecutionState: completedState(),
 		},
 	}
 }
@@ -220,7 +251,7 @@ func TestScheduleStatus_SingleSchedule_V1GenuineWithV2Sentinel(t *testing.T) {
 
 	require.Contains(t, stdout, `Schedule "foo" is a V1 (workflow-backed) schedule.`+"\n")
 	require.Contains(t, stdout, "Additionally, a placeholder (\"sentinel\") V2 entity exists")
-	require.Contains(t, stdout, "V1→V2 migration is in progress")
+	require.Contains(t, stdout, "while a V1→V2 migration is in progress")
 }
 
 func TestScheduleStatus_SingleSchedule_V1SentinelWithV2Genuine(t *testing.T) {
@@ -234,7 +265,38 @@ func TestScheduleStatus_SingleSchedule_V1SentinelWithV2Genuine(t *testing.T) {
 
 	require.Contains(t, stdout, `Schedule "foo" is a V2 (CHASM) schedule.`+"\n")
 	require.Contains(t, stdout, "Additionally, a placeholder (\"sentinel\") V1 workflow exists")
-	require.Contains(t, stdout, "V2→V1 rollback is in progress")
+	require.Contains(t, stdout, "while a V2→V1 rollback is in progress")
+}
+
+// A dummy sentinel completes after its idle window rather than disappearing, so a V2 schedule
+// created minutes ago has a closed sentinel at its V1 ID for the whole retention period. That
+// must read as a plain V2 schedule, not as an ID still reserved by a rollback.
+func TestScheduleStatus_SingleSchedule_ClosedV1SentinelWithV2Genuine(t *testing.T) {
+	admin := &describeMutableStateAdminClient{responses: map[string]*adminservice.DescribeMutableStateResponse{
+		primitives.ScheduleWorkflowIDPrefix + "foo": closedWorkflowTypeResponse(dummy.DummyWFTypeName),
+		"foo": chasmSchedulerStateResponse(t, false),
+	}}
+
+	stdout, _, err := runScheduleStatusForSchedule(t, admin, "-n", "my-ns", "schedule", "migrate", "status", "--schedule-id", "foo")
+	require.NoError(t, err)
+
+	require.Contains(t, stdout, `Schedule "foo" is a V2 (CHASM) schedule.`+"\n")
+	require.NotContains(t, stdout, "Additionally")
+	require.Contains(t, stdout, "expired sentinel (closed; no longer reserving the ID)")
+}
+
+// A closed V1 scheduler workflow is a deleted or terminated schedule still inside retention.
+// Reporting it as a live V1 schedule would tell an operator a deleted schedule is running.
+func TestScheduleStatus_SingleSchedule_ClosedV1IsNotALiveSchedule(t *testing.T) {
+	admin := &describeMutableStateAdminClient{responses: map[string]*adminservice.DescribeMutableStateResponse{
+		primitives.ScheduleWorkflowIDPrefix + "foo": closedWorkflowTypeResponse(scheduler.WorkflowType),
+	}}
+
+	stdout, _, err := runScheduleStatusForSchedule(t, admin, "-n", "my-ns", "schedule", "migrate", "status", "--schedule-id", "foo")
+	require.NoError(t, err)
+
+	require.Contains(t, stdout, `Schedule "foo" was not found as either a V1 (workflow-backed) or V2 (CHASM) schedule.`)
+	require.Contains(t, stdout, "not reserving the ID")
 }
 
 func TestScheduleStatus_SingleSchedule_NotFoundBothSides(t *testing.T) {
@@ -256,4 +318,46 @@ func TestScheduleStatus_SingleSchedule_UnexpectedBothGenuine(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Contains(t, stdout, `Schedule "foo" is in an unexpected state`)
+}
+
+//parallelize:ignore
+func TestScheduleStatusRawGRPCErrors(t *testing.T) {
+	// CLI apps share mutable flag state and must run sequentially.
+	v1ID := primitives.ScheduleWorkflowIDPrefix + "foo"
+	notFound := status.Error(codes.NotFound, "workflow not found")
+	denied := status.Error(codes.PermissionDenied, "permission denied")
+	for _, tc := range []struct {
+		name      string
+		v1        bool
+		v2        bool
+		errors    map[string]error
+		summary   string
+		wantError error
+		requests  int
+	}{
+		{name: "missing CHASM side still checks V1", v1: true, errors: map[string]error{"foo": notFound}, summary: `Schedule "foo" is a V1 (workflow-backed) schedule.`, requests: 2},
+		{name: "missing workflow side still reports V2", v2: true, errors: map[string]error{v1ID: notFound}, summary: `Schedule "foo" is a V2 (CHASM) schedule.`, requests: 2},
+		{name: "both sides missing", errors: map[string]error{"foo": notFound, v1ID: notFound}, summary: `Schedule "foo" was not found as either`, requests: 2},
+		{name: "CHASM permission error remains fatal", errors: map[string]error{"foo": denied}, wantError: denied, requests: 1},
+		{name: "workflow permission error remains fatal", v2: true, errors: map[string]error{v1ID: denied}, wantError: denied, requests: 2},
+	} {
+		//parallelize:ignore
+		t.Run(tc.name, func(t *testing.T) {
+			admin := &describeMutableStateAdminClient{errors: tc.errors, responses: make(map[string]*adminservice.DescribeMutableStateResponse)}
+			if tc.v1 {
+				admin.responses[v1ID] = workflowTypeResponse(scheduler.WorkflowType)
+			}
+			if tc.v2 {
+				admin.responses["foo"] = chasmSchedulerStateResponse(t, false)
+			}
+			stdout, _, err := runScheduleStatusForSchedule(t, admin, "-n", "my-ns", "schedule", "migrate", "status", "--schedule-id", "foo")
+			if tc.wantError != nil {
+				require.ErrorIs(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, stdout, tc.summary)
+			}
+			require.Len(t, admin.requests, tc.requests)
+		})
+	}
 }

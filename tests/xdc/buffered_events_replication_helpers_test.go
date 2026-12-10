@@ -39,7 +39,7 @@ import (
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/testhooks"
-	"go.temporal.io/server/components/nexusoperations"
+	"go.temporal.io/server/service/history/hsm/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -147,6 +147,25 @@ func (s *xdcBaseSuite) createBufferedEventsNamespace(ctx context.Context) buffer
 	return bufferedEventsNamespace{Name: name, ID: response.NamespaceInfo.Id}
 }
 
+// runWithEventBatchSizes runs test once with each transaction written as a single history batch and
+// once with every event in its own batch, so a replicated transaction spans several batches.
+func (s *xdcBaseSuite) runWithEventBatchSizes(test func()) {
+	for _, tc := range []struct {
+		name                     string
+		maxEventBatchSizeInBytes int
+	}{
+		{name: "SingleBatch", maxEventBatchSizeInBytes: 0},
+		{name: "SplitBatches", maxEventBatchSizeInBytes: 1},
+	} {
+		s.Run(tc.name, func() {
+			for _, cluster := range s.clusters {
+				cluster.OverrideDynamicConfig(s.T(), dynamicconfig.MaximumEventBatchSizeInBytes, tc.maxEventBatchSizeInBytes)
+			}
+			test()
+		})
+	}
+}
+
 func (s *xdcBaseSuite) enableWorkflowPauseForTest() {
 	s.T().Helper()
 	for _, cluster := range s.clusters {
@@ -174,7 +193,7 @@ func (s *xdcBaseSuite) requestWorkflowCancellationEventually(ctx context.Context
 			Execution: target.Execution,
 		})
 		require.NoError(t, err)
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 	_, err := s.clusters[0].FrontendClient().RequestCancelWorkflowExecution(ctx, &workflowservice.RequestCancelWorkflowExecutionRequest{
 		Namespace:         target.Namespace,
 		WorkflowExecution: target.Execution,
@@ -205,7 +224,7 @@ func (s *xdcBaseSuite) terminateWorkflowEventually(ctx context.Context, target w
 			Identity:          "buffered-events-xdc-test",
 		})
 		require.NoError(t, err)
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 // The buffered-event conflict tests intentionally use a fixed two-cluster topology:
@@ -267,7 +286,7 @@ func (s *xdcBaseSuite) finishNaturallyBufferedConflict(
 			hasSignalNamed(s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, conflict.Namespace.Name, conflict.Execution), losingBranchMarker),
 			"the losing branch marker must be reapplied before checking the rest of the batch",
 		)
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 	for attempt := 0; attempt < 10 && !s.bufferedEventsHistoriesEqual(ctx, conflict.Namespace.Name, conflict.Execution); attempt++ {
 		s.releaseReplicationTask(ctx, conflict.ReplicationToOldActive)
 	}
@@ -544,7 +563,7 @@ func (s *FunctionalClustersTestSuite) acceptUpdateAndStartTimer(
 		})
 		require.NoError(t, pollErr)
 		require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ADMITTED, response.Stage)
-	}, 10*time.Second, 20*time.Millisecond)
+	}, await.PollFixed(20*time.Millisecond))
 	workflowTask := s.pollBufferedEventsWorkflowTask(ctx, 0, ns, taskQueue)
 	s.Require().Len(workflowTask.Messages, 1)
 	updateRequestMessage := workflowTask.Messages[0]
@@ -677,7 +696,7 @@ func (s *xdcBaseSuite) failoverToNewActiveCluster(ctx context.Context, ns string
 			require.NoError(t, describeErr)
 			require.Equal(t, s.clusters[1].ClusterName(), describeResponse.ReplicationConfig.ActiveClusterName)
 		}
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 	s.waitForNamespaceCacheRefresh()
 }
 
@@ -699,11 +718,11 @@ func (s *xdcBaseSuite) writeSignalOnNewActive(
 	await.Require(ctx, s.T(), func(t *await.T) {
 		_, err := s.clusters[1].HistoryClient().SignalWorkflowExecution(t.Context(), request)
 		require.NoError(t, err)
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 	await.Require(ctx, s.T(), func(t *await.T) {
 		history := s.getWorkflowHistory(t.Context(), t.AssertionT(), 1, signal.Namespace.Name, signal.Execution)
 		require.True(t, hasSignalNamed(history, signal.SignalName))
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 func (s *xdcBaseSuite) hasBufferedEventType(
@@ -781,6 +800,7 @@ func (s *xdcBaseSuite) completeWorkflowTaskAndReturnNext(
 func (s *xdcBaseSuite) blockReplicationForWorkflow(
 	clusterIndex int,
 	workflowID string,
+	transform ...func(*replicationspb.ReplicationTask) error,
 ) <-chan *blockedReplicationTask {
 	s.T().Helper()
 	// The interceptor runs on the receiving cluster, so clusterIndex identifies the replication
@@ -795,6 +815,11 @@ func (s *xdcBaseSuite) blockReplicationForWorkflow(
 		) error {
 			if workflowIDFromReplicationTask(task) != workflowID {
 				return execute()
+			}
+			for _, fn := range transform {
+				if err := fn(task); err != nil {
+					return err
+				}
 			}
 			blockedTask := &blockedReplicationTask{
 				execute: execute,
@@ -899,7 +924,7 @@ func (s *xdcBaseSuite) assertBufferedEventTypes(
 			actualTypes = append(actualTypes, event.EventType)
 		}
 		require.ElementsMatch(t, expectation.EventTypes, actualTypes)
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 func (s *xdcBaseSuite) assertBufferedEventTypesPresent(
@@ -921,7 +946,7 @@ func (s *xdcBaseSuite) assertBufferedEventTypesPresent(
 		for _, expectedType := range expectation.EventTypes {
 			require.NotNil(t, findHistoryEvent(bufferedEvents, expectedType, nil), "%s must be naturally buffered", expectedType)
 		}
-	}, replicationWaitTime, replicationCheckInterval)
+	}, replicationAwait)
 }
 
 func (s *xdcBaseSuite) assertNoBufferedEvents(
@@ -1332,6 +1357,8 @@ func hasNexusEventForScheduledID(history []*historypb.HistoryEvent, eventType en
 			eventScheduledID = event.GetNexusOperationCanceledEventAttributes().GetScheduledEventId()
 		case enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT:
 			eventScheduledID = event.GetNexusOperationTimedOutEventAttributes().GetScheduledEventId()
+		case enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUESTED:
+			eventScheduledID = event.GetNexusOperationCancelRequestedEventAttributes().GetScheduledEventId()
 		case enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_COMPLETED:
 			eventScheduledID = event.GetNexusOperationCancelRequestCompletedEventAttributes().GetScheduledEventId()
 		case enumspb.EVENT_TYPE_NEXUS_OPERATION_CANCEL_REQUEST_FAILED:

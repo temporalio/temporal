@@ -13,6 +13,7 @@ import (
 	schedulespb "go.temporal.io/server/api/schedule/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/protorequire"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -77,7 +78,10 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 		},
 	}
 	searchAttrs := &commonpb.SearchAttributes{IndexedFields: map[string]*commonpb.Payload{"Attr": {Data: []byte("value")}}}
-	memo := &commonpb.Memo{Fields: map[string]*commonpb.Payload{"Memo": {Data: []byte("memo")}}}
+	memo := &commonpb.Memo{Fields: map[string]*commonpb.Payload{
+		"Memo":                    {Data: []byte("memo")},
+		legacyScheduleInfoMemoKey: {Data: []byte("schedule-info")},
+	}}
 
 	req := LegacyToCreateFromMigrationStateRequest(newTestSchedule(), info, state, searchAttrs, memo, now)
 
@@ -85,7 +89,6 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 	require.Equal(t, "test-ns-id", req.NamespaceId)
 
 	migrationState := req.State
-	// Scheduler state
 	require.NotNil(t, migrationState)
 	require.NotNil(t, migrationState.SchedulerState)
 	require.False(t, migrationState.SchedulerState.Schedule.State.Paused, "schedule should preserve unpaused state")
@@ -95,11 +98,9 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 	require.Equal(t, int64(42), migrationState.SchedulerState.ConflictToken)
 	require.False(t, migrationState.SchedulerState.Closed)
 
-	// Generator state
 	require.NotNil(t, migrationState.GeneratorState)
 	require.Equal(t, now, migrationState.GeneratorState.LastProcessedTime.AsTime())
 
-	// Invoker state - buffered starts + running workflows + completed
 	require.NotNil(t, migrationState.InvokerState)
 	require.Len(t, migrationState.InvokerState.BufferedStarts, 3) // 1 buffered + 1 running + 1 completed
 
@@ -120,6 +121,9 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 			require.Equal(t, "wf-2", start.WorkflowId)
 			require.Equal(t, "run-2", start.RunId)
 			require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, start.Completed.Status)
+			require.Nil(t, start.NominalTime)
+			require.Equal(t, now.Add(-time.Hour), start.ActualTime.AsTime())
+			require.Equal(t, now.Add(-time.Millisecond), start.StartTime.AsTime())
 		default:
 			t.Fatalf("unexpected buffered start state: RunId=%q, Completed=%v", start.RunId, start.Completed)
 		}
@@ -128,7 +132,6 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 	require.Equal(t, 1, running, "expected 1 running workflow")
 	require.Equal(t, 1, completed, "expected 1 completed workflow")
 
-	// Backfillers
 	require.Len(t, migrationState.Backfillers, 1)
 	for id, backfiller := range migrationState.Backfillers {
 		require.Equal(t, id, backfiller.BackfillId)
@@ -136,22 +139,17 @@ func TestLegacyToCreateFromMigrationStateRequest(t *testing.T) {
 		require.Equal(t, now.Add(-time.Hour), backfiller.GetBackfillRequest().StartTime.AsTime())
 	}
 
-	// Last completion result
 	require.NotNil(t, migrationState.LastCompletionResult)
 	require.Equal(t, []byte("result"), migrationState.LastCompletionResult.Success.Data)
 	require.Equal(t, "last failure", migrationState.LastCompletionResult.Failure.Message)
 
-	// Search attributes and memo: user-defined SAs are preserved as-is.
 	require.Equal(t, searchAttrs.GetIndexedFields(), migrationState.SearchAttributes)
-	require.Equal(t, memo.GetFields(), migrationState.Memo)
+	require.Equal(t, map[string]*commonpb.Payload{"Memo": memo.GetFields()["Memo"]}, migrationState.Memo)
+	require.Contains(t, memo.GetFields(), legacyScheduleInfoMemoKey, "source memo must not be mutated")
 }
 
 func TestLegacyToCreateFromMigrationStateRequest_StripsSystemSearchAttributes(t *testing.T) {
-	// V1 scheduler workflows carry TemporalNamespaceDivision ('TemporalScheduler')
-	// and TemporalSchedulePaused in their search attributes. Both are system SAs
-	// that the CHASM framework manages independently, so they must not be stored in
-	// the CHASM entity's custom SA map. Storing them there causes a spurious
-	// warn-level log when the custom SA mapper finds no per-namespace mapping for them.
+	// CHASM manages system SAs itself; storing them in the custom SA map logs a spurious warning.
 	userSA := &commonpb.Payload{Data: []byte(`"my-value"`)}
 
 	tests := []struct {
@@ -327,16 +325,174 @@ func TestCHASMToLegacyStartScheduleArgs(t *testing.T) {
 	require.True(t, triggerFound)
 }
 
+// A pending trigger is only appended to the invoker buffer when its task runs, and V1 BUFFER_ONE keeps the first entry.
+func TestCHASMToLegacyStartScheduleArgs_PendingTriggerAppendsAfterExistingQueue(t *testing.T) {
+	now := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	scheduler := &schedulerpb.SchedulerState{
+		Namespace:     "ns",
+		NamespaceId:   "ns-id",
+		ScheduleId:    "sched-id",
+		ConflictToken: 1,
+		Schedule:      newTestSchedule(),
+		Info:          &schedulepb.ScheduleInfo{},
+	}
+	invoker := &schedulerpb.InvokerState{
+		BufferedStarts: []*schedulespb.BufferedStart{
+			{
+				NominalTime:   timestamppb.New(now.Add(-time.Minute)),
+				ActualTime:    timestamppb.New(now.Add(-time.Minute)),
+				OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,
+			},
+		},
+	}
+	backfillers := map[string]*schedulerpb.BackfillerState{
+		"trigger-1": {
+			BackfillId:        "trigger-1",
+			LastProcessedTime: timestamppb.New(now.Add(-10 * time.Minute)),
+			Request: &schedulerpb.BackfillerState_TriggerRequest{
+				TriggerRequest: &schedulepb.TriggerImmediatelyRequest{
+					OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+				},
+			},
+		},
+	}
+
+	args := CHASMToLegacyStartScheduleArgs(scheduler, nil, invoker, backfillers, nil, nil, nil, now)
+
+	require.Len(t, args.State.BufferedStarts, 2)
+	require.False(t, args.State.BufferedStarts[0].GetManual(), "the already-enqueued regular start must stay first")
+	require.True(t, args.State.BufferedStarts[1].GetManual(), "the not-yet-enqueued trigger must land after it")
+}
+
+// Pending triggers come from map iteration, so they must be sorted by ActualTime.
+func TestCHASMToLegacyStartScheduleArgs_MultipleTriggersDeterministicOrder(t *testing.T) {
+	now := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	scheduler := &schedulerpb.SchedulerState{
+		Namespace:     "ns",
+		NamespaceId:   "ns-id",
+		ScheduleId:    "sched-id",
+		ConflictToken: 1,
+		Schedule:      newTestSchedule(),
+		Info:          &schedulepb.ScheduleInfo{},
+	}
+	backfillers := map[string]*schedulerpb.BackfillerState{
+		"trigger-later": {
+			BackfillId:        "trigger-later",
+			LastProcessedTime: timestamppb.New(now.Add(-2 * time.Minute)),
+			Request: &schedulerpb.BackfillerState_TriggerRequest{
+				TriggerRequest: &schedulepb.TriggerImmediatelyRequest{
+					OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+				},
+			},
+		},
+		"trigger-earlier": {
+			BackfillId:        "trigger-earlier",
+			LastProcessedTime: timestamppb.New(now.Add(-5 * time.Minute)),
+			Request: &schedulerpb.BackfillerState_TriggerRequest{
+				TriggerRequest: &schedulepb.TriggerImmediatelyRequest{
+					OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
+				},
+			},
+		},
+	}
+
+	for range 20 {
+		args := CHASMToLegacyStartScheduleArgs(scheduler, nil, nil, backfillers, nil, nil, nil, now)
+		require.Len(t, args.State.BufferedStarts, 2)
+		require.True(t,
+			args.State.BufferedStarts[0].GetActualTime().AsTime().Before(args.State.BufferedStarts[1].GetActualTime().AsTime()),
+			"triggers must be in ActualTime order regardless of map iteration order")
+	}
+}
+
+// A backfill can enqueue an older ActualTime after a regular start; V1 BUFFER_ONE keeps the first entry, so don't re-sort.
+func TestCHASMToLegacyStartScheduleArgs_PreservesInvokerBufferedOrder(t *testing.T) {
+	now := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	scheduler := &schedulerpb.SchedulerState{
+		Namespace:     "ns",
+		NamespaceId:   "ns-id",
+		ScheduleId:    "sched-id",
+		ConflictToken: 1,
+		Schedule:      newTestSchedule(),
+		Info:          &schedulepb.ScheduleInfo{},
+	}
+	invoker := &schedulerpb.InvokerState{
+		BufferedStarts: []*schedulespb.BufferedStart{
+			{
+				NominalTime:   timestamppb.New(now),
+				ActualTime:    timestamppb.New(now),
+				OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,
+			},
+			{
+				NominalTime:   timestamppb.New(now.Add(-time.Hour)),
+				ActualTime:    timestamppb.New(now.Add(-time.Hour)),
+				OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_BUFFER_ONE,
+			},
+		},
+	}
+
+	args := CHASMToLegacyStartScheduleArgs(scheduler, nil, invoker, nil, nil, nil, nil, now)
+
+	require.Len(t, args.State.BufferedStarts, 2)
+	require.True(t, args.State.BufferedStarts[0].GetActualTime().AsTime().Equal(now),
+		"the first-enqueued entry must stay first even though its own ActualTime is later")
+	require.True(t, args.State.BufferedStarts[1].GetActualTime().AsTime().Equal(now.Add(-time.Hour)))
+}
+
+func TestLastCompletionResultSelectsFirstPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		legacy *commonpb.Payloads
+	}{
+		{name: "nil"},
+		{name: "empty", legacy: &commonpb.Payloads{}},
+		{name: "one", legacy: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("one")}}}},
+		{name: "multiple", legacy: &commonpb.Payloads{Payloads: []*commonpb.Payload{{Data: []byte("first")}, {Data: []byte("discarded")}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v2 := convertLastCompletionLegacyToCHASM(tc.legacy, nil)
+			v1, failure := convertLastCompletionCHASMToLegacy(v2)
+			require.Nil(t, failure)
+			if len(tc.legacy.GetPayloads()) == 0 {
+				require.Nil(t, v1)
+				return
+			}
+			first := tc.legacy.GetPayloads()[0]
+			protorequire.ProtoEqual(t, first, v2.Success)
+			protorequire.ProtoSliceEqual(t, []*commonpb.Payload{first}, v1.GetPayloads())
+			require.NotSame(t, first, v1.GetPayloads()[0])
+		})
+	}
+}
+
+func TestConvertRunningWorkflowsToBufferedStarts_UsesRecentActionTimes(t *testing.T) {
+	migrationTime := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	scheduleTime := timestamppb.New(migrationTime.Add(-time.Minute))
+	startTime := timestamppb.New(migrationTime.Add(-30 * time.Second))
+	starts := convertRunningWorkflowsToBufferedStarts(
+		[]*commonpb.WorkflowExecution{
+			{WorkflowId: "matched", RunId: "matched-run"},
+			{WorkflowId: "unmatched", RunId: "unmatched-run"},
+		},
+		[]*schedulepb.ScheduleActionResult{{
+			ScheduleTime:        scheduleTime,
+			ActualTime:          startTime,
+			StartWorkflowResult: &commonpb.WorkflowExecution{WorkflowId: "matched", RunId: "matched-run"},
+		}},
+		"namespace-id", "schedule-id", 1, migrationTime,
+	)
+
+	require.Len(t, starts, 2)
+	require.Nil(t, starts[0].NominalTime)
+	require.Equal(t, scheduleTime, starts[0].ActualTime)
+	require.Equal(t, startTime, starts[0].StartTime)
+	require.Nil(t, starts[1].NominalTime)
+	require.Equal(t, migrationTime, starts[1].ActualTime.AsTime())
+	require.Equal(t, migrationTime, starts[1].StartTime.AsTime())
+}
+
 func TestCHASMToLegacyStartScheduleArgs_ExcludesAllowAllFromRunningWorkflows(t *testing.T) {
-	// Regression test: workflows started under ALLOW_ALL are tracked in V2 as
-	// BufferedStarts with a RunId (and no Completed) while they run. Modern V1
-	// (version >= DontTrackOverlapping) intentionally keeps ALLOW_ALL runs out
-	// of Info.RunningWorkflows, because they don't participate in overlap
-	// resolution (see recordAction in the V1 scheduler workflow). The V2->V1
-	// migration must therefore not export them into RunningWorkflows: doing so
-	// would make a rolled-back schedule treat itself as busy and mis-apply
-	// SKIP/BUFFER/CANCEL/TERMINATE to later, non-ALLOW_ALL starts. The ALLOW_ALL
-	// runs must still appear in RecentActions, matching V1.
+	// V1 keeps ALLOW_ALL runs out of RunningWorkflows; exporting them would make a rolled-back schedule think it is busy.
 	now := time.Now().UTC()
 	scheduler := &schedulerpb.SchedulerState{
 		Namespace:     "test-ns",
@@ -349,8 +505,6 @@ func TestCHASMToLegacyStartScheduleArgs_ExcludesAllowAllFromRunningWorkflows(t *
 	invoker := &schedulerpb.InvokerState{
 		BufferedStarts: []*schedulespb.BufferedStart{
 			{
-				// Running, started under ALLOW_ALL: excluded from RunningWorkflows,
-				// but present in RecentActions.
 				NominalTime:   timestamppb.New(now.Add(-5 * time.Minute)),
 				ActualTime:    timestamppb.New(now.Add(-5 * time.Minute)),
 				StartTime:     timestamppb.New(now.Add(-5 * time.Minute)),
@@ -359,7 +513,6 @@ func TestCHASMToLegacyStartScheduleArgs_ExcludesAllowAllFromRunningWorkflows(t *
 				OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL,
 			},
 			{
-				// Running, non-ALLOW_ALL: tracked in RunningWorkflows, as in V1.
 				NominalTime:   timestamppb.New(now.Add(-3 * time.Minute)),
 				ActualTime:    timestamppb.New(now.Add(-3 * time.Minute)),
 				StartTime:     timestamppb.New(now.Add(-3 * time.Minute)),
@@ -368,7 +521,6 @@ func TestCHASMToLegacyStartScheduleArgs_ExcludesAllowAllFromRunningWorkflows(t *
 				OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_SKIP,
 			},
 			{
-				// Completed ALLOW_ALL: a recent action only, never running.
 				NominalTime:   timestamppb.New(now.Add(-20 * time.Minute)),
 				ActualTime:    timestamppb.New(now.Add(-20 * time.Minute)),
 				StartTime:     timestamppb.New(now.Add(-20 * time.Minute)),
@@ -385,14 +537,11 @@ func TestCHASMToLegacyStartScheduleArgs_ExcludesAllowAllFromRunningWorkflows(t *
 
 	args := CHASMToLegacyStartScheduleArgs(scheduler, nil, invoker, nil, nil, nil, nil, now)
 
-	// Only the non-ALLOW_ALL running workflow is exported to RunningWorkflows.
 	require.Len(t, args.Info.RunningWorkflows, 1,
 		"ALLOW_ALL run must not be exported to RunningWorkflows")
 	require.Equal(t, "wf-skip", args.Info.RunningWorkflows[0].WorkflowId)
 	require.Equal(t, "run-skip", args.Info.RunningWorkflows[0].RunId)
 
-	// All three started executions still appear in RecentActions, matching V1,
-	// which records every action regardless of overlap policy.
 	recentStatusByRunID := make(map[string]enumspb.WorkflowExecutionStatus, len(args.Info.RecentActions))
 	for _, action := range args.Info.RecentActions {
 		recentStatusByRunID[action.GetStartWorkflowResult().GetRunId()] = action.GetStartWorkflowStatus()
@@ -403,14 +552,11 @@ func TestCHASMToLegacyStartScheduleArgs_ExcludesAllowAllFromRunningWorkflows(t *
 	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING, recentStatusByRunID["run-skip"])
 	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, recentStatusByRunID["run-allow-all-done"])
 
-	// NeedRefresh mirrors the (correctly reduced) running set.
 	require.True(t, args.State.NeedRefresh)
 }
 
 func TestLegacyToCreateFromMigrationStateRequest_DeduplicatesRunningWorkflows(t *testing.T) {
-	// V1's recordAction puts the same workflow in both RecentActions (with
-	// RUNNING status) and RunningWorkflows. The migration should not create
-	// duplicate BufferedStarts for the same execution.
+	// V1 records a running workflow in both RecentActions and RunningWorkflows.
 	now := time.Now().UTC()
 	state := &schedulespb.InternalState{
 		Namespace:     "test-ns",
@@ -424,14 +570,12 @@ func TestLegacyToCreateFromMigrationStateRequest_DeduplicatesRunningWorkflows(t 
 		},
 		RecentActions: []*schedulepb.ScheduleActionResult{
 			{
-				// Completed action - should be kept.
 				ScheduleTime:        timestamppb.New(now.Add(-2 * time.Hour)),
 				ActualTime:          timestamppb.New(now.Add(-2 * time.Hour)),
 				StartWorkflowResult: &commonpb.WorkflowExecution{WorkflowId: "wf-old", RunId: "run-old"},
 				StartWorkflowStatus: enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
 			},
 			{
-				// Same workflow as RunningWorkflows - should be deduplicated.
 				ScheduleTime:        timestamppb.New(now.Add(-time.Hour)),
 				ActualTime:          timestamppb.New(now.Add(-time.Hour)),
 				StartWorkflowResult: &commonpb.WorkflowExecution{WorkflowId: "wf-1", RunId: "run-1"},
@@ -442,8 +586,6 @@ func TestLegacyToCreateFromMigrationStateRequest_DeduplicatesRunningWorkflows(t 
 
 	req := LegacyToCreateFromMigrationStateRequest(newTestSchedule(), info, state, nil, nil, now)
 
-	// Should have 2 BufferedStarts: 1 running (from RunningWorkflows) + 1 completed (from RecentActions).
-	// The running entry in RecentActions should be excluded since it duplicates RunningWorkflows.
 	require.Len(t, req.State.InvokerState.BufferedStarts, 2)
 
 	var running, completed int
@@ -464,8 +606,6 @@ func TestLegacyToCreateFromMigrationStateRequest_DeduplicatesRunningWorkflows(t 
 	require.Equal(t, 1, running, "expected exactly 1 running workflow (not duplicated)")
 	require.Equal(t, 1, completed, "expected 1 completed workflow from recent actions")
 
-	// Verify the round-trip: converting back to legacy should also have no
-	// duplicate RunIds in RecentActions.
 	_, _, recentActions := splitBufferedStartsForLegacy(req.State.InvokerState.BufferedStarts)
 	seen := make(map[string]bool)
 	for _, action := range recentActions {
@@ -476,9 +616,7 @@ func TestLegacyToCreateFromMigrationStateRequest_DeduplicatesRunningWorkflows(t 
 }
 
 func TestConvertRunningWorkflowsToBufferedStarts_UniqueRequestIDs(t *testing.T) {
-	// With ALLOW_ALL overlap policy, multiple workflows can be running
-	// concurrently. Each must get a unique RequestId so that
-	// recordCompletedAction matches the correct BufferedStart.
+	// Under ALLOW_ALL, recordCompletedAction needs a unique RequestId per running workflow.
 	now := time.Now().UTC()
 	running := []*commonpb.WorkflowExecution{
 		{WorkflowId: "wf-1", RunId: "run-aaa"},
@@ -487,7 +625,7 @@ func TestConvertRunningWorkflowsToBufferedStarts_UniqueRequestIDs(t *testing.T) 
 	}
 
 	starts := convertRunningWorkflowsToBufferedStarts(
-		running, "ns-id", "sched-id", 1, now,
+		running, nil, "ns-id", "sched-id", 1, now,
 	)
 	require.Len(t, starts, 3)
 
@@ -499,4 +637,25 @@ func TestConvertRunningWorkflowsToBufferedStarts_UniqueRequestIDs(t *testing.T) 
 		}
 		requestIDs[start.RequestId] = start.RunId
 	}
+}
+
+// V1 would forward an empty payload without encoding metadata.
+func TestCHASMToLegacyStartScheduleArgs_DropsEmptySuccessPayload(t *testing.T) {
+	now := time.Date(2024, 6, 1, 12, 0, 0, 0, time.UTC)
+	scheduler := &schedulerpb.SchedulerState{
+		Namespace:   "ns",
+		NamespaceId: "ns-id",
+		ScheduleId:  "sched-id",
+		Schedule:    newTestSchedule(),
+		Info:        &schedulepb.ScheduleInfo{},
+	}
+	lastCompletion := &schedulerpb.LastCompletionResult{
+		Success: &commonpb.Payload{},
+		Failure: &failurepb.Failure{Message: "last failure"},
+	}
+
+	args := CHASMToLegacyStartScheduleArgs(scheduler, &schedulerpb.GeneratorState{}, &schedulerpb.InvokerState{}, nil, lastCompletion, nil, nil, now)
+
+	require.Nil(t, args.State.LastCompletionResult)
+	require.Equal(t, "last failure", args.State.ContinuedFailure.GetMessage())
 }

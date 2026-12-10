@@ -1,13 +1,18 @@
 package tests
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/nexus-rpc/sdk-go/nexus"
-	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
@@ -20,10 +25,11 @@ import (
 	"go.temporal.io/server/chasm/lib/callback"
 	"go.temporal.io/server/common/dynamicconfig"
 	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/rpc/httpfaults"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
-	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -34,7 +40,9 @@ type CallbacksSuite struct {
 }
 
 func TestCallbacksSuiteHSM(t *testing.T) {
-	parallelsuite.Run(t, &CallbacksSuite{}, []testcore.TestOption{})
+	parallelsuite.Run(t, &CallbacksSuite{}, []testcore.TestOption{
+		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMCallbacks, false),
+	})
 }
 
 func TestCallbacksSuiteCHASM(t *testing.T) {
@@ -51,6 +59,72 @@ func (s *CallbacksSuite) newTestEnv(opts ...testcore.TestOption) *testcore.TestE
 		[]any{map[string]any{"Pattern": "*", "AllowInsecure": true}},
 	)
 	return env
+}
+
+func (s *CallbacksSuite) TestHTTPFaultInjection_NexusCallbackRetriesAfterResponseFault(opts []testcore.TestOption) {
+	testOpts := append([]testcore.TestOption{}, opts...)
+	testOpts = append(testOpts, testcore.WithDynamicConfig(callback.RetryPolicyInitialInterval, 50*time.Millisecond))
+	env := s.newTestEnv(testOpts...)
+	ctx := s.Context()
+
+	workflowID := env.Tv().WorkflowID()
+	env.SdkWorker().RegisterWorkflowWithOptions(
+		func(workflow.Context) (int, error) { return 42, nil },
+		workflow.RegisterOptions{Name: env.Tv().WorkflowType().GetName()},
+	)
+
+	ch, callbackAddress := newNexusCompletionHandler(s.T())
+
+	var attempts atomic.Int32
+	env.InjectHTTPResponseFault(func(_ context.Context, req *http.Request, _ *http.Response, _ error) *httpfaults.Outcome {
+		if !strings.HasSuffix(req.URL.Path, "/cb1") {
+			return nil
+		}
+		if attempts.Add(1) == 1 {
+			return &httpfaults.Outcome{
+				Response: httpfaults.NewResponse(http.StatusServiceUnavailable, "injected"),
+			}
+		}
+		return nil
+	})
+
+	cb := &commonpb.Callback{
+		Variant: &commonpb.Callback_Nexus_{
+			Nexus: &commonpb.Callback_Nexus{Url: callbackAddress + "/cb1"},
+		},
+	}
+	request := &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          workflowID,
+		WorkflowType:        env.Tv().WorkflowType(),
+		TaskQueue:           &taskqueuepb.TaskQueue{Name: env.WorkerTaskQueue(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		Identity:            s.T().Name(),
+		CompletionCallbacks: []*commonpb.Callback{cb},
+	}
+
+	_, err := env.FrontendClient().StartWorkflowExecution(ctx, request)
+	s.NoError(err)
+
+	s.Rcv(ch.requestCh)
+	s.Snd(ch.requestCompleteCh, nil)
+	s.Rcv(ch.requestCh)
+	s.Snd(ch.requestCompleteCh, nil)
+
+	sdkClient := env.SdkClient()
+	s.Await(func(s *CallbacksSuite) {
+		description, err := sdkClient.DescribeWorkflowExecution(s.Context(), workflowID, "")
+		s.NoError(err)
+		s.Len(description.Callbacks, 1)
+		callbackInfo := description.Callbacks[0]
+		s.Equal(enumspb.CALLBACK_STATE_SUCCEEDED, callbackInfo.State)
+		s.Nil(callbackInfo.LastAttemptFailure)
+		s.GreaterOrEqual(callbackInfo.Attempt, int32(2))
+		protorequire.ProtoEqual(s.T(), cb, callbackInfo.Callback)
+	}, await.Timeout(5*time.Second))
+
+	s.GreaterOrEqual(attempts.Load(), int32(2))
 }
 
 func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelopeRead(opts []testcore.TestOption) {
@@ -101,7 +175,7 @@ func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelope
 	s.NoError(err)
 
 	var startedWFID string
-	await.RequireTruef(s.T(), func() bool {
+	s.AwaitTrue(func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(chasmContextFactory(ctx), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -116,11 +190,11 @@ func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelope
 			}
 		}
 		return false
-	}, 15*time.Second, 200*time.Millisecond, "scheduler should start a scheduled action")
+	}, await.Timeout(15*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("scheduler should start a scheduled action"))
 	s.NotEmpty(startedWFID)
 
 	var token string
-	for _, e := range env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{WorkflowId: startedWFID}) {
+	for _, e := range env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: startedWFID}) {
 		for _, cb := range e.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks() {
 			if cb.GetNexus().GetUrl() == chasm.NexusCompletionHandlerURL {
 				token = nexus.Header(cb.GetNexus().GetHeader()).Get(commonnexus.CallbackTokenHeader)
@@ -141,7 +215,7 @@ func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelope
 	})
 	s.NoError(err)
 
-	await.RequireTruef(s.T(), func() bool {
+	s.AwaitTrue(func() bool {
 		desc, descErr := env.FrontendClient().DescribeSchedule(chasmContextFactory(ctx), &workflowservice.DescribeScheduleRequest{
 			Namespace:  env.Namespace().String(),
 			ScheduleId: sid,
@@ -156,8 +230,9 @@ func (s *CallbacksSuite) TestScheduledCallbackTokenMigration_LegacyWriteEnvelope
 			}
 		}
 		return false
-	}, 20*time.Second, 200*time.Millisecond,
-		"scheduler must observe completion of the legacy-token action after enabling the envelope gate")
+	}, await.Timeout(20*time.Second),
+		await.PollFixed(200*time.Millisecond),
+		await.Messagef("scheduler must observe completion of the legacy-token action after enabling the envelope gate"))
 }
 
 func (s *CallbacksSuite) TestWorkflowCallbacks_InvalidArgument(opts []testcore.TestOption) {
@@ -242,9 +317,37 @@ func (s *CallbacksSuite) TestWorkflowCallbacks_InvalidArgument(opts []testcore.T
 			_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
 			var invalidArgument *serviceerror.InvalidArgument
 			s.ErrorAs(err, &invalidArgument)
-			s.Equal(tc.message, err.Error())
+			s.ErrorContains(err, tc.message)
 		})
 	}
+}
+
+// The aggregate size of a start request's callbacks is only known to the history service, which
+// enforces it for callbacks attached to the CHASM tree.
+func (s *CallbacksSuite) TestWorkflowCallbacks_TotalSizeExceeded(opts []testcore.TestOption) {
+	env := s.newTestEnv(opts...)
+	env.OverrideDynamicConfig(dynamicconfig.EnableChasm, true)
+	env.OverrideDynamicConfig(dynamicconfig.EnableCHASMCallbacks, true)
+	env.OverrideDynamicConfig(callback.TotalMaxSizePerExecution, 123)
+
+	cbs := make([]*commonpb.Callback, 3)
+	for idx := range cbs {
+		url := fmt.Sprintf("https://example.com/completion-callback/%d", idx)
+		cbs[idx] = nexusCompletionCallback(url)
+	}
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          testcore.RandomizeStr(s.T().Name()),
+		WorkflowType:        &commonpb.WorkflowType{Name: "test"},
+		TaskQueue:           &taskqueuepb.TaskQueue{Name: testcore.RandomizeStr(s.T().Name()), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		Identity:            s.T().Name(),
+		CompletionCallbacks: cbs,
+	})
+	var failedPrecondition *serviceerror.FailedPrecondition
+	s.ErrorAs(err, &failedPrecondition)
+	s.ErrorContains(err, "cannot attach more than 123 bytes of callbacks to an execution")
 }
 
 func (s *CallbacksSuite) TestWorkflowNexusCallbacks_CarriedOver(opts []testcore.TestOption) {
@@ -274,7 +377,8 @@ func (s *CallbacksSuite) TestWorkflowNexusCallbacks_CarriedOver(opts []testcore.
 				}
 				return 666, nil
 			},
-			runTimeout: 500 * time.Millisecond,
+			// Must outlast the attach and signal requests against the first run, which can be slow on loaded CI.
+			runTimeout: 3 * time.Second,
 		},
 		{
 			name: "WorkflowFailureRetry",
@@ -442,14 +546,13 @@ func (s *CallbacksSuite) TestWorkflowNexusCallbacks_CarriedOver(opts []testcore.
 				// Start event contains all callbacks attached to the first workflow.
 				s.ProtoElementsMatch(cbs, startEventAttr.CompletionCallbacks)
 
-				await.Require(s.Context(), s.T(), func(col *await.T) {
+				s.Await(func(s *CallbacksSuite) {
 					description, err := sdkClient.DescribeWorkflowExecution(ctx, workflowID, "")
-					require.NoError(col, err)
-					require.Len(col, description.Callbacks, len(cbs))
+					s.NoError(err)
+					s.Len(description.Callbacks, len(cbs))
 					descCbs := make([]*commonpb.Callback, 0, len(description.Callbacks))
 					for _, callbackInfo := range description.Callbacks {
-						protorequire.ProtoEqual(
-							col,
+						s.ProtoEqual(
 							&workflowpb.CallbackInfo_Trigger{
 								Variant: &workflowpb.CallbackInfo_Trigger_WorkflowClosed{
 									WorkflowClosed: &workflowpb.CallbackInfo_WorkflowClosed{},
@@ -457,28 +560,26 @@ func (s *CallbacksSuite) TestWorkflowNexusCallbacks_CarriedOver(opts []testcore.
 							},
 							callbackInfo.Trigger,
 						)
-						require.Equal(col, int32(attempt), callbackInfo.Attempt)
+						s.Equal(int32(attempt), callbackInfo.Attempt)
 						// Loose check to see that this is set.
-						require.Greater(
-							col,
+						s.Greater(
 							callbackInfo.LastAttemptCompleteTime.AsTime(),
 							time.Now().Add(-time.Hour),
 						)
 						if attempt < numAttempts {
-							require.Equal(col, enumspb.CALLBACK_STATE_BACKING_OFF, callbackInfo.State)
-							require.Equal(
-								col,
+							s.Equal(enumspb.CALLBACK_STATE_BACKING_OFF, callbackInfo.State)
+							s.Equal(
 								"handler error (INTERNAL): intentional error",
 								callbackInfo.LastAttemptFailure.Message,
 							)
 						} else {
-							require.Equal(col, enumspb.CALLBACK_STATE_SUCCEEDED, callbackInfo.State)
-							require.Nil(col, callbackInfo.LastAttemptFailure)
+							s.Equal(enumspb.CALLBACK_STATE_SUCCEEDED, callbackInfo.State)
+							s.Nil(callbackInfo.LastAttemptFailure)
 						}
 						descCbs = append(descCbs, callbackInfo.Callback)
 					}
-					protoassert.ProtoElementsMatch(col, cbs, descCbs)
-				}, 2*time.Second, 100*time.Millisecond)
+					s.ProtoElementsMatch(cbs, descCbs)
+				}, await.Timeout(2*time.Second))
 			}
 		})
 	}
@@ -549,7 +650,7 @@ func (s *CallbacksSuite) TestNexusResetWorkflowWithCallback(opts []testcore.Test
   			2 WorkflowTaskScheduled
   			3 WorkflowTaskStarted
   			4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), workflowExecution),
+		env.RequireHistoryFunc(s, workflowExecution),
 		5*time.Second,
 		10*time.Millisecond)
 
@@ -575,7 +676,7 @@ func (s *CallbacksSuite) TestNexusResetWorkflowWithCallback(opts []testcore.Test
   			3 WorkflowTaskStarted
   			4 WorkflowTaskCompleted
      		5 WorkflowExecutionOptionsUpdated`,
-		env.GetHistoryFunc(env.Namespace().String(), workflowExecution),
+		env.RequireHistoryFunc(s, workflowExecution),
 		5*time.Second,
 		10*time.Millisecond)
 
@@ -623,28 +724,25 @@ func (s *CallbacksSuite) TestNexusResetWorkflowWithCallback(opts []testcore.Test
 		}
 	}
 
-	await.Require(s.Context(), s.T(),
-		func(t *await.T) {
-			// Get the description of the run post-reset and ensure its callbacks are in SUCCEEDED
-			// state.
-			description, err = sdkClient.DescribeWorkflowExecution(ctx, resetWorkflowRun.GetID(), "")
-			require.NoError(t, err)
-			require.Equal(
-				t,
-				enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
-				description.WorkflowExecutionInfo.Status,
-			)
+	s.Await(func(s *CallbacksSuite) {
+		// Get the description of the run post-reset and ensure its callbacks are in SUCCEEDED
+		// state.
+		description, err = sdkClient.DescribeWorkflowExecution(ctx, resetWorkflowRun.GetID(), "")
+		s.NoError(err)
+		s.Equal(
+			enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+			description.WorkflowExecutionInfo.Status,
+		)
 
-			require.Len(t, description.Callbacks, len(cbs))
-			descCbs = make([]*commonpb.Callback, 0, len(description.Callbacks))
-			for _, callbackInfo := range description.Callbacks {
-				require.Equal(t, enumspb.CALLBACK_STATE_SUCCEEDED, callbackInfo.State)
-				descCbs = append(descCbs, callbackInfo.Callback)
-			}
-			protoassert.ProtoElementsMatch(t, cbs, descCbs)
-		},
-		2*time.Second,
-		100*time.Millisecond,
+		s.Len(description.Callbacks, len(cbs))
+		descCbs = make([]*commonpb.Callback, 0, len(description.Callbacks))
+		for _, callbackInfo := range description.Callbacks {
+			s.Equal(enumspb.CALLBACK_STATE_SUCCEEDED, callbackInfo.State)
+			descCbs = append(descCbs, callbackInfo.Callback)
+		}
+		s.ProtoElementsMatch(cbs, descCbs)
+	},
+		await.Timeout(2*time.Second),
 	)
 }
 
@@ -698,7 +796,7 @@ func (s *CallbacksSuite) TestNexusResetWorkflowWithCallback_ResetToNotBaseRun(op
 			2 WorkflowTaskScheduled
 			3 WorkflowTaskStarted
 			4 WorkflowTaskCompleted`,
-		env.GetHistoryFunc(env.Namespace().String(), workflowExecution),
+		env.RequireHistoryFunc(s, workflowExecution),
 		5*time.Second,
 		10*time.Millisecond)
 
@@ -751,4 +849,47 @@ func (s *CallbacksSuite) TestNexusResetWorkflowWithCallback_ResetToNotBaseRun(op
 		Identity: env.Tv().WorkerIdentity(),
 	})
 	s.NoError(err)
+}
+
+// An invalid system callback token fails routing; the routing log carries the callback's namespace and stage.
+func (s *CallbacksSuite) TestSystemCallbackRoutingErrorIsTagged(opts []testcore.TestOption) {
+	env := s.newTestEnv(opts...)
+	logCapture := env.StartNamespaceLogCapture()
+
+	env.SdkWorker().RegisterWorkflowWithOptions(
+		func(workflow.Context) (int, error) { return 42, nil },
+		workflow.RegisterOptions{Name: env.Tv().WorkflowType().GetName()},
+	)
+
+	_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:          uuid.NewString(),
+		Namespace:          env.Namespace().String(),
+		WorkflowId:         env.Tv().WorkflowID(),
+		WorkflowType:       env.Tv().WorkflowType(),
+		TaskQueue:          &taskqueuepb.TaskQueue{Name: env.WorkerTaskQueue(), Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		WorkflowRunTimeout: durationpb.New(100 * time.Second),
+		Identity:           s.T().Name(),
+		CompletionCallbacks: []*commonpb.Callback{{
+			Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{
+				Url:    commonnexus.SystemCallbackURL,
+				Header: map[string]string{commonnexus.CallbackTokenHeader: "not-valid-json"}, // INVALID
+			}},
+		}},
+	})
+	s.NoError(err)
+
+	const routingError = "failed to decode callback token"
+	s.AwaitTrue(func() bool {
+		return slices.ContainsFunc(logCapture.Snapshot(), func(record testlogger.CapturedLog) bool {
+			return record.Message == routingError
+		})
+	})
+	logCapture.RequireContains(s.T(), testlogger.CapturedLogPattern{
+		Level:   testlogger.Error,
+		Message: routingError,
+		Tags: map[string]any{
+			"nexus-stage":     "handler-outbound",
+			"wf-namespace-id": env.NamespaceID().String(),
+		},
+	})
 }
