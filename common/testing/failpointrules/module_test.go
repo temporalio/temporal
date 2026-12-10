@@ -111,11 +111,15 @@ func (s *applierSuite) TestApplier() {
 
 	s.Run("an absent setting leaves the rules of the registry", func(s *applierSuite) {
 		a, registry, _ := newTestApplier(nil)
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
-			Key:                   failpoint.KeyPattern(testKey.Name()),
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
-		}}}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Seed: 1,
+			Rules: []failpoint.Rule{{
+				Key:                   failpoint.KeyPattern(testKey.Name()),
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{}},
+			}},
+		}))
 		s.NoError(a.start(s.Context()))
 		s.True(testKey.Trip(registry))
 		s.NoError(a.stop(s.Context()))
@@ -138,7 +142,8 @@ func (s *applierSuite) TestApplier() {
 		other := failpoint.Rule{
 			Key:                   failpoint.KeyPattern(testKey.Name()),
 			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{{}},
 		}
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{other}}))
 		s.NoError(a.stop(s.Context()))

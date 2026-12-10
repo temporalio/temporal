@@ -60,13 +60,14 @@ func (s *specSuite) TestDecode() {
 			name: "names are case-insensitive",
 			raw: map[string]any{
 				"SEED":  1,
-				"Rules": []any{map[string]any{"KEY": "spec.*", "ActivationProbability": 0.5}},
+				"Rules": []any{map[string]any{"KEY": "spec.*", "ActivationProbability": 0.5, "FIREPROBABILITY": 0}},
 			},
 			want: failpoint.RuleSetSpec{
 				Seed: new(uint64(1)),
 				Rules: []failpoint.RuleSpec{{
 					Key:                   "spec.*",
 					ActivationProbability: new(0.5),
+					FireProbability:       new(0.0),
 				}},
 			},
 		},
@@ -91,7 +92,19 @@ func (s *specSuite) TestDecode() {
 			wantErr: true,
 		},
 		{
-			name:    "string fireProbability",
+			name: "old probability field is rejected",
+			raw: map[string]any{
+				"rules": []any{map[string]any{
+					"key":                   specKey.Name(),
+					"activationProbability": 1,
+					"fireProbability":       1,
+					"probability":           1,
+				}},
+			},
+			wantErr: true,
+		},
+		{
+			name:    "string fire probability",
 			raw:     map[string]any{"rules": []any{map[string]any{"key": "a", "fireProbability": "high"}}},
 			wantErr: true,
 		},
@@ -148,16 +161,6 @@ func (s *specSuite) TestDecode() {
 	}
 }
 
-func (s *specSuite) TestDecodeRejectsLegacyProbabilityField() {
-	raw := map[string]any{"rules": []any{map[string]any{
-		"key":                   specKey.Name(),
-		"activationProbability": 1,
-		"probability":           1,
-	}}}
-	_, err := failpoint.DecodeRules(raw)
-	s.ErrorContains(err, `unknown object member name "probability"`)
-}
-
 func (s *specSuite) TestDecodeReportsDeterministicErrors() {
 	raw := map[string]any{"rules": []any{map[string]any{
 		"key":   specKey.Name(),
@@ -193,14 +196,18 @@ func (s *specSuite) TestResolve() {
 				ActivationProbability: one,
 				FireProbability:       one,
 			}},
-			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{
-					Key:                   "spec.*",
-					Scope:                 failpoint.AnyScope,
-					ActivationProbability: 1,
-					Faults:                []failpoint.Fault{{Probability: 1}},
+			want: failpoint.RuleSet{
+				Seed: fallbackSeed,
+				Rules: []failpoint.Rule{
+					{
+						Key:                   "spec.*",
+						Scope:                 failpoint.AnyScope,
+						ActivationProbability: 1,
+						FireProbability:       1,
+						Faults:                []failpoint.Fault{{}},
+					},
 				},
-			}},
+			},
 		},
 		{
 			name: "empty scope",
@@ -210,14 +217,18 @@ func (s *specSuite) TestResolve() {
 				ActivationProbability: one,
 				FireProbability:       one,
 			}},
-			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{
-					Key:                   "spec.*",
-					Scope:                 failpoint.AnyScope,
-					ActivationProbability: 1,
-					Faults:                []failpoint.Fault{{Probability: 1}},
+			want: failpoint.RuleSet{
+				Seed: fallbackSeed,
+				Rules: []failpoint.Rule{
+					{
+						Key:                   "spec.*",
+						Scope:                 failpoint.AnyScope,
+						ActivationProbability: 1,
+						FireProbability:       1,
+						Faults:                []failpoint.Fault{{}},
+					},
 				},
-			}},
+			},
 		},
 		{
 			name: "one dimension",
@@ -227,14 +238,18 @@ func (s *specSuite) TestResolve() {
 				ActivationProbability: one,
 				FireProbability:       one,
 			}},
-			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{
-					Key:                   "spec.*",
-					Scope:                 region.Matches("eu"),
-					ActivationProbability: 1,
-					Faults:                []failpoint.Fault{{Probability: 1}},
+			want: failpoint.RuleSet{
+				Seed: fallbackSeed,
+				Rules: []failpoint.Rule{
+					{
+						Key:                   "spec.*",
+						Scope:                 region.Matches("eu"),
+						ActivationProbability: 1,
+						FireProbability:       1,
+						Faults:                []failpoint.Fault{{}},
+					},
 				},
-			}},
+			},
 		},
 		{
 			name: "two dimensions with aliases in a different order",
@@ -245,14 +260,18 @@ func (s *specSuite) TestResolve() {
 				FireProbability:       one,
 			}},
 			dimensions: map[string]failpoint.Dimension{"account": tenant, "region": region},
-			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{
-					Key:                   "spec.*",
-					Scope:                 region.Matches("eu").And(tenant.Matches("acme")),
-					ActivationProbability: 1,
-					Faults:                []failpoint.Fault{{Probability: 1}},
+			want: failpoint.RuleSet{
+				Seed: fallbackSeed,
+				Rules: []failpoint.Rule{
+					{
+						Key:                   "spec.*",
+						Scope:                 region.Matches("eu").And(tenant.Matches("acme")),
+						ActivationProbability: 1,
+						FireProbability:       1,
+						Faults:                []failpoint.Fault{{}},
+					},
 				},
-			}},
+			},
 		},
 		{
 			name: "probabilities are kept",
@@ -263,14 +282,18 @@ func (s *specSuite) TestResolve() {
 					FireProbability:       new(0.25),
 				},
 			},
-			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{
-					Key:                   "spec.*",
-					Scope:                 failpoint.AnyScope,
-					ActivationProbability: 0.5,
-					Faults:                []failpoint.Fault{{Probability: 0.25}},
+			want: failpoint.RuleSet{
+				Seed: fallbackSeed,
+				Rules: []failpoint.Rule{
+					{
+						Key:                   "spec.*",
+						Scope:                 failpoint.AnyScope,
+						ActivationProbability: 0.5,
+						FireProbability:       0.25,
+						Faults:                []failpoint.Fault{{}},
+					},
 				},
-			}},
+			},
 		},
 		{
 			name: "the spec's seed wins over the fallback",
@@ -280,14 +303,18 @@ func (s *specSuite) TestResolve() {
 				ActivationProbability: one,
 				FireProbability:       one,
 			}},
-			want: failpoint.RuleSet{Seed: 0, Rules: []failpoint.Rule{
-				{
-					Key:                   "spec.*",
-					Scope:                 failpoint.AnyScope,
-					ActivationProbability: 1,
-					Faults:                []failpoint.Fault{{Probability: 1}},
+			want: failpoint.RuleSet{
+				Seed: 0,
+				Rules: []failpoint.Rule{
+					{
+						Key:                   "spec.*",
+						Scope:                 failpoint.AnyScope,
+						ActivationProbability: 1,
+						FireProbability:       1,
+						Faults:                []failpoint.Fault{{}},
+					},
 				},
-			}},
+			},
 		},
 		{
 			name: "unknown dimension",
@@ -377,13 +404,13 @@ func (s *specSuite) TestResolve() {
 			wantErr: "invalid failpoint rules",
 		},
 		{
-			name: "fireProbability above one",
+			name: "fire probability above one",
 			rules: []failpoint.RuleSpec{{
 				Key:                   specKey.Name(),
-				FireProbability:       new(1.5),
 				ActivationProbability: one,
+				FireProbability:       new(1.5),
 			}},
-			wantErr: "invalid failpoint rules",
+			wantErr: "fireProbability 1.5 is not in [0, 1]",
 		},
 		{
 			name: "negative activation probability",
@@ -392,7 +419,7 @@ func (s *specSuite) TestResolve() {
 				ActivationProbability: new(-0.5),
 				FireProbability:       one,
 			}},
-			wantErr: "invalid failpoint rules",
+			wantErr: "activationProbability -0.5 is not in [0, 1]",
 		},
 		{
 			name: "activation probability is required",
@@ -403,7 +430,7 @@ func (s *specSuite) TestResolve() {
 			wantErr: "activationProbability is required",
 		},
 		{
-			name: "fireProbability is required",
+			name: "fire probability is required",
 			rules: []failpoint.RuleSpec{{
 				Key:                   specKey.Name(),
 				ActivationProbability: one,
@@ -448,7 +475,10 @@ func (s *specSuite) TestResolveFiveDimensions() {
 	}
 	one := new(1.0)
 	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
-		Key: "spec.*", Scope: scope, ActivationProbability: one, FireProbability: one,
+		Key:                   "spec.*",
+		Scope:                 scope,
+		ActivationProbability: one,
+		FireProbability:       one,
 	}}}
 
 	got, err := spec.Resolve(dimensions, 7)

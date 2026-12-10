@@ -209,12 +209,12 @@ func (r *Registry) ClearRules(set RuleSet) bool {
 	return true
 }
 
-// fireRule reports whether the first rule that matches the key and the scope fires.
-func (r *Registry) fireRule(key registryKey, scope Scope) bool {
+// fireRule returns the result of the first rule that matches the key and the scope.
+func (r *Registry) fireRule(key registryKey, scope Scope) ruleResult {
 	list := r.rules.Load()
 	// A zero Switch has no name, which a pattern would otherwise match.
 	if list == nil || key.name == "" {
-		return false
+		return ruleResult{}
 	}
 	return list.decide(key, scope)
 }

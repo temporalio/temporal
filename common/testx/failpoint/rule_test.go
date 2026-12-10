@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -13,6 +14,25 @@ import (
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 )
+
+var (
+	errorRuleKey   = failpoint.NewFaultKey("errrule.a", "A fault key for rule tests.")
+	exactOnlyFault = failpoint.NewFaultKey("errrule.exactonly", "An ExactOnly fault key for rule tests.", failpoint.ExactOnly)
+	errBoom        = errors.New("boom")
+	errBang        = errors.New("bang")
+)
+
+type errorWithPayload struct{ payload any }
+
+func (errorWithPayload) Error() string { return "error with payload" }
+
+type zeroLengthArrayError [0]struct{ Data []byte }
+
+func (zeroLengthArrayError) Error() string { return "zero-length array error" }
+
+type floatError float64
+
+func (floatError) Error() string { return "float error" }
 
 type rulesSuite struct {
 	parallelsuite.Suite[*rulesSuite]
@@ -33,7 +53,8 @@ func (s *rulesSuite) TestClearRules() {
 	always := failpoint.Rule{
 		Key:                   "test.switch",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 1}},
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{}},
 	}
 	set := failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{always}}
 
@@ -51,11 +72,15 @@ func (s *rulesSuite) TestClearRules() {
 		s.False(registry.ClearRules(set), "the seed differs")
 		s.True(testSwitch.Trip(registry))
 
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
-			Key:                   "*",
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
-		}}}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Seed: 1,
+			Rules: []failpoint.Rule{{
+				Key:                   "*",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{}},
+			}},
+		}))
 		s.False(registry.ClearRules(set), "the rules differ")
 		s.True(testSwitch.Trip(registry))
 	})
@@ -65,61 +90,406 @@ func (s *rulesSuite) TestClearRules() {
 	})
 }
 
-func (s *rulesSuite) TestSetRulesValidates() {
+func fault(weight float64, errs ...error) failpoint.Fault {
+	return failpoint.Fault{
+		Weight: weight,
+		Errors: errs,
+	}
+}
+
+func (s *rulesSuite) TestRuleValidation() {
+	set := func(rules ...failpoint.Rule) failpoint.RuleSet {
+		return failpoint.RuleSet{Seed: 1, Rules: rules}
+	}
+	scoped := func(key failpoint.KeyPattern, scope failpoint.Matcher) failpoint.Rule {
+		return failpoint.Rule{
+			Key:                   key,
+			Scope:                 scope,
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{fault(0)},
+		}
+	}
+	byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
+	tenantAndRegion := byTenant.And(byRegion)
+	switchFaults := []failpoint.Fault{{}}
+	boom := []failpoint.Fault{fault(0, errBoom)}
+	switchPattern := failpoint.Rule{
+		Key:             "*",
+		FireProbability: 0,
+		Faults:          switchFaults,
+	}
+	errorPattern := failpoint.Rule{
+		Key:                   "*",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0, errBoom)},
+	}
+	exactFault := failpoint.Rule{
+		Key:                   "errrule.a",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0, errBoom)},
+	}
+	faultSet := func(faults ...failpoint.Fault) failpoint.RuleSet {
+		rule := exactFault
+		rule.Faults = faults
+		return set(rule)
+	}
+
+	duplicateErrors := make([]error, 20000)
+	for i := range duplicateErrors {
+		duplicateErrors[i] = errors.New("an error")
+	}
+	duplicateErrors[len(duplicateErrors)-1] = duplicateErrors[0]
+
 	for _, tc := range []struct {
 		name    string
-		rule    failpoint.Rule
+		set     failpoint.RuleSet
 		wantErr string
 	}{
-		{name: "pattern", rule: failpoint.Rule{
-			Key:    "test.*",
-			Faults: []failpoint.Fault{{}},
-		}},
-		{name: "pattern that matches no key", rule: failpoint.Rule{
-			Key:    "nothing.*",
-			Faults: []failpoint.Fault{{}},
-		}},
-		{name: "declared key", rule: failpoint.Rule{
-			Key:    "test.switch",
-			Faults: []failpoint.Fault{{}},
-		}},
-		{name: "empty key", rule: failpoint.Rule{}, wantErr: "key must not be empty"},
-		{name: "activation above 1", rule: failpoint.Rule{
-			Key:                   "*",
-			ActivationProbability: 1.5,
-			Faults:                []failpoint.Fault{{}},
-		}, wantErr: "probability 1.5"},
-		{name: "negative probability", rule: failpoint.Rule{
-			Key:    "*",
-			Faults: []failpoint.Fault{{Probability: -0.1}},
-		}, wantErr: "probability -0.1"},
-		{name: "NaN probability", rule: failpoint.Rule{
-			Key:    "*",
-			Faults: []failpoint.Fault{{Probability: math.NaN()}},
-		}, wantErr: "probability NaN"},
-		{name: "no faults", rule: failpoint.Rule{
-			Key:                   "*",
-			ActivationProbability: 1,
-		}, wantErr: "has no faults"},
-		{name: "faults that add up to 1", rule: failpoint.Rule{
-			Key:    "*",
-			Faults: []failpoint.Fault{{Probability: 0.1}, {Probability: 0.2}, {Probability: 0.7}},
-		}},
-		{name: "faults that add up to more than 1", rule: failpoint.Rule{
-			Key:    "*",
-			Faults: []failpoint.Fault{{Probability: 0.6}, {Probability: 0.6}},
-		}, wantErr: "add up to more than 1"},
 		{
-			name: "undeclared key",
-			rule: failpoint.Rule{
-				Key:    "test.swich",
-				Faults: []failpoint.Fault{{}},
-			},
-			wantErr: `"test.swich" is not declared; declared keys: `,
+			name: "switch pattern",
+			set: set(failpoint.Rule{
+				Key:             "test.*",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+		},
+		{
+			name: "pattern that matches no key",
+			set: set(failpoint.Rule{
+				Key:             "nothing.*",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+		},
+		{
+			name: "declared switch key",
+			set: set(failpoint.Rule{
+				Key:             "test.switch",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+		},
+		{
+			name: "declared fault key",
+			set:  set(exactFault),
+		},
+		{
+			name: "ExactOnly fault key",
+			set: set(failpoint.Rule{
+				Key:                   "errrule.exactonly",
+				ActivationProbability: 1,
+				FireProbability:       0.5,
+				Faults:                boom,
+			}),
+		},
+		{
+			name: "switch rule for a fault key",
+			set: set(failpoint.Rule{
+				Key:             "test.fault",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+			wantErr: `rules[0] (key "test.fault"): key "test.fault" is not a switch`,
+		},
+		{
+			name: "error rule for a switch key",
+			set: set(failpoint.Rule{
+				Key:                   "test.switch",
+				ActivationProbability: 1,
+				FireProbability:       0.5,
+				Faults:                boom,
+			}),
+			wantErr: `rules[0] (key "test.switch"): key "test.switch" is not a fault key`,
+		},
+		{
+			name: "undeclared switch key",
+			set: set(failpoint.Rule{
+				Key:             "test.swich",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+			wantErr: `rules[0] (key "test.swich"): key "test.swich" is not declared; declared keys: `,
+		},
+		{
+			name: "undeclared fault key",
+			set: set(failpoint.Rule{
+				Key:                   "errrule.undeclared",
+				ActivationProbability: 1,
+				FireProbability:       0.5,
+				Faults:                boom,
+			}),
+			wantErr: `rules[0] (key "errrule.undeclared"): key "errrule.undeclared" is not declared; declared keys: `,
+		},
+		{
+			name: "the error lists the declared keys",
+			set: set(failpoint.Rule{
+				Key:             "unknown",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+			wantErr: "test.only, test.switch",
+		},
+		{
+			name:    "empty key",
+			set:     set(failpoint.Rule{}),
+			wantErr: "rules[0]: key must not be empty",
+		},
+		{
+			name: "activation above 1",
+			set: set(failpoint.Rule{
+				Key:                   "*",
+				ActivationProbability: 1.5,
+				FireProbability:       0,
+				Faults:                switchFaults,
+			}),
+			wantErr: `rules[0] (key "*"): activationProbability 1.5 is not in [0, 1]`,
+		},
+		{
+			name: "no faults",
+			set: set(failpoint.Rule{
+				Key:                   "*",
+				ActivationProbability: 1,
+			}),
+			wantErr: `rules[0] (key "*"): faults must not be empty`,
+		},
+		{
+			name: "negative fire probability",
+			set: set(failpoint.Rule{
+				Key:                   "*",
+				ActivationProbability: 1,
+				FireProbability:       -0.1,
+				Faults:                switchFaults,
+			}),
+			wantErr: `rules[0] (key "*"): fireProbability -0.1 is not in [0, 1]`,
+		},
+		{
+			name: "fire probability above 1",
+			set: set(failpoint.Rule{
+				Key:                   "*",
+				ActivationProbability: 1,
+				FireProbability:       1.1,
+				Faults:                switchFaults,
+			}),
+			wantErr: `rules[0] (key "*"): fireProbability 1.1 is not in [0, 1]`,
+		},
+		{
+			name: "NaN fire probability",
+			set: set(failpoint.Rule{
+				Key:                   "*",
+				ActivationProbability: 1,
+				FireProbability:       math.NaN(),
+				Faults:                switchFaults,
+			}),
+			wantErr: `rules[0] (key "*"): fireProbability NaN is not in [0, 1]`,
+		},
+		{
+			name:    "negative weight",
+			set:     faultSet(fault(-0.1, errBoom)),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].weight -0.1 must be finite and not negative`,
+		},
+		{
+			name:    "NaN weight",
+			set:     faultSet(fault(math.NaN(), errBoom)),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].weight NaN must be finite and not negative`,
+		},
+		{
+			name: "infinite weight in a later rule and fault",
+			set: set(switchPattern, failpoint.Rule{
+				Key:                   "errrule.a",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{fault(0.1, errBang), fault(math.Inf(1), errBoom)},
+			}),
+			wantErr: `rules[1] (key "errrule.a"): faults[1].weight +Inf must be finite and not negative`,
+		},
+		{
+			name: "weights can exceed 1",
+			set:  faultSet(fault(1.5, errBoom), fault(2, errBang)),
+		},
+		{
+			name:    "sum of weights overflows",
+			set:     faultSet(fault(math.MaxFloat64, errBoom), fault(math.MaxFloat64, errBang)),
+			wantErr: `rules[0] (key "errrule.a"): faults total weight must be finite`,
+		},
+		{
+			name: "largest finite total weight",
+			set:  faultSet(fault(math.MaxFloat64/2, errBoom), fault(math.MaxFloat64/2, errBang)),
+		},
+		{
+			name: "the same error in two faults",
+			set:  faultSet(fault(0.25, errBoom), fault(0.25, errBoom)),
+		},
+		{
+			name: "several errors in one fault",
+			set:  faultSet(fault(1, errBoom, errBang)),
+		},
+		{
+			name:    "a bare fault with an error fault",
+			set:     faultSet(fault(0.2), fault(0.2, errBoom)),
+			wantErr: `rules[0] (key "errrule.a"): faults[1] mixes faults that trip a switch with faults that return errors`,
+		},
+		{
+			name:    "nil error",
+			set:     faultSet(fault(1, nil)),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is a nil error`,
+		},
+		{
+			name:    "nil error after valid errors",
+			set:     faultSet(fault(1, errBoom, errBang, nil)),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[2] is a nil error`,
+		},
+		{
+			name:    "typed-nil error",
+			set:     faultSet(fault(1, (*errorWithPayload)(nil))),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] has a typed-nil error of type *failpoint_test.errorWithPayload`,
+		},
+		{
+			name:    "incomparable interface field",
+			set:     faultSet(fault(1, errorWithPayload{payload: []int{1}})),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is not comparable`,
+		},
+		{
+			name:    "incomparable zero-length array",
+			set:     faultSet(fault(1, zeroLengthArrayError{})),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is not comparable`,
+		},
+		{
+			name:    "incomparable array in an interface field",
+			set:     faultSet(fault(1, errorWithPayload{payload: zeroLengthArrayError{}})),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is not comparable`,
+		},
+		{
+			name:    "error unequal to itself",
+			set:     faultSet(fault(1, floatError(math.NaN()))),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is unequal to itself`,
+		},
+		{
+			name:    "duplicate error within one fault",
+			set:     faultSet(fault(1, errBoom, errBoom)),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[1] duplicates faults[0].errors[0]`,
+		},
+		{
+			name:    "duplicate error at the end of a long list",
+			set:     faultSet(fault(1, duplicateErrors...)),
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[19999] duplicates faults[0].errors[0]`,
+		},
+		{
+			name: "duplicate switch rules",
+			set: set(
+				failpoint.Rule{
+					Key:             "a.*",
+					FireProbability: 0,
+					Faults:          switchFaults,
+				},
+				failpoint.Rule{
+					Key:             "a.*",
+					FireProbability: 0,
+					Faults:          switchFaults,
+				},
+			),
+			wantErr: `rules[1]: duplicates rules[0] for key "a.*" with scope any scope and the same kind`,
+		},
+		{
+			name: "same key with different scopes",
+			set: set(
+				failpoint.Rule{
+					Key:             "a.*",
+					Scope:           byTenant,
+					FireProbability: 0,
+					Faults:          switchFaults,
+				},
+				failpoint.Rule{
+					Key:             "a.*",
+					FireProbability: 0,
+					Faults:          switchFaults,
+				},
+			),
+		},
+		{
+			name:    "exact key after pattern",
+			set:     set(scoped("test.*", failpoint.AnyScope), scoped("test.switch", failpoint.AnyScope)),
+			wantErr: `rules[1]: key "test.switch" with scope any scope is never reached because rules[0] (key "test.*", scope any scope) decides first`,
+		},
+		{
+			name:    "pattern after broader pattern",
+			set:     set(scoped("*", failpoint.AnyScope), scoped("test.*", failpoint.AnyScope)),
+			wantErr: `rules[1]: key "test.*" with scope any scope is never reached because rules[0]`,
+		},
+		{
+			name:    "same scope",
+			set:     set(scoped("test.*", tenantAndRegion), scoped("test.switch", byRegion.And(byTenant))),
+			wantErr: `rules[1]: key "test.switch" with scope region=eu and tenant=acme is never reached because rules[0]`,
+		},
+		{
+			name:    "earlier scope is a subset",
+			set:     set(scoped("test.*", byTenant), scoped("test.switch", tenantAndRegion)),
+			wantErr: `rules[1]: key "test.switch" with scope region=eu and tenant=acme is never reached because rules[0]`,
+		},
+		{
+			name: "earlier scope is a superset",
+			set:  set(scoped("test.*", tenantAndRegion), scoped("test.switch", byTenant)),
+		},
+		{
+			name: "same tenant with different regions",
+			set:  set(scoped("test.*", tenantAndRegion), scoped("test.switch", byTenant.And(region.Matches("us")))),
+		},
+		{
+			name:    "any scope before a scope",
+			set:     set(scoped("test.*", failpoint.AnyScope), scoped("test.switch", tenantAndRegion)),
+			wantErr: `rules[1]: key "test.switch" with scope region=eu and tenant=acme is never reached because rules[0]`,
+		},
+		{
+			name: "exact key before pattern",
+			set:  set(scoped("test.switch", failpoint.AnyScope), scoped("test.*", failpoint.AnyScope)),
+		},
+		{
+			name: "scope before any scope",
+			set:  set(scoped("test.*", byTenant), scoped("test.switch", failpoint.AnyScope)),
+		},
+		{
+			name: "other scope",
+			set:  set(scoped("test.*", byTenant), scoped("test.switch", tenant.Matches("globex"))),
+		},
+		{
+			name: "other keys",
+			set:  set(scoped("other.*", failpoint.AnyScope), scoped("test.switch", failpoint.AnyScope)),
+		},
+		{
+			name: "switch pattern before exact fault",
+			set:  set(switchPattern, exactFault),
+		},
+		{
+			name: "error pattern before exact switch",
+			set: set(errorPattern, failpoint.Rule{
+				Key:             "test.switch",
+				FireProbability: 0,
+				Faults:          switchFaults,
+			}),
+		},
+		{
+			name:    "error pattern before exact fault",
+			set:     set(errorPattern, exactFault),
+			wantErr: `rules[1]: key "errrule.a" with scope any scope is never reached because rules[0]`,
+		},
+		{
+			name: "duplicate error rules",
+			set: set(
+				errorPattern,
+				failpoint.Rule{
+					Key:                   "*",
+					ActivationProbability: 1,
+					FireProbability:       1,
+					Faults:                []failpoint.Fault{fault(0, errBang)},
+				},
+			),
+			wantErr: `rules[1]: duplicates rules[0] for key "*" with scope any scope and the same kind`,
 		},
 	} {
 		s.Run(tc.name, func(s *rulesSuite) {
-			err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{tc.rule}})
+			err := failpoint.NewRegistry().SetRules(tc.set)
 			if tc.wantErr == "" {
 				s.NoError(err)
 				return
@@ -127,163 +497,45 @@ func (s *rulesSuite) TestSetRulesValidates() {
 			s.ErrorContains(err, tc.wantErr)
 		})
 	}
+}
 
-	s.Run("the error names the declared keys", func(s *rulesSuite) {
-		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
-			Key:    "unknown",
-			Faults: []failpoint.Fault{{}},
-		}}})
-		s.ErrorContains(err, "test.only, test.switch")
-	})
-
-	s.Run("duplicate key and scope", func(s *rulesSuite) {
-		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
-			Key:    "a.*",
-			Faults: []failpoint.Fault{{}},
-		}, {
-			Key:    "a.*",
-			Faults: []failpoint.Fault{{}},
-		}}})
-		s.ErrorContains(err, `duplicate failpoint rule for key "a.*"`)
-
-		s.NoError(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
-			Key:    "a.*",
-			Scope:  tenant.Matches("acme"),
-			Faults: []failpoint.Fault{{}},
-		}, {
-			Key:    "a.*",
-			Faults: []failpoint.Fault{{}},
-		}}}))
-	})
-
-	s.Run("a rule that an earlier rule decides first is an error", func(s *rulesSuite) {
-		rule := func(key failpoint.KeyPattern, scope failpoint.Matcher) failpoint.Rule {
-			return failpoint.Rule{
-				Key:                   key,
-				Scope:                 scope,
-				ActivationProbability: 1,
-				Faults:                []failpoint.Fault{{Probability: 1}},
-			}
-		}
-		byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
-		tenantAndRegion := byTenant.And(byRegion)
-		for _, tc := range []struct {
-			name    string
-			rules   []failpoint.Rule
-			wantErr string
-		}{
-			{
-				name: "exact key after pattern",
-				rules: []failpoint.Rule{
-					rule("test.*", failpoint.AnyScope),
-					rule("test.switch", failpoint.AnyScope),
-				},
-				wantErr: "never reached",
-			},
-			{
-				name: "pattern after broader pattern",
-				rules: []failpoint.Rule{
-					rule("*", failpoint.AnyScope),
-					rule("test.*", failpoint.AnyScope),
-				},
-				wantErr: "never reached",
-			},
-			{
-				name: "same scope",
-				rules: []failpoint.Rule{
-					rule("test.*", tenantAndRegion),
-					rule("test.switch", byRegion.And(byTenant)),
-				},
-				wantErr: "scope region=eu and tenant=acme is never reached",
-			},
-			{
-				name: "earlier scope is a subset",
-				rules: []failpoint.Rule{
-					rule("test.*", byTenant),
-					rule("test.switch", tenantAndRegion),
-				},
-				wantErr: "never reached",
-			},
-			{
-				name: "earlier scope is a superset",
-				rules: []failpoint.Rule{
-					rule("test.*", tenantAndRegion),
-					rule("test.switch", byTenant),
-				},
-				wantErr: "",
-			},
-			{
-				name: "same tenant with different regions",
-				rules: []failpoint.Rule{
-					rule("test.*", tenantAndRegion),
-					rule("test.switch", byTenant.And(region.Matches("us"))),
-				},
-				wantErr: "",
-			},
-			{
-				name: "any scope before a scope",
-				rules: []failpoint.Rule{
-					rule("test.*", failpoint.AnyScope),
-					rule("test.switch", tenantAndRegion),
-				},
-				wantErr: "never reached",
-			},
-			{
-				name: "exact key before pattern",
-				rules: []failpoint.Rule{
-					rule("test.switch", failpoint.AnyScope),
-					rule("test.*", failpoint.AnyScope),
-				},
-				wantErr: "",
-			},
-			{
-				name: "scope before any scope",
-				rules: []failpoint.Rule{
-					rule("test.*", tenant.Matches("acme")),
-					rule("test.switch", failpoint.AnyScope),
-				},
-				wantErr: "",
-			},
-			{
-				name: "other scope",
-				rules: []failpoint.Rule{
-					rule("test.*", tenant.Matches("acme")),
-					rule("test.switch", tenant.Matches("globex")),
-				},
-				wantErr: "",
-			},
-			{
-				name: "other keys",
-				rules: []failpoint.Rule{
-					rule("other.*", failpoint.AnyScope),
-					rule("test.switch", failpoint.AnyScope),
-				},
-				wantErr: "",
-			},
-		} {
-			s.Run(tc.name, func(s *rulesSuite) {
-				err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: tc.rules})
-				if tc.wantErr == "" {
-					s.NoError(err)
-					return
-				}
-				s.ErrorContains(err, tc.wantErr)
-			})
-		}
-	})
-
-	s.Run("an invalid list changes nothing", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, failpoint.Rule{
-			Key:                   "test.switch",
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
+func (s *rulesSuite) TestRuleEqual() {
+	boom, bang := fault(0.5, errBoom), fault(0.5, errBang)
+	rule := failpoint.Rule{
+		Key:                   "errrule.a",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{boom, bang},
+	}
+	withFaults := func(faults ...failpoint.Fault) failpoint.Rule {
+		other := rule
+		other.Faults = faults
+		return other
+	}
+	differentFire := rule
+	differentFire.FireProbability = 0.5
+	weighted := withFaults(fault(0.4, errBoom), fault(0.3, errBang))
+	incomparable := withFaults(fault(1, errorWithPayload{payload: zeroLengthArrayError{}}))
+	for _, tc := range []struct {
+		name        string
+		left, right failpoint.Rule
+		want        bool
+	}{
+		{"equal faults", rule, withFaults(boom, bang), true},
+		{"different order with equal weights", rule, withFaults(bang, boom), false},
+		{"different fire probability", rule, differentFire, false},
+		{"different weight", rule, withFaults(fault(0.25, errBoom), bang), false},
+		{"same message from a different error", rule, withFaults(fault(0.5, errors.New("boom")), bang), false},
+		{"no faults", rule, withFaults(), false},
+		{"incomparable error", incomparable, incomparable, false},
+		{"same rule", weighted, weighted, true},
+		{"different order with unequal weights", weighted, withFaults(weighted.Faults[1], weighted.Faults[0]), false},
+		{"different error list", weighted, withFaults(fault(0.4, errBoom, errBang), weighted.Faults[1]), false},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			s.Equal(tc.want, tc.left.Equal(tc.right))
 		})
-		s.Error(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
-			Key:    "test.swich",
-			Faults: []failpoint.Fault{{}},
-		}}}))
-		s.True(testSwitch.Trip(registry))
-	})
+	}
 }
 
 func (s *rulesSuite) TestDraws() {
@@ -291,7 +543,8 @@ func (s *rulesSuite) TestDraws() {
 		rule := failpoint.Rule{
 			Key:                   "seq.*",
 			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 0.5}},
+			FireProbability:       0.5,
+			Faults:                []failpoint.Fault{{}},
 		}
 		names := []string{"seq.a", "seq.b", "seq.c"}
 		run := func(seed uint64) map[string]string {
@@ -314,11 +567,25 @@ func (s *rulesSuite) TestDraws() {
 		s.NotEqual(first, run(43))
 	})
 
+	// For this seed the first draw of the key is the last number of the draw grid, which a probability
+	// just below 1 must not trip.
+	s.Run("one fault just below the top of the draw grid", func(s *rulesSuite) {
+		rule := failpoint.Rule{
+			Key:                   "test.switch",
+			ActivationProbability: 1,
+			FireProbability:       1 - 0x1p-53,
+			Faults:                []failpoint.Fault{fault(0)},
+		}
+		registry := s.newRulesRegistry(18062595791057884922, rule)
+		s.False(testSwitch.Trip(registry))
+	})
+
 	s.Run("activation is decided once per key and rule", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(7, failpoint.Rule{
 			Key:                   "act.*",
 			ActivationProbability: 0.5,
-			Faults:                []failpoint.Fault{{Probability: 1}},
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{{}},
 		})
 		activated := 0
 		for i := range 200 {
@@ -333,60 +600,552 @@ func (s *rulesSuite) TestDraws() {
 	})
 }
 
-func (s *rulesSuite) TestRulesDoNotApplyTo() {
-	s.Run("a registered failpoint wins", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, failpoint.Rule{
-			Key:                   "test.switch",
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
+func (s *rulesSuite) TestWeightedErrorDraws() {
+	rule := failpoint.Rule{
+		Key:                   "errrule.a",
+		ActivationProbability: 1,
+		FireProbability:       0.4 + 0.3,
+		Faults:                []failpoint.Fault{fault(0.4, errBoom), fault(0.3, errBang)},
+	}
+	reversed := rule
+	reversed.Faults = []failpoint.Fault{rule.Faults[1], rule.Faults[0]}
+	for _, tc := range []struct {
+		name string
+		rule failpoint.Rule
+		want string
+	}{
+		{
+			name: "weighted errors",
+			rule: rule,
+			want: "BG-BGGG-GB--GGBBG-BBB-BGGBB-B-BB",
+		},
+		{
+			name: "reversed choices",
+			rule: reversed,
+			want: "GB-GBBB-BG--BBGGB-GGG-BBBGG-B-GG",
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			registry := s.newRulesRegistry(3, tc.rule)
+			first := s.faultSequence(registry, 8)
+			equal := tc.rule
+			equal.Faults = slices.Clone(equal.Faults)
+			other := failpoint.Rule{
+				Key:                   "other.*",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{}},
+			}
+			s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 3, Rules: []failpoint.Rule{other, equal}}))
+			s.Equal(tc.want, first+s.faultSequence(registry, 24))
+
+			reordered := tc.rule
+			reordered.Faults = slices.Clone(tc.rule.Faults)
+			slices.Reverse(reordered.Faults)
+			s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 3, Rules: []failpoint.Rule{other, reordered}}))
+			fresh := s.newRulesRegistry(3, reordered)
+			s.Equal(s.faultSequence(fresh, 32), s.faultSequence(registry, 32))
 		})
-		s.True(testSwitch.Trip(registry))
+	}
+}
 
-		fp := failpoint.New(testSwitch)
-		registry.Set(fp, failpoint.AnyScope)
-		s.False(testSwitch.Trip(registry), "an off failpoint shadows the rule")
-		fp.On()
-		s.True(testSwitch.Trip(registry))
-		fp.Disable()
-		s.False(testSwitch.Trip(registry))
-		s.EqualValues(1, fp.TotalFires())
+func (s *rulesSuite) TestFaultDraws() {
+	const (
+		grid             = uint64(1 << 53)
+		midpointDrawSeed = 16966684795725752059
+		maximumDrawSeed  = 12247796105604890312
 
-		registry.Delete(testSwitch, failpoint.AnyScope)
-		s.True(testSwitch.Trip(registry), "the rule applies again")
+		// These seeds place the first error-pick draw at the named point on the grid.
+		firstPick          = 3001225152459230287
+		beforeMidpointPick = 7000973299855715223
+		middlePick         = 4233541839695891448
+		lastPick           = 6384264797211621206
+	)
+	last := errors.New("last weighted error")
+	type drawCase struct {
+		name            string
+		seed            uint64
+		drawSalt        uint64
+		wantDraw        uint64
+		fireProbability float64
+		faults          []failpoint.Fault
+		want            error
+	}
+	cases := []drawCase{
+		{
+			name:            "fault pick just below the first cutoff",
+			seed:            midpointDrawSeed ^ failpoint.FaultPickSalt,
+			drawSalt:        failpoint.FaultPickSalt,
+			wantDraw:        grid / 2,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0.5+0x1p-53, errBoom),
+				fault(0.5-0x1p-53, errBang),
+			},
+			want: errBoom,
+		},
+		{
+			name:            "running sum rounds down",
+			seed:            midpointDrawSeed ^ failpoint.FaultPickSalt,
+			drawSalt:        failpoint.FaultPickSalt,
+			wantDraw:        grid / 2,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0.5, errBoom),
+				fault(0x1p-54, errBang),
+				fault(0.5, last),
+			},
+			want: errBang,
+		},
+		{
+			name:            "running correction rounds down",
+			seed:            midpointDrawSeed ^ failpoint.FaultPickSalt,
+			drawSalt:        failpoint.FaultPickSalt,
+			wantDraw:        grid / 2,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0.5-0x1p-54, errBoom),
+				fault(0x1p-110, errors.New("tiny weighted error")),
+				fault(0x1p-55, errors.New("small weighted error")),
+				fault(0x1p-57-0x1p-110, errors.New("complementary weighted error")),
+				fault(0x1p-55, errBang),
+				fault(0.5, last),
+			},
+			want: errBang,
+		},
+		{
+			name:            "exact total of one",
+			seed:            maximumDrawSeed ^ failpoint.FaultPickSalt,
+			drawSalt:        failpoint.FaultPickSalt,
+			wantDraw:        grid - 1,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0.5, errBoom),
+				fault(0x1p-54, errBang),
+				fault(0x1p-54, errors.New("small weighted error")),
+				fault(0.5-0x1p-53, last),
+			},
+			want: last,
+		},
+		{
+			name:            "maximum draw belongs to an earlier fault",
+			seed:            maximumDrawSeed ^ failpoint.FaultPickSalt,
+			drawSalt:        failpoint.FaultPickSalt,
+			wantDraw:        grid - 1,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0.5, errBoom),
+				fault(0x1p-54, errBang),
+				fault(0x1p-55, errors.New("small weighted error")),
+				fault(0.5-0x1p-53, last),
+				fault(0x1p-55, errors.New("final weighted error")),
+			},
+			want: last,
+		},
+		{
+			name:            "fire probability 1 includes the largest fire draw",
+			seed:            maximumDrawSeed,
+			wantDraw:        grid - 1,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(1, last),
+				fault(3, last),
+			},
+			want: last,
+		},
+		// A fire probability of 1 minus 2^-53 does not reach the last draw.
+		{
+			name:            "a fire probability just below 1 leaves the largest draw to no error",
+			seed:            maximumDrawSeed,
+			wantDraw:        grid - 1,
+			fireProbability: 1 - 0x1p-53,
+			faults: []failpoint.Fault{
+				fault(1, last),
+				fault(3, last),
+			},
+		},
+		{
+			name:            "just before the error pick midpoint",
+			seed:            beforeMidpointPick,
+			drawSalt:        failpoint.ErrorPickSalt,
+			wantDraw:        grid/2 - 1,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0, errBoom, errBang),
+			},
+			want: errBoom,
+		},
+		{
+			name:            "at the error pick midpoint",
+			seed:            middlePick,
+			drawSalt:        failpoint.ErrorPickSalt,
+			wantDraw:        grid / 2,
+			fireProbability: 1,
+			faults: []failpoint.Fault{
+				fault(0, errBoom, errBang),
+			},
+			want: errBang,
+		},
+	}
 
-		registry.Set(failpoint.New(testSwitch), tenant.Matches("acme"))
-		s.False(testSwitch.Trip(registry, tenant.Is("acme")))
-		s.True(testSwitch.Trip(registry, tenant.Is("globex")), "a failpoint of another scope does not shadow the rule")
+	// The product of a draw and the number of errors does not fit in 64 bits above 2048 errors.
+	errs := make([]error, 100000)
+	for i := range errs {
+		errs[i] = errors.New("an error")
+	}
+	for _, n := range []int{1, 2, 3, 2048, 2049, 4096, len(errs)} {
+		faults := []failpoint.Fault{fault(0, errs[:n]...)}
+		cases = append(cases,
+			drawCase{
+				name:            fmt.Sprintf("the first of %d errors", n),
+				seed:            firstPick,
+				drawSalt:        failpoint.ErrorPickSalt,
+				wantDraw:        0,
+				fireProbability: 1,
+				faults:          faults,
+				want:            errs[0],
+			},
+			drawCase{
+				name:            fmt.Sprintf("the last of %d errors", n),
+				seed:            lastPick,
+				drawSalt:        failpoint.ErrorPickSalt,
+				wantDraw:        grid - 1,
+				fireProbability: 1,
+				faults:          faults,
+				want:            errs[n-1],
+			},
+		)
+	}
+
+	for _, tc := range cases {
+		s.Run(tc.name, func(s *rulesSuite) {
+			rule := failpoint.Rule{
+				Key:                   "errrule.a",
+				ActivationProbability: 1,
+				FireProbability:       tc.fireProbability,
+				Faults:                tc.faults,
+			}
+			s.Equal(tc.wantDraw, failpoint.Draw(tc.seed^tc.drawSalt, errorRuleKey.Name(), 1))
+			registry := s.newRulesRegistry(tc.seed, rule)
+			got := errorRuleKey.Fail(s.Context(), registry)
+			if tc.want == nil {
+				s.NoError(got)
+				return
+			}
+			s.Same(tc.want, got)
+		})
+	}
+}
+
+func (s *rulesSuite) TestFaultDistributions() {
+	s.Run("errors of one fault have equal odds", func(s *rulesSuite) {
+		rule := failpoint.Rule{
+			Key:                   "errrule.a",
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults: []failpoint.Fault{
+				fault(0, errBoom, errBang, errGoldenZap),
+			},
+		}
+		const executions = 3000
+		sequence := s.faultSequence(s.newRulesRegistry(7, rule), executions)
+
+		s.Equal(sequence, s.faultSequence(s.newRulesRegistry(7, rule), executions), "the same seed picks the same errors")
+		s.NotEqual(sequence, s.faultSequence(s.newRulesRegistry(8, rule), executions), "another seed picks other errors")
+		for _, letter := range "BGZ" {
+			// One third each, within a wide margin of the 1000 that equal odds give.
+			s.InDelta(executions/3, strings.Count(sequence, string(letter)), 150, "errors with equal odds: %c", letter)
+		}
+		s.Zero(strings.Count(sequence, "-"), "a rule with fire probability 1 always fires")
+
+		reordered := rule
+		reordered.Faults = []failpoint.Fault{fault(0, errBang, errBoom, errGoldenZap)}
+		s.NotEqual(sequence, s.faultSequence(s.newRulesRegistry(7, reordered), executions), "the order of the errors is part of the rule")
 	})
 
-	s.Run("only a rule that names an ExactOnly key fires it", func(s *rulesSuite) {
-		always := failpoint.Rule{
-			Key:                   "*",
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
-		}
+	const executions = 5000
+	type counts struct {
+		boom, bang, missed int
+	}
+	for _, tc := range []struct {
+		name            string
+		fireProbability float64
+		weights         [2]float64
+		want            counts
+	}{
+		{
+			name:            "faults fire in proportion to their weights",
+			fireProbability: 0.375,
+			weights:         [2]float64{2, 1},
+			want: counts{
+				boom:   1256,
+				bang:   623,
+				missed: 3121,
+			},
+		},
+		{
+			name:            "zero weight counts as one",
+			fireProbability: 1,
+			weights:         [2]float64{0, 3},
+			want: counts{
+				boom: 1222,
+				bang: 3778,
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			rule := failpoint.Rule{
+				Key:                   "errrule.a",
+				ActivationProbability: 1,
+				FireProbability:       tc.fireProbability,
+				Faults: []failpoint.Fault{
+					fault(tc.weights[0], errBoom),
+					fault(tc.weights[1], errBang),
+				},
+			}
+			sequence := s.faultSequence(s.newRulesRegistry(4, rule), executions)
+			s.Equal(tc.want, counts{
+				boom:   strings.Count(sequence, "B"),
+				bang:   strings.Count(sequence, "G"),
+				missed: strings.Count(sequence, "-"),
+			})
+		})
+	}
+}
 
-		registry := s.newRulesRegistry(1, always)
-		s.True(testSwitch.Trip(registry))
-		s.False(exactOnlySwitch.Trip(registry), "a pattern does not match an ExactOnly key")
-		s.False(failpoint.Switch{}.Trip(registry), "a pattern does not match a zero key")
+func (s *rulesSuite) TestIndependentFaultDraws() {
+	const seed, executions = 4, 5000
+	rule := failpoint.Rule{
+		Key:                   "errrule.a",
+		ActivationProbability: 1,
+		FireProbability:       0.2,
+		Faults: []failpoint.Fault{
+			fault(2, errBoom),
+			fault(1, errBang),
+		},
+	}
+	before := s.faultSequence(s.newRulesRegistry(seed, rule), executions)
+	s.Contains(before, "B")
+	s.Contains(before, "G")
 
-		named := failpoint.Rule{
-			Key:                   "test.only",
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 1}},
+	for _, tc := range []struct {
+		name            string
+		fireProbability float64
+		faults          []failpoint.Fault
+		check           func(s *rulesSuite, after string)
+	}{
+		{
+			name:            "raising fire probability adds fires and preserves assignments",
+			fireProbability: 0.4,
+			faults:          rule.Faults,
+			check: func(s *rulesSuite, after string) {
+				for i := range before {
+					if before[i] != '-' {
+						s.Equal(before[i], after[i], "execution %d", i+1)
+					}
+				}
+				s.Less(strings.Count(after, "-"), strings.Count(before, "-"))
+			},
+		},
+		{
+			name:            "changing weights changes assignments and preserves fires",
+			fireProbability: rule.FireProbability,
+			faults: []failpoint.Fault{
+				fault(1, errBoom),
+				fault(2, errBang),
+			},
+			check: func(s *rulesSuite, after string) {
+				for i := range before {
+					s.Equal(before[i] != '-', after[i] != '-', "execution %d", i+1)
+				}
+				s.NotEqual(before, after)
+			},
+		},
+		{
+			name:            "splitting the last band preserves the earlier band",
+			fireProbability: rule.FireProbability,
+			// Splitting the last fault's weight keeps the first fault's share fixed.
+			faults: []failpoint.Fault{
+				fault(2, errBoom),
+				fault(0.5, errBang),
+				fault(0.5, errGoldenZap),
+			},
+			check: func(s *rulesSuite, after string) {
+				s.Contains(after, "Z")
+				s.Equal(before, strings.ReplaceAll(after, "Z", "G"))
+			},
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			changed := rule
+			changed.FireProbability = tc.fireProbability
+			changed.Faults = tc.faults
+			tc.check(s, s.faultSequence(s.newRulesRegistry(seed, changed), executions))
+		})
+	}
+}
+
+// faultSequence returns what the rule decides for executions of the fault key, as one letter each.
+func (s *rulesSuite) faultSequence(registry *failpoint.Registry, executions int) string {
+	s.T().Helper()
+	ctx := s.Context()
+	var out strings.Builder
+	for range executions {
+		switch err := errorRuleKey.Fail(ctx, registry); err {
+		case nil:
+			out.WriteByte('-')
+		case errBoom:
+			out.WriteByte('B')
+		case errBang:
+			out.WriteByte('G')
+		case errGoldenZap:
+			out.WriteByte('Z')
+		default:
+			s.FailNow("unexpected error", "%v", err)
 		}
-		registry = s.newRulesRegistry(1, always, named)
-		s.True(testSwitch.Trip(registry))
-		s.True(exactOnlySwitch.Trip(registry), "a rule that names the key fires it, even after a pattern")
+	}
+	return out.String()
+}
+
+func (s *rulesSuite) TestSwitchRegistrationOverridesRules() {
+	registry := s.newRulesRegistry(1, failpoint.Rule{
+		Key:                   "test.switch",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{}},
 	})
+	s.True(testSwitch.Trip(registry))
+
+	fp := failpoint.New(testSwitch)
+	registry.Set(fp, failpoint.AnyScope)
+	s.False(testSwitch.Trip(registry), "an off failpoint shadows the rule")
+	fp.On()
+	s.True(testSwitch.Trip(registry))
+	fp.Disable()
+	s.False(testSwitch.Trip(registry))
+	s.EqualValues(1, fp.TotalFires())
+
+	registry.Delete(testSwitch, failpoint.AnyScope)
+	s.True(testSwitch.Trip(registry), "the rule applies again")
+
+	registry.Set(failpoint.New(testSwitch), tenant.Matches("acme"))
+	s.False(testSwitch.Trip(registry, tenant.Is("acme")))
+	s.True(testSwitch.Trip(registry, tenant.Is("globex")), "a failpoint of another scope does not shadow the rule")
+}
+
+func (s *rulesSuite) TestRuleKindFilteringAndRegistrationPrecedence() {
+	alwaysSwitch := failpoint.Rule{
+		Key:                   "*",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0)},
+	}
+	alwaysError := failpoint.Rule{
+		Key:                   "*",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0, errBoom)},
+	}
+	exactSwitch := failpoint.Rule{
+		Key:                   "test.only",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0)},
+	}
+	exactError := failpoint.Rule{
+		Key:                   "errrule.exactonly",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0, errBang)},
+	}
+
+	first := failpoint.Rule{
+		Key:             "errrule.a",
+		Scope:           tenant.Matches("acme").And(region.Matches("eu")),
+		FireProbability: 1,
+		Faults:          []failpoint.Fault{fault(0, errBoom)},
+	}
+	later := failpoint.Rule{
+		Key:                   "errrule.a",
+		ActivationProbability: 1,
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{fault(0, errBang)},
+	}
+	type outcome struct {
+		switchOn     bool
+		err          error
+		exactOnlyOn  bool
+		exactOnlyErr error
+	}
+	for _, tc := range []struct {
+		name     string
+		rules    []failpoint.Rule
+		register bool
+		enabled  bool
+		scope    failpoint.Scope
+		want     outcome
+	}{
+		{name: "switch rule only", rules: []failpoint.Rule{alwaysSwitch}, want: outcome{switchOn: true}},
+		{name: "error rule only", rules: []failpoint.Rule{alwaysError}, want: outcome{err: errBoom}},
+		{name: "switch rule before error rule", rules: []failpoint.Rule{alwaysSwitch, alwaysError}, want: outcome{switchOn: true, err: errBoom}},
+		{name: "error rule before switch rule", rules: []failpoint.Rule{alwaysError, alwaysSwitch}, want: outcome{switchOn: true, err: errBoom}},
+		{name: "disabled registrations apply", rules: []failpoint.Rule{alwaysSwitch, alwaysError}, register: true, scope: failpoint.Scope{tenant.Is("acme")}},
+		{
+			name: "enabled registrations apply", rules: []failpoint.Rule{{
+				Key:             "*",
+				FireProbability: 0,
+				Faults:          []failpoint.Fault{{}},
+			}, alwaysError},
+			register: true, enabled: true, scope: failpoint.Scope{tenant.Is("acme")}, want: outcome{switchOn: true, err: errBang},
+		},
+		{
+			name: "registrations in another scope", rules: []failpoint.Rule{alwaysSwitch, alwaysError},
+			register: true, scope: failpoint.Scope{tenant.Is("globex")}, want: outcome{switchOn: true, err: errBoom},
+		},
+		{
+			name: "the first matching error rule decides even if inactive", rules: []failpoint.Rule{first, later},
+			scope: failpoint.Scope{tenant.Is("acme"), region.Is("eu")},
+		},
+		{
+			name: "an error rule for another scope does not decide", rules: []failpoint.Rule{first, later},
+			scope: failpoint.Scope{tenant.Is("acme")}, want: outcome{err: errBang},
+		},
+		{
+			name: "a named ExactOnly key fires after a pattern", rules: []failpoint.Rule{alwaysSwitch, alwaysError, exactSwitch, exactError},
+			want: outcome{switchOn: true, err: errBoom, exactOnlyOn: true, exactOnlyErr: errBang},
+		},
+	} {
+		s.Run(tc.name, func(s *rulesSuite) {
+			registry := s.newRulesRegistry(1, tc.rules...)
+			if tc.register {
+				switchFP, faultFP := failpoint.New(testSwitch), failpoint.New(errorRuleKey)
+				if tc.enabled {
+					switchFP.On()
+					faultFP.Return(errBang)
+				}
+				registry.Set(switchFP, tenant.Matches("acme"))
+				registry.Set(faultFP, tenant.Matches("acme"))
+			}
+			ctx := s.Context()
+			s.Equal(tc.want, outcome{
+				switchOn:     testSwitch.Trip(registry, tc.scope...),
+				err:          errorRuleKey.FailWith(ctx, registry, nil, tc.scope...),
+				exactOnlyOn:  exactOnlySwitch.Trip(registry, tc.scope...),
+				exactOnlyErr: exactOnlyFault.Fail(ctx, registry, tc.scope...),
+			})
+			s.False(failpoint.Switch{}.Trip(registry, tc.scope...))
+			s.NoError(failpoint.FaultKey{}.Fail(ctx, registry, tc.scope...))
+			s.False(failpoint.UndeclaredSwitch(errorRuleKey.Name()).Trip(registry, tc.scope...))
+		})
+	}
 }
 
 func (s *rulesSuite) TestScope() {
 	rule := failpoint.Rule{
 		Key:                   "scope.*",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 0.5}},
+		FireProbability:       0.5,
+		Faults:                []failpoint.Fault{{}},
 	}
 	key := scopeSwitch
 
@@ -439,12 +1198,14 @@ func (s *rulesSuite) TestScope() {
 			failpoint.Rule{
 				Key:                   "scope.a",
 				ActivationProbability: 0,
+				FireProbability:       1,
 				Faults:                []failpoint.Fault{{}},
 			},
 			failpoint.Rule{
 				Key:                   "scope.*",
 				ActivationProbability: 1,
-				Faults:                []failpoint.Fault{{Probability: 1}},
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{}},
 			},
 		)
 		s.Equal("0000", sequence(registry, key, 4))
@@ -457,12 +1218,14 @@ func (s *rulesSuite) TestScope() {
 				Key:                   "scope.*",
 				Scope:                 tenant.Matches("acme"),
 				ActivationProbability: 0,
+				FireProbability:       1,
 				Faults:                []failpoint.Fault{{}},
 			},
 			failpoint.Rule{
 				Key:                   "scope.*",
 				ActivationProbability: 1,
-				Faults:                []failpoint.Fault{{Probability: 1}},
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{}},
 			},
 		)
 		s.Equal("0000", sequence(registry, key, 4, tenant.Is("acme")))
@@ -474,15 +1237,35 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 	rule := failpoint.Rule{
 		Key:                   "keep.*",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 0.5}},
+		FireProbability:       0.5,
+		Faults:                []failpoint.Fault{{}},
 	}
 	other := failpoint.Rule{
 		Key:                   "other.*",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 1}},
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{}},
 	}
 	key := failpoint.UndeclaredSwitch("keep.a")
 	whole := sequence(s.newRulesRegistry(9, rule), key, 24)
+
+	s.Run("an invalid list changes nothing", func(s *rulesSuite) {
+		registry := s.newRulesRegistry(1, failpoint.Rule{
+			Key:                   "test.switch",
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{{}},
+		})
+		s.Error(registry.SetRules(failpoint.RuleSet{
+			Seed: 1,
+			Rules: []failpoint.Rule{{
+				Key:             "test.swich",
+				FireProbability: 0,
+				Faults:          []failpoint.Fault{{}},
+			}},
+		}))
+		s.True(testSwitch.Trip(registry))
+	})
 
 	s.Run("a list with the rule unchanged continues the sequence", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(9, rule)
@@ -495,14 +1278,14 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		registry := s.newRulesRegistry(9, rule)
 		sequence(registry, key, 10)
 		changed := rule
-		changed.Faults = []failpoint.Fault{{Probability: 0.75}}
+		changed.FireProbability = 0.75
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 9, Rules: []failpoint.Rule{changed}}))
 		s.Equal(sequence(s.newRulesRegistry(9, changed), key, 14), sequence(registry, key, 14))
 	})
 
 	s.Run("changing a matcher moves the rule to the new scope", func(s *rulesSuite) {
 		scoped := rule
-		scoped.Faults = []failpoint.Fault{{Probability: 1}}
+		scoped.FireProbability = 1
 		scoped.Scope = tenant.Matches("acme").And(region.Matches("eu"))
 		registry := s.newRulesRegistry(9, scoped)
 		s.True(key.Trip(registry, tenant.Is("acme"), region.Is("eu")))
@@ -534,6 +1317,23 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 		s.Equal(sequence(s.newRulesRegistry(10, rule), key, 14), sequence(registry, key, 14))
 	})
 
+	s.Run("reloading an equal rule keeps the counters", func(s *rulesSuite) {
+		rule := failpoint.Rule{
+			Key:                   "test.switch",
+			ActivationProbability: 1,
+			FireProbability:       0.4,
+			Faults:                []failpoint.Fault{fault(0)},
+		}
+		equal := rule
+		equal.Faults = slices.Clone(rule.Faults)
+
+		registry := s.newRulesRegistry(2, rule)
+		first := sequence(registry, testSwitch, 100)
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{equal}}))
+		want := sequence(s.newRulesRegistry(2, rule), testSwitch, 200)
+		s.Equal(want, first+sequence(registry, testSwitch, 100), "the reload continued the execution counter instead of restarting it")
+	})
+
 	s.Run("setting the same list again changes nothing, and no rules clears the list", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(9, rule)
 		first := sequence(registry, key, 10)
@@ -542,6 +1342,39 @@ func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
 
 		s.NoError(registry.SetRules(failpoint.RuleSet{}))
 		s.Equal(strings.Repeat("0", 8), sequence(registry, key, 8))
+	})
+}
+
+// A caller that edits the slices of a rule after SetRules changes nothing that is installed, and
+// installing the edited rule again replaces the rule that it no longer equals.
+func (s *rulesSuite) TestSetRulesCopiesFaults() {
+	s.Run("a fault of the list", func(s *rulesSuite) {
+		rule := failpoint.Rule{
+			Key:                   "errrule.a",
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{fault(0, errBoom)},
+		}
+		registry := s.newRulesRegistry(1, rule)
+		rule.Faults[0] = failpoint.Fault{Errors: []error{errBang}}
+		s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
+
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{rule}}))
+		s.Same(errBang, errorRuleKey.Fail(s.Context(), registry))
+	})
+	s.Run("an error of a fault", func(s *rulesSuite) {
+		rule := failpoint.Rule{
+			Key:                   "errrule.a",
+			ActivationProbability: 1,
+			FireProbability:       1,
+			Faults:                []failpoint.Fault{fault(0, errBoom)},
+		}
+		registry := s.newRulesRegistry(1, rule)
+		rule.Faults[0].Errors[0] = errBang
+		s.Same(errBoom, errorRuleKey.Fail(s.Context(), registry))
+
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{rule}}))
+		s.Same(errBang, errorRuleKey.Fail(s.Context(), registry))
 	})
 }
 
@@ -557,7 +1390,8 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 	rule := failpoint.Rule{
 		Key:                   "conc.*",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 0.5}},
+		FireProbability:       0.5,
+		Faults:                []failpoint.Fault{{}},
 	}
 	key := failpoint.UndeclaredSwitch("conc.a")
 	want := strings.Count(sequence(s.newRulesRegistry(3, rule), key, total), "1")
@@ -579,7 +1413,8 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 	other := failpoint.Rule{
 		Key:                   "other.*",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 1}},
+		FireProbability:       1,
+		Faults:                []failpoint.Fault{{}},
 	}
 	setErr := make(chan error, 1)
 	wg.Go(func() {
@@ -619,13 +1454,17 @@ func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope .
 //nolint:parallelsuitelint // testing.AllocsPerRun requires a sequential test.
 func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	registry := failpoint.NewRegistry()
-	require.NoError(t, registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{
-		{
-			Key:                   "alloc.hit.*",
-			ActivationProbability: 1,
-			Faults:                []failpoint.Fault{{Probability: 0.5}},
+	require.NoError(t, registry.SetRules(failpoint.RuleSet{
+		Seed: 1,
+		Rules: []failpoint.Rule{
+			{
+				Key:                   "alloc.hit.*",
+				ActivationProbability: 1,
+				FireProbability:       0.5,
+				Faults:                []failpoint.Fault{{}},
+			},
 		},
-	}}))
+	}))
 	hit := failpoint.UndeclaredSwitch("alloc.hit.a")
 	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
 	for _, key := range []failpoint.Switch{hit, miss} {
@@ -645,7 +1484,8 @@ func (s *rulesSuite) TestScopesBeyondTheCapShareOneCounter() {
 	rule := failpoint.Rule{
 		Key:                   "scope.a",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 0.5}},
+		FireProbability:       0.5,
+		Faults:                []failpoint.Fault{{}},
 	}
 	registry := s.newRulesRegistry(9, rule)
 	for i := range failpoint.MaxScopes {
@@ -666,7 +1506,8 @@ func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
 	rule := failpoint.Rule{
 		Key:                   "scope.a",
 		ActivationProbability: 1,
-		Faults:                []failpoint.Fault{{Probability: 0.5}},
+		FireProbability:       0.5,
+		Faults:                []failpoint.Fault{{}},
 	}
 	tripped := func(registry *failpoint.Registry, scope string, n int) int {
 		count := 0
@@ -702,17 +1543,17 @@ func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
 	}
 }
 
-// The faults of a rule are the bands of one mixture, so two switch faults decide as one fault that
-// has the sum of their probabilities.
-func (s *rulesSuite) TestSwitchFaultsAreBandsOfOneMixture() {
+// Two switch faults decide as one fault with the same fire probability.
+func (s *rulesSuite) TestSwitchFireDrawsIgnoreFaultWeights() {
 	rule := func(faults ...failpoint.Fault) failpoint.Rule {
 		return failpoint.Rule{
 			Key:                   "test.switch",
 			ActivationProbability: 1,
+			FireProbability:       0.5,
 			Faults:                faults,
 		}
 	}
-	bands := sequence(s.newRulesRegistry(7, rule(failpoint.Fault{Probability: 0.25}, failpoint.Fault{Probability: 0.25})), testSwitch, 200)
-	whole := sequence(s.newRulesRegistry(7, rule(failpoint.Fault{Probability: 0.5})), testSwitch, 200)
-	s.Equal(whole, bands)
+	multiple := sequence(s.newRulesRegistry(7, rule(fault(2), fault(3))), testSwitch, 200)
+	single := sequence(s.newRulesRegistry(7, rule(fault(0))), testSwitch, 200)
+	s.Equal(single, multiple)
 }
