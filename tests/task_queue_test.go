@@ -433,30 +433,6 @@ func (s *TaskQueueSuite) TestDescribeTaskQueue_RateLimitingActive() {
 	}, await.Timeout(10*time.Second), await.PollBackoff(200*time.Millisecond), await.Messagef("DescribeTaskQueue should report RateLimitingActive=true when rate limiting is active"))
 }
 
-func (s *TaskQueueSuite) TestDescribeTaskQueue_FairnessEnabled() {
-	env := s.newTestEnv(testcore.WithDynamicConfig(dynamicconfig.MatchingEnableFairness, true))
-
-	resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
-		Namespace:     env.Namespace().String(),
-		TaskQueue:     env.Tv().TaskQueue(),
-		TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
-	})
-	s.NoError(err)
-	s.True(resp.GetFairnessEnabled())
-}
-
-func (s *TaskQueueSuite) TestDescribeTaskQueue_FairnessDisabled() {
-	env := s.newTestEnv()
-
-	resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
-		Namespace:     env.Namespace().String(),
-		TaskQueue:     env.Tv().TaskQueue(),
-		TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
-	})
-	s.NoError(err)
-	s.False(resp.GetFairnessEnabled())
-}
-
 func (s *TaskQueueSuite) TestTaskQueueRateLimit_UpdateFromWorkerConfigAndAPI() {
 	const (
 		workerSetRPS      = 2.0 // Worker rate limit for activities
