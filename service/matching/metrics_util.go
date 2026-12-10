@@ -20,8 +20,6 @@ const (
 	// History moved the task's workflow off a draining worker queue, rescheduling its tasks on the normal queue, so this
 	// copy is obsolete.
 	dropReasonSessionWorkerQueueDraining
-	// The task's workflow is not the one its single-session sticky partition is assigned to.
-	dropReasonAlreadyAssigned
 )
 
 // tag maps the drop reason to its tasks_dropped `reason` metric tag.
@@ -41,8 +39,6 @@ func (r dropReason) tag() metrics.Tag {
 		return metrics.ReasonTag(metrics.DroppedTaskReasonStickyWorkerUnavailable)
 	case dropReasonSessionWorkerQueueDraining:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonSessionWorkerQueueDraining)
-	case dropReasonAlreadyAssigned:
-		return metrics.ReasonTag(metrics.DroppedTaskReasonAlreadyAssigned)
 	default:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonInvalid)
 	}

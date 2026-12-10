@@ -675,7 +675,6 @@ const (
 	DroppedTaskReasonExpiredMemory              = "expired_memory"
 	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
 	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
-	DroppedTaskReasonAlreadyAssigned            = "already_assigned"
 	DroppedTaskReasonInvalid                    = "invalid"
 )
 

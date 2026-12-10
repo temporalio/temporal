@@ -1047,8 +1047,6 @@ pollLoop:
 
 			singleSessionAcquisitionInProgress: partition.Kind() == enumspb.TASK_QUEUE_KIND_NORMAL && request.GetSessionOptions().GetSingleSession() != nil,
 		}
-		singleSessionStickyPoll := partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
-			request.GetSessionOptions().GetSingleSession() != nil
 		task, versionSetUsed, err := e.pollTask(pollerCtx, partition, pollMetadata)
 		if err != nil {
 			if errors.Is(err, errNoTasks) {
@@ -1196,46 +1194,10 @@ pollLoop:
 			continue pollLoop
 		}
 
-		// Note: The reason why this check is after recordWorkflowTaskStarted is so that we can have the start-to-close
-		// timer scheduled so that history can schedule the next retry all by itself.
-		if singleSessionStickyPoll && e.alreadyAssignedWF(ctx, partition, task) {
-			// The task was queued before this single-session worker acquired another workflow. It is started but not
-			// handed over: it times out, and its retry is refused by this queue, which unbinds the workflow.
-			e.logger.Info("Dropping a started workflow task of a workflow the single-session worker did not acquire",
-				tag.TaskQueueName(taskQueueName),
-				tag.WorkflowID(task.event.Data.GetWorkflowId()),
-				tag.WorkflowRunID(task.event.Data.GetRunId()),
-			)
-			task.finish(dropReasonAlreadyAssigned)
-			continue pollLoop
-		}
-
 		task.finish(nil)
 		e.emitTaskDispatchLatency(task, partition, req.GetNamespaceId(), request.Namespace, pollMetadata)
 		return e.createPollWorkflowTaskQueueResponse(task, resp, opMetrics), nil
 	}
-}
-
-// isStickyQueueAlreadyAssigned reports whether pm is a single-session sticky partition assigned to a workflow other
-// than workflowID. Workflow tasks of workflowID are refused there.
-func isStickyQueueAlreadyAssigned(pm taskQueuePartitionManager, workflowID string) bool {
-	acquired := pm.ExclusiveWorkerWorkflowID()
-	return acquired != "" && acquired != workflowID
-}
-
-// alreadyAssignedWF reports whether a task polled from a single-session sticky partition is of a workflow other
-// than the one the partition is assigned to, so it must not be handed to the poller.
-func (e *matchingEngineImpl) alreadyAssignedWF(
-	ctx context.Context,
-	partition tqid.Partition,
-	task *internalTask,
-) bool {
-	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, false, loadCausePoll)
-	if err != nil || pm == nil {
-		// Without the assignment, the task is not handed over: it times out and is retried.
-		return true
-	}
-	return isStickyQueueAlreadyAssigned(pm, task.workflowExecution().GetWorkflowId())
 }
 
 func (e *matchingEngineImpl) getHistoryForQueryTask(

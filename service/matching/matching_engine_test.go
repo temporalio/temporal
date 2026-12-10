@@ -8401,10 +8401,9 @@ func (s *matchingEngineSuite) TestMultiSessionTaskAdmission() {
 
 /*
 TestSingleSessionRefusesOtherWorkflow tests that a single-session worker assigned to workflow A is only handed A:
- 1. Spool workflow B's task on S's queue while S is unassigned, skipping the add-time checks.
- 2. Adding A's workflow task to S's unassigned queue assigns S to A.
- 3. Adding a workflow task of B is refused with StickyWorkerUnavailable, so History unbinds B.
- 4. S's poll starts B's spooled task but does not hand it over: S gets A's task instead.
+ 1. Adding A's workflow task to S's unassigned queue assigns S to A.
+ 2. Adding a workflow task of B is refused with StickyWorkerUnavailable, so History unbinds B.
+ 3. S's poll is handed A's task.
 */
 func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
 	t := s.T()
@@ -8424,14 +8423,6 @@ func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
 		return err
 	}
 
-	_, _, err = pm.AddTask(ctx, addTaskParams{
-		taskInfo: &persistencespb.TaskInfo{
-			NamespaceId: tv.NamespaceID().String(), WorkflowId: other.WorkflowID(), RunId: other.RunID(),
-			ScheduledEventId: 7, CreateTime: timestamppb.Now(),
-		},
-		sessionDirective: exclusive,
-	})
-	require.NoError(t, err)
 	require.NoError(t, addTask(tv.WorkflowExecution()))
 	require.Equal(t, tv.WorkflowID(), pm.ExclusiveWorkerWorkflowID(), "A's task assigns S to A")
 	require.ErrorAs(t, addTask(other.WorkflowExecution()), new(*serviceerrors.StickyWorkerUnavailable))
@@ -8443,7 +8434,7 @@ func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
 			return &historyservice.RecordWorkflowTaskStartedResponse{
 				ScheduledEventId: 7, Attempt: 1, WorkflowExecutionTaskQueue: tv.TaskQueue(), History: &historypb.History{},
 			}, nil
-		}).Times(2)
+		})
 	response, err := s.matchingEngine.PollWorkflowTaskQueue(ctx, &matchingservice.PollWorkflowTaskQueueRequest{
 		NamespaceId: tv.NamespaceID().String(),
 		PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
@@ -8455,7 +8446,7 @@ func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
 	}, metrics.NoopMetricsHandler)
 	require.NoError(t, err)
 	require.Equal(t, tv.WorkflowID(), response.GetWorkflowExecution().GetWorkflowId())
-	require.Equal(t, []string{other.WorkflowID(), tv.WorkflowID()}, started, "B's task is started but only A's is handed over")
+	require.Equal(t, []string{tv.WorkflowID()}, started)
 }
 
 // TestSingleSessionWorkflowAdmissionUsesRequestContext verifies exclusive tasks load and spool without a redundant assignment read.
