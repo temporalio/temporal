@@ -48,21 +48,28 @@ type RuleSet struct {
 	Rules []Rule
 }
 
+func (r Rule) validate() error {
+	if r.Key == "" {
+		return errors.New("failpoint rule key must not be empty")
+	}
+	if r.Key.exact() {
+		if err := requireDeclared(string(r.Key)); err != nil {
+			return err
+		}
+	}
+	for _, p := range []float64{r.ActivationProbability, r.Probability} {
+		if math.IsNaN(p) || p < 0 || p > 1 {
+			return fmt.Errorf("failpoint rule probability %v for key %q is not in [0, 1]", p, r.Key)
+		}
+	}
+	return nil
+}
+
 func (s RuleSet) validate() error {
 	rules := s.Rules
 	for n, rule := range rules {
-		if rule.Key == "" {
-			return errors.New("failpoint rule key must not be empty")
-		}
-		if rule.Key.exact() {
-			if err := requireDeclared(string(rule.Key)); err != nil {
-				return err
-			}
-		}
-		for _, p := range []float64{rule.ActivationProbability, rule.Probability} {
-			if math.IsNaN(p) || p < 0 || p > 1 {
-				return fmt.Errorf("failpoint rule probability %v for key %q is not in [0, 1]", p, rule.Key)
-			}
+		if err := rule.validate(); err != nil {
+			return err
 		}
 		for _, earlier := range rules[:n] {
 			if earlier.Key == rule.Key && earlier.Scope.Equal(rule.Scope) {

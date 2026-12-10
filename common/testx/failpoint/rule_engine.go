@@ -10,9 +10,9 @@ import (
 type ruleList struct {
 	seed  uint64
 	rules []*ruleState
-	// byName caches the matching rules per key name. It is unbounded: key names come from code, never
+	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
-	byName syncMap[keyName, []candidate]
+	byKey syncMap[registryKey, []candidate]
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
@@ -44,12 +44,13 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 	return nil
 }
 
-func (l *ruleList) candidates(name keyName) []candidate {
-	if cs, ok := l.byName.load(name); ok {
+func (l *ruleList) candidates(key registryKey) []candidate {
+	if cs, ok := l.byKey.load(key); ok {
 		return cs
 	}
+	name := keyName(key.name)
 	keysMu.Lock()
-	noChaos := declaredKeys[string(name)].noChaos
+	noChaos := declaredKeys[key.name].noChaos
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
@@ -58,7 +59,7 @@ func (l *ruleList) candidates(name keyName) []candidate {
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
 	}
-	cs, _ = l.byName.loadOrStore(name, cs)
+	cs, _ = l.byKey.loadOrStore(key, cs)
 	return cs
 }
 

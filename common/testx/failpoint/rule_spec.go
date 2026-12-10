@@ -22,19 +22,11 @@ type RuleSetSpec struct {
 func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint64) (RuleSet, error) {
 	rules := make([]Rule, len(s.Rules))
 	for i, rs := range s.Rules {
-		matcher, err := rs.matcher(dimensions)
+		rule, err := rs.resolve(dimensions)
 		if err != nil {
 			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
 		}
-		activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
-		if err != nil {
-			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		probability, err := requiredProbability("probability", rs.Probability)
-		if err != nil {
-			return RuleSet{}, fmt.Errorf("invalid failpoint rule %d (%q): %w", i, rs.Key, err)
-		}
-		rules[i] = Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}
+		rules[i] = rule
 	}
 	// A throwaway registry validates the rules as a real one will.
 	set := RuleSet{Seed: fallbackSeed, Rules: rules}
@@ -45,6 +37,22 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 		return RuleSet{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
 	return set, nil
+}
+
+func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
+	matcher, err := rs.matcher(dimensions)
+	if err != nil {
+		return Rule{}, err
+	}
+	activation, err := requiredProbability("activationProbability", rs.ActivationProbability)
+	if err != nil {
+		return Rule{}, err
+	}
+	probability, err := requiredProbability("probability", rs.Probability)
+	if err != nil {
+		return Rule{}, err
+	}
+	return Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}, nil
 }
 
 // RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which

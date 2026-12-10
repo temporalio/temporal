@@ -104,7 +104,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 		on, _ := fp.execute(context.Background(), nil)
 		return on
 	}
-	return registry.fireRule(k.name, scope)
+	return registry.fireRule(k.registryKey(), scope)
 }
 
 // FaultKey is the key of a failpoint that can inject an error or hold an execution.
