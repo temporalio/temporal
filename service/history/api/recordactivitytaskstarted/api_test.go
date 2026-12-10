@@ -11,15 +11,18 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
+	"go.temporal.io/api/serviceerror"
 	clockspb "go.temporal.io/server/api/clock/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/worker_versioning"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.uber.org/mock/gomock"
@@ -413,4 +416,95 @@ func TestRecordActivityTaskStarted_ReturnsCurrentTimeouts(t *testing.T) {
 	require.Equal(t, 40*time.Second, attributes.GetScheduleToStartTimeout().AsDuration())
 	require.Equal(t, 30*time.Second, attributes.GetStartToCloseTimeout().AsDuration())
 	require.Equal(t, 10*time.Second, attributes.GetHeartbeatTimeout().AsDuration())
+}
+
+func setupActivityOnNotActiveCluster(t *testing.T, ai *persistencespb.ActivityInfo, requestID string, stamp int32) (
+	*historyi.MockShardContext,
+	*historyi.MockMutableState,
+	*historyservice.RecordActivityTaskStartedRequest,
+) {
+	t.Helper()
+	ctrl := gomock.NewController(t)
+
+	mockShard := historyi.NewMockShardContext(ctrl)
+	mockMS := historyi.NewMockMutableState(ctrl)
+
+	nsID := uuid.New().String()
+	nsEntry := namespace.NewLocalNamespaceForTest(
+		&persistencespb.NamespaceInfo{Id: nsID, Name: "test-namespace"},
+		&persistencespb.NamespaceConfig{},
+		testClusterName,
+	)
+	mockNSReg := namespace.NewMockRegistry(ctrl)
+	mockNSReg.EXPECT().GetNamespaceByID(namespace.ID(nsID)).Return(nsEntry, nil).AnyTimes()
+	mockClusterMeta := cluster.NewMockMetadata(ctrl)
+	mockClusterMeta.EXPECT().GetCurrentClusterName().Return("not-" + testClusterName).AnyTimes()
+
+	mockShard.EXPECT().GetNamespaceRegistry().Return(mockNSReg).AnyTimes()
+	mockShard.EXPECT().GetClusterMetadata().Return(mockClusterMeta).AnyTimes()
+	mockShard.EXPECT().GetMetricsHandler().Return(metrics.NoopMetricsHandler).AnyTimes()
+
+	mockMS.EXPECT().GetActivityInfo(ai.ScheduledEventId).Return(ai, true)
+	mockMS.EXPECT().GetActivityScheduledEvent(gomock.Any(), ai.ScheduledEventId).Return(
+		&historypb.HistoryEvent{EventId: ai.ScheduledEventId}, nil,
+	)
+	mockMS.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{})
+
+	request := &historyservice.RecordActivityTaskStartedRequest{
+		NamespaceId: nsID,
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "test-wf-id",
+			RunId:      "test-run-id",
+		},
+		ScheduledEventId: ai.ScheduledEventId,
+		RequestId:        requestID,
+		Stamp:            stamp,
+	}
+	return mockShard, mockMS, request
+}
+
+// After an MCN handover, a cell that is no longer active for a workflow may still hold matching tasks
+// for it. Those tasks must be validated against this cell's copy of the workflow before the active
+// check, so that obsolete tasks are dropped by matching instead of being redispatched forever.
+func TestRecordActivityTaskStarted_NotActiveCluster(t *testing.T) {
+	t.Run("Activity already started elsewhere is reported as started", func(t *testing.T) {
+		ai := &persistencespb.ActivityInfo{ScheduledEventId: 5, StartedEventId: 7, RequestId: "other-request"}
+		mockShard, mockMS, request := setupActivityOnNotActiveCluster(t, ai, "test-request-id", 0)
+
+		_, _, err := recordActivityTaskStarted(context.Background(), mockShard, mockMS, request, nil, nil)
+		var alreadyStartedErr *serviceerrors.TaskAlreadyStarted
+		require.ErrorAs(t, err, &alreadyStartedErr)
+	})
+
+	t.Run("Stamp mismatch is reported as obsolete", func(t *testing.T) {
+		ai := &persistencespb.ActivityInfo{
+			ScheduledEventId: 5,
+			StartedEventId:   common.EmptyEventID,
+			Stamp:            2,
+			ActivityType:     &commonpb.ActivityType{Name: "test-activity"},
+		}
+		mockShard, mockMS, request := setupActivityOnNotActiveCluster(t, ai, "test-request-id", 1)
+
+		_, _, err := recordActivityTaskStarted(context.Background(), mockShard, mockMS, request, nil, nil)
+		var obsoleteErr *serviceerrors.ObsoleteMatchingTask
+		require.ErrorAs(t, err, &obsoleteErr)
+	})
+
+	t.Run("Valid activity is rejected as namespace not active", func(t *testing.T) {
+		ai := &persistencespb.ActivityInfo{ScheduledEventId: 5, StartedEventId: common.EmptyEventID, Stamp: 1}
+		mockShard, mockMS, request := setupActivityOnNotActiveCluster(t, ai, "test-request-id", 1)
+
+		_, _, err := recordActivityTaskStarted(context.Background(), mockShard, mockMS, request, nil, nil)
+		var notActiveErr *serviceerror.NamespaceNotActive
+		require.ErrorAs(t, err, &notActiveErr)
+	})
+
+	t.Run("Retry of a start recorded by the same request is rejected as namespace not active", func(t *testing.T) {
+		ai := &persistencespb.ActivityInfo{ScheduledEventId: 5, StartedEventId: 7, RequestId: "test-request-id"}
+		mockShard, mockMS, request := setupActivityOnNotActiveCluster(t, ai, "test-request-id", 0)
+
+		_, _, err := recordActivityTaskStarted(context.Background(), mockShard, mockMS, request, nil, nil)
+		var notActiveErr *serviceerror.NamespaceNotActive
+		require.ErrorAs(t, err, &notActiveErr)
+	})
 }

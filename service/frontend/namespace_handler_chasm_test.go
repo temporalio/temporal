@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -82,7 +83,7 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 				handler := newNamespaceHandler(logger, wideevents.NoopLogger(), metadata, nil, clusters,
 					nsreplication.NewReplicator(queue, logger, nil, dynamicconfig.GetBoolPropertyFn(false), "cell-a"),
 					archiver.NewArchivalMetadata(dc, "", false, "", false, &config.ArchivalNamespaceDefaults{}),
-					nil, clock.NewEventTimeSource(), cfg, client, nil, namespace.NewDefaultReplicationResolverFactory())
+					nil, nil, nil, clock.NewEventTimeSource(), cfg, client, nil, namespace.NewDefaultReplicationResolverFactory())
 				clusters.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
 				clusters.EXPECT().IsMasterCluster().Return(true).AnyTimes()
 				clusters.EXPECT().GetCurrentClusterName().Return("cell-a").AnyTimes()
@@ -254,6 +255,7 @@ func TestInvokeShadowNamespaceMutation(t *testing.T) {
 		detail,
 		legacyDetail,
 		7,
+		detail.GetReplicationConfig().GetClusters(),
 		[]string{"cell-a", "cell-c"},
 		true,
 		true,
@@ -300,7 +302,7 @@ func TestInvokeShadowNamespaceMutationSkipsWhenLegacyWouldNotReplicate(t *testin
 			if tc.deleted {
 				detail.Info.State = enumspb.NAMESPACE_STATE_DELETED
 			}
-			handler.invokeShadowNamespaceMutation(t.Context(), enumsspb.NAMESPACE_OPERATION_UPDATE, detail, detail, 0, nil, tc.global, false)
+			handler.invokeShadowNamespaceMutation(t.Context(), enumsspb.NAMESPACE_OPERATION_UPDATE, detail, detail, 0, detail.GetReplicationConfig().GetClusters(), nil, tc.global, false)
 			select {
 			case <-client.requests:
 				t.Fatal("unexpected shadow dispatch")
@@ -314,9 +316,9 @@ func namespaceReplicationEventDetails(t *testing.T, record otellog.Record) map[s
 	t.Helper()
 	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
 	attributes := make(map[string]string)
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
-		if kv.Value.Kind() == otellog.KindString {
-			attributes[kv.Key] = kv.Value.AsString()
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		if kv.Value.Type() == attribute.STRING {
+			attributes[string(kv.Key)] = kv.Value.AsString()
 		}
 		return true
 	})
@@ -367,6 +369,7 @@ func TestInvokeShadowNamespaceMutationDoesNotBlockCaller(t *testing.T) {
 			detail,
 			detail,
 			7,
+			detail.GetReplicationConfig().GetClusters(),
 			nil,
 			true,
 			true,
@@ -409,7 +412,7 @@ func TestInvokeShadowNamespaceMutationReferencePreparationFailure(t *testing.T) 
 		ReplicationConfig: &persistencespb.NamespaceReplicationConfig{Clusters: []string{"cell-a", "cell-b"}},
 	}
 	handler.invokeShadowNamespaceMutation(t.Context(), enumsspb.NAMESPACE_OPERATION_UPDATE,
-		detail, detail, 7, nil, true, false)
+		detail, detail, 7, detail.GetReplicationConfig().GetClusters(), nil, true, false)
 	select {
 	case <-client.requests:
 		t.Fatal("shadow dispatch started without a valid legacy reference")
@@ -506,7 +509,7 @@ func (c failingNamespaceReplicationClient) TriggerNamespaceMutation(
 
 func TestTriggerNamespaceMutationLogsAuthoritativeFailure(t *testing.T) {
 	t.Parallel()
-	const message = "namespace replication authoritative trigger RPC did not complete"
+	const message = "namespace replication authoritative trigger returned an error"
 	for _, shadow := range []bool{false, true} {
 		name := "authoritative"
 		if shadow {
@@ -520,7 +523,7 @@ func TestTriggerNamespaceMutationLogsAuthoritativeFailure(t *testing.T) {
 			handler := &namespaceHandler{logger: logger, chasmNsReplClient: failingNamespaceReplicationClient{err: triggerErr}}
 			err := handler.triggerNamespaceMutation(t.Context(), "namespace-id:mutation-id", &namespacereplicationpb.NamespaceMutation{
 				Operation:         enumsspb.NAMESPACE_OPERATION_UPDATE,
-				NamespaceDetail:   &persistencespb.NamespaceDetail{Info: &persistencespb.NamespaceInfo{Id: "namespace-id"}},
+				NamespaceDetail:   &persistencespb.NamespaceDetail{Info: &persistencespb.NamespaceInfo{Id: "namespace-id", Name: "my-namespace"}},
 				IsGlobalNamespace: true,
 				Shadow:            shadow,
 			})
@@ -537,6 +540,7 @@ func TestTriggerNamespaceMutationLogsAuthoritativeFailure(t *testing.T) {
 				Message: message,
 				Tags: map[string]any{
 					"wf-namespace-id": "namespace-id",
+					"wf-namespace":    "my-namespace",
 					"business_id":     "namespace-id:mutation-id",
 					"operation":       enumsspb.NAMESPACE_OPERATION_UPDATE.String(),
 				},

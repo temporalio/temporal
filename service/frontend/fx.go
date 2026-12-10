@@ -17,6 +17,8 @@ import (
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
+	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common"
@@ -91,6 +93,7 @@ type (
 var Module = fx.Options(
 	resource.Module,
 	chasmtests.Module,
+	chasmworker.FrontendModule,
 	scheduler.Module,
 	workerdeployment.Module,
 	// Note that with this approach routes may be registered in arbitrary order.
@@ -134,7 +137,9 @@ var Module = fx.Options(
 	service.PersistenceLazyLoadedServiceResolverModule,
 	fx.Provide(FEReplicatorNamespaceReplicationQueueProvider),
 	fx.Provide(nsreplication.NewNoopDataMerger),
+	fx.Provide(nsreplication.NewDefaultMutationDataMerger),
 	fx.Provide(nsreplication.NewDefaultAdmitter),
+	fx.Provide(nsreplication.NewDefaultDeliveryPolicy),
 	fx.Provide(nsreplication.NewDefaultRepairPolicy),
 	fx.Provide(AuthorizationInterceptorProvider),
 	fx.Provide(NamespaceCheckerProvider),
@@ -891,6 +896,8 @@ func AdminHandlerProvider(
 	metricsHandler metrics.Handler,
 	namespaceDLQHandler nsreplication.DLQMessageHandler,
 	namespaceMutationExecutor nsreplication.MutationTaskExecutor,
+	deliveryPolicy nsreplication.DeliveryPolicy,
+	nsHandler *namespaceHandler,
 ) *AdminHandler {
 	args := NewAdminHandlerArgs{
 		persistenceConfig,
@@ -924,15 +931,16 @@ func AdminHandlerProvider(
 		metricsHandler,
 		taskCategoryRegistry,
 		matchingClient,
+		deliveryPolicy,
 	}
-	return NewAdminHandler(args, namespaceDLQHandler, namespaceMutationExecutor)
+	return NewAdminHandler(args, namespaceDLQHandler, namespaceMutationExecutor, nsHandler)
 }
 
 func NamespaceMutationTaskExecutorProvider(
 	configuration *Config,
 	clusterMetadata cluster.Metadata,
 	persistenceMetadataManager persistence.MetadataManager,
-	namespaceDataMerger nsreplication.NamespaceDataMerger,
+	namespaceDataMerger nsreplication.MutationDataMerger,
 	namespaceAdmitter nsreplication.NamespaceReplicationAdmitter,
 	logger log.SnTaggedLogger,
 	eventLogger otellog.Logger,
@@ -981,8 +989,8 @@ func NamespaceDLQHandlerProvider(
 	)
 }
 
-// NamespaceHandlerProvider builds the namespace handler that the workflow and operator handlers
-// share.
+// NamespaceHandlerProvider builds the namespace handler that the workflow, operator, and admin
+// handlers share.
 func NamespaceHandlerProvider(
 	configuration *Config,
 	logger log.SnTaggedLogger,
@@ -994,6 +1002,8 @@ func NamespaceHandlerProvider(
 	namespaceReplicationQueue FEReplicatorNamespaceReplicationQueue,
 	archivalMetadata archiver.ArchivalMetadata,
 	archiverProvider provider.ArchiverProvider,
+	visibilityMgr manager.VisibilityManager,
+	saProvider searchattribute.Provider,
 	timeSource clock.TimeSource,
 	chasmNsReplClient namespacereplicationpb.NamespaceReplicationServiceClient,
 	replicationResolverFactory namespace.ReplicationResolverFactory,
@@ -1013,6 +1023,8 @@ func NamespaceHandlerProvider(
 		),
 		archivalMetadata,
 		archiverProvider,
+		visibilityMgr,
+		saProvider,
 		timeSource,
 		configuration,
 		chasmNsReplClient,
@@ -1037,6 +1049,8 @@ func OperatorHandlerProvider(
 	namespaceRegistry namespace.Registry,
 	nexusEndpointClient *NexusEndpointClient,
 	nsHandler *namespaceHandler,
+	clientBean client.Bean,
+	authInterceptor *authorization.Interceptor,
 ) *OperatorHandlerImpl {
 	args := NewOperatorHandlerImplArgs{
 		configuration,
@@ -1054,6 +1068,8 @@ func OperatorHandlerProvider(
 		namespaceRegistry,
 		nexusEndpointClient,
 		nsHandler,
+		clientBean,
+		authInterceptor,
 	}
 	return NewOperatorHandlerImpl(args)
 }
@@ -1091,6 +1107,7 @@ func HandlerProvider(
 	clientBean client.Bean,
 	historyClient resource.HistoryClient,
 	matchingClient resource.MatchingClient,
+	workerClient workerstatepb.WorkerServiceClient,
 	workerDeploymentStoreClient workerdeployment.Client,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	archiverProvider provider.ArchiverProvider,
@@ -1132,6 +1149,7 @@ func HandlerProvider(
 		clusterMetadataManager,
 		historyClient,
 		matchingClient,
+		workerClient,
 		workerDeploymentStoreClient,
 		schedulerClient,
 		archiverProvider,
@@ -1222,7 +1240,8 @@ func HTTPAPIServerProvider(
 		return nil, nil
 	}
 	rpcConfig := cfg.Services[string(serviceName)].RPC
-	return NewHTTPAPIServer(
+	return newHTTPAPIServer(
+		serviceName,
 		serviceConfig,
 		rpcConfig,
 		grpcListener,

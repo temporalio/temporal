@@ -168,7 +168,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// Otherwise, leave it nil here to avoid clearing the workflow context (but still return error to the caller).
 			errForRelease = retError
 		}
-		if retError != nil && currentWorkflowTask != nil && currentWorkflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE && ms.IsStickyTaskQueueSet() {
+		if retError != nil && currentWorkflowTask != nil && currentWorkflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE && ms.IsStickyTaskQueueSet() &&
+			ms.SessionWorkerQueue() == "" {
 			// If, while completing WFT, error is occurred and returned to the worker then worker will clear its cache.
 			// New WFT will also be created on sticky task queue and sent to worker.
 			// Because worker doesn't have a workflow in cache, it needs to replay it from the beginning,
@@ -180,6 +181,10 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// and will have full history attached to it.
 			// This is NOT 100% bulletproof solution because this write operation may also fail.
 			// TODO: remove this call when GetWorkflowExecutionHistory includes speculative WFT events.
+			//
+			// TODO(Shivam): This piece of code seems stale given that history.sendTransientOrSpeculativeWorkflowTaskEvents is true by default.
+			// Revisit this if session based workers in the future need added support for this. For now, we are taking the risk of shipping these
+			// events but not giving up worker affinity.
 			if clearStickyErr := handler.clearStickyTaskQueue(ctx, workflowLease.GetContext()); clearStickyErr != nil {
 				handler.logger.Error("Failed to clear stickiness after speculative workflow task failed to complete.",
 					tag.NewErrorTag("clear-sticky-error", clearStickyErr),
@@ -207,6 +212,14 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		// Mutable state wasn't changed yet and doesn't have to be cleared.
 		releaseLeaseWithError = false
 		return nil, serviceerror.NewNotFound("Workflow task not found.")
+	}
+
+	if workerQueue := ms.SessionWorkerQueue(); workerQueue != "" {
+		requestedStickyQueue := request.GetStickyAttributes().GetWorkerTaskQueue()
+		if requestedStickyQueue != nil && requestedStickyQueue.GetName() != workerQueue {
+			releaseLeaseWithError = false
+			return nil, serviceerror.NewInvalidArgument("workflow is bound to another session worker")
+		}
 	}
 
 	// We don't accept the request to create a new workflow task if the workflow is paused.
@@ -350,7 +363,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			if err != nil {
 				return nil, err
 			}
-			ms.ClearStickyTaskQueue()
+			// A slow but alive bound worker keeps the binding; only its death moves the workflow.
+			ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure)
 			wtHeartbeatTimedOut = true
 		}
 	}
@@ -368,7 +382,8 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		metrics.CompleteWorkflowTaskWithStickyDisabledCounter.With(handler.metricsHandler).Record(
 			1,
 			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope))
-		ms.ClearStickyTaskQueue()
+		// The binding, not the worker's cache, decides where a bound workflow's tasks go.
+		ms.ClearStickyTaskQueue(historyi.StickyClearForCacheDisabled)
 	} else {
 		metrics.CompleteWorkflowTaskWithStickyEnabledCounter.With(handler.metricsHandler).Record(
 			1,
@@ -380,7 +395,9 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			// It is possible that the WF has been redirected to another build ID since this WFT started, in that case
 			// we should not set sticky queue of the old build ID and keep the normal queue to let Matching send the
 			// next WFT to the right build ID.
-			ms.SetStickyTaskQueue(request.StickyAttributes.WorkerTaskQueue.GetName(), request.StickyAttributes.GetScheduleToStartTimeout())
+			if err := ms.SetStickyTaskQueue(request.StickyAttributes.WorkerTaskQueue.GetName(), request.StickyAttributes.GetScheduleToStartTimeout()); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -414,6 +431,18 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				"binary %v is marked as bad deployment",
 				//nolint:staticcheck // SA1019 deprecated stamp will clean up later
 				request.GetBinaryChecksum()),
+			false)
+	} else if !wtHeartbeatTimedOut && ms.HasExclusiveBinding() &&
+		ms.GetEffectiveVersioningBehavior() == enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE {
+		// A workflow bound to a single-session worker cannot leave it to follow a new current version, so only pinned
+		// (or unversioned) bound workflows are supported. The task keeps failing on the bound worker until the workflow
+		// is declared pinned, or its auto-upgrade versioning override is removed. A task already timed out by
+		// heartbeating is not failed again.
+		wtFailedCause = newWorkflowTaskFailedCause(
+			enumspb.WORKFLOW_TASK_FAILED_CAUSE_FEATURE_DISABLED,
+			serviceerror.NewInvalidArgument(
+				"auto-upgrade versioning behavior is not supported on single-session workers: set the pinned behavior on "+
+					"the workflow or the worker's default, or remove the workflow's auto-upgrade versioning override"),
 			false)
 	} else {
 		namespace := namespaceEntry.Name()
@@ -661,6 +690,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 				nil,
 				-1, // sentinel: inline path didn't consult matching, has no routing revision
 				currentWorkflowTask.WorkerControlQueue,
+				ms.SessionInfo(),
 			)
 			if err != nil {
 				return nil, err
@@ -792,6 +822,7 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 			nil,
 			-1, // sentinel: inline path didn't consult matching, has no routing revision
 			currentWorkflowTask.WorkerControlQueue,
+			ms.SessionInfo(),
 		)
 		if err != nil {
 			return nil, err
@@ -810,6 +841,19 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		// Mutable state was already persisted and doesn't need to be cleared although error is returned to the worker.
 		releaseLeaseWithError = false
 		return nil, serviceerror.NewInvalidArgument(wtFailedCause.Message())
+	}
+
+	if request.GetForceCreateNewWorkflowTask() {
+		source := "without_whn"
+		if request.GetNotificationTriggeredHeartbeat() {
+			source = "with_whn"
+		}
+		metrics.WorkflowTaskHeartbeat.With(handler.metricsHandler).Record(
+			1,
+			metrics.OperationTag(metrics.HistoryRespondWorkflowTaskCompletedScope),
+			metrics.NamespaceTag(nsName),
+			metrics.StringTag("source", source),
+		)
 	}
 
 	resp := &historyservice.RespondWorkflowTaskCompletedResponse{}
@@ -1026,6 +1070,9 @@ func (handler *WorkflowTaskCompletedHandler) withNewWorkflowTask(
 		response.GetStartedEventId(),
 		response.GetStartedTime(),
 		response.GetAttempt(),
+		// experimental@whn: inline new WFT tokens now carry a clock (they were nil before). When the worker
+		// returns such a token, WorkflowConsistencyChecker validates it against the shard clock, the same
+		// as a token from a Matching poll.
 		response.GetClock(),
 		response.GetVersion(),
 	)
@@ -1198,7 +1245,7 @@ func (handler *WorkflowTaskCompletedHandler) clearStickyTaskQueue(ctx context.Co
 	if err != nil {
 		return err
 	}
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure)
 	err = wfContext.UpdateWorkflowExecutionAsActive(ctx, handler.shardContext)
 	if err != nil {
 		return err
