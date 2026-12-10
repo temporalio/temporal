@@ -5828,6 +5828,9 @@ func (m *testTaskManager) UpdateTaskQueue(
 
 	tlm.updateCount++
 
+	if m.fault("UpdateTaskQueue", "Internal") {
+		return nil, serviceerror.NewInternal("Fake Internal")
+	}
 	if tlm.rangeID != request.PrevRangeID {
 		return nil, &persistence.ConditionFailedError{
 			Msg: fmt.Sprintf("Failed to update task queue: name=%v, type=%v", tli.Name, tli.TaskType),

@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
@@ -379,6 +380,34 @@ func (c *fairBacklogManagerImpl) InternalStatus() []*taskqueuespb.InternalTaskQu
 		}
 	}
 	return status
+}
+
+func (c *fairBacklogManagerImpl) AssignExclusiveWorker(workflowID string) error {
+	err := backoff.ThrottleRetryContext(c.tqCtx, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, ioTimeout)
+		defer cancel()
+		return c.db.assignExclusiveWorker(ctx, workflowID)
+	}, persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
+		// The queue is assigned to another workflow: nothing failed to persist.
+		return err
+	}
+	if c.signalIfFatal(err) {
+		return err
+	}
+	// The write may have persisted even though it failed, so the queue reloads to read the assignment from
+	// persistence. Skip the final update, which would overwrite it with the in-memory state.
+	c.logger.Error("Persistent store operation failure",
+		tag.StoreOperationUpdateTaskQueue,
+		tag.Error(err),
+		tag.TaskQueueName(c.queueKey().PersistenceName()),
+		tag.TaskQueueType(c.queueKey().TaskType()))
+	c.skipFinalUpdate.Store(true)
+	c.pqMgr.UnloadFromPartitionManager(unloadCauseOtherError)
+	return err
 }
 
 func (c *fairBacklogManagerImpl) respoolTaskAfterError(task *persistencespb.TaskInfo) error {

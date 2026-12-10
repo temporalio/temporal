@@ -172,6 +172,32 @@ func (s *BacklogManagerTestSuite) TestTaskWriterShutdown() {
 	s.Error(err)
 }
 
+// TestAssignExclusiveWorker tests that assigning another workflow to an assigned queue fails with FailedPrecondition
+// and keeps the queue loaded.
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker() {
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.Require().NoError(s.blm.AssignExclusiveWorker("workflow"))
+	s.Require().ErrorAs(s.blm.AssignExclusiveWorker("other-workflow"), new(*serviceerror.FailedPrecondition))
+	s.Equal("workflow", s.blm.getDB().ExclusiveWorkerWorkflowID())
+}
+
+// TestAssignExclusiveWorker_PersistenceFailure tests that a failed assignment write leaves the queue unassigned in
+// memory and unloads it, so a reload reads the assignment from persistence.
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_PersistenceFailure() {
+	s.logger.Expect(testlogger.Error, "Persistent store operation failure")
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.taskMgr.addFault("UpdateTaskQueue", "Internal", 1.0)
+	s.ptqMgr.EXPECT().UnloadFromPartitionManager(unloadCauseOtherError).Times(1)
+	s.Require().Error(s.blm.AssignExclusiveWorker("workflow"))
+	s.Empty(s.blm.getDB().ExclusiveWorkerWorkflowID())
+}
+
 func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedBySpoolTask() {
 	s.blm.Start()
 	defer s.blm.Stop()

@@ -1064,7 +1064,5 @@ func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker(workflowID string) 
 			return err
 		}
 	}
-	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
-	defer cancel()
-	return c.backlogMgr.getDB().assignExclusiveWorker(ctx, workflowID)
+	return c.backlogMgr.AssignExclusiveWorker(workflowID)
 }
