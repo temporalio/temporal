@@ -86,6 +86,9 @@ func (r *Registry) KeyRegistrations() []KeyRegistrations {
 		if snapshot != nil {
 			for _, reg := range (*snapshot)[registryKey{name: key.Name, kind: keyKind(key.Kind)}] {
 				action, once := reg.entry.state()
+				if key.Kind == KeyKindSwitch && action == ActionReturn {
+					action = ActionOn
+				}
 				var scope map[string]string
 				if len(reg.matcher.conditions) > 0 {
 					scope = make(map[string]string, len(reg.matcher.conditions))
@@ -101,9 +104,8 @@ func (r *Registry) KeyRegistrations() []KeyRegistrations {
 	return result
 }
 
-// lookup returns the most specific unspent match that is not in skip, breaking ties by registration
-// order, even if it is off.
-func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
+// lookup returns the most specific unspent match, breaking ties by registration order, even if it is off.
+func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	snapshot := r.failpoints.Load()
 	if snapshot == nil {
 		return nil
@@ -113,7 +115,7 @@ func (r *Registry) lookup(key registryKey, scope Scope, skip []entry) entry {
 	bestSpecificity := -1
 	for _, reg := range regs {
 		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
-			reg.matcher.matches(scope) && !reg.entry.isSpent() && !slices.Contains(skip, reg.entry) {
+			reg.matcher.matches(scope) && !reg.entry.isSpent() {
 			best, bestSpecificity = reg.entry, specificity
 		}
 	}

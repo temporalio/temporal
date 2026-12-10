@@ -16,7 +16,7 @@ type ruleList struct {
 	handlers func() *handlerList
 	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
-	byKey syncMap[registryKey, []*ruleState]
+	byKey syncMap[registryKey, []candidate]
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
@@ -51,15 +51,15 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 // decide returns the result of the first rule that matches the key and the scope. That rule decides
 // even if it did not activate the key or the draw missed its faults: no later rule gets a say.
 func (l *ruleList) decide(ctx context.Context, key registryKey, scope Scope) ruleResult {
-	for _, rule := range l.candidates(key) {
-		if rule.matchesScope(scope) {
-			return rule.fire(ctx, l, key.name)
+	for _, c := range l.candidates(ctx, key) {
+		if c.rule.matchesScope(scope) {
+			return c.fire(ctx, l, key.name)
 		}
 	}
 	return ruleResult{}
 }
 
-func (l *ruleList) candidates(key registryKey) []*ruleState {
+func (l *ruleList) candidates(ctx context.Context, key registryKey) []candidate {
 	if cs, ok := l.byKey.load(key); ok {
 		return cs
 	}
@@ -70,11 +70,16 @@ func (l *ruleList) candidates(key registryKey) []*ruleState {
 	if declared && info.kind != key.kind {
 		return nil
 	}
-	var cs []*ruleState
+	var cs []candidate
 	for _, rule := range l.rules {
-		if rule.matchesKey(key, declared && info.exactOnly) {
-			cs = append(cs, rule)
+		if !rule.matchesKey(key, declared && info.exactOnly) {
+			continue
 		}
+		st, created := rule.keyState(l.seed, key.name)
+		if created {
+			l.handlers().sendActivation(ctx, Activation{Decision: Decision{Name: key.name, Pattern: string(rule.rule.Key)}, Active: st.activated})
+		}
+		cs = append(cs, candidate{rule: rule, key: st})
 	}
 	cs, _ = l.byKey.loadOrStore(key, cs)
 	return cs
@@ -145,6 +150,11 @@ func (r *ruleState) faultFor(d uint64) Fault {
 	return r.rule.Faults[len(r.rule.Faults)-1]
 }
 
+type candidate struct {
+	rule *ruleState
+	key  *keyState
+}
+
 // ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, how long
 // it holds the call and what error it returns.
 type ruleResult struct {
@@ -154,38 +164,33 @@ type ruleResult struct {
 	released chan struct{}
 }
 
-func (r *ruleState) fire(ctx context.Context, list *ruleList, name string) ruleResult {
+func (c candidate) fire(ctx context.Context, list *ruleList, name string) ruleResult {
 	seed := list.seed
-	key, created := r.keyState(seed, name)
-	if created {
-		list.handlers().sendActivation(ctx, Activation{KeyName: name, RulePattern: string(r.rule.Key), Active: key.activated})
-	}
-	if !key.activated {
+	if !c.key.activated {
 		return ruleResult{}
 	}
-	n := key.next()
-	if draw(seed, key.nameMix, n) >= r.fireCutoff {
+	n := c.key.next()
+	if draw(seed, c.key.nameMix, n) >= c.rule.fireCutoff {
 		return ruleResult{}
 	}
-	fault := r.rule.Faults[0]
-	if len(r.rule.Faults) > 1 {
-		fault = r.faultFor(draw(seed^faultPickSalt, key.nameMix, n))
+	fault := c.rule.rule.Faults[0]
+	if len(c.rule.rule.Faults) > 1 {
+		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
 	}
-	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, key.nameMix, n)}
+	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
 	// A rule fire is a return of true or of an error, or a pause for a delay.
 	action := ActionReturn
 	if fault.Delay != (Delay{}) {
 		action = ActionPause
-		result.delay = sampleDelay(fault.Delay, seed, key.nameMix, n)
-		result.released = r.released
+		result.delay = sampleDelay(fault.Delay, seed, c.key.nameMix, n)
+		result.released = c.rule.released
 	}
 	list.handlers().sendFire(ctx, Fire{
-		KeyName:         name,
-		RulePattern:     string(r.rule.Key),
-		ExecutionNumber: n,
-		Action:          action,
-		Err:             result.err,
-		Delay:           result.delay,
+		Decision:  Decision{Name: name, Pattern: string(c.rule.rule.Key)},
+		Execution: n,
+		Action:    action,
+		Err:       result.err,
+		Delay:     result.delay,
 	})
 	return result
 }

@@ -218,6 +218,31 @@ rules.
 The server fires failpoints around unary gRPC calls, the messages of gRPC server streams and
 outbound HTTP calls.
 
+#### Control a deployed test server
+
+Build the server with the `test_dep` tag and enable the registry with `failpoints.enabled: true`
+or `temporal.WithFailpointRegistry` when embedding the server. Use `common/testing/failpointclient`
+to connect directly to the gRPC listener of the service instance whose registry you want to control.
+Frontend, Internal Frontend, History, and Matching expose the control service. Instances in the same
+process share a registry. Each process in a multi-process deployment has its own registry.
+
+Use the target listener's TLS settings and authorization credentials. Failpoint RPCs are cluster-admin
+operations and bypass RPC fault injection so clients can release holds and clear rules.
+
+The control service trusts whoever can reach the listener. History, Matching, and Internal Frontend
+authorize it with the internal claim mapper, which grants admin to every caller, so only the network
+and client-authenticated TLS protect those listeners. Frontend uses its configured claim mapper and
+authorizer, and the default authorizer allows all calls. Anyone who can call the service can change,
+hold, or panic the whole process. Enable it only on test clusters, and keep the listeners off any
+untrusted network.
+
+Each listener releases only the registrations it installed, even though the instances in a process share
+one registry. Inject, await, and remove a failpoint through the same listener.
+
+Worker has a gRPC listener for health checks and reflection. A standalone Worker process has no failpoint control
+endpoint. When Worker shares a process with one of the listed services, use that service's endpoint
+to control the shared registry.
+
 #### gRPC fault injection
 
 ```go
