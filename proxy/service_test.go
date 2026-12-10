@@ -7,14 +7,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+type serviceSuite struct {
+	parallelsuite.Suite[*serviceSuite]
+}
+
+func TestServiceSuite(t *testing.T) {
+	parallelsuite.Run(t, &serviceSuite{})
+}
 
 // proxyBackend is the AdminService behind the proxy under test.
 type proxyBackend struct {
@@ -77,95 +85,95 @@ func watermarkRequest(n int64) *adminservice.StreamWorkflowReplicationMessagesRe
 	}
 }
 
-func TestNewAdminServiceProxyServer_RequiresClient(t *testing.T) {
+func (s *serviceSuite) TestNewAdminServiceProxyServer_RequiresClient() {
 	_, err := NewAdminServiceProxyServer(AdminServiceProxyOptions{})
-	require.Error(t, err)
+	s.Error(err)
 }
 
-func TestAdminServiceProxy_ForwardsUnaryAndHeaders(t *testing.T) {
+func (s *serviceSuite) TestAdminServiceProxy_ForwardsUnaryAndHeaders() {
 	for _, disable := range []bool{false, true} {
 		backend := &proxyBackend{}
 		proxied, err := NewAdminServiceProxyServer(AdminServiceProxyOptions{
-			Client:                  dialFakeAdmin(t, backend, nil, nil),
+			Client:                  dialFakeAdmin(s.T(), backend, nil, nil),
 			DisableHeaderForwarding: disable,
 		})
-		require.NoError(t, err)
-		client := dialFakeAdmin(t, proxied, nil, nil)
+		s.NoError(err)
+		client := dialFakeAdmin(s.T(), proxied, nil, nil)
 
 		ctx := metadata.AppendToOutgoingContext(context.Background(), "x-test", "1")
 		resp, err := client.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
-		require.NoError(t, err)
-		require.Equal(t, "backend", resp.GetClusterName())
+		s.NoError(err)
+		s.Equal("backend", resp.GetClusterName())
 
 		backend.mu.Lock()
 		got := backend.headers.Get("x-test")
 		backend.mu.Unlock()
 		if disable {
-			require.Empty(t, got, "header forwarding is disabled")
+			s.Empty(got, "header forwarding is disabled")
 		} else {
-			require.Equal(t, []string{"1"}, got)
+			s.Equal([]string{"1"}, got)
 		}
 	}
 }
 
-func TestAdminServiceProxy_ForwardsBidiStream(t *testing.T) {
+func (s *serviceSuite) TestAdminServiceProxy_ForwardsBidiStream() {
 	backend := &proxyBackend{streamDone: make(chan struct{})}
 	proxied, err := NewAdminServiceProxyServer(AdminServiceProxyOptions{
-		Client: dialFakeAdmin(t, backend, nil, nil),
+		Client: dialFakeAdmin(s.T(), backend, nil, nil),
 	})
-	require.NoError(t, err)
-	client := dialFakeAdmin(t, proxied, nil, nil)
+	s.NoError(err)
+	client := dialFakeAdmin(s.T(), proxied, nil, nil)
 
-	ctx := t.Context()
-	s, err := client.StreamWorkflowReplicationMessages(ctx)
-	require.NoError(t, err)
+	ctx := s.Context()
+	replStream, err := client.StreamWorkflowReplicationMessages(ctx)
+	s.NoError(err)
 	for i := int64(1); i <= 3; i++ {
-		require.NoError(t, s.Send(watermarkRequest(i)))
-		resp, err := s.Recv()
-		require.NoError(t, err)
-		require.Equal(t, i, resp.GetMessages().GetExclusiveHighWatermark())
+		s.NoError(replStream.Send(watermarkRequest(i)))
+		resp, err := replStream.Recv()
+		s.NoError(err)
+		s.Equal(i, resp.GetMessages().GetExclusiveHighWatermark())
 	}
 
 	// Closing the send side ends the backend stream, which ends the RPC cleanly.
-	require.NoError(t, s.CloseSend())
-	_, err = s.Recv()
-	require.Equal(t, io.EOF, err)
+	s.NoError(replStream.CloseSend())
+	_, err = replStream.Recv()
+	s.Equal(io.EOF, err)
 	select {
 	case <-backend.streamDone:
 	case <-time.After(5 * time.Second):
-		require.FailNow(t, "backend stream did not finish")
+		s.FailNow("backend stream did not finish")
 	}
 }
 
-func TestAdminServiceProxy_BidiBackendError(t *testing.T) {
+func (s *serviceSuite) TestAdminServiceProxy_BidiBackendError() {
 	backend := &proxyBackend{
 		failAfter: 2,
 		streamErr: status.Error(codes.FailedPrecondition, "backend says no"),
 	}
 	proxied, err := NewAdminServiceProxyServer(AdminServiceProxyOptions{
-		Client: dialFakeAdmin(t, backend, nil, nil),
+		Client: dialFakeAdmin(s.T(), backend, nil, nil),
 	})
-	require.NoError(t, err)
-	client := dialFakeAdmin(t, proxied, nil, nil)
+	s.NoError(err)
+	client := dialFakeAdmin(s.T(), proxied, nil, nil)
 
-	ctx := t.Context()
-	s, err := client.StreamWorkflowReplicationMessages(ctx)
-	require.NoError(t, err)
+	ctx := s.Context()
+	replStream, err := client.StreamWorkflowReplicationMessages(ctx)
+	s.NoError(err)
 	for i := int64(1); i <= 3; i++ {
-		require.NoError(t, s.Send(watermarkRequest(i)))
+		s.NoError(replStream.Send(watermarkRequest(i)))
 	}
 
 	var recvErr error
 	for range 3 {
-		if _, recvErr = s.Recv(); recvErr != nil {
+		if _, recvErr = replStream.Recv(); recvErr != nil {
 			break
 		}
 	}
-	require.Equal(t, codes.FailedPrecondition, status.Code(recvErr))
-	require.Contains(t, recvErr.Error(), "backend says no")
+	s.Equal(codes.FailedPrecondition, status.Code(recvErr))
+	s.Contains(recvErr.Error(), "backend says no")
 }
 
-func TestAdminServiceProxy_WithVisitorInterceptor(t *testing.T) {
+func (s *serviceSuite) TestAdminServiceProxy_WithVisitorInterceptor() {
 	// The backend's replies pass through the proxy's client connection, whose stream
 	// interceptor rewrites their payloads.
 	srv := &fakeAdminServer{
@@ -173,7 +181,7 @@ func TestAdminServiceProxy_WithVisitorInterceptor(t *testing.T) {
 			replicationMessages(&replicationspb.ReplicationTask{
 				Attributes: &replicationspb.ReplicationTask_HistoryTaskAttributes{
 					HistoryTaskAttributes: &replicationspb.HistoryTaskAttributes{
-						Events: encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "enc:in")),
+						Events: encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "enc:in")),
 					},
 				},
 			}),
@@ -182,22 +190,22 @@ func TestAdminServiceProxy_WithVisitorInterceptor(t *testing.T) {
 	stream, err := NewVisitorStreamInterceptor(VisitorInterceptorOptions{
 		Inbound: &VisitOptions{Payloads: stripPayloads("enc:"), Opaque: noopOpaque},
 	})
-	require.NoError(t, err)
+	s.NoError(err)
 	proxied, err := NewAdminServiceProxyServer(AdminServiceProxyOptions{
-		Client: dialFakeAdmin(t, srv, nil, stream),
+		Client: dialFakeAdmin(s.T(), srv, nil, stream),
 	})
-	require.NoError(t, err)
-	client := dialFakeAdmin(t, proxied, nil, nil)
+	s.NoError(err)
+	client := dialFakeAdmin(s.T(), proxied, nil, nil)
 
-	ctx := t.Context()
-	s, err := client.StreamWorkflowReplicationMessages(ctx)
-	require.NoError(t, err)
-	require.NoError(t, s.Send(&adminservice.StreamWorkflowReplicationMessagesRequest{}))
+	ctx := s.Context()
+	replStream, err := client.StreamWorkflowReplicationMessages(ctx)
+	s.NoError(err)
+	s.NoError(replStream.Send(&adminservice.StreamWorkflowReplicationMessagesRequest{}))
 
-	resp, err := s.Recv()
-	require.NoError(t, err)
+	resp, err := replStream.Recv()
+	s.NoError(err)
 	tasks := resp.GetMessages().GetReplicationTasks()
-	require.Len(t, tasks, 1)
-	events := decodeEvents(t, tasks[0].GetHistoryTaskAttributes().GetEvents())
-	require.Equal(t, "in", inputOf(events[0]))
+	s.Len(tasks, 1)
+	events := decodeEvents(s.T(), tasks[0].GetHistoryTaskAttributes().GetEvents())
+	s.Equal("in", inputOf(events[0]))
 }
