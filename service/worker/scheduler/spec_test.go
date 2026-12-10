@@ -1,14 +1,18 @@
 package scheduler
 
 import (
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	schedulepb "go.temporal.io/api/schedule/v1"
-	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/testx/protorequire"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"pgregory.net/rapid"
 )
 
 // newSpecBuilderForTest builds a SpecBuilder with the given warn/max compute-limit bounds. A value
@@ -67,11 +71,11 @@ func (s *specSuite) checkSequenceFull(jitterSeed string, spec *schedulepb.Schedu
 }
 
 func (s *specSuite) TestCanonicalize() {
-	canonical, err := canonicalizeSpec(&schedulepb.ScheduleSpec{})
+	canonical, _, err := canonicalizeSpec(&schedulepb.ScheduleSpec{})
 	s.NoError(err)
 	s.ProtoEqual(&schedulepb.ScheduleSpec{}, canonical)
 
-	canonical, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	canonical, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"@every 43h",
 		},
@@ -84,7 +88,7 @@ func (s *specSuite) TestCanonicalize() {
 	}, canonical)
 
 	// negative interval
-	_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		Interval: []*schedulepb.IntervalSpec{{
 			Interval: durationpb.New(-43 * time.Hour),
 		}},
@@ -92,7 +96,7 @@ func (s *specSuite) TestCanonicalize() {
 	s.Error(err)
 
 	// phase exceeds interval
-	_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		Interval: []*schedulepb.IntervalSpec{{
 			Interval: durationpb.New(3 * time.Hour),
 			Phase:    durationpb.New(4 * time.Hour),
@@ -119,14 +123,14 @@ func (s *specSuite) TestCanonicalize() {
 		{Year: []*schedulepb.Range{{Start: 1999}}},
 		{Year: []*schedulepb.Range{{Start: 2112}}},
 	} {
-		_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+		_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 			StructuredCalendar: []*schedulepb.StructuredCalendarSpec{scs},
 		})
 		s.Error(err)
 	}
 
 	// check parsing and filling in defaults
-	canonical, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	canonical, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		Calendar: []*schedulepb.CalendarSpec{
 			{Hour: "5,7", Minute: "23"},
 		},
@@ -145,7 +149,7 @@ func (s *specSuite) TestCanonicalize() {
 	}, canonical)
 
 	// no tz in cron string, leave spec alone
-	canonical, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	canonical, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"23 5,7 * * *",
 		},
@@ -162,7 +166,7 @@ func (s *specSuite) TestCanonicalize() {
 	}, canonical)
 
 	// tz matches, ok
-	canonical, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	canonical, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"CRON_TZ=Europe/London 23 5,7 * * *",
 		},
@@ -175,7 +179,7 @@ func (s *specSuite) TestCanonicalize() {
 	}, canonical)
 
 	// tz mismatch, error
-	_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"CRON_TZ=America/New_York 23 5,7 * * *",
 		},
@@ -184,7 +188,7 @@ func (s *specSuite) TestCanonicalize() {
 	s.Error(err)
 
 	// tz mismatch between cron strings, error
-	_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"CRON_TZ=Europe/London 23 5,7 * * *",
 			"CRON_TZ=America/New_York 23 5,7 * * *",
@@ -193,7 +197,7 @@ func (s *specSuite) TestCanonicalize() {
 	s.Error(err)
 
 	// all cron strings don't agree, error
-	_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"CRON_TZ=Europe/London 23 5,7 * * *",
 			"23 5,7 * * *",
@@ -202,7 +206,7 @@ func (s *specSuite) TestCanonicalize() {
 	s.Error(err)
 
 	// all cron strings don't agree, error
-	_, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
+	_, _, err = canonicalizeSpec(&schedulepb.ScheduleSpec{
 		CronString: []string{
 			"23 5,7 * * *",
 			"CRON_TZ=Europe/London 23 5,7 * * *",
@@ -558,4 +562,358 @@ func (s *specSuite) TestSpecJitterSeed() {
 		time.Date(2022, 3, 23, 11, 00, 0, 0, time.UTC),
 		time.Date(2022, 3, 24, 0, 39, 16, 922000000, time.UTC),
 	)
+}
+
+// parsedCalendar is the short form the cron parser produces for "0 <hour> * * *".
+func parsedCalendar(hour int32, comment string) *schedulepb.StructuredCalendarSpec {
+	return &schedulepb.StructuredCalendarSpec{
+		Second:     []*schedulepb.Range{{Start: 0}},
+		Minute:     []*schedulepb.Range{{Start: 0}},
+		Hour:       []*schedulepb.Range{{Start: hour}},
+		DayOfMonth: []*schedulepb.Range{{Start: 1, End: 31}},
+		Month:      []*schedulepb.Range{{Start: 1, End: 12}},
+		DayOfWeek:  []*schedulepb.Range{{Start: 0, End: 6}},
+		Comment:    comment,
+	}
+}
+
+// describedCalendar is parsedCalendar as DescribeSchedule returns it, after CleanSpec.
+func describedCalendar(hour int32, comment string) *schedulepb.StructuredCalendarSpec {
+	return &schedulepb.StructuredCalendarSpec{
+		Second:     []*schedulepb.Range{{Start: 0, End: 0, Step: 1}},
+		Minute:     []*schedulepb.Range{{Start: 0, End: 0, Step: 1}},
+		Hour:       []*schedulepb.Range{{Start: hour, End: hour, Step: 1}},
+		DayOfMonth: []*schedulepb.Range{{Start: 1, End: 31, Step: 1}},
+		Month:      []*schedulepb.Range{{Start: 1, End: 12, Step: 1}},
+		DayOfWeek:  []*schedulepb.Range{{Start: 0, End: 6, Step: 1}},
+		Comment:    comment,
+	}
+}
+
+func parsedWeekdayCalendar(dayOfWeek ...*schedulepb.Range) *schedulepb.StructuredCalendarSpec {
+	cal := parsedCalendar(9, "")
+	cal.DayOfWeek = dayOfWeek
+	return cal
+}
+
+func TestCanonicalizeDedupesEntries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		spec *schedulepb.ScheduleSpec
+		want *schedulepb.ScheduleSpec
+	}{
+		{
+			name: "identical structured calendars",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, ""), parsedCalendar(9, "")},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+			},
+		},
+		{
+			name: "identical exclude calendars",
+			spec: &schedulepb.ScheduleSpec{
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, ""), parsedCalendar(9, "")},
+			},
+			want: &schedulepb.ScheduleSpec{
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+			},
+		},
+		{
+			name: "same calendar in include and exclude lists is kept in both",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar:        []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar:        []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+			},
+		},
+		{
+			name: "identical intervals",
+			spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{
+					{Interval: durationpb.New(time.Hour)},
+					{Interval: durationpb.New(time.Hour)},
+				},
+			},
+			want: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
+			},
+		},
+		{
+			name: "intervals with different phases are kept",
+			spec: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{
+					{Interval: durationpb.New(time.Hour)},
+					{Interval: durationpb.New(time.Hour), Phase: durationpb.New(5 * time.Minute)},
+				},
+			},
+			want: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{
+					{Interval: durationpb.New(time.Hour)},
+					{Interval: durationpb.New(time.Hour), Phase: durationpb.New(5 * time.Minute)},
+				},
+			},
+		},
+		{
+			name: "duplicate cron strings",
+			spec: &schedulepb.ScheduleSpec{
+				CronString: []string{"0 9 * * *", "0 9 * * *"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, "")},
+			},
+		},
+		{
+			name: "duplicate every cron strings",
+			spec: &schedulepb.ScheduleSpec{
+				CronString: []string{"@every 1h", "@every 1h"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				Interval: []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
+			},
+		},
+		{
+			name: "cron string matching the described calendar",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "")},
+				CronString:         []string{"0 9 * * *"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "")},
+			},
+		},
+		{
+			name: "cron string after several describe and update rounds",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					describedCalendar(9, ""), describedCalendar(9, ""), describedCalendar(9, ""),
+				},
+				CronString: []string{"0 9 * * *"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "")},
+			},
+		},
+		{
+			name: "day of week name and number",
+			spec: &schedulepb.ScheduleSpec{
+				CronString: []string{"0 9 * * MON", "0 9 * * 1"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedWeekdayCalendar(&schedulepb.Range{Start: 1})},
+			},
+		},
+		{
+			name: "sunday as 7 and 0",
+			spec: &schedulepb.ScheduleSpec{
+				CronString: []string{"0 9 * * 7", "0 9 * * 0"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedWeekdayCalendar(&schedulepb.Range{Start: 0})},
+			},
+		},
+		{
+			name: "same days written as a range and a list are kept",
+			spec: &schedulepb.ScheduleSpec{
+				CronString: []string{"0 9 * * 1-2", "0 9 * * 1,2"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedWeekdayCalendar(&schedulepb.Range{Start: 1, End: 2}),
+					parsedWeekdayCalendar(&schedulepb.Range{Start: 1}, &schedulepb.Range{Start: 2}),
+				},
+			},
+		},
+		{
+			name: "order of first occurrences is kept",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedCalendar(10, ""), parsedCalendar(9, ""), parsedCalendar(10, ""), parsedCalendar(11, ""),
+				},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedCalendar(10, ""), parsedCalendar(9, ""), parsedCalendar(11, ""),
+				},
+			},
+		},
+		{
+			name: "entries differing only by comment keep the newest comment",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedCalendar(9, "old"), parsedCalendar(10, ""), parsedCalendar(9, "new"),
+				},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedCalendar(9, "new"), parsedCalendar(10, ""),
+				},
+			},
+		},
+		{
+			name: "cron string with an updated comment",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "old")},
+				CronString:         []string{"0 9 * * * # new"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "new")},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			canonical, _, err := canonicalizeSpec(tc.spec)
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, tc.want, canonical)
+		})
+	}
+}
+
+func TestCompiledSpecDuplicatesRemoved(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		spec *schedulepb.ScheduleSpec
+		want int
+	}{
+		{
+			name: "no duplicates",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, ""), parsedCalendar(10, "")},
+			},
+			want: 0,
+		},
+		{
+			name: "cron string matching the described calendar",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "")},
+				CronString:         []string{"0 9 * * *"},
+			},
+			want: 1,
+		},
+		{
+			name: "cron string after several describe and update rounds",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					describedCalendar(9, ""), describedCalendar(9, ""), describedCalendar(9, ""),
+				},
+				CronString: []string{"0 9 * * *"},
+			},
+			want: 3,
+		},
+		{
+			name: "duplicates in every list",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar:        []*schedulepb.StructuredCalendarSpec{parsedCalendar(9, ""), parsedCalendar(9, "")},
+				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{parsedCalendar(10, ""), parsedCalendar(10, "")},
+				Interval: []*schedulepb.IntervalSpec{
+					{Interval: durationpb.New(time.Hour)},
+					{Interval: durationpb.New(time.Hour)},
+				},
+			},
+			want: 3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cspec, err := newSpecBuilderForTest(0, 0).NewCompiledSpec(tc.spec)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cspec.DuplicatesRemoved())
+		})
+	}
+}
+
+func TestCanonicalizeDedupeProperties(t *testing.T) {
+	builder := newSpecBuilderForTest(0, 0)
+	rapid.Check(t, func(rt *rapid.T) {
+		crons := drawCronStrings().Draw(rt, "crons")
+		base := &schedulepb.ScheduleSpec{CronString: crons}
+		want, _, err := canonicalizeSpec(base)
+		require.NoError(rt, err)
+
+		// Each round sends back what Describe returned plus the cron strings again.
+		spec := base
+		for range rapid.IntRange(1, 5).Draw(rt, "rounds") {
+			canonical, _, err := canonicalizeSpec(spec)
+			require.NoError(rt, err)
+			CleanSpec(canonical)
+			canonical.CronString = rapid.SliceOfN(rapid.SampledFrom(crons), 0, 5).Draw(rt, "resent")
+			spec = canonical
+		}
+		got, _, err := canonicalizeSpec(spec)
+		require.NoError(rt, err)
+
+		CleanSpec(want)
+		CleanSpec(got)
+		protorequire.ProtoEqual(rt, want, got)
+
+		// One spec per cron string, so the expected times never go through dedup.
+		var singleSpecs []*CompiledSpec
+		for _, cron := range crons {
+			single, err := builder.NewCompiledSpec(&schedulepb.ScheduleSpec{CronString: []string{cron}})
+			require.NoError(rt, err)
+			singleSpecs = append(singleSpecs, single)
+		}
+		gotSpec, err := builder.NewCompiledSpec(spec)
+		require.NoError(rt, err)
+		after := time.Unix(rapid.Int64Range(1_700_000_000, 2_000_000_000).Draw(rt, "after"), 0).UTC()
+		for range 20 {
+			var wantNext time.Time
+			for _, single := range singleSpecs {
+				next, err := single.GetNextTime("", after)
+				require.NoError(rt, err)
+				if !next.Next.IsZero() && (wantNext.IsZero() || next.Next.Before(wantNext)) {
+					wantNext = next.Next
+				}
+			}
+			gotNext, err := gotSpec.GetNextTime("", after)
+			require.NoError(rt, err)
+			require.Equal(rt, wantNext, gotNext.Next)
+			if wantNext.IsZero() {
+				break
+			}
+			after = wantNext
+		}
+	})
+}
+
+// drawCronStrings mostly draws variations of one template, so entries often differ in a
+// single field or not at all.
+func drawCronStrings() *rapid.Generator[[]string] {
+	fieldPools := [][]string{
+		{"0", "15", "*/20", "0,30", "10-20"},
+		{"9", "*", "9-17", "0,12"},
+		{"*", "1", "15"},
+		{"*", "1-6"},
+		{"*", "MON", "1", "MON-FRI", "1-5", "SUN", "0", "7", "SAT,SUN"},
+	}
+	shorthands := []string{"@daily", "@every 1h", "@every 1h/15m", "@every 1h/30m"}
+	return rapid.Custom(func(rt *rapid.T) []string {
+		template := make([]string, len(fieldPools))
+		for i, pool := range fieldPools {
+			template[i] = rapid.SampledFrom(pool).Draw(rt, "templateField")
+		}
+		crons := make([]string, rapid.IntRange(1, 5).Draw(rt, "numCrons"))
+		for i := range crons {
+			if rapid.IntRange(0, 4).Draw(rt, "kind") == 0 {
+				crons[i] = rapid.SampledFrom(shorthands).Draw(rt, "shorthand")
+				continue
+			}
+			fields := slices.Clone(template)
+			if rapid.Bool().Draw(rt, "vary") {
+				field := rapid.IntRange(0, len(fieldPools)-1).Draw(rt, "field")
+				fields[field] = rapid.SampledFrom(fieldPools[field]).Draw(rt, "value")
+			}
+			crons[i] = strings.Join(fields, " ")
+		}
+		return crons
+	})
 }

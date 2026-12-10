@@ -15,6 +15,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/util"
+	"google.golang.org/protobuf/proto"
 )
 
 const DefaultWarnIterations = 24 * 60 * 60
@@ -27,6 +28,8 @@ type (
 		excludes       []*compiledCalendar
 		warnIterations dynamicconfig.IntPropertyFn
 		maxIterations  dynamicconfig.IntPropertyFn
+		// duplicatesRemoved counts the spec entries canonicalization dropped as duplicates.
+		duplicatesRemoved int
 	}
 
 	GetNextTimeResult struct {
@@ -75,7 +78,7 @@ func NewSpecBuilder(warnIterations, maxIterations dynamicconfig.IntPropertyFn) *
 }
 
 func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledSpec, error) {
-	spec, err := canonicalizeSpec(spec)
+	spec, duplicatesRemoved, err := canonicalizeSpec(spec)
 	if err != nil {
 		return nil, err
 	}
@@ -99,12 +102,13 @@ func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledS
 	}
 
 	cspec := &CompiledSpec{
-		spec:           spec,
-		tz:             tz,
-		calendar:       ccs,
-		excludes:       excludes,
-		warnIterations: b.warnIterations,
-		maxIterations:  b.maxIterations,
+		spec:              spec,
+		tz:                tz,
+		calendar:          ccs,
+		excludes:          excludes,
+		warnIterations:    b.warnIterations,
+		maxIterations:     b.maxIterations,
+		duplicatesRemoved: duplicatesRemoved,
 	}
 
 	return cspec, nil
@@ -112,6 +116,15 @@ func (b *SpecBuilder) NewCompiledSpec(spec *schedulepb.ScheduleSpec) (*CompiledS
 
 // CleanSpec sets default values in ranges.
 func CleanSpec(spec *schedulepb.ScheduleSpec) {
+	for _, structured := range spec.GetStructuredCalendar() {
+		cleanCalendar(structured)
+	}
+	for _, structured := range spec.GetExcludeStructuredCalendar() {
+		cleanCalendar(structured)
+	}
+}
+
+func cleanCalendar(structured *schedulepb.StructuredCalendarSpec) {
 	cleanRanges := func(ranges []*schedulepb.Range) {
 		for _, r := range ranges {
 			if r.End < r.Start {
@@ -122,25 +135,17 @@ func CleanSpec(spec *schedulepb.ScheduleSpec) {
 			}
 		}
 	}
-	cleanCal := func(structured *schedulepb.StructuredCalendarSpec) {
-		cleanRanges(structured.Second)
-		cleanRanges(structured.Minute)
-		cleanRanges(structured.Hour)
-		cleanRanges(structured.DayOfMonth)
-		cleanRanges(structured.Month)
-		cleanRanges(structured.Year)
-		cleanRanges(structured.DayOfWeek)
-	}
-	for _, structured := range spec.StructuredCalendar {
-		cleanCal(structured)
-	}
-	for _, structured := range spec.ExcludeStructuredCalendar {
-		cleanCal(structured)
-	}
+	cleanRanges(structured.Second)
+	cleanRanges(structured.Minute)
+	cleanRanges(structured.Hour)
+	cleanRanges(structured.DayOfMonth)
+	cleanRanges(structured.Month)
+	cleanRanges(structured.Year)
+	cleanRanges(structured.DayOfWeek)
 }
 
 //revive:disable-next-line:cognitive-complexity
-func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, error) {
+func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (canonical *schedulepb.ScheduleSpec, duplicatesRemoved int, err error) {
 	// make copy so we can change some fields
 	spec = common.CloneProto(spec)
 
@@ -148,7 +153,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	for _, cal := range spec.Calendar {
 		structured, err := parseCalendarToStructured(cal)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		spec.StructuredCalendar = append(spec.StructuredCalendar, structured)
 	}
@@ -158,7 +163,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	for _, cal := range spec.ExcludeCalendar {
 		structured, err := parseCalendarToStructured(cal)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		spec.ExcludeStructuredCalendar = append(spec.ExcludeStructuredCalendar, structured)
 	}
@@ -170,11 +175,11 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	for _, cs := range spec.CronString {
 		structured, interval, tz, err := parseCronString(cs)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if cronTZ != unset && tz != cronTZ {
 			// all cron strings must agree on timezone (whether present or not)
-			return nil, errConflictingTimezoneNames
+			return nil, 0, errConflictingTimezoneNames
 		}
 		cronTZ = tz
 		if structured != nil {
@@ -190,7 +195,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	// if cron string timezone is empty string, don't copy, let the one in spec be used.
 	if cronTZ != unset && cronTZ != "" {
 		if spec.TimezoneName != "" && spec.TimezoneName != cronTZ || spec.TimezoneData != nil {
-			return nil, errConflictingTimezoneNames
+			return nil, 0, errConflictingTimezoneNames
 		} else if spec.TimezoneName == "" {
 			spec.TimezoneName = cronTZ
 		}
@@ -199,18 +204,78 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	// validate structured calendar
 	for _, structured := range spec.StructuredCalendar {
 		if err := validateStructuredCalendar(structured); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
 	// validate intervals
 	for _, interval := range spec.Interval {
 		if err := validateInterval(interval); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
-	return spec, nil
+	var removedCalendars, removedExcludes, removedIntervals int
+	if spec.StructuredCalendar, removedCalendars, err = dedupeCalendars(spec.GetStructuredCalendar()); err != nil {
+		return nil, 0, err
+	}
+	if spec.ExcludeStructuredCalendar, removedExcludes, err = dedupeCalendars(spec.GetExcludeStructuredCalendar()); err != nil {
+		return nil, 0, err
+	}
+	if spec.Interval, removedIntervals, err = dedupeIntervals(spec.GetInterval()); err != nil {
+		return nil, 0, err
+	}
+
+	return spec, removedCalendars + removedExcludes + removedIntervals, nil
+}
+
+// dedupeCalendars treats entries as duplicates when they match after range defaults are filled
+// in, ignoring comments. The kept entry takes the comment of its last duplicate.
+func dedupeCalendars(cals []*schedulepb.StructuredCalendarSpec) ([]*schedulepb.StructuredCalendarSpec, int, error) {
+	normalize := func(cal *schedulepb.StructuredCalendarSpec) proto.Message {
+		cal = common.CloneProto(cal)
+		cal.Comment = ""
+		cleanCalendar(cal)
+		return cal
+	}
+	keepLatestComment := func(kept, dup *schedulepb.StructuredCalendarSpec) {
+		kept.Comment = dup.GetComment()
+	}
+	return dedupe(cals, normalize, keepLatestComment)
+}
+
+func dedupeIntervals(intervals []*schedulepb.IntervalSpec) ([]*schedulepb.IntervalSpec, int, error) {
+	identity := func(iv *schedulepb.IntervalSpec) proto.Message { return iv }
+	return dedupe(intervals, identity, nil)
+}
+
+// dedupe keeps the first of the items whose normalized forms are equal, in order, calling
+// onDuplicate with the kept item for each later one.
+func dedupe[T proto.Message](
+	items []T,
+	normalize func(T) proto.Message,
+	onDuplicate func(kept, dup T),
+) ([]T, int, error) {
+	if len(items) < 2 {
+		return items, 0, nil
+	}
+	kept := make([]T, 0, len(items))
+	keptIndex := make(map[string]int, len(items))
+	for _, item := range items {
+		key, err := proto.MarshalOptions{Deterministic: true}.Marshal(normalize(item))
+		if err != nil {
+			return nil, 0, err
+		}
+		if i, ok := keptIndex[string(key)]; ok {
+			if onDuplicate != nil {
+				onDuplicate(kept[i], item)
+			}
+			continue
+		}
+		keptIndex[string(key)] = len(kept)
+		kept = append(kept, item)
+	}
+	return kept, len(items) - len(kept), nil
 }
 
 func validateStructuredCalendar(scs *schedulepb.StructuredCalendarSpec) error {
@@ -287,6 +352,11 @@ func (b *SpecBuilder) loadTimezone(spec *schedulepb.ScheduleSpec) (*time.Locatio
 
 func (cs *CompiledSpec) CanonicalForm() *schedulepb.ScheduleSpec {
 	return cs.spec
+}
+
+// DuplicatesRemoved returns how many duplicate entries canonicalization removed from the spec.
+func (cs *CompiledSpec) DuplicatesRemoved() int {
+	return cs.duplicatesRemoved
 }
 
 // Returns the earliest time that matches the schedule spec that is after the given time.
