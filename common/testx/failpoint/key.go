@@ -70,7 +70,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 		on, _ := fp.execute(context.Background(), nil)
 		return on
 	}
-	return registry.fireRule(k.registryKey(), scope)
+	return registry.fireRule(k.registryKey(), scope).fired
 }
 
 // FaultKey is the key of a failpoint that can inject an error or hold an execution.
@@ -92,8 +92,9 @@ func (k FaultKey) newHandle() *Failpoint[error] {
 	return &Failpoint[error]{key: k.registryKey()}
 }
 
-// Fail returns the configured error, or nil if no error is injected. A block or pause
-// interrupted by ctx returns ctx.Err(). A nil Registry has no failpoints.
+// Fail returns the configured error, or nil if no error is injected. When no registered failpoint
+// applies, the first matching rule decides. A block or pause interrupted by ctx returns ctx.Err().
+// A nil Registry has no failpoints or rules.
 func (k FaultKey) Fail(ctx context.Context, registry *Registry, scope ...ScopeValue) error {
 	return k.FailWith(ctx, registry, nil, scope...)
 }
@@ -114,7 +115,7 @@ func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any
 		}
 		return value
 	}
-	return nil
+	return registry.fireRule(k.registryKey(), scope).err
 }
 
 func lookupRegistered[T any](registry *Registry, key registryKey, scope Scope) *Failpoint[T] {

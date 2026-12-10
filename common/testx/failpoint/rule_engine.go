@@ -25,39 +25,35 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 			next.rules[i] = kept
 			continue
 		}
-		// The state owns its faults, so that a caller that edits its slice later changes nothing.
-		rule.Faults = slices.Clone(rule.Faults)
-		state := &ruleState{Rule: rule}
-		state.cutoffs, _ = cutoffs(probabilities(rule.Faults))
-		next.rules[i] = state
+		next.rules[i] = newRuleState(rule)
 	}
 	return next
 }
 
 func (l *ruleList) sameAs(set RuleSet) bool {
 	return l != nil && l.seed == set.Seed &&
-		slices.EqualFunc(l.rules, set.Rules, func(s *ruleState, rule Rule) bool { return s.Equal(rule) })
+		slices.EqualFunc(l.rules, set.Rules, (*ruleState).equal)
 }
 
 func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 	if l == nil || l.seed != seed {
 		return nil
 	}
-	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.Equal(rule) }); i >= 0 {
+	if i := slices.IndexFunc(l.rules, func(s *ruleState) bool { return s.equal(rule) }); i >= 0 {
 		return l.rules[i]
 	}
 	return nil
 }
 
-// decide returns whether the first rule that matches the key and the scope fires. That rule decides
+// decide returns the result of the first rule that matches the key and the scope. That rule decides
 // even if it did not activate the key or the draw missed its faults: no later rule gets a say.
-func (l *ruleList) decide(key registryKey, scope Scope) bool {
+func (l *ruleList) decide(key registryKey, scope Scope) ruleResult {
 	for _, c := range l.candidates(key) {
-		if c.rule.Scope.matches(scope) {
+		if c.rule.matchesScope(scope) {
 			return c.fire(l.seed, scope)
 		}
 	}
-	return false
+	return ruleResult{}
 }
 
 func (l *ruleList) candidates(key registryKey) []candidate {
@@ -65,11 +61,15 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 		return cs
 	}
 	keysMu.Lock()
-	exactOnly := declaredKeys[key.name].exactOnly
+	info, declared := declaredKeys[key.name]
 	keysMu.Unlock()
+	// A key that was declared as another kind is not the key that rules of this kind apply to.
+	if declared && info.kind != key.kind {
+		return nil
+	}
 	var cs []candidate
 	for _, rule := range l.rules {
-		if !rule.Key.matches(key.name) || (exactOnly && !rule.Key.exact()) {
+		if !rule.matchesKey(key, declared && info.exactOnly) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, key.name)})
@@ -81,11 +81,44 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 // ruleState is a rule with its state. The state lasts until the rule or the seed changes: a new
 // list reuses the state of each unchanged rule.
 type ruleState struct {
-	Rule
-	// cutoffs are the cutoffs of the faults, in the same order.
-	cutoffs []uint64
+	rule Rule
+	// fireCutoff is the cutoff of the fire draw: an execution fires if its draw is below it.
+	fireCutoff uint64
+	// pickCutoffs are the cumulative cutoffs of the weights of the faults, in the same order: the pick
+	// draw of a fired execution belongs to the first fault whose cutoff exceeds it.
+	pickCutoffs []uint64
 	// keys holds the keyState per key name the rule applies to.
 	keys syncMap[string, *keyState]
+}
+
+func newRuleState(rule Rule) *ruleState {
+	// The state owns its faults, so that a caller that edits its slice later changes nothing.
+	rule.Faults = slices.Clone(rule.Faults)
+	for i := range rule.Faults {
+		rule.Faults[i].Errors = slices.Clone(rule.Faults[i].Errors)
+	}
+	return &ruleState{
+		rule:        rule,
+		fireCutoff:  cutoffs(rule.FireProbability, []float64{1})[0],
+		pickCutoffs: cutoffs(1, faultWeights(rule.Faults)),
+	}
+}
+
+func (r *ruleState) equal(rule Rule) bool {
+	return r.rule.Equal(rule)
+}
+
+func (r *ruleState) kind() keyKind {
+	return r.rule.kind()
+}
+
+func (r *ruleState) matchesKey(key registryKey, exactOnly bool) bool {
+	// A pattern never matches an ExactOnly key.
+	return r.kind() == key.kind && r.rule.Key.matches(key.name) && (!exactOnly || r.rule.Key.exact())
+}
+
+func (r *ruleState) matchesScope(scope Scope) bool {
+	return r.rule.Scope.matches(scope)
 }
 
 func (r *ruleState) keyState(seed uint64, name string) *keyState {
@@ -93,8 +126,18 @@ func (r *ruleState) keyState(seed uint64, name string) *keyState {
 		return st
 	}
 	mix := nameMix(name)
-	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.ActivationProbability, nameMix: mix})
+	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.rule.ActivationProbability, nameMix: mix})
 	return st
+}
+
+// faultFor returns the fault that a pick draw falls in.
+func (r *ruleState) faultFor(d uint64) Fault {
+	for i, cutoff := range r.pickCutoffs {
+		if d < cutoff {
+			return r.rule.Faults[i]
+		}
+	}
+	return r.rule.Faults[len(r.rule.Faults)-1]
 }
 
 type candidate struct {
@@ -102,23 +145,26 @@ type candidate struct {
 	key  *keyState
 }
 
-func (c candidate) fire(seed uint64, scope Scope) bool {
-	if !c.key.activated {
-		return false
-	}
-	n := c.key.next(scope)
-	_, fired := c.rule.faultAt(draw(seed, c.key.nameMix, n))
-	return fired
+// ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, the error
+// that it returns.
+type ruleResult struct {
+	fired bool
+	err   error
 }
 
-// faultAt returns the index of the fault that the draw falls in, if there is one.
-func (r *ruleState) faultAt(d uint64) (int, bool) {
-	for i, cutoff := range r.cutoffs {
-		if d < cutoff {
-			return i, true
-		}
+func (c candidate) fire(seed uint64, scope Scope) ruleResult {
+	if !c.key.activated {
+		return ruleResult{}
 	}
-	return 0, false
+	n := c.key.next(scope)
+	if draw(seed, c.key.nameMix, n) >= c.rule.fireCutoff {
+		return ruleResult{}
+	}
+	fault := c.rule.rule.Faults[0]
+	if len(c.rule.rule.Faults) > 1 {
+		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
+	}
+	return ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
 }
 
 // The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.

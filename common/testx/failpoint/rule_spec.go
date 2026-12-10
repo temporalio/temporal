@@ -39,19 +39,6 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 	return set, nil
 }
 
-// RuleSpec is Rule as data. Both activationProbability and fireProbability are required: an
-// omitted field in a Rule is 0, which never fires, so Resolve returns an error for a rule that
-// leaves one out instead of reading it as 0.
-type RuleSpec struct {
-	// Key is a declared key name or a pattern in which "*" matches any text.
-	Key string `json:"key"`
-	// Scope limits the rule to executions that report these dimension values (dimension name ->
-	// value). An empty scope matches every execution. Values must be nonempty.
-	Scope                 map[string]string `json:"scope"`
-	ActivationProbability *float64          `json:"activationProbability"`
-	FireProbability       *float64          `json:"fireProbability"`
-}
-
 func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 	matcher, err := rs.matcher(dimensions)
 	if err != nil {
@@ -61,11 +48,29 @@ func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 	if err != nil {
 		return Rule{}, err
 	}
-	fireProbability, err := requiredProbability("fireProbability", rs.FireProbability)
+	fire, err := requiredProbability("fireProbability", rs.FireProbability)
 	if err != nil {
 		return Rule{}, err
 	}
-	return Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Faults: []Fault{{Probability: fireProbability}}}, nil
+	return Rule{
+		Key:                   KeyPattern(rs.Key),
+		Scope:                 matcher,
+		ActivationProbability: activation,
+		FireProbability:       fire,
+		Faults:                []Fault{{}},
+	}, nil
+}
+
+// RuleSpec is a switch rule as data. Both probabilities are required. An omitted field in a Rule
+// is 0, which never fires, so Resolve returns an error for a rule that leaves one out.
+type RuleSpec struct {
+	// Key is a declared key name or a pattern in which "*" matches any text.
+	Key string `json:"key"`
+	// Scope limits the rule to executions that report these dimension values (dimension name ->
+	// value). An empty scope matches every execution. Values must be nonempty.
+	Scope                 map[string]string `json:"scope"`
+	ActivationProbability *float64          `json:"activationProbability"`
+	FireProbability       *float64          `json:"fireProbability"`
 }
 
 func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
