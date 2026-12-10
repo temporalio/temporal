@@ -1221,8 +1221,17 @@ func TestSingleSessionWorkflowTaskFailureStaysOnWorker(t *testing.T) {
 	}
 }
 
+// SingleSessionLostAssignmentSuite tests a single-session worker whose assignment write fails.
+type SingleSessionLostAssignmentSuite struct {
+	parallelsuite.Suite[*SingleSessionLostAssignmentSuite]
+}
+
+func TestSingleSessionLostAssignmentSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionLostAssignmentSuite{})
+}
+
 /*
-TestSingleSessionLostAssignmentReleasesWorkflow tests that a single-session worker whose assignment write fails never
+TestReleasesWorkflow tests that a single-session worker whose assignment write fails never
 runs two workflows:
  1. S acquires workflow A, which starts A's first workflow task, but persisting S's assignment to A fails, so S is not
     handed A.
@@ -1230,8 +1239,8 @@ runs two workflows:
  3. A's workflow task times out, and its retry, routed to S, is refused, since S is assigned to B.
  4. A is unbound from S, and single-session worker S2 acquires it and is bound to it.
 */
-func TestSingleSessionLostAssignmentReleasesWorkflow(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionLostAssignmentSuite) TestReleasesWorkflow() {
+	t := s.T()
 	e := startSingleSessionWorkflow(t, 5*time.Second, 0)
 	failed := e.failAssignmentOnce()
 	requireNothingOnS := func() {
@@ -1269,14 +1278,14 @@ func TestSingleSessionLostAssignmentReleasesWorkflow(t *testing.T) {
 }
 
 /*
-TestSingleSessionLostAssignmentRecoveredByRetry tests that a lost assignment is recorded again by the workflow's retry:
+TestRecoveredByRetry tests that a lost assignment is recorded again by the workflow's retry:
  1. S acquires workflow A, which starts A's first workflow task, but persisting S's assignment to A fails, so S is not
     handed A.
  2. A's workflow task times out, and its retry, added to S's unassigned queue, assigns S to A.
  3. S is handed A's retry, and A stays bound to S.
 */
-func TestSingleSessionLostAssignmentRecoveredByRetry(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionLostAssignmentSuite) TestRecoveredByRetry() {
+	t := s.T()
 	e := startSingleSessionWorkflow(t, 2*time.Second, 0)
 	failed := e.failAssignmentOnce()
 	err := e.pollWorkflowTaskOnS(5*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -1299,15 +1308,15 @@ func TestSingleSessionLostAssignmentRecoveredByRetry(t *testing.T) {
 }
 
 /*
-TestSingleSessionRetryAssignmentWinsOverAcquisition tests the race between a retry that records a lost assignment and an
+TestRetryAssignmentWinsOverAcquisition tests the race between a retry that records a lost assignment and an
 acquisition of another workflow:
  1. S acquires workflow A, but persisting S's assignment to A fails, so S is not handed A.
  2. S acquires workflow B, whose assignment write is held until A's retry has assigned S to A.
  3. The write for B then fails, so S is not handed B; S is handed A's retry instead.
  4. B's retry is refused by S's queue, so B is unbound, and single-session worker S2 acquires it and is bound to it.
 */
-func TestSingleSessionRetryAssignmentWinsOverAcquisition(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionLostAssignmentSuite) TestRetryAssignmentWinsOverAcquisition() {
+	t := s.T()
 	// A's workflow task times out only after S acquires B, and B's only after A's retry assigns S.
 	e := startSingleSessionWorkflow(t, 8*time.Second, 0)
 	b := e.tv.WithWorkflowIDNumber(2)
@@ -1719,8 +1728,17 @@ func TestSingleSessionVersionedWorkerBehaviors(t *testing.T) {
 	}
 }
 
+// SingleSessionVersionChangeSuite tests a single-session workflow when its task queue's current version changes.
+type SingleSessionVersionChangeSuite struct {
+	parallelsuite.Suite[*SingleSessionVersionChangeSuite]
+}
+
+func TestSingleSessionVersionChangeSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionVersionChangeSuite{})
+}
+
 /*
-TestSingleSessionFirstWorkflowTaskRetryAfterRollout tests where the retry of the first workflow task goes after a
+TestFirstWorkflowTaskRetryAfterRollout tests where the retry of the first workflow task goes after a
 versioned single-session worker fails it:
  1. S, a versioned single-session worker on the current version v1, acquires the workflow and fails its first workflow
     task. In the rollout cases, v2 becomes the task queue's current version first.
@@ -1729,8 +1747,7 @@ versioned single-session worker fails it:
     acquires it.
  4. pinned override, rollout: the workflow is pinned to v1, so the retry is still delivered on S.
 */
-func TestSingleSessionFirstWorkflowTaskRetryAfterRollout(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionVersionChangeSuite) TestFirstWorkflowTaskRetryAfterRollout() {
 	for _, tc := range []struct {
 		name     string
 		override func(*testvars.TestVars) *workflowpb.VersioningOverride
@@ -1740,8 +1757,8 @@ func TestSingleSessionFirstWorkflowTaskRetryAfterRollout(t *testing.T) {
 		{name: "rollout", rollout: true},
 		{name: "pinned override, rollout", override: (*testvars.TestVars).VersioningOverridePinned, rollout: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		s.Run(tc.name, func(s *SingleSessionVersionChangeSuite) {
+			t := s.T()
 			e := newVersionedSingleSessionEnv(t, tc.override)
 			v2 := e.tv.WithBuildIDNumber(2)
 			err := e.pollWorkflowTaskOnS(10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
@@ -1772,7 +1789,7 @@ func TestSingleSessionFirstWorkflowTaskRetryAfterRollout(t *testing.T) {
 }
 
 /*
-TestSingleSessionStuckWhenTaskQueueBecomesVersioned documents a known gap: a workflow whose binding to an unversioned
+TestStuckWhenTaskQueueBecomesVersioned documents a known gap: a workflow whose binding to an unversioned
 single-session worker can no longer be cleared is stuck once its task queue gets a current version.
  1. Unversioned single-session worker S acquires the workflow and completes its first workflow task.
  2. The task queue gets a current version, and a signal schedules the next workflow task.
@@ -1780,8 +1797,8 @@ single-session worker can no longer be cleared is stuck once its task queue gets
     workflow, since its binding can no longer be cleared.
  4. The task reaches neither S nor the normal queue.
 */
-func TestSingleSessionStuckWhenTaskQueueBecomesVersioned(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionVersionChangeSuite) TestStuckWhenTaskQueueBecomesVersioned() {
+	t := s.T()
 	// TODO (Shivam): Flip this test once a workflow bound to a single-session worker can follow a version change
 	// (MTC-1152).
 	e := newSingleSessionEnv(t, 10*time.Second, nil)
