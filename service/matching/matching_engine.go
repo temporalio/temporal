@@ -1527,8 +1527,9 @@ func (e *matchingEngineImpl) QueryWorkflow(
 			}
 		}
 	}
-	// TODO (Shivam): Refuse a sticky query of a workflow other than the one a single-session sticky queue is assigned
-	// to, here and when the query is polled, since answering it replays that workflow on the assigned worker.
+	// TODO (Shivam): After a failover, a single-session sticky queue can be assigned to a workflow other than the one
+	// queried, since assignments are not replicated. Refuse such a query, here and when it is polled. Without failover it
+	// cannot happen: History only queries directly once the worker was handed the workflow.
 
 	taskID := uuid.NewString()
 	queryResultCh := make(chan *queryResult, 1)
