@@ -3140,7 +3140,9 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_PersistNow(
 
 	gomock.InOrder(
 		ms.EXPECT().RemoveDueChasmMemoryTimers(wakeup),
-		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{PersistNow: true}, nil),
+		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+			Decision: chasm.TransitionDecision{PersistNow: true},
+		}, nil),
 		wfCtx.EXPECT().UpdateWorkflowExecutionAsActive(gomock.Any(), s.mockShard).Return(nil),
 	)
 	// The write leaves nothing pending, so nothing is scheduled.
@@ -3164,8 +3166,8 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmSpeculativeWakeup_RunsPureA
 	sideEffectTask := chasm.SpeculativeTask{}
 	gomock.InOrder(
 		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
+			Decision:        chasm.TransitionDecision{NotifyPollers: true},
 			SideEffectTasks: []chasm.SpeculativeTask{sideEffectTask},
-			NotifyPollers:   true,
 		}, nil),
 		ms.EXPECT().ValidateChasmSpeculativeTransition().Return(nil),
 		s.mockChasmEngine.EXPECT().NotifyExecution(chasm.ExecutionKey{
@@ -3290,7 +3292,7 @@ func (s *timerQueueActiveTaskExecutorSuite) TestChasmMemoryTimerTask_NotifiesPol
 	wakeupHandled := make(chan struct{})
 	gomock.InOrder(
 		chasmTree.EXPECT().RunMemoryWakeup(gomock.Any(), s.now, 10).Return(chasm.MemoryWakeupResult{
-			NotifyPollers: true,
+			Decision: chasm.TransitionDecision{NotifyPollers: true},
 		}, nil),
 		ms.EXPECT().ValidateChasmSpeculativeTransition().Return(nil),
 		s.mockChasmEngine.EXPECT().NotifyExecution(chasm.ExecutionKey{

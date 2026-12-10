@@ -146,6 +146,11 @@ func (r *ComponentRef) Serialize(
 		return nil, nil
 	}
 
+	// Serialization cannot preserve a speculative handler's node identity.
+	if r.inMemoryNode != nil {
+		return nil, serviceerror.NewFailedPrecondition("cannot serialize an in-memory CHASM task reference")
+	}
+
 	archetypeID, err := r.ArchetypeID(registry)
 	if err != nil {
 		return nil, err

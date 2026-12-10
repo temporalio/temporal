@@ -221,10 +221,7 @@ type (
 
 	// MemoryWakeupResult is what [Node.RunMemoryWakeup] leaves for the caller to do.
 	MemoryWakeupResult struct {
-		// PersistNow requires the caller to persist the pending speculative transition.
-		PersistNow bool
-		// NotifyPollers reports that pure tasks changed state that stays in memory.
-		NotifyPollers bool
+		Decision TransitionDecision
 		// SideEffectTasks run outside the execution lock.
 		SideEffectTasks []SpeculativeTask
 	}
@@ -251,9 +248,11 @@ type (
 		path        []string
 		archetypeID ArchetypeID
 		task        any
-		attributes  TaskAttributes
-		attempt     int
-		isPure      bool
+		// retryPayload keeps the first attempt's input separate from the handler's copy.
+		retryPayload any
+		attributes   TaskAttributes
+		attempt      int
+		isPure       bool
 	}
 
 	// NodesMutation is a set of mutations for all nodes rooted at a given node n,
@@ -2128,6 +2127,11 @@ func (n *Node) pruneSpeculativeTasks() error {
 			continue
 		}
 
+		if node.ephemeral {
+			// we currently do not support empermal tasks
+			return node.ephemeralTaskError()
+		}
+
 		validTasks, err := node.validateSpeculativeTasks(validateContext, componentTasks)
 		if err != nil {
 			return err
@@ -2165,17 +2169,20 @@ func (n *Node) filterSpeculativeTasks(ctx Context, componentTasks []taskWithAttr
 	singletons := make(map[uint32]int)
 	for _, task := range componentTasks {
 		rt, ok := n.registry.taskFor(task.task)
-		if !ok || rt.singletonMode == 0 {
+		if !ok {
+			continue
+		}
+		if rt.singletonMode == 0 {
 			kept = append(kept, task)
 			continue
 		}
 		index, exists := singletons[rt.taskTypeID]
 		if !exists {
-			skip, err := n.resolveSpeculativeSingleton(ctx, rt)
+			keptExistingSingleton, err := n.resolveSpeculativeSingleton(ctx, rt)
 			if err != nil {
 				return nil, err
 			}
-			if skip {
+			if keptExistingSingleton {
 				continue
 			}
 			singletons[rt.taskTypeID] = len(kept)
@@ -2194,7 +2201,7 @@ func (t SpeculativeTask) Destination() string {
 }
 
 // resolveSpeculativeSingleton applies a valid singleton to the component's cached logical task list.
-func (n *Node) resolveSpeculativeSingleton(ctx Context, rt *RegistrableTask) (skip bool, err error) {
+func (n *Node) resolveSpeculativeSingleton(ctx Context, rt *RegistrableTask) (keptExistingSingleton bool, err error) {
 	componentAttr := n.serializedNode.GetMetadata().GetComponentAttributes()
 	taskList := &componentAttr.SideEffectTasks
 	if rt.isPureTask {
@@ -2262,11 +2269,11 @@ func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
 }
 
-// TakeDueSpeculativeTasks removes and returns the due tasks, oldest first, when the root component
+// takeDueSpeculativeTasks removes and returns the due tasks, oldest first, when the root component
 // is registered with [SpeculativeOptions.EnableTasks]. It takes at most maxSideEffectTasks
 // side-effect tasks, or all of them if maxSideEffectTasks is not positive; the rest stay pending.
 // Tasks of components no longer in the tree are dropped.
-func (n *Node) TakeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([]SpeculativeTask, error) {
+func (n *Node) takeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([]SpeculativeTask, error) {
 	if len(n.newTasks) == 0 || !n.speculativeTasksEnabled() {
 		return nil, nil
 	}
@@ -2282,13 +2289,16 @@ func (n *Node) TakeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([
 			if maxSideEffectTasks > 0 && sideEffectTasks >= maxSideEffectTasks {
 				continue
 			}
+			if err := n.prepareSideEffectPayloads(&c.task); err != nil {
+				return nil, err
+			}
 			sideEffectTasks++
 		}
 		due = append(due, c.task)
 		if taken[c.component] == nil {
 			taken[c.component] = make([]bool, len(n.newTasks[c.component]))
 		}
-		taken[c.component][c.index] = true
+		taken[c.component][c.componentTaskIndex] = true
 	}
 	for component, isTaken := range taken {
 		var remaining []taskWithAttributes
@@ -2308,10 +2318,10 @@ func (n *Node) TakeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([
 
 // dueSpeculativeTask is a due task and where it sits in newTasks.
 type dueSpeculativeTask struct {
-	component any
-	index     int
-	dueTime   time.Time
-	task      SpeculativeTask
+	component          any
+	componentTaskIndex int
+	dueTime            time.Time
+	task               SpeculativeTask
 }
 
 // dueSpeculativeTasks returns the due tasks oldest first, without removing them. Tasks of components
@@ -2331,9 +2341,9 @@ func (n *Node) dueSpeculativeTasks(now time.Time) []dueSpeculativeTask {
 			}
 			rt, _ := n.registry.taskFor(t.task)
 			due = append(due, dueSpeculativeTask{
-				component: component,
-				index:     i,
-				dueTime:   dueTime,
+				component:          component,
+				componentTaskIndex: i,
+				dueTime:            dueTime,
 				task: SpeculativeTask{
 					node:        node,
 					path:        node.path(),
@@ -2352,9 +2362,9 @@ func (n *Node) dueSpeculativeTasks(now time.Time) []dueSpeculativeTask {
 	return due
 }
 
-// NextSpeculativeTaskTime returns the earliest scheduled time among the tasks that
-// [Node.TakeDueSpeculativeTasks] would take. An immediate task returns the zero time.
-func (n *Node) NextSpeculativeTaskTime() (time.Time, bool) {
+// nextSpeculativeTaskTime returns the earliest scheduled time among the tasks that
+// takeDueSpeculativeTasks would take. An immediate task returns the zero time.
+func (n *Node) nextSpeculativeTaskTime() (time.Time, bool) {
 	var next time.Time
 	found := false
 	if len(n.newTasks) == 0 || !n.speculativeTasksEnabled() {
@@ -2386,17 +2396,17 @@ func (n *Node) ScheduleMemoryWakeup() error {
 // RunMemoryWakeup runs due pure tasks and returns the side effects and persistence decision.
 func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffectTasks int) (MemoryWakeupResult, error) {
 	if n.autoPersistDue(now) {
-		return MemoryWakeupResult{PersistNow: true}, nil
+		return MemoryWakeupResult{Decision: TransitionDecision{PersistNow: true}}, nil
 	}
 
-	due, err := n.TakeDueSpeculativeTasks(now, maxSideEffectTasks)
+	due, err := n.takeDueSpeculativeTasks(now, maxSideEffectTasks)
 	if err != nil {
 		return MemoryWakeupResult{}, err
 	}
 
 	var result MemoryWakeupResult
 	pureTasksRan := false
-	// TakeDueSpeculativeTasks synced the tree; sync again only after a pure task runs.
+	// takeDueSpeculativeTasks synced the tree; sync again only after a pure task runs.
 	needsSync := false
 	for _, task := range due {
 		if !task.isPure {
@@ -2429,15 +2439,14 @@ func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffect
 		if err != nil {
 			return MemoryWakeupResult{}, err
 		}
-		result.PersistNow = decision.PersistNow
-		result.NotifyPollers = decision.NotifyPollers
+		result.Decision = decision
 	}
 	return result, nil
 }
 
 // nextMemoryWakeupTime returns the earliest time of pending in-memory work.
 func (n *Node) nextMemoryWakeupTime() (time.Time, bool) {
-	next, hasTask := n.NextSpeculativeTaskTime()
+	next, hasTask := n.nextSpeculativeTaskTime()
 	if n.speculativeTransitionPending && !n.autoPersistDeadline.IsZero() {
 		autoPersistAt := n.autoPersistDeadline.Add(autoPersistWakeupBuffer)
 		if !hasTask || autoPersistAt.Before(next) {
@@ -2458,23 +2467,24 @@ func (t taskWithAttributes) speculativeDueTime() time.Time {
 // RequeueSpeculativeTask puts a failed side-effect task back to run again at the given time. It
 // returns false and drops the task when it already failed a retry or its component is gone.
 func (n *Node) RequeueSpeculativeTask(task SpeculativeTask, at time.Time) bool {
-	if task.attempt >= 1 {
+	if task.retryPayload == nil {
 		// check if we want a metric here in the future
 		return false
 	}
 	if node, ok := n.findAttachedNode(task.node.value); !ok || node != task.node {
 		return false
 	}
-	// A singleton task added since this one was taken has already replaced or ignored it.
-	if rt, ok := n.registry.taskFor(task.task); ok && rt.singletonMode != 0 &&
-		slices.ContainsFunc(n.newTasks[task.node.value], func(t taskWithAttributes) bool {
-			pendingRT, ok := n.registry.taskFor(t.task)
-			return ok && pendingRT.taskTypeID == rt.taskTypeID
+	// A newer singleton may have been staged or persisted while the handler was running.
+	if rt, ok := n.registry.taskFor(task.retryPayload); ok && rt.singletonMode != 0 {
+		persisted := task.node.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()
+		if singletonTaskIndex(persisted, rt) >= 0 || slices.ContainsFunc(n.newTasks[task.node.value], func(t taskWithAttributes) bool {
+			return reflect.TypeOf(t.task) == rt.goType
 		}) {
-		return false
+			return false
+		}
 	}
 	n.newTasks[task.node.value] = append(n.newTasks[task.node.value], taskWithAttributes{
-		task:       task.task,
+		task:       task.retryPayload,
 		attributes: task.attributes,
 		attempt:    task.attempt + 1,
 		notBefore:  at,
@@ -2482,9 +2492,47 @@ func (n *Node) RequeueSpeculativeTask(task SpeculativeTask, at time.Time) bool {
 	return true
 }
 
-// ExecuteSpeculativeSideEffectTask runs the handler of a side-effect task taken with
-// [Node.TakeDueSpeculativeTasks]. The handler gets a ref that resolves only while the task's
-// component is still in the tree.
+// prepareSideEffectPayloads copies the handler and retry inputs under the execution lock.
+func (n *Node) prepareSideEffectPayloads(task *SpeculativeTask) error {
+	handlerPayload, err := n.cloneSideEffectPayload(task.task)
+	if err != nil {
+		return err
+	}
+	if task.attempt == 0 {
+		task.retryPayload, err = n.cloneSideEffectPayload(task.task)
+		if err != nil {
+			return err
+		}
+	}
+	task.task = handlerPayload
+	return nil
+}
+
+// cloneSideEffectPayload preserves the registered Go type, including named protobuf types.
+func (n *Node) cloneSideEffectPayload(task any) (any, error) {
+	rt, ok := n.registry.taskFor(task)
+	if !ok {
+		return nil, softassert.UnexpectedInternalErr(n.logger, "task type for goType is not registered", fmt.Errorf("%T", task))
+	}
+	if msg, ok := task.(proto.Message); ok {
+		cloned := reflect.ValueOf(proto.Clone(msg))
+		if cloned.IsValid() && cloned.CanConvert(rt.goType) {
+			return cloned.Convert(rt.goType).Interface(), nil
+		}
+	}
+	blob, err := serializeTask(rt, reflect.ValueOf(task))
+	if err != nil {
+		return nil, err
+	}
+	value, err := deserializeTask(rt, blob)
+	if err != nil {
+		return nil, err
+	}
+	return value.Interface(), nil
+}
+
+// ExecuteSpeculativeSideEffectTask runs the handler of a side-effect task returned by [Node.RunMemoryWakeup].
+// The handler gets a ref that resolves only while the task's component is still in the tree.
 func (n *Node) ExecuteSpeculativeSideEffectTask(
 	ctx context.Context,
 	executionKey ExecutionKey,
@@ -2499,7 +2547,7 @@ func (n *Node) ExecuteSpeculativeSideEffectTask(
 		return softassert.UnexpectedInternalErr(
 			n.logger,
 			"ExecuteSpeculativeSideEffectTask called on an unregistered or pure task",
-			fmt.Errorf("%s", reflect.TypeOf(task.task).String()))
+			fmt.Errorf("%T", task.task))
 	}
 
 	taskValue := reflect.ValueOf(task.task)
@@ -2697,10 +2745,7 @@ func (n *Node) executeImmediatePureTasks() error {
 					break
 				}
 				if taskNode.ephemeral {
-					return softassert.UnexpectedInternalErr(
-						n.logger,
-						"tasks can't be added to ephemeral components",
-						fmt.Errorf("node %s", taskNode.nodeName))
+					return taskNode.ephemeralTaskError()
 				}
 
 				// Only syncStructure on next iteration if task is executed (the first return value).
@@ -2973,10 +3018,7 @@ func (n *Node) closeTransactionUpdateComponentTasks(
 
 		if node.ephemeral {
 			if len(n.newTasks[node.value]) > 0 {
-				return softassert.UnexpectedInternalErr(
-					n.logger,
-					"tasks can't be added to ephemeral components",
-					fmt.Errorf("node %s", node.nodeName))
+				return node.ephemeralTaskError()
 			}
 			continue
 		}
@@ -3292,6 +3334,10 @@ func singletonTaskIndex(taskList []*persistencespb.ChasmComponentAttributes_Task
 func (n *Node) removeLogicalTask(taskList *[]*persistencespb.ChasmComponentAttributes_Task, index int) {
 	delete(n.taskValueCache, (*taskList)[index].GetData())
 	*taskList = slices.Delete(*taskList, index, index+1)
+}
+
+func (n *Node) ephemeralTaskError() error {
+	return softassert.UnexpectedInternalErr(n.logger, "tasks can't be added to ephemeral components", fmt.Errorf("node %s", n.nodeName))
 }
 
 func (n *Node) validateNewTask(ctx Context, task taskWithAttributes) (bool, error) {

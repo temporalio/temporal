@@ -40,6 +40,7 @@ type (
 	// transitions.
 	SpeculativeOptions struct {
 		// EnableTasks runs tasks added by a speculative transition from memory.
+		// The options callback must return the same value for the lifetime of an execution.
 		//
 		// Tasks run this way are best effort:
 		//   - They are lost with the cached execution.

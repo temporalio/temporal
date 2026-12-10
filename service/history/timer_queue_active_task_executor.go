@@ -1240,12 +1240,12 @@ func (t *timerQueueActiveTaskExecutor) runChasmMemoryWakeup(
 	if err != nil {
 		return nil, nil, err
 	}
-	if result.PersistNow {
+	if result.Decision.PersistNow {
 		if err := wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext); err != nil {
 			return nil, nil, err
 		}
 	} else {
-		if result.NotifyPollers {
+		if result.Decision.NotifyPollers {
 			if err := ms.ValidateChasmSpeculativeTransition(); err != nil {
 				return nil, nil, err
 			}
