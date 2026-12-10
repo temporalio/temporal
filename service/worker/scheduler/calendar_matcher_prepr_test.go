@@ -6,7 +6,6 @@ import (
 
 // Verbatim copies of the matchers before invalid-range handling (main@2092bafc7b), renamed
 // with a prePR prefix. Reference for equivalence tests. Do not modify.
-
 func prePRMakeBitMatcher(ranges []*schedulepb.Range) func(int) bool {
 	var bits uint64
 	add := func(i int) { bits |= 1 << i }

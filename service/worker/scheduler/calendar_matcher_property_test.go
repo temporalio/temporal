@@ -82,7 +82,7 @@ func runBounded(t *rapid.T, f func()) {
 			t.Fatalf("panicked: %v", p)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatalf("did not finish within 10s")
+		t.Fatal("did not finish within 10s")
 	}
 }
 
@@ -228,7 +228,8 @@ func TestPropertyExcludeCalendarStringPassesIncludeValidation(t *testing.T) {
 	t.Skip("pre-existing: makeRange truncates the parsed step to int32")
 	rapid.Check(t, func(t *rapid.T) {
 		cal := genCalendarSpec().Draw(t, "cal")
-		spec, err := canonicalizeSpec(&schedulepb.ScheduleSpec{ExcludeCalendar: []*schedulepb.CalendarSpec{cal}})
+		// Deprecated but still accepted from clients.
+		spec, err := canonicalizeSpec(&schedulepb.ScheduleSpec{ExcludeCalendar: []*schedulepb.CalendarSpec{cal}}) //nolint:staticcheck
 		if err != nil {
 			return
 		}
