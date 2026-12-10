@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/contextutil"
 	"go.temporal.io/server/common/streambatcher"
 	"google.golang.org/grpc"
 )
@@ -129,13 +130,14 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		req.ReleaseSlots = append(req.ReleaseSlots, item.req.GetReleaseSlots()...)
 	}
 
-	ctx := items[0].ctx
-	for _, item := range items {
-		if item.ctx.Err() == nil {
-			ctx = item.ctx
-			break
+	ctx, cancel := contextutil.WithLatestDeadline(func(yield func(context.Context) bool) {
+		for _, it := range items {
+			if !yield(it.ctx) {
+				return
+			}
 		}
-	}
+	})
+	defer cancel()
 	res, err := c.ConcurrencyServiceClient.Batch(ctx, req)
 	if err == nil && (res == nil || len(res.ReserveSuccess) != reserveCount || len(res.CommitSuccess) != commitCount) {
 		err = serviceerror.NewInternal("invalid concurrency batch response")

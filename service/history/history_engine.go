@@ -107,8 +107,9 @@ import (
 
 type (
 	engineOptions struct {
-		workflowResendScheduler workflowresend.Scheduler
-		destinationThrottled    chasmnexus.DestinationThrottledFn
+		workflowResendScheduler         workflowresend.Scheduler
+		destinationThrottled            chasmnexus.DestinationThrottledFn
+		replicationReadBufferSerializer serialization.Serializer
 	}
 
 	// EngineOption adds optional history engine dependencies without adding required parameters.
@@ -178,6 +179,15 @@ func WithWorkflowResendScheduler(scheduler workflowresend.Scheduler) EngineOptio
 func WithDestinationThrottled(fn chasmnexus.DestinationThrottledFn) EngineOption {
 	return func(options *engineOptions) {
 		options.destinationThrottled = fn
+	}
+}
+
+// WithReplicationReadBufferSerializer sets the serializer the replication read buffer holds queue
+// rows with. It must round-trip every replication task type persistence returns. Defaults to the
+// engine serializer.
+func WithReplicationReadBufferSerializer(serializer serialization.Serializer) EngineOption {
+	return func(options *engineOptions) {
+		options.replicationReadBufferSerializer = serializer
 	}
 }
 
@@ -290,6 +300,10 @@ func NewEngineWithShardContext(
 	historyEngImpl.eventsReapplier = ndc.NewEventsReapplier(shard.StateMachineRegistry(), shard.ChasmWorkflowRegistry(), shard.GetMetricsHandler(), logger)
 
 	if shard.GetClusterMetadata().IsGlobalNamespaceEnabled() {
+		readBufferSerializer := serializer
+		if engineOptions.replicationReadBufferSerializer != nil {
+			readBufferSerializer = engineOptions.replicationReadBufferSerializer
+		}
 		historyEngImpl.replicationAckMgr = replication.NewAckManager(
 			shard,
 			workflowCache,
@@ -297,6 +311,7 @@ func NewEngineWithShardContext(
 			replicationProgressCache,
 			executionManager,
 			syncStateRetriever,
+			readBufferSerializer,
 			logger,
 		)
 		historyEngImpl.nDCHistoryReplicator = ndc.NewHistoryReplicator(

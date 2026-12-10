@@ -47,6 +47,9 @@ var (
 	allowedNamespaceStatesPerAPI = map[string][]enumspb.NamespaceState{
 		api.WorkflowServicePrefix + "StartWorkflowExecution":           {enumspb.NAMESPACE_STATE_REGISTERED},
 		api.WorkflowServicePrefix + "SignalWithStartWorkflowExecution": {enumspb.NAMESPACE_STATE_REGISTERED},
+		api.WorkflowServicePrefix + "ExecuteMultiOperation":            {enumspb.NAMESPACE_STATE_REGISTERED},
+		api.WorkflowServicePrefix + "StartActivityExecution":           {enumspb.NAMESPACE_STATE_REGISTERED},
+		api.WorkflowServicePrefix + "StartNexusOperationExecution":     {enumspb.NAMESPACE_STATE_REGISTERED},
 		api.OperatorServicePrefix + "DeleteNamespace":                  {enumspb.NAMESPACE_STATE_REGISTERED, enumspb.NAMESPACE_STATE_DEPRECATED, enumspb.NAMESPACE_STATE_DELETED, enumspb.NAMESPACE_STATE_SOFT_DELETED},
 		// SOFT_DELETED makes retries idempotent.
 		api.OperatorServicePrefix + "SoftDeleteNamespace": {enumspb.NAMESPACE_STATE_REGISTERED, enumspb.NAMESPACE_STATE_SOFT_DELETED},
@@ -391,6 +394,15 @@ func (ni *NamespaceValidatorInterceptor) extractNamespaceFromRequest(req any) (*
 			return ni.namespaceRegistry.GetNamespace(namespaceName)
 		}
 		return nil, nil
+	case *adminservice.StartAdminBatchOperationRequest:
+		// The admin handler validates all-namespaces requests without a namespace lookup.
+		if request.GetAllNamespaces() {
+			return nil, nil
+		}
+		if namespaceName.IsEmpty() {
+			return nil, errNamespaceNotSet
+		}
+		return ni.namespaceRegistry.GetNamespace(namespaceName)
 	default:
 		// All other APIs.
 		if namespaceName.IsEmpty() {
