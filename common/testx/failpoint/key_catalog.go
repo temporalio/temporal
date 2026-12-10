@@ -2,6 +2,8 @@ package failpoint
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 )
@@ -59,4 +61,15 @@ func declare(name, description string, kind keyKind, opts []KeyOption) {
 		opt(&info)
 	}
 	declaredKeys[name] = info
+}
+
+// lookupKey returns the declaration of the key that name names, or, if there is none, the sorted
+// names of the declared keys.
+func lookupKey(name string) (keyInfo, bool, []string) {
+	keysMu.Lock()
+	defer keysMu.Unlock()
+	if info, ok := declaredKeys[name]; ok {
+		return info, true, nil
+	}
+	return keyInfo{}, false, slices.Sorted(maps.Keys(declaredKeys))
 }
