@@ -93,7 +93,7 @@ func (r *Registry) recordReached(key registryKey) {
 	}
 }
 
-// lookup returns the most specific match, breaking ties by registration order, even if it is off.
+// lookup returns the most specific unspent match, breaking ties by registration order, even if it is off.
 func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	r.recordReached(key)
 	snapshot := r.failpoints.Load()
@@ -104,7 +104,8 @@ func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	var best entry
 	bestSpecificity := -1
 	for _, reg := range regs {
-		if specificity := reg.matcher.specificity(); specificity > bestSpecificity && reg.matcher.matches(scope) {
+		if specificity := reg.matcher.specificity(); specificity > bestSpecificity &&
+			reg.matcher.matches(scope) && !reg.entry.isSpent() {
 			best, bestSpecificity = reg.entry, specificity
 		}
 	}

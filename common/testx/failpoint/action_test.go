@@ -28,6 +28,7 @@ func (s *actionSuite) TestString() {
 		{failpoint.ActionOn, "On"},
 		{failpoint.ActionError, "Error"},
 		{failpoint.ActionDelay, "Delay"},
+		{failpoint.ActionPanic, "Panic"},
 		{failpoint.Action(99), "Action(99)"},
 	} {
 		s.Run(tc.want, func(s *actionSuite) {
