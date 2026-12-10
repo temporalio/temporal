@@ -44,7 +44,7 @@ func WithDeadlineBuffer(
 // has that deadline. It is not canceled when any of ctxs is canceled. If any of ctxs has no
 // deadline, the returned context has the values of the first such context and no deadline.
 // ctxs must yield at least one context; it panics if it yields none. It stops iterating ctxs
-// once it finds a context with no deadline.
+// early if it finds a context with no deadline.
 // As with context.WithDeadline, the caller must call the returned CancelFunc as soon as the
 // operation is done. Otherwise the returned context's timer is not released until the deadline
 // passes.
