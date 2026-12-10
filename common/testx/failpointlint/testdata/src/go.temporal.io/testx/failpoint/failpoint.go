@@ -7,6 +7,8 @@ type Registry struct{}
 
 type Switch struct{}
 
+func NewSwitch(string, string) Switch { return Switch{} }
+
 func (Switch) Trip(*Registry) bool { return false }
 
 type Value[T any] struct{}
@@ -14,6 +16,8 @@ type Value[T any] struct{}
 func (Value[T]) Execute(*Registry) (T, bool) { var zero T; return zero, false }
 
 type FaultKey struct{}
+
+func NewFaultKey(string, string) FaultKey { return FaultKey{} }
 
 func (FaultKey) Fail(context.Context, *Registry) error { return nil }
 
