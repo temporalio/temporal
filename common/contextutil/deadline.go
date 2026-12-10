@@ -53,7 +53,9 @@ func WithLatestDeadline(ctxs iter.Seq[context.Context]) (context.Context, contex
 	var latestDeadline time.Time
 	hasDeadline := true
 	for ctx := range ctxs {
-		if deadline, ok := ctx.Deadline(); latest == nil || !ok || deadline.After(latestDeadline) {
+		if deadline, ok := ctx.Deadline(); latest == nil || // first context seen
+			!ok || // no deadline
+			deadline.After(latestDeadline) { // latest deadline seen so far
 			latest, latestDeadline, hasDeadline = ctx, deadline, ok
 		}
 		if !hasDeadline {
