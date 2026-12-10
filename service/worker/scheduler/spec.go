@@ -198,7 +198,7 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 
 	// validate structured calendar
 	for _, structured := range spec.StructuredCalendar {
-		if err := validateStructuredCalendar(structured); err != nil {
+		if err := ValidateStructuredCalendar(structured); err != nil {
 			return nil, err
 		}
 	}
@@ -213,7 +213,8 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (*schedulepb.ScheduleSpec, 
 	return spec, nil
 }
 
-func validateStructuredCalendar(scs *schedulepb.StructuredCalendarSpec) error {
+// ValidateStructuredCalendar checks that every range is within its field's bounds.
+func ValidateStructuredCalendar(scs *schedulepb.StructuredCalendarSpec) error {
 	var errs []string
 
 	checkRanges := func(ranges []*schedulepb.Range, field string, minVal, maxVal int32) {
