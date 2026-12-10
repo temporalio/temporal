@@ -83,8 +83,8 @@ message TaskQueueInfo {
 // Written to a single-session worker's sticky queue when the worker acquires a workflow. It is never cleared, even after
 // the workflow closes or the worker is replaced, so the worker never acquires another workflow.
 message ExclusiveWorkerAssignment {
-  // The workflow the single-session worker acquired. Written once and never changed: the worker is only handed tasks
-  // and queries of this workflow, and tasks of any other workflow added to its queue are refused.
+  // The workflow the single-session worker acquired. Written once and never changed: the worker is only handed workflow
+  // tasks of this workflow, and tasks of any other workflow added to its queue are refused.
   string workflow_id = 1;
 }
 

@@ -378,8 +378,8 @@ func (x *TaskQueueInfo) GetExclusiveWorkerAssignment() *ExclusiveWorkerAssignmen
 // the workflow closes or the worker is replaced, so the worker never acquires another workflow.
 type ExclusiveWorkerAssignment struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// The workflow the single-session worker acquired. Written once and never changed: the worker is only handed tasks
-	// and queries of this workflow, and tasks of any other workflow added to its queue are refused.
+	// The workflow the single-session worker acquired. Written once and never changed: the worker is only handed workflow
+	// tasks of this workflow, and tasks of any other workflow added to its queue are refused.
 	WorkflowId    string `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
