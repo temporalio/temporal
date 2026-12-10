@@ -3,6 +3,7 @@ package grpcfaults_test
 import (
 	"context"
 	"io"
+	"net"
 	"testing"
 
 	"go.temporal.io/api/workflowservice/v1"
@@ -15,6 +16,11 @@ import (
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
 )
 
 type interceptorSuite struct {
@@ -37,12 +43,11 @@ func (s *interceptorSuite) TestHandlerScope() {
 		{name: "configured registry", registry: failpoint.NewRegistry(), configured: true},
 	} {
 		s.Run(tc.name, func(s *interceptorSuite) {
-			var methodScope, requestScope failpoint.Scope
+			var requestScope failpoint.Scope
 			if tc.configured {
 				fp := failpoint.New(grpcfaults.Call.After())
 				fp.Return(nil)
 				tc.registry.Set(fp, failpoint.AnyScope)
-				methodScope = failpoint.Scope{failpointscope.RPCMethod.Is(method)}
 				requestScope = failpoint.Scope{failpointscope.NamespaceID.Is("target-id"), failpointscope.RPCMethod.Is(method)}
 			}
 			resolve := func(name namespace.Name) namespace.ID {
@@ -71,7 +76,8 @@ func (s *interceptorSuite) TestHandlerScope() {
 			stream := grpcfaults.StreamServerInterceptor(tc.registry, resolve)
 			serverStream := &requestStream{ctx: ctx}
 			streamHandler := func(_ any, stream grpc.ServerStream) error {
-				s.Equal(methodScope, failpoint.ScopeFrom(stream.Context()))
+				// Before the first message the stream carries no scope.
+				s.Empty(failpoint.ScopeFrom(stream.Context()))
 				if !tc.configured {
 					s.Same(serverStream, stream)
 				}
@@ -215,4 +221,54 @@ func (s *interceptorSuite) TestRuleScopedByNamespaceIDAndMethod() {
 			}
 		})
 	}
+}
+
+const healthWatch = "/grpc.health.v1.Health/Watch"
+
+// watch starts a server whose stream interceptor reads registry, and returns the client side of a
+// Watch stream, which is a server stream.
+func (s *interceptorSuite) watch(registry *failpoint.Registry) healthpb.Health_WatchClient {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	s.NoError(err)
+	server := grpc.NewServer(grpc.ChainStreamInterceptor(grpcfaults.StreamServerInterceptor(registry, nil)))
+	healthServer := health.NewServer()
+	healthpb.RegisterHealthServer(server, healthServer)
+	go func() { _ = server.Serve(listener) }()
+	s.T().Cleanup(server.Stop)
+
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	s.NoError(err)
+	s.T().Cleanup(func() { s.NoError(conn.Close()) })
+	stream, err := healthpb.NewHealthClient(conn).Watch(context.Background(), &healthpb.HealthCheckRequest{})
+	s.NoError(err)
+	return stream
+}
+
+func (s *interceptorSuite) registryWithRule(key, method string) *failpoint.Registry {
+	spec := failpoint.RuleSetSpec{Rules: []failpoint.RuleSpec{{
+		Key:                   key,
+		ActivationProbability: new(1.0),
+		Scope:                 map[string]string{failpointscope.RPCMethodName: method},
+		FireProbability:       new(1.0),
+		Errors:                map[string]*float64{"persistence.Unavailable": new(1.0)},
+	}}}
+	rules, err := spec.Resolve(failpointscope.RuleDimensions, 0)
+	s.NoError(err)
+	registry := failpoint.NewRegistry()
+	s.NoError(registry.SetRules(rules))
+	return registry
+}
+
+func (s *interceptorSuite) TestRuleFailsASendOfTheScopedMethod() {
+	stream := s.watch(s.registryWithRule(grpcfaults.StreamSend.Before().Name(), healthWatch))
+	_, err := stream.Recv()
+	// The health service ends a Watch with Canceled when a send fails.
+	s.Equal(codes.Canceled, status.Code(err))
+}
+
+func (s *interceptorSuite) TestRuleOfAnotherMethodLeavesTheStreamAlone() {
+	stream := s.watch(s.registryWithRule(grpcfaults.StreamSend.Before().Name(), "/grpc.health.v1.Health/Check"))
+	response, err := stream.Recv()
+	s.NoError(err)
+	s.Equal(healthpb.HealthCheckResponse_SERVING, response.GetStatus())
 }
