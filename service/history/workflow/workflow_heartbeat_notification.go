@@ -251,7 +251,12 @@ func SendWorkflowHeartbeatNotification(
 		var panicErr error
 		defer log.CapturePanic(logger, &panicErr)
 
-		handler := shardCtx.GetMetricsHandler().WithTags(
+		metricsHandler := shardCtx.GetMetricsHandler()
+		inflight := metrics.WorkflowHeartbeatNotificationDispatchInflight.With(metricsHandler)
+		inflight.Record(1, metrics.StringTag("stage", "start"))
+		defer inflight.Record(1, metrics.StringTag("stage", "complete"))
+
+		handler := metricsHandler.WithTags(
 			metrics.NamespaceTag(notification.namespaceName),
 			metrics.EventTypeTag(notification.triggerEventType),
 		)
