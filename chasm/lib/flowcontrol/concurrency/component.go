@@ -7,6 +7,7 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/common"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -95,7 +96,7 @@ func (c *Component) reserve(slotID string, owner *fcpb.SlotOwner, now time.Time,
 		Committed: false,
 		// Truncate is okay because expire adds a second anyway.
 		Expires: timestamppb.New(now.Add(timeout).Truncate(time.Second)),
-		Owner:   owner,
+		Owner:   common.CloneProto(owner), // don't alias the request
 	})
 	return true
 }
