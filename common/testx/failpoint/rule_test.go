@@ -18,8 +18,8 @@ import (
 var (
 	errorRuleKey   = failpoint.NewFaultKey("errrule.a", "A fault key for rule tests.")
 	exactOnlyFault = failpoint.NewFaultKey("errrule.exactonly", "An ExactOnly fault key for rule tests.", failpoint.ExactOnly)
-	errBoom        = errors.New("boom")
-	errBang        = errors.New("bang")
+	errBoom        = failpoint.DeclareError("errrule.Boom", errors.New("boom"))
+	errBang        = failpoint.DeclareError("errrule.Bang", errors.New("bang"))
 )
 
 type errorWithPayload struct{ payload any }
@@ -344,7 +344,7 @@ func (s *rulesSuite) TestRuleValidation() {
 		{
 			name:    "typed-nil error",
 			set:     faultSet(fault(1, (*errorWithPayload)(nil))),
-			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] has a typed-nil error of type *failpoint_test.errorWithPayload`,
+			wantErr: `rules[0] (key "errrule.a"): faults[0].errors[0] is a typed-nil error of type *failpoint_test.errorWithPayload`,
 		},
 		{
 			name:    "incomparable interface field",

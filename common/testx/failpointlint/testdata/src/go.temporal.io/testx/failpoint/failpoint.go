@@ -15,6 +15,8 @@ type FaultKey struct{}
 
 func NewFaultKey(string, string) FaultKey { return FaultKey{} }
 
+func DeclareError(string, error) error { return nil }
+
 func (FaultKey) Fail(context.Context, *Registry) error { return nil }
 
 func (FaultKey) FailWith(context.Context, *Registry, any) error { return nil }

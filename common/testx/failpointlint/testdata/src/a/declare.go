@@ -8,6 +8,8 @@ import (
 
 var packageSwitch = fp.NewSwitch("a.switch", "package-level switch")
 
+var errPackage = fp.DeclareError("a.Err", nil)
+
 var (
 	packageFault = fp.NewFaultKey("a.fault", "package-level fault")
 	packageKeys  = []fp.Switch{keepSwitch(fp.NewSwitch("a.nested", "nested initializer"))}
@@ -27,6 +29,10 @@ var _ [unsafe.Sizeof(fp.NewSwitch("a.type", "type expression"))]byte // want `de
 
 func init() {
 	fp.NewSwitch("a.init", "init function") // want `declare failpoint keys at package level`
+}
+
+func localError() {
+	_ = fp.DeclareError("a.LocalErr", nil) // want `declare failpoint keys at package level`
 }
 
 func localVar() {
