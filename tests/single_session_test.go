@@ -1650,6 +1650,8 @@ func TestSingleSessionFirstWorkflowTaskRetryAfterRollout(t *testing.T) {
 			}
 			if tc.rollout && tc.override == nil {
 				require.NoError(t, e.pollWorkflowTaskOnS2(v2.WorkerDeploymentOptions(true), complete(v2.WorkerDeploymentOptions(true))), "S2 acquires the workflow")
+				require.Equal(t, e.tv.StickyTaskQueue().GetName()+"-2", persistedBinding(t, e.env, e.tv.WorkflowExecution()).GetWorkerQueue(),
+					"the workflow is bound to S2")
 				return
 			}
 			require.NoError(t, e.pollWorkflowTaskOnS(10*time.Second, complete(e.deploymentOptions)), "the retry is delivered on S")
@@ -1668,7 +1670,8 @@ single-session worker can no longer be cleared is stuck once its task queue gets
 */
 func TestSingleSessionStuckWhenTaskQueueBecomesVersioned(t *testing.T) {
 	t.Parallel()
-	// TODO (Shivam): Flip this test once a workflow bound to a single-session worker can follow a version change (MTC-1152).
+	// TODO (Shivam): Flip this test once a workflow bound to a single-session worker can follow a version change
+	// (MTC-1152).
 	e := newSingleSessionEnv(t, 10*time.Second, nil)
 	setCurrentVersion(t, e.env, e.tv, 1)
 	e.signal()

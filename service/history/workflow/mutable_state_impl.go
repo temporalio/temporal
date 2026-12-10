@@ -1539,9 +1539,9 @@ func (ms *MutableStateImpl) recordSessionUnbound() {
 // to a worker servicing sessions, the sticky queue is that worker's queue and there is no sticky timeout. session is
 // the binding to write; nil means not bound. Rewriting an exclusive binding unchanged is a no-op.
 //
-// Once the workflow has completed a workflow task, an exclusive binding is never replaced or cleared, and trying to is an error. Before
-// that, its worker may never have been handed the workflow: the binding is then released by an unbind, and a rebuild
-// replays the start by the worker that took the workflow next.
+// An exclusive binding is replaced or cleared only while CanClearExclusiveBinding allows it; trying to otherwise is an
+// error. Until then its worker may never have been handed the workflow: an unbind releases the binding, and a rebuild
+// replays the later start by the worker that took the workflow next.
 func (ms *MutableStateImpl) setStickyTaskQueueAndBinding(name string, timeout *durationpb.Duration, session *persistencespb.SessionState) error {
 	if ms.HasExclusiveBinding() {
 		if session.GetExclusiveWorker() && name == ms.executionInfo.GetStickyTaskQueue() {
@@ -1573,8 +1573,8 @@ func (ms *MutableStateImpl) HasExclusiveBinding() bool {
 	return ms.executionInfo.GetSessionState().GetExclusiveWorker()
 }
 
-// CanClearExclusiveBinding reports whether the workflow's single-session binding may be cleared. That is only before
-// the workflow completes its first workflow task and if the workflow run has not inherited an exclusive binding (not explicitly checked in this helper).
+// CanClearExclusiveBinding reports whether the workflow's single-session binding may be cleared: only before the
+// workflow completes its first workflow task.
 func (ms *MutableStateImpl) CanClearExclusiveBinding() bool {
 	return ms.HasExclusiveBinding() && !ms.HasCompletedAnyWorkflowTask()
 }

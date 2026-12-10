@@ -1035,8 +1035,10 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 			var assigned atomic.Bool
 			tm.exclusiveWorkerWorkflowID = assignedWorkflowID(&assigned)
 			assignmentCalls := 0
-			tm.assignExclusiveWorker = func(string) error {
+			var assignedID string
+			tm.assignExclusiveWorker = func(workflowID string) error {
 				assignmentCalls++
+				assignedID = workflowID
 				if tc.assignmentErr != nil {
 					return tc.assignmentErr
 				}
@@ -1052,7 +1054,10 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 				workerControlTaskQueue: tv.Any().String(),
 				conditions:             &matchingservice.PollConditions{NoWait: tc.noWait},
 			}
-			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			response := &matchingservice.PollWorkflowTaskQueueResponse{
+				TaskToken:         []byte("token"),
+				WorkflowExecution: tv.WorkflowExecution(),
+			}
 			if tc.empty {
 				response.TaskToken = nil
 			}
@@ -1092,6 +1097,7 @@ func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
 				require.Zero(t, assignmentCalls)
 			} else {
 				require.Equal(t, 1, assignmentCalls)
+				require.Equal(t, tv.WorkflowID(), assignedID)
 			}
 			require.Equal(t, !tc.empty && tc.forwardErr == nil && tc.assignmentErr == nil, assigned.Load())
 			require.False(t, metadata.isSingleSessionAcquisitionInProgress(), "acquisition must not mutate caller metadata")

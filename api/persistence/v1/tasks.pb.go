@@ -374,8 +374,8 @@ func (x *TaskQueueInfo) GetExclusiveWorkerAssignment() *ExclusiveWorkerAssignmen
 	return nil
 }
 
-// Written to a single-session worker's sticky queue when the worker acquires a workflow. It is never cleared, even after
-// the workflow closes or the worker is replaced, so the worker never acquires another workflow.
+// Written to a single-session worker's sticky queue when the worker acquires a workflow. It is never cleared, even
+// after the workflow closes or the worker is replaced, so the worker never acquires another workflow.
 type ExclusiveWorkerAssignment struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The workflow the single-session worker acquired. Written once and never changed: the worker is only handed workflow
