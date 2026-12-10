@@ -71,12 +71,9 @@ func (s RuleSet) validate() error {
 }
 
 func requireDeclared(name string) error {
-	info, declared, names := lookupKey(name)
+	_, declared, names := lookupKey(name)
 	if !declared {
 		return fmt.Errorf("failpoint rule key %q is not declared; declared keys: %s", name, strings.Join(names, ", "))
-	}
-	if info.noChaos {
-		return fmt.Errorf("failpoint rule key %q is declared NoChaos; rules never fire it", name)
 	}
 	return nil
 }
@@ -88,7 +85,7 @@ func requireDeclared(name string) error {
 // Use Rule.Equal to compare rules.
 type Rule struct {
 	// Key selects the keys the rule applies to. Rules fire switches only. A pattern never matches a
-	// key declared NoChaos, and a rule that names one is an error.
+	// key declared ExactOnly; only a rule that names the key exactly fires it.
 	Key KeyPattern
 	// Scope selects the executions the rule applies to. The zero Matcher selects all of them.
 	Scope Matcher
@@ -117,7 +114,13 @@ func (r Rule) Equal(other Rule) bool {
 
 // shadows reports whether r decides every execution that later could, so later is never reached. It
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
-// a pattern before a narrower one, and it does not find every case.
+// a pattern before a narrower one, and it does not find every case. A pattern never matches an
+// ExactOnly key, so it does not shadow a later rule that names one.
 func (r Rule) shadows(later Rule) bool {
+	if !r.Key.exact() && later.Key.exact() {
+		if info, declared, _ := lookupKey(string(later.Key)); declared && info.exactOnly {
+			return false
+		}
+	}
 	return r.Key.matches(string(later.Key)) && r.Scope.subsetOf(later.Scope)
 }

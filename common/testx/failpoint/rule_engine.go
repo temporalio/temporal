@@ -65,11 +65,11 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 		return cs
 	}
 	keysMu.Lock()
-	noChaos := declaredKeys[key.name].noChaos
+	exactOnly := declaredKeys[key.name].exactOnly
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
-		if !rule.Key.matches(key.name) || (noChaos && !rule.Key.exact()) {
+		if !rule.Key.matches(key.name) || (exactOnly && !rule.Key.exact()) {
 			continue
 		}
 		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, key.name)})

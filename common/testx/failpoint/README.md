@@ -21,12 +21,13 @@ var SkipCache = failpoint.NewSwitch("billing.skipCache",
 `NewSwitch` panics if the name is declared twice or the description is empty, so declare each key
 next to the code that checks it. The description is the key's documentation, so it needs no comment.
 
-Rules (see below) can fire any switch at random unless it is declared `failpoint.NoChaos`, which
-no rule can fire. Declare a key `NoChaos` if firing it is not legal behavior of the production
-code, such as a test's synchronization point:
+Rules (see below) can fire any switch at random with a pattern, unless it is declared
+`failpoint.ExactOnly`, which only a rule that names the key exactly fires. Declare a key `ExactOnly`
+if firing it is not legal behavior of the production code, such as a planted bug or a test's
+synchronization point:
 
 ```go
-var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.NoChaos)
+var Barrier = failpoint.NewSwitch("billing.barrier", "...", failpoint.ExactOnly)
 ```
 
 ### Fault key
@@ -177,7 +178,7 @@ err := registry.SetRules(failpoint.RuleSet{
 ```
 
 - `Key` is a declared switch name or a pattern in which `*` matches any text.
-  A pattern never matches a `NoChaos` key, and a rule that names one is an error. A pattern that
+  A pattern never matches an `ExactOnly` key; only a rule that names it exactly fires it. A pattern that
   matches no key is valid.
 - `Scope` limits the rule to executions whose scope has every condition of its `Matcher`, such as
   `tenant=acme` and `region=eu`. The zero `Matcher` matches every execution.

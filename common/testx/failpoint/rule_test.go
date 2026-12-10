@@ -280,16 +280,18 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 		s.True(testSwitch.Trip(registry, tenant.Is("globex")), "a failpoint of another scope does not shadow the rule")
 	})
 
-	s.Run("a pattern never matches a NoChaos key", func(s *rulesSuite) {
+	s.Run("only a rule that names an ExactOnly key fires it", func(s *rulesSuite) {
 		always := failpoint.Rule{Key: "*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
 
 		registry := s.newRulesRegistry(1, always)
 		s.True(testSwitch.Trip(registry))
-		s.False(noChaosSwitch.Trip(registry), "a pattern does not match a NoChaos key")
+		s.False(exactOnlySwitch.Trip(registry), "a pattern does not match an ExactOnly key")
 		s.False(failpoint.Switch{}.Trip(registry), "a pattern does not match a zero key")
 
-		registry = failpoint.NewRegistry()
-		s.ErrorContains(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.only", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}}}), "NoChaos")
+		named := failpoint.Rule{Key: "test.only", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+		registry = s.newRulesRegistry(1, always, named)
+		s.True(testSwitch.Trip(registry))
+		s.True(exactOnlySwitch.Trip(registry), "a rule that names the key fires it, even after a pattern")
 	})
 }
 
