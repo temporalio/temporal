@@ -7243,6 +7243,17 @@ func validateScheduleTimestamps(spec *schedulepb.ScheduleSpec) error {
 	return validateTimestamp(spec.GetEndTime(), "end time")
 }
 
+// Exclude calendars aren't range-checked by NewCompiledSpec, and compiling an
+// unbounded range is expensive (per-year allocation, unbounded loops, panics).
+func validateScheduleExcludeCalendars(spec *schedulepb.ScheduleSpec) error {
+	for i, cal := range spec.GetExcludeStructuredCalendar() {
+		if err := scheduler.ValidateStructuredCalendar(cal); err != nil {
+			return fmt.Errorf("exclude calendar %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 func validateTimestamp(value *timestamppb.Timestamp, field string) error {
 	if value != nil {
 		if err := value.CheckValid(); err != nil {
@@ -7362,6 +7373,12 @@ func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedul
 	}
 	if err := validateScheduleTimestamps(schedule.Spec); err != nil {
 		if err := wh.handleScheduleValidationError(err, scheduleValidationTimestamp, namespaceName); err != nil {
+			return err
+		}
+	}
+	// Must run before NewCompiledSpec.
+	if err := validateScheduleExcludeCalendars(schedule.Spec); err != nil {
+		if err := wh.handleScheduleValidationError(err, scheduleValidationExcludeCalendar, namespaceName); err != nil {
 			return err
 		}
 	}
