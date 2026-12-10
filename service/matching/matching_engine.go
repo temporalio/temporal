@@ -1880,159 +1880,9 @@ func (e *matchingEngineImpl) describeTaskQueue(
 	req := request.GetDescRequest()
 
 	// This has been deprecated.
+	//nolint:staticcheck // SA1019: Keep routing calls that still use enhanced DescribeTaskQueue.
 	if req.ApiMode == enumspb.DESCRIBE_TASK_QUEUE_MODE_ENHANCED {
-		rootPartition, err := tqid.PartitionFromProto(req.GetTaskQueue(), request.GetNamespaceId(), req.GetTaskQueueType())
-		if err != nil {
-			return nil, err
-		}
-		tqConfig := newTaskQueueConfig(rootPartition.TaskQueue(), e.config, namespace.Name(req.Namespace))
-		if !rootPartition.IsRoot() || rootPartition.Kind() != enumspb.TASK_QUEUE_KIND_NORMAL || rootPartition.TaskType() != enumspb.TASK_QUEUE_TYPE_WORKFLOW {
-			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue must be called on the root partition of workflow task queue if api mode is DESCRIBE_TASK_QUEUE_MODE_ENHANCED")
-		}
-		userData, err := e.getUserDataClone(ctx, rootPartition, loadCauseDescribe)
-		if err != nil {
-			return nil, err
-		}
-		if req.GetVersions() == nil {
-			defaultBuildId := getDefaultBuildId(userData.GetVersioningData().GetAssignmentRules())
-			req.Versions = &taskqueuepb.TaskQueueVersionSelection{BuildIds: []string{defaultBuildId}}
-		}
-		rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, true, loadCauseDescribe)
-		if err != nil {
-			return nil, err
-		}
-
-		// TODO bug fix: We cache the last response for each build ID. timeSinceLastFanOut is the last fan out time, that means some enteries in the cache can be more stale if
-		// user is calling this API back-to-back but with different version selection.
-		cacheKeyFunc := func(buildId string, taskQueueType enumspb.TaskQueueType) string {
-			return fmt.Sprintf("dtq_enhanced:%s.%s", buildId, taskQueueType.String())
-		}
-		missingItemsInCache := false
-		physicalTqInfos := make(map[string]map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
-		//nolint:staticcheck // SA1019 deprecated
-		requestedBuildIds, err := e.getBuildIds(req.Versions)
-		if err != nil {
-			return nil, err
-		}
-
-		for buildId := range requestedBuildIds {
-			physicalTqInfos[buildId] = make(map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
-			//nolint:staticcheck // SA1019 deprecated
-			for _, taskQueueType := range req.TaskQueueTypes {
-				cacheKey := cacheKeyFunc(buildId, taskQueueType)
-				cachedInfo := rootPM.GetCache(cacheKey) // any expired cache entry will return nil
-				if cachedInfo == nil {
-					missingItemsInCache = true
-					break // once we find a missing item, we can stop checking the cache
-				}
-				//revive:disable-next-line:unchecked-type-assertion
-				physicalTqInfos[buildId][taskQueueType] = cachedInfo.(*taskqueuespb.PhysicalTaskQueueInfo)
-			}
-			if missingItemsInCache {
-				break // stop checking other build IDs if we already found missing items
-			}
-		}
-
-		if missingItemsInCache {
-			// Fan out to partitions to get the needed info
-			var foundItems []struct {
-				buildId       string
-				taskQueueType enumspb.TaskQueueType
-			}
-			numPartitions := max(tqConfig.NumWritePartitions(), tqConfig.NumReadPartitions())
-			for _, taskQueueType := range req.TaskQueueTypes {
-				for i := range numPartitions {
-					partitionResp, err := e.matchingRawClient.DescribeTaskQueuePartition(ctx, &matchingservice.DescribeTaskQueuePartitionRequest{
-						NamespaceId: request.GetNamespaceId(),
-						TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
-							TaskQueue:     req.TaskQueue.Name,
-							TaskQueueType: taskQueueType,
-							PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(i)},
-						},
-						Versions:      req.GetVersions(),
-						ReportStats:   req.GetReportStats(),
-						ReportPollers: req.GetReportPollers(),
-					})
-					if err != nil {
-						return nil, err
-					}
-					for buildId, vii := range partitionResp.VersionsInfoInternal {
-						foundItems = append(foundItems, struct {
-							buildId       string
-							taskQueueType enumspb.TaskQueueType
-						}{buildId, taskQueueType})
-
-						if _, ok := physicalTqInfos[buildId]; !ok {
-							physicalTqInfos[buildId] = make(map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
-						}
-						if physInfo, ok := physicalTqInfos[buildId][taskQueueType]; !ok {
-							physicalTqInfos[buildId][taskQueueType] = vii.PhysicalTaskQueueInfo
-						} else {
-							var mergedStats *taskqueuepb.TaskQueueStats
-
-							if req.GetReportStats() {
-								totalStats := physicalTqInfos[buildId][taskQueueType].TaskQueueStats
-								partitionStats := vii.PhysicalTaskQueueInfo.TaskQueueStats
-								mergedStats = cloneTaskQueueStats(totalStats)
-								taskqueue.MergeStats(mergedStats, partitionStats)
-							}
-
-							physicalTqInfos[buildId][taskQueueType] = &taskqueuespb.PhysicalTaskQueueInfo{
-								Pollers:        taskqueue.DedupPollers(append(physInfo.GetPollers(), vii.PhysicalTaskQueueInfo.GetPollers()...)),
-								TaskQueueStats: mergedStats,
-							}
-						}
-					}
-				}
-			}
-
-			// put the found items into cache
-			for _, item := range foundItems {
-				physicalTqInfo := physicalTqInfos[item.buildId][item.taskQueueType]
-				rootPM.PutCache(cacheKeyFunc(item.buildId, item.taskQueueType), physicalTqInfo)
-			}
-		}
-
-		// smush internal info into versions info
-		versionsInfo := make(map[string]*taskqueuepb.TaskQueueVersionInfo, 0)
-		for bid, typeMap := range physicalTqInfos {
-			typesInfo := make(map[int32]*taskqueuepb.TaskQueueTypeInfo, 0)
-			for taskQueueType, physicalInfo := range typeMap {
-				typesInfo[int32(taskQueueType)] = &taskqueuepb.TaskQueueTypeInfo{
-					Pollers: physicalInfo.Pollers,
-					Stats:   physicalInfo.TaskQueueStats,
-				}
-			}
-			var reachability enumspb.BuildIdTaskReachability
-			if req.GetReportTaskReachability() {
-				reachability, err = getBuildIdTaskReachability(ctx,
-					newReachabilityCalculator(
-						userData.GetVersioningData(),
-						e.reachabilityCache,
-						request.GetNamespaceId(),
-						req.GetNamespace(),
-						rootPartition.TaskQueue().Family(),
-						e.config.ReachabilityBuildIdVisibilityGracePeriod(req.GetNamespace()),
-						tqConfig,
-					),
-					e.metricsHandler,
-					e.logger,
-					bid,
-				)
-				if err != nil {
-					return nil, err
-				}
-			}
-			versionsInfo[bid] = &taskqueuepb.TaskQueueVersionInfo{
-				TypesInfo:        typesInfo,
-				TaskReachability: reachability,
-			}
-		}
-		return &matchingservice.DescribeTaskQueueResponse{
-			DescResponse: &workflowservice.DescribeTaskQueueResponse{
-				VersionsInfo: versionsInfo,
-			},
-		}, nil
+		return e.describeTaskQueueEnhanced(ctx, request)
 	}
 
 	partition, err := tqid.PartitionFromProto(req.TaskQueue, request.GetNamespaceId(), req.TaskQueueType)
@@ -2077,103 +1927,9 @@ func (e *matchingEngineImpl) describeTaskQueue(
 		}
 		descrResp.DescResponse.Stats = stats
 		descrResp.DescResponse.StatsByPriorityKey = statsByPriority
-	} else if req.ReportStats {
-		if !pm.Partition().IsRoot() {
-			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition")
-		}
-
-		var buildIds []string
-		var reportUnversioned bool
-
-		if request.Version != nil {
-			// A particular version was requested. This is only available internally; not user-facing.
-			buildIds = []string{worker_versioning.WorkerDeploymentVersionToStringV32(request.Version)}
-		}
-
-		// TODO(stephan): cache each version separately to allow re-use of cached stats
-		cacheKey := "dtq_default:" + strings.Join(buildIds, ",")
-		if ts := pm.GetCache(cacheKey); ts != nil {
-			//revive:disable-next-line:unchecked-type-assertion
-			cachedResp := ts.(*workflowservice.DescribeTaskQueueResponse)
-			descrResp.DescResponse.Stats = cachedResp.Stats
-			descrResp.DescResponse.StatsByPriorityKey = cachedResp.StatsByPriorityKey
-		} else {
-			taskQueueStats := &taskqueuepb.TaskQueueStats{}
-			taskQueueStatsByPriority := make(map[int32]*taskqueuepb.TaskQueueStats)
-
-			// No version was requested, so we need to query all versions.
-			if len(buildIds) == 0 {
-				userData, _, err := pm.GetUserDataManager().GetUserData()
-				if err != nil {
-					return nil, err
-				}
-				typedUserData := userData.GetData().GetPerType()[int32(pm.Partition().TaskType())]
-
-				// Fetch buildIDs from old deploymentData format
-				for _, v := range typedUserData.GetDeploymentData().GetVersions() {
-					if v.GetVersion() == nil || v.GetVersion().GetDeploymentName() == "" || v.GetVersion().GetBuildId() == "" {
-						continue
-					}
-					deploymentVersion := worker_versioning.WorkerDeploymentVersionToStringV32(v.GetVersion())
-					buildIds = append(buildIds, deploymentVersion)
-				}
-
-				// Fetch buildIDs from new deploymentData format
-				for deploymentName, v := range typedUserData.GetDeploymentData().GetDeploymentsData() {
-					if v.GetVersions() == nil {
-						continue
-					}
-					for buildID := range v.GetVersions() {
-						deploymentVersion := worker_versioning.BuildIDToStringV32(deploymentName, buildID)
-						buildIds = append(buildIds, deploymentVersion)
-					}
-				}
-
-				// Report stats from the unversioned queue here
-				reportUnversioned = true
-			}
-
-			if reportUnversioned {
-				buildIds = append(buildIds, "")
-			}
-
-			// query each partition for stats
-			// TODO(stephanos): don't query root partition again
-			for i := 0; i < pm.PartitionCount(); i++ {
-				partitionResp, err := e.matchingRawClient.DescribeTaskQueuePartition(ctx,
-					&matchingservice.DescribeTaskQueuePartitionRequest{
-						NamespaceId: request.GetNamespaceId(),
-						TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
-							TaskQueue:     req.TaskQueue.Name,
-							TaskQueueType: req.TaskQueueType,
-							PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(i)},
-						},
-						Versions: &taskqueuepb.TaskQueueVersionSelection{
-							BuildIds:    buildIds,
-							Unversioned: reportUnversioned,
-						},
-						ReportStats: true,
-					})
-				if err != nil {
-					return nil, err
-				}
-				for _, vii := range partitionResp.VersionsInfoInternal {
-					partitionStats := vii.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKey
-					for pri, priorityStats := range partitionStats {
-						if _, ok := taskQueueStatsByPriority[pri]; !ok {
-							taskQueueStatsByPriority[pri] = &taskqueuepb.TaskQueueStats{}
-						}
-						taskqueue.MergeStats(taskQueueStats, priorityStats)
-						taskqueue.MergeStats(taskQueueStatsByPriority[pri], priorityStats)
-					}
-				}
-			}
-			pm.PutCache(cacheKey, &workflowservice.DescribeTaskQueueResponse{
-				Stats:              taskQueueStats,
-				StatsByPriorityKey: taskQueueStatsByPriority,
-			})
-			descrResp.DescResponse.Stats = taskQueueStats
-			descrResp.DescResponse.StatsByPriorityKey = taskQueueStatsByPriority
+	} else if req.GetReportStats() {
+		if err := e.describeNormalTaskQueueStats(ctx, request, pm, descrResp.DescResponse); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2192,6 +1948,288 @@ func (e *matchingEngineImpl) describeTaskQueue(
 	}
 
 	return descrResp, nil
+}
+
+//nolint:staticcheck // This method implements the deprecated enhanced DescribeTaskQueue mode.
+func (e *matchingEngineImpl) describeTaskQueueEnhanced(
+	ctx context.Context,
+	request *matchingservice.DescribeTaskQueueRequest,
+) (*matchingservice.DescribeTaskQueueResponse, error) {
+	req := request.GetDescRequest()
+	rootPartition, err := tqid.PartitionFromProto(req.GetTaskQueue(), request.GetNamespaceId(), req.GetTaskQueueType())
+	if err != nil {
+		return nil, err
+	}
+	tqConfig := newTaskQueueConfig(rootPartition.TaskQueue(), e.config, namespace.Name(req.Namespace))
+	if !rootPartition.IsRoot() || rootPartition.Kind() != enumspb.TASK_QUEUE_KIND_NORMAL || rootPartition.TaskType() != enumspb.TASK_QUEUE_TYPE_WORKFLOW {
+		return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue must be called on the root partition of workflow task queue if api mode is DESCRIBE_TASK_QUEUE_MODE_ENHANCED")
+	}
+	userData, err := e.getUserDataClone(ctx, rootPartition, loadCauseDescribe)
+	if err != nil {
+		return nil, err
+	}
+	if req.GetVersions() == nil {
+		defaultBuildId := getDefaultBuildId(userData.GetVersioningData().GetAssignmentRules())
+		req.Versions = &taskqueuepb.TaskQueueVersionSelection{BuildIds: []string{defaultBuildId}}
+	}
+	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, true, loadCauseDescribe)
+	if err != nil {
+		return nil, err
+	}
+
+	requestedBuildIds, err := e.getBuildIds(req.Versions)
+	if err != nil {
+		return nil, err
+	}
+	physicalTqInfos, missingItemsInCache := loadEnhancedDescribeCache(rootPM, requestedBuildIds, req.TaskQueueTypes)
+
+	if missingItemsInCache {
+		numPartitions := max(tqConfig.NumWritePartitions(), tqConfig.NumReadPartitions())
+		if err := e.fetchEnhancedDescribeStats(ctx, request.GetNamespaceId(), req, rootPM, numPartitions, physicalTqInfos); err != nil {
+			return nil, err
+		}
+	}
+
+	// smush internal info into versions info
+	versionsInfo := make(map[string]*taskqueuepb.TaskQueueVersionInfo, 0)
+	for bid, typeMap := range physicalTqInfos {
+		typesInfo := make(map[int32]*taskqueuepb.TaskQueueTypeInfo, 0)
+		for taskQueueType, physicalInfo := range typeMap {
+			typesInfo[int32(taskQueueType)] = &taskqueuepb.TaskQueueTypeInfo{
+				Pollers: physicalInfo.Pollers,
+				Stats:   physicalInfo.TaskQueueStats,
+			}
+		}
+		var reachability enumspb.BuildIdTaskReachability
+		if req.GetReportTaskReachability() {
+			reachability, err = getBuildIdTaskReachability(ctx,
+				newReachabilityCalculator(
+					userData.GetVersioningData(),
+					e.reachabilityCache,
+					request.GetNamespaceId(),
+					req.GetNamespace(),
+					rootPartition.TaskQueue().Family(),
+					e.config.ReachabilityBuildIdVisibilityGracePeriod(req.GetNamespace()),
+					tqConfig,
+				),
+				e.metricsHandler,
+				e.logger,
+				bid,
+			)
+			if err != nil {
+				return nil, err
+			}
+		}
+		versionsInfo[bid] = &taskqueuepb.TaskQueueVersionInfo{
+			TypesInfo:        typesInfo,
+			TaskReachability: reachability,
+		}
+	}
+	return &matchingservice.DescribeTaskQueueResponse{
+		DescResponse: &workflowservice.DescribeTaskQueueResponse{
+			VersionsInfo: versionsInfo,
+		},
+	}, nil
+}
+
+func loadEnhancedDescribeCache(
+	rootPM taskQueuePartitionManager,
+	requestedBuildIds map[string]bool,
+	taskTypes []enumspb.TaskQueueType,
+) (map[string]map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo, bool) {
+	// TODO: The cache can include stale entries across calls with different version selections.
+	physicalTqInfos := make(map[string]map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
+	for buildId := range requestedBuildIds {
+		physicalTqInfos[buildId] = make(map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
+		for _, taskQueueType := range taskTypes {
+			cacheKey := enhancedDescribeCacheKey(buildId, taskQueueType)
+			cachedInfo := rootPM.GetCache(cacheKey) // any expired cache entry will return nil
+			if cachedInfo == nil {
+				return physicalTqInfos, true
+			}
+			//revive:disable-next-line:unchecked-type-assertion
+			physicalTqInfos[buildId][taskQueueType] = cachedInfo.(*taskqueuespb.PhysicalTaskQueueInfo)
+		}
+	}
+	return physicalTqInfos, false
+}
+
+func enhancedDescribeCacheKey(buildID string, taskType enumspb.TaskQueueType) string {
+	return fmt.Sprintf("dtq_enhanced:%s.%s", buildID, taskType.String())
+}
+
+//nolint:staticcheck // This method implements the deprecated enhanced DescribeTaskQueue mode.
+func (e *matchingEngineImpl) fetchEnhancedDescribeStats(
+	ctx context.Context,
+	namespaceID string,
+	req *workflowservice.DescribeTaskQueueRequest,
+	rootPM taskQueuePartitionManager,
+	numPartitions int,
+	physicalTqInfos map[string]map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo,
+) error {
+	// Fan out to partitions to get the needed info
+	var foundItems []struct {
+		buildId       string
+		taskQueueType enumspb.TaskQueueType
+	}
+	for _, taskQueueType := range req.TaskQueueTypes {
+		for i := range numPartitions {
+			partitionResp, err := e.matchingRawClient.DescribeTaskQueuePartition(ctx, &matchingservice.DescribeTaskQueuePartitionRequest{
+				NamespaceId: namespaceID,
+				TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+					TaskQueue:     req.TaskQueue.Name,
+					TaskQueueType: taskQueueType,
+					PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(i)},
+				},
+				Versions:      req.GetVersions(),
+				ReportStats:   req.GetReportStats(),
+				ReportPollers: req.GetReportPollers(),
+			})
+			if err != nil {
+				return err
+			}
+			for buildId, vii := range partitionResp.VersionsInfoInternal {
+				foundItems = append(foundItems, struct {
+					buildId       string
+					taskQueueType enumspb.TaskQueueType
+				}{buildId, taskQueueType})
+
+				if _, ok := physicalTqInfos[buildId]; !ok {
+					physicalTqInfos[buildId] = make(map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
+				}
+				if physInfo, ok := physicalTqInfos[buildId][taskQueueType]; !ok {
+					physicalTqInfos[buildId][taskQueueType] = vii.PhysicalTaskQueueInfo
+				} else {
+					var mergedStats *taskqueuepb.TaskQueueStats
+
+					if req.GetReportStats() {
+						totalStats := physicalTqInfos[buildId][taskQueueType].TaskQueueStats
+						partitionStats := vii.PhysicalTaskQueueInfo.TaskQueueStats
+						mergedStats = cloneTaskQueueStats(totalStats)
+						taskqueue.MergeStats(mergedStats, partitionStats)
+					}
+
+					physicalTqInfos[buildId][taskQueueType] = &taskqueuespb.PhysicalTaskQueueInfo{
+						Pollers:        taskqueue.DedupPollers(append(physInfo.GetPollers(), vii.PhysicalTaskQueueInfo.GetPollers()...)),
+						TaskQueueStats: mergedStats,
+					}
+				}
+			}
+		}
+	}
+
+	// put the found items into cache
+	for _, item := range foundItems {
+		physicalTqInfo := physicalTqInfos[item.buildId][item.taskQueueType]
+		rootPM.PutCache(enhancedDescribeCacheKey(item.buildId, item.taskQueueType), physicalTqInfo)
+	}
+	return nil
+}
+
+func (e *matchingEngineImpl) describeNormalTaskQueueStats(
+	ctx context.Context,
+	request *matchingservice.DescribeTaskQueueRequest,
+	pm taskQueuePartitionManager,
+	response *workflowservice.DescribeTaskQueueResponse,
+) error {
+	req := request.GetDescRequest()
+	if !pm.Partition().IsRoot() {
+		return serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition")
+	}
+
+	var buildIds []string
+	var reportUnversioned bool
+
+	if request.Version != nil {
+		// A particular version was requested. This is only available internally; not user-facing.
+		buildIds = []string{worker_versioning.WorkerDeploymentVersionToStringV32(request.Version)}
+	}
+
+	// TODO(stephan): cache each version separately to allow re-use of cached stats
+	cacheKey := "dtq_default:" + strings.Join(buildIds, ",")
+	if ts := pm.GetCache(cacheKey); ts != nil {
+		//revive:disable-next-line:unchecked-type-assertion
+		cachedResp := ts.(*workflowservice.DescribeTaskQueueResponse)
+		response.Stats = cachedResp.Stats
+		response.StatsByPriorityKey = cachedResp.StatsByPriorityKey
+		return nil
+	}
+	taskQueueStats := &taskqueuepb.TaskQueueStats{}
+	taskQueueStatsByPriority := make(map[int32]*taskqueuepb.TaskQueueStats)
+
+	if len(buildIds) == 0 {
+		var err error
+		buildIds, err = normalDescribeBuildIDs(pm)
+		if err != nil {
+			return err
+		}
+		reportUnversioned = true
+	}
+
+	if reportUnversioned {
+		buildIds = append(buildIds, "")
+	}
+
+	// query each partition for stats
+	// TODO(stephanos): don't query root partition again
+	for i := 0; i < pm.PartitionCount(); i++ {
+		partitionResp, err := e.matchingRawClient.DescribeTaskQueuePartition(ctx,
+			&matchingservice.DescribeTaskQueuePartitionRequest{
+				NamespaceId: request.GetNamespaceId(),
+				TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+					TaskQueue:     req.TaskQueue.Name,
+					TaskQueueType: req.TaskQueueType,
+					PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: int32(i)},
+				},
+				Versions: &taskqueuepb.TaskQueueVersionSelection{
+					BuildIds:    buildIds,
+					Unversioned: reportUnversioned,
+				},
+				ReportStats: true,
+			})
+		if err != nil {
+			return err
+		}
+		for _, vii := range partitionResp.VersionsInfoInternal {
+			partitionStats := vii.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKey
+			for pri, priorityStats := range partitionStats {
+				if _, ok := taskQueueStatsByPriority[pri]; !ok {
+					taskQueueStatsByPriority[pri] = &taskqueuepb.TaskQueueStats{}
+				}
+				taskqueue.MergeStats(taskQueueStats, priorityStats)
+				taskqueue.MergeStats(taskQueueStatsByPriority[pri], priorityStats)
+			}
+		}
+	}
+	pm.PutCache(cacheKey, &workflowservice.DescribeTaskQueueResponse{
+		Stats:              taskQueueStats,
+		StatsByPriorityKey: taskQueueStatsByPriority,
+	})
+	response.Stats = taskQueueStats
+	response.StatsByPriorityKey = taskQueueStatsByPriority
+	return nil
+}
+
+func normalDescribeBuildIDs(pm taskQueuePartitionManager) ([]string, error) {
+	userData, _, err := pm.GetUserDataManager().GetUserData()
+	if err != nil {
+		return nil, err
+	}
+	deploymentData := userData.GetData().GetPerType()[int32(pm.Partition().TaskType())].GetDeploymentData()
+	var buildIDs []string
+	for _, data := range deploymentData.GetVersions() {
+		version := data.GetVersion()
+		if version.GetDeploymentName() == "" || version.GetBuildId() == "" {
+			continue
+		}
+		buildIDs = append(buildIDs, worker_versioning.WorkerDeploymentVersionToStringV32(version))
+	}
+	for deploymentName, data := range deploymentData.GetDeploymentsData() {
+		for buildID := range data.GetVersions() {
+			buildIDs = append(buildIDs, worker_versioning.BuildIDToStringV32(deploymentName, buildID))
+		}
+	}
+	return buildIDs, nil
 }
 
 func (e *matchingEngineImpl) DescribeVersionedTaskQueues(

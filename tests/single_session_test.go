@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testhooks"
@@ -37,14 +38,22 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-func TestSingleSessionPollLimit(t *testing.T) {
-	t.Parallel()
+type SingleSessionLimitSuite struct {
+	parallelsuite.Suite[*SingleSessionLimitSuite]
+}
+
+func TestSingleSessionLimitSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionLimitSuite{})
+}
+
+func (s *SingleSessionLimitSuite) TestPollLimit() {
+	t := s.T()
 	env := testcore.NewEnv(t,
 		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingMaxLoadedSingleSessionQueuesGlobal, 1),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
 	)
-	ctx := testcore.NewContext(t.Context())
+	ctx := s.Context()
 	client := env.FrontendClient()
 	first := singleSessionActivityPoll(env, env.Tv().StickyTaskQueue())
 	secondQueue := env.Tv().StickyTaskQueue()
@@ -86,13 +95,13 @@ func TestSingleSessionPollLimit(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestSingleSessionCountDescribeTaskQueue(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionLimitSuite) TestCountDescribeTaskQueue() {
+	t := s.T()
 	env := testcore.NewEnv(t,
 		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
 	)
-	ctx := testcore.NewContext(t.Context())
+	ctx := s.Context()
 	client := env.FrontendClient()
 	stickyQueue := env.Tv().StickyTaskQueue()
 	_, err := client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env, stickyQueue))
@@ -121,14 +130,14 @@ func TestSingleSessionCountDescribeTaskQueue(t *testing.T) {
 	require.False(t, present)
 }
 
-func TestSingleSessionCountDescribeWorkerDeploymentVersion(t *testing.T) {
-	t.Parallel()
+func (s *SingleSessionLimitSuite) TestCountDescribeWorkerDeploymentVersion() {
+	t := s.T()
 	env := newVersioning3TestEnv(t,
 		testcore.WithWorkerService("register a worker deployment version"),
 		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
 	)
-	ctx := testcore.NewContext(t.Context())
+	ctx := s.Context()
 	client := env.FrontendClient()
 	tv := env.Tv()
 	_, err := client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env.TestEnv, tv.StickyTaskQueue()))
