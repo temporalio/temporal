@@ -169,21 +169,21 @@ func (s *specSuite) TestResolve() {
 			name:  "no scope",
 			rules: []failpoint.RuleSpec{{Key: "spec.*", ActivationProbability: one, Probability: one}},
 			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Probability: 1},
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
 			}},
 		},
 		{
 			name:  "empty scope",
 			rules: []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{}, ActivationProbability: one, Probability: one}},
 			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Probability: 1},
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
 			}},
 		},
 		{
 			name:  "one dimension",
 			rules: []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"region": "eu"}, ActivationProbability: one, Probability: one}},
 			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{Key: "spec.*", Scope: region.Matches("eu"), ActivationProbability: 1, Probability: 1},
+				{Key: "spec.*", Scope: region.Matches("eu"), ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
 			}},
 		},
 		{
@@ -191,7 +191,7 @@ func (s *specSuite) TestResolve() {
 			rules:      []failpoint.RuleSpec{{Key: "spec.*", Scope: map[string]string{"account": "acme", "region": "eu"}, ActivationProbability: one, Probability: one}},
 			dimensions: map[string]failpoint.Dimension{"account": tenant, "region": region},
 			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{Key: "spec.*", Scope: region.Matches("eu").And(tenant.Matches("acme")), ActivationProbability: 1, Probability: 1},
+				{Key: "spec.*", Scope: region.Matches("eu").And(tenant.Matches("acme")), ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
 			}},
 		},
 		{
@@ -200,7 +200,7 @@ func (s *specSuite) TestResolve() {
 				{Key: "spec.*", ActivationProbability: new(0.5), Probability: new(0.25)},
 			},
 			want: failpoint.RuleSet{Seed: fallbackSeed, Rules: []failpoint.Rule{
-				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 0.5, Probability: 0.25},
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 0.5, Faults: []failpoint.Fault{{Probability: 0.25}}},
 			}},
 		},
 		{
@@ -208,7 +208,7 @@ func (s *specSuite) TestResolve() {
 			seed:  new(uint64(0)),
 			rules: []failpoint.RuleSpec{{Key: "spec.*", ActivationProbability: one, Probability: one}},
 			want: failpoint.RuleSet{Seed: 0, Rules: []failpoint.Rule{
-				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Probability: 1},
+				{Key: "spec.*", Scope: failpoint.AnyScope, ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
 			}},
 		},
 		{

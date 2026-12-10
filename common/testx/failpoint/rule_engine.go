@@ -25,7 +25,11 @@ func newRuleList(set RuleSet, prev *ruleList) *ruleList {
 			next.rules[i] = kept
 			continue
 		}
-		next.rules[i] = &ruleState{Rule: rule}
+		// The state owns its faults, so that a caller that edits its slice later changes nothing.
+		rule.Faults = slices.Clone(rule.Faults)
+		state := &ruleState{Rule: rule}
+		state.cutoffs, _ = cutoffs(probabilities(rule.Faults))
+		next.rules[i] = state
 	}
 	return next
 }
@@ -68,6 +72,8 @@ func (l *ruleList) candidates(key registryKey) []candidate {
 // list reuses the state of each unchanged rule.
 type ruleState struct {
 	Rule
+	// cutoffs are the cutoffs of the faults, in the same order.
+	cutoffs []uint64
 	// keys holds the keyState per key name the rule applies to.
 	keys syncMap[keyName, *keyState]
 }
@@ -91,7 +97,18 @@ func (c candidate) fire(seed uint64, scope Scope) bool {
 		return false
 	}
 	n := c.key.counter(scope).Add(1)
-	return float64(draw(seed, c.key.nameMix, n))/drawRange < c.rule.Probability
+	_, fired := c.rule.faultAt(draw(seed, c.key.nameMix, n))
+	return fired
+}
+
+// faultAt returns the index of the fault that the draw falls in, if there is one.
+func (r *ruleState) faultAt(d uint64) (int, bool) {
+	for i, cutoff := range r.cutoffs {
+		if d < cutoff {
+			return i, true
+		}
+	}
+	return 0, false
 }
 
 // The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.

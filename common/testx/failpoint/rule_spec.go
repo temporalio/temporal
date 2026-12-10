@@ -52,7 +52,7 @@ func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 	if err != nil {
 		return Rule{}, err
 	}
-	return Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Probability: probability}, nil
+	return Rule{Key: KeyPattern(rs.Key), Scope: matcher, ActivationProbability: activation, Faults: []Fault{{Probability: probability}}}, nil
 }
 
 // RuleSpec is Rule as data. Both probabilities are required: an omitted field in a Rule is 0, which
