@@ -127,13 +127,13 @@ func (x *ConcurrencyState) GetWakeStage() int32 {
 	return 0
 }
 
-// SlotOwner identifies the task that holds a slot. For an activity task, the workflow's
-// ActivityInfo with this scheduled_event_id lists the slot in its limiters while it holds it.
+// SlotOwner identifies the activity task that holds a slot. While it holds the slot, the
+// workflow's ActivityInfo with this scheduled_event_id lists the slot_id in its limiters.
 type SlotOwner struct {
 	state      protoimpl.MessageState `protogen:"open.v1"`
 	WorkflowId string                 `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
 	RunId      string                 `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
-	// Scheduled event id of the activity (or workflow task) that holds the slot.
+	// Scheduled event id of the activity that holds the slot.
 	ScheduledEventId int64 `protobuf:"varint,3,opt,name=scheduled_event_id,json=scheduledEventId,proto3" json:"scheduled_event_id,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
@@ -216,7 +216,8 @@ type ConcurrencyServiceBatchRequest struct {
 	// Version of config_update; only newer versions take effect.
 	ConfigUpdateVersion int64 `protobuf:"varint,8,opt,name=config_update_version,json=configUpdateVersion,proto3" json:"config_update_version,omitempty"`
 	// Owners for reserve_slots, by index: the owner at index i is recorded on reserve_slots[i]
-	// when that slot is newly reserved. Optional; slots past the end of this list get no owner.
+	// when that slot is newly reserved. Optional: slots past the end of this list get no owner,
+	// and extra owners are ignored.
 	ReserveSlotOwners []*SlotOwner `protobuf:"bytes,9,rep,name=reserve_slot_owners,json=reserveSlotOwners,proto3" json:"reserve_slot_owners,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
@@ -547,7 +548,8 @@ type ConcurrencyState_Slot struct {
 	// Expiry time for reserved slot.
 	Expires *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expires,proto3" json:"expires,omitempty"`
 	// Task holding this slot, if the caller provided one. Used to find the holder of a slot
-	// during debugging, and for reconciliation against the holder's state.
+	// during debugging, and for reconciliation against the holder's state. Adds roughly
+	// len(workflow_id) + 50 bytes per slot to state that's rewritten on every Batch.
 	Owner         *SlotOwner `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

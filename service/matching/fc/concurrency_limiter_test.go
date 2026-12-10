@@ -75,7 +75,6 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	require.Len(t, batches, 1)
 	require.Len(t, batches[0].GetReserveSlotOwners(), 1)
 	protorequire.ProtoEqual(t, owner, batches[0].GetReserveSlotOwners()[0])
-	require.Len(t, batches, 1)
 	require.Zero(t, getTokens(r))
 	lim := r.getConcurrencyLimiter(testNsID, testConKey)
 	defer lim.unpin()
