@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/searchattribute"
+	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/hooks"
@@ -360,6 +361,10 @@ func (h *Handler) DescribeTaskQueue(
 	resp, err := h.engine.DescribeTaskQueue(ctx, request)
 	if err != nil {
 		return nil, err
+	}
+	if request.GetDescRequest().GetReportStats() {
+		count := h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId()))
+		taskqueue.SetLoadedSingleSessionQueues(resp.GetDescResponse(), count)
 	}
 
 	// TODO: remove after 1.24.0-m3

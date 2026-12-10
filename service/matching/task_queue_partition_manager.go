@@ -830,7 +830,7 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	if len(pm.taskHooks) == 0 {
 		return
 	}
-	loadedSingleSessionQueues := pm.engine.estimateLoadedSingleSessionQueues(pm.Namespace().ID())
+	loadedSingleSessionQueues := pm.engine.EstimateLoadedSingleSessionQueues(pm.Namespace().ID())
 	var singleSessionOptions hooks.SingleSessionOptions
 	if sessionDirective.GetIsExclusiveWorkerAssigned() {
 		// A single-session worker's sticky queue is named after its stable identity.
