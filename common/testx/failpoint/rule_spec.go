@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 )
 
 // RuleSetSpec is a RuleSet as data, for a configuration file.
@@ -64,6 +65,12 @@ func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 	if rs.faultsIsNull {
 		return Rule{}, errors.New("faults must not be null")
 	}
+	if rs.delayIsNull {
+		return Rule{}, errors.New("delay must not be null")
+	}
+	if rs.Delay != nil && (rs.Errors != nil || rs.errorsIsNull) {
+		return Rule{}, errors.New("errors are not allowed with delay")
+	}
 	if rs.errorsIsNull {
 		return Rule{}, errors.New("errors must not be null")
 	}
@@ -75,6 +82,9 @@ func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 		if rs.Errors != nil {
 			return Rule{}, errors.New("errors is not allowed with faults")
 		}
+		if rs.Delay != nil {
+			return Rule{}, errors.New("delay is not allowed with faults")
+		}
 		rule.Faults, err = rs.faults()
 	case rs.Errors != nil:
 		if len(rs.Errors) == 0 {
@@ -82,7 +92,11 @@ func (rs RuleSpec) resolve(dimensions map[string]Dimension) (Rule, error) {
 		}
 		rule.Faults, err = rs.errorFaults()
 	default:
-		rule.Faults = []Fault{{}}
+		fault := Fault{}
+		if rs.Delay != nil {
+			fault.Delay, err = rs.Delay.resolve()
+		}
+		rule.Faults = []Fault{fault}
 	}
 	return rule, err
 }
@@ -99,14 +113,17 @@ type RuleSpec struct {
 	FireProbability       *float64          `json:"fireProbability"`
 	// Errors maps declared error names to required weights, one fault per name.
 	Errors map[string]*float64 `json:"errors,omitzero"`
-	// Faults lists the faults of the rule in draw order. Set at most one of Faults and Errors.
+	// Delay is shorthand for one fault that holds the call for a duration.
+	Delay *DelaySpec `json:"delay,omitzero"`
+	// Faults lists the faults of the rule in draw order. Set at most one of Faults, Errors and Delay.
 	Faults []FaultSpec `json:"faults,omitzero"`
 
 	errorsIsNull bool
+	delayIsNull  bool
 	faultsIsNull bool
 }
 
-// UnmarshalJSONFrom retains explicit null errors and faults so Resolve can reject them.
+// UnmarshalJSONFrom retains explicit null errors, delay and faults so Resolve can reject them.
 func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	type ruleSpecFields RuleSpec
 	if dec.PeekKind() == 'n' {
@@ -115,8 +132,9 @@ func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	fields := struct {
 		*ruleSpecFields
 		Errors jsontext.Value `json:"errors"`
+		Delay  delaySpecField `json:"delay"`
 		Faults jsontext.Value `json:"faults"`
-	}{ruleSpecFields: (*ruleSpecFields)(rs)}
+	}{ruleSpecFields: (*ruleSpecFields)(rs), Delay: delaySpecField{spec: rs.Delay}}
 	if err := json.UnmarshalDecode(dec, &fields); err != nil {
 		return err
 	}
@@ -131,6 +149,10 @@ func (rs *RuleSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 		if err := json.Unmarshal(fields.Faults, &rs.Faults, dec.Options()); err != nil {
 			return fmt.Errorf("faults: %w", err)
 		}
+	}
+	if fields.Delay.present {
+		rs.Delay = fields.Delay.spec
+		rs.delayIsNull = rs.Delay == nil
 	}
 	return nil
 }
@@ -189,25 +211,50 @@ func (rs RuleSpec) matcher(dimensions map[string]Dimension) (Matcher, error) {
 }
 
 // FaultSpec is Fault as data. Weight defaults to 1. Error is the name of a declared error or a
-// list of names, one of which the fault returns with equal odds. Omit Error to trip a switch.
+// list of names, one of which the fault returns with equal odds. Omit Error and Delay to trip a switch.
 type FaultSpec struct {
 	Weight *float64   `json:"weight,omitzero"`
+	Delay  *DelaySpec `json:"delay,omitzero"`
 	Error  ErrorNames `json:"error,omitzero"`
+
+	delayIsNull bool
 }
 
 // UnmarshalJSONFrom decodes a fault object and rejects null entries in a faults list.
+// It retains an explicit null delay so Resolve can reject it.
 func (fs *FaultSpec) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	if dec.PeekKind() == 'n' {
 		return errors.New("fault must not be null")
 	}
 	type faultSpecFields FaultSpec
-	return json.UnmarshalDecode(dec, (*faultSpecFields)(fs))
+	fields := struct {
+		*faultSpecFields
+		Delay delaySpecField `json:"delay"`
+	}{faultSpecFields: (*faultSpecFields)(fs), Delay: delaySpecField{spec: fs.Delay}}
+	if err := json.UnmarshalDecode(dec, &fields); err != nil {
+		return err
+	}
+	if fields.Delay.present {
+		fs.Delay = fields.Delay.spec
+		fs.delayIsNull = fs.Delay == nil
+	}
+	return nil
 }
 
 func (fs FaultSpec) resolve() (Fault, error) {
 	fault := Fault{Weight: 1}
 	if fs.Weight != nil {
 		fault.Weight = *fs.Weight
+	}
+	if fs.delayIsNull {
+		return Fault{}, errors.New("delay must not be null")
+	}
+	if fs.Delay != nil {
+		delay, err := fs.Delay.resolve()
+		if err != nil {
+			return Fault{}, err
+		}
+		fault.Delay = delay
 	}
 	if fs.Error == nil {
 		return fault, nil
@@ -227,6 +274,40 @@ func (fs FaultSpec) resolve() (Fault, error) {
 		fault.Errors = append(fault.Errors, errValue)
 	}
 	return fault, nil
+}
+
+// DelaySpec is a Delay as data. Max is required and Min defaults to zero.
+type DelaySpec struct {
+	Min *string `json:"min,omitzero"`
+	Max *string `json:"max"`
+}
+
+func (d DelaySpec) resolve() (*Delay, error) {
+	if d.Max == nil {
+		return nil, errors.New("delay.max is required")
+	}
+	maxDelay, err := time.ParseDuration(*d.Max)
+	if err != nil {
+		return nil, fmt.Errorf("delay.max: %w", err)
+	}
+	span := &Delay{Max: maxDelay}
+	if d.Min != nil {
+		span.Min, err = time.ParseDuration(*d.Min)
+		if err != nil {
+			return nil, fmt.Errorf("delay.min: %w", err)
+		}
+	}
+	return span, nil
+}
+
+type delaySpecField struct {
+	spec    *DelaySpec
+	present bool
+}
+
+func (f *delaySpecField) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	f.present = true
+	return json.UnmarshalDecode(dec, &f.spec)
 }
 
 // ErrorNames is one error name or a list of names in the data form.

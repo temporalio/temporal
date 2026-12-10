@@ -180,6 +180,7 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 //
 // A rule equal to one in the previous list keeps its execution counters, unless the seed changes.
 // Any other rule starts with fresh counters and fresh activation decisions.
+// Replacing or removing a rule state releases its in-flight delays.
 func (r *Registry) SetRules(set RuleSet) error {
 	if err := set.validate(); err != nil {
 		return err
@@ -189,9 +190,9 @@ func (r *Registry) SetRules(set RuleSet) error {
 	prev := r.rules.Load()
 	switch {
 	case len(set.Rules) == 0:
-		r.rules.Store(nil)
+		r.replaceRules(nil)
 	case !prev.sameAs(set):
-		r.rules.Store(newRuleList(set, prev))
+		r.replaceRules(newRuleList(set, prev))
 	default:
 	}
 	return nil
@@ -205,8 +206,21 @@ func (r *Registry) ClearRules(set RuleSet) bool {
 	if !r.rules.Load().sameAs(set) {
 		return false
 	}
-	r.rules.Store(nil)
+	r.replaceRules(nil)
 	return true
+}
+
+// replaceRules publishes next and releases retired rules while the caller holds rulesMu.
+func (r *Registry) replaceRules(next *ruleList) {
+	prev := r.rules.Swap(next)
+	if prev == nil {
+		return
+	}
+	for _, rule := range prev.rules {
+		if next == nil || !slices.Contains(next.rules, rule) {
+			close(rule.released)
+		}
+	}
 }
 
 // fireRule returns the result of the first rule that matches the key and the scope.

@@ -1,7 +1,10 @@
 package failpoint_test
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
@@ -54,4 +57,27 @@ func (s *keySuite) TestFaultKey() {
 			s.Panics(func() { failpoint.NewFaultKey(tc.key, tc.description) })
 		})
 	}
+}
+
+func (s *keySuite) TestFaultRuleDelayCancellation() {
+	s.Synctest(func(s *keySuite) {
+		registry := failpoint.NewRegistry()
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{delayRule(failpoint.KeyPattern(testFault.Name()), &failpoint.Delay{
+				Min: time.Hour,
+				Max: time.Hour,
+			})},
+		}))
+		ctx, cancel := context.WithCancel(s.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- testFault.FailWith(ctx, registry, nil) }()
+		synctest.Wait()
+		s.Empty(done)
+
+		cancel()
+		synctest.Wait()
+		s.Len(done, 1)
+		s.ErrorIs(s.Rcv(done), context.Canceled)
+	})
 }

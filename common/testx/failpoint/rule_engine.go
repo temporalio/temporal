@@ -5,9 +5,10 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
-// ruleList is one version of the rules. Only its caches and counters change.
+// ruleList is one version of the rules. Only its caches, counters, and release signals change.
 type ruleList struct {
 	seed  uint64
 	rules []*ruleState
@@ -88,7 +89,8 @@ type ruleState struct {
 	// draw of a fired execution belongs to the first fault whose cutoff exceeds it.
 	pickCutoffs []uint64
 	// keys holds the keyState per key name the rule applies to.
-	keys syncMap[string, *keyState]
+	keys     syncMap[string, *keyState]
+	released chan struct{}
 }
 
 func newRuleState(rule Rule) *ruleState {
@@ -96,11 +98,15 @@ func newRuleState(rule Rule) *ruleState {
 	rule.Faults = slices.Clone(rule.Faults)
 	for i := range rule.Faults {
 		rule.Faults[i].Errors = slices.Clone(rule.Faults[i].Errors)
+		if rule.Faults[i].Delay != nil {
+			rule.Faults[i].Delay = new(*rule.Faults[i].Delay)
+		}
 	}
 	return &ruleState{
 		rule:        rule,
 		fireCutoff:  cutoffs(rule.FireProbability, []float64{1})[0],
 		pickCutoffs: cutoffs(1, faultWeights(rule.Faults)),
+		released:    make(chan struct{}),
 	}
 }
 
@@ -145,11 +151,13 @@ type candidate struct {
 	key  *keyState
 }
 
-// ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, the error
-// that it returns.
+// ruleResult is what a rule decides for an execution: whether it fired and, for a fault key, how long
+// it holds the call and what error it returns.
 type ruleResult struct {
-	fired bool
-	err   error
+	fired    bool
+	err      error
+	delay    time.Duration
+	released chan struct{}
 }
 
 func (c candidate) fire(seed uint64, scope Scope) ruleResult {
@@ -164,7 +172,12 @@ func (c candidate) fire(seed uint64, scope Scope) ruleResult {
 	if len(c.rule.rule.Faults) > 1 {
 		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
 	}
-	return ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
+	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
+	if fault.Delay != nil {
+		result.delay = sampleDelay(*fault.Delay, seed, c.key.nameMix, n)
+		result.released = c.rule.released
+	}
+	return result
 }
 
 // The first maxScopeValues scope pairs, sorted by dimension name and then by value, select a counter.
