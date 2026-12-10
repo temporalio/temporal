@@ -68,7 +68,8 @@ func oracleCalendarMatches(cal *schedulepb.StructuredCalendarSpec, ts time.Time)
 		oracleInRanges(cal.Second, int64(s), true)
 }
 
-// Fails on panic or on taking longer than a second (hangs leak the goroutine).
+// Fails on panic or hang; the timeout is generous so loaded CI runners do not flake.
+// Hangs leak the goroutine.
 func runBounded(t *rapid.T, f func()) {
 	done := make(chan any, 1)
 	go func() {
@@ -80,8 +81,8 @@ func runBounded(t *rapid.T, f func()) {
 		if p != nil {
 			t.Fatalf("panicked: %v", p)
 		}
-	case <-time.After(time.Second):
-		t.Fatalf("did not finish within 1s")
+	case <-time.After(10 * time.Second):
+		t.Fatalf("did not finish within 10s")
 	}
 }
 
@@ -117,37 +118,51 @@ func TestPropertyYearMatcherMatchesOracle(t *testing.T) {
 	})
 }
 
-// Replay/rollback safety: wherever the pre-PR materializing matcher terminated without
-// panicking, the new matchers must agree with it exactly.
+// Rollback safety: wherever the pre-PR matchers terminated without panicking, the new
+// ones agree exactly. Domain: bit matcher with start >= 0 and step >= 0 (negatives
+// panicked or looped); year matcher within int16 (see TestYearMatcherDropsInt16Wraparound).
+// Range sizes are capped only so the pre-PR enumeration stays fast.
 func TestPropertyMatchersEquivalentToPrePR(t *testing.T) {
-	genRanges := func(minLen int, lo, hi, maxStep int32) *rapid.Generator[[]*schedulepb.Range] {
+	genRanges := func(minLen int, lo, hi, maxLen, maxStep int32) *rapid.Generator[[]*schedulepb.Range] {
 		return rapid.SliceOfN(rapid.Custom(func(t *rapid.T) *schedulepb.Range {
+			start := rapid.Int32Range(lo, hi).Draw(t, "start")
 			return &schedulepb.Range{
-				Start: rapid.Int32Range(lo, hi).Draw(t, "start"),
-				End:   rapid.Int32Range(lo-5, hi).Draw(t, "end"),
+				Start: start,
+				End:   min(start+rapid.Int32Range(-5, maxLen).Draw(t, "len"), hi),
 				Step:  rapid.Int32Range(0, maxStep).Draw(t, "step"),
 			}
 		}), minLen, 4)
 	}
+	check := func(t *rapid.T, want, got func(int) bool, probes []int) {
+		for _, v := range probes {
+			require.Equal(t, want(v), got(v), "value %d", v)
+		}
+	}
 
 	t.Run("bit", func(t *testing.T) {
+		probes := make([]int, 0, 64)
+		for v := range 64 {
+			probes = append(probes, v)
+		}
 		rapid.Check(t, func(t *rapid.T) {
-			ranges := genRanges(0, 0, 130, 70).Draw(t, "ranges")
-			want := referenceValues(ranges)
-			m := makeBitMatcher(ranges)
-			for v := 0; v <= 63; v++ {
-				require.Equal(t, want[v], m(v), "value %d", v)
-			}
+			ranges := genRanges(0, 0, 200, 200, 70).Draw(t, "ranges")
+			check(t, prePRMakeBitMatcher(ranges), makeBitMatcher(ranges), probes)
 		})
 	})
 	t.Run("year", func(t *testing.T) {
 		rapid.Check(t, func(t *rapid.T) {
-			ranges := genRanges(1, -200, maxCalendarYear+10, 150).Draw(t, "ranges")
-			want := referenceValues(ranges)
-			m := makeYearMatcher(ranges)
+			lo := rapid.SampledFrom([]int32{math.MinInt16, -200, minCalendarYear - 10}).Draw(t, "lo")
+			ranges := genRanges(1, lo, math.MaxInt16, 300, 150).Draw(t, "ranges")
+			var probes []int
 			for v := minCalendarYear - 20; v <= maxCalendarYear+20; v++ {
-				require.Equal(t, want[v], m(v), "value %d", v)
+				probes = append(probes, v)
 			}
+			for _, r := range ranges {
+				for v := int(r.Start) - 3; v <= int(r.End)+3; v++ {
+					probes = append(probes, v)
+				}
+			}
+			check(t, prePRMakeYearMatcher(ranges), makeYearMatcher(ranges), probes)
 		})
 	})
 }

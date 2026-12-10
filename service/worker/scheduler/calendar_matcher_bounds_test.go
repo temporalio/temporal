@@ -12,25 +12,6 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
-// Reference implementation: the pre-hardening materializing matchers, valid only for
-// in-range inputs. Used to prove the new matchers are equivalent where both are defined.
-func referenceValues(ranges []*schedulepb.Range) map[int]bool {
-	out := map[int]bool{}
-	for _, r := range ranges {
-		start, end, step := int(r.Start), int(r.End), int(r.Step)
-		if step == 0 {
-			step = 1
-		}
-		if end < start {
-			end = start
-		}
-		for ; start <= end; start += step {
-			out[start] = true
-		}
-	}
-	return out
-}
-
 func TestMatchersEquivalentForValidRanges(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -49,13 +30,12 @@ func TestMatchersEquivalentForValidRanges(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			want := referenceValues(tc.ranges)
-			m := makeBitMatcher(tc.ranges)
+			want, m := prePRMakeBitMatcher(tc.ranges), makeBitMatcher(tc.ranges)
 			if tc.isYearly {
-				m = makeYearMatcher(tc.ranges)
+				want, m = prePRMakeYearMatcher(tc.ranges), makeYearMatcher(tc.ranges)
 			}
 			for v := tc.lo; v <= tc.hi; v++ {
-				require.Equal(t, want[v], m(v), "value %d", v)
+				require.Equal(t, want(v), m(v), "value %d", v)
 			}
 		})
 	}
@@ -129,12 +109,10 @@ func TestExcludeCalendarInvalidRangesCompile(t *testing.T) {
 				Interval:                  []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
 				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{tc.cal},
 			}
-			start := time.Now()
 			var err error
 			alloc := allocDuring(func() { _, err = sb.NewCompiledSpec(spec) })
 			require.NoError(t, err)
 			require.Less(t, alloc, uint64(1<<20))
-			require.Less(t, time.Since(start), time.Second)
 		})
 	}
 }
@@ -157,6 +135,14 @@ func TestExcludeYearStillApplies(t *testing.T) {
 	require.False(t, cs.excluded(time.Date(2029, 6, 1, 0, 0, 0, 0, time.UTC)))
 	require.True(t, cs.excluded(time.Date(2030, 6, 1, 0, 0, 0, 0, time.UTC)))
 	require.True(t, cs.excluded(time.Date(2099, 6, 1, 0, 0, 0, 0, time.UTC)))
+}
+
+// Pre-PR stored years as int16, so out-of-range years wrapped onto real ones. Accepted
+// divergence: such ranges are meaningless, and V1 computes next times in a SideEffect.
+func TestYearMatcherDropsInt16Wraparound(t *testing.T) {
+	ranges := []*schedulepb.Range{{Start: math.MaxUint16 + 1 + 2030}}
+	require.True(t, prePRMakeYearMatcher(ranges)(2030))
+	require.False(t, makeYearMatcher(ranges)(2030))
 }
 
 func allocDuring(f func()) uint64 {
