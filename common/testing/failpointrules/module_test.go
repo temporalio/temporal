@@ -14,11 +14,11 @@ import (
 
 var testKey = failpoint.NewSwitch("failpointrules.test", "A key of the tests of failpointrules.")
 
-func rulesValue(seed any, key string, probability any) map[string]any {
-	if probability == nil {
-		probability = 1
+func rulesValue(seed any, key string, fireProbability any) map[string]any {
+	if fireProbability == nil {
+		fireProbability = 1
 	}
-	rule := map[string]any{"key": key, "activationProbability": 1, "probability": probability}
+	rule := map[string]any{"key": key, "activationProbability": 1, "fireProbability": fireProbability}
 	v := map[string]any{"rules": []any{rule}}
 	if seed != nil {
 		v["seed"] = seed
@@ -59,7 +59,7 @@ func (s *applierSuite) TestApplier() {
 				Key:                   testKey.Name(),
 				Scope:                 map[string]string{failpointscope.NamespaceIDName: "id-1"},
 				ActivationProbability: new(1.0),
-				Probability:           new(1.0),
+				FireProbability:       new(1.0),
 			}},
 		})
 		s.NoError(a.start(s.Context()))
@@ -111,7 +111,11 @@ func (s *applierSuite) TestApplier() {
 
 	s.Run("an absent setting leaves the rules of the registry", func(s *applierSuite) {
 		a, registry, _ := newTestApplier(nil)
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: failpoint.KeyPattern(testKey.Name()), ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}}}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
+			Key:                   failpoint.KeyPattern(testKey.Name()),
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		}}}))
 		s.NoError(a.start(s.Context()))
 		s.True(testKey.Trip(registry))
 		s.NoError(a.stop(s.Context()))
@@ -131,7 +135,11 @@ func (s *applierSuite) TestApplier() {
 	s.Run("stop leaves rules that someone else set after the applier", func(s *applierSuite) {
 		a, registry, _ := newTestApplier(rulesValue(1, testKey.Name(), nil))
 		s.NoError(a.start(s.Context()))
-		other := failpoint.Rule{Key: failpoint.KeyPattern(testKey.Name()), ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+		other := failpoint.Rule{
+			Key:                   failpoint.KeyPattern(testKey.Name()),
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		}
 		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 2, Rules: []failpoint.Rule{other}}))
 		s.NoError(a.stop(s.Context()))
 		s.True(testKey.Trip(registry))

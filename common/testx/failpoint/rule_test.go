@@ -30,7 +30,11 @@ func (s *rulesSuite) newRulesRegistry(seed uint64, rules ...failpoint.Rule) *fai
 }
 
 func (s *rulesSuite) TestClearRules() {
-	always := failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+	always := failpoint.Rule{
+		Key:                   "test.switch",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 1}},
+	}
 	set := failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{always}}
 
 	s.Run("clears the rules that it is given", func(s *rulesSuite) {
@@ -47,7 +51,11 @@ func (s *rulesSuite) TestClearRules() {
 		s.False(registry.ClearRules(set), "the seed differs")
 		s.True(testSwitch.Trip(registry))
 
-		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}}}))
+		s.NoError(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
+			Key:                   "*",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		}}}))
 		s.False(registry.ClearRules(set), "the rules differ")
 		s.True(testSwitch.Trip(registry))
 	})
@@ -63,19 +71,50 @@ func (s *rulesSuite) TestSetRulesValidates() {
 		rule    failpoint.Rule
 		wantErr string
 	}{
-		{name: "pattern", rule: failpoint.Rule{Key: "test.*", Faults: []failpoint.Fault{{}}}},
-		{name: "pattern that matches no key", rule: failpoint.Rule{Key: "nothing.*", Faults: []failpoint.Fault{{}}}},
-		{name: "declared key", rule: failpoint.Rule{Key: "test.switch", Faults: []failpoint.Fault{{}}}},
+		{name: "pattern", rule: failpoint.Rule{
+			Key:    "test.*",
+			Faults: []failpoint.Fault{{}},
+		}},
+		{name: "pattern that matches no key", rule: failpoint.Rule{
+			Key:    "nothing.*",
+			Faults: []failpoint.Fault{{}},
+		}},
+		{name: "declared key", rule: failpoint.Rule{
+			Key:    "test.switch",
+			Faults: []failpoint.Fault{{}},
+		}},
 		{name: "empty key", rule: failpoint.Rule{}, wantErr: "key must not be empty"},
-		{name: "activation above 1", rule: failpoint.Rule{Key: "*", ActivationProbability: 1.5, Faults: []failpoint.Fault{{}}}, wantErr: "probability 1.5"},
-		{name: "negative probability", rule: failpoint.Rule{Key: "*", Faults: []failpoint.Fault{{Probability: -0.1}}}, wantErr: "probability -0.1"},
-		{name: "NaN probability", rule: failpoint.Rule{Key: "*", Faults: []failpoint.Fault{{Probability: math.NaN()}}}, wantErr: "probability NaN"},
-		{name: "no faults", rule: failpoint.Rule{Key: "*", ActivationProbability: 1}, wantErr: "has no faults"},
-		{name: "faults that add up to 1", rule: failpoint.Rule{Key: "*", Faults: []failpoint.Fault{{Probability: 0.1}, {Probability: 0.2}, {Probability: 0.7}}}},
-		{name: "faults that add up to more than 1", rule: failpoint.Rule{Key: "*", Faults: []failpoint.Fault{{Probability: 0.6}, {Probability: 0.6}}}, wantErr: "add up to more than 1"},
+		{name: "activation above 1", rule: failpoint.Rule{
+			Key:                   "*",
+			ActivationProbability: 1.5,
+			Faults:                []failpoint.Fault{{}},
+		}, wantErr: "probability 1.5"},
+		{name: "negative probability", rule: failpoint.Rule{
+			Key:    "*",
+			Faults: []failpoint.Fault{{Probability: -0.1}},
+		}, wantErr: "probability -0.1"},
+		{name: "NaN probability", rule: failpoint.Rule{
+			Key:    "*",
+			Faults: []failpoint.Fault{{Probability: math.NaN()}},
+		}, wantErr: "probability NaN"},
+		{name: "no faults", rule: failpoint.Rule{
+			Key:                   "*",
+			ActivationProbability: 1,
+		}, wantErr: "has no faults"},
+		{name: "faults that add up to 1", rule: failpoint.Rule{
+			Key:    "*",
+			Faults: []failpoint.Fault{{Probability: 0.1}, {Probability: 0.2}, {Probability: 0.7}},
+		}},
+		{name: "faults that add up to more than 1", rule: failpoint.Rule{
+			Key:    "*",
+			Faults: []failpoint.Fault{{Probability: 0.6}, {Probability: 0.6}},
+		}, wantErr: "add up to more than 1"},
 		{
-			name:    "undeclared key",
-			rule:    failpoint.Rule{Key: "test.swich", Faults: []failpoint.Fault{{}}},
+			name: "undeclared key",
+			rule: failpoint.Rule{
+				Key:    "test.swich",
+				Faults: []failpoint.Fault{{}},
+			},
 			wantErr: `"test.swich" is not declared; declared keys: `,
 		},
 	} {
@@ -90,20 +129,41 @@ func (s *rulesSuite) TestSetRulesValidates() {
 	}
 
 	s.Run("the error names the declared keys", func(s *rulesSuite) {
-		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "unknown", Faults: []failpoint.Fault{{}}}}})
+		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
+			Key:    "unknown",
+			Faults: []failpoint.Fault{{}},
+		}}})
 		s.ErrorContains(err, "test.only, test.switch")
 	})
 
 	s.Run("duplicate key and scope", func(s *rulesSuite) {
-		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*", Faults: []failpoint.Fault{{}}}, {Key: "a.*", Faults: []failpoint.Fault{{}}}}})
+		err := failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
+			Key:    "a.*",
+			Faults: []failpoint.Fault{{}},
+		}, {
+			Key:    "a.*",
+			Faults: []failpoint.Fault{{}},
+		}}})
 		s.ErrorContains(err, `duplicate failpoint rule for key "a.*"`)
 
-		s.NoError(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "a.*", Scope: tenant.Matches("acme"), Faults: []failpoint.Fault{{}}}, {Key: "a.*", Faults: []failpoint.Fault{{}}}}}))
+		s.NoError(failpoint.NewRegistry().SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
+			Key:    "a.*",
+			Scope:  tenant.Matches("acme"),
+			Faults: []failpoint.Fault{{}},
+		}, {
+			Key:    "a.*",
+			Faults: []failpoint.Fault{{}},
+		}}}))
 	})
 
 	s.Run("a rule that an earlier rule decides first is an error", func(s *rulesSuite) {
 		rule := func(key failpoint.KeyPattern, scope failpoint.Matcher) failpoint.Rule {
-			return failpoint.Rule{Key: key, Scope: scope, ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+			return failpoint.Rule{
+				Key:                   key,
+				Scope:                 scope,
+				ActivationProbability: 1,
+				Faults:                []failpoint.Fault{{Probability: 1}},
+			}
 		}
 		byTenant, byRegion := tenant.Matches("acme"), region.Matches("eu")
 		tenantAndRegion := byTenant.And(byRegion)
@@ -213,15 +273,26 @@ func (s *rulesSuite) TestSetRulesValidates() {
 	})
 
 	s.Run("an invalid list changes nothing", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}})
-		s.Error(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{Key: "test.swich", Faults: []failpoint.Fault{{}}}}}))
+		registry := s.newRulesRegistry(1, failpoint.Rule{
+			Key:                   "test.switch",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		})
+		s.Error(registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{{
+			Key:    "test.swich",
+			Faults: []failpoint.Fault{{}},
+		}}}))
 		s.True(testSwitch.Trip(registry))
 	})
 }
 
 func (s *rulesSuite) TestDraws() {
 	s.Run("the fire sequence is a function of the seed", func(s *rulesSuite) {
-		rule := failpoint.Rule{Key: "seq.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}}
+		rule := failpoint.Rule{
+			Key:                   "seq.*",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 0.5}},
+		}
 		names := []string{"seq.a", "seq.b", "seq.c"}
 		run := func(seed uint64) map[string]string {
 			registry := s.newRulesRegistry(seed, rule)
@@ -244,7 +315,11 @@ func (s *rulesSuite) TestDraws() {
 	})
 
 	s.Run("activation is decided once per key and rule", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(7, failpoint.Rule{Key: "act.*", ActivationProbability: 0.5, Faults: []failpoint.Fault{{Probability: 1}}})
+		registry := s.newRulesRegistry(7, failpoint.Rule{
+			Key:                   "act.*",
+			ActivationProbability: 0.5,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		})
 		activated := 0
 		for i := range 200 {
 			// An activated key fires on every execution, and the others never do.
@@ -260,7 +335,11 @@ func (s *rulesSuite) TestDraws() {
 
 func (s *rulesSuite) TestRulesDoNotApplyTo() {
 	s.Run("a registered failpoint wins", func(s *rulesSuite) {
-		registry := s.newRulesRegistry(1, failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}})
+		registry := s.newRulesRegistry(1, failpoint.Rule{
+			Key:                   "test.switch",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		})
 		s.True(testSwitch.Trip(registry))
 
 		fp := failpoint.New(testSwitch)
@@ -281,14 +360,22 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 	})
 
 	s.Run("only a rule that names an ExactOnly key fires it", func(s *rulesSuite) {
-		always := failpoint.Rule{Key: "*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+		always := failpoint.Rule{
+			Key:                   "*",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		}
 
 		registry := s.newRulesRegistry(1, always)
 		s.True(testSwitch.Trip(registry))
 		s.False(exactOnlySwitch.Trip(registry), "a pattern does not match an ExactOnly key")
 		s.False(failpoint.Switch{}.Trip(registry), "a pattern does not match a zero key")
 
-		named := failpoint.Rule{Key: "test.only", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+		named := failpoint.Rule{
+			Key:                   "test.only",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 1}},
+		}
 		registry = s.newRulesRegistry(1, always, named)
 		s.True(testSwitch.Trip(registry))
 		s.True(exactOnlySwitch.Trip(registry), "a rule that names the key fires it, even after a pattern")
@@ -296,7 +383,11 @@ func (s *rulesSuite) TestRulesDoNotApplyTo() {
 }
 
 func (s *rulesSuite) TestScope() {
-	rule := failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}}
+	rule := failpoint.Rule{
+		Key:                   "scope.*",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 0.5}},
+	}
 	key := scopeSwitch
 
 	s.Run("every scope has its own counter and the same sequence", func(s *rulesSuite) {
@@ -345,8 +436,16 @@ func (s *rulesSuite) TestScope() {
 
 	s.Run("the first matching rule decides, even if it did not activate the key", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(5,
-			failpoint.Rule{Key: "scope.a", ActivationProbability: 0, Faults: []failpoint.Fault{{}}},
-			failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
+			failpoint.Rule{
+				Key:                   "scope.a",
+				ActivationProbability: 0,
+				Faults:                []failpoint.Fault{{}},
+			},
+			failpoint.Rule{
+				Key:                   "scope.*",
+				ActivationProbability: 1,
+				Faults:                []failpoint.Fault{{Probability: 1}},
+			},
 		)
 		s.Equal("0000", sequence(registry, key, 4))
 		s.Equal("1111", sequence(registry, failpoint.UndeclaredSwitch("scope.b"), 4))
@@ -354,8 +453,17 @@ func (s *rulesSuite) TestScope() {
 
 	s.Run("a rule for another scope does not decide", func(s *rulesSuite) {
 		registry := s.newRulesRegistry(5,
-			failpoint.Rule{Key: "scope.*", Scope: tenant.Matches("acme"), ActivationProbability: 0, Faults: []failpoint.Fault{{}}},
-			failpoint.Rule{Key: "scope.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}},
+			failpoint.Rule{
+				Key:                   "scope.*",
+				Scope:                 tenant.Matches("acme"),
+				ActivationProbability: 0,
+				Faults:                []failpoint.Fault{{}},
+			},
+			failpoint.Rule{
+				Key:                   "scope.*",
+				ActivationProbability: 1,
+				Faults:                []failpoint.Fault{{Probability: 1}},
+			},
 		)
 		s.Equal("0000", sequence(registry, key, 4, tenant.Is("acme")))
 		s.Equal("1111", sequence(registry, key, 4, tenant.Is("globex")))
@@ -363,8 +471,16 @@ func (s *rulesSuite) TestScope() {
 }
 
 func (s *rulesSuite) TestSetRulesKeepsStateOfUnchangedRules() {
-	rule := failpoint.Rule{Key: "keep.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}}
-	other := failpoint.Rule{Key: "other.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+	rule := failpoint.Rule{
+		Key:                   "keep.*",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 0.5}},
+	}
+	other := failpoint.Rule{
+		Key:                   "other.*",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 1}},
+	}
 	key := failpoint.UndeclaredSwitch("keep.a")
 	whole := sequence(s.newRulesRegistry(9, rule), key, 24)
 
@@ -438,7 +554,11 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 		executions = 500
 		total      = goroutines * executions
 	)
-	rule := failpoint.Rule{Key: "conc.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}}
+	rule := failpoint.Rule{
+		Key:                   "conc.*",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 0.5}},
+	}
 	key := failpoint.UndeclaredSwitch("conc.a")
 	want := strings.Count(sequence(s.newRulesRegistry(3, rule), key, total), "1")
 
@@ -456,7 +576,11 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 	}
 	// Publishing lists that keep the rule unchanged, and registering failpoints of other keys,
 	// races with the executions and keeps the counters.
-	other := failpoint.Rule{Key: "other.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 1}}}
+	other := failpoint.Rule{
+		Key:                   "other.*",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 1}},
+	}
 	setErr := make(chan error, 1)
 	wg.Go(func() {
 		defer close(setErr)
@@ -496,7 +620,11 @@ func sequence(registry *failpoint.Registry, key failpoint.Switch, n int, scope .
 func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 	registry := failpoint.NewRegistry()
 	require.NoError(t, registry.SetRules(failpoint.RuleSet{Seed: 1, Rules: []failpoint.Rule{
-		{Key: "alloc.hit.*", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}},
+		{
+			Key:                   "alloc.hit.*",
+			ActivationProbability: 1,
+			Faults:                []failpoint.Fault{{Probability: 0.5}},
+		},
 	}}))
 	hit := failpoint.UndeclaredSwitch("alloc.hit.a")
 	miss := failpoint.UndeclaredSwitch("alloc.miss.a")
@@ -514,7 +642,11 @@ func TestRuleExecutionDoesNotAllocate(t *testing.T) {
 // Past the cap, new scopes share one counter, so the decisions of any of them are those of a single scope
 // that runs all their executions in turn.
 func (s *rulesSuite) TestScopesBeyondTheCapShareOneCounter() {
-	rule := failpoint.Rule{Key: "scope.a", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}}
+	rule := failpoint.Rule{
+		Key:                   "scope.a",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 0.5}},
+	}
 	registry := s.newRulesRegistry(9, rule)
 	for i := range failpoint.MaxScopes {
 		scopeSwitch.Trip(registry, tenant.Is(fmt.Sprintf("early-%d", i)))
@@ -531,7 +663,11 @@ func (s *rulesSuite) TestScopesBeyondTheCapShareOneCounter() {
 // dedicated counter and of one shared by two scopes, whatever the order they arrive in.
 func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
 	const executions = 40
-	rule := failpoint.Rule{Key: "scope.a", ActivationProbability: 1, Faults: []failpoint.Fault{{Probability: 0.5}}}
+	rule := failpoint.Rule{
+		Key:                   "scope.a",
+		ActivationProbability: 1,
+		Faults:                []failpoint.Fault{{Probability: 0.5}},
+	}
 	tripped := func(registry *failpoint.Registry, scope string, n int) int {
 		count := 0
 		for range n {
@@ -555,12 +691,10 @@ func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
 		start := make(chan struct{})
 		counts := make([]int, 3)
 		for i := range counts {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
+			wg.Go(func() {
 				<-start
 				counts[i] = tripped(registry, fmt.Sprintf("late-%d", i), executions)
-			}()
+			})
 		}
 		close(start)
 		wg.Wait()
@@ -572,7 +706,11 @@ func (s *rulesSuite) TestConcurrentAdmissionAtTheCap() {
 // has the sum of their probabilities.
 func (s *rulesSuite) TestSwitchFaultsAreBandsOfOneMixture() {
 	rule := func(faults ...failpoint.Fault) failpoint.Rule {
-		return failpoint.Rule{Key: "test.switch", ActivationProbability: 1, Faults: faults}
+		return failpoint.Rule{
+			Key:                   "test.switch",
+			ActivationProbability: 1,
+			Faults:                faults,
+		}
 	}
 	bands := sequence(s.newRulesRegistry(7, rule(failpoint.Fault{Probability: 0.25}, failpoint.Fault{Probability: 0.25})), testSwitch, 200)
 	whole := sequence(s.newRulesRegistry(7, rule(failpoint.Fault{Probability: 0.5})), testSwitch, 200)
