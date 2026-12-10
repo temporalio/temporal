@@ -1902,31 +1902,10 @@ func (e *matchingEngineImpl) describeTaskQueue(
 		return nil, err
 	}
 
-	if req.ReportStats && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-		// Stats are only reported for those sticky queues that are assigned to a single-session worker. It has a single partition, this
-		// one, and is unversioned, so its stats are read here directly.
-		if err := pm.WaitUntilInitialized(ctx); err != nil {
+	if req.GetReportStats() && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		if err := describeStickyTaskQueueStats(ctx, pm, descrResp.DescResponse); err != nil {
 			return nil, err
 		}
-		if !pm.ExclusiveWorkerAssigned() {
-			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition or a sticky task queue assigned to a single-session worker")
-		}
-		partitionResp, err := pm.Describe(ctx, map[string]bool{"": true}, false, true, false, false, false)
-		if err != nil {
-			return nil, err
-		}
-		stats, statsByPriority := &taskqueuepb.TaskQueueStats{}, make(map[int32]*taskqueuepb.TaskQueueStats)
-		for _, vii := range partitionResp.GetVersionsInfoInternal() {
-			for pri, priorityStats := range vii.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey() {
-				if _, ok := statsByPriority[pri]; !ok {
-					statsByPriority[pri] = &taskqueuepb.TaskQueueStats{}
-				}
-				taskqueue.MergeStats(stats, priorityStats)
-				taskqueue.MergeStats(statsByPriority[pri], priorityStats)
-			}
-		}
-		descrResp.DescResponse.Stats = stats
-		descrResp.DescResponse.StatsByPriorityKey = statsByPriority
 	} else if req.GetReportStats() {
 		if err := e.describeNormalTaskQueueStats(ctx, request, pm, descrResp.DescResponse); err != nil {
 			return nil, err
@@ -2034,21 +2013,21 @@ func (e *matchingEngineImpl) describeTaskQueueEnhanced(
 
 func loadEnhancedDescribeCache(
 	rootPM taskQueuePartitionManager,
-	requestedBuildIds map[string]bool,
+	requestedBuildIDs map[string]bool,
 	taskTypes []enumspb.TaskQueueType,
 ) (map[string]map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo, bool) {
 	// TODO: The cache can include stale entries across calls with different version selections.
 	physicalTqInfos := make(map[string]map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
-	for buildId := range requestedBuildIds {
-		physicalTqInfos[buildId] = make(map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
+	for buildID := range requestedBuildIDs {
+		physicalTqInfos[buildID] = make(map[enumspb.TaskQueueType]*taskqueuespb.PhysicalTaskQueueInfo)
 		for _, taskQueueType := range taskTypes {
-			cacheKey := enhancedDescribeCacheKey(buildId, taskQueueType)
+			cacheKey := enhancedDescribeCacheKey(buildID, taskQueueType)
 			cachedInfo := rootPM.GetCache(cacheKey) // any expired cache entry will return nil
 			if cachedInfo == nil {
 				return physicalTqInfos, true
 			}
 			//revive:disable-next-line:unchecked-type-assertion
-			physicalTqInfos[buildId][taskQueueType] = cachedInfo.(*taskqueuespb.PhysicalTaskQueueInfo)
+			physicalTqInfos[buildID][taskQueueType] = cachedInfo.(*taskqueuespb.PhysicalTaskQueueInfo)
 		}
 	}
 	return physicalTqInfos, false
@@ -2123,6 +2102,38 @@ func (e *matchingEngineImpl) fetchEnhancedDescribeStats(
 		physicalTqInfo := physicalTqInfos[item.buildId][item.taskQueueType]
 		rootPM.PutCache(enhancedDescribeCacheKey(item.buildId, item.taskQueueType), physicalTqInfo)
 	}
+	return nil
+}
+
+func describeStickyTaskQueueStats(
+	ctx context.Context,
+	pm taskQueuePartitionManager,
+	response *workflowservice.DescribeTaskQueueResponse,
+) error {
+	// Stats are only reported for those sticky queues that are assigned to a single-session worker. It has a single partition, this
+	// one, and is unversioned, so its stats are read here directly.
+	if err := pm.WaitUntilInitialized(ctx); err != nil {
+		return err
+	}
+	if !pm.ExclusiveWorkerAssigned() {
+		return serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition or a sticky task queue assigned to a single-session worker")
+	}
+	partitionResp, err := pm.Describe(ctx, map[string]bool{"": true}, false, true, false, false, false)
+	if err != nil {
+		return err
+	}
+	stats, statsByPriority := &taskqueuepb.TaskQueueStats{}, make(map[int32]*taskqueuepb.TaskQueueStats)
+	for _, vii := range partitionResp.GetVersionsInfoInternal() {
+		for pri, priorityStats := range vii.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey() {
+			if _, ok := statsByPriority[pri]; !ok {
+				statsByPriority[pri] = &taskqueuepb.TaskQueueStats{}
+			}
+			taskqueue.MergeStats(stats, priorityStats)
+			taskqueue.MergeStats(statsByPriority[pri], priorityStats)
+		}
+	}
+	response.Stats = stats
+	response.StatsByPriorityKey = statsByPriority
 	return nil
 }
 
@@ -2217,6 +2228,7 @@ func normalDescribeBuildIDs(pm taskQueuePartitionManager) ([]string, error) {
 	}
 	deploymentData := userData.GetData().GetPerType()[int32(pm.Partition().TaskType())].GetDeploymentData()
 	var buildIDs []string
+	//nolint:staticcheck // SA1019: Read legacy deployment version data.
 	for _, data := range deploymentData.GetVersions() {
 		version := data.GetVersion()
 		if version.GetDeploymentName() == "" || version.GetBuildId() == "" {
