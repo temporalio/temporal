@@ -438,7 +438,7 @@ func (s *ContextImpl) UpdateRemoteReaderInfo(
 	ackTimestamp time.Time,
 ) error {
 	clusterID, shardID := ReplicationReaderIDToClusterShardID(readerID)
-	clusterName, _, ok := clusterNameInfoFromClusterID(s.clusterMetadata.GetAllClusterInfo(), clusterID)
+	clusterName, ok := s.clusterMetadata.ClusterNameForClusterID(clusterID)
 	if !ok {
 		// cluster is not present in cluster metadata map
 		return serviceerror.NewInternalf("unknown cluster ID: %v", clusterID)
