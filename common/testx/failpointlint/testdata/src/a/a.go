@@ -8,7 +8,6 @@ import (
 
 var (
 	sw    failpoint.Switch
-	val   failpoint.Value[int]
 	fault failpoint.FaultKey
 )
 
@@ -40,7 +39,7 @@ func boundInIf(s *server) {
 
 func enclosingIf(s *server) error {
 	if s.reg != nil {
-		if v, set := val.Execute(s.reg); set && v > 0 {
+		if sw.Trip(s.reg) {
 			return nil
 		}
 	}
@@ -154,10 +153,6 @@ func otherMethodsIgnored(o failpoint.Other) bool {
 
 func unguarded(s *server) bool {
 	return sw.ForScope(scope()).Trip(s.reg) // want `must be guarded by .s\.reg != nil.`
-}
-
-func unguardedValue(r *failpoint.Registry) {
-	val.Execute(r) // want `must be guarded`
 }
 
 func unguardedFail(ctx context.Context, r *failpoint.Registry) error {
