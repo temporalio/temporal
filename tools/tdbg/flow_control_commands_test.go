@@ -157,13 +157,20 @@ func TestAdminReleaseConcurrencySlots_RequiresSlotID(t *testing.T) {
 }
 
 func TestAdminReleaseConcurrencySlots_DescribeFails(t *testing.T) {
-	// a mistyped key fails the initial describe, and nothing is released
-	admin := &flowControlAdminClient{describeErr: errors.New("not found")}
-	_, err := runFlowControl(t, admin,
+	// describe failing (e.g. lock timeout on a hot limiter) must not block the release
+	admin := &flowControlAdminClient{
+		describeErr:     errors.New("deadline exceeded"),
+		releaseResponse: &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1},
+	}
+	stdout, err := runFlowControl(t, admin,
 		"-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
-		"--key", "typo", "--slot-id", "leaked")
-	require.ErrorContains(t, err, "unable to describe concurrency limiter")
-	require.Empty(t, admin.releaseRequests)
+		"--key", "my-limiter", "--slot-id", "leaked")
+	require.NoError(t, err)
+	require.Len(t, admin.releaseRequests, 1)
+	require.Equal(t, []string{"leaked"}, admin.releaseRequests[0].GetSlotIds())
+	require.Contains(t, stdout, "continuing without current limiter state")
+	require.Contains(t, stdout, "Released. Available slots: 1")
+	require.NotContains(t, stdout, "before release")
 }
 
 func TestAdminReleaseConcurrencySlots_ReleaseFails(t *testing.T) {

@@ -46,30 +46,35 @@ func AdminReleaseConcurrencySlots(c *cli.Context, clientFactory ClientFactory, p
 		return fmt.Errorf("option %s is required", FlagSlotID)
 	}
 
+	// Describe is informational here. It can fail on a hot limiter (it takes the lock at low
+	// priority), and that shouldn't block mitigating a leak, so warn and continue.
+	var beforeSlots []*adminservice.DescribeConcurrencyLimiterResponse_Slot
 	before, err := describeConcurrencyLimiter(c, clientFactory, namespace, key)
 	if err != nil {
-		return err
-	}
-	_, _ = fmt.Fprintln(c.App.Writer, "Limiter state before release:")
-	prettyPrintJSONObject(c, before)
+		_, _ = fmt.Fprintf(c.App.Writer, "Warning: %v; continuing without current limiter state.\n", err)
+	} else {
+		beforeSlots = before.GetSlots()
+		_, _ = fmt.Fprintln(c.App.Writer, "Limiter state before release:")
+		prettyPrintJSONObject(c, before)
 
-	// Release only affects committed slots. Point out the rest so the operator isn't
-	// surprised when available slots don't go up.
-	var notCommitted []string
-	for _, slotID := range slotIDs {
-		if !slices.ContainsFunc(before.GetSlots(), func(slot *adminservice.DescribeConcurrencyLimiterResponse_Slot) bool {
-			return slot.GetSlotId() == slotID && slot.GetCommitted()
-		}) {
-			notCommitted = append(notCommitted, slotID)
+		// Release only affects committed slots. Point out the rest so the operator isn't
+		// surprised when available slots don't go up.
+		var notCommitted []string
+		for _, slotID := range slotIDs {
+			if !slices.ContainsFunc(beforeSlots, func(slot *adminservice.DescribeConcurrencyLimiterResponse_Slot) bool {
+				return slot.GetSlotId() == slotID && slot.GetCommitted()
+			}) {
+				notCommitted = append(notCommitted, slotID)
+			}
 		}
-	}
-	if len(notCommitted) > 0 {
-		_, _ = fmt.Fprintf(c.App.Writer, "Warning: these slots are not committed and will not be released: %s\n",
-			strings.Join(notCommitted, ", "))
+		if len(notCommitted) > 0 {
+			_, _ = fmt.Fprintf(c.App.Writer, "Warning: these slots are not committed and will not be released: %s\n",
+				strings.Join(notCommitted, ", "))
+		}
 	}
 
 	prompter.Prompt(fmt.Sprintf("Namespace: %s Limiter: %s Slots:\n%s\nForce release above slots?",
-		namespace, key, describeSlotsForPrompt(before.GetSlots(), slotIDs)))
+		namespace, key, describeSlotsForPrompt(beforeSlots, slotIDs)))
 
 	ctx, cancel := newContext(c)
 	defer cancel()
@@ -85,7 +90,9 @@ func AdminReleaseConcurrencySlots(c *cli.Context, clientFactory ClientFactory, p
 
 	after, err := describeConcurrencyLimiter(c, clientFactory, namespace, key)
 	if err != nil {
-		return err
+		// the release already succeeded, so don't fail the command
+		_, _ = fmt.Fprintf(c.App.Writer, "Warning: %v\n", err)
+		return nil
 	}
 	_, _ = fmt.Fprintln(c.App.Writer, "Limiter state after release:")
 	prettyPrintJSONObject(c, after)

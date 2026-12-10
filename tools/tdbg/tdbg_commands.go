@@ -1089,7 +1089,7 @@ func newAdminFlowControlCommands(clientFactory ClientFactory, prompterFactory Pr
 			Flags: []cli.Flag{
 				&cli.StringFlag{
 					Name:     FlagLimiterKey,
-					Usage:    "Key of the limiter within the namespace",
+					Usage:    "Key of the limiter within the namespace, as listed in an activity's limiters (see tdbg workflow describe)",
 					Required: true,
 				},
 			},
@@ -1103,7 +1103,7 @@ func newAdminFlowControlCommands(clientFactory ClientFactory, prompterFactory Pr
 			Flags: []cli.Flag{
 				&cli.StringFlag{
 					Name:     FlagLimiterKey,
-					Usage:    "Key of the limiter within the namespace",
+					Usage:    "Key of the limiter within the namespace, as listed in an activity's limiters (see tdbg workflow describe)",
 					Required: true,
 				},
 				&cli.StringSliceFlag{
