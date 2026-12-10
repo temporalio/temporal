@@ -7918,6 +7918,8 @@ workflow's version is not the task queue's target version, including when the ta
  3. The task is queued on the sticky queue when its version is the target, and refused with StickyWorkerUnavailable
     otherwise, so History sends it to the normal queue and the workflow moves to the target. An activity whose version
     is not registered for activities on the task queue is independent of its workflow's version, so it is queued.
+    A task whose revision is newer than the task queue's routing config is also queued, since that partition lags
+    behind it.
 */
 func (s *matchingEngineSuite) TestStickyTaskFollowsTargetVersion() {
 	for _, tc := range []struct {
@@ -7930,6 +7932,10 @@ func (s *matchingEngineSuite) TestStickyTaskFollowsTargetVersion() {
 		// The task is on build 3, which is not registered on the task queue.
 		unregistered     bool
 		activityAdmitted bool
+		// The task's revision is newer than the task queue's routing config, so the partition lags behind it.
+		taskRevisionAhead bool
+		// UseRevisionNumberForWorkerVersioning is off, so the revisions are not compared.
+		revisionNumberOff bool
 	}{
 		{name: "versioned task, Current is its version", taskVersioned: true, currentBuild: 1, admitted: true},
 		{name: "versioned task, Current is another version", taskVersioned: true, currentBuild: 2, workflowOnly: true},
@@ -7937,6 +7943,9 @@ func (s *matchingEngineSuite) TestStickyTaskFollowsTargetVersion() {
 		{name: "versioned task, Current rolled back to unversioned", taskVersioned: true},
 		{name: "unversioned task, Current unversioned", admitted: true},
 		{name: "unversioned task, Current versioned", currentBuild: 1},
+		{name: "versioned task ahead of the partition, Current is another version", taskVersioned: true, currentBuild: 2, taskRevisionAhead: true, admitted: true},
+		{name: "versioned task ahead of the partition, revision number off", taskVersioned: true, currentBuild: 2, taskRevisionAhead: true, revisionNumberOff: true},
+		{name: "versioned task ahead of the partition, Current rolled back to unversioned", taskVersioned: true, taskRevisionAhead: true},
 	} {
 		for _, taskType := range []enumspb.TaskQueueType{enumspb.TASK_QUEUE_TYPE_WORKFLOW, enumspb.TASK_QUEUE_TYPE_ACTIVITY} {
 			if tc.workflowOnly && taskType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
@@ -7951,14 +7960,22 @@ func (s *matchingEngineSuite) TestStickyTaskFollowsTargetVersion() {
 					current = tv.WithBuildIDNumber(tc.currentBuild)
 				}
 				s.startEngineWithCurrentVersion(tv, current)
+				if tc.revisionNumberOff {
+					s.matchingEngine.config.UseRevisionNumberForWorkerVersioning = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
+				}
 				var directive *taskqueuespb.TaskVersionDirective
 				if tc.taskVersioned {
 					taskVersion := tv.DeploymentVersion()
 					if tc.unregistered {
 						taskVersion = tv.WithBuildIDNumber(3).DeploymentVersion()
 					}
+					// startEngineWithCurrentVersion sets the routing config's revision to 1.
+					revisionNumber := int64(1)
+					if tc.taskRevisionAhead {
+						revisionNumber = 2
+					}
 					directive = &taskqueuespb.TaskVersionDirective{
-						Behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, DeploymentVersion: taskVersion, RevisionNumber: 1,
+						Behavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE, DeploymentVersion: taskVersion, RevisionNumber: revisionNumber,
 					}
 				}
 				partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
@@ -7986,6 +8003,16 @@ func (s *matchingEngineSuite) TestStickyTaskFollowsTargetVersion() {
 				if tc.admitted || (tc.activityAdmitted && taskType == enumspb.TASK_QUEUE_TYPE_ACTIVITY) {
 					require.NoError(t, err)
 					require.Equal(t, 1, s.v1TaskManager.getTaskCount(queue.queue)+s.fairTaskManager.getTaskCount(queue.queue))
+					if tc.taskRevisionAhead {
+						// The task is dispatched with its own version and revision, not the lagging partition's target.
+						pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+						defer cancel()
+						task, _, err := pm.PollTask(context.WithValue(pollCtx, identityKey, tv.WorkerIdentity()), &pollMetadata{})
+						require.NoError(t, err)
+						protorequire.ProtoEqual(t, tv.DeploymentVersion(), task.targetWorkerDeploymentVersion)
+						require.Equal(t, int64(2), task.taskDispatchRevisionNumber)
+						task.finish(nil)
+					}
 					return
 				}
 				require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))

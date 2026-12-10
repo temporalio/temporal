@@ -107,9 +107,9 @@ func Invoke(
 			versioningOverrideForReactivation = mergedOpts.GetVersioningOverride()
 
 			// TODO (carly) part 2: handle safe deployment change --> CreateWorkflowTask=true
-			//
-			// Session activities wait until a worker binds the workflow, and only a new workflow task can bind it. A
-			// version change releases a multi-session binding, so a worker on the new version binds the workflow.
+
+			// A version change releases a multi-session binding, and session activities wait until a worker binds the
+			// workflow again. Only a workflow task can bind it, so create one for them.
 			return &api.UpdateWorkflowAction{
 				Noop:               false,
 				CreateWorkflowTask: mutableState.SessionWorkerQueue() == "" && mutableState.HasPendingSessionActivities(),

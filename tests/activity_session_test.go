@@ -505,3 +505,35 @@ func (s *Versioning3Suite) TestMultiSessionAutoUpgradeCompletionRebindsRefusedSe
 	env.verifyWorkflowVersioning(s, tv1, vbUnpinned, tv2.Deployment(), nil, nil)
 	e.requireSessionActivityOn(e.stickyQueue("B"))
 }
+
+/*
+TestMultiSessionAutoUpgradeStaysOnBoundWorkerWhenPartitionLags tests that a lagging partition does not move an
+auto-upgrade workflow bound to a multi-session worker off its worker:
+ 1. Worker B on v2, the Current version at revision 1, starts the workflow as auto-upgrade, which binds it to B and
+    records revision 1.
+ 2. The task queue's routing rolls back to v1 at revision 0, as on a partition that lags behind the workflow.
+ 3. The next workflow task is delivered on B's sticky queue: the task's revision is newer than the partition's, so
+    Matching does not refuse it, and the workflow stays bound to B on v2.
+*/
+func (s *Versioning3Suite) TestMultiSessionAutoUpgradeStaysOnBoundWorkerWhenPartitionLags() {
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.EnableMultiSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.UseRevisionNumberForWorkerVersioning, true),
+	)
+	tv1 := env.Tv().WithBuildIDNumber(1)
+	tv2 := tv1.WithBuildIDNumber(2)
+	e := newVersionedSessionMoveEnv(s.T(), env, tv1, vbUnpinned, map[string]*testvars.TestVars{"B": tv2})
+	env.setTaskQueueRouting(s, tv1, 1, tv2, nil, tv1)
+	env.startWorkflow(s, tv1, nil)
+	e.completeOn("B", tv1.TaskQueue(), 30*time.Second)
+	e.requireBoundTo("B")
+
+	env.rollbackTaskQueueToVersion(s, tv1)
+	e.registerStickyPoller("B")
+	env.triggerNormalWFT(s, tv1, tv1.WorkflowExecution())
+	e.completeOn("B", e.stickyQueue("B"), 5*time.Second)
+	e.requireBoundTo("B")
+	env.verifyWorkflowVersioning(s, tv1, vbUnpinned, tv2.Deployment(), nil, nil)
+}

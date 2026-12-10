@@ -3148,6 +3148,9 @@ func (ms *MutableStateImpl) addWorkflowExecutionStartedEventForContinueAsNew(
 	// The new run keeps the binding only if it stays on the same task queue: the bound worker polls this task queue,
 	// not the one the new run moved to. A cron run starts unbound, and so does a run that upgrades on continue-as-new,
 	// so that a worker on the version it upgrades to starts and binds it.
+	// TODO (Shivam): MTC-1154: A run that upgrades on continue-as-new while the target version is still the bound worker's version
+	// (e.g. it sets the upgrade option on every continue-as-new) loses its binding for nothing, and its session may move
+	// to another worker. Drop the binding only when the target version differs, using History's routing info cache.
 	if taskQueue == previousExecutionInfo.GetTaskQueue() && command.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE &&
 		!nonEmptyContinueAsNewInitialBehavior {
 		inheritedSessionInfo = previousExecutionState.SessionInfo()
