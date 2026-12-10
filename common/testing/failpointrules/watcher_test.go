@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.temporal.io/server/common/dynamicconfig"
@@ -76,6 +77,28 @@ func (c *client) subscribers() int {
 	return len(c.callbacks)
 }
 
+// pollingClient does not notify, and has the value that a test sets, or none.
+type pollingClient struct {
+	mu    sync.Mutex
+	value any
+	set   bool
+}
+
+func (c *pollingClient) GetValue(dynamicconfig.Key) []dynamicconfig.ConstrainedValue {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.set {
+		return nil
+	}
+	return []dynamicconfig.ConstrainedValue{{Value: c.value}}
+}
+
+func (c *pollingClient) update(value any, set bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.value, c.set = value, set
+}
+
 // plainClient does not notify.
 type plainClient struct{ value any }
 
@@ -138,6 +161,34 @@ func (s *watcherSuite) TestApplies() {
 		s.NoError(w.Start())
 		s.Equal("plain", s.Rcv(applied))
 		w.Stop()
+	})
+
+	s.Run("a change or a removal at the next interval, for a client that does not notify", func(s *watcherSuite) {
+		s.Synctest(func(s *watcherSuite) {
+			c := &pollingClient{}
+			c.update("a", true)
+			apply, applied := recorded()
+			w := newConfigWatcher(c, key, apply, func(error) { s.Fail("unexpected error") })
+			w.pollInterval = 10 * time.Second
+			s.NoError(w.Start())
+			s.Equal("a", s.Rcv(applied))
+
+			c.update("b", true)
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			s.Equal("b", s.Rcv(applied))
+
+			c.update(nil, false)
+			time.Sleep(10 * time.Second)
+			synctest.Wait()
+			s.Nil(s.Rcv(applied))
+
+			w.Stop()
+			c.update("c", true)
+			time.Sleep(time.Minute)
+			synctest.Wait()
+			s.Empty(applied, "nothing applies after Stop")
+		})
 	})
 
 	s.Run("a change published while the first apply runs, afterwards", func(s *watcherSuite) {

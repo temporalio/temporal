@@ -22,11 +22,14 @@ const (
 	NamespaceReplicationTransportModeCHASM  = "chasm"
 )
 
+// DefaultSubscriptionPollInterval is the default poll interval for clients that cannot notify.
+const DefaultSubscriptionPollInterval = time.Minute
+
 var (
 	// keys for dynamic config itself
 	DynamicConfigSubscriptionPollInterval = NewGlobalDurationSetting(
 		"dynamicconfig.subscriptionPollInterval",
-		time.Minute,
+		DefaultSubscriptionPollInterval,
 		`Poll interval for emulating subscriptions on non-subscribable Client.`,
 	)
 
@@ -4194,17 +4197,25 @@ WorkerActivitiesPerSecond, MaxConcurrentActivityTaskPollers.
 	TestingFailpointRules = NewGlobalTypedSettingWithConverter(
 		"testing.failpointRules",
 		func(value any) (failpoint.RuleSetSpec, error) {
-			spec, err := failpoint.DecodeRules(value)
-			if err != nil {
-				return failpoint.RuleSetSpec{}, err
-			}
-			if _, err := spec.Resolve(failpointscope.RuleDimensions, 0); err != nil {
-				return failpoint.RuleSetSpec{}, err
-			}
-			return spec, nil
+			spec, _, err := DecodeTestingFailpointRules(value)
+			return spec, err
 		},
 		failpoint.RuleSetSpec{},
 		`testing.failpointRules configures the failpoint rules of servers with failpoints enabled.
 A server doesn't start with an invalid value, and keeps the previous rules if the value becomes invalid.`,
 	)
 )
+
+// DecodeTestingFailpointRules decodes the setting and resolves it against the server's failpoint
+// scope dimensions. The resolved set uses zero if the spec has no seed.
+func DecodeTestingFailpointRules(value any) (failpoint.RuleSetSpec, failpoint.RuleSet, error) {
+	spec, err := failpoint.DecodeRules(value)
+	if err != nil {
+		return failpoint.RuleSetSpec{}, failpoint.RuleSet{}, err
+	}
+	set, err := spec.Resolve(failpointscope.RuleDimensions, 0)
+	if err != nil {
+		return failpoint.RuleSetSpec{}, failpoint.RuleSet{}, err
+	}
+	return spec, set, nil
+}

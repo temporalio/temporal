@@ -9,12 +9,13 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"sync"
 	"time"
 
+	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
-	"go.temporal.io/server/common/testing/failpointscope"
 	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
@@ -32,8 +33,15 @@ var Module = fx.Options(
 	}),
 )
 
+// processSeed supplies one fallback seed per process so updates preserve the draws of unchanged rules.
+var processSeed = sync.OnceValue(func() uint64 {
+	//nolint:gosec // the seed makes a run repeatable; it is not a secret
+	return rand.Uint64()
+})
+
 type params struct {
 	fx.In
+	Config            *config.Config
 	FailpointRegistry *failpoint.Registry
 	Client            dynamicconfig.Client
 	Logger            log.Logger
@@ -48,9 +56,6 @@ type applier struct {
 
 	// The watcher serializes applies. Stop reads these fields after stopping the watcher.
 
-	// generated is the seed the server picked for a setting without one. It is picked once, so
-	// changing the rules doesn't change the draws of the rules that stay.
-	generated *uint64
 	// seed and rules are the ones last applied.
 	seed  uint64
 	rules []failpoint.Rule
@@ -71,7 +76,11 @@ func newApplierFromParams(p params) *applier {
 	if p.FailpointRegistry == nil {
 		return nil
 	}
-	return newApplier(p.FailpointRegistry, p.Client, p.Logger)
+	a := newApplier(p.FailpointRegistry, p.Client, p.Logger)
+	if interval := p.Config.Failpoints.PollInterval; interval > 0 {
+		a.watcher.pollInterval = interval
+	}
+	return a
 }
 
 // start applies the setting. It fails if the setting is invalid, so the server doesn't start
@@ -82,8 +91,9 @@ func (a *applier) start(context.Context) error {
 		tag.Key(dynamicconfig.TestingFailpointRules.Key().String()),
 		tag.NewBoolTag("notifying-client", notifying))
 	if !notifying {
-		a.logger.Warn("The dynamic config client does not notify of changes; changes to the failpoint rules need a restart",
-			tag.Key(dynamicconfig.TestingFailpointRules.Key().String()))
+		a.logger.Warn("The dynamic config client does not notify of changes; the failpoint rules are read again at a fixed interval",
+			tag.Key(dynamicconfig.TestingFailpointRules.Key().String()),
+			tag.NewDurationTag("poll-interval", a.watcher.pollInterval))
 	}
 	if err := a.watcher.Start(); err != nil {
 		return invalidValueError(err)
@@ -111,13 +121,12 @@ func (a *applier) stop(ctx context.Context) error {
 }
 
 func (a *applier) applyValue(raw any) error {
-	spec, err := failpoint.DecodeRules(raw)
+	spec, set, err := dynamicconfig.DecodeTestingFailpointRules(raw)
 	if err != nil {
 		return err
 	}
-	set, err := spec.Resolve(failpointscope.RuleDimensions, a.seedOf(spec, len(spec.Rules) > 0))
-	if err != nil {
-		return err
+	if spec.Seed == nil && len(set.Rules) > 0 {
+		set.Seed = processSeed()
 	}
 	seed, rules := set.Seed, set.Rules
 	// Without rules to install or remove, the registry is not ours to change: a test can pass one that
@@ -129,8 +138,16 @@ func (a *applier) applyValue(raw any) error {
 	if len(rules) > 0 && a.stopTrace == nil {
 		a.stopTrace = a.registry.Observe(failpoint.TraceTo(a.traceOut))
 	}
-	if err := a.registry.SetRules(set); err != nil {
+	matchedPrevious, err := a.registry.SetRulesAndCheckPrevious(set, failpoint.RuleSet{
+		Seed:  a.seed,
+		Rules: a.rules,
+	})
+	if err != nil {
 		return err
+	}
+	if !matchedPrevious {
+		a.logger.Info("Superseded failpoint rules installed outside dynamic config",
+			tag.Key(dynamicconfig.TestingFailpointRules.Key().String()))
 	}
 	switch {
 	case len(rules) == 0 && len(a.rules) > 0:
@@ -145,22 +162,6 @@ func (a *applier) applyValue(raw any) error {
 	}
 	a.seed, a.rules = seed, rules
 	return nil
-}
-
-// seedOf returns the setting's seed. Without one, it returns a seed the server picks the first time
-// rules need one.
-func (a *applier) seedOf(spec failpoint.RuleSetSpec, needed bool) uint64 {
-	if spec.Seed != nil {
-		return *spec.Seed
-	}
-	if needed && a.generated == nil {
-		//nolint:gosec // the seed makes a run repeatable; it is not a secret
-		a.generated = new(rand.Uint64())
-	}
-	if a.generated == nil {
-		return 0
-	}
-	return *a.generated
 }
 
 func invalidValueError(err error) error {

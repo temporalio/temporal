@@ -7,6 +7,8 @@ import (
 	"errors"
 
 	"go.temporal.io/server/api/failpointservice/v1"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/testx/failpoint"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -16,10 +18,17 @@ type handler struct {
 	failpointservice.UnimplementedFailpointServiceServer
 
 	registrations registrations
+	logger        log.Logger
 }
 
-func newHandler(registry *failpoint.Registry) *handler {
-	return &handler{registrations: registrations{registry: registry, owned: make(map[string][]registration)}}
+func newHandler(registry *failpoint.Registry, logger log.Logger) *handler {
+	return &handler{
+		registrations: registrations{
+			registry: registry,
+			owned:    make(map[string][]registration),
+		},
+		logger: logger,
+	}
 }
 
 func (h *handler) InjectReturn(_ context.Context, request *failpointservice.InjectReturnRequest) (*failpointservice.InjectReturnResponse, error) {
@@ -134,5 +143,6 @@ func (h *handler) ApplyRules(_ context.Context, request *failpointservice.ApplyR
 	if err := h.registrations.registry.SetRules(set); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
+	h.logger.Info("Applied failpoint rules through FailpointService", tag.NewUInt64("failpoint-seed", set.Seed))
 	return &failpointservice.ApplyRulesResponse{}, nil
 }

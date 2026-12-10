@@ -63,6 +63,9 @@ type (
 		// It is false by default. A registry passed with temporal.WithFailpointRegistry is used
 		// regardless of it.
 		Enabled bool `yaml:"enabled"`
+		// PollInterval is how often to read failpoint rules from a dynamic config client that
+		// cannot notify. A non-positive interval uses the dynamic config subscription default.
+		PollInterval time.Duration `yaml:"pollInterval"`
 	}
 
 	// Service contains the service specific config items
