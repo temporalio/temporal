@@ -175,7 +175,6 @@ print-go-version:
 LINT_CODE_TARGETS ?= ./...
 GOLANGCI_LINT_BASE_REV ?= $(MAIN_BRANCH)
 GOLANGCI_LINT_FIX ?= true
-USE_ONELINT ?= true
 
 # Return the path to binary $(1) from mise tool $(2), installing it if needed.
 # Require an entry in mise.toml to prevent falling back to latest.
@@ -186,7 +185,6 @@ mise-tool = $(or \
 	$(error Cannot resolve $(1); check mise.toml and run mise install))
 
 GOLANGCI_LINT_BOOTSTRAP = $(call mise-tool,golangci-lint,go:github.com/golangci/golangci-lint/v2/cmd/golangci-lint)
-GOLANGCI_LINT := $(ROOT)/.bin/golangci-lint
 ONELINT ?= $(call mise-tool,onelint,go:github.com/temporalio/onelint)
 ONELINT_GO = PATH="$(dir $(GOLANGCI_LINT_BOOTSTRAP)):$$PATH" $(ONELINT)
 ONELINT_ACTION = $(if $(filter true,$(GOLANGCI_LINT_FIX)),fix,check)
@@ -307,14 +305,9 @@ lint: lint-code lint-actions lint-api lint-protos lint-yaml
 
 lint-actions:
 	@printf $(COLOR) "Linting GitHub actions..."
-ifeq ($(USE_ONELINT),true)
 	@PATH="$(dir $(ACTIONLINT)):$(dir $(SHELLCHECK)):$$PATH" $(ONELINT) check --timeout 10m --only actionlint
-else
-	@mise exec shellcheck -- $(ACTIONLINT)
-endif
 
 .PHONY: lint-code lint-code-fast
-ifeq ($(USE_ONELINT),true)
 # new-only filters reported issues after analysis. --changed also limits package inputs.
 lint-code-fast: ONELINT_LINT_SCOPE = --changed $(if $(CI),,--fast)
 lint-code-fast: lint-code
@@ -332,50 +325,6 @@ lint-code:
 	$(call lint-onelint-go,$(ALL_TEST_TAGS),$(LINT_CODE_TARGETS))
 	@printf $(COLOR) "Linting code with temporal_minimal..."
 	$(call lint-onelint-go,$(MINIMAL_TEST_TAGS),$(MINIMAL_VARIANT_DIRS))
-else
-# --new-from-rev filters reported issues _after_ analysis; this target also reduces package inputs _before_ analysis.
-lint-code-fast:
-	@if ! git rev-parse --verify --quiet "$(GOLANGCI_LINT_BASE_REV)^{commit}" >/dev/null; then \
-		printf $(RED) "GOLANGCI_LINT_BASE_REV=$(GOLANGCI_LINT_BASE_REV) is not a known commit; fetch it or override GOLANGCI_LINT_BASE_REV"; \
-		exit 1; \
-	fi
-	@base=$$(git merge-base HEAD "$(GOLANGCI_LINT_BASE_REV)"); \
-	targets=$$({ \
-		git diff --no-renames --name-only "$$base" -- '*.go'; \
-		git ls-files --others --exclude-standard -- '*.go'; \
-	} | sed 's|^|./|; s|/[^/]*$$||' | sort -u \
-	  | grep -v "^\./common/testx/" \
-	  | while read -r dir; do [ -d "$$dir" ] && printf '%s ' "$$dir"; done); \
-	if [ -z "$$targets" ]; then \
-		printf $(COLOR) "No changed Go packages to lint."; \
-	else \
-		$(MAKE) GOLANGCI_LINT_BASE_REV="$$base" LINT_CODE_TARGETS="$$targets" lint-code; \
-	fi
-
-# Lints the Go packages $(2) with the build tags $(1).
-define lint-go
-	@$(GOLANGCI_LINT) run \
-		--verbose \
-		--build-tags $(1) \
-		--timeout 10m \
-		--fix=$(GOLANGCI_LINT_FIX) \
-		--new-from-rev=$(GOLANGCI_LINT_BASE_REV) \
-		--config=.github/.golangci.yml \
-		$(2)
-	@go vet -tags $(1) -vettool="$(ERRORTYPE)" -style-check=false $(2)
-endef
-
-lint-code: $(GOLANGCI_LINT)
-	@printf $(COLOR) "Linting code..."
-	$(call lint-go,$(ALL_TEST_TAGS),$(LINT_CODE_TARGETS))
-	@printf $(COLOR) "Linting code with temporal_minimal..."
-	$(call lint-go,$(MINIMAL_TEST_TAGS),$(MINIMAL_VARIANT_DIRS))
-endif
-
-$(GOLANGCI_LINT): .github/.custom-gcl.yml \
-		common/testx/parallelsuitelint/*.go common/testx/parallelsuitelint/golangci/*.go \
-		common/testx/parallelsuitelint/go.mod common/testx/parallelsuitelint/go.sum
-	@cd .github && GOWORK=off $(GOLANGCI_LINT_BOOTSTRAP) custom
 
 lint-yaml:
 	@printf $(COLOR) "Checking YAML formatting..."
@@ -407,19 +356,6 @@ lint-protos: $(INTERNAL_BINPB) $(CHASM_BINPB)
 
 fmt: fmt-gofix fmt-imports fmt-protos fmt-yaml
 
-# Some fixes enable others (e.g. rangeint may expose minmax opportunities),
-# so - as recommended by the Go team - we run go fix in a loop until it reaches
-# a fixed point. We check for "files updated" in the output rather than relying
-# on the exit code alone, since go fix can exit non-zero without actually
-# modifying any files (see https://github.com/golang/go/issues/77482).
-#
-# Note: go fix automatically skips generated files.
-#
-# embedlit is disabled because it rewrites large parts of the codebase.
-GOFIX_FLAGS ?= -embedlit=false
-GOFIX_MAX_ITERATIONS ?= 5
-
-ifeq ($(USE_ONELINT),true)
 fmt-gofix:
 	@printf $(COLOR) "Run go fix..."
 	@$(ONELINT) fix --timeout 10m --target untagged --only gofix $(ONELINT_FORMAT_PATHS)
@@ -427,20 +363,6 @@ fmt-gofix:
 fmt-imports:
 	@printf $(COLOR) "Formatting Go code and imports..."
 	@$(ONELINT_GO) fmt --timeout 10m --only go-format $(ONELINT_FORMAT_PATHS)
-else
-fmt-gofix:
-	@printf $(COLOR) "Run go fix..."
-	@n=0; while [ $$n -lt $(GOFIX_MAX_ITERATIONS) ]; do \
-		output=$$(go fix $(GOFIX_FLAGS) ./... 2>&1); \
-		echo "$$output"; \
-		if ! echo "$$output" | grep -q "files updated"; then break; fi; \
-		n=$$((n + 1)); \
-		printf $(COLOR) "Re-running go fix..."; \
-	done; \
-	if [ $$n -ge $(GOFIX_MAX_ITERATIONS) ]; then echo "ERROR: go fix did not converge after $(GOFIX_MAX_ITERATIONS) iterations"; exit 1; fi
-
-fmt-imports: fmt-imports-gci
-endif
 
 .PHONY: fmt-imports-gci
 fmt-imports-gci: # Don't get confused, there is a single linter called gci, which is a part of the mega linter we use is called golangci-lint.
