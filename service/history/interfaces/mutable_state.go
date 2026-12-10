@@ -41,8 +41,10 @@ import (
 )
 
 // StickyClearReason is why a caller clears the workflow's sticky queue. It decides whether a binding to a multi-session
-// worker is released. A workflow not bound to a session worker is always cleared, and a binding to a single-session
-// worker is released only when the worker is lost before the workflow completes its first workflow task.
+// worker is released. A workflow not bound to a session worker is always cleared. A binding to a single-session worker
+// is released only before the workflow completes its first workflow task, when Matching refuses the workflow's task:
+// Matching failed to persist the worker's assignment after History bound the workflow, or the worker's version is no
+// longer current.
 type StickyClearReason int
 
 const (
