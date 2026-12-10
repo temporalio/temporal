@@ -7,6 +7,8 @@ import (
 	"go.temporal.io/server/common/streambatcher"
 )
 
+// TODO(fc): make batcher options namespace-level settings?
+
 var defaultServerBatcherOptions = streambatcher.BatcherOptions{
 	MaxItems:      100,
 	MinDelay:      5 * time.Millisecond,
@@ -14,6 +16,7 @@ var defaultServerBatcherOptions = streambatcher.BatcherOptions{
 	IdleTime:      time.Minute,
 	ClearInterval: time.Hour,
 }
+
 var ServerBatcherOptions = dynamicconfig.NewGlobalTypedSetting(
 	"flowcontrol.concurrency.serverBatcher",
 	defaultServerBatcherOptions,
