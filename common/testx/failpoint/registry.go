@@ -214,10 +214,5 @@ func (r *Registry) fireRule(key registryKey, scope Scope) bool {
 	if list == nil || key.name == "" {
 		return false
 	}
-	for _, c := range list.candidates(key) {
-		if c.rule.Scope.matches(scope) {
-			return c.fire(list.seed, scope)
-		}
-	}
-	return false
+	return list.decide(key, scope)
 }

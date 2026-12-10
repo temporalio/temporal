@@ -49,20 +49,30 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 	return nil
 }
 
+// decide returns whether the first rule that matches the key and the scope fires. That rule decides
+// even if it did not activate the key or the draw missed its faults: no later rule gets a say.
+func (l *ruleList) decide(key registryKey, scope Scope) bool {
+	for _, c := range l.candidates(key) {
+		if c.rule.Scope.matches(scope) {
+			return c.fire(l.seed, scope)
+		}
+	}
+	return false
+}
+
 func (l *ruleList) candidates(key registryKey) []candidate {
 	if cs, ok := l.byKey.load(key); ok {
 		return cs
 	}
-	name := keyName(key.name)
 	keysMu.Lock()
 	noChaos := declaredKeys[key.name].noChaos
 	keysMu.Unlock()
 	var cs []candidate
 	for _, rule := range l.rules {
-		if !rule.Key.matches(name) || (noChaos && !rule.Key.exact()) {
+		if !rule.Key.matches(key.name) || (noChaos && !rule.Key.exact()) {
 			continue
 		}
-		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, name)})
+		cs = append(cs, candidate{rule: rule, key: rule.keyState(l.seed, key.name)})
 	}
 	cs, _ = l.byKey.loadOrStore(key, cs)
 	return cs
@@ -75,14 +85,14 @@ type ruleState struct {
 	// cutoffs are the cutoffs of the faults, in the same order.
 	cutoffs []uint64
 	// keys holds the keyState per key name the rule applies to.
-	keys syncMap[keyName, *keyState]
+	keys syncMap[string, *keyState]
 }
 
-func (r *ruleState) keyState(seed uint64, name keyName) *keyState {
+func (r *ruleState) keyState(seed uint64, name string) *keyState {
 	if st, ok := r.keys.load(name); ok {
 		return st
 	}
-	mix := nameMix(string(name))
+	mix := nameMix(name)
 	st, _ := r.keys.loadOrStore(name, &keyState{activated: float64(draw(seed, mix, 0))/drawRange < r.ActivationProbability, nameMix: mix})
 	return st
 }
@@ -96,7 +106,7 @@ func (c candidate) fire(seed uint64, scope Scope) bool {
 	if !c.key.activated {
 		return false
 	}
-	n := c.key.counter(scope).Add(1)
+	n := c.key.next(scope)
 	_, fired := c.rule.faultAt(draw(seed, c.key.nameMix, n))
 	return fired
 }
@@ -133,24 +143,25 @@ type keyState struct {
 	overflow    atomic.Uint64
 }
 
-func (k *keyState) counter(scope Scope) *atomic.Uint64 {
+// next returns the number of the next execution of the key under the scope.
+func (k *keyState) next(scope Scope) uint64 {
+	return k.counter(scopeKeyOf(scope)).Add(1)
+}
+
+// scopeKeyOf returns the key of the counter of a scope: its first maxScopeValues pairs, sorted. A scope
+// of more pairs is sorted before it is cut, so the same pairs select the same counter in any order.
+func scopeKeyOf(scope Scope) scopeKey {
 	var key scopeKey
 	if len(scope) > len(key) {
-		sorted := slices.Clone(scope)
-		slices.SortFunc(sorted, compareScopeValues)
-		copy(key[:], sorted)
-	} else {
-		n := copy(key[:], scope)
-		for i := 1; i < n; i++ {
-			value := key[i]
-			j := i
-			for j > 0 && compareScopeValues(value, key[j-1]) < 0 {
-				key[j] = key[j-1]
-				j--
-			}
-			key[j] = value
-		}
+		scope = slices.Clone(scope)
+		slices.SortFunc(scope, compareScopeValues)
 	}
+	n := copy(key[:], scope)
+	slices.SortFunc(key[:n], compareScopeValues)
+	return key
+}
+
+func (k *keyState) counter(key scopeKey) *atomic.Uint64 {
 	if c, ok := k.counters.load(key); ok {
 		return c
 	}

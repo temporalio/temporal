@@ -28,12 +28,12 @@ func (s RuleSetSpec) Resolve(dimensions map[string]Dimension, fallbackSeed uint6
 		}
 		rules[i] = rule
 	}
-	// A throwaway registry validates the rules as a real one will.
+	// The rules are validated as Registry.SetRules will validate them.
 	set := RuleSet{Seed: fallbackSeed, Rules: rules}
 	if s.Seed != nil {
 		set.Seed = *s.Seed
 	}
-	if err := NewRegistry().SetRules(set); err != nil {
+	if err := set.validate(); err != nil {
 		return RuleSet{}, fmt.Errorf("invalid failpoint rules: %w", err)
 	}
 	return set, nil

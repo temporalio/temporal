@@ -119,5 +119,5 @@ func (r Rule) Equal(other Rule) bool {
 // is conservative: it compares key patterns as text, which finds a pattern before an exact name and
 // a pattern before a narrower one, and it does not find every case.
 func (r Rule) shadows(later Rule) bool {
-	return r.Key.matches(keyName(later.Key)) && r.Scope.subsetOf(later.Scope)
+	return r.Key.matches(string(later.Key)) && r.Scope.subsetOf(later.Scope)
 }

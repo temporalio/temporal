@@ -2,8 +2,6 @@ package failpoint
 
 import "strings"
 
-type keyName string
-
 // KeyPattern selects keys by name. "*" matches any text, including none, anywhere in the name;
 // there is no other syntax. A pattern without "*" names one key exactly. Key names cannot contain
 // "*", so every key name is also the pattern that selects only that key.
@@ -13,9 +11,9 @@ func (p KeyPattern) exact() bool {
 	return !strings.Contains(string(p), "*")
 }
 
-func (p KeyPattern) matches(name keyName) bool {
+func (p KeyPattern) matches(name string) bool {
 	parts := strings.Split(string(p), "*")
-	text := string(name)
+	text := name
 	if len(parts) == 1 {
 		return string(p) == text
 	}
