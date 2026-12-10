@@ -2,6 +2,7 @@ package contextutil
 
 import (
 	"context"
+	"iter"
 	"time"
 )
 
@@ -42,21 +43,24 @@ func WithDeadlineBuffer(
 // The returned context has the values of the context in ctxs with the latest deadline, and it
 // has that deadline. It is not canceled when any of ctxs is canceled. If any of ctxs has no
 // deadline, the returned context has the values of the first such context and no deadline.
-// At least one context must be passed; it panics if called with none.
+// ctxs must yield at least one context; it panics if it yields none. It stops iterating ctxs
+// once it finds a context with no deadline.
 // As with context.WithDeadline, the caller must call the returned CancelFunc as soon as the
 // operation is done. Otherwise the returned context's timer is not released until the deadline
 // passes.
-func WithLatestDeadline(ctxs ...context.Context) (context.Context, context.CancelFunc) {
-	latest := ctxs[0]
-	latestDeadline, hasDeadline := latest.Deadline()
-	for _, ctx := range ctxs[1:] {
+func WithLatestDeadline(ctxs iter.Seq[context.Context]) (context.Context, context.CancelFunc) {
+	var latest context.Context
+	var latestDeadline time.Time
+	hasDeadline := true
+	for ctx := range ctxs {
+		if deadline, ok := ctx.Deadline(); latest == nil || !ok || deadline.After(latestDeadline) {
+			latest, latestDeadline, hasDeadline = ctx, deadline, ok
+		}
 		if !hasDeadline {
 			break
 		}
-		if deadline, ok := ctx.Deadline(); !ok || deadline.After(latestDeadline) {
-			latest, latestDeadline, hasDeadline = ctx, deadline, ok
-		}
 	}
+	// context.WithoutCancel panics if ctxs yielded nothing and latest is nil.
 	detached := context.WithoutCancel(latest)
 	if !hasDeadline {
 		return context.WithCancel(detached)
