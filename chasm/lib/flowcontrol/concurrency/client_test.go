@@ -199,26 +199,41 @@ func TestBatchingClientPropagatesBatchError(t *testing.T) {
 	}
 }
 
-func TestBatchingClientUsesActiveRequestContext(t *testing.T) {
+func TestBatchingClientUsesLatestDeadline(t *testing.T) {
+	t.Parallel()
+
 	type contextKey struct{}
-	canceledCtx, cancel := context.WithCancel(t.Context())
-	cancel()
-	activeCtx := context.WithValue(t.Context(), contextKey{}, "active")
+	now := time.Now()
+	latestDeadline := now.Add(time.Hour)
+	earlyCtx, cancelEarly := context.WithDeadline(t.Context(), now.Add(time.Minute))
+	defer cancelEarly()
+	lateCtx, cancelLate := context.WithDeadline(context.WithValue(t.Context(), contextKey{}, "late"), latestDeadline)
+	cancelLate()
+
+	var batchCtx context.Context
 	client := &BatchingClient{ConcurrencyServiceClient: &testClient{batch: func(
 		ctx context.Context,
 		_ *fcpb.ConcurrencyServiceBatchRequest,
 		_ ...grpc.CallOption,
 	) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-		require.Equal(t, "active", ctx.Value(contextKey{}))
+		batchCtx = ctx
+		require.NoError(t, ctx.Err())
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		require.Equal(t, latestDeadline, deadline)
+		require.Equal(t, "late", ctx.Value(contextKey{}))
 		return &fcpb.ConcurrencyServiceBatchResponse{}, nil
 	}}}
 
 	results := client.applyBatch(clientBatchKey{}, []clientBatchItem{
-		{ctx: canceledCtx, req: &fcpb.ConcurrencyServiceBatchRequest{}},
-		{ctx: activeCtx, req: &fcpb.ConcurrencyServiceBatchRequest{}},
+		{ctx: earlyCtx, req: &fcpb.ConcurrencyServiceBatchRequest{}},
+		{ctx: lateCtx, req: &fcpb.ConcurrencyServiceBatchRequest{}},
 	})
+	require.Len(t, results, 2)
 	require.NoError(t, results[0].err)
 	require.NoError(t, results[1].err)
+	require.NotNil(t, batchCtx)
+	require.ErrorIs(t, batchCtx.Err(), context.Canceled)
 }
 
 func TestBatchingClientCallOptionsBypassBatching(t *testing.T) {
