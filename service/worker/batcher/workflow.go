@@ -35,10 +35,14 @@ const (
 	BatchOperationStatsMemo = "batch_operation_stats"
 	// BatchOperationVisibilityQueryMemo stores the batch operation's visibility query in memo
 	BatchOperationVisibilityQueryMemo = "batch_operation_visibility_query"
-	// BatchOperationExecutionsMemo stores the batch operation's explicit target
-	// executions (as opposed to a visibility query) in memo, encoded as a
-	// []*commonpb.Execution.
+	// BatchOperationExecutionsMemo stored the batch operation's explicit target
+	// executions in memo, encoded as a []*commonpb.Execution. It is no longer
+	// written, since the list can exceed the memo size limit, but is still read
+	// for batch operations started by older frontends.
 	BatchOperationExecutionsMemo = "batch_operation_executions"
+	// BatchOperationExecutionCountMemo stores the number of explicit target
+	// executions in memo; the executions themselves are in the workflow input.
+	BatchOperationExecutionCountMemo = "batch_operation_execution_count"
 	// Workflow batch operation memo type strings retain their legacy persisted
 	// values so pre-upgrade frontends can read jobs started during a rollout.
 

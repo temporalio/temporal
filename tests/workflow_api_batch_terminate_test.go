@@ -277,3 +277,43 @@ func (s *WorkflowAPIBatchTerminateClientTestSuite) TestWorkflowBatchTerminate_Ta
 	s.Error(err)
 	s.Contains(err.Error(), "target_executions[0]")
 }
+
+// TestWorkflowBatchTerminate_ExecutionListLargerThanMemoLimit verifies that an
+// explicit execution list whose encoding exceeds limit.memoSize.error can still
+// start a batch, and that DescribeBatchOperation still reports every execution.
+// The list used to be copied into the batch workflow's memo, which failed the
+// start once it outgrew the memo size limit.
+func (s *WorkflowAPIBatchTerminateClientTestSuite) TestWorkflowBatchTerminate_ExecutionListLargerThanMemoLimit() {
+	const memoSizeLimit = 2 * 1024
+	env := testcore.NewEnv(
+		s.T(),
+		testcore.WithWorkerService("batch operations"),
+		testcore.WithDynamicConfig(dynamicconfig.MemoSizeLimitError, memoSizeLimit),
+	)
+	ctx := s.Context()
+
+	// The targets need not exist: the test is about starting and describing
+	// the batch, not about what the batch does to each target.
+	executions := make([]*commonpb.WorkflowExecution, 100)
+	for i := range executions {
+		executions[i] = &commonpb.WorkflowExecution{WorkflowId: uuid.NewString(), RunId: uuid.NewString()}
+	}
+	targetExecutions := toTargetExecutions(executions)
+	encoded, err := payloads.Encode(targetExecutions)
+	s.NoError(err)
+	s.Greater(encoded.Size(), memoSizeLimit, "the execution list must not fit in the memo")
+
+	jobID := uuid.NewString()
+	_, err = env.FrontendClient().StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+		Namespace: env.Namespace().String(),
+		Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
+			TerminationOperation: &batchpb.BatchOperationTermination{Identity: "batch-terminator"},
+		},
+		JobId:            jobID,
+		Reason:           "test",
+		TargetExecutions: targetExecutions,
+	})
+	s.NoError(err)
+
+	assertWorkflowBatchOperationType(ctx, s.T(), env, jobID, enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW, "", targetExecutions)
+}

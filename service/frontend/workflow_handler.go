@@ -5968,6 +5968,14 @@ func (wh *WorkflowHandler) StartBatchOperation(
 		return nil, err
 	}
 
+	//nolint:staticcheck // SA1019: Executions is deprecated but still counts toward the limit
+	executionCount := len(request.GetExecutions()) + len(request.GetTargetExecutions())
+	if maxExecutionCount := wh.config.MaxExecutionCountBatchOperation(request.GetNamespace()); executionCount > maxExecutionCount {
+		return nil, serviceerror.NewInvalidArgumentf(
+			"batch operation lists %d executions, exceeding the limit of %d; use a visibility query for larger batches",
+			executionCount, maxExecutionCount)
+	}
+
 	// Validate visibility query syntax before starting the batch workflow.
 	// Malformed queries (e.g. "()") would otherwise cause the batch activity
 	// to retry indefinitely since the error is not marked non-retryable.
@@ -6097,12 +6105,13 @@ func (wh *WorkflowHandler) StartBatchOperation(
 	if len(visibilityQuery) > 0 {
 		memo.Fields[batcher.BatchOperationVisibilityQueryMemo] = payload.EncodeString(visibilityQuery)
 	}
-	if executions := batchOperationExecutionsFromRequest(request); len(executions) > 0 {
-		executionsPayload, err := payload.Encode(executions)
+	// Memo has only count, because list can exceed the memo size limit. Describe reads workflow input.
+	if executionCount > 0 {
+		countPayload, err := payload.Encode(executionCount)
 		if err != nil {
 			return nil, err
 		}
-		memo.Fields[batcher.BatchOperationExecutionsMemo] = executionsPayload
+		memo.Fields[batcher.BatchOperationExecutionCountMemo] = countPayload
 	}
 
 	// Add predefined search attributes
@@ -6245,6 +6254,47 @@ func batchOperationExecutionsFromRequest(request *workflowservice.StartBatchOper
 		})
 	}
 	return result
+}
+
+// batchOperationExecutionsFromInput reads the explicit target executions of a batch
+// operation from the input in its WorkflowExecutionStarted event.
+func (wh *WorkflowHandler) batchOperationExecutionsFromInput(
+	ctx context.Context,
+	nsName string,
+	execution *commonpb.WorkflowExecution,
+) ([]*commonpb.Execution, error) {
+	namespaceID, err := wh.namespaceRegistry.GetNamespaceID(namespace.Name(nsName))
+	if err != nil {
+		return nil, err
+	}
+	resp, err := wh.historyClient.GetWorkflowExecutionHistory(ctx, &historyservice.GetWorkflowExecutionHistoryRequest{
+		NamespaceId: namespaceID.String(),
+		Request: &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace:       nsName,
+			Execution:       execution,
+			MaximumPageSize: 1,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	// With history.sendRawHistoryBetweenInternalServices, events arrive in the outer History.
+	events := resp.GetHistory().GetEvents()
+	if len(events) == 0 {
+		events = resp.GetResponse().GetHistory().GetEvents()
+	}
+	if len(events) == 0 {
+		return nil, serviceerror.NewInternal("batch operation history has no events")
+	}
+	attributes := events[0].GetWorkflowExecutionStartedEventAttributes()
+	if attributes == nil {
+		return nil, serviceerror.NewInternalf("batch operation history starts with %v", events[0].GetEventType())
+	}
+	var input batchspb.BatchOperationInput
+	if err := payloads.Decode(attributes.GetInput(), &input); err != nil {
+		return nil, err
+	}
+	return batchOperationExecutionsFromRequest(input.GetRequest()), nil
 }
 
 func (wh *WorkflowHandler) StopBatchOperation(
@@ -6408,11 +6458,16 @@ func (wh *WorkflowHandler) DescribeBatchOperation(
 		}
 	}
 
-	// The explicit target executions are recorded in the memo at start time for
-	// batch operations started by execution list rather than visibility query.
+	// The explicit target executions were previously recorded in memo, but
+	// now only the count is recorded, and the list is in the workflow input.
 	var executions []*commonpb.Execution
 	if executionsPayload, ok := memo[batcher.BatchOperationExecutionsMemo]; ok {
 		if err = payload.Decode(executionsPayload, &executions); err != nil {
+			return nil, err
+		}
+	} else if _, ok := memo[batcher.BatchOperationExecutionCountMemo]; ok {
+		executions, err = wh.batchOperationExecutionsFromInput(ctx, request.GetNamespace(), executionInfo.GetExecution())
+		if err != nil {
 			return nil, err
 		}
 	}
