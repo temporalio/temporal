@@ -3,6 +3,7 @@ package matching
 import (
 	"container/list"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -13,29 +14,39 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives/timestamp"
 	testutil "go.temporal.io/server/common/testing"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/service/matching/counter"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+// awaitQuickly polls in-memory state every 10ms for up to 5s.
+var awaitQuickly = await.Options(await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 
 type BacklogManagerTestSuite struct {
 	suite.Suite
 
 	cfgcli     *dynamicconfig.MemoryClient
 	cfgcol     *dynamicconfig.Collection
-	newMatcher bool
 	fairness   bool
 	logger     *testlogger.TestLogger
 	blm        backlogManager
@@ -43,28 +54,27 @@ type BacklogManagerTestSuite struct {
 	cancelCtx  context.CancelFunc
 	taskMgr    *testTaskManager
 	ptqMgr     *MockphysicalTaskQueueManager
+	metricsCap *metricstest.CaptureHandler
 
 	capturedTasksLock  sync.Mutex
 	capturedTasksSlice []*internalTask
 }
 
-func TestBacklogManager_Classic_Suite(t *testing.T) {
-	t.Parallel()
-	suite.Run(t, &BacklogManagerTestSuite{newMatcher: false})
-}
-
 func TestBacklogManager_Pri_Suite(t *testing.T) {
 	t.Parallel()
-	suite.Run(t, &BacklogManagerTestSuite{newMatcher: true})
+	suite.Run(t, &BacklogManagerTestSuite{})
 }
 
 func TestBacklogManager_Fair_Suite(t *testing.T) {
 	t.Parallel()
-	suite.Run(t, &BacklogManagerTestSuite{newMatcher: true, fairness: true})
+	suite.Run(t, &BacklogManagerTestSuite{fairness: true})
 }
 
 func (s *BacklogManagerTestSuite) SetupTest() {
+	s.capturedTasksLock.Lock()
 	s.capturedTasksSlice = nil
+	s.capturedTasksLock.Unlock()
+
 	s.controller = gomock.NewController(s.T())
 	s.logger = testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
 	if s.fairness {
@@ -72,6 +82,11 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 	} else {
 		s.taskMgr = newTestTaskManager(s.logger)
 	}
+
+	// A capture handler discards recordings while no capture is active (see
+	// CaptureHandler.record), so it behaves like a noop handler for tests that
+	// don't call StartCapture.
+	s.metricsCap = metricstest.NewCaptureHandler()
 
 	s.cfgcli = dynamicconfig.NewMemoryClient()
 	s.cfgcol = dynamicconfig.NewCollection(s.cfgcli, s.logger)
@@ -83,8 +98,10 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 
 	s.ptqMgr = NewMockphysicalTaskQueueManager(s.controller)
 	s.ptqMgr.EXPECT().QueueKey().Return(queue).AnyTimes()
-	s.ptqMgr.EXPECT().ProcessSpooledTask(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
 	s.ptqMgr.EXPECT().GetFairnessWeightOverrides().AnyTimes().Return(fairnessWeightOverrides{ /* To avoid deadlock with gomock method */ })
+	s.ptqMgr.EXPECT().StartScaleManager(gomock.Any()).AnyTimes()
+	// New task queues assume the other table may have tasks (to allow migration), so draining gets set up.
+	s.ptqMgr.EXPECT().SetupDraining().AnyTimes()
 
 	var ctx context.Context
 	ctx, s.cancelCtx = context.WithCancel(context.Background())
@@ -99,11 +116,11 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 			s.logger,
 			s.logger,
 			nil,
-			metrics.NoopMetricsHandler,
+			s.metricsCap,
 			func() counter.Counter { return counter.NewMapCounter(1000) },
 			false,
 		)
-	} else if s.newMatcher {
+	} else {
 		s.blm = newPriBacklogManager(
 			ctx,
 			s.ptqMgr,
@@ -112,19 +129,8 @@ func (s *BacklogManagerTestSuite) SetupTest() {
 			s.logger,
 			s.logger,
 			nil,
-			metrics.NoopMetricsHandler,
+			s.metricsCap,
 			false,
-		)
-	} else {
-		s.blm = newBacklogManager(
-			ctx,
-			s.ptqMgr,
-			tlCfg,
-			s.taskMgr,
-			s.logger,
-			s.logger,
-			nil,
-			metrics.NoopMetricsHandler,
 		)
 	}
 }
@@ -150,60 +156,6 @@ func (s *BacklogManagerTestSuite) capturedTasks() []*internalTask {
 	return slices.Clone(s.capturedTasksSlice)
 }
 
-func (s *BacklogManagerTestSuite) TestReadLevelForAllExpiredTasksInBatch() {
-	if s.newMatcher {
-		s.T().Skip("not compatible with new backlog manager")
-	}
-	blm := s.blm.(*backlogManagerImpl)
-
-	s.NoError(blm.taskWriter.initReadWriteState())
-	s.Equal(int64(1), blm.getDB().rangeID)
-	s.Equal(int64(0), blm.taskAckManager.getAckLevel())
-	s.Equal(int64(0), blm.taskAckManager.getReadLevel())
-
-	// Add all expired tasks
-	tasks := []*persistencespb.AllocatedTaskInfo{
-		{
-			Data: &persistencespb.TaskInfo{
-				ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(-60),
-				CreateTime: timestamp.TimeNowPtrUtcAddSeconds(-60 * 60),
-			},
-			TaskId: 11,
-		},
-		{
-			Data: &persistencespb.TaskInfo{
-				ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(-60),
-				CreateTime: timestamp.TimeNowPtrUtcAddSeconds(-60 * 60),
-			},
-			TaskId: 12,
-		},
-	}
-
-	s.NoError(blm.taskReader.addTasksToBuffer(context.TODO(), tasks))
-	s.Equal(int64(0), blm.taskAckManager.getAckLevel())
-	s.Equal(int64(12), blm.taskAckManager.getReadLevel())
-
-	// Now add a mix of valid and expired tasks
-	s.NoError(blm.taskReader.addTasksToBuffer(context.TODO(), []*persistencespb.AllocatedTaskInfo{
-		{
-			Data: &persistencespb.TaskInfo{
-				ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(-60),
-				CreateTime: timestamp.TimeNowPtrUtcAddSeconds(-60 * 60),
-			},
-			TaskId: 13,
-		},
-		{
-			Data: &persistencespb.TaskInfo{
-				ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(-60),
-				CreateTime: timestamp.TimeNowPtrUtcAddSeconds(-60 * 60),
-			},
-			TaskId: 14,
-		},
-	}))
-	s.Equal(int64(0), blm.taskAckManager.getAckLevel())
-	s.Equal(int64(14), blm.taskAckManager.getReadLevel())
-}
-
 func (s *BacklogManagerTestSuite) TestTaskWriterShutdown() {
 	s.blm.Start()
 	defer s.blm.Stop()
@@ -218,97 +170,6 @@ func (s *BacklogManagerTestSuite) TestTaskWriterShutdown() {
 
 	err = s.blm.SpoolTask(&persistencespb.TaskInfo{})
 	s.Error(err)
-}
-
-func (s *BacklogManagerTestSuite) TestReadBatchDone() {
-	if s.newMatcher {
-		s.T().Skip("not compatible with new backlog manager")
-	}
-	blm := s.blm.(*backlogManagerImpl)
-
-	const rangeSize = 10
-	const maxReadLevel = int64(120)
-	blm.config.RangeSize = rangeSize
-
-	blm.Start()
-	defer blm.Stop()
-	s.NoError(blm.WaitUntilInitialized(context.Background()))
-
-	blm.taskAckManager.setReadLevel(0)
-	blm.getDB().setMaxReadLevelForTesting(subqueueZero, maxReadLevel)
-	batch, err := blm.taskReader.getTaskBatch(context.Background())
-	s.NoError(err)
-	s.Empty(batch.tasks)
-	s.Equal(int64(rangeSize*10), batch.readLevel)
-	s.False(batch.isReadBatchDone)
-	s.NoError(err)
-
-	blm.taskAckManager.setReadLevel(batch.readLevel)
-	batch, err = blm.taskReader.getTaskBatch(context.Background())
-	s.NoError(err)
-	s.Empty(batch.tasks)
-	s.Equal(maxReadLevel, batch.readLevel)
-	s.True(batch.isReadBatchDone)
-	s.NoError(err)
-}
-
-func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedByAppendTask() {
-	if s.newMatcher {
-		s.T().Skip("not compatible with new backlog manager")
-	}
-	blm := s.blm.(*backlogManagerImpl)
-
-	// Add tasks on the taskWriters channel
-	blm.taskWriter.appendCh <- &writeTaskRequest{
-		taskInfo: &persistencespb.TaskInfo{
-			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
-			CreateTime: timestamp.TimeNowPtrUtc(),
-		},
-		responseCh: make(chan<- error),
-	}
-
-	s.Equal(int64(0), totalApproximateBacklogCount(blm))
-
-	blm.taskWriter.Start()
-	// Adding tasks to the buffer will increase the in-memory counter by 1
-	// and this will be written to persistence
-	s.Eventually(func() bool {
-		return totalApproximateBacklogCount(blm) == int64(1)
-	}, time.Second*30, time.Millisecond)
-}
-
-func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_DecrementedByCompleteTask() {
-	if s.newMatcher {
-		s.T().Skip("not compatible with new backlog manager")
-	}
-	blm := s.blm.(*backlogManagerImpl)
-
-	_, err := blm.getDB().RenewLease(blm.tqCtx)
-	s.NoError(err)
-
-	blm.taskAckManager.addTask(int64(1))
-	blm.taskAckManager.addTask(int64(2))
-	blm.taskAckManager.addTask(int64(3))
-
-	// Manually update the backlog size since adding tasks to the outstanding map does not increment the counter
-	blm.getDB().updateBacklogStats(3, time.Time{})
-
-	s.Equal(int64(3), totalApproximateBacklogCount(blm), "1 task in the backlog")
-	s.Equal(int64(-1), blm.taskAckManager.getAckLevel(), "should only move ack level on completion")
-	s.Equal(int64(3), blm.taskAckManager.getReadLevel(), "read level should be 1 since a task has been added")
-
-	// Complete tasks
-	ackLevel, numAcked := blm.taskAckManager.completeTask(2)
-	s.Equal(int64(-1), ackLevel, "should not move the ack level")
-	s.Equal(int64(0), numAcked, "should not decrease the backlog counter as ack level has not gone up")
-
-	ackLevel, numAcked = blm.taskAckManager.completeTask(3)
-	s.Equal(int64(-1), ackLevel, "should not move the ack level")
-	s.Equal(int64(0), numAcked, "should not decrease the backlog counter as ack level has not gone up")
-
-	ackLevel, numAcked = blm.taskAckManager.completeTask(1)
-	s.Equal(int64(3), ackLevel, "should move the ack level")
-	s.Equal(int64(3), numAcked, "should decrease the backlog counter to 0 as no more tasks in the backlog")
 }
 
 func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedBySpoolTask() {
@@ -329,15 +190,14 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedBySpool
 }
 
 func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedBySpoolTask_Unavailable() {
-	if s.fairness {
-		// fairBacklogManager is smarter about backlog count: it can sometimes reset
-		// ApproximateBacklogCount to zero or small values after read operations. That defeats
-		// the assumption in this test.
-		s.T().Skip("this test isn't valid with fairBacklogManager")
-	}
-
 	s.logger.Expect(testlogger.Error, "Persistent store operation failure")
 	s.taskMgr.addFault("CreateTasks", "Unavailable", 1.0)
+
+	// This test is for write-path accounting only: an Unavailable error leaves the count
+	// incremented (the tasks may or may not have been persisted), unlike a definite failure which
+	// un-increments it. A concurrent reader can notice that the backlog is actually empty and reset
+	// the count, which breaks the test. Disable the reader reloading to make the test reliable.
+	s.cfgcli.OverrideSetting(dynamicconfig.MatchingGetTasksReloadAt, -1)
 
 	s.blm.Start()
 	defer s.blm.Stop()
@@ -382,9 +242,53 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_NotIncrementedBySp
 		"backlog count should not be incremented")
 }
 
+func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_NotIncrementedBySpoolTask_PersistenceLimit() {
+	// A write dropped by the persistence rate limiter definitely didn't reach the database,
+	// so it should not count towards the backlog.
+	s.logger.Expect(testlogger.Error, "Persistent store operation failure")
+	s.taskMgr.addFault("CreateTasks", "PersistenceLimit", 1.0)
+
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.ptqMgr.EXPECT().AddSpooledTask(gomock.Any()).Return(nil).AnyTimes()
+	for range 10 {
+		s.Require().Error(s.blm.SpoolTask(&persistencespb.TaskInfo{
+			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
+			CreateTime: timestamp.TimeNowPtrUtc(),
+		}))
+	}
+
+	s.Equal(int64(0), totalApproximateBacklogCount(s.blm),
+		"backlog count should not be incremented for rate-limited writes")
+}
+
+func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_NotIncrementedBySpoolTask_ConcurrentLimit() {
+	// A write rejected by the ConcurrentRequestLimiter interceptor definitely didn't reach the
+	// database, so it should not count towards the backlog.
+	s.logger.Expect(testlogger.Error, "Persistent store operation failure")
+	s.taskMgr.addFault("CreateTasks", "ConcurrentLimit", 1.0)
+
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.ptqMgr.EXPECT().AddSpooledTask(gomock.Any()).Return(nil).AnyTimes()
+	for range 10 {
+		s.Require().Error(s.blm.SpoolTask(&persistencespb.TaskInfo{
+			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
+			CreateTime: timestamp.TimeNowPtrUtc(),
+		}))
+	}
+
+	s.Equal(int64(0), totalApproximateBacklogCount(s.blm),
+		"backlog count should not be incremented for concurrency-limited writes")
+}
+
 func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnDrained() {
-	if !s.newMatcher || s.fairness {
-		s.T().Skip("only for priority backlog manager")
+	if s.fairness {
+		s.T().Skip("only for fairness backlog manager")
 	}
 
 	blm := s.blm.(*priBacklogManagerImpl)
@@ -410,8 +314,10 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnDrained() {
 	s.EqualValues(3, totalApproximateBacklogCount(s.blm))
 
 	// Inject backlog count divergence (simulating accumulated drift).
-	db.updateBacklogStats(2, time.Time{})
+	updateBacklogStatsForTest(db, 2, time.Time{})
 	s.EqualValues(5, totalApproximateBacklogCount(s.blm))
+
+	_, ackLevelBeforeGap := blm.subqueues[subqueueZero].getLevels()
 
 	// Advance maxReadLevel past all task IDs to simulate a range renewal.
 	// After direct-add, readLevel == old maxReadLevel == last task ID.
@@ -428,6 +334,12 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnDrained() {
 		return rl >= maxRL
 	}, 5*time.Second, 10*time.Millisecond)
 
+	// All three tasks are still unfinished, so only readLevel may advance.
+	_, ackLevel := blm.subqueues[subqueueZero].getLevels()
+	s.Require().Equal(ackLevelBeforeGap, ackLevel)
+	s.Require().Equal(ackLevelBeforeGap, s.dbAckLevel(blm))
+	s.Require().EqualValues(5, totalApproximateBacklogCount(s.blm))
+
 	// Complete all tasks. On the last completion:
 	// - outstandingTasks is empty
 	// - readLevel >= maxReadLevel (pump already scanned)
@@ -435,20 +347,287 @@ func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnDrained() {
 	// - ackLevel gets set to maxReadLevel
 	// - backlog counts reset to 0
 	for _, t := range s.capturedTasks() {
-		t.finish(nil, true)
+		t.finish(nil)
 	}
 
-	_, ackLevel := blm.subqueues[subqueueZero].getLevels()
+	_, ackLevel = blm.subqueues[subqueueZero].getLevels()
 	s.Equal(ackLevel, maxRL)
 
 	s.Zero(totalApproximateBacklogCount(s.blm))
 }
 
-func (s *BacklogManagerTestSuite) TestSyncState_UnloadsOnOwnershipLoss() {
-	if !s.newMatcher {
-		s.T().Skip("SyncState is only used by the new backlog manager")
+func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_ResetOnGapDrain() {
+	if s.fairness {
+		s.T().Skip("only for fairness backlog manager")
 	}
 
+	blm := s.blm.(*priBacklogManagerImpl)
+	db := blm.db
+
+	// Initialize the db/subqueues without starting the background reader pump, so the test can
+	// drive the reader deterministically.
+	_, err := db.RenewLease(blm.tqCtx)
+	s.Require().NoError(err)
+
+	// Simulate a diverged backlog count with no real tasks in persistence, e.g. a stale count
+	// carried across a reload. Since nothing is spooled, there are no outstanding tasks and
+	// completeTask never runs, so the only thing that can reset the count is the gap-drain path
+	// (setReadLevelAfterGap), not the completeTask path.
+	updateBacklogStatsForTest(db, 5, time.Time{})
+	s.Require().EqualValues(5, db.getTotalApproximateBacklogCount())
+
+	// Advance maxReadLevel past the ack level to simulate a range renewal that left a gap of
+	// task IDs that were never actually written.
+	maxRL := db.GetMaxReadLevel(subqueueZero) + 100
+	db.setMaxReadLevelForTesting(subqueueZero, maxRL)
+
+	// Drive a reader through the empty range exactly as getTasksPump does, but synchronously.
+	// Each empty batch advances the ack level via setReadLevelAfterGap.
+	tr := newPriTaskReader(blm, subqueueZero, 0)
+	for {
+		batch, err := tr.getTaskBatch(blm.tqCtx)
+		s.Require().NoError(err)
+		s.Require().Empty(batch.tasks)
+		tr.setReadLevelAfterGap(batch.readLevel)
+		if batch.isReadBatchDone {
+			break
+		}
+	}
+
+	// Having read to maxReadLevel with everything acked, setReadLevelAfterGap must have pushed
+	// the advanced ack level into the db, which resets the diverged count to 0.
+	_, ackLevel := tr.getLevels()
+	s.Equal(maxRL, ackLevel)
+	s.Zero(db.getTotalApproximateBacklogCount())
+}
+
+func updateBacklogStatsForTest(db *taskQueueDB, countDelta int64, oldestTime time.Time) {
+	db.Lock()
+	defer db.Unlock()
+	db.lastChange = time.Now()
+	db.updateBacklogStatsLocked(subqueueZero, countDelta, oldestTime)
+}
+
+// initPriReaderAtEnd initializes the db without starting the background reader pump, and returns
+// a reader that is caught up to the end of the queue (readLevel == ackLevel == maxReadLevel) so
+// the test can drive it deterministically.
+func (s *BacklogManagerTestSuite) initPriReaderAtEnd() (*priBacklogManagerImpl, *priTaskReader, int64) {
+	blm := s.blm.(*priBacklogManagerImpl)
+	_, err := blm.db.RenewLease(blm.tqCtx)
+	s.Require().NoError(err)
+	start := blm.db.GetMaxReadLevel(subqueueZero)
+	return blm, newPriTaskReader(blm, subqueueZero, start), start
+}
+
+// createTasksAt writes tasks with the given ids straight through the db, and returns the
+// subqueue-zero response that priTaskWriter would have handed to signalNewTasks.
+func (s *BacklogManagerTestSuite) createTasksAt(blm *priBacklogManagerImpl, ids ...int64) subqueueCreateTasksResponse {
+	reqs := make([]*writeTaskRequest, len(ids))
+	for i, id := range ids {
+		reqs[i] = &writeTaskRequest{
+			subqueue:  subqueueZero,
+			fairLevel: fairLevel{id: id},
+			taskInfo: &persistencespb.TaskInfo{
+				CreateTime: timestamp.TimeNowPtrUtc(),
+				ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
+			},
+		}
+	}
+	resp, err := blm.db.CreateTasks(blm.tqCtx, reqs)
+	s.Require().NoError(err)
+	return resp.bySubqueue[subqueueZero]
+}
+
+func (s *BacklogManagerTestSuite) dbAckLevel(blm *priBacklogManagerImpl) int64 {
+	blm.db.Lock()
+	defer blm.db.Unlock()
+	return blm.db.subqueues[subqueueZero].AckLevel
+}
+
+// TestSetReadLevelAfterGap_IgnoresStaleLevels covers the read/write race where getTaskBatch
+// reports "read to the end, found nothing" based on levels that signalNewTasks has already moved
+// past. Applying that stale result used to move readLevel backwards over loaded tasks, which then
+// let the reader re-read and re-dispatch them once they were acked.
+func (s *BacklogManagerTestSuite) TestSetReadLevelAfterGap_IgnoresStaleLevels() {
+	if s.fairness {
+		s.T().Skip("only for fairness backlog manager")
+	}
+	s.setupToCaptureTasks()
+	blm, tr, start := s.initPriReaderAtEnd()
+
+	// The pump snapshots readLevel and maxReadLevel, both == start, so getTaskBatch does no IO.
+	batch, err := tr.getTaskBatch(blm.tqCtx)
+	s.Require().NoError(err)
+	s.Require().Empty(batch.tasks)
+	s.Require().True(batch.isReadBatchDone)
+	s.Require().Equal(start, batch.readLevel)
+
+	// A write lands before the pump applies that snapshot. maxReadLevelBefore == tr.readLevel,
+	// so signalNewTasks takes the direct-add path and advances readLevel past the snapshot.
+	tr.signalNewTasks(s.createTasksAt(blm, start+1, start+2))
+	readLevel, ackLevel := tr.getLevels()
+	s.Require().Equal(start+2, readLevel)
+	s.Require().Equal(start, ackLevel)
+	s.Require().Len(s.capturedTasks(), 2)
+
+	// Applying the stale snapshot must not move either level backwards.
+	tr.setReadLevelAfterGap(batch.readLevel)
+	readLevel, ackLevel = tr.getLevels()
+	s.Equal(start+2, readLevel)
+	s.Equal(start, ackLevel)
+
+	// It must also ask for another read: the caller decides that from isReadBatchDone, which
+	// came from the same stale snapshot.
+	select {
+	case <-tr.notifyC:
+	default:
+		s.Fail("expected setReadLevelAfterGap to signal a reload after discarding stale levels")
+	}
+}
+
+// TestSetReadLevelAfterGap_NoReloadSignalWhenCaughtUp guards the boundary: a scan that ends
+// exactly where readLevel already is isn't stale, and signalling there would spin the pump
+// (empty batch -> signal -> empty batch -> ...).
+func (s *BacklogManagerTestSuite) TestSetReadLevelAfterGap_NoReloadSignalWhenCaughtUp() {
+	if s.fairness {
+		s.T().Skip("only for fairness backlog manager")
+	}
+	blm, tr, start := s.initPriReaderAtEnd()
+
+	batch, err := tr.getTaskBatch(blm.tqCtx)
+	s.Require().NoError(err)
+	s.Require().Equal(start, batch.readLevel)
+
+	tr.setReadLevelAfterGap(batch.readLevel)
+
+	readLevel, ackLevel := tr.getLevels()
+	s.Equal(start, readLevel)
+	s.Equal(start, ackLevel)
+
+	select {
+	case <-tr.notifyC:
+		s.Fail("setReadLevelAfterGap should not signal a reload when already at the given level")
+	default:
+	}
+}
+
+func (s *BacklogManagerTestSuite) TestSetReadLevelAfterGap_ExpiredTail() {
+	s.testSetReadLevelAfterGapExpiredTail(2)
+}
+
+func (s *BacklogManagerTestSuite) TestSetReadLevelAfterGap_ExpiredTailWithGap() {
+	s.testSetReadLevelAfterGapExpiredTail(100)
+}
+
+func (s *BacklogManagerTestSuite) testSetReadLevelAfterGapExpiredTail(maxReadLevelOffset int64) {
+	if s.fairness {
+		s.T().Skip("this test is only for priority backlog manager")
+	}
+	s.setupToCaptureTasks()
+	blm, tr, start := s.initPriReaderAtEnd()
+
+	tr.signalNewTasks(s.createTasksAt(blm, start+1))
+	_, err := blm.db.CreateTasks(blm.tqCtx, []*writeTaskRequest{{
+		subqueue:  subqueueZero,
+		fairLevel: fairLevel{id: start + 2},
+		taskInfo: &persistencespb.TaskInfo{
+			CreateTime: timestamp.TimeNowPtrUtcAddSeconds(-3600),
+			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(-60),
+		},
+	}})
+	s.Require().NoError(err)
+	maxReadLevel := start + maxReadLevelOffset
+	blm.db.setMaxReadLevelForTesting(subqueueZero, maxReadLevel)
+
+	// Complete the valid task before the reader scans the expired tail.
+	tasks := s.capturedTasks()
+	s.Require().Len(tasks, 1)
+	tasks[0].finish(nil)
+	s.Require().Equal(start+1, s.dbAckLevel(blm))
+
+	batch, err := tr.getTaskBatch(blm.tqCtx)
+	s.Require().NoError(err)
+	s.Require().Len(batch.tasks, 1)
+	tr.processTaskBatch(batch.tasks)
+
+	batch, err = tr.getTaskBatch(blm.tqCtx)
+	s.Require().NoError(err)
+	s.Require().Empty(batch.tasks)
+	s.Require().True(batch.isReadBatchDone)
+	tr.setReadLevelAfterGap(batch.readLevel)
+
+	readLevel, ackLevel := tr.getLevels()
+	s.Require().Equal(maxReadLevel, readLevel)
+	s.Require().Equal(maxReadLevel, ackLevel)
+	s.Require().Equal(maxReadLevel, s.dbAckLevel(blm))
+	s.Require().Zero(blm.db.getTotalApproximateBacklogCount())
+}
+
+// TestProcessTaskBatch_IgnoresAlreadyAckedTasks covers the other half of the same read/write
+// race: here the in-flight read does return the newly-written rows, but they get acked before the
+// pump processes them. outstandingTasks only remembers tasks above the ack level, so its dedup
+// check can't see them and they used to be dispatched and acked a second time.
+func (s *BacklogManagerTestSuite) TestProcessTaskBatch_IgnoresAlreadyAckedTasks() {
+	if s.fairness {
+		s.T().Skip("this test is only for priority backlog manager")
+	}
+	s.setupToCaptureTasks()
+	blm, tr, start := s.initPriReaderAtEnd()
+
+	ignored := s.logger.Expect(testlogger.Info, "ignoring already-acked task read from persistence")
+
+	// A read is in flight: it snapshotted readLevel == start, and its GetTasks will pick up the
+	// rows written just below. Meanwhile signalNewTasks direct-adds the same tasks.
+	tr.signalNewTasks(s.createTasksAt(blm, start+1, start+2))
+
+	// Both tasks are dispatched and acked, which advances the ack level over them and removes
+	// them from outstandingTasks.
+	tasks := s.capturedTasks()
+	s.Require().Len(tasks, 2)
+	for _, t := range tasks {
+		t.finish(nil)
+	}
+	_, ackLevel := tr.getLevels()
+	s.Require().Equal(start+2, ackLevel)
+	s.Require().Zero(totalApproximateBacklogCount(s.blm))
+
+	// Now the read that was already in flight comes back with those same rows.
+	readResp, err := blm.db.GetTasks(blm.tqCtx, subqueueZero, start+1, start+3, 100)
+	s.Require().NoError(err)
+	s.Require().Len(readResp.Tasks, 2)
+
+	tr.processTaskBatch(readResp.Tasks)
+
+	s.Len(s.capturedTasks(), 2, "already-acked tasks must not be dispatched again")
+	s.True(ignored.Matched(), "expected the already-acked tasks to be logged as ignored")
+
+	readLevel, ackLevel := tr.getLevels()
+	s.Equal(start+2, readLevel)
+	s.Equal(start+2, ackLevel)
+	s.Equal(start+2, s.dbAckLevel(blm))
+	s.Zero(totalApproximateBacklogCount(s.blm))
+}
+
+// TestUpdateAckLevel_DoesNotMoveBackwards checks that a caller racing itself into a lower ack
+// level gets flagged but cannot regress what we persist.
+func (s *BacklogManagerTestSuite) TestUpdateAckLevel_DoesNotMoveBackwards() {
+	if s.fairness {
+		s.T().Skip("only for fairness backlog manager")
+	}
+	blm, _, _ := s.initPriReaderAtEnd()
+
+	blm.db.updateAckLevelAndBacklogStats(subqueueZero, 50, 0, time.Time{})
+	s.Require().EqualValues(50, s.dbAckLevel(blm))
+
+	moved := s.logger.Expect(testlogger.Error,
+		"failed assertion: ack level in subqueue should not move backwards")
+	blm.db.updateAckLevelAndBacklogStats(subqueueZero, 40, 0, time.Time{})
+
+	s.True(moved.Matched(), "expected the backwards ack level to be flagged")
+	s.EqualValues(50, s.dbAckLevel(blm), "persisted ack level must not regress")
+}
+
+func (s *BacklogManagerTestSuite) TestSyncState_UnloadsOnOwnershipLoss() {
 	s.cfgcli.OverrideValue(dynamicconfig.MatchingUpdateAckInterval.Key(), 100*time.Millisecond)
 
 	s.blm.Start()
@@ -469,6 +648,141 @@ func (s *BacklogManagerTestSuite) TestSyncState_UnloadsOnOwnershipLoss() {
 	tqd.Unlock()
 
 	s.Eventually(unloadCalled.Load, time.Second, 100*time.Millisecond)
+}
+
+// TestGetTaskBatch_ReadsInRangeSizedChunks checks that an empty stretch of task ids is scanned
+// in chunks of RangeSize, and that one getTaskBatch call gives up after ten chunks so the pump
+// can check whether it should keep going.
+func (s *BacklogManagerTestSuite) TestGetTaskBatch_ReadsInRangeSizedChunks() {
+	if s.fairness {
+		s.T().Skip("only for priority backlog manager")
+	}
+	const rangeSize = 10
+	blm, tr, start := s.initPriReaderAtEnd()
+	blm.config.RangeSize = rangeSize
+	maxRL := start + 12*rangeSize
+	blm.db.setMaxReadLevelForTesting(subqueueZero, maxRL)
+
+	batch, err := tr.getTaskBatch(blm.tqCtx)
+	s.Require().NoError(err)
+	s.Empty(batch.tasks)
+	s.Equal(start+10*rangeSize, batch.readLevel)
+	s.False(batch.isReadBatchDone)
+
+	tr.setReadLevelAfterGap(batch.readLevel)
+	batch, err = tr.getTaskBatch(blm.tqCtx)
+	s.Require().NoError(err)
+	s.Empty(batch.tasks)
+	s.Equal(maxRL, batch.readLevel)
+	s.True(batch.isReadBatchDone)
+}
+
+// TestCompleteTask_OutOfOrder checks that the ack level (and backlog count) only advance over a
+// contiguous prefix of completed tasks.
+func (s *BacklogManagerTestSuite) TestCompleteTask_OutOfOrder() {
+	if s.fairness {
+		s.T().Skip("only for priority backlog manager")
+	}
+	s.setupToCaptureTasks()
+	blm, tr, start := s.initPriReaderAtEnd()
+
+	tr.signalNewTasks(s.createTasksAt(blm, start+1, start+2, start+3))
+	tasks := make(map[int64]*internalTask)
+	for _, t := range s.capturedTasks() {
+		tasks[t.event.TaskId] = t
+	}
+	s.Require().Len(tasks, 3)
+	s.Require().EqualValues(3, blm.db.getTotalApproximateBacklogCount())
+
+	for _, id := range []int64{start + 2, start + 3} {
+		tasks[id].finish(nil)
+		_, ackLevel := tr.getLevels()
+		s.Equal(start, ackLevel, "ack level should not move past an outstanding task")
+		s.EqualValues(3, blm.db.getTotalApproximateBacklogCount(), "count should not change until ack level moves")
+	}
+
+	tasks[start+1].finish(nil)
+	_, ackLevel := tr.getLevels()
+	s.Equal(start+3, ackLevel)
+	s.Equal(start+3, s.dbAckLevel(blm))
+	s.Zero(blm.db.getTotalApproximateBacklogCount())
+}
+
+// TestRespoolTaskAfterStartError checks that a task that fails to start with a non-retryable
+// error is written back to the backlog with a new id (so it isn't lost), and the original is acked.
+func (s *BacklogManagerTestSuite) TestRespoolTaskAfterStartError() {
+	s.cfgcli.OverrideSetting(dynamicconfig.MatchingMaxTaskDeleteBatchSize, 1) // gc immediately
+
+	s.setupToCaptureTasks()
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.Require().NoError(s.blm.SpoolTask(&persistencespb.TaskInfo{
+		WorkflowId: "wf",
+		CreateTime: timestamp.TimeNowPtrUtc(),
+		ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
+	}))
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, awaitQuickly)
+	task1 := s.capturedTasks()[0]
+
+	task1.finish(errors.New("failed to start"))
+
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 2 }, awaitQuickly)
+	task2 := s.capturedTasks()[1]
+	protorequire.ProtoEqual(s.T(), task1.event.Data, task2.event.Data)
+	s.NotEqual(task1.event.TaskId, task2.event.TaskId)
+	s.EqualValues(1, totalApproximateBacklogCount(s.blm))
+
+	// the original task gets acked and deleted, leaving only the respooled copy
+	queue := s.blm.getDB().queue
+	await.RequireTrue(s.T(), func() bool { return s.taskMgr.getTaskCount(queue) == 1 }, awaitQuickly)
+
+	task2.finish(nil)
+	s.Zero(totalApproximateBacklogCount(s.blm))
+}
+
+// TestTaskGC_BatchSize checks that acked tasks are deleted from persistence once
+// MaxTaskDeleteBatchSize of them have accumulated, even if TaskDeleteInterval hasn't passed.
+func (s *BacklogManagerTestSuite) TestTaskGC_BatchSize() {
+	s.cfgcli.OverrideSetting(dynamicconfig.MatchingMaxTaskDeleteBatchSize, 3)
+	s.cfgcli.OverrideSetting(dynamicconfig.MatchingTaskDeleteInterval, time.Hour)
+
+	s.setupToCaptureTasks()
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	const taskCount = 7
+	for range taskCount {
+		s.Require().NoError(s.blm.SpoolTask(&persistencespb.TaskInfo{
+			CreateTime: timestamp.TimeNowPtrUtc(),
+			ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
+		}))
+	}
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == taskCount }, awaitQuickly)
+	tasks := s.capturedTasks()
+	slices.SortFunc(tasks, func(a, b *internalTask) int {
+		if a.fairLevel().less(b.fairLevel()) {
+			return -1
+		}
+		return 1
+	})
+
+	queue := s.blm.getDB().queue
+	dbTaskCount := func() int { return s.taskMgr.getTaskCount(queue) }
+
+	for batch := range 2 {
+		// The first two completions in a batch are below the batch size, so they stay.
+		tasks[3*batch].finish(nil)
+		tasks[3*batch+1].finish(nil)
+		time.Sleep(50 * time.Millisecond) //nolint:forbidigo // checking that something doesn't happen
+		s.Equal(taskCount-3*batch, dbTaskCount())
+
+		// The third one reaches the batch size.
+		tasks[3*batch+2].finish(nil)
+		await.RequireTrue(s.T(), func() bool { return dbTaskCount() == taskCount-3*(batch+1) }, awaitQuickly)
+	}
 }
 
 type taskBlock struct {
@@ -492,19 +806,12 @@ func (s *BacklogManagerTestSuite) TestSkipExpiredTasks_ValidThenExpired() {
 }
 
 func (s *BacklogManagerTestSuite) TestSkipExpiredTasks_AllExpired() {
-	if s.newMatcher && !s.fairness {
-		s.T().Skip("this case doesn't work with priTaskReader yet")
-	}
 	s.testSkipExpiredTasks(10, expiredBlock(33))
 }
 
 // testSkipExpiredTasks verifies that the task reader correctly skips over expired tasks
 // in the DB and advances the ack level past them.
 func (s *BacklogManagerTestSuite) testSkipExpiredTasks(batchSize int, blocks ...taskBlock) {
-	if !s.newMatcher {
-		s.T().Skip("not compatible with classic backlog manager")
-	}
-
 	s.cfgcli.OverrideValue(dynamicconfig.MatchingGetTasksBatchSize.Key(), batchSize)
 
 	// Pre-populate the DB with tasks before starting the backlog manager.
@@ -567,7 +874,7 @@ func (s *BacklogManagerTestSuite) testSkipExpiredTasks(batchSize int, blocks ...
 
 	// Complete the delivered tasks.
 	for _, t := range s.capturedTasks() {
-		t.finish(nil, true)
+		t.finish(nil)
 	}
 
 	// Verify the ack level advances past all tasks (expired + valid).
@@ -583,6 +890,127 @@ func (s *BacklogManagerTestSuite) testSkipExpiredTasks(batchSize int, blocks ...
 	}, 2*time.Second, 10*time.Millisecond, "ack level did not advance past all tasks")
 }
 
+// TestExpiredTasksOnRead_EmitTasksDropped verifies tasks_dropped is emitted once per
+// task that has already expired when read from persistence, with reason=expired_read.
+func (s *BacklogManagerTestSuite) TestExpiredTasksOnRead_EmitTasksDropped() {
+	const numExpired = 3
+
+	capture := s.metricsCap.StartCapture()
+	defer s.metricsCap.StopCapture(capture)
+
+	droppedReasons := func() []string {
+		var reasons []string
+		for _, r := range capture.Snapshot()[metrics.DroppedTasksCounter.Name()] {
+			reasons = append(reasons, r.Tags["reason"])
+		}
+		return reasons
+	}
+
+	// Pri/fair readers read the backlog from the DB asynchronously after Start.
+	// Pre-populate the DB with already-expired tasks plus one valid task (a trailing
+	// valid task keeps this off the priTaskReader all-expired edge case).
+	ctx := context.Background()
+	queue := s.ptqMgr.QueueKey()
+	queueInfo := &persistencespb.TaskQueueInfo{
+		NamespaceId: queue.NamespaceId(),
+		Name:        queue.PersistenceName(),
+		TaskType:    queue.TaskType(),
+	}
+	_, err := s.taskMgr.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{
+		RangeID:       1,
+		TaskQueueInfo: queueInfo,
+	})
+	s.Require().NoError(err)
+
+	var dbTasks []*persistencespb.AllocatedTaskInfo
+	for id := int64(1); id <= numExpired+1; id++ {
+		t := &persistencespb.AllocatedTaskInfo{
+			TaskId: id,
+			Data: &persistencespb.TaskInfo{
+				CreateTime: timestamp.TimeNowPtrUtcAddSeconds(-3600),
+			},
+		}
+		if id <= numExpired {
+			t.Data.ExpiryTime = timestamp.TimeNowPtrUtcAddSeconds(-60) // expired
+		} else {
+			t.Data.ExpiryTime = timestamp.TimeNowPtrUtcAddSeconds(3600) // valid
+		}
+		if s.fairness {
+			t.TaskPass = id * 1000 // spread out pass numbers
+		}
+		dbTasks = append(dbTasks, t)
+	}
+	_, err = s.taskMgr.CreateTasks(ctx, &persistence.CreateTasksRequest{
+		TaskQueueInfo: &persistence.PersistedTaskQueueInfo{Data: queueInfo, RangeID: 1},
+		Tasks:         dbTasks,
+	})
+	s.Require().NoError(err)
+
+	s.setupToCaptureTasks()
+
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	// Wait for the expired tasks to be read and dropped.
+	await.RequireTrue(s.T(), func() bool {
+		return len(droppedReasons()) == numExpired
+	}, await.Timeout(2*time.Second), await.PollFixed(10*time.Millisecond))
+
+	for _, reason := range droppedReasons() {
+		s.Equal(dropReasonExpiredRead.tag().Value, reason)
+	}
+}
+
+// TestPhysicalBacklogGauges_AgeTaggedByPriority verifies emitPhysicalBacklogGaugesLocked
+// records backlog age per priority with a task_priority tag, matching the count gauge,
+// rather than a single untagged "oldest across all priorities" value.
+func (s *BacklogManagerTestSuite) TestPhysicalBacklogGauges_AgeTaggedByPriority() {
+	const (
+		pri1 = int32(1)
+		pri2 = int32(2)
+	)
+
+	sq1 := &dbSubqueue{oldestTime: time.Now().Add(-30 * time.Second)}
+	sq1.Key = &persistencespb.SubqueueKey{Priority: pri1}
+	sq1.ApproximateBacklogCount = 3
+	sq2 := &dbSubqueue{oldestTime: time.Now().Add(-90 * time.Second)}
+	sq2.Key = &persistencespb.SubqueueKey{Priority: pri2}
+	sq2.ApproximateBacklogCount = 5
+
+	db := s.blm.getDB()
+	db.Lock()
+	db.subqueues = []*dbSubqueue{sq1, sq2}
+	db.Unlock()
+
+	capture := s.metricsCap.StartCapture()
+	defer s.metricsCap.StopCapture(capture)
+
+	db.Lock()
+	db.emitPhysicalBacklogGaugesLocked()
+	db.Unlock()
+
+	snap := capture.Snapshot()
+	byPriority := func(recs []*metricstest.CapturedRecording) map[string]float64 {
+		out := make(map[string]float64)
+		for _, rec := range recs {
+			out[rec.Tags[metrics.TaskPriorityTagName]] = rec.Value.(float64)
+		}
+		return out
+	}
+
+	tag1 := metrics.MatchingTaskPriorityTag(pri1).Value
+	tag2 := metrics.MatchingTaskPriorityTag(pri2).Value
+
+	counts := byPriority(snap[metrics.PhysicalApproximateBacklogCount.Name()])
+	s.Equal(map[string]float64{tag1: 3, tag2: 5}, counts)
+
+	ages := byPriority(snap[metrics.PhysicalApproximateBacklogAgeSeconds.Name()])
+	s.Len(ages, 2, "age gauge should be tagged per priority")
+	s.InDelta(30, ages[tag1], 5)
+	s.InDelta(90, ages[tag2], 5)
+}
+
 func totalApproximateBacklogCount(c backlogManager) (total int64) {
 	for _, stats := range c.BacklogStatsByPriority() {
 		total += stats.ApproximateBacklogCount
@@ -591,10 +1019,6 @@ func totalApproximateBacklogCount(c backlogManager) (total int64) {
 }
 
 func (s *BacklogManagerTestSuite) TestBypassReader() {
-	if !s.newMatcher {
-		s.T().Skip("bypass only applies to pri/fair")
-	}
-
 	s.setupToCaptureTasks()
 
 	// set up initial qkey in db so that we always read one range on load
@@ -719,10 +1143,6 @@ func (s *BacklogManagerTestSuite) TestStandingBacklog_FiveMin() {
 }
 
 func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
-	if !s.newMatcher && !s.fairness {
-		s.T().Skip("TestStandingBacklogs is for priority + fairness backlog manager only")
-	}
-
 	zipf := rand.NewZipf(rand.New(rand.NewSource(time.Now().UnixNano())), p.zipfS, p.zipfV, uint64(p.keys-1))
 
 	for k, v := range p.cfg {
@@ -810,9 +1230,7 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 	s.NoError(s.blm.WaitUntilInitialized(context.Background()))
 
 	// writer
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for sleepUntil(func() bool { return delta() <= p.gap }) {
 			info := makeNewTask()
 			tracker.Store(info.ScheduledEventId, info.Priority.FairnessKey)
@@ -826,16 +1244,14 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 				sleep()
 			}
 		}
-	}()
+	})
 
 	// poller
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for sleepUntil(func() bool { return delta() >= -p.gap }) {
 			if t := getTask(); t != nil {
 				// TODO: error sometimes?
-				t.finish(nil, true)
+				t.finish(nil)
 
 				tindex := t.event.Data.ScheduledEventId
 				if _, loaded := tracker.LoadAndDelete(tindex); loaded {
@@ -850,7 +1266,7 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 				sleep()
 			}
 		}
-	}()
+	})
 
 	// adjust target over time
 	for t := target.Load(); time.Since(start) < p.duration; sleep() {
@@ -879,4 +1295,206 @@ func (s *BacklogManagerTestSuite) testStandingBacklog(p standingBacklogParams) {
 	s.T().Logf("reads %d, writes %d", s.taskMgr.getGetTasksCount(qkey), s.taskMgr.getCreateTaskBatchCount(qkey))
 	elapsed := time.Since(start)
 	s.T().Logf("processed %d tasks, %.3f/s", processed.Load(), float64(processed.Load())/elapsed.Seconds())
+}
+
+// TestFairReaderReMergeOfCompletedWriteKeepsReadLevel reproduces the write/read race that
+// triggered a bug in fair reader.
+func (s *BacklogManagerTestSuite) TestFairReaderReMergeOfCompletedWriteKeepsReadLevel() {
+	if !s.fairness {
+		s.T().Skip("the stuck-reader bug is specific to the fair task reader")
+	}
+	s.setupToCaptureTasks()
+
+	// Initialize the backlog manager so its DB (ack levels, subqueue state) is set up. The real
+	// subqueue reader will just read the empty queue and go idle; we drive our own reader below.
+	qkey := s.ptqMgr.QueueKey()
+	_, err := s.taskMgr.CreateTaskQueue(context.Background(), &persistence.CreateTaskQueueRequest{
+		RangeID: 1,
+		TaskQueueInfo: &persistencespb.TaskQueueInfo{
+			NamespaceId: qkey.NamespaceId(),
+			Name:        qkey.PersistenceName(),
+			TaskType:    qkey.TaskType(),
+		},
+	})
+	s.Require().NoError(err)
+	blm := s.blm.(*fairBacklogManagerImpl)
+	s.blm.Start()
+	// We advance our reader's ack level past the real (empty) subqueue reader's; skip the final
+	// ack-level write on Stop so it isn't flagged as moving backwards.
+	defer func() { blm.skipFinalUpdate.Store(true); blm.Stop() }()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	// Drive our own reader so the async read loop doesn't race with our hand-sequenced merges.
+	// readPending stays false so a mergeWrite is actually processed (the mergeTasks wrapper defers
+	// writes while a read is pending); we keep the reader atEnd=true throughout so no completeTask
+	// spawns an async read.
+	tr := newFairTaskReader(blm, subqueueZero, fairLevel{})
+
+	mkTask := func(id int64) *persistencespb.AllocatedTaskInfo {
+		return &persistencespb.AllocatedTaskInfo{
+			TaskPass: 1,
+			TaskId:   id,
+			Data: &persistencespb.TaskInfo{
+				CreateTime: timestamp.TimeNowPtrUtc(),
+				ExpiryTime: timestamp.TimeNowPtrUtcAddSeconds(3000),
+			},
+		}
+	}
+	lvl := func(id int64) fairLevel { return fairLevel{pass: 1, id: id} }
+	finish := func(id int64) {
+		for _, t := range s.capturedTasks() {
+			if t.fairLevel() == lvl(id) {
+				t.finish(nil)
+				return
+			}
+		}
+		s.FailNowf("no captured task to finish", "level %v", lvl(id))
+	}
+
+	// 1. Writer pins the ack level at the start of its writeBatch.
+	tr.getAndPinAckLevel()
+
+	// 2. An in-flight read pulls the just-written task 5 from the DB and delivers it to the matcher.
+	//    (mergeReadToEnd: fewer than a batch, so the reader believes it's at the end.)
+	tr.mergeTasks([]*persistencespb.AllocatedTaskInfo{mkTask(5)}, mergeReadToEnd)
+	s.Require().Equal(1, tr.getLoadedTasks())
+	s.Require().Equal(1, s.capturedTasksLen())
+
+	// 3. The matcher completes task 5. It becomes a pre-acked (nil) entry, but the ack level can't
+	//    advance because it's pinned by the writer, so the ack "piles up" in memory.
+	finish(5)
+	s.Require().Equal(0, tr.getLoadedTasks())
+	readLevel, _ := tr.getLevels()
+	s.Require().Equal(lvl(5), readLevel, "read level should be at the task we read")
+
+	// 4. The writer's wroteNewTasks finally runs and re-merges task 5. It's already present (the
+	//    ack), so merged is empty. readLevel must stay put; pre-fix it collapsed to the ack level,
+	//    evicted the ack, and set atEnd=false with nothing loaded (the stuck state).
+	tr.mergeTasks([]*persistencespb.AllocatedTaskInfo{mkTask(5)}, mergeWrite)
+	readLevel, _ = tr.getLevels()
+	s.Require().Equal(lvl(5), readLevel, "write-merge of an already-acked task must not move read level")
+	s.Require().Equal(1, s.capturedTasksLen(), "already-acked task must not be re-delivered")
+
+	// 5. Writer finishes the batch and unpins; the piled-up ack now advances.
+	tr.unpinAckLevel(nil)
+	_, ackLevel := tr.getLevels()
+	s.Require().Equal(lvl(5), ackLevel, "ack level should advance past the completed task after unpin")
+
+	// 6. The reader is not stuck: a subsequent write is still delivered to the matcher. On the
+	//    pre-fix code the reader is at atEnd=false with a collapsed read level, so this write would
+	//    be dropped (above read level) and never delivered.
+	tr.mergeTasks([]*persistencespb.AllocatedTaskInfo{mkTask(6)}, mergeWrite)
+	s.Require().Equal(2, s.capturedTasksLen(), "reader should still deliver new tasks")
+	s.Require().Equal(1, tr.getLoadedTasks())
+}
+
+/*
+TestTaskQueueSingleSessionMetadata tests assignment metadata across repeated reloads:
+1. Create assigned and unassigned sticky workflow queues with an expiry.
+2. Reload each queue, update its ack level, and synchronize metadata three times.
+3. Preserve assignment data, including unknown fields, and omit expiry only for assigned queues.
+*/
+func TestTaskQueueSingleSessionMetadata(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		assigned bool
+	}{
+		{name: "unassigned"},
+		{name: "assigned", assigned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tv := testvars.New(t)
+			logger := log.NewTestLogger()
+			store := newTestTaskManager(logger)
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).
+				StickyPartition(tv.StickyTaskQueue().GetName())
+			queue := UnversionedQueueKey(partition)
+			cfg := newTaskQueueConfig(partition.TaskQueue(), NewConfig(dynamicconfig.NewCollection(dynamicconfig.NewMemoryClient(), logger)), tv.NamespaceName())
+			info := &persistencespb.TaskQueueInfo{
+				NamespaceId:    queue.NamespaceId(),
+				Name:           queue.PersistenceName(),
+				TaskType:       queue.TaskType(),
+				Kind:           enumspb.TASK_QUEUE_KIND_STICKY,
+				LastUpdateTime: timestamppb.Now(),
+				ExpiryTime:     timestamppb.New(time.Now().Add(time.Hour)),
+			}
+			if tc.assigned {
+				info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+				unknownField := protowire.AppendTag(nil, 1, protowire.BytesType)
+				unknownField = protowire.AppendString(unknownField, "future-session-reference")
+				info.GetExclusiveWorkerAssignment().ProtoReflect().SetUnknown(unknownField)
+			}
+			_, err := store.CreateTaskQueue(t.Context(), &persistence.CreateTaskQueueRequest{
+				RangeID: 1, TaskQueueInfo: info,
+			})
+			require.NoError(t, err)
+
+			for iteration := range 3 {
+				db := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+				_, err = db.RenewLease(t.Context())
+				require.NoError(t, err)
+				db.updateAckLevelAndBacklogStats(subqueueZero, int64(iteration+1), 0, time.Time{})
+				require.NoError(t, db.SyncState(t.Context()))
+
+				persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
+					NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
+				})
+				require.NoError(t, err)
+				require.Equal(t, tc.assigned, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment() != nil)
+				require.Equal(t, int64(iteration+1), persisted.TaskQueueInfo.GetAckLevel())
+				if tc.assigned {
+					protorequire.ProtoEqual(t, info.GetExclusiveWorkerAssignment(), persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
+					require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
+				} else {
+					require.NotNil(t, persisted.TaskQueueInfo.GetExpiryTime())
+					require.True(t, persisted.TaskQueueInfo.GetExpiryTime().AsTime().After(time.Now()))
+				}
+			}
+		})
+	}
+}
+
+/*
+TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
+ 1. Load an unassigned sticky workflow queue and persist its assignment.
+ 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
+    changes nothing.
+ 3. Reload the queue and verify its assignment is still present.
+*/
+func TestSingleSessionAssignmentPersists(t *testing.T) {
+	t.Parallel()
+	tv := testvars.New(t)
+	logger := log.NewTestLogger()
+	store := newTestTaskManager(logger)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+	queue := UnversionedQueueKey(partition)
+	cfg := newTaskQueueConfig(partition.TaskQueue(), NewConfig(dynamicconfig.NewNoopCollection()), tv.NamespaceName())
+	db := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err := db.RenewLease(t.Context())
+	require.NoError(t, err)
+	require.False(t, db.ExclusiveWorkerAssigned())
+	rangeID := db.RangeID()
+
+	err = db.assignExclusiveWorker(t.Context())
+	require.NoError(t, err)
+	persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
+		NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
+	require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
+	require.Equal(t, rangeID, persisted.RangeID, "assignment preserves the writer's allocated ID block")
+
+	err = db.assignExclusiveWorker(t.Context())
+	require.ErrorAs(t, err, new(*serviceerror.Internal))
+	require.True(t, db.ExclusiveWorkerAssigned())
+	require.Equal(t, persisted.RangeID, db.RangeID())
+
+	reloaded := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err = reloaded.RenewLease(t.Context())
+	require.NoError(t, err)
+	require.True(t, reloaded.ExclusiveWorkerAssigned())
+	require.NoError(t, reloaded.SyncState(t.Context()))
 }

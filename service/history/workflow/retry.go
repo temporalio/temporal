@@ -2,7 +2,6 @@ package workflow
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -12,6 +11,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
@@ -41,7 +41,7 @@ func getBackoffInterval(
 	nonRetryableTypes []string,
 ) (time.Duration, enumspb.RetryState) {
 
-	if !isRetryable(failure, nonRetryableTypes) {
+	if !retrypolicy.IsRetryableFailure(failure, nonRetryableTypes) {
 		return backoff.NoBackoff, enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE
 	}
 
@@ -112,51 +112,15 @@ func nextBackoffInterval(
 	return interval, enumspb.RETRY_STATE_IN_PROGRESS
 }
 
-func isRetryable(failure *failurepb.Failure, nonRetryableTypes []string) bool {
-	if failure == nil {
-		return true
-	}
-
-	if failure.GetTerminatedFailureInfo() != nil || failure.GetCanceledFailureInfo() != nil {
-		return false
-	}
-
-	if failure.GetTimeoutFailureInfo() != nil {
-		timeoutType := failure.GetTimeoutFailureInfo().GetTimeoutType()
-		if timeoutType == enumspb.TIMEOUT_TYPE_START_TO_CLOSE ||
-			timeoutType == enumspb.TIMEOUT_TYPE_HEARTBEAT {
-			return !slices.Contains(
-				nonRetryableTypes,
-				retrypolicy.TimeoutFailureTypePrefix+timeoutType.String(),
-			)
-		}
-
-		return false
-	}
-
-	if failure.GetServerFailureInfo() != nil {
-		return !failure.GetServerFailureInfo().GetNonRetryable()
-	}
-
-	if failure.GetApplicationFailureInfo() != nil {
-		if failure.GetApplicationFailureInfo().GetNonRetryable() {
-			return false
-		}
-
-		return !slices.Contains(
-			nonRetryableTypes,
-			failure.GetApplicationFailureInfo().GetType(),
-		)
-	}
-	return true
-}
-
 // Helpers for creating new retry/cron workflows:
 
+// SetupNewWorkflowForRetryOrCron builds the next run of a retried or cron workflow. previousSessionInfo is read before
+// the previous run closed, because closing clears a non-exclusive binding. Only a retry inherits it.
 func SetupNewWorkflowForRetryOrCron(
 	ctx context.Context,
 	previousMutableState historyi.MutableState,
 	newMutableState historyi.MutableState,
+	previousSessionInfo *sessionpb.SessionInfo,
 	newRunID string,
 	startAttr *historypb.WorkflowExecutionStartedEventAttributes,
 	startLinks []*commonpb.Link,
@@ -283,29 +247,29 @@ func SetupNewWorkflowForRetryOrCron(
 	}
 
 	createRequest := &workflowservice.StartWorkflowExecutionRequest{
-		RequestId:                uuid.NewString(),
-		Namespace:                newMutableState.GetNamespaceEntry().Name().String(),
-		WorkflowId:               newExecution.WorkflowId,
-		TaskQueue:                tq,
-		WorkflowType:             wType,
-		WorkflowExecutionTimeout: previousExecutionInfo.WorkflowExecutionTimeout,
-		WorkflowRunTimeout:       runTimeout,
-		WorkflowTaskTimeout:      taskTimeout,
-		Input:                    startAttr.Input,
-		Header:                   startAttr.Header,
-		RetryPolicy:              startAttr.RetryPolicy,
-		CronSchedule:             startAttr.CronSchedule,
-		Memo:                     startAttr.Memo,
-		SearchAttributes:         startAttr.SearchAttributes,
-		CompletionCallbacks:      completionCallbacks,
-		Links:                    startLinks,
-		Priority:                 startAttr.Priority,
-		VersioningOverride:       pinnedOverride,
+		RequestId:                           uuid.NewString(),
+		Namespace:                           newMutableState.GetNamespaceEntry().Name().String(),
+		WorkflowId:                          newExecution.WorkflowId,
+		TaskQueue:                           tq,
+		WorkflowType:                        wType,
+		WorkflowExecutionTimeout:            previousExecutionInfo.WorkflowExecutionTimeout,
+		WorkflowRunTimeout:                  runTimeout,
+		WorkflowTaskTimeout:                 taskTimeout,
+		Input:                               startAttr.Input,
+		Header:                              startAttr.Header,
+		RetryPolicy:                         startAttr.RetryPolicy,
+		CronSchedule:                        startAttr.CronSchedule,
+		Memo:                                startAttr.Memo,
+		SearchAttributes:                    startAttr.SearchAttributes,
+		CompletionCallbacks:                 completionCallbacks,
+		Links:                               startLinks,
+		Priority:                            startAttr.Priority,
+		VersioningOverride:                  pinnedOverride,
+		PropagatedNexusSerializationContext: startAttr.GetPropagatedNexusSerializationContext(),
 	}
 
-	// Retry and Cron inherit the TimeSkippingConfig snapshot from the previous
-	// run's WorkflowExecutionStarted event verbatim.
-	createRequest.TimeSkippingConfig = startAttr.GetTimeSkippingConfig()
+	tsc, stateProp := propagateTimeSkippingToNextRun(previousExecutionInfo.GetTimeSkippingInfo())
+	createRequest.TimeSkippingConfig = tsc
 
 	attempt := int32(1)
 	if initiator == enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY {
@@ -340,13 +304,17 @@ func SetupNewWorkflowForRetryOrCron(
 		InheritedAutoUpgradeInfo: inheritedAutoUpgradeInfo,
 		// For retries, pass through the declined value from the started event directly.
 		DeclinedTargetVersionUpgrade: startAttr.GetDeclinedTargetVersionUpgrade(),
-		// Retry and Cron inherit InitialSkippedDuration from the previous run's
-		// WorkflowExecutionStarted event verbatim — same semantics as TimeSkippingConfig above.
-		InitialSkippedDuration: startAttr.GetInitialSkippedDuration(),
+		// Carry the previous run's accumulated skip and fast-forward target forward.
+		TimeSkippingStatePropagation: stateProp,
 	}
 	workflowTimeoutTime := timestamp.TimeValue(previousExecutionInfo.WorkflowExecutionExpirationTime)
 	if !workflowTimeoutTime.IsZero() {
 		req.WorkflowExecutionExpirationTime = timestamppb.New(workflowTimeoutTime)
+	}
+	// The new run keeps the binding only if it stays on the same task queue: the bound worker polls this task queue,
+	// not the one the new run moved to. A cron run starts unbound.
+	if taskQueue == previousExecutionInfo.GetTaskQueue() && initiator != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE {
+		req.InheritedSessionInfo = previousSessionInfo
 	}
 
 	event, err := newMutableState.AddWorkflowExecutionStartedEventWithOptions(

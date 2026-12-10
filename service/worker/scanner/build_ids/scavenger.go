@@ -170,6 +170,7 @@ func (a *Activities) processNamespaceEntry(
 		return err
 	}
 	// Only the active cluster for this namespace should perform the cleanup.
+	//nolint:forbidigo // scavenger scans entire namespace, not per workflow.
 	if !ns.ActiveInCluster(a.currentClusterName) {
 		return nil
 	}
@@ -196,7 +197,7 @@ func (a *Activities) processNamespaceEntry(
 				// Intentionally don't fail the activity on other single entry errors.
 				a.logger.Error("Failed to update task queue user data",
 					tag.WorkflowNamespace(ns.Name().String()),
-					tag.WorkflowTaskQueueName(entry.TaskQueue),
+					tag.TaskQueueName(entry.TaskQueue),
 					tag.Error(err))
 			}
 			heartbeat.TaskQueueIdx++
@@ -295,7 +296,7 @@ func (a *Activities) findBuildIdsToRemove(
 			if !exists {
 				a.logger.Info("Found build ID to remove",
 					tag.WorkflowNamespace(ns.Name().String()),
-					tag.WorkflowTaskQueueName(entry.TaskQueue),
+					tag.TaskQueueName(entry.TaskQueue),
 					tag.BuildId(buildId.Id),
 				)
 				buildIdsToRemove = append(buildIdsToRemove, buildId.Id)

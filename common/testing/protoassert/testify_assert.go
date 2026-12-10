@@ -7,7 +7,7 @@ import (
 	"reflect"
 
 	"github.com/stretchr/testify/assert"
-	"go.temporal.io/api/temporalproto"
+	"go.temporal.io/server/common/testing/protodiff"
 )
 
 func formatListDiff(listA, listB any, extraA, extraB any) string {
@@ -46,7 +46,7 @@ func diffLists(listA, listB any) (extraA, extraB []any) {
 			if visited[j] {
 				continue
 			}
-			if temporalproto.DeepEqual(bValue.Index(j).Interface(), element) {
+			if protodiff.Equal(bValue.Index(j).Interface(), element) {
 				visited[j] = true
 				found = true
 				break
@@ -81,7 +81,7 @@ func isEmpty(object any) bool {
 	case reflect.Chan, reflect.Map, reflect.Slice:
 		return objValue.Len() == 0
 	// pointers are empty if nil or if the value they point to is empty
-	case reflect.Ptr:
+	case reflect.Pointer:
 		if objValue.IsNil() {
 			return true
 		}

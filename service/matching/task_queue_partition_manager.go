@@ -1,14 +1,16 @@
 package matching
 
 import (
+	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	"math/bits"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -19,10 +21,11 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
-	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
+	"go.temporal.io/server/client/matching"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/cache"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -33,10 +36,11 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
-	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/number"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
@@ -45,12 +49,14 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-var errDefaultQueueNotInit = serviceerror.NewInternal("defaultQueue is not initializaed")
-
-const (
-	defaultTaskDispatchRPS    = 100000.0
-	defaultTaskDispatchRPSTTL = time.Minute
+var (
+	errDefaultQueueNotInit  = serviceerror.NewInternal("defaultQueue is not initializaed")
+	errPartitionInvalid     = serviceerrors.NewStalePartitionCounts("partition is invalid")
+	errPartitionDraining    = serviceerrors.NewStalePartitionCounts("partition is draining")
+	errPartitionCountsStale = serviceerrors.NewStalePartitionCounts("counts are too far off")
 )
+
+const defaultTaskDispatchRPS = 100000.0
 
 type (
 	// Represents a single partition of a (user-level) Task Queue in memory state. Under the hood, each Task Queue
@@ -71,11 +77,13 @@ type (
 		// used for non-sticky versioned queues (one for each version)
 		versionedQueues     map[PhysicalTaskQueueVersion]physicalTaskQueueManager
 		versionedQueuesLock sync.RWMutex // locks mutation of versionedQueues
-		userDataManager     userDataManager
-		logger              log.Logger
-		throttledLogger     log.ThrottledLogger
-		matchingClient      matchingservice.MatchingServiceClient
-		metricsHandler      metrics.Handler // namespace/taskqueue tagged metric scope
+		// sessionWorkerQueueDraining is true while this sticky queue of a dead multi-session worker is being drained.
+		sessionWorkerQueueDraining atomic.Bool
+		userDataManager            userDataManager
+		logger                     log.Logger
+		throttledLogger            log.ThrottledLogger
+		matchingClient             matchingservice.MatchingServiceClient
+		metricsHandler             metrics.Handler // namespace/taskqueue tagged metric scope
 		// TODO(stephanos): move cache out of partition manager
 		cache cache.Cache // non-nil for root-partition
 
@@ -83,18 +91,16 @@ type (
 
 		goroGroup goro.Group
 
-		autoEnableRateLimiter quotas.RateLimiter
-		fairnessState         enumsspb.FairnessState // Set once on initialization and read only after
-		defaultQueueFuture    *future.FutureImpl[physicalTaskQueueManager]
-		initCtx               context.Context
-		initCancel            func()
+		defaultQueueFuture *future.FutureImpl[physicalTaskQueueManager]
+		initCtx            context.Context
+		initCancel         func()
 
-		cancelNewMatcherSub func()
-		cancelFairnessSub   func()
-		cancelAutoEnableSub func()
+		cancelFairnessSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
+
+		scaleManager *scaleManager
 
 		// loadTime tracks when this partition manager was started, used to prevent
 		// false positives in the no-recent-poller metric for newly loaded queues
@@ -103,15 +109,25 @@ type (
 )
 
 func (pm *taskQueuePartitionManagerImpl) PutCache(key any, value any) {
+	if pm.cache == nil {
+		return
+	}
 	pm.cache.Put(key, value)
 }
 
 func (pm *taskQueuePartitionManagerImpl) GetCache(key any) any {
+	if pm.cache == nil {
+		return nil
+	}
 	return pm.cache.Get(key)
 }
 
 var _ taskQueuePartitionManager = (*taskQueuePartitionManagerImpl)(nil)
 
+// newTaskQueuePartitionManager must only allocate: the matching engine may drop the
+// result without starting it when it loses the race with a concurrent load of the same
+// partition, so acquiring external references here (e.g. dynamic config subscriptions)
+// would leak. Anything that registers the manager elsewhere belongs in Start.
 func newTaskQueuePartitionManager(
 	e *matchingEngineImpl,
 	ns *namespace.Namespace,
@@ -126,8 +142,13 @@ func newTaskQueuePartitionManager(
 		userDataManager,
 		tqConfig,
 		partition.TaskQueue().TaskType())
+
+	factories := e.taskHookFactories
+	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
+		factories = append(slices.Clone(factories), factory)
+	}
 	var taskHooks []hooks.TaskHook
-	for _, hookFactory := range e.taskHookFactories {
+	for _, hookFactory := range factories {
 		taskHook := hookFactory.Create(&hooks.TaskHookFactoryCreateDetails{
 			Namespace: ns,
 			Partition: partition,
@@ -137,21 +158,49 @@ func newTaskQueuePartitionManager(
 		}
 	}
 
+	// create partition scaler + manager if root
+	var scaleManager *scaleManager
+	if partition.IsRoot() && e.partitionScalerFactory != nil {
+		partitionScaler := e.partitionScalerFactory.New(
+			ns.Name(),
+			partition.TaskQueue().Name(),
+			partition.TaskQueue().TaskType(),
+			logger,
+			metricsHandler,
+		)
+		if partitionScaler != nil {
+			baseCtx := headers.SetCallerInfo(context.Background(), headers.NewBackgroundLowCallerInfo(ns.Name().String()))
+			scaleManager = newScaleManager(
+				baseCtx,
+				partition,
+				logger,
+				metricsHandler,
+				userDataManager,
+				e.matchingRawClient,
+				partitionScaler,
+				e.timeSource,
+				tqConfig.PartitionScaleManagerSettings,
+				tqConfig.NumWritePartitions,
+				tqConfig.BreakdownMetricsByTaskQueue,
+			)
+		}
+	}
+
 	pm := &taskQueuePartitionManagerImpl{
-		engine:                e,
-		partition:             partition,
-		ns:                    ns,
-		config:                tqConfig,
-		logger:                logger,
-		throttledLogger:       throttledLogger,
-		matchingClient:        e.matchingRawClient,
-		metricsHandler:        metricsHandler,
-		versionedQueues:       make(map[PhysicalTaskQueueVersion]physicalTaskQueueManager),
-		userDataManager:       userDataManager,
-		rateLimitManager:      rateLimitManager,
-		defaultQueueFuture:    future.NewFuture[physicalTaskQueueManager](),
-		autoEnableRateLimiter: quotas.NewRateLimiter(1.0/60, 1),
-		taskHooks:             taskHooks,
+		engine:             e,
+		partition:          partition,
+		ns:                 ns,
+		config:             tqConfig,
+		logger:             logger,
+		throttledLogger:    throttledLogger,
+		matchingClient:     e.matchingRawClient,
+		metricsHandler:     metricsHandler,
+		versionedQueues:    make(map[PhysicalTaskQueueVersion]physicalTaskQueueManager),
+		userDataManager:    userDataManager,
+		rateLimitManager:   rateLimitManager,
+		scaleManager:       scaleManager,
+		defaultQueueFuture: future.NewFuture[physicalTaskQueueManager](),
+		taskHooks:          taskHooks,
 	}
 	pm.initCtx, pm.initCancel = context.WithCancel(context.Background())
 
@@ -164,33 +213,6 @@ func newTaskQueuePartitionManager(
 	return pm, nil
 }
 
-// computeEffectiveConfig determines the effective NewMatcher and EnableFairness config values
-// based on fairnessState, autoEnable, and the base dynamic config values.
-func (pm *taskQueuePartitionManagerImpl) computeEffectiveConfig(autoEnable, fairness, newMatcher bool) (effectiveNewMatcher, effectiveEnableFairness bool) {
-	effectiveEnableFairness = fairness && pm.partition.SupportsFairness()
-	effectiveNewMatcher = newMatcher || fairness
-	if !autoEnable {
-		return
-	}
-
-	switch pm.fairnessState {
-	case enumsspb.FAIRNESS_STATE_UNSPECIFIED:
-		// use values from config
-	case enumsspb.FAIRNESS_STATE_V0:
-		effectiveNewMatcher = false
-		effectiveEnableFairness = false
-	case enumsspb.FAIRNESS_STATE_V1:
-		effectiveNewMatcher = true
-		effectiveEnableFairness = false
-	case enumsspb.FAIRNESS_STATE_V2:
-		effectiveNewMatcher = true
-		effectiveEnableFairness = pm.partition.SupportsFairness()
-	default:
-		pm.logger.Error("unknown fairnessState in user data")
-	}
-	return
-}
-
 func (pm *taskQueuePartitionManagerImpl) initialize() (retErr error) {
 	defer pm.initCancel()
 	defer func() { pm.defaultQueueFuture.SetIfNotReady(nil, retErr) }()
@@ -199,30 +221,17 @@ func (pm *taskQueuePartitionManagerImpl) initialize() (retErr error) {
 	if err != nil {
 		return err
 	}
-	data, _, err := pm.getPerTypeUserData()
-	if err != nil {
-		return err
-	}
-
-	pm.fairnessState = data.GetFairnessState()
 	changeKey := pm.partition.GradualChangeKey()
 
-	var autoEnable, fairness, newMatcher bool
-	autoEnable, pm.cancelAutoEnableSub = pm.config.AutoEnableV2Sub(pm.autoEnableChanged)
-
-	unloadOnBaseConfigChange := func(bool) {
-		if pm.fairnessState == enumsspb.FAIRNESS_STATE_UNSPECIFIED || !pm.config.AutoEnableV2() {
-			pm.unloadFromEngine(unloadCauseConfigChange)
-		}
+	unloadOnConfigChange := func(bool) {
+		pm.unloadFromEngine(unloadCauseConfigChange)
 	}
 
-	newMatcher, pm.cancelNewMatcherSub = dynamicconfig.SubscribeGradualChange(
-		pm.config.NewMatcherSub, changeKey, unloadOnBaseConfigChange, pm.engine.timeSource)
-	fairness, pm.cancelFairnessSub = dynamicconfig.SubscribeGradualChange(
-		pm.config.EnableFairnessSub, changeKey, unloadOnBaseConfigChange, pm.engine.timeSource)
+	fairness, cancelFairnessSub := dynamicconfig.SubscribeGradualChange(
+		pm.config.EnableFairnessSub, changeKey, unloadOnConfigChange, pm.engine.timeSource)
+	pm.cancelFairnessSub = cancelFairnessSub
 
-	// Determine initial config values
-	pm.config.NewMatcher, pm.config.EnableFairness = pm.computeEffectiveConfig(autoEnable, fairness, newMatcher)
+	pm.config.EnableFairness = fairness && pm.partition.SupportsFairness()
 
 	defaultQ, err := newPhysicalTaskQueueManager(pm, UnversionedQueueKey(pm.partition))
 	if err != nil {
@@ -255,6 +264,7 @@ func (pm *taskQueuePartitionManagerImpl) defaultQueue() physicalTaskQueueManager
 func (pm *taskQueuePartitionManagerImpl) Start() {
 	pm.loadTime = time.Now()
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, 1)
+	pm.rateLimitManager.Start()
 	pm.userDataManager.Start()
 	for _, hook := range pm.taskHooks {
 		hook.Start()
@@ -271,23 +281,16 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 	queue, err := pm.defaultQueueFuture.Get(context.Background())
 	if err == nil {
 		queue.Stop(unloadCause)
-		pm.emitZeroLogicalBacklogForQueue(queue.QueueKey().Version(), queue)
 	}
 
 	if pm.cancelFairnessSub != nil {
 		pm.cancelFairnessSub()
 	}
-	if pm.cancelNewMatcherSub != nil {
-		pm.cancelNewMatcherSub()
-	}
-	if pm.cancelAutoEnableSub != nil {
-		pm.cancelAutoEnableSub()
-	}
+	pm.scaleManager.Stop()
 
 	pm.versionedQueuesLock.Lock()
-	for version, vq := range pm.versionedQueues {
+	for _, vq := range pm.versionedQueues {
 		vq.Stop(unloadCause)
-		pm.emitZeroLogicalBacklogForQueue(version, vq)
 	}
 	pm.versionedQueuesLock.Unlock()
 
@@ -304,6 +307,125 @@ func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, -1)
 
 	pm.goroGroup.Cancel()
+}
+
+func (pm *taskQueuePartitionManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState) {
+	// Note that this must be called before defaultQueue is marked initialized!
+	// Otherwise child partitions will see empty scale info in their first ephemeral data update.
+	pm.scaleManager.Start(scaleState, pm.defaultQueue())
+}
+
+func (pm *taskQueuePartitionManagerImpl) checkPartitionCounts(ctx context.Context, forWrite bool) error {
+	normal, ok := pm.partition.(*tqid.NormalPartition)
+	if !ok {
+		return nil // only normal partitions do dynamic scaling
+	}
+	id := normal.PartitionId()
+
+	// userDataManager must be initialized here already so we can just ask it for scale info
+	scaleInfo := pm.userDataManager.PartitionScale()
+
+	if scaleInfo.GetRead() <= 0 || scaleInfo.GetWrite() <= 0 || scaleInfo.Write > scaleInfo.Read {
+		return nil // missing or invalid scale info
+	}
+
+	// always validate partition id based on read/write counts and scale info
+	if err := validatePartitionCounts(id, scaleInfo, forWrite); err != nil {
+		return err
+	}
+
+	// if client has sent its idea of counts, also validate drift
+	clientPC, err := matching.ParsePartitionCountsFromIncomingContext(ctx)
+	if err != nil {
+		pm.throttledLogger.Info("partition count header parse error", tag.Error(err))
+		return nil // just log and skip the check
+	} else if !clientPC.Valid() {
+		return nil // client didn't send anything or invalid, skip check
+	}
+	allowedDrift := pm.config.PartitionScaleAllowedDrift()
+	return validatePartitionScaleDrift(scaleInfo, forWrite, clientPC, allowedDrift)
+}
+
+// validatePartitionCounts checks whether a partition should accept an RPC based on the current
+// scale info. It returns nil if the RPC should be accepted, or an error if it should be
+// rejected. scaleInfo must be valid (positive values).
+func validatePartitionCounts(
+	partitionID int,
+	scaleInfo *taskqueuespb.PartitionScaleInfo,
+	forWrite bool,
+) error {
+	switch {
+	case partitionID < 0:
+		return serviceerror.NewInternal("negative partition id")
+	case partitionID >= int(scaleInfo.Read):
+		return errPartitionInvalid
+	case partitionID >= int(scaleInfo.Write) && forWrite:
+		return errPartitionDraining
+	default:
+		return nil
+	}
+}
+
+// validatePartitionScaleDrift checks whether a partition should accept an RPC based on
+// the client's idea of partition counts. It returns nil if the RPC should be accepted, or an
+// error if it should be rejected. scaleInfo and clientPC must both be valid.
+func validatePartitionScaleDrift(
+	scaleInfo *taskqueuespb.PartitionScaleInfo,
+	forWrite bool,
+	clientPC matching.PartitionCounts,
+	allowedDrift dynamicconfig.PartitionScaleAllowedDrift,
+) error {
+	var delta int32
+	var ratio float32
+	if forWrite {
+		delta = clientPC.Write - scaleInfo.Write
+		ratio = float32(clientPC.Write) / float32(scaleInfo.Write)
+	} else {
+		delta = clientPC.Read - scaleInfo.Read
+		ratio = float32(clientPC.Read) / float32(scaleInfo.Read)
+	}
+	effectiveRatio := max(1.001, allowedDrift.Ratio)
+	if delta >= -allowedDrift.Delta && delta <= allowedDrift.Delta ||
+		ratio >= 1/effectiveRatio && ratio <= effectiveRatio {
+		return nil
+	}
+
+	// otherwise reject to improve load balancing
+	return errPartitionCountsStale
+}
+
+// signalPartitionScaler sends a signal to the partition scaler that a new task has arrived
+// (directly from history, not forwarded).
+func (pm *taskQueuePartitionManagerImpl) signalPartitionScaler(ctx context.Context) {
+	if pm.scaleManager == nil {
+		return // only run on root partition
+	}
+	estimatedTasksAllPartitions := matching.ParseEstimatedTasksAllPartitions(ctx)
+	if estimatedTasksAllPartitions == 0 {
+		scaleInfo := pm.userDataManager.PartitionScale()
+		effectiveWrite := int(scaleInfo.GetWrite())
+		if effectiveWrite == 0 {
+			effectiveWrite = max(1, pm.config.NumWritePartitions())
+		}
+		estimatedTasksAllPartitions = effectiveWrite
+	}
+	pm.scaleManager.AddedTasks(estimatedTasksAllPartitions)
+}
+
+func (pm *taskQueuePartitionManagerImpl) sendPartitionCountTrailer(ctx context.Context) {
+	// note this sends the trailer even if there is no scale info (i.e. dynamic partition
+	// scaling is not enabled). that will instruct clients to fall back to dynamic config.
+	scaleInfo := pm.userDataManager.PartitionScale()
+	err := matching.PartitionCounts{
+		Read:         scaleInfo.GetRead(),
+		Write:        scaleInfo.GetWrite(),
+		BacklogCap:   number.Compact8(scaleInfo.GetBacklogCap()),
+		BacklogCount: []byte(scaleInfo.GetBacklogCounts()),
+	}.SetTrailer(ctx)
+	if err != nil {
+		// TODO(dp): this is very noisy in unit tests, figure out how to log it only in non-test
+		pm.throttledLogger.Debug("error setting partition count trailer", tag.Error(err))
+	}
 }
 
 func (pm *taskQueuePartitionManagerImpl) GetRateLimitManager() *rateLimitManager {
@@ -329,81 +451,36 @@ func (pm *taskQueuePartitionManagerImpl) WaitUntilInitialized(ctx context.Contex
 	return queue.WaitUntilInitialized(ctx)
 }
 
-// autoEnableChanged is called when the AutoEnableV2 dynamic config value changes.
-// It determines the effective config based on the new autoEnable value and fairnessState,
-// and unloads if the effective config differs from the current config.
-func (pm *taskQueuePartitionManagerImpl) autoEnableChanged(en bool) {
-	_, err := pm.defaultQueueFuture.Get(context.Background())
-	if err != nil {
-		return
-	}
-
-	// When fairnessState is UNSPECIFIED, autoEnable changes don't affect the effective config
-	if pm.fairnessState == enumsspb.FAIRNESS_STATE_UNSPECIFIED {
-		return
-	}
-
-	changeKey := pm.partition.GradualChangeKey()
-	now := pm.engine.timeSource.Now()
-
-	fairnessGC, _ := pm.config.EnableFairnessSub(nil)
-	fairness := fairnessGC.Value(changeKey, now)
-
-	newMatcherGC, _ := pm.config.NewMatcherSub(nil)
-	newMatcher := newMatcherGC.Value(changeKey, now)
-
-	effectiveNewMatcher, effectiveEnableFairness := pm.computeEffectiveConfig(en, fairness, newMatcher)
-
-	if effectiveNewMatcher != pm.config.NewMatcher || effectiveEnableFairness != pm.config.EnableFairness {
-		pm.unloadFromEngine(unloadCauseConfigChange)
-	}
-}
-
-func (pm *taskQueuePartitionManagerImpl) autoEnableIfNeeded(ctx context.Context, params addTaskParams) {
-	if pm.fairnessState != enumsspb.FAIRNESS_STATE_UNSPECIFIED {
-		return
-	}
-	if params.taskInfo.Priority.GetFairnessKey() == "" {
-		if params.taskInfo.Priority.GetPriorityKey() == int32(0) {
-			return
-		}
-		// Do not auto enable if we only see priority and we're using new matcher already
-		if pm.config.NewMatcher {
-			return
-		}
-	}
-	if !pm.Partition().IsRoot() || !pm.Partition().SupportsFairness() || !pm.config.AutoEnableV2() {
-		return
-	}
-	if !pm.autoEnableRateLimiter.Allow() {
-		return
-	}
-	req := &matchingservice.UpdateFairnessStateRequest{
-		NamespaceId:   pm.Namespace().ID().String(),
-		TaskQueue:     pm.Partition().RpcName(),
-		TaskQueueType: pm.Partition().TaskType(),
-		FairnessState: enumsspb.FAIRNESS_STATE_V2,
-	}
-	_, err := pm.matchingClient.UpdateFairnessState(ctx, req)
-	if err != nil {
-		pm.logger.Error("could not update userdata for autoenable", tag.Error(err))
-	}
-}
-
 func (pm *taskQueuePartitionManagerImpl) AddTask(
 	ctx context.Context,
 	params addTaskParams,
 ) (buildId string, syncMatched bool, err error) {
+	defer pm.sendPartitionCountTrailer(ctx)
+	if err := pm.checkPartitionCounts(ctx, true); err != nil {
+		return "", false, err
+	}
+	// TODO (Shivam): an add that passed this check just before a drain started can commit after the drain found the
+	// backlog empty and unloaded the partition, leaving the task on a queue nobody loads. Re-checking the flag after the
+	// spool closes it.
+	if pm.sessionWorkerQueueDraining.Load() {
+		// The queue's worker is dead: History sends the task to the normal queue instead.
+		return "", false, serviceerrors.NewStickyWorkerUnavailable()
+	}
+	if params.forwardInfo == nil {
+		pm.signalPartitionScaler(ctx)
+	}
+
 	var spoolQueue, syncMatchQueue physicalTaskQueueManager
 	directive := params.taskInfo.GetVersionDirective()
 
-	pm.autoEnableIfNeeded(ctx, params)
 	// spoolQueue will be nil iff task is forwarded.
 reredirectTask:
 	spoolQueue, syncMatchQueue, _, taskDispatchRevisionNumber, targetVersion, err := pm.getPhysicalQueuesForAdd(ctx, directive, params.forwardInfo, params.taskInfo.GetRunId(), params.taskInfo.GetWorkflowId(), false)
 	if err != nil {
 		return "", false, err
 	}
+
+	hookVersion := taskHookVersion(syncMatchQueue, directive, params.sessionDirective)
 
 	syncMatchTask := newInternalTaskForSyncMatch(params.taskInfo, params.forwardInfo, taskDispatchRevisionNumber, targetVersion)
 	pm.config.setDefaultPriority(syncMatchTask)
@@ -439,15 +516,21 @@ reredirectTask:
 		return "", false, err
 	}
 
+	behavior := directive.GetBehavior()
+
+	var outcome syncMatchOutcome
+	var forwardedForSyncMatch bool
 	if isActive {
-		var outcome syncMatchOutcome
-		outcome, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
+		outcome, forwardedForSyncMatch, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
 		syncMatched = outcome == syncMatchSuccess
 		if syncMatched && !pm.shouldBacklogSyncMatchTaskOnError(err) {
-			// Only fire hooks for non-forwarded tasks. Forwarded tasks already had hooks fired
-			// on the child partition that originally received the task.
+			// Only fire hooks and record the add for non-forwarded tasks. Forwarded tasks already
+			// had both done on the child partition that originally received the task.
 			if params.forwardInfo == nil {
-				pm.processTaskAddHooks(ctx, targetVersion, syncMatched)
+				// Note: We should not use targetVersion because targetVersion is always routing-config-deriven.
+				// For pinned workflows, targetVersion is not necessarily the same as the pinned version.
+				pm.processTaskAddHooks(ctx, hookVersion, outcome, params.sessionDirective)
+				syncMatchQueue.RecordTaskAdd(metrics.TaskAddResultSyncMatch, forwardedForSyncMatch, behavior)
 			}
 
 			// Build ID is not returned for sync match. The returned build ID is used by History to update
@@ -464,7 +547,8 @@ reredirectTask:
 	}
 
 	if spoolQueue == nil {
-		// This means the task is being forwarded. Child partition will persist the task when sync match fails.
+		// This means the task is being forwarded. Child partition will persist the task and
+		// record the add when sync match fails.
 		return "", false, errRemoteSyncMatchFailed
 	}
 
@@ -476,17 +560,278 @@ reredirectTask:
 
 	err = spoolQueue.SpoolTask(params.taskInfo)
 	if err == nil {
-		pm.processTaskAddHooks(ctx, targetVersion, false)
+		// We should not use targetVersion because targetVersion is always routing-config-deriven.
+		// For pinned workflows, targetVersion is not necessarily the same as the pinned version.
+		// Also, note that we use syncMatchQueue's version, and not spoolQueue's version. This is
+		// because for unpinned tasks spoolQueue is always the default (unversioned) queue.
+		// Unpinned tasks are written to the default queue for late binding, in case target version
+		// changes by the time they can be dispatched.
+		pm.processTaskAddHooks(ctx, hookVersion, outcome, params.sessionDirective)
+		spoolQueue.RecordTaskAdd(metrics.TaskAddResultBacklog, forwardedForSyncMatch, behavior)
 	}
 
 	return assignedBuildId, false, err
 }
 
-func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(ctx context.Context, targetVersion *deploymentspb.WorkerDeploymentVersion, syncMatched bool) {
+type eagerDispatchVersioningInfo struct {
+	currentVersion    *deploymentspb.WorkerDeploymentVersion
+	rampingVersion    *deploymentspb.WorkerDeploymentVersion
+	isRamping         bool
+	rampingPercentage float32
+}
+
+type eagerDispatchGrantTarget struct {
+	physicalQueue       physicalTaskQueueManager
+	checkDefaultBacklog bool
+}
+
+const (
+	eagerDispatchOutcomeGranted   = "granted"
+	eagerDispatchOutcomeError     = "error"
+	eagerDispatchOutcomeBacklog   = "backlog"
+	eagerDispatchOutcomeRateLimit = "rate_limit"
+)
+
+type eagerDispatchOutcomeCounts struct {
+	granted   int64
+	backlog   int64
+	rateLimit int64
+}
+
+func (counts eagerDispatchOutcomeCounts) record(metricsHandler metrics.Handler) {
+	recordEagerDispatchResult(metricsHandler, eagerDispatchOutcomeGranted, counts.granted)
+	recordEagerDispatchResult(metricsHandler, eagerDispatchOutcomeBacklog, counts.backlog)
+	recordEagerDispatchResult(metricsHandler, eagerDispatchOutcomeRateLimit, counts.rateLimit)
+}
+
+func recordEagerDispatchResult(metricsHandler metrics.Handler, outcome string, count int64) {
+	if count > 0 {
+		metrics.EagerDispatchResults.With(metricsHandler).Record(count, metrics.OutcomeTag(outcome))
+	}
+}
+
+func eagerDispatchRequestCount(items []*matchingservice.GrantEagerDispatchRequest_Item) int64 {
+	var count int64
+	for _, item := range items {
+		if itemCount := item.GetCount(); itemCount > 0 {
+			count += int64(itemCount)
+		}
+	}
+	return count
+}
+
+func (pm *taskQueuePartitionManagerImpl) GrantEagerDispatch(
+	ctx context.Context,
+	items []*matchingservice.GrantEagerDispatchRequest_Item,
+) (_ []*matchingservice.GrantEagerDispatchResponse_Item, retErr error) {
+	requestedCount := eagerDispatchRequestCount(items)
+	metrics.EagerDispatchRequests.With(pm.metricsHandler).Record(requestedCount)
+	defer func() {
+		if retErr != nil {
+			recordEagerDispatchResult(pm.metricsHandler, eagerDispatchOutcomeError, requestedCount)
+		}
+	}()
+
+	if _, ok := pm.partition.(*tqid.NormalPartition); !ok {
+		return nil, serviceerror.NewInvalidArgument("eager dispatch grants only support normal task queue partitions")
+	}
+	defer pm.sendPartitionCountTrailer(ctx)
+	if err := pm.checkPartitionCounts(ctx, true); err != nil {
+		return nil, err
+	}
+
+	// Resolve every physical queue before consuming rate-limit tokens. If any item is
+	// invalid or cannot be resolved, no grants from earlier items should be consumed.
+	targets, err := pm.resolveEagerDispatchGrantTargets(ctx, items)
+	if err != nil {
+		return nil, err
+	}
+	responseItems, outcomeCounts, err := pm.grantEagerDispatch(items, targets)
+	if err != nil {
+		return nil, err
+	}
+	outcomeCounts.record(pm.metricsHandler)
+	return responseItems, nil
+}
+
+func (pm *taskQueuePartitionManagerImpl) resolveEagerDispatchGrantTargets(
+	ctx context.Context,
+	items []*matchingservice.GrantEagerDispatchRequest_Item,
+) ([]eagerDispatchGrantTarget, error) {
+	getVersioningInfo := sync.OnceValues(pm.getEagerDispatchVersioningInfo)
+	targets := make([]eagerDispatchGrantTarget, len(items))
+	for index, item := range items {
+		if item.GetCount() <= 0 {
+			return nil, serviceerror.NewInvalidArgument("eager dispatch count must be greater than zero")
+		}
+
+		version := item.GetVersion()
+		if version != nil {
+			if err := worker_versioning.ValidateDeploymentVersion(version, pm.engine.config.MaxIDLengthLimit()); err != nil {
+				return nil, err
+			}
+			info, err := getVersioningInfo()
+			if err != nil {
+				return nil, err
+			}
+			// The default queue holds unpinned tasks that may be dispatched to the
+			// current or actively ramping version, so its backlog must also be checked.
+			targets[index].checkDefaultBacklog = version.Equal(info.currentVersion) ||
+				(info.isRamping && info.rampingPercentage > 0 && version.Equal(info.rampingVersion))
+		}
+
+		physicalQueue, err := pm.getPhysicalQueue(
+			ctx,
+			"",
+			worker_versioning.DeploymentFromDeploymentVersion(version),
+		)
+		if err != nil {
+			return nil, err
+		}
+		targets[index].physicalQueue = physicalQueue
+	}
+	return targets, nil
+}
+
+func (pm *taskQueuePartitionManagerImpl) getEagerDispatchVersioningInfo() (eagerDispatchVersioningInfo, error) {
+	perTypeUserData, _, err := pm.getPerTypeUserData()
+	if err != nil {
+		return eagerDispatchVersioningInfo{}, err
+	}
+	currentVersion, _, _, rampingVersion, isRamping, rampingPercentage, _, _ :=
+		worker_versioning.CalculateTaskQueueVersioningInfo(perTypeUserData.GetDeploymentData())
+	return eagerDispatchVersioningInfo{
+		currentVersion:    currentVersion,
+		rampingVersion:    rampingVersion,
+		isRamping:         isRamping,
+		rampingPercentage: rampingPercentage,
+	}, nil
+}
+
+func (pm *taskQueuePartitionManagerImpl) grantEagerDispatch(
+	items []*matchingservice.GrantEagerDispatchRequest_Item,
+	targets []eagerDispatchGrantTarget,
+) ([]*matchingservice.GrantEagerDispatchResponse_Item, eagerDispatchOutcomeCounts, error) {
+	responseItems := make([]*matchingservice.GrantEagerDispatchResponse_Item, len(items))
+	var outcomeCounts eagerDispatchOutcomeCounts
+	backlogPriorities := make(map[physicalTaskQueueManager]priorityKey)
+	grantOrder := make([]int, len(items))
+	for index := range items {
+		grantOrder[index] = index
+	}
+	// Allocate shared rate-limit capacity to higher-priority items first. Keep responseItems
+	// indexed by the original request order, as required by the RPC contract.
+	slices.SortStableFunc(grantOrder, func(left, right int) int {
+		leftPriority := pm.config.clipPriority(priorityKey(items[left].GetPriority().GetPriorityKey()))
+		rightPriority := pm.config.clipPriority(priorityKey(items[right].GetPriority().GetPriorityKey()))
+		return cmp.Compare(leftPriority, rightPriority)
+	})
+
+	for _, index := range grantOrder {
+		item := items[index]
+		backlogPriority, err := pm.eagerDispatchBacklogPriority(targets[index], backlogPriorities)
+		if err != nil {
+			return nil, eagerDispatchOutcomeCounts{}, err
+		}
+
+		priority := pm.config.clipPriority(priorityKey(item.GetPriority().GetPriorityKey()))
+		// Zero means there is no non-negligible backlog. Otherwise, a numerically smaller
+		// backlog priority is higher and prevents eager dispatch when it is <= priority.
+		granted := int32(0)
+		if backlogPriority == 0 || backlogPriority > priority {
+			granted = pm.rateLimitManager.grantTokens(item.GetPriority(), item.GetCount())
+			outcomeCounts.granted += int64(granted)
+			outcomeCounts.rateLimit += int64(item.GetCount() - granted)
+		} else {
+			outcomeCounts.backlog += int64(item.GetCount())
+		}
+		responseItems[index] = &matchingservice.GrantEagerDispatchResponse_Item{
+			GrantedCount: granted,
+		}
+	}
+	return responseItems, outcomeCounts, nil
+}
+
+func (pm *taskQueuePartitionManagerImpl) eagerDispatchBacklogPriority(
+	target eagerDispatchGrantTarget,
+	backlogPriorities map[physicalTaskQueueManager]priorityKey,
+) (priorityKey, error) {
+	backlogPriority := getEagerDispatchBacklogPriority(target.physicalQueue, backlogPriorities)
+	if !target.checkDefaultBacklog {
+		return backlogPriority, nil
+	}
+
+	defaultQueue := pm.defaultQueue()
+	if defaultQueue == nil {
+		return 0, errDefaultQueueNotInit
+	}
+	defaultBacklogPriority := getEagerDispatchBacklogPriority(defaultQueue, backlogPriorities)
+	if defaultBacklogPriority != 0 &&
+		(backlogPriority == 0 || defaultBacklogPriority < backlogPriority) {
+		return defaultBacklogPriority, nil
+	}
+	return backlogPriority, nil
+}
+
+func getEagerDispatchBacklogPriority(
+	physicalQueue physicalTaskQueueManager,
+	backlogPriorities map[physicalTaskQueueManager]priorityKey,
+) priorityKey {
+	if backlogPriority, ok := backlogPriorities[physicalQueue]; ok {
+		return backlogPriority
+	}
+	physicalQueue.MarkAlive()
+	backlogPriority := physicalQueue.NonNegligibleBacklogPriority()
+	backlogPriorities[physicalQueue] = backlogPriority
+	return backlogPriority
+}
+
+func syncMatchOutcomeToHook(outcome syncMatchOutcome) hooks.SyncMatchOutcome {
+	switch outcome {
+	case syncMatchSuccess:
+		return hooks.SyncMatchOutcomeSuccess
+	case syncMatchRateLimited:
+		return hooks.SyncMatchOutcomeRateLimited
+	case syncMatchUnspecified:
+		return hooks.SyncMatchOutcomeUnspecified
+	default:
+		return hooks.SyncMatchOutcomeNotMatched
+	}
+}
+
+// taskHookVersion returns the deployment version reported to task hooks. For single-session tasks, we use the version listed on the
+// task's directive. This is because session based tasks land on sticky task queue partitions which do not have versioned queues (TODO Shivam: change this in the future)
+// Single sessions right now are not compatible with AutoUpgradable versioning workflows: the directive carries the
+// version at dispatch time, while a waking worker should upgrade to the Current version (tracked from PR #12840 review).
+func taskHookVersion(
+	syncMatchQueue physicalTaskQueueManager,
+	directive *taskqueuespb.TaskVersionDirective,
+	sessionDirective *taskqueuespb.TaskSessionDirective,
+) *deploymentspb.WorkerDeploymentVersion {
+	if sessionDirective.GetIsExclusiveWorkerAssigned() {
+		return worker_versioning.DeploymentVersionFromDeployment(worker_versioning.DirectiveDeployment(directive))
+	}
+	return syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
+}
+
+func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
+	ctx context.Context,
+	targetVersion *deploymentspb.WorkerDeploymentVersion,
+	outcome syncMatchOutcome,
+	sessionDirective *taskqueuespb.TaskSessionDirective,
+) {
+	var singleSessionOptions hooks.SingleSessionOptions
+	if sessionDirective.GetIsExclusiveWorkerAssigned() {
+		// A single-session worker's sticky queue is named after its stable identity.
+		singleSessionOptions.WorkerStableIdentity = pm.Partition().RpcName()
+	}
 	for _, l := range pm.taskHooks {
+		hookOutcome := syncMatchOutcomeToHook(outcome)
 		l.ProcessTaskAdd(ctx, &hooks.TaskAddHookDetails{
-			DeploymentVersion: worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
-			IsSyncMatch:       syncMatched,
+			DeploymentVersion:    worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
+			IsSyncMatch:          hookOutcome == hooks.SyncMatchOutcomeSuccess,
+			SyncMatchOutcome:     hookOutcome,
+			SingleSessionOptions: singleSessionOptions,
 		})
 	}
 }
@@ -504,6 +849,7 @@ func (pm *taskQueuePartitionManagerImpl) shouldBacklogSyncMatchTaskOnError(err e
 func (pm *taskQueuePartitionManagerImpl) isActiveInCluster() (bool, error) {
 	ns, err := pm.engine.namespaceRegistry.GetNamespaceByID(pm.ns.ID())
 	if err == nil {
+		//nolint:forbidigo // partition manager is namespace-scoped
 		return ns.ActiveInCluster(pm.engine.clusterMeta.GetCurrentClusterName()), nil
 	}
 	return false, err
@@ -514,6 +860,11 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 	ctx context.Context,
 	pollMetadata *pollMetadata,
 ) (*internalTask, bool, error) {
+	defer pm.sendPartitionCountTrailer(ctx)
+	if err := pm.checkPartitionCounts(ctx, false); err != nil {
+		return nil, false, err
+	}
+
 	var err error
 	dbq := pm.defaultQueue()
 	if dbq == nil {
@@ -526,8 +877,9 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 	}
 
 	if deployment != nil {
-		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-			// TODO: reject poller of old sticky queue if newer version exist
+		// Use default unversioned queue if versioning is not supported.
+		if !pm.partition.SupportsVersioning() {
+			// TODO: for sticky queues, reject poller of old sticky queue if newer version exists.
 		} else {
 			// default queue should stay alive even if requests go to other queues
 			dbq.MarkAlive()
@@ -550,26 +902,31 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 			return nil, false, serviceerror.NewInvalidArgument("build ID must be provided when using worker versioning")
 		}
 
-		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-			// In the sticky case we always use the unversioned queue
-			// For the old API, we may kick off this worker if there's a newer one.
-			oldVersioning, err := checkVersionForStickyPoll(versioningData, pollMetadata.workerVersionCapabilities)
-			if err != nil {
-				return nil, false, err
-			}
-
-			if !oldVersioning {
-				activeRules := getActiveRedirectRules(versioningData.GetRedirectRules())
-				terminalBuildId := findTerminalBuildId(buildId, activeRules)
-				if terminalBuildId != buildId {
-					return nil, false, serviceerror.NewNewerBuildExists(terminalBuildId)
+		// Use default unversioned queue if versioning is not supported.
+		if !pm.partition.SupportsVersioning() {
+			// Sticky queues need additional handling: kick off a poller if a newer
+			// version exists (old versioning API), and clear the build ID for recordStart.
+			if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+				// In the sticky case we always use the unversioned queue.
+				// For the old API, we may kick off this worker if there's a newer one.
+				oldVersioning, err := checkVersionForStickyPoll(versioningData, pollMetadata.workerVersionCapabilities)
+				if err != nil {
+					return nil, false, err
 				}
+
+				if !oldVersioning {
+					activeRules := getActiveRedirectRules(versioningData.GetRedirectRules())
+					terminalBuildId := findTerminalBuildId(buildId, activeRules) //nolint:staticcheck
+					if terminalBuildId != buildId {                              //nolint:revive
+						return nil, false, serviceerror.NewNewerBuildExists(terminalBuildId)
+					}
+				}
+				// We set versionSetUsed to true for all sticky tasks until old versioning is cleaned up.
+				// this value is used by matching_engine to decide if it should pass the worker build ID
+				// to history in the recordStart call or not. We don't need to pass build ID for sticky
+				// tasks as no redirect happen in a sticky queue.
+				versionSetUsed = true
 			}
-			// We set versionSetUsed to true for all sticky tasks until old versioning is cleaned up.
-			// this value is used by matching_engine to decide if it should pass the worker build ID
-			// to history in the recordStart call or not. We don't need to pass build ID for sticky
-			// tasks as no redirect happen in a sticky queue.
-			versionSetUsed = true
 		} else {
 			// default queue should stay alive even if requests go to other queues
 			dbq.MarkAlive()
@@ -620,7 +977,7 @@ func (pm *taskQueuePartitionManagerImpl) PollTask(
 
 	task, err := dbq.PollTask(ctx, pollMetadata)
 	if task != nil {
-		task.pollerScalingDecision = dbq.MakePollerScalingDecision(ctx, pollMetadata.localPollStartTime)
+		task.pollerScalingDecision = dbq.MakePollerScalingDecision(ctx, pollMetadata.localPollStartTime, task)
 	}
 
 	// Update poller timestamp when poll ends, unless cancelled (e.g., shutdown/disconnect).
@@ -647,7 +1004,7 @@ func (pm *taskQueuePartitionManagerImpl) GetPhysicalQueueAdjustedStats(
 		buildID = worker_versioning.ExternalWorkerDeploymentVersionToString(worker_versioning.ExternalWorkerDeploymentVersionFromDeployment(deployment))
 	}
 
-	partitionInfo, err := pm.Describe(ctx, map[string]bool{buildID: true}, false, true, false, false)
+	partitionInfo, err := pm.Describe(ctx, map[string]bool{buildID: true}, false, true, false, false, false)
 	if err != nil {
 		return nil
 	}
@@ -657,70 +1014,6 @@ func (pm *taskQueuePartitionManagerImpl) GetPhysicalQueueAdjustedStats(
 		return nil
 	}
 	return info.GetPhysicalTaskQueueInfo().GetTaskQueueStats()
-}
-
-// TODO(pri): old matcher cleanup
-func (pm *taskQueuePartitionManagerImpl) ProcessSpooledTask(
-	ctx context.Context,
-	task *internalTask,
-	backlogQueue *PhysicalTaskQueueKey,
-) error {
-	taskInfo := task.event.GetData()
-	// This task came from taskReader so task.event is always set here.
-	directive := taskInfo.GetVersionDirective()
-	assignedBuildId := backlogQueue.Version().BuildId()
-	if assignedBuildId != "" {
-		// construct directive based on the build ID of the spool queue
-		directive = worker_versioning.MakeBuildIdDirective(assignedBuildId)
-	}
-	// Redirect and re-resolve if we're blocked in matcher and user data changes.
-	for {
-		newBacklogQueue, syncMatchQueue, userDataChanged, taskDispatchRevisionNumber, targetVersion, err := pm.getPhysicalQueuesForAdd(ctx,
-			directive,
-			nil,
-			taskInfo.GetRunId(),
-			taskInfo.GetWorkflowId(),
-			false)
-		if err != nil {
-			return err
-		}
-
-		task.targetWorkerDeploymentVersion = targetVersion
-
-		// Update the task dispatch revision number on the task since the routingConfig of the partition
-		// may have changed after the task was spooled.
-		task.taskDispatchRevisionNumber = taskDispatchRevisionNumber
-
-		// set redirect info if spoolQueue and syncMatchQueue build ids are different
-		if assignedBuildId != syncMatchQueue.QueueKey().Version().BuildId() {
-			task.redirectInfo = &taskqueuespb.BuildIdRedirectInfo{
-				AssignedBuildId: assignedBuildId,
-			}
-		} else {
-			// make sure to reset redirectInfo in case it was set in a previous loop cycle
-			task.redirectInfo = nil
-		}
-		if !backlogQueue.version.Deployment().Equal(newBacklogQueue.QueueKey().version.Deployment()) {
-			// Backlog queue has changed, spool to the new queue. This should happen rarely: when
-			// activity of pinned workflow was determined independent and sent to the default queue
-			// but now at dispatch time, the determination is different because the activity pollers
-			// on the pinned deployment have reached server.
-			// TODO: before spooling, try to sync-match the task on the new queue
-			err = newBacklogQueue.SpoolTask(taskInfo)
-			if err != nil {
-				// return the error so task_reader retries the outer call
-				return err
-			}
-			// Finish the task because now it is copied to the other backlog. It should be considered
-			// invalid because a poller did not receive the task.
-			task.finish(nil, false)
-			return nil
-		}
-		err = syncMatchQueue.DispatchSpooledTask(ctx, task, userDataChanged)
-		if err != errInterrupted {
-			return err
-		}
-	}
 }
 
 func (pm *taskQueuePartitionManagerImpl) AddSpooledTask(
@@ -778,7 +1071,7 @@ func (pm *taskQueuePartitionManagerImpl) AddSpooledTask(
 		}
 		// Finish the task because now it is copied to the other backlog. It should be considered
 		// invalid because a poller did not receive the task.
-		task.finish(nil, false)
+		task.finish(nil)
 		return nil
 	}
 	return syncMatchQueue.AddSpooledTaskToMatcher(task)
@@ -789,10 +1082,21 @@ func (pm *taskQueuePartitionManagerImpl) DispatchQueryTask(
 	taskID string,
 	request *matchingservice.QueryWorkflowRequest,
 ) (*matchingservice.QueryWorkflowResponse, error) {
+	// TODO(dp): if this partition becomes invalid while the query is blocked, we should cancel the match
+	defer pm.sendPartitionCountTrailer(ctx)
+	// query counts as "write" for partition load balancing
+	if err := pm.checkPartitionCounts(ctx, true); err != nil {
+		return nil, err
+	}
+	if request.ForwardInfo == nil {
+		pm.signalPartitionScaler(ctx)
+	}
+
 	task := newInternalQueryTask(taskID, request)
 	pm.config.setDefaultPriority(task)
 
 reredirectTask:
+	firedNoPollerHook := false
 	_, syncMatchQueue, _, _, _, err := pm.getPhysicalQueuesForAdd(ctx,
 		request.VersionDirective,
 		// We do not pass forwardInfo because we want the parent partition to make fresh versioning decision. Note that
@@ -807,6 +1111,16 @@ reredirectTask:
 	)
 	if err != nil {
 		return nil, err
+	}
+	hookVersion := taskHookVersion(syncMatchQueue, request.VersionDirective, request.GetSessionDirective())
+
+	// Fire the task hook so WCI can scale up before we block waiting for a poller.
+	// Only fire for non-forwarded queries: forwarded queries already had the hook fired
+	// on the originating partition.
+	if request.ForwardInfo == nil &&
+		!syncMatchQueue.HasPollerAfter(time.Now().Add(-pm.config.WorkerControllerNoPollerHookWindow())) {
+		pm.processTaskAddHooks(ctx, hookVersion, syncMatchNoPoller, request.GetSessionDirective())
+		firedNoPollerHook = true
 	}
 
 	dbq := pm.defaultQueue()
@@ -823,6 +1137,12 @@ reredirectTask:
 		// We get this if userdata changed while the task was blocked in DispatchQueryTask
 		goto reredirectTask
 	}
+	// Report a sync match when the query was dispatched locally. Skip if we already
+	// fired a no-poller hook for this query — the two signals are contradictory for
+	// the same task dispatch.
+	if err == nil && res == nil && request.ForwardInfo == nil && !firedNoPollerHook {
+		pm.processTaskAddHooks(ctx, hookVersion, syncMatchSuccess, request.GetSessionDirective())
+	}
 	return res, err
 }
 
@@ -831,6 +1151,16 @@ func (pm *taskQueuePartitionManagerImpl) DispatchNexusTask(
 	taskId string,
 	request *matchingservice.DispatchNexusTaskRequest,
 ) (*matchingservice.DispatchNexusTaskResponse, error) {
+	// TODO(dp): if this partition becomes invalid while the query is blocked, we should cancel the match
+	defer pm.sendPartitionCountTrailer(ctx)
+	// nexus counts as "write" for partition load balancing
+	if err := pm.checkPartitionCounts(ctx, true); err != nil {
+		return nil, err
+	}
+	if request.ForwardInfo == nil {
+		pm.signalPartitionScaler(ctx)
+	}
+
 	deadline, _ := ctx.Deadline() // If not set by user, our client will set a default.
 	var opDeadline time.Time
 	if header := nexus.Header(request.GetRequest().GetHeader()); header != nil {
@@ -838,7 +1168,12 @@ func (pm *taskQueuePartitionManagerImpl) DispatchNexusTask(
 			opTimeout, err := time.ParseDuration(opTimeoutHeader)
 			if err != nil {
 				// Operation-Timeout header is not required so don't fail request on parsing errors.
-				pm.logger.Warn(fmt.Sprintf("unable to parse %v header: %v", nexus.HeaderOperationTimeout, opTimeoutHeader), tag.Error(err), tag.WorkflowNamespaceID(request.NamespaceId))
+				pm.logger.Warn(
+					"unable to parse operation-timeout header",
+					tag.Error(err),
+					tag.NewStringTag(nexus.HeaderOperationTimeout, opTimeoutHeader),
+					tag.WorkflowNamespaceID(request.NamespaceId),
+				)
 			} else {
 				opDeadline = time.Now().Add(opTimeout)
 			}
@@ -849,6 +1184,7 @@ func (pm *taskQueuePartitionManagerImpl) DispatchNexusTask(
 	pm.config.setDefaultPriority(task)
 
 reredirectTask:
+	firedNoPollerHook := false
 	_, syncMatchQueue, _, _, _, err := pm.getPhysicalQueuesForAdd(ctx,
 		worker_versioning.MakeUseAssignmentRulesDirective(),
 		// We do not pass forwardInfo because we want the parent partition to make fresh versioning decision. Note that
@@ -864,6 +1200,16 @@ reredirectTask:
 		return nil, err
 	}
 
+	// Fire the task hook so WCI can scale up before we block waiting for a poller.
+	// Only fire for non-forwarded tasks: forwarded tasks already had the hook fired
+	// on the originating partition.
+	if request.ForwardInfo == nil &&
+		!syncMatchQueue.HasPollerAfter(time.Now().Add(-pm.config.WorkerControllerNoPollerHookWindow())) {
+		queueVersion := syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
+		pm.processTaskAddHooks(ctx, queueVersion, syncMatchNoPoller, nil)
+		firedNoPollerHook = true
+	}
+
 	dbq := pm.defaultQueue()
 	if dbq == nil {
 		return nil, errDefaultQueueNotInit
@@ -877,6 +1223,13 @@ reredirectTask:
 	if errors.Is(err, errReprocessTask) {
 		// We get this if userdata changed while the task was blocked in DispatchNexusTask
 		goto reredirectTask
+	}
+	// Report a sync match when the task was dispatched locally. Skip if we already
+	// fired a no-poller hook for this task — the two signals are contradictory for
+	// the same task dispatch.
+	if err == nil && res == nil && request.ForwardInfo == nil && !firedNoPollerHook {
+		queueVersion := syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
+		pm.processTaskAddHooks(ctx, queueVersion, syncMatchSuccess, nil)
 	}
 	return res, err
 }
@@ -1005,9 +1358,9 @@ func (pm *taskQueuePartitionManagerImpl) LegacyDescribeTaskQueue(includeTaskQueu
 func (pm *taskQueuePartitionManagerImpl) Describe(
 	ctx context.Context,
 	buildIds map[string]bool,
-	includeAllActive, reportStats, reportPollers, internalTaskQueueStatus bool,
+	includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive bool,
 ) (*matchingservice.DescribeTaskQueuePartitionResponse, error) {
-	return pm.describe(ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, false)
+	return pm.describe(ctx, buildIds, includeAllActive, reportStats, reportPollers, internalTaskQueueStatus, skipMarkAlive)
 }
 
 // Describe returns information about physical queues for the requested versions, including
@@ -1041,6 +1394,7 @@ func (pm *taskQueuePartitionManagerImpl) describe(
 		if b == "" {
 			dbq := pm.defaultQueue()
 			if dbq == nil {
+				pm.versionedQueuesLock.RUnlock()
 				return nil, errDefaultQueueNotInit
 			}
 			versions[dbq.QueueKey().Version()] = true
@@ -1173,20 +1527,24 @@ func (pm *taskQueuePartitionManagerImpl) describe(
 			isRampingDescribe := deploymentVersion.GetDeploymentName() == rampingVersion.GetDeploymentName() &&
 				deploymentVersion.GetBuildId() == rampingVersion.GetBuildId()
 
-			if isUnversionedDescribe {
-				// Reduce unversioned stats by any shares attributed to versioned queues.
-				if currentExists {
-					subtractStatsByPriority(adjustedStatsByPriority, unversionedCurrentShareByPriority)
+			// Skip versioning attribution for partitions that don't support versioning
+			// (e.g. sticky queues): their stats belong entirely to the queue itself.
+			if pm.partition.SupportsVersioning() {
+				if isUnversionedDescribe {
+					// Reduce unversioned stats by any shares attributed to versioned queues.
+					if currentExists {
+						subtractStatsByPriority(adjustedStatsByPriority, unversionedCurrentShareByPriority)
+					}
+					// Only subtract the ramping share when ramping is to a versioned deployment. If ramping is to
+					// unversioned, that share should remain part of the unversioned queue stats.
+					if rampingExists && !isRampingToUnversioned {
+						subtractStatsByPriority(adjustedStatsByPriority, unversionedRampingShareByPriority)
+					}
+				} else if isCurrentDescribe && currentExists {
+					mergeStatsByPriority(adjustedStatsByPriority, unversionedCurrentShareByPriority)
+				} else if isRampingDescribe && rampingExists {
+					mergeStatsByPriority(adjustedStatsByPriority, unversionedRampingShareByPriority)
 				}
-				// Only subtract the ramping share when ramping is to a versioned deployment. If ramping is to
-				// unversioned, that share should remain part of the unversioned queue stats.
-				if rampingExists && !isRampingToUnversioned {
-					subtractStatsByPriority(adjustedStatsByPriority, unversionedRampingShareByPriority)
-				}
-			} else if isCurrentDescribe && currentExists {
-				mergeStatsByPriority(adjustedStatsByPriority, unversionedCurrentShareByPriority)
-			} else if isRampingDescribe && rampingExists {
-				mergeStatsByPriority(adjustedStatsByPriority, unversionedRampingShareByPriority)
 			}
 
 			vInfo.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKey = adjustedStatsByPriority
@@ -1215,14 +1573,14 @@ func (pm *taskQueuePartitionManagerImpl) describe(
 
 	return &matchingservice.DescribeTaskQueuePartitionResponse{
 		VersionsInfoInternal: versionsInfo,
+		ScaleInfo:            pm.userDataManager.PartitionScale(),
 	}, nil
 }
 
 func (pm *taskQueuePartitionManagerImpl) updateEphemeralData(ctx context.Context) error {
 	// for now, this only applies to normal workflow task queues, only with new matcher
 	if pm.partition.Kind() != enumspb.TASK_QUEUE_KIND_NORMAL ||
-		pm.partition.TaskType() != enumspb.TASK_QUEUE_TYPE_WORKFLOW ||
-		!pm.config.NewMatcher {
+		pm.partition.TaskType() != enumspb.TASK_QUEUE_TYPE_WORKFLOW {
 		return nil
 	}
 
@@ -1285,6 +1643,11 @@ func (pm *taskQueuePartitionManagerImpl) updateEphemeralDataIteration(prevBacklo
 }
 
 func (pm *taskQueuePartitionManagerImpl) emitLogicalBacklogMetrics(ctx context.Context) error {
+	var emitted map[string]*taskqueuespb.TaskQueueVersionInfoInternal
+	// This goroutine is the only writer of the logical backlog gauges. Zeroing here, both for series that
+	// drop out between emits and on exit, orders it after the last real emit, so an emit that was in
+	// flight when a queue unloaded can't leave a stale value behind.
+	defer func() { pm.emitZeroLogicalBacklog(emitted) }()
 	for {
 		interval := pm.config.BacklogMetricsEmitInterval()
 		if interval == 0 { // disabled
@@ -1299,27 +1662,42 @@ func (pm *taskQueuePartitionManagerImpl) emitLogicalBacklogMetrics(ctx context.C
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(backoff.Jitter(interval, 0.05)):
-			pm.fetchAndEmitLogicalBacklogMetrics(ctx)
+			versions, err := pm.fetchAndEmitLogicalBacklogMetrics(ctx)
+			if err != nil {
+				// Stop closes the user data manager before cancelling this goroutine, so a tick in
+				// that window fails with errTaskQueueClosed; neither that nor cancellation is a problem.
+				if !common.IsContextCanceledErr(err) && !errors.Is(err, errTaskQueueClosed) {
+					pm.logger.Error("failed to emit logical backlog metrics", tag.Error(err))
+				}
+				continue // keep the last snapshot so a failed describe doesn't zero live series
+			}
+			if versions == nil {
+				continue // disabled
+			}
+			pm.emitZeroLogicalBacklog(staleLogicalBacklog(emitted, versions))
+			emitted = versions
 		}
 	}
 }
 
 // fetchAndEmitLogicalBacklogMetrics calls Describe to get attributed backlog stats and emits
-// approximate_backlog_count and approximate_backlog_age_seconds per version. These metrics
-// reflect versioning attribution: for current/ramping versions, a proportional share of the
-// unversioned queue's backlog is added to their count, and the unversioned queue's count is
-// reduced accordingly. This ensures metrics match what DescribeTaskQueue returns.
-func (pm *taskQueuePartitionManagerImpl) fetchAndEmitLogicalBacklogMetrics(ctx context.Context) {
+// approximate_backlog_count and approximate_backlog_age_seconds per version and task priority.
+// These metrics reflect versioning attribution: for current/ramping versions, a proportional
+// share of the unversioned queue's backlog is added to their count, and the unversioned queue's
+// count is reduced accordingly. This ensures metrics match what DescribeTaskQueue returns.
+// Returns the versions it recorded, or nil if the metrics are disabled.
+func (pm *taskQueuePartitionManagerImpl) fetchAndEmitLogicalBacklogMetrics(ctx context.Context) (map[string]*taskqueuespb.TaskQueueVersionInfoInternal, error) {
 	if !pm.config.BreakdownMetricsByTaskQueue() || !pm.config.BreakdownMetricsByPartition() {
-		return
+		return nil, nil
 	}
 
 	buildIds := map[string]bool{"": true} // include unversioned
 	resp, err := pm.describe(ctx, buildIds, true, true, false, false, true)
 	if err != nil {
-		return
+		return nil, err
 	}
 
+	emitted := make(map[string]*taskqueuespb.TaskQueueVersionInfoInternal)
 	for versionKey, vInfo := range resp.GetVersionsInfoInternal() {
 		// When BreakdownMetricsByBuildID is disabled, all versioned queues share the same
 		// "__versioned__" tag value. Since gauges overwrite on each Record() call, emitting
@@ -1329,58 +1707,69 @@ func (pm *taskQueuePartitionManagerImpl) fetchAndEmitLogicalBacklogMetrics(ctx c
 			continue
 		}
 
+		emitted[versionKey] = vInfo
 		pqInfo := vInfo.GetPhysicalTaskQueueInfo()
+		versionHandler := pm.logicalBacklogHandler(versionKey)
 
-		deploymentName, buildID := parseDeploymentFromVersionKey(versionKey)
-		versionHandler := pm.metricsHandler.WithTags(
-			metrics.WorkerVersionTag(versionKey, pm.config.BreakdownMetricsByBuildID()),
-			metrics.WorkerDeploymentNameTag(deploymentName, pm.config.BreakdownMetricsByBuildID()),
-			metrics.WorkerDeploymentBuildIDTag(buildID, pm.config.BreakdownMetricsByBuildID()),
-		)
-
-		// Per-priority backlog count
+		// Per-priority backlog count and age
 		for pri, stats := range pqInfo.GetTaskQueueStatsByPriorityKey() {
+			priorityTag := metrics.MatchingTaskPriorityTag(pri)
 			metrics.ApproximateBacklogCount.With(versionHandler).Record(
 				float64(stats.GetApproximateBacklogCount()),
-				metrics.MatchingTaskPriorityTag(pri),
+				priorityTag,
+			)
+
+			metrics.ApproximateBacklogAgeSeconds.With(versionHandler).Record(
+				stats.GetApproximateBacklogAge().AsDuration().Seconds(),
+				priorityTag,
 			)
 		}
-
-		// Backlog age (oldest across all priorities)
-		age := pqInfo.GetTaskQueueStats().GetApproximateBacklogAge()
-		if age != nil && age.AsDuration() > 0 {
-			metrics.ApproximateBacklogAgeSeconds.With(versionHandler).Record(age.AsDuration().Seconds())
-		} else {
-			metrics.ApproximateBacklogAgeSeconds.With(versionHandler).Record(0)
-		}
 	}
+	return emitted, nil
 }
 
-// emitZeroLogicalBacklogForQueue zeroes out logical backlog gauges for a single physical queue
-// to prevent stale values after unloading. Called from:
-//   - Stop(): after each physical queue is stopped during full partition unload.
-//   - unloadPhysicalQueue(): before a versioned queue is removed from the map during individual
-//     unload (idle timeout, ownership conflict, init error, or other fatal backlog manager errors).
-//
-// Only zeroes priority keys that actually exist in the queue's own subqueues to avoid creating
-// noisy zero-value series. Note: for current/ramping versions, fetchAndEmitLogicalBacklogMetrics
-// may emit additional priority keys attributed from the default queue via mergeStatsByPriority.
-// Those attributed-only keys are not zeroed here, which could leave stale gauge values for
-// priority keys that existed only through attribution.
-func (pm *taskQueuePartitionManagerImpl) emitZeroLogicalBacklogForQueue(version PhysicalTaskQueueVersion, pq physicalTaskQueueManager) {
-	if !pm.config.BreakdownMetricsByTaskQueue() || !pm.config.BreakdownMetricsByPartition() {
-		return
+// staleLogicalBacklog returns the series in prev that cur no longer reports: every priority of a
+// version whose queue unloaded, and any priority a still-loaded version only had through
+// attribution, e.g. after it stops being current.
+func staleLogicalBacklog(prev, cur map[string]*taskqueuespb.TaskQueueVersionInfoInternal) map[string]*taskqueuespb.TaskQueueVersionInfoInternal {
+	stale := make(map[string]*taskqueuespb.TaskQueueVersionInfoInternal)
+	for versionKey, prevInfo := range prev {
+		curInfo, stillLoaded := cur[versionKey]
+		if !stillLoaded {
+			stale[versionKey] = prevInfo
+			continue
+		}
+		prevStats := prevInfo.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey()
+		for pri := range curInfo.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey() {
+			delete(prevStats, pri)
+		}
+		if len(prevStats) > 0 {
+			stale[versionKey] = prevInfo
+		}
 	}
-	deploymentName, buildID := parseDeploymentFromVersionKey(version.MetricsTagValue())
-	handler := pm.metricsHandler.WithTags(
-		metrics.WorkerVersionTag(version.MetricsTagValue(), pm.config.BreakdownMetricsByBuildID()),
+	return stale
+}
+
+func (pm *taskQueuePartitionManagerImpl) logicalBacklogHandler(versionKey string) metrics.Handler {
+	deploymentName, buildID := parseDeploymentFromVersionKey(versionKey)
+	return pm.metricsHandler.WithTags(
+		metrics.WorkerVersionTag(versionKey, pm.config.BreakdownMetricsByBuildID()),
 		metrics.WorkerDeploymentNameTag(deploymentName, pm.config.BreakdownMetricsByBuildID()),
 		metrics.WorkerDeploymentBuildIDTag(buildID, pm.config.BreakdownMetricsByBuildID()),
 	)
-	for pri := range pq.GetStatsByPriority(false) {
-		metrics.ApproximateBacklogCount.With(handler).Record(0, metrics.MatchingTaskPriorityTag(pri))
+}
+
+// emitZeroLogicalBacklog zeroes out the logical backlog gauges that fetchAndEmitLogicalBacklogMetrics
+// recorded for versions, including priorities a version only has through attribution.
+func (pm *taskQueuePartitionManagerImpl) emitZeroLogicalBacklog(versions map[string]*taskqueuespb.TaskQueueVersionInfoInternal) {
+	for versionKey, vInfo := range versions {
+		handler := pm.logicalBacklogHandler(versionKey)
+		for pri := range vInfo.GetPhysicalTaskQueueInfo().GetTaskQueueStatsByPriorityKey() {
+			priorityTag := metrics.MatchingTaskPriorityTag(pri)
+			metrics.ApproximateBacklogCount.With(handler).Record(0, priorityTag)
+			metrics.ApproximateBacklogAgeSeconds.With(handler).Record(0, priorityTag)
+		}
 	}
-	metrics.ApproximateBacklogAgeSeconds.With(handler).Record(0)
 }
 
 // parseDeploymentFromVersionKey extracts the deployment name and build ID from a version key
@@ -1400,9 +1789,10 @@ func (pm *taskQueuePartitionManagerImpl) ephemeralDataChanged(data *taskqueuespb
 	if pm.partition.Kind() != enumspb.TASK_QUEUE_KIND_STICKY {
 		return
 	}
-	dbq, err := pm.defaultQueueFuture.GetIfReady()
+	// Wait so initial backlog notifications are not lost during queue initialization.
+	dbq, err := pm.defaultQueueFuture.Get(context.Background())
 	if err != nil {
-		return // not initialized yet
+		return // initialization failed
 	}
 
 	// transpose map to more useful form
@@ -1438,6 +1828,7 @@ func (pm *taskQueuePartitionManagerImpl) ephemeralDataChanged(data *taskqueuespb
 	pm.versionedQueuesLock.RLock()
 	defer pm.versionedQueuesLock.RUnlock()
 
+	// TODO (Shivam): seems to be a gap for sticky queues that are using the stable identity over here!
 	for key, pqm := range pm.versionedQueues {
 		update(key, pqm)
 	}
@@ -1445,18 +1836,13 @@ func (pm *taskQueuePartitionManagerImpl) ephemeralDataChanged(data *taskqueuespb
 
 func cloneTaskQueueStats(in *taskqueuepb.TaskQueueStats) *taskqueuepb.TaskQueueStats {
 	if in == nil {
-		return &taskqueuepb.TaskQueueStats{ApproximateBacklogAge: durationpb.New(0)}
+		in = &taskqueuepb.TaskQueueStats{}
 	}
-	age := in.GetApproximateBacklogAge()
-	if age == nil {
-		age = durationpb.New(0)
+	out := common.CloneProto(in)
+	if out.ApproximateBacklogAge == nil {
+		out.ApproximateBacklogAge = durationpb.New(0)
 	}
-	return &taskqueuepb.TaskQueueStats{
-		ApproximateBacklogCount: in.GetApproximateBacklogCount(),
-		ApproximateBacklogAge:   durationpb.New(age.AsDuration()),
-		TasksAddRate:            in.GetTasksAddRate(),
-		TasksDispatchRate:       in.GetTasksDispatchRate(),
-	}
+	return out
 }
 
 func cloneStatsByPriority(in map[int32]*taskqueuepb.TaskQueueStats) map[int32]*taskqueuepb.TaskQueueStats {
@@ -1514,12 +1900,14 @@ func splitTaskQueueStatsByRampPercentage(
 		ApproximateBacklogAge:   currentAge,
 		TasksAddRate:            in.GetTasksAddRate() - rampAddRate,
 		TasksDispatchRate:       in.GetTasksDispatchRate() - rampDispatchRate,
+		RateLimitingActive:      in.GetRateLimitingActive(),
 	}
 	rampShare = &taskqueuepb.TaskQueueStats{
 		ApproximateBacklogCount: rampCount,
 		ApproximateBacklogAge:   rampAge,
 		TasksAddRate:            rampAddRate,
 		TasksDispatchRate:       rampDispatchRate,
+		RateLimitingActive:      in.GetRateLimitingActive(),
 	}
 	return currentShare, rampShare
 }
@@ -1616,12 +2004,16 @@ func (pm *taskQueuePartitionManagerImpl) callerInfoContext(ctx context.Context) 
 }
 
 // ForceLoadAllChildPartitions force-loads known child (read) partitions in new goroutines.
+// TODO(dp): consider moving this into scaleManager.backgroundWork after auto-scaling is enabled everywhere.
 func (pm *taskQueuePartitionManagerImpl) ForceLoadAllChildPartitions() {
 	if !pm.partition.IsRoot() {
 		return
 	}
 
-	partitions := int32(pm.config.NumReadPartitions())
+	partitions := pm.userDataManager.PartitionScale().GetRead()
+	if partitions == 0 {
+		partitions = int32(pm.config.NumReadPartitions())
+	}
 	if partitions <= 1 {
 		return
 	}
@@ -1672,8 +2064,6 @@ func (pm *taskQueuePartitionManagerImpl) unloadPhysicalQueue(unloadedDbq physica
 	pm.versionedQueuesLock.Lock()
 	foundDbq, ok := pm.versionedQueues[version]
 	if ok && foundDbq == unloadedDbq {
-		// Zero logical backlog metrics before removing from map to prevent stale gauges.
-		pm.emitZeroLogicalBacklogForQueue(version, foundDbq)
 		delete(pm.versionedQueues, version)
 	}
 	pm.versionedQueuesLock.Unlock()
@@ -1687,12 +2077,43 @@ func (pm *taskQueuePartitionManagerImpl) unloadPhysicalQueue(unloadedDbq physica
 	unloadedDbq.ReprocessRedirectedTasksAfterStop()
 }
 
+// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running. The partition
+// unloads once drained, and takes tasks again if the drain stops early.
+func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
+	if pm.ExclusiveWorkerAssigned() {
+		// A queue assigned to a single-session worker is never drained: it is named after the worker's stable identity,
+		// and its tasks wait for a worker with that identity to poll it again.
+		return
+	}
+	dbq := pm.defaultQueue()
+	if dbq == nil {
+		return
+	}
+	if !pm.sessionWorkerQueueDraining.CompareAndSwap(false, true) {
+		return
+	}
+	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
+		if drained {
+			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
+			pm.unloadFromEngine(unloadCauseSessionWorkerQueueDrained)
+			return
+		}
+		recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainStopped)
+		pm.sessionWorkerQueueDraining.Store(false)
+	})
+}
+
+func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerAssigned() bool {
+	dbq := pm.defaultQueue()
+	return dbq != nil && dbq.ExclusiveWorkerAssigned()
+}
+
 func (pm *taskQueuePartitionManagerImpl) unloadFromEngine(unloadCause unloadCause) {
 	pm.engine.unloadTaskQueuePartition(pm, unloadCause)
 }
 
 func (pm *taskQueuePartitionManagerImpl) getPhysicalQueue(ctx context.Context, buildId string, deployment *deploymentpb.Deployment) (physicalTaskQueueManager, error) {
-	if buildId == "" {
+	if buildId == "" && deployment == nil {
 		dbq := pm.defaultQueue()
 		if dbq == nil {
 			return nil, errDefaultQueueNotInit
@@ -1882,6 +2303,12 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	if wfBehavior == enumspb.VERSIONING_BEHAVIOR_PINNED {
 		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
 			// TODO (shahab): we can verify the passed deployment matches the last poller's deployment
+			// TODO (Shivam): we need to add the aforementioned deployment validation logic here since right now,
+			// we do not do versioning checks if a worker is using a single session option with a stable identity.
+			// What this means is that if another worker polls with the same stable identity but a different deployment
+			// version, then matching shall not respect versioning directives.
+			// For WFT's, this is fine since history invalidates such a match in RecordWorkflowTaskStarted. However,
+			// for activities, this is not the case and the task shall be dispatched thinking as an independent activity.
 			return dbq, dbq, userDataChanged, targetDeploymentRevisionNumber, targetDeploymentVersion, nil
 		}
 
@@ -1925,6 +2352,7 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 		}
 	}
 
+	// TODO (Shivam): Add logic to handle the case of exclusive workers with AutoUpgrade workloads
 	var targetDeploymentQueue physicalTaskQueueManager
 	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
 		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
@@ -2019,6 +2447,18 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	redirectBuildId = FindRedirectBuildId(buildId, data.GetRedirectRules())
 
 	if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// Only session tasks reach a sticky queue before a build ID is assigned: session activities, and workflow tasks
+		// of a bound workflow that has not completed one yet, such as the first task after a reset.
+		// TODO (Shivam): Replace this inferred session check with the task's session directive once spooled tasks
+		// carry it.
+		if directive.GetUseAssignmentRules() != nil {
+			if buildId == "" && versionSet == "" && redirectBuildId == "" {
+				return dbq, dbq, userDataChanged, 0, targetDeploymentVersion, nil
+			}
+			// The assignment rules picked a build ID or version set, which only the normal queue applies: send the task there.
+			return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
+		}
+
 		// We may kick off this worker if there's a new default build ID in the version set.
 		// unknownBuild flag is ignored because we don't have any special logic for it anymore. unknown build can
 		// happen in two scenarios:
@@ -2118,16 +2558,6 @@ func (pm *taskQueuePartitionManagerImpl) getVersionSetForAdd(directive *taskqueu
 	return versionSet, nil
 }
 
-func (pm *taskQueuePartitionManagerImpl) recordUnknownBuildPoll(buildId string) {
-	pm.logger.Warn("unknown build ID in poll", tag.BuildId(buildId))
-	pm.metricsHandler.Counter(metrics.UnknownBuildPollsCounter.Name()).Record(1)
-}
-
-func (pm *taskQueuePartitionManagerImpl) recordUnknownBuildTask(buildId string) {
-	pm.logger.Warn("unknown build ID in task", tag.BuildId(buildId))
-	pm.metricsHandler.Counter(metrics.UnknownBuildTasksCounter.Name()).Record(1)
-}
-
 //nolint:staticcheck // SA1019: [cleanup-wv-3.1]
 func (pm *taskQueuePartitionManagerImpl) checkQueryBlackholed(
 	deploymentData *persistencespb.DeploymentData,
@@ -2171,7 +2601,7 @@ func (pm *taskQueuePartitionManagerImpl) getPerTypeUserData() (*persistencespb.T
 	return perType, userDataChanged, nil
 }
 
-func (pm *taskQueuePartitionManagerImpl) userDataChanged(to *persistencespb.VersionedTaskQueueUserData) {
+func (pm *taskQueuePartitionManagerImpl) userDataChanged(_ *persistencespb.VersionedTaskQueueUserData) {
 	// Update rateLimits if any change is userData.
 	pm.rateLimitManager.UserDataChanged()
 
@@ -2180,13 +2610,6 @@ func (pm *taskQueuePartitionManagerImpl) userDataChanged(to *persistencespb.Vers
 	defaultQ, err := pm.defaultQueueFuture.GetIfReady()
 	// Initialization error or not ready yet
 	if err != nil {
-		return
-	}
-
-	taskType := int32(pm.Partition().TaskType())
-	if to.GetData().GetPerType()[taskType].GetFairnessState() != pm.fairnessState {
-		pm.logger.Debug("unloading partitionManager due to change in FairnessState")
-		pm.unloadFromEngine(unloadCauseConfigChange)
 		return
 	}
 

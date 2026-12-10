@@ -14,10 +14,12 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/priorities"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
+	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/api"
@@ -109,12 +111,6 @@ func recordActivityTaskStarted(
 	matchingClient matchingservice.MatchingServiceClient,
 	routingInfoCache worker_versioning.RoutingInfoCache,
 ) (*historyservice.RecordActivityTaskStartedResponse, rejectCode, error) {
-	namespaceEntry, err := api.GetActiveNamespace(shardContext, namespace.ID(request.GetNamespaceId()), request.WorkflowExecution.WorkflowId)
-	if err != nil {
-		return nil, rejectCodeUndefined, err
-	}
-	namespaceName := namespaceEntry.Name().String()
-
 	scheduledEventID := request.GetScheduledEventId()
 	requestID := request.GetRequestId()
 	ai, isRunning := mutableState.GetActivityInfo(scheduledEventID)
@@ -148,26 +144,44 @@ func recordActivityTaskStarted(
 	}
 
 	if ai.StartedEventId != common.EmptyEventID {
-		// If activity is started as part of the current request scope then return a positive response
-		if ai.RequestId == requestID {
-			response.StartedTime = ai.StartedTime
-			response.Attempt = ai.Attempt
-			if ai.StartedClock != nil {
-				response.Clock = ai.StartedClock
-			} else {
-				// Activity started before the StartedClock field was added.
-				// Create a fresh clock for the shard staleness check.
-				response.Clock, err = shardContext.NewVectorClock()
-				if err != nil {
-					return nil, rejectCodeUndefined, err
-				}
-			}
-			return response, rejectCodeAccepted, nil
+		if ai.RequestId != requestID {
+			// Looks like ActivityTask already started as a result of another call.
+			// It is OK to drop the task at this point.
+			return nil, rejectCodeUndefined, serviceerrors.NewTaskAlreadyStarted("Activity")
 		}
+	} else if ai.Stamp != request.Stamp {
+		// This happens when the activity task was rescheduled.
+		errorMessage := fmt.Sprintf(
+			"Activity task rejected; stamp has changed. Id: %s,: type: %s, current stamp: %d",
+			ai.ActivityId, ai.ActivityType.Name, ai.Stamp)
+		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask(errorMessage)
+	}
 
-		// Looks like ActivityTask already started as a result of another call.
-		// It is OK to drop the task at this point.
-		return nil, rejectCodeUndefined, serviceerrors.NewTaskAlreadyStarted("Activity")
+	// The active check runs only after the task is proven still valid on this cell's copy of the
+	// workflow. A task that is obsolete here (e.g. it was started on another cell and replicated back
+	// after an MCN handover) is dropped by matching instead of being redispatched while this cell is
+	// not active for the workflow.
+	namespaceEntry, err := api.GetActiveNamespace(shardContext, namespace.ID(request.GetNamespaceId()), request.WorkflowExecution.WorkflowId)
+	if err != nil {
+		return nil, rejectCodeUndefined, err
+	}
+	namespaceName := namespaceEntry.Name().String()
+
+	if ai.StartedEventId != common.EmptyEventID {
+		// The activity was started as part of the current request scope, so return a positive response.
+		response.StartedTime = ai.StartedTime
+		response.Attempt = ai.Attempt
+		if ai.StartedClock != nil {
+			response.Clock = ai.StartedClock
+		} else {
+			// Activity started before the StartedClock field was added.
+			// Create a fresh clock for the shard staleness check.
+			response.Clock, err = shardContext.NewVectorClock()
+			if err != nil {
+				return nil, rejectCodeUndefined, err
+			}
+		}
+		return response, rejectCodeAccepted, nil
 	}
 
 	code, err := processActivityWorkflowRules(shardContext, request, mutableState, ai)
@@ -175,12 +189,18 @@ func recordActivityTaskStarted(
 		return nil, code, err
 	}
 
-	if ai.Stamp != request.Stamp {
-		// This happens when the workflow task was rescheduled.
-		errorMessage := fmt.Sprintf(
-			"Activity task rejected; stamp has changed. Id: %s,: type: %s, current stamp: %d",
-			ai.ActivityId, ai.ActivityType.Name, ai.Stamp)
-		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask(errorMessage)
+	if ai.GetSessionState().GetWorkflowSession() != nil &&
+		request.PollRequest.GetTaskQueue().GetName() != mutableState.SessionWorkerQueue() {
+		// Session activities are only dispatched to the bound worker's sticky queue, so a copy on another queue is
+		// unexpected. Drop it: a session activity never runs off its bound worker, and the next binding reissues it.
+		softassert.Fail(shardContext.GetLogger(), "session activity task was on a queue other than its bound worker's sticky queue",
+			tag.WorkflowNamespaceID(request.GetNamespaceId()),
+			tag.WorkflowID(request.GetWorkflowExecution().GetWorkflowId()),
+			tag.WorkflowRunID(request.GetWorkflowExecution().GetRunId()),
+			tag.WorkflowScheduledEventID(ai.GetScheduledEventId()),
+			tag.TaskQueueName(request.PollRequest.GetTaskQueue().GetName()),
+		)
+		return nil, rejectCodeUndefined, serviceerrors.NewObsoleteMatchingTask("session activity started off its bound worker's sticky queue")
 	}
 
 	wfBehavior := mutableState.GetEffectiveVersioningBehavior()
@@ -257,18 +277,30 @@ func recordActivityTaskStarted(
 	if err != nil {
 		return nil, rejectCodeUndefined, err
 	}
-	ai.StartedClock = clock
-
 	versioningStamp := worker_versioning.StampFromCapabilities(request.PollRequest.WorkerVersionCapabilities, request.PollRequest.DeploymentOptions) //nolint:staticcheck // SA1019: WorkerVersionCapabilities is deprecated but still used for old versioning [cleanup-old-wv]
+	err = mutableState.UpdateActivity(scheduledEventID, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+		activityInfo.Limiters = request.GetLimiters()
+		return nil
+	})
+	if err != nil {
+		return nil, rejectCodeUndefined, err
+	}
 	if _, err := mutableState.AddActivityTaskStartedEvent(
 		ai, scheduledEventID, requestID, request.PollRequest.GetIdentity(),
 		versioningStamp, pollerDeployment, request.GetBuildIdRedirectInfo(),
 		request.PollRequest.GetWorkerControlTaskQueue(),
+		clock,
 	); err != nil {
 		return nil, rejectCodeUndefined, err
 	}
 
 	scheduleToStartLatency := ai.GetStartedTime().AsTime().Sub(ai.GetScheduledTime().AsTime())
+	config := shardContext.GetConfig()
+	breakdownMetricsByBuildID := config.BreakdownMetricsByBuildID(
+		namespaceName,
+		ai.GetTaskQueue(),
+		enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+	)
 	metrics.TaskScheduleToStartLatency.With(
 		metrics.GetPerTaskQueuePartitionTypeScope(
 			taggedMetrics,
@@ -276,11 +308,15 @@ func recordActivityTaskStarted(
 			// passing the root partition all the time as we don't care about partition ID in this metric
 			tqid.UnsafeTaskQueueFamily(namespaceEntry.ID().String(),
 				ai.GetTaskQueue()).TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY).RootPartition(),
-			shardContext.GetConfig().BreakdownMetricsByTaskQueue(namespaceName,
+			config.BreakdownMetricsByTaskQueue(namespaceName,
 				ai.GetTaskQueue(),
 				enumspb.TASK_QUEUE_TYPE_ACTIVITY),
 		),
-	).Record(scheduleToStartLatency)
+	).Record(
+		scheduleToStartLatency,
+		metrics.WorkerDeploymentNameTag(pollerDeployment.GetSeriesName(), breakdownMetricsByBuildID),
+		metrics.WorkerDeploymentBuildIDTag(pollerDeployment.GetBuildId(), breakdownMetricsByBuildID),
+	)
 
 	response.Clock = clock
 
@@ -388,10 +424,7 @@ func processActivityWorkflowRules(
 
 	// activity was paused, need to update activity
 	if err := ms.UpdateActivity(ai.ScheduledEventId, func(activityInfo *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-		activityInfo.StartedEventId = common.EmptyEventID
-		activityInfo.StartVersion = common.EmptyVersion
-		activityInfo.StartedTime = nil
-		activityInfo.RequestId = ""
+		workflow.ClearActivityStartedState(activityInfo)
 		return nil
 	}); err != nil {
 		return rejectCodeUndefined, err

@@ -26,7 +26,8 @@ func SingleLocalHost(host string) Hosts {
 	return Hosts{All: []string{host}, Self: host}
 }
 
-func newStaticMonitor(hosts map[primitives.ServiceName]Hosts) membership.Monitor {
+// NewMonitor creates a new Monitor with the given host mappings.
+func NewMonitor(hosts map[primitives.ServiceName]Hosts) membership.Monitor {
 	resolvers := make(map[primitives.ServiceName]*staticResolver, len(hosts))
 	for service, hostList := range hosts {
 		resolvers[service] = newStaticResolver(hostList.All)
@@ -48,7 +49,7 @@ func (s *staticMonitor) EvictSelf() error {
 	return nil
 }
 
-func (s *staticMonitor) EvictSelfAt(asOf time.Time) (time.Duration, error) {
+func (s *staticMonitor) EvictSelfAt(asOf time.Time, window time.Duration) (time.Duration, error) {
 	return 0, nil
 }
 

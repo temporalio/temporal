@@ -1,14 +1,15 @@
 package scheduler
 
 import (
+	"errors"
 	"time"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	schedulerinternal "go.temporal.io/server/chasm/lib/scheduler/internal"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
-	schedulescommon "go.temporal.io/server/common/schedules"
 	legacyscheduler "go.temporal.io/server/service/worker/scheduler"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -100,12 +101,13 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 	if !scheduler.useScheduledAction(false) && !manual {
 		// Use end as last action time so that we don't reprocess time spent paused.
 		next, err := s.NextTime(scheduler, end)
+		wakeup, err := s.checkNextScheduleResult(scheduler, metricsHandler, next, err)
 		if err != nil {
 			return nil, err
 		}
 
 		return &ProcessedTimeRange{
-			NextWakeupTime: next.Next,
+			NextWakeupTime: wakeup,
 			LastActionTime: end,
 			BufferedStarts: nil,
 		}, nil
@@ -113,18 +115,28 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 
 	catchupWindow := catchupWindow(scheduler, tweakables)
 
-	// lastAction is used to set the high water mark for future ProcessTimeRange
-	// invocations. The code below will set a "last action" even when none is taken,
-	// simply to indicate that processing can permanently skip that period of time
-	// (e.g., it was prior to an update or past a catchup).
-	lastAction := end
+	// Preserve the high water mark until an action is processed. NextTime searches
+	// nominal times, so advancing to end could skip an action whose nominal time
+	// has passed but whose jittered fire time is still in the future. The loop also
+	// advances past actions intentionally skipped or dropped.
+	lastAction := start
+	if !manual && !tweakables.EnableGeneratorJitterFix {
+		lastAction = end
+	}
 
 	var next legacyscheduler.GetNextTimeResult
 	var err error
 	var bufferedStarts []*schedulespb.BufferedStart
 	var droppedCount int64
-	limitReached := false
+	recordedGenerateLatency := false
+	// Once the buffer fills, drop further automated actions (counted in
+	// droppedCount) instead of buffering. A non-manual limit already <= 0 means
+	// the buffer was full on entry, so the whole range drops. Manual (backfill)
+	// callers pass a positive limit and break to retry the remainder, never drop.
+	limitReached := limit != nil && !manual && *limit <= 0
+	computeLimitWarning := false
 	for next, err = s.NextTime(scheduler, start); err == nil && (!next.Next.IsZero() && !next.Next.After(end)); next, err = s.NextTime(scheduler, next.Next) {
+		computeLimitWarning = computeLimitWarning || next.ComputeLimitWarning
 		lastAction = next.Next
 
 		if scheduler.Info.UpdateTime.AsTime().After(next.Next) && !manual {
@@ -138,11 +150,24 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 			continue
 		}
 
+		// Record generate latency only for the first action in the batch to
+		// avoid inflating the metric when catching up over a large time range.
+		if !manual && !recordedGenerateLatency {
+			metricsHandler.Timer(metrics.ScheduleGenerateLatency.Name()).
+				Record(end.Sub(next.Next))
+			recordedGenerateLatency = true
+		}
+
 		if !manual && end.Sub(next.Next) > catchupWindow {
 			s.logger.Info("Schedule missed catchup window",
 				tag.Time("now", end),
 				tag.Time("time", next.Next))
-			metricsHandler.Counter(metrics.ScheduleMissedCatchupWindow.Name()).Record(1)
+			// Action's nominal time was already past the catchup window when
+			// the generator processed the time range. It was never buffered.
+			metricsHandler.WithTags(
+				metrics.StringTag(metrics.ScheduleMissedReasonTag, metrics.ScheduleMissedReasonNotBuffered),
+				metrics.StringTag(metrics.ScheduleActionRunningTag, metrics.ScheduleActionRunningNone),
+			).Counter(metrics.ScheduleMissedCatchupWindow.Name()).Record(1)
 
 			scheduler.Info.MissedCatchupWindow++
 			continue
@@ -158,7 +183,7 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 			OverlapPolicy: overlapPolicy,
 			Manual:        manual,
 			RequestId:     generateRequestID(scheduler, backfillID, next.Nominal, next.Next),
-			WorkflowId:    schedulescommon.GenerateWorkflowID(workflowID, next.Nominal),
+			WorkflowId:    schedulerinternal.GenerateWorkflowID(workflowID, next.Nominal),
 		})
 
 		if limit != nil {
@@ -173,19 +198,57 @@ func (s *SpecProcessorImpl) ProcessTimeRange(
 		}
 	}
 
+	// Fold any warning seen mid-loop into the terminal result so it isn't lost.
+	next.ComputeLimitWarning = next.ComputeLimitWarning || computeLimitWarning
+	nextWakeup, err := s.checkNextScheduleResult(scheduler, metricsHandler, next, err)
+	if err != nil {
+		return nil, err
+	}
+
 	return &ProcessedTimeRange{
-		NextWakeupTime: next.Next,
+		NextWakeupTime: nextWakeup,
 		LastActionTime: lastAction,
 		BufferedStarts: bufferedStarts,
+		DroppedCount:   droppedCount,
 	}, nil
+}
+
+// checkNextScheduleResult resolves a NextTime result/error into a next-wakeup time.
+// and handles error cases
+func (s *SpecProcessorImpl) checkNextScheduleResult(
+	scheduler *Scheduler,
+	metricsHandler metrics.Handler,
+	next legacyscheduler.GetNextTimeResult,
+	err error,
+) (time.Time, error) {
+	if err == nil {
+		// Warn (non-fatal) case: the search went long but still resolved.
+		if next.ComputeLimitWarning {
+			metricsHandler.Counter(metrics.ScheduleComputeLimitWarning.Name()).Record(1)
+			newTaggedLogger(s.logger, scheduler).Warn(
+				"schedule spec next-time search crossed the warn threshold; continuing (spec may be over-excluded)")
+		}
+		return next.Next, nil
+	}
+
+	// special case: broken or pathological spec
+	// in this particular case, just swallow the error and log.
+	// The spec will just degrade to return nothing.
+	if errors.Is(err, legacyscheduler.ErrComputeLimitExceeded) {
+		metricsHandler.Counter(metrics.ScheduleComputeLimitExceeded.Name()).Record(1)
+		newTaggedLogger(s.logger, scheduler).Warn(
+			"schedule spec next-time search hit the compute limit; taking no further action until the spec is changed")
+		return time.Time{}, nil
+	}
+	return time.Time{}, err
 }
 
 func catchupWindow(s *Scheduler, tweakables Tweakables) time.Duration {
 	cw := s.Schedule.GetPolicies().GetCatchupWindow()
-	if cw == nil {
+	// Only a positive value below the minimum is clamped up
+	if cw == nil || cw.AsDuration() <= 0 {
 		return tweakables.DefaultCatchupWindow
 	}
-
 	return max(cw.AsDuration(), tweakables.MinCatchupWindow)
 }
 
@@ -197,5 +260,5 @@ func (s *SpecProcessorImpl) NextTime(scheduler *Scheduler, after time.Time) (leg
 		return legacyscheduler.GetNextTimeResult{}, err
 	}
 
-	return spec.GetNextTime(scheduler.jitterSeed(), after), nil
+	return spec.GetNextTime(scheduler.jitterSeed(), after)
 }

@@ -16,6 +16,7 @@ import (
 
 	persistence "go.temporal.io/server/api/persistence/v1"
 	chasm "go.temporal.io/server/chasm"
+	metrics "go.temporal.io/server/common/metrics"
 	tasks "go.temporal.io/server/service/history/tasks"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -116,18 +117,33 @@ func (mr *MockChasmTreeMockRecorder) ArchetypeID() *gomock.Call {
 }
 
 // CloseTransaction mocks base method.
-func (m *MockChasmTree) CloseTransaction() (chasm.NodesMutation, error) {
+func (m *MockChasmTree) CloseTransaction(ctx context.Context, isActive bool) (chasm.NodesMutation, error) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "CloseTransaction")
+	ret := m.ctrl.Call(m, "CloseTransaction", ctx, isActive)
 	ret0, _ := ret[0].(chasm.NodesMutation)
 	ret1, _ := ret[1].(error)
 	return ret0, ret1
 }
 
 // CloseTransaction indicates an expected call of CloseTransaction.
-func (mr *MockChasmTreeMockRecorder) CloseTransaction() *gomock.Call {
+func (mr *MockChasmTreeMockRecorder) CloseTransaction(ctx, isActive any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransaction", reflect.TypeOf((*MockChasmTree)(nil).CloseTransaction))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransaction", reflect.TypeOf((*MockChasmTree)(nil).CloseTransaction), ctx, isActive)
+}
+
+// CloseTransactionIfClean mocks base method.
+func (m *MockChasmTree) CloseTransactionIfClean(verifyOnly bool) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CloseTransactionIfClean", verifyOnly)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// CloseTransactionIfClean indicates an expected call of CloseTransactionIfClean.
+func (mr *MockChasmTreeMockRecorder) CloseTransactionIfClean(verifyOnly any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTransactionIfClean", reflect.TypeOf((*MockChasmTree)(nil).CloseTransactionIfClean), verifyOnly)
 }
 
 // Component mocks base method.
@@ -202,6 +218,35 @@ func (mr *MockChasmTreeMockRecorder) ExecuteSideEffectTask(ctx, executionKey, ta
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ExecuteSideEffectTask", reflect.TypeOf((*MockChasmTree)(nil).ExecuteSideEffectTask), ctx, executionKey, task, validate)
 }
 
+// FindTimeSkippingTarget mocks base method.
+func (m *MockChasmTree) FindTimeSkippingTarget(arg0 chasm.Context) *chasm.TimeSkippingTransition {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FindTimeSkippingTarget", arg0)
+	ret0, _ := ret[0].(*chasm.TimeSkippingTransition)
+	return ret0
+}
+
+// FindTimeSkippingTarget indicates an expected call of FindTimeSkippingTarget.
+func (mr *MockChasmTreeMockRecorder) FindTimeSkippingTarget(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FindTimeSkippingTarget", reflect.TypeOf((*MockChasmTree)(nil).FindTimeSkippingTarget), arg0)
+}
+
+// FinishCloseTransaction mocks base method.
+func (m *MockChasmTree) FinishCloseTransaction(ctx context.Context, isActive bool) (chasm.NodesMutation, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "FinishCloseTransaction", ctx, isActive)
+	ret0, _ := ret[0].(chasm.NodesMutation)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// FinishCloseTransaction indicates an expected call of FinishCloseTransaction.
+func (mr *MockChasmTreeMockRecorder) FinishCloseTransaction(ctx, isActive any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "FinishCloseTransaction", reflect.TypeOf((*MockChasmTree)(nil).FinishCloseTransaction), ctx, isActive)
+}
+
 // IsDirty mocks base method.
 func (m *MockChasmTree) IsDirty() bool {
 	m.ctrl.T.Helper()
@@ -244,6 +289,59 @@ func (mr *MockChasmTreeMockRecorder) IsStateDirty() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IsStateDirty", reflect.TypeOf((*MockChasmTree)(nil).IsStateDirty))
 }
 
+// MarkNeedsTimeSkippingTaskRegenForWorkflows mocks base method.
+func (m *MockChasmTree) MarkNeedsTimeSkippingTaskRegenForWorkflows() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MarkNeedsTimeSkippingTaskRegenForWorkflows")
+}
+
+// MarkNeedsTimeSkippingTaskRegenForWorkflows indicates an expected call of MarkNeedsTimeSkippingTaskRegenForWorkflows.
+func (mr *MockChasmTreeMockRecorder) MarkNeedsTimeSkippingTaskRegenForWorkflows() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkNeedsTimeSkippingTaskRegenForWorkflows", reflect.TypeOf((*MockChasmTree)(nil).MarkNeedsTimeSkippingTaskRegenForWorkflows))
+}
+
+// MarkTotalTimeSkippedUpdatedInPassive mocks base method.
+func (m *MockChasmTree) MarkTotalTimeSkippedUpdatedInPassive() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "MarkTotalTimeSkippedUpdatedInPassive")
+}
+
+// MarkTotalTimeSkippedUpdatedInPassive indicates an expected call of MarkTotalTimeSkippedUpdatedInPassive.
+func (mr *MockChasmTreeMockRecorder) MarkTotalTimeSkippedUpdatedInPassive() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkTotalTimeSkippedUpdatedInPassive", reflect.TypeOf((*MockChasmTree)(nil).MarkTotalTimeSkippedUpdatedInPassive))
+}
+
+// PartitionedSnapshot mocks base method.
+func (m *MockChasmTree) PartitionedSnapshot(arg0 *persistence.VersionedTransition) (chasm.NodesSnapshot, *persistence.ChasmLocalState) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PartitionedSnapshot", arg0)
+	ret0, _ := ret[0].(chasm.NodesSnapshot)
+	ret1, _ := ret[1].(*persistence.ChasmLocalState)
+	return ret0, ret1
+}
+
+// PartitionedSnapshot indicates an expected call of PartitionedSnapshot.
+func (mr *MockChasmTreeMockRecorder) PartitionedSnapshot(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PartitionedSnapshot", reflect.TypeOf((*MockChasmTree)(nil).PartitionedSnapshot), arg0)
+}
+
+// PrepareCloseTransaction mocks base method.
+func (m *MockChasmTree) PrepareCloseTransaction(ctx context.Context, isActive bool) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PrepareCloseTransaction", ctx, isActive)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// PrepareCloseTransaction indicates an expected call of PrepareCloseTransaction.
+func (mr *MockChasmTreeMockRecorder) PrepareCloseTransaction(ctx, isActive any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PrepareCloseTransaction", reflect.TypeOf((*MockChasmTree)(nil).PrepareCloseTransaction), ctx, isActive)
+}
+
 // RefreshTasks mocks base method.
 func (m *MockChasmTree) RefreshTasks() error {
 	m.ctrl.T.Helper()
@@ -256,6 +354,35 @@ func (m *MockChasmTree) RefreshTasks() error {
 func (mr *MockChasmTreeMockRecorder) RefreshTasks() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RefreshTasks", reflect.TypeOf((*MockChasmTree)(nil).RefreshTasks))
+}
+
+// RunMemoryWakeup mocks base method.
+func (m *MockChasmTree) RunMemoryWakeup(ctx context.Context, now time.Time) (chasm.MemoryWakeupResult, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RunMemoryWakeup", ctx, now)
+	ret0, _ := ret[0].(chasm.MemoryWakeupResult)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// RunMemoryWakeup indicates an expected call of RunMemoryWakeup.
+func (mr *MockChasmTreeMockRecorder) RunMemoryWakeup(ctx, now any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RunMemoryWakeup", reflect.TypeOf((*MockChasmTree)(nil).RunMemoryWakeup), ctx, now)
+}
+
+// ScheduleMemoryWakeup mocks base method.
+func (m *MockChasmTree) ScheduleMemoryWakeup() error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ScheduleMemoryWakeup")
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ScheduleMemoryWakeup indicates an expected call of ScheduleMemoryWakeup.
+func (mr *MockChasmTreeMockRecorder) ScheduleMemoryWakeup() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ScheduleMemoryWakeup", reflect.TypeOf((*MockChasmTree)(nil).ScheduleMemoryWakeup))
 }
 
 // Snapshot mocks base method.
@@ -272,27 +399,43 @@ func (mr *MockChasmTreeMockRecorder) Snapshot(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Snapshot", reflect.TypeOf((*MockChasmTree)(nil).Snapshot), arg0)
 }
 
-// Terminate mocks base method.
-func (m *MockChasmTree) Terminate(arg0 chasm.TerminateComponentRequest) error {
+// SpeculativeTransitionFailoverVersion mocks base method.
+func (m *MockChasmTree) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "Terminate", arg0)
+	ret := m.ctrl.Call(m, "SpeculativeTransitionFailoverVersion")
+	ret0, _ := ret[0].(int64)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// SpeculativeTransitionFailoverVersion indicates an expected call of SpeculativeTransitionFailoverVersion.
+func (mr *MockChasmTreeMockRecorder) SpeculativeTransitionFailoverVersion() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SpeculativeTransitionFailoverVersion", reflect.TypeOf((*MockChasmTree)(nil).SpeculativeTransitionFailoverVersion))
+}
+
+// Terminate mocks base method.
+func (m *MockChasmTree) Terminate(arg0 chasm.TerminateComponentRequest, arg1 metrics.ReasonString) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Terminate", arg0, arg1)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // Terminate indicates an expected call of Terminate.
-func (mr *MockChasmTreeMockRecorder) Terminate(arg0 any) *gomock.Call {
+func (mr *MockChasmTreeMockRecorder) Terminate(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Terminate", reflect.TypeOf((*MockChasmTree)(nil).Terminate), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Terminate", reflect.TypeOf((*MockChasmTree)(nil).Terminate), arg0, arg1)
 }
 
 // ValidateSideEffectTask mocks base method.
-func (m *MockChasmTree) ValidateSideEffectTask(ctx context.Context, task *tasks.ChasmTask) (bool, error) {
+func (m *MockChasmTree) ValidateSideEffectTask(ctx context.Context, task *tasks.ChasmTask) (bool, bool, error) {
 	m.ctrl.T.Helper()
 	ret := m.ctrl.Call(m, "ValidateSideEffectTask", ctx, task)
 	ret0, _ := ret[0].(bool)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
+	ret1, _ := ret[1].(bool)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
 }
 
 // ValidateSideEffectTask indicates an expected call of ValidateSideEffectTask.

@@ -10,10 +10,14 @@ import (
 
 // all internal task queues shall be defined here such that we enhance security on top of them
 const (
-	DefaultWorkerTaskQueue = "default-worker-tq"
-	PerNSWorkerTaskQueue   = "temporal-sys-per-ns-tq"
+	DefaultWorkerTaskQueue               = "default-worker-tq"
+	PerNSWorkerTaskQueue                 = "temporal-sys-per-ns-tq"
+	WorkerControllerPerNSWorkerTaskQueue = "temporal-sys-worker-controller-per-ns-tq"
+	internalTaskQueuePrefix              = "temporal-sys-"
+	internalTaskQueuePerNSPrefix         = "temporal-sys-per-ns-"
 
 	MigrationActivityTQ           = "temporal-sys-migration-activity-tq"
+	MigrationShardedActivityTQ    = "temporal-sys-migration-sharded-activity-tq"
 	AddSearchAttributesActivityTQ = "temporal-sys-add-search-attributes-activity-tq"
 	DeleteNamespaceActivityTQ     = "temporal-sys-delete-namespace-activity-tq"
 	DLQActivityTQ                 = "temporal-sys-dlq-activity-tq"
@@ -34,15 +38,15 @@ func IsInternalTaskQueueKind(kind enumspb.TaskQueueKind) bool {
 	return false
 }
 
-const internalTaskQueuePrefix = "temporal-sys-"
-
 // IsInternalTaskQueue returns true if the task queue name belongs to an internal system task queue.
 func IsInternalTaskQueue(taskQueue string) bool {
 	return strings.HasPrefix(taskQueue, internalTaskQueuePrefix)
 }
 
+// IsInternalPerNsTaskQueue returns true if the task queue name belongs to a per-namespace internal system worker
 func IsInternalPerNsTaskQueue(taskQueue string) bool {
-	return taskQueue == PerNSWorkerTaskQueue
+	// TODO: remove WorkerControllerPerNSWorkerTaskQueue once it has been updated to match the prefix
+	return strings.HasPrefix(taskQueue, internalTaskQueuePerNSPrefix) || taskQueue == WorkerControllerPerNSWorkerTaskQueue
 }
 
 // CheckInternalPerNsTaskQueueAllowed tries to block the usage of internal per-namespace task queue for illegal cases.

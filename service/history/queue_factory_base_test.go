@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/server/chasm"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -21,6 +22,7 @@ import (
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/telemetry"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/archival"
 	"go.temporal.io/server/service/history/configs"
@@ -47,7 +49,6 @@ func TestQueueModule_ArchivalQueue(t *testing.T) {
 			ExpectArchivalQueue: true,
 		},
 	} {
-		c := c
 		t.Run(c.Name, c.Run)
 	}
 }
@@ -68,6 +69,7 @@ func (c *moduleTestCase) Run(t *testing.T) {
 
 	app := fx.New(
 		dependencies,
+		testhooks.Module,
 		QueueModule,
 		fx.Invoke(func(params QueueFactoriesLifetimeHookParams) {
 			factories = params.Factories
@@ -126,7 +128,7 @@ func getModuleDependencies(controller *gomock.Controller, c *moduleTestCase) fx.
 	serializer := serialization.NewSerializer()
 	historyFetcher := eventhandler.NewMockHistoryPaginatedFetcher(controller)
 	return fx.Supply(
-		unusedDependencies{},
+		unusedDependencies{TimeSource: clock.NewRealTimeSource()},
 		cfg,
 		fx.Annotate(registry, fx.As(new(tasks.TaskCategoryRegistry))),
 		fx.Annotate(metrics.NoopMetricsHandler, fx.As(new(metrics.Handler))),
@@ -158,6 +160,7 @@ type unusedDependencies struct {
 	persistence.HistoryTaskQueueManager
 	cache.Cache
 	chasm.Engine
+	fcpb.ConcurrencyServiceClient
 	ChasmRegistry *chasm.Registry
 	worker_versioning.VersionMembershipAndReactivationStatusCache
 }

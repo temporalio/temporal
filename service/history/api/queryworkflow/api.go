@@ -37,7 +37,7 @@ func Invoke(
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 	rawMatchingClient matchingservice.MatchingServiceClient,
 	matchingClient matchingservice.MatchingServiceClient,
-) (_ *historyservice.QueryWorkflowResponse, retError error) {
+) (resp *historyservice.QueryWorkflowResponse, retError error) {
 	scope := shardContext.GetMetricsHandler().WithTags(metrics.OperationTag(metrics.HistoryQueryWorkflowScope))
 	namespaceID := namespace.ID(request.GetNamespaceId())
 	err := api.ValidateNamespaceUUID(namespaceID)
@@ -78,6 +78,27 @@ func Invoke(
 		// Do not clear mutable state when query failed. Clear mutable state will fail other buffered pending queries.
 		// Note: QueryWorkflow should not alter mutable state, so it is safe to ignore error and not clear ms.
 		workflowLease.GetReleaseFn()(nil)
+	}()
+	defer func() {
+		if retError != nil || resp.GetResponse() == nil {
+			return
+		}
+		// Add link to Workflow regardless of query status. A rejection on the query is not an RPC error,
+		// so it gets the same link that a processed query would get - only the reason differs.
+		reason := "Query processed"
+		if resp.GetResponse().GetQueryRejected() != nil {
+			reason = "Query rejected"
+		}
+		resp.Response.Link = &commonpb.Link{
+			Variant: &commonpb.Link_Workflow_{
+				Workflow: &commonpb.Link_Workflow{
+					Namespace:  nsEntry.Name().String(),
+					WorkflowId: workflowKey.WorkflowID,
+					RunId:      workflowKey.RunID,
+					Reason:     reason,
+				},
+			},
+		}
 	}()
 
 	// Context metadata is automatically set during mutable state transaction close for operations that mutate state.
@@ -156,7 +177,7 @@ func Invoke(
 		// 1. the namespace is not active, in this case history is immutable so a query dispatched at any time is consistent
 		// 2. the workflow is not running, whenever a workflow is not running dispatching query directly is consistent
 		// 3. if there is no pending or started workflow tasks it means no events came before query arrived, so its safe to dispatch directly
-		safeToDispatchDirectly := !nsEntry.ActiveInCluster(shardContext.GetClusterMetadata().GetCurrentClusterName()) ||
+		safeToDispatchDirectly := nsEntry.ActiveClusterName(namespace.RoutingKey{ID: workflowKey.WorkflowID}) != shardContext.GetClusterMetadata().GetCurrentClusterName() ||
 			!mutableState.IsWorkflowExecutionRunning() ||
 			(!mutableState.HasPendingWorkflowTask() && !mutableState.HasStartedWorkflowTask())
 		if safeToDispatchDirectly {
@@ -347,6 +368,9 @@ func queryDirectlyThroughMatching(
 		false,
 	)
 
+	// A workflow bound to a worker servicing sessions always has its worker's sticky queue set. Its query does not fall
+	// back to the normal task queue: never for an exclusive worker, and for now not for a multi-session one (MTC-919).
+	sessionBound := msResp.GetSessionState() != nil
 	if msResp.GetIsStickyTaskQueueEnabled() &&
 		len(msResp.GetStickyTaskQueue().GetName()) != 0 &&
 		shard.GetConfig().EnableStickyQuery(queryRequest.GetNamespace()) {
@@ -357,11 +381,20 @@ func queryDirectlyThroughMatching(
 			TaskQueue:        msResp.GetStickyTaskQueue(),
 			VersionDirective: directive,
 			Priority:         priority,
+			SessionDirective: workflow.TaskSessionDirective(msResp.GetSessionState(), msResp.GetStickyTaskQueue()),
 		}
 
 		// using a clean new context in case customer provide a context which has
 		// a really short deadline, causing we clear the stickiness
-		stickyContext, cancel := rpc.ResetContextTimeout(ctx, timestamp.DurationValue(msResp.GetStickyTaskQueueScheduleToStartTimeout()))
+		// Note: A workflow bound to a worker servicing sessions has no sticky timeout, so its query is sent with the
+		// caller's own deadline.
+		var stickyContext context.Context
+		var cancel context.CancelFunc
+		if sessionBound {
+			stickyContext, cancel = context.WithCancel(ctx)
+		} else {
+			stickyContext, cancel = rpc.ResetContextTimeout(ctx, timestamp.DurationValue(msResp.GetStickyTaskQueueScheduleToStartTimeout()))
+		}
 		stickyStartTime := time.Now().UTC()
 		matchingResp, err := rawMatchingClient.QueryWorkflow(stickyContext, stickyMatchingRequest)
 		metrics.DirectQueryDispatchStickyLatency.With(metricsHandler).Record(time.Since(stickyStartTime))
@@ -373,6 +406,16 @@ func queryDirectlyThroughMatching(
 					QueryResult:   matchingResp.GetQueryResult(),
 					QueryRejected: matchingResp.GetQueryRejected(),
 				}}, nil
+		}
+		if sessionBound {
+			// A query never moves a workflow off its bound worker, so its error is returned as is.
+			// TODO (Shivam): For a non-exclusive binding, Matching rejects the query at once when the bound worker has
+			// not polled recently, so the query fails even if the worker is alive, and an idle workflow of a dead worker
+			// stays unqueryable until something else moves it. Agreed approach (MTC-919): Matching checks the worker's
+			// heartbeats for queries as it does for tasks, so a live worker's query waits until the caller's deadline;
+			// only when the worker is dead does History unbind the workflow (unbindsession.UnbindFromDeadWorker)
+			// and retry the query on the normal queue.
+			return nil, err
 		}
 		if !common.IsContextDeadlineExceededErr(err) && !common.IsContextCanceledErr(err) && !common.IsStickyWorkerUnavailable(err) {
 			return nil, err

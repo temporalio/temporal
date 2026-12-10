@@ -205,11 +205,27 @@ var (
 		WorkflowID:           {},
 		RunID:                {},
 		StartTime:            {},
-		ExecutionTime:        {},
 		CloseTime:            {},
 		HistoryLength:        {},
 		HistorySizeBytes:     {},
 		StateTransitionCount: {},
+	}
+
+	// chasmOverridableSystemSearchAttributes are system search attributes whose visibility column
+	// a CHASM component may override, by registering an identity-mapped system search attribute
+	// (alias == field) and emitting its value from SearchAttributes().
+	//
+	// Excludes: CHASM system search attributes (managed by the CHASM framework), fields not on the
+	// visibility request base (e.g. ExecutionDuration), and ExecutionStatus (a reserved-column
+	// keyword for CHASM archetypes, not the system status enum).
+	chasmOverridableSystemSearchAttributes = map[string]struct{}{
+		WorkflowType:     {},
+		ExecutionTime:    {},
+		TaskQueue:        {},
+		ParentWorkflowID: {},
+		ParentRunID:      {},
+		RootWorkflowID:   {},
+		RootRunID:        {},
 	}
 
 	sqlDbSystemNameToColName = map[string]string{
@@ -311,6 +327,19 @@ func IsChasmSystem(name string) bool {
 	return ok
 }
 
+// IsChasmOverridableSystem returns true if name is a system search attribute whose dedicated
+// visibility column a CHASM component may override with its own value. See
+// chasmOverridableSystemSearchAttributes for the semantics and exclusions.
+func IsChasmOverridableSystem(name string) bool {
+	_, ok := chasmOverridableSystemSearchAttributes[name]
+	return ok
+}
+
+// ChasmOverridableSystem returns a clone of the CHASM-overridable system search attributes set.
+func ChasmOverridableSystem() map[string]struct{} {
+	return maps.Clone(chasmOverridableSystemSearchAttributes)
+}
+
 // GetSqlDbColName maps system and reserved search attributes to column names for SQL tables.
 // If the input is not a system or reserved search attribute, then it returns the input.
 func GetSqlDbColName(name string) string {
@@ -341,6 +370,17 @@ func GetDBIndexSearchAttributes(
 func IsPreallocatedCSAFieldName(name string, valueType enumspb.IndexedValueType) bool {
 	re := dbCustomSearchAttributeFieldNameRE[valueType]
 	return re != nil && re.MatchString(name)
+}
+
+// IsPreallocatedCSAFieldNameOfAnyType returns true if name is a pre-allocated custom search
+// attribute field name (eg: Keyword01) of any type.
+func IsPreallocatedCSAFieldNameOfAnyType(name string) bool {
+	for _, re := range dbCustomSearchAttributeFieldNameRE {
+		if re.MatchString(name) {
+			return true
+		}
+	}
+	return false
 }
 
 var chasmSearchAttributePattern = regexp.MustCompile(`^Temporal(Bool|Datetime|Int|Double|Text|Keyword|LowCardinalityKeyword|KeywordList)(0[1-9]|[1-9][0-9])$`)

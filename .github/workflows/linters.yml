@@ -3,43 +3,42 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  MISE_HTTP_TIMEOUT: 60s
 jobs:
   lint-actions:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: lint actions
         run: |
           echo "::add-matcher::.github/actionlint-matcher.json"
-          bash <(curl https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash)
           make lint-actions
         shell: bash
 
   lint-protos:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           submodules: true
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
-
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: lint protobuf definitions
         run: |
@@ -48,19 +47,16 @@ jobs:
   lint-api:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           submodules: true
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
-
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: lint protobuf API definitions
         run: |
@@ -69,35 +65,50 @@ jobs:
   lint-workflows:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
-
-      - uses: arduino/setup-protoc@v3
-        with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: lint system workflows with workflowcheck
         run: make workflowcheck
 
-  fmt:
+  nilaway:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
+
+      - name: lint nil-safety
+        run: make lint-nilaway
+
+  fmt:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
+        with:
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: apply formatters
         run: |
@@ -115,15 +126,16 @@ jobs:
   parallelize-tests:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: check test parallelization
         run: make parallelize-tests
@@ -141,15 +153,16 @@ jobs:
   golangci:
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v6
+      - uses: jdx/mise-action@2d8d4cafcbd33be2ea37d2b6f5ad595363d1f1ca # v5.1.1
         with:
-          go-version-file: "go.mod"
-          check-latest: true
-          cache: true
+          install_args: go
+          cache_save_post: true
+          minimum_release_age: 14d
+          auto_update: true
 
       - name: lint code
         run: |
@@ -173,6 +186,7 @@ jobs:
       - lint-actions
       - golangci
       - parallelize-tests
+      - nilaway
     runs-on: ubuntu-24.04-arm
     if: always()
     env:

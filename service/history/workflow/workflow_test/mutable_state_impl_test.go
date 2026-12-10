@@ -23,6 +23,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/namespace"
@@ -30,6 +31,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/versionhistory"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
@@ -95,7 +97,7 @@ func (c *mutationTestCase) Run(t *testing.T) {
 	t.Parallel()
 
 	nsEntry := tests.LocalNamespaceEntry
-	ms, _ := createMutableState(t, nsEntry, c.createConfig())
+	ms, _, _ := createMutableState(t, nsEntry, c.createConfig())
 
 	startWorkflowExecution(t, ms, nsEntry)
 
@@ -139,6 +141,8 @@ func (c *mutationTestCase) startWFT(
 		false,
 		nil,
 		0,
+		"",
+		nil,
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -186,6 +190,7 @@ func addWorkflowExecutionSignaled(t *testing.T, i int, ms *workflow.MutableState
 		payload,
 		identity,
 		header,
+		"",
 		nil,
 	)
 	if err != nil {
@@ -193,7 +198,7 @@ func addWorkflowExecutionSignaled(t *testing.T, i int, ms *workflow.MutableState
 	}
 }
 
-func createMutableState(t *testing.T, nsEntry *namespace.Namespace, cfg *configs.Config) (*workflow.MutableStateImpl, *events.MockCache) {
+func createMutableState(t *testing.T, nsEntry *namespace.Namespace, cfg *configs.Config) (*workflow.MutableStateImpl, *events.MockCache, *shard.ContextTest) {
 	t.Helper()
 
 	ctrl := gomock.NewController(t)
@@ -235,7 +240,7 @@ func createMutableState(t *testing.T, nsEntry *namespace.Namespace, cfg *configs
 		{Version: 0, EventId: 1},
 	}
 
-	return ms, eventsCache
+	return ms, eventsCache, shardContext
 }
 
 func (c *mutationTestCase) createConfig() *configs.Config {
@@ -381,10 +386,12 @@ func TestGetNexusCompletion(t *testing.T) {
 			},
 			verifyCompletion: func(t *testing.T, event *historypb.HistoryEvent, completion nexusrpc.CompleteOperationOptions) {
 				require.Nil(t, completion.Error)
-				require.Equal(t, &commonpb.Payload{
+				result, ok := completion.Result.(*commonpb.Payload)
+				require.True(t, ok)
+				protorequire.ProtoEqual(t, &commonpb.Payload{
 					Metadata: map[string][]byte{"encoding": []byte("json/plain")},
 					Data:     []byte("3"),
-				}, completion.Result)
+				}, result)
 				require.Equal(t, event.GetEventTime().AsTime(), completion.CloseTime)
 			},
 		},
@@ -407,7 +414,7 @@ func TestGetNexusCompletion(t *testing.T) {
 		{
 			name: "termination",
 			mutateState: func(mutableState historyi.MutableState) (*historypb.HistoryEvent, error) {
-				return mutableState.AddWorkflowExecutionTerminatedEvent(mutableState.GetNextEventID(), "dont care", nil, "identity", false, nil)
+				return mutableState.AddWorkflowExecutionTerminatedEvent("dont care", nil, "identity", false, nil)
 			},
 			verifyCompletion: func(t *testing.T, event *historypb.HistoryEvent, completion nexusrpc.CompleteOperationOptions) {
 				require.NotNil(t, completion.Error)
@@ -433,7 +440,7 @@ func TestGetNexusCompletion(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			nsEntry := tests.LocalNamespaceEntry
-			ms, events := createMutableState(t, nsEntry, tests.NewDynamicConfig())
+			ms, events, _ := createMutableState(t, nsEntry, tests.NewDynamicConfig())
 			startWorkflowExecution(t, ms, nsEntry)
 			workflowTask, err := ms.AddWorkflowTaskScheduledEvent(false, enumsspb.WORKFLOW_TASK_TYPE_NORMAL)
 			require.NoError(t, err)
@@ -448,6 +455,8 @@ func TestGetNexusCompletion(t *testing.T) {
 				false,
 				nil,
 				0,
+				"",
+				nil,
 			)
 			require.NoError(t, err)
 			_, err = ms.AddWorkflowTaskCompletedEvent(workflowTask, &workflowservice.RespondWorkflowTaskCompletedRequest{
@@ -469,13 +478,14 @@ func TestGetNexusCompletion(t *testing.T) {
 
 func TestLoadHistoryEventFromToken(t *testing.T) {
 	nsEntry := tests.LocalNamespaceEntry
-	ms, evs := createMutableState(t, nsEntry, tests.NewDynamicConfig())
+	ms, evs, shardContext := createMutableState(t, nsEntry, tests.NewDynamicConfig())
 	event := startWorkflowExecution(t, ms, nsEntry)
 	branchToken, err := ms.GetCurrentBranchToken()
 	require.NoError(t, err)
 	firstEventID := event.EventId
+	require.Equal(t, common.FirstEventID, firstEventID)
 
-	token, err := hsm.GenerateEventLoadToken(event)
+	token, err := ms.GenerateEventLoadToken(event)
 	require.NoError(t, err)
 
 	wfKey := ms.GetWorkflowKey()
@@ -485,6 +495,7 @@ func TestLoadHistoryEventFromToken(t *testing.T) {
 		RunID:       wfKey.RunID,
 		EventID:     event.EventId,
 		Version:     0,
+		ShardUUID:   shardContext.GetOwner(),
 	}
 	evs.EXPECT().GetEvent(gomock.Any(), gomock.Any(), eventKey, firstEventID, branchToken).Return(event, nil)
 

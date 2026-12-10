@@ -1,6 +1,7 @@
 package activity
 
 import (
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common/namespace"
@@ -13,8 +14,7 @@ var ctxKeyActivityContext = ctxKeyActivityContextType{}
 
 // activityContext holds dependencies injected into the chasm.Context for use by Activity methods.
 type activityContext struct {
-	config            *Config
-	namespaceRegistry namespace.Registry
+	config *Config
 }
 
 // activityContextFromChasm extracts the activityContext from a chasm.Context.
@@ -36,17 +36,14 @@ var (
 
 type componentOnlyLibrary struct {
 	chasm.UnimplementedLibrary
-	config            *Config
-	namespaceRegistry namespace.Registry
+	config *Config
 }
 
 func newComponentOnlyLibrary(
 	config *Config,
-	namespaceRegistry namespace.Registry,
 ) *componentOnlyLibrary {
 	return &componentOnlyLibrary{
-		config:            config,
-		namespaceRegistry: namespaceRegistry,
+		config: config,
 	}
 }
 
@@ -58,19 +55,31 @@ func (l *componentOnlyLibrary) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*Activity](
 			componentName,
+			chasm.WithExecutionType(enumspb.EXECUTION_TYPE_ACTIVITY),
 			chasm.WithSearchAttributes(
 				TypeSearchAttribute,
 				StatusSearchAttribute,
 				chasm.SearchAttributeTaskQueue,
+				chasm.SearchAttributeExecutionTime,
 			),
 			chasm.WithBusinessIDAlias("ActivityId"),
+			chasm.WithRecordPrincipals(func(ns *namespace.Namespace) bool {
+				return l.config.EnablePrincipalPropagation(ns.Name().String())
+			}),
 			chasm.WithContextValues(map[any]any{
 				ctxKeyActivityContext: &activityContext{
-					config:            l.config,
-					namespaceRegistry: l.namespaceRegistry,
+					config: l.config,
 				},
 			}),
 		),
+	}
+}
+
+// NewNilLibrary creates a Library with all nil handlers. Useful for
+// registration-only contexts like tdbg where no task execution is needed.
+func NewNilLibrary() chasm.Library {
+	return &library{
+		componentOnlyLibrary: *newComponentOnlyLibrary(nil),
 	}
 }
 
@@ -79,6 +88,7 @@ type library struct {
 
 	handler                           *handler
 	activityDispatchTaskHandler       *activityDispatchTaskHandler
+	workerCommandDispatchTaskHandler  *workerCommandDispatchTaskHandler
 	scheduleToStartTimeoutTaskHandler *scheduleToStartTimeoutTaskHandler
 	scheduleToCloseTimeoutTaskHandler *scheduleToCloseTimeoutTaskHandler
 	startToCloseTimeoutTaskHandler    *startToCloseTimeoutTaskHandler
@@ -88,17 +98,18 @@ type library struct {
 func newLibrary(
 	handler *handler,
 	activityDispatchTaskHandler *activityDispatchTaskHandler,
+	workerCommandDispatchTaskHandler *workerCommandDispatchTaskHandler,
 	scheduleToStartTimeoutTaskHandler *scheduleToStartTimeoutTaskHandler,
 	scheduleToCloseTimeoutTaskHandler *scheduleToCloseTimeoutTaskHandler,
 	startToCloseTimeoutTaskHandler *startToCloseTimeoutTaskHandler,
 	heartbeatTimeoutTaskHandler *heartbeatTimeoutTaskHandler,
 	config *Config,
-	namespaceRegistry namespace.Registry,
 ) *library {
 	return &library{
-		componentOnlyLibrary:              *newComponentOnlyLibrary(config, namespaceRegistry),
+		componentOnlyLibrary:              *newComponentOnlyLibrary(config),
 		handler:                           handler,
 		activityDispatchTaskHandler:       activityDispatchTaskHandler,
+		workerCommandDispatchTaskHandler:  workerCommandDispatchTaskHandler,
 		scheduleToStartTimeoutTaskHandler: scheduleToStartTimeoutTaskHandler,
 		scheduleToCloseTimeoutTaskHandler: scheduleToCloseTimeoutTaskHandler,
 		startToCloseTimeoutTaskHandler:    startToCloseTimeoutTaskHandler,
@@ -131,6 +142,10 @@ func (l *library) Tasks() []*chasm.RegistrableTask {
 		chasm.NewRegistrablePureTask(
 			"heartbeatTimer",
 			l.heartbeatTimeoutTaskHandler,
+		),
+		chasm.NewRegistrableSideEffectTask(
+			"workerCommandDispatch",
+			l.workerCommandDispatchTaskHandler,
 		),
 	}
 }

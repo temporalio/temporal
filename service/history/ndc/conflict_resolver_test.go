@@ -14,7 +14,6 @@ import (
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/persistence/versionhistory"
-	"go.temporal.io/server/common/util"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tests"
@@ -114,6 +113,9 @@ func (s *conflictResolverSuite) TestRebuild() {
 		NamespaceId:      s.namespaceID,
 		WorkflowId:       s.workflowID,
 		VersionHistories: versionHistories,
+		ExecutionStats: &persistencespb.ExecutionStats{
+			StorageUsage: &persistencespb.StorageUsage{MutableStateByteSeconds: 111, HistoryByteSeconds: 222},
+		},
 	}).AnyTimes()
 	s.mockMutableState.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{
 		RunId: s.runID,
@@ -131,16 +133,15 @@ func (s *conflictResolverSuite) TestRebuild() {
 		s.runID,
 	)
 	mockRebuildMutableState := historyi.NewMockMutableState(s.controller)
-	mockRebuildMutableState.EXPECT().GetExecutionInfo().Return(
-		&persistencespb.WorkflowExecutionInfo{
-			VersionHistories: versionhistory.NewVersionHistories(
-				versionhistory.NewVersionHistory(
-					branchToken1,
-					[]*historyspb.VersionHistoryItem{versionhistory.NewVersionHistoryItem(lastEventID1, version)},
-				),
+	rebuildExecutionInfo := &persistencespb.WorkflowExecutionInfo{
+		VersionHistories: versionhistory.NewVersionHistories(
+			versionhistory.NewVersionHistory(
+				branchToken1,
+				[]*historyspb.VersionHistoryItem{versionhistory.NewVersionHistoryItem(lastEventID1, version)},
 			),
-		},
-	).AnyTimes()
+		),
+	}
+	mockRebuildMutableState.EXPECT().GetExecutionInfo().Return(rebuildExecutionInfo).AnyTimes()
 	mockRebuildMutableState.EXPECT().AddHistorySize(historySize)
 	mockRebuildMutableState.EXPECT().AddExternalPayloadSize(externalPayloadSize)
 	mockRebuildMutableState.EXPECT().AddExternalPayloadCount(externalPayloadCount)
@@ -152,7 +153,7 @@ func (s *conflictResolverSuite) TestRebuild() {
 		workflowKey,
 		branchToken1,
 		lastEventID1,
-		util.Ptr(version),
+		new(version),
 		workflowKey,
 		branchToken1,
 		requestID,
@@ -167,6 +168,8 @@ func (s *conflictResolverSuite) TestRebuild() {
 	s.NoError(err)
 	s.NotNil(rebuiltMutableState)
 	s.Equal(int32(1), versionHistories.GetCurrentVersionHistoryIndex())
+	s.Equal(int64(111), rebuildExecutionInfo.GetExecutionStats().GetStorageUsage().GetMutableStateByteSeconds())
+	s.Equal(int64(222), rebuildExecutionInfo.GetExecutionStats().GetStorageUsage().GetHistoryByteSeconds())
 }
 
 func (s *conflictResolverSuite) TestGetOrRebuildCurrentMutableState_NoRebuild_NotCurrent() {
@@ -188,7 +191,7 @@ func (s *conflictResolverSuite) TestGetOrRebuildCurrentMutableState_NoRebuild_No
 	)
 	versionHistories := versionhistory.NewVersionHistories(versionHistory0)
 	_, _, err := versionhistory.AddAndSwitchVersionHistory(versionHistories, versionHistory1)
-	s.Nil(err)
+	s.NoError(err)
 	s.mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{VersionHistories: versionHistories}).AnyTimes()
 
 	rebuiltMutableState, isRebuilt, err := s.nDCConflictResolver.GetOrRebuildCurrentMutableState(context.Background(), 0, version0)
@@ -244,7 +247,7 @@ func (s *conflictResolverSuite) TestGetOrRebuildCurrentMutableState_Rebuild() {
 
 	versionHistories := versionhistory.NewVersionHistories(versionHistory0)
 	_, _, err := versionhistory.AddAndSwitchVersionHistory(versionHistories, versionHistory1)
-	s.Nil(err)
+	s.NoError(err)
 
 	s.mockMutableState.EXPECT().GetUpdateCondition().Return(updateCondition, dbVersion).AnyTimes()
 	s.mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
@@ -288,7 +291,7 @@ func (s *conflictResolverSuite) TestGetOrRebuildCurrentMutableState_Rebuild() {
 		workflowKey,
 		branchToken1,
 		lastEventID1,
-		util.Ptr(version),
+		new(version),
 		workflowKey,
 		branchToken1,
 		gomock.Any(),
@@ -353,7 +356,7 @@ func (s *conflictResolverSuite) TestGetOrRebuildMutableState_Rebuild() {
 
 	versionHistories := versionhistory.NewVersionHistories(versionHistory0)
 	_, _, err := versionhistory.AddAndSwitchVersionHistory(versionHistories, versionHistory1)
-	s.Nil(err)
+	s.NoError(err)
 
 	s.mockMutableState.EXPECT().GetUpdateCondition().Return(updateCondition, dbVersion).AnyTimes()
 	s.mockMutableState.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
@@ -395,7 +398,7 @@ func (s *conflictResolverSuite) TestGetOrRebuildMutableState_Rebuild() {
 		workflowKey,
 		branchToken1,
 		lastEventID1,
-		util.Ptr(version),
+		new(version),
 		workflowKey,
 		branchToken1,
 		gomock.Any(),

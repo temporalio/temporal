@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"net/http"
 	"testing"
 	"text/template"
 	"time"
@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
@@ -33,8 +34,10 @@ import (
 	"go.temporal.io/server/common/nexus/nexusrpc"
 	"go.temporal.io/server/common/nexus/nexustest"
 	"go.temporal.io/server/common/payloads"
+	test "go.temporal.io/server/common/testing"
 	"go.temporal.io/server/common/testing/protorequire"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
+	"go.temporal.io/server/service/history/tasks"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
@@ -44,13 +47,15 @@ import (
 
 // invocationTaskTestEnv holds the test infrastructure for invocation task handler tests.
 type invocationTaskTestEnv struct {
-	t          *testing.T
-	ctrl       *gomock.Controller
-	handler    *operationInvocationTaskHandler
-	op         *Operation
-	mockEngine *chasm.MockEngine
-	timeSource *clock.EventTimeSource
-	nsRegistry *namespace.MockRegistry
+	t           *testing.T
+	ctrl        *gomock.Controller
+	handler     *operationInvocationTaskHandler
+	op          *Operation
+	mockEngine  *chasm.MockEngine
+	timeSource  *clock.EventTimeSource
+	nsRegistry  *namespace.MockRegistry
+	taskTimeout time.Duration
+	saveCtxErr  error
 }
 
 func newInvocationTaskTestEnv(
@@ -60,7 +65,7 @@ func newInvocationTaskTestEnv(
 	endpointReg nexustest.FakeEndpointRegistry,
 	clientProvider ClientProvider,
 	metricsHandler metrics.Handler,
-	requestTimeout time.Duration,
+	taskTimeout time.Duration,
 ) *invocationTaskTestEnv {
 	t.Helper()
 
@@ -77,23 +82,26 @@ func newInvocationTaskTestEnv(
 	require.NoError(t, err)
 
 	handler := &operationInvocationTaskHandler{
-		config: &Config{
-			RequestTimeout:          dynamicconfig.GetDurationPropertyFnFilteredByDestination(requestTimeout),
-			MaxOperationTokenLength: dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
-			MinRequestTimeout:       dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
-			PayloadSizeLimit:        dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
-			CallbackURLTemplate:     dynamicconfig.GetTypedPropertyFn(callbackTmpl),
-			UseSystemCallbackURL:    dynamicconfig.GetBoolPropertyFn(false),
-			UseNewFailureWireFormat: dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
-			RetryPolicy: dynamicconfig.GetTypedPropertyFn[backoff.RetryPolicy](
-				backoff.NewExponentialRetryPolicy(time.Second),
-			),
+		nexusTaskHandlerBase: nexusTaskHandlerBase{
+			config: &Config{
+				StateAccessBuffer:         dynamicconfig.GetDurationPropertyFnFilteredByNamespace(0),
+				MaxOperationTokenLength:   dynamicconfig.GetIntPropertyFnFilteredByNamespace(10),
+				MinOutboundRequestTimeout: dynamicconfig.GetDurationPropertyFnFilteredByNamespace(time.Millisecond),
+				PayloadSizeLimit:          dynamicconfig.GetIntPropertyFnFilteredByNamespace(2 * 1024 * 1024),
+				CallbackURLTemplate:       dynamicconfig.GetTypedPropertyFn(callbackTmpl),
+				UseNewFailureWireFormat:   dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+				RetryPolicy: dynamicconfig.GetTypedPropertyFn[backoff.RetryPolicy](
+					backoff.NewExponentialRetryPolicy(time.Second),
+				),
+				EnableOutboundTaskThrottleController: dynamicconfig.GetBoolPropertyFn(false),
+			},
+			namespaceRegistry: nsRegistry,
+			metricsHandler:    metricsHandler,
+			logger:            log.NewNoopLogger(),
+			clientProvider:    clientProvider,
+			endpointRegistry:  endpointReg,
+			linkValidator:     test.NewLinksValidator(t, test.NewLinksValidatorConfig()),
 		},
-		namespaceRegistry:      nsRegistry,
-		metricsHandler:         metricsHandler,
-		logger:                 log.NewNoopLogger(),
-		clientProvider:         clientProvider,
-		endpointRegistry:       endpointReg,
 		callbackTokenGenerator: commonnexus.NewCallbackTokenGenerator(),
 	}
 
@@ -115,25 +123,26 @@ func newInvocationTaskTestEnv(
 		},
 	}
 
-	root := chasm.NewEmptyTree(registry, timeSource, nodeBackend, chasm.DefaultPathEncoder, logger, metrics.NoopMetricsHandler)
+	root := chasm.NewEmptyTree(registry, nodeBackend, chasm.DefaultPathEncoder, logger, metrics.NoopMetricsHandler)
 	ctx := chasm.NewMutableContext(context.Background(), root)
 	require.NoError(t, root.SetRootComponent(&mockStoreComponent{
 		invocationData: invocationData,
 		Op:             chasm.NewComponentField(ctx, op),
 	}))
-	_, err = root.CloseTransaction()
+	_, err = root.CloseTransaction(context.Background(), true)
 	require.NoError(t, err)
 
 	mockEngine := chasm.NewMockEngine(ctrl)
 
 	return &invocationTaskTestEnv{
-		t:          t,
-		ctrl:       ctrl,
-		handler:    handler,
-		op:         op,
-		mockEngine: mockEngine,
-		timeSource: timeSource,
-		nsRegistry: nsRegistry,
+		t:           t,
+		ctrl:        ctrl,
+		handler:     handler,
+		op:          op,
+		mockEngine:  mockEngine,
+		timeSource:  timeSource,
+		nsRegistry:  nsRegistry,
+		taskTimeout: taskTimeout,
 	}
 }
 
@@ -171,7 +180,8 @@ func (e *invocationTaskTestEnv) setupUpdateComponent() {
 		gomock.Any(),
 		gomock.Any(),
 		gomock.Any(),
-	).DoAndReturn(func(_ context.Context, _ chasm.ComponentRef, updateFn func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+	).DoAndReturn(func(ctx context.Context, _ chasm.ComponentRef, updateFn func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+		e.saveCtxErr = ctx.Err()
 		mockCtx := &chasm.MockMutableContext{
 			MockContext: chasm.MockContext{
 				HandleNow: func(_ chasm.Component) time.Time {
@@ -203,7 +213,9 @@ func (e *invocationTaskTestEnv) execute(task *nexusoperationpb.InvocationTask) e
 		BusinessID:  "wf-id",
 		RunID:       "run-id",
 	})
-	engineCtx := chasm.NewEngineContext(context.Background(), e.mockEngine)
+	ctx, cancel := context.WithTimeout(context.Background(), e.taskTimeout)
+	defer cancel()
+	engineCtx := chasm.NewEngineContext(ctx, e.mockEngine)
 	return e.handler.Execute(engineCtx, ref, chasm.TaskAttributes{Destination: "endpoint"}, task)
 }
 
@@ -226,7 +238,8 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 		onStartOperation      func(ctx context.Context, service, operation string, input *nexus.LazyValue, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error)
 		expectedMetricOutcome string
 		checkOutcome          func(t *testing.T, op *Operation)
-		requestTimeout        time.Duration
+		stateAccessBuffer     time.Duration
+		taskTimeout           time.Duration
 		schedToCloseTimeout   time.Duration
 		startToCloseTimeout   time.Duration
 		schedToStartTimeout   time.Duration
@@ -236,16 +249,10 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 		{
 			name: "async start",
 			onStartOperation: func(ctx context.Context, service, operation string, input *nexus.LazyValue, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
-				if len(options.Links) != 2 {
-					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "expected 2 links, got %d", len(options.Links))
+				if len(options.Links) != 1 {
+					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "expected 1 link, got %d", len(options.Links))
 				}
-				workflowEventLinkIdx := slices.IndexFunc(options.Links, func(link nexus.Link) bool {
-					return link.Type == string((&commonpb.Link_WorkflowEvent{}).ProtoReflect().Descriptor().FullName())
-				})
-				if workflowEventLinkIdx == -1 {
-					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "missing workflow event link")
-				}
-				link, err := commonnexus.ConvertNexusLinkToLinkWorkflowEvent(options.Links[workflowEventLinkIdx])
+				link, err := commonnexus.ConvertNexusLinkToLinkWorkflowEvent(options.Links[0])
 				if err != nil {
 					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "failed to convert link: %v", err)
 				}
@@ -262,13 +269,6 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 				}
 				if !proto.Equal(expectedLink, link) {
 					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "link mismatch: got %v, want %v", link, expectedLink)
-				}
-				protoLinks := commonnexus.ConvertLinksToProto(options.Links)
-				if protoLinks[1].GetType() != "temporal.api.common.v1.Link.NexusOperation" {
-					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "unexpected nexus operation link type: %v", protoLinks[1].GetType())
-				}
-				if protoLinks[1].GetUrl() != "temporal:///namespaces/ns-name/nexus-operations/wf-id?runID=run-id" {
-					return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeBadRequest, "unexpected nexus operation link URL: %v", protoLinks[1].GetUrl())
 				}
 				nexus.AddHandlerLinks(ctx, handlerNexusLink)
 				return &nexus.HandlerStartOperationResultAsync{
@@ -397,8 +397,25 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 			},
 		},
 		{
-			name:                  "invocation timeout by request timeout",
-			requestTimeout:        2 * time.Millisecond,
+			name:                  "invocation timeout leaves state access buffer",
+			taskTimeout:           300 * time.Millisecond,
+			stateAccessBuffer:     200 * time.Millisecond,
+			schedToCloseTimeout:   time.Hour,
+			destinationDown:       true,
+			expectedMetricOutcome: "request-timeout",
+			onStartOperation: func(ctx context.Context, service, operation string, input *nexus.LazyValue, options nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+				time.Sleep(time.Millisecond * 300) //nolint:forbidigo
+				return &nexus.HandlerStartOperationResultAsync{OperationToken: "op-token"}, nil
+			},
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_BACKING_OFF, op.Status)
+				require.NotNil(t, op.LastAttemptFailure.GetServerFailureInfo())
+				require.Equal(t, "request timed out", op.LastAttemptFailure.Message)
+			},
+		},
+		{
+			name:                  "invocation timeout by task deadline",
+			taskTimeout:           50 * time.Millisecond,
 			schedToCloseTimeout:   time.Hour,
 			destinationDown:       true,
 			expectedMetricOutcome: "request-timeout",
@@ -406,6 +423,18 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 				time.Sleep(time.Millisecond * 100) //nolint:forbidigo
 				return &nexus.HandlerStartOperationResultAsync{OperationToken: "op-token"}, nil
 			},
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_BACKING_OFF, op.Status)
+				require.NotNil(t, op.LastAttemptFailure.GetServerFailureInfo())
+				require.Equal(t, "request timed out", op.LastAttemptFailure.Message)
+			},
+		},
+		{
+			name:                  "task deadline less than MinOutboundRequestTimeout",
+			taskTimeout:           time.Nanosecond,
+			schedToCloseTimeout:   time.Hour,
+			expectedMetricOutcome: "request-timeout",
+			onStartOperation:      nil, // Should not be called.
 			checkOutcome: func(t *testing.T, op *Operation) {
 				require.Equal(t, nexusoperationpb.OPERATION_STATUS_BACKING_OFF, op.Status)
 				require.NotNil(t, op.LastAttemptFailure.GetServerFailureInfo())
@@ -464,7 +493,7 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 			},
 		},
 		{
-			name:                  "ScheduleToCloseTimeout less than MinRequestTimeout",
+			name:                  "ScheduleToCloseTimeout less than MinOutboundRequestTimeout",
 			schedToCloseTimeout:   time.Microsecond,
 			expectedMetricOutcome: "operation-timeout",
 			onStartOperation:      nil, // Should not be called.
@@ -564,7 +593,8 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 					Header:     tc.header,
 					NexusLinks: []nexus.Link{callerLink},
 				},
-				endpointReg, clientProvider, metricsHandler, cmp.Or(tc.requestTimeout, time.Hour))
+				endpointReg, clientProvider, metricsHandler, cmp.Or(tc.taskTimeout, time.Hour))
+			env.handler.config.StateAccessBuffer = dynamicconfig.GetDurationPropertyFnFilteredByNamespace(tc.stateAccessBuffer)
 
 			env.setupReadComponent()
 			env.setupUpdateComponent()
@@ -577,6 +607,9 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 				require.NoError(t, err)
 			}
 			tc.checkOutcome(t, op)
+			if tc.stateAccessBuffer > 0 {
+				require.NoError(t, env.saveCtxErr, "the result must be saved before the task deadline")
+			}
 
 			if tc.expectedMetricOutcome != "" {
 				snap := capture.Snapshot()
@@ -595,6 +628,28 @@ func TestInvocationTaskHandler_HTTP(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestNewInvocationResult_CanceledBareFailure guards sync canceled completions whose
+// unwrapped cause is a bare Nexus failure.
+func TestNewInvocationResult_CanceledBareFailure(t *testing.T) {
+	t.Parallel()
+
+	opErr := &nexus.OperationError{
+		State:   nexus.OperationStateCanceled,
+		Message: "operation canceled from handler",
+		Cause:   &nexus.FailureError{Failure: nexus.Failure{Message: "cause"}},
+	}
+	require.NoError(t, nexusrpc.MarkAsWrapperError(nexusrpc.DefaultFailureConverter(), opErr))
+
+	result, err := newInvocationResult(nil, nil, opErr)
+	require.NoError(t, err)
+
+	cancel, ok := result.(invocationResultCancel)
+	require.True(t, ok, "canceled operation error must produce a cancel result")
+	require.NotNil(t, cancel.failure.GetCanceledFailureInfo(),
+		"bare canceled failures must surface as CanceledFailure")
+	require.Equal(t, "cause", cancel.failure.GetMessage())
 }
 
 func TestInvocationTaskHandler_Validate(t *testing.T) {
@@ -637,7 +692,7 @@ func TestInvocationTaskHandler_Validate(t *testing.T) {
 			op.Status = tc.status
 			op.Attempt = tc.opAttempt
 
-			valid, err := handler.Validate(ctx, op, chasm.TaskAttributes{}, &nexusoperationpb.InvocationTask{Attempt: tc.taskAttempt})
+			valid, err := handler.Validate(ctx, op, chasm.TaskInvocation{}, &nexusoperationpb.InvocationTask{Attempt: tc.taskAttempt})
 			require.NoError(t, err)
 			require.Equal(t, tc.valid, valid)
 		})
@@ -684,7 +739,7 @@ func TestBackoffTaskHandler_Validate(t *testing.T) {
 			op.Status = tc.status
 			op.Attempt = tc.attempt
 
-			valid, err := handler.Validate(ctx, op, chasm.TaskAttributes{}, tc.task)
+			valid, err := handler.Validate(ctx, op, chasm.TaskInvocation{}, tc.task)
 			require.NoError(t, err)
 			require.Equal(t, tc.valid, valid)
 		})
@@ -754,7 +809,7 @@ func TestScheduleToStartTimeoutTaskHandler_Validate(t *testing.T) {
 			op := newTestOperation()
 			op.Status = tc.status
 
-			valid, err := handler.Validate(ctx, op, chasm.TaskAttributes{}, &nexusoperationpb.ScheduleToStartTimeoutTask{})
+			valid, err := handler.Validate(ctx, op, chasm.TaskInvocation{}, &nexusoperationpb.ScheduleToStartTimeoutTask{})
 			require.NoError(t, err)
 			require.Equal(t, tc.valid, valid)
 		})
@@ -829,7 +884,7 @@ func TestStartToCloseTimeoutTaskHandler_Validate(t *testing.T) {
 			op := newTestOperation()
 			op.Status = tc.status
 
-			valid, err := handler.Validate(ctx, op, chasm.TaskAttributes{}, &nexusoperationpb.StartToCloseTimeoutTask{})
+			valid, err := handler.Validate(ctx, op, chasm.TaskInvocation{}, &nexusoperationpb.StartToCloseTimeoutTask{})
 			require.NoError(t, err)
 			require.Equal(t, tc.valid, valid)
 		})
@@ -899,7 +954,7 @@ func TestScheduleToCloseTimeoutTaskHandler_Validate(t *testing.T) {
 			op := newTestOperation()
 			op.Status = tc.status
 
-			valid, err := handler.Validate(ctx, op, chasm.TaskAttributes{}, &nexusoperationpb.ScheduleToCloseTimeoutTask{})
+			valid, err := handler.Validate(ctx, op, chasm.TaskInvocation{}, &nexusoperationpb.ScheduleToCloseTimeoutTask{})
 			require.NoError(t, err)
 			require.Equal(t, tc.valid, valid)
 		})
@@ -982,15 +1037,48 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 		input                 *commonpb.Payload
 		expectedMetricOutcome string
 		checkOutcome          func(t *testing.T, op *Operation)
+		// taskTimeout, if set, runs the task with this deadline and the default StateAccessBuffer and
+		// MinOutboundRequestTimeout.
+		taskTimeout time.Duration
 	}{
+		{
+			// The 3s transfer task deadline after 600ms of setup leaves 1.4s for the request after the default 1s
+			// StateAccessBuffer, which is less than the default MinOutboundRequestTimeout.
+			name:        "request is made below MinOutboundRequestTimeout",
+			taskTimeout: 2400 * time.Millisecond,
+			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
+				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
+				client.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					&historyservice.StartNexusOperationResponse{
+						Response: &nexuspb.StartOperationResponse{
+							Variant: &nexuspb.StartOperationResponse_AsyncSuccess{
+								AsyncSuccess: &nexuspb.StartOperationResponse_Async{OperationToken: "system-op-token"},
+							},
+						},
+					}, nil)
+				return client
+			},
+			setupChasmRegistry: func() *chasm.Registry {
+				reg := chasm.NewRegistry(log.NewNoopLogger())
+				serviceProc := chasm.NewNexusServiceProcessor("service")
+				serviceProc.MustRegisterOperation("operation",
+					chasm.NewRegisterableNexusOperationProcessor(&testStartProcessor{}))
+				reg.NexusEndpointProcessor.MustRegisterServiceProcessor(serviceProc)
+				return reg
+			},
+			expectedMetricOutcome: "pending",
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_STARTED, op.Status)
+				require.Equal(t, "system-op-token", op.OperationToken)
+			},
+		},
 		{
 			name: "async start",
 			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
 				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
 				client.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *historyservice.StartNexusOperationRequest, _ ...grpc.CallOption) (*historyservice.StartNexusOperationResponse, error) {
-					require.Len(t, request.GetRequest().GetLinks(), 2)
+					require.Len(t, request.GetRequest().GetLinks(), 1)
 					require.Equal(t, "temporal.api.common.v1.Link.WorkflowEvent", request.GetRequest().GetLinks()[0].GetType())
-					require.Equal(t, "temporal.api.common.v1.Link.NexusOperation", request.GetRequest().GetLinks()[1].GetType())
 
 					return &historyservice.StartNexusOperationResponse{
 						Response: &nexuspb.StartOperationResponse{
@@ -1026,9 +1114,8 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
 				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
 				client.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, request *historyservice.StartNexusOperationRequest, opts ...grpc.CallOption) (*historyservice.StartNexusOperationResponse, error) {
-					require.Len(t, request.GetRequest().GetLinks(), 2)
+					require.Len(t, request.GetRequest().GetLinks(), 1)
 					require.Equal(t, "temporal.api.common.v1.Link.WorkflowEvent", request.GetRequest().GetLinks()[0].GetType())
-					require.Equal(t, "temporal.api.common.v1.Link.NexusOperation", request.GetRequest().GetLinks()[1].GetType())
 
 					var input testProcessorInput
 					if err := payloads.Decode(&commonpb.Payloads{Payloads: []*commonpb.Payload{request.Request.Payload}}, &input); err != nil {
@@ -1131,6 +1218,30 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			},
 		},
 		{
+			// The system endpoint runs on the transfer queue, which doesn't unwrap DestinationDownError.
+			name: "history service error - retryable handler error",
+			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
+				client := historyservicemock.NewMockHistoryServiceClient(ctrl)
+				client.EXPECT().StartNexusOperation(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+					nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "internal error"),
+				)
+				return client
+			},
+			setupChasmRegistry: func() *chasm.Registry {
+				reg := chasm.NewRegistry(log.NewNoopLogger())
+				serviceProc := chasm.NewNexusServiceProcessor("service")
+				serviceProc.MustRegisterOperation("operation",
+					chasm.NewRegisterableNexusOperationProcessor(&testStartProcessor{}))
+				reg.NexusEndpointProcessor.MustRegisterServiceProcessor(serviceProc)
+				return reg
+			},
+			expectedMetricOutcome: "handler-error:INTERNAL",
+			checkOutcome: func(t *testing.T, op *Operation) {
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_BACKING_OFF, op.Status)
+				require.Equal(t, string(nexus.HandlerErrorTypeInternal), op.LastAttemptFailure.GetNexusHandlerFailureInfo().GetType())
+			},
+		},
+		{
 			name: "chasm processor error",
 			setupHistoryClient: func(ctrl *gomock.Controller) *historyservicemock.MockHistoryServiceClient {
 				// Should not be called if processor fails.
@@ -1195,7 +1306,11 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 
 			env := newInvocationTaskTestEnv(t, op,
 				InvocationData{Input: input, NexusLinks: []nexus.Link{callerLink}},
-				nexustest.FakeEndpointRegistry{}, nil, metricsHandler, time.Hour)
+				nexustest.FakeEndpointRegistry{}, nil, metricsHandler, cmp.Or(tc.taskTimeout, time.Hour))
+			if tc.taskTimeout > 0 {
+				env.handler.config.StateAccessBuffer = StateAccessBuffer.Get(dynamicconfig.NewNoopCollection())
+				env.handler.config.MinOutboundRequestTimeout = MinOutboundRequestTimeout.Get(dynamicconfig.NewNoopCollection())
+			}
 
 			// Set up system endpoint dependencies.
 			historyClient := tc.setupHistoryClient(env.ctrl)
@@ -1227,5 +1342,129 @@ func TestInvocationTaskHandler_SystemEndpoint(t *testing.T) {
 			require.Len(t, timerRecordings, 1)
 			require.Equal(t, tc.expectedMetricOutcome, timerRecordings[0].Tags["outcome"])
 		})
+	}
+}
+
+// tasks.Tags can't import this package, so it repeats TaskGroupName as a string literal.
+// This test fails if the group is renamed without updating tasks.Tags.
+func TestTaskGroupTaggedAsCallerOutbound(t *testing.T) {
+	t.Parallel()
+
+	registry := chasm.NewRegistry(log.NewTestLogger())
+	require.NoError(t, registry.Register(NewNilLibrary()))
+
+	for _, taskType := range []string{
+		"nexusoperation.invocation",
+		"nexusoperation.cancellation",
+	} {
+		t.Run(taskType, func(t *testing.T) {
+			t.Parallel()
+
+			registered, ok := registry.TaskByID(chasm.GenerateTypeID(taskType))
+			require.True(t, ok)
+			require.Equal(t, TaskGroupName, registered.TaskGroup())
+
+			task := &tasks.ChasmTask{Category: tasks.CategoryOutbound, Info: &persistencespb.ChasmTaskInfo{}}
+			task.SetOutboundTaskGroup(registered.TaskGroup())
+			require.Contains(t, tasks.Tags(task), tag.NexusStageCallerOutbound)
+		})
+	}
+}
+
+func TestCallerRPSLimitRetriesInQueue(t *testing.T) {
+	t.Parallel()
+	for _, method := range []string{"start", "cancel"} {
+		for _, tc := range []struct {
+			name              string
+			outboundEnabled   bool
+			controllerEnabled bool
+		}{
+			{"outbound disabled", false, true},
+			{"controller disabled", true, false},
+			{"enabled", true, true},
+		} {
+			t.Run(fmt.Sprintf("%s %s", method, tc.name), func(t *testing.T) {
+				t.Parallel()
+				enabled := tc.outboundEnabled && tc.controllerEnabled
+				resourceErr := &serviceerror.ResourceExhausted{
+					Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
+					Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+					Message: "caller rate limit exceeded",
+				}
+				endpoint := &persistencespb.NexusEndpointEntry{
+					Id: "endpoint-id",
+					Endpoint: &persistencespb.NexusEndpoint{Spec: &persistencespb.NexusEndpointSpec{
+						Name: "endpoint",
+						Target: &persistencespb.NexusEndpointTarget{Variant: &persistencespb.NexusEndpointTarget_Worker_{
+							Worker: &persistencespb.NexusEndpointTarget_Worker{NamespaceId: "handler-ns"},
+						}},
+					}},
+				}
+				registry := nexustest.FakeEndpointRegistry{
+					OnGetByID: func(context.Context, string) (*persistencespb.NexusEndpointEntry, error) { return endpoint, nil },
+				}
+				provider := func(context.Context, string, *persistencespb.NexusEndpointEntry, string) (*nexusrpc.HTTPClient, error) {
+					return nexusrpc.NewHTTPClient(nexusrpc.HTTPClientOptions{
+						BaseURL: "http://nexus.test", Service: "service",
+						Serializer: commonnexus.PayloadSerializer,
+						HTTPCaller: func(*http.Request) (*http.Response, error) {
+							return nil, commonnexus.ConvertGRPCError(resourceErr, true)
+						},
+					})
+				}
+				op := NewOperation(&nexusoperationpb.OperationState{
+					Status:   nexusoperationpb.OPERATION_STATUS_SCHEDULED,
+					Endpoint: "endpoint", EndpointId: "endpoint-id", Service: "service", Operation: "operation",
+					RequestId: "request-id", Attempt: 1, OperationToken: "token", ScheduledTime: timestamppb.Now(),
+				})
+				var err error
+				if method == "start" {
+					env := newInvocationTaskTestEnv(t, op, InvocationData{Input: mustToPayload(t, "input")}, registry, provider, metrics.NoopMetricsHandler, time.Hour)
+					env.handler.config.EnableOutboundTaskThrottleController = dynamicconfig.GetBoolPropertyFn(tc.outboundEnabled)
+					env.handler.config.TaskThrottleControllerSettings = dynamicconfig.GetTypedPropertyFn(dynamicconfig.TaskThrottleControllerSettings{Enabled: tc.controllerEnabled})
+					env.setupReadComponent()
+					if !enabled {
+						env.setupUpdateComponent()
+					}
+					err = env.execute(&nexusoperationpb.InvocationTask{Attempt: 1})
+					if enabled {
+						require.Equal(t, nexusoperationpb.OPERATION_STATUS_SCHEDULED, op.Status)
+						require.Nil(t, op.NextAttemptScheduleTime)
+						require.Equal(t, int32(1), op.Attempt)
+					} else {
+						require.Equal(t, nexusoperationpb.OPERATION_STATUS_BACKING_OFF, op.Status)
+						require.NotNil(t, op.NextAttemptScheduleTime)
+						require.Equal(t, string(nexus.HandlerErrorTypeResourceExhausted), op.LastAttemptFailure.GetNexusHandlerFailureInfo().GetType())
+					}
+				} else {
+					op.Status = nexusoperationpb.OPERATION_STATUS_STARTED
+					cancellation := newCancellation(&nexusoperationpb.CancellationState{Status: nexusoperationpb.CANCELLATION_STATUS_SCHEDULED, Attempt: 1})
+					env := newCancellationTaskTestEnv(t, op, cancellation, InvocationData{}, registry, provider, metrics.NoopMetricsHandler, time.Hour)
+					env.handler.config.EnableOutboundTaskThrottleController = dynamicconfig.GetBoolPropertyFn(tc.outboundEnabled)
+					env.handler.config.TaskThrottleControllerSettings = dynamicconfig.GetTypedPropertyFn(dynamicconfig.TaskThrottleControllerSettings{Enabled: tc.controllerEnabled})
+					env.setupReadComponent()
+					if !enabled {
+						env.setupUpdateComponent()
+					}
+					err = env.execute(&nexusoperationpb.CancellationTask{Attempt: 1})
+					if enabled {
+						require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_SCHEDULED, cancellation.Status)
+						require.Nil(t, cancellation.NextAttemptScheduleTime)
+						require.Equal(t, int32(1), cancellation.Attempt)
+					} else {
+						require.Equal(t, nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF, cancellation.Status)
+						require.NotNil(t, cancellation.NextAttemptScheduleTime)
+						require.Equal(t, string(nexus.HandlerErrorTypeResourceExhausted), cancellation.LastAttemptFailure.GetNexusHandlerFailureInfo().GetType())
+					}
+				}
+				if enabled {
+					require.Equal(t, resourceErr, err)
+				} else {
+					var destinationDown *queueserrors.DestinationDownError
+					require.ErrorAs(t, err, &destinationDown)
+					require.NoError(t, destinationDown.Unwrap())
+				}
+			})
+		}
 	}
 }

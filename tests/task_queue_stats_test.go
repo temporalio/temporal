@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -20,6 +18,7 @@ import (
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/tests/testcore"
@@ -47,25 +46,65 @@ type workflowTasksAndActivitiesPollerParams struct {
 	versioningBehavior enumspb.VersioningBehavior
 }
 
+// taskQueueStatsContext holds the per-test environment and configuration for task queue stats tests.
+type taskQueueStatsContext struct {
+	*VersioningTestEnv
+	minPriority     int
+	maxPriority     int
+	defaultPriority int
+	partitionCount  int
+}
+
+func newTaskQueueStatsContext(
+	t *testing.T,
+	behavior testcore.MatchingBehavior,
+	extraOpts ...testcore.TestOption,
+) *taskQueueStatsContext {
+	opts := []testcore.TestOption{
+		testcore.WithDynamicConfig(dynamicconfig.EnableDeploymentVersions, true),
+		testcore.WithDynamicConfig(dynamicconfig.FrontendEnableWorkerVersioningWorkflowAPIs, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingPriorityLevels, 5), // maxPriority
+	}
+	opts = append(opts, behavior.Options()...)
+	opts = append(opts, extraOpts...)
+	env := newVersioningTestEnv(t, opts...)
+	behavior.InjectHooks(env)
+	return &taskQueueStatsContext{
+		VersioningTestEnv: env,
+		minPriority:       1,
+		maxPriority:       5,
+		defaultPriority:   3,
+		partitionCount:    2, // kept low to reduce test time on CI
+	}
+}
+
 // TaskQueueStatsSuite groups task queue stats tests that are run with different matcher configurations.
 type TaskQueueStatsSuite struct {
 	parallelsuite.Suite[*TaskQueueStatsSuite]
 }
 
 func TestTaskQueueStats_Pri_Suite(t *testing.T) {
-	parallelsuite.Run(t, &TaskQueueStatsSuite{}, true) // usePriMatcher = true
+	testcore.UseSuiteScopedCluster(t)                            //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.
+	parallelsuite.RunLegacySequential(t, &TaskQueueStatsSuite{}) //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.
 }
 
-func (s *TaskQueueStatsSuite) TestDescribeTaskQueue_NonRoot(usePriMatcher bool) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, testcore.MatchingBehavior{})
-	resp, err := env.FrontendClient().DescribeTaskQueue(context.Background(), &workflowservice.DescribeTaskQueueRequest{
+func (s *TaskQueueStatsSuite) newTaskQueueStatsContext(
+	behavior testcore.MatchingBehavior,
+	extraOpts ...testcore.TestOption,
+) *taskQueueStatsContext {
+	return newTaskQueueStatsContext(s.T(), behavior, extraOpts...)
+}
+
+func (s *TaskQueueStatsSuite) TestDescribeTaskQueue_NonRoot() {
+	env := s.newTaskQueueStatsContext(testcore.MatchingBehavior{})
+	resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
 		Namespace: env.Namespace().String(),
 		TaskQueue: &taskqueuepb.TaskQueue{Name: "/_sys/foo/1", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 	})
 	s.NoError(err)
 	s.NotNil(resp)
 
-	_, err = env.FrontendClient().DescribeTaskQueue(context.Background(),
+	_, err = env.FrontendClient().DescribeTaskQueue(s.Context(),
 		&workflowservice.DescribeTaskQueueRequest{
 			Namespace:   env.Namespace().String(),
 			TaskQueue:   &taskqueuepb.TaskQueue{Name: "/_sys/foo/1", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -74,29 +113,29 @@ func (s *TaskQueueStatsSuite) TestDescribeTaskQueue_NonRoot(usePriMatcher bool) 
 	s.ErrorContains(err, "DescribeTaskQueue stats are only supported for the root partition")
 }
 
-func (s *TaskQueueStatsSuite) TestNoTasks_ValidateStats(usePriMatcher bool) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, testcore.MatchingBehavior{},
+func (s *TaskQueueStatsSuite) TestNoTasks_ValidateStats() {
+	env := s.newTaskQueueStatsContext(testcore.MatchingBehavior{},
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 2),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 2),
 		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second),
 		testcore.WithDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond),
 	)
-	env.publishConsumeWorkflowTasksValidateStats(0, false)
+	env.publishConsumeWorkflowTasksValidateStats(s, 0, false)
 }
 
-func (s *TaskQueueStatsSuite) TestAddMultipleTasks_ValidateStats_Cached(usePriMatcher bool) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, testcore.MatchingBehavior{},
+func (s *TaskQueueStatsSuite) TestAddMultipleTasks_ValidateStats_Cached() {
+	env := s.newTaskQueueStatsContext(testcore.MatchingBehavior{},
 		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second),
 		testcore.WithDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Hour),
 	)
 	tqName := "tq-" + common.GenerateRandomString(5)
-	env.createDeploymentInTaskQueue(tqName)
+	env.createDeploymentInTaskQueue(s.Context(), tqName)
 
 	// Enqueue all workflows.
-	total := env.enqueueWorkflows(2, tqName)
+	total := env.enqueueWorkflows(s, 2, tqName)
 
 	// Verify workflow add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 
 	// Expect at least *one* of the workflow/activity tasks to be in the stats.
 	expectations := taskQueueExpectations{
@@ -106,40 +145,40 @@ func (s *TaskQueueStatsSuite) TestAddMultipleTasks_ValidateStats_Cached(usePriMa
 	}
 
 	// Enqueue 1 activity set, to make sure the workflow backlog has some tasks.
-	env.enqueueActivitiesForEachWorkflow(1, tqName)
+	env.enqueueActivitiesForEachWorkflow(s, 1, tqName)
 
 	// Expect the workflow backlog to be non-empty now.
 	// This query will cache the stats for the remainder of the test.
-	env.validateTaskQueueStatsByType(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, expectations, false)
+	env.validateTaskQueueStatsByType(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, expectations, false)
 
 	// Enqueue remaining activities.
-	env.enqueueActivitiesForEachWorkflow(1, tqName)
+	env.enqueueActivitiesForEachWorkflow(s, 1, tqName)
 
 	// Poll 2 activities, ie 1 per version, to make sure the activity backlog has some tasks.
-	env.pollActivities(2, tqName)
+	env.pollActivities(s, 2, tqName)
 
 	// Verify activity dispatch rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, false, true)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, false, true)
 
 	// Expect the activity backlog to be non-empty now.
 	// This query will cache the stats for the remainder of the test.
-	env.validateTaskQueueStatsByType(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, expectations, false)
+	env.validateTaskQueueStatsByType(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, expectations, false)
 
 	// Poll remaining activities.
-	env.pollActivities(total-2, tqName)
+	env.pollActivities(s, total-2, tqName)
 
 	// Despite having polled all the workflows/activies; the stats won't have changed at all since they were cached.
-	env.validateTaskQueueStatsByType(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, expectations, false)
-	env.validateTaskQueueStatsByType(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, expectations, false)
+	env.validateTaskQueueStatsByType(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, expectations, false)
+	env.validateTaskQueueStatsByType(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, expectations, false)
 }
 
 // TestVersioningSuite runs version-specific tests across all matching behavior combinations.
 // Note: matching behaviors configure partition count based on forwarding behavior.
 // Do NOT override MatchingNumTaskqueueReadPartitions/WritePartitions inside the subtest.
-func (s *TaskQueueStatsSuite) TestVersioningSuite(usePriMatcher bool) {
+func (s *TaskQueueStatsSuite) TestVersioningSuite() {
 	for _, behavior := range testcore.AllMatchingBehaviors() {
-		s.T().Run(behavior.Name()+"Suite", func(t *testing.T) { //nolint:testifylint // nested parallelsuite.Run needs raw *testing.T
-			parallelsuite.Run(t, &TaskQueueStatsVersionSuite{}, usePriMatcher, behavior)
+		s.RunSequential(behavior.Name()+"Suite", func(s *TaskQueueStatsSuite) { //nolint:testifylint // nested parallelsuite.Run needs raw *testing.T
+			parallelsuite.RunLegacySequential(s.T(), &TaskQueueStatsVersionSuite{}, behavior) //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.
 		})
 	}
 }
@@ -149,53 +188,66 @@ type TaskQueueStatsVersionSuite struct {
 	parallelsuite.Suite[*TaskQueueStatsVersionSuite]
 }
 
-func (s *TaskQueueStatsVersionSuite) TestMultipleTasks_ValidateStats(usePriMatcher bool, behavior testcore.MatchingBehavior) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, behavior)
-	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
-	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond)
-	env.publishConsumeWorkflowTasksValidateStats(4, false)
+func (s *TaskQueueStatsVersionSuite) newTaskQueueStatsContext(
+	behavior testcore.MatchingBehavior,
+	extraOpts ...testcore.TestOption,
+) *taskQueueStatsContext {
+	return newTaskQueueStatsContext(s.T(), behavior, extraOpts...)
 }
 
-func (s *TaskQueueStatsVersionSuite) TestCurrentVersionAbsorbsUnversionedBacklog_NoRamping(usePriMatcher bool, behavior testcore.MatchingBehavior) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, behavior)
+func (s *TaskQueueStatsVersionSuite) TestMultipleTasks_ValidateStats(behavior testcore.MatchingBehavior) {
+	env := s.newTaskQueueStatsContext(behavior)
+	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
+	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond)
+	env.publishConsumeWorkflowTasksValidateStats(s, 4, false)
+}
+
+func (s *TaskQueueStatsVersionSuite) TestCurrentVersionAbsorbsUnversionedBacklog_NoRamping(behavior testcore.MatchingBehavior) {
+	env := s.newTaskQueueStatsContext(behavior)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
 	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond) // zero means no TTL
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 
 	deploymentName := testcore.RandomizeStr("deployment")
 	tqName := "tq-" + common.GenerateRandomString(5)
 	currentBuildID := "v1"
 
 	// Register this version in the task queue
-	pollerCtx, cancelPoller := context.WithCancel(testcore.NewContext())
-	env.createVersionsInTaskQueue(pollerCtx, tqName, deploymentName, currentBuildID)
+	pollerCtx, cancelPoller := context.WithCancel(s.Context())
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, currentBuildID)
 
 	// Set current version only (no ramping)
-	env.setCurrentVersion(deploymentName, currentBuildID)
+	s.setCurrentVersion(env, deploymentName, currentBuildID)
 	// Stopping the pollers so that we verify the backlog expectations
 	cancelPoller()
 
+	// Wait for the current-version routing to propagate.
+	env.waitForTaskQueueVersioningInfo(
+		s,
+		&taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		worker_versioning.ExternalWorkerDeploymentVersionToStringV31(&deploymentpb.WorkerDeploymentVersion{
+			DeploymentName: deploymentName,
+			BuildId:        currentBuildID,
+		}),
+		"",
+		0,
+	)
+
 	// Enqueue unversioned backlog
 	unversionedWorkflowCount := 10 * env.partitionCount
-	env.startUnversionedWorkflows(unversionedWorkflowCount, tqName)
+	s.startUnversionedWorkflows(env, unversionedWorkflowCount, tqName)
 
 	// Verify workflow add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 
 	currentStatsExpectation := taskQueueExpectations{
 		BacklogCount:  unversionedWorkflowCount,
 		MaxExtraTasks: 0,
 	}
 
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// DescribeWorkerDeploymentVersion: current version should also show the full backlog for this task queue.
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -205,36 +257,32 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentVersionAbsorbsUnversionedBacklog
 		)
 
 		// DescribeTaskQueue Legacy Mode: Since the task queue is part of the current version, the legacy mode should report the total backlog count.
-		env.requireLegacyTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireLegacyTaskQueueStatsRelaxed(
+			env,
 			"DescribeTaskQueue[legacy]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			currentStatsExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	// The backlog count for the activity task queue should be equal to the number of activities scheduled since the activity task queue is part of the current version.
 	activitesToSchedule := 10 * env.partitionCount
-	env.completeWorkflowTasksAndScheduleActivities(tqName, deploymentName, currentBuildID, activitesToSchedule)
+	s.completeWorkflowTasksAndScheduleActivities(env, tqName, deploymentName, currentBuildID, activitesToSchedule)
 
 	// Verify activity add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
 
 	activityStatsExpectation := taskQueueExpectations{
 		BacklogCount:  activitesToSchedule,
 		MaxExtraTasks: 0,
 	}
 
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// Since the activity task queue is part of the current version,
 		// the DescribeWorkerDeploymentVersion should report the backlog count for the activity task queue.
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[activity][after-scheduling-activities]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY, // Querying the activity task queue to validate the backlogged activities
@@ -244,48 +292,58 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentVersionAbsorbsUnversionedBacklog
 		)
 
 		// DescribeTaskQueue Legacy Mode: Since the activity task queue is part of the current version, the legacy mode should report the total backlog count.
-		env.requireLegacyTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireLegacyTaskQueueStatsRelaxed(
+			env,
 			"DescribeTaskQueue[legacy][activity]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 			activityStatsExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 }
 
-func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBacklog(usePriMatcher bool, behavior testcore.MatchingBehavior) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, behavior)
+func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBacklog(behavior testcore.MatchingBehavior) {
+	env := s.newTaskQueueStatsContext(behavior)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
 	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond) // zero means no TTL
-
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
 
 	tqName := "tq-" + common.GenerateRandomString(5)
 	deploymentName := testcore.RandomizeStr("deployment")
 	currentBuildID := "v1"
 	rampingBuildID := "v2"
 
-	pollCtx, cancelPoll := context.WithCancel(ctx)
-	env.createVersionsInTaskQueue(pollCtx, tqName, deploymentName, currentBuildID)
-	env.createVersionsInTaskQueue(pollCtx, tqName, deploymentName, rampingBuildID)
-	cancelPoll() // cancel the pollers so that we can verify the backlog expectations
+	pollerCtx, cancelPoller := context.WithCancel(s.Context())
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, currentBuildID)
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, rampingBuildID)
+	// Stopping the pollers so that we verify the backlog expectations
+	cancelPoller()
 
 	// Set ramping version to 30%
 	rampPercentage := 30
-	env.setRampingVersion(deploymentName, rampingBuildID, rampPercentage)
+	s.setRampingVersion(env, deploymentName, rampingBuildID, rampPercentage)
 
 	// Set current version
-	env.setCurrentVersion(deploymentName, currentBuildID)
+	s.setCurrentVersion(env, deploymentName, currentBuildID)
+	env.waitForTaskQueueVersioningInfo(
+		s,
+		&taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		worker_versioning.ExternalWorkerDeploymentVersionToStringV31(&deploymentpb.WorkerDeploymentVersion{
+			DeploymentName: deploymentName,
+			BuildId:        currentBuildID,
+		}),
+		worker_versioning.ExternalWorkerDeploymentVersionToStringV31(&deploymentpb.WorkerDeploymentVersion{
+			DeploymentName: deploymentName,
+			BuildId:        rampingBuildID,
+		}),
+		float32(rampPercentage),
+	)
 
 	// Enqueue unversioned backlog.
 	unversionedWorkflowCount := 10 * env.partitionCount
-	env.startUnversionedWorkflows(unversionedWorkflowCount, tqName)
+	s.startUnversionedWorkflows(env, unversionedWorkflowCount, tqName)
 
 	// Verify workflow add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 
 	currentExpectation := taskQueueExpectations{
 		BacklogCount:  unversionedWorkflowCount * (100 - rampPercentage) / 100,
@@ -303,14 +361,11 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 	// Currently only testing the following API's:
 	// - DescribeWorkerDeploymentVersion for the current and ramping versions.
 	// - DescribeTaskQueue Legacy Mode for the current and ramping versions.
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// DescribeWorkerDeploymentVersion: current version should also show only 70% of the unversioned backlog for this task queue
 		// as a ramping version, with ramp set to 30%, exists and absorbs 30% of the unversioned backlog.
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[current][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -320,9 +375,8 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 		)
 
 		// DescribeWorkerDeploymentVersion: ramping version should show the remaining 30% of the unversioned backlog for this task queue
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[ramping][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -331,19 +385,18 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 			rampingExpectation,
 		)
 		// Since the task queue is part of both the current and ramping versions, the legacy mode should report the total backlog count.
-		env.requireLegacyTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireLegacyTaskQueueStatsRelaxed(
+			env,
 			"DescribeTaskQueue[legacy][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			legacyExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	// Here, since the activity task queue is present both in the current and in the ramping version, the backlog count would differ depending on the version described.
 	// Poll with BOTH buildIDs in parallel to drain all workflow tasks (hash distribution splits them between current and ramping)
-	env.pollWorkflowTasksAndScheduleActivitiesParallel(
+	s.pollWorkflowTasksAndScheduleActivitiesParallel(env,
 		workflowTasksAndActivitiesPollerParams{
 			tqName:             tqName,
 			deploymentName:     deploymentName,
@@ -369,7 +422,7 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 	)
 
 	// Verify activity add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
 
 	// It is important to note that the expected values here are theoretical values based on the ramp percentage. In other words, 70% of the unversioned backlog
 	// may not be scheduled on the current version by matching since it makes it's decision based on the workflowID of the workflow. However, when the number of workflows
@@ -385,13 +438,10 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 		MaxExtraTasks: 0,
 	}
 
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// Validate current version activity stats
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[activity][after-scheduling-activities][current-version]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY,
@@ -401,9 +451,8 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 		)
 
 		// Validate ramping version activity stats
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[activity][after-scheduling-activities][ramping-version]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY,
@@ -412,37 +461,47 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAndCurrentAbsorbUnversionedBackl
 			activitiesOnRampingVersionExpectation,
 		)
 
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 }
 
-func (s *TaskQueueStatsVersionSuite) TestCurrentAbsorbsUnversionedBacklog_WhenRampingToUnversioned(usePriMatcher bool, behavior testcore.MatchingBehavior) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, behavior)
+func (s *TaskQueueStatsVersionSuite) TestCurrentAbsorbsUnversionedBacklog_WhenRampingToUnversioned(behavior testcore.MatchingBehavior) {
+	env := s.newTaskQueueStatsContext(behavior)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
 	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond) // zero means no TTL
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 
 	deploymentName := testcore.RandomizeStr("deployment")
 	tqName := "tq-" + common.GenerateRandomString(5)
 	currentBuildID := "v1"
 
-	pollCtx, cancelPoll := context.WithCancel(ctx)
-	env.createVersionsInTaskQueue(pollCtx, tqName, deploymentName, currentBuildID)
-	cancelPoll() // cancel the pollers so that we can verify the backlog expectations
+	pollerCtx, cancelPoller := context.WithCancel(s.Context())
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, currentBuildID)
+	// Stopping the pollers so that we verify the backlog expectations
+	cancelPoller()
 
 	// Set current version.
-	env.setCurrentVersion(deploymentName, currentBuildID)
+	s.setCurrentVersion(env, deploymentName, currentBuildID)
 
 	rampPercentage := 20
-	env.setRampingVersion(deploymentName, "", rampPercentage)
+	s.setRampingVersion(env, deploymentName, "", rampPercentage)
+
+	// Wait for the current/ramping routing to propagate.
+	env.waitForTaskQueueVersioningInfo(
+		s,
+		&taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		worker_versioning.ExternalWorkerDeploymentVersionToStringV31(&deploymentpb.WorkerDeploymentVersion{
+			DeploymentName: deploymentName,
+			BuildId:        currentBuildID,
+		}),
+		worker_versioning.UnversionedVersionId,
+		float32(rampPercentage),
+	)
 
 	// Enqueue unversioned backlog.
 	unversionedWorkflowCount := 10 * env.partitionCount
-	env.startUnversionedWorkflows(unversionedWorkflowCount, tqName)
+	s.startUnversionedWorkflows(env, unversionedWorkflowCount, tqName)
 
 	// Verify workflow add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 
 	currentExpectation := taskQueueExpectations{
 		BacklogCount:  unversionedWorkflowCount * (100 - rampPercentage) / 100,
@@ -453,14 +512,11 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentAbsorbsUnversionedBacklog_WhenRa
 		MaxExtraTasks: 0,
 	}
 
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// There is no way right now for a user to query stats of the "unversioned" version. All we can do in this case
 		// is to query the current version's stats and see that it is attributed 80% of the unversioned backlog.
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[current][workflow][ramping-to-unversioned]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -470,46 +526,55 @@ func (s *TaskQueueStatsVersionSuite) TestCurrentAbsorbsUnversionedBacklog_WhenRa
 		)
 
 		// Since the task queue is part of both the current and ramping versions, the legacy mode should report the total backlog count.
-		env.requireLegacyTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireLegacyTaskQueueStatsRelaxed(
+			env,
 			"DescribeTaskQueue[legacy][workflow][ramping-to-unversioned]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			legacyExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 }
 
-func (s *TaskQueueStatsVersionSuite) TestRampingAbsorbsUnversionedBacklog_WhenCurrentIsUnversioned(usePriMatcher bool, behavior testcore.MatchingBehavior) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, behavior)
+func (s *TaskQueueStatsVersionSuite) TestRampingAbsorbsUnversionedBacklog_WhenCurrentIsUnversioned(behavior testcore.MatchingBehavior) {
+	env := s.newTaskQueueStatsContext(behavior)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
 	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond) // zero means no TTL
-
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
 
 	deploymentName := testcore.RandomizeStr("deployment")
 	tqName := "tq-" + common.GenerateRandomString(5)
 	rampingBuildID := "v2"
 
-	pollCtx, cancelPoll := context.WithCancel(ctx)
-	env.createVersionsInTaskQueue(pollCtx, tqName, deploymentName, rampingBuildID)
-	cancelPoll() // cancel the pollers so that we can verify the backlog expectations
+	pollerCtx, cancelPoller := context.WithCancel(s.Context())
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, rampingBuildID)
+	// Stopping the pollers so that we verify the backlog expectations
+	cancelPoller()
 
 	// Set current to unversioned (nil current version).
-	env.setCurrentVersion(deploymentName, "")
+	s.setCurrentVersion(env, deploymentName, "")
 
 	// Set ramping to a versioned deployment.
 	rampPercentage := 30
-	env.setRampingVersion(deploymentName, rampingBuildID, rampPercentage)
+	s.setRampingVersion(env, deploymentName, rampingBuildID, rampPercentage)
+
+	// Wait for the current/ramping routing to propagate.
+	env.waitForTaskQueueVersioningInfo(
+		s,
+		&taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		worker_versioning.UnversionedVersionId,
+		worker_versioning.ExternalWorkerDeploymentVersionToStringV31(&deploymentpb.WorkerDeploymentVersion{
+			DeploymentName: deploymentName,
+			BuildId:        rampingBuildID,
+		}),
+		float32(rampPercentage),
+	)
 
 	// Enqueue unversioned backlog.
 	unversionedWorkflowCount := 10 * env.partitionCount
-	env.startUnversionedWorkflows(unversionedWorkflowCount, tqName)
+	s.startUnversionedWorkflows(env, unversionedWorkflowCount, tqName)
 
 	// Verify workflow add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 
 	rampingExpectation := taskQueueExpectations{
 		BacklogCount:  unversionedWorkflowCount * rampPercentage / 100,
@@ -520,14 +585,11 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAbsorbsUnversionedBacklog_WhenCu
 		MaxExtraTasks: 0,
 	}
 
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// We can't query "unversioned" as a WorkerDeploymentVersion, but we can validate that the ramping version
 		// is attributed its ramp share of the unversioned backlog.
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[ramping][workflow][current-unversioned]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -537,22 +599,18 @@ func (s *TaskQueueStatsVersionSuite) TestRampingAbsorbsUnversionedBacklog_WhenCu
 		)
 
 		// Legacy mode should continue to report the total backlog for the task queue.
-		env.requireLegacyTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireLegacyTaskQueueStatsRelaxed(
+			env,
 			"DescribeTaskQueue[legacy][workflow][current-unversioned]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
 			legacyExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 }
 
-func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversionedBacklog(usePriMatcher bool, behavior testcore.MatchingBehavior) {
-	env := newTaskQueueStatsContext(s.T(), usePriMatcher, behavior)
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
+func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversionedBacklog(behavior testcore.MatchingBehavior) {
+	env := s.newTaskQueueStatsContext(behavior)
 	env.OverrideDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, 10*time.Second)
 	env.OverrideDynamicConfig(dynamicconfig.TaskQueueInfoByBuildIdTTL, 1*time.Millisecond) // zero means no TTL
 
@@ -561,27 +619,38 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 	currentBuildID := "v1"
 	inactiveBuildID := "v2"
 
-	pollCtx, cancelPoll := context.WithCancel(testcore.NewContext())
-
-	env.createVersionsInTaskQueue(pollCtx, tqName, deploymentName, currentBuildID)
-	env.createVersionsInTaskQueue(pollCtx, tqName, deploymentName, inactiveBuildID)
+	pollerCtx, cancelPoller := context.WithCancel(s.Context())
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, currentBuildID)
+	s.createVersionsInTaskQueue(pollerCtx, env, tqName, deploymentName, inactiveBuildID)
 
 	// Set current version
-	env.setCurrentVersion(deploymentName, currentBuildID)
+	s.setCurrentVersion(env, deploymentName, currentBuildID)
 
 	// Stopping the pollers so that we verify the backlog expectations
-	cancelPoll()
+	cancelPoller()
+
+	// Wait for the current-version routing to propagate.
+	env.waitForTaskQueueVersioningInfo(
+		s,
+		&taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		worker_versioning.ExternalWorkerDeploymentVersionToStringV31(&deploymentpb.WorkerDeploymentVersion{
+			DeploymentName: deploymentName,
+			BuildId:        currentBuildID,
+		}),
+		"",
+		0,
+	)
 
 	// Enqueue unversioned backlog.
 	unversionedWorkflows := 10 * env.partitionCount
-	env.startUnversionedWorkflows(unversionedWorkflows, tqName)
+	s.startUnversionedWorkflows(env, unversionedWorkflows, tqName)
 
 	// Enqueue pinned workflows.
 	pinnedWorkflows := 10 * env.partitionCount
-	env.startPinnedWorkflows(pinnedWorkflows, tqName, deploymentName, inactiveBuildID)
+	s.startPinnedWorkflows(env, pinnedWorkflows, tqName, deploymentName, inactiveBuildID)
 
 	// Verify workflow add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 
 	currentExpectation := taskQueueExpectations{
 		BacklogCount:  unversionedWorkflows,
@@ -595,13 +664,10 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 	// Currently only testing the following API's:
 	// - DescribeWorkerDeploymentVersion
 	// - DescribeTaskQueue Legacy Mode
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// DescribeWorkerDeploymentVersion: current version should should show 100% of the unversioned backlog for this task queue
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[current][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -611,9 +677,8 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 		)
 
 		// DescribeWorkerDeploymentVersion: inactive version should only show the pinned workflows that are scheduled on it.
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[inactive][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -621,10 +686,10 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 			inactiveBuildID,
 			inactiveExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
+	})
 
 	// Polling the workflow tasks and scheduling activities
-	env.pollWorkflowTasksAndScheduleActivitiesParallel(
+	s.pollWorkflowTasksAndScheduleActivitiesParallel(env,
 		workflowTasksAndActivitiesPollerParams{
 			tqName:             tqName,
 			deploymentName:     deploymentName,
@@ -650,8 +715,8 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 	)
 
 	// Verify workflow dispatch rate and activity add rate
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, true)
-	env.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, true)
+	env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
 
 	// Validate activity backlogs
 	currentActivityExpectation := taskQueueExpectations{
@@ -667,13 +732,10 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 		MaxExtraTasks: 0,
 	}
 
-	s.EventuallyWithT(func(c *assert.CollectT) {
-		a := require.New(c)
-
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
 		// The activity task queue of the current version should have the backlog count for the activities that were scheduled
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[current][activity]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY,
@@ -683,9 +745,8 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 		)
 
 		// The workflow task queue of the current version should be empty since activities were scheduled
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[current][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -695,9 +756,8 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 		)
 
 		// The workflow task queue of the inactive version should be empty since activities were scheduled
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[inactive][workflow]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_WORKFLOW,
@@ -707,9 +767,8 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 		)
 
 		// The activity task queue of the inactive version should have the backlog count for the activities that were scheduled
-		env.requireWDVTaskQueueStatsRelaxed(
-			ctx,
-			a,
+		s.requireWDVTaskQueueStatsRelaxed(
+			env,
 			"DescribeWorkerDeploymentVersion[inactive][activity]",
 			tqName,
 			enumspb.TASK_QUEUE_TYPE_ACTIVITY,
@@ -717,51 +776,14 @@ func (s *TaskQueueStatsVersionSuite) TestInactiveVersionDoesNotAbsorbUnversioned
 			inactiveBuildID,
 			inactiveActivityExpectation,
 		)
-	}, 10*time.Second, 200*time.Millisecond)
-}
-
-// taskQueueStatsContext holds the per-test environment and configuration for task queue stats tests.
-type taskQueueStatsContext struct {
-	testcore.Env
-	usePriMatcher   bool
-	minPriority     int
-	maxPriority     int
-	defaultPriority int
-	partitionCount  int
-}
-
-func newTaskQueueStatsContext(
-	t *testing.T,
-	usePriMatcher bool,
-	behavior testcore.MatchingBehavior,
-	extraOpts ...testcore.TestOption,
-) *taskQueueStatsContext {
-	opts := []testcore.TestOption{
-		testcore.WithDynamicConfig(dynamicconfig.EnableDeploymentVersions, true),
-		testcore.WithDynamicConfig(dynamicconfig.FrontendEnableWorkerVersioningWorkflowAPIs, true),
-		testcore.WithDynamicConfig(dynamicconfig.MatchingUseNewMatcher, usePriMatcher),
-		testcore.WithDynamicConfig(dynamicconfig.MatchingPriorityLevels, 5), // maxPriority
-	}
-	opts = append(opts, behavior.Options()...)
-	opts = append(opts, extraOpts...)
-	env := testcore.NewEnv(t, opts...)
-	behavior.InjectHooks(env)
-	return &taskQueueStatsContext{
-		Env:             env,
-		usePriMatcher:   usePriMatcher,
-		minPriority:     1,
-		maxPriority:     5,
-		defaultPriority: 3,
-		partitionCount:  2, // kept low to reduce test time on CI
-	}
+	})
 }
 
 // requireWDVTaskQueueStatsRelaxed asserts task queue statistics by allowing for over-counting in multi-partition ramping scenarios.
 // The production code intentionally uses math.Ceil for both ramping and current percentage
 // calculations across partitions, which can result in slight over-counting.
-func (s *taskQueueStatsContext) requireWDVTaskQueueStatsRelaxed(
-	ctx context.Context,
-	a *require.Assertions,
+func (s *TaskQueueStatsVersionSuite) requireWDVTaskQueueStatsRelaxed(
+	env *taskQueueStatsContext,
 	label string,
 	tqName string,
 	tqType enumspb.TaskQueueType,
@@ -769,43 +791,42 @@ func (s *taskQueueStatsContext) requireWDVTaskQueueStatsRelaxed(
 	buildID string,
 	expectation taskQueueExpectations,
 ) {
-	stats, found, err := s.describeWDVTaskQueueStats(ctx, tqName, tqType, deploymentName, buildID)
-	a.NoError(err)
-	a.True(found, "expected %s task queue %s in DescribeWorkerDeploymentVersion response", tqType, tqName)
-	a.NotNil(stats, "expected %s task queue %s to have stats in DescribeWorkerDeploymentVersion response", tqType, tqName)
+	stats, found, err := env.describeWDVTaskQueueStats(s.Context(), tqName, tqType, deploymentName, buildID)
+	s.NoError(err)
+	s.True(found, "expected %s task queue %s in DescribeWorkerDeploymentVersion response", tqType, tqName)
+	s.NotNil(stats, "expected %s task queue %s to have stats in DescribeWorkerDeploymentVersion response", tqType, tqName)
 
 	// Use the existing validateTaskQueueStats with MaxExtraTasks set to numPartitions
 	// to account for ceiling operations across partitions
-	expectation.MaxExtraTasks = s.partitionCount
-	validateTaskQueueStats(label, a, stats, expectation)
+	expectation.MaxExtraTasks = env.partitionCount
+	validateTaskQueueStats(s, label, stats, expectation)
 }
 
 // requireLegacyTaskQueueStatsRelaxed asserts task queue statistics by allowing for over-counting in multi-partition scenarios.
 // The production code intentionally uses math.Ceil for both ramping and current percentage calculations across partitions,
 // which can result in slight over-counting.
-func (s *taskQueueStatsContext) requireLegacyTaskQueueStatsRelaxed(
-	ctx context.Context,
-	a *require.Assertions,
+func (s *TaskQueueStatsVersionSuite) requireLegacyTaskQueueStatsRelaxed(
+	env *taskQueueStatsContext,
 	label string,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	expectation taskQueueExpectations,
 ) {
-	stats, found, err := s.describeLegacyTaskQueueStats(ctx, tqName, tqType)
-	a.NoError(err)
-	a.True(found, "expected %s task queue %s in DescribeTaskQueue response", tqType, tqName)
-	a.NotNil(stats, "expected %s task queue %s to have stats in DescribeTaskQueue response", tqType, tqName)
+	stats, found, err := env.describeLegacyTaskQueueStats(s.Context(), tqName, tqType)
+	s.NoError(err)
+	s.True(found, "expected %s task queue %s in DescribeTaskQueue response", tqType, tqName)
+	s.NotNil(stats, "expected %s task queue %s to have stats in DescribeTaskQueue response", tqType, tqName)
 
 	// Use the existing validateTaskQueueStats with MaxExtraTasks set to numPartitions
 	// to account for ceiling operations across partitions
-	expectation.MaxExtraTasks = s.partitionCount
-	validateTaskQueueStats(label, a, stats, expectation)
+	expectation.MaxExtraTasks = env.partitionCount
+	validateTaskQueueStats(s, label, stats, expectation)
 }
 
 // Publishes versioned and unversioned entities; with one entity per priority (plus default priority). Multiplied by `sets`.
-func (s *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(sets int, singlePartition bool) {
+func (env *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(s parallelsuite.Scope, sets int, singlePartition bool) {
 	tqName := "tq-" + common.GenerateRandomString(5)
-	s.createDeploymentInTaskQueue(tqName)
+	env.createDeploymentInTaskQueue(s.Context(), tqName)
 
 	// verify both workflow and activity backlogs are empty
 	expectations := taskQueueExpectationsByType{
@@ -819,7 +840,7 @@ func (s *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(sets in
 		},
 	}
 
-	s.validateAllTaskQueueStats(tqName, expectations, singlePartition)
+	env.validateAllTaskQueueStats(s, tqName, expectations, singlePartition)
 
 	// Actual counter can be greater than the expected due to History->Matching retries.
 	// We make sure the counter is in range [expected, expected+maxExtraTasksAllowed].
@@ -829,11 +850,11 @@ func (s *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(sets in
 	}
 
 	// enqueue workflows
-	total := s.enqueueWorkflows(sets, tqName)
+	total := env.enqueueWorkflows(s, sets, tqName)
 
 	// verify workflow add rate
 	if sets > 0 {
-		s.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
+		env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, true, false)
 	}
 
 	// verify workflow backlog is not empty, activity backlog is empty
@@ -842,16 +863,16 @@ func (s *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(sets in
 		MaxExtraTasks: maxExtraTasksAllowed,
 	}
 
-	s.validateAllTaskQueueStats(tqName, expectations, singlePartition)
+	env.validateAllTaskQueueStats(s, tqName, expectations, singlePartition)
 
 	// poll all workflow tasks and enqueue one activity task for each workflow
-	totalAct := s.enqueueActivitiesForEachWorkflow(sets, tqName)
-	require.Equal(s.T(), total, totalAct, "should have enqueued the same number of activities as workflows")
+	totalAct := env.enqueueActivitiesForEachWorkflow(s, sets, tqName)
+	s.Equal(total, totalAct, "should have enqueued the same number of activities as workflows")
 
 	// verify workflow dispatch rate and activity add rate
 	if sets > 0 {
-		s.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, false, true)
-		s.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
+		env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW, false, true)
+		env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, true, false)
 	}
 
 	// verify workflow backlog is empty, activity backlog is not
@@ -864,14 +885,14 @@ func (s *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(sets in
 		MaxExtraTasks: maxExtraTasksAllowed,
 	}
 
-	s.validateAllTaskQueueStats(tqName, expectations, singlePartition)
+	env.validateAllTaskQueueStats(s, tqName, expectations, singlePartition)
 
 	// poll all activity tasks
-	s.pollActivities(total, tqName)
+	env.pollActivities(s, total, tqName)
 
 	// verify activity dispatch rate
 	if sets > 0 {
-		s.validateRates(tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, false, true)
+		env.validateRates(s, tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, false, true)
 	}
 
 	// verify both workflow and activity backlogs are empty
@@ -884,14 +905,14 @@ func (s *taskQueueStatsContext) publishConsumeWorkflowTasksValidateStats(sets in
 		MaxExtraTasks: maxExtraTasksAllowed,
 	}
 
-	s.validateAllTaskQueueStats(tqName, expectations, singlePartition)
+	env.validateAllTaskQueueStats(s, tqName, expectations, singlePartition)
 }
 
-func (s *taskQueueStatsContext) startUnversionedWorkflows(count int, tqName string) {
+func (s *TaskQueueStatsVersionSuite) startUnversionedWorkflows(env *taskQueueStatsContext, count int, tqName string) {
 	wt := "functional-workflow-current-absorbs-unversioned"
 	workflowType := &commonpb.WorkflowType{Name: wt}
 	request := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:             s.Namespace().String(),
+		Namespace:             env.Namespace().String(),
 		WorkflowType:          workflowType,
 		TaskQueue:             &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		WorkflowRunTimeout:    durationpb.New(10 * time.Minute),
@@ -902,17 +923,17 @@ func (s *taskQueueStatsContext) startUnversionedWorkflows(count int, tqName stri
 
 	for range count {
 		request.WorkflowId = uuid.NewString() // starting "count" different Unversioned workflows.
-		_, err := s.FrontendClient().StartWorkflowExecution(testcore.NewContext(), request)
-		require.NoError(s.T(), err)
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
+		s.NoError(err)
 	}
 }
 
-func (s *taskQueueStatsContext) startPinnedWorkflows(count int, tqName string, deploymentName string, buildID string) {
+func (s *TaskQueueStatsVersionSuite) startPinnedWorkflows(env *taskQueueStatsContext, count int, tqName string, deploymentName string, buildID string) {
 	wt := "functional-workflow-pinned"
 	workflowType := &commonpb.WorkflowType{Name: wt}
 
 	request := &workflowservice.StartWorkflowExecutionRequest{
-		Namespace:             s.Namespace().String(),
+		Namespace:             env.Namespace().String(),
 		WorkflowType:          workflowType,
 		TaskQueue:             &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		WorkflowRunTimeout:    durationpb.New(10 * time.Minute),
@@ -933,37 +954,37 @@ func (s *taskQueueStatsContext) startPinnedWorkflows(count int, tqName string, d
 	}
 	for range count {
 		request.WorkflowId = uuid.NewString() // starting "n" different Pinned workflows.
-		_, err := s.FrontendClient().StartWorkflowExecution(testcore.NewContext(), request)
-		require.NoError(s.T(), err)
+		_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
+		s.NoError(err)
 	}
 }
 
-func (s *taskQueueStatsContext) pollWorkflowTasksAndScheduleActivitiesParallel(params ...workflowTasksAndActivitiesPollerParams) {
+func (s *TaskQueueStatsVersionSuite) pollWorkflowTasksAndScheduleActivitiesParallel(env *taskQueueStatsContext, params ...workflowTasksAndActivitiesPollerParams) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(params))
 
 	for _, p := range params {
 		wg.Go(func() {
-			_, err := s.pollWorkflowTasksAndScheduleActivities(p)
+			_, err := s.pollWorkflowTasksAndScheduleActivities(env, p)
 			errCh <- err
 		})
 	}
 
-	wg.Wait()
+	s.Join(&wg)
 	close(errCh)
 	for err := range errCh {
-		require.NoError(s.T(), err)
+		s.NoError(err)
 	}
 }
 
-func (s *taskQueueStatsContext) pollWorkflowTasksAndScheduleActivities(params workflowTasksAndActivitiesPollerParams) (int, error) {
+func (s *TaskQueueStatsVersionSuite) pollWorkflowTasksAndScheduleActivities(env *taskQueueStatsContext, params workflowTasksAndActivitiesPollerParams) (int, error) {
 	deploymentOpts := createDeploymentOptions(params.deploymentName, params.buildID)
 
 	scheduled := 0
 	emptyPollCount := 0
 	for i := 0; i < params.maxToSchedule; {
-		resp, err := s.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(), &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace:         s.Namespace().String(),
+		resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
 			TaskQueue:         &taskqueuepb.TaskQueue{Name: params.tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:          params.identity,
 			DeploymentOptions: deploymentOpts,
@@ -984,7 +1005,7 @@ func (s *taskQueueStatsContext) pollWorkflowTasksAndScheduleActivities(params wo
 		emptyPollCount = 0
 
 		respondReq := &workflowservice.RespondWorkflowTaskCompletedRequest{
-			Namespace: s.Namespace().String(),
+			Namespace: env.Namespace().String(),
 			TaskToken: resp.TaskToken,
 			Commands: []*commandpb.Command{
 				{
@@ -1003,7 +1024,7 @@ func (s *taskQueueStatsContext) pollWorkflowTasksAndScheduleActivities(params wo
 			VersioningBehavior: params.versioningBehavior,
 			DeploymentOptions:  deploymentOpts,
 		}
-		_, err = s.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(), respondReq)
+		_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), respondReq)
 		if err != nil {
 			return scheduled, err
 		}
@@ -1015,7 +1036,8 @@ func (s *taskQueueStatsContext) pollWorkflowTasksAndScheduleActivities(params wo
 	return scheduled, nil
 }
 
-func (s *taskQueueStatsContext) completeWorkflowTasksAndScheduleActivities(
+func (s *TaskQueueStatsVersionSuite) completeWorkflowTasksAndScheduleActivities(
+	env *taskQueueStatsContext,
 	tqName string,
 	deploymentName string,
 	buildID string,
@@ -1024,13 +1046,13 @@ func (s *taskQueueStatsContext) completeWorkflowTasksAndScheduleActivities(
 	deploymentOpts := createDeploymentOptions(deploymentName, buildID)
 
 	for i := 0; i < activityCount; {
-		resp, err := s.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(), &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace:         s.Namespace().String(),
+		resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
 			TaskQueue:         &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:          "current-version-worker",
 			DeploymentOptions: deploymentOpts,
 		})
-		require.NoError(s.T(), err)
+		s.NoError(err)
 		if resp == nil || resp.GetAttempt() < 1 {
 			fmt.Println("Empty poll! Continuing...")
 			continue
@@ -1039,7 +1061,7 @@ func (s *taskQueueStatsContext) completeWorkflowTasksAndScheduleActivities(
 		// Note: Scheduling activities with no VersioningBehaviour only for the purpose of this test so that we can validate
 		// if unversioned activity tasks are considered part of the backlog for the activity task queue in a current version.
 		respondReq := &workflowservice.RespondWorkflowTaskCompletedRequest{
-			Namespace: s.Namespace().String(),
+			Namespace: env.Namespace().String(),
 			TaskToken: resp.TaskToken,
 			Commands: []*commandpb.Command{
 				{
@@ -1059,48 +1081,48 @@ func (s *taskQueueStatsContext) completeWorkflowTasksAndScheduleActivities(
 			DeploymentOptions:  deploymentOpts,
 		}
 
-		_, err = s.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(), respondReq)
-		require.NoError(s.T(), err)
+		_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), respondReq)
+		s.NoError(err)
 		i++
 	}
 }
 
 // TODO (Shivam): We may have to wait for the propagation status to show completed if we are using async workflows here.
-func (s *taskQueueStatsContext) setCurrentVersion(deploymentName, buildID string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (s *TaskQueueStatsVersionSuite) setCurrentVersion(env *taskQueueStatsContext, deploymentName, buildID string) {
+	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
 
-	_, err := s.FrontendClient().SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
-		Namespace:      s.Namespace().String(),
+	_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
+		Namespace:      env.Namespace().String(),
 		DeploymentName: deploymentName,
 		BuildId:        buildID,
 	})
-	require.NoError(s.T(), err)
+	s.NoError(err)
 }
 
 // TODO (Shivam): We may have to wait for the propagation status to show completed if we are using async workflows here.
-func (s *taskQueueStatsContext) setRampingVersion(deploymentName, buildID string, rampPercentage int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func (s *TaskQueueStatsVersionSuite) setRampingVersion(env *taskQueueStatsContext, deploymentName, buildID string, rampPercentage int) {
+	ctx, cancel := context.WithTimeout(s.Context(), 10*time.Second)
 	defer cancel()
 
-	_, err := s.FrontendClient().SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
-		Namespace:      s.Namespace().String(),
+	_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+		Namespace:      env.Namespace().String(),
 		DeploymentName: deploymentName,
 		BuildId:        buildID,
 		Percentage:     float32(rampPercentage),
 	})
-	require.NoError(s.T(), err)
+	s.NoError(err)
 }
 
-func (s *taskQueueStatsContext) describeWDVTaskQueueStats(
+func (env *taskQueueStatsContext) describeWDVTaskQueueStats(
 	ctx context.Context,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	deploymentName string,
 	buildID string,
 ) (stats *taskqueuepb.TaskQueueStats, found bool, err error) {
-	resp, err := s.FrontendClient().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
-		Namespace: s.Namespace().String(),
+	resp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
+		Namespace: env.Namespace().String(),
 		DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
 			DeploymentName: deploymentName,
 			BuildId:        buildID,
@@ -1110,23 +1132,21 @@ func (s *taskQueueStatsContext) describeWDVTaskQueueStats(
 	if err != nil {
 		return nil, false, err
 	}
-	for _, tq := range resp.GetVersionTaskQueues() {
-		if tq.GetName() == tqName && tq.GetType() == tqType {
-			return tq.GetStats(), true, nil
-		}
+	if tq := env.findVersionTaskQueue(resp.GetVersionTaskQueues(), tqName, tqType); tq != nil {
+		return tq.GetStats(), true, nil
 	}
 	return nil, false, nil
 }
 
 // DescribeTaskQueue Legacy Mode shall report the stats for this task queue from all the different versions
 // that the task queue is part of.
-func (s *taskQueueStatsContext) describeLegacyTaskQueueStats(
+func (env *taskQueueStatsContext) describeLegacyTaskQueueStats(
 	ctx context.Context,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 ) (stats *taskqueuepb.TaskQueueStats, found bool, err error) {
-	resp, err := s.FrontendClient().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
-		Namespace:     s.Namespace().String(),
+	resp, err := env.FrontendClient().DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
+		Namespace:     env.Namespace().String(),
 		TaskQueue:     &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		TaskQueueType: tqType,
 		ReportStats:   true,
@@ -1137,18 +1157,18 @@ func (s *taskQueueStatsContext) describeLegacyTaskQueueStats(
 	return resp.GetStats(), true, nil
 }
 
-func (s *taskQueueStatsContext) enqueueWorkflows(sets int, tqName string) int {
-	deploymentOpts := s.deploymentOptions(tqName)
+func (env *taskQueueStatsContext) enqueueWorkflows(s parallelsuite.Scope, sets int, tqName string) int {
+	deploymentOpts := env.deploymentOptions(tqName)
 
 	var total int
 	for version := range 2 { // 0=unversioned, 1=versioned
-		for priority := 0; priority <= s.maxPriority; priority++ {
+		for priority := 0; priority <= env.maxPriority; priority++ {
 			for range sets {
 				wt := "functional-workflow-multiple-tasks"
 				workflowType := &commonpb.WorkflowType{Name: wt}
 
 				request := &workflowservice.StartWorkflowExecutionRequest{
-					Namespace:             s.Namespace().String(),
+					Namespace:             env.Namespace().String(),
 					WorkflowId:            uuid.NewString(),
 					WorkflowType:          workflowType,
 					TaskQueue:             &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
@@ -1174,22 +1194,22 @@ func (s *taskQueueStatsContext) enqueueWorkflows(sets int, tqName string) int {
 					}
 				}
 
-				_, err := s.FrontendClient().StartWorkflowExecution(testcore.NewContext(), request)
-				require.NoError(s.T(), err)
+				_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
+				s.NoError(err)
 
 				total++
 			}
 		}
 	}
 
-	s.T().Logf("Enqueued %d workflows", total)
+	s.TB().Logf("Enqueued %d workflows", total)
 	return total
 }
 
-func (s *taskQueueStatsContext) createVersionsInTaskQueue(ctx context.Context, tqName string, deploymentName string, buildID string) {
+func (s *TaskQueueStatsVersionSuite) createVersionsInTaskQueue(ctx context.Context, env *taskQueueStatsContext, tqName string, deploymentName string, buildID string) {
 	go func() {
-		_, _ = s.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace:         s.Namespace().String(),
+		_, _ = env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
 			TaskQueue:         &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:          "random",
 			DeploymentOptions: createDeploymentOptions(deploymentName, buildID),
@@ -1197,8 +1217,8 @@ func (s *taskQueueStatsContext) createVersionsInTaskQueue(ctx context.Context, t
 	}()
 
 	go func() {
-		_, _ = s.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-			Namespace:         s.Namespace().String(),
+		_, _ = env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
 			TaskQueue:         &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:          "random",
 			DeploymentOptions: createDeploymentOptions(deploymentName, buildID),
@@ -1206,69 +1226,70 @@ func (s *taskQueueStatsContext) createVersionsInTaskQueue(ctx context.Context, t
 	}()
 
 	// Wait for the version to be created.
-	require.EventuallyWithT(s.T(), func(c *assert.CollectT) {
-		a := require.New(c)
-		resp, err := s.FrontendClient().DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
-			Namespace: s.Namespace().String(),
+	s.Await(func(s *TaskQueueStatsVersionSuite) {
+		resp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), &workflowservice.DescribeWorkerDeploymentVersionRequest{
+			Namespace: env.Namespace().String(),
 			DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
 				DeploymentName: deploymentName,
 				BuildId:        buildID,
 			},
 		})
-		a.NoError(err)
-		a.NotNil(resp)
-	}, 10*time.Second, 200*time.Millisecond)
+		s.NoError(err)
+		s.NotNil(resp)
+		s.NotNil(env.findVersionTaskQueue(resp.GetVersionTaskQueues(), tqName, enumspb.TASK_QUEUE_TYPE_WORKFLOW))
+		s.NotNil(env.findVersionTaskQueue(resp.GetVersionTaskQueues(), tqName, enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+	})
 }
 
 // TODO (Shivam): Remove this guy.
-func (s *taskQueueStatsContext) createDeploymentInTaskQueue(tqName string) {
+func (env *taskQueueStatsContext) createDeploymentInTaskQueue(ctx context.Context, tqName string) {
 	// Using old DeploymentData format
 	var wg sync.WaitGroup
 
 	wg.Go(func() {
-		_, _ = s.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(), &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace:         s.Namespace().String(),
+		_, _ = env.FrontendClient().PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
 			TaskQueue:         &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:          "random",
-			DeploymentOptions: s.deploymentOptions(tqName),
+			DeploymentOptions: env.deploymentOptions(tqName),
 		})
 	})
 
 	wg.Go(func() {
-		_, _ = s.FrontendClient().PollActivityTaskQueue(testcore.NewContext(), &workflowservice.PollActivityTaskQueueRequest{
-			Namespace:         s.Namespace().String(),
+		_, _ = env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace:         env.Namespace().String(),
 			TaskQueue:         &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			Identity:          "random",
-			DeploymentOptions: s.deploymentOptions(tqName),
+			DeploymentOptions: env.deploymentOptions(tqName),
 		})
 	})
 
 	wg.Wait()
 }
 
-func (s *taskQueueStatsContext) enqueueActivitiesForEachWorkflow(sets int, tqName string) int {
-	deploymentOpts := s.deploymentOptions(tqName)
+func (env *taskQueueStatsContext) enqueueActivitiesForEachWorkflow(s parallelsuite.Scope, sets int, tqName string) int {
+	deploymentOpts := env.deploymentOptions(tqName)
 
 	var total int
 	for version := range 2 { // 0=unversioned, 1=versioned
-		for priority := 0; priority <= s.maxPriority; priority++ {
+		for priority := 0; priority <= env.maxPriority; priority++ {
 			for i := 0; i < sets; { // not counting up here to allow for retries
 				pollReq := &workflowservice.PollWorkflowTaskQueueRequest{
-					Namespace: s.Namespace().String(),
+					Namespace: env.Namespace().String(),
 					TaskQueue: &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 				}
 				if version == 1 {
 					pollReq.DeploymentOptions = deploymentOpts
 				}
 
-				resp, err := s.FrontendClient().PollWorkflowTaskQueue(testcore.NewContext(), pollReq)
-				require.NoError(s.T(), err)
+				resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), pollReq)
+				s.NoError(err)
 				if resp == nil || resp.GetAttempt() < 1 {
 					continue
 				}
 
 				respondReq := &workflowservice.RespondWorkflowTaskCompletedRequest{
-					Namespace: s.Namespace().String(),
+					Namespace: env.Namespace().String(),
 					TaskToken: resp.TaskToken,
 					Commands: []*commandpb.Command{
 						{
@@ -1292,102 +1313,98 @@ func (s *taskQueueStatsContext) enqueueActivitiesForEachWorkflow(sets int, tqNam
 					respondReq.VersioningBehavior = enumspb.VERSIONING_BEHAVIOR_PINNED
 				}
 
-				_, err = s.FrontendClient().RespondWorkflowTaskCompleted(testcore.NewContext(), respondReq)
-				require.NoError(s.T(), err)
+				_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), respondReq)
+				s.NoError(err)
 
 				i++
 				total++
 			}
 		}
 	}
-	s.T().Logf("Enqueued %d activities", total)
+	s.TB().Logf("Enqueued %d activities", total)
 	return total
 }
 
-func (s *taskQueueStatsContext) pollActivities(count int, tqName string) {
+func (env *taskQueueStatsContext) pollActivities(s parallelsuite.Scope, count int, tqName string) {
 	for i := 0; i < count; {
 		pollReq := &workflowservice.PollActivityTaskQueueRequest{
-			Namespace: s.Namespace().String(),
+			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{
 				Name: tqName,
 				Kind: enumspb.TASK_QUEUE_KIND_NORMAL,
 			},
 		}
 		if i%2 == 0 {
-			pollReq.DeploymentOptions = s.deploymentOptions(tqName)
+			pollReq.DeploymentOptions = env.deploymentOptions(tqName)
 		}
 
-		resp, err := s.FrontendClient().PollActivityTaskQueue(
-			testcore.NewContext(), pollReq,
+		resp, err := env.FrontendClient().PollActivityTaskQueue(
+			s.Context(), pollReq,
 		)
-		require.NoError(s.T(), err)
+		s.NoError(err)
 		if resp == nil || resp.GetAttempt() < 1 {
 			continue // poll again on empty responses
 		}
 		i++
 	}
-	s.T().Logf("Polled %d activities", count)
+	s.TB().Logf("Polled %d activities", count)
 }
 
-func (s *taskQueueStatsContext) validateAllTaskQueueStats(
+func (env *taskQueueStatsContext) validateAllTaskQueueStats(
+	s parallelsuite.Scope,
 	tqName string,
 	expectations taskQueueExpectationsByType,
 	singlePartition bool,
 ) {
 	for tqType, expectation := range expectations {
-		s.validateTaskQueueStatsByType(tqName, tqType, expectation, singlePartition)
+		env.validateTaskQueueStatsByType(s, tqName, tqType, expectation, singlePartition)
 	}
 }
 
-// validateRates verifies TasksAddRate and/or TasksDispatchRate in a dedicated EventuallyWithT block.
+// validateRates verifies TasksAddRate and/or TasksDispatchRate in a dedicated await block.
 // This should be called immediately after the relevant operation (enqueue for add rate, poll for dispatch rate)
 // to ensure the rate is checked while still fresh (before the 30-second sliding window decays).
-func (s *taskQueueStatsContext) validateRates(
+func (env *taskQueueStatsContext) validateRates(
+	s parallelsuite.Scope,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	expectAddRate bool,
 	expectDispatchRate bool,
 ) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	req := &workflowservice.DescribeTaskQueueRequest{
-		Namespace:     s.Namespace().String(),
+		Namespace:     env.Namespace().String(),
 		TaskQueue:     &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		TaskQueueType: tqType,
 		ReportStats:   true,
 	}
 
-	require.EventuallyWithT(s.T(), func(c *assert.CollectT) {
-		a := require.New(c)
+	parallelsuite.Await(s, func(s parallelsuite.Scope) {
 		label := "validateRates[" + tqType.String() + "]"
 
-		resp, err := s.FrontendClient().DescribeTaskQueue(ctx, req)
-		a.NoError(err)
-		a.NotNil(resp)
-		a.NotNil(resp.Stats)
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), req)
+		s.NoError(err)
+		s.NotNil(resp)
+		s.NotNil(resp.Stats)
 
 		if expectAddRate {
-			a.Greater(resp.Stats.TasksAddRate, float32(0),
+			s.Greater(resp.Stats.TasksAddRate, float32(0),
 				"%s: TasksAddRate should be > 0, got %f", label, resp.Stats.TasksAddRate)
 		}
 		if expectDispatchRate {
-			a.Greater(resp.Stats.TasksDispatchRate, float32(0),
+			s.Greater(resp.Stats.TasksDispatchRate, float32(0),
 				"%s: TasksDispatchRate should be > 0, got %f", label, resp.Stats.TasksDispatchRate)
 		}
-	}, 5*time.Second, 100*time.Millisecond)
+	}, await.Timeout(5*time.Second))
 }
 
-func (s *taskQueueStatsContext) validateTaskQueueStatsByType(
+func (env *taskQueueStatsContext) validateTaskQueueStatsByType(
+	s parallelsuite.Scope,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	expectation taskQueueExpectations,
 	singlePartition bool,
 ) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	s.validateDescribeTaskQueueWithDefaultMode(ctx, tqName, tqType, expectation, singlePartition)
+	env.validateDescribeTaskQueueWithDefaultMode(s, tqName, tqType, expectation, singlePartition)
 
 	// The other two methods report *either* versioned or unversioned stats, so we need to
 	// half the expectations to account for that.
@@ -1395,66 +1412,65 @@ func (s *taskQueueStatsContext) validateTaskQueueStatsByType(
 	halfExpectation.BacklogCount /= 2
 	halfExpectation.MaxExtraTasks /= 2
 
-	s.validateDescribeTaskQueueWithEnhancedMode(ctx, tqName, tqType, halfExpectation)
-	s.validateDescribeWorkerDeploymentVersion(ctx, tqName, tqType, halfExpectation)
+	env.validateDescribeTaskQueueWithEnhancedMode(s, tqName, tqType, halfExpectation)
+	env.validateDescribeWorkerDeploymentVersion(s, tqName, tqType, halfExpectation)
 }
 
-func (s *taskQueueStatsContext) validateDescribeTaskQueueWithDefaultMode(
-	ctx context.Context,
+func (env *taskQueueStatsContext) validateDescribeTaskQueueWithDefaultMode(
+	s parallelsuite.Scope,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	expectation taskQueueExpectations,
 	singlePartition bool,
 ) {
 	req := &workflowservice.DescribeTaskQueueRequest{
-		Namespace:     s.Namespace().String(),
+		Namespace:     env.Namespace().String(),
 		TaskQueue:     &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		TaskQueueType: tqType,
 	}
 
 	// test stats are not reported by default (and therefore also not cached)
-	resp, err := s.FrontendClient().DescribeTaskQueue(ctx, req)
-	require.NoError(s.T(), err)
-	require.NotNil(s.T(), resp)
-	require.Nil(s.T(), resp.Stats, "stats should not be reported by default")
+	resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), req)
+	s.NoError(err)
+	s.NotNil(resp)
+	s.Nil(resp.Stats, "stats should not be reported by default")
 	//nolint:staticcheck // SA1019 deprecated
-	require.Nil(s.T(), resp.TaskQueueStatus, "status should not be reported by default")
+	s.Nil(resp.TaskQueueStatus, "status should not be reported by default")
 
-	require.EventuallyWithT(s.T(), func(c *assert.CollectT) {
-		a := require.New(c)
+	parallelsuite.Await(s, func(s parallelsuite.Scope) {
 		label := "DescribeTaskQueue_DefaultMode[" + tqType.String() + "]"
 
 		req.ReportStats = true
 		//nolint:staticcheck // SA1019 deprecated
 		req.IncludeTaskQueueStatus = true
-		resp, err := s.FrontendClient().DescribeTaskQueue(ctx, req)
-		a.NoError(err)
-		a.NotNil(resp)
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), req)
+		s.NoError(err)
+		s.NotNil(resp)
 
 		if singlePartition {
 			expected := expectation.BacklogCount / 2 // only reports unversioned
 			//nolint:staticcheck // SA1019 deprecated field
 			actual := resp.TaskQueueStatus.GetBacklogCountHint()
-			a.EqualValuesf(expected, actual, "%s: backlog hint should be %d, got %d", label, expected, actual)
+			s.EqualValuesf(expected, actual, "%s: backlog hint should be %d, got %d", label, expected, actual)
 		}
 
-		validateTaskQueueStats(label, a, resp.Stats, expectation)
-		if s.usePriMatcher && expectation.BacklogCount > 0 {
+		validateTaskQueueStats(s, label, resp.Stats, expectation)
+		if expectation.BacklogCount > 0 {
 			// Per priority stats are only available with the priority matcher and when they've been actively used.
-			s.validateTaskQueueStatsByPriority(label, a, resp.StatsByPriorityKey, expectation)
+			env.validateTaskQueueStatsByPriority(s, label, resp.StatsByPriorityKey, expectation)
 		}
-	}, 5*time.Second, 100*time.Millisecond)
+	}, await.Timeout(5*time.Second))
 }
 
-func (s *taskQueueStatsContext) validateDescribeTaskQueueWithEnhancedMode(
-	ctx context.Context,
+func (env *taskQueueStatsContext) validateDescribeTaskQueueWithEnhancedMode(
+	s parallelsuite.Scope,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	expectation taskQueueExpectations,
 ) {
-	deploymentOpts := s.deploymentOptions(tqName)
+	deploymentOpts := env.deploymentOptions(tqName)
 	req := &workflowservice.DescribeTaskQueueRequest{
-		Namespace: s.Namespace().String(),
+		Namespace: env.Namespace().String(),
 		TaskQueue: &taskqueuepb.TaskQueue{Name: tqName, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		ApiMode:   enumspb.DESCRIBE_TASK_QUEUE_MODE_ENHANCED,
 		Versions: &taskqueuepb.TaskQueueVersionSelection{
@@ -1470,52 +1486,50 @@ func (s *taskQueueStatsContext) validateDescribeTaskQueueWithEnhancedMode(
 	}
 
 	if !expectation.CachedEnabled { // skip if testing caching; as this would pin the result to the cache
-		resp, err := s.FrontendClient().DescribeTaskQueue(ctx, req)
-		require.NoError(s.T(), err)
-		require.NotNil(s.T(), resp)
-		require.Nil(s.T(), resp.Stats, "stats should not be reported by default")
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), req)
+		s.NoError(err)
+		s.NotNil(resp)
+		s.Nil(resp.Stats, "stats should not be reported by default")
 		//nolint:staticcheck // SA1019 deprecated
-		require.Nil(s.T(), resp.TaskQueueStatus, "status should not be reported")
+		s.Nil(resp.TaskQueueStatus, "status should not be reported")
 	}
 
-	require.EventuallyWithT(s.T(), func(c *assert.CollectT) {
-		a := require.New(c)
-
+	parallelsuite.Await(s, func(s parallelsuite.Scope) {
 		req.ReportStats = true
-		resp, err := s.FrontendClient().DescribeTaskQueue(ctx, req)
-		a.NoError(err)
-		a.NotNil(resp)
+		resp, err := env.FrontendClient().DescribeTaskQueue(s.Context(), req)
+		s.NoError(err)
+		s.NotNil(resp)
 
 		//nolint:staticcheck // SA1019 deprecated
-		a.Len(resp.GetVersionsInfo(), 2, "should be 2: 1 default/unversioned + 1 versioned")
+		s.Len(resp.GetVersionsInfo(), 2, "should be 2: 1 default/unversioned + 1 versioned")
 		//nolint:staticcheck // SA1019 deprecated
 		for _, v := range resp.GetVersionsInfo() {
-			a.Equal(enumspb.BUILD_ID_TASK_REACHABILITY_UNSPECIFIED, v.GetTaskReachability())
+			s.Equal(enumspb.BUILD_ID_TASK_REACHABILITY_UNSPECIFIED, v.GetTaskReachability())
 
 			info := v.GetTypesInfo()[int32(tqType)]
-			a.NotNil(info, "should have info for task queue type %s", tqType)
+			s.NotNil(info, "should have info for task queue type %s", tqType)
 			if info == nil {
 				return
 			}
-			a.NotNil(info.Stats, "should have stats for task queue type %s", tqType)
+			s.NotNil(info.Stats, "should have stats for task queue type %s", tqType)
 			if info.Stats == nil {
 				return
 			}
 
-			validateTaskQueueStats("DescribeTaskQueue_EnhancedMode["+tqType.String()+"]", a, info.Stats, expectation)
+			validateTaskQueueStats(s, "DescribeTaskQueue_EnhancedMode["+tqType.String()+"]", info.Stats, expectation)
 		}
-	}, 5*time.Second, 100*time.Millisecond)
+	}, await.Timeout(5*time.Second))
 }
 
-func (s *taskQueueStatsContext) validateDescribeWorkerDeploymentVersion(
-	ctx context.Context,
+func (env *taskQueueStatsContext) validateDescribeWorkerDeploymentVersion(
+	s parallelsuite.Scope,
 	tqName string,
 	tqType enumspb.TaskQueueType,
 	expectation taskQueueExpectations,
 ) {
-	deploymentOpts := s.deploymentOptions(tqName)
+	deploymentOpts := env.deploymentOptions(tqName)
 	req := &workflowservice.DescribeWorkerDeploymentVersionRequest{
-		Namespace: s.Namespace().String(),
+		Namespace: env.Namespace().String(),
 		DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
 			BuildId:        deploymentOpts.BuildId,
 			DeploymentName: deploymentOpts.DeploymentName,
@@ -1523,73 +1537,75 @@ func (s *taskQueueStatsContext) validateDescribeWorkerDeploymentVersion(
 	}
 
 	// test stats are not reported by default (and therefore also not cached)
-	resp, err := s.FrontendClient().DescribeWorkerDeploymentVersion(ctx, req)
-	require.NoError(s.T(), err)
-	require.NotNil(s.T(), resp)
+	resp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), req)
+	s.NoError(err)
+	s.NotNil(resp)
 	for _, info := range resp.VersionTaskQueues {
-		require.Nil(s.T(), info.Stats, "stats should not be reported by default")
+		s.Nil(info.Stats, "stats should not be reported by default")
 	}
 
-	require.EventuallyWithT(s.T(), func(c *assert.CollectT) {
-		a := require.New(c)
-
+	parallelsuite.Await(s, func(s parallelsuite.Scope) {
 		req.ReportTaskQueueStats = true
-		resp, err := s.FrontendClient().DescribeWorkerDeploymentVersion(ctx, req)
-		a.NoError(err)
-		a.Len(resp.VersionTaskQueues, 2, "should be 1 task queue for Workflows and 1 for Activities")
+		resp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), req)
+		s.NoError(err)
+		s.Len(resp.VersionTaskQueues, 2, "should be 1 task queue for Workflows and 1 for Activities")
 
 		for _, info := range resp.VersionTaskQueues {
-			if info.Name == tqName || info.Type == tqType {
+			if info.Name == tqName && info.Type == tqType {
 				label := "DescribeWorkerDeploymentVersion[" + tqType.String() + "]"
-				validateTaskQueueStats(label, a, info.Stats, expectation)
-				if s.usePriMatcher && expectation.BacklogCount > 0 {
+				validateTaskQueueStats(s, label, info.Stats, expectation)
+				if expectation.BacklogCount > 0 {
 					// Per priority stats are only available with the priority matcher and when they've been actively used.
-					s.validateTaskQueueStatsByPriority(label, a, info.StatsByPriorityKey, expectation)
+					env.validateTaskQueueStatsByPriority(s, label, info.StatsByPriorityKey, expectation)
 				}
 				return
 			}
 		}
-		a.Failf("Task queue %s of type %s not found in response", tqName, tqType)
-	}, 5*time.Second, 100*time.Millisecond)
+		s.Failf("task queue not found", "Task queue %s of type %s not found in response", tqName, tqType)
+	}, await.Timeout(5*time.Second))
 }
 
-func (s *taskQueueStatsContext) validateTaskQueueStatsByPriority(
+func (env *taskQueueStatsContext) validateTaskQueueStatsByPriority(
+	s parallelsuite.Scope,
 	label string,
-	a *require.Assertions,
 	stats map[int32]*taskqueuepb.TaskQueueStats,
 	taskQueueExpectation taskQueueExpectations,
 ) {
-	a.Len(stats, s.maxPriority, "%s: stats should contain %d priorities", label, s.maxPriority)
+	s.Len(stats, env.maxPriority, "%s: stats should contain %d priorities", label, env.maxPriority)
 
 	// use an abgridged version when caching since the exact stats are difficult to predict
 	if taskQueueExpectation.CachedEnabled {
-		for i := int32(s.minPriority); i <= int32(s.maxPriority); i++ {
+		for i := int32(env.minPriority); i <= int32(env.maxPriority); i++ {
 			if stats[i].ApproximateBacklogCount != 0 && stats[i].TasksDispatchRate > 0 || stats[i].TasksAddRate > 0 {
 				return
 			}
 		}
-		a.Failf("%s: should have found at least one non-zero backlog count with any non-zero rate across priorities", label)
+		s.Failf(
+			"no non-zero priority stats found",
+			"%s: should have found at least one non-zero backlog count with any non-zero rate across priorities",
+			label,
+		)
 	}
 
 	var accBacklogCount int
-	for i := int32(s.minPriority); i <= int32(s.maxPriority); i++ {
+	for i := int32(env.minPriority); i <= int32(env.maxPriority); i++ {
 		priExpectation := taskQueueExpectation
-		priExpectation.BacklogCount = taskQueueExpectation.BacklogCount / (s.maxPriority + 1)
-		if i == int32(s.defaultPriority) {
+		priExpectation.BacklogCount = taskQueueExpectation.BacklogCount / (env.maxPriority + 1)
+		if i == int32(env.defaultPriority) {
 			priExpectation.BacklogCount *= 2 // zero priority translates to default priority 3
 		}
 
-		a.Containsf(stats, i, "%s: stats should contain priority %d", label, i)
-		validateTaskQueueStats(fmt.Sprintf("%s_Pri[%d]", label, i), a, stats[i], priExpectation)
+		s.Containsf(stats, i, "%s: stats should contain priority %d", label, i)
+		validateTaskQueueStats(s, fmt.Sprintf("%s_Pri[%d]", label, i), stats[i], priExpectation)
 		accBacklogCount += int(stats[i].ApproximateBacklogCount)
 	}
-	a.GreaterOrEqualf(taskQueueExpectation.BacklogCount, accBacklogCount,
+	s.GreaterOrEqualf(taskQueueExpectation.BacklogCount, accBacklogCount,
 		"%s: accumulated backlog count from all priorities should be at least %d, got %d",
 		label, taskQueueExpectation.BacklogCount, accBacklogCount)
 }
 
 // TODO: Remove this once older stats tests are refactored to use the createDeploymentOptions function.
-func (s *taskQueueStatsContext) deploymentOptions(tqName string) *deploymentpb.WorkerDeploymentOptions {
+func (env *taskQueueStatsContext) deploymentOptions(tqName string) *deploymentpb.WorkerDeploymentOptions {
 	return &deploymentpb.WorkerDeploymentOptions{
 		DeploymentName:       tqName + "-deployment",
 		BuildId:              "build-id",
@@ -1598,38 +1614,38 @@ func (s *taskQueueStatsContext) deploymentOptions(tqName string) *deploymentpb.W
 }
 
 func validateTaskQueueStatsStrict(
+	s parallelsuite.Scope,
 	label string,
-	a *require.Assertions,
 	stats *taskqueuepb.TaskQueueStats,
 	expectation taskQueueExpectations,
 ) {
-	a.Equal(int64(expectation.BacklogCount), stats.ApproximateBacklogCount,
+	s.Equal(int64(expectation.BacklogCount), stats.ApproximateBacklogCount,
 		"%s: ApproximateBacklogCount should be %d, got %d",
 		label, expectation.BacklogCount, stats.ApproximateBacklogCount)
 
-	a.Equal(stats.ApproximateBacklogCount == 0, stats.ApproximateBacklogAge.AsDuration() == time.Duration(0),
+	s.Equal(stats.ApproximateBacklogCount == 0, stats.ApproximateBacklogAge.AsDuration() == time.Duration(0),
 		"%s: ApproximateBacklogAge should be 0 when ApproximateBacklogCount is 0, got %s",
 		label, stats.ApproximateBacklogAge.AsDuration())
 }
 
 func validateTaskQueueStats(
+	s parallelsuite.Scope,
 	label string,
-	a *require.Assertions,
 	stats *taskqueuepb.TaskQueueStats,
 	expectation taskQueueExpectations,
 ) {
 	// Actual counter can be greater than the expected due to history retries. We make sure the counter is in
 	// range [expected, expected+maxBacklogExtraTasks]
-	a.GreaterOrEqual(stats.ApproximateBacklogCount, int64(expectation.BacklogCount),
+	s.GreaterOrEqual(stats.ApproximateBacklogCount, int64(expectation.BacklogCount),
 		"%s: ApproximateBacklogCount should be at least %d, got %d",
 		label, expectation.BacklogCount, stats.ApproximateBacklogCount)
 
 	maxApproximateBacklogCount := int64(expectation.BacklogCount + expectation.MaxExtraTasks)
-	a.LessOrEqual(stats.ApproximateBacklogCount, maxApproximateBacklogCount,
+	s.LessOrEqual(stats.ApproximateBacklogCount, maxApproximateBacklogCount,
 		"%s: ApproximateBacklogCount should be at most %d, got %d",
 		label, maxApproximateBacklogCount, stats.ApproximateBacklogCount)
 
-	a.Equal(stats.ApproximateBacklogCount == 0, stats.ApproximateBacklogAge.AsDuration() == time.Duration(0),
+	s.Equal(stats.ApproximateBacklogCount == 0, stats.ApproximateBacklogAge.AsDuration() == time.Duration(0),
 		"%s: ApproximateBacklogAge should be 0 when ApproximateBacklogCount is 0, got %s",
 		label, stats.ApproximateBacklogAge.AsDuration())
 }

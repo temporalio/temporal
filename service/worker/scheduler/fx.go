@@ -49,13 +49,17 @@ var VisibilityListQueryChasm = fmt.Sprintf(
 
 type (
 	workerComponent struct {
-		specBuilder              *SpecBuilder // workflow dep
-		activityDeps             activityDeps
-		enabledForNs             dynamicconfig.BoolPropertyFnWithNamespaceFilter
-		enableCHASMMigration     dynamicconfig.BoolPropertyFnWithNamespaceFilter
-		globalNSStartWorkflowRPS dynamicconfig.TypedSubscribableWithNamespaceFilter[float64]
-		maxBlobSize              dynamicconfig.IntPropertyFnWithNamespaceFilter
-		localActivitySleepLimit  dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		specBuilder                  *SpecBuilder // workflow dep
+		activityDeps                 activityDeps
+		enabledForNs                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		enableCHASMMigration         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		chasmMigrationRolloutPercent dynamicconfig.IntPropertyFnWithNamespaceFilter
+		migrateWithRunningWorkflows  dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		schedulerV1VersionCeiling    dynamicconfig.IntPropertyFnWithNamespaceFilter
+		schedulerV1VersionOverride   dynamicconfig.IntPropertyFnWithNamespaceFilter
+		globalNSStartWorkflowRPS     dynamicconfig.TypedSubscribableWithNamespaceFilter[float64]
+		maxBlobSize                  dynamicconfig.IntPropertyFnWithNamespaceFilter
+		localActivitySleepLimit      dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	}
 
 	activityDeps struct {
@@ -85,13 +89,17 @@ func NewResult(
 ) fxResult {
 	return fxResult{
 		Component: &workerComponent{
-			specBuilder:              specBuilder,
-			activityDeps:             params,
-			enabledForNs:             dynamicconfig.WorkerEnableScheduler.Get(dc),
-			enableCHASMMigration:     dynamicconfig.EnableCHASMSchedulerMigration.Get(dc),
-			globalNSStartWorkflowRPS: dynamicconfig.SchedulerNamespaceStartWorkflowRPS.Subscribe(dc),
-			maxBlobSize:              dynamicconfig.BlobSizeLimitError.Get(dc),
-			localActivitySleepLimit:  dynamicconfig.SchedulerLocalActivitySleepLimit.Get(dc),
+			specBuilder:                  specBuilder,
+			activityDeps:                 params,
+			enabledForNs:                 dynamicconfig.WorkerEnableScheduler.Get(dc),
+			enableCHASMMigration:         dynamicconfig.EnableCHASMSchedulerMigration.Get(dc),
+			chasmMigrationRolloutPercent: dynamicconfig.CHASMSchedulerMigrationRolloutPercent.Get(dc),
+			migrateWithRunningWorkflows:  dynamicconfig.EnableCHASMSchedulerMigrationWithRunningWorkflows.Get(dc),
+			schedulerV1VersionCeiling:    dynamicconfig.SchedulerV1VersionCeiling.Get(dc),
+			schedulerV1VersionOverride:   dynamicconfig.SchedulerV1VersionOverride.Get(dc),
+			globalNSStartWorkflowRPS:     dynamicconfig.SchedulerNamespaceStartWorkflowRPS.Subscribe(dc),
+			maxBlobSize:                  dynamicconfig.BlobSizeLimitError.Get(dc),
+			localActivitySleepLimit:      dynamicconfig.SchedulerLocalActivitySleepLimit.Get(dc),
 		},
 	}
 }
@@ -103,9 +111,26 @@ func (s *workerComponent) DedicatedWorkerOptions(ns *namespace.Namespace) *worke
 }
 
 func (s *workerComponent) Register(registry sdkworker.Registry, ns *namespace.Namespace, details workercommon.RegistrationDetails) func() {
-	enableMigration := s.enableCHASMMigration(ns.Name().String())
+	nsName := ns.Name().String()
 	wfFunc := func(ctx workflow.Context, args *schedulespb.StartScheduleArgs) error {
-		return schedulerWorkflowWithSpecBuilder(ctx, args, s.specBuilder, enableMigration)
+		enableMigration := func() bool {
+			return s.autoMigrationSelected(nsName, args.State.ScheduleId)
+		}
+		migrateWithRunningWorkflows := func() bool {
+			return s.migrateWithRunningWorkflows(nsName)
+		}
+		versionCeiling := func() int {
+			return s.schedulerV1VersionCeiling(nsName)
+		}
+		versionOverride := func() int {
+			return s.schedulerV1VersionOverride(nsName)
+		}
+		return schedulerWorkflowWithSpecBuilder(ctx, args, s.specBuilder, schedulerDynamicConfig{
+			enableCHASMMigration:        enableMigration,
+			migrateWithRunningWorkflows: migrateWithRunningWorkflows,
+			versionCeiling:              versionCeiling,
+			versionOverride:             versionOverride,
+		})
 	}
 	registry.RegisterWorkflowWithOptions(wfFunc, workflow.RegisterOptions{Name: WorkflowType})
 
@@ -133,5 +158,18 @@ func (s *workerComponent) newActivities(name namespace.Name, id namespace.ID, de
 		startWorkflowRateLimiter: lim,
 		maxBlobSize:              func() int { return s.maxBlobSize(name.String()) },
 		localActivitySleepLimit:  func() time.Duration { return s.localActivitySleepLimit(name.String()) },
+		migrationEnabled:         func() bool { return s.enableCHASMMigration(name.String()) },
+		autoMigrationSelected: func(scheduleID string) bool {
+			return s.autoMigrationSelected(name.String(), scheduleID)
+		},
+		migrateWithRunningWorkflows: func() bool { return s.migrateWithRunningWorkflows(name.String()) },
 	}, cancel
+}
+
+// autoMigrationSelected is the single source of truth for whether the CHASM auto-migration
+// rollout selects a schedule; the workflow and the migration activity must agree on it.
+func (s *workerComponent) autoMigrationSelected(nsName, scheduleID string) bool {
+	key := fmt.Appendf(nil, "%s\x00%s", nsName, scheduleID)
+	return s.enableCHASMMigration(nsName) &&
+		dynamicconfig.RolloutAccepts(key, s.chasmMigrationRolloutPercent(nsName))
 }

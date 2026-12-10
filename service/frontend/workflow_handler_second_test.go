@@ -9,12 +9,17 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	schedulepb "go.temporal.io/api/schedule/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
+	"go.temporal.io/api/workflowservice/v1"
+	chasmspb "go.temporal.io/server/api/chasm/v1"
 	schedulespb "go.temporal.io/server/api/schedule/v1"
+	"go.temporal.io/server/api/visibilityservice/v1"
+	"go.temporal.io/server/chasm"
 	dc "go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/searchattribute"
+	"go.temporal.io/server/service/worker/scheduler"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/metadata"
 )
@@ -57,12 +62,12 @@ func TestCHASMSchedulerRoutingAndCreationGates(t *testing.T) {
 	}
 
 	for _, tc := range tests {
-		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			config := NewConfig(dc.NewNoopCollection(), 1)
 			config.EnableCHASMSchedulerCreation = dc.GetBoolPropertyFnFilteredByNamespace(tc.enableCreation)
+			config.CHASMSchedulerCreationRolloutPercent = dc.GetIntPropertyFnFilteredByNamespace(100)
 			config.EnableCHASMSchedulerRouting = dc.GetBoolPropertyFnFilteredByNamespace(tc.enableRouting)
 			config.AllowedExperiments = dc.GetTypedPropertyFnFilteredByNamespace(tc.allowedExp)
 
@@ -73,8 +78,131 @@ func TestCHASMSchedulerRoutingAndCreationGates(t *testing.T) {
 				ctx = metadata.NewIncomingContext(ctx, metadata.Pairs(headers.ExperimentHeaderName, ChasmSchedulerExperiment))
 			}
 
-			require.Equal(t, tc.expectCreation, wh.chasmSchedulerCreationEnabled(ctx, "test-namespace"))
+			require.Equal(t, tc.expectCreation, wh.chasmSchedulerCreationEnabled(ctx, "test-namespace", "test-schedule"))
 			require.Equal(t, tc.expectRouting, wh.chasmSchedulerEnabled(ctx, "test-namespace"))
+		})
+	}
+}
+
+func TestListSchedulesChasmPreservesV2ScheduleIDs(t *testing.T) {
+	controller := gomock.NewController(t)
+	chasmVisibilityManager := chasm.NewMockVisibilityManager(controller)
+
+	v2ListInfoPayload, err := payload.Encode(&schedulepb.ScheduleListInfo{Spec: &schedulepb.ScheduleSpec{}})
+	require.NoError(t, err)
+	v1ChasmMemoPayload, err := payload.Encode(&schedulepb.ScheduleListInfo{})
+	require.NoError(t, err)
+	v1ListInfoBytes, err := (&schedulepb.ScheduleListInfo{Spec: &schedulepb.ScheduleSpec{}}).Marshal()
+	require.NoError(t, err)
+
+	chasmVisibilityManager.EXPECT().ListExecutions(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+		&visibilityservice.ListChasmExecutionsResponse{Executions: []*chasmspb.VisibilityExecutionInfo{
+			{BusinessId: "foo", ChasmMemo: v2ListInfoPayload},
+			{BusinessId: scheduler.WorkflowIDPrefix + "foo", ChasmMemo: v2ListInfoPayload},
+			{
+				BusinessId: scheduler.WorkflowIDPrefix + "legacy",
+				ChasmMemo:  v1ChasmMemoPayload,
+				Memo: &commonpb.Memo{Fields: map[string]*commonpb.Payload{
+					scheduler.MemoFieldInfo: payload.EncodeBytes(v1ListInfoBytes),
+				}},
+			},
+		}}, nil,
+	)
+
+	wh := &WorkflowHandler{config: &Config{StripV2ScheduleInfoMemo: dc.GetBoolPropertyFnFilteredByNamespace(true)}}
+	response, err := wh.listSchedulesChasm(
+		chasm.NewVisibilityManagerContext(context.Background(), chasmVisibilityManager),
+		&workflowservice.ListSchedulesRequest{MaximumPageSize: 10},
+		"test-namespace",
+		"test-namespace-id",
+		"",
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{"foo", scheduler.WorkflowIDPrefix + "foo", "legacy"}, []string{
+		response.Schedules[0].ScheduleId,
+		response.Schedules[1].ScheduleId,
+		response.Schedules[2].ScheduleId,
+	})
+}
+
+func TestListSchedulesChasmStripsScheduleInfoMemo(t *testing.T) {
+	v2ListInfo, err := payload.Encode(&schedulepb.ScheduleListInfo{Spec: &schedulepb.ScheduleSpec{}})
+	require.NoError(t, err)
+	v1ChasmMemo, err := payload.Encode(&schedulepb.ScheduleListInfo{})
+	require.NoError(t, err)
+	v1ListInfoBytes, err := (&schedulepb.ScheduleListInfo{Spec: &schedulepb.ScheduleSpec{}}).Marshal()
+	require.NoError(t, err)
+	scheduleInfo := payload.EncodeBytes(v1ListInfoBytes)
+	userValue := payload.EncodeString("v")
+
+	for _, tc := range []struct {
+		name          string
+		chasmMemo     *commonpb.Payload
+		memo          map[string]*commonpb.Payload
+		stripDisabled bool
+		wantFields    map[string]*commonpb.Payload
+	}{
+		{
+			name:       "v2 migrated with leaked ScheduleInfo only",
+			chasmMemo:  v2ListInfo,
+			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo},
+			wantFields: map[string]*commonpb.Payload{},
+		},
+		{
+			name:       "v2 migrated with leaked ScheduleInfo and user memo",
+			chasmMemo:  v2ListInfo,
+			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			wantFields: map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
+			name:       "v2 with user memo only",
+			chasmMemo:  v2ListInfo,
+			memo:       map[string]*commonpb.Payload{"k": userValue},
+			wantFields: map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
+			name:          "v2 migrated with leaked ScheduleInfo, kill switch off",
+			chasmMemo:     v2ListInfo,
+			memo:          map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			stripDisabled: true,
+			wantFields:    map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+		},
+		{
+			name:          "v1 with ScheduleInfo, kill switch off",
+			chasmMemo:     v1ChasmMemo,
+			memo:          map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			stripDisabled: true,
+			wantFields:    map[string]*commonpb.Payload{"k": userValue},
+		},
+		{
+			name:       "v1 with ScheduleInfo and user memo",
+			chasmMemo:  v1ChasmMemo,
+			memo:       map[string]*commonpb.Payload{scheduler.MemoFieldInfo: scheduleInfo, "k": userValue},
+			wantFields: map[string]*commonpb.Payload{"k": userValue},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chasmVisibilityManager := chasm.NewMockVisibilityManager(gomock.NewController(t))
+			chasmVisibilityManager.EXPECT().ListExecutions(gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&visibilityservice.ListChasmExecutionsResponse{Executions: []*chasmspb.VisibilityExecutionInfo{{
+					BusinessId: "sched",
+					ChasmMemo:  tc.chasmMemo,
+					Memo:       &commonpb.Memo{Fields: tc.memo},
+				}}}, nil,
+			)
+
+			wh := &WorkflowHandler{config: &Config{StripV2ScheduleInfoMemo: dc.GetBoolPropertyFnFilteredByNamespace(!tc.stripDisabled)}}
+			response, err := wh.listSchedulesChasm(
+				chasm.NewVisibilityManagerContext(context.Background(), chasmVisibilityManager),
+				&workflowservice.ListSchedulesRequest{MaximumPageSize: 10},
+				"test-namespace",
+				"test-namespace-id",
+				"",
+			)
+			require.NoError(t, err)
+			require.Len(t, response.Schedules, 1)
+			require.Equal(t, tc.wantFields, response.Schedules[0].GetMemo().GetFields())
+			require.NotNil(t, response.Schedules[0].GetInfo().GetSpec())
 		})
 	}
 }
@@ -96,12 +224,12 @@ func TestDescribeScheduleAnnotatesScheduledWorkflowWithTypes(t *testing.T) {
 	searchAttrProvider := makeSearchAttributesProviderStub(
 		controller,
 		map[string]enumspb.IndexedValueType{
-			"CustomKeywordField": enumspb.INDEXED_VALUE_TYPE_TEXT,
-			"CustomBoolField":    enumspb.INDEXED_VALUE_TYPE_BOOL,
+			"Keyword01": enumspb.INDEXED_VALUE_TYPE_TEXT,
+			"Bool01":    enumspb.INDEXED_VALUE_TYPE_BOOL,
 		},
 	)
 	response := makeResponseWithScheduledWorkflowAttributes(
-		map[string]string{"CustomKeywordField": "keyword", "CustomBoolField": "true"})
+		map[string]string{"Keyword01": "keyword", "Bool01": "true"})
 
 	h := makeWorkflowHandler(visibilityManager, searchAttrProvider)
 
@@ -111,9 +239,9 @@ func TestDescribeScheduleAnnotatesScheduledWorkflowWithTypes(t *testing.T) {
 		t.Fatalf("error %v", err)
 	}
 	assertScheduledWorkflowSearchAttributeHasAssociatedTypeOf(
-		t, response, "CustomKeywordField", enumspb.INDEXED_VALUE_TYPE_TEXT)
+		t, response, "Keyword01", enumspb.INDEXED_VALUE_TYPE_TEXT)
 	assertScheduledWorkflowSearchAttributeHasAssociatedTypeOf(
-		t, response, "CustomBoolField", enumspb.INDEXED_VALUE_TYPE_BOOL)
+		t, response, "Bool01", enumspb.INDEXED_VALUE_TYPE_BOOL)
 }
 
 func assertScheduledWorkflowSearchAttributeHasAssociatedTypeOf(
@@ -124,7 +252,15 @@ func assertScheduledWorkflowSearchAttributeHasAssociatedTypeOf(
 ) {
 	t.Helper()
 	attributes := getScheduledWorkflowSearchAttributes(response)
-	actualAttributeType := attributes.IndexedFields["AliasFor"+searchAttribute].Metadata[searchattribute.MetadataType]
+	if attributes == nil || attributes.IndexedFields == nil {
+		t.Fatal("response SearchAttributes or IndexedFields is nil")
+	}
+	key := "AliasFor" + searchAttribute
+	field, ok := attributes.IndexedFields[key]
+	if !ok {
+		t.Fatalf("IndexedFields missing key %q", key)
+	}
+	actualAttributeType := field.Metadata[searchattribute.MetadataType]
 	if string(actualAttributeType) != expectedType.String() {
 		t.Errorf(
 			"expected type %s for attribute %s, got %s",

@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/dgryski/go-farm"
+	otellog "go.opentelemetry.io/otel/log"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common/clock"
@@ -19,6 +20,7 @@ import (
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/quotas"
 	ctasks "go.temporal.io/server/common/tasks"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/configs"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/queues"
@@ -40,6 +42,9 @@ type (
 
 var Module = fx.Provide(
 	NewTaskFetcherFactory,
+	func() NamespaceThrottler {
+		return NoopNamespaceThrottler{}
+	},
 	func(m persistence.ExecutionManager) ExecutionManager {
 		return m
 	},
@@ -83,6 +88,9 @@ func eagerNamespaceRefresherProvider(
 	dataMerger nsreplication.NamespaceDataMerger,
 	admitter nsreplication.NamespaceReplicationAdmitter,
 	metricsHandler metrics.Handler,
+	testHooks testhooks.TestHooks,
+	resolverFactory namespace.ReplicationResolverFactory,
+	eventLogger otellog.Logger,
 ) EagerNamespaceRefresher {
 	return NewEagerNamespaceRefresher(
 		metadataManager,
@@ -95,9 +103,12 @@ func eagerNamespaceRefresherProvider(
 			dataMerger,
 			admitter,
 			logger,
+			testHooks,
 		),
+		resolverFactory,
 		clusterMetadata.GetCurrentClusterName(),
 		metricsHandler,
+		eventLogger,
 	)
 }
 
@@ -190,10 +201,7 @@ func replicationStreamLowPrioritySchedulerProvider(
 		if !ok {
 			return NewSequentialTaskQueueWithID(item)
 		}
-		parallelism := config.ReplicationLowPriorityTaskParallelism()
-		if parallelism < 1 {
-			parallelism = 1
-		}
+		parallelism := max(config.ReplicationLowPriorityTaskParallelism(), 1)
 		// 0..parallelism-1, stable for a given RunID. Different runs of the same workflow can share
 		// a slot, so up to P sequential queues (and workers) can progress them concurrently.
 		slot := int(farm.Fingerprint32([]byte(workflowKey.RunID)) % uint32(parallelism))
@@ -325,7 +333,7 @@ func streamReceiverMonitorProvider(
 	return NewStreamReceiverMonitor(
 		processToolBox,
 		taskConverter,
-		processToolBox.Config.EnableReplicationStream(),
+		processToolBox.Config.EnableReplicationStream() && processToolBox.ClusterMetadata.IsGlobalNamespaceEnabled(), // No global namespace = no ack manager
 	)
 }
 

@@ -3,8 +3,12 @@ package update
 import (
 	"context"
 
+	commonpb "go.temporal.io/api/common/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
 	updatepb "go.temporal.io/api/update/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/effect"
 )
@@ -13,7 +17,8 @@ type (
 	// UpdateStore represents the update package's requirements for reading Updates from the store.
 	UpdateStore interface {
 		VisitUpdates(visitor func(updID string, updInfo *persistencespb.UpdateInfo))
-		GetUpdateOutcome(ctx context.Context, updateID string) (*updatepb.Outcome, error)
+		GetCompletedUpdate(ctx context.Context, updateID string) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error)
+		GetUpdateNexusSerializationContext(updateID string) *nexuspb.PropagatedSerializationContext
 		GetCurrentVersion() int64
 		IsWorkflowExecutionRunning() bool
 	}
@@ -43,7 +48,34 @@ type (
 			resp *updatepb.Response,
 		) (*historypb.HistoryEvent, error)
 
+		// AddWorkflowExecutionOptionsUpdatedEvent writes a workflow execution
+		// options updated event. This is used to attach completion callbacks,
+		// request IDs, links, and per-update callback options to the workflow.
+		// The data may not be durable when this function returns.
+		AddWorkflowExecutionOptionsUpdatedEvent(
+			versioningOverride *workflowpb.VersioningOverride,
+			unsetVersioningOverride bool,
+			attachRequestID string,
+			attachCompletionCallbacks []*commonpb.Callback,
+			links []*commonpb.Link,
+			identity string,
+			priority *commonpb.Priority,
+			timeSkippingConfig *commonpb.TimeSkippingConfig,
+			timeSkippingUpdated bool,
+			workflowUpdateOptions []*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate,
+		) (*historypb.HistoryEvent, error)
+
 		// CanAddEvent returns true if an event can be added to the EventStore.
 		CanAddEvent() bool
+
+		// RejectWorkflowExecutionUpdate notifies the store that an update was
+		// rejected by the worker's validator. The store uses this to fire any
+		// completion callbacks that were registered at admission time and to
+		// clean up the update's mutable-state entry.
+		RejectWorkflowExecutionUpdate(updateID string, rejectionFailure *failurepb.Failure) error
+
+		// HasCallbackAttachment checks for an existing attachment before writing another event.
+		// Legacy-only executions deduplicate by request ID across the Workflow.
+		HasCallbackAttachment(updateID, requestID string) (bool, error)
 	}
 )

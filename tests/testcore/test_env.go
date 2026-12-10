@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -14,21 +15,33 @@ import (
 
 	"github.com/dgryski/go-farm"
 	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	sdkworker "go.temporal.io/sdk/worker"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/archiver/provider"
 	"go.temporal.io/server/common/authorization"
-	"go.temporal.io/server/common/debug"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/rpc/grpcfaults"
+	"go.temporal.io/server/common/rpc/httpfaults"
+	"go.temporal.io/server/common/testing/historyrequire"
 	"go.temporal.io/server/common/testing/taskpoller"
+	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testtelemetry"
 	"go.temporal.io/server/common/testing/testvars"
-	"google.golang.org/grpc"
+	"go.temporal.io/server/common/testing/updateutils"
+	"go.temporal.io/server/temporal"
 )
 
 // shardSalt is used to distribute functional tests across shards.
@@ -37,13 +50,12 @@ import (
 //go:embed shard_salt.txt
 var shardSalt string
 
-var (
-	_                  Env = (*TestEnv)(nil)
-	defaultTestTimeout     = 90 * time.Second * debug.TimeoutMultiplier
-)
+var _ Env = (*TestEnv)(nil)
 
 type Env interface {
-	// T returns the *testing.T. Deprecated: use the suite's T() method instead.
+	// T returns the *testing.T.
+	//
+	// Deprecated: use the suite's T() method instead.
 	T() *testing.T
 	Namespace() namespace.Name
 	NamespaceID() namespace.ID
@@ -52,18 +64,17 @@ type Env interface {
 	GetTestCluster() *TestCluster
 	CloseShard(namespaceID string, workflowID string)
 	OverrideDynamicConfig(setting dynamicconfig.GenericSetting, value any) (cleanup func())
+	// Deprecated: use the suite's Context() method instead.
 	Context() context.Context
 	InjectHook(hook testhooks.Hook) (cleanup func())
 }
 
-type TestEnv struct {
-	*FunctionalTestBase
+type HistoryReader = historyrequire.Reader
 
-	// Shadows FunctionalTestBase.Assertions with a per-test instance bound to
-	// this TestEnv's own *testing.T, avoiding data races when parallel tests
-	// share the same *FunctionalTestBase cluster.
-	// TODO: remove once all tests are migrated to TestEnv (and no longer use FunctionalTestBase directly).
-	*require.Assertions
+type TestEnv struct {
+	functionalTestBase *functionalTestBase
+	HistoryReader
+	updateutils.UpdateUtils
 
 	Logger log.Logger
 
@@ -73,7 +84,6 @@ type TestEnv struct {
 	taskPoller     *taskpoller.TaskPoller
 	t              *testing.T
 	tv             *testvars.TestVars
-	ctx            context.Context
 	dedicatedGuard *dedicatedClusterGuard
 
 	sdkClientOnce sync.Once
@@ -86,13 +96,34 @@ type TestEnv struct {
 type TestOption func(*testOptions)
 
 type testOptions struct {
-	dedicatedCluster      bool
-	dynamicConfigSettings []dynamicConfigOverride
+	testTimeout              time.Duration
+	dedicatedCluster         bool
+	needWorkerService        bool
+	dedicatedReason          string
+	disableTestloggerFailure bool
+	dynamicConfigSettings    []dynamicConfigOverride
+	clusterOptions           []TestClusterOption
+	testVars                 func(*testvars.TestVars) *testvars.TestVars
+	historyTaskRecorder      bool
+	persistenceFaults        []PersistenceFault
+	// t is the test passed to NewEnv. This allows testOptions hooks to
+	// be able to access t, i.e., to register a t.Cleanup(...) hook in
+	// an option function
+	t *testing.T
 }
 
 type dynamicConfigOverride struct {
 	setting dynamicconfig.GenericSetting
 	value   any
+}
+
+type versionHeadersContextKey struct{}
+
+// WithTestTimeout sets the timeout for the environment's test context.
+func WithTestTimeout(timeout time.Duration) TestOption {
+	return func(o *testOptions) {
+		o.testTimeout = timeout
+	}
 }
 
 // WithDedicatedCluster requests a dedicated (non-shared) cluster for the test.
@@ -103,9 +134,115 @@ func WithDedicatedCluster() TestOption {
 	}
 }
 
+// WithSpanExporter enables OpenTelemetry tracing with exporter on a dedicated test cluster.
+func WithSpanExporter(exporter sdktrace.SpanExporter) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, withSpanExporter(exporter))
+		o.dedicatedReason = "span exporter configured"
+	}
+}
+
+// WithDisableTestloggerFailure disables the test logger's behavior of failing
+// the test when an error log matches a registered expectation (e.g. soft-assert
+// errors tagged with the failed-assertion marker). Use for tests that intentionally
+// trigger and then verify soft-assert errors. Implies WithDedicatedCluster,
+// because FailOnError is cluster-wide and disabling it on a shared cluster may
+// hide failures in concurrent tests.
+func WithDisableTestloggerFailure() TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.disableTestloggerFailure = true
+		o.dedicatedReason = "testlogger failures disabled"
+	}
+}
+
 // Deprecated: this option is no longer required and will be removed once all callers have been updated.
 func WithSdkWorker() TestOption {
 	return func(o *testOptions) {
+	}
+}
+
+// WithTestVars customizes the default test variables for the environment.
+func WithTestVars(fn func(*testvars.TestVars) *testvars.TestVars) TestOption {
+	return func(o *testOptions) {
+		o.testVars = fn
+	}
+}
+
+// WithWorkerService enables the system worker service. The service is off by
+// default to avoid the worker overhead. This implies a dedicated cluster.
+func WithWorkerService(reason string) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.needWorkerService = true
+		o.dedicatedReason = "worker service required: " + reason
+	}
+}
+
+// WithMTLS enables mutual TLS on the test's cluster. This implies a dedicated
+// cluster, since the TLS configuration cannot be shared across tests.
+func WithMTLS() TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, withMTLS())
+		o.dedicatedReason = "mTLS enabled"
+	}
+}
+
+// WithArchival enables archival on the test's cluster. This implies a dedicated
+// cluster because archival is configured at the cluster level.
+func WithArchival() TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, withArchivalConfig())
+		o.dedicatedReason = "archival enabled"
+	}
+}
+
+// WithCustomArchivers configures custom history and visibility archiver factories
+// on the test's cluster. This implies a dedicated cluster because the factories are
+// configured at the cluster level.
+func WithCustomArchivers(historyFactory provider.CustomHistoryArchiverFactory, visibilityFactory provider.CustomVisibilityArchiverFactory) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, func(params *testClusterParams) {
+			params.AdditionalServerOptions = append(params.AdditionalServerOptions,
+				temporal.WithCustomHistoryArchiverFactory(historyFactory),
+				temporal.WithCustomVisibilityArchiverFactory(visibilityFactory),
+			)
+		})
+		o.dedicatedReason = "custom archivers used"
+	}
+}
+
+// WithLogger sets a custom logger for the test's cluster, letting a test intercept
+// server log output. This implies a dedicated cluster, since a custom logger cannot
+// be shared across tests.
+func WithLogger(logger log.Logger) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, WithClusterLogger(logger))
+		o.dedicatedReason = "custom logger used"
+	}
+}
+
+// WithHistoryShardCount sets the number of history shards for the test's cluster.
+// This implies a dedicated cluster, since shard count cannot be changed on a shared cluster.
+func WithHistoryShardCount(n int32) TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, WithNumHistoryShards(n))
+		o.dedicatedReason = "custom history shard count used"
+	}
+}
+
+func WithHistoryTaskRecorder() TestOption {
+	return func(o *testOptions) {
+		o.dedicatedCluster = true
+		o.clusterOptions = append(o.clusterOptions, WithClusterHistoryTaskRecorder())
+		o.dedicatedReason = "task queue recorder used"
+		o.historyTaskRecorder = true
 	}
 }
 
@@ -131,11 +268,22 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 	// Check test sharding early, before any expensive operations.
 	checkTestShard(t)
 
-	var options testOptions
+	options := testOptions{t: t}
 	for _, opt := range opts {
 		opt(&options)
 	}
+
+	// Create the test context before any expensive setup, so that the deadline
+	// extension below can compensate for the time setup takes.
+	// Must precede decorator registration, which otherwise fixes the default timeout.
+	testcontext.For(t, testcontext.WithTimeout(options.testTimeout))
+	testtelemetry.AttachTestName(t)
+	ctx := testcontext.For(t)
+
 	dedicatedGuard := newDedicatedClusterGuard(options.dedicatedCluster)
+	if options.dedicatedReason != "" {
+		dedicatedGuard.record(options.dedicatedReason)
+	}
 
 	// For dedicated clusters, pass all dynamic config settings at cluster creation.
 	var startupConfig map[dynamicconfig.Key]any
@@ -149,14 +297,21 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 		}
 	}
 
-	// Obtain the test cluster from the pool.
-	base := testClusterPool.get(t, options.dedicatedCluster, startupConfig)
+	// Obtain the test cluster from the router.
+	base := testClusterRouter.get(t, clusterRequest{
+		dedicated:         options.dedicatedCluster,
+		needWorkerService: options.needWorkerService,
+		dedicatedReason:   options.dedicatedReason,
+		dynamicConfig:     startupConfig,
+		clusterOpts:       options.clusterOptions,
+	})
 	cluster := base.GetTestCluster()
 
 	// Create a dedicated namespace for the test to help with test isolation.
 	baseName := strings.ReplaceAll(t.Name(), "/", "-")
 	ns := namespace.Name(RandomizeStr(baseName))
 	nsID, err := base.RegisterNamespace(
+		ctx,
 		ns,
 		1, // 1 day retention
 		enumspb.ARCHIVAL_STATE_DISABLED,
@@ -167,31 +322,58 @@ func NewEnv(t *testing.T, opts ...TestOption) *TestEnv {
 		t.Fatalf("Failed to register namespace: %v", err)
 	}
 
+	tv := testvars.New(t)
+	if options.testVars != nil {
+		tv = options.testVars(tv)
+	}
+
+	// Attach version headers decorator to the test context.
+	testcontext.AttachDecorator(t, versionHeadersContextKey{}, headers.SetVersions)
+
+	// Restore as much of the test's timeout budget as the context's ceiling
+	// allows, now that setup is done.
+	testcontext.EnsureRemaining(testcontext.For(t), t, testcontext.DefaultTimeout())
+
+	frontendClient := cluster.FrontendClient()
 	env := &TestEnv{
-		FunctionalTestBase: base,
-		Assertions:         require.New(t),
+		functionalTestBase: base,
+		HistoryReader:      historyrequire.NewReader(frontendClient, ns),
+		UpdateUtils:        updateutils.New(t),
 		cluster:            cluster,
 		nsName:             ns,
 		nsID:               nsID,
 		Logger:             base.Logger,
-		taskPoller:         taskpoller.New(t, cluster.FrontendClient(), ns.String()),
+		taskPoller:         taskpoller.New(t, frontendClient, ns.String()),
 		t:                  t,
-		tv:                 testvars.New(t),
-		ctx:                setupTestTimeoutWithContext(t),
+		tv:                 tv,
 		sdkWorkerTQ:        RandomizeStr("tq-" + t.Name()),
 		dedicatedGuard:     dedicatedGuard,
 	}
 	t.Cleanup(func() {
-		if err := env.dedicatedGuard.validate(); err != nil && !t.Failed() {
+		defer func() { dedicatedGuard = nil }()
+		if err := dedicatedGuard.validate(); err != nil && !t.Failed() {
 			t.Fatal(err)
 		}
 	})
+
+	if options.disableTestloggerFailure {
+		tl, ok := base.Logger.(*testlogger.TestLogger)
+		if !ok {
+			t.Fatalf("WithDisableTestloggerFailure requires a *testlogger.TestLogger logger, got %T", base.Logger)
+		}
+		prev := tl.FailOnError(false)
+		t.Cleanup(func() { tl.FailOnError(prev) })
+	}
 
 	// For shared clusters, apply all dynamic config settings as overrides.
 	if !options.dedicatedCluster && len(options.dynamicConfigSettings) > 0 {
 		for _, override := range options.dynamicConfigSettings {
 			env.OverrideDynamicConfig(override.setting, override.value)
 		}
+	}
+	if options.historyTaskRecorder {
+		recorder := cluster.GetHistoryTaskRecorder()
+		require.NotNil(t, recorder)
 	}
 
 	return env
@@ -206,18 +388,74 @@ func (e *TestEnv) NamespaceID() namespace.ID {
 	return e.nsID
 }
 
+func (e *TestEnv) GetTestCluster() *TestCluster {
+	return e.cluster
+}
+
+func (e *TestEnv) GetTestClusterConfig() *TestClusterConfig {
+	return e.functionalTestBase.testClusterConfig
+}
+
+func (e *TestEnv) FrontendClient() workflowservice.WorkflowServiceClient {
+	return e.cluster.FrontendClient()
+}
+
+func (e *TestEnv) AdminClient() adminservice.AdminServiceClient {
+	return e.cluster.AdminClient()
+}
+
+func (e *TestEnv) OperatorClient() operatorservice.OperatorServiceClient {
+	return e.cluster.OperatorClient()
+}
+
+func (e *TestEnv) HttpAPIAddress() string { //nolint:staticcheck // ST1003: preserve the existing TestEnv method name.
+	return e.functionalTestBase.HttpAPIAddress()
+}
+
+func (e *TestEnv) ExternalNamespace() namespace.Name {
+	return e.functionalTestBase.ExternalNamespace()
+}
+
+func (e *TestEnv) FrontendGRPCAddress() string {
+	return e.functionalTestBase.FrontendGRPCAddress()
+}
+
+func (e *TestEnv) RegisterNamespace(
+	ctx context.Context,
+	nsName namespace.Name,
+	retentionDays int32,
+	archivalState enumspb.ArchivalState,
+	historyArchivalURI string,
+	visibilityArchivalURI string,
+) (namespace.ID, error) {
+	return e.functionalTestBase.RegisterNamespace(ctx, nsName, retentionDays, archivalState, historyArchivalURI, visibilityArchivalURI)
+}
+
+func (e *TestEnv) SendSignal(nsName namespace.Name, execution *commonpb.WorkflowExecution, signalName string,
+	input *commonpb.Payloads, identity string) error {
+	_, err := e.FrontendClient().SignalWorkflowExecution(NewContext(), &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace:         nsName.String(),
+		WorkflowExecution: execution,
+		SignalName:        signalName,
+		Input:             input,
+		Identity:          identity,
+	})
+
+	return err
+}
+
 // InjectHook sets a test hook inside the cluster.
 //
 // It auto-detects the scope from the hook:
 // - For namespace-scoped hooks: scopes it to the test's namespace
-// - For global hooks: requires a dedicated cluster (fails early if used on shared cluster)
+// - For global hooks: requires a dedicated cluster, except for suite-scoped legacy clusters.
 func (e *TestEnv) InjectHook(hook testhooks.Hook) (cleanup func()) {
 	var scope any
 	switch hook.Scope() {
 	case testhooks.ScopeNamespace:
 		scope = e.nsID
 	case testhooks.ScopeGlobal:
-		if e.isShared {
+		if e.functionalTestBase.isShared && !testClusterRouter.hasSuiteScoped(e.t) {
 			e.t.Fatal("InjectHook: global hooks require a dedicated cluster; use testcore.WithDedicatedCluster()")
 		}
 		e.dedicatedGuard.record("global hook injected")
@@ -232,7 +470,7 @@ func (e *TestEnv) SetOnAuthorize(
 	fn func(context.Context, *authorization.Claims, *authorization.CallTarget) (authorization.Result, error),
 ) {
 	e.t.Helper()
-	if e.isShared {
+	if e.functionalTestBase.isShared {
 		e.t.Fatal("SetOnAuthorize cannot be called on a shared cluster; use testcore.WithDedicatedCluster()")
 	}
 	e.dedicatedGuard.record("authorization callback")
@@ -244,7 +482,7 @@ func (e *TestEnv) SetOnAuthorize(
 
 func (e *TestEnv) SetOnGetClaims(fn func(*authorization.AuthInfo) (*authorization.Claims, error)) {
 	e.t.Helper()
-	if e.isShared {
+	if e.functionalTestBase.isShared {
 		e.t.Fatal("SetOnGetClaims cannot be called on a shared cluster; use testcore.WithDedicatedCluster()")
 	}
 	e.dedicatedGuard.record("authorization callback")
@@ -258,34 +496,97 @@ func (e *TestEnv) TaskPoller() *taskpoller.TaskPoller {
 	return e.taskPoller
 }
 
-// NoError asserts that err is nil.
-// Deprecated: use require.NoError with the parent test or suite instead.
-// TODO: remove once all tests are migrated to TestEnv (and no longer use FunctionalTestBase directly).
-func (e *TestEnv) NoError(err error, msgAndArgs ...any) {
-	e.Assertions.NoError(err, msgAndArgs...)
-}
-
-// Error asserts that err is not nil.
-// Deprecated: use require.Error with the parent test or suite instead.
-// TODO: remove once all tests are migrated to TestEnv (and no longer use FunctionalTestBase directly).
-func (e *TestEnv) Error(err error, msgAndArgs ...any) {
-	e.Assertions.Error(err, msgAndArgs...)
-}
-
 // Run executes a subtest.
+//
 // Deprecated: use the suite's Run method instead.
-// TODO: remove once all tests are migrated to TestEnv (and no longer use FunctionalTestBase directly).
+// TODO: remove once all tests are migrated to TestEnv (and no longer use functionalTestBase directly).
 func (e *TestEnv) Run(name string, subtest func()) bool {
-	return e.FunctionalTestBase.Run(name, subtest)
+	return e.functionalTestBase.Run(name, subtest)
 }
 
-// T returns the *testing.T. Deprecated: use the suite's T() method instead.
+// T returns the *testing.T.
+//
+// Deprecated: use the suite's T() method instead.
 func (e *TestEnv) T() *testing.T {
 	return e.t
 }
 
 func (e *TestEnv) Tv() *testvars.TestVars {
 	return e.tv
+}
+
+// InjectRequestFault registers a pre-handler gRPC fault injection scoped to this test's namespace.
+// Requests match either the namespace ID or name filter, depending on which
+// namespace field they expose. Requests without either field are ignored.
+// Returns a cleanup function that disables the fault.
+func (e *TestEnv) InjectRequestFault(fault RequestFault) func() {
+	scope := grpcfaults.Scope{
+		NamespaceID:   e.nsID,
+		NamespaceName: e.nsName,
+	}
+	tracker := newFaultTracker(e.t)
+	unregister := e.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterRequestCallback(scope, func(_ context.Context, _ string, req any) *grpcfaults.Outcome {
+		if injectedErr := fault(req); injectedErr != nil {
+			tracker.markFired(req)
+			return &grpcfaults.Outcome{Error: injectedErr}
+		}
+		return nil
+	})
+	return tracker.attach(unregister)
+}
+
+// InjectResponseFault registers a post-handler gRPC fault injection scoped to this test's namespace.
+// Requests match either the namespace ID or name filter, depending on which
+// namespace field they expose. Requests without either field are ignored.
+// Returns a cleanup function that disables the fault.
+func (e *TestEnv) InjectResponseFault(fault ResponseFault) func() {
+	scope := grpcfaults.Scope{
+		NamespaceID:   e.nsID,
+		NamespaceName: e.nsName,
+	}
+	tracker := newFaultTracker(e.t)
+	unregister := e.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterResponseCallback(scope, func(_ context.Context, _ string, req, resp any, err error) *grpcfaults.Outcome {
+		if injectedErr := fault(req, resp, err); injectedErr != nil {
+			tracker.markFired(req)
+			return &grpcfaults.Outcome{Error: injectedErr}
+		}
+		return nil
+	})
+	return tracker.attach(unregister)
+}
+
+// InjectHTTPRequestFault registers a fault for HTTP requests in this namespace.
+func (e *TestEnv) InjectHTTPRequestFault(fault HTTPRequestFault) func() {
+	scope := httpfaults.Scope{
+		NamespaceID:   e.nsID,
+		NamespaceName: e.nsName,
+	}
+	tracker := newFaultTracker(e.t)
+	unregister := e.GetTestCluster().Host().GetHTTPFaultGenerator().RegisterRequestCallback(scope, func(ctx context.Context, _ string, req *httpfaults.Request) *httpfaults.Outcome {
+		if outcome := fault(ctx, req.Raw); outcome != nil {
+			tracker.markFired(req.Raw)
+			return outcome
+		}
+		return nil
+	})
+	return tracker.attach(unregister)
+}
+
+// InjectHTTPResponseFault registers a fault for HTTP results in this namespace.
+func (e *TestEnv) InjectHTTPResponseFault(fault HTTPResponseFault) func() {
+	scope := httpfaults.Scope{
+		NamespaceID:   e.nsID,
+		NamespaceName: e.nsName,
+	}
+	tracker := newFaultTracker(e.t)
+	unregister := e.GetTestCluster().Host().GetHTTPFaultGenerator().RegisterResponseCallback(scope, func(ctx context.Context, _ string, req *httpfaults.Request, resp *http.Response, callErr error) *httpfaults.Outcome {
+		if outcome := fault(ctx, req.Raw, resp, callErr); outcome != nil {
+			tracker.markFired(req.Raw)
+			return outcome
+		}
+		return nil
+	})
+	return tracker.attach(unregister)
 }
 
 // Context returns the test-level timeout context with RPC version headers already included.
@@ -296,28 +597,12 @@ func (e *TestEnv) Tv() *testvars.TestVars {
 //
 //	ctx, cancel := context.WithTimeout(env.Context(), 10*time.Second)
 //	defer cancel()
+//
+// The context is deliberately not cached; see [testcontext.EnsureRemaining].
+//
+// Deprecated: use the suite's Context() method instead.
 func (e *TestEnv) Context() context.Context {
-	return e.ctx
-}
-
-// WaitForChannel waits for ch to receive using the TestEnv context.
-func (e *TestEnv) WaitForChannel(ch <-chan struct{}) {
-	e.t.Helper()
-	select {
-	case <-ch:
-	case <-e.ctx.Done():
-		e.FailNow("context timeout while waiting for channel")
-	}
-}
-
-// SendToChannel sends to ch using the TestEnv context.
-func (e *TestEnv) SendToChannel(ch chan<- struct{}) {
-	e.t.Helper()
-	select {
-	case ch <- struct{}{}:
-	case <-e.ctx.Done():
-		e.FailNow("context timeout while sending to channel")
-	}
+	return testcontext.For(e.t)
 }
 
 // SdkClient returns the SDK client. It is lazily initialized on the first call.
@@ -333,19 +618,15 @@ func (e *TestEnv) SdkClient() sdkclient.Client {
 			clientOptions.ConnectionOptions.TLS = provider.FrontendClientConfig
 		}
 
-		if interceptor := e.cluster.host.grpcClientInterceptor; interceptor != nil {
-			clientOptions.ConnectionOptions.DialOptions = []grpc.DialOption{
-				grpc.WithUnaryInterceptor(interceptor.Unary()),
-				grpc.WithStreamInterceptor(interceptor.Stream()),
-			}
-		}
-
-		var err error
-		e.sdkClient, err = sdkclient.Dial(clientOptions)
+		client, err := sdkclient.Dial(clientOptions)
 		if err != nil {
 			e.t.Fatalf("Failed to create SDK client: %v", err)
 		}
-		e.t.Cleanup(func() { e.sdkClient.Close() })
+		e.sdkClient = client
+		e.t.Cleanup(func() {
+			client.Close()
+			client = nil
+		})
 	})
 	return e.sdkClient
 }
@@ -354,11 +635,15 @@ func (e *TestEnv) SdkClient() sdkclient.Client {
 func (e *TestEnv) SdkWorker() sdkworker.Worker {
 	e.sdkWorkerOnce.Do(func() {
 		client := e.SdkClient() // Ensure client is initialized
-		e.sdkWorker = sdkworker.New(client, e.sdkWorkerTQ, sdkworker.Options{})
-		if err := e.sdkWorker.Start(); err != nil {
+		worker := sdkworker.New(client, e.sdkWorkerTQ, sdkworker.Options{})
+		if err := worker.Start(); err != nil {
 			e.t.Fatalf("Failed to start SDK worker: %v", err)
 		}
-		e.t.Cleanup(func() { e.sdkWorker.Stop() })
+		e.sdkWorker = worker
+		e.t.Cleanup(func() {
+			worker.Stop()
+			worker = nil
+		})
 	})
 	return e.sdkWorker
 }
@@ -372,7 +657,7 @@ func (e *TestEnv) WorkerTaskQueue() string {
 // For settings that can be namespace-scoped, a namespace constraint is applied.
 // All others cannot be applied to a shared cluster and require `WithDedicatedCluster`.
 func (e *TestEnv) OverrideDynamicConfig(setting dynamicconfig.GenericSetting, value any) (cleanup func()) {
-	if e.isShared {
+	if e.functionalTestBase.isShared {
 		if !canBeNamespaceScoped(setting.Precedence()) {
 			e.t.Fatalf("OverrideDynamicConfig for setting %s (precedence %v) cannot be called on a shared cluster; use testcore.WithDedicatedCluster()", setting.Key(), setting.Precedence())
 		}
@@ -398,11 +683,27 @@ func (e *TestEnv) OverrideDynamicConfig(setting dynamicconfig.GenericSetting, va
 	return e.cluster.host.overrideDynamicConfigForTest(e.t, setting.Key(), value)
 }
 
+// StartNamespaceLogCapture starts a log capture scoped to this test environment's namespace.
+func (e *TestEnv) StartNamespaceLogCapture() *testlogger.Capture {
+	testLogger, ok := e.Logger.(*testlogger.TestLogger)
+	if !ok {
+		e.t.Fatalf("StartNamespaceLogCapture requires a *testlogger.TestLogger logger, got %T", e.Logger)
+	}
+	capture := testLogger.StartCapture(
+		tag.WorkflowNamespace(e.Namespace().String()),
+		tag.WorkflowNamespaceID(e.NamespaceID().String()),
+	)
+	e.t.Cleanup(func() {
+		testLogger.StopCapture(capture)
+	})
+	return capture
+}
+
 // StartGlobalMetricCapture starts a cluster-global metrics capture for this test and automatically stops it during cleanup.
 // Metric capture is cluster-global, so it is only safe on dedicated clusters.
 // Misuse detection is best-effort and only applies to queried metrics that produced recordings.
 func (e *TestEnv) StartGlobalMetricCapture() *GlobalMetricCapture {
-	if e.isShared {
+	if e.functionalTestBase.isShared {
 		e.t.Fatal("StartGlobalMetricCapture cannot be called on a shared cluster; use testcore.WithDedicatedCluster()")
 	}
 	e.dedicatedGuard.record("global metric capture") // note that globalCapture has its own misuse detection
@@ -422,8 +723,8 @@ func (e *TestEnv) StartGlobalMetricCapture() *GlobalMetricCapture {
 }
 
 // StartNamespaceMetricCapture starts a metrics capture scoped to this test's namespace.
-// Namespace captures are safe on shared clusters because reads are restricted to
-// per-metric namespace-filtered iteration and reject non-namespaced metrics.
+// Namespace captures are safe on shared clusters because recordings are filtered
+// to this namespace as they are captured, and non-namespaced metrics are rejected on read.
 func (e *TestEnv) StartNamespaceMetricCapture() *NamespaceMetricCapture {
 	return e.StartNamespaceMetricCaptureFor(e.Namespace().String())
 }
@@ -435,25 +736,25 @@ func (e *TestEnv) StartNamespaceMetricCaptureFor(namespaceName string) *Namespac
 		e.t.Fatal("StartNamespaceMetricCapture is unavailable because metrics capture is not enabled on this cluster")
 	}
 
-	capture := handler.StartCapture()
+	capture := newNamespaceMetricCapture(handler, namespaceName)
 	e.t.Cleanup(func() {
-		handler.StopCapture(capture)
+		handler.StopCapture(capture.capture)
 	})
-	return newNamespaceMetricCapture(capture, namespaceName)
+	return capture
 }
 
 // CloseShard closes the shard that contains the given workflow.
 // This is a cluster-global operation and cannot be called on shared clusters.
 func (e *TestEnv) CloseShard(namespaceID string, workflowID string) {
-	if e.isShared {
+	if e.functionalTestBase.isShared {
 		e.t.Fatalf("CloseShard cannot be called on a shared cluster; use testcore.WithDedicatedCluster()")
 	}
 	e.dedicatedGuard.record("shard closed")
-	shardID := common.WorkflowIDToHistoryShard(namespaceID, workflowID, e.testClusterConfig.HistoryConfig.NumHistoryShards)
+	shardID := common.WorkflowIDToHistoryShard(namespaceID, workflowID, e.GetTestClusterConfig().HistoryConfig.NumHistoryShards)
 	_, err := e.AdminClient().CloseShard(NewContext(), &adminservice.CloseShardRequest{
 		ShardId: shardID,
 	})
-	e.NoError(err)
+	require.NoError(e.t, err)
 }
 
 func canBeNamespaceScoped(p dynamicconfig.Precedence) bool {

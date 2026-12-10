@@ -10,17 +10,149 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	"go.temporal.io/api/serviceerror"
+	"go.temporal.io/api/workflowservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
+	"go.temporal.io/server/common/backoff"
+	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
+
+func TestAllowsTimeSkipping(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name             string
+		status           nexusoperationpb.OperationStatus
+		withCancellation bool
+		want             bool
+	}{
+		{name: "scheduled", status: nexusoperationpb.OPERATION_STATUS_SCHEDULED},
+		{name: "started", status: nexusoperationpb.OPERATION_STATUS_STARTED},
+		{name: "backing off", status: nexusoperationpb.OPERATION_STATUS_BACKING_OFF, want: true},
+		{name: "backing off with cancellation", status: nexusoperationpb.OPERATION_STATUS_BACKING_OFF, withCancellation: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			op := NewOperation(&nexusoperationpb.OperationState{Status: test.status})
+			if test.withCancellation {
+				op.Cancellation = chasm.NewComponentField[*Cancellation](nil, newCancellation(&nexusoperationpb.CancellationState{}))
+			}
+
+			require.Equal(t, test.want, op.AllowsTimeSkipping(&chasm.MockContext{}))
+		})
+	}
+}
+
+func TestRequestCancelDeduplicationAfterTerminalState(t *testing.T) {
+	const requestID = "cancel-request-id"
+
+	newCanceledOperation := func() (*Operation, *chasm.MockMutableContext) {
+		ctx := &chasm.MockMutableContext{}
+		op := newTestOperation()
+		op.Status = nexusoperationpb.OPERATION_STATUS_CANCELED
+		op.Cancellation = chasm.NewComponentField(
+			ctx,
+			newCancellation(&nexusoperationpb.CancellationState{
+				RequestId: requestID,
+			}),
+		)
+		return op, ctx
+	}
+
+	t.Run("same request", func(t *testing.T) {
+		// With the same RequestId, the cancellation is idempotent, and returns a successful response.
+		op, ctx := newCanceledOperation()
+
+		err := op.RequestCancel(ctx, &nexusoperationpb.CancellationState{
+			RequestId: requestID,
+		})
+
+		require.NoError(t, err)
+		require.Equal(t, nexusoperationpb.OPERATION_STATUS_CANCELED, op.Status)
+	})
+
+	t.Run("new request", func(t *testing.T) {
+		// With a new RequestId, the operation now fails. It is already completed.
+		op, ctx := newCanceledOperation()
+
+		err := op.RequestCancel(ctx, &nexusoperationpb.CancellationState{
+			RequestId: "new-request-id",
+		})
+
+		require.ErrorIs(t, err, ErrOperationAlreadyCompleted)
+		require.Equal(t, nexusoperationpb.OPERATION_STATUS_CANCELED, op.Status)
+	})
+}
+
+func TestTerminate(t *testing.T) {
+	t.Parallel()
+
+	newOpWithStatus := func(status nexusoperationpb.OperationStatus) (*Operation, *chasm.MockMutableContext) {
+		ctx := &chasm.MockMutableContext{
+			MockContext: chasm.MockContext{
+				HandleNow: func(chasm.Component) time.Time { return defaultTime },
+				HandleNamespaceEntry: func() *namespace.Namespace {
+					return namespace.NewNamespaceForTest(
+						&persistencespb.NamespaceInfo{Name: "ns-name"}, nil, false, nil, 0,
+					)
+				},
+				GoCtx: context.WithValue(context.Background(), OperationContextKey, &OperationContext{
+					MetricTagConfig: dynamicconfig.GetTypedPropertyFn(NexusMetricTagConfig{}),
+				}),
+			},
+		}
+		op := newTestOperation()
+		op.Status = status
+		return op, ctx
+	}
+
+	t.Run("TerminatesARunningOperation", func(t *testing.T) {
+		op, ctx := newOpWithStatus(nexusoperationpb.OPERATION_STATUS_STARTED)
+
+		_, err := op.Terminate(ctx, chasm.TerminateComponentRequest{RequestID: "req-id"})
+		require.NoError(t, err)
+		require.Equal(t, nexusoperationpb.OPERATION_STATUS_TERMINATED, op.Status)
+	})
+
+	// Terminating an operation that already reached a terminal outcome is a FailedPrecondition.
+	for _, status := range []nexusoperationpb.OperationStatus{
+		nexusoperationpb.OPERATION_STATUS_SUCCEEDED,
+		nexusoperationpb.OPERATION_STATUS_CANCELED,
+		nexusoperationpb.OPERATION_STATUS_FAILED,
+		nexusoperationpb.OPERATION_STATUS_TIMED_OUT,
+	} {
+		t.Run("Rejects"+status.String(), func(t *testing.T) {
+			op, ctx := newOpWithStatus(status)
+
+			_, err := op.Terminate(ctx, chasm.TerminateComponentRequest{RequestID: "req-id"})
+			require.ErrorIs(t, err, ErrOperationAlreadyCompleted)
+			require.Equal(t, status, op.Status)
+		})
+	}
+
+	t.Run("IsIdempotentForTheSameRequestID", func(t *testing.T) {
+		op, ctx := newOpWithStatus(nexusoperationpb.OPERATION_STATUS_STARTED)
+
+		_, err := op.Terminate(ctx, chasm.TerminateComponentRequest{RequestID: "req-id"})
+		require.NoError(t, err)
+		_, err = op.Terminate(ctx, chasm.TerminateComponentRequest{RequestID: "req-id"})
+		require.NoError(t, err)
+	})
+}
 
 func TestIsWaitStageReached(t *testing.T) {
 	t.Parallel()
@@ -114,6 +246,17 @@ func TestHandleNexusCompletion(t *testing.T) {
 		require.NoError(t, TransitionStarted.Apply(op, ctx, EventStarted{OperationToken: "tok"}))
 		return op
 	}
+	newBackingOffOp := func(t *testing.T, ctx *chasm.MockMutableContext) *Operation {
+		t.Helper()
+		op := newScheduledTestOperation(t, ctx)
+		require.NoError(t, transitionAttemptFailed.Apply(op, ctx, EventAttemptFailed{
+			Failure: &failurepb.Failure{
+				Message: "retryable failure",
+			},
+			RetryPolicy: backoff.NewConstantDelayRetryPolicy(time.Minute),
+		}))
+		return op
+	}
 	ctrl := gomock.NewController(t)
 	nsRegistry := namespace.NewMockRegistry(ctrl)
 	nsRegistry.EXPECT().GetNamespaceName(namespace.ID("ns-id")).Return(namespace.Name("ns-name"), nil).AnyTimes()
@@ -134,6 +277,24 @@ func TestHandleNexusCompletion(t *testing.T) {
 			},
 		}
 	}
+
+	t.Run("InvalidRequestID", func(t *testing.T) {
+		for _, tc := range []struct{ name, requestID string }{
+			{"empty", ""},
+			{"mismatched", "other-request-id"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ctx := newCtx()
+				op := newScheduledTestOperation(t, ctx)
+				err := op.HandleNexusCompletion(ctx, &persistencespb.ChasmNexusCompletion{
+					RequestId: tc.requestID,
+					Outcome:   &persistencespb.ChasmNexusCompletion_Success{Success: mustToPayload(t, "result")},
+				})
+				require.ErrorAs(t, err, new(*serviceerror.NotFound))
+				require.Equal(t, nexusoperationpb.OPERATION_STATUS_SCHEDULED, op.GetStatus())
+			})
+		}
+	})
 
 	t.Run("Success", func(t *testing.T) {
 		t.Run("AfterStarted", func(t *testing.T) {
@@ -181,6 +342,29 @@ func TestHandleNexusCompletion(t *testing.T) {
 			require.Equal(t, nexusoperationpb.OPERATION_STATUS_SUCCEEDED, op.GetStatus())
 			require.Equal(t, "tok", op.GetOperationToken())
 			require.Equal(t, defaultTime, op.GetStartedTime().AsTime())
+		})
+
+		t.Run("CompletionDuringRetryBackoff", func(t *testing.T) {
+			ctx := newCtx()
+			op := newBackingOffOp(t, ctx)
+			startTime := defaultTime.Add(-time.Second)
+
+			err := op.HandleNexusCompletion(ctx, &persistencespb.ChasmNexusCompletion{
+				StartTime:      timestamppb.New(startTime),
+				RequestId:      op.GetRequestId(),
+				OperationToken: "tok",
+				Outcome: &persistencespb.ChasmNexusCompletion_Success{
+					Success: mustToPayload(t, "result"),
+				},
+			})
+
+			require.NoError(t, err)
+			require.Equal(t, nexusoperationpb.OPERATION_STATUS_SUCCEEDED, op.GetStatus())
+			require.Equal(t, "tok", op.GetOperationToken())
+			require.Equal(t, startTime, op.GetStartedTime().AsTime())
+			require.Equal(t, startTime, op.GetLastAttemptCompleteTime().AsTime())
+			require.Nil(t, op.GetLastAttemptFailure())
+			require.Nil(t, op.GetNextAttemptScheduleTime())
 		})
 	})
 
@@ -261,6 +445,105 @@ func TestHandleNexusCompletion(t *testing.T) {
 	})
 }
 
+func TestDescribeCircuitBreaker(t *testing.T) {
+	t.Parallel()
+
+	for _, endpoint := range []string{"test-endpoint", commonnexus.SystemEndpoint} {
+		for _, status := range protoutils.EnumValues[nexusoperationpb.OperationStatus]() {
+			for _, cancellationStatus := range protoutils.EnumValues[nexusoperationpb.CancellationStatus]() {
+				for _, breaker := range []string{"closed", "open"} {
+					t.Run(endpoint+"/"+status.String()+"/"+cancellationStatus.String()+"/"+breaker, func(t *testing.T) {
+						t.Parallel()
+
+						// System endpoint tasks run on the transfer queue, which has no circuit breaker.
+						checksBreaker := endpoint != commonnexus.SystemEndpoint
+						blocked := checksBreaker && breaker == "open"
+
+						ctx := newCallbackTestContext()
+						calls := 0
+						ctx.GoCtx = context.WithValue(context.Background(), OperationContextKey, &OperationContext{
+							DestinationBlocked: func(namespaceID, destination string) bool {
+								calls++
+								require.Equal(t, "ns-id", namespaceID)
+								require.Equal(t, endpoint, destination)
+								return breaker == "open"
+							},
+						})
+						op := newTestOperation()
+						op.Endpoint = endpoint
+						op.Status = status
+						op.RequestData = chasm.NewDataField(ctx, &nexusoperationpb.OperationRequestData{})
+						op.Visibility = chasm.NewComponentField(ctx, chasm.NewVisibility(ctx))
+						if cancellationStatus != nexusoperationpb.CANCELLATION_STATUS_UNSPECIFIED {
+							op.Cancellation = chasm.NewComponentField(ctx, newCancellation(&nexusoperationpb.CancellationState{
+								Status: cancellationStatus,
+							}))
+						}
+
+						resp, err := op.buildDescribeResponse(ctx, &nexusoperationpb.DescribeNexusOperationRequest{
+							FrontendRequest: &workflowservice.DescribeNexusOperationExecutionRequest{},
+						})
+						require.NoError(t, err)
+						info := resp.GetFrontendResponse().GetInfo()
+						state, reason := PendingOperationState(status), ""
+						if status == nexusoperationpb.OPERATION_STATUS_SCHEDULED && blocked {
+							state, reason = enumspb.PENDING_NEXUS_OPERATION_STATE_BLOCKED, "The circuit breaker is open."
+						}
+						require.Equal(t, state, info.GetState())
+						require.Equal(t, reason, info.GetBlockedReason())
+						require.Equal(t, operationExecutionStatus(status), info.GetStatus())
+						cancelState, cancelReason := CancellationAPIState(cancellationStatus), ""
+						if cancellationStatus == nexusoperationpb.CANCELLATION_STATUS_SCHEDULED && blocked {
+							cancelState, cancelReason = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BLOCKED, "The circuit breaker is open."
+						}
+						require.Equal(t, cancelState, info.GetCancellationInfo().GetState())
+						require.Equal(t, cancelReason, info.GetCancellationInfo().GetBlockedReason())
+						expectedCalls := 0
+						if checksBreaker {
+							if status == nexusoperationpb.OPERATION_STATUS_SCHEDULED {
+								expectedCalls++
+							}
+							if cancellationStatus == nexusoperationpb.CANCELLATION_STATUS_SCHEDULED {
+								expectedCalls++
+							}
+						}
+						require.Equal(t, expectedCalls, calls)
+						require.Equal(t, status, op.Status)
+						if cancellation, ok := op.Cancellation.TryGet(ctx); ok {
+							require.Equal(t, cancellationStatus, cancellation.Status)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestDestinationBlocked_Panics(t *testing.T) {
+	t.Parallel()
+
+	for _, endpoint := range []string{"test-endpoint", commonnexus.SystemEndpoint} {
+		t.Run(endpoint+"/missing OperationContext", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := newCallbackTestContext()
+			ctx.GoCtx = context.Background()
+			op := newTestOperation()
+			op.Endpoint = endpoint
+			require.Panics(t, func() { op.DestinationBlocked(ctx) })
+		})
+	}
+
+	t.Run("unset DestinationBlocked", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := newCallbackTestContext()
+		ctx.GoCtx = context.WithValue(context.Background(), OperationContextKey, &OperationContext{})
+		op := newTestOperation()
+		require.Panics(t, func() { op.DestinationBlocked(ctx) })
+	})
+}
+
 func TestDescribeOutcome(t *testing.T) {
 	t.Parallel()
 
@@ -329,6 +612,106 @@ func TestDescribeOutcome(t *testing.T) {
 			result, failure := op.outcome(ctx)
 			protorequire.ProtoEqual(t, tc.expectedResult, result)
 			protorequire.ProtoEqual(t, tc.expectedFailure, failure)
+		})
+	}
+}
+
+// TestOperation_BuildExecutionInfo_ReturnsIsolatedSearchAttributes proves that the
+// DescribeNexusOperation response carries an isolated copy of the Visibility component's
+// search-attribute map.
+//
+// CustomSearchAttributes returns the component's live map by reference, and the describe
+// response is marshalled by gRPC after the read lease is released, so aliasing it would
+// let a concurrent mutation race the marshal ("concurrent map iteration and map write").
+// Rather than race the panic (nondeterministic), we test the positive invariant: mutating
+// the returned response map must not touch the live component map. Before the fix this
+// fails because the maps are shared.
+func TestOperation_BuildExecutionInfo_ReturnsIsolatedSearchAttributes(t *testing.T) {
+	logger := log.NewNoopLogger()
+	registry := chasm.NewRegistry(logger)
+	require.NoError(t, registry.Register(&chasm.CoreLibrary{}))
+	require.NoError(t, registry.Register(&Library{}))
+
+	timeSource := clock.NewEventTimeSource()
+	timeSource.Update(time.Now())
+	nodeBackend := &chasm.MockNodeBackend{
+		HandleNextTransitionCount: func() int64 { return 2 },
+		HandleGetCurrentVersion:   func() int64 { return 1 },
+		HandleCurrentVersionedTransition: func() *persistencespb.VersionedTransition {
+			return &persistencespb.VersionedTransition{NamespaceFailoverVersion: 1, TransitionCount: 1}
+		},
+	}
+	root := chasm.NewEmptyTree(registry, nodeBackend, chasm.DefaultPathEncoder, logger, metrics.NoopMetricsHandler)
+	ctx := chasm.NewMutableContext(context.Background(), root)
+
+	op := NewOperation(&nexusoperationpb.OperationState{Status: nexusoperationpb.OPERATION_STATUS_STARTED})
+	op.RequestData = chasm.NewDataField(ctx, &nexusoperationpb.OperationRequestData{})
+	visibility, err := chasm.NewVisibilityWithData(
+		ctx,
+		map[string]*commonpb.Payload{"saKey": payload.EncodeString("v")},
+		nil,
+	)
+	require.NoError(t, err)
+	op.Visibility = chasm.NewComponentField(ctx, visibility)
+	require.NoError(t, root.SetRootComponent(op))
+	_, err = root.CloseTransaction(context.Background(), true)
+	require.NoError(t, err)
+
+	ctx = chasm.NewMutableContext(context.Background(), root)
+	info := op.buildExecutionInfo(ctx)
+	require.Contains(t, info.GetSearchAttributes().GetIndexedFields(), "saKey")
+
+	// Mutating the response map must not reach back into the live Visibility component map.
+	info.GetSearchAttributes().GetIndexedFields()["injected"] = payload.EncodeString("x")
+	require.NotContains(t, op.Visibility.Get(ctx).CustomSearchAttributes(ctx), "injected",
+		"DescribeNexusOperation response SearchAttributes must be a copy, not the live Visibility map")
+}
+
+func TestDescribeCallerRPSThrottled(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		breakerOpen bool
+		backingOff  bool
+		wantReason  string
+	}{
+		{name: "throttled", wantReason: "Requests from this namespace to the endpoint are being rate limited."},
+		{name: "breaker takes precedence", breakerOpen: true, wantReason: "The circuit breaker is open."},
+		{name: "backing off", backingOff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := newCallbackTestContext()
+			ctx.GoCtx = context.WithValue(t.Context(), OperationContextKey, &OperationContext{
+				DestinationBlocked: func(string, string) bool { return tc.breakerOpen },
+				DestinationThrottled: func(ns namespace.Name, destination string) bool {
+					require.Equal(t, namespace.Name("ns-name"), ns)
+					require.Equal(t, "endpoint", destination)
+					return true
+				},
+			})
+			op := newTestOperation()
+			op.Endpoint = "endpoint"
+			op.Status = nexusoperationpb.OPERATION_STATUS_SCHEDULED
+			cancel := newCancellation(&nexusoperationpb.CancellationState{Status: nexusoperationpb.CANCELLATION_STATUS_SCHEDULED})
+			if tc.backingOff {
+				op.Status = nexusoperationpb.OPERATION_STATUS_BACKING_OFF
+				cancel.Status = nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF
+			}
+			op.Cancellation = chasm.NewComponentField(ctx, cancel)
+			op.RequestData = chasm.NewDataField(ctx, &nexusoperationpb.OperationRequestData{})
+			op.Visibility = chasm.NewComponentField(ctx, chasm.NewVisibility(ctx))
+			opStatus, cancelStatus := op.Status, cancel.Status
+			info := op.buildExecutionInfo(ctx)
+			wantState, wantCancelState := PendingOperationState(opStatus), CancellationAPIState(cancelStatus)
+			if tc.wantReason != "" {
+				wantState = enumspb.PENDING_NEXUS_OPERATION_STATE_BLOCKED
+				wantCancelState = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BLOCKED
+			}
+			require.Equal(t, wantState, info.State)
+			require.Equal(t, wantCancelState, info.CancellationInfo.State)
+			require.Equal(t, tc.wantReason, info.BlockedReason)
+			require.Equal(t, tc.wantReason, info.CancellationInfo.BlockedReason)
 		})
 	}
 }

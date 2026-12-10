@@ -12,6 +12,7 @@ var HistoryModule = fx.Module(
 	fx.Provide(
 		ConfigProvider,
 		newActivityDispatchTaskHandler,
+		newWorkerCommandDispatchTaskHandler,
 		newScheduleToStartTimeoutTaskHandler,
 		newScheduleToCloseTimeoutTaskHandler,
 		newStartToCloseTimeoutTaskHandler,

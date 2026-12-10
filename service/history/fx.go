@@ -5,48 +5,59 @@ import (
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
+	"github.com/sony/gobreaker"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity"
+	"go.temporal.io/server/chasm/lib/callback"
+	"go.temporal.io/server/chasm/lib/flowcontrol"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	"go.temporal.io/server/chasm/lib/namespacereplication"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
+	"go.temporal.io/server/chasm/lib/scheduler"
+	chasmtests "go.temporal.io/server/chasm/lib/tests"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	commoncache "go.temporal.io/server/common/cache"
+	commoncallbacks "go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
-	"go.temporal.io/server/common/headers"
+	"go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	persistenceClient "go.temporal.io/server/common/persistence/client"
-	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/visibility"
 	"go.temporal.io/server/common/persistence/visibility/manager"
-	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch"
+	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.temporal.io/server/common/primitives"
-	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/quotas/calculator"
-	"go.temporal.io/server/common/resolver"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/rpc/interceptor"
-	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/tasktoken"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
-	"go.temporal.io/server/components/callbacks"
-	hsmnexusoperations "go.temporal.io/server/components/nexusoperations"
-	hsmnexusworkflow "go.temporal.io/server/components/nexusoperations/workflow"
 	"go.temporal.io/server/service"
 	"go.temporal.io/server/service/history/api"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	"go.temporal.io/server/service/history/archival"
+	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
+	"go.temporal.io/server/service/history/hsm/callbacks"
+	hsmnexusoperations "go.temporal.io/server/service/history/hsm/nexusoperations"
+	hsmnexusworkflow "go.temporal.io/server/service/history/hsm/nexusoperations/workflow"
+	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/replication"
 	"go.temporal.io/server/service/history/shard"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/cache"
 	"go.temporal.io/server/service/worker/workerdeployment"
@@ -57,13 +68,22 @@ import (
 
 var Module = fx.Options(
 	resource.Module,
+	fx.Provide(resource.SearchAttributeValidatorProvider),
 	fx.Provide(hsm.NewRegistry),
 	workflow.Module,
+
 	shard.Module,
 	events.Module,
 	cache.Module,
 	archival.Module,
 	ChasmEngineModule,
+	chasmtests.Module,
+	fx.Provide(CallbackDestinationBlockedProvider),
+	fx.Provide(CallbackValidatorProvider),
+	fx.Provide(links.ValidatorProvider),
+	fx.Provide(NexusOperationDestinationBlockedProvider),
+	fx.Provide(NexusOperationDestinationThrottledProvider),
+	fx.Provide(fcpb.NewConcurrencyServiceLayeredClient),
 	fx.Provide(ConfigProvider), // might be worth just using provider for configs.Config directly
 	fx.Provide(workflow.NewCommandHandlerRegistry),
 	fx.Provide(ServiceErrorInterceptorProvider),
@@ -80,6 +100,7 @@ var Module = fx.Options(
 	fx.Provide(HistoryAdditionalInterceptorsProvider),
 	fx.Provide(service.GrpcServerOptionsProvider),
 	fx.Provide(ESProcessorConfigProvider),
+	fx.Provide(VisibilityManagerConfigProvider),
 	fx.Provide(VisibilityManagerProvider),
 	fx.Provide(visibility.ChasmVisibilityManagerProvider),
 	fx.Provide(ThrottledLoggerRpsFnProvider),
@@ -87,8 +108,10 @@ var Module = fx.Options(
 	service.PersistenceLazyLoadedServiceResolverModule,
 	fx.Provide(ServiceResolverProvider),
 	fx.Provide(EventNotifierProvider),
+	fx.Provide(WorkflowResendSchedulerProvider),
 	fx.Provide(HistoryEngineFactoryProvider),
 	fx.Provide(HandlerProvider),
+	fx.Provide(HistoryServiceServerProvider),
 	fx.Provide(ServerProvider),
 	fx.Provide(NewService),
 	fx.Provide(ReplicationProgressCacheProvider),
@@ -96,17 +119,100 @@ var Module = fx.Options(
 	workerdeployment.ClientModule,
 	fx.Provide(RoutingInfoCacheProvider),
 	fx.Invoke(ServiceLifetimeHooks),
+	fx.Invoke(RegisterPreallocatedSearchAttributeMappings),
+	fx.Invoke(func(
+		chasmEngine chasm.Engine,
+		chasmVisibilityManager chasm.VisibilityManager,
+		chasmRegistry *chasm.Registry,
+		testHooks testhooks.TestHooks,
+	) {
+		if hook, ok := testhooks.Get(
+			testHooks,
+			testhooks.HistoryChasmRuntimeProvider,
+			testhooks.GlobalScope,
+		); ok {
+			hook(chasmEngine, chasmVisibilityManager, chasmRegistry)
+		}
+	}),
 
 	callbacks.Module,
 	hsmnexusoperations.Module,
 	fx.Invoke(hsmnexusworkflow.RegisterCommandHandlers),
 	activity.HistoryModule,
+	chasmworker.Module,
+	scheduler.Module,
+	callback.Module,
+	namespacereplication.Module,
 	chasmnexus.Module,
 	chasmworkflow.Module,
+	chasmworkflow.HistoryHandlerModule,
+	flowcontrol.HistoryModule,
 )
+
+// CallbackDestinationBlockedProvider lets the callback library report a callback as BLOCKED while
+// the outbound queue's circuit breaker for its destination is open. Only the history service runs
+// that queue, so only it can answer.
+func CallbackDestinationBlockedProvider(
+	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
+) callback.DestinationBlockedFn {
+	return func(namespaceID string, destination string) bool {
+		cb := outboundQueueCBPool.Get(tasks.TaskGroupNamespaceIDAndDestination{
+			TaskGroup:   callback.InvocationTaskGroup,
+			NamespaceID: namespaceID,
+			Destination: destination,
+		})
+		return cb.State() != gobreaker.StateClosed
+	}
+}
+
+func NexusOperationDestinationBlockedProvider(
+	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
+) chasmnexus.DestinationBlockedFn {
+	return func(namespaceID string, destination string) bool {
+		cb := outboundQueueCBPool.Get(tasks.TaskGroupNamespaceIDAndDestination{
+			TaskGroup:   chasmnexus.TaskGroupName,
+			NamespaceID: namespaceID,
+			Destination: destination,
+		})
+		return cb.State() != gobreaker.StateClosed
+	}
+}
+
+func NexusOperationDestinationThrottledProvider(
+	throttleState *queues.ThrottleState,
+) chasmnexus.DestinationThrottledFn {
+	return func(namespaceName namespace.Name, destination string) bool {
+		return throttleState.IsThrottled(queues.ThrottleKey{
+			Cause:         enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
+			NamespaceName: namespaceName,
+			Destination:   destination,
+		})
+	}
+}
+
+// CallbackValidatorProvider creates a callback Validator using the production dynamic config keys
+// so that existing operator configurations (callback.allowedAddresses) are honored.
+func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry) (commoncallbacks.Validator, error) {
+	cfg := commoncallbacks.ValidatorConfig{
+		MaxCallbacksPerExecution:         callback.MaxPerExecution.Get(dc),
+		TotalCallbacksMaxSize:            callback.TotalMaxSizePerExecution.Get(dc),
+		MaxIDLengthLimit:                 dynamicconfig.MaxIDLengthLimit.Get(dc),
+		URLMaxLength:                     dynamicconfig.FrontendCallbackURLMaxLength.Get(dc),
+		HeaderMaxSize:                    dynamicconfig.FrontendCallbackHeaderMaxSize.Get(dc),
+		EndpointRules:                    callback.AllowedAddresses.Get(dc),
+		MaxServiceNameLength:             chasmnexus.MaxServiceNameLength.Get(dc),
+		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
+		NexusHandlerSourceContextMaxSize: callback.NexusHandlerSourceContextMaxSize.Get(dc),
+	}
+	return commoncallbacks.NewValidator(cfg, namespaceRegistry)
+}
 
 func ServerProvider(grpcServerOptions []grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(grpcServerOptions...)
+}
+
+func HistoryServiceServerProvider(handler *Handler) historyservice.HistoryServiceServer {
+	return handler
 }
 
 func ServiceResolverProvider(
@@ -115,17 +221,12 @@ func ServiceResolverProvider(
 	return membershipMonitor.GetResolver(primitives.HistoryService)
 }
 
-func HandlerProvider(args NewHandlerArgs) (*Handler, error) {
-	// Build and store the Nexus handler
-	nexusHandler, err := buildNexusHandler(args.ChasmRegistry)
-	if err != nil {
-		return nil, err
-	}
-
+func HandlerProvider(args NewHandlerArgs, lc fx.Lifecycle) (*Handler, error) {
 	handler := &Handler{
-		status:          common.DaemonStatusInitialized,
-		config:          args.Config,
-		tokenSerializer: tasktoken.NewSerializer(),
+		status:                 common.DaemonStatusInitialized,
+		config:                 args.Config,
+		nexusCompletionHandler: args.NexusCompletionHandler,
+		tokenSerializer:        tasktoken.NewSerializer(),
 		deepHealthCheckHandler: deepHealthCheckHandler{
 			healthServer:            args.HealthServer,
 			metricsHandler:          args.MetricsHandler,
@@ -149,6 +250,7 @@ func HandlerProvider(args NewHandlerArgs) (*Handler, error) {
 		archivalMetadata:             args.ArchivalMetadata,
 		hostInfoProvider:             args.HostInfoProvider,
 		controller:                   args.ShardController,
+		workflowCache:                args.WorkflowCache,
 		eventNotifier:                args.EventNotifier,
 		tracer:                       args.TracerProvider.Tracer(consts.LibraryName),
 		taskQueueManager:             args.TaskQueueManager,
@@ -156,13 +258,38 @@ func HandlerProvider(args NewHandlerArgs) (*Handler, error) {
 		dlqMetricsEmitter:            args.DLQMetricsEmitter,
 		chasmEngine:                  args.ChasmEngine,
 		chasmRegistry:                args.ChasmRegistry,
+		testHooks:                    args.TestHooks,
 
 		replicationTaskFetcherFactory:    args.ReplicationTaskFetcherFactory,
 		replicationTaskConverterProvider: args.ReplicationTaskConverterFactory,
 		streamReceiverMonitor:            args.StreamReceiverMonitor,
 		replicationServerRateLimiter:     args.ReplicationServerRateLimiter,
-		nexusHandler:                     nexusHandler,
+		schedulerRateLimiter:             args.SchedulerRateLimiter,
 	}
+
+	// Build the Nexus handler in OnStart rather than here so that it runs after all
+	// fx.Invoke functions have completed. If we built it eagerly, the dependency chain
+	//
+	//   activity.HistoryModule (fx.Invoke)
+	//     → *library → *handler → historyservice.HistoryServiceServer
+	//       → HistoryServiceServerProvider → HandlerProvider (this function)
+	//
+	// would force HandlerProvider to run before modules like chasmtests.Module have had
+	// a chance to register their nexus services via their own fx.Invoke calls. As a
+	// result, buildNexusHandler would snapshot an empty registry and h.nexusHandler
+	// would remain nil, causing all StartNexusOperation calls to the system endpoint to
+	// return "no nexus services registered". OnStart hooks run after ALL invokes are
+	// done, so the registry is fully populated by the time we call buildNexusHandler.
+	lc.Append(fx.Hook{
+		OnStart: func(_ context.Context) error {
+			h, err := buildNexusHandler(args.ChasmRegistry)
+			if err != nil {
+				return err
+			}
+			handler.nexusHandler = h
+			return nil
+		},
+	})
 
 	return handler, nil
 }
@@ -201,9 +328,13 @@ func ConfigProvider(
 
 func ServiceErrorInterceptorProvider(
 	dc *dynamicconfig.Collection,
+	metricsHandler metrics.Handler,
+	logger log.Logger,
 ) *interceptor.ServiceErrorInterceptor {
 	return interceptor.NewServiceErrorInterceptor(
 		dynamicconfig.MaxServiceErrorMessageLength.Get(dc),
+		metricsHandler,
+		logger,
 	)
 }
 
@@ -245,15 +376,21 @@ func TelemetryInterceptorProvider(
 }
 
 func HealthSignalAggregatorProvider(
+	lc fx.Lifecycle,
 	dynamicCollection *dynamicconfig.Collection,
 	logger log.ThrottledLogger,
 ) interceptor.HealthSignalAggregator {
-	return interceptor.NewHealthSignalAggregator(
+	aggregator := interceptor.NewHealthSignalAggregator(
 		logger,
 		dynamicconfig.HistoryHealthSignalMetricsEnabled.Get(dynamicCollection),
+		dynamicconfig.HistoryHealthSignalUsePercentiles.Get(dynamicCollection),
+		dynamicconfig.HealthCheckHistoryGRPCSettings.Get(dynamicCollection),
 		dynamicconfig.PersistenceHealthSignalWindowSize.Get(dynamicCollection)(),
 		dynamicconfig.PersistenceHealthSignalBufferSize.Get(dynamicCollection)(),
 	)
+	lc.Append(fx.StopHook(aggregator.Stop))
+
+	return aggregator
 }
 
 func HealthCheckInterceptorProvider(
@@ -300,7 +437,6 @@ func NamespaceRateLimitInterceptorProvider(
 			namespaceRateFn,
 			serviceConfig.OperatorRPSRatio,
 		),
-		map[string]int{},      // no token overrides
 		map[string]struct{}{}, // no long polls on history service
 		dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false), // no long poll methods
 		metricsHandler,
@@ -309,17 +445,9 @@ func NamespaceRateLimitInterceptorProvider(
 
 func RateLimitInterceptorProvider(
 	serviceConfig *configs.Config,
-	ownershipBasedQuotaScaler shard.LazyLoadedOwnershipBasedQuotaScaler,
-	metricsHandler metrics.Handler,
 ) *interceptor.RateLimitInterceptor {
-	priorityFn, priorities := getFairnessPriorityFn(serviceConfig, ownershipBasedQuotaScaler, metricsHandler)
 	return interceptor.NewRateLimitInterceptor(
-		quotas.NewPriorityRateLimiterHelper(
-			quotas.NewDefaultIncomingRateBurst(func() float64 { return float64(serviceConfig.RPS()) }),
-			serviceConfig.OperatorRPSRatio,
-			priorityFn,
-			priorities,
-		),
+		configs.NewPriorityRateLimiter(func() float64 { return float64(serviceConfig.RPS()) }, serviceConfig.OperatorRPSRatio),
 		map[string]int{
 			healthpb.Health_Check_FullMethodName:                         0, // exclude health check requests from rate limiting.
 			historyservice.HistoryService_DeepHealthCheck_FullMethodName: 0, // exclude deep health check requests from rate limiting.
@@ -327,105 +455,10 @@ func RateLimitInterceptorProvider(
 	)
 }
 
-// getFairnessPriorityFn builds the namespace-fairness-aware priority function
-// for the history host RPS rate limiter, along with the priority list to
-// pass to NewPriorityRateLimiterHelper.
-//
-// Priority layout (6 levels):
-//
-//	0  Operator           (in-share)
-//	1  API                (in-share)
-//	2  BgHigh             (in-share)
-//	3  BgLow              (in-share)
-//	4  over-share         (any caller type except Preemptable, over fair share)
-//	5  Preemptable        (always, regardless of fairness or share state)
-//
-// All caller types except Preemptable participate in the fairness check:
-// in-share traffic keeps its caller-type priority (including Operator at 0),
-// over-share traffic — Operator included — collapses into the single
-// over-share band at priority 4 and emits a demotion metric. Preemptable is
-// outside the fairness model: it never consumes the namespace bucket, never
-// produces a demotion metric, and always sinks to the bottom band.
-//
-// share(ns) = scaleFactor * FrontendGlobalNamespaceRPS(ns) * multiplier.
-// OwnershipAwareNamespaceQuotaCalculator (with nil MemberCounter and
-// PerInstanceQuota=0) returns scaleFactor*globalRPS when scaler is ready and
-// a positive global RPS is configured, and 0 otherwise. The multiplier
-// (normalized below to >0) doesn't change the sign, so GetQuota>0 alone is
-// the "fairness applies" signal; the bucket rate folds in the multiplier.
-func getFairnessPriorityFn(
-	cfg *configs.Config,
-	ownershipBasedQuotaScaler shard.LazyLoadedOwnershipBasedQuotaScaler,
-	metricsHandler metrics.Handler,
-) (quotas.RequestPriorityFn, []int) {
-	const (
-		overSharePriority   = 4
-		preemptablePriority = 5
-	)
-	priorities := []int{
-		quotas.OperatorPriority, 1, 2, 3,
-		overSharePriority,
-		preemptablePriority,
-	}
-
-	nsQuotaCalc := shard.NewOwnershipAwareNamespaceQuotaCalculator(
-		ownershipBasedQuotaScaler,
-		nil,
-		func(string) int { return 0 },
-		cfg.FrontendGlobalNamespaceRPS,
-	)
-
-	// Per-namespace fair-share buckets, sized at share(ns) with the standard
-	// incoming burst ratio (= 2). Reuses NewNamespaceRequestRateLimiter (per-
-	// namespace map keyed on req.Caller, 1-hour TTL eviction) and
-	// NewDefaultIncomingRateLimiter (dynamic rate read live each call).
-	nsBuckets := quotas.NewNamespaceRequestRateLimiter(
-		func(req quotas.Request) quotas.RequestRateLimiter {
-			ns := req.Caller
-			return quotas.NewRequestRateLimiterAdapter(
-				quotas.NewDefaultIncomingRateLimiter(func() float64 {
-					mul := cfg.NamespaceFairShareMultiplier()
-					if mul <= 0 {
-						mul = 1
-					}
-					return nsQuotaCalc.GetQuota(ns) * mul
-				}),
-			)
-		},
-	)
-
-	enabled := cfg.EnableNamespaceFairness
-	priorityFn := func(req quotas.Request) int {
-		callerTypePri := configs.RequestToPriority(req)
-		if !enabled() {
-			return callerTypePri
-		}
-		if req.CallerType == headers.CallerTypePreemptable {
-			return preemptablePriority
-		}
-		if req.Caller == "" {
-			return callerTypePri
-		}
-		if nsQuotaCalc.GetQuota(req.Caller) <= 0 {
-			return callerTypePri
-		}
-		if nsBuckets.Allow(time.Now().UTC(), req) {
-			return callerTypePri
-		}
-		metrics.ServiceRequestsNamespaceFairnessDemoted.With(metricsHandler).Record(
-			1,
-			metrics.NamespaceTag(req.Caller),
-			metrics.StringTag("caller_type", req.CallerType),
-		)
-		return overSharePriority
-	}
-	return priorityFn, priorities
-}
-
 func ESProcessorConfigProvider(
 	serviceConfig *configs.Config,
-) *elasticsearch.ProcessorConfig {
-	return &elasticsearch.ProcessorConfig{
+) *esconfig.ProcessorConfig {
+	return &esconfig.ProcessorConfig{
 		IndexerConcurrency:       serviceConfig.IndexerConcurrency,
 		ESProcessorNumOfWorkers:  serviceConfig.ESProcessorNumOfWorkers,
 		ESProcessorBulkActions:   serviceConfig.ESProcessorBulkActions,
@@ -473,43 +506,30 @@ func PersistenceRateLimitingParamsProvider(
 	}
 }
 
-func VisibilityManagerProvider(
-	logger log.Logger,
-	metricsHandler metrics.Handler,
-	persistenceConfig *config.Persistence,
-	customVisibilityStoreFactory visibility.VisibilityStoreFactory,
-	esProcessorConfig *elasticsearch.ProcessorConfig,
+func VisibilityManagerConfigProvider(
+	esProcessorConfig *esconfig.ProcessorConfig,
 	serviceConfig *configs.Config,
-	persistenceServiceResolver resolver.ServiceResolver,
-	searchAttributesMapperProvider searchattribute.MapperProvider,
-	saProvider searchattribute.Provider,
-	namespaceRegistry namespace.Registry,
-	chasmRegistry *chasm.Registry,
-	serializer serialization.Serializer,
+) *visibility.ManagerConfig {
+	return &visibility.ManagerConfig{
+		EsProcessorConfig: esProcessorConfig,
+
+		MaxReadQPS:                     serviceConfig.VisibilityPersistenceMaxReadQPS,
+		MaxWriteQPS:                    serviceConfig.VisibilityPersistenceMaxWriteQPS,
+		OperatorRPSRatio:               serviceConfig.OperatorRPSRatio,
+		SlowQueryThreshold:             serviceConfig.VisibilityPersistenceSlowQueryThreshold,
+		EnableReadFromSecondary:        serviceConfig.EnableReadFromSecondaryVisibility,
+		EnableShadowReadMode:           serviceConfig.VisibilityEnableShadowReadMode,
+		SecondaryVisibilityWritingMode: serviceConfig.SecondaryVisibilityWritingMode,
+		DisableOrderByClause:           serviceConfig.VisibilityDisableOrderByClause,
+		EnableManualPagination:         serviceConfig.VisibilityEnableManualPagination,
+	}
+}
+
+func VisibilityManagerProvider(
+	managerParams visibility.ManagerParams,
+	managerConfig *visibility.ManagerConfig,
 ) (manager.VisibilityManager, error) {
-	return visibility.NewManager(
-		*persistenceConfig,
-		persistenceServiceResolver,
-		customVisibilityStoreFactory,
-		esProcessorConfig,
-		saProvider,
-		searchAttributesMapperProvider,
-		namespaceRegistry,
-		chasmRegistry,
-		serviceConfig.VisibilityPersistenceMaxReadQPS,
-		serviceConfig.VisibilityPersistenceMaxWriteQPS,
-		serviceConfig.OperatorRPSRatio,
-		serviceConfig.VisibilityPersistenceSlowQueryThreshold,
-		serviceConfig.EnableReadFromSecondaryVisibility,
-		serviceConfig.VisibilityEnableShadowReadMode,
-		serviceConfig.SecondaryVisibilityWritingMode,
-		serviceConfig.VisibilityDisableOrderByClause,
-		serviceConfig.VisibilityEnableManualPagination,
-		serviceConfig.VisibilityEnableUnifiedQueryConverter,
-		metricsHandler,
-		logger,
-		serializer,
-	)
+	return visibility.NewManager(&managerParams, managerConfig)
 }
 
 func ChasmVisibilityManagerProvider(
@@ -540,12 +560,55 @@ func ServiceLifetimeHooks(lc fx.Lifecycle, svc *Service) {
 	lc.Append(fx.StartStopHook(svc.Start, svc.Stop))
 }
 
+func WorkflowResendSchedulerProvider(
+	lc fx.Lifecycle,
+	serviceConfig *configs.Config,
+	metricsHandler metrics.Handler,
+	logger log.ThrottledLogger,
+) workflowresend.Scheduler {
+	schedulerLogger := log.With(
+		logger,
+		tag.ComponentTaskScheduler,
+		tag.ScopeHost,
+		tag.Operation(workflowresend.OperationName),
+	)
+	workflowResendScheduler := workflowresend.NewBoundedWorkflowScheduler(
+		serviceConfig.WorkflowResendHostMaxInFlight,
+		schedulerLogger,
+		metricsHandler,
+	)
+	lc.Append(fx.Hook{
+		OnStop: func(ctx context.Context) error {
+			workflowResendScheduler.InitiateShutdown()
+
+			shutdownCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			stopped := make(chan struct{})
+			go func() {
+				workflowResendScheduler.WaitShutdown()
+				close(stopped)
+			}()
+			select {
+			case <-stopped:
+				return nil
+			case <-shutdownCtx.Done():
+				schedulerLogger.Warn("Workflow resend scheduler timed out during shutdown", tag.Error(shutdownCtx.Err()))
+				return shutdownCtx.Err()
+			}
+		},
+	})
+	return workflowResendScheduler
+}
+
 func ReplicationProgressCacheProvider(
+	lc fx.Lifecycle,
 	serviceConfig *configs.Config,
 	logger log.Logger,
 	handler metrics.Handler,
 ) replication.ProgressCache {
-	return replication.NewProgressCache(serviceConfig, logger, handler)
+	c := replication.NewProgressCache(serviceConfig, logger, handler)
+	lc.Append(fx.StartStopHook(c.Start, c.Stop))
+	return c
 }
 
 func VersionMembershipCacheProvider(

@@ -104,6 +104,9 @@ func Invoke(
 			versionCache,
 			reactivationSignaler,
 			uws.workflowLeaseCallback(ctx),
+			// allowDerivedRunID: false. The held lease would self-deadlock on terminate-existing with a derived run ID.
+			// TODO: support run-ID dedup for Update-with-Start and drop this parameter.
+			false,
 		)
 		if err != nil {
 			return nil, newMultiOpError(err, multiOpAbortedErr)
@@ -192,16 +195,30 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 		updateID := uws.updateReq.Request.Request.Meta.GetUpdateId()
 
 		// If Update is complete, return it.
-		if outcome, err := workflowLease.GetMutableState().GetUpdateOutcome(ctx, updateID); err == nil {
+		if completedUpdate, err := workflowLease.GetMutableState().GetCompletedUpdate(ctx, updateID); err == nil {
 			workflowKey := workflowLease.GetContext().GetWorkflowKey()
+			// Capture status before releasing the lock to avoid a data race with concurrent goroutines that may
+			// modify ExecutionState after acquiring the lock.
+			ms := workflowLease.GetMutableState()
+			status := ms.GetExecutionState().Status
+			updateNexusCtx := ms.GetUpdateNexusSerializationContext(updateID)
+			nexusSerializationContext := common.CloneProto(updateNexusCtx)
+			updateResponse := uws.updater.CreateCompletedResponse(
+				ctx,
+				ms,
+				workflowKey,
+				completedUpdate.GetOutcome(),
+				completedUpdate.GetAcceptedEventId(),
+				nexusSerializationContext,
+			)
 			workflowLease.GetReleaseFn()(nil)
 			return makeResponse(
 				&historyservice.StartWorkflowExecutionResponse{
 					RunId:   workflowKey.RunID,
 					Started: false, // set explicitly for emphasis
-					Status:  workflowLease.GetMutableState().GetExecutionState().Status,
+					Status:  status,
 				},
-				uws.updater.CreateResponse(workflowKey, outcome, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED),
+				updateResponse,
 			), nil
 		}
 
@@ -291,8 +308,7 @@ func (uws *updateWithStart) getWorkflowLease(ctx context.Context) (api.WorkflowL
 		definition.NewWorkflowKey(uws.namespaceId.String(), uws.startReq.StartRequest.WorkflowId, ""),
 		locks.PriorityHigh,
 	)
-	var notFound *serviceerror.NotFound
-	if errors.As(err, &notFound) {
+	if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 		return nil, nil
 	}
 	if err != nil {
@@ -336,20 +352,7 @@ func (uws *updateWithStart) updateWorkflow(
 		RunId:   currentWorkflowLease.GetContext().GetWorkflowKey().RunID,
 		Started: false, // set explicitly for emphasis
 		Status:  enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
-		Link: &commonpb.Link{
-			Variant: &commonpb.Link_WorkflowEvent_{
-				WorkflowEvent: &commonpb.Link_WorkflowEvent{
-					WorkflowId: wfKey.WorkflowID,
-					RunId:      wfKey.RunID,
-					Reference: &commonpb.Link_WorkflowEvent_EventRef{
-						EventRef: &commonpb.Link_WorkflowEvent_EventReference{
-							EventId:   common.FirstEventID,
-							EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
-						},
-					},
-				},
-			},
-		},
+		Link:    api.GenerateStartedEventRefLink(uws.startReq.StartRequest.GetNamespace(), wfKey.WorkflowID, wfKey.RunID),
 	}
 
 	return makeResponse(startResp, updateResp), nil

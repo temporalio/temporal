@@ -7,6 +7,7 @@ import (
 	"sort"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	replicationpb "go.temporal.io/api/replication/v1"
@@ -19,9 +20,9 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	"go.temporal.io/server/chasm"
-	chasmactivity "go.temporal.io/server/chasm/lib/activity"
 	serverClient "go.temporal.io/server/client"
 	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
@@ -31,6 +32,8 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/quotas"
 	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/common/sdk"
+	"go.temporal.io/server/common/wideevents"
 	workercommon "go.temporal.io/server/service/worker/common"
 	"google.golang.org/grpc/metadata"
 )
@@ -97,6 +100,7 @@ type (
 	}
 
 	WaitReplicationRequest struct {
+		Namespace           string
 		ShardCount          int32
 		RemoteCluster       string
 		AllowedLagging      time.Duration
@@ -120,14 +124,22 @@ type (
 		adminClient                      adminservice.AdminServiceClient
 		clientFactory                    serverClient.Factory
 		clientBean                       serverClient.Bean
+		clusterMetadata                  cluster.Metadata
 		Logger                           log.Logger
+		EventLogger                      otellog.Logger
 		MetricsHandler                   metrics.Handler
 		forceReplicationMetricsHandler   metrics.Handler
 		namespaceReplicationQueue        persistence.NamespaceReplicationQueue
 		generateMigrationTaskViaFrontend dynamicconfig.BoolPropertyFn
 		enableHistoryRateLimiter         dynamicconfig.BoolPropertyFn
+		emitNamespaceLifecycleEvents     dynamicconfig.BoolPropertyFn
 		workflowVerifier                 WorkflowVerifier
-		chasmRegistry                    *chasm.Registry
+		// sdkClientFactory resolves the system SDK client lazily for the
+		// sharded ReplicateBatch activity's mid-flight ReleaseShards signal.
+		// Eager resolution at fx-wire time tries to dial the frontend before
+		// it's listening; the factory's internal sync.Once guarantees a
+		// single dial on first use.
+		sdkClientFactory sdk.ClientFactory
 	}
 
 	shardStatus struct {
@@ -165,13 +177,6 @@ const (
 func (r verifyResult) isVerified() bool {
 	return r.status == verified || r.status == skipped
 }
-
-// TODO: CallerTypePreemptablee should be set in activity background context for all migration activities.
-// However, activity background context is per-worker, which means once set, all activities processed by the
-// worker will use CallerType Preemptable, including those not related to migration. This is not ideal.
-// Using a different task queue and a dedicated worker for migration can solve the issue but requires
-// changing all existing tooling around namespace migration to start workflows & activities on the new task queue.
-// Another approach is to use separate workers for workflow tasks and activities and keep existing tooling unchanged.
 
 // GetMetadata returns history shard count and namespaceID for requested namespace.
 func (a *activities) GetMetadata(_ context.Context, request MetadataRequest) (*MetadataResponse, error) {
@@ -218,7 +223,42 @@ func (a *activities) WaitReplication(ctx context.Context, waitRequest WaitReplic
 	}
 }
 
-// Check if remote cluster has caught up on all shards on replication tasks
+// classifyShardReplicationStatus determines a shard's catchup readiness, guarding an
+// uninitialized ack watermark (returned as not-ready with zero lag) from reading as infinite lag.
+func classifyShardReplicationStatus(
+	localShard *historyservice.ShardReplicationStatus,
+	remoteProgress *historyservice.ShardReplicationStatusPerCluster,
+	requiredMinTaskID int64,
+	allowedLaggingTasks int64,
+	allowedLagging time.Duration,
+) shardStatus {
+	// AsTime is nil-safe: a nil timestamp reports as epoch.
+	ackVisUnset := remoteProgress.AckedTaskVisibilityTime.AsTime().Equal(time.Unix(0, 0))
+	if localShard.MaxReplicationTaskId > 0 && remoteProgress.AckedTaskId == 0 && ackVisUnset {
+		// Not ready, but leave laggingTasks/timeLag at zero so this shard can't win the
+		// Max* comparisons in the caller (i.e. can't surface the bogus now-since-1970 lag).
+		return shardStatus{
+			shardID: localShard.GetShardId(),
+			isReady: false,
+		}
+	}
+
+	laggingTasks := localShard.MaxReplicationTaskId - remoteProgress.AckedTaskId
+	timeLag := localShard.MaxReplicationTaskVisibilityTime.AsTime().Sub(remoteProgress.AckedTaskVisibilityTime.AsTime())
+
+	fullyCaughtUp := localShard.MaxReplicationTaskId == remoteProgress.AckedTaskId
+	passedRequiredMinimum := remoteProgress.AckedTaskId >= requiredMinTaskID
+	withinLagTolerance := laggingTasks <= allowedLaggingTasks || timeLag <= allowedLagging
+
+	return shardStatus{
+		shardID:      localShard.GetShardId(),
+		laggingTasks: laggingTasks,
+		timeLag:      timeLag,
+		isReady:      fullyCaughtUp || (passedRequiredMinimum && withinLagTolerance),
+	}
+}
+
+// checkReplicationOnce checks whether the remote cluster has caught up on all shards.
 func (a *activities) checkReplicationOnce(ctx context.Context, waitRequest WaitReplicationRequest) (bool, error) {
 	resp, err := a.HistoryClient.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{
 		RemoteClusters: []string{waitRequest.RemoteCluster}, // only the specified remote cluster
@@ -245,45 +285,49 @@ func (a *activities) checkReplicationOnce(ctx context.Context, waitRequest WaitR
 	for _, localShard := range localShards {
 		remoteShardProgress, hasRemoteShardProgress := localShard.RemoteClusters[waitRequest.RemoteCluster]
 		if !hasRemoteShardProgress {
-			a.Logger.Info("GetReplicationStatus response missing expected remote cluster for shard during replication catchup", tag.ShardID(localShard.ShardId), tag.ClusterName(waitRequest.RemoteCluster))
+			a.Logger.Info("GetReplicationStatus response missing expected remote cluster for shard during replication catchup",
+				tag.ShardID(localShard.ShardId),
+				tag.ClusterName(waitRequest.RemoteCluster),
+				tag.WorkflowNamespace(waitRequest.Namespace),
+			)
 
 			// this is not expected, so fail activity to surface the error, but retryPolicy will keep retrying.
 			return false, fmt.Errorf("GetReplicationStatus response for shard %d does not contains remote cluster %s", localShard.ShardId, waitRequest.RemoteCluster)
 		}
 
-		laggingTasks := localShard.MaxReplicationTaskId - remoteShardProgress.AckedTaskId
-		timeLag := localShard.MaxReplicationTaskVisibilityTime.AsTime().Sub(remoteShardProgress.AckedTaskVisibilityTime.AsTime())
-
-		fullyCaughtUp := localShard.MaxReplicationTaskId == remoteShardProgress.AckedTaskId
-		passedRequiredMinimum := remoteShardProgress.AckedTaskId >= requiredMinTaskIDPerShard[localShard.ShardId]
-		withinLagTolerance := laggingTasks <= waitRequest.AllowedLaggingTasks || timeLag <= waitRequest.AllowedLagging
-
-		status := shardStatus{
-			shardID:      localShard.GetShardId(),
-			laggingTasks: laggingTasks,
-			timeLag:      timeLag,
-			isReady:      fullyCaughtUp || (passedRequiredMinimum && withinLagTolerance),
-		}
-
-		shardStatuses = append(shardStatuses, status)
+		shardStatuses = append(shardStatuses, classifyShardReplicationStatus(
+			localShard,
+			remoteShardProgress,
+			requiredMinTaskIDPerShard[localShard.ShardId],
+			waitRequest.AllowedLaggingTasks,
+			waitRequest.AllowedLagging,
+		))
 	}
 
 	var (
-		readyShardCount    int
-		notReadyShardCount int
+		readyShardCount       int
+		notReadyShardCount    int
+		noWatermarkShardCount int
 
-		maxLaggingTasksShardID int32
-		maxLaggingTasks        int64
-
-		maxTimeLagShardID int32
-		maxTimeLag        time.Duration
+		maxLaggingTasks int64
+		maxTimeLag      time.Duration
 	)
+	// -1 (not a valid shard id) means no shard had genuine lag, e.g. when the not-ready
+	// shards are all no-watermark and thus carry zero lag.
+	maxLaggingTasksShardID := int32(-1)
+	maxTimeLagShardID := int32(-1)
 
 	for _, status := range shardStatuses {
 		if status.isReady {
 			readyShardCount++
-		} else {
-			notReadyShardCount++
+			continue
+		}
+
+		notReadyShardCount++
+
+		// No-ack-watermark shards carry zero lag values
+		if status.laggingTasks == 0 {
+			noWatermarkShardCount++
 		}
 
 		if status.laggingTasks > maxLaggingTasks {
@@ -301,6 +345,15 @@ func (a *activities) checkReplicationOnce(ctx context.Context, waitRequest WaitR
 	a.MetricsHandler.Gauge(metrics.CatchUpReadyShardCountGauge.Name()).Record(
 		float64(readyShardCount),
 		metrics.OperationTag(metrics.MigrationWorkflowScope),
+		metrics.NamespaceTag(waitRequest.Namespace),
+		metrics.TargetClusterTag(waitRequest.RemoteCluster))
+
+	// emit the not-ready shard count (namespace-tagged) so the catchup failure mode is
+	// observable per namespace during a failover.
+	a.MetricsHandler.Gauge(metrics.CatchUpNotReadyShardCountGauge.Name()).Record(
+		float64(notReadyShardCount),
+		metrics.OperationTag(metrics.MigrationWorkflowScope),
+		metrics.NamespaceTag(waitRequest.Namespace),
 		metrics.TargetClusterTag(waitRequest.RemoteCluster))
 
 	isReady := notReadyShardCount == 0
@@ -308,9 +361,11 @@ func (a *activities) checkReplicationOnce(ctx context.Context, waitRequest WaitR
 	if !isReady {
 		a.Logger.Info("Wait catchup not ready",
 			tag.String("RemoteCluster", waitRequest.RemoteCluster),
+			tag.String("Namespace", waitRequest.Namespace),
 			tag.Int("TotalShards", len(localShards)),
 			tag.Int("ReadyShards", readyShardCount),
 			tag.Int("NotReadyShards", len(localShards)-readyShardCount),
+			tag.Int("NoWatermarkShards", noWatermarkShardCount),
 			tag.Duration("AllowedLagging", waitRequest.AllowedLagging),
 			tag.Int64("AllowedLaggingTasks", waitRequest.AllowedLaggingTasks),
 			tag.Int32("MaxLaggingTasksShardID", maxLaggingTasksShardID),
@@ -323,13 +378,22 @@ func (a *activities) checkReplicationOnce(ctx context.Context, waitRequest WaitR
 	return isReady, nil
 }
 
-func (a *activities) WaitHandover(ctx context.Context, waitRequest waitHandoverRequest) error {
+func (a *activities) WaitHandover(ctx context.Context, waitRequest waitHandoverRequest) (retErr error) {
 	// Use the highest priority caller type for checking handover state
 	// since during handover state namespace has no availability
 	ctx = headers.SetCallerInfo(ctx, headers.NewCallerInfo(waitRequest.Namespace, headers.CallerTypeAPI, ""))
 
+	// The wait never returns on its own while shards lag: it is killed from the outside, the SDK
+	// cancels the context off the heartbeat, the next status call fails, and this defer runs.
+	// The snapshot is empty on a successful handover, which emits nothing.
+	var snapshot wideevents.HandoverLagSnapshot
+	start := time.Now()
+	defer func() {
+		a.emitHandoverIncomplete(waitRequest, &snapshot, time.Since(start), retErr)
+	}()
+
 	for {
-		done, err := a.checkHandoverOnce(ctx, waitRequest)
+		done, err := a.checkHandoverOnce(ctx, waitRequest, &snapshot)
 		if err != nil {
 			return err
 		}
@@ -342,8 +406,28 @@ func (a *activities) WaitHandover(ctx context.Context, waitRequest waitHandoverR
 	}
 }
 
+func (a *activities) emitHandoverIncomplete(
+	waitRequest waitHandoverRequest,
+	snapshot *wideevents.HandoverLagSnapshot,
+	elapsed time.Duration,
+	exitErr error,
+) {
+	if a.emitNamespaceLifecycleEvents == nil || !a.emitNamespaceLifecycleEvents() {
+		return
+	}
+	wideevents.EmitHandoverIncomplete(
+		a.EventLogger,
+		waitRequest.Namespace,
+		a.namespaceIDForEvent(waitRequest.Namespace),
+		waitRequest.RemoteCluster,
+		snapshot,
+		elapsed,
+		exitErr,
+	)
+}
+
 // Check if remote cluster has caught up on all shards on replication tasks
-func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHandoverRequest) (bool, error) {
+func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHandoverRequest, snapshot *wideevents.HandoverLagSnapshot) (bool, error) {
 	resp, err := a.HistoryClient.GetReplicationStatus(ctx, &historyservice.GetReplicationStatusRequest{
 		RemoteClusters: []string{waitRequest.RemoteCluster}, // only the specified remote cluster
 	})
@@ -351,7 +435,27 @@ func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHand
 		return false, err
 	}
 
-	localShards := resp.Shards
+	// Shard movement can make multiple hosts report the same shard. Keep the
+	// report with the latest acknowledged replication task for the remote cluster.
+	localShards := make(map[int32]*historyservice.ShardReplicationStatus, len(resp.Shards))
+	for _, localShard := range resp.Shards {
+		remoteShardProgress, hasRemoteShardProgress := localShard.RemoteClusters[waitRequest.RemoteCluster]
+		if !hasRemoteShardProgress {
+			a.Logger.Info("GetReplicationStatus response missing expected remote cluster for shard during handover",
+				tag.ShardID(localShard.ShardId),
+				tag.ClusterName(waitRequest.RemoteCluster),
+				tag.WorkflowNamespace(waitRequest.Namespace),
+			)
+
+			// this is not expected, so fail activity to surface the error, but retryPolicy will keep retrying.
+			return false, fmt.Errorf("GetReplicationStatus response for shard %d does not contains remote cluster %s", localShard.ShardId, waitRequest.RemoteCluster)
+		}
+
+		previous, ok := localShards[localShard.ShardId]
+		if !ok || remoteShardProgress.AckedTaskId > previous.RemoteClusters[waitRequest.RemoteCluster].AckedTaskId {
+			localShards[localShard.ShardId] = localShard
+		}
+	}
 
 	if int(waitRequest.ShardCount) != len(localShards) {
 		return false, fmt.Errorf("GetReplicationStatus returns %d shards, expecting %d", len(localShards), waitRequest.ShardCount)
@@ -362,18 +466,16 @@ func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHand
 
 	// check that every shard is ready to handover
 	for _, localShard := range localShards {
-		remoteShardProgress, hasRemoteShardProgress := localShard.RemoteClusters[waitRequest.RemoteCluster]
-		if !hasRemoteShardProgress {
-			a.Logger.Info("GetReplicationStatus response missing expected remote cluster for shard during handover", tag.ShardID(localShard.ShardId), tag.ClusterName(waitRequest.RemoteCluster))
-
-			// this is not expected, so fail activity to surface the error, but retryPolicy will keep retrying.
-			return false, fmt.Errorf("GetReplicationStatus response for shard %d does not contains remote cluster %s", localShard.ShardId, waitRequest.RemoteCluster)
-		}
+		remoteShardProgress := localShard.RemoteClusters[waitRequest.RemoteCluster]
 
 		handoverInfo, hasHandoverInfo := localShard.HandoverNamespaces[waitRequest.Namespace]
 		if !hasHandoverInfo {
 			// this could happen before namespace cache refresh
-			a.Logger.Info("Wait handover missing handover namespace info", tag.ShardID(localShard.ShardId), tag.ClusterName(waitRequest.RemoteCluster), tag.WorkflowNamespace(waitRequest.Namespace))
+			a.Logger.Info("Wait handover missing handover namespace info",
+				tag.ShardID(localShard.ShardId),
+				tag.ClusterName(waitRequest.RemoteCluster),
+				tag.WorkflowNamespace(waitRequest.Namespace),
+			)
 
 			handoverInfosMissingCount++
 
@@ -402,11 +504,15 @@ func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHand
 		maxHandoverLag        int64
 	)
 
+	// Reset each poll so the summary sees the final state, not an accumulation.
+	*snapshot = wideevents.NewHandoverLagSnapshot(len(localShards), handoverInfosMissingCount)
+
 	for _, status := range shardStatuses {
 		if status.isReady {
 			readyShardCount++
 		} else {
 			notReadyShardCount++
+			snapshot.AddLaggingShard(status.shardID, status.laggingTasks)
 		}
 
 		if status.laggingTasks > maxHandoverLag {
@@ -414,6 +520,11 @@ func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHand
 			maxHandoverLagShardID = status.shardID
 		}
 	}
+
+	snapshot.ReadyCount = readyShardCount
+	snapshot.NotReadyCount = notReadyShardCount
+	snapshot.MaxLaggingTasks = maxHandoverLag
+	snapshot.MaxLaggingTasksShardID = maxHandoverLagShardID
 
 	// emit metrics about how many shards are ready
 	a.MetricsHandler.Gauge(metrics.HandoverReadyShardCountGauge.Name()).Record(
@@ -440,6 +551,15 @@ func (a *activities) checkHandoverOnce(ctx context.Context, waitRequest waitHand
 	return isReady, nil
 }
 
+// namespaceIDForEvent lets events join on ID rather than name. Called once per activity.
+func (a *activities) namespaceIDForEvent(name string) string {
+	ns, err := a.NamespaceRegistry.GetNamespace(namespace.Name(name))
+	if err != nil {
+		return ""
+	}
+	return ns.ID().String()
+}
+
 func (a *activities) generateWorkflowReplicationTask(
 	ctx context.Context,
 	rateLimiter quotas.RateLimiter,
@@ -459,18 +579,12 @@ func (a *activities) generateWorkflowReplicationTask(
 
 	var stateTransitionCount, historyLength int64
 	if generateViaFrontend {
-		archetype, err := a.archetypeIDToName(ctx, execution.ArchetypeID)
-		if err != nil {
-			return err
-		}
-
 		resp, err := a.adminClient.GenerateLastHistoryReplicationTasks(ctx, &adminservice.GenerateLastHistoryReplicationTasksRequest{
 			Namespace: namespaceName,
 			Execution: &commonpb.WorkflowExecution{
 				WorkflowId: execution.BusinessID,
 				RunId:      execution.RunID,
 			},
-			Archetype:      archetype,
 			ArchetypeId:    execution.ArchetypeID,
 			TargetClusters: targetClusters,
 		})
@@ -586,7 +700,9 @@ func (a *activities) ListWorkflows(ctx context.Context, request *workflowservice
 			// ListWorkflowExecutions.Executions is commonpb.WorkflowExecution
 			// which does not have ArchetypeId field.
 			//
-			// TODO: switch to chasm.WorkflowArchetypeID in release 1.31.0
+			// TODO: Switch to chasm.WorkflowArchetypeID and remove the workflow exception below.
+			// ExecutionInfo decoders in OSS v1.30 and later accept nonzero archetype IDs.
+			// Remove this workaround once compatibility with older workflow workers is no longer required.
 			ArchetypeID: chasm.UnspecifiedArchetypeID,
 		}
 
@@ -855,35 +971,31 @@ func (a *activities) verifySingleReplicationTask(
 	s := time.Now()
 	// Check if execution exists on remote cluster
 
-	archetype, err := a.archetypeIDToName(ctx, execution.ArchetypeID)
-	if err != nil {
-		return verifyResult{
-			status: notVerified,
-		}, err
-	}
-
 	mu, err := remotAdminClient.DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
 		Namespace: request.Namespace,
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: execution.BusinessID,
 			RunId:      execution.RunID,
 		},
-		Archetype:       archetype,
 		ArchetypeId:     execution.ArchetypeID,
 		SkipForceReload: true,
 	})
 	a.forceReplicationMetricsHandler.Timer(metrics.VerifyDescribeMutableStateLatency.Name()).Record(time.Since(s))
 
+	nsTag := metrics.NamespaceTag(request.Namespace)
+
 	switch e := err.(type) {
 	case nil:
 		result, err := a.workflowVerifier(ctx, request, remotAdminClient, a.adminClient, ns, execution, mu)
 		if err == nil && result.status == verified {
-			a.forceReplicationMetricsHandler.WithTags(metrics.NamespaceTag(request.Namespace)).Counter(metrics.VerifyReplicationTaskSuccess.Name()).Record(1)
+			a.forceReplicationMetricsHandler.WithTags(nsTag).Counter(metrics.VerifyReplicationTaskSuccess.Name()).Record(1)
+		} else if err == nil && !result.isVerified() {
+			a.forceReplicationMetricsHandler.WithTags(nsTag).Counter(metrics.VerifyReplicationTaskPending.Name()).Record(1)
 		}
 		return result, err
 
 	case *serviceerror.NotFound:
-		a.forceReplicationMetricsHandler.WithTags(metrics.NamespaceTag(request.Namespace)).Counter(metrics.VerifyReplicationTaskNotFound.Name()).Record(1)
+		a.forceReplicationMetricsHandler.WithTags(nsTag).Counter(metrics.VerifyReplicationTaskNotFound.Name()).Record(1)
 		// Calling checkSkipWorkflowExecution for every NotFound is sub-optimal as most common case to skip is workflow being deleted due to retention.
 		// A better solution is to only check the existence for workflow which is close to retention period.
 		return a.checkSkipWorkflowExecution(ctx, request, execution, ns)
@@ -897,16 +1009,17 @@ func (a *activities) verifySingleReplicationTask(
 		if e.Cause == enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW {
 			// The passive cluster holds the workflow cache lock while applying history
 			// during SyncWorkflowStateTask. This is actually a small sign of progress.
+			a.forceReplicationMetricsHandler.WithTags(nsTag).Counter(metrics.VerifyReplicationTaskBusy.Name()).Record(1)
 			return verifyResult{status: notVerified}, nil
 		}
-		a.forceReplicationMetricsHandler.WithTags(metrics.NamespaceTag(request.Namespace), metrics.ServiceErrorTypeTag(err)).
+		a.forceReplicationMetricsHandler.WithTags(nsTag, metrics.ServiceErrorTypeTag(err)).
 			Counter(metrics.VerifyReplicationTaskFailed.Name()).Record(1)
 		return verifyResult{
 			status: notVerified,
 		}, fmt.Errorf("failed to describe workflow from the remote cluster: %w", err)
 
 	default:
-		a.forceReplicationMetricsHandler.WithTags(metrics.NamespaceTag(request.Namespace), metrics.ServiceErrorTypeTag(err)).
+		a.forceReplicationMetricsHandler.WithTags(nsTag, metrics.ServiceErrorTypeTag(err)).
 			Counter(metrics.VerifyReplicationTaskFailed.Name()).Record(1)
 
 		return verifyResult{
@@ -1107,7 +1220,12 @@ func (a *activities) checkReplicationOnRemoteCluster(ctx context.Context, waitRe
 	for _, localShard := range localShards {
 		remoteShardProgress, hasRemoteShardProgress := localShard.RemoteClusters[waitRequest.CatchupCluster]
 		if !hasRemoteShardProgress {
-			a.Logger.Info("GetReplicationStatus response missing expected remote cluster for shard during remote cluster replication catchup", tag.ShardID(localShard.ShardId), tag.ClusterName(waitRequest.CatchupCluster))
+			a.Logger.Info("GetReplicationStatus response missing expected remote cluster for shard during remote cluster replication catchup",
+				tag.ShardID(localShard.ShardId),
+				tag.ClusterName(waitRequest.CatchupCluster),
+				tag.WorkflowNamespace(waitRequest.Namespace),
+			)
+
 			// this is not expected, so fail activity to surface the error, but retryPolicy will keep retrying.
 			return false, temporal.NewNonRetryableApplicationError(fmt.Sprintf("GetReplicationStatus response for shard %d does not contains remote cluster %s", localShard.ShardId, waitRequest.CatchupCluster), "", nil)
 		}
@@ -1156,6 +1274,7 @@ func (a *activities) checkReplicationOnRemoteCluster(ctx context.Context, waitRe
 
 	if !isReady {
 		a.Logger.Info("Wait catchup not ready",
+			tag.String("Namespace", waitRequest.Namespace),
 			tag.String("CatchupCluster", waitRequest.CatchupCluster),
 			tag.String("TargetCluster", waitRequest.TargetCluster),
 			tag.String("Namespace", waitRequest.Namespace),
@@ -1168,35 +1287,4 @@ func (a *activities) checkReplicationOnRemoteCluster(ctx context.Context, waitRe
 	}
 
 	return isReady, nil
-}
-
-func (a *activities) archetypeIDToName(ctx context.Context, archetypeID chasm.ArchetypeID) (chasm.Archetype, error) {
-	if archetypeID == chasm.UnspecifiedArchetypeID {
-		// For backward compatibility reason, the archetypeID is set to 0 in MigrationExecutionInfo
-		// for workflows. But 0 is not a valid archetypeID in chasm.Registry, so explicitly return
-		//  WorkflowArchetype here.
-		return chasm.WorkflowArchetype, nil
-	}
-
-	// chasm activity library is not registered on worker service, so hardcoding the mapping here for now.
-	// TODO: Accept archetypeID in admin apis directly and remove this translation logic which relies on
-	// chasm registry.
-	if archetypeID == chasmactivity.ArchetypeID {
-		return chasmactivity.Archetype, nil
-	}
-
-	archetype, ok := a.chasmRegistry.ComponentFqnByID(archetypeID)
-	if !ok {
-		activityInfo := activity.GetInfo(ctx)
-		err := fmt.Errorf("unknown archetypeID: %v", archetypeID)
-		a.Logger.Error("force-replication failed to translate archetypeID to name",
-			tag.Error(err),
-			tag.ArchetypeID(archetypeID),
-			tag.WorkflowNamespace(activityInfo.WorkflowNamespace),
-			tag.WorkflowID(activityInfo.WorkflowExecution.ID),
-			tag.WorkflowRunID(activityInfo.WorkflowExecution.RunID),
-		)
-		return "", err
-	}
-	return archetype, nil
 }

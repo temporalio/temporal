@@ -3,82 +3,96 @@ package tests
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
 
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/tests"
-	"go.temporal.io/server/chasm/lib/tests/gen/testspb/v1"
+	testspb "go.temporal.io/server/chasm/lib/tests/gen/testspb/v1"
+	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/debug"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
+	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
+	historytasks "go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const (
 	chasmTestTimeout = 10 * time.Second * debug.TimeoutMultiplier
 )
 
-type ChasmTestSuite struct {
-	testcore.FunctionalTestBase
-
-	chasmContext                context.Context
-	enableUnifiedQueryConverter bool
+// ChasmSuite runs CHASM functional tests using a pooled dedicated cluster.
+type ChasmSuite struct {
+	parallelsuite.Suite[*ChasmSuite]
 }
 
-// TODO: Remove enableUnifiedQueryConverter flag once we have migrated to the unified query converter.
-// Functional tests will temporarily check both to validate all paths of chasm query implementation.
-func TestChasmTestSuiteLegacy(t *testing.T) {
-	t.Parallel()
-	suite.Run(t, &ChasmTestSuite{enableUnifiedQueryConverter: false})
+func TestChasmSuite(t *testing.T) {
+	parallelsuite.Run(t, &ChasmSuite{})
 }
 
-func TestChasmTestSuite(t *testing.T) {
-	t.Parallel()
-	suite.Run(t, &ChasmTestSuite{enableUnifiedQueryConverter: true})
+// chasmTestEnv bundles a TestEnv with the CHASM engine context derived from it.
+type chasmTestEnv struct {
+	*testcore.TestEnv
+	chasmCtx context.Context
 }
 
-func (s *ChasmTestSuite) SetupSuite() {
-	s.FunctionalTestBase.SetupSuiteWithCluster(
-		testcore.WithDynamicConfigOverrides(map[dynamicconfig.Key]any{
-			dynamicconfig.EnableChasm.Key():                           true,
-			dynamicconfig.VisibilityEnableUnifiedQueryConverter.Key(): s.enableUnifiedQueryConverter,
-		}),
+// newChasmTestEnv creates a chasmTestEnv backed by a dedicated cluster with
+// EnableChasm overridden for the test. Additional options are applied after the defaults.
+func newChasmTestEnv(suiteContext context.Context, t *testing.T, opts ...testcore.TestOption) chasmTestEnv {
+	t.Helper()
+
+	// WithDedicatedCluster acquires an exclusive pooled slot — no fresh cluster
+	// creation per test, unlike passing startup dynamic config.
+	env := testcore.NewEnv(
+		t,
+		append([]testcore.TestOption{
+			testcore.WithDedicatedCluster(),
+			testcore.WithWorkerService("delete namespace workflow"),
+			testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+			testcore.WithDynamicConfig(dynamicconfig.DeleteNamespaceUseChasmDeleteExecution, true),
+		}, opts...)...,
 	)
 
-	chasmEngine, err := s.FunctionalTestBase.GetTestCluster().Host().ChasmEngine()
-	s.Require().NoError(err)
-	s.Require().NotNil(chasmEngine)
+	chasmCtx, err := env.GetTestCluster().Host().ChasmContext(suiteContext)
+	require.NoError(t, err)
 
-	chasmVisibilityMgr := s.GetTestCluster().Host().ChasmVisibilityManager()
-	s.Require().NotNil(chasmVisibilityMgr)
-
-	s.chasmContext = chasm.NewEngineContext(context.Background(), chasmEngine)
-	s.chasmContext = chasm.NewVisibilityManagerContext(s.chasmContext, chasmVisibilityMgr)
+	return chasmTestEnv{TestEnv: env, chasmCtx: chasmCtx}
 }
 
-func (s *ChasmTestSuite) TestNewPayloadStore() {
+func (s *ChasmSuite) TestNewPayloadStore() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          tv.Any().String(),
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -87,10 +101,77 @@ func (s *ChasmTestSuite) TestNewPayloadStore() {
 	s.NoError(err)
 }
 
-func (s *ChasmTestSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
+func (s *ChasmSuite) TestPayloadStoreSpeculativeAutoPersist() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+	storeID := tv.WorkflowID()
+	startResp, err := tests.NewPayloadStoreHandler(cenv.chasmCtx, tests.NewPayloadStoreRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     storeID,
+	})
+	s.NoError(err)
+
+	wantPayload := payload.EncodeString("speculative-value")
+	updateStartedAt := time.Now()
+	_, _, err = chasm.UpdateComponent(
+		cenv.chasmCtx,
+		chasm.NewComponentRef[*tests.PayloadStore](chasm.ExecutionKey{
+			NamespaceID: cenv.NamespaceID().String(),
+			BusinessID:  storeID,
+			RunID:       startResp.RunID,
+		}),
+		(*tests.PayloadStore).AddPayload,
+		tests.AddPayloadRequest{PayloadKey: "speculative", Payload: wantPayload},
+		chasm.WithSpeculative(),
+	)
+	s.NoError(err)
+
+	// Poll persistence directly so no foreground operation can flush the cached transition.
+	shardID := common.WorkflowIDToHistoryShard(
+		cenv.NamespaceID().String(), storeID, cenv.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+	)
+	s.Await(func(s *ChasmSuite) {
+		persisted, err := cenv.GetTestCluster().ExecutionManager().GetWorkflowExecution(s.Context(), &persistence.GetWorkflowExecutionRequest{
+			ShardID:     shardID,
+			NamespaceID: cenv.NamespaceID().String(),
+			WorkflowID:  storeID,
+			RunID:       startResp.RunID,
+			ArchetypeID: tests.ArchetypeID,
+		})
+		s.NoError(err)
+		payloadNode := persisted.State.ChasmNodes["Payloads#speculative"]
+		s.NotNil(payloadNode)
+		persistedPayload := &commonpb.Payload{}
+		s.NoError(serialization.Decode(payloadNode.GetData(), persistedPayload))
+		protorequire.ProtoEqual(s.T(), wantPayload, persistedPayload)
+	}, await.Timeout(chasmTestTimeout), await.PollFixed(50*time.Millisecond))
+
+	elapsed := time.Since(updateStartedAt)
+	s.Greater(elapsed, time.Second)
+	s.T().Logf("Speculative state persisted after %s", elapsed)
+
+	cenv.CloseShard(cenv.NamespaceID().String(), storeID)
+	got, err := tests.GetPayloadHandler(cenv.chasmCtx, tests.GetPayloadRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     storeID,
+		PayloadKey:  "speculative",
+	})
+	s.NoError(err)
+	protorequire.ProtoEqual(s.T(), wantPayload, got.Payload)
+	desc, err := tests.DescribePayloadStoreHandler(cenv.chasmCtx, tests.DescribePayloadStoreRequest{
+		NamespaceID: cenv.NamespaceID(),
+		StoreID:     storeID,
+	})
+	s.NoError(err)
+	s.Equal(int64(1), desc.State.TotalCount)
+	s.Equal(int64(len(wantPayload.Data)), desc.State.TotalSize)
+}
+
+func (s *ChasmSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
@@ -98,7 +179,7 @@ func (s *ChasmTestSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
 	resp, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -111,7 +192,7 @@ func (s *ChasmTestSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
 	resp, err = tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -122,7 +203,7 @@ func (s *ChasmTestSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
 	resp, err = tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyUseExisting,
@@ -132,17 +213,18 @@ func (s *ChasmTestSuite) TestNewPayloadStore_ConflictPolicy_UseExisting() {
 	s.Equal(currentRunID, resp.RunID)
 }
 
-func (s *ChasmTestSuite) TestPayloadStore_UpdateComponent() {
+func (s *ChasmSuite) TestPayloadStore_UpdateComponent() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -151,7 +233,7 @@ func (s *ChasmTestSuite) TestPayloadStore_UpdateComponent() {
 	_, err = tests.AddPayloadHandler(
 		ctx,
 		tests.AddPayloadRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			PayloadKey:  "key1",
 			Payload:     payload.EncodeString("value1"),
@@ -162,7 +244,7 @@ func (s *ChasmTestSuite) TestPayloadStore_UpdateComponent() {
 	descResp, err := tests.DescribePayloadStoreHandler(
 		ctx,
 		tests.DescribePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -171,17 +253,142 @@ func (s *ChasmTestSuite) TestPayloadStore_UpdateComponent() {
 	s.Positive(descResp.State.TotalSize)
 }
 
-func (s *ChasmTestSuite) TestPayloadStore_PureTask() {
+// TestPayloadStore_UpdateComponent_RequestIDDedup verifies UpdateComponent request ID dedup end to end:
+// update request IDs are recorded in the CHASM request IDs data node and start request IDs in the execution
+// state, and the two are deduplicated independently.
+func (s *ChasmSuite) TestPayloadStore_UpdateComponent_RequestIDDedup() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
+	defer cancel()
+
+	storeID := tv.Any().String()
+	startRequestID := tv.Any().String()
+	_, err := tests.NewPayloadStoreHandler(
+		ctx,
+		tests.NewPayloadStoreRequest{
+			NamespaceID: cenv.NamespaceID(),
+			StoreID:     storeID,
+			RequestID:   startRequestID,
+		},
+	)
+	s.NoError(err)
+
+	addPayload := func(key, requestID string) error {
+		_, err := tests.AddPayloadHandler(
+			ctx,
+			tests.AddPayloadRequest{
+				NamespaceID: cenv.NamespaceID(),
+				StoreID:     storeID,
+				PayloadKey:  key,
+				Payload:     payload.EncodeString(key),
+				RequestID:   requestID,
+			},
+		)
+		return err
+	}
+
+	requestID1 := tv.Any().String()
+	requestID2 := tv.Any().String()
+	s.NoError(addPayload("key1", requestID1))
+
+	// Reusing a request ID is rejected without applying the update.
+	err = addPayload("key2", requestID1)
+	var failedPrecondition *serviceerror.FailedPrecondition
+	s.ErrorAs(err, &failedPrecondition)
+
+	// A different request ID is applied.
+	s.NoError(addPayload("key3", requestID2))
+
+	// The start request ID isn't an update request ID, so an update reusing it is applied.
+	s.NoError(addPayload("key4", startRequestID))
+
+	descResp, err := tests.DescribePayloadStoreHandler(
+		ctx,
+		tests.DescribePayloadStoreRequest{
+			NamespaceID: cenv.NamespaceID(),
+			StoreID:     storeID,
+		},
+	)
+	s.NoError(err)
+	s.Equal(int64(3), descResp.State.TotalCount, "the rejected update must not have been applied")
+
+	// Check where the request IDs were persisted.
+	adminDescResp, err := cenv.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{
+			WorkflowId: storeID,
+		},
+		ArchetypeId: tests.ArchetypeID,
+	})
+	s.NoError(err)
+	dbState := adminDescResp.GetDatabaseMutableState()
+	requestIDsNode, ok := dbState.GetChasmNodes()["__chasm_requestIDs"]
+	s.True(ok)
+	requestIDs := &persistencespb.ChasmRequestIDs{}
+	s.NoError(serialization.Decode(requestIDsNode.GetData(), requestIDs))
+	s.ElementsMatch([]string{requestID1, requestID2, startRequestID}, slices.Collect(maps.Keys(requestIDs.GetRequestIds())))
+	executionRequestIDs := slices.Collect(maps.Keys(dbState.GetExecutionState().GetRequestIds()))
+	s.ElementsMatch([]string{startRequestID}, executionRequestIDs)
+}
+
+func (s *ChasmSuite) TestPayloadStoreRequestIDDedupAcrossFlagChanges() {
+	for _, enabledOnRecord := range []bool{false, true} {
+		s.Run(fmt.Sprintf("EnabledOnRecord=%t", enabledOnRecord), func(s *ChasmSuite) {
+			cenv := newChasmTestEnv(s.Context(), s.T())
+			tv := testvars.New(s.T())
+			cenv.OverrideDynamicConfig(dynamicconfig.EnableChasmRequestIDDataNode, enabledOnRecord)
+
+			storeID := tv.WorkflowID()
+			requestID := tv.RequestID()
+			_, err := tests.NewPayloadStoreHandler(cenv.chasmCtx, tests.NewPayloadStoreRequest{
+				NamespaceID: cenv.NamespaceID(),
+				StoreID:     storeID,
+			})
+			s.NoError(err)
+
+			addPayload := func(key string) error {
+				_, err := tests.AddPayloadHandler(cenv.chasmCtx, tests.AddPayloadRequest{
+					NamespaceID: cenv.NamespaceID(),
+					StoreID:     storeID,
+					PayloadKey:  key,
+					Payload:     payload.EncodeString(key),
+					RequestID:   requestID,
+				})
+				return err
+			}
+			s.NoError(addPayload("first"))
+
+			cenv.OverrideDynamicConfig(dynamicconfig.EnableChasmRequestIDDataNode, !enabledOnRecord)
+			cenv.CloseShard(cenv.NamespaceID().String(), storeID)
+
+			err = addPayload("retry")
+			var failedPrecondition *serviceerror.FailedPrecondition
+			s.ErrorAs(err, &failedPrecondition)
+
+			descResp, err := tests.DescribePayloadStoreHandler(cenv.chasmCtx, tests.DescribePayloadStoreRequest{
+				NamespaceID: cenv.NamespaceID(),
+				StoreID:     storeID,
+			})
+			s.NoError(err)
+			s.Equal(int64(1), descResp.State.TotalCount)
+		})
+	}
+}
+
+func (s *ChasmSuite) TestPayloadStore_PureTask() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -190,7 +397,7 @@ func (s *ChasmTestSuite) TestPayloadStore_PureTask() {
 	_, err = tests.AddPayloadHandler(
 		ctx,
 		tests.AddPayloadRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			PayloadKey:  "key1",
 			Payload:     payload.EncodeString("value1"),
@@ -199,30 +406,31 @@ func (s *ChasmTestSuite) TestPayloadStore_PureTask() {
 	)
 	s.NoError(err)
 
-	s.Eventually(func() bool {
+	s.AwaitTrue(func() bool {
 		descResp, err := tests.DescribePayloadStoreHandler(
 			ctx,
 			tests.DescribePayloadStoreRequest{
-				NamespaceID: s.NamespaceID(),
+				NamespaceID: cenv.NamespaceID(),
 				StoreID:     storeID,
 			},
 		)
 		s.NoError(err)
 		return descResp.State.TotalCount == 0
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 }
 
-func (s *ChasmTestSuite) TestListExecutions() {
+func (s *ChasmSuite) TestListExecutions() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	createResp, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -231,10 +439,10 @@ func (s *ChasmTestSuite) TestListExecutions() {
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d' AND PayloadStoreId = '%s'", tests.ArchetypeID, storeID)
 
 	var visRecord *chasm.VisibilityExecutionInfo[*testspb.TestPayloadStore]
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: string(s.Namespace()),
+				NamespaceName: string(cenv.Namespace()),
 				PageSize:      10,
 				Query:         visQuery,
 			})
@@ -246,8 +454,7 @@ func (s *ChasmTestSuite) TestListExecutions() {
 			visRecord = resp.Executions[0]
 			return true
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 	s.Equal(createResp.RunID, visRecord.RunID)
@@ -276,7 +483,7 @@ func (s *ChasmTestSuite) TestListExecutions() {
 	addPayloadResp, err := tests.AddPayloadHandler(
 		ctx,
 		tests.AddPayloadRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			PayloadKey:  "key1",
 			Payload:     payload.EncodeString("value1"),
@@ -284,10 +491,10 @@ func (s *ChasmTestSuite) TestListExecutions() {
 	)
 	s.NoError(err)
 
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: string(s.Namespace()),
+				NamespaceName: string(cenv.Namespace()),
 				PageSize:      10,
 				Query:         visQuery + " AND PayloadTotalCount > 0",
 			})
@@ -299,8 +506,7 @@ func (s *ChasmTestSuite) TestListExecutions() {
 			visRecord = resp.Executions[0]
 			return visRecord.ChasmMemo.TotalCount == addPayloadResp.State.TotalCount
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	// We validated Count memo field above, just checking for size here.
 	s.Equal(addPayloadResp.State.TotalSize, visRecord.ChasmMemo.TotalSize)
@@ -308,16 +514,16 @@ func (s *ChasmTestSuite) TestListExecutions() {
 	_, err = tests.ClosePayloadStoreHandler(
 		ctx,
 		tests.ClosePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
 	s.NoError(err)
 
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: s.Namespace().String(),
+				NamespaceName: cenv.Namespace().String(),
 				PageSize:      10,
 				Query:         visQuery + " AND ExecutionStatus = 'Completed' AND PayloadTotalCount > 0",
 			})
@@ -329,27 +535,27 @@ func (s *ChasmTestSuite) TestListExecutions() {
 			visRecord = resp.Executions[0]
 			return true
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	s.Equal(int64(3), visRecord.StateTransitionCount)
 	s.NotEmpty(visRecord.CloseTime)
 	s.Empty(visRecord.HistoryLength)
 }
 
-func (s *ChasmTestSuite) TestCountExecutions_GroupBy() {
+func (s *ChasmSuite) TestCountExecutions_GroupBy() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	for range 3 {
 		storeID := tv.Any().String()
 
 		_, err := tests.NewPayloadStoreHandler(
-			s.chasmContext,
+			cenv.chasmCtx,
 			tests.NewPayloadStoreRequest{
-				NamespaceID: s.NamespaceID(),
+				NamespaceID: cenv.NamespaceID(),
 				StoreID:     storeID,
 			},
 		)
@@ -360,18 +566,18 @@ func (s *ChasmTestSuite) TestCountExecutions_GroupBy() {
 		storeID := tv.Any().String()
 
 		resp, err := tests.NewPayloadStoreHandler(
-			s.chasmContext,
+			cenv.chasmCtx,
 			tests.NewPayloadStoreRequest{
-				NamespaceID: s.NamespaceID(),
+				NamespaceID: cenv.NamespaceID(),
 				StoreID:     storeID,
 			},
 		)
 		s.NoError(err)
 
 		_, err = tests.AddPayloadHandler(
-			s.chasmContext,
+			cenv.chasmCtx,
 			tests.AddPayloadRequest{
-				NamespaceID: s.NamespaceID(),
+				NamespaceID: cenv.NamespaceID(),
 				StoreID:     storeID,
 				PayloadKey:  "key1",
 				Payload:     payload.EncodeString("value1"),
@@ -380,9 +586,9 @@ func (s *ChasmTestSuite) TestCountExecutions_GroupBy() {
 		s.NoError(err)
 
 		_, err = tests.CancelPayloadStoreHandler(
-			s.chasmContext,
+			cenv.chasmCtx,
 			tests.CancelPayloadStoreRequest{
-				NamespaceID: s.NamespaceID(),
+				NamespaceID: cenv.NamespaceID(),
 				StoreID:     storeID,
 			},
 		)
@@ -392,19 +598,18 @@ func (s *ChasmTestSuite) TestCountExecutions_GroupBy() {
 
 	var countResp *chasm.CountExecutionsResponse
 	var err error
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			countResp, err = chasm.CountExecutions[*tests.PayloadStore](
 				ctx,
 				&chasm.CountExecutionsRequest{
-					NamespaceName: s.Namespace().String(),
+					NamespaceName: cenv.Namespace().String(),
 					Query:         "GROUP BY `ExecutionStatus`",
 				},
 			)
 			return err == nil && countResp != nil && countResp.Count >= 5
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 
 	s.NoError(err)
@@ -426,7 +631,7 @@ func (s *ChasmTestSuite) TestCountExecutions_GroupBy() {
 	_, err = chasm.CountExecutions[*tests.PayloadStore](
 		ctx,
 		&chasm.CountExecutionsRequest{
-			NamespaceName: s.Namespace().String(),
+			NamespaceName: cenv.Namespace().String(),
 			Query:         "GROUP BY `PayloadTotalCount`",
 		},
 	)
@@ -435,16 +640,17 @@ func (s *ChasmTestSuite) TestCountExecutions_GroupBy() {
 	s.Contains(err.Error(), "GROUP BY")
 }
 
-func (s *ChasmTestSuite) TestListWorkflowExecutions() {
+func (s *ChasmSuite) TestListWorkflowExecutions() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	createResp, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -453,7 +659,7 @@ func (s *ChasmTestSuite) TestListWorkflowExecutions() {
 	_, err = tests.AddPayloadHandler(
 		ctx,
 		tests.AddPayloadRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			PayloadKey:  "test-key",
 			Payload:     payload.EncodeString("test-value"),
@@ -466,10 +672,10 @@ func (s *ChasmTestSuite) TestListWorkflowExecutions() {
 	)
 
 	var execInfo *workflowpb.WorkflowExecutionInfo
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
-			listResp, err := s.FrontendClient().ListWorkflowExecutions(testcore.NewContext(), &workflowservice.ListWorkflowExecutionsRequest{
-				Namespace: s.Namespace().String(),
+			listResp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+				Namespace: cenv.Namespace().String(),
 				PageSize:  10,
 				Query:     visQuery,
 			})
@@ -480,8 +686,7 @@ func (s *ChasmTestSuite) TestListWorkflowExecutions() {
 			execInfo = listResp.Executions[0]
 			return true
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 
 	s.Equal(storeID, execInfo.Execution.WorkflowId)
@@ -497,16 +702,17 @@ func (s *ChasmTestSuite) TestListWorkflowExecutions() {
 	s.False(hasTotalSize, "CHASM search attribute TemporalInt02 should not be exposed")
 }
 
-func (s *ChasmTestSuite) TestPayloadStoreForceDelete() {
+func (s *ChasmSuite) TestPayloadStoreForceDelete() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	createResp, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -517,10 +723,10 @@ func (s *ChasmTestSuite) TestPayloadStoreForceDelete() {
 	// Make sure visibility record is created, so that we can test its deletion later.
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d' AND WorkflowId = '%s'", tests.ArchetypeID, storeID)
 	var executionInfo *workflowpb.WorkflowExecutionInfo
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
-			resp, err := s.FrontendClient().ListWorkflowExecutions(testcore.NewContext(), &workflowservice.ListWorkflowExecutionsRequest{
-				Namespace: s.Namespace().String(),
+			resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+				Namespace: cenv.Namespace().String(),
 				PageSize:  10,
 				Query:     visQuery,
 			})
@@ -530,8 +736,7 @@ func (s *ChasmTestSuite) TestPayloadStoreForceDelete() {
 			}
 			return len(resp.Executions) == 1
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	archetypePayload, ok := executionInfo.SearchAttributes.GetIndexedFields()[sadefs.TemporalNamespaceDivision]
 	s.True(ok)
@@ -541,8 +746,8 @@ func (s *ChasmTestSuite) TestPayloadStoreForceDelete() {
 	s.NoError(err)
 	s.Equal(tests.ArchetypeID, chasm.ArchetypeID(parsedArchetypeID))
 
-	_, err = s.AdminClient().DeleteWorkflowExecution(testcore.NewContext(), &adminservice.DeleteWorkflowExecutionRequest{
-		Namespace: s.Namespace().String(),
+	_, err = cenv.AdminClient().DeleteWorkflowExecution(s.Context(), &adminservice.DeleteWorkflowExecutionRequest{
+		Namespace: cenv.Namespace().String(),
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: storeID,
 			RunId:      createResp.RunID,
@@ -552,8 +757,8 @@ func (s *ChasmTestSuite) TestPayloadStoreForceDelete() {
 	s.NoError(err)
 
 	// Validate mutable state is deleted.
-	_, err = s.AdminClient().DescribeMutableState(testcore.NewContext(), &adminservice.DescribeMutableStateRequest{
-		Namespace: s.Namespace().String(),
+	_, err = cenv.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: storeID,
 			RunId:      createResp.RunID,
@@ -564,31 +769,31 @@ func (s *ChasmTestSuite) TestPayloadStoreForceDelete() {
 	s.ErrorAs(err, &notFoundErr)
 
 	// Validate visibility record is deleted.
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: s.Namespace().String(),
+				NamespaceName: cenv.Namespace().String(),
 				PageSize:      10,
 				Query:         visQuery,
 			})
 			s.NoError(err)
 			return len(resp.Executions) == 0
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 }
 
-func (s *ChasmTestSuite) TestDeletePayloadStore_RunningExecution() {
+func (s *ChasmSuite) TestDeletePayloadStore_RunningExecution() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -599,24 +804,23 @@ func (s *ChasmTestSuite) TestDeletePayloadStore_RunningExecution() {
 	visQuery := fmt.Sprintf("WorkflowId = '%s'", storeID)
 
 	// Wait for visibility record to appear.
-	s.EventuallyWithT(
-		func(t *assert.CollectT) {
+	s.Await(
+		func(s *ChasmSuite) {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: s.Namespace().String(),
+				NamespaceName: cenv.Namespace().String(),
 				PageSize:      10,
 				Query:         visQuery,
 			})
-			require.NoError(t, err)
-			assert.Len(t, resp.Executions, 1)
+			s.NoError(err)
+			s.Len(resp.Executions, 1)
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 
 	err = tests.DeletePayloadStoreHandler(
 		ctx,
 		tests.DeletePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			Reason:      "test deletion",
 			Identity:    "test-identity",
@@ -625,45 +829,45 @@ func (s *ChasmTestSuite) TestDeletePayloadStore_RunningExecution() {
 	s.NoError(err)
 
 	// Validate execution is fully deleted (both mutable state and visibility record).
-	s.EventuallyWithT(
-		func(t *assert.CollectT) {
+	s.Await(
+		func(s *ChasmSuite) {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: s.Namespace().String(),
+				NamespaceName: cenv.Namespace().String(),
 				PageSize:      10,
 				Query:         visQuery,
 			})
-			require.NoError(t, err)
-			assert.Empty(t, resp.Executions)
+			s.NoError(err)
+			s.Empty(resp.Executions)
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 }
 
-func (s *ChasmTestSuite) TestListExecutions_ExecutionStatusAsAlias() {
+func (s *ChasmSuite) TestListExecutions_ExecutionStatusAsAlias() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
 	s.NoError(err)
 
-	// Query using "ExecutionStatus" as a CHASM alias (which maps to TemporalKeyword03)
-	// This tests that CHASM components can use "ExecutionStatus" as an alias for their own search attribute
+	// Query using "ExecutionStatus" as a CHASM alias (which maps to TemporalKeyword03).
+	// This tests that CHASM components can use "ExecutionStatus" as an alias for their own search attribute.
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d' AND ExecutionStatus = 'Running' AND PayloadStoreId = '%s'", tests.ArchetypeID, storeID)
 
 	var visRecord *chasm.VisibilityExecutionInfo[*testspb.TestPayloadStore]
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: string(s.Namespace()),
+				NamespaceName: string(cenv.Namespace()),
 				PageSize:      10,
 				Query:         visQuery,
 			})
@@ -675,12 +879,11 @@ func (s *ChasmTestSuite) TestListExecutions_ExecutionStatusAsAlias() {
 			visRecord = resp.Executions[0]
 			return true
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 
-	// Verify the ExecutionStatus CHASM search attribute is correctly returned
+	// Verify the ExecutionStatus CHASM search attribute is correctly returned.
 	executionStatus, ok := chasm.SearchAttributeValue(visRecord.ChasmSearchAttributes, tests.ExecutionStatusSearchAttribute)
 	s.True(ok)
 	s.Equal("Running", executionStatus)
@@ -688,32 +891,32 @@ func (s *ChasmTestSuite) TestListExecutions_ExecutionStatusAsAlias() {
 	_, err = tests.CancelPayloadStoreHandler(
 		ctx,
 		tests.CancelPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
 	s.NoError(err)
 
 	visQueryCanceled := fmt.Sprintf("TemporalNamespaceDivision = '%d' AND ExecutionStatus = 'Canceled' AND PayloadStoreId = '%s'", tests.ArchetypeID, storeID)
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: string(s.Namespace()),
+				NamespaceName: string(cenv.Namespace()),
 				PageSize:      10,
 				Query:         visQueryCanceled,
 			})
 			s.NoError(err)
 			return len(resp.Executions) == 1
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 }
 
-func (s *ChasmTestSuite) TestTaskQueuePreallocatedSearchAttribute() {
+func (s *ChasmSuite) TestTaskQueuePreallocatedSearchAttribute() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
@@ -721,20 +924,20 @@ func (s *ChasmTestSuite) TestTaskQueuePreallocatedSearchAttribute() {
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
 	s.NoError(err)
 
-	// Query using TaskQueue as a CHASM preallocated search attribute
+	// Query using TaskQueue as a CHASM preallocated search attribute.
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d' AND TaskQueue = '%s' AND PayloadStoreId = '%s'", tests.ArchetypeID, tests.DefaultPayloadStoreTaskQueue, storeID)
 
 	var visRecord *chasm.VisibilityExecutionInfo[*testspb.TestPayloadStore]
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: string(s.Namespace()),
+				NamespaceName: string(cenv.Namespace()),
 				PageSize:      10,
 				Query:         visQuery,
 			})
@@ -746,27 +949,27 @@ func (s *ChasmTestSuite) TestTaskQueuePreallocatedSearchAttribute() {
 			visRecord = resp.Executions[0]
 			return true
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 
-	// Verify TaskQueue is returned as a CHASM search attribute
+	// Verify TaskQueue is returned as a CHASM search attribute.
 	taskQueueVal, ok := chasm.SearchAttributeValue(visRecord.ChasmSearchAttributes, chasm.SearchAttributeTaskQueue)
 	s.True(ok)
 	s.Equal(tests.DefaultPayloadStoreTaskQueue, taskQueueVal)
 }
 
-func (s *ChasmTestSuite) TestMutableStateRebuilder() {
+func (s *ChasmSuite) TestMutableStateRebuilder() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -774,14 +977,14 @@ func (s *ChasmTestSuite) TestMutableStateRebuilder() {
 	)
 	s.NoError(err)
 
-	// wait for the payload store to be created
+	// Wait for the payload store to be visible.
 	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d' AND WorkflowId = '%s'", tests.ArchetypeID, storeID)
 	var visRecord *chasm.VisibilityExecutionInfo[*testspb.TestPayloadStore]
 	var runID string
-	s.Eventually(
+	s.AwaitTrue(
 		func() bool {
 			resp, err := chasm.ListExecutions[*tests.PayloadStore, *testspb.TestPayloadStore](ctx, &chasm.ListExecutionsRequest{
-				NamespaceName: string(s.Namespace()),
+				NamespaceName: string(cenv.Namespace()),
 				PageSize:      10,
 				Query:         visQuery,
 			})
@@ -794,16 +997,15 @@ func (s *ChasmTestSuite) TestMutableStateRebuilder() {
 			runID = visRecord.RunID
 			return true
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	s.Equal(storeID, visRecord.BusinessID)
 
 	// payloadStore archetype is not the workflow archetype, should fail the rebuild.
 	s.NotEqual(tests.Archetype, chasm.WorkflowArchetype, "Archetype should not be the workflow archetype")
 
-	_, err = s.AdminClient().RebuildMutableState(testcore.NewContext(), &adminservice.RebuildMutableStateRequest{
-		Namespace: s.Namespace().String(),
+	_, err = cenv.AdminClient().RebuildMutableState(s.Context(), &adminservice.RebuildMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: storeID,
 			RunId:      runID,
@@ -812,10 +1014,11 @@ func (s *ChasmTestSuite) TestMutableStateRebuilder() {
 	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 }
 
-func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
+func (s *ChasmSuite) TestUpdateWithStartExecution_UpdateExisting() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
@@ -824,7 +1027,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
 	createResp, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID:      s.NamespaceID(),
+			NamespaceID:      cenv.NamespaceID(),
 			StoreID:          storeID,
 			IDReusePolicy:    chasm.BusinessIDReusePolicyAllowDuplicate,
 			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
@@ -837,7 +1040,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
 	_, err = tests.AddPayloadHandler(
 		ctx,
 		tests.AddPayloadRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			PayloadKey:  "original-key",
 			Payload:     payload.EncodeString("original-value"),
@@ -851,7 +1054,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
 	result, err := chasm.UpdateWithStartExecution(
 		ctx,
 		chasm.ExecutionKey{
-			NamespaceID: s.NamespaceID().String(),
+			NamespaceID: cenv.NamespaceID().String(),
 			BusinessID:  storeID,
 		},
 		func(mutableContext chasm.MutableContext, _ any) (*tests.PayloadStore, error) {
@@ -866,6 +1069,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
 			return nil, nil
 		},
 		nil,
+		chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyAllowDuplicate, chasm.BusinessIDConflictPolicyUseExisting),
 	)
 	s.NoError(err)
 	s.False(newFnCalled, "newFn should not be called")
@@ -877,7 +1081,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
 	descResp, err := tests.DescribePayloadStoreHandler(
 		ctx,
 		tests.DescribePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -886,10 +1090,11 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_UpdateExisting() {
 	s.Equal(int64(1), descResp.State.TotalCount) // Original payload still there.
 }
 
-func (s *ChasmTestSuite) TestUpdateWithStartExecution_CreateNew() {
+func (s *ChasmSuite) TestUpdateWithStartExecution_CreateNew() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
@@ -900,7 +1105,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_CreateNew() {
 	result, err := chasm.UpdateWithStartExecution(
 		ctx,
 		chasm.ExecutionKey{
-			NamespaceID: s.NamespaceID().String(),
+			NamespaceID: cenv.NamespaceID().String(),
 			BusinessID:  storeID,
 		},
 		func(mutableContext chasm.MutableContext, _ any) (*tests.PayloadStore, error) {
@@ -926,7 +1131,7 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_CreateNew() {
 	descResp, err := tests.DescribePayloadStoreHandler(
 		ctx,
 		tests.DescribePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -935,17 +1140,194 @@ func (s *ChasmTestSuite) TestUpdateWithStartExecution_CreateNew() {
 	s.Equal(int64(42), descResp.State.TotalCount) // Update was applied during creation.
 }
 
-func (s *ChasmTestSuite) TestPayloadStore_ApproximateExecutionSize() {
+// TestUpdateWithStartExecution_CreateNew_PersistsUpdateNodesAndTasks verifies that sub-components and
+// tasks added by updateFn on a brand new execution are persisted in the same write as the start.
+func (s *ChasmSuite) TestUpdateWithStartExecution_CreateNew_PersistsUpdateNodesAndTasks() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
 	tv := testvars.New(s.T())
 
-	ctx, cancel := context.WithTimeout(s.chasmContext, chasmTestTimeout)
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
+	defer cancel()
+
+	storeID := tv.Any().String()
+	keptPayload := payload.EncodeString("kept-value")
+
+	result, err := chasm.UpdateWithStartExecution(
+		ctx,
+		chasm.ExecutionKey{
+			NamespaceID: cenv.NamespaceID().String(),
+			BusinessID:  storeID,
+		},
+		func(mutableContext chasm.MutableContext, _ any) (*tests.PayloadStore, error) {
+			return tests.NewPayloadStore(mutableContext)
+		},
+		func(store *tests.PayloadStore, mutableContext chasm.MutableContext, _ any) (any, error) {
+			// Adds a data node under the Payloads map.
+			_, err := store.AddPayload(mutableContext, tests.AddPayloadRequest{
+				PayloadKey: "kept",
+				Payload:    keptPayload,
+			})
+			if err != nil {
+				return nil, err
+			}
+			// Adds a data node and a pure TTL task that removes it.
+			_, err = store.AddPayload(mutableContext, tests.AddPayloadRequest{
+				PayloadKey: "expiring",
+				Payload:    payload.EncodeString("expiring-value"),
+				TTL:        1 * time.Second,
+			})
+			return nil, err
+		},
+		nil,
+	)
+	s.NoError(err)
+	s.True(result.Created)
+
+	// Read the persisted mutable state, not the cached one, to prove the update was written together
+	// with the start.
+	adminDescResp, err := cenv.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{
+			WorkflowId: storeID,
+			RunId:      result.ExecutionKey.RunID,
+		},
+		ArchetypeId: tests.ArchetypeID,
+	})
+	s.NoError(err)
+	persistedNodes := adminDescResp.GetDatabaseMutableState().GetChasmNodes()
+	keptNode, ok := persistedNodes["Payloads#kept"]
+	s.True(ok, "payload node added by updateFn must be persisted, found nodes: %v", slices.Collect(maps.Keys(persistedNodes)))
+	persistedPayload := &commonpb.Payload{}
+	s.NoError(serialization.Decode(keptNode.GetData(), persistedPayload))
+	s.Equal(keptPayload.GetData(), persistedPayload.GetData())
+
+	// The TTL task added by updateFn must be persisted too: once it fires, only the kept payload remains.
+	s.AwaitTrue(func() bool {
+		descResp, err := tests.DescribePayloadStoreHandler(
+			ctx,
+			tests.DescribePayloadStoreRequest{
+				NamespaceID: cenv.NamespaceID(),
+				StoreID:     storeID,
+			},
+		)
+		s.NoError(err)
+		return descResp.State.TotalCount == 1
+	})
+}
+
+// TestUpdateWithStartExecution_ExistingClosed verifies that UpdateWithStart on a closed execution
+// starts a new run with the update applied, through the reuse policy path.
+func (s *ChasmSuite) TestUpdateWithStartExecution_ExistingClosed() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
+	defer cancel()
+
+	storeID := tv.Any().String()
+
+	createResp, err := tests.NewPayloadStoreHandler(
+		ctx,
+		tests.NewPayloadStoreRequest{
+			NamespaceID:      cenv.NamespaceID(),
+			StoreID:          storeID,
+			IDReusePolicy:    chasm.BusinessIDReusePolicyAllowDuplicate,
+			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
+		},
+	)
+	s.NoError(err)
+	originalRunID := createResp.RunID
+
+	_, err = tests.ClosePayloadStoreHandler(
+		ctx,
+		tests.ClosePayloadStoreRequest{
+			NamespaceID: cenv.NamespaceID(),
+			StoreID:     storeID,
+		},
+	)
+	s.NoError(err)
+
+	newFnCalled := false
+	newPayload := payload.EncodeString("new-run-value")
+	result, err := chasm.UpdateWithStartExecution(
+		ctx,
+		chasm.ExecutionKey{
+			NamespaceID: cenv.NamespaceID().String(),
+			BusinessID:  storeID,
+		},
+		func(mutableContext chasm.MutableContext, _ any) (*tests.PayloadStore, error) {
+			newFnCalled = true
+			return tests.NewPayloadStore(mutableContext)
+		},
+		func(store *tests.PayloadStore, mutableContext chasm.MutableContext, _ any) (any, error) {
+			_, err := store.AddPayload(mutableContext, tests.AddPayloadRequest{
+				PayloadKey: "new-run-key",
+				Payload:    newPayload,
+			})
+			return nil, err
+		},
+		nil,
+		chasm.WithBusinessIDPolicy(chasm.BusinessIDReusePolicyAllowDuplicate, chasm.BusinessIDConflictPolicyFail),
+	)
+	s.NoError(err)
+	s.True(newFnCalled, "newFn should be called when the existing execution is closed")
+	s.True(result.Created)
+	s.NotEqual(originalRunID, result.ExecutionKey.RunID, "a new run should be started")
+
+	// The new run is current and has the update applied.
+	descResp, err := tests.DescribePayloadStoreHandler(
+		ctx,
+		tests.DescribePayloadStoreRequest{
+			NamespaceID: cenv.NamespaceID(),
+			StoreID:     storeID,
+		},
+	)
+	s.NoError(err)
+	s.False(descResp.State.Closed)
+	s.Equal(int64(1), descResp.State.TotalCount)
+
+	adminDescResp, err := cenv.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{
+			WorkflowId: storeID,
+			RunId:      result.ExecutionKey.RunID,
+		},
+		ArchetypeId: tests.ArchetypeID,
+	})
+	s.NoError(err)
+	persistedNodes := adminDescResp.GetDatabaseMutableState().GetChasmNodes()
+	node, ok := persistedNodes["Payloads#new-run-key"]
+	s.True(ok, "payload node added by updateFn must be persisted on the new run, found nodes: %v", slices.Collect(maps.Keys(persistedNodes)))
+	persistedPayload := &commonpb.Payload{}
+	s.NoError(serialization.Decode(node.GetData(), persistedPayload))
+	s.Equal(newPayload.GetData(), persistedPayload.GetData())
+
+	// The original run is untouched.
+	originalDescResp, err := cenv.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
+		Execution: &commonpb.WorkflowExecution{
+			WorkflowId: storeID,
+			RunId:      originalRunID,
+		},
+		ArchetypeId: tests.ArchetypeID,
+	})
+	s.NoError(err)
+	_, ok = originalDescResp.GetDatabaseMutableState().GetChasmNodes()["Payloads#new-run-key"]
+	s.False(ok, "update must not be applied to the closed run")
+}
+
+func (s *ChasmSuite) TestPayloadStore_ApproximateExecutionSize() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+
+	ctx, cancel := context.WithTimeout(cenv.chasmCtx, chasmTestTimeout)
 	defer cancel()
 
 	storeID := tv.Any().String()
 	_, err := tests.NewPayloadStoreHandler(
 		ctx,
 		tests.NewPayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -954,7 +1336,7 @@ func (s *ChasmTestSuite) TestPayloadStore_ApproximateExecutionSize() {
 	descResp, err := tests.DescribePayloadStoreHandler(
 		ctx,
 		tests.DescribePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -969,7 +1351,7 @@ func (s *ChasmTestSuite) TestPayloadStore_ApproximateExecutionSize() {
 	_, err = tests.AddPayloadHandler(
 		ctx,
 		tests.AddPayloadRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 			PayloadKey:  "key1",
 			Payload:     payload.EncodeBytes(payloadData),
@@ -980,7 +1362,7 @@ func (s *ChasmTestSuite) TestPayloadStore_ApproximateExecutionSize() {
 	descResp, err = tests.DescribePayloadStoreHandler(
 		ctx,
 		tests.DescribePayloadStoreRequest{
-			NamespaceID: s.NamespaceID(),
+			NamespaceID: cenv.NamespaceID(),
 			StoreID:     storeID,
 		},
 	)
@@ -989,8 +1371,8 @@ func (s *ChasmTestSuite) TestPayloadStore_ApproximateExecutionSize() {
 	sizeDelta := float64(100) // Allow 100 bytes of variance due to overhead, encoding, etc.
 	s.InDelta(payloadSize, currentApproxSize-initialApproxSize, sizeDelta)
 
-	adminDescResp, err := s.AdminClient().DescribeMutableState(testcore.NewContext(), &adminservice.DescribeMutableStateRequest{
-		Namespace: s.Namespace().String(),
+	adminDescResp, err := cenv.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+		Namespace: cenv.Namespace().String(),
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: storeID,
 		},
@@ -998,6 +1380,174 @@ func (s *ChasmTestSuite) TestPayloadStore_ApproximateExecutionSize() {
 	})
 	s.NoError(err)
 	s.InDelta(adminDescResp.DatabaseMutableState.Size(), currentApproxSize, sizeDelta)
+}
+
+// TestNamespaceDelete_WithChasmExecutions verifies that running CHASM executions are cleaned
+// up when their namespace is deleted, exercising the DeleteExecution history service API.
+func (s *ChasmSuite) TestNamespaceDelete_WithChasmExecutions() {
+	cenv := newChasmTestEnv(s.Context(), s.T())
+	tv := testvars.New(s.T())
+
+	// Register a fresh namespace for this test.
+	var namespaceSuffix [4]byte
+	_, err := rand.Read(namespaceSuffix[:])
+	s.NoError(err)
+	namespaceName := fmt.Sprintf("ns-chasm-delete-%x", namespaceSuffix)
+	_, err = cenv.FrontendClient().RegisterNamespace(s.Context(), &workflowservice.RegisterNamespaceRequest{
+		Namespace:                        namespaceName,
+		WorkflowExecutionRetentionPeriod: durationpb.New(24 * time.Hour),
+		HistoryArchivalState:             enumspb.ARCHIVAL_STATE_DISABLED,
+		VisibilityArchivalState:          enumspb.ARCHIVAL_STATE_DISABLED,
+	})
+	s.NoError(err)
+
+	descResp, err := cenv.FrontendClient().DescribeNamespace(s.Context(), &workflowservice.DescribeNamespaceRequest{
+		Namespace: namespaceName,
+	})
+	s.NoError(err)
+	nsID := namespace.ID(descResp.GetNamespaceInfo().GetId())
+
+	// Create running CHASM executions in the new namespace.
+	const numExecutions = 3
+	for range numExecutions {
+		_, err = tests.NewPayloadStoreHandler(cenv.chasmCtx, tests.NewPayloadStoreRequest{
+			NamespaceID:      nsID,
+			StoreID:          tv.Any().String(),
+			IDReusePolicy:    chasm.BusinessIDReusePolicyRejectDuplicate,
+			IDConflictPolicy: chasm.BusinessIDConflictPolicyFail,
+		})
+		s.NoError(err)
+	}
+
+	// Wait for visibility records to appear.
+	visQuery := fmt.Sprintf("TemporalNamespaceDivision = '%d'", tests.ArchetypeID)
+	s.Await(func(s *ChasmSuite) {
+		resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+			Namespace: namespaceName,
+			PageSize:  10,
+			Query:     visQuery,
+		})
+		s.NoError(err)
+		s.Len(resp.Executions, numExecutions)
+	}, testcore.AwaitESToSettle)
+
+	// Delete the namespace, which should trigger DeleteExecution for all CHASM executions.
+	_, err = cenv.OperatorClient().DeleteNamespace(s.Context(), &operatorservice.DeleteNamespaceRequest{
+		Namespace: namespaceName,
+	})
+	s.NoError(err)
+
+	// Verify all CHASM executions are cleaned up from visibility.
+	s.Await(func(s *ChasmSuite) {
+		resp, err := cenv.FrontendClient().ListWorkflowExecutions(s.Context(), &workflowservice.ListWorkflowExecutionsRequest{
+			Namespace: namespaceName,
+			PageSize:  10,
+			Query:     visQuery,
+		})
+		if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
+			return // namespace fully deleted is also acceptable
+		}
+		s.NoError(err)
+		s.Empty(resp.Executions)
+	}, await.Timeout(20*time.Second*debug.TimeoutMultiplier), await.PollBackoff(time.Second))
+}
+
+// TestArchetypeRetention verifies that a retention registered via chasm.WithRetention overrides the
+// namespace retention and is floored at the namespace min retention. It asserts on the scheduled
+// DeleteHistoryEventTask instead of waiting for the retention period to elapse.
+func (s *ChasmSuite) TestArchetypeRetention() {
+	const (
+		namespaceRetention = 24 * time.Hour
+		minRetention       = 2 * time.Hour
+	)
+
+	env := testcore.NewEnv(
+		s.T(),
+		testcore.WithHistoryTaskRecorder(),
+		testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+		testcore.WithDynamicConfig(dynamicconfig.NamespaceMinRetentionGlobal, minRetention),
+		testcore.WithDynamicConfig(dynamicconfig.NamespaceMinRetentionLocal, minRetention),
+		testcore.WithDynamicConfig(dynamicconfig.RetentionTimerJitterDuration, time.Duration(0)),
+	)
+	chasmCtx, err := env.GetTestCluster().Host().ChasmContext(s.Context())
+	s.NoError(err)
+	recorder := env.GetTestCluster().GetHistoryTaskRecorder()
+	s.NotNil(recorder)
+
+	testCases := []struct {
+		name               string
+		archetypeRetention time.Duration
+		expectedRetention  time.Duration
+	}{
+		{
+			name:              "no archetype retention uses namespace retention",
+			expectedRetention: namespaceRetention,
+		},
+		{
+			name:               "archetype retention overrides with longer retention",
+			archetypeRetention: 30 * 24 * time.Hour,
+			expectedRetention:  30 * 24 * time.Hour,
+		},
+		{
+			name:               "archetype retention overrides with shorter retention",
+			archetypeRetention: 12 * time.Hour,
+			expectedRetention:  12 * time.Hour,
+		},
+		{
+			name:               "archetype retention is floored at namespace min retention",
+			archetypeRetention: time.Minute,
+			expectedRetention:  minRetention,
+		},
+	}
+
+	for _, tc := range testCases {
+		// Sequential because the retention override applies to the whole dedicated cluster.
+		s.RunSequential(tc.name, func(s *ChasmSuite) {
+			tv := testvars.New(s.T())
+			ctx, cancel := context.WithTimeout(chasmCtx, chasmTestTimeout)
+			defer cancel()
+
+			defer env.OverrideDynamicConfig(tests.Retention, tc.archetypeRetention)()
+
+			storeID := tv.Any().String()
+			createResp, err := tests.NewPayloadStoreHandler(ctx, tests.NewPayloadStoreRequest{
+				NamespaceID: env.NamespaceID(),
+				StoreID:     storeID,
+			})
+			s.NoError(err)
+
+			beforeClose := time.Now()
+			_, err = tests.ClosePayloadStoreHandler(ctx, tests.ClosePayloadStoreRequest{
+				NamespaceID: env.NamespaceID(),
+				StoreID:     storeID,
+			})
+			s.NoError(err)
+			afterClose := time.Now()
+
+			var deleteTask *historytasks.DeleteHistoryEventTask
+			s.Await(func(s *ChasmSuite) {
+				recorded := recorder.GetRecordedTasksByCategoryFiltered(historytasks.CategoryTimer, testcore.TaskFilter{
+					NamespaceID: env.NamespaceID().String(),
+					WorkflowID:  storeID,
+					RunID:       createResp.RunID,
+				})
+				for _, rec := range recorded {
+					if task, ok := rec.Task.(*historytasks.DeleteHistoryEventTask); ok {
+						deleteTask = task
+					}
+				}
+				s.NotNil(deleteTask, "expected a DeleteHistoryEventTask for retention")
+			}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
+
+			s.Equal(tests.ArchetypeID, deleteTask.ArchetypeID)
+			// Persisted task timestamps are rounded to millisecond precision.
+			s.WithinRange(
+				deleteTask.VisibilityTimestamp,
+				beforeClose.Add(tc.expectedRetention).Add(-time.Millisecond),
+				afterClose.Add(tc.expectedRetention).Add(time.Millisecond),
+			)
+		})
+	}
 }
 
 // TODO: More tests here...

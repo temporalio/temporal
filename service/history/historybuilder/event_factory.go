@@ -10,6 +10,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -81,11 +82,13 @@ func (b *EventFactory) CreateWorkflowExecutionStartedEvent(
 		Priority:               req.GetPriority(),
 		InheritedPinnedVersion: request.InheritedPinnedVersion,
 		// We expect the API handler to unset RequestEagerExecution if eager execution cannot be accepted.
-		EagerExecutionAccepted:       req.GetRequestEagerExecution(),
-		InheritedAutoUpgradeInfo:     request.InheritedAutoUpgradeInfo,
-		DeclinedTargetVersionUpgrade: request.DeclinedTargetVersionUpgrade,
-		TimeSkippingConfig:           req.GetTimeSkippingConfig(),
-		InitialSkippedDuration:       request.GetInitialSkippedDuration(),
+		EagerExecutionAccepted:              req.GetRequestEagerExecution(),
+		InheritedAutoUpgradeInfo:            request.InheritedAutoUpgradeInfo,
+		DeclinedTargetVersionUpgrade:        request.DeclinedTargetVersionUpgrade,
+		TimeSkippingConfig:                  req.GetTimeSkippingConfig(),
+		TimeSkippingStatePropagation:        request.GetTimeSkippingStatePropagation(),
+		PropagatedNexusSerializationContext: req.GetPropagatedNexusSerializationContext(),
+		InheritedSessionInfo:                request.GetInheritedSessionInfo(),
 	}
 
 	parentInfo := request.ParentExecutionInfo
@@ -132,6 +135,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 	buildIdRedirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
 	targetWorkerDeploymentVersionChanged bool,
+	sessionInfo *sessionpb.SessionInfo,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED, startTime)
 	event.Attributes = &historypb.HistoryEvent_WorkflowTaskStartedEventAttributes{
@@ -146,6 +150,7 @@ func (b *EventFactory) CreateWorkflowTaskStartedEvent(
 			BuildIdRedirectCounter:      buildIdRedirectCounter,
 
 			TargetWorkerDeploymentVersionChanged: targetWorkerDeploymentVersionChanged,
+			SessionInfo:                          sessionInfo,
 		},
 	}
 	return event
@@ -247,6 +252,7 @@ func (b *EventFactory) CreateActivityTaskScheduledEvent(
 			RetryPolicy:                  command.RetryPolicy,
 			UseWorkflowBuildId:           command.UseWorkflowBuildId,
 			Priority:                     command.Priority,
+			SessionOptions:               command.SessionOptions,
 		},
 	}
 	return event
@@ -406,7 +412,9 @@ func (b *EventFactory) CreateWorkflowExecutionOptionsUpdatedEvent(
 	links []*commonpb.Link,
 	identity string,
 	priority *commonpb.Priority,
-	timeSkippingConfig *workflowpb.TimeSkippingConfig,
+	timeSkippingConfig *commonpb.TimeSkippingConfig,
+	timeSkippingConfigUpdated bool,
+	workflowUpdateOptions []*historypb.WorkflowExecutionOptionsUpdatedEventAttributes_WorkflowUpdateOptionsUpdate,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED, b.timeSource.Now())
 	event.Attributes = &historypb.HistoryEvent_WorkflowExecutionOptionsUpdatedEventAttributes{
@@ -418,6 +426,8 @@ func (b *EventFactory) CreateWorkflowExecutionOptionsUpdatedEvent(
 			Identity:                    identity,
 			Priority:                    priority,
 			TimeSkippingConfig:          timeSkippingConfig,
+			TimeSkippingConfigUpdated:   timeSkippingConfigUpdated,
+			WorkflowUpdateOptions:       workflowUpdateOptions,
 		},
 	}
 	event.Links = links
@@ -819,6 +829,7 @@ func (b *EventFactory) CreateWorkflowExecutionSignaledEvent(
 	identity string,
 	header *commonpb.Header,
 	externalWorkflowExecution *commonpb.WorkflowExecution,
+	requestID string,
 	links []*commonpb.Link,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, b.timeSource.Now())
@@ -829,6 +840,7 @@ func (b *EventFactory) CreateWorkflowExecutionSignaledEvent(
 			Identity:                  identity,
 			Header:                    header,
 			ExternalWorkflowExecution: externalWorkflowExecution,
+			RequestId:                 requestID,
 		},
 	}
 	event.Links = links
@@ -839,8 +851,8 @@ func (b *EventFactory) CreateStartChildWorkflowExecutionInitiatedEvent(
 	workflowTaskCompletedEventID int64,
 	command *commandpb.StartChildWorkflowExecutionCommandAttributes,
 	targetNamespaceID namespace.ID,
-	timeSkippingConfig *workflowpb.TimeSkippingConfig,
-	initialSkippedDuration *durationpb.Duration,
+	timeSkippingConfig *commonpb.TimeSkippingConfig,
+	timeSkippingStatePropagation *commonpb.TimeSkippingStatePropagation,
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_START_CHILD_WORKFLOW_EXECUTION_INITIATED, b.timeSource.Now())
 	event.Attributes = &historypb.HistoryEvent_StartChildWorkflowExecutionInitiatedEventAttributes{
@@ -863,13 +875,14 @@ func (b *EventFactory) CreateStartChildWorkflowExecutionInitiatedEvent(
 			// Filter nil values here rather than in the API layer because not all
 			// creation paths go through the frontend (continue-as-new, child workflows, replication).
 			// This CaN event is created on the parent workflow, so we need to filter nil values here.
-			Memo:                   payload.FilterNilMemo(command.Memo),
-			SearchAttributes:       payload.FilterNilSearchAttributes(command.SearchAttributes),
-			ParentClosePolicy:      command.GetParentClosePolicy(),
-			InheritBuildId:         command.InheritBuildId, //nolint:staticcheck // SA1019: worker versioning v0.2
-			Priority:               command.Priority,
-			TimeSkippingConfig:     timeSkippingConfig,
-			InitialSkippedDuration: initialSkippedDuration,
+			Memo:                         payload.FilterNilMemo(command.Memo),
+			SearchAttributes:             payload.FilterNilSearchAttributes(command.SearchAttributes),
+			ParentClosePolicy:            command.GetParentClosePolicy(),
+			InheritBuildId:               command.InheritBuildId, //nolint:staticcheck // SA1019: worker versioning v0.2
+			VersioningOverride:           worker_versioning.ConvertOverrideToV32(command.GetVersioningOverride()),
+			Priority:                     command.Priority,
+			TimeSkippingConfig:           timeSkippingConfig,
+			TimeSkippingStatePropagation: timeSkippingStatePropagation,
 		},
 	}
 	return event
@@ -1098,10 +1111,15 @@ func (b *EventFactory) CreateWorkflowExecutionTimeSkippingTransitionedEvent(
 ) *historypb.HistoryEvent {
 	event := b.createHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED, b.timeSource.Now())
 	transitionedAttr := &historypb.WorkflowExecutionTimeSkippingTransitionedEventAttributes{
-		WallClockTime:      timestamppb.New(b.timeSource.Now()),
-		DisabledAfterBound: triggeredDisable,
+		WallClockTime:            timestamppb.New(b.timeSource.Now()),
+		DisabledAfterFastForward: triggeredDisable,
 	}
 	if !targetTime.IsZero() {
+		// The selected target may become due before the event is created.
+		// Clamp it to the event time so applying the event cannot subtract skipped time.
+		if targetTime.Before(event.GetEventTime().AsTime()) {
+			targetTime = event.GetEventTime().AsTime()
+		}
 		transitionedAttr.TargetTime = timestamppb.New(targetTime.UTC())
 	}
 	event.Attributes = &historypb.HistoryEvent_WorkflowExecutionTimeSkippingTransitionedEventAttributes{

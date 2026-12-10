@@ -37,6 +37,25 @@ service MatchingService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
+  // GrantEagerDispatch is called by the history service to ask a task queue partition whether tasks may be
+  // dispatched eagerly, meaning returned inline to the worker that is already making a call, instead of going
+  // through Add{Workflow,Activity}Task and matching's dispatch path. It covers activity tasks dispatched in a
+  // RespondWorkflowTaskCompleted response and the first workflow task dispatched in a StartWorkflowExecution
+  // response; task_queue_partition.task_queue_type distinguishes them.
+  //
+  // This RPC persists nothing and enqueues nothing: it reads the partition's state and answers per item. For each
+  // item it grants, the partition debits its whole-queue and per-fairness-key rate limiters, since the eagerly
+  // dispatched task will never reach matching again. Items it does not grant are not charged; history sends those
+  // through Add{Workflow,Activity}Task as usual, and they are limited normally at dispatch time.
+  //
+  // A grant is permission to dispatch, not a reservation that can be returned: capacity debited for a grant that
+  // history ends up not using is not refunded.
+  //
+  // History treats any failure, including Unimplemented from an older matching host, as "do not dispatch eagerly".
+  rpc GrantEagerDispatch(GrantEagerDispatchRequest) returns (GrantEagerDispatchResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
   // QueryWorkflow is called by frontend to query a workflow.
   rpc QueryWorkflow(QueryWorkflowRequest) returns (QueryWorkflowResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
@@ -84,6 +103,11 @@ service MatchingService {
   // Note: This only cancels polls that are currently outstanding. The caller must ensure no new polls
   // are issued after calling this RPC, otherwise those polls will not be cancelled.
   rpc CancelOutstandingWorkerPolls(CancelOutstandingWorkerPollsRequest) returns (CancelOutstandingWorkerPollsResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
+  // CancelOutstandingWorkerPollsPartition cancels outstanding polls for workers on the specified partitions.
+  rpc CancelOutstandingWorkerPollsPartition(CancelOutstandingWorkerPollsPartitionRequest) returns (CancelOutstandingWorkerPollsPartitionResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
@@ -177,6 +201,12 @@ service MatchingService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
+  // DrainSessionWorkerQueue moves a dead multi-session worker's queued tasks to the normal task queue by unbinding their
+  // sessions in History.
+  rpc DrainSessionWorkerQueue(DrainSessionWorkerQueueRequest) returns (DrainSessionWorkerQueueResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
   // Update task queue user data in owning node for all updates in namespace.
   // All user data updates must first go through the task queue owner using the `UpdateWorkerBuildIdCompatibility`
   // API.
@@ -243,6 +273,11 @@ service MatchingService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
+  // CountWorkers counts workers in the specified namespace that match the provided query.
+  rpc CountWorkers(CountWorkersRequest) returns (CountWorkersResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
+  }
+
   // Set the persisted task queue configuration.
   // (-- api-linter: core::0134::method-signature=disabled
   //     aip.dev/not-precedent: UpdateTaskQueueConfig RPC doesn't follow Google API format. --)
@@ -260,8 +295,7 @@ service MatchingService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 
-  // UpdateFairnessState changes the fairness_state stored in UserData for automatically enabling
-  // priority and fairness.
+  // Deprecated. Fairness selection is controlled by dynamic configuration.
   // (-- api-linter: core::0134::method-signature=disabled
   //     aip.dev/not-precedent: UpdateFairnessState RPC doesn't follow Google API format. --)
   // (-- api-linter: core::0134::response-message-name=disabled
@@ -269,6 +303,7 @@ service MatchingService {
   // (-- api-linter: core::0134::request-resource-required=disabled
   //     aip.dev/not-precedent: UpdateFairnessState RPC doesn't follow Google API format. --)
   rpc UpdateFairnessState(UpdateFairnessStateRequest) returns (UpdateFairnessStateResponse) {
+    option deprecated = true;
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 

@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/rpc"
 	"go.temporal.io/server/common/rpc/encryption"
 	"go.temporal.io/server/common/rpc/interceptor"
@@ -63,9 +64,7 @@ var (
 	errHTTPGRPCStreamNotSupported = errors.New("stream not supported")
 )
 
-// NewHTTPAPIServer creates an [HTTPAPIServer].
-//
-// routes registered with additionalRouteRegistrationFuncs take precedence over the auto generated grpc proxy routes.
+// NewHTTPAPIServer creates an [HTTPAPIServer] using the public frontend TLS profile.
 func NewHTTPAPIServer(
 	serviceConfig *Config,
 	rpcConfig config.RPC,
@@ -79,6 +78,31 @@ func NewHTTPAPIServer(
 	namespaceRegistry namespace.Registry,
 	logger log.Logger,
 ) (*HTTPAPIServer, error) {
+	return newHTTPAPIServer(
+		primitives.FrontendService, serviceConfig, rpcConfig, grpcListener, tlsConfigProvider,
+		handler, operatorHandler, interceptors, metricsHandler, router, namespaceRegistry, logger,
+	)
+}
+
+func newHTTPAPIServer(
+	serviceName primitives.ServiceName,
+	serviceConfig *Config,
+	rpcConfig config.RPC,
+	grpcListener net.Listener,
+	tlsConfigProvider encryption.TLSConfigProvider,
+	handler Handler,
+	operatorHandler *OperatorHandlerImpl,
+	interceptors []grpc.UnaryServerInterceptor,
+	metricsHandler metrics.Handler,
+	router *mux.Router,
+	namespaceRegistry namespace.Registry,
+	logger log.Logger,
+) (*HTTPAPIServer, error) {
+	tlsConfig, err := httpServerTLSConfig(serviceName, tlsConfigProvider)
+	if err != nil {
+		return nil, fmt.Errorf("failed getting TLS config for HTTP API: %w", err)
+	}
+
 	// Create a TCP listener the same as the frontend one but with different port
 	tcpAddrRef, _ := grpcListener.Addr().(*net.TCPAddr)
 	if tcpAddrRef == nil {
@@ -86,26 +110,21 @@ func NewHTTPAPIServer(
 	}
 	tcpAddr := *tcpAddrRef
 	tcpAddr.Port = rpcConfig.HTTPPort
-	var listener net.Listener
-	var err error
-	if listener, err = net.ListenTCP("tcp", &tcpAddr); err != nil {
+	tcpListener, err := net.ListenTCP("tcp", &tcpAddr)
+	if err != nil {
 		return nil, fmt.Errorf("failed listening for HTTP API on %v: %w", &tcpAddr, err)
 	}
 	// Close the listener if anything else in this function fails
 	success := false
 	defer func() {
 		if !success {
-			_ = listener.Close()
+			_ = tcpListener.Close()
 		}
 	}()
 
-	// Wrap the listener in a TLS listener if there is any TLS config
-	if tlsConfigProvider != nil {
-		if tlsConfig, err := tlsConfigProvider.GetFrontendServerConfig(); err != nil {
-			return nil, fmt.Errorf("failed getting TLS config for HTTP API: %w", err)
-		} else if tlsConfig != nil {
-			listener = tls.NewListener(listener, tlsConfig)
-		}
+	var listener net.Listener = tcpListener
+	if tlsConfig != nil {
+		listener = tls.NewListener(listener, tlsConfig)
 	}
 
 	h := &HTTPAPIServer{
@@ -132,8 +151,8 @@ func NewHTTPAPIServer(
 		h.matchAdditionalHeaders[v] = true
 	}
 	for _, v := range rpcConfig.HTTPAdditionalForwardedHeaders {
-		if strings.HasSuffix(v, "*") {
-			h.matchAdditionalHeaderPrefixes = append(h.matchAdditionalHeaderPrefixes, http.CanonicalHeaderKey(strings.TrimSuffix(v, "*")))
+		if before, ok := strings.CutSuffix(v, "*"); ok {
+			h.matchAdditionalHeaderPrefixes = append(h.matchAdditionalHeaderPrefixes, http.CanonicalHeaderKey(before))
 		} else {
 			h.matchAdditionalHeaders[http.CanonicalHeaderKey(v)] = true
 		}
@@ -192,6 +211,16 @@ func NewHTTPAPIServer(
 
 	success = true
 	return h, nil
+}
+
+func httpServerTLSConfig(serviceName primitives.ServiceName, provider encryption.TLSConfigProvider) (*tls.Config, error) {
+	if provider == nil {
+		return nil, nil
+	}
+	if serviceName == primitives.InternalFrontendService {
+		return provider.GetInternodeServerConfig()
+	}
+	return provider.GetFrontendServerConfig()
 }
 
 // Serve serves the HTTP API and does not return until there is a serve error or
@@ -349,9 +378,9 @@ type serviceMethod struct {
 	handler grpc.UnaryHandler
 }
 
-var contextType = reflect.TypeOf((*context.Context)(nil)).Elem()
-var protoMessageType = reflect.TypeOf((*proto.Message)(nil)).Elem()
-var errorType = reflect.TypeOf((*error)(nil)).Elem()
+var contextType = reflect.TypeFor[context.Context]()
+var protoMessageType = reflect.TypeFor[proto.Message]()
+var errorType = reflect.TypeFor[error]()
 
 func newInlineClientConn(
 	servers map[string]any,
@@ -364,8 +393,7 @@ func newInlineClientConn(
 	methods := map[string]*serviceMethod{}
 	for qualifiedServerName, server := range servers {
 		serverVal := reflect.ValueOf(server)
-		for i := 0; i < serverVal.Type().NumMethod(); i++ {
-			reflectMethod := serverVal.Type().Method(i)
+		for reflectMethod := range serverVal.Type().Methods() {
 			// We intentionally look this up by name to not assume method indexes line
 			// up from type to value
 			methodVal := serverVal.MethodByName(reflectMethod.Name)

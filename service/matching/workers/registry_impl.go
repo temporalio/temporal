@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	otellog "go.opentelemetry.io/otel/log"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
@@ -32,17 +33,23 @@ type listWorkersPageToken struct {
 type (
 	// entry wraps a WorkerHeartbeat along with its namespace and eviction metadata.
 	entry struct {
-		nsID           namespace.ID
-		hb             *workerpb.WorkerHeartbeat
-		lastSeen       time.Time
-		elem           *list.Element
-		isSystemWorker bool
+		nsID                namespace.ID
+		hb                  *workerpb.WorkerHeartbeat
+		lastSeen            time.Time
+		elem                *list.Element
+		isSystemWorker      bool
+		lastMetricsEmitTime time.Time
 	}
-	// bucket holds part of the keyspace: a map from namespace → (map of instanceKey → entry),
+	// nsEntries holds all worker entries for a single namespace.
+	nsEntries struct {
+		name    namespace.Name
+		workers map[string]*entry
+	}
+	// bucket holds part of the keyspace: a map from namespace → entries,
 	// plus a recency list for eviction.
 	bucket struct {
 		mu         sync.Mutex
-		namespaces map[namespace.ID]map[string]*entry
+		namespaces map[namespace.ID]*nsEntries
 		order      *list.List // front = oldest, back = newest
 	}
 
@@ -50,60 +57,80 @@ type (
 	// It partitions the keyspace into buckets and enforces TTL and capacity.
 	// Eviction runs in the background.
 	registryImpl struct {
-		buckets            []*bucket                        // buckets for partitioning the keyspace
-		maxItemsFn         dynamicconfig.IntPropertyFn      // dynamic config for maximum entries
-		ttlFn              dynamicconfig.DurationPropertyFn // dynamic config for entry TTL
-		minEvictAgeFn      dynamicconfig.DurationPropertyFn // dynamic config for minimum evict age
-		evictionIntervalFn dynamicconfig.DurationPropertyFn // dynamic config for eviction interval
-		total              atomic.Int64                     // atomic counter of total entries
-		quit               chan struct{}                    // channel to signal shutdown of the eviction loop
-		seed               maphash.Seed                     // seed for the hasher, used to ensure consistent hashing
-		metricsHandler     metrics.Handler                  // metrics handler for recording registry metrics
-		metricsEmitter     *workerMetricsEmitter            // emitter for heartbeat-derived metrics
+		buckets                    []*bucket                        // buckets for partitioning the keyspace
+		maxItemsFn                 dynamicconfig.IntPropertyFn      // dynamic config for maximum entries
+		ttlFn                      dynamicconfig.DurationPropertyFn // dynamic config for entry TTL
+		minEvictAgeFn              dynamicconfig.DurationPropertyFn // dynamic config for minimum evict age
+		evictionIntervalFn         dynamicconfig.DurationPropertyFn // dynamic config for eviction interval
+		total                      atomic.Int64                     // atomic counter of total entries
+		quit                       chan struct{}                    // channel to signal shutdown of the eviction loop
+		seed                       maphash.Seed                     // seed for the hasher, used to ensure consistent hashing
+		metricsHandler             metrics.Handler                  // metrics handler for recording registry metrics
+		metricsEmitter             *workerMetricsEmitter            // emitter for heartbeat-derived metrics
+		eventLogger                otellog.Logger                   // OTEL logger for wide events
+		enableWorkerConfigEvents   dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		enableWorkerMetricsEvents  dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		workerMetricsEventInterval dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		onExpired                  func(namespace.ID, *workerpb.WorkerHeartbeat)
 	}
 
 	// RegistryParams contains all parameters for creating a worker registry.
 	RegistryParams struct {
-		NumBuckets       dynamicconfig.IntPropertyFn
-		TTL              dynamicconfig.DurationPropertyFn
-		MinEvictAge      dynamicconfig.DurationPropertyFn
-		MaxItems         dynamicconfig.IntPropertyFn
-		EvictionInterval dynamicconfig.DurationPropertyFn
-		MetricsHandler   metrics.Handler
-		MetricsConfig    WorkerMetricsConfig
+		NumBuckets                 dynamicconfig.IntPropertyFn
+		TTL                        dynamicconfig.DurationPropertyFn
+		MinEvictAge                dynamicconfig.DurationPropertyFn
+		MaxItems                   dynamicconfig.IntPropertyFn
+		EvictionInterval           dynamicconfig.DurationPropertyFn
+		MetricsHandler             metrics.Handler
+		MetricsConfig              WorkerMetricsConfig
+		EventLogger                otellog.Logger
+		EnableWorkerConfigEvents   dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		EnableWorkerMetricsEvents  dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		WorkerMetricsEventInterval dynamicconfig.DurationPropertyFnWithNamespaceFilter
+		// OnExpired, if set, is called with the last heartbeat of each worker evicted because its heartbeats stopped.
+		OnExpired func(namespace.ID, *workerpb.WorkerHeartbeat)
 	}
 )
 
 func newBucket() *bucket {
 	return &bucket{
-		namespaces: make(map[namespace.ID]map[string]*entry),
+		namespaces: make(map[namespace.ID]*nsEntries),
 		order:      list.New(),
 	}
 }
 
 // upsertHeartbeats inserts or refreshes a WorkerHeartbeat under the given namespace.
-// Returns the count of added and removed entries separately.
+// Returns the count of added and removed entries separately, and the heartbeats
+// from workers not previously seen by this registry (first heartbeat from that worker).
+// Also returns heartbeats eligible for metrics event emission.
 // Workers with WORKER_STATUS_SHUTDOWN are immediately removed from the registry.
-func (b *bucket) upsertHeartbeats(nsID namespace.ID, principal *commonpb.Principal, heartbeats []*workerpb.WorkerHeartbeat) (added int64, removed int64) {
-	now := time.Now()
-
+func (b *bucket) upsertHeartbeats(
+	nsID namespace.ID,
+	nsName namespace.Name,
+	principal *commonpb.Principal,
+	heartbeats []*workerpb.WorkerHeartbeat,
+	enableMetricsEvents bool,
+	metricsEventInterval time.Duration,
+) (added int64, removed int64, heartbeatsFromNewWorkers, heartbeatsToEmitMetricsFor []*workerpb.WorkerHeartbeat) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	now := time.Now()
 
-	mp, ok := b.namespaces[nsID]
+	ns, ok := b.namespaces[nsID]
 	if !ok {
-		mp = make(map[string]*entry)
-		b.namespaces[nsID] = mp
+		ns = &nsEntries{name: nsName, workers: make(map[string]*entry)}
+		b.namespaces[nsID] = ns
 	}
+	ns.name = nsName
 
 	for _, hb := range heartbeats {
 		key := hb.WorkerInstanceKey
 
 		// If worker is shutting down, remove it immediately
 		if hb.Status == enumspb.WORKER_STATUS_SHUTDOWN {
-			if e, exists := mp[key]; exists {
+			if e, exists := ns.workers[key]; exists {
 				b.order.Remove(e.elem)
-				delete(mp, key)
+				delete(ns.workers, key)
 				removed++
 			}
 			continue
@@ -112,7 +139,8 @@ func (b *bucket) upsertHeartbeats(nsID namespace.ID, principal *commonpb.Princip
 		isSystemWorker := isSystemWorker(principal, hb.GetTaskQueue())
 
 		// Normal upsert
-		if e, exists := mp[key]; exists {
+		e, exists := ns.workers[key]
+		if exists {
 			e.hb = hb
 			e.lastSeen = now
 			e.isSystemWorker = isSystemWorker
@@ -125,12 +153,17 @@ func (b *bucket) upsertHeartbeats(nsID namespace.ID, principal *commonpb.Princip
 				isSystemWorker: isSystemWorker,
 			}
 			e.elem = b.order.PushBack(e)
-			mp[key] = e
+			ns.workers[key] = e
 			added++
+			heartbeatsFromNewWorkers = append(heartbeatsFromNewWorkers, hb)
+		}
+		if enableMetricsEvents && (e.lastMetricsEmitTime.IsZero() || now.Sub(e.lastMetricsEmitTime) >= metricsEventInterval) {
+			e.lastMetricsEmitTime = now
+			heartbeatsToEmitMetricsFor = append(heartbeatsToEmitMetricsFor, hb)
 		}
 	}
 
-	return added, removed
+	return added, removed, heartbeatsFromNewWorkers, heartbeatsToEmitMetricsFor
 }
 
 // filterWorkers returns all WorkerHeartbeats in a namespace
@@ -144,12 +177,12 @@ func (b *bucket) filterWorkers(
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	mp := b.namespaces[nsID]
-	if mp == nil {
+	ns := b.namespaces[nsID]
+	if ns == nil {
 		return nil
 	}
-	out := make([]*workerpb.WorkerHeartbeat, 0, len(mp))
-	for _, e := range mp {
+	out := make([]*workerpb.WorkerHeartbeat, 0, len(ns.workers))
+	for _, e := range ns.workers {
 		if !includeSystemWorkers && e.isSystemWorker {
 			continue
 		}
@@ -164,12 +197,12 @@ func (b *bucket) getWorkerHeartbeat(nsID namespace.ID, workerInstanceKey string)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	mp, ok := b.namespaces[nsID]
+	ns, ok := b.namespaces[nsID]
 	if !ok {
 		return nil, serviceerror.NewNamespaceNotFound(nsID.String())
 	}
 
-	e, exists := mp[workerInstanceKey]
+	e, exists := ns.workers[workerInstanceKey]
 	if !exists {
 		return nil, serviceerror.NewNotFoundf("Worker %s not found", workerInstanceKey)
 	}
@@ -178,9 +211,9 @@ func (b *bucket) getWorkerHeartbeat(nsID namespace.ID, workerInstanceKey string)
 }
 
 // evictByTTL removes entries older than expireBefore from this bucket.
-// Returns the number of entries removed.
-func (b *bucket) evictByTTL(expireBefore time.Time) int {
-	removed := 0
+// Returns the removed entries.
+func (b *bucket) evictByTTL(expireBefore time.Time) []*entry {
+	var removed []*entry
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -194,8 +227,10 @@ func (b *bucket) evictByTTL(expireBefore time.Time) int {
 			break
 		}
 		b.order.Remove(front)
-		delete(b.namespaces[e.nsID], e.hb.WorkerInstanceKey)
-		removed++
+		if ns := b.namespaces[e.nsID]; ns != nil {
+			delete(ns.workers, e.hb.WorkerInstanceKey)
+		}
+		removed = append(removed, e)
 	}
 	return removed
 }
@@ -213,7 +248,9 @@ func (b *bucket) evictByCapacity(threshold time.Time) bool {
 		return false
 	}
 	b.order.Remove(front)
-	delete(b.namespaces[e.nsID], e.hb.WorkerInstanceKey)
+	if ns := b.namespaces[e.nsID]; ns != nil {
+		delete(ns.workers, e.hb.WorkerInstanceKey)
+	}
 	return true
 }
 
@@ -226,17 +263,23 @@ func NewRegistry(lc fx.Lifecycle, params RegistryParams) Registry {
 
 func newRegistryImpl(params RegistryParams) *registryImpl {
 	m := &registryImpl{
-		buckets:            make([]*bucket, params.NumBuckets()),
-		maxItemsFn:         params.MaxItems,
-		ttlFn:              params.TTL,
-		minEvictAgeFn:      params.MinEvictAge,
-		evictionIntervalFn: params.EvictionInterval,
-		seed:               maphash.MakeSeed(),
-		quit:               make(chan struct{}),
-		metricsHandler:     params.MetricsHandler,
+		buckets:                    make([]*bucket, params.NumBuckets()),
+		maxItemsFn:                 params.MaxItems,
+		ttlFn:                      params.TTL,
+		minEvictAgeFn:              params.MinEvictAge,
+		evictionIntervalFn:         params.EvictionInterval,
+		seed:                       maphash.MakeSeed(),
+		quit:                       make(chan struct{}),
+		metricsHandler:             params.MetricsHandler,
+		eventLogger:                params.EventLogger,
+		enableWorkerConfigEvents:   params.EnableWorkerConfigEvents,
+		enableWorkerMetricsEvents:  params.EnableWorkerMetricsEvents,
+		workerMetricsEventInterval: params.WorkerMetricsEventInterval,
+		onExpired:                  params.OnExpired,
 		metricsEmitter: &workerMetricsEmitter{
-			handler: params.MetricsHandler,
-			config:  params.MetricsConfig,
+			handler:     params.MetricsHandler,
+			config:      params.MetricsConfig,
+			eventLogger: params.EventLogger,
 		},
 	}
 
@@ -259,9 +302,15 @@ func (m *registryImpl) getBucket(nsID namespace.ID) *bucket {
 
 // upsertHeartbeat records or refreshes a WorkerHeartbeat under the given namespace.
 // New entries increment the global counter.
-func (m *registryImpl) upsertHeartbeats(nsID namespace.ID, principal *commonpb.Principal, heartbeats []*workerpb.WorkerHeartbeat) {
+func (m *registryImpl) upsertHeartbeats(nsID namespace.ID, nsName namespace.Name, principal *commonpb.Principal, heartbeats []*workerpb.WorkerHeartbeat) {
 	b := m.getBucket(nsID)
-	added, removed := b.upsertHeartbeats(nsID, principal, heartbeats)
+	enableMetricsEvents := m.enableWorkerMetricsEvents != nil && m.enableWorkerMetricsEvents(nsName.String())
+	var metricsEventInterval time.Duration
+	if enableMetricsEvents {
+		metricsEventInterval = m.workerMetricsEventInterval(nsName.String())
+		enableMetricsEvents = metricsEventInterval > 0
+	}
+	added, removed, heartbeatsFromNewWorkers, heartbeatsToEmitMetricsFor := b.upsertHeartbeats(nsID, nsName, principal, heartbeats, enableMetricsEvents, metricsEventInterval)
 	m.total.Add(added - removed)
 	if added > 0 {
 		metrics.WorkerRegistryWorkersAdded.With(m.metricsHandler).Record(added)
@@ -270,6 +319,15 @@ func (m *registryImpl) upsertHeartbeats(nsID namespace.ID, principal *commonpb.P
 		metrics.WorkerRegistryWorkersRemoved.With(m.metricsHandler).Record(removed)
 	}
 	m.recordUtilizationMetric()
+	// Emit config events only for newly seen workers, outside the bucket lock.
+	if m.enableWorkerConfigEvents != nil && m.enableWorkerConfigEvents(nsName.String()) {
+		for _, hb := range heartbeatsFromNewWorkers {
+			emitWorkerConfigEvent(m.eventLogger, nsName, hb)
+		}
+	}
+	for _, hb := range heartbeatsToEmitMetricsFor {
+		m.metricsEmitter.emitWorkerMetricsEvent(nsName, hb)
+	}
 }
 
 // recordUtilizationMetric records the overall capacity utilization ratio.
@@ -289,6 +347,23 @@ func (m *registryImpl) recordEvictionMetric() {
 	} else {
 		// Back under capacity - clear the issue
 		metrics.WorkerRegistryEvictionBlockedByAgeMetric.With(m.metricsHandler).Record(0)
+	}
+}
+
+// recordWorkerCountMetric emits a gauge per namespace. When a namespace moves to a different
+// matching node, the old node's gauge goes stale until its entries are evicted (up to TTL).
+// Use max by (namespace) when querying to get the correct value.
+func (m *registryImpl) recordWorkerCountMetric() {
+	for _, b := range m.buckets {
+		b.mu.Lock()
+		for _, ns := range b.namespaces {
+			if len(ns.workers) == 0 {
+				continue
+			}
+			metrics.WorkerRegistryWorkerCount.With(m.metricsHandler).
+				Record(float64(len(ns.workers)), metrics.NamespaceTag(string(ns.name)))
+		}
+		b.mu.Unlock()
 	}
 }
 
@@ -316,6 +391,7 @@ func (m *registryImpl) evictLoop() {
 			m.evictByTTL()
 			m.evictByCapacity()
 			m.recordUtilizationMetric()
+			m.recordWorkerCountMetric()
 		case <-m.quit:
 			return
 		}
@@ -326,13 +402,20 @@ func (m *registryImpl) evictLoop() {
 func (m *registryImpl) evictByTTL() {
 	ttl := m.ttlFn()
 	expireBefore := time.Now().Add(-ttl)
-	var removed int64
+	var expired []*entry
 	for _, b := range m.buckets {
-		removed += int64(b.evictByTTL(expireBefore))
+		expired = append(expired, b.evictByTTL(expireBefore)...)
 	}
-	if removed > 0 {
+	if removed := int64(len(expired)); removed > 0 {
 		m.total.Add(-removed)
 		metrics.WorkerRegistryWorkersRemoved.With(m.metricsHandler).Record(removed)
+	}
+	if m.onExpired != nil && len(expired) > 0 {
+		go func() {
+			for _, e := range expired {
+				m.onExpired(e.nsID, e.hb)
+			}
+		}()
 	}
 }
 
@@ -378,29 +461,41 @@ func (m *registryImpl) Stop() {
 }
 
 func (m *registryImpl) RecordWorkerHeartbeats(nsID namespace.ID, nsName namespace.Name, principal *commonpb.Principal, workerHeartbeat []*workerpb.WorkerHeartbeat) {
-	m.upsertHeartbeats(nsID, principal, workerHeartbeat)
+	m.upsertHeartbeats(nsID, nsName, principal, workerHeartbeat)
 	m.metricsEmitter.emit(nsID, nsName, workerHeartbeat)
 }
 
-func (m *registryImpl) ListWorkers(nsID namespace.ID, params ListWorkersParams) (ListWorkersResponse, error) {
-	// Build the predicate for filtering
-	var predicate func(*workerpb.WorkerHeartbeat) bool
-	if params.Query == "" {
-		predicate = func(_ *workerpb.WorkerHeartbeat) bool { return true }
-	} else {
-		queryEngine, err := newWorkerQueryEngine(nsID.String(), params.Query)
-		if err != nil {
-			return ListWorkersResponse{}, err
-		}
-		predicate = func(heartbeat *workerpb.WorkerHeartbeat) bool {
-			result, err := queryEngine.EvaluateWorker(heartbeat)
-			return err == nil && result
-		}
+func buildQueryPredicate(nsID namespace.ID, query string) (func(*workerpb.WorkerHeartbeat) bool, error) {
+	if query == "" {
+		return func(_ *workerpb.WorkerHeartbeat) bool { return true }, nil
 	}
+	queryEngine, err := newWorkerQueryEngine(nsID.String(), query)
+	if err != nil {
+		return nil, err
+	}
+	return func(heartbeat *workerpb.WorkerHeartbeat) bool {
+		result, err := queryEngine.EvaluateWorker(heartbeat)
+		return err == nil && result
+	}, nil
+}
 
-	// Get all matching workers and paginate
+func (m *registryImpl) ListWorkers(nsID namespace.ID, params ListWorkersParams) (ListWorkersResponse, error) {
+	predicate, err := buildQueryPredicate(nsID, params.Query)
+	if err != nil {
+		return ListWorkersResponse{}, err
+	}
 	workers := m.filterWorkers(nsID, params.IncludeSystemWorkers, predicate)
 	return paginateWorkers(workers, params.PageSize, params.NextPageToken)
+}
+
+func (m *registryImpl) CountWorkers(nsID namespace.ID, query string, includeSystemWorkers bool) (int64, error) {
+	predicate, err := buildQueryPredicate(nsID, query)
+	if err != nil {
+		return 0, err
+	}
+	// Reuses filterWorkers (collects the full slice) for simplicity since the registry is in-memory.
+	workers := m.filterWorkers(nsID, includeSystemWorkers, predicate)
+	return int64(len(workers)), nil
 }
 
 // paginateWorkers applies cursor-based pagination to a list of workers.

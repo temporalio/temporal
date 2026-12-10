@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/metrics"
@@ -18,6 +19,7 @@ import (
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/retrypolicy"
 	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/common/testing/testhooks"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	wcache "go.temporal.io/server/service/history/workflow/cache"
@@ -49,15 +51,27 @@ func NewWorkflowWithSignal(
 	startRequest *historyservice.StartWorkflowExecutionRequest,
 	signalWithStartRequest *workflowservice.SignalWithStartWorkflowExecutionRequest,
 ) (historyi.MutableState, error) {
-	newMutableState, err := CreateMutableState(
+	startTime := workflow.AdjustNowWithTimeSkipping(
+		shard.GetTimeSource().Now(),
+		startRequest.GetTimeSkippingStatePropagation(),
+	)
+	newMutableState, err := createMutableState(
 		shard,
 		namespaceEntry,
 		startRequest.StartRequest.WorkflowExecutionTimeout,
 		startRequest.StartRequest.WorkflowRunTimeout,
 		workflowID,
 		runID,
+		startTime,
 	)
 	if err != nil {
+		return nil, err
+	}
+
+	if err := newMutableState.ValidateCallbackAddition(nil, chasmworkflow.CallbackAddition{
+		RequestID: startRequest.StartRequest.GetRequestId(),
+		Callbacks: startRequest.StartRequest.GetCompletionCallbacks(),
+	}); err != nil {
 		return nil, err
 	}
 
@@ -81,6 +95,7 @@ func NewWorkflowWithSignal(
 			signalWithStartRequest.GetSignalInput(),
 			signalWithStartRequest.GetIdentity(),
 			signalWithStartRequest.GetHeader(),
+			signalWithStartRequest.GetRequestId(),
 			signalWithStartRequest.GetLinks(),
 		); err != nil {
 			return nil, err
@@ -102,6 +117,10 @@ func NewWorkflowWithSignal(
 
 	// If first workflow task should back off (e.g. cron or workflow retry) a workflow task will not be scheduled.
 	if requestEagerExecution && newMutableState.HasPendingWorkflowTask() {
+		var workerControlQueue string
+		if startRequest.StartRequest.GetEagerWorkerCapabilities().GetSupportsWorkflowHeartbeatNotification() {
+			workerControlQueue = startRequest.StartRequest.GetEagerWorkerControlTaskQueue()
+		}
 		// TODO: get build ID from Starter so eager workflows can be versioned
 		_, _, err = newMutableState.AddWorkflowTaskStartedEvent(
 			scheduledEventID,
@@ -114,6 +133,8 @@ func NewWorkflowWithSignal(
 			false,
 			nil,
 			-1, // sentinel: eager-exec path didn't consult matching, has no routing revision
+			workerControlQueue,
+			newMutableState.SessionInfo(),
 		)
 		if err != nil {
 			// Unable to add WorkflowTaskStarted event to history
@@ -146,19 +167,22 @@ func NewWorkflowLeaseAndContext(
 			shardCtx.GetLogger(),
 			shardCtx.GetThrottledLogger(),
 			shardCtx.GetMetricsHandler(),
+			nil, // no pagination buffer limiter as it is a transient context
+			testhooks.TestHooks{},
 		),
 		wcache.NoopReleaseFn,
 		ms,
 	), nil
 }
 
-func CreateMutableState(
+func createMutableState(
 	shard historyi.ShardContext,
 	namespaceEntry *namespace.Namespace,
 	executionTimeout *durationpb.Duration,
 	runTimeout *durationpb.Duration,
 	workflowID string,
 	runID string,
+	startTime time.Time,
 ) (historyi.MutableState, error) {
 	newMutableState := workflow.NewMutableState(
 		shard,
@@ -167,7 +191,7 @@ func CreateMutableState(
 		namespaceEntry,
 		workflowID,
 		runID,
-		shard.GetTimeSource().Now(),
+		startTime,
 	)
 	if err := newMutableState.SetHistoryTree(executionTimeout, runTimeout, runID); err != nil {
 		return nil, err
@@ -188,6 +212,7 @@ func GenerateFirstWorkflowTask(
 	return 0, nil
 }
 
+// NewWorkflowVersionCheck rejects a new run whose version is older than the previous run's.
 func NewWorkflowVersionCheck(
 	shard historyi.ShardContext,
 	prevLastWriteVersion int64,
@@ -197,17 +222,22 @@ func NewWorkflowVersionCheck(
 		return nil
 	}
 
-	if prevLastWriteVersion > newMutableState.GetCurrentVersion() {
-		clusterMetadata := shard.GetClusterMetadata()
-		namespaceEntry := newMutableState.GetNamespaceEntry()
-		clusterName := clusterMetadata.ClusterNameForFailoverVersion(namespaceEntry.IsGlobalNamespace(), prevLastWriteVersion)
-		return serviceerror.NewNamespaceNotActive(
-			namespaceEntry.Name().String(),
-			clusterMetadata.GetCurrentClusterName(),
-			clusterName,
-		)
+	newVersion := newMutableState.GetCurrentVersion()
+	if prevLastWriteVersion <= newVersion {
+		return nil
 	}
-	return nil
+	clusterMetadata := shard.GetClusterMetadata()
+	namespaceEntry := newMutableState.GetNamespaceEntry()
+	activeCluster := clusterMetadata.ClusterNameForFailoverVersion(namespaceEntry.IsGlobalNamespace(), prevLastWriteVersion)
+	currentCluster := clusterMetadata.GetCurrentClusterName()
+	if activeCluster != currentCluster {
+		return serviceerror.NewNamespaceNotActive(namespaceEntry.Name().String(), currentCluster, activeCluster)
+	}
+	// This cluster owns the workflow, so only this host's namespace cache is behind.
+	return serviceerror.NewUnavailablef(
+		"namespace %s information on this host is out of date, retry later",
+		namespaceEntry.Name().String(),
+	)
 }
 
 func ValidateStart(

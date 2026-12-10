@@ -184,11 +184,15 @@ func newContext(c *cli.Context) (context.Context, context.CancelFunc) {
 }
 
 func newContextWithTimeout(c *cli.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
-	if c.IsSet(FlagContextTimeout) {
-		timeout = time.Duration(c.Int(FlagContextTimeout)) * time.Second
-	}
+	return context.WithTimeout(c.Context, contextTimeout(c, timeout))
+}
 
-	return context.WithTimeout(c.Context, timeout)
+// contextTimeout returns --context-timeout when set, otherwise the default.
+func contextTimeout(c *cli.Context, defaultTimeout time.Duration) time.Duration {
+	if c.IsSet(FlagContextTimeout) {
+		return time.Duration(c.Int(FlagContextTimeout)) * time.Second
+	}
+	return defaultTimeout
 }
 
 func StringToEnum(search string, candidates map[string]int32) (int32, error) {
@@ -248,7 +252,7 @@ func printTable(items []any, writer io.Writer) error {
 	}
 
 	e := reflect.ValueOf(items[0])
-	for e.Type().Kind() == reflect.Ptr {
+	for e.Type().Kind() == reflect.Pointer {
 		e = e.Elem()
 	}
 
@@ -266,10 +270,9 @@ func printTable(items []any, writer io.Writer) error {
 	table.SetBorder(false)
 	table.SetColumnSeparator("|")
 	table.SetHeader(fields)
-	table.SetHeaderLine(false)
 	for i := range items {
 		item := reflect.ValueOf(items[i])
-		for item.Type().Kind() == reflect.Ptr {
+		for item.Type().Kind() == reflect.Pointer {
 			item = item.Elem()
 		}
 		var columns []string

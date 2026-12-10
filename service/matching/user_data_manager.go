@@ -1,6 +1,9 @@
+//go:generate mockgen -package $GOPACKAGE -source $GOFILE -destination user_data_manager_mock.go
+
 package matching
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -28,6 +31,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/wideevents"
 )
 
 const (
@@ -58,6 +62,10 @@ type (
 		HandleGetUserDataRequest(ctx context.Context, req *matchingservice.GetTaskQueueUserDataRequest) (*matchingservice.GetTaskQueueUserDataResponse, error)
 		CheckTaskQueueUserDataPropagation(context.Context, int64, int, int) error
 		LocalBacklogPriorityChanged(map[PhysicalTaskQueueVersion]int64)
+		// SetPartitionScale is called on the root partition to propagate new scale info to child partitions.
+		SetPartitionScale(*taskqueuespb.PartitionScaleInfo)
+		// PartitionScale returns the current partition scale info from ephemeral data.
+		PartitionScale() *taskqueuespb.PartitionScaleInfo
 	}
 
 	UserDataUpdateOptions struct {
@@ -66,6 +74,8 @@ type (
 		// 0 is unset.
 		KnownVersion int64
 		Source       string // informative source for logging
+
+		replicationObservation *userDataReplicationApplyObservation
 	}
 
 	// UserDataUpdateFunc accepts the current user data for a task queue and returns the updated user data, a boolean
@@ -323,8 +333,7 @@ func (m *userDataManagerImpl) fetchUserData(ctx context.Context) error {
 			if !common.IsContextCanceledErr(err) {
 				m.logger.Error("error fetching user data from parent", tag.Error(err))
 			}
-			var unimplErr *serviceerror.Unimplemented
-			if errors.As(err, &unimplErr) {
+			if _, ok := errors.AsType[*serviceerror.Unimplemented](err); ok {
 				// This might happen during a deployment. The older version couldn't have had any user data,
 				// so we act as if it just returned an empty response and set ourselves ready.
 				// Return the error so that we backoff with retry, and do not set hasFetchedUserData so that
@@ -455,6 +464,10 @@ func (m *userDataManagerImpl) refreshUserDataFromDB(ctx context.Context) error {
 // UpdateUserData updates user data for this task queue and replicates across clusters if necessary.
 // Extra care should be taken to avoid mutating the existing data in the update function.
 func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDataUpdateOptions, updateFn UserDataUpdateFunc) (int64, error) {
+	observation := options.replicationObservation
+	if observation != nil {
+		observation.stage = "initialization_wait"
+	}
 	if m.store == nil {
 		return 0, errUserDataNoMutateNonRoot
 	}
@@ -471,6 +484,9 @@ func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDa
 	}
 
 	// Only replicate if namespace is global and has at least 2 clusters registered.
+	if observation != nil {
+		observation.stage = "follow_up_namespace_lookup"
+	}
 	ns, err := m.namespaceRegistry.GetNamespaceByID(namespace.ID(m.partition.NamespaceId()))
 	if err != nil {
 		return 0, err
@@ -479,11 +495,17 @@ func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDa
 		return newData.GetVersion(), nil
 	}
 
+	if observation != nil {
+		observation.stage = "follow_up_publication"
+	}
 	_, err = m.matchingClient.ReplicateTaskQueueUserData(ctx, &matchingservice.ReplicateTaskQueueUserDataRequest{
 		NamespaceId: m.partition.NamespaceId(),
 		TaskQueue:   m.partition.TaskQueue().Name(),
 		UserData:    newData.GetData(),
 	})
+	if observation != nil {
+		observation.details["follow_up_publication_status"] = wideevents.TaskQueueUserDataReplicationErrorCode(err).String()
+	}
 	if err != nil {
 		m.logger.Error("Failed to publish a replication task after updating task queue user data", tag.Error(err))
 		return 0, serviceerror.NewUnavailable("storing task queue user data succeeded but publishing to the namespace replication queue failed, please try again")
@@ -510,6 +532,10 @@ func (m *userDataManagerImpl) updateUserData(
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
+	observation := options.replicationObservation
+	if observation != nil {
+		observation.stage = "cached_user_data"
+	}
 	userData, _, err := m.getUserDataLocked()
 	if err != nil {
 		return nil, false, err
@@ -517,6 +543,9 @@ func (m *userDataManagerImpl) updateUserData(
 
 	preUpdateData := userData.GetData()
 	preUpdateVersion := userData.GetVersion()
+	if observation != nil {
+		observation.details["cached_storage_version"] = preUpdateVersion
+	}
 	if preUpdateData == nil {
 		preUpdateData = &persistencespb.TaskQueueUserData{}
 	}
@@ -550,13 +579,29 @@ func (m *userDataManagerImpl) updateUserData(
 		}
 	}
 
-	_, err = m.matchingClient.UpdateTaskQueueUserData(ctx, &matchingservice.UpdateTaskQueueUserDataRequest{
+	request := &matchingservice.UpdateTaskQueueUserDataRequest{
 		NamespaceId:     m.partition.NamespaceId(),
 		TaskQueue:       m.partition.TaskQueue().Name(),
 		UserData:        &persistencespb.VersionedTaskQueueUserData{Version: preUpdateVersion, Data: updatedUserData},
 		BuildIdsAdded:   added,
 		BuildIdsRemoved: removed,
-	})
+	}
+	if observation != nil {
+		observation.stage = "owner_rpc"
+		request.ReplicationInfo = observation.info
+	}
+	_, err = m.matchingClient.UpdateTaskQueueUserData(ctx, request)
+	if observation != nil {
+		observation.details["owner_rpc_status"] = wideevents.TaskQueueUserDataReplicationErrorCode(err).String()
+		switch {
+		case err == nil:
+			observation.details["owner_rpc_outcome"] = "acknowledged"
+		case wideevents.TaskQueueUserDataReplicationOutcomeUnknown(err):
+			observation.details["owner_rpc_outcome"] = "unknown"
+		default:
+			observation.details["owner_rpc_outcome"] = "failed"
+		}
+	}
 	if err != nil {
 		m.logger.Error("failed to push new user data to owning matching node for namespace", tag.Error(err))
 		return nil, false, err
@@ -693,8 +738,7 @@ func (m *userDataManagerImpl) CheckTaskQueueUserDataPropagation(
 				OnlyIfLoaded:             true,
 			})
 			if err != nil {
-				var failed *serviceerror.FailedPrecondition
-				if errors.As(err, &failed) {
+				if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
 					// this means the partition was not loaded, so skip it (if it loads, it will get the newest data)
 					err = nil
 				}
@@ -754,6 +798,23 @@ func (m *userDataManagerImpl) LocalBacklogPriorityChanged(backlogPriority map[Ph
 	m.updateEphemeralData(func(newData *taskqueuespb.EphemeralData) {
 		newData.Partition = newPartition
 	})
+}
+
+// SetPartitionScale can only be called on a root partition.
+func (m *userDataManagerImpl) SetPartitionScale(scaleInfo *taskqueuespb.PartitionScaleInfo) {
+	if !m.partition.IsRoot() {
+		return
+	}
+	m.updateEphemeralData(func(newData *taskqueuespb.EphemeralData) {
+		newData.Scale = scaleInfo
+	})
+}
+
+// PartitionScale gets the current partition scale state.
+func (m *userDataManagerImpl) PartitionScale() *taskqueuespb.PartitionScaleInfo {
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	return m.mergedEphemeralData.GetData().GetScale()
 }
 
 func (m *userDataManagerImpl) gotIncomingEphemeralData(eph *taskqueuespb.VersionedEphemeralData) {
@@ -817,6 +878,11 @@ func (m *userDataManagerImpl) mergeEphemeralDataLocked() {
 			Partition: slices.Concat(
 				m.incomingEphemeralData.GetData().GetPartition(),
 				m.myEphemeralData.GetData().GetPartition(),
+			),
+			// scale info always comes from the root, so only one of these should be non-nil
+			Scale: cmp.Or(
+				m.incomingEphemeralData.GetData().GetScale(),
+				m.myEphemeralData.GetData().GetScale(),
 			),
 		},
 		Version: time.Now().UnixNano(),

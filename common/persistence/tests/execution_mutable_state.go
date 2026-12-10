@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -47,6 +48,11 @@ type (
 		ExecutionManager  p.ExecutionManager
 		HistoryBranchUtil p.HistoryBranchUtil
 		Logger            log.Logger
+
+		// MutableStateTableCounts reports per-table surviving row counts for a run's
+		// mutable-state sub-collections. Wired from the raw DB by SQL entrypoints;
+		// nil on Cassandra, where these live as columns on the executions row.
+		MutableStateTableCounts func(ctx context.Context, shardID int32, namespaceID, workflowID, runID string) (map[string]int, error)
 
 		Ctx    context.Context
 		Cancel context.CancelFunc
@@ -152,10 +158,6 @@ func (s *ExecutionMutableStateSuite) TestCreate_BrandNew_CurrentConflict() {
 		rand.Int63(),
 	)
 
-	// Remember original execution stats because the CreateWorkflowExecution mutates the stats before failing to persist
-	executionStats, ok := proto.Clone(newSnapshot.ExecutionInfo.ExecutionStats).(*persistencespb.ExecutionStats)
-	s.True(ok)
-
 	_, err := s.ExecutionManager.CreateWorkflowExecution(s.Ctx, &p.CreateWorkflowExecutionRequest{
 		ShardID: s.ShardID,
 		RangeID: s.RangeID,
@@ -182,8 +184,9 @@ func (s *ExecutionMutableStateSuite) TestCreate_BrandNew_CurrentConflict() {
 		StartTime:        timestamp.TimeValuePtr(newSnapshot.ExecutionState.StartTime),
 	}, err)
 
-	// Restore origin execution stats so GetWorkflowExecution matches with the pre-failed snapshot stats above
-	newSnapshot.ExecutionInfo.ExecutionStats = executionStats
+	// A failed CreateWorkflowExecution must not mutate the caller's snapshot. It previously leaked
+	// its HistorySize increment into newSnapshot, which double-counted on a retry that reused it;
+	// AssertMSEqualWithDB fails if the snapshot diverges from the persisted state, guarding that.
 	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, newSnapshot)
 	s.AssertHEEqualWithDB(branchToken, newEvents)
 }
@@ -285,10 +288,6 @@ func (s *ExecutionMutableStateSuite) TestCreate_Reuse_CurrentConflict() {
 		rand.Int63(),
 	)
 
-	// Remember original execution stats because the CreateWorkflowExecution mutates the stats before failing to persist
-	executionStats, ok := proto.Clone(prevSnapshot.ExecutionInfo.ExecutionStats).(*persistencespb.ExecutionStats)
-	s.True(ok)
-
 	_, err := s.ExecutionManager.CreateWorkflowExecution(s.Ctx, &p.CreateWorkflowExecutionRequest{
 		ShardID: s.ShardID,
 		RangeID: s.RangeID,
@@ -315,8 +314,9 @@ func (s *ExecutionMutableStateSuite) TestCreate_Reuse_CurrentConflict() {
 		StartTime:        timestamp.TimeValuePtr(prevSnapshot.ExecutionState.StartTime),
 	}, err)
 
-	// Restore origin execution stats so GetWorkflowExecution matches with the pre-failed snapshot stats above
-	prevSnapshot.ExecutionInfo.ExecutionStats = executionStats
+	// A failed CreateWorkflowExecution must not mutate the caller's snapshot. It previously leaked
+	// its HistorySize increment into prevSnapshot, which double-counted on a retry that reused it;
+	// AssertMSEqualWithDB fails if the snapshot diverges from the persisted state, guarding that.
 	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, prevSnapshot)
 	s.AssertHEEqualWithDB(branchToken, prevEvents)
 }
@@ -387,6 +387,83 @@ func (s *ExecutionMutableStateSuite) TestCreate_Conflict() {
 		NewWorkflowEvents:   newEvents,
 	})
 	s.IsType(&p.WorkflowConditionFailedError{}, err)
+}
+
+func (s *ExecutionMutableStateSuite) TestCreateBrandNewDuplicateRunIDOtherRunCurrent() {
+	firstSnapshot, firstMutation, secondRunID, secondSnapshot, _ := s.createRunThenNewCurrentRun()
+
+	dupSnapshot, dupEvents := s.newDuplicateRunSnapshot()
+	_, err := s.ExecutionManager.CreateWorkflowExecution(s.Ctx, &p.CreateWorkflowExecutionRequest{
+		ShardID: s.ShardID,
+		RangeID: s.RangeID,
+		Mode:    p.CreateWorkflowModeBrandNew,
+
+		PreviousRunID:            "",
+		PreviousLastWriteVersion: 0,
+
+		ArchetypeID: chasm.WorkflowArchetypeID,
+
+		CheckRunAlreadyExists: true,
+
+		NewWorkflowSnapshot: *dupSnapshot,
+		NewWorkflowEvents:   dupEvents,
+	})
+	s.assertWorkflowRunAlreadyExists(err, firstMutation.ExecutionState)
+
+	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, firstSnapshot, firstMutation)
+	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, secondSnapshot)
+	s.assertCurrentRunID(secondRunID)
+}
+
+func (s *ExecutionMutableStateSuite) TestCreateUpdateCurrentDuplicateRunIDOtherRunCurrent() {
+	firstSnapshot, firstMutation, secondRunID, secondSnapshot, secondBranchToken := s.createRunThenNewCurrentRun()
+
+	secondLastWriteVersion := rand.Int63()
+	secondMutation, secondEvents := RandomMutation(
+		s.T(),
+		s.NamespaceID,
+		s.WorkflowID,
+		secondRunID,
+		secondSnapshot.NextEventID,
+		secondLastWriteVersion,
+		enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+		secondSnapshot.DBRecordVersion+1,
+		secondBranchToken,
+	)
+	_, err := s.ExecutionManager.UpdateWorkflowExecution(s.Ctx, &p.UpdateWorkflowExecutionRequest{
+		ShardID: s.ShardID,
+		RangeID: s.RangeID,
+		Mode:    p.UpdateWorkflowModeUpdateCurrent,
+
+		ArchetypeID: chasm.WorkflowArchetypeID,
+
+		UpdateWorkflowMutation: *secondMutation,
+		UpdateWorkflowEvents:   secondEvents,
+	})
+	s.NoError(err)
+
+	dupSnapshot, dupEvents := s.newDuplicateRunSnapshot()
+	_, err = s.ExecutionManager.CreateWorkflowExecution(s.Ctx, &p.CreateWorkflowExecutionRequest{
+		ShardID: s.ShardID,
+		RangeID: s.RangeID,
+		Mode:    p.CreateWorkflowModeUpdateCurrent,
+
+		PreviousRunID:            secondRunID,
+		PreviousLastWriteVersion: secondLastWriteVersion,
+
+		ArchetypeID: chasm.WorkflowArchetypeID,
+
+		CheckRunAlreadyExists: true,
+
+		NewWorkflowSnapshot: *dupSnapshot,
+		NewWorkflowEvents:   dupEvents,
+	})
+	s.assertWorkflowRunAlreadyExists(err, firstMutation.ExecutionState)
+
+	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, firstSnapshot, firstMutation)
+	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, secondSnapshot, secondMutation)
+	s.assertCurrentRunID(secondRunID)
 }
 
 func (s *ExecutionMutableStateSuite) TestCreate_ClosedWorkflow_BrandNew() {
@@ -705,6 +782,121 @@ func (s *ExecutionMutableStateSuite) TestUpdate_NotZombie_WithNew() {
 	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, newSnapshot)
 	s.AssertHEEqualWithDB(branchToken, currentEvents, updateEvents)
 	s.AssertHEEqualWithDB(newBranchToken, newEvents)
+}
+
+// newDuplicateRunSnapshot returns a newly started run's snapshot whose run ID is s.RunID.
+func (s *ExecutionMutableStateSuite) newDuplicateRunSnapshot() (*p.WorkflowSnapshot, []*p.WorkflowEvents) {
+	branchToken := RandomBranchToken(s.NamespaceID, s.WorkflowID, s.RunID, s.HistoryBranchUtil)
+	snapshot, events := RandomSnapshot(
+		s.T(),
+		s.NamespaceID,
+		s.WorkflowID,
+		s.RunID,
+		common.FirstEventID,
+		rand.Int63(),
+		enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+		enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		1,
+		branchToken,
+	)
+	snapshot.Condition = common.FirstEventID
+	return snapshot, events
+}
+
+// createRunThenNewCurrentRun creates a run with ID s.RunID, then closes it and creates a second, running run
+// that becomes current.
+func (s *ExecutionMutableStateSuite) createRunThenNewCurrentRun() (
+	*p.WorkflowSnapshot,
+	*p.WorkflowMutation,
+	string,
+	*p.WorkflowSnapshot,
+	[]byte,
+) {
+	branchToken, firstSnapshot, _ := s.CreateWorkflow(
+		rand.Int63(),
+		enumsspb.WORKFLOW_EXECUTION_STATE_CREATED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		rand.Int63(),
+	)
+	firstMutation, firstEvents := RandomMutation(
+		s.T(),
+		s.NamespaceID,
+		s.WorkflowID,
+		s.RunID,
+		firstSnapshot.NextEventID,
+		rand.Int63(),
+		enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+		firstSnapshot.DBRecordVersion+1,
+		branchToken,
+	)
+	secondRunID := uuid.New().String()
+	secondBranchToken := RandomBranchToken(s.NamespaceID, s.WorkflowID, secondRunID, s.HistoryBranchUtil)
+	secondSnapshot, secondEvents := RandomSnapshot(
+		s.T(),
+		s.NamespaceID,
+		s.WorkflowID,
+		secondRunID,
+		common.FirstEventID,
+		rand.Int63(),
+		enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+		enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+		rand.Int63(),
+		secondBranchToken,
+	)
+	_, err := s.ExecutionManager.UpdateWorkflowExecution(s.Ctx, &p.UpdateWorkflowExecutionRequest{
+		ShardID: s.ShardID,
+		RangeID: s.RangeID,
+		Mode:    p.UpdateWorkflowModeUpdateCurrent,
+
+		ArchetypeID: chasm.WorkflowArchetypeID,
+
+		UpdateWorkflowMutation: *firstMutation,
+		UpdateWorkflowEvents:   firstEvents,
+
+		NewWorkflowSnapshot: secondSnapshot,
+		NewWorkflowEvents:   secondEvents,
+	})
+	s.NoError(err)
+	return firstSnapshot, firstMutation, secondRunID, secondSnapshot, secondBranchToken
+}
+
+func (s *ExecutionMutableStateSuite) TestUpdateNotZombieWithNewDuplicateRunID() {
+	firstSnapshot, firstMutation, secondRunID, secondSnapshot, secondBranchToken := s.createRunThenNewCurrentRun()
+
+	// Close the current (second) run and create a new run reusing the first, non-current run's ID.
+	secondMutation, secondUpdateEvents := RandomMutation(
+		s.T(),
+		s.NamespaceID,
+		s.WorkflowID,
+		secondRunID,
+		secondSnapshot.NextEventID,
+		rand.Int63(),
+		enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED,
+		enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED,
+		secondSnapshot.DBRecordVersion+1,
+		secondBranchToken,
+	)
+	dupSnapshot, dupEvents := s.newDuplicateRunSnapshot()
+	_, err := s.ExecutionManager.UpdateWorkflowExecution(s.Ctx, &p.UpdateWorkflowExecutionRequest{
+		ShardID: s.ShardID,
+		RangeID: s.RangeID,
+		Mode:    p.UpdateWorkflowModeUpdateCurrent,
+
+		ArchetypeID: chasm.WorkflowArchetypeID,
+
+		CheckRunAlreadyExists: true,
+
+		UpdateWorkflowMutation: *secondMutation,
+		UpdateWorkflowEvents:   secondUpdateEvents,
+
+		NewWorkflowSnapshot: dupSnapshot,
+		NewWorkflowEvents:   dupEvents,
+	})
+	s.assertWorkflowRunAlreadyExists(err, firstMutation.ExecutionState)
+
+	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, firstSnapshot, firstMutation)
+	s.AssertMSEqualWithDB(chasm.WorkflowArchetypeID, secondSnapshot)
 }
 
 func (s *ExecutionMutableStateSuite) TestUpdate_Zombie() {
@@ -2682,6 +2874,27 @@ func (s *ExecutionMutableStateSuite) CreateCHASMExecution(
 	return snapshot
 }
 
+func (s *ExecutionMutableStateSuite) assertCurrentRunID(expectedRunID string) {
+	resp, err := s.ExecutionManager.GetCurrentExecution(s.Ctx, &p.GetCurrentExecutionRequest{
+		ShardID:     s.ShardID,
+		NamespaceID: s.NamespaceID,
+		WorkflowID:  s.WorkflowID,
+		ArchetypeID: chasm.WorkflowArchetypeID,
+	})
+	s.NoError(err)
+	s.Equal(expectedRunID, resp.RunID)
+}
+
+func (s *ExecutionMutableStateSuite) assertWorkflowRunAlreadyExists(
+	err error,
+	existingState *persistencespb.WorkflowExecutionState,
+) {
+	var existsErr *p.WorkflowRunAlreadyExistsError
+	s.ErrorAs(err, &existsErr)
+	s.Equal(existingState.RunId, existsErr.RunID)
+	s.Equal(existingState.Status, existsErr.Status)
+}
+
 func (s *ExecutionMutableStateSuite) AssertMissingFromDB(
 	namespaceID string,
 	workflowID string,
@@ -2697,6 +2910,23 @@ func (s *ExecutionMutableStateSuite) AssertMissingFromDB(
 	})
 	s.IsType(&serviceerror.NotFound{}, err)
 	s.EqualError(err, fmt.Sprintf("workflow execution not found for workflow ID %q and run ID %q", workflowID, runID))
+
+	// GetWorkflowExecution short-circuits on the missing executions row, so it
+	// can't see orphaned child-table rows; check them directly where possible.
+	if s.MutableStateTableCounts != nil {
+		counts, err := s.MutableStateTableCounts(s.Ctx, s.ShardID, namespaceID, workflowID, runID)
+		s.NoError(err)
+		// Collect all offending tables into one assertion so every leak is
+		// reported, not just the first (a per-table require would stop at one).
+		var orphaned []string
+		for table, n := range counts {
+			if n != 0 {
+				orphaned = append(orphaned, fmt.Sprintf("%s=%d", table, n))
+			}
+		}
+		sort.Strings(orphaned)
+		s.Emptyf(orphaned, "orphaned rows after delete: %v", orphaned)
+	}
 }
 
 func (s *ExecutionMutableStateSuite) AssertHEEqualWithDB(branchToken []byte, events ...[]*p.WorkflowEvents) {
@@ -2734,7 +2964,7 @@ func (s *ExecutionMutableStateSuite) assertHEWithDB(
 	if !assertPrefix {
 		s.Nil(resp.NextPageToken)
 	}
-	s.Equal(len(historyEvents), len(resp.HistoryEvents))
+	s.Len(resp.HistoryEvents, len(historyEvents))
 	for i, event := range historyEvents {
 		s.ProtoEqual(event, resp.HistoryEvents[i])
 	}

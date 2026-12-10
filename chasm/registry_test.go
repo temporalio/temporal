@@ -3,13 +3,19 @@ package chasm_test
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	enumspb "go.temporal.io/api/enums/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type (
@@ -29,9 +35,18 @@ type (
 		chasm.UnimplementedComponent
 		Visibility chasm.Field[*chasm.Visibility]
 	}
+
+	testComponentWithReservedFieldName struct {
+		chasm.UnimplementedComponent
+		RequestIDs chasm.Field[*chasm.MockComponent] `name:"__chasm_requestIDs"`
+	}
 )
 
 func (t *testComponentWithVisibility) LifecycleState(_ chasm.Context) chasm.LifecycleState {
+	return chasm.LifecycleStateRunning
+}
+
+func (t *testComponentWithReservedFieldName) LifecycleState(_ chasm.Context) chasm.LifecycleState {
 	return chasm.LifecycleStateRunning
 }
 
@@ -72,7 +87,7 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_Success() {
 	require.True(s.T(), ok)
 	require.Equal(s.T(), "TestLibrary.Component1", rc2.FqType())
 
-	rc2, ok = r.ComponentOf(reflect.TypeOf(cInstance1))
+	rc2, ok = r.ComponentOf(reflect.TypeFor[*chasm.MockComponent]())
 	require.True(s.T(), ok)
 	require.Equal(s.T(), "TestLibrary.Component1", rc2.FqType())
 
@@ -105,6 +120,81 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithDetached() {
 	// Verify that a component without WithDetached() has IsDetached() return false
 	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
 	s.Require().False(normalRC.IsDetached())
+}
+
+func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithSpeculativeOptions() {
+	r := chasm.NewRegistry(s.logger)
+	ctrl := gomock.NewController(s.T())
+	lib := chasm.NewMockLibrary(ctrl)
+	lib.EXPECT().Name().Return("TestLibrary").AnyTimes()
+	lib.EXPECT().Components().Return([]*chasm.RegistrableComponent{
+		chasm.NewRegistrableComponent[*chasm.MockComponent](
+			"SpeculativeComponent",
+			chasm.WithSpeculativeOptions(func(*namespace.Namespace) chasm.SpeculativeOptions {
+				return chasm.SpeculativeOptions{EnableTasks: true}
+			}),
+		),
+	})
+	lib.EXPECT().Tasks().Return(nil)
+	lib.EXPECT().NexusServices().Return(nil)
+	lib.EXPECT().NexusServiceProcessors().Return(nil)
+
+	err := r.Register(lib)
+	s.Require().NoError(err)
+
+	speculativeRC, ok := r.Component("TestLibrary.SpeculativeComponent")
+	s.Require().True(ok)
+	s.Require().True(speculativeRC.SpeculativeOptions(nil).EnableTasks)
+
+	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
+	s.Require().False(normalRC.SpeculativeOptions(nil).EnableTasks)
+}
+
+func (s *RegistryTestSuite) TestRegistry_RegisterComponents_WithRetention() {
+	r := chasm.NewRegistry(s.logger)
+	ctrl := gomock.NewController(s.T())
+	newNamespace := func(name string) *namespace.Namespace {
+		return namespace.NewLocalNamespaceForTest(
+			&persistencespb.NamespaceInfo{Name: name},
+			&persistencespb.NamespaceConfig{Retention: durationpb.New(24 * time.Hour)},
+			"active",
+		)
+	}
+	testNamespace := newNamespace("test-namespace")
+	lib := chasm.NewMockLibrary(ctrl)
+	lib.EXPECT().Name().Return("TestLibrary").AnyTimes()
+	lib.EXPECT().Components().Return([]*chasm.RegistrableComponent{
+		chasm.NewRegistrableComponent[*chasm.MockComponent](
+			"RetentionComponent",
+			chasm.WithRetention(func(ns *namespace.Namespace) time.Duration {
+				if ns.Name() == testNamespace.Name() {
+					return 72 * time.Hour
+				}
+				return 0
+			}),
+		),
+	})
+	lib.EXPECT().Tasks().Return(nil)
+	lib.EXPECT().NexusServices().Return(nil)
+	lib.EXPECT().NexusServiceProcessors().Return(nil)
+
+	err := r.Register(lib)
+	s.Require().NoError(err)
+
+	rc, ok := r.Component("TestLibrary.RetentionComponent")
+	s.Require().True(ok)
+	retention, ok := rc.Retention(testNamespace)
+	s.Require().True(ok)
+	s.Require().Equal(72*time.Hour, retention)
+
+	// Verify that a non-positive retention is treated as unset
+	_, ok = rc.Retention(newNamespace("other-namespace"))
+	s.Require().False(ok)
+
+	// Verify that a component without WithRetention() reports no retention
+	normalRC := chasm.NewRegistrableComponent[*chasm.MockComponent]("NormalComponent")
+	_, ok = normalRC.Retention(testNamespace)
+	s.Require().False(ok)
 }
 
 func (s *RegistryTestSuite) TestRegistry_RegisterTasks_Success() {
@@ -146,7 +236,7 @@ func (s *RegistryTestSuite) TestRegistry_RegisterTasks_Success() {
 	require.Equal(s.T(), "TestLibrary.Task2", rt2.FqType())
 	s.Require().Equal(rt2.FqType(), rt2.TaskGroup())
 
-	rt2, ok = r.TaskOf(reflect.TypeOf(tInstance1))
+	rt2, ok = r.TaskOf(reflect.TypeFor[testTask2]())
 	require.True(s.T(), ok)
 	require.Equal(s.T(), "TestLibrary.Task2", rt2.FqType())
 
@@ -200,6 +290,15 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_Error() {
 		err := r.Register(lib)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "name must follow golang identifier rules")
+	})
+
+	s.Run("component field must not use a reserved name", func() {
+		lib.EXPECT().Components().Return([]*chasm.RegistrableComponent{
+			chasm.NewRegistrableComponent[*testComponentWithReservedFieldName]("ComponentWithReservedField"),
+		})
+		r := chasm.NewRegistry(s.logger)
+		err := r.Register(lib)
+		s.Require().ErrorContains(err, `uses reserved name "__chasm_requestIDs"`)
 	})
 
 	s.T().Run("component is already registered by name", func(t *testing.T) {
@@ -336,6 +435,29 @@ func (s *RegistryTestSuite) TestRegistry_RegisterComponents_Error() {
 				)
 			},
 		)
+	})
+
+	s.Run("identity-mapped system search attributes are registered as overrides", func() {
+		var rc *chasm.RegistrableComponent
+		s.Require().NotPanics(func() {
+			rc = chasm.NewRegistrableComponent[*chasm.MockComponent](
+				"Component1",
+				chasm.WithSearchAttributes(
+					chasm.SearchAttributeExecutionTime,
+					chasm.SearchAttributeTaskQueue,
+				),
+			)
+		})
+		mapper := rc.SearchAttributesMapper()
+		s.Require().True(mapper.IsSystemOverride(sadefs.ExecutionTime))
+		s.Require().True(mapper.IsSystemOverride(sadefs.TaskQueue))
+		s.Require().Equal(enumspb.INDEXED_VALUE_TYPE_DATETIME, mapper.OverriddenSystemFields()[sadefs.ExecutionTime])
+		s.Require().Equal(enumspb.INDEXED_VALUE_TYPE_KEYWORD, mapper.OverriddenSystemFields()[sadefs.TaskQueue])
+
+		// Overrides are recorded only in overriddenSystemFields, not the alias/field maps; the
+		// query path resolves them via the system column instead.
+		_, err := mapper.Field(sadefs.ExecutionTime)
+		s.Require().Error(err)
 	})
 
 	s.Run("component with Visibility field must have businessID alias", func() {

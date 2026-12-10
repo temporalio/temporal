@@ -1,24 +1,56 @@
 package workflow
 
 import (
+	"github.com/nexus-rpc/sdk-go/nexus"
+	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/chasm"
+	commonlinks "go.temporal.io/server/common/links"
+	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/common/searchattribute"
 )
 
 type library struct {
 	chasm.UnimplementedLibrary
 
-	registry *Registry
+	registry                    *Registry
+	workflowServiceNexusHandler *workflowServiceNexusHandler
+	config                      Config
+	saMapperProvider            searchattribute.MapperProvider
+	saValidator                 *searchattribute.Validator
+	linkValidator               commonlinks.Validator
 }
 
-func newLibrary(registry *Registry) *library {
+func newLibrary(
+	registry *Registry,
+	namespaceRegistry namespace.Registry,
+	config Config,
+	saMapperProvider searchattribute.MapperProvider,
+	saValidator *searchattribute.Validator,
+	linkValidator commonlinks.Validator,
+) *library {
 	return &library{
-		registry: registry,
+		registry:         registry,
+		config:           config,
+		saMapperProvider: saMapperProvider,
+		saValidator:      saValidator,
+		linkValidator:    linkValidator,
+		workflowServiceNexusHandler: &workflowServiceNexusHandler{
+			config:            config,
+			namespaceRegistry: namespaceRegistry,
+		},
 	}
 }
 
 // NewLibrary creates a new CHASM library for the workflow package.
+// Use newLibrary (via fx) for the full setup including Nexus services.
 func NewLibrary(registry *Registry) chasm.Library {
-	return newLibrary(registry)
+	return &library{registry: registry}
+}
+
+// NewNilLibrary returns a Library with nil handlers, for decoding contexts such as tdbg where
+// no task execution happens.
+func NewNilLibrary() chasm.Library {
+	return &library{registry: NewRegistry()}
 }
 
 func (l *library) Name() string {
@@ -43,9 +75,14 @@ func workflowContextFromChasm(ctx chasm.Context) *workflowContext {
 
 func (l *library) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
-		chasm.NewRegistrableComponent[*Workflow](chasm.WorkflowComponentName, chasm.WithContextValues(map[any]any{
-			ctxKeyWorkflowContext: &workflowContext{registry: l.registry},
-		})),
+		chasm.NewRegistrableComponent[*Workflow](
+			chasm.WorkflowComponentName,
+			chasm.WithExecutionType(enumspb.EXECUTION_TYPE_WORKFLOW),
+			chasm.WithContextValues(map[any]any{
+				ctxKeyWorkflowContext: &workflowContext{registry: l.registry},
+			}),
+		),
+		chasm.NewRegistrableComponent[*WorkflowUpdate]("update"),
 	}
 }
 
@@ -53,4 +90,22 @@ func (l *library) Components() []*chasm.RegistrableComponent {
 // useful for tests that construct MockMutableContext directly.
 func SetEventRegistryOnContext[C chasm.Context](ctx C, registry *Registry) C {
 	return chasm.ContextWithValue(ctx, ctxKeyWorkflowContext, &workflowContext{registry: registry})
+}
+
+func (l *library) NexusServices() []*nexus.Service {
+	if l.workflowServiceNexusHandler == nil {
+		return nil
+	}
+	return []*nexus.Service{
+		mustNewWorkflowServiceNexusHandler(l.workflowServiceNexusHandler),
+	}
+}
+
+func (l *library) NexusServiceProcessors() []*chasm.NexusServiceProcessor {
+	if l.workflowServiceNexusHandler == nil {
+		return nil
+	}
+	return []*chasm.NexusServiceProcessor{
+		NewWorkflowServiceNexusServiceProcessor(l.config, l.saMapperProvider, l.saValidator, l.linkValidator),
+	}
 }

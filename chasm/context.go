@@ -5,10 +5,14 @@ import (
 	"errors"
 	"time"
 
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	sdkpb "go.temporal.io/api/sdk/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	"google.golang.org/grpc/metadata"
 )
 
 type Context interface {
@@ -25,6 +29,12 @@ type Context interface {
 	ExecutionKey() ExecutionKey
 	// ExecutionInfo returns metadata information about the execution.
 	ExecutionInfo() ExecutionInfo
+	// GetTimeSkippingPropagateState returns the time-skipping configuration and state to propagate.
+	// It should be called when an execution with time skipping starts another execution.
+	GetTimeSkippingPropagateState() (*commonpb.TimeSkippingConfig, *commonpb.TimeSkippingStatePropagation)
+	// GetTimeSkippingInfo returns the execution's current time-skipping state for read APIs.
+	// It returns nil if the execution has never enabled time skipping.
+	GetTimeSkippingInfo() *commonpb.TimeSkippingInfo
 	// Logger returns a logger tagged with execution key and other chasm framework internal information.
 	Logger() log.Logger
 	// NamespaceEntry returns the namespace entry for the execution.
@@ -38,6 +48,28 @@ type Context interface {
 	// Registered key-value pairs will automatically be added to the Context whenever framework accesses the component.
 	// Alternatively, use ContextWithValue() to manually set values on Context which will take precedence over registered ones.
 	Value(key any) any
+	// RequestHeader returns the first value of the named gRPC metadata header from the inbound request context, or ""
+	// if absent.
+	//
+	// Only available when this Context was constructed from an inbound gRPC request, i.e. inside the start/update/read
+	// callbacks invoked by the chasm engine. In other contexts, such as pure tasks executed at the end of a transaction
+	// or background task handlers, the underlying ctx has no gRPC metadata and this method always returns "".
+	RequestHeader(key string) string
+	// Links returns the union of links attached to the given component across all requests.
+	// Returns nil for components that are not (yet) registered as tree nodes.
+	Links(Component) []*commonpb.Link
+	// RequestLinks returns the links attached to the given component for the specific requestID.
+	// Returns nil if no entry exists for that requestID. Empty requestID is rejected.
+	RequestLinks(Component, string) ([]*commonpb.Link, error)
+	// UserMetadata returns the user metadata attached to the given component, or nil if none.
+	UserMetadata(Component) *sdkpb.UserMetadata
+	// Path returns the path of the given component relative to the root component of the execution,
+	// e.g. ["Updates", updateID] for a Workflow Update. The root component's path is empty.
+	// Returns nil for components that are not (yet) registered as tree nodes.
+	//
+	// Each segment is the name of the field (or, for a component inside a CHASM map, the map key)
+	// that holds the component, so a path is only as stable as the field names it traverses.
+	Path(Component) []string
 
 	// Intent() OperationIntent
 	// ComponentOptions(Component) []ComponentOption
@@ -51,6 +83,11 @@ type Context interface {
 }
 
 type ExecutionInfo struct {
+	// ExecutionType is how this execution is named outside of CHASM, e.g. in the links that address
+	// it. It comes from the root component of the execution, so every component of an execution
+	// reports the same value, and is [enumspb.EXECUTION_TYPE_UNSPECIFIED] if the root component was
+	// registered without a WithExecutionType option.
+	ExecutionType enumspb.ExecutionType
 	// StateTransitionCount is the number of create/update transactions in the history of this execution.
 	StateTransitionCount int64
 	// ApproximateStateSize is the approximate size in bytes of the persisted execution state of this execution.
@@ -59,6 +96,12 @@ type ExecutionInfo struct {
 	// An execution is closed when its root component reaches a terminal state in its lifecycle.
 	// If the component is still running (not yet closed), it returns a zero time.Time value.
 	CloseTime time.Time
+	// StartedByPrincipal is the authenticated principal that created this execution.
+	// It is nil when the execution was created without a principal.
+	StartedByPrincipal *commonpb.Principal
+	// ClosedByPrincipal is the authenticated principal that closed this execution.
+	// It is nil when the execution remains open or was closed without a principal.
+	ClosedByPrincipal *commonpb.Principal
 }
 
 type EndpointRegistry interface {
@@ -67,11 +110,18 @@ type EndpointRegistry interface {
 
 type MutableContext interface {
 	Context
+	TimeSkippingConfigurator
 
 	// AddTask adds a task to be emitted as part of the current transaction.
 	// The task is associated with the given component and will be invoked via the registered handler for the given task
 	// referencing the component.
 	AddTask(Component, TaskAttributes, any)
+	// SetRequestLinks records the links contributed by the given request on the
+	// component, replacing any prior entry for the same request ID. Passing
+	// nil/empty links removes the entry.
+	SetRequestLinks(Component, string, []*commonpb.Link) error
+	// SetUserMetadata replaces the user metadata attached to the given component.
+	SetUserMetadata(Component, *sdkpb.UserMetadata) error
 
 	// Get a Ref for the component
 	// This ref to the component state at the end of the transition
@@ -88,6 +138,8 @@ type immutableCtx struct {
 	// But it will be when we support partial loading later,
 	// and the framework potentially needs to go to persistence to load some fields.
 	ctx context.Context
+	// now is constant for this context; child contexts inherit the same value.
+	now time.Time
 
 	executionKey ExecutionKey
 
@@ -116,10 +168,12 @@ func newContext(
 	ctx context.Context,
 	node *Node,
 ) *immutableCtx {
+	root := node.root()
 	workflowKey := node.backend.GetWorkflowKey()
 	return &immutableCtx{
 		ctx:  ctx,
-		root: node.root(),
+		now:  root.Now(nil),
+		root: root,
 		executionKey: ExecutionKey{
 			NamespaceID: workflowKey.NamespaceID,
 			BusinessID:  workflowKey.WorkflowID,
@@ -132,8 +186,24 @@ func (c *immutableCtx) Ref(component Component) ([]byte, error) {
 	return c.root.Ref(component)
 }
 
-func (c *immutableCtx) Now(component Component) time.Time {
-	return c.root.Now(component)
+func (c *immutableCtx) Links(component Component) []*commonpb.Link {
+	return c.root.componentLinks(component)
+}
+
+func (c *immutableCtx) RequestLinks(component Component, requestID string) ([]*commonpb.Link, error) {
+	return c.root.componentRequestLinks(component, requestID)
+}
+
+func (c *immutableCtx) UserMetadata(component Component) *sdkpb.UserMetadata {
+	return c.root.componentUserMetadata(component)
+}
+
+func (c *immutableCtx) Path(component Component) []string {
+	return c.root.componentPath(component)
+}
+
+func (c *immutableCtx) Now(_ Component) time.Time {
+	return c.now
 }
 
 func (c *immutableCtx) ExecutionKey() ExecutionKey {
@@ -142,6 +212,7 @@ func (c *immutableCtx) ExecutionKey() ExecutionKey {
 
 func (c *immutableCtx) ExecutionInfo() ExecutionInfo {
 	executionInfo := c.root.backend.GetExecutionInfo()
+	rootAttributes := c.root.serializedNode.GetMetadata().GetComponentAttributes()
 
 	var closeTime time.Time
 	closeTimestamp := executionInfo.GetCloseTime()
@@ -150,10 +221,27 @@ func (c *immutableCtx) ExecutionInfo() ExecutionInfo {
 	}
 
 	return ExecutionInfo{
+		ExecutionType:        c.root.executionType(),
 		StateTransitionCount: executionInfo.GetStateTransitionCount(),
 		ApproximateStateSize: c.root.backend.GetApproximatePersistedSize(),
 		CloseTime:            closeTime,
+		StartedByPrincipal:   rootAttributes.GetStartedByPrincipal(),
+		ClosedByPrincipal:    rootAttributes.GetClosedByPrincipal(),
 	}
+}
+
+func (c *immutableCtx) GetTimeSkippingPropagateState() (
+	*commonpb.TimeSkippingConfig,
+	*commonpb.TimeSkippingStatePropagation,
+) {
+	return PropagateTimeSkippingToOtherExecution(c.root.backend.GetExecutionInfo().GetTimeSkippingInfo())
+}
+
+func (c *immutableCtx) GetTimeSkippingInfo() *commonpb.TimeSkippingInfo {
+	return timeSkippingInfoForDescribe(
+		c.root.backend.GetExecutionInfo().GetTimeSkippingInfo(),
+		c.Now(nil),
+	)
 }
 
 func (c *immutableCtx) Logger() log.Logger {
@@ -175,6 +263,7 @@ func (c *immutableCtx) Value(key any) any {
 func (c *immutableCtx) withValue(key any, value any) Context {
 	return &immutableCtx{
 		ctx:          context.WithValue(c.goContext(), key, value),
+		now:          c.now,
 		root:         c.root,
 		executionKey: c.executionKey,
 	}
@@ -190,6 +279,13 @@ func (c *immutableCtx) NamespaceEntry() *namespace.Namespace {
 
 func (c *immutableCtx) goContext() context.Context {
 	return c.ctx
+}
+
+func (c *immutableCtx) RequestHeader(key string) string {
+	if values := metadata.ValueFromIncomingContext(c.ctx, key); len(values) > 0 {
+		return values[0]
+	}
+	return ""
 }
 
 func (c *immutableCtx) EndpointByName(name string) (*persistencespb.NexusEndpointEntry, error) {
@@ -221,10 +317,22 @@ func (c *mutableCtx) AddTask(
 	c.root.AddTask(component, attributes, payload)
 }
 
+func (c *mutableCtx) SetRequestLinks(component Component, requestID string, links []*commonpb.Link) error {
+	return c.root.setComponentRequestLinks(component, requestID, links)
+}
+
+func (c *mutableCtx) SetUserMetadata(component Component, md *sdkpb.UserMetadata) error {
+	return c.root.setComponentUserMetadata(component, md)
+}
+
 func (c *mutableCtx) withValue(key any, value any) Context {
 	return &mutableCtx{
 		immutableCtx: ContextWithValue(c.immutableCtx, key, value),
 	}
+}
+
+func (c *mutableCtx) SetTimeSkippingConfig(config *commonpb.TimeSkippingConfig) {
+	c.root.backend.SetTimeSkippingConfig(config)
 }
 
 // ContextWithValue returns a new Context with the given key-value pair added.

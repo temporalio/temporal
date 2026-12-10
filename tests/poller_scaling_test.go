@@ -8,7 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/stretchr/testify/suite"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -19,49 +18,55 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/util"
-	"go.temporal.io/server/components/nexusoperations"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 type PollerScalingIntegSuite struct {
-	testcore.FunctionalTestBase
+	parallelsuite.Suite[*PollerScalingIntegSuite]
 }
 
 func TestPollerScalingFunctionalSuite(t *testing.T) {
-	t.Parallel()
-	suite.Run(t, new(PollerScalingIntegSuite))
+	testcore.UseSuiteScopedCluster(t)                                //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.
+	parallelsuite.RunLegacySequential(t, &PollerScalingIntegSuite{}) //nolint:staticcheck // SA1019: suite reuses one worker-service cluster to avoid per-test cluster churn.
 }
 
-func (s *PollerScalingIntegSuite) SetupSuite() {
-	dynamicConfigOverrides := map[dynamicconfig.Key]any{
+func (s *PollerScalingIntegSuite) setupEnv(opts ...testcore.TestOption) *testcore.TestEnv {
+	opts = append([]testcore.TestOption{
 		// Force one partition so we can reliably see the backlog
-		dynamicconfig.MatchingNumTaskqueueReadPartitions.Key():     1,
-		dynamicconfig.MatchingNumTaskqueueWritePartitions.Key():    1,
-		dynamicconfig.MatchingPollerScalingBacklogAgeScaleUp.Key(): 50 * time.Millisecond,
-	}
-	s.FunctionalTestBase.SetupSuiteWithCluster(testcore.WithDynamicConfigOverrides(dynamicConfigOverrides))
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingPollerScalingBacklogAgeScaleUp, 50*time.Millisecond),
+
+		// Keep deployment versions short because worker-deployment system workflow IDs must fit into 255 characters.
+		testcore.WithTestVars(func(tv *testvars.TestVars) *testvars.TestVars {
+			return tv.WithDeploymentSeries("poller-scaling").WithBuildID("v1")
+		}),
+	}, opts...)
+
+	return testcore.NewEnv(s.T(), opts...)
 }
 
 func (s *PollerScalingIntegSuite) TestPollerScalingSimpleBacklog() {
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
-	defer cancel()
+	env := s.setupEnv()
 
 	tq := testcore.RandomizeStr(s.T().Name())
 	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
-	s.OverrideDynamicConfig(
-		nexusoperations.CallbackURLTemplate,
-		"http://"+s.HttpAPIAddress()+"/namespaces/{{.NamespaceName}}/nexus/callback")
 
-	_, err := s.OperatorClient().CreateNexusEndpoint(ctx, &operatorservice.CreateNexusEndpointRequest{
+	_, err := env.GetTestCluster().OperatorClient().CreateNexusEndpoint(s.Context(), &operatorservice.CreateNexusEndpointRequest{
 		Spec: &nexuspb.EndpointSpec{
 			Name: endpointName,
 			Target: &nexuspb.EndpointTarget{
 				Variant: &nexuspb.EndpointTarget_Worker_{
 					Worker: &nexuspb.EndpointTarget_Worker{
-						Namespace: s.Namespace().String(),
+						Namespace: env.Namespace().String(),
 						TaskQueue: tq,
 					},
 				},
@@ -72,22 +77,22 @@ func (s *PollerScalingIntegSuite) TestPollerScalingSimpleBacklog() {
 
 	// Queue up a couple workflows
 	for range 5 {
-		_, err := s.SdkClient().ExecuteWorkflow(
-			ctx, sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+		_, err := env.SdkClient().ExecuteWorkflow(
+			s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
 		s.NoError(err)
 	}
 
 	// Poll for a task and see attached decision is to scale up b/c of backlog
-	feClient := s.FrontendClient()
+	feClient := env.FrontendClient()
 	// This needs to be done in an eventually loop because nexus endpoints don't become available immediately...
 	s.EventuallyWithT(func(t *assert.CollectT) {
-		resp, err := feClient.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace: s.Namespace().String(),
+		resp, err := feClient.PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		})
 		require.NoError(t, err)
 		require.NotNil(t, resp.PollerScalingDecision)
-		require.GreaterOrEqual(t, int32(1), resp.PollerScalingDecision.PollRequestDeltaSuggestion)
+		require.Equal(t, int32(1), resp.PollerScalingDecision.PollRequestDeltaSuggestion)
 
 		// Start enough activities / nexus tasks to ensure we will see scale up decisions
 		commands := make([]*commandpb.Command, 0, 5)
@@ -115,7 +120,7 @@ func (s *PollerScalingIntegSuite) TestPollerScalingSimpleBacklog() {
 			},
 			)
 		}
-		_, err = feClient.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		_, err = feClient.RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 			Identity:  "test",
 			TaskToken: resp.TaskToken,
 			Commands:  commands,
@@ -126,8 +131,8 @@ func (s *PollerScalingIntegSuite) TestPollerScalingSimpleBacklog() {
 	// Wait to ensure add rate exceeds dispatch rate & backlog age grows
 	tqtyp := enumspb.TASK_QUEUE_TYPE_ACTIVITY
 	s.EventuallyWithT(func(t *assert.CollectT) {
-		res, err := feClient.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
-			Namespace:      s.Namespace().String(),
+		res, err := feClient.DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:      env.Namespace().String(),
 			TaskQueue:      &taskqueuepb.TaskQueue{Name: tq},
 			ApiMode:        enumspb.DESCRIBE_TASK_QUEUE_MODE_ENHANCED,
 			TaskQueueTypes: []enumspb.TaskQueueType{tqtyp},
@@ -138,16 +143,16 @@ func (s *PollerScalingIntegSuite) TestPollerScalingSimpleBacklog() {
 		require.GreaterOrEqual(t, stats.ApproximateBacklogAge.AsDuration(), 200*time.Millisecond)
 	}, 20*time.Second, 200*time.Millisecond)
 
-	actResp, err := feClient.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-		Namespace: s.Namespace().String(),
+	actResp, err := feClient.PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(),
 		TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 	})
 	s.NoError(err)
 	s.NotNil(actResp.PollerScalingDecision)
-	s.GreaterOrEqual(int32(1), actResp.PollerScalingDecision.PollRequestDeltaSuggestion)
+	s.Equal(int32(1), actResp.PollerScalingDecision.PollRequestDeltaSuggestion)
 
-	nexusResp, err := feClient.PollNexusTaskQueue(ctx, &workflowservice.PollNexusTaskQueueRequest{
-		Namespace: s.Namespace().String(),
+	nexusResp, err := feClient.PollNexusTaskQueue(s.Context(), &workflowservice.PollNexusTaskQueueRequest{
+		Namespace: env.Namespace().String(),
 		TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 	})
 	s.NoError(err)
@@ -158,19 +163,19 @@ func (s *PollerScalingIntegSuite) TestPollerScalingSimpleBacklog() {
 // that SDKs have information to work with. Benchmark style testing that exists on the SDK side is better at ensuring
 // that the desired outcomes actually happen.
 func (s *PollerScalingIntegSuite) TestPollerScalingDecisionsAreSeenProbabilistically() {
-	s.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 5)
-	s.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 5)
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 5),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 5),
+	)
 
-	longctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
-	defer cancel()
-	ctx, startWfCancel := context.WithCancel(longctx)
+	ctx, startWfCancel := context.WithCancel(s.Context())
 	tq := testcore.RandomizeStr(s.T().Name())
 
 	// Fire off workflows until polling stops
 	go func() {
 		for {
-			_, _ = s.SdkClient().ExecuteWorkflow(
-				longctx, sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+			_, _ = env.SdkClient().ExecuteWorkflow(
+				s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
 			select {
 			case <-ctx.Done():
 				return
@@ -182,8 +187,8 @@ func (s *PollerScalingIntegSuite) TestPollerScalingDecisionsAreSeenProbabilistic
 
 	allScaleDecisions := make([]*taskqueuepb.PollerScalingDecision, 0, 15)
 	for range 15 {
-		resp, _ := s.FrontendClient().PollWorkflowTaskQueue(longctx, &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace: s.Namespace().String(),
+		resp, _ := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		})
 		if resp != nil {
@@ -201,16 +206,13 @@ func (s *PollerScalingIntegSuite) TestPollerScalingDecisionsAreSeenProbabilistic
 
 // The following tests verify poller scaling decisions work with worker-versioning based concepts.
 func (s *PollerScalingIntegSuite) TestPollerScalingOnCurrentVersionConsidersUnversionedQueueBacklog() {
-	buildID := testcore.RandomizeStr("test-build-id")
-	ns := s.Namespace().String()
 	s.testPollerScalingOnPromotedVersionConsidersUnversionedQueueBacklog(
 		enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
-		buildID,
-		func(ctx context.Context, feClient workflowservice.WorkflowServiceClient, deploymentName, buildID string) error {
-			_, err := feClient.SetWorkerDeploymentCurrentVersion(ctx, &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
-				Namespace:      ns,
-				DeploymentName: deploymentName,
-				BuildId:        buildID,
+		func(env *testcore.TestEnv, tv *testvars.TestVars) error {
+			_, err := env.FrontendClient().SetWorkerDeploymentCurrentVersion(s.Context(), &workflowservice.SetWorkerDeploymentCurrentVersionRequest{
+				Namespace:      env.Namespace().String(),
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
 			})
 			return err
 		},
@@ -219,18 +221,14 @@ func (s *PollerScalingIntegSuite) TestPollerScalingOnCurrentVersionConsidersUnve
 
 func (s *PollerScalingIntegSuite) TestPollerScalingOnRampingVersionConsidersUnversionedQueueBacklog() {
 	// Use 100% ramp so the ramping version absorbs the entire unversioned backlog.
-	ns := s.Namespace().String()
-
 	const rampPercentage = float32(100)
-	rampingBuildID := testcore.RandomizeStr("test-ramping-build-id")
 	s.testPollerScalingOnPromotedVersionConsidersUnversionedQueueBacklog(
 		enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_RAMPING,
-		rampingBuildID,
-		func(ctx context.Context, feClient workflowservice.WorkflowServiceClient, deploymentName, buildID string) error {
-			_, err := feClient.SetWorkerDeploymentRampingVersion(ctx, &workflowservice.SetWorkerDeploymentRampingVersionRequest{
-				Namespace:      ns,
-				DeploymentName: deploymentName,
-				BuildId:        buildID,
+		func(env *testcore.TestEnv, tv *testvars.TestVars) error {
+			_, err := env.FrontendClient().SetWorkerDeploymentRampingVersion(s.Context(), &workflowservice.SetWorkerDeploymentRampingVersionRequest{
+				Namespace:      env.Namespace().String(),
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
 				Percentage:     rampPercentage,
 			})
 			return err
@@ -240,28 +238,20 @@ func (s *PollerScalingIntegSuite) TestPollerScalingOnRampingVersionConsidersUnve
 
 func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnversionedQueueBacklog(
 	expectedStatus enumspb.WorkerDeploymentVersionStatus,
-	testBuildID string,
-	promoteDeploymentVersion func(ctx context.Context, feClient workflowservice.WorkflowServiceClient, deploymentName, buildID string) error,
+	promoteDeploymentVersion func(env *testcore.TestEnv, tv *testvars.TestVars) error,
 ) {
 	// 1. Create a backlog of unversioned workflows.
 	// 2. Set the current/ramping version for a worker-deployment (depending on the test case)
 	// 3. Verify that the poller scaling decision reports a 1 since the deployment version (current/ramping) absorbs the unversioned backlog.
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
+	env := s.setupEnv()
 	tq := testcore.RandomizeStr("test-poller-scaling-tq")
-	feClient := s.FrontendClient()
-
-	const (
-		deploymentNamePrefix = "test-deployment"
-	)
-	deploymentName := testcore.RandomizeStr(deploymentNamePrefix)
+	tv := env.Tv()
 
 	// Queueing up unversioned workflows
 	for range 5 {
-		_, err := s.SdkClient().ExecuteWorkflow(
-			ctx, sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+		_, err := env.SdkClient().ExecuteWorkflow(
+			s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
 		s.NoError(err)
 	}
 
@@ -273,12 +263,12 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	pollResultCh := make(chan pollResult, 1)
 
 	go func() {
-		pollResp, err := feClient.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
-			Namespace: s.Namespace().String(),
+		pollResp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
-				DeploymentName:       deploymentName,
-				BuildId:              testBuildID,
+				DeploymentName:       tv.DeploymentSeries(),
+				BuildId:              tv.BuildID(),
 				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 			},
 		})
@@ -288,12 +278,12 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	// Also start a versioned activity poller so that the activity task queue is registered in the version
 	pollCtx, pollCancel := context.WithTimeout(context.Background(), 1*time.Minute)
 	go func() {
-		_, _ = feClient.PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
-			Namespace: s.Namespace().String(),
+		_, _ = env.FrontendClient().PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(),
 			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 			DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
-				DeploymentName:       deploymentName,
-				BuildId:              testBuildID,
+				DeploymentName:       tv.DeploymentSeries(),
+				BuildId:              tv.BuildID(),
 				WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 			},
 		})
@@ -304,11 +294,11 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 		a := require.New(t)
 
 		// Verify the version status is Inactive and has been registered due to a poller.
-		descResp, err := feClient.DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
-			Namespace: s.Namespace().String(),
+		descResp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), &workflowservice.DescribeWorkerDeploymentVersionRequest{
+			Namespace: env.Namespace().String(),
 			DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
-				DeploymentName: deploymentName,
-				BuildId:        testBuildID,
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
 			},
 		})
 		a.NoError(err)
@@ -317,15 +307,15 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 		a.Len(descResp.GetVersionTaskQueues(), 2) // one for workflow TQ, one for activity TQ
 
 		// Promote the deployment version to either current or ramping.
-		err = promoteDeploymentVersion(ctx, feClient, deploymentName, testBuildID)
+		err = promoteDeploymentVersion(env, tv)
 		a.NoError(err)
 
 		// Verify the version status is the expected status.
-		descResp, err = feClient.DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
-			Namespace: s.Namespace().String(),
+		descResp, err = env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), &workflowservice.DescribeWorkerDeploymentVersionRequest{
+			Namespace: env.Namespace().String(),
 			DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
-				DeploymentName: deploymentName,
-				BuildId:        testBuildID,
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
 			},
 		})
 		a.NoError(err)
@@ -338,8 +328,8 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 
 	// Wait for the workflow poller to poll and receive a task.
 	poll := <-pollResultCh
-	s.Require().NoError(poll.err)
-	s.Require().NotNil(poll.resp)
+	s.NoError(poll.err)
+	s.NotNil(poll.resp)
 	pollResp := poll.resp
 
 	// Start enough activities to ensure we will see scale up decisions. These are scheduled by an unversioned poller.
@@ -357,7 +347,7 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 		})
 	}
 
-	_, err := feClient.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
 		Identity:  "test",
 		TaskToken: pollResp.TaskToken,
 		Commands:  commands,
@@ -367,8 +357,8 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 		// complete the transition task.
 		VersioningBehavior: enumspb.VERSIONING_BEHAVIOR_AUTO_UPGRADE,
 		DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
-			DeploymentName:       deploymentName,
-			BuildId:              testBuildID,
+			DeploymentName:       tv.DeploymentSeries(),
+			BuildId:              tv.BuildID(),
 			WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 		},
 	})
@@ -378,8 +368,8 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 	tqtyp := enumspb.TASK_QUEUE_TYPE_ACTIVITY
 	s.EventuallyWithT(func(t *assert.CollectT) {
 		a := require.New(t)
-		res, err := feClient.DescribeTaskQueue(ctx, &workflowservice.DescribeTaskQueueRequest{
-			Namespace:     s.Namespace().String(),
+		res, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
 			TaskQueue:     &taskqueuepb.TaskQueue{Name: tq},
 			TaskQueueType: tqtyp,
 			ReportStats:   true,
@@ -389,11 +379,11 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 		a.GreaterOrEqual(stats.ApproximateBacklogAge.AsDuration(), 200*time.Millisecond)
 
 		// Describe the deployment version to see the activity stats attributed to it.
-		versionDescResp, err := feClient.DescribeWorkerDeploymentVersion(ctx, &workflowservice.DescribeWorkerDeploymentVersionRequest{
-			Namespace: s.Namespace().String(),
+		versionDescResp, err := env.FrontendClient().DescribeWorkerDeploymentVersion(s.Context(), &workflowservice.DescribeWorkerDeploymentVersionRequest{
+			Namespace: env.Namespace().String(),
 			DeploymentVersion: &deploymentpb.WorkerDeploymentVersion{
-				DeploymentName: deploymentName,
-				BuildId:        testBuildID,
+				DeploymentName: tv.DeploymentSeries(),
+				BuildId:        tv.BuildID(),
 			},
 			ReportTaskQueueStats: true,
 		})
@@ -412,16 +402,341 @@ func (s *PollerScalingIntegSuite) testPollerScalingOnPromotedVersionConsidersUnv
 
 	// Start an activity poller that's in the deployment version. This should see a scale up decision since the backlog
 	// is absorbed by the deployment version.
-	actResp, err := feClient.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
-		Namespace: s.Namespace().String(),
+	actResp, err := env.FrontendClient().PollActivityTaskQueue(s.Context(), &workflowservice.PollActivityTaskQueueRequest{
+		Namespace: env.Namespace().String(),
 		TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
 		DeploymentOptions: &deploymentpb.WorkerDeploymentOptions{
-			DeploymentName:       deploymentName,
-			BuildId:              testBuildID,
+			DeploymentName:       tv.DeploymentSeries(),
+			BuildId:              tv.BuildID(),
 			WorkerVersioningMode: enumspb.WORKER_VERSIONING_MODE_VERSIONED,
 		},
 	})
 	s.NoError(err)
 	s.NotNil(actResp.PollerScalingDecision)
 	s.Equal(int32(1), actResp.PollerScalingDecision.PollRequestDeltaSuggestion)
+}
+
+// The following tests cover the hold and scale-down branches of the poller scaling decision. Each
+// enables the poller_scale_decision metric so the reason behind a decision (or a withheld one) can
+// be asserted, not just its presence.
+
+func (s *PollerScalingIntegSuite) TestPollerScalingScaleDownWhenIdle() {
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnablePollerScalingDecisionMetrics, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingPollerScalingWaitTime, 200*time.Millisecond),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	tq := testcore.RandomizeStr(s.T().Name())
+
+	resp := s.startWorkflowAfterPollerWait(env, tq, 400*time.Millisecond)
+	s.NotNil(resp.PollerScalingDecision)
+	s.Equal(int32(-1), resp.PollerScalingDecision.PollRequestDeltaSuggestion)
+	s.GreaterOrEqual(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionDown, metrics.PollerScaleReasonIdle), 1)
+}
+
+func (s *PollerScalingIntegSuite) TestPollerScalingNoScaleDownForBacklogTasks() {
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnablePollerScalingDecisionMetrics, true),
+		// Every poll waits at least zero, so any task not exempted from scale-down would get a -1.
+		testcore.WithDynamicConfig(dynamicconfig.MatchingPollerScalingWaitTime, time.Duration(0)),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	tq := testcore.RandomizeStr(s.T().Name())
+
+	const numTasks = 5
+	s.startBacklog(env, tq, numTasks)
+
+	scaleUps := 0
+	for range numTasks {
+		resp := s.pollWorkflowTask(env, tq)
+		s.NotEmpty(resp.GetTaskToken())
+		if d := resp.GetPollerScalingDecision(); d != nil {
+			s.NotEqual(int32(-1), d.PollRequestDeltaSuggestion, "backlog tasks must never suggest scaling down")
+			if d.PollRequestDeltaSuggestion == 1 {
+				scaleUps++
+			}
+		}
+	}
+	// The backlog is older than the scale-up threshold, so the delay signal should fire at least once.
+	s.GreaterOrEqual(scaleUps, 1)
+	s.Zero(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionDown, metrics.PollerScaleReasonIdle))
+}
+
+func (s *PollerScalingIntegSuite) TestPollerScalingDecisionsRateLimited() {
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnablePollerScalingDecisionMetrics, true),
+		// Low enough that the limiter's burst can't cover a single decision.
+		testcore.WithDynamicConfig(dynamicconfig.MatchingPollerScalingDecisionsPerSecond, 0.001),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	tq := testcore.RandomizeStr(s.T().Name())
+
+	const numTasks = 5
+	s.startBacklog(env, tq, numTasks)
+
+	nonNil := 0
+	for range numTasks {
+		resp := s.pollWorkflowTask(env, tq)
+		s.NotEmpty(resp.GetTaskToken())
+		if resp.GetPollerScalingDecision() != nil {
+			nonNil++
+		}
+	}
+	s.Zero(nonNil)
+	s.Equal(numTasks, pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionHold, metrics.PollerScaleReasonRateLimited))
+}
+
+func (s *PollerScalingIntegSuite) TestPollerScalingHoldsWhenTaskQueueRateLimited() {
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnablePollerScalingDecisionMetrics, true),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	tq := testcore.RandomizeStr(s.T().Name())
+
+	// Rate limits are only allowed on activity queues.
+	_, err := env.FrontendClient().UpdateTaskQueueConfig(s.Context(), &workflowservice.UpdateTaskQueueConfigRequest{
+		Namespace:     env.Namespace().String(),
+		Identity:      "test",
+		TaskQueue:     tq,
+		TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		UpdateQueueRateLimit: &workflowservice.UpdateTaskQueueConfigRequest_RateLimitUpdate{
+			RateLimit: &taskqueuepb.RateLimit{RequestsPerSecond: 1},
+			Reason:    "poller scaling test",
+		},
+	})
+	s.NoError(err)
+
+	// Wait for the limit to be in effect before building the backlog. Otherwise the activities
+	// could be dispatched unthrottled and the queue would never report rate limiting.
+	s.Await(func(s *PollerScalingIntegSuite) {
+		res, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
+			TaskQueue:     &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			ReportConfig:  true,
+		})
+		s.NoError(err)
+		s.InDelta(1, res.GetConfig().GetQueueRateLimit().GetRateLimit().GetRequestsPerSecond(), 1e-6)
+	}, await.Timeout(20*time.Second))
+
+	// Build an activity backlog by scheduling activities from a single workflow task.
+	const numActivities = 10
+	_, err = env.SdkClient().ExecuteWorkflow(
+		s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+	s.NoError(err)
+	wfResp := s.pollWorkflowTask(env, tq)
+	s.NotEmpty(wfResp.GetTaskToken())
+	commands := make([]*commandpb.Command, 0, numActivities)
+	for i := range numActivities {
+		commands = append(commands, &commandpb.Command{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId:          fmt.Sprintf("%v", i),
+				ActivityType:        &commonpb.ActivityType{Name: "test-activity-type"},
+				TaskQueue:           &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+				Input:               payloads.EncodeString("test-input"),
+				StartToCloseTimeout: durationpb.New(time.Minute),
+			}},
+		})
+	}
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Identity:  "test",
+		TaskToken: wfResp.TaskToken,
+		Commands:  commands,
+	})
+	s.NoError(err)
+
+	// Dispatch is capped at 1 RPS, so polls block on the rate limiter and the queue reports rate limiting
+	// as active. A backlog that adding pollers can't drain any faster must not produce a scale-up.
+	// The rate-limited tracker is a sliding window, so assert on the metric rather than per-poll timing.
+	s.Await(func(s *PollerScalingIntegSuite) {
+		// Bound each poll so an empty queue can't block past the Await timeout.
+		ctx, cancel := context.WithTimeout(s.Context(), 5*time.Second)
+		defer cancel()
+		resp, err := env.FrontendClient().PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Identity:  "test",
+		})
+		s.NoError(err)
+		s.NotEmpty(resp.GetTaskToken())
+		s.Positive(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionHold, metrics.PollerScaleReasonTaskQueueRateLimited))
+	}, await.Timeout(20*time.Second), await.PollFixed(10*time.Millisecond))
+}
+
+func (s *PollerScalingIntegSuite) TestPollerScalingNexusRatioScaleUp_SignalsV2Off() {
+	s.testPollerScalingNexusRatioScaleUp(false)
+}
+
+func (s *PollerScalingIntegSuite) TestPollerScalingNexusRatioScaleUp_SignalsV2On() {
+	s.testPollerScalingNexusRatioScaleUp(true)
+}
+
+// Nexus tasks are never backlogged, so the ratio signal is what scales up Nexus pollers. The delay
+// signal is disabled here so a scale-up can only come from the ratio signal.
+func (s *PollerScalingIntegSuite) testPollerScalingNexusRatioScaleUp(useSignalsV2 bool) {
+	env := s.setupEnv(
+		testcore.WithDynamicConfig(dynamicconfig.MatchingEnablePollerScalingDecisionMetrics, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingUseSignalsV2ForPollerScaling, useSignalsV2),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingPollerScalingBacklogAgeScaleUp, time.Hour),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	tq := testcore.RandomizeStr(s.T().Name())
+	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
+
+	_, err := env.GetTestCluster().OperatorClient().CreateNexusEndpoint(s.Context(), &operatorservice.CreateNexusEndpointRequest{
+		Spec: &nexuspb.EndpointSpec{
+			Name: endpointName,
+			Target: &nexuspb.EndpointTarget{
+				Variant: &nexuspb.EndpointTarget_Worker_{
+					Worker: &nexuspb.EndpointTarget_Worker{
+						Namespace: env.Namespace().String(),
+						TaskQueue: tq,
+					},
+				},
+			},
+		},
+	})
+	s.NoError(err)
+
+	// Queue a few workflows; each attempt below consumes one workflow task.
+	for range 5 {
+		_, err := env.SdkClient().ExecuteWorkflow(
+			s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+		s.NoError(err)
+	}
+
+	// Schedule a batch of Nexus operations with no Nexus poller present. Retry because the new
+	// endpoint isn't visible to history immediately.
+	const numOperations = 10
+	input := testcore.MustToPayload(s.T(), "input")
+	s.Await(func(s *PollerScalingIntegSuite) {
+		resp := s.pollWorkflowTask(env, tq)
+		s.NotEmpty(resp.GetTaskToken())
+		commands := make([]*commandpb.Command, 0, numOperations)
+		for range numOperations {
+			commands = append(commands, &commandpb.Command{
+				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION,
+				Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+					ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+						Endpoint:  endpointName,
+						Service:   "service",
+						Operation: "operation",
+						Input:     input,
+					},
+				},
+			})
+		}
+		_, err := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+			Identity:  "test",
+			TaskToken: resp.TaskToken,
+			Commands:  commands,
+		})
+		s.NoError(err)
+	}, await.Timeout(20*time.Second))
+
+	// Operations are added faster than this single poller takes them, so the ratio signal fires.
+	// Poll until a decision comes back, since the operations reach matching asynchronously.
+	s.Await(func(s *PollerScalingIntegSuite) {
+		ctx, cancel := context.WithTimeout(s.Context(), 5*time.Second)
+		defer cancel()
+		resp, err := env.FrontendClient().PollNexusTaskQueue(ctx, &workflowservice.PollNexusTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Identity:  "test",
+		})
+		s.NoError(err)
+		s.NotEmpty(resp.GetTaskToken())
+		s.NotNil(resp.GetPollerScalingDecision())
+		s.Equal(int32(1), resp.GetPollerScalingDecision().GetPollRequestDeltaSuggestion())
+	}, await.Timeout(30*time.Second))
+
+	s.GreaterOrEqual(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionUp, metrics.PollerScaleReasonRatio), 1)
+	s.Zero(pollerScaleDecisionCount(capture, metrics.PollerScaleDecisionUp, metrics.PollerScaleReasonDelay))
+}
+
+// startBacklog starts n workflows with no pollers present and waits until their tasks are persisted, so
+// they are later dispatched from the DB backlog rather than sync-matched.
+func (s *PollerScalingIntegSuite) startBacklog(env *testcore.TestEnv, tq string, n int) {
+	for range n {
+		_, err := env.SdkClient().ExecuteWorkflow(
+			s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+		s.NoError(err)
+	}
+	s.Await(func(s *PollerScalingIntegSuite) {
+		res, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
+			TaskQueue:     &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			ReportStats:   true,
+		})
+		s.NoError(err)
+		s.GreaterOrEqual(res.GetStats().GetApproximateBacklogCount(), int64(n))
+	}, await.Timeout(20*time.Second))
+}
+
+func (s *PollerScalingIntegSuite) pollWorkflowTask(env *testcore.TestEnv, tq string) *workflowservice.PollWorkflowTaskQueueResponse {
+	resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+		Identity:  "test",
+	})
+	s.NoError(err)
+	return resp
+}
+
+// startWorkflowAfterPollerWait starts a workflow poller on an empty queue, waits at least wait, then
+// starts a workflow so its task sync-matches to that poller, and returns the poll response.
+func (s *PollerScalingIntegSuite) startWorkflowAfterPollerWait(env *testcore.TestEnv, tq string, wait time.Duration) *workflowservice.PollWorkflowTaskQueueResponse {
+	const identity = "idle-poller"
+	// Assert on the poll result in the test goroutine, not the poller's, so a failure there can't
+	// report on a test that has already finished.
+	type pollResult struct {
+		resp *workflowservice.PollWorkflowTaskQueueResponse
+		err  error
+	}
+	resCh := make(chan pollResult, 1)
+	go func() {
+		resp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+			Namespace: env.Namespace().String(),
+			TaskQueue: &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			Identity:  identity,
+		})
+		resCh <- pollResult{resp: resp, err: err}
+	}()
+
+	s.Await(func(s *PollerScalingIntegSuite) {
+		res, err := env.FrontendClient().DescribeTaskQueue(s.Context(), &workflowservice.DescribeTaskQueueRequest{
+			Namespace:     env.Namespace().String(),
+			TaskQueue:     &taskqueuepb.TaskQueue{Name: tq, Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+		})
+		s.NoError(err)
+		found := false
+		for _, p := range res.GetPollers() {
+			found = found || p.GetIdentity() == identity
+		}
+		s.True(found)
+	}, await.PollFixed(50*time.Millisecond))
+	time.Sleep(wait) //nolint:forbidigo // the poll has to wait past PollerScalingWaitTime to look idle
+
+	_, err := env.SdkClient().ExecuteWorkflow(
+		s.Context(), sdkclient.StartWorkflowOptions{TaskQueue: tq}, "wf")
+	s.NoError(err)
+
+	select {
+	case res := <-resCh:
+		s.NoError(res.err)
+		s.NotEmpty(res.resp.GetTaskToken())
+		return res.resp
+	case <-s.Context().Done():
+		s.FailNow("poll did not return")
+		return nil
+	}
+}
+
+func pollerScaleDecisionCount(capture *testcore.NamespaceMetricCapture, decision string, reason metrics.ReasonString) int {
+	return len(capture.CollectMetric(metrics.PollerScaleDecisionCounter.Name(), func(rec *metricstest.CapturedRecording) bool {
+		return rec.Tags["decision"] == decision && rec.Tags["reason"] == string(reason)
+	}))
 }

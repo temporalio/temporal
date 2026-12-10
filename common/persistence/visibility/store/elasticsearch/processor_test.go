@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/client"
+	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"go.uber.org/mock/gomock"
 )
@@ -47,7 +48,7 @@ func (s *processorSuite) SetupTest() {
 
 	s.controller = gomock.NewController(s.T())
 
-	cfg := &ProcessorConfig{
+	cfg := &esconfig.ProcessorConfig{
 		IndexerConcurrency:       dynamicconfig.GetIntPropertyFn(32),
 		ESProcessorNumOfWorkers:  dynamicconfig.GetIntPropertyFn(1),
 		ESProcessorBulkActions:   dynamicconfig.GetIntPropertyFn(10),
@@ -73,7 +74,7 @@ func (s *processorSuite) TearDownTest() {
 }
 
 func (s *processorSuite) TestNewESProcessorAndStartStop() {
-	config := &ProcessorConfig{
+	config := &esconfig.ProcessorConfig{
 		IndexerConcurrency:       dynamicconfig.GetIntPropertyFn(32),
 		ESProcessorNumOfWorkers:  dynamicconfig.GetIntPropertyFn(1),
 		ESProcessorBulkActions:   dynamicconfig.GetIntPropertyFn(10),
@@ -436,7 +437,7 @@ func (s *processorSuite) TestExtractVisibilityTaskKey() {
 	request := elastic.NewBulkIndexRequest()
 	s.mockMetricHandler.EXPECT().Counter(metrics.ElasticsearchBulkProcessorCorruptedData.Name()).Return(metrics.NoopCounterMetricFunc)
 	visibilityTaskKey := s.esProcessor.extractVisibilityTaskKey(request)
-	s.Equal("", visibilityTaskKey)
+	s.Empty(visibilityTaskKey)
 
 	m := map[string]any{
 		sadefs.VisibilityTaskKey: 1,
@@ -456,7 +457,7 @@ func (s *processorSuite) TestExtractVisibilityTaskKey_Delete() {
 	// ensure compatible with dependency
 	source, err := request.Source()
 	s.NoError(err)
-	s.Equal(1, len(source))
+	s.Len(source, 1)
 	var body map[string]map[string]any
 	err = json.Unmarshal([]byte(source[0]), &body)
 	s.NoError(err)
@@ -465,7 +466,7 @@ func (s *processorSuite) TestExtractVisibilityTaskKey_Delete() {
 
 	s.mockMetricHandler.EXPECT().Counter(metrics.ElasticsearchBulkProcessorCorruptedData.Name()).Return(metrics.NoopCounterMetricFunc)
 	key := s.esProcessor.extractVisibilityTaskKey(request)
-	s.Equal("", key)
+	s.Empty(key)
 
 	id := "id"
 	request.Id(id)
@@ -497,7 +498,7 @@ func (s *processorSuite) TestIsResponseSuccess() {
 func (s *processorSuite) TestErrorReasonFromResponse() {
 	reason := "error reason"
 	resp := &elastic.BulkResponseItem{Status: 400}
-	s.Equal("", extractErrorReason(resp))
+	s.Empty(extractErrorReason(resp))
 	resp.Error = &elastic.ErrorDetails{Reason: reason}
 	s.Equal(reason, extractErrorReason(resp))
 }

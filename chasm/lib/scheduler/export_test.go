@@ -11,10 +11,13 @@ import (
 	legacyscheduler "go.temporal.io/server/service/worker/scheduler"
 )
 
-// Export unexported methods for testing.
+var (
+	ExecutionStatusRunning   = executionStatusRunning
+	ExecutionStatusCompleted = executionStatusCompleted
+)
 
 func NewTestHandler(logger log.Logger) *handler {
-	return newHandler(logger, legacyscheduler.NewSpecBuilder())
+	return newHandler(logger, legacyscheduler.NewSpecBuilder(func() int { return 0 }, func() int { return 0 }))
 }
 
 func (h *handler) TestCreateFromMigrationState(ctx context.Context, req *schedulerpb.CreateFromMigrationStateRequest) (*schedulerpb.CreateFromMigrationStateResponse, error) {
@@ -34,6 +37,81 @@ func (s *Scheduler) RecordCompletedAction(
 	return invoker.recordCompletedAction(ctx, completed, requestID)
 }
 
+func (s *Scheduler) RecordMigrationCompletion(ctx chasm.MutableContext, completed *schedulespb.CompletedResult, requestID string) bool {
+	return s.completeAction(ctx, requestID, completed, nil)
+}
+
 func (i *Invoker) RunningWorkflowID(requestID string) string {
 	return i.runningWorkflowID(requestID)
+}
+
+func ContextWithTweakables(ctx chasm.Context, tweakables Tweakables) chasm.Context {
+	config := Config{
+		Tweakables: func(string) Tweakables { return tweakables },
+	}
+	return chasm.ContextWithValue(ctx, tweakablesCtxKey, config.Tweakables)
+}
+
+const RecentActionCount = recentActionCount
+
+// ComputeLastEventTime is the non-monotonic value recomputed from state.
+func (s *Scheduler) ComputeLastEventTime(ctx chasm.Context) time.Time {
+	return s.computeLastEventTime(ctx)
+}
+
+// GetLastEventTimeFloored is the recomputed value floored at the persisted high water mark.
+func (s *Scheduler) GetLastEventTimeFloored(ctx chasm.Context) time.Time {
+	return s.getLastEventTime(ctx)
+}
+
+// AdvanceLastEventTime is the high-water-mark write performed by the Generator tick.
+func (s *Scheduler) AdvanceLastEventTime(ctx chasm.MutableContext) time.Time {
+	return s.advanceLastEventTime(ctx)
+}
+
+// IdleDeadline is also what SchedulerIdleTaskHandler.Validate recomputes.
+func (s *Scheduler) IdleDeadline(ctx chasm.Context, idleTime time.Duration) time.Time {
+	return s.idleDeadline(ctx, idleTime)
+}
+
+func (i *Invoker) ApplyCompletedRetention() {
+	i.applyCompletedRetention()
+}
+
+// RecordExecuteResult carries the per-RequestId idempotency guard against concurrent ExecuteTasks.
+func (i *Invoker) RecordExecuteResult(
+	ctx chasm.MutableContext,
+	completed []*schedulespb.BufferedStart,
+	retryable []*schedulespb.BufferedStart,
+) (newlyStarted, droppedDuplicates int, startOnlyActions []*schedulespb.BufferedStart) {
+	newlyStarted, droppedDuplicates, latestStartTime, startOnlyActions := i.recordExecuteResult(ctx, &executeResult{
+		CompletedStarts: completed,
+		RetryableStarts: retryable,
+	})
+	i.Scheduler.Get(ctx).advanceLastEventTimeTo(latestStartTime)
+	return newlyStarted, droppedDuplicates, startOnlyActions
+}
+
+func (s *Scheduler) RecordStartOnlyActions(
+	ctx chasm.MutableContext,
+	starts []*schedulespb.BufferedStart,
+) {
+	s.recordStartOnlyActions(ctx, starts)
+}
+
+func (b *BackfillerTaskHandler) ProcessBackfill(
+	scheduler *Scheduler,
+	backfiller *Backfiller,
+	limit int,
+) (backfillProgressResult, error) {
+	return b.processBackfill(nil, scheduler, backfiller, limit)
+}
+
+func (b *BackfillerTaskHandler) AllowedBufferedStarts(
+	ctx chasm.Context,
+	scheduler *Scheduler,
+	invoker *Invoker,
+	tweakables Tweakables,
+) (int, error) {
+	return b.allowedBufferedStarts(ctx, scheduler, invoker, tweakables)
 }

@@ -6,12 +6,14 @@ import (
 	"time"
 
 	batchpb "go.temporal.io/api/batch/v1"
+	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/adminservice/v1"
 	batchspb "go.temporal.io/server/api/batch/v1"
 	"go.temporal.io/server/common/searchattribute/sadefs"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -31,24 +33,53 @@ const (
 	BatchReasonMemo = "batch_operation_reason"
 	// BatchOperationStatsMemo stores batch operation stats in memo
 	BatchOperationStatsMemo = "batch_operation_stats"
-	// BatchTypeTerminate is batch type for terminating workflows
-	BatchTypeTerminate = "terminate"
-	// BatchTypeCancel is the batch type for canceling workflows
-	BatchTypeCancel = "cancel"
-	// BatchTypeSignal is batch type for signaling workflows
-	BatchTypeSignal = "signal"
-	// BatchTypeDelete is batch type for deleting workflows
-	BatchTypeDelete = "delete"
-	// BatchTypeReset is batch type for resetting workflows
-	BatchTypeReset = "reset"
-	// BatchTypeUpdateOptions is batch type for updating the options of workflow executions
-	BatchTypeUpdateOptions = "update_options"
+	// BatchOperationVisibilityQueryMemo stores the batch operation's visibility query in memo
+	BatchOperationVisibilityQueryMemo = "batch_operation_visibility_query"
+	// BatchOperationExecutionsMemo stores the batch operation's explicit target
+	// executions (as opposed to a visibility query) in memo, encoded as a
+	// []*commonpb.Execution.
+	BatchOperationExecutionsMemo = "batch_operation_executions"
+	// Workflow batch operation memo type strings retain their legacy persisted
+	// values so pre-upgrade frontends can read jobs started during a rollout.
+
+	// BatchTypeTerminateWorkflows is batch type for terminating workflows
+	BatchTypeTerminateWorkflows = "terminate"
+	// BatchTypeCancelWorkflows is batch type for canceling workflows
+	BatchTypeCancelWorkflows = "cancel"
+	// BatchTypeSignalWorkflows is batch type for signaling workflows
+	BatchTypeSignalWorkflows = "signal"
+	// BatchTypeDeleteWorkflows is batch type for deleting workflows
+	BatchTypeDeleteWorkflows = "delete"
+	// BatchTypeResetWorkflows is batch type for resetting workflows
+	BatchTypeResetWorkflows = "reset"
+	// BatchTypeUpdateWorkflowOptions is batch type for updating the options of workflow executions
+	BatchTypeUpdateWorkflowOptions = "update_options"
+
+	// Activity batch operation memo type strings. Each operation is suffixed with
+	// the execution type it targets (activities).
+
+	// BatchTypeTerminateActivities is batch type for terminating activities
+	BatchTypeTerminateActivities = "terminate_activities"
+	// BatchTypeCancelActivities is batch type for canceling activities
+	BatchTypeCancelActivities = "cancel_activities"
+	// BatchTypeDeleteActivities is batch type for deleting activities
+	BatchTypeDeleteActivities = "delete_activities"
+	// BatchTypeResetActivities is batch type for resetting activities
+	BatchTypeResetActivities = "reset_activities"
 	// BatchTypeUnpauseActivities is batch type for unpausing activities
 	BatchTypeUnpauseActivities = "unpause_activities"
 	// BatchTypeUpdateActivitiesOptions is batch type for updating the options of activities
 	BatchTypeUpdateActivitiesOptions = "update_activity_options"
-	// BatchTypeResetActivities is batch type for resetting activities
-	BatchTypeResetActivities = "reset_activities"
+
+	// Nexus operation batch operation memo type strings. Each operation is
+	// suffixed with the execution type it targets (nexus operations).
+
+	// BatchTypeTerminateNexusOperations is batch type for terminating nexus operations
+	BatchTypeTerminateNexusOperations = "terminate_nexus_operations"
+	// BatchTypeCancelNexusOperations is batch type for canceling nexus operations
+	BatchTypeCancelNexusOperations = "cancel_nexus_operations"
+	// BatchTypeDeleteNexusOperations is batch type for deleting nexus operations
+	BatchTypeDeleteNexusOperations = "delete_nexus_operations"
 )
 
 var (
@@ -83,7 +114,12 @@ type (
 	task struct {
 		// the workflow execution to process
 		executionInfo *workflowpb.WorkflowExecutionInfo
-		// the number of attempts to process the workflow execution
+		// the non-workflow target execution to process, set instead of
+		// executionInfo for batch operations that target them (e.g. terminate/cancel/delete activities)
+		targetExecution *commonpb.Execution
+		// the execution to process for an admin batch across all namespaces, set instead of executionInfo
+		crossNamespaceExecutionInfo *adminservice.VisibilityExecutionInfo
+		// the number of attempts to process the execution
 		attempts int
 		// reference to the page this task belongs to (for tracking page completion)
 		page *page
@@ -97,19 +133,19 @@ type (
 	}
 )
 
-var (
-	batchActivityRetryPolicy = temporal.RetryPolicy{
-		InitialInterval:    10 * time.Second,
-		BackoffCoefficient: 1.7,
-		MaximumInterval:    5 * time.Minute,
-	}
-
-	batchActivityOptions = workflow.ActivityOptions{
+// batchActivityOptions helper to build the options for batch operation's activity.
+func batchActivityOptions(heartbeatTimeout time.Duration) workflow.ActivityOptions {
+	return workflow.ActivityOptions{
 		ScheduleToStartTimeout: 5 * time.Minute,
 		StartToCloseTimeout:    infiniteDuration,
-		RetryPolicy:            &batchActivityRetryPolicy,
+		HeartbeatTimeout:       heartbeatTimeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:    10 * time.Second,
+			BackoffCoefficient: 1.7,
+			MaximumInterval:    5 * time.Minute,
+		},
 	}
-)
+}
 
 // BatchWorkflowProtobuf is the workflow that runs a batch job of resetting workflows.
 func BatchWorkflowProtobuf(ctx workflow.Context, batchParams *batchspb.BatchOperationInput) (HeartBeatDetails, error) {
@@ -118,8 +154,7 @@ func BatchWorkflowProtobuf(ctx workflow.Context, batchParams *batchspb.BatchOper
 	}
 
 	batchParams = setDefaultParams(batchParams)
-	batchActivityOptions.HeartbeatTimeout = batchParams.ActivityHeartbeatTimeout.AsDuration()
-	opt := workflow.WithActivityOptions(ctx, batchActivityOptions)
+	opt := workflow.WithActivityOptions(ctx, batchActivityOptions(batchParams.GetActivityHeartbeatTimeout().AsDuration()))
 	var result HeartBeatDetails
 	var ac *activities
 	err := workflow.ExecuteActivity(opt, ac.BatchActivityWithProtobuf, batchParams).Get(ctx, &result)
@@ -151,13 +186,42 @@ func attachBatchOperationStats(ctx workflow.Context, result HeartBeatDetails) er
 	return workflow.UpsertMemo(ctx, memo)
 }
 
+// TargetExecutionTypeForRequest returns the type of execution the request's
+// operation targets.
+func TargetExecutionTypeForRequest(request *workflowservice.StartBatchOperationRequest) enumspb.ExecutionType {
+	switch request.GetOperation().(type) {
+	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
+		return enumspb.EXECUTION_TYPE_ACTIVITY
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
+		return enumspb.EXECUTION_TYPE_NEXUS_OPERATION
+	default:
+		return enumspb.EXECUTION_TYPE_WORKFLOW
+	}
+}
+
 // nolint:revive,cognitive-complexity
 func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) error {
+	numTargetSelectors := 0
+	if len(params.GetVisibilityQuery()) != 0 {
+		numTargetSelectors++
+	}
+	//nolint:staticcheck // SA1019: Executions is deprecated but still a valid, mutually exclusive target selector
+	if len(params.GetExecutions()) != 0 {
+		numTargetSelectors++
+	}
+	if len(params.GetTargetExecutions()) != 0 {
+		numTargetSelectors++
+	}
+
 	if params.GetOperation() == nil ||
 		params.GetReason() == "" ||
 		params.GetNamespace() == "" ||
-		(params.GetVisibilityQuery() == "" && len(params.GetExecutions()) == 0) {
-		return serviceerror.NewInvalidArgument("must provide required parameters: BatchType/Reason/Namespace/Query/Executions")
+		numTargetSelectors == 0 {
+		return serviceerror.NewInvalidArgument("must provide required parameters: BatchType,Reason,Namespace, AND one of (Query OR Executions OR TargetExecutions)")
 	}
 
 	if len(params.GetJobId()) == 0 {
@@ -166,11 +230,22 @@ func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) 
 	if len(params.GetNamespace()) == 0 {
 		return serviceerror.NewInvalidArgument("Namespace is not set on request.")
 	}
-	if len(params.GetVisibilityQuery()) == 0 && len(params.GetExecutions()) == 0 {
-		return serviceerror.NewInvalidArgument("VisibilityQuery or Executions must be set on request.")
+	if numTargetSelectors == 0 {
+		return serviceerror.NewInvalidArgument("VisibilityQuery, Executions, or TargetExecutions must be set on request.")
 	}
-	if len(params.GetVisibilityQuery()) != 0 && len(params.GetExecutions()) != 0 {
-		return errors.New("batch query and executions are mutually exclusive")
+	if numTargetSelectors > 1 {
+		return serviceerror.NewInvalidArgument("visibility query, executions, and target executions are mutually exclusive")
+	}
+	if targetExecutions := params.GetTargetExecutions(); len(targetExecutions) > 0 {
+		// Reject target executions that do not match the operation.
+		expectedType := TargetExecutionTypeForRequest(params)
+		for i, execution := range targetExecutions {
+			if execution.GetType() != expectedType {
+				return serviceerror.NewInvalidArgumentf(
+					"target_executions[%d] has type %v, but operation %T requires %v",
+					i, execution.GetType(), params.GetOperation(), expectedType)
+			}
+		}
 	}
 	if len(params.GetReason()) == 0 {
 		return serviceerror.NewInvalidArgument("Reason is not set on request.")
@@ -180,17 +255,24 @@ func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) 
 	}
 
 	switch op := params.GetOperation().(type) {
+	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
+		return nil
 	case *workflowservice.StartBatchOperationRequest_SignalOperation:
 		if op.SignalOperation.GetSignal() == "" {
-			return errors.New("must provide signal name")
+			return serviceerror.NewInvalidArgument("must provide signal name")
 		}
 		return nil
 	case *workflowservice.StartBatchOperationRequest_UpdateWorkflowOptionsOperation:
 		if op.UpdateWorkflowOptionsOperation.GetWorkflowExecutionOptions() == nil {
-			return errors.New("must provide UpdateOptions")
+			return serviceerror.NewInvalidArgument("must provide UpdateOptions")
 		}
 		if op.UpdateWorkflowOptionsOperation.GetUpdateMask() == nil {
-			return errors.New("must provide UpdateMask")
+			return serviceerror.NewInvalidArgument("must provide UpdateMask")
 		}
 		// Validation for Versioning Override, if present, happens in history.
 		return nil
@@ -279,7 +361,7 @@ func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) 
 }
 
 func setDefaultParams(params *batchspb.BatchOperationInput) *batchspb.BatchOperationInput {
-	if params.GetAttemptsOnRetryableError() <= 1 {
+	if params.GetAttemptsOnRetryableError() < 1 {
 		params.AttemptsOnRetryableError = defaultAttemptsOnRetryableError
 	}
 	if params.GetActivityHeartbeatTimeout().AsDuration() <= 0 {

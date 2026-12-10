@@ -16,11 +16,13 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/definition"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
-	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
@@ -98,11 +100,11 @@ func (s *ackManagerSuite) SetupTest() {
 	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, gomock.Any()).Return(cluster.TestCurrentClusterName).AnyTimes()
 
 	s.logger = s.mockShard.GetLogger()
-	workflowCache := wcache.NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler)
+	workflowCache := wcache.NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
 	replicationProgressCache := NewProgressCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler)
 	s.syncStateRetriever = NewMockSyncStateRetriever(s.controller)
 	s.replicationAckManager = NewAckManager(
-		s.mockShard, workflowCache, nil, replicationProgressCache, s.mockExecutionMgr, s.syncStateRetriever, s.logger,
+		s.mockShard, workflowCache, nil, replicationProgressCache, s.mockExecutionMgr, s.syncStateRetriever, serialization.NewSerializer(), s.logger,
 	).(*ackMgrImpl)
 }
 
@@ -119,28 +121,28 @@ func (s *ackManagerSuite) TestNotifyNewTasks_NotInitialized() {
 		&tasks.HistoryReplicationTask{TaskID: 123},
 	})
 
-	s.Equal(*s.replicationAckManager.maxTaskID, int64(456))
+	s.Equal(int64(456), *s.replicationAckManager.maxTaskID)
 }
 
 func (s *ackManagerSuite) TestNotifyNewTasks_Initialized() {
-	s.replicationAckManager.maxTaskID = util.Ptr(int64(123))
+	s.replicationAckManager.maxTaskID = new(int64(123))
 
 	s.replicationAckManager.NotifyNewTasks([]tasks.Task{
 		&tasks.HistoryReplicationTask{TaskID: 100},
 	})
-	s.Equal(*s.replicationAckManager.maxTaskID, int64(123))
+	s.Equal(int64(123), *s.replicationAckManager.maxTaskID)
 
 	s.replicationAckManager.NotifyNewTasks([]tasks.Task{
 		&tasks.HistoryReplicationTask{TaskID: 234},
 	})
-	s.Equal(*s.replicationAckManager.maxTaskID, int64(234))
+	s.Equal(int64(234), *s.replicationAckManager.maxTaskID)
 }
 
 func (s *ackManagerSuite) TestTaskIDRange_NotInitialized() {
 	s.replicationAckManager.sanityCheckTime = time.Time{}
 	expectMaxTaskID := s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Prev().TaskID
 	expectMinTaskID := expectMaxTaskID - 100
-	s.replicationAckManager.maxTaskID = util.Ptr(expectMinTaskID - 100)
+	s.replicationAckManager.maxTaskID = new(expectMinTaskID - 100)
 
 	minTaskID, maxTaskID := s.replicationAckManager.taskIDsRange(expectMinTaskID)
 	s.Equal(expectMinTaskID, minTaskID)
@@ -155,7 +157,7 @@ func (s *ackManagerSuite) TestTaskIDRange_Initialized_UseHighestReplicationTaskI
 	s.replicationAckManager.sanityCheckTime = sanityCheckTime
 	expectMinTaskID := s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID - 100
 	expectMaxTaskID := s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID - 50
-	s.replicationAckManager.maxTaskID = util.Ptr(expectMaxTaskID)
+	s.replicationAckManager.maxTaskID = new(expectMaxTaskID)
 
 	minTaskID, maxTaskID := s.replicationAckManager.taskIDsRange(expectMinTaskID)
 	s.Equal(expectMinTaskID, minTaskID)
@@ -185,7 +187,7 @@ func (s *ackManagerSuite) TestTaskIDRange_Initialized_UseHighestTransferTaskID()
 	s.replicationAckManager.sanityCheckTime = sanityCheckTime
 	expectMinTaskID := s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Prev().TaskID - 100
 	expectMaxTaskID := s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Prev().TaskID
-	s.replicationAckManager.maxTaskID = util.Ptr(s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID - 50)
+	s.replicationAckManager.maxTaskID = new(s.mockShard.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID - 50)
 
 	minTaskID, maxTaskID := s.replicationAckManager.taskIDsRange(expectMinTaskID)
 	s.Equal(expectMinTaskID, minTaskID)
@@ -314,7 +316,7 @@ func (s *ackManagerSuite) TestGetTasks_SecondPersistenceErrorReturnsPartialResul
 
 	replicationTasks, lastTaskID, err := s.replicationAckManager.getTasks(ctx, cluster.TestCurrentClusterName, minTaskID, maxTaskID)
 	s.NoError(err)
-	s.Equal(1, len(replicationTasks))
+	s.Len(replicationTasks, 1)
 	s.Equal(tasksResponse.Tasks[0].GetTaskID(), lastTaskID)
 }
 
@@ -495,6 +497,61 @@ func (s *ackManagerSuite) TestGetTasks_FilterNamespace() {
 	s.NotNil(replicationMessages)
 	s.Len(replicationMessages.ReplicationTasks, s.replicationAckManager.pageSize())
 	s.Equal(tasksResponse3.Tasks[len(tasksResponse3.Tasks)-1].GetTaskID(), replicationMessages.LastRetrievedMessageId)
+}
+
+// TestGetReplicationTasksIter_EmptyPageWithToken verifies the ranged read keeps paging
+// when the store returns zero tasks with a continuation token (legal, e.g. for
+// Cassandra paging): an empty page is only authoritative when the token is empty too,
+// so the range's tasks must still be delivered rather than silently skipped.
+func (s *ackManagerSuite) TestGetReplicationTasksIter_EmptyPageWithToken() {
+	continuation := []byte{7, 7, 7}
+	gomock.InOrder(
+		s.mockExecutionMgr.EXPECT().GetHistoryTasks(gomock.Any(), gomock.Any()).Return(
+			&persistence.GetHistoryTasksResponse{
+				Tasks:         nil,
+				NextPageToken: continuation,
+			}, nil),
+		s.mockExecutionMgr.EXPECT().GetHistoryTasks(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, req *persistence.GetHistoryTasksRequest) (*persistence.GetHistoryTasksResponse, error) {
+				s.Equal(continuation, req.NextPageToken)
+				return s.getHistoryTasksResponse(2), nil
+			}),
+	)
+
+	iter, err := s.replicationAckManager.GetReplicationTasksIter(context.Background(), cluster.TestCurrentClusterName, 1, 10)
+	s.NoError(err)
+	var got []int64
+	for iter.HasNext() {
+		task, err := iter.Next()
+		s.NoError(err)
+		got = append(got, task.GetTaskID())
+	}
+	s.Equal([]int64{1, 2}, got)
+}
+
+func (s *ackManagerSuite) TestGetReplicationTasksIter_ReadBufferUsesInjectedSerializer() {
+	s.mockShard.GetConfig().ReplicationStreamReadBufferSize = dynamicconfig.GetIntPropertyFn(10)
+	serializer := &countingSerializer{Serializer: serialization.NewSerializer()}
+	ackMgr := NewAckManager(s.mockShard, nil, nil, nil, s.mockExecutionMgr, s.syncStateRetriever, serializer, s.logger)
+	s.mockExecutionMgr.EXPECT().GetHistoryTasks(gomock.Any(), gomock.Any()).Return(s.getHistoryTasksResponse(2), nil)
+
+	iter, err := ackMgr.GetReplicationTasksIter(context.Background(), cluster.TestCurrentClusterName, 1, 10)
+	s.NoError(err)
+	for iter.HasNext() {
+		_, err := iter.Next()
+		s.NoError(err)
+	}
+	s.Equal(2, serializer.serialized)
+}
+
+type countingSerializer struct {
+	serialization.Serializer
+	serialized int
+}
+
+func (c *countingSerializer) SerializeTask(task tasks.Task) (*commonpb.DataBlob, error) {
+	c.serialized++
+	return c.Serializer.SerializeTask(task)
 }
 
 func (s *ackManagerSuite) getHistoryTasksResponse(size int) *persistence.GetHistoryTasksResponse {

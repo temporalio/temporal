@@ -14,6 +14,7 @@ import (
 	v1 "go.temporal.io/api/common/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -23,17 +24,72 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type TaskKey struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	FireTime      *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=fire_time,json=fireTime,proto3" json:"fire_time,omitempty"`
+	TaskId        int64                  `protobuf:"varint,2,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TaskKey) Reset() {
+	*x = TaskKey{}
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[0]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TaskKey) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TaskKey) ProtoMessage() {}
+
+func (x *TaskKey) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[0]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TaskKey.ProtoReflect.Descriptor instead.
+func (*TaskKey) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{0}
+}
+
+func (x *TaskKey) GetFireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.FireTime
+	}
+	return nil
+}
+
+func (x *TaskKey) GetTaskId() int64 {
+	if x != nil {
+		return x.TaskId
+	}
+	return 0
+}
+
 type QueueState struct {
 	state                        protoimpl.MessageState      `protogen:"open.v1"`
 	ReaderStates                 map[int64]*QueueReaderState `protobuf:"bytes,1,rep,name=reader_states,json=readerStates,proto3" json:"reader_states,omitempty" protobuf_key:"varint,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	ExclusiveReaderHighWatermark *TaskKey                    `protobuf:"bytes,2,opt,name=exclusive_reader_high_watermark,json=exclusiveReaderHighWatermark,proto3" json:"exclusive_reader_high_watermark,omitempty"`
-	unknownFields                protoimpl.UnknownFields
-	sizeCache                    protoimpl.SizeCache
+	// Distinct 16-byte namespace IDs referenced by index from
+	// NamespaceIdPredicateAttributes.namespace_id_indexes.
+	NamespaceIdTable [][]byte `protobuf:"bytes,3,rep,name=namespace_id_table,json=namespaceIdTable,proto3" json:"namespace_id_table,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *QueueState) Reset() {
 	*x = QueueState{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[0]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -45,7 +101,7 @@ func (x *QueueState) String() string {
 func (*QueueState) ProtoMessage() {}
 
 func (x *QueueState) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[0]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -58,7 +114,7 @@ func (x *QueueState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueState.ProtoReflect.Descriptor instead.
 func (*QueueState) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{0}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *QueueState) GetReaderStates() map[int64]*QueueReaderState {
@@ -75,16 +131,26 @@ func (x *QueueState) GetExclusiveReaderHighWatermark() *TaskKey {
 	return nil
 }
 
+func (x *QueueState) GetNamespaceIdTable() [][]byte {
+	if x != nil {
+		return x.NamespaceIdTable
+	}
+	return nil
+}
+
 type QueueReaderState struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Scopes        []*QueueSliceScope     `protobuf:"bytes,1,rep,name=scopes,proto3" json:"scopes,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Scopes []*QueueSliceScope     `protobuf:"bytes,1,rep,name=scopes,proto3" json:"scopes,omitempty"`
+	// Each group holds one predicate and every range that carries it. Readers expand the groups
+	// into ordinary scopes and treat them as a union with `scopes`.
+	PredicateGroups []*QueueSlicePredicateGroup `protobuf:"bytes,2,rep,name=predicate_groups,json=predicateGroups,proto3" json:"predicate_groups,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *QueueReaderState) Reset() {
 	*x = QueueReaderState{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[1]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -96,7 +162,7 @@ func (x *QueueReaderState) String() string {
 func (*QueueReaderState) ProtoMessage() {}
 
 func (x *QueueReaderState) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[1]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -109,12 +175,71 @@ func (x *QueueReaderState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueReaderState.ProtoReflect.Descriptor instead.
 func (*QueueReaderState) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{1}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *QueueReaderState) GetScopes() []*QueueSliceScope {
 	if x != nil {
 		return x.Scopes
+	}
+	return nil
+}
+
+func (x *QueueReaderState) GetPredicateGroups() []*QueueSlicePredicateGroup {
+	if x != nil {
+		return x.PredicateGroups
+	}
+	return nil
+}
+
+type QueueSlicePredicateGroup struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Predicate     *Predicate             `protobuf:"bytes,1,opt,name=predicate,proto3" json:"predicate,omitempty"`
+	Ranges        []*QueueSliceRange     `protobuf:"bytes,2,rep,name=ranges,proto3" json:"ranges,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QueueSlicePredicateGroup) Reset() {
+	*x = QueueSlicePredicateGroup{}
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QueueSlicePredicateGroup) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QueueSlicePredicateGroup) ProtoMessage() {}
+
+func (x *QueueSlicePredicateGroup) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QueueSlicePredicateGroup.ProtoReflect.Descriptor instead.
+func (*QueueSlicePredicateGroup) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *QueueSlicePredicateGroup) GetPredicate() *Predicate {
+	if x != nil {
+		return x.Predicate
+	}
+	return nil
+}
+
+func (x *QueueSlicePredicateGroup) GetRanges() []*QueueSliceRange {
+	if x != nil {
+		return x.Ranges
 	}
 	return nil
 }
@@ -129,7 +254,7 @@ type QueueSliceScope struct {
 
 func (x *QueueSliceScope) Reset() {
 	*x = QueueSliceScope{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[2]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -141,7 +266,7 @@ func (x *QueueSliceScope) String() string {
 func (*QueueSliceScope) ProtoMessage() {}
 
 func (x *QueueSliceScope) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[2]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -154,7 +279,7 @@ func (x *QueueSliceScope) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueSliceScope.ProtoReflect.Descriptor instead.
 func (*QueueSliceScope) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{2}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *QueueSliceScope) GetRange() *QueueSliceRange {
@@ -181,7 +306,7 @@ type QueueSliceRange struct {
 
 func (x *QueueSliceRange) Reset() {
 	*x = QueueSliceRange{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[3]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -193,7 +318,7 @@ func (x *QueueSliceRange) String() string {
 func (*QueueSliceRange) ProtoMessage() {}
 
 func (x *QueueSliceRange) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[3]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -206,7 +331,7 @@ func (x *QueueSliceRange) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueueSliceRange.ProtoReflect.Descriptor instead.
 func (*QueueSliceRange) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{3}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *QueueSliceRange) GetInclusiveMin() *TaskKey {
@@ -232,7 +357,7 @@ type ReadQueueMessagesNextPageToken struct {
 
 func (x *ReadQueueMessagesNextPageToken) Reset() {
 	*x = ReadQueueMessagesNextPageToken{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[4]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -244,7 +369,7 @@ func (x *ReadQueueMessagesNextPageToken) String() string {
 func (*ReadQueueMessagesNextPageToken) ProtoMessage() {}
 
 func (x *ReadQueueMessagesNextPageToken) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[4]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -257,7 +382,7 @@ func (x *ReadQueueMessagesNextPageToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadQueueMessagesNextPageToken.ProtoReflect.Descriptor instead.
 func (*ReadQueueMessagesNextPageToken) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{4}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ReadQueueMessagesNextPageToken) GetLastReadMessageId() int64 {
@@ -276,7 +401,7 @@ type ListQueuesNextPageToken struct {
 
 func (x *ListQueuesNextPageToken) Reset() {
 	*x = ListQueuesNextPageToken{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[5]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -288,7 +413,7 @@ func (x *ListQueuesNextPageToken) String() string {
 func (*ListQueuesNextPageToken) ProtoMessage() {}
 
 func (x *ListQueuesNextPageToken) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[5]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -301,7 +426,7 @@ func (x *ListQueuesNextPageToken) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListQueuesNextPageToken.ProtoReflect.Descriptor instead.
 func (*ListQueuesNextPageToken) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{5}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ListQueuesNextPageToken) GetLastReadQueueNumber() int64 {
@@ -330,7 +455,7 @@ type HistoryTask struct {
 
 func (x *HistoryTask) Reset() {
 	*x = HistoryTask{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[6]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -342,7 +467,7 @@ func (x *HistoryTask) String() string {
 func (*HistoryTask) ProtoMessage() {}
 
 func (x *HistoryTask) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[6]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -355,7 +480,7 @@ func (x *HistoryTask) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HistoryTask.ProtoReflect.Descriptor instead.
 func (*HistoryTask) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{6}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *HistoryTask) GetShardId() int32 {
@@ -376,9 +501,7 @@ type QueuePartition struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// min_message_id is less than or equal to the id of every message in the queue. The min_message_id is mainly used to
 	// skip over tombstones in Cassandra: let's say we deleted the first 1K messages from a queue with 1.1K messages. If
-	//
-	//	an operator asked for the first 100 messages, without the min_message_id, we would have to scan over the 1K
-	//
+	//  an operator asked for the first 100 messages, without the min_message_id, we would have to scan over the 1K
 	// tombstone rows before we could return the 100 messages. With the min_message_id, we can skip over all of the
 	// tombstones by specifying message_id >= queue.min_message_id. Note: it is possible for this to be less than the id
 	// of the lowest message in the queue temporarily because we delete messages before we update the queue metadata.
@@ -392,7 +515,7 @@ type QueuePartition struct {
 
 func (x *QueuePartition) Reset() {
 	*x = QueuePartition{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[7]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -404,7 +527,7 @@ func (x *QueuePartition) String() string {
 func (*QueuePartition) ProtoMessage() {}
 
 func (x *QueuePartition) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[7]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -417,7 +540,7 @@ func (x *QueuePartition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use QueuePartition.ProtoReflect.Descriptor instead.
 func (*QueuePartition) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{7}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *QueuePartition) GetMinMessageId() int64 {
@@ -437,7 +560,7 @@ type Queue struct {
 
 func (x *Queue) Reset() {
 	*x = Queue{}
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[8]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -449,7 +572,7 @@ func (x *Queue) String() string {
 func (*Queue) ProtoMessage() {}
 
 func (x *Queue) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[8]
+	mi := &file_temporal_server_api_persistence_v1_queues_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -462,7 +585,7 @@ func (x *Queue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Queue.ProtoReflect.Descriptor instead.
 func (*Queue) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{8}
+	return file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *Queue) GetPartitions() map[int32]*QueuePartition {
@@ -476,16 +599,24 @@ var File_temporal_server_api_persistence_v1_queues_proto protoreflect.FileDescri
 
 const file_temporal_server_api_persistence_v1_queues_proto_rawDesc = "" +
 	"\n" +
-	"/temporal/server/api/persistence/v1/queues.proto\x12\"temporal.server.api.persistence.v1\x1a$temporal/api/common/v1/message.proto\x1a3temporal/server/api/persistence/v1/predicates.proto\x1a.temporal/server/api/persistence/v1/tasks.proto\"\xde\x02\n" +
+	"/temporal/server/api/persistence/v1/queues.proto\x12\"temporal.server.api.persistence.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a$temporal/api/common/v1/message.proto\x1a3temporal/server/api/persistence/v1/predicates.proto\"[\n" +
+	"\aTaskKey\x127\n" +
+	"\tfire_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\bfireTime\x12\x17\n" +
+	"\atask_id\x18\x02 \x01(\x03R\x06taskId\"\x8c\x03\n" +
 	"\n" +
 	"QueueState\x12e\n" +
 	"\rreader_states\x18\x01 \x03(\v2@.temporal.server.api.persistence.v1.QueueState.ReaderStatesEntryR\freaderStates\x12r\n" +
-	"\x1fexclusive_reader_high_watermark\x18\x02 \x01(\v2+.temporal.server.api.persistence.v1.TaskKeyR\x1cexclusiveReaderHighWatermark\x1au\n" +
+	"\x1fexclusive_reader_high_watermark\x18\x02 \x01(\v2+.temporal.server.api.persistence.v1.TaskKeyR\x1cexclusiveReaderHighWatermark\x12,\n" +
+	"\x12namespace_id_table\x18\x03 \x03(\fR\x10namespaceIdTable\x1au\n" +
 	"\x11ReaderStatesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\x03R\x03key\x12J\n" +
-	"\x05value\x18\x02 \x01(\v24.temporal.server.api.persistence.v1.QueueReaderStateR\x05value:\x028\x01\"_\n" +
+	"\x05value\x18\x02 \x01(\v24.temporal.server.api.persistence.v1.QueueReaderStateR\x05value:\x028\x01\"\xc8\x01\n" +
 	"\x10QueueReaderState\x12K\n" +
-	"\x06scopes\x18\x01 \x03(\v23.temporal.server.api.persistence.v1.QueueSliceScopeR\x06scopes\"\xa9\x01\n" +
+	"\x06scopes\x18\x01 \x03(\v23.temporal.server.api.persistence.v1.QueueSliceScopeR\x06scopes\x12g\n" +
+	"\x10predicate_groups\x18\x02 \x03(\v2<.temporal.server.api.persistence.v1.QueueSlicePredicateGroupR\x0fpredicateGroups\"\xb4\x01\n" +
+	"\x18QueueSlicePredicateGroup\x12K\n" +
+	"\tpredicate\x18\x01 \x01(\v2-.temporal.server.api.persistence.v1.PredicateR\tpredicate\x12K\n" +
+	"\x06ranges\x18\x02 \x03(\v23.temporal.server.api.persistence.v1.QueueSliceRangeR\x06ranges\"\xa9\x01\n" +
 	"\x0fQueueSliceScope\x12I\n" +
 	"\x05range\x18\x01 \x01(\v23.temporal.server.api.persistence.v1.QueueSliceRangeR\x05range\x12K\n" +
 	"\tpredicate\x18\x02 \x01(\v2-.temporal.server.api.persistence.v1.PredicateR\tpredicate\"\xb5\x01\n" +
@@ -521,40 +652,46 @@ func file_temporal_server_api_persistence_v1_queues_proto_rawDescGZIP() []byte {
 	return file_temporal_server_api_persistence_v1_queues_proto_rawDescData
 }
 
-var file_temporal_server_api_persistence_v1_queues_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
+var file_temporal_server_api_persistence_v1_queues_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_temporal_server_api_persistence_v1_queues_proto_goTypes = []any{
-	(*QueueState)(nil),                     // 0: temporal.server.api.persistence.v1.QueueState
-	(*QueueReaderState)(nil),               // 1: temporal.server.api.persistence.v1.QueueReaderState
-	(*QueueSliceScope)(nil),                // 2: temporal.server.api.persistence.v1.QueueSliceScope
-	(*QueueSliceRange)(nil),                // 3: temporal.server.api.persistence.v1.QueueSliceRange
-	(*ReadQueueMessagesNextPageToken)(nil), // 4: temporal.server.api.persistence.v1.ReadQueueMessagesNextPageToken
-	(*ListQueuesNextPageToken)(nil),        // 5: temporal.server.api.persistence.v1.ListQueuesNextPageToken
-	(*HistoryTask)(nil),                    // 6: temporal.server.api.persistence.v1.HistoryTask
-	(*QueuePartition)(nil),                 // 7: temporal.server.api.persistence.v1.QueuePartition
-	(*Queue)(nil),                          // 8: temporal.server.api.persistence.v1.Queue
-	nil,                                    // 9: temporal.server.api.persistence.v1.QueueState.ReaderStatesEntry
-	nil,                                    // 10: temporal.server.api.persistence.v1.Queue.PartitionsEntry
-	(*TaskKey)(nil),                        // 11: temporal.server.api.persistence.v1.TaskKey
-	(*Predicate)(nil),                      // 12: temporal.server.api.persistence.v1.Predicate
-	(*v1.DataBlob)(nil),                    // 13: temporal.api.common.v1.DataBlob
+	(*TaskKey)(nil),                        // 0: temporal.server.api.persistence.v1.TaskKey
+	(*QueueState)(nil),                     // 1: temporal.server.api.persistence.v1.QueueState
+	(*QueueReaderState)(nil),               // 2: temporal.server.api.persistence.v1.QueueReaderState
+	(*QueueSlicePredicateGroup)(nil),       // 3: temporal.server.api.persistence.v1.QueueSlicePredicateGroup
+	(*QueueSliceScope)(nil),                // 4: temporal.server.api.persistence.v1.QueueSliceScope
+	(*QueueSliceRange)(nil),                // 5: temporal.server.api.persistence.v1.QueueSliceRange
+	(*ReadQueueMessagesNextPageToken)(nil), // 6: temporal.server.api.persistence.v1.ReadQueueMessagesNextPageToken
+	(*ListQueuesNextPageToken)(nil),        // 7: temporal.server.api.persistence.v1.ListQueuesNextPageToken
+	(*HistoryTask)(nil),                    // 8: temporal.server.api.persistence.v1.HistoryTask
+	(*QueuePartition)(nil),                 // 9: temporal.server.api.persistence.v1.QueuePartition
+	(*Queue)(nil),                          // 10: temporal.server.api.persistence.v1.Queue
+	nil,                                    // 11: temporal.server.api.persistence.v1.QueueState.ReaderStatesEntry
+	nil,                                    // 12: temporal.server.api.persistence.v1.Queue.PartitionsEntry
+	(*timestamppb.Timestamp)(nil),          // 13: google.protobuf.Timestamp
+	(*Predicate)(nil),                      // 14: temporal.server.api.persistence.v1.Predicate
+	(*v1.DataBlob)(nil),                    // 15: temporal.api.common.v1.DataBlob
 }
 var file_temporal_server_api_persistence_v1_queues_proto_depIdxs = []int32{
-	9,  // 0: temporal.server.api.persistence.v1.QueueState.reader_states:type_name -> temporal.server.api.persistence.v1.QueueState.ReaderStatesEntry
-	11, // 1: temporal.server.api.persistence.v1.QueueState.exclusive_reader_high_watermark:type_name -> temporal.server.api.persistence.v1.TaskKey
-	2,  // 2: temporal.server.api.persistence.v1.QueueReaderState.scopes:type_name -> temporal.server.api.persistence.v1.QueueSliceScope
-	3,  // 3: temporal.server.api.persistence.v1.QueueSliceScope.range:type_name -> temporal.server.api.persistence.v1.QueueSliceRange
-	12, // 4: temporal.server.api.persistence.v1.QueueSliceScope.predicate:type_name -> temporal.server.api.persistence.v1.Predicate
-	11, // 5: temporal.server.api.persistence.v1.QueueSliceRange.inclusive_min:type_name -> temporal.server.api.persistence.v1.TaskKey
-	11, // 6: temporal.server.api.persistence.v1.QueueSliceRange.exclusive_max:type_name -> temporal.server.api.persistence.v1.TaskKey
-	13, // 7: temporal.server.api.persistence.v1.HistoryTask.blob:type_name -> temporal.api.common.v1.DataBlob
-	10, // 8: temporal.server.api.persistence.v1.Queue.partitions:type_name -> temporal.server.api.persistence.v1.Queue.PartitionsEntry
-	1,  // 9: temporal.server.api.persistence.v1.QueueState.ReaderStatesEntry.value:type_name -> temporal.server.api.persistence.v1.QueueReaderState
-	7,  // 10: temporal.server.api.persistence.v1.Queue.PartitionsEntry.value:type_name -> temporal.server.api.persistence.v1.QueuePartition
-	11, // [11:11] is the sub-list for method output_type
-	11, // [11:11] is the sub-list for method input_type
-	11, // [11:11] is the sub-list for extension type_name
-	11, // [11:11] is the sub-list for extension extendee
-	0,  // [0:11] is the sub-list for field type_name
+	13, // 0: temporal.server.api.persistence.v1.TaskKey.fire_time:type_name -> google.protobuf.Timestamp
+	11, // 1: temporal.server.api.persistence.v1.QueueState.reader_states:type_name -> temporal.server.api.persistence.v1.QueueState.ReaderStatesEntry
+	0,  // 2: temporal.server.api.persistence.v1.QueueState.exclusive_reader_high_watermark:type_name -> temporal.server.api.persistence.v1.TaskKey
+	4,  // 3: temporal.server.api.persistence.v1.QueueReaderState.scopes:type_name -> temporal.server.api.persistence.v1.QueueSliceScope
+	3,  // 4: temporal.server.api.persistence.v1.QueueReaderState.predicate_groups:type_name -> temporal.server.api.persistence.v1.QueueSlicePredicateGroup
+	14, // 5: temporal.server.api.persistence.v1.QueueSlicePredicateGroup.predicate:type_name -> temporal.server.api.persistence.v1.Predicate
+	5,  // 6: temporal.server.api.persistence.v1.QueueSlicePredicateGroup.ranges:type_name -> temporal.server.api.persistence.v1.QueueSliceRange
+	5,  // 7: temporal.server.api.persistence.v1.QueueSliceScope.range:type_name -> temporal.server.api.persistence.v1.QueueSliceRange
+	14, // 8: temporal.server.api.persistence.v1.QueueSliceScope.predicate:type_name -> temporal.server.api.persistence.v1.Predicate
+	0,  // 9: temporal.server.api.persistence.v1.QueueSliceRange.inclusive_min:type_name -> temporal.server.api.persistence.v1.TaskKey
+	0,  // 10: temporal.server.api.persistence.v1.QueueSliceRange.exclusive_max:type_name -> temporal.server.api.persistence.v1.TaskKey
+	15, // 11: temporal.server.api.persistence.v1.HistoryTask.blob:type_name -> temporal.api.common.v1.DataBlob
+	12, // 12: temporal.server.api.persistence.v1.Queue.partitions:type_name -> temporal.server.api.persistence.v1.Queue.PartitionsEntry
+	2,  // 13: temporal.server.api.persistence.v1.QueueState.ReaderStatesEntry.value:type_name -> temporal.server.api.persistence.v1.QueueReaderState
+	9,  // 14: temporal.server.api.persistence.v1.Queue.PartitionsEntry.value:type_name -> temporal.server.api.persistence.v1.QueuePartition
+	15, // [15:15] is the sub-list for method output_type
+	15, // [15:15] is the sub-list for method input_type
+	15, // [15:15] is the sub-list for extension type_name
+	15, // [15:15] is the sub-list for extension extendee
+	0,  // [0:15] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_api_persistence_v1_queues_proto_init() }
@@ -563,14 +700,13 @@ func file_temporal_server_api_persistence_v1_queues_proto_init() {
 		return
 	}
 	file_temporal_server_api_persistence_v1_predicates_proto_init()
-	file_temporal_server_api_persistence_v1_tasks_proto_init()
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_persistence_v1_queues_proto_rawDesc), len(file_temporal_server_api_persistence_v1_queues_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   11,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -18,9 +18,12 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	nexuspb "go.temporal.io/api/nexus/v1"
+	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
@@ -34,6 +37,7 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
+	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/cluster"
@@ -44,25 +48,33 @@ import (
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/searchattribute"
+	"go.temporal.io/server/common/searchattribute/sadefs"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/protoutils"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/getworkflowexecutionrawhistoryv2"
+	"go.temporal.io/server/service/history/api/workflowresend"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/ndc"
+	"go.temporal.io/server/service/history/notification"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
@@ -78,6 +90,21 @@ import (
 const (
 	esIndexName = ""
 )
+
+func TestWithWorkflowResendScheduler(t *testing.T) {
+	scheduler := workflowresend.NewBoundedWorkflowScheduler(
+		func() int { return 1 },
+		log.NewNoopLogger(),
+		metrics.NoopMetricsHandler,
+	)
+	t.Cleanup(func() {
+		scheduler.InitiateShutdown()
+		scheduler.WaitShutdown()
+	})
+
+	options := applyEngineOptions([]EngineOption{WithWorkflowResendScheduler(scheduler)})
+	require.Same(t, scheduler, options.workflowResendScheduler)
+}
 
 type (
 	engineSuite struct {
@@ -163,7 +190,7 @@ func (s *engineSuite) SetupTest() {
 		},
 		s.config,
 	)
-	s.workflowCache = wcache.NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler)
+	s.workflowCache = wcache.NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
 
 	s.eventsCache = events.NewHostLevelEventsCache(
 		s.mockShard.GetExecutionManager(),
@@ -206,15 +233,16 @@ func (s *engineSuite) SetupTest() {
 	)
 
 	h := &historyEngineImpl{
-		currentClusterName: s.mockShard.GetClusterMetadata().GetCurrentClusterName(),
-		shardContext:       s.mockShard,
-		clusterMetadata:    s.mockClusterMetadata,
-		executionManager:   s.mockExecutionMgr,
-		logger:             s.mockShard.GetLogger(),
-		metricsHandler:     s.mockShard.GetMetricsHandler(),
-		tokenSerializer:    tasktoken.NewSerializer(),
-		eventNotifier:      eventNotifier,
-		config:             s.config,
+		currentClusterName:  s.mockShard.GetClusterMetadata().GetCurrentClusterName(),
+		shardContext:        s.mockShard,
+		clusterMetadata:     s.mockClusterMetadata,
+		executionManager:    s.mockExecutionMgr,
+		logger:              s.mockShard.GetLogger(),
+		metricsHandler:      s.mockShard.GetMetricsHandler(),
+		tokenSerializer:     tasktoken.NewSerializer(),
+		eventNotifier:       eventNotifier,
+		fastForwardNotifier: notification.NoopTimeSkippingFastForwardNotifier,
+		config:              s.config,
 		queueProcessors: map[tasks.Category]queues.Queue{
 			s.mockTxProcessor.Category():          s.mockTxProcessor,
 			s.mockTimerProcessor.Category():       s.mockTimerProcessor,
@@ -245,33 +273,51 @@ func (s *engineSuite) TearDownTest() {
 }
 
 func (s *engineSuite) TestGetMutableStateSync() {
-	ctx := context.Background()
+	for _, exclusiveWorker := range []bool{false, true} {
+		name := "ordinary"
+		if exclusiveWorker {
+			name = "exclusive worker"
+		}
+		s.Run(name, func() {
+			ctx := s.T().Context()
+			execution := commonpb.WorkflowExecution{
+				WorkflowId: s.T().Name(),
+				RunId:      tests.RunID,
+			}
+			taskqueue := "testTaskQueue"
+			identity := "testIdentity"
 
-	execution := commonpb.WorkflowExecution{
-		WorkflowId: "test-get-workflow-execution-event-id",
-		RunId:      tests.RunID,
+			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
+				execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
+			wt := addWorkflowTaskScheduledEvent(ms)
+			addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
+			var expectedSessionState *persistencespb.SessionState
+			if exclusiveWorker {
+				expectedSessionState = &persistencespb.SessionState{ExclusiveWorker: true}
+				s.Require().NoError(ms.BindExclusiveWorker("S"))
+			}
+			wfMs := workflow.TestCloneToProto(ctx, ms)
+			gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil)
+
+			request := &historyservice.GetMutableStateRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				Execution:   &execution,
+			}
+			response, err := s.historyEngine.GetMutableState(ctx, request)
+			s.Require().NoError(err)
+			s.Equal(int64(4), response.GetNextEventId())
+			s.Equal(tests.RunID, response.GetFirstExecutionRunId())
+			protorequire.ProtoEqual(s.T(), expectedSessionState, response.GetSessionState())
+			if exclusiveWorker {
+				response.GetSessionState().ExclusiveWorker = false
+				response, err = s.historyEngine.GetMutableState(ctx, request)
+				s.Require().NoError(err)
+				protorequire.ProtoEqual(s.T(), expectedSessionState, response.GetSessionState())
+			}
+		})
 	}
-	taskqueue := "testTaskQueue"
-	identity := "testIdentity"
-
-	ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
-		execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
-	addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
-	wt := addWorkflowTaskScheduledEvent(ms)
-	addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
-	wfMs := workflow.TestCloneToProto(context.Background(), ms)
-	gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
-	// right now the next event ID is 4
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil)
-
-	// test get the next event ID instantly
-	response, err := s.historyEngine.GetMutableState(ctx, &historyservice.GetMutableStateRequest{
-		NamespaceId: tests.NamespaceID.String(),
-		Execution:   &execution,
-	})
-	s.Nil(err)
-	s.Equal(int64(4), response.GetNextEventId())
-	s.Equal(tests.RunID, response.GetFirstExecutionRunId())
 }
 
 func (s *engineSuite) TestGetMutableState_IntestRunID() {
@@ -376,6 +422,50 @@ func (s *engineSuite) TestGetMutableStateLongPoll() {
 	s.Nil(err)
 	s.Equal(int64(5), pollResponse.GetNextEventId())
 	waitGroup.Wait()
+}
+
+func (s *engineSuite) TestGetMutableStateLongPoll_ShardClosed() {
+	ctx := context.Background()
+
+	execution := commonpb.WorkflowExecution{
+		WorkflowId: "test-get-workflow-execution-shard-closed",
+		RunId:      tests.RunID,
+	}
+	taskqueue := "testTaskQueue"
+	identity := "testIdentity"
+
+	ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
+		execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+	addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
+	wt := addWorkflowTaskScheduledEvent(ms)
+	addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
+	wfMs := workflow.TestCloneToProto(context.Background(), ms)
+	gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+	// right now the next event ID is 4
+	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil).AnyTimes()
+
+	// Prime the workflow cache so the later poll reads from cache, not persistence.
+	_, err := s.historyEngine.GetMutableState(ctx, &historyservice.GetMutableStateRequest{
+		NamespaceId:         tests.NamespaceID.String(),
+		Execution:           &execution,
+		ExpectedNextEventId: 3,
+	})
+	s.NoError(err)
+
+	// Shard moves off this host. A poll blocked for new events must return promptly
+	// with the unchanged next event ID instead of waiting out the long-poll timeout.
+	s.mockShard.UnloadForOwnershipLost()
+
+	start := time.Now().UTC()
+	pollResponse, err := s.historyEngine.PollMutableState(ctx, &historyservice.PollMutableStateRequest{
+		NamespaceId:         tests.NamespaceID.String(),
+		Execution:           &execution,
+		ExpectedNextEventId: 4,
+	})
+	elapsed := time.Since(start)
+	s.NoError(err)
+	s.Equal(int64(4), pollResponse.GetNextEventId())
+	s.Less(elapsed, 10*time.Second, "poll should return on shard close, not wait out the long-poll timeout")
 }
 
 func (s *engineSuite) TestGetMutableStateLongPoll_CurrentBranchChanged() {
@@ -640,6 +730,75 @@ func (s *engineSuite) TestQueryWorkflow_DirectlyThroughMatching() {
 	contextTaskQueue, ok := contextutil.ContextMetadataGet(ctx, contextutil.MetadataKeyWorkflowTaskQueue)
 	s.True(ok, "context task queue must be set")
 	s.Equal(taskqueue, contextTaskQueue)
+}
+
+/*
+TestSessionQueryDoesNotFallback tests queries for a workflow bound to worker S, exclusively or not:
+1. Load the persisted workflow binding and issue a query with a caller deadline.
+2. Send exactly one query to sticky queue S while preserving that deadline.
+3. Return the result or Matching error without unbinding the workflow or retrying on the normal queue.
+*/
+func (s *engineSuite) TestSessionQueryDoesNotFallback() {
+	s.historyEngine.matchingClient = s.mockMatchingClient
+	s.historyEngine.rawMatchingClient = s.mockMatchingClient
+	for _, exclusive := range []bool{true, false} {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "success"},
+			{name: "worker unavailable", err: &serviceerrors.StickyWorkerUnavailable{}},
+			{name: "deadline", err: context.DeadlineExceeded},
+			{name: "cancelled", err: context.Canceled},
+			{name: "internal", err: serviceerror.NewInternal("failure")},
+		} {
+			s.Run(fmt.Sprintf("exclusive=%t/%s", exclusive, tc.name), func() {
+				t := s.T()
+				execution := &commonpb.WorkflowExecution{WorkflowId: t.Name(), RunId: tests.RunID}
+				ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache, tests.LocalNamespaceEntry,
+					execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+				addWorkflowExecutionStartedEvent(ms, execution, "wType", "foo", payloads.EncodeString("input"),
+					100*time.Second, 50*time.Second, 200*time.Second, "worker")
+				wt := addWorkflowTaskScheduledEvent(ms)
+				started := addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "foo", "worker")
+				addWorkflowTaskCompletedEvent(&s.Suite, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
+				s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
+				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
+				// The workflow is never updated: a failed query does not unbind it.
+				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
+
+				ctx, cancel := context.WithTimeout(contextutil.WithMetadataContext(t.Context()), time.Minute)
+				defer cancel()
+				expectedResult := payloads.EncodeBytes([]byte{1, 2, 3})
+				s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(callCtx context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+						require.NoError(t, callCtx.Err())
+						require.Equal(t, "S", req.GetTaskQueue().GetName())
+						require.Equal(t, enumspb.TASK_QUEUE_KIND_STICKY, req.GetTaskQueue().GetKind())
+						deadline, ok := callCtx.Deadline()
+						require.True(t, ok)
+						callerDeadline, _ := ctx.Deadline()
+						require.Equal(t, callerDeadline, deadline)
+						return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, tc.err
+					}).Times(1)
+				response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
+					NamespaceId: tests.NamespaceID.String(),
+					Request: &workflowservice.QueryWorkflowRequest{
+						Execution: execution,
+						Query:     &querypb.WorkflowQuery{},
+					},
+				})
+				if tc.err != nil {
+					require.ErrorIs(t, err, tc.err)
+					require.Nil(t, response)
+				} else {
+					require.NoError(t, err)
+					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
+				}
+			})
+		}
+	}
 }
 
 func (s *engineSuite) TestQueryWorkflow_WorkflowTaskDispatch_Timeout() {
@@ -1889,6 +2048,13 @@ func (s *engineSuite) TestRespondWorkflowTaskCompleted_ActivityEagerExecution_No
 	scheduleToStartTimeout := durationpb.New(10 * time.Second)
 	startToCloseTimeout := durationpb.New(50 * time.Second)
 	heartbeatTimeout := durationpb.New(5 * time.Second)
+	retryPolicy := &commonpb.RetryPolicy{
+		InitialInterval:        durationpb.New(time.Second),
+		BackoffCoefficient:     1.5,
+		MaximumInterval:        durationpb.New(10 * time.Second),
+		MaximumAttempts:        3,
+		NonRetryableErrorTypes: []string{"non-retryable"},
+	}
 	commands := []*commandpb.Command{
 		{
 			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
@@ -1915,6 +2081,7 @@ func (s *engineSuite) TestRespondWorkflowTaskCompleted_ActivityEagerExecution_No
 				ScheduleToStartTimeout: scheduleToStartTimeout,
 				StartToCloseTimeout:    startToCloseTimeout,
 				HeartbeatTimeout:       heartbeatTimeout,
+				RetryPolicy:            retryPolicy,
 				RequestEagerExecution:  true,
 			}},
 		},
@@ -1966,6 +2133,7 @@ func (s *engineSuite) TestRespondWorkflowTaskCompleted_ActivityEagerExecution_No
 	s.Equal(int32(1), activityTask.Attempt)
 	s.Nil(activityTask.HeartbeatDetails)
 	s.Equal(tests.LocalNamespaceEntry.Name().String(), activityTask.WorkflowNamespace)
+	s.ProtoEqual(retryPolicy, activityTask.RetryPolicy)
 }
 
 func (s *engineSuite) TestRespondWorkflowTaskCompleted_ActivityEagerExecution_Cancelled() {
@@ -2179,6 +2347,109 @@ func (s *engineSuite) TestRespondWorkflowTaskCompleted_WorkflowTaskHeartbeatTime
 		},
 	})
 	s.Error(err, "workflow task heartbeat timeout")
+}
+
+func (s *engineSuite) TestRespondWorkflowTaskCompleted_WorkflowTaskHeartbeatTimeoutCheck() {
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		nilInfo  bool
+		skipped  time.Duration
+		elapsed  time.Duration
+		noForce  bool
+		commands []*commandpb.Command
+		messages []*protocolpb.Message
+		wantErr  string
+	}{
+		{name: "NilInfoWithinLimit", nilInfo: true, elapsed: time.Minute},
+		{name: "NilInfoExpired", nilInfo: true, elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "NoOffsetWithinLimit", elapsed: time.Minute},
+		{name: "NoOffsetExpired", elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "TimeSkippingEnabledWithinLimit", enabled: true, skipped: 24 * time.Hour, elapsed: time.Minute},
+		{name: "TimeSkippingEnabledExpired", enabled: true, skipped: 24 * time.Hour, elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "RetainedOffsetWithinLimit", skipped: 24 * time.Hour, elapsed: time.Minute},
+		{name: "RetainedOffsetExpired", skipped: 24 * time.Hour, elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "ExpiredWithoutForceCreateNewWorkflowTask", elapsed: time.Hour, noForce: true},
+		{
+			name:    "ExpiredWithCommands",
+			elapsed: time.Hour,
+			commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER,
+				Attributes: &commandpb.Command_RecordMarkerCommandAttributes{
+					RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "marker"},
+				},
+			}},
+		},
+		{
+			name:    "ExpiredWithMessages",
+			elapsed: time.Hour,
+			messages: []*protocolpb.Message{{
+				Id:                 "message",
+				ProtocolInstanceId: "unknown-update",
+				Body:               protoutils.MarshalAny(s.T(), &updatepb.Acceptance{}),
+			}},
+			wantErr: "wasn't found on the server",
+		},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			we := commonpb.WorkflowExecution{WorkflowId: tc.name, RunId: tests.RunID}
+			ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache,
+				tests.LocalNamespaceEntry, we.WorkflowId, we.RunId, log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &we, "workflowType", "taskQueue", nil,
+				100*time.Second, 50*time.Second, 200*time.Second, "worker")
+			wt := addWorkflowTaskScheduledEvent(ms)
+			addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "taskQueue", "worker")
+			state := workflow.TestCloneToProto(t.Context(), ms)
+			// The offset remains part of the execution clock after time skipping is disabled.
+			state.ExecutionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+				Config:                     &commonpb.TimeSkippingConfig{Enabled: tc.enabled},
+				AccumulatedSkippedDuration: durationpb.New(tc.skipped),
+			}
+			if tc.nilInfo {
+				state.ExecutionInfo.TimeSkippingInfo = nil
+			}
+			originalScheduledTime := timestamppb.New(
+				s.mockShard.GetTimeSource().Now().Add(tc.skipped).Add(-tc.elapsed))
+			state.ExecutionInfo.WorkflowTaskOriginalScheduledTime = originalScheduledTime
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Cond(
+				func(req *persistence.GetWorkflowExecutionRequest) bool { return req.WorkflowID == tc.name },
+			)).Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil).AnyTimes()
+			var persisted *persistencespb.WorkflowExecutionInfo
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Cond(
+				func(req *persistence.UpdateWorkflowExecutionRequest) bool {
+					return req.UpdateWorkflowMutation.ExecutionInfo.WorkflowId == tc.name
+				},
+			)).DoAndReturn(
+				func(_ context.Context, req *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					persisted = req.UpdateWorkflowMutation.ExecutionInfo
+					return tests.UpdateWorkflowExecutionResponse, nil
+				}).AnyTimes()
+
+			token, err := (&tokenspb.Task{
+				NamespaceId: tests.NamespaceID.String(), WorkflowId: we.WorkflowId, RunId: we.RunId,
+				ScheduledEventId: wt.ScheduledEventID, Attempt: 1,
+			}).Marshal()
+			require.NoError(t, err)
+			_, err = s.historyEngine.RespondWorkflowTaskCompleted(t.Context(), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken: token, Identity: "worker", ForceCreateNewWorkflowTask: !tc.noForce,
+					Commands: tc.commands, Messages: tc.messages,
+				},
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tc.noForce || len(tc.commands) > 0 || len(tc.messages) > 0 {
+				return
+			}
+			require.Greater(t, persisted.WorkflowTaskScheduledEventId, wt.ScheduledEventID)
+			protorequire.ProtoEqual(t, originalScheduledTime, persisted.WorkflowTaskOriginalScheduledTime)
+		})
+	}
 }
 
 func (s *engineSuite) TestRespondWorkflowTaskCompleted_WorkflowTaskHeartbeatNotTimeout() {
@@ -5005,97 +5276,171 @@ func (s *engineSuite) TestSignalWorkflowExecution() {
 
 // Test signal workflow task by adding request ID
 func (s *engineSuite) TestSignalWorkflowExecution_DuplicateRequest() {
-	we := commonpb.WorkflowExecution{
-		WorkflowId: "wId2",
-		RunId:      tests.RunID,
-	}
-	signalRequest := &historyservice.SignalWorkflowExecutionRequest{
-		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
-			WorkflowExecution: &we,
-		},
-	}
-	_, err := s.historyEngine.SignalWorkflowExecution(context.Background(), signalRequest)
+	// Verify error when namespace is missing (independent of CHASM flag).
+	_, err := s.historyEngine.SignalWorkflowExecution(context.Background(), &historyservice.SignalWorkflowExecutionRequest{
+		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wId2",
+			RunId:      tests.RunID,
+		}},
+	})
 	s.EqualError(err, "Missing namespace UUID.")
 
-	taskqueue := "testTaskQueue"
-	identity := "testIdentity"
-	signalName := "my signal name 2"
-	input := payloads.EncodeString("test input 2")
-	requestID := uuid.NewString()
-	signalRequest = &historyservice.SignalWorkflowExecutionRequest{
-		NamespaceId: tests.NamespaceID.String(),
-		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
-			Namespace:         tests.NamespaceID.String(),
-			WorkflowExecution: &we,
-			Identity:          identity,
-			SignalName:        signalName,
-			Input:             input,
-			RequestId:         requestID,
-		},
+	for _, tc := range []struct {
+		name         string
+		chasmEnabled bool
+	}{
+		{name: "Legacy", chasmEnabled: false},
+		{name: "Chasm", chasmEnabled: true},
+	} {
+		s.Run(tc.name, func() {
+			// Use a unique RunId per sub-test to avoid workflow cache collisions
+			// between the Legacy and Chasm sub-tests.
+			we := commonpb.WorkflowExecution{
+				WorkflowId: "wId2",
+				RunId:      uuid.NewString(),
+			}
+
+			if tc.chasmEnabled {
+				s.config.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+				s.config.EnableCHASMSignalBacklinks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+				reg := s.mockShard.ChasmRegistry()
+				s.NoError(reg.Register(&chasm.CoreLibrary{}))
+				s.NoError(reg.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+			}
+
+			requestID := uuid.NewString()
+			signalRequest := &historyservice.SignalWorkflowExecutionRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace:         tests.NamespaceID.String(),
+					WorkflowExecution: &we,
+					Identity:          "testIdentity",
+					SignalName:        "my signal name 2",
+					Input:             payloads.EncodeString("test input 2"),
+					RequestId:         requestID,
+				},
+			}
+
+			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache,
+				tests.LocalNamespaceEntry, we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &we, "wType", "testTaskQueue", payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, "testIdentity")
+			addWorkflowTaskScheduledEvent(ms)
+
+			if tc.chasmEnabled {
+				// CHASM path: populate the CHASM IncomingSignals map with the requestID so that
+				// IsSignalRequested returns true for this ID when the DB record is loaded.
+				s.NoError(ms.ApplyWorkflowExecutionSignaled(&historypb.HistoryEvent{
+					EventId:   common.BufferedEventID,
+					EventTime: timestamppb.New(time.Now()),
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+					Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+						WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
+							SignalName: "my signal name 2",
+							RequestId:  requestID,
+						},
+					},
+				}))
+			}
+
+			wfMs := workflow.TestCloneToProto(context.Background(), ms)
+			if !tc.chasmEnabled {
+				// Legacy path: dedup via the SignalRequestedIds set field.
+				wfMs.SignalRequestedIds = []string{requestID}
+			}
+			wfMs.ExecutionInfo.NamespaceId = tests.NamespaceID.String()
+			gwmsResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse, nil)
+
+			_, err := s.historyEngine.SignalWorkflowExecution(context.Background(), signalRequest)
+			s.NoError(err)
+		})
 	}
-
-	ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache,
-		tests.LocalNamespaceEntry, we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
-	addWorkflowExecutionStartedEvent(ms, &we, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
-	addWorkflowTaskScheduledEvent(ms)
-	wfMs := workflow.TestCloneToProto(context.Background(), ms)
-	// assume duplicate request id
-	wfMs.SignalRequestedIds = []string{requestID}
-	wfMs.ExecutionInfo.NamespaceId = tests.NamespaceID.String()
-	gwmsResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
-
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse, nil)
-
-	_, err = s.historyEngine.SignalWorkflowExecution(context.Background(), signalRequest)
-	s.Nil(err)
 }
 
 // Test signal workflow task by dedup request ID & workflow finished
 func (s *engineSuite) TestSignalWorkflowExecution_DuplicateRequest_Completed() {
-	we := commonpb.WorkflowExecution{
-		WorkflowId: "wId2",
-		RunId:      tests.RunID,
-	}
-	signalRequest := &historyservice.SignalWorkflowExecutionRequest{
-		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
-			WorkflowExecution: &we,
-		},
-	}
-	_, err := s.historyEngine.SignalWorkflowExecution(context.Background(), signalRequest)
+	// Verify error when namespace is missing (independent of CHASM flag).
+	_, err := s.historyEngine.SignalWorkflowExecution(context.Background(), &historyservice.SignalWorkflowExecutionRequest{
+		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: "wId2",
+			RunId:      tests.RunID,
+		}},
+	})
 	s.EqualError(err, "Missing namespace UUID.")
 
-	taskqueue := "testTaskQueue"
-	identity := "testIdentity"
-	signalName := "my signal name 2"
-	input := payloads.EncodeString("test input 2")
-	requestID := uuid.NewString()
-	signalRequest = &historyservice.SignalWorkflowExecutionRequest{
-		NamespaceId: tests.NamespaceID.String(),
-		SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
-			Namespace:         tests.NamespaceID.String(),
-			WorkflowExecution: &we,
-			Identity:          identity,
-			SignalName:        signalName,
-			Input:             input,
-			RequestId:         requestID,
-		},
+	for _, tc := range []struct {
+		name         string
+		chasmEnabled bool
+	}{
+		{name: "Legacy", chasmEnabled: false},
+		{name: "Chasm", chasmEnabled: true},
+	} {
+		s.Run(tc.name, func() {
+			// Use a unique RunId per sub-test to avoid workflow cache collisions
+			// between the Legacy and Chasm sub-tests.
+			we := commonpb.WorkflowExecution{
+				WorkflowId: "wId2",
+				RunId:      uuid.NewString(),
+			}
+
+			if tc.chasmEnabled {
+				s.config.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+				s.config.EnableCHASMSignalBacklinks = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+				reg := s.mockShard.ChasmRegistry()
+				s.NoError(reg.Register(&chasm.CoreLibrary{}))
+				s.NoError(reg.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+			}
+
+			requestID := uuid.NewString()
+			signalRequest := &historyservice.SignalWorkflowExecutionRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				SignalRequest: &workflowservice.SignalWorkflowExecutionRequest{
+					Namespace:         tests.NamespaceID.String(),
+					WorkflowExecution: &we,
+					Identity:          "testIdentity",
+					SignalName:        "my signal name 2",
+					Input:             payloads.EncodeString("test input 2"),
+					RequestId:         requestID,
+				},
+			}
+
+			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache,
+				tests.LocalNamespaceEntry, we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &we, "wType", "testTaskQueue", payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, "testIdentity")
+			addWorkflowTaskScheduledEvent(ms)
+
+			if tc.chasmEnabled {
+				// CHASM path: populate the CHASM IncomingSignals map with the requestID so that
+				// IsSignalRequested returns true for this ID when the DB record is loaded.
+				s.NoError(ms.ApplyWorkflowExecutionSignaled(&historypb.HistoryEvent{
+					EventId:   common.BufferedEventID,
+					EventTime: timestamppb.New(time.Now()),
+					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+					Attributes: &historypb.HistoryEvent_WorkflowExecutionSignaledEventAttributes{
+						WorkflowExecutionSignaledEventAttributes: &historypb.WorkflowExecutionSignaledEventAttributes{
+							SignalName: "my signal name 2",
+							RequestId:  requestID,
+						},
+					},
+				}))
+			}
+
+			wfMs := workflow.TestCloneToProto(context.Background(), ms)
+			if !tc.chasmEnabled {
+				// Legacy path: dedup via the SignalRequestedIds set field.
+				wfMs.SignalRequestedIds = []string{requestID}
+			}
+			wfMs.ExecutionInfo.NamespaceId = tests.NamespaceID.String()
+			wfMs.ExecutionState.State = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
+			gwmsResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse, nil)
+
+			_, err := s.historyEngine.SignalWorkflowExecution(context.Background(), signalRequest)
+			s.NoError(err)
+		})
 	}
-
-	ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache,
-		tests.LocalNamespaceEntry, we.GetWorkflowId(), we.GetRunId(), log.NewTestLogger())
-	addWorkflowExecutionStartedEvent(ms, &we, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
-	addWorkflowTaskScheduledEvent(ms)
-	wfMs := workflow.TestCloneToProto(context.Background(), ms)
-	// assume duplicate request id
-	wfMs.SignalRequestedIds = []string{requestID}
-	wfMs.ExecutionInfo.NamespaceId = tests.NamespaceID.String()
-	wfMs.ExecutionState.State = enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED
-	gwmsResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
-
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gwmsResponse, nil)
-
-	_, err = s.historyEngine.SignalWorkflowExecution(context.Background(), signalRequest)
-	s.Nil(err)
 }
 
 func (s *engineSuite) TestSignalWorkflowExecution_Failed() {
@@ -5410,6 +5755,7 @@ func (s *engineSuite) TestReapplyEvents_ResetWorkflow() {
 	s.mockWorkflowResetter.EXPECT().ResetWorkflow(
 		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
 		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
+		gomock.Any(),
 		gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(),
 		gomock.Any(), gomock.Any(),
 	).Return(nil)
@@ -5426,6 +5772,11 @@ func (s *engineSuite) TestReapplyEvents_ResetWorkflow() {
 
 func (s *engineSuite) TestEagerWorkflowStart_DoesNotCreateTransferTask() {
 	var recordedTasks []tasks.Task
+	serializationContext := &nexuspb.PropagatedSerializationContext{
+		Endpoint:  "endpoint",
+		Service:   "service",
+		Operation: "operation",
+	}
 
 	s.mockExecutionMgr.EXPECT().CreateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, request *persistence.CreateWorkflowExecutionRequest) (*persistence.CreateWorkflowExecutionResponse, error) {
 		recordedTasks = request.NewWorkflowSnapshot.Tasks[tasks.CategoryTransfer]
@@ -5443,13 +5794,14 @@ func (s *engineSuite) TestEagerWorkflowStart_DoesNotCreateTransferTask() {
 			NamespaceId: tests.NamespaceID.String(),
 			Attempt:     1,
 			StartRequest: &workflowservice.StartWorkflowExecutionRequest{
-				WorkflowId:            "test",
-				Namespace:             tests.Namespace.String(),
-				WorkflowType:          &commonpb.WorkflowType{Name: "test"},
-				TaskQueue:             &taskqueuepb.TaskQueue{Kind: enumspb.TASK_QUEUE_KIND_NORMAL, Name: "test"},
-				Identity:              "test",
-				RequestId:             "test",
-				RequestEagerExecution: true,
+				WorkflowId:                          "test",
+				Namespace:                           tests.Namespace.String(),
+				WorkflowType:                        &commonpb.WorkflowType{Name: "test"},
+				TaskQueue:                           &taskqueuepb.TaskQueue{Kind: enumspb.TASK_QUEUE_KIND_NORMAL, Name: "test"},
+				Identity:                            "test",
+				RequestId:                           "test",
+				RequestEagerExecution:               true,
+				PropagatedNexusSerializationContext: serializationContext,
 			},
 		})
 		return response, err
@@ -5513,7 +5865,7 @@ func (s *engineSuite) TestEagerWorkflowStart_WithSearchAttributes() {
 
 	searchAttributes := &commonpb.SearchAttributes{
 		IndexedFields: map[string]*commonpb.Payload{
-			"Keyword01": payload.EncodeString("random-keyword"),
+			"Keyword01": sadefs.MustEncodeValue("random-keyword", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
 		},
 	}
 	i := interceptor.NewTelemetryInterceptor(s.mockShard.GetNamespaceRegistry(),
@@ -5578,8 +5930,8 @@ func (s *engineSuite) TestGetHistory() {
 					WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
 						SearchAttributes: &commonpb.SearchAttributes{
 							IndexedFields: map[string]*commonpb.Payload{
-								"Keyword01":             payload.EncodeString("random-keyword"),
-								"TemporalChangeVersion": payload.EncodeString("random-data"),
+								"Keyword01":             sadefs.MustEncodeValue("random-keyword", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
+								"TemporalChangeVersion": sadefs.MustEncodeValue("random-data", enumspb.INDEXED_VALUE_TYPE_KEYWORD),
 							},
 						},
 					},
@@ -5623,6 +5975,11 @@ func (s *engineSuite) TestGetHistory() {
 func (s *engineSuite) TestGetWorkflowExecutionHistory() {
 	we := commonpb.WorkflowExecution{WorkflowId: "wid1", RunId: uuid.NewString()}
 	newRunID := uuid.NewString()
+	serializationContext := &nexuspb.PropagatedSerializationContext{
+		Endpoint:  "endpoint",
+		Service:   "service",
+		Operation: "operation",
+	}
 
 	req := &historyservice.GetWorkflowExecutionHistoryRequest{
 		NamespaceId: tests.NamespaceID.String(),
@@ -5652,12 +6009,13 @@ func (s *engineSuite) TestGetWorkflowExecutionHistory() {
 		},
 		NextEventId: 6,
 		ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
-			NamespaceId:         tests.NamespaceID.String(),
-			WorkflowId:          we.WorkflowId,
-			VersionHistories:    versionHistories,
-			WorkflowTypeName:    "mytype",
-			LastFirstEventId:    5,
-			LastFirstEventTxnId: 100,
+			NamespaceId:                         tests.NamespaceID.String(),
+			WorkflowId:                          we.WorkflowId,
+			VersionHistories:                    versionHistories,
+			WorkflowTypeName:                    "mytype",
+			LastFirstEventId:                    5,
+			LastFirstEventTxnId:                 100,
+			PropagatedNexusSerializationContext: serializationContext,
 		},
 	}
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), &persistence.GetWorkflowExecutionRequest{
@@ -5709,6 +6067,7 @@ func (s *engineSuite) TestGetWorkflowExecutionHistory() {
 	resp, err := engine.GetWorkflowExecutionHistory(ctx, req)
 	s.NoError(err)
 	s.False(resp.Response.Archived)
+	s.ProtoEqual(serializationContext, resp.Response.GetPropagatedNexusSerializationContext())
 	event := resp.Response.History.Events[0]
 	s.Equal(int64(5), event.EventId)
 	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED, event.EventType)
@@ -5724,6 +6083,7 @@ func (s *engineSuite) TestGetWorkflowExecutionHistory() {
 	resp, err = engine.GetWorkflowExecutionHistory(ctx, req)
 	s.NoError(err)
 	s.False(resp.Response.Archived)
+	s.ProtoEqual(serializationContext, resp.Response.GetPropagatedNexusSerializationContext())
 	event = resp.Response.History.Events[0]
 	s.Equal(int64(5), event.EventId)
 	s.Equal(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_CONTINUED_AS_NEW, event.EventType)
@@ -6619,6 +6979,8 @@ func addWorkflowTaskStartedEventWithRequestID(ms historyi.MutableState, schedule
 		false,
 		nil,
 		0,
+		"",
+		nil,
 	)
 
 	return event
@@ -6704,6 +7066,7 @@ func addActivityTaskStartedEvent(ms historyi.MutableState, scheduledEventID int6
 		nil,
 		nil,
 		"",
+		nil,
 	)
 	return event
 }
@@ -6895,4 +7258,668 @@ func addFailWorkflowEvent(
 		"",
 	)
 	return event
+}
+
+func (s *engineSuite) mockExecutionWithForeignBranchToken(
+	we *commonpb.WorkflowExecution,
+) (ownedToken []byte, foreignToken []byte) {
+	branchUtil := persistence.NewHistoryBranchUtil(serialization.NewSerializer())
+	treeID := uuid.NewString()
+	ownedBranchID := uuid.NewString()
+	foreignBranchID := uuid.NewString()
+
+	ownedBranchToken, err := branchUtil.NewHistoryBranch(
+		tests.NamespaceID.String(), we.WorkflowId, we.RunId, treeID, &ownedBranchID, nil, 0, 0, 0)
+	s.NoError(err)
+	foreignBranchToken, err := branchUtil.NewHistoryBranch(
+		tests.NamespaceID.String(), we.WorkflowId, we.RunId, treeID, &foreignBranchID, nil, 0, 0, 0)
+	s.NoError(err)
+	s.mockExecutionWithCurrentBranchToken(we, ownedBranchToken)
+
+	return ownedBranchToken, foreignBranchToken
+}
+
+func (s *engineSuite) mockExecutionWithRewrittenBranchToken(
+	we *commonpb.WorkflowExecution,
+) (currentToken []byte, previousToken []byte) {
+	branchUtil := persistence.NewHistoryBranchUtil(serialization.NewSerializer())
+	treeID := uuid.NewString()
+	branchID := uuid.NewString()
+
+	currentBranchToken, err := branchUtil.NewHistoryBranch(
+		tests.NamespaceID.String(), we.WorkflowId, we.RunId, treeID, &branchID, nil, 0, 0, 0)
+	s.NoError(err)
+	previousBranchToken, err := branchUtil.NewHistoryBranch(
+		tests.NamespaceID.String(), we.WorkflowId, we.RunId, treeID, &branchID,
+		[]*persistencespb.HistoryBranchRange{{BranchId: uuid.NewString(), BeginNodeId: 1, EndNodeId: 2}}, 0, 0, 0)
+	s.NoError(err)
+	s.mockExecutionWithCurrentBranchToken(we, currentBranchToken)
+
+	return currentBranchToken, previousBranchToken
+}
+
+func (s *engineSuite) mockExecutionWithCurrentBranchToken(
+	we *commonpb.WorkflowExecution,
+	currentBranchToken []byte,
+) {
+	s.mockExecutionMgr.EXPECT().GetHistoryBranchUtil().Return(
+		persistence.NewHistoryBranchUtil(serialization.NewSerializer()),
+	).AnyTimes()
+
+	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{
+		State: &persistencespb.WorkflowMutableState{
+			ExecutionState: &persistencespb.WorkflowExecutionState{
+				State:  enumsspb.WORKFLOW_EXECUTION_STATE_RUNNING,
+				Status: enumspb.WORKFLOW_EXECUTION_STATUS_RUNNING,
+				RunId:  we.RunId,
+			},
+			NextEventId: 5,
+			ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
+				NamespaceId: tests.NamespaceID.String(),
+				WorkflowId:  we.WorkflowId,
+				PropagatedNexusSerializationContext: &nexuspb.PropagatedSerializationContext{
+					Endpoint:  "endpoint",
+					Service:   "service",
+					Operation: "operation",
+				},
+				VersionHistories: &historyspb.VersionHistories{
+					CurrentVersionHistoryIndex: 0,
+					Histories: []*historyspb.VersionHistory{
+						{
+							BranchToken: currentBranchToken,
+							Items: []*historyspb.VersionHistoryItem{
+								{EventId: 4, Version: 0},
+							},
+						},
+					},
+				},
+			},
+		},
+		MutableStateStats: persistence.MutableStateStatistics{},
+	}, nil).AnyTimes()
+}
+
+func (s *engineSuite) getHistoryRequestWithPageToken(
+	we *commonpb.WorkflowExecution,
+	continuation *tokenspb.HistoryContinuation,
+	waitNewEvent bool,
+) *historyservice.GetWorkflowExecutionHistoryRequest {
+	nextPageToken, err := api.SerializeHistoryToken(continuation)
+	s.Require().NoError(err)
+	return &historyservice.GetWorkflowExecutionHistoryRequest{
+		NamespaceId: tests.NamespaceID.String(),
+		Request: &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Execution:              we,
+			MaximumPageSize:        10,
+			NextPageToken:          nextPageToken,
+			WaitNewEvent:           waitNewEvent,
+			HistoryEventFilterType: enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT,
+			SkipArchival:           true,
+		},
+	}
+}
+
+// expectHistoryReadWithBranchToken allows the history read and pins the branch token it is issued with.
+func (s *engineSuite) expectHistoryReadWithBranchToken(branchToken []byte) {
+	s.mockSearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).
+		Return(searchattribute.TestNameTypeMap(), nil).AnyTimes()
+	s.mockVisibilityMgr.EXPECT().GetIndexName().Return(esIndexName).AnyTimes()
+	s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchResponse, error) {
+			s.Equal(branchToken, request.BranchToken)
+			return &persistence.ReadHistoryBranchResponse{HistoryEvents: []*historypb.HistoryEvent{}}, nil
+		},
+	).MinTimes(1)
+}
+
+func (s *engineSuite) expectRawHistoryReadWithBranchToken(branchToken []byte) {
+	s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadRawHistoryBranchResponse, error) {
+			s.Equal(branchToken, request.BranchToken)
+			return &persistence.ReadRawHistoryBranchResponse{}, nil
+		},
+	).MinTimes(1)
+}
+
+func (s *engineSuite) expectReverseHistoryReadWithBranchToken(branchToken []byte) {
+	s.mockNamespaceCache.EXPECT().GetNamespaceName(tests.NamespaceID).Return(tests.Namespace, nil)
+	s.mockSearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).
+		Return(searchattribute.TestNameTypeMap(), nil)
+	s.mockVisibilityMgr.EXPECT().GetIndexName().Return(esIndexName)
+	s.mockExecutionMgr.EXPECT().ReadHistoryBranchReverse(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.ReadHistoryBranchReverseRequest) (*persistence.ReadHistoryBranchReverseResponse, error) {
+			s.Equal(branchToken, request.BranchToken)
+			s.Equal([]byte("some random persistence token"), request.NextPageToken)
+			return &persistence.ReadHistoryBranchReverseResponse{}, nil
+		},
+	)
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_BranchTokenNotOwnedByExecution() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-foreign-branch", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	_, foreignBranchToken := s.mockExecutionWithForeignBranchToken(&we)
+	req := s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+		RunId:             we.GetRunId(),
+		FirstEventId:      common.FirstEventID,
+		NextEventId:       5,
+		PersistenceToken:  []byte("some random persistence token"),
+		BranchToken:       foreignBranchToken,
+		IsWorkflowRunning: true,
+	}, false)
+
+	// The history read must never be attempted, on either the decoded or the raw path.
+	s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Times(0)
+	s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).Times(0)
+
+	for _, sendRawHistory := range []bool{false, true} {
+		s.config.SendRawWorkflowHistory = func(string) bool { return sendRawHistory }
+		_, err = engine.GetWorkflowExecutionHistory(context.Background(), req)
+		var invalidArgument *serviceerror.InvalidArgument
+		s.Require().ErrorAs(err, &invalidArgument, "sendRawHistory=%v", sendRawHistory)
+		s.Require().Equal("request branchToken is not current.", err.Error())
+		s.Require().Empty(serviceerror.ToStatus(err).Proto().GetDetails())
+	}
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_ForeignBranchTokenServedWhenNotEnforcing() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-foreign-branch-served", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.NoError(err)
+
+	s.config.SendRawWorkflowHistory = func(string) bool { return false }
+	_, foreignBranchToken := s.mockExecutionWithForeignBranchToken(&we)
+	// Not enforcing reads with the caller's token, exactly as before validation existed.
+	s.expectHistoryReadWithBranchToken(foreignBranchToken)
+
+	for _, tc := range []struct {
+		name       string
+		validation bool
+		shadow     bool
+	}{
+		{name: "shadow mode", validation: true, shadow: true},
+		{name: "validation disabled", validation: false, shadow: false},
+	} {
+		s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(tc.validation)
+		s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(tc.shadow)
+		resp, err := engine.GetWorkflowExecutionHistory(
+			context.Background(),
+			s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+				RunId:             we.GetRunId(),
+				FirstEventId:      common.FirstEventID,
+				NextEventId:       5,
+				PersistenceToken:  []byte("some random persistence token"),
+				BranchToken:       foreignBranchToken,
+				IsWorkflowRunning: true,
+			}, false),
+		)
+		s.Require().NoError(err, tc.name)
+		s.ProtoEqual(&nexuspb.PropagatedSerializationContext{
+			Endpoint:  "endpoint",
+			Service:   "service",
+			Operation: "operation",
+		}, resp.Response.GetPropagatedNexusSerializationContext())
+	}
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_RewrittenBranchTokenUsesCurrentToken() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-rewritten-branch", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+	s.mockShard.SetMetricsHandler(metricsHandler)
+
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	currentBranchToken, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	s.expectHistoryReadWithBranchToken(currentBranchToken)
+	s.expectRawHistoryReadWithBranchToken(currentBranchToken)
+
+	for _, sendRawHistory := range []bool{false, true} {
+		s.config.SendRawWorkflowHistory = func(string) bool { return sendRawHistory }
+
+		_, err = engine.GetWorkflowExecutionHistory(
+			context.Background(),
+			s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+				RunId:             we.GetRunId(),
+				FirstEventId:      common.FirstEventID,
+				NextEventId:       5,
+				PersistenceToken:  []byte("some random persistence token"),
+				BranchToken:       previousBranchToken,
+				IsWorkflowRunning: true,
+			}, false),
+		)
+		s.Require().NoError(err, "sendRawHistory=%v", sendRawHistory)
+	}
+	recordings := capture.Snapshot()[metrics.PaginationTokenBranchMismatchCounter.Name()]
+	s.Require().Len(recordings, 2)
+	for _, recording := range recordings {
+		s.Equal("same_branch_metadata_mismatch", recording.Tags[metrics.ReasonTag("").Key])
+	}
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_RewrittenBranchTokenRejectedWhenReplacementDisabled() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-rewritten-branch-rejected", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(false)
+	_, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+
+	s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Times(0)
+	s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).Times(0)
+
+	_, err = engine.GetWorkflowExecutionHistory(
+		context.Background(),
+		s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+			RunId:             we.GetRunId(),
+			FirstEventId:      common.FirstEventID,
+			NextEventId:       5,
+			PersistenceToken:  []byte("some random persistence token"),
+			BranchToken:       previousBranchToken,
+			IsWorkflowRunning: true,
+		}, false),
+	)
+	var invalidArgument *serviceerror.InvalidArgument
+	s.Require().ErrorAs(err, &invalidArgument)
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_RewrittenBranchTokenPreservedInShadowMode() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-rewritten-branch-shadow", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+	s.mockShard.SetMetricsHandler(metricsHandler)
+
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	_, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	s.expectHistoryReadWithBranchToken(previousBranchToken)
+	s.expectRawHistoryReadWithBranchToken(previousBranchToken)
+
+	for _, sendRawHistory := range []bool{false, true} {
+		s.config.SendRawWorkflowHistory = func(string) bool { return sendRawHistory }
+		_, err = engine.GetWorkflowExecutionHistory(
+			context.Background(),
+			s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+				RunId:             we.GetRunId(),
+				FirstEventId:      common.FirstEventID,
+				NextEventId:       5,
+				PersistenceToken:  []byte("some random persistence token"),
+				BranchToken:       previousBranchToken,
+				IsWorkflowRunning: true,
+			}, false),
+		)
+		s.Require().NoError(err, "sendRawHistory=%v", sendRawHistory)
+	}
+	recordings := capture.Snapshot()[metrics.PaginationTokenBranchMismatchCounter.Name()]
+	s.Require().Len(recordings, 2)
+	for _, recording := range recordings {
+		s.Equal("same_branch_metadata_mismatch", recording.Tags[metrics.ReasonTag("").Key])
+	}
+}
+
+// switchBranchTokenDuringRead changes the cached mutable state to branchToken, as tiered storage does before it
+// deletes the history the previous token points to.
+func (s *engineSuite) switchBranchTokenDuringRead(we *commonpb.WorkflowExecution, branchToken []byte) {
+	ctx := context.Background()
+	wfContext, release, err := s.workflowCache.GetOrCreateWorkflowExecution(ctx, s.mockShard, tests.NamespaceID, we, locks.PriorityHigh)
+	s.Require().NoError(err)
+	defer release(nil)
+	mutableState, err := wfContext.LoadMutableState(ctx, s.mockShard)
+	s.Require().NoError(err)
+	s.Require().NoError(mutableState.SetCurrentBranchToken(branchToken))
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_BranchTokenChangedDuringReadIsReadAgain() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-branch-changed-during-read", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.SendRawWorkflowHistory = func(string) bool { return false }
+	currentBranchToken, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	s.switchBranchTokenDuringRead(&we, previousBranchToken)
+	s.mockSearchAttributesProvider.EXPECT().GetSearchAttributes(gomock.Any(), false).
+		Return(searchattribute.TestNameTypeMap(), nil).AnyTimes()
+	s.mockVisibilityMgr.EXPECT().GetIndexName().Return(esIndexName).AnyTimes()
+	persistenceToken := []byte("some random persistence token")
+	gomock.InOrder(
+		s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchResponse, error) {
+				s.Equal(previousBranchToken, request.BranchToken)
+				s.switchBranchTokenDuringRead(&we, currentBranchToken)
+				return &persistence.ReadHistoryBranchResponse{HistoryEvents: []*historypb.HistoryEvent{}}, nil
+			},
+		),
+		s.mockExecutionMgr.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadHistoryBranchResponse, error) {
+				s.Equal(currentBranchToken, request.BranchToken)
+				s.Equal(persistenceToken, request.NextPageToken)
+				return &persistence.ReadHistoryBranchResponse{HistoryEvents: []*historypb.HistoryEvent{}}, nil
+			},
+		),
+	)
+
+	_, err = engine.GetWorkflowExecutionHistory(
+		context.Background(),
+		s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+			RunId:             we.GetRunId(),
+			FirstEventId:      common.FirstEventID,
+			NextEventId:       5,
+			PersistenceToken:  persistenceToken,
+			BranchToken:       previousBranchToken,
+			IsWorkflowRunning: false,
+		}, false),
+	)
+	s.Require().NoError(err)
+}
+
+func (s *engineSuite) rawHistoryV2RequestWithBranchToken(
+	we *commonpb.WorkflowExecution,
+	branchToken []byte,
+	persistenceToken []byte,
+) *historyservice.GetWorkflowExecutionRawHistoryV2Request {
+	request := &historyservice.GetWorkflowExecutionRawHistoryV2Request{
+		NamespaceId: tests.NamespaceID.String(),
+		Request: &adminservice.GetWorkflowExecutionRawHistoryV2Request{
+			NamespaceId:       tests.NamespaceID.String(),
+			Execution:         we,
+			StartEventId:      common.FirstEventID - 1,
+			StartEventVersion: 0,
+			EndEventId:        5,
+			EndEventVersion:   0,
+			MaximumPageSize:   10,
+		},
+	}
+	pageToken := api.GeneratePaginationTokenV2Request(request, versionhistory.NewVersionHistories(
+		versionhistory.NewVersionHistory(branchToken, []*historyspb.VersionHistoryItem{
+			versionhistory.NewVersionHistoryItem(4, 0),
+		}),
+	))
+	pageToken.PersistenceToken = persistenceToken
+	nextPageToken, err := api.SerializeRawHistoryToken(pageToken)
+	s.Require().NoError(err)
+	request.Request.NextPageToken = nextPageToken
+	return request
+}
+
+// testRawHistoryV2RewrittenBranchTokenIsReadAgain reads a page with a token whose metadata mutable state has since
+// replaced. firstRead is what the read with the previous token returns.
+func (s *engineSuite) testRawHistoryV2RewrittenBranchTokenIsReadAgain(
+	firstRead func() (*persistence.ReadRawHistoryBranchResponse, error),
+) {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-raw-rewritten-branch", RunId: uuid.NewString()}
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.LocalNamespaceEntry, nil).AnyTimes()
+	currentBranchToken, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	historyBlob, err := serialization.NewSerializer().SerializeEvents([]*historypb.HistoryEvent{{EventId: 3}, {EventId: 4}})
+	s.Require().NoError(err)
+	persistenceToken := []byte("some random persistence token")
+	gomock.InOrder(
+		s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadRawHistoryBranchResponse, error) {
+				s.Equal(previousBranchToken, request.BranchToken)
+				return firstRead()
+			},
+		),
+		s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadRawHistoryBranchResponse, error) {
+				s.Equal(currentBranchToken, request.BranchToken)
+				s.Equal(persistenceToken, request.NextPageToken)
+				return &persistence.ReadRawHistoryBranchResponse{
+					HistoryEventBlobs: []*commonpb.DataBlob{historyBlob},
+					NodeIDs:           []int64{3},
+					NextPageToken:     []byte("next persistence token"),
+				}, nil
+			},
+		),
+	)
+
+	resp, err := engine.GetWorkflowExecutionRawHistoryV2(
+		context.Background(),
+		s.rawHistoryV2RequestWithBranchToken(&we, previousBranchToken, persistenceToken),
+	)
+	s.Require().NoError(err)
+	s.Equal([]int64{3}, resp.GetResponse().GetHistoryNodeIds())
+	nextPageToken, err := api.DeserializeRawHistoryToken(resp.GetResponse().GetNextPageToken())
+	s.Require().NoError(err)
+	s.Equal(currentBranchToken, nextPageToken.GetVersionHistories().GetHistories()[0].GetBranchToken())
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionRawHistoryV2_RewrittenBranchTokenReadsNoHistory() {
+	s.testRawHistoryV2RewrittenBranchTokenIsReadAgain(func() (*persistence.ReadRawHistoryBranchResponse, error) {
+		return &persistence.ReadRawHistoryBranchResponse{}, nil
+	})
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionRawHistoryV2_RewrittenBranchTokenFindsNoHistory() {
+	s.testRawHistoryV2RewrittenBranchTokenIsReadAgain(func() (*persistence.ReadRawHistoryBranchResponse, error) {
+		return nil, serviceerror.NewNotFound("Workflow execution history not found.")
+	})
+}
+
+// testRawHistoryV2RewrittenBranchTokenKept reads a page with a token whose metadata mutable state has since
+// replaced, with configuration that keeps the caller's token.
+func (s *engineSuite) testRawHistoryV2RewrittenBranchTokenKept(replacement bool, shadow bool) {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-raw-rewritten-branch-kept", RunId: uuid.NewString()}
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(shadow)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(replacement)
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.LocalNamespaceEntry, nil).AnyTimes()
+	_, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadRawHistoryBranchResponse, error) {
+			s.Equal(previousBranchToken, request.BranchToken)
+			return &persistence.ReadRawHistoryBranchResponse{}, nil
+		},
+	)
+
+	_, err = engine.GetWorkflowExecutionRawHistoryV2(
+		context.Background(),
+		s.rawHistoryV2RequestWithBranchToken(&we, previousBranchToken, []byte("some random persistence token")),
+	)
+	s.Require().NoError(err)
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionRawHistoryV2_RewrittenBranchTokenKeptWhenReplacementDisabled() {
+	s.testRawHistoryV2RewrittenBranchTokenKept(false, false)
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionRawHistoryV2_RewrittenBranchTokenKeptInShadowMode() {
+	s.testRawHistoryV2RewrittenBranchTokenKept(true, true)
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionRawHistoryV2_ForeignBranchTokenReportedAndServed() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-raw-foreign-branch", RunId: uuid.NewString()}
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+	metricsHandler := metricstest.NewCaptureHandler()
+	capture := metricsHandler.StartCapture()
+	defer metricsHandler.StopCapture(capture)
+	s.mockShard.SetMetricsHandler(metricsHandler)
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	s.mockNamespaceCache.EXPECT().GetNamespaceByID(tests.NamespaceID).Return(tests.LocalNamespaceEntry, nil).AnyTimes()
+	_, foreignBranchToken := s.mockExecutionWithForeignBranchToken(&we)
+	s.mockExecutionMgr.EXPECT().ReadRawHistoryBranch(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.ReadHistoryBranchRequest) (*persistence.ReadRawHistoryBranchResponse, error) {
+			s.Equal(foreignBranchToken, request.BranchToken)
+			return &persistence.ReadRawHistoryBranchResponse{}, nil
+		},
+	)
+
+	_, err = engine.GetWorkflowExecutionRawHistoryV2(
+		context.Background(),
+		s.rawHistoryV2RequestWithBranchToken(&we, foreignBranchToken, []byte("some random persistence token")),
+	)
+	s.Require().NoError(err)
+	recordings := capture.Snapshot()[metrics.PaginationTokenBranchMismatchCounter.Name()]
+	s.Require().Len(recordings, 1)
+	s.Equal("foreign_branch", recordings[0].Tags[metrics.ReasonTag("").Key])
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistory_LongPollDiscardsRequestBranchToken() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-longpoll-overwrite", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.SendRawWorkflowHistory = func(string) bool { return false }
+	ownedBranchToken, foreignBranchToken := s.mockExecutionWithForeignBranchToken(&we)
+	s.expectHistoryReadWithBranchToken(ownedBranchToken)
+
+	// An empty persistence token and a next event ID behind mutable state select the long poll
+	// refresh, which replaces the caller's branch token instead of validating it.
+	req := s.getHistoryRequestWithPageToken(&we, &tokenspb.HistoryContinuation{
+		RunId:             we.GetRunId(),
+		FirstEventId:      common.FirstEventID,
+		NextEventId:       2,
+		PersistenceToken:  nil,
+		BranchToken:       foreignBranchToken,
+		IsWorkflowRunning: true,
+	}, true)
+
+	resp, err := engine.GetWorkflowExecutionHistory(context.Background(), req)
+	s.Require().NoError(err)
+	s.ProtoEqual(&nexuspb.PropagatedSerializationContext{
+		Endpoint:  "endpoint",
+		Service:   "service",
+		Operation: "operation",
+	}, resp.Response.GetPropagatedNexusSerializationContext())
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistoryReverse_BranchTokenNotOwnedByExecution() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-foreign-branch-reverse", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	_, foreignBranchToken := s.mockExecutionWithForeignBranchToken(&we)
+
+	nextPageToken, err := api.SerializeHistoryToken(&tokenspb.HistoryContinuation{
+		RunId:            we.GetRunId(),
+		FirstEventId:     common.FirstEventID,
+		NextEventId:      5,
+		PersistenceToken: []byte("some random persistence token"),
+		BranchToken:      foreignBranchToken,
+	})
+	s.NoError(err)
+
+	// The history read must never be attempted.
+	s.mockExecutionMgr.EXPECT().ReadHistoryBranchReverse(gomock.Any(), gomock.Any()).Times(0)
+
+	_, err = engine.GetWorkflowExecutionHistoryReverse(
+		context.Background(),
+		&historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: tests.NamespaceID.String(),
+			Request: &workflowservice.GetWorkflowExecutionHistoryReverseRequest{
+				Execution:       &we,
+				MaximumPageSize: 10,
+				NextPageToken:   nextPageToken,
+			},
+		},
+	)
+	var invalidArgument *serviceerror.InvalidArgument
+	s.Require().ErrorAs(err, &invalidArgument)
+	s.Require().Equal("request branchToken is not current.", err.Error())
+	s.Require().Empty(serviceerror.ToStatus(err).Proto().GetDetails())
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistoryReverse_RewrittenBranchTokenUsesCurrentToken() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-rewritten-branch-reverse", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(false)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	currentBranchToken, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	s.expectReverseHistoryReadWithBranchToken(currentBranchToken)
+
+	nextPageToken, err := api.SerializeHistoryToken(&tokenspb.HistoryContinuation{
+		RunId:            we.GetRunId(),
+		FirstEventId:     common.FirstEventID,
+		NextEventId:      5,
+		PersistenceToken: []byte("some random persistence token"),
+		BranchToken:      previousBranchToken,
+	})
+	s.Require().NoError(err)
+
+	_, err = engine.GetWorkflowExecutionHistoryReverse(
+		context.Background(),
+		&historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: tests.NamespaceID.String(),
+			Request: &workflowservice.GetWorkflowExecutionHistoryReverseRequest{
+				Execution:       &we,
+				MaximumPageSize: 10,
+				NextPageToken:   nextPageToken,
+			},
+		},
+	)
+	s.Require().NoError(err)
+}
+
+func (s *engineSuite) TestGetWorkflowExecutionHistoryReverse_RewrittenBranchTokenPreservedInShadowMode() {
+	we := commonpb.WorkflowExecution{WorkflowId: "wid-rewritten-branch-reverse-shadow", RunId: uuid.NewString()}
+
+	engine, err := s.historyEngine.shardContext.GetEngine(context.Background())
+	s.Require().NoError(err)
+
+	s.config.EnablePaginationTokenBranchValidation = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchValidationShadowMode = dynamicconfig.GetBoolPropertyFn(true)
+	s.config.EnablePaginationTokenBranchReplacement = dynamicconfig.GetBoolPropertyFn(true)
+	_, previousBranchToken := s.mockExecutionWithRewrittenBranchToken(&we)
+	s.expectReverseHistoryReadWithBranchToken(previousBranchToken)
+
+	nextPageToken, err := api.SerializeHistoryToken(&tokenspb.HistoryContinuation{
+		RunId:            we.GetRunId(),
+		FirstEventId:     common.FirstEventID,
+		NextEventId:      5,
+		PersistenceToken: []byte("some random persistence token"),
+		BranchToken:      previousBranchToken,
+	})
+	s.Require().NoError(err)
+
+	_, err = engine.GetWorkflowExecutionHistoryReverse(
+		context.Background(),
+		&historyservice.GetWorkflowExecutionHistoryReverseRequest{
+			NamespaceId: tests.NamespaceID.String(),
+			Request: &workflowservice.GetWorkflowExecutionHistoryReverseRequest{
+				Execution:       &we,
+				MaximumPageSize: 10,
+				NextPageToken:   nextPageToken,
+			},
+		},
+	)
+	s.Require().NoError(err)
 }

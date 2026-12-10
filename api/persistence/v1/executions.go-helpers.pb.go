@@ -79,6 +79,43 @@ func (this *WorkflowExecutionInfo) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
+// Marshal an object of type SessionState to the protobuf v3 wire format
+func (val *SessionState) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type SessionState from the protobuf v3 wire format
+func (val *SessionState) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *SessionState) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two SessionState values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *SessionState) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *SessionState
+	switch t := that.(type) {
+	case *SessionState:
+		that1 = t
+	case SessionState:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
 // Marshal an object of type TimeSkippingInfo to the protobuf v3 wire format
 func (val *TimeSkippingInfo) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
@@ -116,35 +153,35 @@ func (this *TimeSkippingInfo) Equal(that interface{}) bool {
 	return proto.Equal(this, that1)
 }
 
-// Marshal an object of type TimeSkippingBoundInfo to the protobuf v3 wire format
-func (val *TimeSkippingBoundInfo) Marshal() ([]byte, error) {
+// Marshal an object of type FastForwardInfo to the protobuf v3 wire format
+func (val *FastForwardInfo) Marshal() ([]byte, error) {
 	return proto.Marshal(val)
 }
 
-// Unmarshal an object of type TimeSkippingBoundInfo from the protobuf v3 wire format
-func (val *TimeSkippingBoundInfo) Unmarshal(buf []byte) error {
+// Unmarshal an object of type FastForwardInfo from the protobuf v3 wire format
+func (val *FastForwardInfo) Unmarshal(buf []byte) error {
 	return proto.Unmarshal(buf, val)
 }
 
 // Size returns the size of the object, in bytes, once serialized
-func (val *TimeSkippingBoundInfo) Size() int {
+func (val *FastForwardInfo) Size() int {
 	return proto.Size(val)
 }
 
-// Equal returns whether two TimeSkippingBoundInfo values are equivalent by recursively
+// Equal returns whether two FastForwardInfo values are equivalent by recursively
 // comparing the message's fields.
 // For more information see the documentation for
 // https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
-func (this *TimeSkippingBoundInfo) Equal(that interface{}) bool {
+func (this *FastForwardInfo) Equal(that interface{}) bool {
 	if that == nil {
 		return this == nil
 	}
 
-	var that1 *TimeSkippingBoundInfo
+	var that1 *FastForwardInfo
 	switch t := that.(type) {
-	case *TimeSkippingBoundInfo:
+	case *FastForwardInfo:
 		that1 = t
-	case TimeSkippingBoundInfo:
+	case FastForwardInfo:
 		that1 = &t
 	default:
 		return false
@@ -219,6 +256,43 @@ func (this *ExecutionStats) Equal(that interface{}) bool {
 	case *ExecutionStats:
 		that1 = t
 	case ExecutionStats:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type StorageUsage to the protobuf v3 wire format
+func (val *StorageUsage) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type StorageUsage from the protobuf v3 wire format
+func (val *StorageUsage) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *StorageUsage) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two StorageUsage values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *StorageUsage) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *StorageUsage
+	switch t := that.(type) {
+	case *StorageUsage:
+		that1 = t
+	case StorageUsage:
 		that1 = &t
 	default:
 		return false
@@ -663,6 +737,43 @@ func (this *ActivityInfo) Equal(that interface{}) bool {
 	case *ActivityInfo:
 		that1 = t
 	case ActivityInfo:
+		that1 = &t
+	default:
+		return false
+	}
+
+	return proto.Equal(this, that1)
+}
+
+// Marshal an object of type ActivitySessionState to the protobuf v3 wire format
+func (val *ActivitySessionState) Marshal() ([]byte, error) {
+	return proto.Marshal(val)
+}
+
+// Unmarshal an object of type ActivitySessionState from the protobuf v3 wire format
+func (val *ActivitySessionState) Unmarshal(buf []byte) error {
+	return proto.Unmarshal(buf, val)
+}
+
+// Size returns the size of the object, in bytes, once serialized
+func (val *ActivitySessionState) Size() int {
+	return proto.Size(val)
+}
+
+// Equal returns whether two ActivitySessionState values are equivalent by recursively
+// comparing the message's fields.
+// For more information see the documentation for
+// https://pkg.go.dev/google.golang.org/protobuf/proto#Equal
+func (this *ActivitySessionState) Equal(that interface{}) bool {
+	if that == nil {
+		return this == nil
+	}
+
+	var that1 *ActivitySessionState
+	switch t := that.(type) {
+	case *ActivitySessionState:
+		that1 = t
+	case ActivitySessionState:
 		that1 = &t
 	default:
 		return false

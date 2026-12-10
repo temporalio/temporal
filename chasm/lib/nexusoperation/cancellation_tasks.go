@@ -16,6 +16,8 @@ import (
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
+	commonnexus "go.temporal.io/server/common/nexus"
+	"go.temporal.io/server/common/nexus/nexusrpc"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.uber.org/fx"
 )
@@ -88,7 +90,7 @@ func newCancellationInvocationTaskHandler(opts cancellationInvocationTaskHandler
 func (h *cancellationInvocationTaskHandler) Validate(
 	_ chasm.Context,
 	cancellation *Cancellation,
-	_ chasm.TaskAttributes,
+	_ chasm.TaskInvocation,
 	task *nexusoperationpb.CancellationTask,
 ) (bool, error) {
 	return cancellation.Status == nexusoperationpb.CANCELLATION_STATUS_SCHEDULED &&
@@ -98,7 +100,7 @@ func (h *cancellationInvocationTaskHandler) Validate(
 func (h *cancellationInvocationTaskHandler) Execute(
 	ctx context.Context,
 	cancelRef chasm.ComponentRef,
-	attrs chasm.TaskAttributes,
+	_ chasm.TaskAttributes,
 	task *nexusoperationpb.CancellationTask,
 ) error {
 	ns, err := h.namespaceRegistry.GetNamespaceByID(namespace.ID(cancelRef.NamespaceID))
@@ -114,58 +116,73 @@ func (h *cancellationInvocationTaskHandler) Execute(
 	endpoint, err := h.lookupEndpoint(ctx, ns.ID(), args.endpointID, args.endpointName)
 	if err != nil {
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
-			h.logger.Error("endpoint not found while processing invocation task", tag.Error(err))
+			h.logger.Error("endpoint not found while processing cancellation invocation", tag.Error(err))
 			handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
 			return h.saveCancellationResult(ctx, cancelRef, handlerErr)
 		}
 		return err
 	}
 
-	callTimeout := h.config.RequestTimeout(ns.Name().String(), attrs.Destination)
+	// The request is bound by the remaining operation timeout and the task deadline (see setupCallContext).
+	remainingOpTimeout := maxDuration
 	var timeoutType enumspb.TimeoutType
 	if args.startToCloseTimeout > 0 {
-		if t := args.startToCloseTimeout - args.currentTime.Sub(args.startedTime); t < callTimeout {
-			callTimeout = t
+		if t := args.startToCloseTimeout - args.currentTime.Sub(args.startedTime); t < remainingOpTimeout {
+			remainingOpTimeout = t
 			timeoutType = enumspb.TIMEOUT_TYPE_START_TO_CLOSE
 		}
 	}
 	if args.scheduleToCloseTimeout > 0 {
-		if t := args.scheduleToCloseTimeout - args.currentTime.Sub(args.scheduledTime); t < callTimeout {
-			callTimeout = t
+		if t := args.scheduleToCloseTimeout - args.currentTime.Sub(args.scheduledTime); t < remainingOpTimeout {
+			remainingOpTimeout = t
 			timeoutType = enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
 		}
 	}
 
-	callCtx, cancel := h.setupCallContext(ctx, callTimeout)
+	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
 	defer cancel()
+
+	traceCtx := invocationTraceContext{
+		operationTag:      "CancelOperation",
+		namespaceName:     ns.Name().String(),
+		targetNamespaceID: endpoint.GetEndpoint().GetSpec().GetTarget().GetWorker().GetNamespaceId(),
+		requestID:         args.requestID,
+		operation:         args.operation,
+		endpointName:      args.endpointName,
+		workflowID:        cancelRef.BusinessID,
+		runID:             cancelRef.RunID,
+		attemptStart:      args.currentTime.UTC(),
+		attempt:           task.GetAttempt(),
+	}
 
 	inv, err := h.newInvocation(
 		callCtx, ns, endpoint, args.endpointName, args.service,
-		callTimeout, timeoutType,
-		invocationTraceContext{
-			operationTag:  "CancelOperation",
-			namespaceName: ns.Name().String(),
-			requestID:     args.requestID,
-			operation:     args.operation,
-			endpointName:  args.endpointName,
-			workflowID:    cancelRef.BusinessID,
-			runID:         cancelRef.RunID,
-			attemptStart:  args.currentTime.UTC(),
-			attempt:       task.GetAttempt(),
-		},
+		remainingOpTimeout, timeoutType, traceCtx,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to construct invocation: %w", err)
 	}
+	header := buildRequestHeader(args.headers)
+	// If this request is handled by a newer server that supports Nexus failure serialization, trigger that behavior.
+	if h.config.UseNewFailureWireFormat(ns.Name().String()) {
+		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
+	}
 	startTime := time.Now() // nolint:forbidigo // Time can be used for timing metrics.
-	callErr := inv.Cancel(callCtx, args, nexus.CancelOperationOptions{Header: nexus.Header(args.headers)})
+	callErr := inv.Cancel(callCtx, args, nexus.CancelOperationOptions{Header: header})
 	failureSource := failureSourceFromContext(callCtx)
 
-	h.recordCallOutcome(ns, endpoint, args.endpointName, "CancelOperation", cancelCallOutcomeTag(callCtx, callErr), callErr, time.Since(startTime), failureSource)
+	h.recordCallOutcome(endpoint, cancelCallOutcomeTag(callCtx, callErr), callErr, time.Since(startTime), failureSource, traceCtx)
+
+	if h.config.EnableOutboundTaskThrottleController() && h.config.TaskThrottleControllerSettings().Enabled {
+		if retryErr := commonnexus.CallerRPSLimitError(callErr); retryErr != nil {
+			return retryErr
+		}
+	}
 
 	saveErr := h.saveCancellationResult(ctx, cancelRef, callErr)
 
-	if callErr != nil && isDestinationDown(callErr) {
+	// Only the outbound queue unwraps DestinationDownError, other queues would treat it as a task failure.
+	if callErr != nil && taskDestination(args.endpointName) != "" && isDestinationDown(callErr) {
 		saveErr = queueserrors.NewDestinationDownError(callErr.Error(), saveErr)
 	}
 
@@ -213,7 +230,7 @@ func newCancellationBackoffTaskHandler(opts commonTaskHandlerOptions) *cancellat
 func (h *cancellationBackoffTaskHandler) Validate(
 	_ chasm.Context,
 	cancellation *Cancellation,
-	_ chasm.TaskAttributes,
+	_ chasm.TaskInvocation,
 	task *nexusoperationpb.CancellationBackoffTask,
 ) (bool, error) {
 	isValid := cancellation.Status == nexusoperationpb.CANCELLATION_STATUS_BACKING_OFF && cancellation.GetAttempt() == task.GetAttempt()

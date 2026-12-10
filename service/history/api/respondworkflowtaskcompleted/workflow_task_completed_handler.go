@@ -12,15 +12,19 @@ import (
 	"github.com/google/uuid"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	deploymentpb "go.temporal.io/api/deployment/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	protocolpb "go.temporal.io/api/protocol/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	workerpb "go.temporal.io/api/worker/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
@@ -57,6 +61,7 @@ type (
 		identity                string
 		workerControlTaskQueue  string
 		workflowTaskCompletedID int64
+		workflowTaskDeployment  *deploymentpb.Deployment
 
 		// internal state
 		hasBufferedEventsOrMessages         bool
@@ -69,6 +74,7 @@ type (
 		initiatedChildExecutionsInBatch     map[string]struct{} // Set of initiated child executions in the workflow task
 		updateRegistry                      update.Registry
 		pendingWorkerCommandsByControlQueue map[string][]*workerpb.WorkerCommand // Batched worker commands by control queue
+		eagerActivityCandidates             []eagerActivityCandidate
 
 		// validation
 		attrValidator                  *api.CommandAttrValidator
@@ -97,13 +103,15 @@ type (
 		resp *historyservice.RespondWorkflowTaskCompletedResponse,
 	) error
 
-	commandPostAction func(
-		ctx context.Context,
-	) (workflowTaskResponseMutation, error)
-
 	handleCommandResponse struct {
 		workflowTaskResponseMutation workflowTaskResponseMutation
-		commandPostAction            commandPostAction
+	}
+
+	eagerActivityCandidate struct {
+		scheduledEventID int64
+		attr             *commandpb.ScheduleActivityTaskCommandAttributes
+		activityInfo     *persistencespb.ActivityInfo
+		granted          bool
 	}
 )
 
@@ -111,6 +119,7 @@ func newWorkflowTaskCompletedHandler(
 	identity string,
 	workerControlTaskQueue string,
 	workflowTaskCompletedID int64,
+	workflowTaskDeployment *deploymentpb.Deployment,
 	mutableState historyi.MutableState,
 	updateRegistry update.Registry,
 	effects effect.Controller,
@@ -132,6 +141,7 @@ func newWorkflowTaskCompletedHandler(
 		identity:                identity,
 		workerControlTaskQueue:  workerControlTaskQueue,
 		workflowTaskCompletedID: workflowTaskCompletedID,
+		workflowTaskDeployment:  workflowTaskDeployment,
 
 		// internal state
 		hasBufferedEventsOrMessages:     hasBufferedEventsOrMessages,
@@ -177,7 +187,6 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 	}
 
 	var mutations []workflowTaskResponseMutation
-	var postActions []commandPostAction
 	for _, command := range commands {
 		response, err := handler.handleCommand(ctx, command, msgs)
 		if err != nil || handler.stopProcessing {
@@ -186,9 +195,6 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 		if response != nil {
 			if response.workflowTaskResponseMutation != nil {
 				mutations = append(mutations, response.workflowTaskResponseMutation)
-			}
-			if response.commandPostAction != nil {
-				postActions = append(postActions, response.commandPostAction)
 			}
 		}
 	}
@@ -206,15 +212,11 @@ func (handler *workflowTaskCompletedHandler) handleCommands(
 		}
 	}
 
-	for _, postAction := range postActions {
-		mutation, err := postAction(ctx)
-		if err != nil || handler.stopProcessing {
-			return nil, err
-		}
-		if mutation != nil {
-			mutations = append(mutations, mutation)
-		}
+	eagerActivityMutations, err := handler.handleEagerActivityCandidates(ctx)
+	if err != nil || handler.stopProcessing {
+		return nil, err
 	}
+	mutations = append(mutations, eagerActivityMutations...)
 
 	if err := handler.flushWorkerCommandsTasks(); err != nil {
 		return nil, err
@@ -344,13 +346,16 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 		handledByCHASM := false
 		if handler.mutableState.ChasmEnabled() {
 			if chasmHandler, ok := handler.chasmWorkflowRegistry.CommandHandler(command.GetCommandType()); ok {
-				handler.mutableState.EnsureChasmWorkflowComponent(ctx)
 				chasmWorkflow, chasmCtx, chasmErr := handler.mutableState.ChasmWorkflowComponent(ctx)
 				if chasmErr != nil {
 					return nil, chasmErr
 				}
 				err = chasmHandler(chasmCtx, chasmWorkflow, validator, command, handlerOpts)
-				handledByCHASM = !errors.Is(err, chasmworkflow.ErrCommandNotSupported)
+				// Fall back to the HSM handler either when the command type is not supported by CHASM (disabled
+				// feature flag) or when the targeted entity is not owned by the CHASM tree (e.g. an operation
+				// scheduled in HSM before the flag was flipped on).
+				handledByCHASM = !errors.Is(err, chasmworkflow.ErrCommandNotSupported) &&
+					!errors.Is(err, chasmworkflow.ErrCommandTargetNotFound)
 			}
 		}
 		if !handledByCHASM {
@@ -361,8 +366,7 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 			err = hsmHandler(ctx, handler.mutableState, validator, handlerOpts.WorkflowTaskCompletedEventID, command)
 		}
 
-		var failWFTErr chasmworkflow.FailWorkflowTaskError
-		if errors.As(err, &failWFTErr) {
+		if failWFTErr, ok := errors.AsType[chasmworkflow.FailWorkflowTaskError](err); ok {
 			if failWFTErr.TerminateWorkflow {
 				return nil, handler.terminateWorkflow(failWFTErr.Cause, failWFTErr)
 			}
@@ -377,6 +381,9 @@ func (handler *workflowTaskCompletedHandler) handleCommand(
 
 	if historyEvent != nil && command.UserMetadata != nil {
 		historyEvent.UserMetadata = command.UserMetadata
+	}
+	if historyEvent != nil && len(command.EventGroupMarkers) > 0 {
+		historyEvent.EventGroupMarkers = command.EventGroupMarkers
 	}
 	return response, nil
 }
@@ -458,7 +465,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandProtocolMessage(
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
-	_ context.Context,
+	ctx context.Context,
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
 ) (*historypb.HistoryEvent, *handleCommandResponse, error) {
 	executionInfo := handler.mutableState.GetExecutionInfo()
@@ -467,11 +474,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	// TODO(fairness): remove this again once the SDK allows setting the fairness key
 	const fairnessKeyPrefix = "x-temporal-internal-fairness-key["
 	if after, ok := strings.CutPrefix(attr.GetActivityId(), fairnessKeyPrefix); ok {
-		if endIndex := strings.Index(after, "]"); endIndex != -1 {
-			keyAndWeight := after[:endIndex]
-			if colonIndex := strings.Index(keyAndWeight, ":"); colonIndex != -1 {
-				key := keyAndWeight[:colonIndex]
-				if weight, err := strconv.ParseFloat(keyAndWeight[colonIndex+1:], 32); err == nil {
+		if before, _, ok0 := strings.Cut(after, "]"); ok0 {
+			keyAndWeight := before
+			if before, after0, ok0 := strings.Cut(keyAndWeight, ":"); ok0 {
+				key := before
+				if weight, err := strconv.ParseFloat(after0, 32); err == nil {
 					attr.Priority = cmp.Or(attr.Priority, &commonpb.Priority{})
 					attr.Priority.FairnessKey = key
 					attr.Priority.FairnessWeight = float32(weight)
@@ -491,6 +498,15 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		},
 	); err != nil || handler.stopProcessing {
 		return nil, nil, err
+	}
+
+	// Only a workflow bound to a worker servicing sessions may schedule workflow-session activities. Core enforces the
+	// equivalent in the SDK (the worker must have session options); the server checks the binding, which a worker
+	// servicing sessions sets when it starts the task. If the workflow was unbound while the task ran, the task fails and
+	// is retried from the normal queue, where a worker servicing sessions binds it again.
+	if attr.GetSessionOptions().GetWorkflowSession() != nil && handler.mutableState.SessionWorkerQueue() == "" {
+		err := serviceerror.NewInvalidArgument("Workflow-session activities require the workflow to be bound to a worker servicing sessions, and it is not bound now")
+		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, err)
 	}
 
 	if handler.mutableState.GetAssignedBuildId() == "" {
@@ -516,7 +532,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 
 	enums.SetDefaultTaskQueueKind(&attr.GetTaskQueue().Kind)
 
-	namespace := handler.mutableState.GetNamespaceEntry().Name().String()
+	namespaceName := handler.mutableState.GetNamespaceEntry().Name().String()
 
 	// TODO: versioning 3 allows eager activity dispatch for both pinned and unpinned workflows, no
 	// special consideration is need. Remove the versioning logic from here. [cleanup-old-wv]
@@ -532,7 +548,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	// newer "default" compatible version).
 	// Note that if `UseWorkflowBuildId` is false, it implies that the activity should run on the "default" version
 	// for the task queue.
-	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespace) &&
+	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
@@ -555,36 +571,145 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		return event, &handleCommandResponse{}, nil
 	}
 
-	return event,
-		&handleCommandResponse{
-			commandPostAction: func(ctx context.Context) (workflowTaskResponseMutation, error) {
-				return handler.handlePostCommandEagerExecuteActivity(ctx, attr)
-			},
+	handler.eagerActivityCandidates = append(handler.eagerActivityCandidates, eagerActivityCandidate{
+		scheduledEventID: event.GetEventId(),
+		attr:             attr,
+	})
+	return event, &handleCommandResponse{}, nil
+}
+
+func (handler *workflowTaskCompletedHandler) handleEagerActivityCandidates(
+	ctx context.Context,
+) ([]workflowTaskResponseMutation, error) {
+	if len(handler.eagerActivityCandidates) == 0 || !handler.mutableState.IsWorkflowExecutionRunning() {
+		return nil, nil
+	}
+
+	namespaceName := handler.mutableState.GetNamespaceEntry().Name().String()
+	checkEnabled := handler.config.EnableActivityEagerDispatchCheck(namespaceName)
+	candidateIndexesByTaskQueue := make(map[string][]int)
+	for index := range handler.eagerActivityCandidates {
+		candidate := &handler.eagerActivityCandidates[index]
+		activityInfo, ok := handler.mutableState.GetActivityInfo(candidate.scheduledEventID)
+		if !ok {
+			// The activity was cancelled by a later command in this workflow task.
+			continue
+		}
+
+		candidate.activityInfo = activityInfo
+		if !checkEnabled {
+			candidate.granted = true
+			continue
+		}
+		candidateIndexesByTaskQueue[candidate.attr.GetTaskQueue().GetName()] = append(
+			candidateIndexesByTaskQueue[candidate.attr.GetTaskQueue().GetName()],
+			index,
+		)
+	}
+
+	for taskQueue, candidateIndexes := range candidateIndexesByTaskQueue {
+		handler.grantEagerActivityDispatchBatch(ctx, taskQueue, candidateIndexes)
+	}
+
+	var mutations []workflowTaskResponseMutation
+	for index := range handler.eagerActivityCandidates {
+		candidate := &handler.eagerActivityCandidates[index]
+		if candidate.activityInfo == nil {
+			continue
+		}
+		if !candidate.granted {
+			// Matching grants are best-effort. On a denial or any matching failure, generate the
+			// activity task normally instead of failing workflow task completion.
+			if err := handler.mutableState.GenerateActivityTask(candidate.activityInfo.GetScheduledEventId()); err != nil {
+				return nil, err
+			}
+			continue
+		}
+
+		mutation, err := handler.handlePostCommandEagerExecuteActivity(candidate.attr, candidate.activityInfo)
+		if err != nil {
+			return nil, err
+		}
+		if mutation != nil {
+			mutations = append(mutations, mutation)
+		}
+	}
+	return mutations, nil
+}
+
+func (handler *workflowTaskCompletedHandler) grantEagerActivityDispatchBatch(
+	ctx context.Context,
+	taskQueue string,
+	candidateIndexes []int,
+) {
+	if handler.matchingClient == nil {
+		return
+	}
+
+	items := make([]*matchingservice.GrantEagerDispatchRequest_Item, len(candidateIndexes))
+	for index, candidateIndex := range candidateIndexes {
+		candidate := handler.eagerActivityCandidates[candidateIndex]
+		items[index] = &matchingservice.GrantEagerDispatchRequest_Item{
+			Count:    1,
+			Priority: candidate.attr.GetPriority(),
+			// As of Sep 2026 SDKs do not ask for Eager cross-TQ. So we can assume activity's version
+			// Is always the same as workflow's, Once/If SDK starts requesting Eager for other task queues,
+			// we should decide if different Deployment Versions are qualified for eager or not, and if so,
+			// how should they be handled.
+			Version: worker_versioning.DeploymentVersionFromDeployment(handler.workflowTaskDeployment),
+		}
+	}
+
+	executionInfo := handler.mutableState.GetExecutionInfo()
+	namespaceName := handler.mutableState.GetNamespaceEntry().Name().String()
+	metrics.EagerDispatchRequestsSent.With(
+		metrics.GetPerActivityEagerExecutionScope(
+			handler.metricsHandler,
+			namespaceName,
+			taskQueue,
+			handler.config.BreakdownMetricsByTaskQueue(namespaceName, taskQueue, enumspb.TASK_QUEUE_TYPE_WORKFLOW),
+			metrics.HistoryRespondWorkflowTaskCompletedScope,
+		),
+	).Record(eagerDispatchRequestCount(items))
+	response, err := handler.matchingClient.GrantEagerDispatch(ctx, &matchingservice.GrantEagerDispatchRequest{
+		NamespaceId: executionInfo.GetNamespaceId(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     taskQueue,
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
 		},
-		nil
+		Items: items,
+	})
+	if err != nil || len(response.GetItems()) != len(items) {
+		return
+	}
+	for index, item := range response.GetItems() {
+		handler.eagerActivityCandidates[candidateIndexes[index]].granted = item.GetGrantedCount() == 1
+	}
+}
+
+func eagerDispatchRequestCount(items []*matchingservice.GrantEagerDispatchRequest_Item) int64 {
+	var count int64
+	for _, item := range items {
+		if itemCount := item.GetCount(); itemCount > 0 {
+			count += int64(itemCount)
+		}
+	}
+	return count
 }
 
 func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivity(
-	_ context.Context,
 	attr *commandpb.ScheduleActivityTaskCommandAttributes,
+	ai *persistencespb.ActivityInfo,
 ) (workflowTaskResponseMutation, error) {
-	if !handler.mutableState.IsWorkflowExecutionRunning() {
-		// workflow closed in the same workflow task
-		// this function is executed as a callback after all workflow commands
-		// are handled, so need to check for workflow completion case.
-		return nil, nil
-	}
-
-	ai, ok := handler.mutableState.GetActivityByActivityID(attr.ActivityId)
-	if !ok {
-		// activity cancelled in the same worflow task
-		return nil, nil
-	}
-
 	var stamp *commonpb.WorkerVersionStamp
 	// eager activity always uses workflow's build ID
 	buildId := handler.mutableState.GetAssignedBuildId()
 	stamp = &commonpb.WorkerVersionStamp{UseVersioning: buildId != "", BuildId: buildId}
+
+	shardClock, err := handler.shard.NewVectorClock()
+	if err != nil {
+		return nil, err
+	}
 
 	if _, err := handler.mutableState.AddActivityTaskStartedEvent(
 		ai,
@@ -592,9 +717,10 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 		uuid.NewString(),
 		handler.identity,
 		stamp,
-		nil,
+		handler.workflowTaskDeployment,
 		nil,
 		handler.workerControlTaskQueue, // Eager: activity runs on the same worker that completed the WFT.
+		shardClock,
 	); err != nil {
 		return nil, err
 	}
@@ -602,11 +728,6 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 	executionInfo := handler.mutableState.GetExecutionInfo()
 	namespaceID := namespace.ID(executionInfo.NamespaceId)
 	runID := handler.mutableState.GetExecutionState().RunId
-
-	shardClock, err := handler.shard.NewVectorClock()
-	if err != nil {
-		return nil, err
-	}
 
 	taskToken := tasktoken.NewActivityTaskToken(
 		namespaceID.String(),
@@ -620,6 +741,7 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 		ai.Version,
 		ai.StartVersion,
 		nil,
+		0,
 	)
 	serializedToken, err := handler.tokenSerializer.Serialize(taskToken)
 	if err != nil {
@@ -647,9 +769,26 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 		WorkflowType:                handler.mutableState.GetWorkflowType(),
 		WorkflowNamespace:           handler.mutableState.GetNamespaceEntry().Name().String(),
 		Priority:                    ai.Priority,
+		RetryPolicy: &commonpb.RetryPolicy{
+			InitialInterval:        ai.RetryInitialInterval,
+			BackoffCoefficient:     ai.RetryBackoffCoefficient,
+			MaximumInterval:        ai.RetryMaximumInterval,
+			MaximumAttempts:        ai.RetryMaximumAttempts,
+			NonRetryableErrorTypes: ai.RetryNonRetryableErrorTypes,
+		},
 	}
 	metrics.ActivityEagerExecutionCounter.With(
-		workflow.GetPerTaskQueueFamilyScope(handler.metricsHandler, handler.mutableState.GetNamespaceEntry().Name(), ai.TaskQueue, handler.config),
+		metrics.GetPerActivityEagerExecutionScope(
+			handler.metricsHandler,
+			handler.mutableState.GetNamespaceEntry().Name().String(),
+			ai.TaskQueue,
+			handler.config.BreakdownMetricsByTaskQueue(
+				handler.mutableState.GetNamespaceEntry().Name().String(),
+				ai.TaskQueue,
+				enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			),
+			metrics.HistoryRespondWorkflowTaskCompletedScope,
+		),
 	).Record(1)
 
 	return func(resp *historyservice.RespondWorkflowTaskCompletedResponse) error {
@@ -698,9 +837,10 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 			handler.activityNotStartedCancelled = true
 		} else if ai.WorkerControlTaskQueue != "" {
 			if ai.StartedClock == nil {
-				// StartedClock may be nil for activities started before this feature was deployed.
+				// StartedClock is nil when the activity is not currently running on a worker
+				// (e.g., in retry backoff, or started before this feature was deployed).
 				// Skip cancel command; the activity will time out normally.
-				handler.logger.Info("Skipping worker cancel command: activity missing StartedClock (pre-deploy)",
+				handler.logger.Info("Skipping worker cancel command: activity not currently started",
 					tag.WorkflowNamespaceID(handler.mutableState.GetWorkflowKey().NamespaceID),
 					tag.WorkflowID(handler.mutableState.GetWorkflowKey().WorkflowID),
 					tag.WorkflowRunID(handler.mutableState.GetWorkflowKey().RunID),
@@ -720,6 +860,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 					ai.Version,
 					ai.StartVersion,
 					nil,
+					0,
 				))
 				if err != nil {
 					return nil, err
@@ -879,6 +1020,9 @@ func (handler *workflowTaskCompletedHandler) handleCommandFailWorkflow(
 		newExecutionRunID = uuid.NewString()
 	}
 
+	// Closing the run clears a non-exclusive binding in place, so read it first for a retry to inherit.
+	sessionInfo := handler.mutableState.SessionInfo()
+
 	// Always add workflow failed event
 	event, err := handler.mutableState.AddFailWorkflowEvent(
 		handler.workflowTaskCompletedID,
@@ -892,7 +1036,7 @@ func (handler *workflowTaskCompletedHandler) handleCommandFailWorkflow(
 
 	// Handle retry or cron
 	if retryBackoff != backoff.NoBackoff {
-		return event, handler.handleRetry(ctx, retryBackoff, attr.GetFailure(), newExecutionRunID)
+		return event, handler.handleRetry(ctx, retryBackoff, attr.GetFailure(), newExecutionRunID, sessionInfo)
 	} else if cronBackoff != backoff.NoBackoff {
 		return event, handler.handleCron(ctx, cronBackoff, nil, attr.GetFailure(), newExecutionRunID)
 	}
@@ -1060,6 +1204,14 @@ func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
 		return nil, err
 	}
 
+	// Sessions only support pinned workflows within a single run: a bound workflow cannot ask its next run to upgrade to
+	// another version.
+	if attr.GetInitialVersioningBehavior() != enumspb.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_UNSPECIFIED &&
+		handler.mutableState.SessionWorkerQueue() != "" {
+		err := serviceerror.NewInvalidArgument("upgrade on continue-as-new is not supported for a workflow bound to a worker servicing sessions")
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, err)
+	}
+
 	if handler.mutableState.GetAssignedBuildId() == "" {
 		// TODO(carlydf): this is supported in new versioning [cleanup-old-wv]
 		if attr.InheritBuildId && attr.TaskQueue.GetName() != "" && attr.TaskQueue.Name != handler.mutableState.GetExecutionInfo().TaskQueue {
@@ -1118,7 +1270,6 @@ func (handler *workflowTaskCompletedHandler) handleCommandContinueAsNewWorkflow(
 
 	event, newMutableState, err := handler.mutableState.AddContinueAsNewEvent(
 		ctx,
-		handler.workflowTaskCompletedID,
 		handler.workflowTaskCompletedID,
 		parentNamespace,
 		attr,
@@ -1181,6 +1332,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandStartChildWorkflow(
 		},
 	); err != nil || handler.stopProcessing {
 		return nil, err
+	}
+
+	// Structural validation for VersioningOverride present on Start Child Workflow
+	if err := worker_versioning.ValidateVersioningOverrideStructure(attr.GetVersioningOverride()); err != nil {
+		return nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES, err)
 	}
 
 	if handler.mutableState.GetAssignedBuildId() == "" {
@@ -1420,6 +1576,7 @@ func (handler *workflowTaskCompletedHandler) handleRetry(
 	backoffInterval time.Duration,
 	failure *failurepb.Failure,
 	newRunID string,
+	previousSessionInfo *sessionpb.SessionInfo,
 ) error {
 	startEvent, err := handler.mutableState.GetStartEvent(ctx)
 	if err != nil {
@@ -1434,7 +1591,7 @@ func (handler *workflowTaskCompletedHandler) handleRetry(
 		handler.mutableState.GetNamespaceEntry(),
 		handler.mutableState.GetWorkflowKey().WorkflowID,
 		newRunID,
-		handler.shard.GetTimeSource().Now(),
+		handler.mutableState.Now(),
 		handler.mutableState,
 	)
 	if err != nil {
@@ -1445,6 +1602,7 @@ func (handler *workflowTaskCompletedHandler) handleRetry(
 		ctx,
 		handler.mutableState,
 		newMutableState,
+		previousSessionInfo,
 		newRunID,
 		startAttr,
 		startEvent.Links,
@@ -1494,7 +1652,7 @@ func (handler *workflowTaskCompletedHandler) handleCron(
 		handler.mutableState.GetNamespaceEntry(),
 		handler.mutableState.GetWorkflowKey().WorkflowID,
 		newRunID,
-		handler.shard.GetTimeSource().Now(),
+		handler.mutableState.Now(),
 		handler.mutableState,
 	)
 	if err != nil {
@@ -1505,6 +1663,7 @@ func (handler *workflowTaskCompletedHandler) handleCron(
 		ctx,
 		handler.mutableState,
 		newMutableState,
+		nil, // a cron run starts unbound
 		newRunID,
 		startAttr,
 		startEvent.Links,
@@ -1541,8 +1700,7 @@ func (handler *workflowTaskCompletedHandler) failWorkflowTaskOnInvalidArgument(
 	wtFailedCause enumspb.WorkflowTaskFailedCause,
 	err error,
 ) error {
-	var invalidArgument *serviceerror.InvalidArgument
-	if errors.As(err, &invalidArgument) {
+	if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
 		return handler.failWorkflowTask(wtFailedCause, err)
 	}
 	return err

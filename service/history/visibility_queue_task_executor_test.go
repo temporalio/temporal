@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"testing"
 	"time"
@@ -37,11 +38,13 @@ import (
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/telemetry"
 	"go.temporal.io/server/common/testing/protomock"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/worker_versioning"
 	"go.temporal.io/server/service/history/consts"
 	"go.temporal.io/server/service/history/events"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/notification"
 	"go.temporal.io/server/service/history/queues"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
@@ -159,18 +162,19 @@ func (s *visibilityQueueTaskExecutorSuite) SetupTest() {
 	mockClusterMetadata.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
 	mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, s.version).Return(mockClusterMetadata.GetCurrentClusterName()).AnyTimes()
 
-	s.workflowCache = wcache.NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler)
+	s.workflowCache = wcache.NewHostLevelCache(s.mockShard.GetConfig(), s.mockShard.GetLogger(), metrics.NoopMetricsHandler, testhooks.TestHooks{})
 	s.logger = s.mockShard.GetLogger()
 
 	h := &historyEngineImpl{
-		currentClusterName: s.mockShard.Resource.GetClusterMetadata().GetCurrentClusterName(),
-		shardContext:       s.mockShard,
-		clusterMetadata:    mockClusterMetadata,
-		executionManager:   s.mockExecutionMgr,
-		logger:             s.logger,
-		tokenSerializer:    tasktoken.NewSerializer(),
-		metricsHandler:     s.mockShard.GetMetricsHandler(),
-		eventNotifier:      events.NewNotifier(clock.NewRealTimeSource(), metrics.NoopMetricsHandler, func(namespace.ID, string) int32 { return 1 }),
+		currentClusterName:  s.mockShard.Resource.GetClusterMetadata().GetCurrentClusterName(),
+		shardContext:        s.mockShard,
+		clusterMetadata:     mockClusterMetadata,
+		executionManager:    s.mockExecutionMgr,
+		logger:              s.logger,
+		tokenSerializer:     tasktoken.NewSerializer(),
+		metricsHandler:      s.mockShard.GetMetricsHandler(),
+		eventNotifier:       events.NewNotifier(clock.NewRealTimeSource(), metrics.NoopMetricsHandler, func(namespace.ID, string) int32 { return 1 }),
+		fastForwardNotifier: notification.NoopTimeSkippingFastForwardNotifier,
 	}
 	s.mockShard.SetEngineForTesting(h)
 
@@ -226,6 +230,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecution() {
 				WorkflowExecutionTimeout: durationpb.New(2 * time.Second),
 				WorkflowTaskTimeout:      durationpb.New(1 * time.Second),
 			},
+			RootExecutionInfo: &workflowspb.RootExecutionInfo{Execution: rootExecution},
 			ParentExecutionInfo: &workflowspb.ParentExecutionInfo{
 				NamespaceId:      parentNamespaceID,
 				Namespace:        parentNamespace,
@@ -235,7 +240,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecution() {
 			},
 		},
 	)
-	s.Nil(err)
+	s.NoError(err)
 
 	wt := addWorkflowTaskScheduledEvent(mutableState)
 	event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
@@ -274,7 +279,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecution() {
 	).Return(nil)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecutionWithWorkflowClosedCleanup() {
@@ -312,6 +317,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecutionWithWorkflow
 				WorkflowExecutionTimeout: durationpb.New(2 * time.Second),
 				WorkflowTaskTimeout:      durationpb.New(1 * time.Second),
 			},
+			RootExecutionInfo: &workflowspb.RootExecutionInfo{Execution: rootExecution},
 			ParentExecutionInfo: &workflowspb.ParentExecutionInfo{
 				NamespaceId:      parentNamespaceID,
 				Namespace:        parentNamespace,
@@ -321,7 +327,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecutionWithWorkflow
 			},
 		},
 	)
-	s.Nil(err)
+	s.NoError(err)
 
 	wt := addWorkflowTaskScheduledEvent(mutableState)
 	event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
@@ -361,7 +367,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessCloseExecutionWithWorkflow
 	).Return(nil)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessRecordWorkflowStartedTask() {
@@ -391,7 +397,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessRecordWorkflowStartedTask(
 			FirstWorkflowTaskBackoff: durationpb.New(backoff),
 		},
 	)
-	s.Nil(err)
+	s.NoError(err)
 
 	taskID := int64(59)
 	wt := addWorkflowTaskScheduledEvent(mutableState)
@@ -415,7 +421,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessRecordWorkflowStartedTask(
 	).Return(nil)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessUpsertWorkflowSearchAttributes() {
@@ -463,7 +469,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessUpsertWorkflowSearchAttrib
 	).Return(nil)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessModifyWorkflowProperties() {
@@ -531,7 +537,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessModifyWorkflowProperties()
 		context.Background(),
 		s.newTaskExecutable(visibilityTask),
 	)
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution() {
@@ -545,7 +551,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution() {
 			WorkflowKey:                    workflowKey,
 			CloseExecutionVisibilityTaskID: 0,
 		})
-		s.Assert().NoError(err)
+		s.NoError(err)
 	})
 	s.Run("WorkflowCloseTime=1970-01-01T00:00:00Z", func() {
 		s.mockVisibilityMgr.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any())
@@ -553,7 +559,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution() {
 			WorkflowKey: workflowKey,
 			CloseTime:   time.Unix(0, 0).UTC(),
 		})
-		s.Assert().NoError(err)
+		s.NoError(err)
 	})
 	s.Run("MultiCursorQueue", func() {
 		const highWatermark int64 = 5
@@ -582,6 +588,153 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution() {
 	})
 }
 
+func (s *visibilityQueueTaskExecutorSuite) TestProcessDeleteExecution_PassesTimes() {
+	workflowKey := definition.NewWorkflowKey(s.namespaceID.String(), "some random workflow ID", uuid.NewString())
+	startTime := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	s.Run("CreateTimeSet", func() {
+		createTime := startTime.Add(-2 * time.Hour)
+		s.mockVisibilityMgr.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *manager.VisibilityDeleteWorkflowExecutionRequest) error {
+				s.Equal(startTime, request.StartTime)
+				s.Equal(createTime, request.CreateTime)
+				return nil
+			},
+		)
+		s.NoError(s.execute(&tasks.DeleteExecutionVisibilityTask{
+			WorkflowKey: workflowKey,
+			StartTime:   startTime,
+			CreateTime:  createTime,
+		}))
+	})
+
+	s.Run("CreateTimeUnknown", func() {
+		s.mockVisibilityMgr.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *manager.VisibilityDeleteWorkflowExecutionRequest) error {
+				s.Equal(startTime, request.StartTime)
+				s.True(request.CreateTime.IsZero())
+				return nil
+			},
+		)
+		s.NoError(s.execute(&tasks.DeleteExecutionVisibilityTask{
+			WorkflowKey: workflowKey,
+			StartTime:   startTime,
+		}))
+	})
+}
+
+func (s *visibilityQueueTaskExecutorSuite) TestProcessExecution_InheritedTimeSkipping_SetsCreateTime() {
+	const initialSkip = 2 * time.Hour
+	taskQueueName := "some random task queue"
+
+	newSkippedMutableState := func() (*commonpb.WorkflowExecution, historyi.MutableState) {
+		execution := &commonpb.WorkflowExecution{WorkflowId: "some random workflow ID", RunId: uuid.NewString()}
+		mutableState := workflow.TestGlobalMutableState(s.mockShard, s.mockShard.GetEventsCache(), s.logger, s.version, execution.GetWorkflowId(), execution.GetRunId())
+		_, err := mutableState.AddWorkflowExecutionStartedEvent(
+			execution,
+			&historyservice.StartWorkflowExecutionRequest{
+				Attempt:     1,
+				NamespaceId: s.namespaceID.String(),
+				StartRequest: &workflowservice.StartWorkflowExecutionRequest{
+					WorkflowType:             &commonpb.WorkflowType{Name: "some random workflow type"},
+					TaskQueue:                &taskqueuepb.TaskQueue{Name: taskQueueName},
+					WorkflowExecutionTimeout: durationpb.New(2 * time.Second),
+					WorkflowTaskTimeout:      durationpb.New(1 * time.Second),
+				},
+				TimeSkippingStatePropagation: &commonpb.TimeSkippingStatePropagation{
+					InitialSkippedDuration: durationpb.New(initialSkip),
+				},
+			},
+		)
+		s.NoError(err)
+		s.Require().Equal(initialSkip, mutableState.GetExecutionInfo().GetTimeSkippingInfo().GetInitialSkippedDuration().AsDuration())
+		return execution, mutableState
+	}
+	requireCreateTime := func(mutableState historyi.MutableState, request *manager.VisibilityRequestBase) {
+		startTime := timestamp.TimeValue(mutableState.GetExecutionState().GetStartTime())
+		s.Equal(startTime, request.StartTime)
+		s.Equal(startTime.Add(-initialSkip), request.CreateTime)
+	}
+
+	s.Run("Start", func() {
+		execution, mutableState := newSkippedMutableState()
+		wt := addWorkflowTaskScheduledEvent(mutableState)
+		s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+			&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, wt.ScheduledEventID, wt.Version)}, nil)
+		s.mockVisibilityMgr.EXPECT().RecordWorkflowExecutionStarted(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *manager.RecordWorkflowExecutionStartedRequest) error {
+				requireCreateTime(mutableState, request.VisibilityRequestBase)
+				return nil
+			},
+		)
+		s.NoError(s.execute(&tasks.StartExecutionVisibilityTask{
+			WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+			Version:     s.version,
+			TaskID:      59,
+		}))
+	})
+
+	s.Run("Upsert", func() {
+		execution, mutableState := newSkippedMutableState()
+		wt := addWorkflowTaskScheduledEvent(mutableState)
+		s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+			&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, wt.ScheduledEventID, wt.Version)}, nil)
+		s.mockVisibilityMgr.EXPECT().UpsertWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *manager.UpsertWorkflowExecutionRequest) error {
+				requireCreateTime(mutableState, request.VisibilityRequestBase)
+				return nil
+			},
+		)
+		s.NoError(s.execute(&tasks.UpsertExecutionVisibilityTask{
+			WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+			TaskID:      59,
+		}))
+	})
+
+	s.Run("Close", func() {
+		execution, mutableState := newSkippedMutableState()
+		wt := addWorkflowTaskScheduledEvent(mutableState)
+		event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
+		wt.StartedEventID = event.GetEventId()
+		event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
+		event = addCompleteWorkflowEvent(mutableState, event.GetEventId(), nil)
+		s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+			&persistence.GetWorkflowExecutionResponse{State: s.createPersistenceMutableState(mutableState, event.GetEventId(), event.GetVersion())}, nil)
+		s.mockVisibilityMgr.EXPECT().RecordWorkflowExecutionClosed(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *manager.RecordWorkflowExecutionClosedRequest) error {
+				requireCreateTime(mutableState, request.VisibilityRequestBase)
+				return nil
+			},
+		)
+		s.NoError(s.execute(&tasks.CloseExecutionVisibilityTask{
+			WorkflowKey: definition.NewWorkflowKey(s.namespaceID.String(), execution.GetWorkflowId(), execution.GetRunId()),
+			Version:     s.version,
+			TaskID:      59,
+		}))
+	})
+}
+
+func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_InheritedTimeSkipping_SetsCreateTime() {
+	const initialSkip = 3 * time.Hour
+	key := definition.NewWorkflowKey(s.namespaceID.String(), "some random ID", uuid.NewString())
+	mutableState := s.buildChasmMutableState(key, 5)
+	mutableState.ExecutionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+		InitialSkippedDuration: durationpb.New(initialSkip),
+	}
+	startTime := mutableState.ExecutionState.GetStartTime().AsTime()
+
+	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: mutableState}, nil)
+	s.mockVisibilityMgr.EXPECT().UpsertWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *manager.UpsertWorkflowExecutionRequest) error {
+			s.Equal(startTime, request.StartTime)
+			s.Equal(startTime.Add(-initialSkip), request.CreateTime)
+			return nil
+		},
+	)
+
+	s.NoError(s.execute(s.buildChasmVisTask(key, 5)))
+}
+
 func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_InvalidTask() {
 	key := definition.NewWorkflowKey(
 		s.namespaceID.String(),
@@ -596,7 +749,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_InvalidTask() {
 	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(&persistence.GetWorkflowExecutionResponse{State: mutableState}, nil)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 
 	// Case 2: invalid task with a different initial versioned transition
 	componentInitVT := mutableState.ChasmNodes["Visibility"].Metadata.InitialVersionedTransition
@@ -607,7 +760,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_InvalidTask() {
 	}
 
 	resp = s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_RunningExecution() {
@@ -658,7 +811,7 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_RunningExecution
 	)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
 }
 
 func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_ClosedExecution() {
@@ -691,7 +844,91 @@ func (s *visibilityQueueTaskExecutorSuite) TestProcessChasmTask_ClosedExecution(
 	)
 
 	resp := s.visibilityQueueTaskExecutor.Execute(context.Background(), s.newTaskExecutable(visibilityTask))
-	s.Nil(resp.ExecutionErr)
+	s.NoError(resp.ExecutionErr)
+}
+
+func TestApplyChasmOverriddenSystemFields(t *testing.T) {
+	creationTime := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	semanticTime := creationTime.Add(90 * time.Minute)
+
+	newRequestBase := func() *manager.VisibilityRequestBase {
+		return &manager.VisibilityRequestBase{
+			Execution:     &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "run"},
+			ExecutionTime: creationTime,
+			TaskQueue:     "base-tq",
+		}
+	}
+
+	t.Run("ExecutionTime and TaskQueue overrides applied", func(t *testing.T) {
+		requestBase := newRequestBase()
+		applyChasmOverriddenSystemFields(requestBase, map[string]chasm.VisibilityValue{
+			sadefs.ExecutionTime: chasm.VisibilityValueTime(semanticTime),
+			sadefs.TaskQueue:     chasm.VisibilityValueKeyword("override-tq"),
+		})
+		require.True(t, semanticTime.Equal(requestBase.ExecutionTime))
+		require.Equal(t, "override-tq", requestBase.TaskQueue)
+	})
+
+	t.Run("Parent and Root overrides create sub-executions", func(t *testing.T) {
+		requestBase := newRequestBase()
+		applyChasmOverriddenSystemFields(requestBase, map[string]chasm.VisibilityValue{
+			sadefs.ParentWorkflowID: chasm.VisibilityValueKeyword("parent-wf"),
+			sadefs.RootRunID:        chasm.VisibilityValueKeyword("root-run"),
+		})
+		require.Equal(t, "parent-wf", requestBase.ParentExecution.GetWorkflowId())
+		require.Equal(t, "root-run", requestBase.RootExecution.GetRunId())
+	})
+
+	t.Run("values are applied as-is without guards", func(t *testing.T) {
+		requestBase := newRequestBase()
+		applyChasmOverriddenSystemFields(requestBase, map[string]chasm.VisibilityValue{
+			sadefs.ExecutionTime: chasm.VisibilityValueTime(time.Time{}),
+		})
+		require.True(t, requestBase.ExecutionTime.IsZero())
+	})
+
+	t.Run("non-overridable field is ignored", func(t *testing.T) {
+		requestBase := newRequestBase()
+		require.NotPanics(t, func() {
+			applyChasmOverriddenSystemFields(requestBase, map[string]chasm.VisibilityValue{
+				sadefs.CloseTime: chasm.VisibilityValueTime(semanticTime),
+			})
+		})
+		require.True(t, creationTime.Equal(requestBase.ExecutionTime))
+	})
+}
+
+// TestChasmOverriddenSystemFieldsWriteBridgeCoversOverridableFields guards against drift: every
+// overridable system field must be handled by the write bridge, otherwise a registered override
+// would silently not be applied to the request base.
+func TestChasmOverriddenSystemFieldsWriteBridgeCoversOverridableFields(t *testing.T) {
+	sentinelTime := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	// project captures every field an override can write, avoiding proto-internal comparison.
+	project := func(rb *manager.VisibilityRequestBase) string {
+		return fmt.Sprintf("wf=%s run=%s type=%s start=%s exec=%s tq=%s pwf=%s prun=%s rwf=%s rrun=%s",
+			rb.Execution.GetWorkflowId(), rb.Execution.GetRunId(), rb.WorkflowTypeName,
+			rb.StartTime, rb.ExecutionTime, rb.TaskQueue,
+			rb.ParentExecution.GetWorkflowId(), rb.ParentExecution.GetRunId(),
+			rb.RootExecution.GetWorkflowId(), rb.RootExecution.GetRunId())
+	}
+	for field := range sadefs.ChasmOverridableSystem() {
+		t.Run(field, func(t *testing.T) {
+			var value chasm.VisibilityValue
+			switch sadefs.System()[field] {
+			case enumspb.INDEXED_VALUE_TYPE_DATETIME:
+				value = chasm.VisibilityValueTime(sentinelTime)
+			case enumspb.INDEXED_VALUE_TYPE_KEYWORD:
+				value = chasm.VisibilityValueKeyword("sentinel")
+			default:
+				t.Fatalf("unexpected value type for overridable field %q", field)
+			}
+			requestBase := &manager.VisibilityRequestBase{Execution: &commonpb.WorkflowExecution{}}
+			before := project(requestBase)
+			applyChasmOverriddenSystemFields(requestBase, map[string]chasm.VisibilityValue{field: value})
+			require.NotEqual(t, before, project(requestBase),
+				"write bridge applyChasmOverriddenSystemFields missing case for %q", field)
+		})
+	}
 }
 
 func (s *visibilityQueueTaskExecutorSuite) buildChasmMutableState(
@@ -845,6 +1082,8 @@ func (s *visibilityQueueTaskExecutorSuite) createVisibilityRequestBase(
 		Execution:        execution,
 		WorkflowTypeName: executionInfo.WorkflowTypeName,
 		StartTime:        timestamp.TimeValue(mutableState.GetExecutionState().GetStartTime()),
+		// Equal to StartTime because none of the tests using this helper are time skipped.
+		CreateTime:       timestamp.TimeValue(mutableState.GetExecutionState().GetStartTime()),
 		Status:           mutableState.GetExecutionState().GetStatus(),
 		ExecutionTime:    timestamp.TimeValue(executionInfo.GetExecutionTime()),
 		TaskID:           task.GetTaskID(),
@@ -904,6 +1143,8 @@ func (s *visibilityQueueTaskExecutorSuite) createRecordWorkflowExecutionClosedRe
 	searchAttributes map[string]any,
 ) gomock.Matcher {
 	executionInfo := mutableState.GetExecutionInfo()
+	executionDuration, err := mutableState.GetWorkflowExecutionDuration(context.Background())
+	s.NoError(err)
 	return protomock.Eq(&manager.RecordWorkflowExecutionClosedRequest{
 		VisibilityRequestBase: s.createVisibilityRequestBase(
 			namespaceName,
@@ -915,6 +1156,7 @@ func (s *visibilityQueueTaskExecutorSuite) createRecordWorkflowExecutionClosedRe
 			searchAttributes,
 		),
 		CloseTime:            timestamp.TimeValue(executionInfo.GetCloseTime()),
+		ExecutionDuration:    executionDuration,
 		HistoryLength:        mutableState.GetNextEventID() - 1,
 		HistorySizeBytes:     executionInfo.GetExecutionStats().GetHistorySize(),
 		StateTransitionCount: executionInfo.GetStateTransitionCount(),

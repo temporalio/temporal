@@ -1,53 +1,49 @@
 package tests
 
 import (
-	"context"
-	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
-	enumspb "go.temporal.io/api/enums/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
 	"go.temporal.io/api/operatorservice/v1"
 	"go.temporal.io/api/serviceerror"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/dynamicconfig"
 	commonnexus "go.temporal.io/server/common/nexus"
 	p "go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/tests/testcore"
 )
 
-func TestNexusEndpointsFunctionalSuite(t *testing.T) {
-	t.Parallel()
-	t.Run("Common", func(t *testing.T) {
-		s := new(CommonSuite)
-		suite.Run(t, s)
-	})
-	t.Run("Matching", func(t *testing.T) {
-		s := new(MatchingSuite)
-		suite.Run(t, s)
-	})
-	t.Run("Operator", func(t *testing.T) {
-		s := new(OperatorSuite)
-		suite.Run(t, s)
-	})
+func TestNexusEndpointsCommonSuite(t *testing.T) {
+	parallelsuite.Run(t, &CommonSuite{})
 }
 
-type NexusEndpointFunctionalSuite struct {
-	testcore.FunctionalTestBase
+func TestNexusEndpointsMatchingSuite(t *testing.T) {
+	parallelsuite.Run(t, &MatchingSuite{})
+}
+
+func TestNexusEndpointsOperatorSuite(t *testing.T) {
+	parallelsuite.Run(t, &OperatorSuite{})
 }
 
 type CommonSuite struct {
-	NexusEndpointFunctionalSuite
+	parallelsuite.Suite[*CommonSuite]
 }
 
 func (s *CommonSuite) TestListOrdering() {
+	// The nexus endpoints table is cluster-global; this test asserts exact table
+	// versions and entry counts, so it needs a cluster with no concurrent writers.
+	env := newNexusTestEnv(s.T(), false,
+		testcore.WithDynamicConfig(dynamicconfig.NexusEndpointListMaxPageSize, 1000),
+	)
+	ctx := s.Context()
+
 	// get initial table version since it has been modified by other tests
-	resp, err := s.GetTestCluster().MatchingClient().ListNexusEndpoints(testcore.NewContext(), &matchingservice.ListNexusEndpointsRequest{
+	resp, err := env.GetTestCluster().MatchingClient().ListNexusEndpoints(ctx, &matchingservice.ListNexusEndpointsRequest{
 		LastKnownTableVersion: 0,
 		PageSize:              0,
 	})
@@ -56,14 +52,13 @@ func (s *CommonSuite) TestListOrdering() {
 
 	// create some endpoints
 	numEndpoints := 40 // minimum number of endpoints to test, there may be more in DB from other tests
-	ctx := testcore.NewContext()
 	for range numEndpoints {
-		s.createNexusEndpoint(ctx, testcore.RandomizeStr("test-endpoint-name"))
+		env.createRandomNexusEndpoint(s.Context(), s.T())
 	}
 	tableVersion := initialTableVersion + int64(numEndpoints)
 
 	// list from persistence manager level
-	persistence := s.GetTestCluster().TestBase().NexusEndpointManager
+	persistence := env.GetTestCluster().TestBase().NexusEndpointManager
 	persistenceResp1, err := persistence.ListNexusEndpoints(ctx, &p.ListNexusEndpointsRequest{
 		LastKnownTableVersion: tableVersion,
 		PageSize:              numEndpoints / 2,
@@ -80,7 +75,7 @@ func (s *CommonSuite) TestListOrdering() {
 	s.Len(persistenceResp2.Entries, numEndpoints/2)
 
 	// list from matching level
-	matchingClient := s.GetTestCluster().MatchingClient()
+	matchingClient := env.GetTestCluster().MatchingClient()
 	matchingResp1, err := matchingClient.ListNexusEndpoints(ctx, &matchingservice.ListNexusEndpointsRequest{
 		LastKnownTableVersion: tableVersion,
 		PageSize:              int32(numEndpoints / 2),
@@ -97,13 +92,13 @@ func (s *CommonSuite) TestListOrdering() {
 	s.Len(matchingResp2.Entries, numEndpoints/2)
 
 	// list from operator level
-	operatorResp1, err := s.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{
+	operatorResp1, err := env.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{
 		PageSize: int32(numEndpoints / 2),
 	})
 	s.NoError(err)
 	s.Len(operatorResp1.Endpoints, numEndpoints/2)
 	s.NotNil(operatorResp1.NextPageToken)
-	operatorResp2, err := s.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{
+	operatorResp2, err := env.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{
 		PageSize:      int32(numEndpoints / 2),
 		NextPageToken: operatorResp1.NextPageToken,
 	})
@@ -121,27 +116,27 @@ func (s *CommonSuite) TestListOrdering() {
 }
 
 type MatchingSuite struct {
-	NexusEndpointFunctionalSuite
+	parallelsuite.Suite[*MatchingSuite]
 }
 
 func (s *MatchingSuite) TestCreate() {
-	ctx := testcore.NewContext()
+	env := newNexusTestEnv(s.T(), false)
+	ctx := s.Context()
 	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
-	entry := s.createNexusEndpoint(ctx, endpointName)
+	entry := env.createNexusEndpoint(s.Context(), s.T(), endpointName, "unused")
 	s.Equal(int64(1), entry.Version)
-	s.NotNil(entry.Endpoint.Clock)
-	s.NotNil(entry.Endpoint.CreatedTime)
+	s.NotNil(entry.CreatedTime)
 	s.NotEmpty(entry.Id)
-	s.Equal(entry.Endpoint.Spec.Name, endpointName)
-	s.Equal(entry.Endpoint.Spec.Target.GetWorker().NamespaceId, s.NamespaceID().String())
+	s.Equal(entry.Spec.Name, endpointName)
+	s.Equal(entry.Spec.Target.GetWorker().Namespace, env.Namespace().String())
 
-	_, err := s.GetTestCluster().MatchingClient().CreateNexusEndpoint(ctx, &matchingservice.CreateNexusEndpointRequest{
+	_, err := env.GetTestCluster().MatchingClient().CreateNexusEndpoint(ctx, &matchingservice.CreateNexusEndpointRequest{
 		Spec: &persistencespb.NexusEndpointSpec{
 			Name: endpointName,
 			Target: &persistencespb.NexusEndpointTarget{
 				Variant: &persistencespb.NexusEndpointTarget_Worker_{
 					Worker: &persistencespb.NexusEndpointTarget_Worker{
-						NamespaceId: s.NamespaceID().String(),
+						NamespaceId: env.NamespaceID().String(),
 						TaskQueue:   "dont-care",
 					},
 				},
@@ -153,14 +148,13 @@ func (s *MatchingSuite) TestCreate() {
 }
 
 func (s *MatchingSuite) TestUpdate() {
-	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
+	env := newNexusTestEnv(s.T(), false)
 	updatedName := testcore.RandomizedNexusEndpoint(s.T().Name() + "-updated")
-	ctx := testcore.NewContext()
-	endpoint := s.createNexusEndpoint(ctx, endpointName)
+	endpoint := env.createRandomNexusEndpoint(s.Context(), s.T())
 	type testcase struct {
 		name      string
 		request   *matchingservice.UpdateNexusEndpointRequest
-		assertion func(*matchingservice.UpdateNexusEndpointResponse, error)
+		assertion func(*MatchingSuite, *matchingservice.UpdateNexusEndpointResponse, error)
 	}
 	testCases := []testcase{
 		{
@@ -173,14 +167,14 @@ func (s *MatchingSuite) TestUpdate() {
 					Target: &persistencespb.NexusEndpointTarget{
 						Variant: &persistencespb.NexusEndpointTarget_Worker_{
 							Worker: &persistencespb.NexusEndpointTarget_Worker{
-								NamespaceId: s.NamespaceID().String(),
-								TaskQueue:   s.defaultTaskQueue().Name,
+								NamespaceId: env.NamespaceID().String(),
+								TaskQueue:   env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *matchingservice.UpdateNexusEndpointResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.UpdateNexusEndpointResponse, err error) {
 				s.NoError(err)
 				s.NotNil(resp.Entry)
 				s.Equal(int64(2), resp.Entry.Version)
@@ -198,14 +192,14 @@ func (s *MatchingSuite) TestUpdate() {
 					Target: &persistencespb.NexusEndpointTarget{
 						Variant: &persistencespb.NexusEndpointTarget_Worker_{
 							Worker: &persistencespb.NexusEndpointTarget_Worker{
-								NamespaceId: s.NamespaceID().String(),
-								TaskQueue:   s.defaultTaskQueue().Name,
+								NamespaceId: env.NamespaceID().String(),
+								TaskQueue:   env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *matchingservice.UpdateNexusEndpointResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.UpdateNexusEndpointResponse, err error) {
 				var notFoundErr *serviceerror.NotFound
 				s.ErrorAs(err, &notFoundErr)
 			},
@@ -220,43 +214,42 @@ func (s *MatchingSuite) TestUpdate() {
 					Target: &persistencespb.NexusEndpointTarget{
 						Variant: &persistencespb.NexusEndpointTarget_Worker_{
 							Worker: &persistencespb.NexusEndpointTarget_Worker{
-								NamespaceId: s.NamespaceID().String(),
-								TaskQueue:   s.defaultTaskQueue().Name,
+								NamespaceId: env.NamespaceID().String(),
+								TaskQueue:   env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *matchingservice.UpdateNexusEndpointResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.UpdateNexusEndpointResponse, err error) {
 				var fpErr *serviceerror.FailedPrecondition
 				s.ErrorAs(err, &fpErr)
 			},
 		},
 	}
 
-	matchingClient := s.GetTestCluster().MatchingClient()
+	matchingClient := env.GetTestCluster().MatchingClient()
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			resp, err := matchingClient.UpdateNexusEndpoint(testcore.NewContext(), tc.request)
-			tc.assertion(resp, err)
+		s.RunSequential(tc.name, func(s *MatchingSuite) {
+			resp, err := matchingClient.UpdateNexusEndpoint(s.Context(), tc.request)
+			tc.assertion(s, resp, err)
 		})
 	}
 }
 
 func (s *MatchingSuite) TestDelete() {
-	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
-	ctx := testcore.NewContext()
-	endpoint := s.createNexusEndpoint(ctx, endpointName)
+	env := newNexusTestEnv(s.T(), false)
+	endpoint := env.createRandomNexusEndpoint(s.Context(), s.T())
 	type testcase struct {
 		name       string
 		endpointID string
-		assertion  func(*matchingservice.DeleteNexusEndpointResponse, error)
+		assertion  func(*MatchingSuite, *matchingservice.DeleteNexusEndpointResponse, error)
 	}
 	testCases := []testcase{
 		{
 			name:       "invalid delete: not found",
 			endpointID: "missing-endpoint",
-			assertion: func(resp *matchingservice.DeleteNexusEndpointResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.DeleteNexusEndpointResponse, err error) {
 				var notFoundErr *serviceerror.NotFound
 				s.ErrorAs(err, &notFoundErr)
 			},
@@ -264,34 +257,40 @@ func (s *MatchingSuite) TestDelete() {
 		{
 			name:       "valid delete",
 			endpointID: endpoint.Id,
-			assertion: func(resp *matchingservice.DeleteNexusEndpointResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.DeleteNexusEndpointResponse, err error) {
 				s.NoError(err)
 			},
 		},
 	}
 
-	matchingClient := s.GetTestCluster().MatchingClient()
+	matchingClient := env.GetTestCluster().MatchingClient()
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
+		s.RunSequential(tc.name, func(s *MatchingSuite) {
 			resp, err := matchingClient.DeleteNexusEndpoint(
-				testcore.NewContext(),
+				s.Context(),
 				&matchingservice.DeleteNexusEndpointRequest{
 					Id: tc.endpointID,
 				})
-			tc.assertion(resp, err)
+			tc.assertion(s, resp, err)
 		})
 	}
 }
 
 func (s *MatchingSuite) TestList() {
-	ctx := testcore.NewContext()
+	// The nexus endpoints table is cluster-global; this test asserts exact entry
+	// ordering and counts, so it needs a cluster with no concurrent writers.
+	env := newNexusTestEnv(s.T(), false,
+		testcore.WithDynamicConfig(dynamicconfig.NexusEndpointListMaxPageSize, 1000),
+	)
+	ctx := s.Context()
+
 	// initialize some endpoints
-	s.createNexusEndpoint(ctx, "list-test-endpoint0")
-	s.createNexusEndpoint(ctx, "list-test-endpoint1")
-	s.createNexusEndpoint(ctx, "list-test-endpoint2")
+	env.createRandomNexusEndpoint(s.Context(), s.T())
+	env.createRandomNexusEndpoint(s.Context(), s.T())
+	env.createRandomNexusEndpoint(s.Context(), s.T())
 
 	// get expected table version and endpoints for the course of the tests
-	matchingClient := s.GetTestCluster().MatchingClient()
+	matchingClient := env.GetTestCluster().MatchingClient()
 	resp, err := matchingClient.ListNexusEndpoints(
 		ctx,
 		&matchingservice.ListNexusEndpointsRequest{
@@ -308,7 +307,7 @@ func (s *MatchingSuite) TestList() {
 	type testcase struct {
 		name      string
 		request   *matchingservice.ListNexusEndpointsRequest
-		assertion func(*matchingservice.ListNexusEndpointsResponse, error)
+		assertion func(*MatchingSuite, *matchingservice.ListNexusEndpointsResponse, error)
 	}
 	testCases := []testcase{
 		{
@@ -319,7 +318,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  false,
 				PageSize:              2,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Equal(tableVersion, resp.TableVersion)
 				s.Equal([]byte(endpointsOrdered[2].Id), resp.NextPageToken)
@@ -334,7 +333,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  true,
 				PageSize:              3,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Equal(tableVersion, resp.TableVersion)
 				s.ProtoElementsMatch(resp.Entries, endpointsOrdered[0:3])
@@ -348,7 +347,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  false,
 				PageSize:              2,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				var failedPreErr *serviceerror.FailedPrecondition
 				s.ErrorAs(err, &failedPreErr)
 			},
@@ -361,7 +360,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  false,
 				PageSize:              2,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				var failedPreErr *serviceerror.FailedPrecondition
 				s.ErrorAs(err, &failedPreErr)
 			},
@@ -374,7 +373,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  false,
 				PageSize:              2,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Equal(tableVersion, resp.TableVersion)
 				s.ProtoEqual(resp.Entries[0], endpointsOrdered[2])
@@ -388,7 +387,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  true,
 				PageSize:              2,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				var invalidErr *serviceerror.InvalidArgument
 				s.ErrorAs(err, &invalidErr)
 			},
@@ -401,7 +400,7 @@ func (s *MatchingSuite) TestList() {
 				Wait:                  true,
 				PageSize:              3,
 			},
-			assertion: func(resp *matchingservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *MatchingSuite, resp *matchingservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Equal(tableVersion+1, resp.TableVersion)
 				s.NotNil(resp.NextPageToken)
@@ -411,19 +410,23 @@ func (s *MatchingSuite) TestList() {
 	}
 
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			ctx := testcore.NewContext()
-			listReqDone := make(chan struct{})
+		s.RunSequential(tc.name, func(s *MatchingSuite) {
+			ctx := s.Context()
+			type listResult struct {
+				response *matchingservice.ListNexusEndpointsResponse
+				err      error
+			}
+			results := make(chan listResult, 1)
 			go func() {
-				defer close(listReqDone)
 				resp, err := matchingClient.ListNexusEndpoints(ctx, tc.request) //nolint:revive
-				tc.assertion(resp, err)
+				results <- listResult{response: resp, err: err}
 			}()
 			if tc.request.Wait && tc.request.NextPageToken == nil && tc.request.LastKnownTableVersion != 0 {
-				s.createNexusEndpoint(ctx, "new-endpoint")
+				env.createNexusEndpoint(ctx, s.T(), env.Tv().NexusEndpointName(), "unused")
 			}
 			select {
-			case <-listReqDone:
+			case result := <-results:
+				tc.assertion(s, result.response, result.err)
 			case <-ctx.Done():
 				s.Fail("timed out waiting for list nexus endpoints request to complete")
 			}
@@ -432,15 +435,16 @@ func (s *MatchingSuite) TestList() {
 }
 
 type OperatorSuite struct {
-	NexusEndpointFunctionalSuite
+	parallelsuite.Suite[*OperatorSuite]
 }
 
 func (s *OperatorSuite) TestCreate() {
+	env := newNexusTestEnv(s.T(), false)
 	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
 	type testcase struct {
 		name      string
 		request   *operatorservice.CreateNexusEndpointRequest
-		assertion func(*operatorservice.CreateNexusEndpointResponse, error)
+		assertion func(*OperatorSuite, *operatorservice.CreateNexusEndpointResponse, error)
 	}
 	testCases := []testcase{
 		{
@@ -451,14 +455,14 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.NoError(err)
 				s.NotNil(resp.Endpoint)
 				s.Equal(int64(1), resp.Endpoint.Version)
@@ -466,7 +470,7 @@ func (s *OperatorSuite) TestCreate() {
 				s.NotNil(resp.Endpoint.CreatedTime)
 				s.NotEmpty(resp.Endpoint.Id)
 				s.Equal(resp.Endpoint.Spec.Name, endpointName)
-				s.Equal(resp.Endpoint.Spec.Target.GetWorker().Namespace, s.Namespace().String())
+				s.Equal(resp.Endpoint.Spec.Target.GetWorker().Namespace, env.Namespace().String())
 				s.Equal("/"+commonnexus.RouteDispatchNexusTaskByEndpoint.Path(resp.Endpoint.Id), resp.Endpoint.UrlPrefix)
 			},
 		},
@@ -478,14 +482,14 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				var existsErr *serviceerror.AlreadyExists
 				s.ErrorAs(err, &existsErr)
 			},
@@ -497,14 +501,14 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "endpoint name not set")
 			},
@@ -517,14 +521,14 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "endpoint name exceeds length limit")
 			},
@@ -537,14 +541,14 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "endpoint name must match the regex")
 			},
@@ -557,13 +561,13 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								TaskQueue: s.defaultTaskQueue().Name,
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "target namespace not set")
 			},
@@ -577,13 +581,13 @@ func (s *OperatorSuite) TestCreate() {
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
 								Namespace: "missing-namespace",
-								TaskQueue: s.defaultTaskQueue().Name,
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				var preCondErr *serviceerror.FailedPrecondition
 				s.ErrorAs(err, &preCondErr)
 			},
@@ -596,13 +600,13 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
+								Namespace: env.Namespace().String(),
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "taskQueue is not set")
 			},
@@ -615,14 +619,14 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
+								Namespace: env.Namespace().String(),
 								TaskQueue: string(make([]byte, 1005)),
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "taskQueue length exceeds limit")
 			},
@@ -639,7 +643,7 @@ func (s *OperatorSuite) TestCreate() {
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "empty target URL")
 			},
@@ -658,7 +662,7 @@ func (s *OperatorSuite) TestCreate() {
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "URL length exceeds limit")
 			},
@@ -677,7 +681,7 @@ func (s *OperatorSuite) TestCreate() {
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "invalid target URL: parse")
 			},
@@ -696,7 +700,7 @@ func (s *OperatorSuite) TestCreate() {
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "invalid target URL scheme:")
 			},
@@ -709,8 +713,8 @@ func (s *OperatorSuite) TestCreate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
@@ -719,7 +723,7 @@ func (s *OperatorSuite) TestCreate() {
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.CreateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.CreateNexusEndpointResponse, err error) {
 				s.ErrorAs(err, new(*serviceerror.InvalidArgument))
 				s.ErrorContains(err, "description size exceeds limit of 20000")
 			},
@@ -727,22 +731,21 @@ func (s *OperatorSuite) TestCreate() {
 	}
 
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			resp, err := s.OperatorClient().CreateNexusEndpoint(testcore.NewContext(), tc.request)
-			tc.assertion(resp, err)
+		s.RunSequential(tc.name, func(s *OperatorSuite) {
+			resp, err := env.OperatorClient().CreateNexusEndpoint(s.Context(), tc.request)
+			tc.assertion(s, resp, err)
 		})
 	}
 }
 
 func (s *OperatorSuite) TestUpdate() {
-	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
+	env := newNexusTestEnv(s.T(), false)
 	updatedName := testcore.RandomizedNexusEndpoint(s.T().Name() + "-updated")
-	ctx := testcore.NewContext()
-	endpoint := s.createNexusEndpoint(ctx, endpointName)
+	endpoint := env.createRandomNexusEndpoint(s.Context(), s.T())
 	type testcase struct {
 		name      string
 		request   *operatorservice.UpdateNexusEndpointRequest
-		assertion func(*operatorservice.UpdateNexusEndpointResponse, error)
+		assertion func(*OperatorSuite, *operatorservice.UpdateNexusEndpointResponse, error)
 	}
 	testCases := []testcase{
 		{
@@ -755,14 +758,14 @@ func (s *OperatorSuite) TestUpdate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.UpdateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.UpdateNexusEndpointResponse, err error) {
 				s.NoError(err)
 				s.NotNil(resp.Endpoint)
 				s.Equal(int64(2), resp.Endpoint.Version)
@@ -780,14 +783,14 @@ func (s *OperatorSuite) TestUpdate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.UpdateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.UpdateNexusEndpointResponse, err error) {
 				var notFoundErr *serviceerror.NotFound
 				s.ErrorAs(err, &notFoundErr)
 			},
@@ -802,14 +805,14 @@ func (s *OperatorSuite) TestUpdate() {
 					Target: &nexuspb.EndpointTarget{
 						Variant: &nexuspb.EndpointTarget_Worker_{
 							Worker: &nexuspb.EndpointTarget_Worker{
-								Namespace: s.Namespace().String(),
-								TaskQueue: s.defaultTaskQueue().Name,
+								Namespace: env.Namespace().String(),
+								TaskQueue: env.Tv().TaskQueue().Name,
 							},
 						},
 					},
 				},
 			},
-			assertion: func(resp *operatorservice.UpdateNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.UpdateNexusEndpointResponse, err error) {
 				var fpErr *serviceerror.FailedPrecondition
 				s.ErrorAs(err, &fpErr)
 			},
@@ -817,26 +820,26 @@ func (s *OperatorSuite) TestUpdate() {
 	}
 
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			resp, err := s.OperatorClient().UpdateNexusEndpoint(testcore.NewContext(), tc.request)
-			tc.assertion(resp, err)
+		s.RunSequential(tc.name, func(s *OperatorSuite) {
+			resp, err := env.OperatorClient().UpdateNexusEndpoint(s.Context(), tc.request)
+			tc.assertion(s, resp, err)
 		})
 	}
 }
 
 func (s *OperatorSuite) TestDelete() {
-	ctx := testcore.NewContext()
-	endpoint := s.createNexusEndpoint(ctx, "endpoint-to-delete-operator")
+	env := newNexusTestEnv(s.T(), false)
+	endpoint := env.createRandomNexusEndpoint(s.Context(), s.T())
 	type testcase struct {
 		name      string
 		serviceId string
-		assertion func(*operatorservice.DeleteNexusEndpointResponse, error)
+		assertion func(*OperatorSuite, *operatorservice.DeleteNexusEndpointResponse, error)
 	}
 	testCases := []testcase{
 		{
 			name:      "invalid delete: not found",
 			serviceId: uuid.NewString(),
-			assertion: func(resp *operatorservice.DeleteNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.DeleteNexusEndpointResponse, err error) {
 				var notFoundErr *serviceerror.NotFound
 				s.ErrorAs(err, &notFoundErr)
 			},
@@ -844,39 +847,45 @@ func (s *OperatorSuite) TestDelete() {
 		{
 			name:      "valid delete",
 			serviceId: endpoint.Id,
-			assertion: func(resp *operatorservice.DeleteNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.DeleteNexusEndpointResponse, err error) {
 				s.NoError(err)
 			},
 		},
 	}
 
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			resp, err := s.OperatorClient().DeleteNexusEndpoint(
-				testcore.NewContext(),
+		s.RunSequential(tc.name, func(s *OperatorSuite) {
+			resp, err := env.OperatorClient().DeleteNexusEndpoint(
+				s.Context(),
 				&operatorservice.DeleteNexusEndpointRequest{
 					Id:      tc.serviceId,
 					Version: 1,
 				})
-			tc.assertion(resp, err)
+			tc.assertion(s, resp, err)
 		})
 	}
 }
 
 func (s *OperatorSuite) TestList() {
-	ctx := testcore.NewContext()
+	// The nexus endpoints table is cluster-global; this test asserts exact entry
+	// ordering, so it needs a cluster with no concurrent writers.
+	env := newNexusTestEnv(s.T(), false,
+		testcore.WithDynamicConfig(dynamicconfig.NexusEndpointListMaxPageSize, 1000),
+	)
+	ctx := s.Context()
+
 	// initialize some endpoints
-	s.createNexusEndpoint(ctx, "operator-list-test-service0")
-	s.createNexusEndpoint(ctx, "operator-list-test-service1")
-	entryToFilter := s.createNexusEndpoint(ctx, "operator-list-test-service2")
+	env.createRandomNexusEndpoint(s.Context(), s.T())
+	env.createRandomNexusEndpoint(s.Context(), s.T())
+	entryToFilter := env.createRandomNexusEndpoint(s.Context(), s.T())
 
 	// get ordered endpoints for the course of the tests
-	resp, err := s.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{})
+	resp, err := env.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{})
 	s.NoError(err)
 	s.NotNil(resp)
 	endpointsOrdered := resp.Endpoints
 
-	resp, err = s.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{PageSize: 2})
+	resp, err = env.OperatorClient().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{PageSize: 2})
 	s.NoError(err)
 	s.NotNil(resp)
 	nextPageToken := resp.NextPageToken
@@ -884,7 +893,7 @@ func (s *OperatorSuite) TestList() {
 	type testcase struct {
 		name      string
 		request   *operatorservice.ListNexusEndpointsRequest
-		assertion func(*operatorservice.ListNexusEndpointsResponse, error)
+		assertion func(*OperatorSuite, *operatorservice.ListNexusEndpointsResponse, error)
 	}
 	testCases := []testcase{
 		{
@@ -893,7 +902,7 @@ func (s *OperatorSuite) TestList() {
 				NextPageToken: nil,
 				PageSize:      2,
 			},
-			assertion: func(resp *operatorservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Equal(nextPageToken, resp.NextPageToken)
 				s.ProtoElementsMatch(resp.Endpoints, endpointsOrdered[0:2])
@@ -905,7 +914,7 @@ func (s *OperatorSuite) TestList() {
 				NextPageToken: nextPageToken,
 				PageSize:      2,
 			},
-			assertion: func(resp *operatorservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.ProtoEqual(resp.Endpoints[0], endpointsOrdered[2])
 			},
@@ -913,7 +922,7 @@ func (s *OperatorSuite) TestList() {
 		{
 			name:    "list with no page size",
 			request: &operatorservice.ListNexusEndpointsRequest{},
-			assertion: func(resp *operatorservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.NotEmpty(resp.Endpoints)
 			},
@@ -923,13 +932,13 @@ func (s *OperatorSuite) TestList() {
 			request: &operatorservice.ListNexusEndpointsRequest{
 				NextPageToken: nil,
 				PageSize:      2,
-				Name:          entryToFilter.Endpoint.Spec.Name,
+				Name:          entryToFilter.Spec.Name,
 			},
-			assertion: func(resp *operatorservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Nil(resp.NextPageToken)
 				s.Len(resp.Endpoints, 1)
-				s.Equal(resp.Endpoints[0].Spec.Name, entryToFilter.Endpoint.Spec.Name)
+				s.Equal(resp.Endpoints[0].Spec.Name, entryToFilter.Spec.Name)
 			},
 		},
 		{
@@ -939,7 +948,7 @@ func (s *OperatorSuite) TestList() {
 				PageSize:      2,
 				Name:          "missing-endpoint",
 			},
-			assertion: func(resp *operatorservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.ListNexusEndpointsResponse, err error) {
 				s.NoError(err)
 				s.Nil(resp.NextPageToken)
 				s.Empty(resp.Endpoints)
@@ -951,7 +960,7 @@ func (s *OperatorSuite) TestList() {
 				NextPageToken: nil,
 				PageSize:      1005,
 			},
-			assertion: func(resp *operatorservice.ListNexusEndpointsResponse, err error) {
+			assertion: func(s *OperatorSuite, resp *operatorservice.ListNexusEndpointsResponse, err error) {
 				var invalidErr *serviceerror.InvalidArgument
 				s.ErrorAs(err, &invalidErr)
 			},
@@ -959,22 +968,21 @@ func (s *OperatorSuite) TestList() {
 	}
 
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			resp, err := s.OperatorClient().ListNexusEndpoints(testcore.NewContext(), tc.request)
-			tc.assertion(resp, err)
+		s.RunSequential(tc.name, func(s *OperatorSuite) {
+			resp, err := env.OperatorClient().ListNexusEndpoints(s.Context(), tc.request)
+			tc.assertion(s, resp, err)
 		})
 	}
 }
 
 func (s *OperatorSuite) TestGet() {
-	endpointName := testcore.RandomizedNexusEndpoint(s.T().Name())
-	ctx := testcore.NewContext()
-	endpoint := s.createNexusEndpoint(ctx, endpointName)
+	env := newNexusTestEnv(s.T(), false)
+	endpoint := env.createRandomNexusEndpoint(s.Context(), s.T())
 
 	type testcase struct {
 		name      string
 		request   *operatorservice.GetNexusEndpointRequest
-		assertion func(*operatorservice.GetNexusEndpointResponse, error)
+		assertion func(*OperatorSuite, *operatorservice.GetNexusEndpointResponse, error)
 	}
 	testCases := []testcase{
 		{
@@ -982,14 +990,14 @@ func (s *OperatorSuite) TestGet() {
 			request: &operatorservice.GetNexusEndpointRequest{
 				Id: endpoint.Id,
 			},
-			assertion: func(response *operatorservice.GetNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, response *operatorservice.GetNexusEndpointResponse, err error) {
 				s.NoError(err)
 				s.Equal(endpoint.Id, response.Endpoint.Id)
 				s.Equal(endpoint.Version, response.Endpoint.Version)
-				s.Equal(endpoint.Endpoint.CreatedTime, response.Endpoint.CreatedTime)
-				s.Equal(endpoint.Endpoint.Spec.Name, response.Endpoint.Spec.Name)
-				s.Equal(endpoint.Endpoint.Spec.Target.GetWorker().NamespaceId, s.GetNamespaceID(response.Endpoint.Spec.Target.GetWorker().Namespace))
-				s.Equal(endpoint.Endpoint.Spec.Target.GetWorker().TaskQueue, response.Endpoint.Spec.Target.GetWorker().TaskQueue)
+				s.Equal(endpoint.CreatedTime, response.Endpoint.CreatedTime)
+				s.Equal(endpoint.Spec.Name, response.Endpoint.Spec.Name)
+				s.Equal(endpoint.Spec.Target.GetWorker().Namespace, response.Endpoint.Spec.Target.GetWorker().Namespace)
+				s.Equal(endpoint.Spec.Target.GetWorker().TaskQueue, response.Endpoint.Spec.Target.GetWorker().TaskQueue)
 			},
 		},
 		{
@@ -997,7 +1005,7 @@ func (s *OperatorSuite) TestGet() {
 			request: &operatorservice.GetNexusEndpointRequest{
 				Id: uuid.NewString(),
 			},
-			assertion: func(response *operatorservice.GetNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, response *operatorservice.GetNexusEndpointResponse, err error) {
 				var notFoundErr *serviceerror.NotFound
 				s.ErrorAs(err, &notFoundErr)
 			},
@@ -1005,43 +1013,16 @@ func (s *OperatorSuite) TestGet() {
 		{
 			name:    "invalid: endpoint ID not set",
 			request: &operatorservice.GetNexusEndpointRequest{},
-			assertion: func(response *operatorservice.GetNexusEndpointResponse, err error) {
+			assertion: func(s *OperatorSuite, response *operatorservice.GetNexusEndpointResponse, err error) {
 				s.ErrorContains(err, "endpoint ID not set")
 			},
 		},
 	}
 
 	for _, tc := range testCases {
-		s.T().Run(tc.name, func(t *testing.T) {
-			resp, err := s.OperatorClient().GetNexusEndpoint(testcore.NewContext(), tc.request)
-			tc.assertion(resp, err)
+		s.RunSequential(tc.name, func(s *OperatorSuite) {
+			resp, err := env.OperatorClient().GetNexusEndpoint(s.Context(), tc.request)
+			tc.assertion(s, resp, err)
 		})
 	}
-}
-
-func (s *NexusEndpointFunctionalSuite) defaultTaskQueue() *taskqueuepb.TaskQueue {
-	name := fmt.Sprintf("functional-queue-%v", s.T().Name())
-	return &taskqueuepb.TaskQueue{Name: name, Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
-}
-
-func (s *NexusEndpointFunctionalSuite) createNexusEndpoint(ctx context.Context, name string) *persistencespb.NexusEndpointEntry {
-	resp, err := s.GetTestCluster().MatchingClient().CreateNexusEndpoint(
-		ctx,
-		&matchingservice.CreateNexusEndpointRequest{
-			Spec: &persistencespb.NexusEndpointSpec{
-				Name: name,
-				Target: &persistencespb.NexusEndpointTarget{
-					Variant: &persistencespb.NexusEndpointTarget_Worker_{
-						Worker: &persistencespb.NexusEndpointTarget_Worker{
-							NamespaceId: s.NamespaceID().String(),
-							TaskQueue:   s.defaultTaskQueue().Name,
-						},
-					},
-				},
-			},
-		})
-
-	s.NoError(err)
-	s.NotNil(resp.Entry)
-	return resp.Entry
 }

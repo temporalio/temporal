@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"sync/atomic"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -22,7 +21,6 @@ import (
 	"go.temporal.io/server/common/namespace"
 	commonnexus "go.temporal.io/server/common/nexus"
 	"go.temporal.io/server/common/nexus/nexusrpc"
-	"go.temporal.io/server/common/resource"
 	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.uber.org/fx"
 )
@@ -41,52 +39,28 @@ type operationTaskHandlerOptions struct {
 type operationInvocationTaskHandlerOptions struct {
 	fx.In
 
-	Config                 *Config
-	NamespaceRegistry      namespace.Registry
-	MetricsHandler         metrics.Handler
-	Logger                 log.Logger
+	InvocationTaskHandlerOptions
 	CallbackTokenGenerator *commonnexus.CallbackTokenGenerator
-	ClientProvider         ClientProvider
-	EndpointRegistry       commonnexus.EndpointRegistry
-	HTTPTraceProvider      commonnexus.HTTPClientTraceProvider
-	HistoryClient          resource.HistoryClient
-	ChasmRegistry          *chasm.Registry
 }
 
 type operationInvocationTaskHandler struct {
 	chasm.SideEffectTaskHandlerBase[*nexusoperationpb.InvocationTask]
 
-	config                 *Config
-	namespaceRegistry      namespace.Registry
-	metricsHandler         metrics.Handler
-	logger                 log.Logger
+	nexusTaskHandlerBase
 	callbackTokenGenerator *commonnexus.CallbackTokenGenerator
-	clientProvider         ClientProvider
-	endpointRegistry       commonnexus.EndpointRegistry
-	httpTraceProvider      commonnexus.HTTPClientTraceProvider
-	historyClient          resource.HistoryClient
-	chasmRegistry          *chasm.Registry
 }
 
 func newOperationInvocationTaskHandler(opts operationInvocationTaskHandlerOptions) *operationInvocationTaskHandler {
 	return &operationInvocationTaskHandler{
-		config:                 opts.Config,
-		namespaceRegistry:      opts.NamespaceRegistry,
-		metricsHandler:         opts.MetricsHandler,
-		logger:                 opts.Logger,
+		nexusTaskHandlerBase:   opts.toBase(),
 		callbackTokenGenerator: opts.CallbackTokenGenerator,
-		clientProvider:         opts.ClientProvider,
-		endpointRegistry:       opts.EndpointRegistry,
-		httpTraceProvider:      opts.HTTPTraceProvider,
-		historyClient:          opts.HistoryClient,
-		chasmRegistry:          opts.ChasmRegistry,
 	}
 }
 
 func (h *operationInvocationTaskHandler) Validate(
 	_ chasm.Context,
 	op *Operation,
-	_ chasm.TaskAttributes,
+	_ chasm.TaskInvocation,
 	task *nexusoperationpb.InvocationTask,
 ) (bool, error) {
 	isValid := op.Status == nexusoperationpb.OPERATION_STATUS_SCHEDULED && op.GetAttempt() == task.GetAttempt()
@@ -96,7 +70,7 @@ func (h *operationInvocationTaskHandler) Validate(
 func (h *operationInvocationTaskHandler) Execute(
 	ctx context.Context,
 	opRef chasm.ComponentRef,
-	attrs chasm.TaskAttributes,
+	_ chasm.TaskAttributes,
 	task *nexusoperationpb.InvocationTask,
 ) error {
 	ns, err := h.namespaceRegistry.GetNamespaceByID(namespace.ID(opRef.NamespaceID))
@@ -114,7 +88,7 @@ func (h *operationInvocationTaskHandler) Execute(
 		if _, ok := errors.AsType[*serviceerror.NotFound](err); ok {
 			h.logger.Error("endpoint not found while processing invocation task", tag.Error(err))
 			handlerErr := nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
-			result, err := newInvocationResult(nil, handlerErr)
+			result, err := newInvocationResult(nil, nil, handlerErr)
 			if err != nil {
 				return fmt.Errorf("failed to construct invocation result: %w", err)
 			}
@@ -127,7 +101,7 @@ func (h *operationInvocationTaskHandler) Execute(
 		return err
 	}
 
-	callbackURL, err := buildCallbackURL(h.config.UseSystemCallbackURL(), h.config.CallbackURLTemplate(), ns, endpoint)
+	callbackURL, err := buildCallbackURL(h.config.CallbackURLTemplate(), ns, endpoint)
 	if err != nil {
 		return fmt.Errorf("failed to build callback URL: %w", err)
 	}
@@ -138,15 +112,15 @@ func (h *operationInvocationTaskHandler) Execute(
 	}
 
 	elapsed := args.currentTime.Sub(args.scheduledTime)
-	callTimeout := h.config.RequestTimeout(ns.Name().String(), attrs.Destination)
-	var timeoutType enumspb.TimeoutType
-	// Adjust timeout based on remaining operation timeouts.
+	// The request is bound by the remaining operation timeout and the task deadline (see setupCallContext).
 	// ScheduleToStart takes precedence over ScheduleToClose since it is already capped by it.
+	remainingOpTimeout := maxDuration
+	var timeoutType enumspb.TimeoutType
 	if args.scheduleToStartTimeout > 0 {
-		callTimeout = min(callTimeout, args.scheduleToStartTimeout-elapsed)
+		remainingOpTimeout = args.scheduleToStartTimeout - elapsed
 		timeoutType = enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START
 	} else if args.scheduleToCloseTimeout > 0 {
-		callTimeout = min(callTimeout, args.scheduleToCloseTimeout-elapsed)
+		remainingOpTimeout = args.scheduleToCloseTimeout - elapsed
 		timeoutType = enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE
 	}
 
@@ -169,11 +143,8 @@ func (h *operationInvocationTaskHandler) Execute(
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
 	defer cancel()
-	// Set this value on the parent context so that our custom HTTP caller can mutate it since we cannot
-	// access response headers directly.
-	callCtx = context.WithValue(callCtx, commonnexus.FailureSourceContextKey, &atomic.Value{})
 
 	options := nexus.StartOperationOptions{
 		Header:      header,
@@ -185,7 +156,29 @@ func (h *operationInvocationTaskHandler) Execute(
 		Links: args.nexusLinks,
 	}
 
-	invocation, err := h.newInvocation(callCtx, ns, endpoint, opRef, args, task, callTimeout, timeoutType)
+	traceCtx := invocationTraceContext{
+		operationTag:      "StartOperation",
+		namespaceName:     ns.Name().String(),
+		targetNamespaceID: endpoint.GetEndpoint().GetSpec().GetTarget().GetWorker().GetNamespaceId(),
+		requestID:         args.requestID,
+		operation:         args.operation,
+		endpointName:      args.endpointName,
+		workflowID:        opRef.BusinessID,
+		runID:             opRef.RunID,
+		attemptStart:      args.currentTime.UTC(),
+		attempt:           task.GetAttempt(),
+	}
+
+	invocation, err := h.newInvocation(
+		callCtx,
+		ns,
+		endpoint,
+		traceCtx.endpointName,
+		args.service,
+		remainingOpTimeout,
+		timeoutType,
+		traceCtx,
+	)
 	if err != nil {
 		return fmt.Errorf("failed to construct invocation: %w", err)
 	}
@@ -197,9 +190,21 @@ func (h *operationInvocationTaskHandler) Execute(
 	}
 	failureSource := failureSourceFromContext(callCtx)
 
-	h.recordStartCallOutcome(callCtx, ns, endpoint, args, response, callErr, callDuration, failureSource)
+	h.recordCallOutcome(endpoint, startCallOutcomeTag(callCtx, response, callErr), callErr, callDuration, failureSource, traceCtx)
 
-	result, err := newInvocationResult(response, callErr)
+	if h.config.EnableOutboundTaskThrottleController() && h.config.TaskThrottleControllerSettings().Enabled {
+		if retryErr := commonnexus.CallerRPSLimitError(callErr); retryErr != nil {
+			return retryErr
+		}
+	}
+
+	// Handler links are sanitized here, where they enter the system, rather than in saveInvocationResult:
+	// the transition also runs for workflow-scheduled operations via the workflow-backed store.
+	var handlerLinks []*commonpb.Link
+	if callErr == nil && response != nil {
+		handlerLinks = commonnexus.ConvertAndSanitizeHandlerLinks(response.Links, ns.Name().String(), h.linkValidator, h.logger)
+	}
+	result, err := newInvocationResult(response, handlerLinks, callErr)
 	if err != nil {
 		return fmt.Errorf("failed to construct invocation result: %w", err)
 	}
@@ -208,13 +213,15 @@ func (h *operationInvocationTaskHandler) Execute(
 		retryPolicy: h.config.RetryPolicy(),
 	})
 
-	if callErr != nil && isDestinationDown(callErr) {
+	// Only the outbound queue unwraps DestinationDownError, other queues would treat it as a task failure.
+	if callErr != nil && taskDestination(args.endpointName) != "" && isDestinationDown(callErr) {
 		saveErr = queueserrors.NewDestinationDownError(callErr.Error(), saveErr)
 	}
 
 	return saveErr
 }
 
+// buildRequestHeader returns a copy of the supplied header, or a new map if nil.
 func buildRequestHeader(header map[string]string) nexus.Header {
 	if header == nil {
 		return make(nexus.Header, 2) // To set the failure support and timeout headers.
@@ -240,49 +247,6 @@ func (h *operationInvocationTaskHandler) resolveEndpoint(
 	return lookupEndpoint(ctx, h.endpointRegistry, ns.ID(), args.endpointID, args.endpointName)
 }
 
-func (h *operationInvocationTaskHandler) newInvocation(
-	ctx context.Context,
-	ns *namespace.Namespace,
-	endpoint *persistencespb.NexusEndpointEntry,
-	opRef chasm.ComponentRef,
-	args startArgs,
-	task *nexusoperationpb.InvocationTask,
-	callTimeout time.Duration,
-	timeoutType enumspb.TimeoutType,
-) (invocation, error) {
-	base := nexusTaskHandlerBase{
-		config:            h.config,
-		namespaceRegistry: h.namespaceRegistry,
-		metricsHandler:    h.metricsHandler,
-		logger:            h.logger,
-		clientProvider:    h.clientProvider,
-		endpointRegistry:  h.endpointRegistry,
-		httpTraceProvider: h.httpTraceProvider,
-		historyClient:     h.historyClient,
-		chasmRegistry:     h.chasmRegistry,
-	}
-	return base.newInvocation(
-		ctx,
-		ns,
-		endpoint,
-		args.endpointName,
-		args.service,
-		callTimeout,
-		timeoutType,
-		invocationTraceContext{
-			operationTag:  "StartOperation",
-			namespaceName: ns.Name().String(),
-			requestID:     args.requestID,
-			operation:     args.operation,
-			endpointName:  args.endpointName,
-			workflowID:    opRef.BusinessID,
-			runID:         opRef.RunID,
-			attemptStart:  args.currentTime.UTC(),
-			attempt:       task.GetAttempt(),
-		},
-	)
-}
-
 func (h *operationInvocationTaskHandler) validateStartResult(
 	ns *namespace.Namespace,
 	result *nexusrpc.ClientStartOperationResponse[*commonpb.Payload],
@@ -298,39 +262,6 @@ func (h *operationInvocationTaskHandler) validateStartResult(
 		return ErrResponseBodyTooLarge
 	}
 	return nil
-}
-
-func (h *operationInvocationTaskHandler) recordStartCallOutcome(
-	callCtx context.Context,
-	ns *namespace.Namespace,
-	endpoint *persistencespb.NexusEndpointEntry,
-	args startArgs,
-	response *nexusrpc.ClientStartOperationResponse[*commonpb.Payload],
-	callErr error,
-	callDuration time.Duration,
-	failureSource string,
-) {
-	methodTag := metrics.NexusMethodTag("StartOperation")
-	namespaceTag := metrics.NamespaceTag(ns.Name().String())
-	var destTag metrics.Tag
-	if endpoint != nil {
-		destTag = metrics.DestinationTag(endpoint.Endpoint.Spec.GetName())
-	} else {
-		destTag = metrics.DestinationTag(args.endpointName)
-	}
-	outcomeTag := metrics.OutcomeTag(startCallOutcomeTag(callCtx, response, callErr))
-	failureSourceTag := metrics.FailureSourceTag(failureSource)
-	OutboundRequestCounter.With(h.metricsHandler).Record(1, namespaceTag, destTag, methodTag, outcomeTag, failureSourceTag)
-	OutboundRequestLatency.With(h.metricsHandler).Record(callDuration, namespaceTag, destTag, methodTag, outcomeTag, failureSourceTag)
-
-	if callErr != nil {
-		_, isTimeoutBelowMin := errors.AsType[*operationTimeoutBelowMinError](callErr)
-		if failureSource == commonnexus.FailureSourceWorker || isTimeoutBelowMin {
-			h.logger.Debug("Nexus StartOperation request failed", tag.Error(callErr))
-		} else {
-			h.logger.Error("Nexus StartOperation request failed", tag.Error(callErr))
-		}
-	}
 }
 
 type operationBackoffTaskHandler struct {
@@ -352,7 +283,7 @@ func newOperationBackoffTaskHandler(opts operationTaskHandlerOptions) *operation
 func (h *operationBackoffTaskHandler) Validate(
 	ctx chasm.Context,
 	op *Operation,
-	attrs chasm.TaskAttributes,
+	attrs chasm.TaskInvocation,
 	task *nexusoperationpb.InvocationBackoffTask,
 ) (bool, error) {
 	return op.Status == nexusoperationpb.OPERATION_STATUS_BACKING_OFF && op.GetAttempt() == task.GetAttempt(), nil
@@ -386,7 +317,7 @@ func newOperationScheduleToStartTimeoutTaskHandler(opts operationTaskHandlerOpti
 func (h *operationScheduleToStartTimeoutTaskHandler) Validate(
 	ctx chasm.Context,
 	op *Operation,
-	attrs chasm.TaskAttributes,
+	attrs chasm.TaskInvocation,
 	task *nexusoperationpb.ScheduleToStartTimeoutTask,
 ) (bool, error) {
 	return TransitionStarted.Possible(op), nil
@@ -427,7 +358,7 @@ func newOperationStartToCloseTimeoutTaskHandler(opts operationTaskHandlerOptions
 func (h *operationStartToCloseTimeoutTaskHandler) Validate(
 	ctx chasm.Context,
 	op *Operation,
-	attrs chasm.TaskAttributes,
+	attrs chasm.TaskInvocation,
 	task *nexusoperationpb.StartToCloseTimeoutTask,
 ) (bool, error) {
 	return op.Status == nexusoperationpb.OPERATION_STATUS_STARTED, nil
@@ -468,7 +399,7 @@ func newOperationScheduleToCloseTimeoutTaskHandler(opts operationTaskHandlerOpti
 func (h *operationScheduleToCloseTimeoutTaskHandler) Validate(
 	ctx chasm.Context,
 	op *Operation,
-	attrs chasm.TaskAttributes,
+	attrs chasm.TaskInvocation,
 	task *nexusoperationpb.ScheduleToCloseTimeoutTask,
 ) (bool, error) {
 	return TransitionTimedOut.Possible(op), nil

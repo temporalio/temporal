@@ -14,6 +14,7 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
@@ -178,7 +179,6 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 	versioningStamp *commonpb.WorkerVersionStamp,
 	redirectCounter int64,
 	suggestContinueAsNewReasons []enumspb.SuggestContinueAsNewReason,
-	targetWorkerDeploymentVersionChanged bool,
 ) (*historyi.WorkflowTaskInfo, error) {
 	// When this function is called from ApplyEvents, workflowTask is nil.
 	// It is safe to look up the workflow task as it does not have to deal with transient workflow task case.
@@ -211,6 +211,8 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 		Attempt:                     workflowTask.Attempt,
 		AttemptsSinceLastSuccess:    workflowTask.AttemptsSinceLastSuccess,
 		StartedTime:                 startedTime,
+		StartedClock:                workflowTask.StartedClock,
+		WorkerControlQueue:          workflowTask.WorkerControlQueue,
 		ScheduledTime:               workflowTask.ScheduledTime,
 		TaskQueue:                   workflowTask.TaskQueue,
 		OriginalScheduledTime:       workflowTask.OriginalScheduledTime,
@@ -220,8 +222,6 @@ func (m *workflowTaskStateMachine) ApplyWorkflowTaskStartedEvent(
 		HistorySizeBytes:            historySizeBytes,
 		BuildIdRedirectCounter:      redirectCounter,
 		Stamp:                       m.ms.GetExecutionInfo().GetWorkflowTaskStamp(),
-
-		TargetWorkerDeploymentVersionChanged: targetWorkerDeploymentVersionChanged,
 	}
 
 	if buildId := worker_versioning.BuildIdIfUsingVersioning(versioningStamp); buildId != "" {
@@ -282,8 +282,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskScheduleToStartTimeoutEvent(
 
 	if workflowTask.Type == enumsspb.WORKFLOW_TASK_TYPE_SPECULATIVE {
 		m.ms.RemoveSpeculativeWorkflowTaskTimeoutTask()
-
-		// Create corresponding WorkflowTaskScheduled event for speculative WT.
 		scheduledEvent := m.ms.hBuilder.AddWorkflowTaskScheduledEvent(
 			m.ms.CurrentTaskQueue(),
 			durationpb.New(workflowTask.WorkflowTaskTimeout),
@@ -333,7 +331,9 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskScheduledEventAsHeartbeat(
 		m.ms.executionInfo.WorkflowTaskAttempt = 1
 		workflowTaskType = enumsspb.WORKFLOW_TASK_TYPE_NORMAL
 		createWorkflowTaskScheduledEvent = true
-		m.ms.updatePendingEventIDs(m.ms.hBuilder.FlushBufferToCurrentBatch())
+		if err := m.ms.updatePendingEventIDs(m.ms.hBuilder.FlushBufferToCurrentBatch()); err != nil {
+			return nil, err
+		}
 	}
 	if m.ms.IsTransientWorkflowTask() {
 		// TODO: ideally this should be the version of the last started workflow task.
@@ -464,6 +464,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 	updateReg update.Registry,
 	targetDeploymentVersion *deploymentpb.WorkerDeploymentVersion,
 	targetRevisionNumber int64,
+	workerControlQueue string,
+	sessionInfo *sessionpb.SessionInfo,
 ) (*historypb.HistoryEvent, *historyi.WorkflowTaskInfo, error) {
 	opTag := tag.WorkflowActionWorkflowTaskStarted
 	workflowTask := m.GetWorkflowTaskByID(scheduledEventID)
@@ -492,7 +494,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 		suggestContinueAsNewReasons = append(suggestContinueAsNewReasons, enumspb.SUGGEST_CONTINUE_AS_NEW_REASON_TOO_MANY_UPDATES)
 	}
 
-	var targetDeploymentVersionChanged bool
 	if m.ms.config.EnableSendTargetVersionChanged(m.ms.namespaceEntry.Name().String()) &&
 		m.ms.GetEffectiveVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED {
 
@@ -537,7 +538,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 				break
 			}
 			// Otherwise — target changed + did not decline to upgrade on CaN/retry. Signal the SDK.
-			targetDeploymentVersionChanged = true
 			m.ms.executionInfo.LastNotifiedTargetVersion = &persistencespb.LastNotifiedTargetVersion{
 				DeploymentVersion: targetDeploymentVersion,
 				RevisionNumber:    targetRevisionNumber,
@@ -546,7 +546,7 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 		}
 	}
 	// emit metric
-	if targetDeploymentVersionChanged {
+	if m.targetWorkerDeploymentVersionChangedForStartedEvent() {
 		metrics.WorkflowTargetVersionChangedCount.With(m.metricsHandler.WithTags(
 			metrics.NamespaceTag(m.ms.namespaceEntry.Name().String()),
 			metrics.VersioningBehaviorTag(m.ms.GetEffectiveVersioningBehavior()),
@@ -606,10 +606,17 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 			versioningStamp,
 			redirectCounter,
 			suggestContinueAsNewReasons,
-			targetDeploymentVersionChanged,
+			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			sessionInfo,
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		startedEventID = startedEvent.GetEventId()
+	}
+
+	workflowTask.WorkerControlQueue = workerControlQueue
+	workflowTask.StartedClock, err = m.ms.shard.NewVectorClock()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	workflowTask, err = m.ApplyWorkflowTaskStartedEvent(
@@ -624,7 +631,6 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskStartedEvent(
 		versioningStamp,
 		redirectCounter,
 		suggestContinueAsNewReasons,
-		targetDeploymentVersionChanged,
 	)
 	if err != nil {
 		return nil, nil, err
@@ -809,7 +815,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 			versioningStamp,
 			workflowTask.BuildIdRedirectCounter,
 			workflowTask.SuggestContinueAsNewReasons,
-			workflowTask.TargetWorkerDeploymentVersionChanged,
+			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		workflowTask.StartedEventID = startedEvent.GetEventId()
@@ -821,12 +828,9 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 		deploymentName = request.GetDeployment().GetSeriesName()
 	}
 
-	vb := request.VersioningBehavior
-	if request.DeploymentOptions != nil && request.DeploymentOptions.GetWorkerVersioningMode() != enumspb.WORKER_VERSIONING_MODE_VERSIONED {
-		// SDK has a bug that reports behavior if user has specified a default behavior without enabling versioning.
-		// Until that is fixed, we should adjust this value so the workflow works correctly.
-		vb = enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED
-	}
+	wftDeploymentVersion := worker_versioning.DeploymentVersionFromOptions(request.DeploymentOptions)
+	//nolint:staticcheck // SA1019 deprecated Deployment will clean up later
+	wftDeployment := worker_versioning.DeploymentOrVersion(request.Deployment, wftDeploymentVersion)
 
 	// Now write the completed event
 	event := m.ms.hBuilder.AddWorkflowTaskCompletedEvent(
@@ -838,21 +842,47 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 		request.SdkMetadata,
 		request.MeteringMetadata,
 		deploymentName,
-		//nolint:staticcheck // SA1019 deprecated Deployment will clean up later
-		worker_versioning.DeploymentOrVersion(request.Deployment, worker_versioning.DeploymentVersionFromOptions(request.DeploymentOptions)),
-		vb,
+		wftDeployment,
+		request.VersioningBehavior,
 	)
+
+	override := m.ms.GetExecutionInfo().GetVersioningInfo().GetVersioningOverride()
+	// Capture the pending one-time target before afterAddWorkflowTaskCompletedEvent,
+	// which clears the override when this WFT completes on the target version.
+	var oneTimeTarget *deploymentpb.WorkerDeploymentVersion
+	if oneTime := override.GetOneTime(); oneTime != nil {
+		oneTimeTarget = oneTime.GetTargetDeploymentVersion()
+	}
 
 	wftScheduleToClose := event.GetEventTime().AsTime().Sub(workflowTask.ScheduledTime)
 	err := m.afterAddWorkflowTaskCompletedEvent(event, limits, wftScheduleToClose)
 	if err != nil {
 		return nil, err
 	}
+	// afterAddWorkflowTaskCompletedEvent clears the one-time override. Emit fulfillment
+	// telemetry only on this live completion path, not when applying rebuilt history.
+	if oneTimeTarget != nil && wftCompletedOnTargetVersion(wftDeployment, oneTimeTarget) {
+		metrics.WorkerDeploymentVersioningOneTimeOverrideCounter.With(m.metricsHandler).Record(1)
+		m.ms.logger.Info("One-time versioning override fulfilled",
+			tag.WorkflowNamespace(m.ms.GetNamespaceEntry().Name().String()),
+			tag.WorkflowID(m.ms.GetExecutionInfo().GetWorkflowId()),
+			tag.WorkflowRunID(m.ms.GetExecutionState().GetRunId()),
+			tag.Deployment(oneTimeTarget.GetDeploymentName()),
+			tag.BuildId(oneTimeTarget.GetBuildId()))
+	}
 
-	metrics.WorkflowTasksCompleted.With(m.metricsHandler).Record(1,
-		metrics.NamespaceTag(m.ms.GetNamespaceEntry().Name().String()),
-		metrics.VersioningBehaviorTag(vb),
-		metrics.FirstAttemptTag(workflowTask.Attempt),
+	RecordWorkflowTaskCompletedMetrics(
+		m.ms.config,
+		m.metricsHandler,
+		m.ms.GetNamespaceEntry().Name(),
+		m.ms.GetExecutionInfo().GetTaskQueue(),
+		WorkflowTaskCompletionMetrics{
+			VersioningInfo: VersioningMetricContext{
+				Behavior:          request.VersioningBehavior,
+				DeploymentVersion: wftDeploymentVersion,
+			},
+			Attempt: workflowTask.Attempt,
+		},
 	)
 
 	numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute := m.ms.config.NumConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute(m.ms.GetNamespaceEntry().Name().String())
@@ -863,6 +893,12 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskCompletedEvent(
 	}
 
 	return event, nil
+}
+
+func (m *workflowTaskStateMachine) targetWorkerDeploymentVersionChangedForStartedEvent() bool {
+	return m.ms.config.EnableSendTargetVersionChanged(m.ms.namespaceEntry.Name().String()) &&
+		m.ms.GetEffectiveVersioningBehavior() == enumspb.VERSIONING_BEHAVIOR_PINNED &&
+		m.ms.executionInfo.GetLastNotifiedTargetVersion() != nil
 }
 
 func (m *workflowTaskStateMachine) AddWorkflowTaskFailedEvent(
@@ -900,7 +936,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskFailedEvent(
 			versioningStamp,
 			workflowTask.BuildIdRedirectCounter,
 			workflowTask.SuggestContinueAsNewReasons,
-			workflowTask.TargetWorkerDeploymentVersionChanged,
+			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		workflowTask.StartedEventID = startedEvent.GetEventId()
@@ -973,7 +1010,8 @@ func (m *workflowTaskStateMachine) AddWorkflowTaskTimedOutEvent(
 			nil,
 			workflowTask.BuildIdRedirectCounter,
 			workflowTask.SuggestContinueAsNewReasons,
-			workflowTask.TargetWorkerDeploymentVersionChanged,
+			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 		workflowTask.StartedEventID = startedEvent.GetEventId()
@@ -1005,13 +1043,13 @@ func (m *workflowTaskStateMachine) recordTimeoutTasksForDeletion(workflowTask *h
 	// Record persisted workflow task timeout tasks for deletion after successful persistence update.
 	if task := workflowTask.ScheduleToStartTimeoutTask; task != nil {
 		key := task.GetKey()
-		if key.FireTime.Sub(workflowTask.ScheduledTime) < maxWorkflowTaskTimeoutToDelete {
+		if key.FireTime.Sub(m.ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(workflowTask.ScheduledTime)) < maxWorkflowTaskTimeoutToDelete {
 			m.ms.BestEffortDeleteTasks[tasks.CategoryTimer] = append(m.ms.BestEffortDeleteTasks[tasks.CategoryTimer], key)
 		}
 	}
 	if task := workflowTask.StartToCloseTimeoutTask; task != nil {
 		key := task.GetKey()
-		if key.FireTime.Sub(workflowTask.StartedTime) < maxWorkflowTaskTimeoutToDelete {
+		if key.FireTime.Sub(m.ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(workflowTask.StartedTime)) < maxWorkflowTaskTimeoutToDelete {
 			m.ms.BestEffortDeleteTasks[tasks.CategoryTimer] = append(m.ms.BestEffortDeleteTasks[tasks.CategoryTimer], key)
 		}
 	}
@@ -1024,11 +1062,11 @@ func (m *workflowTaskStateMachine) failWorkflowTask(
 	currentWorkflowTask := m.getWorkflowTaskInfo()
 	m.recordTimeoutTasksForDeletion(currentWorkflowTask)
 
-	// Increment attempts only if workflow task is failing on non-sticky task queue.
-	// If it was sticky task queue, clear sticky task queue first and try again before creating transient workflow task.
-	if m.ms.IsStickyTaskQueueSet() {
+	// Ordinary sticky failures get one retry on the normal queue before creating a transient task.
+	// Bound workflows keep their binding and increment attempts: an exclusive binding never changes, and a
+	// non-exclusive binding moves only when its worker is gone.
+	if m.ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowTaskFailure) {
 		incrementAttempt = false
-		m.ms.ClearStickyTaskQueue()
 	}
 
 	newAttemptsSinceLastSuccess := m.ms.executionInfo.WorkflowTaskAttemptsSinceLastSuccess
@@ -1135,6 +1173,8 @@ func (m *workflowTaskStateMachine) UpdateWorkflowTask(
 	if !workflowTask.StartedTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskStartedTime = timestamppb.New(workflowTask.StartedTime)
 	}
+	m.ms.executionInfo.WorkflowTaskStartedClock = common.CloneProto(workflowTask.StartedClock)
+	m.ms.executionInfo.WorkflowTaskWorkerControlQueue = workflowTask.WorkerControlQueue
 	if !workflowTask.ScheduledTime.IsZero() {
 		m.ms.executionInfo.WorkflowTaskScheduledTime = timestamppb.New(workflowTask.ScheduledTime)
 	}
@@ -1142,7 +1182,6 @@ func (m *workflowTaskStateMachine) UpdateWorkflowTask(
 	m.ms.executionInfo.WorkflowTaskType = workflowTask.Type
 	m.ms.executionInfo.WorkflowTaskSuggestContinueAsNew = workflowTask.SuggestContinueAsNew
 	m.ms.executionInfo.WorkflowTaskSuggestContinueAsNewReasons = workflowTask.SuggestContinueAsNewReasons
-	m.ms.executionInfo.WorkflowTaskTargetWorkerDeploymentVersionChanged = workflowTask.TargetWorkerDeploymentVersionChanged
 	m.ms.executionInfo.WorkflowTaskHistorySizeBytes = workflowTask.HistorySizeBytes
 	m.ms.executionInfo.WorkflowTaskBuildId = workflowTask.BuildId
 	m.ms.executionInfo.WorkflowTaskBuildIdRedirectCounter = workflowTask.BuildIdRedirectCounter
@@ -1253,7 +1292,7 @@ func (m *workflowTaskStateMachine) GetTransientWorkflowTaskInfo(
 				HistorySizeBytes:            workflowTask.HistorySizeBytes,
 				WorkerVersion:               versioningStamp,
 
-				TargetWorkerDeploymentVersionChanged: workflowTask.TargetWorkerDeploymentVersionChanged,
+				TargetWorkerDeploymentVersionChanged: m.targetWorkerDeploymentVersionChangedForStartedEvent(),
 			},
 		},
 	}
@@ -1273,6 +1312,8 @@ func (m *workflowTaskStateMachine) getWorkflowTaskInfo() *historyi.WorkflowTaskI
 		Attempt:                     m.ms.executionInfo.WorkflowTaskAttempt,
 		AttemptsSinceLastSuccess:    m.ms.executionInfo.WorkflowTaskAttemptsSinceLastSuccess,
 		StartedTime:                 m.ms.executionInfo.WorkflowTaskStartedTime.AsTime(),
+		StartedClock:                common.CloneProto(m.ms.executionInfo.WorkflowTaskStartedClock),
+		WorkerControlQueue:          m.ms.executionInfo.WorkflowTaskWorkerControlQueue,
 		ScheduledTime:               m.ms.executionInfo.WorkflowTaskScheduledTime.AsTime(),
 		TaskQueue:                   m.ms.CurrentTaskQueue(),
 		OriginalScheduledTime:       m.ms.executionInfo.WorkflowTaskOriginalScheduledTime.AsTime(),
@@ -1285,8 +1326,6 @@ func (m *workflowTaskStateMachine) getWorkflowTaskInfo() *historyi.WorkflowTaskI
 		ScheduleToStartTimeoutTask:  m.ms.GetWorkflowTaskScheduleToStartTimeoutTask(),
 		StartToCloseTimeoutTask:     m.ms.GetWorkflowTaskStartToCloseTimeoutTask(),
 		Stamp:                       m.ms.executionInfo.WorkflowTaskStamp,
-
-		TargetWorkerDeploymentVersionChanged: m.ms.executionInfo.WorkflowTaskTargetWorkerDeploymentVersionChanged,
 	}
 
 	return wft
@@ -1361,6 +1400,11 @@ func (m *workflowTaskStateMachine) afterAddWorkflowTaskCompletedEvent(
 		versioningInfo.Version = worker_versioning.WorkerDeploymentVersionToStringV31(worker_versioning.DeploymentVersionFromDeployment(wftDeployment))
 		versioningInfo.DeploymentVersion = worker_versioning.ExternalWorkerDeploymentVersionFromDeployment(wftDeployment)
 	}
+	if oneTime := versioningInfo.GetVersioningOverride().GetOneTime(); oneTime != nil &&
+		wftCompletedOnTargetVersion(wftDeployment, oneTime.GetTargetDeploymentVersion()) {
+		// Clear before computing effective deployment/behavior so the worker-reported base state takes effect.
+		versioningInfo.VersioningOverride = nil
+	}
 
 	// Deployment and behavior after applying the data came from the completed wft.
 	wfDeploymentAfter := m.ms.GetEffectiveDeployment()
@@ -1378,7 +1422,7 @@ func (m *workflowTaskStateMachine) afterAddWorkflowTaskCompletedEvent(
 		// If effective behavior changes we also want to reschedule the pending activities, so
 		// they go to the right matching queues.
 		wfBehaviorBefore != wfBehaviorAfter {
-		if err := m.ms.reschedulePendingActivities(wftScheduleToClose); err != nil {
+		if err := m.ms.reschedulePendingActivities(activityRescheduleForDeploymentTransition, wftScheduleToClose); err != nil {
 			return err
 		}
 	}
@@ -1410,6 +1454,17 @@ func (m *workflowTaskStateMachine) afterAddWorkflowTaskCompletedEvent(
 		}
 	}
 	return nil
+}
+
+func wftCompletedOnTargetVersion(
+	wftDeployment *deploymentpb.Deployment,
+	targetVersion *deploymentpb.WorkerDeploymentVersion,
+) bool {
+	completedVersion := worker_versioning.ExternalWorkerDeploymentVersionFromDeployment(wftDeployment)
+	return targetVersion != nil &&
+		completedVersion != nil &&
+		targetVersion.GetDeploymentName() == completedVersion.GetDeploymentName() &&
+		targetVersion.GetBuildId() == completedVersion.GetBuildId()
 }
 
 func (m *workflowTaskStateMachine) emitWorkflowTaskAttemptStats(
@@ -1522,6 +1577,10 @@ func (m *workflowTaskStateMachine) convertSpeculativeWorkflowTaskToNormal() erro
 	if wtAlreadyStarted := wt.StartedEventID != common.EmptyEventID; wtAlreadyStarted {
 		// If WT was already started then started event is written to the history and
 		// timeout timer task (for START_TO_CLOSE timeout) is created.
+		var versioningStamp *commonpb.WorkerVersionStamp
+		if wt.BuildId != "" {
+			versioningStamp = &commonpb.WorkerVersionStamp{UseVersioning: true, BuildId: wt.BuildId}
+		}
 
 		_ = m.ms.hBuilder.AddWorkflowTaskStartedEvent(
 			scheduledEvent.EventId,
@@ -1530,10 +1589,11 @@ func (m *workflowTaskStateMachine) convertSpeculativeWorkflowTaskToNormal() erro
 			wt.StartedTime,
 			wt.SuggestContinueAsNew,
 			wt.HistorySizeBytes,
-			nil,
+			versioningStamp,
 			wt.BuildIdRedirectCounter,
 			wt.SuggestContinueAsNewReasons,
-			wt.TargetWorkerDeploymentVersionChanged,
+			m.targetWorkerDeploymentVersionChangedForStartedEvent(),
+			m.ms.SessionInfo(),
 		)
 		m.ms.hBuilder.FlushAndCreateNewBatch()
 

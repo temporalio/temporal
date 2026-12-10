@@ -17,6 +17,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/predicates"
@@ -59,6 +60,7 @@ var testQueueOptions = Options{
 	MonitorOptions: MonitorOptions{
 		PendingTasksCriticalCount:   dynamicconfig.GetIntPropertyFn(1000),
 		ReaderStuckCriticalAttempts: dynamicconfig.GetIntPropertyFn(5),
+		ReaderStuckShadowMode:       dynamicconfig.GetBoolPropertyFn(false),
 		SliceCountCriticalThreshold: dynamicconfig.GetIntPropertyFn(50),
 	},
 	MaxPollRPS:                          dynamicconfig.GetIntPropertyFn(20),
@@ -69,6 +71,10 @@ var testQueueOptions = Options{
 	MaxReaderCount:                      dynamicconfig.GetIntPropertyFn(5),
 	MoveGroupTaskCountBase:              dynamicconfig.GetIntPropertyFn(0),
 	MoveGroupTaskCountMultiplier:        dynamicconfig.GetFloatPropertyFn(3.0),
+	ShrinkPredicateMaxPendingKeys:       dynamicconfig.GetIntPropertyFn(10),
+	RangeCompleteBatchSize:              dynamicconfig.GetIntPropertyFn(0),
+	RangeCompleteTimeout:                dynamicconfig.GetDurationPropertyFn(5 * time.Second),
+	CompactQueueState:                   dynamicconfig.GetBoolPropertyFn(false),
 }
 
 func TestQueueBaseSuite(t *testing.T) {
@@ -115,6 +121,23 @@ func (s *queueBaseSuite) TestNewProcessBase_NoPreviousState() {
 	s.Equal(int64(1), base.nonReadableScope.Range.InclusiveMin.TaskID)
 }
 
+func (s *queueBaseSuite) TestNewQueueBase_RequiresCompactQueueState() {
+	mockShard := shard.NewTestContext(
+		s.controller,
+		&persistencespb.ShardInfo{
+			ShardId: 0,
+			RangeId: int64(10),
+		},
+		s.config,
+	)
+	s.options.CompactQueueState = nil
+
+	s.Require().PanicsWithValue(
+		"queues.Options.CompactQueueState must be set, usually from the history config's EnableQueueStateCompaction",
+		func() { s.newQueueBase(mockShard, tasks.CategoryTransfer, nil) },
+	)
+}
+
 func (s *queueBaseSuite) TestNewProcessBase_WithPreviousState_RestoreSucceed() {
 	persistenceState := &persistencespb.QueueState{
 		ReaderStates: map[int64]*persistencespb.QueueReaderState{
@@ -136,10 +159,12 @@ func (s *queueBaseSuite) TestNewProcessBase_WithPreviousState_RestoreSucceed() {
 							ExclusiveMax: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: 3000},
 						},
 						Predicate: &persistencespb.Predicate{
-							PredicateType: enumsspb.PREDICATE_TYPE_TASK_TYPE,
-							Attributes: &persistencespb.Predicate_TaskTypePredicateAttributes{
-								TaskTypePredicateAttributes: &persistencespb.TaskTypePredicateAttributes{
-									TaskTypes: []enumsspb.TaskType{enumsspb.TASK_TYPE_ACTIVITY_RETRY_TIMER},
+							PredicateType: enumsspb.PREDICATE_TYPE_OUTBOUND_TASK,
+							Attributes: &persistencespb.Predicate_OutboundTaskPredicateAttributes{
+								OutboundTaskPredicateAttributes: &persistencespb.OutboundTaskPredicateAttributes{
+									Groups: []*persistencespb.OutboundTaskPredicateAttributes_Group{
+										{TaskGroup: "g1", NamespaceId: "n1", Destination: "d1"},
+									},
 								},
 							},
 						},
@@ -189,7 +214,7 @@ func (s *queueBaseSuite) TestNewProcessBase_WithPreviousState_RestoreSucceed() {
 		exclusiveReaderHighWatermark: base.nonReadableScope.Range.InclusiveMin,
 	}
 
-	s.ProtoEqual(persistenceState, ToPersistenceQueueState(queueState))
+	s.ProtoEqual(persistenceState, ToPersistenceQueueState(queueState, false))
 }
 
 func (s *queueBaseSuite) TestStartStop() {
@@ -209,6 +234,7 @@ func (s *queueBaseSuite) TestStartStop() {
 			key := NewRandomKeyInRange(paginationRange)
 			mockTask.EXPECT().GetKey().Return(key).AnyTimes()
 			mockTask.EXPECT().GetNamespaceID().Return(uuid.NewString()).AnyTimes()
+			mockTask.EXPECT().GetWorkflowID().Return(uuid.NewString()).AnyTimes()
 			mockTask.EXPECT().GetVisibilityTime().Return(time.Now()).AnyTimes()
 			return []tasks.Task{mockTask}, nil, nil
 		}
@@ -242,7 +268,7 @@ func (s *queueBaseSuite) TestProcessNewRange() {
 		exclusiveReaderHighWatermark: tasks.MinimumKey,
 	}
 
-	persistenceState := ToPersistenceQueueState(queueState)
+	persistenceState := ToPersistenceQueueState(queueState, false)
 
 	mockShard := shard.NewTestContext(
 		s.controller,
@@ -286,7 +312,7 @@ func (s *queueBaseSuite) TestCheckPoint_WithPendingTasks_PerformRangeCompletion(
 		readerScopes:                 readerScopes,
 		exclusiveReaderHighWatermark: tasks.MaximumKey,
 	}
-	persistenceState := ToPersistenceQueueState(queueState)
+	persistenceState := ToPersistenceQueueState(queueState, false)
 
 	mockShard := shard.NewTestContext(
 		s.controller,
@@ -355,7 +381,7 @@ func (s *queueBaseSuite) TestCheckPoint_WithPendingTasks_SkipRangeCompletion() {
 		readerScopes:                 readerScopes,
 		exclusiveReaderHighWatermark: tasks.MaximumKey,
 	}
-	persistenceState := ToPersistenceQueueState(queueState)
+	persistenceState := ToPersistenceQueueState(queueState, false)
 
 	mockShard := shard.NewTestContext(
 		s.controller,
@@ -398,7 +424,7 @@ func (s *queueBaseSuite) TestCheckPoint_NoPendingTasks() {
 		readerScopes:                 map[int64][]Scope{},
 		exclusiveReaderHighWatermark: exclusiveReaderHighWatermark,
 	}
-	persistenceState := ToPersistenceQueueState(queueState)
+	persistenceState := ToPersistenceQueueState(queueState, false)
 
 	mockShard := shard.NewTestContext(
 		s.controller,
@@ -453,18 +479,307 @@ func (s *queueBaseSuite) TestCheckPoint_NoPendingTasks() {
 	s.True(exclusiveReaderHighWatermark.CompareTo(base.exclusiveDeletionHighWatermark) == 0)
 }
 
+func (s *queueBaseSuite) TestNewQueueBase_RecordsPredicateResolutionLossOnRead() {
+	scopeWith := func(predicate *persistencespb.Predicate, minTaskID, maxTaskID int64) *persistencespb.QueueSliceScope {
+		return &persistencespb.QueueSliceScope{
+			Range: &persistencespb.QueueSliceRange{
+				InclusiveMin: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: minTaskID},
+				ExclusiveMax: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: maxTaskID},
+			},
+			Predicate: predicate,
+		}
+	}
+	unresolvable := namespaceIDPredicateProto(&persistencespb.NamespaceIdPredicateAttributes{NamespaceIdIndexes: []uint32{5}})
+	resolvable := namespaceIDPredicateProto(&persistencespb.NamespaceIdPredicateAttributes{NamespaceIds: []string{uuid.NewString()}})
+
+	testCases := []struct {
+		name       string
+		scopes     []*persistencespb.QueueSliceScope
+		wantLosses int64
+	}{
+		{
+			name:       "no scope lost resolution",
+			scopes:     []*persistencespb.QueueSliceScope{scopeWith(resolvable, 1000, 2000)},
+			wantLosses: 0,
+		},
+		{
+			name: "one of two scopes lost resolution",
+			scopes: []*persistencespb.QueueSliceScope{
+				scopeWith(resolvable, 1000, 2000),
+				scopeWith(unresolvable, 2000, 3000),
+			},
+			wantLosses: 1,
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mockShard := shard.NewTestContext(
+				s.controller,
+				&persistencespb.ShardInfo{
+					ShardId: 0,
+					RangeId: 10,
+					QueueStates: map[int32]*persistencespb.QueueState{
+						int32(tasks.CategoryIDTransfer): {
+							ReaderStates: map[int64]*persistencespb.QueueReaderState{
+								DefaultReaderId: {Scopes: tc.scopes},
+							},
+							ExclusiveReaderHighWatermark: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: 4000},
+						},
+					},
+				},
+				s.config,
+			)
+
+			captureHandler := metricstest.NewCaptureHandler()
+			capture := captureHandler.StartCapture()
+			defer captureHandler.StopCapture(capture)
+			s.metricsHandler = captureHandler
+			// the test logger panics on DPanic, which the lossy case triggers on purpose
+			s.logger = log.NewNoopLogger()
+
+			s.newQueueBase(mockShard, tasks.CategoryTransfer, nil)
+
+			recordings := capture.Snapshot()[metrics.QueuePredicateResolutionLoss.Name()]
+			if tc.wantLosses == 0 {
+				s.Require().Empty(recordings)
+				return
+			}
+			s.Require().Len(recordings, 1)
+			s.Require().Equal(tc.wantLosses, recordings[0].Value)
+			s.Require().Equal(string(predicateResolutionLossUnresolvedNamespaceIndex), recordings[0].Tags["reason"])
+		})
+	}
+}
+
+func (s *queueBaseSuite) TestNewQueueBase_DeletionWatermarkIsLowestRangeAcrossPredicateGroups() {
+	rangeOf := func(minTaskID, maxTaskID int64) *persistencespb.QueueSliceRange {
+		return ToPersistenceRange(NewRange(tasks.NewImmediateKey(minTaskID), tasks.NewImmediateKey(maxTaskID)))
+	}
+	predicate := namespaceIDPredicateProto(&persistencespb.NamespaceIdPredicateAttributes{
+		NamespaceIds: []string{uuid.NewString()},
+	})
+
+	testCases := []struct {
+		name   string
+		reader *persistencespb.QueueReaderState
+	}{
+		{
+			name: "group ranges listed out of order",
+			reader: &persistencespb.QueueReaderState{
+				PredicateGroups: []*persistencespb.QueueSlicePredicateGroup{
+					{Predicate: predicate, Ranges: []*persistencespb.QueueSliceRange{rangeOf(3000, 4000), rangeOf(1000, 2000)}},
+				},
+			},
+		},
+		{
+			name: "group range lower than a plain scope",
+			reader: &persistencespb.QueueReaderState{
+				Scopes: []*persistencespb.QueueSliceScope{
+					{Range: rangeOf(2000, 3000), Predicate: predicate},
+				},
+				PredicateGroups: []*persistencespb.QueueSlicePredicateGroup{
+					{Predicate: predicate, Ranges: []*persistencespb.QueueSliceRange{rangeOf(1000, 2000)}},
+				},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			mockShard := shard.NewTestContext(
+				s.controller,
+				&persistencespb.ShardInfo{
+					ShardId: 0,
+					RangeId: 10,
+					QueueStates: map[int32]*persistencespb.QueueState{
+						int32(tasks.CategoryIDTransfer): {
+							ReaderStates:                 map[int64]*persistencespb.QueueReaderState{DefaultReaderId: tc.reader},
+							ExclusiveReaderHighWatermark: &persistencespb.TaskKey{FireTime: timestamppb.New(tasks.DefaultFireTime), TaskId: 5000},
+						},
+					},
+				},
+				s.config,
+			)
+
+			base := s.newQueueBase(mockShard, tasks.CategoryTransfer, nil)
+
+			s.Require().Equal(tasks.NewImmediateKey(1000), base.exclusiveDeletionHighWatermark)
+		})
+	}
+}
+
+func (s *queueBaseSuite) TestCheckPoint_WritesCompactStateOnlyWhenTheOptionIsOn() {
+	namespaces := tasks.NewNamespacePredicate([]string{
+		"00000000-0000-0000-0000-00000000000a",
+		"00000000-0000-0000-0000-00000000000b",
+	})
+	// The first scope starts at the minimum key, so a checkpoint has nothing to delete.
+	middle := tasks.NewKey(time.Unix(0, 1_000_000).UTC(), 0)
+	end := tasks.NewKey(time.Unix(0, 2_000_000).UTC(), 0)
+	testCases := []struct {
+		name             string
+		compact          bool
+		wantTableEntries int
+		wantGroups       int
+		wantPlainScopes  int
+	}{
+		{name: "option off writes the old form", compact: false, wantTableEntries: 0, wantGroups: 0, wantPlainScopes: 2},
+		{name: "option on writes the table and a group", compact: true, wantTableEntries: 2, wantGroups: 1, wantPlainScopes: 0},
+	}
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			persistenceState := ToPersistenceQueueState(&queueState{
+				readerScopes: map[int64][]Scope{
+					DefaultReaderId: {
+						NewScope(NewRange(tasks.MinimumKey, middle), namespaces),
+						NewScope(NewRange(middle, end), namespaces),
+					},
+				},
+				exclusiveReaderHighWatermark: tasks.MaximumKey,
+			}, false)
+			mockShard := shard.NewTestContext(
+				s.controller,
+				&persistencespb.ShardInfo{
+					ShardId: 0,
+					RangeId: 10,
+					QueueStates: map[int32]*persistencespb.QueueState{
+						int32(tasks.CategoryIDTimer): persistenceState,
+					},
+				},
+				s.config,
+			)
+			mockShard.Resource.ClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
+			mockShard.Resource.ClusterMetadata.EXPECT().GetAllClusterInfo().Return(cluster.TestAllClusterInfo).AnyTimes()
+			s.options.CompactQueueState = dynamicconfig.GetBoolPropertyFn(tc.compact)
+			base := s.newQueueBase(mockShard, tasks.CategoryTimer, nil)
+			base.checkpointTimer = time.NewTimer(s.options.CheckpointInterval())
+
+			var written *persistencespb.QueueState
+			mockShard.Resource.ShardMgr.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, request *persistence.UpdateShardRequest) error {
+					written = request.ShardInfo.QueueStates[int32(tasks.CategoryIDTimer)]
+					return nil
+				},
+			).Times(1)
+
+			base.checkpoint()
+
+			s.Require().NotNil(written, "the checkpoint wrote the queue state")
+			reader := written.ReaderStates[DefaultReaderId]
+			s.Require().Len(written.NamespaceIdTable, tc.wantTableEntries, "namespace ID table entries")
+			s.Require().Len(reader.PredicateGroups, tc.wantGroups, "predicate groups")
+			s.Require().Len(reader.Scopes, tc.wantPlainScopes, "plain scopes")
+		})
+	}
+}
+
+func (s *queueBaseSuite) TestCheckPoint_RecordsSliceCountWithTaskCategoryTag() {
+	numSlices := 3
+	scopes := NewRandomScopes(numSlices)
+	queueState := &queueState{
+		readerScopes: map[int64][]Scope{
+			DefaultReaderId: scopes,
+		},
+		exclusiveReaderHighWatermark: tasks.MaximumKey,
+	}
+	persistenceState := ToPersistenceQueueState(queueState, false)
+
+	mockShard := shard.NewTestContext(
+		s.controller,
+		&persistencespb.ShardInfo{
+			ShardId: 0,
+			RangeId: 10,
+			QueueStates: map[int32]*persistencespb.QueueState{
+				int32(tasks.CategoryIDTimer): persistenceState,
+			},
+		},
+		s.config,
+	)
+	mockShard.Resource.ClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
+	mockShard.Resource.ClusterMetadata.EXPECT().GetAllClusterInfo().Return(cluster.TestAllClusterInfo).AnyTimes()
+
+	captureHandler := metricstest.NewCaptureHandler()
+	capture := captureHandler.StartCapture()
+	defer captureHandler.StopCapture(capture)
+	s.metricsHandler = captureHandler
+
+	base := s.newQueueBase(mockShard, tasks.CategoryTimer, nil)
+	base.checkpointTimer = time.NewTimer(s.options.CheckpointInterval())
+
+	// set to a smaller value so that delete will be triggered, matching TestCheckPoint_SlicePredicateAction
+	base.exclusiveDeletionHighWatermark = tasks.MinimumKey
+
+	mockShard.Resource.ExecutionMgr.EXPECT().RangeCompleteHistoryTasks(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	mockShard.Resource.ShardMgr.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	base.checkpoint()
+
+	snapshot := capture.Snapshot()
+	recordings := snapshot[metrics.QueueSliceCountHistogram.Name()]
+	s.Require().Len(recordings, 1)
+	s.Equal(int64(numSlices), recordings[0].Value)
+	s.Equal(tasks.CategoryTimer.Name(), recordings[0].Tags["task_category"])
+}
+
+func (s *queueBaseSuite) TestCheckPoint_RecordsSliceCountTotal() {
+	numSlices := 3
+	scopes := NewRandomScopes(numSlices)
+	queueState := &queueState{
+		readerScopes: map[int64][]Scope{
+			DefaultReaderId: scopes,
+		},
+		exclusiveReaderHighWatermark: tasks.MaximumKey,
+	}
+	persistenceState := ToPersistenceQueueState(queueState, false)
+
+	mockShard := shard.NewTestContext(
+		s.controller,
+		&persistencespb.ShardInfo{
+			ShardId: 0,
+			RangeId: 10,
+			QueueStates: map[int32]*persistencespb.QueueState{
+				int32(tasks.CategoryIDTimer): persistenceState,
+			},
+		},
+		s.config,
+	)
+	mockShard.Resource.ClusterMetadata.EXPECT().GetCurrentClusterName().Return(cluster.TestCurrentClusterName).AnyTimes()
+	mockShard.Resource.ClusterMetadata.EXPECT().GetAllClusterInfo().Return(cluster.TestAllClusterInfo).AnyTimes()
+
+	captureHandler := metricstest.NewCaptureHandler()
+	capture := captureHandler.StartCapture()
+	defer captureHandler.StopCapture(capture)
+	s.metricsHandler = captureHandler
+
+	base := s.newQueueBase(mockShard, tasks.CategoryTimer, nil)
+	base.checkpointTimer = time.NewTimer(s.options.CheckpointInterval())
+
+	// set to a smaller value so that delete will be triggered, matching TestCheckPoint_SlicePredicateAction
+	base.exclusiveDeletionHighWatermark = tasks.MinimumKey
+
+	mockShard.Resource.ExecutionMgr.EXPECT().RangeCompleteHistoryTasks(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	mockShard.Resource.ShardMgr.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+
+	base.checkpoint()
+
+	snapshot := capture.Snapshot()
+	recordings := snapshot[metrics.QueueSliceCountTotal.Name()]
+	s.Require().Len(recordings, 1)
+	s.Equal(int64(numSlices), recordings[0].Value)
+	s.Equal(tasks.CategoryTimer.Name(), recordings[0].Tags["task_category"])
+}
+
 func (s *queueBaseSuite) TestCheckPoint_SlicePredicateAction() {
 	exclusiveReaderHighWatermark := tasks.MaximumKey
 	scopes := NewRandomScopes(3)
 	scopes[0].Predicate = tasks.NewNamespacePredicate([]string{uuid.NewString()})
-	scopes[2].Predicate = tasks.NewTypePredicate([]enumsspb.TaskType{enumsspb.TASK_TYPE_ACTIVITY_RETRY_TIMER})
+	scopes[2].Predicate = tasks.NewOutboundTaskPredicate([]tasks.TaskGroupNamespaceIDAndDestination{{TaskGroup: "g1", NamespaceID: "n1", Destination: "d1"}})
 	initialQueueState := &queueState{
 		readerScopes: map[int64][]Scope{
 			DefaultReaderId: scopes,
 		},
 		exclusiveReaderHighWatermark: exclusiveReaderHighWatermark,
 	}
-	initialPersistenceState := ToPersistenceQueueState(initialQueueState)
+	initialPersistenceState := ToPersistenceQueueState(initialQueueState, false)
 
 	expectedQueueState := &queueState{
 		readerScopes: map[int64][]Scope{
@@ -473,7 +788,7 @@ func (s *queueBaseSuite) TestCheckPoint_SlicePredicateAction() {
 		},
 		exclusiveReaderHighWatermark: exclusiveReaderHighWatermark,
 	}
-	expectedPersistenceState := ToPersistenceQueueState(expectedQueueState)
+	expectedPersistenceState := ToPersistenceQueueState(expectedQueueState, false)
 
 	mockShard := shard.NewTestContext(
 		s.controller,
@@ -530,7 +845,7 @@ func (s *queueBaseSuite) TestCheckPoint_MoveTaskGroupAction() {
 				int32(tasks.CategoryIDTimer): ToPersistenceQueueState(&queueState{
 					readerScopes:                 map[int64][]Scope{},
 					exclusiveReaderHighWatermark: tasks.MaximumKey,
-				}),
+				}, false),
 			},
 		},
 		s.config,
@@ -553,6 +868,7 @@ func (s *queueBaseSuite) TestCheckPoint_MoveTaskGroupAction() {
 			mockTask := tasks.NewMockTask(s.controller)
 			mockTask.EXPECT().GetKey().Return(NewRandomKeyInRange(sliceRange)).AnyTimes()
 			mockTask.EXPECT().GetNamespaceID().Return(namespaceID).AnyTimes()
+			mockTask.EXPECT().GetWorkflowID().Return(uuid.NewString()).AnyTimes()
 			mockTask.EXPECT().GetVisibilityTime().Return(time.Now()).AnyTimes()
 			slice.(*SliceImpl).add(base.executableFactory.NewExecutable(mockTask, readerID))
 		}
@@ -568,7 +884,7 @@ func (s *queueBaseSuite) TestCheckPoint_MoveTaskGroupAction() {
 	reader0Scopes := scopes[:3]
 	reader0Slices := make([]Slice, 0, len(reader0Scopes))
 	for _, scope := range reader0Scopes {
-		slice := NewSlice(base.paginationFnProvider, base.executableFactory, base.monitor, scope, GrouperNamespaceID{}, noPredicateSizeLimit)
+		slice := NewSlice(base.paginationFnProvider, base.executableFactory, base.monitor, scope, GrouperNamespaceID{}, noPredicateSizeLimit, defaultMaxPendingKeys, metrics.NoopMetricsHandler)
 		// manually set iterators to nil as we will be adding tasks directly to the slice
 		slice.iterators = nil
 		reader0Slices = append(reader0Slices, slice)
@@ -585,7 +901,7 @@ func (s *queueBaseSuite) TestCheckPoint_MoveTaskGroupAction() {
 	reader1Scopes := scopes[3:4]
 	reader1Slices := make([]Slice, 0, len(reader1Scopes))
 	for _, scope := range reader1Scopes {
-		slice := NewSlice(base.paginationFnProvider, base.executableFactory, base.monitor, scope, GrouperNamespaceID{}, noPredicateSizeLimit)
+		slice := NewSlice(base.paginationFnProvider, base.executableFactory, base.monitor, scope, GrouperNamespaceID{}, noPredicateSizeLimit, defaultMaxPendingKeys, metrics.NoopMetricsHandler)
 		// manually set iterators to nil as we will be adding tasks directly to the slice
 		slice.iterators = nil
 		reader1Slices = append(reader1Slices, slice)
@@ -685,6 +1001,7 @@ func (s *queueBaseSuite) newQueueBase(
 		func() string {
 			return ""
 		},
+		nil,
 	)
 	return newQueueBase(
 		mockShard,

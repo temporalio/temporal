@@ -7,6 +7,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common/metrics"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 )
@@ -17,12 +18,28 @@ var NoopChasmTree = &noopChasmTree{}
 
 type noopChasmTree struct{}
 
-func (*noopChasmTree) CloseTransaction() (chasm.NodesMutation, error) {
+func (*noopChasmTree) CloseTransaction(context.Context, bool) (chasm.NodesMutation, error) {
+	return chasm.NodesMutation{}, nil
+}
+
+func (*noopChasmTree) CloseTransactionIfClean(bool) (bool, error) {
+	return true, nil
+}
+
+func (*noopChasmTree) PrepareCloseTransaction(context.Context, bool) error {
+	return nil
+}
+
+func (*noopChasmTree) FinishCloseTransaction(context.Context, bool) (chasm.NodesMutation, error) {
 	return chasm.NodesMutation{}, nil
 }
 
 func (*noopChasmTree) Snapshot(*persistencespb.VersionedTransition) chasm.NodesSnapshot {
 	return chasm.NodesSnapshot{}
+}
+
+func (*noopChasmTree) PartitionedSnapshot(*persistencespb.VersionedTransition) (chasm.NodesSnapshot, *persistencespb.ChasmLocalState) {
+	return chasm.NodesSnapshot{}, nil
 }
 
 func (*noopChasmTree) ApplySystemMutation(chasm.NodesMutation) error {
@@ -41,6 +58,14 @@ func (*noopChasmTree) RefreshTasks() error {
 	return nil
 }
 
+func (*noopChasmTree) MarkTotalTimeSkippedUpdatedInPassive() {}
+
+func (*noopChasmTree) MarkNeedsTimeSkippingTaskRegenForWorkflows() {}
+
+func (*noopChasmTree) FindTimeSkippingTarget(chasm.Context) *chasm.TimeSkippingTransition {
+	return &chasm.TimeSkippingTransition{}
+}
+
 func (*noopChasmTree) IsStateDirty() bool {
 	return false
 }
@@ -49,7 +74,11 @@ func (*noopChasmTree) IsDirty() bool {
 	return false
 }
 
-func (*noopChasmTree) Terminate(chasm.TerminateComponentRequest) error {
+func (*noopChasmTree) SpeculativeTransitionFailoverVersion() (int64, bool) {
+	return 0, false
+}
+
+func (*noopChasmTree) Terminate(chasm.TerminateComponentRequest, metrics.ReasonString) error {
 	return nil
 }
 
@@ -98,9 +127,17 @@ func (*noopChasmTree) ExecuteSideEffectDiscardTask(
 	return nil
 }
 
+func (*noopChasmTree) ScheduleMemoryWakeup() error {
+	return nil
+}
+
+func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryWakeupResult, error) {
+	return chasm.MemoryWakeupResult{}, nil
+}
+
 func (*noopChasmTree) ValidateSideEffectTask(
 	ctx context.Context,
 	task *tasks.ChasmTask,
-) (bool, error) {
-	return false, nil
+) (isTaskInTree bool, isValidByComponent bool, err error) {
+	return false, false, nil
 }
