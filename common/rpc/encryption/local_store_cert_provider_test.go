@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -53,8 +54,8 @@ func TestCABundleTracksEveryCertificate(t *testing.T) {
 		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	}
 	first, second, renewed := newCA(1), newCA(2), newCA(3)
-	oldBundle := append(append([]byte{}, first...), second...)
-	newBundle := append(append([]byte{}, first...), renewed...)
+	oldBundle := slices.Concat(first, second)
+	newBundle := slices.Concat(first, renewed)
 
 	provider := &localStoreCertProvider{logger: log.NewNoopLogger()}
 	caFile := filepath.Join(t.TempDir(), "ca.pem")
@@ -70,13 +71,13 @@ func TestCABundleTracksEveryCertificate(t *testing.T) {
 	oldFile, oldData := load(oldBundle)
 	newFile, newData := load(newBundle)
 
-	assert.Len(t, oldFile.clientCACerts, 2)
-	assert.Len(t, oldData.clientCACerts, 2)
-	assert.False(t, oldFile.isEqual(newFile))
-	assert.False(t, oldData.isEqual(newData))
+	require.Len(t, oldFile.clientCACerts, 2)
+	require.Len(t, oldData.clientCACerts, 2)
+	require.False(t, oldFile.isEqual(newFile))
+	require.False(t, oldData.isEqual(newData))
 
 	// Blocks that the cert pool ignores must not make loading fail.
 	invalid := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: []byte("invalid")})
-	mixed, _ := load(append(append([]byte{}, oldBundle...), invalid...))
-	assert.True(t, oldFile.isEqual(mixed))
+	mixed, _ := load(slices.Concat(oldBundle, invalid))
+	require.True(t, oldFile.isEqual(mixed))
 }
