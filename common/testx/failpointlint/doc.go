@@ -6,7 +6,7 @@
 //
 // (from the repository root; the module is not part of the root module's build)
 //
-// A call is a method named Trip, Execute, Fail or FailWith, declared in
+// A call is a method named Trip, Fail or FailWith, declared in
 // go.temporal.io/testx/failpoint, with a *failpoint.Registry parameter. Key types do not matter.
 // The check skips _test.go files and the failpoint package itself. Silence a call with
 // //nolint:failpointlint and a reason; golangci-lint applies it.

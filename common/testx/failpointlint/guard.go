@@ -28,7 +28,7 @@ func (c *checker) report(call *ast.CallExpr, reg ast.Expr) {
 	c.pass.Report(analysis.Diagnostic{Pos: pos, End: call.End(), Message: msg})
 }
 
-// registryArg returns the registry argument if call is Trip, Execute, Fail or FailWith
+// registryArg returns the registry argument if call is Trip, Fail or FailWith
 // from the failpoint package, matched by the *failpoint.Registry parameter so key type names do not
 // matter.
 func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
@@ -53,7 +53,7 @@ func (c *checker) registryArg(call *ast.CallExpr) ast.Expr {
 	return nil
 }
 
-var checkedMethods = map[string]bool{"Trip": true, "Execute": true, "Fail": true, "FailWith": true}
+var checkedMethods = map[string]bool{"Trip": true, "Fail": true, "FailWith": true}
 
 func isRegistryPointer(t types.Type) bool {
 	ptr, ok := t.(*types.Pointer)
