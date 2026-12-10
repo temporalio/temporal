@@ -531,10 +531,21 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 		handler.mutableState.GetEffectiveVersioningBehavior() == enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED
 	newVersioningUsed := handler.mutableState.GetExecutionInfo().GetAssignedBuildId() != ""
 	versioningUsed := oldVersioningUsed || newVersioningUsed
-	if attr.GetHandoffOptions() != nil && handler.mutableState.GetNamespaceEntry().IsGlobalNamespace() &&
-		!handler.mutableState.IsTransitionHistoryEnabled() {
-		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
-			serviceerror.NewInvalidArgument("workflow activity async handoff requires state-based replication"))
+
+	if attr.GetHandoffOptions() != nil {
+		if !handler.mutableState.ChasmEnabled() {
+			return nil, nil, handler.failWorkflowTask(
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+				serviceerror.NewInvalidArgument("workflow activity async handoff requires CHASM"),
+			)
+		}
+
+		if handler.mutableState.GetNamespaceEntry().IsGlobalNamespace() && !handler.mutableState.IsTransitionHistoryEnabled() {
+			return nil, nil, handler.failWorkflowTask(
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+				serviceerror.NewInvalidArgument("workflow activity async handoff requires state-based replication"),
+			)
+		}
 	}
 
 	// TODO(W5): Integrate workflow time skipping with child retry liveness and phase timers.

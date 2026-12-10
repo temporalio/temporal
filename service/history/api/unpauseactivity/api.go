@@ -3,8 +3,10 @@ package unpauseactivity
 import (
 	"context"
 
+	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -34,7 +36,7 @@ func Invoke(
 		func(workflowLease api.WorkflowLease) (*api.UpdateWorkflowAction, error) {
 			mutableState := workflowLease.GetMutableState()
 			var err error
-			response, activityMetrics, err = processUnpauseActivityRequest(shardContext, mutableState, request)
+			response, activityMetrics, err = processUnpauseActivityRequest(ctx, mutableState, request)
 			if err != nil {
 				return nil, err
 			}
@@ -70,7 +72,7 @@ func Invoke(
 }
 
 func processUnpauseActivityRequest(
-	shardContext historyi.ShardContext,
+	ctx context.Context,
 	mutableState historyi.MutableState,
 	request *historyservice.UnpauseActivityRequest,
 ) (*historyservice.UnpauseActivityResponse, []workflow.ActivityMetricsInfo, error) {
@@ -107,6 +109,44 @@ func processUnpauseActivityRequest(
 
 		if !activityFound {
 			return nil, nil, consts.ErrActivityNotFound
+		}
+
+		wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.ScheduledEventId)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		if wf != nil {
+			if !wf.IsActivityPaused(workflowContext, ai.ScheduledEventId) {
+				continue
+			}
+			if frontendRequest.GetResetAttempts() || frontendRequest.GetResetHeartbeat() {
+				return nil, nil, serviceerror.NewInvalidArgument("reset flags on deprecated UnpauseActivity requests are not supported for workflow activities with handoff options")
+			}
+
+			executionRequest := &workflowservice.UnpauseActivityExecutionRequest{
+				Namespace:  frontendRequest.GetNamespace(),
+				ActivityId: activityId,
+				Identity:   frontendRequest.GetIdentity(),
+				Jitter:     frontendRequest.GetJitter(),
+			}
+			if err := wf.UnpauseActivity(workflowContext, ai.ScheduledEventId, executionRequest); err != nil {
+				return nil, nil, err
+			}
+
+			err = mutableState.UpdateActivity(
+				ai.ScheduledEventId,
+				func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
+					info.Paused = false
+					info.PauseInfo = nil
+					return nil
+				},
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+
+			continue
 		}
 
 		if !ai.Paused {
