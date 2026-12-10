@@ -63,5 +63,5 @@ func TestCancellationTimeoutReleasesPin(t *testing.T) {
 		lim.rs.lock.Lock()
 		defer lim.rs.lock.Unlock()
 		return lim.pins == 0
-	}, time.Second, time.Millisecond)
+	})
 }

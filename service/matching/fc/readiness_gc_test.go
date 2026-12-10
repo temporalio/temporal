@@ -116,7 +116,7 @@ func TestCanceledWaitRetainsPinUntilExit(t *testing.T) {
 		lim.rs.lock.Lock()
 		defer lim.rs.lock.Unlock()
 		return lim.pins == 0
-	}, time.Second, time.Millisecond)
+	})
 	ts.Advance(concurrencyBlockedRetention)
 	lim.rs.cleanup(1000, r.gcParameters())
 	require.Empty(t, lim.rs.concurrencyLimiters)
@@ -149,7 +149,7 @@ func TestCancelReservationOwnsPinAndDeadline(t *testing.T) {
 		lim.rs.lock.Lock()
 		defer lim.rs.lock.Unlock()
 		return lim.pins == 0
-	}, time.Second, time.Millisecond)
+	})
 }
 
 func TestTimerPins(t *testing.T) {
@@ -168,7 +168,7 @@ func TestTimerPins(t *testing.T) {
 		lim.rs.lock.Lock()
 		defer lim.rs.lock.Unlock()
 		return lim.pins == 0
-	}, time.Second, time.Millisecond)
+	})
 }
 
 func TestGCListMembership(t *testing.T) {
