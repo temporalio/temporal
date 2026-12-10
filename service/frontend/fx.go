@@ -14,10 +14,11 @@ import (
 	"go.temporal.io/server/chasm/lib/namespacereplication"
 	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
-	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	chasmscheduler "go.temporal.io/server/chasm/lib/scheduler"
 	"go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
 	chasmtests "go.temporal.io/server/chasm/lib/tests"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
+	workerstatepb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common"
@@ -29,6 +30,7 @@ import (
 	"go.temporal.io/server/common/cluster"
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/links"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/membership"
@@ -91,6 +93,7 @@ type (
 var Module = fx.Options(
 	resource.Module,
 	chasmtests.Module,
+	chasmworker.FrontendModule,
 	scheduler.Module,
 	workerdeployment.Module,
 	// Note that with this approach routes may be registered in arbitrary order.
@@ -134,14 +137,20 @@ var Module = fx.Options(
 	service.PersistenceLazyLoadedServiceResolverModule,
 	fx.Provide(FEReplicatorNamespaceReplicationQueueProvider),
 	fx.Provide(nsreplication.NewNoopDataMerger),
+	fx.Provide(nsreplication.NewDefaultMutationDataMerger),
 	fx.Provide(nsreplication.NewDefaultAdmitter),
+	fx.Provide(nsreplication.NewDefaultDeliveryPolicy),
+	fx.Provide(nsreplication.NewDefaultRepairPolicy),
 	fx.Provide(AuthorizationInterceptorProvider),
 	fx.Provide(NamespaceCheckerProvider),
 	fx.Provide(func(so GrpcServerOptions) *grpc.Server { return grpc.NewServer(so.Options...) }),
 	fx.Provide(CallbackValidatorProvider),
+	fx.Provide(links.ValidatorProvider),
 	fx.Provide(HandlerProvider),
 	fx.Provide(AdminHandlerProvider),
+	fx.Provide(NamespaceMutationTaskExecutorProvider),
 	fx.Provide(NamespaceDLQHandlerProvider),
+	fx.Provide(NamespaceHandlerProvider),
 	fx.Provide(OperatorHandlerProvider),
 	fx.Provide(NewVersionChecker),
 	fx.Provide(ServiceResolverProvider),
@@ -155,11 +164,9 @@ var Module = fx.Options(
 	fx.Provide(NewServiceProvider),
 	fx.Provide(NexusEndpointClientProvider),
 	fx.Invoke(ServiceLifetimeHooks),
-	fx.Provide(nexusoperationpb.NewNexusOperationServiceLayeredClient),
 	fx.Provide(schedulerpb.NewSchedulerServiceLayeredClient),
 	fx.Provide(namespacereplicationpb.NewNamespaceReplicationServiceLayeredClient),
-	fx.Provide(chasmnexus.NewFrontendHandler),
-	chasmnexus.Module,
+	chasmnexus.FrontendModule,
 	chasmscheduler.Module,
 	chasmworkflow.Module,
 	chasmcallback.Module,
@@ -560,11 +567,11 @@ func RateLimitInterceptorProvider(
 	for api := range configs.PodOnlyAPIToPriority { // do not mirror this loop in NamespaceRateLimitInterceptorProvider
 		mapping[api] = rateLimiters.Execution
 	}
-	// EnableDescribeMutableStateRateLimit is read once, here, at fx-graph construction time — toggling
-	// it in production requires bouncing frontend pods to pick up the new value. Once DescribeMutableState's
-	// rollout is complete, move its entry into PodOnlyAPIToPriority above and delete this branch.
-	if serviceConfig.EnableDescribeMutableStateRateLimit() {
-		for api := range configs.DescribeMutableStateAPIToPriority { // do not mirror this loop in NamespaceRateLimitInterceptorProvider
+	// EnableAdminPodLevelRateLimit is read once, here, at fx-graph construction time — toggling
+	// it in production requires bouncing frontend pods to pick up the new value. Once the admin APIs'
+	// rollout is complete, move their entries into PodOnlyAPIToPriority above and delete this branch.
+	if serviceConfig.EnableAdminPodLevelRateLimit() {
+		for api := range configs.AdminAPIToPriority { // do not mirror this loop in NamespaceRateLimitInterceptorProvider
 			mapping[api] = rateLimiters.Execution
 		}
 	}
@@ -884,8 +891,13 @@ func AdminHandlerProvider(
 	matchingClient resource.MatchingClient,
 	chasmRegistry *chasm.Registry,
 	namespaceDataMerger nsreplication.NamespaceDataMerger,
+	repairPolicy nsreplication.RepairPolicy,
 	schedulerClient schedulerpb.SchedulerServiceClient,
+	metricsHandler metrics.Handler,
 	namespaceDLQHandler nsreplication.DLQMessageHandler,
+	namespaceMutationExecutor nsreplication.MutationTaskExecutor,
+	deliveryPolicy nsreplication.DeliveryPolicy,
+	nsHandler *namespaceHandler,
 ) *AdminHandler {
 	args := NewAdminHandlerArgs{
 		persistenceConfig,
@@ -914,11 +926,42 @@ func AdminHandlerProvider(
 		timeSource,
 		chasmRegistry,
 		namespaceDataMerger,
+		repairPolicy,
 		schedulerClient,
+		metricsHandler,
 		taskCategoryRegistry,
 		matchingClient,
+		deliveryPolicy,
 	}
-	return NewAdminHandler(args, namespaceDLQHandler)
+	return NewAdminHandler(args, namespaceDLQHandler, namespaceMutationExecutor, nsHandler)
+}
+
+func NamespaceMutationTaskExecutorProvider(
+	configuration *Config,
+	clusterMetadata cluster.Metadata,
+	persistenceMetadataManager persistence.MetadataManager,
+	namespaceDataMerger nsreplication.MutationDataMerger,
+	namespaceAdmitter nsreplication.NamespaceReplicationAdmitter,
+	logger log.SnTaggedLogger,
+	eventLogger otellog.Logger,
+	metricsHandler metrics.Handler,
+	testHooks testhooks.TestHooks,
+	repairPolicy nsreplication.RepairPolicy,
+) nsreplication.MutationTaskExecutor {
+	return nsreplication.NewMutationTaskExecutor(
+		clusterMetadata.GetCurrentClusterName(),
+		persistenceMetadataManager,
+		namespaceDataMerger,
+		namespaceAdmitter,
+		logger,
+		testHooks,
+		nsreplication.WithNamespaceReplicationMetrics(metricsHandler),
+		nsreplication.WithNamespaceReplicationLifecycleEvents(
+			eventLogger,
+			configuration.EmitNamespaceLifecycleEvents,
+		),
+		nsreplication.WithOperatorRepairPolicy(repairPolicy),
+	)
 }
 
 // NamespaceDLQHandlerProvider provides the default namespace DLQ message handler.
@@ -946,6 +989,50 @@ func NamespaceDLQHandlerProvider(
 	)
 }
 
+// NamespaceHandlerProvider builds the namespace handler that the workflow, operator, and admin
+// handlers share.
+func NamespaceHandlerProvider(
+	configuration *Config,
+	logger log.SnTaggedLogger,
+	eventLogger otellog.Logger,
+	metricsHandler metrics.Handler,
+	clusterMetadata cluster.Metadata,
+	namespaceRegistry namespace.Registry,
+	persistenceMetadataManager persistence.MetadataManager,
+	namespaceReplicationQueue FEReplicatorNamespaceReplicationQueue,
+	archivalMetadata archiver.ArchivalMetadata,
+	archiverProvider provider.ArchiverProvider,
+	visibilityMgr manager.VisibilityManager,
+	saProvider searchattribute.Provider,
+	timeSource clock.TimeSource,
+	chasmNsReplClient namespacereplicationpb.NamespaceReplicationServiceClient,
+	replicationResolverFactory namespace.ReplicationResolverFactory,
+) *namespaceHandler {
+	return newNamespaceHandler(
+		logger,
+		eventLogger,
+		persistenceMetadataManager,
+		namespaceRegistry,
+		clusterMetadata,
+		nsreplication.NewReplicator(
+			namespaceReplicationQueue,
+			logger,
+			eventLogger,
+			configuration.EmitNamespaceLifecycleEvents,
+			clusterMetadata.GetCurrentClusterName(),
+		),
+		archivalMetadata,
+		archiverProvider,
+		visibilityMgr,
+		saProvider,
+		timeSource,
+		configuration,
+		chasmNsReplClient,
+		metricsHandler,
+		replicationResolverFactory,
+	)
+}
+
 func OperatorHandlerProvider(
 	configuration *Config,
 	logger log.SnTaggedLogger,
@@ -961,6 +1048,9 @@ func OperatorHandlerProvider(
 	clientFactory client.Factory,
 	namespaceRegistry namespace.Registry,
 	nexusEndpointClient *NexusEndpointClient,
+	nsHandler *namespaceHandler,
+	clientBean client.Bean,
+	authInterceptor *authorization.Interceptor,
 ) *OperatorHandlerImpl {
 	args := NewOperatorHandlerImplArgs{
 		configuration,
@@ -977,6 +1067,9 @@ func OperatorHandlerProvider(
 		clientFactory,
 		namespaceRegistry,
 		nexusEndpointClient,
+		nsHandler,
+		clientBean,
+		authInterceptor,
 	}
 	return NewOperatorHandlerImpl(args)
 }
@@ -1005,24 +1098,20 @@ func HandlerProvider(
 	dcRedirectionPolicy config.DCRedirectionPolicy,
 	serviceConfig *Config,
 	versionChecker *VersionChecker,
-	namespaceReplicationQueue FEReplicatorNamespaceReplicationQueue,
 	visibilityMgr manager.VisibilityManager,
 	chasmVisibilityMgr chasm.VisibilityManager,
 	logger log.SnTaggedLogger,
-	eventLogger otellog.Logger,
 	throttledLogger log.ThrottledLogger,
 	persistenceExecutionManager persistence.ExecutionManager,
 	clusterMetadataManager persistence.ClusterMetadataManager,
-	persistenceMetadataManager persistence.MetadataManager,
 	clientBean client.Bean,
 	historyClient resource.HistoryClient,
 	matchingClient resource.MatchingClient,
+	workerClient workerstatepb.WorkerServiceClient,
 	workerDeploymentStoreClient workerdeployment.Client,
 	schedulerClient schedulerpb.SchedulerServiceClient,
 	archiverProvider provider.ArchiverProvider,
-	metricsHandler metrics.Handler,
 	payloadSerializer serialization.Serializer,
-	timeSource clock.TimeSource,
 	namespaceRegistry namespace.Registry,
 	saMapperProvider searchattribute.MapperProvider,
 	saProvider searchattribute.Provider,
@@ -1035,10 +1124,11 @@ func HandlerProvider(
 	scheduleSpecBuilder *scheduler.SpecBuilder,
 	activityHandler activity.FrontendHandler,
 	callbackValidator callbacks.Validator,
+	linkValidator links.Validator,
 	nexusOperationHandler chasmnexus.FrontendHandler,
 	registry *chasm.Registry,
 	frontendServiceResolver membership.ServiceResolver,
-	chasmNsReplClient namespacereplicationpb.NamespaceReplicationServiceClient,
+	nsHandler *namespaceHandler,
 ) Handler {
 	workerDeploymentReadRateLimiter := configs.NewGlobalNamespaceRateLimiter(
 		frontendServiceResolver,
@@ -1049,17 +1139,17 @@ func HandlerProvider(
 
 	wfHandler := NewWorkflowHandler(
 		callbackValidator,
+		linkValidator,
 		serviceConfig,
-		namespaceReplicationQueue,
+		nsHandler,
 		visibilityMgr,
 		logger,
-		eventLogger,
 		throttledLogger,
 		persistenceExecutionManager.GetName(),
 		clusterMetadataManager,
-		persistenceMetadataManager,
 		historyClient,
 		matchingClient,
+		workerClient,
 		workerDeploymentStoreClient,
 		schedulerClient,
 		archiverProvider,
@@ -1071,7 +1161,6 @@ func HandlerProvider(
 		clusterMetadata,
 		archivalMetadata,
 		healthServer,
-		timeSource,
 		membershipMonitor,
 		healthInterceptor,
 		scheduleSpecBuilder,
@@ -1084,8 +1173,8 @@ func HandlerProvider(
 			chasmworkflow.NewConfig(dc),
 			saMapperProvider,
 			saValidator,
+			linkValidator,
 		),
-		chasmNsReplClient,
 	)
 	return wfHandler
 }
@@ -1151,7 +1240,8 @@ func HTTPAPIServerProvider(
 		return nil, nil
 	}
 	rpcConfig := cfg.Services[string(serviceName)].RPC
-	return NewHTTPAPIServer(
+	return newHTTPAPIServer(
+		serviceName,
 		serviceConfig,
 		rpcConfig,
 		grpcListener,

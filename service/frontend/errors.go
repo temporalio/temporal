@@ -82,6 +82,9 @@ var (
 	errPageSizeTooBigMessage = "PageSize is larger than allowed %d."
 
 	errSearchAttributeIsReservedMessage               = "Search attribute %s is reserved by system."
+	errSearchAttributeIsPreallocatedFieldMessage      = "Search attribute %s is a pre-allocated custom search attribute field name and cannot be registered."
+	errSearchAttributeIsClusterLevelMessage           = "Search attribute %s is already a cluster-level custom search attribute and cannot be used as an alias."
+	errSearchAttributeIsClusterLevelRemoveMessage     = "Search attribute %s is a cluster-level custom search attribute used by every namespace. Remove it without a namespace."
 	errSearchAttributeAlreadyExistsMessage            = "Search attribute %s already exists."
 	errSearchAttributeDoesntExistMessage              = "Search attribute %s doesn't exist."
 	errUnknownSearchAttributeTypeMessage              = "Unknown search attribute type: %v."
@@ -102,6 +105,8 @@ var (
 	errListNotAllowed      = serviceerror.NewPermissionDenied("List is disabled on this namespace.", "")
 	errSchedulesNotAllowed = serviceerror.NewPermissionDenied("Schedules are disabled on this namespace.", "")
 
+	errNamespaceSoftDeleteNotAllowed = serviceerror.NewPermissionDenied("Namespace soft delete is disabled on this cluster.", "")
+
 	errDeploymentVersionsNotAllowed = serviceerror.NewPermissionDenied("Worker Deployment Versions are disabled on this namespace.", "")
 
 	errBatchAPINotAllowed = serviceerror.NewPermissionDenied("Batch operation feature are disabled on this namespace.", "")
@@ -114,6 +119,10 @@ var (
 	errWorkerVersioningV1_0NotAllowed         = serviceerror.NewPermissionDenied("Worker versioning v0.1 (Version Set-based, deprecated) is disabled on this namespace.", "")
 	errWorkerVersioningV2_0NotAllowed         = serviceerror.NewPermissionDenied("Worker versioning v0.2 (Rules-based, deprecated) is disabled on this namespace.", "")
 	errWorkerVersioningWorkflowAPIsNotAllowed = serviceerror.NewPermissionDenied("Worker versioning in workflow progress APIs is disabled on this namespace.", "")
+	errOldWorkerVersioningPollerNotAllowed    = serviceerror.NewPermissionDenied("Deprecated worker versioning pollers are disabled on this namespace.", "")
+
+	errSingleSessionWorkersDisabled = serviceerror.NewFailedPrecondition("Single-session workers are disabled for this namespace.")
+	errMultiSessionWorkersDisabled  = serviceerror.NewFailedPrecondition("Multi-session workers are disabled for this namespace.")
 
 	errListHistoryTasksNotAllowed = serviceerror.NewPermissionDenied("ListHistoryTasks feature is disabled on this cluster.", "")
 

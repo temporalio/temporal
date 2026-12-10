@@ -5,8 +5,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"go.temporal.io/server/tools/common/github"
 	"go.temporal.io/server/tools/common/slack"
+	"go.temporal.io/testx/github"
 )
 
 func TestBuildFailureMessage(t *testing.T) {
@@ -135,6 +135,10 @@ func TestSlackMessageStructure(t *testing.T) {
 			},
 		},
 	}, BuildFailureMessage(report))
+}
+
+func TestFormatPercentagePointComparison(t *testing.T) {
+	require.Equal(t, "↑ 1.5%", formatPercentagePointComparison(91.5, 90, true))
 }
 
 func TestBuildFailureMessageLimitsFailures(t *testing.T) {

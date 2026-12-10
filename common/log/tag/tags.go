@@ -306,14 +306,14 @@ func WorkflowTaskFailedCause(workflowTaskFailCause enumspb.WorkflowTaskFailedCau
 	return NewStringerTag("workflow-task-fail-cause", workflowTaskFailCause)
 }
 
-// WorkflowTaskQueueType returns tag for WorkflowTaskQueueType
-func WorkflowTaskQueueType(taskQueueType enumspb.TaskQueueType) ZapTag {
-	return NewStringTag("wf-task-queue-type", taskQueueType.String())
+// TaskQueueType returns tag for the type of a task queue: workflow, activity or Nexus.
+func TaskQueueType(taskQueueType enumspb.TaskQueueType) ZapTag {
+	return NewStringTag("task-queue-type", taskQueueType.String())
 }
 
-// WorkflowTaskQueueName returns tag for WorkflowTaskQueueName
-func WorkflowTaskQueueName(taskQueueName string) ZapTag {
-	return NewStringTag("wf-task-queue-name", taskQueueName)
+// TaskQueueName returns tag for the name of a task queue of any type.
+func TaskQueueName(taskQueueName string) ZapTag {
+	return NewStringTag("task-queue-name", taskQueueName)
 }
 
 // WorkerVersion returns tag for worker build ID
@@ -569,9 +569,6 @@ func CertThumbprint(thumbprint string) ZapTag {
 func WorkerComponent(v any) ZapTag {
 	return NewStringTag("worker-component", fmt.Sprintf("%T", v))
 }
-
-// FailedAssertion is a tag for marking a message as a failed assertion.
-var FailedAssertion = NewBoolTag("failed-assertion", true)
 
 // history engine shard
 

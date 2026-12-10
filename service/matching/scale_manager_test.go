@@ -89,6 +89,100 @@ func TestScaleManagerAddedTasksBatchThreshold(t *testing.T) {
 	}
 }
 
+func TestScaleManagerCooldownPreservesSteadyArrivalRate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		maxRate float32
+	}{
+		{name: "short cooldown control", maxRate: 100},
+		{name: "default cooldown", maxRate: 0.33},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testScaleManagerSteadyArrivalRate(t, tc.maxRate)
+		})
+	}
+}
+
+func testScaleManagerSteadyArrivalRate(t *testing.T, maxRate float32) {
+	t.Helper()
+	ts := clock.NewEventTimeSource()
+	logger := log.NewNoopLogger()
+	scaler := newSimplePartitionScaler(
+		dynamicconfig.GetTypedPropertyFn(dynamicconfig.SimplePartitionScalerSettings{
+			Enabled: true,
+			Ups: []dynamicconfig.SimplePartitionScalerThreshold{
+				{TargetRate: 500, Window: 10 * time.Second},
+				{TargetRate: 600, Window: 5 * time.Second},
+				{TargetRate: 800, Window: 2 * time.Second},
+			},
+			Downs: []dynamicconfig.SimplePartitionScalerThreshold{
+				{TargetRate: 100, Window: 4 * time.Minute},
+			},
+			BacklogCap: 2_000_000,
+			Min:        1,
+			Max:        200,
+		}), nil, ts, logger, metrics.NoopMetricsHandler,
+	)
+	settings := dynamicconfig.PartitionScaleManagerSettings{
+		Enabled: true, MaxRate: maxRate, BatchSize: 100,
+		ShrinkRatio: 0.1, ShrinkDelta: 8,
+	}
+	ctrl := gomock.NewController(t)
+	userData := NewMockuserDataManager(ctrl)
+	userData.EXPECT().SetPartitionScale(gomock.Any()).AnyTimes()
+	db := NewMockscaleDB(ctrl)
+	var persisted *persistencespb.PartitionScaleState
+	db.EXPECT().UpdateScaleState(gomock.Any(), true).DoAndReturn(
+		func(state *persistencespb.PartitionScaleState, _ bool) error {
+			persisted = common.CloneProto(state)
+			return nil
+		},
+	).AnyTimes()
+	sm := newScaleManager(
+		context.Background(),
+		tqid.MustNormalPartitionFromRpcName("tq", "ns-id", enumspb.TASK_QUEUE_TYPE_WORKFLOW),
+		logger, metrics.NoopMetricsHandler, userData, nil, scaler, ts,
+		dynamicconfig.GetTypedPropertyFn(settings), dynamicconfig.GetIntPropertyFn(1),
+		dynamicconfig.GetBoolPropertyFn(false),
+	)
+	// Drive the worker's wakeup branch synchronously so fake-clock advances cannot
+	// race with scaler calls or persistence. No background worker is started.
+	sm.scaleDB = db
+	sm.setState(&persistencespb.PartitionScaleState{Target: 1}, settings)
+	sm.callScaler()
+	addSteadyTasks := func(ticks int) {
+		for range ticks {
+			ts.Advance(100 * time.Millisecond)
+			for range 100 {
+				sm.AddedTasks(1)
+			}
+			select {
+			case <-sm.wakeup:
+				sm.callScaler()
+			default:
+			}
+		}
+	}
+
+	// Warm the Up windows at 1,000 tasks/s. The first persisted decision comes once the longest
+	// (10s) is full; a partial Down window doesn't hold it back.
+	addSteadyTasks(100)
+	require.NotNil(t, persisted)
+	require.Equal(t, int32(2), persisted.Target)
+	require.True(t, ts.Now().Before(sm.nextDecision), "warmup must enter cooldown")
+
+	// Once the pending batch crosses its threshold, each further arrival wakes
+	// the worker. The first 100ms tick after the default ~3.03s cooldown is 3.1s.
+	addSteadyTasks(31)
+	require.LessOrEqual(t, sm.batch.Load(), int64(100), "cooldown backlog must have reached the real scaler")
+	rate, full := scaler.upTrackers[2*time.Second].rateAndFull()
+	require.True(t, full)
+	// One 200ms tracker bucket at this arrival rate permits 100 tasks/s of
+	// boundary error. Cooldown must not turn steady arrivals into a rate spike.
+	require.InDelta(t, 1000, rate, 100, "steady 1,000 tasks/s must retain its arrival timing across cooldown")
+	require.Equal(t, int32(2), persisted.Target)
+}
+
 func (s *ScaleManagerSuite) SetupTest() {
 	s.ProtoAssertions = protorequire.New(s.T())
 	s.userDataValue = nil
@@ -163,9 +257,9 @@ func (s *ScaleManagerSuite) startManagerWithLogger(
 // fireBackgroundTimer waits for the worker to register its periodic timer and
 // then advances the fake clock past the timer's deadline.
 func (s *ScaleManagerSuite) fireBackgroundTimer() {
-	await.RequireTruef(s.T(), func() bool { return s.timeSource.NumTimers() >= 1 },
-		time.Second, time.Millisecond,
-		"worker never registered a periodic timer")
+	await.RequireTrue(s.T(), func() bool { return s.timeSource.NumTimers() >= 1 },
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond),
+		await.Messagef("worker never registered a periodic timer"))
 	// BackgroundInterval has up to 5% jitter; advance comfortably past it.
 	s.timeSource.Advance(s.settings.BackgroundInterval*2 + time.Millisecond)
 }
@@ -203,8 +297,8 @@ func assertNoRecv[T any](s *ScaleManagerSuite, ch <-chan T, d time.Duration, msg
 
 func waitLogMatches(s *ScaleManagerSuite, e *testlogger.Expectation, count int64, msg string) {
 	s.T().Helper()
-	await.RequireTruef(s.T(), func() bool { return e.MatchCount() == count },
-		time.Second, time.Millisecond, "%s", msg)
+	await.RequireTrue(s.T(), func() bool { return e.MatchCount() == count },
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("%s", msg))
 }
 
 // assertNoNewLogs asserts that no new matching log is emitted during d, i.e. the
@@ -472,10 +566,10 @@ func (s *ScaleManagerSuite) TestEmitsGaugeMetrics() {
 		v, ok := recs[len(recs)-1].Value.(float64)
 		return v, ok
 	}
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		v, ok := lastValue(metrics.PartitionScaleTarget.Name())
 		return ok && v == 2
-	}, time.Second, time.Millisecond, "target gauge never reached 2")
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("target gauge never reached 2"))
 
 	read, _ := lastValue(metrics.PartitionScaleRead.Name())
 	write, _ := lastValue(metrics.PartitionScaleWrite.Name())
@@ -490,10 +584,10 @@ func (s *ScaleManagerSuite) TestEmitsGaugeMetrics() {
 func (s *ScaleManagerSuite) awaitMetric(capt *metricstest.Capture, name string, n int) []*metricstest.CapturedRecording {
 	s.T().Helper()
 	var recs []*metricstest.CapturedRecording
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		recs = capt.Snapshot()[name]
 		return len(recs) >= n
-	}, time.Second, time.Millisecond, "metric %q not recorded %d time(s)", name, n)
+	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond), await.Messagef("metric %q not recorded %d time(s)", name, n))
 	return recs
 }
 
@@ -923,7 +1017,7 @@ func (s *ScaleManagerSuite) TestNoChangeDecisionSkipsWrite() {
 
 	// Start pushes ephemeral data once (Read/Write change 0 → 3).
 	await.RequireTrue(s.T(), func() bool { return scalePushes.Load() >= 1 },
-		time.Second, time.Millisecond)
+		await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	baseline := scalePushes.Load()
 
 	s.sm.AddedTasks(3)
@@ -1505,11 +1599,11 @@ func (s *ScaleManagerSuite) TestBacklogCountUpdateInMemoryOnly() {
 	s.Equal(int32(2), bitSet(w.state.BacklogState).len(), "read partitions preserved (no drain)")
 
 	// verify pushed to ephemeral data also
-	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
+	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		info := latestScaleInfo.Load()
 		require.Equal(t, []byte{c500, c500}, info.BacklogCounts)
 		require.Equal(t, int32(2), info.Write, "target unchanged in pushed info")
-	}, 2*time.Second, time.Millisecond, "no ephemeral push carrying the new backlog counts")
+	}, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond), await.Messagef("no ephemeral push carrying the new backlog counts"))
 }
 
 // TestNoWriteWhenBacklogUnchanged verifies that when the sampled backlog counts
@@ -1570,9 +1664,9 @@ func (s *ScaleManagerSuite) TestBacklogCapChangePersists() {
 	s.Equal(int32(3), state.Target, "target unchanged; the cap change alone must trigger the write")
 	s.Equal(int32(number.EncodeCompact8(1000)), state.BacklogCap)
 
-	await.Requiref(s.T().Context(), s.T(), func(t *await.T) {
+	await.Require(s.T().Context(), s.T(), func(t *await.T) {
 		require.Equal(t, int32(number.EncodeCompact8(1000)), latestScaleInfo.Load().GetBacklogCap())
-	}, 2*time.Second, time.Millisecond, "cap must propagate to ephemeral data")
+	}, await.Timeout(2*time.Second), await.PollFixed(time.Millisecond), await.Messagef("cap must propagate to ephemeral data"))
 }
 
 // TestSameTargetAndCapSkipsWrite verifies that a decision matching both the

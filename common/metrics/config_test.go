@@ -16,8 +16,9 @@ import (
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/testing/await"
-	"go.temporal.io/server/common/testing/freeport"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/testx/freeport"
+	"go.temporal.io/testx/softassert"
 	"go.uber.org/mock/gomock"
 )
 
@@ -184,7 +185,7 @@ func TestPrometheusReporterErrors(t *testing.T) {
 			logTags := []tag.Tag{tag.String("error", "^"+regexp.QuoteMeta(tc.wantError)+"$")}
 			wantDefinitionConflicts := 0
 			if tc.wantLogLevel == testlogger.Error {
-				logTags = append(logTags, tag.FailedAssertion)
+				logTags = append(logTags, softassert.FailedAssertion)
 				wantDefinitionConflicts = 1
 			}
 			expected := logger.Expect(tc.wantLogLevel, "error in prometheus reporter$", logTags...)
@@ -208,7 +209,7 @@ prometheus_metric_definition_conflicts %d
 `, wantDefinitionConflicts)),
 					"prometheus_metric_definition_conflicts",
 				))
-			}, 5*time.Second, 10*time.Millisecond)
+			}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond))
 		})
 	}
 }

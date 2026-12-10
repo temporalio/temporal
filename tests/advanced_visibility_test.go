@@ -36,6 +36,7 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testvars"
@@ -132,8 +133,7 @@ func (s *AdvancedVisibilitySuite) TestListOpenWorkflow() {
 			s.Len(resp.GetExecutions(), 1)
 			openExecution = resp.GetExecutions()[0]
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.NotNil(openExecution)
 	s.Equal(we.GetRunId(), openExecution.GetExecution().GetRunId())
@@ -369,8 +369,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_OrQuery() {
 			s.Len(resp.GetExecutions(), 1)
 			openExecution = resp.GetExecutions()[0]
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.NotNil(openExecution)
 	s.Equal(we1.GetRunId(), openExecution.GetExecution().GetRunId())
@@ -391,8 +390,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_OrQuery() {
 			s.Len(resp.GetExecutions(), 2)
 			openExecutions = resp.GetExecutions()
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.Len(openExecutions, 2)
 	e1 := openExecutions[0]
@@ -417,8 +415,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_OrQuery() {
 			s.Len(resp.GetExecutions(), 2)
 			openExecutions = resp.GetExecutions()
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.Len(openExecutions, 2)
 	e1 = openExecutions[0]
@@ -489,8 +486,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_KeywordListOrQuery() {
 				}
 				s.ElementsMatch(tc.expected, wids, tc.query)
 			},
-			testcore.WaitForESToSettle,
-			esPollInterval,
+			testcore.AwaitESToSettle,
 		)
 	}
 }
@@ -526,8 +522,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_KeywordQuery() {
 			s.Len(resp.GetExecutions(), 1)
 			openExecution = resp.GetExecutions()[0]
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 	s.NotNil(openExecution)
 	s.Equal(we1.GetRunId(), openExecution.GetExecution().GetRunId())
@@ -616,8 +611,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_StringQuery() {
 			s.Len(resp.GetExecutions(), 1)
 			openExecution = resp.GetExecutions()[0]
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.NotNil(openExecution)
 	s.Equal(we1.GetRunId(), openExecution.GetExecution().GetRunId())
@@ -683,8 +677,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_MaxWindowSize() {
 			s.Len(resp.GetExecutions(), testcore.DefaultPageSize)
 			listResp = resp
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.NotNil(listResp)
 	s.NotEmpty(listResp.GetNextPageToken())
@@ -753,8 +746,7 @@ func (s *AdvancedVisibilitySuite) TestListWorkflow_OrderBy() {
 			s.NoError(err)
 			s.EqualValues(6, resp.GetCount())
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 
 	desc := "desc"
@@ -881,8 +873,7 @@ func (s *AdvancedVisibilitySuite) testListWorkflowHelper(
 			s.NoError(err)
 			s.Equal(int64(numOfWorkflows), countResponse.GetCount())
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	var nextPageToken []byte
@@ -901,8 +892,7 @@ func (s *AdvancedVisibilitySuite) testListWorkflowHelper(
 			s.Len(listResponse.GetExecutions(), pageSize)
 			nextPageToken = listResponse.GetNextPageToken()
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.NotEmpty(nextPageToken)
 
@@ -915,8 +905,7 @@ func (s *AdvancedVisibilitySuite) testListWorkflowHelper(
 			s.Len(listResponse.GetExecutions(), numOfWorkflows-pageSize)
 			nextPageToken = listResponse.GetNextPageToken()
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// nextPageToken might be not be empty, depends on store implementation
@@ -930,8 +919,7 @@ func (s *AdvancedVisibilitySuite) testListWorkflowHelper(
 				s.Empty(listResponse.GetExecutions())
 				nextPageToken = listResponse.GetNextPageToken()
 			},
-			testcore.WaitForESToSettle,
-			esPollInterval,
+			testcore.AwaitESToSettle,
 		)
 		s.Empty(nextPageToken)
 	}
@@ -952,8 +940,7 @@ func (s *AdvancedVisibilitySuite) testHelperForReadOnce(env *testcore.TestEnv, e
 			s.Len(resp.GetExecutions(), 1)
 			openExecution = resp.GetExecutions()[0]
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.NotNil(openExecution)
 	s.Equal(expectedRunID, openExecution.GetExecution().GetRunId())
@@ -990,8 +977,7 @@ func (s *AdvancedVisibilitySuite) TestCountWorkflow() {
 			s.NoError(err)
 			s.Equal(int64(1), resp.GetCount())
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	query = fmt.Sprintf(`WorkflowId = "%s" and %s = "%s"`, id, testSearchAttributeKey, "noMatch")
@@ -1042,8 +1028,7 @@ func (s *AdvancedVisibilitySuite) TestCountGroupByWorkflow() {
 			s.Equal(int64(numWorkflows), resp.GetCount())
 			countResp = resp
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.Len(countResp.Groups, 2)
 
@@ -1133,8 +1118,7 @@ func (s *AdvancedVisibilitySuite) TestCountGroupByNamespaceDivision() {
 			s.Equal(int64(numDefaultDivision+numNamedDivision), resp.GetCount())
 			countResp = resp
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// Group ordering differs across visibility stores, so compare as a map.
@@ -1202,8 +1186,7 @@ func (s *AdvancedVisibilitySuite) TestAdminListExecutions() {
 			s.Equal(enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED, resp.GetExecutions()[1].GetState())
 			executions = resp.GetExecutions()
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	byRunID := executionsByRunID(executions)
@@ -1302,8 +1285,7 @@ func (s *AdvancedVisibilitySuite) TestAdminListExecutions_AllNamespaces() {
 			s.NoError(err)
 			s.ElementsMatch(nsRunIDs, runIDsOfExecutions(resp.GetExecutions()))
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// Without a namespace, both namespaces are spanned.
@@ -1321,8 +1303,7 @@ func (s *AdvancedVisibilitySuite) TestAdminListExecutions_AllNamespaces() {
 			s.Len(resp.GetExecutions(), len(nsRunIDs)+len(otherNsRunIDs))
 			executions = resp.GetExecutions()
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	byRunID := executionsByRunID(executions)
@@ -1479,8 +1460,7 @@ func (s *AdvancedVisibilitySuite) TestAdminCountExecutions() {
 			s.Equal(int64(numOfWorkflows), resp.GetCount())
 			s.Empty(resp.GetGroups())
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	var countResp *adminservice.CountExecutionsResponse
@@ -1498,8 +1478,7 @@ func (s *AdvancedVisibilitySuite) TestAdminCountExecutions() {
 			s.Len(resp.GetGroups(), 2)
 			countResp = resp
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 	s.ProtoElementsMatch(
 		[]*adminservice.CountExecutionsResponse_AggregationGroup{
@@ -1566,8 +1545,7 @@ func (s *AdvancedVisibilitySuite) TestAdminCountExecutions_AllNamespaces() {
 			s.NoError(err)
 			s.Equal(int64(numInNamespace+numInOtherNamespace), resp.GetCount())
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	resp, err := env.AdminClient().CountExecutions(
@@ -1633,8 +1611,7 @@ func (s *AdvancedVisibilitySuite) awaitExecutionCount(
 			s.NoError(err)
 			s.Equal(int64(expectedCount), resp.GetCount())
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 }
 
@@ -1849,8 +1826,7 @@ func (s *AdvancedVisibilitySuite) TestUpsertWorkflowExecutionSearchAttributes() 
 			s.NoError(err)
 			s.Equal(testSearchAttributeVal, searchVal)
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// process 2nd workflow task and assert workflow task is handled correctly.
@@ -1910,8 +1886,7 @@ func (s *AdvancedVisibilitySuite) TestUpsertWorkflowExecutionSearchAttributes() 
 			s.NotContains(execution.GetSearchAttributes().GetIndexedFields(), "CustomTextField")
 			s.NotContains(execution.GetSearchAttributes().GetIndexedFields(), "CustomIntField")
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// verify query by unset search attribute
@@ -1926,8 +1901,7 @@ func (s *AdvancedVisibilitySuite) TestUpsertWorkflowExecutionSearchAttributes() 
 			s.NoError(err)
 			s.Len(resp.GetExecutions(), 1)
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// verify search attributes from DescribeWorkflowExecution
@@ -2129,8 +2103,7 @@ func (s *AdvancedVisibilitySuite) TestModifyWorkflowExecutionProperties() {
 			s.Len(resp.GetExecutions(), 1)
 			s.True(proto.Equal(expectedMemo, resp.Executions[0].Memo))
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// process 2nd workflow task and assert workflow task is handled correctly.
@@ -2174,8 +2147,7 @@ func (s *AdvancedVisibilitySuite) TestModifyWorkflowExecutionProperties() {
 			s.Len(resp.GetExecutions(), 1)
 			s.True(proto.Equal(expectedMemo, resp.Executions[0].Memo))
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 
 	// process close workflow task and assert workflow task is handled correctly.
@@ -2244,8 +2216,7 @@ func (s *AdvancedVisibilitySuite) testListResultForUpsertSearchAttributes(env *t
 			s.NoError(err)
 			s.Equal([]string{worker_versioning.UnversionedSearchAttribute}, buildIds)
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
+		testcore.AwaitESToSettle,
 	)
 }
 
@@ -2316,7 +2287,7 @@ func (s *AdvancedVisibilitySuite) TestUpsertWorkflowExecution_InvalidKey() {
 	_, err := poller.PollAndProcessWorkflowTask()
 	s.Error(err)
 	s.IsType(&serviceerror.InvalidArgument{}, err)
-	historyEvents := env.GetHistory(env.Namespace().String(), &commonpb.WorkflowExecution{
+	historyEvents := env.RequireHistory(s, &commonpb.WorkflowExecution{
 		WorkflowId: id,
 		RunId:      we.RunId,
 	})
@@ -2380,8 +2351,7 @@ func (s *AdvancedVisibilitySuite) TestChildWorkflow_ParentWorkflow() {
 			s.Equal(wfID, wfInfo.RootExecution.GetWorkflowId())
 			s.Equal(run.GetRunID(), wfInfo.RootExecution.GetRunId())
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 
 	// check child workflow has parent workflow and root is the parent
@@ -2406,8 +2376,7 @@ func (s *AdvancedVisibilitySuite) TestChildWorkflow_ParentWorkflow() {
 			s.Equal(wfID, childWfInfo.RootExecution.GetWorkflowId())
 			s.Equal(run.GetRunID(), childWfInfo.RootExecution.GetRunId())
 		},
-		testcore.WaitForESToSettle,
-		100*time.Millisecond,
+		testcore.AwaitESToSettle,
 	)
 }
 
@@ -2522,7 +2491,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnCompletion_UnversionedWor
 			s.NoError(err)
 			s.NotEmpty(response.Executions)
 			s.Equal(id, response.Executions[0].Execution.WorkflowId)
-		}, 10*time.Second, 100*time.Millisecond)
+		})
 	}
 }
 
@@ -2608,7 +2577,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnCompletion_VersionedWorke
 		buildIDs := s.getBuildIds(env, &commonpb.WorkflowExecution{WorkflowId: id})
 		s.NotEmpty(buildIDs)
 		s.Equal([]string{worker_versioning.VersionedBuildIdSearchAttribute(buildIdv1)}, buildIDs)
-	}, time.Second*15, time.Millisecond*100)
+	}, await.Timeout(time.Second*15))
 
 	// Update sets with v1.1
 	_, err = env.FrontendClient().UpdateWorkerBuildIdCompatibility(s.Context(), &workflowservice.UpdateWorkerBuildIdCompatibilityRequest{
@@ -2680,7 +2649,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnCompletion_VersionedWorke
 		})
 		s.NoError(err)
 		s.Len(response.Executions, 3)
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 }
 
 func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnReset() {
@@ -2760,7 +2729,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnReset() {
 		})
 		s.NoError(err)
 		s.Len(response.Executions, 1)
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 }
 
 func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnRetry() {
@@ -2824,7 +2793,7 @@ func (s *AdvancedVisibilitySuite) Test_BuildIdIndexedOnRetry() {
 		s.NoError(err)
 		// Both runs should be associated with this build ID
 		s.Len(response.Executions, 2)
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 }
 
 func (s *AdvancedVisibilitySuite) TestWorkerTaskReachability_ByBuildId() {
@@ -3246,7 +3215,7 @@ func (s *AdvancedVisibilitySuite) TestScheduleListingWithSearchAttributes() {
 		s.NoError(err)
 		s.Len(listResponse.Schedules, 1)
 		s.Equal(scheduleID, listResponse.Schedules[0].ScheduleId)
-	}, 30*time.Second, 1*time.Second)
+	}, await.Timeout(30*time.Second), await.PollBackoff(1*time.Second))
 
 	listRequest.Query = fmt.Sprintf(`%s IN ("%s", "foo", "bar")`, sadefs.ScheduleID, scheduleID)
 	listResponse, err := env.FrontendClient().ListSchedules(s.Context(), listRequest)
@@ -3278,7 +3247,7 @@ func (s *AdvancedVisibilitySuite) TestScheduleListingWithSearchAttributes() {
 		s.NoError(err)
 		s.Len(listResponse.Schedules, 1)
 		s.Equal(customScheduleID, listResponse.Schedules[0].ScheduleId)
-	}, 30*time.Second, 1*time.Second)
+	}, await.Timeout(30*time.Second), await.PollBackoff(1*time.Second))
 
 	listRequest.Query = fmt.Sprintf(`%s IN ("%s", "foo", "bar")`, sadefs.ScheduleID, customSearchAttrValue)
 	listResponse, err = env.FrontendClient().ListSchedules(s.Context(), listRequest)
@@ -3308,7 +3277,7 @@ func (s *AdvancedVisibilitySuite) checkReachability(env *testcore.TestEnv, taskQ
 					{TaskQueue: taskQueue, Reachability: expectedReachability},
 				},
 			}}, reachabilityResponse.BuildIdReachability)
-	}, 15*time.Second, 100*time.Millisecond)
+	}, await.Timeout(15*time.Second))
 }
 
 func (s *AdvancedVisibilitySuite) getBuildIds(env *testcore.TestEnv, execution *commonpb.WorkflowExecution) []string {
@@ -3340,7 +3309,7 @@ func (s *AdvancedVisibilitySuite) updateMaxResultWindow(env *testcore.TestEnv) {
 	s.NoError(err)
 	s.True(acknowledged)
 
-	s.Awaitf(
+	s.Await(
 		func(s *AdvancedVisibilitySuite) {
 			settings, err := esClient.IndexGetSettings(s.Context(), esConfig.GetVisibilityIndex())
 			s.NoError(err)
@@ -3350,10 +3319,10 @@ func (s *AdvancedVisibilitySuite) updateMaxResultWindow(env *testcore.TestEnv) {
 			s.True(ok)
 			s.Equal(strconv.Itoa(testcore.DefaultPageSize), maxResultWindow)
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
-		"ES max result window size hasn't reach target size within %v",
-		testcore.WaitForESToSettle,
+		testcore.AwaitESToSettle,
+		await.PollFixed(esPollInterval),
+		await.Messagef("ES max result window size hasn't reach target size within %v",
+			testcore.WaitForESToSettle),
 	)
 }
 
@@ -3380,5 +3349,5 @@ func (s *AdvancedVisibilitySuite) addCustomSearchAttribute(
 
 		_, exists := descResp.CustomAttributes[attrName]
 		s.True(exists)
-	}, 30*time.Second, 1*time.Second)
+	}, await.Timeout(30*time.Second), await.PollBackoff(1*time.Second))
 }

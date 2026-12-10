@@ -19,7 +19,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	chasmcallback "go.temporal.io/server/chasm/lib/callback"
-	"go.temporal.io/server/chasm/lib/nexusoperation"
+	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
@@ -59,6 +59,17 @@ func clonePayloadMap(source map[string]*commonpb.Payload) map[string]*commonpb.P
 	return target
 }
 
+func newRequestIDInfo(eventType enumspb.EventType, eventID int64) *workflowpb.RequestIdInfo {
+	info := &workflowpb.RequestIdInfo{
+		EventType: eventType,
+		Buffered:  eventID == common.BufferedEventID,
+	}
+	if !info.Buffered {
+		info.EventId = eventID
+	}
+	return info
+}
+
 func Invoke(
 	ctx context.Context,
 	req *historyservice.DescribeWorkflowExecutionRequest,
@@ -66,6 +77,7 @@ func Invoke(
 	workflowConsistencyChecker api.WorkflowConsistencyChecker,
 	persistenceVisibilityMgr manager.VisibilityManager,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
+	destinationThrottled chasmnexus.DestinationThrottledFn,
 ) (_ *historyservice.DescribeWorkflowExecutionResponse, retError error) {
 	namespaceID := namespace.ID(req.GetNamespaceId())
 	err := api.ValidateNamespaceUUID(namespaceID)
@@ -172,14 +184,10 @@ func Invoke(
 	}
 
 	for requestID, requestIDInfo := range mutableState.GetExecutionState().GetRequestIds() {
-		info := &workflowpb.RequestIdInfo{
-			EventType: requestIDInfo.EventType,
-			Buffered:  requestIDInfo.EventId == common.BufferedEventID,
-		}
-		if !info.Buffered {
-			info.EventId = requestIDInfo.EventId
-		}
-		result.WorkflowExtendedInfo.RequestIdInfos[requestID] = info
+		result.WorkflowExtendedInfo.RequestIdInfos[requestID] = newRequestIDInfo(
+			requestIDInfo.EventType,
+			requestIDInfo.EventId,
+		)
 	}
 
 	if executionInfo.ParentRunId != "" {
@@ -205,7 +213,7 @@ func Invoke(
 	}
 
 	for _, ai := range mutableState.GetPendingActivityInfos() {
-		p, err := workflow.GetPendingActivityInfo(ctx, shard, mutableState, ai)
+		p, err := workflow.GetPendingActivityInfo(ctx, mutableState, ai)
 		if err != nil {
 			return nil, err
 		}
@@ -285,6 +293,7 @@ func Invoke(
 			executionInfo,
 			executionState,
 			shard.GetLogger(),
+			result.WorkflowExtendedInfo.RequestIdInfos,
 		)
 		if err != nil {
 			return nil, err
@@ -294,15 +303,10 @@ func Invoke(
 		if wf.IncomingSignals != nil {
 			for requestID, incomingSignalDataField := range wf.IncomingSignals {
 				incomingSignalData := incomingSignalDataField.Get(chasmCtx)
-				buffered := incomingSignalData.EventId == common.BufferedEventID
-				info := &workflowpb.RequestIdInfo{
-					EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
-					Buffered:  buffered,
-				}
-				if !buffered {
-					info.EventId = incomingSignalData.EventId
-				}
-				result.WorkflowExtendedInfo.RequestIdInfos[requestID] = info
+				result.WorkflowExtendedInfo.RequestIdInfos[requestID] = newRequestIDInfo(
+					enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+					incomingSignalData.EventId,
+				)
 			}
 			if n := len(wf.IncomingSignals); n > 0 {
 				metrics.DescribeWorkflowSignalBacklinksCount.With(
@@ -341,16 +345,7 @@ func Invoke(
 			return nil, serviceerror.NewInternal("failed to construct describe response")
 		}
 
-		outboundCB := func(endpoint string) bool {
-			cb := outboundQueueCBPool.Get(tasks.TaskGroupNamespaceIDAndDestination{
-				TaskGroup:   nexusoperation.TaskGroupName,
-				NamespaceID: namespaceID.String(),
-				Destination: endpoint,
-			})
-			return cb.State() != gobreaker.StateClosed
-		}
-
-		chasmNexusOpInfos, err := wf.BuildPendingNexusOperationInfos(chasmCtx, outboundCB)
+		chasmNexusOpInfos, err := wf.BuildPendingNexusOperationInfos(chasmCtx)
 		if err != nil {
 			shard.GetLogger().Error(
 				"failed to build Nexus operation info while building describe response",
@@ -371,6 +366,7 @@ func Invoke(
 		executionInfo,
 		executionState,
 		outboundQueueCBPool,
+		destinationThrottled,
 		shard.GetLogger(),
 	)
 	if err != nil {
@@ -498,7 +494,8 @@ func buildCallbackInfosFromHSM(
 	return result, nil
 }
 
-// buildCallbackInfosFromChasm reads callbacks from the CHASM workflow component and converts them to API format.
+// buildCallbackInfosFromChasm converts CHASM callbacks to API format and collects request ID
+// references from their owning Updates.
 // TODO(long-nt-tran): move this to chasm/lib/workflow/workflow.go to be within the CHASM workflow context.
 func buildCallbackInfosFromChasm(
 	namespaceID namespace.ID,
@@ -507,6 +504,7 @@ func buildCallbackInfosFromChasm(
 	executionInfo *persistencespb.WorkflowExecutionInfo,
 	executionState *persistencespb.WorkflowExecutionState,
 	logger log.Logger,
+	requestIDInfos map[string]*workflowpb.RequestIdInfo,
 ) ([]*workflowpb.CallbackInfo, error) {
 	result := make([]*workflowpb.CallbackInfo, 0, len(wf.Callbacks))
 	for _, field := range wf.Callbacks {
@@ -532,11 +530,25 @@ func buildCallbackInfosFromChasm(
 		}
 		result = append(result, callbackInfo)
 	}
-	// Collect update callbacks
 	for updateID, ufield := range wf.Updates {
-		updates := ufield.Get(chasmCtx)
+		update := ufield.Get(chasmCtx)
 
-		for _, ucfield := range updates.Callbacks {
+		for requestID, reference := range update.GetCallbackAttachmentEventReferences() {
+			// A framework placeholder has no history event. Let a valid Update reference fill
+			// that entry, while preserving event-backed legacy entries and prior Update references.
+			if existing, exists := requestIDInfos[requestID]; exists &&
+				(existing.GetEventType() != enumspb.EVENT_TYPE_UNSPECIFIED ||
+					executionState.GetRequestIds()[requestID].GetAttachTime() == nil) {
+				continue
+			}
+			eventType, eventID := reference.GetEventType(), reference.GetEventId()
+			if eventType == enumspb.EVENT_TYPE_UNSPECIFIED || (eventID < common.FirstEventID && eventID != common.BufferedEventID) {
+				continue
+			}
+			requestIDInfos[requestID] = newRequestIDInfo(eventType, eventID)
+		}
+
+		for _, ucfield := range update.Callbacks {
 			callback := ucfield.Get(chasmCtx)
 
 			trigger := &workflowpb.CallbackInfo_Trigger{
@@ -602,8 +614,10 @@ func buildPendingNexusOperationInfosFromHSM(
 	executionInfo *persistencespb.WorkflowExecutionInfo,
 	executionState *persistencespb.WorkflowExecutionState,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
+	destinationThrottled chasmnexus.DestinationThrottledFn,
 	logger log.Logger,
 ) ([]*workflowpb.PendingNexusOperationInfo, error) {
+	namespaceName := mutableState.GetNamespaceEntry().Name()
 	opColl := nexusoperations.MachineCollection(mutableState.HSM())
 	ops := opColl.List()
 	result := make([]*workflowpb.PendingNexusOperationInfo, 0, len(ops))
@@ -620,7 +634,7 @@ func buildPendingNexusOperationInfosFromHSM(
 			return nil, serviceerror.NewInternal("failed to construct describe response")
 		}
 
-		operationInfo, err := buildPendingNexusOperationInfo(namespaceID, node, op, outboundQueueCBPool)
+		operationInfo, err := buildPendingNexusOperationInfo(namespaceID, namespaceName, node, op, outboundQueueCBPool, destinationThrottled)
 		if err != nil {
 			logger.Error(
 				"failed to build Nexus operation info while building describe response",
@@ -643,9 +657,11 @@ func buildPendingNexusOperationInfosFromHSM(
 
 func buildPendingNexusOperationInfo(
 	namespaceID namespace.ID,
+	namespaceName namespace.Name,
 	node *hsm.Node,
 	op nexusoperations.Operation,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
+	destinationThrottled chasmnexus.DestinationThrottledFn,
 ) (*workflowpb.PendingNexusOperationInfo, error) {
 	var state enumspb.PendingNexusOperationState
 	switch op.State() {
@@ -675,10 +691,13 @@ func buildPendingNexusOperationInfo(
 		if cb.State() != gobreaker.StateClosed {
 			state = enumspb.PENDING_NEXUS_OPERATION_STATE_BLOCKED
 			blockedReason = "The circuit breaker is open."
+		} else if destinationThrottled != nil && destinationThrottled(namespaceName, op.Endpoint) {
+			state = enumspb.PENDING_NEXUS_OPERATION_STATE_BLOCKED
+			blockedReason = "Requests from this namespace to the endpoint are being rate limited."
 		}
 	}
 
-	cancellationInfo, err := buildNexusOperationCancellationInfo(namespaceID, node, op, outboundQueueCBPool)
+	cancellationInfo, err := buildNexusOperationCancellationInfo(namespaceID, namespaceName, node, op, outboundQueueCBPool, destinationThrottled)
 	if err != nil {
 		return nil, err
 	}
@@ -713,9 +732,11 @@ func buildPendingNexusOperationInfo(
 
 func buildNexusOperationCancellationInfo(
 	namespaceID namespace.ID,
+	namespaceName namespace.Name,
 	node *hsm.Node,
 	op nexusoperations.Operation,
 	outboundQueueCBPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool,
+	destinationThrottled chasmnexus.DestinationThrottledFn,
 ) (*workflowpb.NexusOperationCancellationInfo, error) {
 	cancelation, err := op.Cancelation(node)
 	if err != nil {
@@ -736,6 +757,9 @@ func buildNexusOperationCancellationInfo(
 		if cb.State() != gobreaker.StateClosed {
 			state = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BLOCKED
 			blockedReason = "The circuit breaker is open."
+		} else if destinationThrottled != nil && destinationThrottled(namespaceName, op.Endpoint) {
+			state = enumspb.NEXUS_OPERATION_CANCELLATION_STATE_BLOCKED
+			blockedReason = "Requests from this namespace to the endpoint are being rate limited."
 		}
 	}
 
