@@ -1969,8 +1969,10 @@ func (adh *AdminHandler) DescribeConcurrencyLimiter(
 		return nil, err
 	}
 
-	// Describe takes the same execution lock as the limiter's production traffic. Use a
-	// background caller type so history acquires it at low priority and yields to that traffic.
+	// Describe takes the same execution lock as the limiter's production traffic. A background
+	// caller type makes history take it at low priority, so an operator can't slow production
+	// traffic. Tradeoff: low priority waits while any high-priority request is queued, so on a
+	// very hot limiter Describe may be slow or time out.
 	ctx = headers.SetCallerType(ctx, headers.CallerTypeBackgroundHigh)
 	resp, err := adh.concurrencyClient.Describe(ctx, &fcpb.ConcurrencyServiceDescribeRequest{
 		NamespaceId: namespaceID.String(),
@@ -2035,8 +2037,9 @@ func (adh *AdminHandler) ReleaseConcurrencySlots(
 		tag.NewStringsTag("slot-ids", request.GetSlotIds()),
 	)
 
-	// Release-only batches take the UpdateComponent path, so this fails with NotFound for a
-	// mistyped key instead of creating a new limiter.
+	// This goes through the same batcher as production traffic and may be coalesced with it.
+	// On its own, a release-only batch fails with NotFound for a mistyped key rather than
+	// creating a limiter.
 	resp, err := adh.concurrencyClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:  namespaceID.String(),
 		Key:          request.GetKey(),
