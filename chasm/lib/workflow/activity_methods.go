@@ -336,6 +336,18 @@ func (w *Workflow) PauseActivity(
 	return err
 }
 
+func (w *Workflow) UnpauseActivity(
+	ctx chasm.MutableContext,
+	scheduledEventID int64,
+	request *workflowservice.UnpauseActivityExecutionRequest,
+) error {
+	_, err := w.Activities[scheduledEventID].Get(ctx).Unpause(
+		ctx,
+		&chasmactivitypb.UnpauseActivityExecutionRequest{FrontendRequest: request},
+	)
+	return err
+}
+
 // RequestCancelActivity returns whether cancellation closed the activity immediately.
 func (w *Workflow) RequestCancelActivity(
 	ctx chasm.MutableContext,
