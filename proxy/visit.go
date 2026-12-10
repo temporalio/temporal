@@ -13,6 +13,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	apiproxy "go.temporal.io/api/proxy"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/known/anypb"
 )
@@ -51,7 +52,23 @@ type VisitOptions struct {
 	// EventBlobFallback is called when a history event blob cannot be decoded. Optional; without
 	// it, such a blob goes to Opaque. See EventBlobFallbackFunc.
 	EventBlobFallback EventBlobFallbackFunc
+	// MessageHook is called on entering each internal message, and on the decoded events of each
+	// event batch as a *historypb.History, before anything inside it is visited. Optional. See
+	// MessageHookFunc.
+	MessageHook MessageHookFunc
 }
+
+// MessageHookFunc is called on entering a message during a visit. ctx carries the message's
+// path, which PathFromContext returns, and the namespace ID if the walk has found one. The
+// context it returns is used for everything inside the message, so a hook can record what it
+// learns from the message for the payload and failure visitors below it. The walk goes from the
+// outside in, so a hook sees enclosing messages first. It must not change the message, and it
+// may be called more than once for the same message, for example when payloads and failures are
+// visited in separate passes. Returning an error fails the visit.
+//
+// It is not called inside public API messages, which go.temporal.io/api/proxy walks; use
+// VisitPayloadsOptions.ContextHook for those.
+type MessageHookFunc func(ctx context.Context, msg proto.Message) (context.Context, error)
 
 func (o *VisitOptions) validate() error {
 	if o.Opaque == nil {
@@ -89,6 +106,23 @@ func Visit(ctx context.Context, msg proto.Message, opts VisitOptions) error {
 		return w.visitPublic(ctx, nil, msg)
 	}
 	return fmt.Errorf("proxy: %T is not an admin service or public API message", msg)
+}
+
+// Covers reports whether Visit accepts messages of the named type: public API messages, and the
+// internal messages the walker has a case for. That includes the messages of the server packages
+// whose messages its system workflows pass to each other inside payloads (batch, deployment, and
+// schedule) that hold something to visit, so a caller that decodes such a payload can tell
+// whether Visit can see into it.
+func Covers(name protoreflect.FullName) bool {
+	mt, err := protoregistry.GlobalTypes.FindMessageByName(name)
+	if err != nil {
+		return false
+	}
+	t := reflect.TypeOf(mt.Zero().Interface())
+	if _, ok := internalTypes[t]; ok {
+		return true
+	}
+	return isPublicType(t)
 }
 
 // VisitPayloads visits only the payloads in msg. See Visit.
@@ -221,10 +255,11 @@ func (w *walker) scope(fn func() error) (bool, error) {
 // visitPublic hands a public API message to api-go's visitors, which already know every payload
 // and failure such a message can hold. It also works directly on *failurepb.Failure and
 // *commonpb.Payloads.
-func (w *walker) visitPublic(ctx context.Context, _ *path, m proto.Message) error {
+func (w *walker) visitPublic(ctx context.Context, p *path, m proto.Message) error {
 	if m == nil || !m.ProtoReflect().IsValid() {
 		return nil
 	}
+	ctx = withPath(ctx, p)
 
 	failures := func() error {
 		if w.opts.Failures == nil {
@@ -249,6 +284,22 @@ func (w *walker) visitPublic(ctx context.Context, _ *path, m proto.Message) erro
 	return second()
 }
 
+// enter calls the MessageHook, if set, on entering m at p, and returns the context to visit m's
+// contents with.
+func (w *walker) enter(ctx context.Context, p *path, m proto.Message) (context.Context, error) {
+	if w.opts.MessageHook == nil {
+		return ctx, nil
+	}
+	next, err := w.opts.MessageHook(withPath(ctx, p), m)
+	if err != nil {
+		return nil, err
+	}
+	if next == nil {
+		return nil, fmt.Errorf("proxy: MessageHook returned a nil context at %s", p)
+	}
+	return next, nil
+}
+
 // skipSearchAttributes reports whether the payload options ask to skip search attributes. The
 // generated walker checks it before visiting an internal search_attributes map, as api-go does
 // for SearchAttributes messages.
@@ -260,12 +311,12 @@ func (w *walker) skipSearchAttributes() bool {
 // into pl. Writing through the pointer means generated code needs no setters and it works for
 // map values. api-go's VisitPayloads cannot do this because it does not accept a bare Payload.
 // parent is the message holding pl, passed to the visitor as api-go does.
-func (w *walker) visitPayloadInPlace(ctx context.Context, _ *path, parent proto.Message, pl *commonpb.Payload) error {
+func (w *walker) visitPayloadInPlace(ctx context.Context, p *path, parent proto.Message, pl *commonpb.Payload) error {
 	if pl == nil || w.opts.Payloads == nil {
 		return nil
 	}
 
-	vctx := &apiproxy.VisitPayloadsContext{Context: ctx, Parent: parent, SinglePayloadRequired: true}
+	vctx := &apiproxy.VisitPayloadsContext{Context: withPath(ctx, p), Parent: parent, SinglePayloadRequired: true}
 	out, err := w.opts.Payloads.Visitor(vctx, []*commonpb.Payload{pl})
 	if err != nil {
 		return err

@@ -85,6 +85,8 @@ const (
 		"branch, and ancestor IDs"
 	componentRef = "serialized ChasmComponentRef (chasm/ref.go Serialize): execution IDs, " +
 		"archetype, versioned transitions, and the component path"
+	deploymentConflictToken = "binary time.Time of the worker deployment's last change " +
+		"(service/worker/workerdeployment/workflow.go), or such a token echoed back by a caller"
 )
 
 // ignoredBytes lists raw bytes fields the walk reaches that hold no payload, failure, or other
@@ -121,6 +123,15 @@ var ignoredBytes = map[protoreflect.FullName]string{
 	"temporal.server.api.persistence.v1.TimerTaskInfo.branch_token":                                branchToken,
 	"temporal.server.api.persistence.v1.TaskInfo.component_ref":                                    componentRef,
 	"temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.component_ref":               componentRef,
+	"temporal.server.api.deployment.v1.CreateRequestIDQueryResponse.conflict_token":                deploymentConflictToken,
+	"temporal.server.api.deployment.v1.CreateWorkerDeploymentResponse.conflict_token":              deploymentConflictToken,
+	"temporal.server.api.deployment.v1.SetCurrentVersionArgs.conflict_token":                       deploymentConflictToken,
+	"temporal.server.api.deployment.v1.SetCurrentVersionResponse.conflict_token":                   deploymentConflictToken,
+	"temporal.server.api.deployment.v1.SetManagerIdentityArgs.conflict_token":                      deploymentConflictToken,
+	"temporal.server.api.deployment.v1.SetManagerIdentityResponse.conflict_token":                  deploymentConflictToken,
+	"temporal.server.api.deployment.v1.SetRampingVersionArgs.conflict_token":                       deploymentConflictToken,
+	"temporal.server.api.deployment.v1.SetRampingVersionResponse.conflict_token":                   deploymentConflictToken,
+	"temporal.server.api.deployment.v1.WorkerDeploymentLocalState.conflict_token":                  deploymentConflictToken,
 	"temporal.server.api.persistence.v1.Checksum.value": "4-byte CRC32 of the encoded mutable " +
 		"state (common/checksum/crc.go GenerateCRC32)",
 	"temporal.server.api.persistence.v1.QueueState.namespace_id_table": "16-byte namespace UUIDs " +

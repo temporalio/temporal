@@ -194,6 +194,8 @@ func TestVisit_InternalPayloadParent(t *testing.T) {
 func TestVisit_UntypedBytesAreOpaque(t *testing.T) {
 	var r recorder
 	msgs := []proto.Message{
+		&adminservice.ImportWorkflowExecutionRequest{Token: []byte("mutable state")},
+		&adminservice.ImportWorkflowExecutionResponse{Token: []byte("mutable state")},
 		&adminservice.ListExecutionsResponse{NextPageToken: []byte("sort values")},
 		&adminservice.ApplyNamespaceMutationRequest{
 			NamespaceTaskPayload:    []byte("namespace"),
@@ -205,6 +207,11 @@ func TestVisit_UntypedBytesAreOpaque(t *testing.T) {
 		require.NoError(t, Visit(context.Background(), m, r.options()))
 	}
 	require.Equal(t, []string{
-		"NextPageToken", "NamespaceTaskPayload", "ShadowLegacyTaskPayload", "PersistenceMetadata",
+		"Token",
+		"Token",
+		"NextPageToken",
+		"NamespaceTaskPayload",
+		"ShadowLegacyTaskPayload",
+		"PersistenceMetadata",
 	}, r.opaque)
 }

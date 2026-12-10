@@ -119,6 +119,9 @@ func renderVisitor(msgs []walkMessage, requests []protoreflect.MessageDescriptor
 		if err != nil {
 			return visitorData{}, err
 		}
+		// The MessageHook sees the namespace and archetype recorded above, and its context is
+		// used for everything inside the message.
+		ctxStmts = append(ctxStmts, enterStmt)
 		stmts = append(ctxStmts, stmts...)
 		data.Cases = append(data.Cases, visitorCase{Type: typeExpr, Stmts: stmts})
 	}
@@ -222,6 +225,9 @@ var actionCalls = map[fieldAction]string{
 	actionOpaqueBlob: "w.opaque(ctx, %s, %[2]s.GetData())",
 }
 
+// enterStmt calls the MessageHook on entering o, replacing ctx for the rest of the case.
+const enterStmt = "ctx, err := w.enter(ctx, p, o)\nif err != nil {\n\treturn err\n}"
+
 func checkErr(call string) string {
 	return fmt.Sprintf("if err := %s; err != nil {\n\treturn err\n}", call)
 }
@@ -267,7 +273,7 @@ func renderField(t reflect.Type, wf walkField) (string, error) {
 			t, fd.ContainingMessage().FullName(), getter, fd.Name())
 	}
 	get := "o." + getter + "()"
-	field := fmt.Sprintf("p.field(%q)", goName)
+	field := fmt.Sprintf("p.field(%q, %q)", goName, fd.FullName())
 
 	switch wf.action {
 	case actionHook:

@@ -58,6 +58,17 @@ func (w *walker) visitChasmNodes(ctx context.Context, p *path, nodes map[string]
 	return nil
 }
 
+// Full names of the fields the hand-written CHASM walk adds to the path.
+var (
+	chasmNodeMetadataField        = fieldFullName((*persistencespb.ChasmNode)(nil), "metadata")
+	chasmNodeDataField            = fieldFullName((*persistencespb.ChasmNode)(nil), "data")
+	chasmComponentAttributesField = fieldFullName((*persistencespb.ChasmNodeMetadata)(nil), "component_attributes")
+	chasmSideEffectTasksField     = fieldFullName((*persistencespb.ChasmComponentAttributes)(nil), "side_effect_tasks")
+	chasmPureTasksField           = fieldFullName((*persistencespb.ChasmComponentAttributes)(nil), "pure_tasks")
+	chasmComponentTaskDataField   = fieldFullName((*persistencespb.ChasmComponentAttributes_Task)(nil), "data")
+	chasmTaskInfoDataField        = fieldFullName((*persistencespb.ChasmTaskInfo)(nil), "data")
+)
+
 // visitChasmNode visits the data of one node.
 func (w *walker) visitChasmNode(
 	ctx context.Context,
@@ -67,7 +78,7 @@ func (w *walker) visitChasmNode(
 	r chasmResolver,
 ) error {
 	// The generated case for the metadata skips task data, which is decoded by type below.
-	if err := w.visit(ctx, np.field("Metadata"), node.GetMetadata()); err != nil {
+	if err := w.visit(ctx, np.field("Metadata", chasmNodeMetadataField), node.GetMetadata()); err != nil {
 		return err
 	}
 
@@ -86,7 +97,7 @@ func (w *walker) visitChasmNode(
 		// Collection and pointer nodes hold no data.
 		return nil
 	}
-	return w.visitChasmBlob(ctx, np.field("Data"), node.GetData(), newData)
+	return w.visitChasmBlob(ctx, np.field("Data", chasmNodeDataField), node.GetData(), newData)
 }
 
 // visitChasmBlob decodes b as the message newData returns, visits it, and re-encodes it with its
@@ -139,7 +150,7 @@ func (w *walker) checkUnknownReflect(ctx context.Context, p *path, m protoreflec
 
 	var err error
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		fp := p.field(reflectFieldName(fd))
+		fp := p.field(reflectFieldName(fd), fd.FullName())
 		switch {
 		case fd.IsMap():
 			if fd.MapValue().Message() == nil {
@@ -246,15 +257,15 @@ func resolveChasmData(c *chasmComponent, segments []string) func() proto.Message
 
 // visitChasmTasks visits the data of a component node's tasks, at np, the node's path.
 func (w *walker) visitChasmTasks(ctx context.Context, np *path, attrs *persistencespb.ChasmComponentAttributes) error {
-	ap := np.field("Metadata").field("ComponentAttributes")
+	ap := np.field("Metadata", chasmNodeMetadataField).field("ComponentAttributes", chasmComponentAttributesField)
 	for i, task := range attrs.GetSideEffectTasks() {
-		tp := ap.field("SideEffectTasks").index(i).field("Data")
+		tp := ap.field("SideEffectTasks", chasmSideEffectTasksField).index(i).field("Data", chasmComponentTaskDataField)
 		if err := w.visitChasmBlob(ctx, tp, task.GetData(), chasmTasks[task.GetTypeId()]); err != nil {
 			return err
 		}
 	}
 	for i, task := range attrs.GetPureTasks() {
-		tp := ap.field("PureTasks").index(i).field("Data")
+		tp := ap.field("PureTasks", chasmPureTasksField).index(i).field("Data", chasmComponentTaskDataField)
 		if err := w.visitChasmBlob(ctx, tp, task.GetData(), chasmTasks[task.GetTypeId()]); err != nil {
 			return err
 		}
@@ -265,7 +276,7 @@ func (w *walker) visitChasmTasks(ctx context.Context, np *path, attrs *persisten
 // visitChasmTaskInfo visits a CHASM task whose data is encoded according to its task type. Data
 // of an unknown task type, or of a type that carries no data, goes to Opaque.
 func (w *walker) visitChasmTaskInfo(ctx context.Context, p *path, t *persistencespb.ChasmTaskInfo) error {
-	return w.visitChasmBlob(ctx, p.field("Data"), t.GetData(), chasmTasks[t.GetTypeId()])
+	return w.visitChasmBlob(ctx, p.field("Data", chasmTaskInfoDataField), t.GetData(), chasmTasks[t.GetTypeId()])
 }
 
 type archetypeIDKey struct{}

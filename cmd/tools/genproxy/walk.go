@@ -9,7 +9,10 @@ import (
 	"strings"
 
 	_ "go.temporal.io/server/api/adminservice/v1" // registers AdminService descriptors
+	_ "go.temporal.io/server/api/batch/v1"        // registers nestedPackages
+	_ "go.temporal.io/server/api/deployment/v1"   // registers nestedPackages
 	_ "go.temporal.io/server/api/persistence/v1"  // registers persistence task infos
+	_ "go.temporal.io/server/api/schedule/v1"     // registers nestedPackages
 	"go.temporal.io/server/chasm"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -60,6 +63,18 @@ var anyRoots = []protoreflect.FullName{
 	"temporal.server.chasm.lib.workflow.proto.v1.NexusCancellationParentData",
 }
 
+// nestedPackages are the server packages whose messages the server's own system workflows (the
+// batcher, scheduler, and worker deployment workflows) pass to each other as payloads: inputs,
+// signals, queries, updates, and activity arguments and results. AdminService traffic carries
+// them encoded inside payloads, so nothing in the walk reaches them, but a caller that decodes such
+// a payload needs Visit to accept it. Every message of these packages that holds something to
+// visit gets a case.
+var nestedPackages = []protoreflect.FullName{
+	"temporal.server.api.batch.v1",
+	"temporal.server.api.deployment.v1",
+	"temporal.server.api.schedule.v1",
+}
+
 // messageOverrides are internal messages whose generated case calls a hand-written hook instead of
 // visiting fields.
 var messageOverrides = map[protoreflect.FullName]string{
@@ -84,6 +99,7 @@ type walkConfig struct {
 	messageOverrides map[protoreflect.FullName]string
 	hookRoots        []protoreflect.FullName
 	anyRoots         []protoreflect.FullName
+	nestedPackages   []protoreflect.FullName
 }
 
 func defaultWalkConfig() walkConfig {
@@ -95,6 +111,7 @@ func defaultWalkConfig() walkConfig {
 		messageOverrides: messageOverrides,
 		hookRoots:        hookRoots,
 		anyRoots:         anyRoots,
+		nestedPackages:   nestedPackages,
 	}
 }
 
@@ -265,6 +282,35 @@ func findMessages(names []protoreflect.FullName) ([]protoreflect.MessageDescript
 	return out, nil
 }
 
+// packageMessages returns every registered message of each of pkgs, in name order. A package
+// with no registered messages is an error, since its messages would silently drop out of the walk.
+func packageMessages(pkgs []protoreflect.FullName) ([]protoreflect.MessageDescriptor, error) {
+	found := map[protoreflect.FullName][]protoreflect.MessageDescriptor{}
+	for _, pkg := range pkgs {
+		found[pkg] = nil
+	}
+	protoregistry.GlobalTypes.RangeMessages(func(mt protoreflect.MessageType) bool {
+		md := mt.Descriptor()
+		if msgs, ok := found[md.ParentFile().Package()]; ok {
+			found[md.ParentFile().Package()] = append(msgs, md)
+		}
+		return true
+	})
+
+	var out []protoreflect.MessageDescriptor
+	var errs []error
+	for _, pkg := range pkgs {
+		if len(found[pkg]) == 0 {
+			errs = append(errs, fmt.Errorf("nested package %s has no registered messages", pkg))
+		}
+		out = append(out, found[pkg]...)
+	}
+	slices.SortFunc(out, func(a, b protoreflect.MessageDescriptor) int {
+		return strings.Compare(string(a.FullName()), string(b.FullName()))
+	})
+	return out, errors.Join(errs...)
+}
+
 // findField looks up name, which must be a field.
 func findField(name protoreflect.FullName) (protoreflect.FieldDescriptor, error) {
 	d, err := protoregistry.GlobalFiles.FindDescriptorByName(name)
@@ -293,20 +339,24 @@ func fieldMessage(fd protoreflect.FieldDescriptor) protoreflect.MessageDescripto
 
 // buildWalk computes the internal messages the generated walker has cases for, and what each
 // case does with each field. Every root, and every hook and Any root in cfg, gets a case, even
-// one with nothing to visit, so Visit accepts all of them. Other internal messages get a case if
-// they transitively contain a target.
+// one with nothing to visit, so Visit accepts all of them. Other internal messages, including the
+// messages of cfg.nestedPackages, get a case if they transitively contain a target.
 func buildWalk(roots []protoreflect.MessageDescriptor, cfg walkConfig) ([]walkMessage, error) {
 	extra, err := findMessages(slices.Concat(cfg.hookRoots, cfg.anyRoots))
 	if err != nil {
 		return nil, err
 	}
 	roots = slices.Concat(roots, extra)
+	nested, err := packageMessages(cfg.nestedPackages)
+	if err != nil {
+		return nil, err
+	}
 
 	pl := &planner{cfg: cfg, opaqueRaw: map[protoreflect.FullName]bool{}}
 	for _, name := range cfg.opaqueBytes {
 		pl.opaqueRaw[name] = true
 	}
-	reached := pl.reachMessages(roots)
+	reached := pl.reachMessages(slices.Concat(roots, nested))
 	if err := pl.checkTables(reached); err != nil {
 		return nil, err
 	}

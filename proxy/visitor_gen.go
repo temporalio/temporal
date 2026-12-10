@@ -10,9 +10,12 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	adminservice "go.temporal.io/server/api/adminservice/v1"
+	batch "go.temporal.io/server/api/batch/v1"
 	common "go.temporal.io/server/api/common/v1"
+	deployment "go.temporal.io/server/api/deployment/v1"
 	persistence "go.temporal.io/server/api/persistence/v1"
 	replication "go.temporal.io/server/api/replication/v1"
+	schedule "go.temporal.io/server/api/schedule/v1"
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
 	flowcontrolpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
@@ -163,8 +166,21 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.StreamWorkflowReplicationMessagesResponse]():            {},
 	reflect.TypeFor[*adminservice.SyncWorkflowStateRequest]():                             {},
 	reflect.TypeFor[*adminservice.SyncWorkflowStateResponse]():                            {},
+	reflect.TypeFor[*batch.BatchOperationInput]():                                         {},
 	reflect.TypeFor[*common.HistoryDLQTask]():                                             {},
 	reflect.TypeFor[*common.HistoryTask]():                                                {},
+	reflect.TypeFor[*deployment.CreateWorkerDeploymentVersionArgs]():                      {},
+	reflect.TypeFor[*deployment.ForceCANVersionSignalArgs]():                              {},
+	reflect.TypeFor[*deployment.QueryDescribeVersionResponse]():                           {},
+	reflect.TypeFor[*deployment.SyncVersionStateActivityResult]():                         {},
+	reflect.TypeFor[*deployment.SyncVersionStateResponse]():                               {},
+	reflect.TypeFor[*deployment.UpdateComputeConfigArgs]():                                {},
+	reflect.TypeFor[*deployment.UpdateVersionMetadataArgs]():                              {},
+	reflect.TypeFor[*deployment.UpdateVersionMetadataResponse]():                          {},
+	reflect.TypeFor[*deployment.UpdateWorkerControllerInstanceInput]():                    {},
+	reflect.TypeFor[*deployment.ValidateWorkerControllerInstanceSpecInput]():              {},
+	reflect.TypeFor[*deployment.VersionLocalState]():                                      {},
+	reflect.TypeFor[*deployment.WorkerDeploymentVersionWorkflowArgs]():                    {},
 	reflect.TypeFor[*persistence.ActivityInfo]():                                          {},
 	reflect.TypeFor[*persistence.ArchivalTaskInfo]():                                      {},
 	reflect.TypeFor[*persistence.ChasmComponentAttributes]():                              {},
@@ -198,6 +214,12 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*replication.SyncWorkflowStateTaskAttributes]():                       {},
 	reflect.TypeFor[*replication.VersionedTransitionArtifact]():                           {},
 	reflect.TypeFor[*replication.WorkflowReplicationMessages]():                           {},
+	reflect.TypeFor[*schedule.DescribeResponse]():                                         {},
+	reflect.TypeFor[*schedule.FullUpdateRequest]():                                        {},
+	reflect.TypeFor[*schedule.InternalState]():                                            {},
+	reflect.TypeFor[*schedule.StartScheduleArgs]():                                        {},
+	reflect.TypeFor[*schedule.StartWorkflowRequest]():                                     {},
+	reflect.TypeFor[*schedule.WatchWorkflowResponse]():                                    {},
 	reflect.TypeFor[*activitypb.ActivityAttemptState]():                                   {},
 	reflect.TypeFor[*activitypb.ActivityAttemptState_LastFailureDetails]():                {},
 	reflect.TypeFor[*activitypb.ActivityDispatchTask]():                                   {},
@@ -268,14 +290,22 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetTasks() {
-				if err := w.visit(ctx, p.field("Tasks").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("Tasks", "temporal.server.api.adminservice.v1.AddTasksRequest.tasks").index(i), v); err != nil {
 					return err
 				}
 			}
 		case *adminservice.AddTasksRequest_Task:
 			if o == nil {
 				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
 			}
 			if err := w.visitAddTasksTask(ctx, p, o); err != nil {
 				return err
@@ -284,18 +314,26 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("NamespaceTaskPayload"), o.GetNamespaceTaskPayload()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
 				return err
 			}
-			if err := w.opaque(ctx, p.field("ShadowLegacyTaskPayload"), o.GetShadowLegacyTaskPayload()); err != nil {
+			if err := w.opaque(ctx, p.field("NamespaceTaskPayload", "temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.namespace_task_payload"), o.GetNamespaceTaskPayload()); err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("ShadowLegacyTaskPayload", "temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.shadow_legacy_task_payload"), o.GetShadowLegacyTaskPayload()); err != nil {
 				return err
 			}
 		case *adminservice.ApplyRemoteClusterNamespaceRepairRequest:
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetMutation(); v != nil {
-				if err := w.visit(ctx, p.field("Mutation"), v); err != nil {
+				if err := w.visit(ctx, p.field("Mutation", "temporal.server.api.adminservice.v1.ApplyRemoteClusterNamespaceRepairRequest.mutation"), v); err != nil {
 					return err
 				}
 			}
@@ -303,8 +341,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetGroups() {
-				if err := w.visit(ctx, p.field("Groups").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("Groups", "temporal.server.api.adminservice.v1.CountExecutionsResponse.groups").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -312,8 +354,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetGroupValues() {
-				if err := w.visitPayloadInPlace(ctx, p.field("GroupValues").index(i), o, v); err != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("GroupValues", "temporal.server.api.adminservice.v1.CountExecutionsResponse.AggregationGroup.group_values").index(i), o, v); err != nil {
 					return err
 				}
 			}
@@ -321,13 +367,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetCacheMutableState(); v != nil {
-				if err := w.visit(ctx, p.field("CacheMutableState"), v); err != nil {
+				if err := w.visit(ctx, p.field("CacheMutableState", "temporal.server.api.adminservice.v1.DescribeMutableStateResponse.cache_mutable_state"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetDatabaseMutableState(); v != nil {
-				if err := w.visit(ctx, p.field("DatabaseMutableState"), v); err != nil {
+				if err := w.visit(ctx, p.field("DatabaseMutableState", "temporal.server.api.adminservice.v1.DescribeMutableStateResponse.database_mutable_state"), v); err != nil {
 					return err
 				}
 			}
@@ -335,8 +385,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetReplicationTasks() {
-				if err := w.visit(ctx, p.field("ReplicationTasks").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("ReplicationTasks", "temporal.server.api.adminservice.v1.GetDLQMessagesResponse.replication_tasks").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -344,8 +398,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetReplicationTasks() {
-				if err := w.visit(ctx, p.field("ReplicationTasks").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("ReplicationTasks", "temporal.server.api.adminservice.v1.GetDLQReplicationMessagesResponse.replication_tasks").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -353,8 +411,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetDlqTasks() {
-				if err := w.visit(ctx, p.field("DlqTasks").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("DlqTasks", "temporal.server.api.adminservice.v1.GetDLQTasksResponse.dlq_tasks").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -362,8 +424,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetMessages(); v != nil {
-				if err := w.visit(ctx, p.field("Messages"), v); err != nil {
+				if err := w.visit(ctx, p.field("Messages", "temporal.server.api.adminservice.v1.GetNamespaceReplicationMessagesResponse.messages"), v); err != nil {
 					return err
 				}
 			}
@@ -371,8 +437,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for k, v := range o.GetShardMessages() {
-				if err := w.visit(ctx, p.field("ShardMessages").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("ShardMessages", "temporal.server.api.adminservice.v1.GetReplicationMessagesResponse.shard_messages").key(k), v); err != nil {
 					return err
 				}
 			}
@@ -380,8 +450,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetAddWorkflowExecutionInfo(); v != nil {
-				if err := w.visitPublic(ctx, p.field("AddWorkflowExecutionInfo"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("AddWorkflowExecutionInfo", "temporal.server.api.adminservice.v1.GetSearchAttributesResponse.add_workflow_execution_info"), v); err != nil {
 					return err
 				}
 			}
@@ -389,8 +463,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetHistoryBatches() {
-				if err := w.visitEventBatch(ctx, p.field("HistoryBatches").index(i), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("HistoryBatches", "temporal.server.api.adminservice.v1.GetWorkflowExecutionRawHistoryResponse.history_batches").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -398,8 +476,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetHistoryBatches() {
-				if err := w.visitEventBatch(ctx, p.field("HistoryBatches").index(i), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("HistoryBatches", "temporal.server.api.adminservice.v1.GetWorkflowExecutionRawHistoryV2Response.history_batches").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -407,33 +489,49 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetHistoryBatches() {
-				if err := w.visitEventBatch(ctx, p.field("HistoryBatches").index(i), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("HistoryBatches", "temporal.server.api.adminservice.v1.ImportWorkflowExecutionRequest.history_batches").index(i), v); err != nil {
 					return err
 				}
 			}
-			if err := w.opaque(ctx, p.field("Token"), o.GetToken()); err != nil {
+			if err := w.opaque(ctx, p.field("Token", "temporal.server.api.adminservice.v1.ImportWorkflowExecutionRequest.token"), o.GetToken()); err != nil {
 				return err
 			}
 		case *adminservice.ImportWorkflowExecutionResponse:
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("Token"), o.GetToken()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Token", "temporal.server.api.adminservice.v1.ImportWorkflowExecutionResponse.token"), o.GetToken()); err != nil {
 				return err
 			}
 		case *adminservice.ListExecutionsRequest:
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("NextPageToken"), o.GetNextPageToken()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token"), o.GetNextPageToken()); err != nil {
 				return err
 			}
 		case *adminservice.ListExecutionsResponse:
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("NextPageToken"), o.GetNextPageToken()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token"), o.GetNextPageToken()); err != nil {
 				return err
 			}
 		case *adminservice.ReapplyEventsRequest:
@@ -441,8 +539,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetEvents(); v != nil {
-				if err := w.visitEventBatch(ctx, p.field("Events"), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("Events", "temporal.server.api.adminservice.v1.ReapplyEventsRequest.events"), v); err != nil {
 					return err
 				}
 			}
@@ -450,8 +552,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetMessages(); v != nil {
-				if err := w.visit(ctx, p.field("Messages"), v); err != nil {
+				if err := w.visit(ctx, p.field("Messages", "temporal.server.api.adminservice.v1.StreamWorkflowReplicationMessagesResponse.messages"), v); err != nil {
 					return err
 				}
 			}
@@ -459,8 +565,26 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetVersionedTransitionArtifact(); v != nil {
-				if err := w.visit(ctx, p.field("VersionedTransitionArtifact"), v); err != nil {
+				if err := w.visit(ctx, p.field("VersionedTransitionArtifact", "temporal.server.api.adminservice.v1.SyncWorkflowStateResponse.versioned_transition_artifact"), v); err != nil {
+					return err
+				}
+			}
+		case *batch.BatchOperationInput:
+			if o == nil {
+				continue
+			}
+			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetRequest(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Request", "temporal.server.api.batch.v1.BatchOperationInput.request"), v); err != nil {
 					return err
 				}
 			}
@@ -468,8 +592,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetPayload(); v != nil {
-				if err := w.visit(ctx, p.field("Payload"), v); err != nil {
+				if err := w.visit(ctx, p.field("Payload", "temporal.server.api.common.v1.HistoryDLQTask.payload"), v); err != nil {
 					return err
 				}
 			}
@@ -477,8 +605,169 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetBlob(); v != nil {
-				if err := w.opaque(ctx, p.field("Blob"), v.GetData()); err != nil {
+				if err := w.opaque(ctx, p.field("Blob", "temporal.server.api.common.v1.HistoryTask.blob"), v.GetData()); err != nil {
+					return err
+				}
+			}
+		case *deployment.CreateWorkerDeploymentVersionArgs:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetComputeConfig(); v != nil {
+				if err := w.visitPublic(ctx, p.field("ComputeConfig", "temporal.server.api.deployment.v1.CreateWorkerDeploymentVersionArgs.compute_config"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.ForceCANVersionSignalArgs:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetOverrideState(); v != nil {
+				if err := w.visit(ctx, p.field("OverrideState", "temporal.server.api.deployment.v1.ForceCANVersionSignalArgs.override_state"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.QueryDescribeVersionResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetVersionState(); v != nil {
+				if err := w.visit(ctx, p.field("VersionState", "temporal.server.api.deployment.v1.QueryDescribeVersionResponse.version_state"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.SyncVersionStateActivityResult:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetVersionState(); v != nil {
+				if err := w.visit(ctx, p.field("VersionState", "temporal.server.api.deployment.v1.SyncVersionStateActivityResult.version_state"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.SyncVersionStateResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetVersionState(); v != nil {
+				if err := w.visit(ctx, p.field("VersionState", "temporal.server.api.deployment.v1.SyncVersionStateResponse.version_state"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.UpdateComputeConfigArgs:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			for k, v := range o.GetUpsertScalingGroups() {
+				if err := w.visitPublic(ctx, p.field("UpsertScalingGroups", "temporal.server.api.deployment.v1.UpdateComputeConfigArgs.upsert_scaling_groups").key(k), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.UpdateVersionMetadataArgs:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			for k, v := range o.GetUpsertEntries() {
+				if err := w.visitPayloadInPlace(ctx, p.field("UpsertEntries", "temporal.server.api.deployment.v1.UpdateVersionMetadataArgs.upsert_entries").key(k), o, v); err != nil {
+					return err
+				}
+			}
+		case *deployment.UpdateVersionMetadataResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetMetadata(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Metadata", "temporal.server.api.deployment.v1.UpdateVersionMetadataResponse.metadata"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.UpdateWorkerControllerInstanceInput:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			for k, v := range o.GetUpsertScalingGroups() {
+				if err := w.visitPublic(ctx, p.field("UpsertScalingGroups", "temporal.server.api.deployment.v1.UpdateWorkerControllerInstanceInput.upsert_scaling_groups").key(k), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.ValidateWorkerControllerInstanceSpecInput:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			for k, v := range o.GetScalingGroups() {
+				if err := w.visitPublic(ctx, p.field("ScalingGroups", "temporal.server.api.deployment.v1.ValidateWorkerControllerInstanceSpecInput.scaling_groups").key(k), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.VersionLocalState:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetMetadata(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Metadata", "temporal.server.api.deployment.v1.VersionLocalState.metadata"), v); err != nil {
+					return err
+				}
+			}
+		case *deployment.WorkerDeploymentVersionWorkflowArgs:
+			if o == nil {
+				continue
+			}
+			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetVersionState(); v != nil {
+				if err := w.visit(ctx, p.field("VersionState", "temporal.server.api.deployment.v1.WorkerDeploymentVersionWorkflowArgs.version_state"), v); err != nil {
 					return err
 				}
 			}
@@ -486,13 +775,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetRetryLastFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("RetryLastFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("RetryLastFailure", "temporal.server.api.persistence.v1.ActivityInfo.retry_last_failure"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetLastHeartbeatDetails(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastHeartbeatDetails"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastHeartbeatDetails", "temporal.server.api.persistence.v1.ActivityInfo.last_heartbeat_details"), v); err != nil {
 					return err
 				}
 			}
@@ -500,8 +793,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetUserMetadata(); v != nil {
-				if err := w.visitPublic(ctx, p.field("UserMetadata"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("UserMetadata", "temporal.server.api.persistence.v1.ChasmComponentAttributes.user_metadata"), v); err != nil {
 					return err
 				}
 			}
@@ -509,8 +806,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetComponentAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("ComponentAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("ComponentAttributes", "temporal.server.api.persistence.v1.ChasmNodeMetadata.component_attributes"), v); err != nil {
 					return err
 				}
 			}
@@ -519,6 +820,10 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := withExecutionArchetypeID(ctx, o.GetArchetypeId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if err := w.visitChasmTaskInfo(ctx, p, o); err != nil {
 				return err
 			}
@@ -527,13 +832,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetStateMachineInfo(); v != nil {
-				if err := w.visit(ctx, p.field("StateMachineInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("StateMachineInfo", "temporal.server.api.persistence.v1.OutboundTaskInfo.state_machine_info"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetChasmTaskInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ChasmTaskInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("ChasmTaskInfo", "temporal.server.api.persistence.v1.OutboundTaskInfo.chasm_task_info"), v); err != nil {
 					return err
 				}
 			}
@@ -541,8 +850,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for k, v := range o.GetMachinesById() {
-				if err := w.visit(ctx, p.field("MachinesById").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("MachinesById", "temporal.server.api.persistence.v1.StateMachineMap.machines_by_id").key(k), v); err != nil {
 					return err
 				}
 			}
@@ -550,11 +863,15 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("Data"), o.GetData()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Data", "temporal.server.api.persistence.v1.StateMachineNode.data"), o.GetData()); err != nil {
 				return err
 			}
 			for k, v := range o.GetChildren() {
-				if err := w.visit(ctx, p.field("Children").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("Children", "temporal.server.api.persistence.v1.StateMachineNode.children").key(k), v); err != nil {
 					return err
 				}
 			}
@@ -562,15 +879,23 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("Data"), o.GetData()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Data", "temporal.server.api.persistence.v1.StateMachineTaskInfo.data"), o.GetData()); err != nil {
 				return err
 			}
 		case *persistence.StateMachineTimerGroup:
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetInfos() {
-				if err := w.visit(ctx, p.field("Infos").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("Infos", "temporal.server.api.persistence.v1.StateMachineTimerGroup.infos").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -579,8 +904,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetChasmTaskInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ChasmTaskInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("ChasmTaskInfo", "temporal.server.api.persistence.v1.TimerTaskInfo.chasm_task_info"), v); err != nil {
 					return err
 				}
 			}
@@ -589,8 +918,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetChasmTaskInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ChasmTaskInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("ChasmTaskInfo", "temporal.server.api.persistence.v1.TransferTaskInfo.chasm_task_info"), v); err != nil {
 					return err
 				}
 			}
@@ -599,8 +932,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetChasmTaskInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ChasmTaskInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("ChasmTaskInfo", "temporal.server.api.persistence.v1.VisibilityTaskInfo.chasm_task_info"), v); err != nil {
 					return err
 				}
 			}
@@ -609,50 +946,58 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if !w.skipSearchAttributes() {
 				for k, v := range o.GetSearchAttributes() {
-					if err := w.visitPayloadInPlace(ctx, p.field("SearchAttributes").key(k), o, v); err != nil {
+					if err := w.visitPayloadInPlace(ctx, p.field("SearchAttributes", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.search_attributes").key(k), o, v); err != nil {
 						return err
 					}
 				}
 			}
 			for k, v := range o.GetMemo() {
-				if err := w.visitPayloadInPlace(ctx, p.field("Memo").key(k), o, v); err != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Memo", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.memo").key(k), o, v); err != nil {
 					return err
 				}
 			}
 			for k, v := range o.GetSubStateMachinesByType() {
-				if err := w.visit(ctx, p.field("SubStateMachinesByType").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("SubStateMachinesByType", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.sub_state_machines_by_type").key(k), v); err != nil {
 					return err
 				}
 			}
 			for i, v := range o.GetStateMachineTimers() {
-				if err := w.visit(ctx, p.field("StateMachineTimers").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("StateMachineTimers", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.state_machine_timers").index(i), v); err != nil {
 					return err
 				}
 			}
-			if err := w.opaque(ctx, p.field("PersistenceMetadata"), o.GetPersistenceMetadata()); err != nil {
+			if err := w.opaque(ctx, p.field("PersistenceMetadata", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.persistence_metadata"), o.GetPersistenceMetadata()); err != nil {
 				return err
 			}
 		case *persistence.WorkflowMutableState:
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for k, v := range o.GetActivityInfos() {
-				if err := w.visit(ctx, p.field("ActivityInfos").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("ActivityInfos", "temporal.server.api.persistence.v1.WorkflowMutableState.activity_infos").key(k), v); err != nil {
 					return err
 				}
 			}
-			if err := w.visitChasmNodes(ctx, p.field("ChasmNodes"), o.GetChasmNodes()); err != nil {
+			if err := w.visitChasmNodes(ctx, p.field("ChasmNodes", "temporal.server.api.persistence.v1.WorkflowMutableState.chasm_nodes"), o.GetChasmNodes()); err != nil {
 				return err
 			}
 			if v := o.GetExecutionInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ExecutionInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("ExecutionInfo", "temporal.server.api.persistence.v1.WorkflowMutableState.execution_info"), v); err != nil {
 					return err
 				}
 			}
 			for i, v := range o.GetBufferedEvents() {
-				if err := w.visitPublic(ctx, p.field("BufferedEvents").index(i), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("BufferedEvents", "temporal.server.api.persistence.v1.WorkflowMutableState.buffered_events").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -660,21 +1005,25 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for k, v := range o.GetUpdatedActivityInfos() {
-				if err := w.visit(ctx, p.field("UpdatedActivityInfos").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("UpdatedActivityInfos", "temporal.server.api.persistence.v1.WorkflowMutableStateMutation.updated_activity_infos").key(k), v); err != nil {
 					return err
 				}
 			}
 			for i, v := range o.GetUpdatedSubStateMachines() {
-				if err := w.visit(ctx, p.field("UpdatedSubStateMachines").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("UpdatedSubStateMachines", "temporal.server.api.persistence.v1.WorkflowMutableStateMutation.updated_sub_state_machines").index(i), v); err != nil {
 					return err
 				}
 			}
-			if err := w.visitChasmNodes(ctx, p.field("UpdatedChasmNodes"), o.GetUpdatedChasmNodes()); err != nil {
+			if err := w.visitChasmNodes(ctx, p.field("UpdatedChasmNodes", "temporal.server.api.persistence.v1.WorkflowMutableStateMutation.updated_chasm_nodes"), o.GetUpdatedChasmNodes()); err != nil {
 				return err
 			}
 			if v := o.GetExecutionInfo(); v != nil {
-				if err := w.visit(ctx, p.field("ExecutionInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("ExecutionInfo", "temporal.server.api.persistence.v1.WorkflowMutableStateMutation.execution_info"), v); err != nil {
 					return err
 				}
 			}
@@ -682,7 +1031,11 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("Data"), o.GetData()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("Data", "temporal.server.api.persistence.v1.WorkflowMutableStateMutation.StateMachineNodeMutation.data"), o.GetData()); err != nil {
 				return err
 			}
 		case *replication.BackfillHistoryTaskAttributes:
@@ -690,13 +1043,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetEventBatches() {
-				if err := w.visitEventBatch(ctx, p.field("EventBatches").index(i), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("EventBatches", "temporal.server.api.replication.v1.BackfillHistoryTaskAttributes.event_batches").index(i), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetNewRunInfo(); v != nil {
-				if err := w.visit(ctx, p.field("NewRunInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("NewRunInfo", "temporal.server.api.replication.v1.BackfillHistoryTaskAttributes.new_run_info"), v); err != nil {
 					return err
 				}
 			}
@@ -705,18 +1062,22 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetEvents(); v != nil {
-				if err := w.visitEventBatch(ctx, p.field("Events"), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("Events", "temporal.server.api.replication.v1.HistoryTaskAttributes.events"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetNewRunEvents(); v != nil {
-				if err := w.visitEventBatch(ctx, p.field("NewRunEvents"), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("NewRunEvents", "temporal.server.api.replication.v1.HistoryTaskAttributes.new_run_events"), v); err != nil {
 					return err
 				}
 			}
 			for i, v := range o.GetEventsBatches() {
-				if err := w.visitEventBatch(ctx, p.field("EventsBatches").index(i), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("EventsBatches", "temporal.server.api.replication.v1.HistoryTaskAttributes.events_batches").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -724,8 +1085,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetEventBatch(); v != nil {
-				if err := w.visitEventBatch(ctx, p.field("EventBatch"), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("EventBatch", "temporal.server.api.replication.v1.NewRunInfo.event_batch"), v); err != nil {
 					return err
 				}
 			}
@@ -733,8 +1098,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetReplicationTasks() {
-				if err := w.visit(ctx, p.field("ReplicationTasks").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("ReplicationTasks", "temporal.server.api.replication.v1.ReplicationMessages.replication_tasks").index(i), v); err != nil {
 					return err
 				}
 			}
@@ -742,38 +1111,42 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSyncActivityTaskAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("SyncActivityTaskAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("SyncActivityTaskAttributes", "temporal.server.api.replication.v1.ReplicationTask.sync_activity_task_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetHistoryTaskAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("HistoryTaskAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("HistoryTaskAttributes", "temporal.server.api.replication.v1.ReplicationTask.history_task_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetSyncWorkflowStateTaskAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("SyncWorkflowStateTaskAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("SyncWorkflowStateTaskAttributes", "temporal.server.api.replication.v1.ReplicationTask.sync_workflow_state_task_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetSyncHsmAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("SyncHsmAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("SyncHsmAttributes", "temporal.server.api.replication.v1.ReplicationTask.sync_hsm_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetBackfillHistoryTaskAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("BackfillHistoryTaskAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("BackfillHistoryTaskAttributes", "temporal.server.api.replication.v1.ReplicationTask.backfill_history_task_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetSyncVersionedTransitionTaskAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("SyncVersionedTransitionTaskAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("SyncVersionedTransitionTaskAttributes", "temporal.server.api.replication.v1.ReplicationTask.sync_versioned_transition_task_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetData(); v != nil {
-				if err := w.opaque(ctx, p.field("Data"), v.GetData()); err != nil {
+				if err := w.opaque(ctx, p.field("Data", "temporal.server.api.replication.v1.ReplicationTask.data"), v.GetData()); err != nil {
 					return err
 				}
 			}
@@ -782,13 +1155,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetDetails(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Details"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Details", "temporal.server.api.replication.v1.SyncActivityTaskAttributes.details"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetLastFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.api.replication.v1.SyncActivityTaskAttributes.last_failure"), v); err != nil {
 					return err
 				}
 			}
@@ -797,8 +1174,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetStateMachineNode(); v != nil {
-				if err := w.visit(ctx, p.field("StateMachineNode"), v); err != nil {
+				if err := w.visit(ctx, p.field("StateMachineNode", "temporal.server.api.replication.v1.SyncHSMAttributes.state_machine_node"), v); err != nil {
 					return err
 				}
 			}
@@ -808,8 +1189,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
 			ctx = withExecutionArchetypeID(ctx, o.GetArchetypeId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetVersionedTransitionArtifact(); v != nil {
-				if err := w.visit(ctx, p.field("VersionedTransitionArtifact"), v); err != nil {
+				if err := w.visit(ctx, p.field("VersionedTransitionArtifact", "temporal.server.api.replication.v1.SyncVersionedTransitionTaskAttributes.versioned_transition_artifact"), v); err != nil {
 					return err
 				}
 			}
@@ -817,8 +1202,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetStateMutation(); v != nil {
-				if err := w.visit(ctx, p.field("StateMutation"), v); err != nil {
+				if err := w.visit(ctx, p.field("StateMutation", "temporal.server.api.replication.v1.SyncWorkflowStateMutationAttributes.state_mutation"), v); err != nil {
 					return err
 				}
 			}
@@ -826,8 +1215,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetState(); v != nil {
-				if err := w.visit(ctx, p.field("State"), v); err != nil {
+				if err := w.visit(ctx, p.field("State", "temporal.server.api.replication.v1.SyncWorkflowStateSnapshotAttributes.state"), v); err != nil {
 					return err
 				}
 			}
@@ -835,8 +1228,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetWorkflowState(); v != nil {
-				if err := w.visit(ctx, p.field("WorkflowState"), v); err != nil {
+				if err := w.visit(ctx, p.field("WorkflowState", "temporal.server.api.replication.v1.SyncWorkflowStateTaskAttributes.workflow_state"), v); err != nil {
 					return err
 				}
 			}
@@ -844,23 +1241,27 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSyncWorkflowStateMutationAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("SyncWorkflowStateMutationAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("SyncWorkflowStateMutationAttributes", "temporal.server.api.replication.v1.VersionedTransitionArtifact.sync_workflow_state_mutation_attributes"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetSyncWorkflowStateSnapshotAttributes(); v != nil {
-				if err := w.visit(ctx, p.field("SyncWorkflowStateSnapshotAttributes"), v); err != nil {
+				if err := w.visit(ctx, p.field("SyncWorkflowStateSnapshotAttributes", "temporal.server.api.replication.v1.VersionedTransitionArtifact.sync_workflow_state_snapshot_attributes"), v); err != nil {
 					return err
 				}
 			}
 			for i, v := range o.GetEventBatches() {
-				if err := w.visitEventBatch(ctx, p.field("EventBatches").index(i), v); err != nil {
+				if err := w.visitEventBatch(ctx, p.field("EventBatches", "temporal.server.api.replication.v1.VersionedTransitionArtifact.event_batches").index(i), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetNewRunInfo(); v != nil {
-				if err := w.visit(ctx, p.field("NewRunInfo"), v); err != nil {
+				if err := w.visit(ctx, p.field("NewRunInfo", "temporal.server.api.replication.v1.VersionedTransitionArtifact.new_run_info"), v); err != nil {
 					return err
 				}
 			}
@@ -868,8 +1269,111 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			for i, v := range o.GetReplicationTasks() {
-				if err := w.visit(ctx, p.field("ReplicationTasks").index(i), v); err != nil {
+				if err := w.visit(ctx, p.field("ReplicationTasks", "temporal.server.api.replication.v1.WorkflowReplicationMessages.replication_tasks").index(i), v); err != nil {
+					return err
+				}
+			}
+		case *schedule.DescribeResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetSchedule(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Schedule", "temporal.server.api.schedule.v1.DescribeResponse.schedule"), v); err != nil {
+					return err
+				}
+			}
+		case *schedule.FullUpdateRequest:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetSchedule(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Schedule", "temporal.server.api.schedule.v1.FullUpdateRequest.schedule"), v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetSearchAttributes(); v != nil {
+				if err := w.visitPublic(ctx, p.field("SearchAttributes", "temporal.server.api.schedule.v1.FullUpdateRequest.search_attributes"), v); err != nil {
+					return err
+				}
+			}
+		case *schedule.InternalState:
+			if o == nil {
+				continue
+			}
+			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetLastCompletionResult(); v != nil {
+				if err := w.visitPublic(ctx, p.field("LastCompletionResult", "temporal.server.api.schedule.v1.InternalState.last_completion_result"), v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetContinuedFailure(); v != nil {
+				if err := w.visitPublic(ctx, p.field("ContinuedFailure", "temporal.server.api.schedule.v1.InternalState.continued_failure"), v); err != nil {
+					return err
+				}
+			}
+		case *schedule.StartScheduleArgs:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetSchedule(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Schedule", "temporal.server.api.schedule.v1.StartScheduleArgs.schedule"), v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetState(); v != nil {
+				if err := w.visit(ctx, p.field("State", "temporal.server.api.schedule.v1.StartScheduleArgs.state"), v); err != nil {
+					return err
+				}
+			}
+		case *schedule.StartWorkflowRequest:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetRequest(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Request", "temporal.server.api.schedule.v1.StartWorkflowRequest.request"), v); err != nil {
+					return err
+				}
+			}
+		case *schedule.WatchWorkflowResponse:
+			if o == nil {
+				continue
+			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if v := o.GetResult(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Result", "temporal.server.api.schedule.v1.WatchWorkflowResponse.result"), v); err != nil {
+					return err
+				}
+			}
+			if v := o.GetFailure(); v != nil {
+				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.api.schedule.v1.WatchWorkflowResponse.failure"), v); err != nil {
 					return err
 				}
 			}
@@ -877,8 +1381,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetLastFailureDetails(); v != nil {
-				if err := w.visit(ctx, p.field("LastFailureDetails"), v); err != nil {
+				if err := w.visit(ctx, p.field("LastFailureDetails", "temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.last_failure_details"), v); err != nil {
 					return err
 				}
 			}
@@ -886,8 +1394,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Failure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.LastFailureDetails.failure"), v); err != nil {
 					return err
 				}
 			}
@@ -895,8 +1407,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetDetails(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Details"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Details", "temporal.server.chasm.lib.activity.proto.v1.ActivityHeartbeatState.details"), v); err != nil {
 					return err
 				}
 			}
@@ -904,13 +1420,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSuccessful(); v != nil {
-				if err := w.visit(ctx, p.field("Successful"), v); err != nil {
+				if err := w.visit(ctx, p.field("Successful", "temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.successful"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetFailed(); v != nil {
-				if err := w.visit(ctx, p.field("Failed"), v); err != nil {
+				if err := w.visit(ctx, p.field("Failed", "temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.failed"), v); err != nil {
 					return err
 				}
 			}
@@ -918,8 +1438,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Failure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Failed.failure"), v); err != nil {
 					return err
 				}
 			}
@@ -927,8 +1451,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetOutput(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Output"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Output", "temporal.server.chasm.lib.activity.proto.v1.ActivityOutcome.Successful.output"), v); err != nil {
 					return err
 				}
 			}
@@ -936,18 +1464,22 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetInput(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Input"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Input", "temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.input"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetHeader(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Header"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Header", "temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.header"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetUserMetadata(); v != nil {
-				if err := w.visitPublic(ctx, p.field("UserMetadata"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("UserMetadata", "temporal.server.chasm.lib.activity.proto.v1.ActivityRequestData.user_metadata"), v); err != nil {
 					return err
 				}
 			}
@@ -955,8 +1487,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetNexusHandler(); v != nil {
-				if err := w.visit(ctx, p.field("NexusHandler"), v); err != nil {
+				if err := w.visit(ctx, p.field("NexusHandler", "temporal.server.chasm.lib.callbacks.proto.v1.Callback.nexus_handler"), v); err != nil {
 					return err
 				}
 			}
@@ -964,8 +1500,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSourceContext(); v != nil {
-				if err := w.visitPayloadInPlace(ctx, p.field("SourceContext"), o, v); err != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("SourceContext", "temporal.server.chasm.lib.callbacks.proto.v1.Callback.NexusHandler.source_context"), o, v); err != nil {
 					return err
 				}
 			}
@@ -973,13 +1513,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetCallback(); v != nil {
-				if err := w.visit(ctx, p.field("Callback"), v); err != nil {
+				if err := w.visit(ctx, p.field("Callback", "temporal.server.chasm.lib.callbacks.proto.v1.CallbackState.callback"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetLastAttemptFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastAttemptFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastAttemptFailure", "temporal.server.chasm.lib.callbacks.proto.v1.CallbackState.last_attempt_failure"), v); err != nil {
 					return err
 				}
 			}
@@ -987,13 +1531,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Failure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.chasm.lib.namespacereplication.proto.v1.LocalApplyStatus.failure"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetLastFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.chasm.lib.namespacereplication.proto.v1.LocalApplyStatus.last_failure"), v); err != nil {
 					return err
 				}
 			}
@@ -1001,25 +1549,33 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
-			if err := w.opaque(ctx, p.field("ShadowLegacyTaskPayload"), o.GetShadowLegacyTaskPayload()); err != nil {
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
+			if err := w.opaque(ctx, p.field("ShadowLegacyTaskPayload", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutation.shadow_legacy_task_payload"), o.GetShadowLegacyTaskPayload()); err != nil {
 				return err
 			}
 		case *namespacereplicationpb.NamespaceMutationState:
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetMutation(); v != nil {
-				if err := w.visit(ctx, p.field("Mutation"), v); err != nil {
+				if err := w.visit(ctx, p.field("Mutation", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutationState.mutation"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetLocalApply(); v != nil {
-				if err := w.visit(ctx, p.field("LocalApply"), v); err != nil {
+				if err := w.visit(ctx, p.field("LocalApply", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutationState.local_apply"), v); err != nil {
 					return err
 				}
 			}
 			for k, v := range o.GetPeerApply() {
-				if err := w.visit(ctx, p.field("PeerApply").key(k), v); err != nil {
+				if err := w.visit(ctx, p.field("PeerApply", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutationState.peer_apply").key(k), v); err != nil {
 					return err
 				}
 			}
@@ -1027,8 +1583,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetLastFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.chasm.lib.namespacereplication.proto.v1.PeerApplyStatus.last_failure"), v); err != nil {
 					return err
 				}
 			}
@@ -1036,13 +1596,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetLastAttemptFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastAttemptFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastAttemptFailure", "temporal.server.chasm.lib.nexusoperation.proto.v1.CancellationState.last_attempt_failure"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetParentData(); v != nil {
-				if err := w.visitAny(ctx, p.field("ParentData"), v); err != nil {
+				if err := w.visitAny(ctx, p.field("ParentData", "temporal.server.chasm.lib.nexusoperation.proto.v1.CancellationState.parent_data"), v); err != nil {
 					return err
 				}
 			}
@@ -1050,13 +1614,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSuccessful(); v != nil {
-				if err := w.visit(ctx, p.field("Successful"), v); err != nil {
+				if err := w.visit(ctx, p.field("Successful", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationOutcome.successful"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetFailed(); v != nil {
-				if err := w.visit(ctx, p.field("Failed"), v); err != nil {
+				if err := w.visit(ctx, p.field("Failed", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationOutcome.failed"), v); err != nil {
 					return err
 				}
 			}
@@ -1064,8 +1632,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Failure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationOutcome.Failed.failure"), v); err != nil {
 					return err
 				}
 			}
@@ -1073,8 +1645,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetResult(); v != nil {
-				if err := w.visitPayloadInPlace(ctx, p.field("Result"), o, v); err != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Result", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationOutcome.Successful.result"), o, v); err != nil {
 					return err
 				}
 			}
@@ -1082,13 +1658,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetInput(); v != nil {
-				if err := w.visitPayloadInPlace(ctx, p.field("Input"), o, v); err != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Input", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationRequestData.input"), o, v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetUserMetadata(); v != nil {
-				if err := w.visitPublic(ctx, p.field("UserMetadata"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("UserMetadata", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationRequestData.user_metadata"), v); err != nil {
 					return err
 				}
 			}
@@ -1096,13 +1676,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetParentData(); v != nil {
-				if err := w.visitAny(ctx, p.field("ParentData"), v); err != nil {
+				if err := w.visitAny(ctx, p.field("ParentData", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationState.parent_data"), v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetLastAttemptFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastAttemptFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("LastAttemptFailure", "temporal.server.chasm.lib.nexusoperation.proto.v1.OperationState.last_attempt_failure"), v); err != nil {
 					return err
 				}
 			}
@@ -1110,13 +1694,17 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSuccess(); v != nil {
-				if err := w.visitPayloadInPlace(ctx, p.field("Success"), o, v); err != nil {
+				if err := w.visitPayloadInPlace(ctx, p.field("Success", "temporal.server.chasm.lib.scheduler.proto.v1.LastCompletionResult.success"), o, v); err != nil {
 					return err
 				}
 			}
 			if v := o.GetFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Failure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.chasm.lib.scheduler.proto.v1.LastCompletionResult.failure"), v); err != nil {
 					return err
 				}
 			}
@@ -1125,8 +1713,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				continue
 			}
 			ctx := WithNamespaceID(ctx, o.GetNamespaceId())
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetSchedule(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Schedule"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("Schedule", "temporal.server.chasm.lib.scheduler.proto.v1.SchedulerState.schedule"), v); err != nil {
 					return err
 				}
 			}
@@ -1134,8 +1726,12 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if o == nil {
 				continue
 			}
+			ctx, err := w.enter(ctx, p, o)
+			if err != nil {
+				return err
+			}
 			if v := o.GetRejectionFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("RejectionFailure"), v); err != nil {
+				if err := w.visitPublic(ctx, p.field("RejectionFailure", "temporal.server.chasm.lib.workflow.proto.v1.UpdateState.rejection_failure"), v); err != nil {
 					return err
 				}
 			}

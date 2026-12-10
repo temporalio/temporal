@@ -14,6 +14,25 @@
 //   - Encoded data is decoded, visited, and re-encoded with the encoding it arrived in: history
 //     event batches, history task blobs in AddTasks requests, CHASM node and task data, and Anys.
 //     Data is only re-encoded if the visit changed it.
+//   - The server's system workflows (the batcher, scheduler, and worker deployment workflows)
+//     pass server messages to each other inside payloads. Visit accepts those messages too, so a
+//     caller that decodes such a payload can visit what it holds. Covers reports whether Visit
+//     accepts a message type.
+//
+// # Where a visit is
+//
+// Visitors can find out where in the message they are. PathFromContext returns the path of what
+// is being visited. Path.FieldName gives the proto full name of the field, such as
+// "temporal.server.api.persistence.v1.WorkflowExecutionInfo.memo"; field names repeat across
+// messages, so identify a field by its full name. Path.Key gives the map key or list index, such
+// as the key of a memo value. Inside a public API message the path is that of the public message,
+// since go.temporal.io/api/proxy doesn't track paths.
+//
+// VisitOptions.MessageHook is called on entering each internal message, and on the decoded events
+// of each event batch, before anything inside it is visited. The context it returns is used for
+// everything inside the message, so a caller can record what it learns there, such as which
+// workflow run the message belongs to, for the visitors below. The walk goes from the outside in,
+// so the hook sees enclosing messages first.
 //
 // # Opaque data
 //
@@ -40,8 +59,9 @@
 //   - Visit walks payloads and failures in one pass, so each blob is decoded and re-encoded once.
 //     Failures are visited before payloads unless VisitOptions.FailuresAfter is set.
 //   - VisitPayloadsOptions.ContextHook is only called by go.temporal.io/api/proxy, for public
-//     messages; it is not called for internal messages. To find the namespace of the part being
-//     visited, call NamespaceIDFromContext on the visit context.
+//     messages; it is not called for internal messages. Use VisitOptions.MessageHook for those. To
+//     find the namespace of the part being visited, call NamespaceIDFromContext on the visit
+//     context.
 //   - VisitPayloadsOptions.ConcurrencyLimit only applies inside public messages. Payloads held
 //     directly by internal messages are visited one at a time.
 //   - VisitPayloadsOptions.SkipSearchAttributes also skips the search attributes held by internal

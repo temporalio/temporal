@@ -47,6 +47,10 @@ func (w *walker) visitEventBatch(ctx context.Context, p *path, b *commonpb.DataB
 	}
 
 	history := &historypb.History{Events: events}
+	ctx, err = w.enter(ctx, p, history)
+	if err != nil {
+		return err
+	}
 	changed, err := w.scope(func() error { return w.visitPublic(ctx, p, history) })
 	if err != nil {
 		return err
@@ -86,6 +90,9 @@ func taskInfoByCategory(category int32) proto.Message {
 	}
 }
 
+// addTasksBlobField is the full name of the blob field visitAddTasksTask adds to the path.
+var addTasksBlobField = fieldFullName((*adminservice.AddTasksRequest_Task)(nil), "blob")
+
 // visitAddTasksTask visits a task whose blob is encoded according to its category. A task of an
 // unknown category, or one that can't be decoded, goes to Opaque.
 func (w *walker) visitAddTasksTask(ctx context.Context, p *path, t *adminservice.AddTasksRequest_Task) error {
@@ -94,7 +101,7 @@ func (w *walker) visitAddTasksTask(ctx context.Context, p *path, t *adminservice
 		return nil
 	}
 
-	bp := p.field("Blob")
+	bp := p.field("Blob", addTasksBlobField)
 	info := taskInfoByCategory(t.GetCategoryId())
 	if info == nil {
 		return w.opaque(ctx, bp, b.GetData())

@@ -31,12 +31,31 @@ func cloneConfig() walkConfig {
 	cfg.messageOverrides = maps.Clone(cfg.messageOverrides)
 	cfg.hookRoots = slices.Clone(cfg.hookRoots)
 	cfg.anyRoots = slices.Clone(cfg.anyRoots)
+	cfg.nestedPackages = slices.Clone(cfg.nestedPackages)
 	return cfg
 }
 
 func TestGenerate_DefaultConfigBuilds(t *testing.T) {
 	_, err := buildWalk(testRoots(t), defaultWalkConfig())
 	require.NoError(t, err)
+}
+
+func TestGenerate_NestedPackageMessagesGetCases(t *testing.T) {
+	msgs, err := buildWalk(testRoots(t), defaultWalkConfig())
+	require.NoError(t, err)
+	names := map[protoreflect.FullName]bool{}
+	for _, wm := range msgs {
+		names[wm.desc.FullName()] = true
+	}
+	// One payload-carrying message from each nested package. Nothing else reaches them, so
+	// without nestedPackages Visit would reject them.
+	for _, name := range []protoreflect.FullName{
+		"temporal.server.api.batch.v1.BatchOperationInput",
+		"temporal.server.api.deployment.v1.VersionLocalState",
+		"temporal.server.api.schedule.v1.StartScheduleArgs",
+	} {
+		require.True(t, names[name], "%s has no walker case", name)
+	}
 }
 
 func TestGenerate_UnroutedBlobFails(t *testing.T) {
@@ -114,6 +133,13 @@ func TestGenerate_StaleTableEntryFails(t *testing.T) {
 			name:    "anyRoots missing",
 			mutate:  func(c *walkConfig) { c.anyRoots = append(c.anyRoots, missingMessage) },
 			wantErr: `finding ` + string(missingMessage),
+		},
+		{
+			name: "nestedPackages missing",
+			mutate: func(c *walkConfig) {
+				c.nestedPackages = append(c.nestedPackages, "temporal.server.api.nosuch.v1")
+			},
+			wantErr: `nested package temporal.server.api.nosuch.v1 has no registered messages`,
 		},
 	}
 	for _, tt := range tests {
