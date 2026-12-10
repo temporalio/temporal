@@ -744,7 +744,20 @@ func TestCanonicalizeDedupesEntries(t *testing.T) {
 			},
 		},
 		{
-			name: "entries differing only by comment keep the newest comment",
+			name: "entries with the same comment",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedCalendar(9, "daily"), parsedCalendar(10, ""), parsedCalendar(9, "daily"),
+				},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
+					parsedCalendar(9, "daily"), parsedCalendar(10, ""),
+				},
+			},
+		},
+		{
+			name: "entries differing only by comment are kept",
 			spec: &schedulepb.ScheduleSpec{
 				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
 					parsedCalendar(9, "old"), parsedCalendar(10, ""), parsedCalendar(9, "new"),
@@ -752,18 +765,28 @@ func TestCanonicalizeDedupesEntries(t *testing.T) {
 			},
 			want: &schedulepb.ScheduleSpec{
 				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{
-					parsedCalendar(9, "new"), parsedCalendar(10, ""),
+					parsedCalendar(9, "old"), parsedCalendar(10, ""), parsedCalendar(9, "new"),
 				},
 			},
 		},
 		{
-			name: "cron string with an updated comment",
+			name: "cron string without a comment keeps the described comment",
 			spec: &schedulepb.ScheduleSpec{
 				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "old")},
-				CronString:         []string{"0 9 * * * # new"},
+				CronString:         []string{"0 9 * * *"},
 			},
 			want: &schedulepb.ScheduleSpec{
-				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "new")},
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "old"), parsedCalendar(9, "")},
+			},
+		},
+		{
+			name: "cron string with the described comment",
+			spec: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "old")},
+				CronString:         []string{"0 9 * * * # old"},
+			},
+			want: &schedulepb.ScheduleSpec{
+				StructuredCalendar: []*schedulepb.StructuredCalendarSpec{describedCalendar(9, "old")},
 			},
 		},
 	} {

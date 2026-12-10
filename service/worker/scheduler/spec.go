@@ -229,50 +229,37 @@ func canonicalizeSpec(spec *schedulepb.ScheduleSpec) (canonical *schedulepb.Sche
 	return spec, removedCalendars + removedExcludes + removedIntervals, nil
 }
 
-// dedupeCalendars treats entries as duplicates when they match after range defaults are filled
-// in, ignoring comments. The kept entry takes the comment of its last duplicate.
+// dedupeCalendars treats entries as duplicates when they match after range defaults are filled in.
 func dedupeCalendars(cals []*schedulepb.StructuredCalendarSpec) ([]*schedulepb.StructuredCalendarSpec, int, error) {
 	normalize := func(cal *schedulepb.StructuredCalendarSpec) proto.Message {
 		cal = common.CloneProto(cal)
-		cal.Comment = ""
 		cleanCalendar(cal)
 		return cal
 	}
-	keepLatestComment := func(kept, dup *schedulepb.StructuredCalendarSpec) {
-		kept.Comment = dup.GetComment()
-	}
-	return dedupe(cals, normalize, keepLatestComment)
+	return dedupe(cals, normalize)
 }
 
 func dedupeIntervals(intervals []*schedulepb.IntervalSpec) ([]*schedulepb.IntervalSpec, int, error) {
 	identity := func(iv *schedulepb.IntervalSpec) proto.Message { return iv }
-	return dedupe(intervals, identity, nil)
+	return dedupe(intervals, identity)
 }
 
-// dedupe keeps the first of the items whose normalized forms are equal, in order, calling
-// onDuplicate with the kept item for each later one.
-func dedupe[T proto.Message](
-	items []T,
-	normalize func(T) proto.Message,
-	onDuplicate func(kept, dup T),
-) ([]T, int, error) {
+// dedupe keeps the first of the items whose normalized forms are equal, in order.
+func dedupe[T proto.Message](items []T, normalize func(T) proto.Message) ([]T, int, error) {
 	if len(items) < 2 {
 		return items, 0, nil
 	}
 	kept := make([]T, 0, len(items))
-	keptIndex := make(map[string]int, len(items))
+	seen := make(map[string]struct{}, len(items))
 	for _, item := range items {
 		key, err := proto.MarshalOptions{Deterministic: true}.Marshal(normalize(item))
 		if err != nil {
 			return nil, 0, err
 		}
-		if i, ok := keptIndex[string(key)]; ok {
-			if onDuplicate != nil {
-				onDuplicate(kept[i], item)
-			}
+		if _, ok := seen[string(key)]; ok {
 			continue
 		}
-		keptIndex[string(key)] = len(kept)
+		seen[string(key)] = struct{}{}
 		kept = append(kept, item)
 	}
 	return kept, len(items) - len(kept), nil
