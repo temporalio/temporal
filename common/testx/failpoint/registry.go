@@ -93,6 +93,47 @@ func (r *Registry) recordReached(key registryKey) {
 	}
 }
 
+// RegistrationState is a snapshot of the action registered for a key and scope.
+type RegistrationState struct {
+	Scope  map[string]string
+	Action Action
+	Once   bool
+}
+
+// KeyRegistrations describes a declared key and its active or disabled registrations.
+type KeyRegistrations struct {
+	KeyInfo
+	Registrations []RegistrationState
+}
+
+// KeyRegistrations returns the declared keys in name order and the registrations for each key.
+func (r *Registry) KeyRegistrations() []KeyRegistrations {
+	keys := Keys()
+	snapshot := r.failpoints.Load()
+	result := make([]KeyRegistrations, 0, len(keys))
+	for _, key := range keys {
+		info := KeyRegistrations{KeyInfo: key}
+		if snapshot != nil {
+			for _, reg := range (*snapshot)[registryKey{name: key.Name, kind: keyKind(key.Kind)}] {
+				action, once := reg.entry.state()
+				if key.Kind == KeyKindSwitch && action == ActionReturn {
+					action = ActionOn
+				}
+				var scope map[string]string
+				if len(reg.matcher.conditions) > 0 {
+					scope = make(map[string]string, len(reg.matcher.conditions))
+					for _, condition := range reg.matcher.conditions {
+						scope[condition.dimension.name] = condition.value
+					}
+				}
+				info.Registrations = append(info.Registrations, RegistrationState{Scope: scope, Action: action, Once: once})
+			}
+		}
+		result = append(result, info)
+	}
+	return result
+}
+
 // lookup returns the most specific unspent match, breaking ties by registration order, even if it is off.
 func (r *Registry) lookup(key registryKey, scope Scope) entry {
 	r.recordReached(key)
