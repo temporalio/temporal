@@ -730,6 +730,7 @@ func (r *WorkflowStateReplicatorImpl) handleFirstReplicationTaskWithoutNewRun(
 		executionInfo.VersionHistories,
 		versionedTransition.EventBatches,
 		true,
+		"",
 	)
 	if err != nil {
 		return false, err
@@ -1002,6 +1003,15 @@ func (r *WorkflowStateReplicatorImpl) applyMutation(
 		)
 	}
 
+	// A current-run update can persist the closing batch together with the successor's first batch.
+	// Task refresh needs the close time before the closing batch is persisted.
+	var continueAsNewRunID string
+	newRunInfo := versionedTransition.GetNewRunInfo()
+	if newRunInfo.GetEventBatch() != nil &&
+		mutation.GetStateMutation().GetExecutionInfo().GetCloseTime() != nil &&
+		localMutableState.IsCurrentWorkflowGuaranteed() {
+		continueAsNewRunID = newRunInfo.GetRunId()
+	}
 	newBranchToken, err := r.bringLocalEventsUpToSourceCurrentBranch(
 		ctx,
 		namespaceID,
@@ -1013,6 +1023,7 @@ func (r *WorkflowStateReplicatorImpl) applyMutation(
 		mutation.StateMutation.ExecutionInfo.VersionHistories,
 		versionedTransition.EventBatches,
 		false,
+		continueAsNewRunID,
 	)
 	defer func() {
 		r.deleteNewBranchWhenError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
@@ -1029,8 +1040,8 @@ func (r *WorkflowStateReplicatorImpl) applyMutation(
 	}
 
 	var newRunWorkflow Workflow
-	if versionedTransition.NewRunInfo != nil {
-		newRunWorkflow, err = r.getNewRunWorkflow(ctx, namespaceID, workflowID, archetypeID, localMutableState, versionedTransition.NewRunInfo)
+	if newRunInfo != nil {
+		newRunWorkflow, err = r.getNewRunWorkflow(ctx, namespaceID, workflowID, archetypeID, localMutableState, newRunInfo)
 		if err != nil {
 			return err
 		}
@@ -1190,6 +1201,7 @@ func (r *WorkflowStateReplicatorImpl) applySnapshotWhenWorkflowExist(
 		sourceMutableState.ExecutionInfo.VersionHistories,
 		eventBlobs,
 		false,
+		"",
 	)
 	defer func() {
 		r.deleteNewBranchWhenError(ctx, namespaceID, workflowID, runID, archetypeID, newBranchToken, retErr)
@@ -1423,6 +1435,7 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 	sourceVersionHistories *historyspb.VersionHistories,
 	eventBlobs []*commonpb.DataBlob,
 	isNewMutableState bool,
+	continueAsNewRunID string,
 ) ([]byte, error) {
 	startTime := time.Now().UTC()
 	nsName := namespace.EmptyName.String()
@@ -1461,6 +1474,7 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 	if err != nil {
 		return nil, err
 	}
+	deferClosingBatch := continueAsNewRunID != "" && !isNewBranch && index == originalIndex
 	localVersionHistories.CurrentVersionHistoryIndex = index
 	var newBranchToken []byte
 	if isNewBranch {
@@ -1641,14 +1655,11 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 		}
 	}
 
-	// add events from request
+	// Add events from the request.
+	var closingBatch []*historypb.HistoryEvent
 	for i, events := range historyEvents {
 		if events[0].EventId <= startEventID {
 			continue
-		}
-		txnID, err := r.shardContext.GenerateTaskID()
-		if err != nil {
-			return newBranchToken, err
 		}
 		for _, event := range events {
 			err := eventsConsecutiveCheck(event.EventId, event.Version)
@@ -1662,6 +1673,19 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 			if err := r.persistenceRateLimiter.Wait(ctx, quotaRequest); err != nil {
 				return newBranchToken, err
 			}
+		}
+		lastEvent := events[len(events)-1]
+		if deferClosingBatch &&
+			i == len(historyEvents)-1 && lastEvent.GetEventId() == endEventID &&
+			lastEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId() == continueAsNewRunID {
+			// The update transaction will append this batch and account for its history size.
+			closingBatch = events
+			startEventID = endEventID
+			break
+		}
+		txnID, err := r.shardContext.GenerateTaskID()
+		if err != nil {
+			return newBranchToken, err
 		}
 		_, err = r.shardContext.AppendRawHistoryEvents(ctx, &persistence.AppendRawHistoryNodesRequest{
 			IsNewBranch:       isNewBranch,
@@ -1681,8 +1705,8 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 		}
 		prevTxnID = txnID
 		isNewBranch = false
-		startEventID = events[len(events)-1].EventId
-		startEventVersion = events[len(events)-1].Version
+		startEventID = lastEvent.GetEventId()
+		startEventVersion = lastEvent.GetVersion()
 		localMutableState.GetExecutionInfo().ExecutionStats.HistorySize += int64(len(eventBlobs[i].Data))
 		if r.shardContext.GetConfig().ExternalPayloadsEnabled(localMutableState.GetNamespaceEntry().Name().String()) {
 			externalPayloadSize, externalPayloadCount, err := workflow.CalculateExternalPayloadSize(
@@ -1707,7 +1731,11 @@ func (r *WorkflowStateReplicatorImpl) bringLocalEventsUpToSourceCurrentBranch(
 		return newBranchToken, serviceerror.NewInternalf("Event not match. Expected %v, but got %v", expectedEventID, endEventID+1)
 	}
 	versionHistoryToAppend.Items = versionhistory.CopyVersionHistoryItems(sourceVersionHistory.Items)
-	localMutableState.SetHistoryBuilder(historybuilder.NewImmutableForUpdateNextEventID(sourceLastItem))
+	if len(closingBatch) == 0 {
+		localMutableState.SetHistoryBuilder(historybuilder.NewImmutableForUpdateNextEventID(sourceLastItem))
+	} else {
+		localMutableState.SetHistoryBuilder(historybuilder.NewImmutable(closingBatch))
+	}
 	localMutableState.GetExecutionInfo().LastFirstEventTxnId = prevTxnID
 	return newBranchToken, nil
 }
