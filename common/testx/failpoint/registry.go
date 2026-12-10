@@ -259,8 +259,23 @@ func (r *Registry) compareAndDelete(key registryKey, matcher Matcher, expected *
 // Any other rule starts with fresh counters and fresh activation decisions.
 // Replacing or removing a rule state releases its in-flight delays.
 func (r *Registry) SetRules(set RuleSet) error {
+	_, err := r.setRules(set)
+	return err
+}
+
+// SetRulesAndCheckPrevious replaces the rules as SetRules does and reports whether the rules it
+// replaced matched previous. Empty rule sets match regardless of seed.
+func (r *Registry) SetRulesAndCheckPrevious(set, previous RuleSet) (bool, error) {
+	prev, err := r.setRules(set)
+	if err != nil {
+		return false, err
+	}
+	return (prev == nil && len(previous.Rules) == 0) || prev.sameAs(previous), nil
+}
+
+func (r *Registry) setRules(set RuleSet) (*ruleList, error) {
 	if err := set.validate(); err != nil {
-		return err
+		return nil, err
 	}
 	r.rulesMu.Lock()
 	defer r.rulesMu.Unlock()
@@ -273,7 +288,7 @@ func (r *Registry) SetRules(set RuleSet) error {
 		r.replaceRules(newRuleList(set, prev, r.observers.snapshot))
 	default:
 	}
-	return nil
+	return prev, nil
 }
 
 // ClearRules removes the rules if they are still those of set, and reports whether it did. An owner
