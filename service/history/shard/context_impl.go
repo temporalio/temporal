@@ -18,6 +18,7 @@ import (
 	clockspb "go.temporal.io/server/api/clock/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/chasm"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -437,7 +438,7 @@ func (s *ContextImpl) UpdateRemoteReaderInfo(
 	ackTimestamp time.Time,
 ) error {
 	clusterID, shardID := ReplicationReaderIDToClusterShardID(readerID)
-	clusterName, _, ok := clusterNameInfoFromClusterID(s.clusterMetadata.GetAllClusterInfo(), clusterID)
+	clusterName, ok := s.clusterMetadata.ClusterNameForClusterID(clusterID)
 	if !ok {
 		// cluster is not present in cluster metadata map
 		return serviceerror.NewInternalf("unknown cluster ID: %v", clusterID)
@@ -2442,6 +2443,10 @@ func (s *ContextImpl) GetPayloadSerializer() serialization.Serializer {
 
 func (s *ContextImpl) GetHistoryClient() historyservice.HistoryServiceClient {
 	return s.historyClient
+}
+
+func (s *ContextImpl) GetMatchingClient() (matchingservice.MatchingServiceClient, error) {
+	return s.clientBean.GetMatchingClient(s.namespaceRegistry.GetNamespaceName)
 }
 
 func (s *ContextImpl) GetEventLogger() otellog.Logger {

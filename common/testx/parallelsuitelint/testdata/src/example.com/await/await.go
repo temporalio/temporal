@@ -4,15 +4,15 @@ package await
 import (
 	"context"
 	"testing"
-	"time"
 
 	"go.temporal.io/testx/await"
 )
 
 type T = await.T
+type Option = await.Option
 
-func Requiref(ctx context.Context, tb testing.TB, attempt func(*T), timeout, interval time.Duration, format string, args ...any) {
-	await.Requiref(ctx, tb, attempt, timeout, interval, format, args...)
+func Require(ctx context.Context, tb testing.TB, attempt func(*T), opts ...Option) {
+	await.Require(ctx, tb, attempt, opts...)
 }
 
 func Rcv[V any](tb testing.TB, ch <-chan V) V {
@@ -23,4 +23,4 @@ func Snd[V any](tb testing.TB, ch chan<- V, value V) {
 	await.Snd(tb, ch, value)
 }
 
-func RequireTruef(testing.TB, func() bool, time.Duration, time.Duration, string) {}
+func RequireTrue(testing.TB, func() bool, Option) {}
