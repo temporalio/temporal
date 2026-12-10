@@ -67,3 +67,34 @@ func (s *AdminForceDeleteSuite) TestForceDeleteClearsCachedMutableState() {
 	})
 	s.ErrorAs(err, new(*serviceerror.NotFound))
 }
+
+// TestForceDeleteByNamespaceID force-deletes a workflow by specifying only the namespace ID.
+func (s *AdminForceDeleteSuite) TestForceDeleteByNamespaceID() {
+	env := testcore.NewEnv(s.T())
+	tv := testvars.New(s.T())
+	ctx := s.Context()
+
+	startResp, err := env.FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:    uuid.NewString(),
+		Namespace:    env.Namespace().String(),
+		WorkflowId:   tv.WorkflowID(),
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+	})
+	s.NoError(err)
+	execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: startResp.RunId}
+
+	_, err = env.AdminClient().DeleteWorkflowExecution(ctx, &adminservice.DeleteWorkflowExecutionRequest{
+		NamespaceId: env.NamespaceID().String(),
+		Execution:   execution,
+		Archetype:   chasm.WorkflowArchetype,
+	})
+	s.NoError(err)
+
+	_, err = env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
+		Namespace:       env.Namespace().String(),
+		Execution:       execution,
+		SkipForceReload: true,
+	})
+	s.ErrorAs(err, new(*serviceerror.NotFound))
+}

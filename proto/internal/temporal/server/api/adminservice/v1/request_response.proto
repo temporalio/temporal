@@ -476,11 +476,15 @@ message GetTaskQueueTasksResponse {
 }
 
 message DeleteWorkflowExecutionRequest {
+  // Name of the namespace. Either this or namespace_id must be set.
   string namespace = 1;
   temporal.api.common.v1.WorkflowExecution execution = 2;
   string archetype = 3;
   // (-- api-linter: core::0141::forbidden-types=disabled --)
   uint32 archetype_id = 4;
+  // ID of the namespace. Either this or namespace must be set.
+  // If both are set, they must refer to the same namespace.
+  string namespace_id = 5;
 }
 
 message DeleteWorkflowExecutionResponse {
