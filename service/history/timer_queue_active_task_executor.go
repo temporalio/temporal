@@ -1169,6 +1169,16 @@ func (t *timerQueueActiveTaskExecutor) executeChasmMemoryTimerTask(
 	if result.PersistNow {
 		return wfCtx.UpdateWorkflowExecutionAsActive(ctx, t.shardContext)
 	}
+	if result.NotifyPollers {
+		if err := ms.ValidateChasmSpeculativeTransition(); err != nil {
+			return err
+		}
+		t.chasmEngine.NotifyExecution(chasm.ExecutionKey{
+			NamespaceID: task.NamespaceID,
+			BusinessID:  task.WorkflowID,
+			RunID:       task.RunID,
+		})
+	}
 	return tree.ScheduleMemoryWakeup()
 }
 
@@ -1237,9 +1247,11 @@ func (t *timerQueueActiveTaskExecutor) executeChasmPureTimerTask(
 		return err
 	}
 
-	// Commit changes only if we processed any timers.
 	if processedTimers == 0 {
-		return nil
+		// A speculative transition may have removed the task that armed this timer.
+		if _, pending := ms.ChasmTree().SpeculativeTransitionFailoverVersion(); !pending {
+			return nil
+		}
 	}
 
 	if t.config.EnableUpdateWorkflowModeIgnoreCurrent() {
