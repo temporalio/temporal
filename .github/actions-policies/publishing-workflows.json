@@ -1,0 +1,33 @@
+{
+  "name": "Restrict publishing workflows",
+  "enforcement": "active",
+  "conditions": {
+    "repository_name": {
+      "include": ["temporal"],
+      "exclude": []
+    },
+    "workflow_path": {
+      "include": [
+        ".github/workflows/promote-server-image.yml",
+        ".github/workflows/promote-admin-tools-image.yml"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "restrict_actions_actors",
+      "parameters": {
+        "allowed_actors": [
+          { "type": "Team", "team_slug": "oss-foundations" }
+        ]
+      }
+    },
+    {
+      "type": "restrict_action_events",
+      "parameters": {
+        "allowed_events": ["workflow_dispatch"]
+      }
+    }
+  ]
+}
