@@ -14,6 +14,7 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/streambatcher"
 	"go.temporal.io/server/common/testing/parallelsuite"
@@ -343,7 +344,7 @@ func newHintTestReadiness(t *testing.T, client fcpb.ConcurrencyServiceClient) *R
 	cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
 		return streambatcher.BatcherOptions{MaxItems: 1, IdleTime: time.Second}
 	}
-	r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+	r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	return r
 }
@@ -391,7 +392,7 @@ func TestHints_SharedByBatchedCallers(t *testing.T) {
 	cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
 		return streambatcher.BatcherOptions{MaxItems: 2, MinDelay: time.Minute, MaxDelay: time.Minute, IdleTime: time.Minute}
 	}
-	r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+	r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 	defer r.Stop()
 
 	// Both reserves go in one rpc, and both see the state from it.

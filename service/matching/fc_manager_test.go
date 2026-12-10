@@ -15,6 +15,9 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/fc"
@@ -40,12 +43,12 @@ func testPollForwarderBypassesFlowControl(t *testing.T, kind pollForwarderType) 
 	taskQueue := tqid.UnsafeTaskQueueFamily("ns", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	cfg := newTaskQueueConfig(taskQueue, NewConfig(dc), "namespace")
 	ts := clock.NewEventTimeSource()
-	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc))
+	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc), metrics.NoopMetricsHandler)
 	t.Cleanup(readiness.Stop)
 
 	// Pause local dispatch.
 	rateLimit := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(0, 0)}
-	manager := newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness, dynamicconfig.GetBoolPropertyFn(false))
+	manager := newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness, dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler)
 	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
 	t.Cleanup(data.Stop)
 
@@ -135,9 +138,9 @@ func TestFCManagerGrantTokens(t *testing.T) {
 func newGrantTestFCManager(t *testing.T, rateLimit *rateLimitManager, timeSource clock.TimeSource, concurrencyLimitsEnabled dynamicconfig.BoolPropertyFn) *fcManager {
 	t.Helper()
 	partition := tqid.UnsafeTaskQueueFamily("test-namespace", "test-task-queue").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY).RootPartition()
-	readiness := fc.NewReadiness(timeSource, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	readiness := fc.NewReadiness(timeSource, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(readiness.Stop)
-	return newFCManager(partition, &mockUserDataManager{}, rateLimit, readiness, concurrencyLimitsEnabled)
+	return newFCManager(partition, &mockUserDataManager{}, rateLimit, readiness, concurrencyLimitsEnabled, metrics.NoopMetricsHandler)
 }
 
 func TestEagerDispatchConsumesRateTokenForRegularDispatch(t *testing.T) {
@@ -279,4 +282,110 @@ func TestLimiterHintsTrailer_NoHints(t *testing.T) {
 func TestLimiterHintsTrailer_Malformed(t *testing.T) {
 	t.Parallel()
 	require.Nil(t, getLimiterHintsFromTrailer(metadata.Pairs(limiterHintsTrailerName, "\xff\xff")))
+}
+
+func TestBlockedLatencyRecordedWhenUnblocked(t *testing.T) {
+	t.Parallel()
+	md, rateLimit, ts, capture := newBlockedMetricsTestMatcher(t)
+	// 1 RPS with no burst, so one dispatch makes the limiter block for a second.
+	rateLimit.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	rateLimit.UpdateSimpleRateLimitWithBurstForTesting(0)
+
+	t1 := newBlockedMetricsBacklogTask(1, ts, nil)
+	require.NoError(t, md.EnqueueTaskNoWait(t1))
+	require.Equal(t, t1, pollBlockedMetricsMatcher(md, ts).task)
+
+	// Every poller makes the matcher check t2 again; nothing is recorded until it passes.
+	t2 := newBlockedMetricsBacklogTask(2, ts, nil)
+	require.NoError(t, md.EnqueueTaskNoWait(t2))
+	require.Nil(t, pollBlockedMetricsMatcher(md, ts))
+	require.Nil(t, pollBlockedMetricsMatcher(md, ts))
+	require.Empty(t, capture.Snapshot()[metrics.FlowControlBlockedLatency.Name()])
+
+	ts.Advance(time.Second)
+	require.Equal(t, t2, pollBlockedMetricsMatcher(md, ts).task)
+	latency := capture.Snapshot()[metrics.FlowControlBlockedLatency.Name()]
+	require.Len(t, latency, 1)
+	require.Equal(t, time.Second, latency[0].Value)
+	require.Equal(t, enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT.String(), latency[0].Tags["limiter_type"])
+	require.Equal(t, "queue", latency[0].Tags["limiter_scope"])
+}
+
+func TestBlockedLatencyFairnessKeyScope(t *testing.T) {
+	t.Parallel()
+	md, rateLimit, ts, capture := newBlockedMetricsTestMatcher(t)
+	rateLimit.SetFairnessKeyRateLimitDefaultForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	rateLimit.UpdatePerKeySimpleRateLimitWithBurstForTesting(0)
+	key := &commonpb.Priority{FairnessKey: "key1"}
+
+	t1 := newBlockedMetricsBacklogTask(1, ts, key)
+	require.NoError(t, md.EnqueueTaskNoWait(t1))
+	require.Equal(t, t1, pollBlockedMetricsMatcher(md, ts).task)
+	t2 := newBlockedMetricsBacklogTask(2, ts, key)
+	require.NoError(t, md.EnqueueTaskNoWait(t2))
+	require.Nil(t, pollBlockedMetricsMatcher(md, ts))
+
+	ts.Advance(time.Second)
+	require.Equal(t, t2, pollBlockedMetricsMatcher(md, ts).task)
+	latency := capture.Snapshot()[metrics.FlowControlBlockedLatency.Name()]
+	require.Len(t, latency, 1)
+	require.Equal(t, "fairness_key", latency[0].Tags["limiter_scope"])
+}
+
+func TestBlockedSyncMatchAttemptNotRecorded(t *testing.T) {
+	t.Parallel()
+	md, rateLimit, ts, capture := newBlockedMetricsTestMatcher(t)
+	rateLimit.SetEffectiveRPSAndSourceForTesting(1.0, enumspb.RATE_LIMIT_SOURCE_API)
+	rateLimit.UpdateSimpleRateLimitWithBurstForTesting(0)
+	for range 2 {
+		go md.EnqueuePollerAndWait([]context.Context{t.Context()}, &waitingPoller{startTime: ts.Now(), pollMetadata: &pollMetadata{}})
+	}
+	await.RequireTrue(t, func() bool {
+		md.lock.Lock()
+		defer md.lock.Unlock()
+		return md.pollers.Len() == 2
+	})
+	newSyncTask := func() *internalTask {
+		return newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.New(ts.Now())}, nil, 0, nil)
+	}
+	require.Equal(t, syncMatchSuccess, md.MatchTaskImmediately(newSyncTask()))
+
+	// The caller spools a blocked attempt to the backlog, where the backlog task is recorded if
+	// it's blocked, so the attempt itself shouldn't be.
+	require.Equal(t, syncMatchRateLimited, md.MatchTaskImmediately(newSyncTask()))
+	ts.Advance(time.Second)
+	require.Empty(t, capture.Snapshot()[metrics.FlowControlBlockedLatency.Name()])
+}
+
+// newBlockedMetricsTestMatcher returns a matcher whose flow control metrics are captured. Each
+// test gets its own matcher because limiter timers fire asynchronously and can outlive the test.
+func newBlockedMetricsTestMatcher(t *testing.T) (*matcherData, *rateLimitManager, *clock.EventTimeSource, *metricstest.Capture) {
+	t.Helper()
+	dc := dynamicconfig.NewNoopCollection()
+	taskQueue := tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	cfg := newTaskQueueConfig(taskQueue, NewConfig(dc), "nsname")
+	ts := clock.NewEventTimeSource().Update(time.Now())
+	ts.UseAsyncTimers(true)
+	rateLimit := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
+	rateLimit.Start()
+	t.Cleanup(rateLimit.Stop)
+	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dc), metrics.NoopMetricsHandler)
+	t.Cleanup(readiness.Stop)
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	md := newMatcherData(cfg, log.NewNoopLogger(), ts, true,
+		newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness, dynamicconfig.GetBoolPropertyFn(false), handler), func(syncMatchOutcome) {})
+	t.Cleanup(md.Stop)
+	return &md, rateLimit, ts, capture
+}
+
+func newBlockedMetricsBacklogTask(id int64, ts clock.TimeSource, pri *commonpb.Priority) *internalTask {
+	return newInternalTaskFromBacklog(&persistencespb.AllocatedTaskInfo{
+		TaskId: id,
+		Data:   &persistencespb.TaskInfo{CreateTime: timestamppb.New(ts.Now()), Priority: pri},
+	}, nil)
+}
+
+func pollBlockedMetricsMatcher(md *matcherData, ts clock.TimeSource) *matchResult {
+	return md.MatchPollerImmediately(&waitingPoller{startTime: ts.Now(), pollMetadata: &pollMetadata{}})
 }

@@ -97,7 +97,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 	rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 	rateLimitManager.Start()
 	s.T().Cleanup(rateLimitManager.Stop)
-	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	readiness := fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	s.T().Cleanup(readiness.Stop)
 	return newPriTaskMatcher(
 		ctx,
@@ -108,7 +108,7 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.validator,
 		s.logger,
 		s.metricsHandler,
-		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false)),
+		newFCManager(partition, &mockUserDataManager{}, rateLimitManager, readiness, dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler),
 		func(syncMatchOutcome) {}, // onBlocked
 		func() {},                 // markAlive
 		func() string { return "workflow" },
@@ -338,9 +338,9 @@ func (s *PriMatcherSuite) TestForwardTaskAppliesLimiterHints() {
 		rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 		rateLimitManager.Start()
 		defer rateLimitManager.Stop()
-		readiness := fc.NewReadiness(ts, &testConcurrencyClient{}, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+		readiness := fc.NewReadiness(ts, &testConcurrencyClient{}, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 		defer readiness.Stop()
-		fcManager := newFCManager(childPartition, userDataManager, rateLimitManager, readiness, func() bool { return true })
+		fcManager := newFCManager(childPartition, userDataManager, rateLimitManager, readiness, func() bool { return true }, metrics.NoopMetricsHandler)
 
 		// parent has no slots available
 		hints, err := proto.Marshal(&taskqueuespb.LimiterHints{Hints: []*taskqueuespb.LimiterHint{{
@@ -1107,7 +1107,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		tm := newPriTaskMatcher(
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(childPartition, userDataManager, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
+			newFCManager(childPartition, userDataManager, rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler), dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler), func(syncMatchOutcome) {}, func() {},
 			func() string { return "workflow" }, func(string) error { return nil },
 		)
 		tm.Start()
@@ -1180,7 +1180,7 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		manager.Start()
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
 			s.logger, metrics.NoopMetricsHandler,
-			newFCManager(child, userDataManager, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection())), dynamicconfig.GetBoolPropertyFn(false)), func(syncMatchOutcome) {}, func() {},
+			newFCManager(child, userDataManager, manager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler), dynamicconfig.GetBoolPropertyFn(false), metrics.NoopMetricsHandler), func(syncMatchOutcome) {}, func() {},
 			func() string { return "workflow" }, func(string) error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)

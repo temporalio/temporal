@@ -12,6 +12,7 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/streambatcher"
@@ -60,7 +61,7 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 		}
 		return &fcpb.ConcurrencyServiceBatchResponse{Generation: generation, AvailableSlotsHint: 2, CommitSuccess: []bool{true}}, nil
 	}}
-	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	task := newConcurrencyTestTask()
 	owner := &taskqueuespb.SlotOwner{Owner: &taskqueuespb.SlotOwner_WorkflowEvent{
@@ -118,7 +119,7 @@ func TestConcurrencyBatchedReserveAppliesHintOnce(t *testing.T) {
 		cfg.clientBatcherOptions = func() streambatcher.BatcherOptions {
 			return streambatcher.BatcherOptions{MaxItems: 2, MinDelay: time.Second, MaxDelay: time.Second, IdleTime: idleTime}
 		}
-		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 		defer r.Stop()
 		defer func() {
 			// Let the batcher exit before leaving the synctest bubble.
@@ -182,7 +183,7 @@ func TestConcurrencyIgnoresOlderGenerationHint(t *testing.T) {
 
 func checkedConcurrencyTx(t *testing.T) (*Readiness, *Tx) {
 	t.Helper()
-	r := NewReadiness(clock.NewRealTimeSource(), nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	setTokens(r, 1, 1)
 	tx := r.NewTx(testNsID, newConcurrencyTestTask(), nil)
@@ -214,7 +215,7 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 		}}
 		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
 		cfg.cancelReservationTimeout = func() time.Duration { return timeout }
-		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 		defer r.Stop()
 		defer func() {
 			// Let the batcher exit before leaving the synctest bubble.
@@ -248,7 +249,7 @@ func TestConcurrencyRollbackCancelsReservationAfterCallerCancellation(t *testing
 }
 
 func TestSkipCheck_DoesNotConsumeOrReturnTokens(t *testing.T) {
-	r := NewReadiness(clock.NewRealTimeSource(), nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(clock.NewRealTimeSource(), nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	setTokens(r, 1, 5)
 

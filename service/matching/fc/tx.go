@@ -90,6 +90,7 @@ type Tx struct {
 	cb           ReadinessCallback
 	closed       bool
 	skippedCheck bool // true if SkipCheck was used, so there are no local tokens to return.
+	blocked      int8 // 1 + index in limiters of the limiter that failed Check, or 0
 	// hints is a snapshot of cached limiter state taken at Close, for forwarded tasks.
 	hints []*taskqueuespb.LimiterHint
 }
@@ -159,11 +160,28 @@ func (tx *Tx) Check() (retErr error) {
 			return errInvalidTxState
 		}
 		if err := lim.check(tx.cb); err != nil {
+			tx.blocked = int8(i + 1)
 			return err
 		}
 		lim.state = txStateChecked
 	}
 	return nil
+}
+
+// BlockedLimiterKey returns the key of the limiter that made Check fail, or "" if Check
+// didn't fail because of a limiter. It's still valid after Check closes the Tx.
+func (tx *Tx) BlockedLimiterKey() string {
+	if tx == nil || tx.blocked == 0 {
+		return ""
+	}
+	switch lim := tx.limiters[tx.blocked-1].limiterTx.(type) {
+	case *concurrencyTx:
+		return lim.cs.limiterKey()
+	case *localLimiterTx:
+		return lim.lls.limiterKey()
+	default:
+		return ""
+	}
 }
 
 // SkipCheck moves all limiters to the checked state without checking or consuming local
