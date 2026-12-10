@@ -36,28 +36,18 @@ func UnaryServerInterceptor(
 	}
 }
 
-// StreamServerInterceptor stamps scope on the stream context. It calls scope with a nil request
-// at entry. After a successful receive, Context returns the scope of the received request.
-func StreamServerInterceptor(
-	registry *failpoint.Registry,
-	scope func(method string, request any) failpoint.Scope,
-) grpc.StreamServerInterceptor {
-	if registry == nil || scope == nil {
-		return nil
+// newScopedServerStream stamps the scope of a received message on the stream context after each
+// successful receive. A scope function is not called without a message here: only the stream's own
+// failpoints ask for the scope of no message.
+func newScopedServerStream(stream grpc.ServerStream, method string, scope func(string, any) failpoint.Scope) grpc.ServerStream {
+	scoped := &scopedServerStream{
+		ServerStream: stream,
+		method:       method,
+		scope:        scope,
 	}
-	return func(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-		if !registry.Configured() {
-			return handler(srv, stream)
-		}
-		scoped := &scopedServerStream{
-			ServerStream: stream,
-			method:       info.FullMethod,
-			scope:        scope,
-		}
-		ctx := failpoint.WithScope(stream.Context(), scope(info.FullMethod, nil)...)
-		scoped.ctx.Store(&ctx)
-		return handler(srv, scoped)
-	}
+	ctx := stream.Context()
+	scoped.ctx.Store(&ctx)
+	return scoped
 }
 
 type scopedServerStream struct {
