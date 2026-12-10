@@ -9,6 +9,7 @@ import (
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/matching/simplelimiter"
@@ -235,7 +236,7 @@ func newLocalLimiterTestReadiness(t *testing.T) (*Readiness, *clock.EventTimeSou
 	t.Helper()
 	ts := clock.NewEventTimeSource().Update(time.Unix(1, 0))
 	ts.UseAsyncTimers(true)
-	r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	return r, ts
 }

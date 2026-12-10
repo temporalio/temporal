@@ -149,6 +149,7 @@ func newTaskQueuePartitionManager(
 		partition,
 		rateLimitManager,
 		e.fcReadiness,
+		metricsHandler,
 	)
 
 	factories := e.taskHookFactories

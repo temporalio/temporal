@@ -52,6 +52,8 @@ const (
 	// See server.api.enums.v1.ReplicationTaskType
 	replicationTaskType                            = "replicationTaskType"
 	replicationTaskPriority                        = "replicationTaskPriority"
+	limiterType                                    = "limiter_type"
+	limiterScope                                   = "limiter_scope"
 	taskAddResult                                  = "task_add_result"
 	versioningBehavior                             = "versioning_behavior"
 	continueAsNewVersioningBehavior                = "continue_as_new_versioning_behavior"
@@ -589,6 +591,17 @@ func ReasonTag(value ReasonString) Tag {
 // ReplicationTaskTypeTag returns a new replication task type tag.
 func ReplicationTaskTypeTag(value enumsspb.ReplicationTaskType) Tag {
 	return Tag{Key: replicationTaskType, Value: value.String()}
+}
+
+// LimiterTypeTag returns a flow control limiter type tag.
+func LimiterTypeTag(value enumsspb.LimiterType) Tag {
+	return Tag{Key: limiterType, Value: value.String()}
+}
+
+// LimiterScopeTag returns a tag for what a flow control limiter applies to, e.g. a whole task
+// queue or one fairness key.
+func LimiterScopeTag(value string) Tag {
+	return Tag{Key: limiterScope, Value: value}
 }
 
 // ReplicationTaskPriorityTag returns a replication task priority tag.

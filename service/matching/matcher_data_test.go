@@ -23,6 +23,7 @@ import (
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/testing/testlogger"
@@ -60,8 +61,8 @@ func (s *MatcherDataSuite) SetupTest() {
 	rateLimitManager := newRateLimitManager(userDataManager, cfg, enumspb.TASK_QUEUE_TYPE_ACTIVITY)
 	rateLimitManager.Start()
 	s.rateLimitedCount.Store(0)
-	s.fcr = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
-	s.fcm = newFCManager(taskQueue.RootPartition(), rateLimitManager, s.fcr)
+	s.fcr = fc.NewReadiness(s.ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
+	s.fcm = newFCManager(taskQueue.RootPartition(), rateLimitManager, s.fcr, metrics.NoopMetricsHandler)
 	s.md = newMatcherData(
 		cfg,
 		logger,
@@ -1158,7 +1159,7 @@ func FuzzMatcherData(f *testing.F) {
 			logger,
 			ts,
 			true,
-			newFCManager(taskQueue.RootPartition(), rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))),
+			newFCManager(taskQueue.RootPartition(), rateLimitManager, fc.NewReadiness(ts, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler), metrics.NoopMetricsHandler),
 			func(syncMatchOutcome) {},
 		)
 

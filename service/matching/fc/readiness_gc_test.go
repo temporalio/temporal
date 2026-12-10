@@ -12,6 +12,7 @@ import (
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/service/matching/simplelimiter"
@@ -22,7 +23,7 @@ func newTestReadiness(t *testing.T, client fcpb.ConcurrencyServiceClient) (*Read
 	ts := clock.NewEventTimeSource().Update(time.Now())
 	ts.UseAsyncTimers(true)
 	cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
-	r := NewReadiness(ts, client, cfg)
+	r := NewReadiness(ts, client, cfg, metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	return r, ts
 }
@@ -134,7 +135,7 @@ func TestCancelReservationOwnsPinAndDeadline(t *testing.T) {
 			return &fcpb.ConcurrencyServiceBatchResponse{}, nil
 		}}
 		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
-		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg, metrics.NoopMetricsHandler)
 		defer r.Stop()
 		defer func() {
 			// Let the batcher exit before leaving the synctest bubble.
@@ -316,7 +317,7 @@ func (t *pendingTimer) Stop() bool {
 func TestPendingTimerCallbackRetainsPin(t *testing.T) {
 	t.Parallel()
 	ts := &pendingTimerClock{TimeSource: clock.NewEventTimeSource().Update(time.Now())}
-	r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
+	r := NewReadiness(ts, nil, NewReadinessConfig(dynamicconfig.NewNoopCollection()), metrics.NoopMetricsHandler)
 	t.Cleanup(r.Stop)
 	ns := namespace.ID("ns")
 	lim := r.getLocalLimiter(ns, "key")

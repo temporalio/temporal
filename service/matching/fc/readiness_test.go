@@ -9,6 +9,7 @@ import (
 
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testcontext"
@@ -27,6 +28,7 @@ func (s *readinessSuite) newReadiness() *Readiness {
 		clock.NewEventTimeSource(),
 		nil,
 		NewReadinessConfig(dynamicconfig.NewNoopCollection()),
+		metrics.NoopMetricsHandler,
 	)
 	s.T().Cleanup(r.Stop)
 	return r
@@ -353,6 +355,7 @@ func (s *readinessSuite) testCallbacksCanReenterReadiness(mode notifyMode) {
 		clock.NewEventTimeSource(),
 		nil,
 		NewReadinessConfig(dynamicconfig.NewNoopCollection()),
+		metrics.NoopMetricsHandler,
 	)
 	limiter := s.newLimiter(r, "namespace")
 	notifications := make(chan string, 8)

@@ -1493,6 +1493,30 @@ var (
 		"fairness_key_count_estimate",
 		WithDescription("Estimated number of distinct fairness keys recently used in a physical task queue partition (max across priority levels)"),
 	)
+	FlowControlBlockedLatency = NewTimerDef(
+		"flow_control_blocked_latency",
+		WithDescription("Time a task spent blocked by flow control while a compatible poller was waiting, recorded when the task passes its flow control check and tagged with the limiter_type and limiter_scope (queue or fairness_key) that first blocked it. Its count is the number of dispatches delayed by flow control. Tasks dropped, or sync-match attempts spooled to the backlog, while blocked are not recorded, and only time spent blocked at the head of a priority level is measured."),
+	)
+	FlowControlReadinessLimiters = NewGaugeDef(
+		"flow_control_readiness_limiters",
+		WithDescription("Limiters held in the matching flow control readiness cache on this host, by limiter_type."),
+	)
+	FlowControlReadinessWaitingLimiters = NewGaugeDef(
+		"flow_control_readiness_waiting_limiters",
+		WithDescription("Limiters in the matching flow control readiness cache on this host that at least one blocked task queue is waiting on."),
+	)
+	FlowControlReadinessWaitingQueues = NewGaugeDef(
+		"flow_control_readiness_waiting_queues",
+		WithDescription("Physical task queues on this host waiting for at least one flow control limiter to become ready."),
+	)
+	FlowControlReadinessLimitersCreated = NewCounterDef(
+		"flow_control_readiness_limiters_created",
+		WithDescription("Limiters added to the matching flow control readiness cache on this host."),
+	)
+	FlowControlReadinessLimitersDropped = NewCounterDef(
+		"flow_control_readiness_limiters_dropped",
+		WithDescription("Idle limiters removed from the matching flow control readiness cache on this host by cleanup."),
+	)
 	NonRetryableTasks = NewCounterDef(
 		"non_retryable_tasks",
 		WithDescription("The number of non-retryable matching tasks which are dropped due to specific errors"),
