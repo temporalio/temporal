@@ -53,6 +53,7 @@ var _ callback.Host = (*Activity)(nil)
 // Standalone activities implement it themselves; workflow activities use their parent.
 type ActivityStore interface {
 	CanDispatch(chasm.Context) bool
+	HandoffEnabled(chasm.Context) bool
 	TaskMetadata(chasm.Context, *Activity) map[string]string
 
 	// PrepareStart runs before worker pickup and may apply an owner-driven pause.
@@ -91,6 +92,7 @@ type ActivityStore interface {
 type CloseEvent struct {
 	Type     enumspb.EventType
 	Identity string
+	Failure  *failurepb.Failure
 
 	// ImmediateCancellation closes an activity without a running task, in response to a cancel request.
 	ImmediateCancellation bool
@@ -421,11 +423,20 @@ func (a *Activity) OnActivityClosed(
 		return err
 	}
 
-	if event.Type == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED {
+	switch event.Type {
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED:
 		emitPayloadSizeMetric(
 			a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope),
 			a.ClosingOutcome(ctx).GetResult().Size(),
 		)
+	case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+		// Workflow owners record this metric when writing the failure history event.
+		emitPayloadSizeMetric(
+			a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskFailedScope),
+			event.Failure.Size(),
+		)
+	default:
+		// Other terminal events do not have a result or failure payload to record.
 	}
 
 	return callback.ScheduleCompletionCallbacks(ctx, a)
@@ -554,7 +565,6 @@ func (a *Activity) HandleFailed(
 		return nil, err
 	}
 
-	baseHandler := a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskFailedScope)
 	enrichedHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskFailedScope)
 	failedRequest := event.Request.GetFailedRequest()
 	failure := failedRequest.GetFailure()
@@ -584,7 +594,6 @@ func (a *Activity) HandleFailed(
 	if err := TransitionFailed.Apply(a, ctx, failedEvent{
 		req:             event.Request,
 		retryState:      retryState,
-		baseHandler:     baseHandler,
 		enrichedHandler: enrichedHandler,
 	}); err != nil {
 		return nil, err
@@ -852,6 +861,15 @@ func (a *Activity) isActivityTaskStampValid(ctx chasm.Context, token *tokenspb.T
 
 // CanDispatch always permits standalone dispatch; no parent workflow checks apply.
 func (a *Activity) CanDispatch(chasm.Context) bool { return true }
+
+func (a *Activity) HandoffEnabled(ctx chasm.Context) bool {
+	return activityContextFromChasm(ctx).config.StandaloneHandoffEnabled(ctx.NamespaceEntry().Name().String())
+}
+
+// WorkflowHandoffEnabled reports whether handoff is enabled for workflow-owned activities.
+func WorkflowHandoffEnabled(ctx chasm.Context) bool {
+	return activityContextFromChasm(ctx).config.WorkflowActivityHandoffEnabled(ctx.NamespaceEntry().Name().String())
+}
 
 func (a *Activity) PrepareStart(chasm.MutableContext, *Activity) (bool, error) { return true, nil }
 

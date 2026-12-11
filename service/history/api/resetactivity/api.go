@@ -64,15 +64,22 @@ func Invoke(
 				if !activityFound {
 					return nil, consts.ErrActivityNotFound
 				}
-				if err := workflow.ResetActivity(
+				err := workflow.ResetActivityWithMetadata(
 					ctx,
 					mutableState, activityId,
-					request.ResetHeartbeat, request.KeepPaused, request.RestoreOriginalOptions,
-					request.Jitter.AsDuration(),
-				); err != nil {
+					request.GetResetHeartbeat(), request.GetKeepPaused(), request.GetRestoreOriginalOptions(),
+					request.GetJitter().AsDuration(), request.GetIdentity(), req.GetRequestId(),
+				)
+				if err != nil {
 					return nil, err
 				}
-				activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, activityInfo))
+				wf, _, err := mutableState.ChasmWorkflowForActivity(ctx, activityInfo.GetScheduledEventId())
+				if err != nil {
+					return nil, err
+				}
+				if wf == nil {
+					activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, activityInfo))
+				}
 			}
 			return &api.UpdateWorkflowAction{
 				Noop:               false,

@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -9,14 +10,21 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commonpb "go.temporal.io/api/common/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	rulespb "go.temporal.io/api/rules/v1"
 	"go.temporal.io/api/serviceerror"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
+	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/rpc/grpcfaults"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/util"
@@ -643,4 +651,116 @@ func (s *ActivityApiRulesClientTestSuite) createPauseRuleRequest(
 		},
 	}
 	return createRuleRequest
+}
+
+// TestChasmWorkflowRulePauseCommitsBeforeReject exercises the persisted result of
+// rejecting pickup, rather than only inspecting the in-memory component mutation.
+func (s *ActivityApiRulesClientTestSuite) TestChasmWorkflowRulePauseCommitsBeforeReject() {
+	for _, tc := range []struct {
+		name         string
+		retry        bool
+		handoffRetry bool
+	}{{name: "FirstPickup"}, {name: "Retry", retry: true}, {name: "HandoffRetry", handoffRetry: true}} {
+		s.Run(tc.name, func(s *ActivityApiRulesClientTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t, testcore.WithDynamicConfig(dynamicconfig.WorkflowRulesAPIsEnabled, true))
+			cfg := activityConfig{MaxAttempts: 2, HandoffOptions: &activitypb.HandoffOptions{}}
+			var h *wfaHandle
+			var firstTask *workflowservice.PollActivityTaskQueueResponse
+			if tc.handoffRetry {
+				h = newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+				firstTask = h.pollForTask(t, activityDriverTimeout)
+				require.NotEmpty(t, firstTask.GetTaskToken())
+			}
+			ruleID := "pause-chasm-on-start"
+			request := s.createPauseRuleRequest(env.Namespace().String(), env.Tv().ActivityType().GetName(), ruleID)
+			if tc.retry {
+				request.Spec.GetActivityStart().Predicate += " AND Attempts = 2"
+			}
+			_, err := env.FrontendClient().CreateWorkflowRule(s.Context(), request)
+			require.NoError(t, err)
+			await.Require(s.Context(), t, func(t *await.T) {
+				rules, err := env.FrontendClient().ListWorkflowRules(s.Context(), &workflowservice.ListWorkflowRulesRequest{Namespace: env.Namespace().String()})
+				t.Require().NoError(err)
+				t.Require().Len(rules.GetRules(), 1)
+			}, 5*time.Second, 100*time.Millisecond)
+			// The rules API suite uses the same propagation allowance for History's namespace cache.
+			require.NoError(t, util.InterruptibleSleep(s.Context(), 2*time.Second))
+
+			if h == nil {
+				h = newWFADriver(t, env, cfg).startRawWorkflow(t, cfg)
+			}
+			if tc.retry || tc.handoffRetry {
+				task := firstTask
+				if task == nil {
+					task = h.pollForTask(t, activityDriverTimeout)
+				}
+				require.NotEmpty(t, task.GetTaskToken())
+				if tc.retry {
+					_, err = env.FrontendClient().RespondActivityTaskHandoff(s.Context(), &workflowservice.RespondActivityTaskHandoffRequest{
+						Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(),
+					})
+					require.NoError(t, err)
+				}
+				_, err = env.FrontendClient().RespondActivityTaskFailed(s.Context(), &workflowservice.RespondActivityTaskFailedRequest{
+					Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Failure: &failurepb.Failure{
+						Message: "retry", FailureInfo: &failurepb.Failure_ApplicationFailureInfo{ApplicationFailureInfo: &failurepb.ApplicationFailureInfo{}},
+					},
+				})
+				require.NoError(t, err)
+			}
+			rejected := make(chan error, 1)
+			removeCallback := env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterResponseCallback(
+				grpcfaults.Scope{NamespaceID: env.NamespaceID()},
+				func(_ context.Context, _ string, req, _ any, err error) *grpcfaults.Outcome {
+					start, ok := req.(*historyservice.RecordActivityTaskStartedRequest)
+					if ok && start.GetWorkflowExecution().GetWorkflowId() == h.workflowID && len(start.GetComponentRef()) > 0 {
+						select {
+						case rejected <- err:
+						default:
+						}
+					}
+					return nil
+				})
+			defer removeCallback()
+			pollCtx, cancel := context.WithCancel(s.Context())
+			defer cancel()
+			result := make(chan *workflowservice.PollActivityTaskQueueResponse, 1)
+			go func() {
+				response, _ := env.FrontendClient().PollActivityTaskQueue(pollCtx, &workflowservice.PollActivityTaskQueueRequest{
+					Namespace: env.Namespace().String(), TaskQueue: &taskqueuepb.TaskQueue{Name: h.taskQueue},
+				})
+				result <- response
+			}()
+			checkPaused := func(t require.TestingT) {
+				info := h.pendingActivityInfo(t)
+				require.True(t, info.GetPaused())
+				require.Equal(t, ruleID, info.GetPauseInfo().GetRule().GetRuleId())
+			}
+			if tc.handoffRetry {
+				// The rule may pause during retry preparation before Matching attempts pickup.
+				await.Require(s.Context(), t, func(t *await.T) { checkPaused(t) }, 10*time.Second, 100*time.Millisecond)
+			} else {
+				select {
+				case pickupErr := <-rejected:
+					var obsolete *serviceerrors.ObsoleteMatchingTask
+					require.ErrorAs(t, pickupErr, &obsolete, "rule-paused pickup must be rejected")
+					require.ErrorContains(t, pickupErr, "activity task cannot start in the current workflow or activity state")
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for the pickup rejection")
+				}
+				checkPaused(t)
+			}
+			_, err = env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+				Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: h.workflowID, RunId: h.runID},
+			})
+			require.NoError(t, err)
+			checkPaused(t)
+			select {
+			case response := <-result:
+				require.Empty(t, response.GetTaskToken(), "rule-paused pickup must not be delivered")
+			default:
+			}
+		})
+	}
 }
