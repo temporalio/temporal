@@ -39,11 +39,14 @@ type (
 		NewStreamPolicy(stream LaneStream) (LaneStreamPolicy, error)
 	}
 
-	// LaneStream identifies a replication stream: the one from the local shard ShardID to
-	// RemoteCluster.
+	// LaneStream identifies a replication stream: the one from the local shard ShardID to the
+	// shard RemoteShardID of RemoteCluster. When the clusters' shard counts differ, a local
+	// shard can have streams to several shards of the same remote cluster.
 	LaneStream struct {
 		RemoteCluster string
 		ShardID       int32
+		// RemoteShardID identifies the receiving shard, which may differ from ShardID.
+		RemoteShardID int32
 	}
 
 	// LaneStreamPolicy decides the lanes of one stream. The stream never calls it from two
