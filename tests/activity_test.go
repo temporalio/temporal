@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/chasm"
 	chasmactivity "go.temporal.io/server/chasm/lib/activity"
 	"go.temporal.io/server/chasm/lib/activity/model"
 	"go.temporal.io/server/common"
@@ -42,6 +43,7 @@ import (
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/consts"
+	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
@@ -1649,6 +1651,133 @@ func (s *ActivityTestSuite) TestEmbeddedActivityTerminalIdentity() {
 				)
 				require.NoError(t, err)
 				require.Equal(t, identity, a.terminalEvent().GetActivityTaskFailedEventAttributes().GetIdentity())
+			}
+		})
+	}
+}
+
+func (s *ActivityTestSuite) TestEmbeddedActivityCancellationWithoutActiveTask() {
+	for _, testCase := range []struct {
+		name                  string
+		cancelInScheduleBatch bool
+		retryBackoff          bool
+	}{
+		{name: "BeforePickup"},
+		{name: "DuringHandoffRetryBackoff", retryBackoff: true},
+		{name: "InScheduleCommandBatch", cancelInScheduleBatch: true},
+	} {
+		s.Run(testCase.name, func(s *ActivityTestSuite) {
+			t := s.T()
+			options := []testcore.TestOption{
+				testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true),
+				testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+				testcore.WithDynamicConfig(chasmactivity.Enabled, false),
+			}
+			if testCase.cancelInScheduleBatch {
+				options = append(options, testcore.WithHistoryTaskRecorder())
+			}
+			env := testcore.NewEnv(t, options...)
+			const backoff = time.Hour
+			cfg := activityConfig{
+				StartToClose: 2 * backoff,
+				HandoffOptions: &activitypb.HandoffOptions{
+					RetryPolicy: &commonpb.RetryPolicy{
+						InitialInterval: durationpb.New(backoff),
+						MaximumInterval: durationpb.New(backoff),
+						MaximumAttempts: 3,
+					},
+				},
+			}
+			a := newWFADriver(t, env, cfg).startRawWorkflow(t, cfg, testCase.cancelInScheduleBatch)
+			if testCase.retryBackoff {
+				a.driveEvent(t, model.Poll)
+				a.driveEvent(t, model.FailRetryably)
+				require.Equal(t, backoff, a.pendingActivityInfo(t).GetCurrentRetryInterval().AsDuration())
+			}
+			if !testCase.cancelInScheduleBatch {
+				require.NoError(t, a.rpc(t, model.RequestCancel))
+			}
+
+			execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+			history := env.GetHistory(env.Namespace().String(), execution)
+			eventsByID := make(map[int64]*historypb.HistoryEvent, len(history))
+			var startedEvent, canceledEvent *historypb.HistoryEvent
+			for _, event := range history {
+				eventsByID[event.GetEventId()] = event
+				switch event.GetEventType() {
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_STARTED:
+					require.Nil(t, startedEvent, "only the original pickup can appear in history")
+					startedEvent = event
+				case enumspb.EVENT_TYPE_ACTIVITY_TASK_CANCELED:
+					require.Nil(t, canceledEvent, "the activity must close exactly once")
+					canceledEvent = event
+				default:
+				}
+			}
+			scheduled := eventsByID[a.scheduledEventID].GetActivityTaskScheduledEventAttributes()
+			require.NotNil(t, scheduled.GetHandoffOptions())
+			require.NotNil(t, canceledEvent, "workflow history must record the cancellation")
+			canceled := canceledEvent.GetActivityTaskCanceledEventAttributes()
+			require.Equal(t, a.scheduledEventID, canceled.GetScheduledEventId())
+			cancelRequested := eventsByID[canceled.GetLatestCancelRequestedEventId()]
+			cancelRequest := cancelRequested.GetActivityTaskCancelRequestedEventAttributes()
+			require.NotNil(t, cancelRequest, "the canceled event must reference its cancel request")
+			require.Equal(t, a.scheduledEventID, cancelRequest.GetScheduledEventId())
+			require.Less(t, cancelRequested.GetEventId(), canceledEvent.GetEventId())
+			workflowTask := eventsByID[cancelRequest.GetWorkflowTaskCompletedEventId()]
+			require.Equal(t, enumspb.EVENT_TYPE_WORKFLOW_TASK_COMPLETED, workflowTask.GetEventType())
+			require.Less(t, workflowTask.GetEventId(), cancelRequested.GetEventId())
+			if testCase.cancelInScheduleBatch {
+				require.Equal(t, scheduled.GetWorkflowTaskCompletedEventId(), cancelRequest.GetWorkflowTaskCompletedEventId())
+			}
+
+			if testCase.retryBackoff {
+				require.NotNil(t, startedEvent)
+				require.Equal(t, startedEvent.GetEventId(), canceled.GetStartedEventId())
+				require.Less(t, startedEvent.GetEventId(), canceledEvent.GetEventId())
+				started := startedEvent.GetActivityTaskStartedEventAttributes()
+				require.Equal(t, a.scheduledEventID, started.GetScheduledEventId())
+				require.EqualValues(t, 1, started.GetAttempt())
+			} else {
+				require.Nil(t, startedEvent)
+				require.Zero(t, canceled.GetStartedEventId())
+			}
+
+			response, err := env.AdminClient().DescribeMutableState(
+				a.testContext(),
+				&adminservice.DescribeMutableStateRequest{
+					Namespace: env.Namespace().String(),
+					Execution: execution,
+				},
+			)
+			require.NoError(t, err)
+			state := response.GetDatabaseMutableState()
+			require.NotNil(t, state)
+			require.NotContains(t, state.GetActivityInfos(), a.scheduledEventID)
+			for encodedPath := range state.GetChasmNodes() {
+				path, err := chasm.DefaultPathEncoder.Decode(encodedPath)
+				require.NoError(t, err)
+				require.False(t, len(path) > 1 && path[0] == "Activities", "unexpected activity child %v", path)
+			}
+			if testCase.cancelInScheduleBatch {
+				activityDispatches := env.GetTestCluster().GetHistoryTaskRecorder().MatchTasksForWorkflow(
+					tasks.CategoryTransfer,
+					env.NamespaceID().String(),
+					a.workflowID,
+					a.runID,
+					func(recorded testcore.RecordedTask) bool {
+						switch transfer := recorded.Task.(type) {
+						case *tasks.ChasmTask:
+							path := transfer.Info.GetPath()
+							return len(path) > 1 && path[0] == "Activities"
+						case *tasks.ActivityTask:
+							return transfer.ScheduledEventID == a.scheduledEventID
+						default:
+							return false
+						}
+					},
+				)
+				require.Empty(t, activityDispatches)
 			}
 		})
 	}

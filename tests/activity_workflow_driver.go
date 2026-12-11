@@ -139,7 +139,7 @@ func (a *wfaHandle) awaitDispatchDelay(t testing.TB, e model.Event) {
 
 func (d *wfaDriver) start(t *testing.T, cfg activityConfig) *wfaHandle {
 	if cfg.EagerStart || cfg.HandoffOptions != nil {
-		return d.startRawWorkflow(t, cfg)
+		return d.startRawWorkflow(t, cfg, false)
 	}
 
 	cfg.StartDelay = 0 // WFA does not support start delay, but SAA/WFA tests often share config
@@ -181,7 +181,11 @@ func (d *wfaDriver) start(t *testing.T, cfg activityConfig) *wfaHandle {
 // startRawWorkflow drives workflow tasks directly so tests can set handoff options
 // before SDK support exists and inspect eager tasks returned by workflow-task completion.
 // TODO: Use the SDK workflow worker for handoff tests once SDK scheduling supports handoff options.
-func (d *wfaDriver) startRawWorkflow(t *testing.T, cfg activityConfig) *wfaHandle {
+func (d *wfaDriver) startRawWorkflow(
+	t *testing.T,
+	cfg activityConfig,
+	cancelInScheduleBatch bool,
+) *wfaHandle {
 	requestEagerExecution := cfg.EagerStart
 	if cfg.HandoffOptions != nil {
 		// Handoff-enabled WFA uses Matching, even when eager execution is requested.
@@ -213,38 +217,41 @@ func (d *wfaDriver) startRawWorkflow(t *testing.T, cfg activityConfig) *wfaHandl
 	require.NoError(t, err)
 	require.NotEmpty(t, workflowTask.GetTaskToken(), "workflow start did not produce a workflow task")
 
-	activityTask, err := fc.RespondWorkflowTaskCompleted(
-		d.testContext(),
-		&workflowservice.RespondWorkflowTaskCompletedRequest{
-			Namespace: d.env.Namespace().String(),
-			Identity:  d.env.Tv().WorkerIdentity(),
-			TaskToken: workflowTask.GetTaskToken(),
-			Commands: []*commandpb.Command{{
-				CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
-				Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
-					ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
-						ActivityId:             actID,
-						ActivityType:           d.env.Tv().ActivityType(),
-						TaskQueue:              &taskqueuepb.TaskQueue{Name: actTQ},
-						Input:                  payloads.EncodeString(activityInput),
-						StartToCloseTimeout:    durationpb.New(cfg.startToClose()),
-						ScheduleToCloseTimeout: optionalDuration(cfg.ScheduleToClose),
-						ScheduleToStartTimeout: optionalDuration(cfg.ScheduleToStart),
-						HeartbeatTimeout:       optionalDuration(cfg.HeartbeatTimeout),
-						RetryPolicy: &commonpb.RetryPolicy{
-							InitialInterval:        durationpb.New(cfg.retryInterval()),
-							BackoffCoefficient:     cmp.Or(cfg.BackoffCoefficient, 1.0),
-							MaximumInterval:        durationpb.New(cmp.Or(cfg.MaxRetryInterval, cfg.retryInterval())),
-							MaximumAttempts:        cfg.MaxAttempts,
-							NonRetryableErrorTypes: cfg.NonRetryableErrorTypes,
-						},
-						RequestEagerExecution: requestEagerExecution,
-						HandoffOptions:        cfg.HandoffOptions,
+	// After WorkflowTaskStarted, +1 is WorkflowTaskCompleted and +2 is ActivityTaskScheduled.
+	scheduledEventID := workflowTask.GetStartedEventId() + 2
+	request := &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: d.env.Namespace().String(),
+		Identity:  d.env.Tv().WorkerIdentity(),
+		TaskToken: workflowTask.GetTaskToken(),
+		Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK,
+			Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId:             actID,
+					ActivityType:           d.env.Tv().ActivityType(),
+					TaskQueue:              &taskqueuepb.TaskQueue{Name: actTQ},
+					Input:                  payloads.EncodeString(activityInput),
+					StartToCloseTimeout:    durationpb.New(cfg.startToClose()),
+					ScheduleToCloseTimeout: optionalDuration(cfg.ScheduleToClose),
+					ScheduleToStartTimeout: optionalDuration(cfg.ScheduleToStart),
+					HeartbeatTimeout:       optionalDuration(cfg.HeartbeatTimeout),
+					RetryPolicy: &commonpb.RetryPolicy{
+						InitialInterval:        durationpb.New(cfg.retryInterval()),
+						BackoffCoefficient:     cmp.Or(cfg.BackoffCoefficient, 1.0),
+						MaximumInterval:        durationpb.New(cmp.Or(cfg.MaxRetryInterval, cfg.retryInterval())),
+						MaximumAttempts:        cfg.MaxAttempts,
+						NonRetryableErrorTypes: cfg.NonRetryableErrorTypes,
 					},
+					RequestEagerExecution: requestEagerExecution,
+					HandoffOptions:        cfg.HandoffOptions,
 				},
-			}},
-		},
-	)
+			},
+		}},
+	}
+	if cancelInScheduleBatch {
+		request.Commands = append(request.Commands, requestCancelActivityCommand(scheduledEventID))
+	}
+	activityTask, err := fc.RespondWorkflowTaskCompleted(d.testContext(), request)
 	require.NoError(t, err)
 
 	var task *workflowservice.PollActivityTaskQueueResponse
@@ -276,9 +283,8 @@ func (d *wfaDriver) startRawWorkflow(t *testing.T, cfg activityConfig) *wfaHandl
 		activityID:        actID,
 		taskQueue:         actTQ,
 		workflowTaskQueue: wfTQ,
-		// After WorkflowTaskStarted, +1 is WorkflowTaskCompleted and +2 is ActivityTaskScheduled.
-		scheduledEventID: workflowTask.GetStartedEventId() + 2,
-		rawWorkflow:      true,
+		scheduledEventID:  scheduledEventID,
+		rawWorkflow:       true,
 	}
 }
 
@@ -555,12 +561,7 @@ func (a *wfaHandle) rpc(t testing.TB, e model.Event) error {
 				&workflowservice.RespondWorkflowTaskCompletedRequest{
 					Namespace: ns,
 					TaskToken: task.GetTaskToken(),
-					Commands: []*commandpb.Command{{
-						CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
-						Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
-							RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{ScheduledEventId: a.scheduledEventID},
-						},
-					}},
+					Commands:  []*commandpb.Command{requestCancelActivityCommand(a.scheduledEventID)},
 				},
 			)
 			if err != nil {
@@ -594,6 +595,17 @@ func (a *wfaHandle) rpc(t testing.TB, e model.Event) error {
 		return err
 	default:
 		return fmt.Errorf("wfaDriver: unhandled event type %v", e.Type)
+	}
+}
+
+func requestCancelActivityCommand(scheduledEventID int64) *commandpb.Command {
+	return &commandpb.Command{
+		CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_ACTIVITY_TASK,
+		Attributes: &commandpb.Command_RequestCancelActivityTaskCommandAttributes{
+			RequestCancelActivityTaskCommandAttributes: &commandpb.RequestCancelActivityTaskCommandAttributes{
+				ScheduledEventId: scheduledEventID,
+			},
+		},
 	}
 }
 
