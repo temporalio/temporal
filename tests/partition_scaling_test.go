@@ -447,7 +447,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_FairnessSwitch() {
 			allParts[i] = i
 		}
 		t.Logf("wait until partitions 0-%d have 3 tasks backlog", high-1)
-		s.AwaitTrue(scalerBacklogAtLeast(env, 3, allParts...), 30*time.Second, time.Second)
+		s.AwaitTrue(scalerBacklogAtLeast(env, 3, allParts...), await.Timeout(30*time.Second))
 
 		t.Log("stop sending tasks")
 		stopTasks()
@@ -462,7 +462,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_FairnessSwitch() {
 			s.NoError(err)
 			s.Equal(int32(high), res.GetScaleInfo().GetRead())
 			s.Equal(int32(2), res.GetScaleInfo().GetWrite())
-		}, 15*time.Second, 200*time.Millisecond)
+		})
 
 		t.Log("switch fairness to", fairnessAfter)
 		env.OverrideDynamicConfig(dynamicconfig.MatchingEnableFairness, fairnessAfter)
@@ -479,7 +479,7 @@ func (s *PartitionScalingSuite) TestPartitionScaling_FairnessSwitch() {
 			}
 			s.True(hasDraining)
 			s.Equal(int32(2), res.GetScaleInfo().GetWrite())
-		}, 15*time.Second, 200*time.Millisecond)
+		})
 
 		t.Log("read count should still cover all partitions with backlog")
 		res, err := scalerDescribeRoot(env)
@@ -491,14 +491,14 @@ func (s *PartitionScalingSuite) TestPartitionScaling_FairnessSwitch() {
 		defer stopPolls()
 
 		t.Log("wait until all are drained")
-		s.AwaitTrue(scalerBacklogEmpty(env, allParts...), 30*time.Second, time.Second)
+		s.AwaitTrue(scalerBacklogEmpty(env, allParts...), await.Timeout(30*time.Second))
 
 		t.Log("wait until read count drops to 2")
 		s.Await(func(s *PartitionScalingSuite) {
 			res, err := scalerDescribeRoot(env)
 			s.NoError(err)
 			s.Equal(int32(2), res.GetScaleInfo().GetRead())
-		}, 15*time.Second, 200*time.Millisecond)
+		})
 	}
 
 	// pri -> fair: fair metadata doesn't exist yet
