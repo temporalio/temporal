@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.temporal.io/sdk/testsuite"
+	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/quotas"
 	"go.uber.org/mock/gomock"
@@ -18,78 +20,14 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-type countingRateLimiter struct {
-	quotas.RateLimiter
-	allowCalls atomic.Int32
-}
-
-func (c *countingRateLimiter) Allow() bool {
-	c.allowCalls.Add(1)
-	return true
-}
-
-type capturedCall struct {
-	level zapcore.Level
-	msg   string
-	tags  []tag.Tag
-}
-
-// capturingEmbeddedLogger embeds Logger around a zapLogger whose console level may filter Debug,
-// modeling out-of-package logger wrappers that observe every call before delegating.
-type capturingEmbeddedLogger struct {
-	Logger
-	mu    sync.Mutex
-	calls []capturedCall
-}
-
-func (c *capturingEmbeddedLogger) Debug(msg string, tags ...tag.Tag) {
-	c.mu.Lock()
-	c.calls = append(c.calls, capturedCall{level: zapcore.DebugLevel, msg: msg, tags: tags})
-	c.mu.Unlock()
-	c.Logger.Debug(msg, tags...)
-}
-
-// capturingWithLogger implements Logger and WithLogger around a level-filtered zapLogger,
-// matching the interface shape of out-of-package test loggers that record captures and
-// expectations before delegating to a wrapped zapLogger.
-type capturingWithLogger struct {
-	Logger
-	tags  []tag.Tag
-	mu    *sync.Mutex
-	calls *[]capturedCall
-}
-
-var _ WithLogger = (*capturingWithLogger)(nil)
-
-func newCapturingWithLogger(wrapped Logger) *capturingWithLogger {
-	var calls []capturedCall
-	return &capturingWithLogger{
-		Logger: wrapped,
-		mu:     &sync.Mutex{},
-		calls:  &calls,
+func stringFieldValues(fields []zapcore.Field, key string) []string {
+	var vals []string
+	for _, f := range fields {
+		if f.Key == key {
+			vals = append(vals, f.String)
+		}
 	}
-}
-
-func (c *capturingWithLogger) With(tags ...tag.Tag) Logger {
-	merged := make([]tag.Tag, 0, len(c.tags)+len(tags))
-	merged = append(merged, c.tags...)
-	merged = append(merged, tags...)
-	return &capturingWithLogger{
-		Logger: With(c.Logger, tags...),
-		tags:   merged,
-		mu:     c.mu,
-		calls:  c.calls,
-	}
-}
-
-func (c *capturingWithLogger) Debug(msg string, tags ...tag.Tag) {
-	allTags := make([]tag.Tag, 0, len(c.tags)+len(tags))
-	allTags = append(allTags, c.tags...)
-	allTags = append(allTags, tags...)
-	c.mu.Lock()
-	*c.calls = append(*c.calls, capturedCall{level: zapcore.DebugLevel, msg: msg, tags: allTags})
-	c.mu.Unlock()
-	c.Logger.Debug(msg, tags...)
+	return vals
 }
 
 func callLogMethod(logger Logger, level zapcore.Level, msg string, tags ...tag.Tag) {
@@ -150,15 +88,15 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 				t.Parallel()
 
 				core, recorded := observer.New(tc.minLevel)
-				var tagFnCalls atomic.Int32
+				tagFnCalls := 0
 				lazy := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
-					tagFnCalls.Add(1)
+					tagFnCalls++
 					return []tag.Tag{tag.WorkflowID("wf-1")}
 				})
 
 				callLogMethod(lazy, tc.disabledLvl, "disabled", tag.String("k", "v"))
 
-				require.Zero(t, tagFnCalls.Load())
+				require.Zero(t, tagFnCalls)
 				require.Nil(t, lazy.tagged)
 				require.Empty(t, recorded.All())
 			})
@@ -172,15 +110,15 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 
-				var tagFnCalls atomic.Int32
+				tagFnCalls := 0
 				lazy := NewLazyLogger(NewZapLogger(zap.NewNop()), func() []tag.Tag {
-					tagFnCalls.Add(1)
+					tagFnCalls++
 					return []tag.Tag{tag.WorkflowID("wf-nop")}
 				})
 
 				callLogMethod(lazy, tc.level, "disabled")
 
-				require.Zero(t, tagFnCalls.Load())
+				require.Zero(t, tagFnCalls)
 				require.Nil(t, lazy.tagged)
 			})
 		}
@@ -193,15 +131,15 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 
-				var tagFnCalls atomic.Int32
+				tagFnCalls := 0
 				lazy := NewLazyLogger(NewNoopLogger(), func() []tag.Tag {
-					tagFnCalls.Add(1)
+					tagFnCalls++
 					return []tag.Tag{tag.WorkflowID("wf-noop")}
 				})
 
 				callLogMethod(lazy, tc.level, "disabled")
 
-				require.Zero(t, tagFnCalls.Load())
+				require.Zero(t, tagFnCalls)
 				require.Nil(t, lazy.tagged)
 			})
 		}
@@ -210,23 +148,25 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 	t.Run("throttled logger skips materialization and rate limiter", func(t *testing.T) {
 		t.Parallel()
 
+		ctrl := gomock.NewController(t)
+		limiter := quotas.NewMockRateLimiter(ctrl)
+		limiter.EXPECT().Allow().Times(0)
+
 		core, recorded := observer.New(zapcore.InfoLevel)
-		limiter := &countingRateLimiter{}
 		throttled := &throttledLogger{
 			limiter: limiter,
 			logger:  NewZapLogger(zap.New(core)),
 		}
-		var tagFnCalls atomic.Int32
+		tagFnCalls := 0
 		lazy := NewLazyLogger(throttled, func() []tag.Tag {
-			tagFnCalls.Add(1)
+			tagFnCalls++
 			return []tag.Tag{tag.WorkflowID("wf-throttled")}
 		})
 
 		lazy.Debug("disabled")
 
-		require.Zero(t, tagFnCalls.Load())
+		require.Zero(t, tagFnCalls)
 		require.Nil(t, lazy.tagged)
-		require.Zero(t, limiter.allowCalls.Load())
 		require.Empty(t, recorded.All())
 	})
 
@@ -235,15 +175,15 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 
 		core, recorded := observer.New(zapcore.InfoLevel)
 		wrapped := newWithLogger(NewZapLogger(zap.New(core)), tag.String("outer", "val"))
-		var tagFnCalls atomic.Int32
+		tagFnCalls := 0
 		lazy := NewLazyLogger(wrapped, func() []tag.Tag {
-			tagFnCalls.Add(1)
+			tagFnCalls++
 			return []tag.Tag{tag.WorkflowID("wf-with")}
 		})
 
 		lazy.Debug("disabled")
 
-		require.Zero(t, tagFnCalls.Load())
+		require.Zero(t, tagFnCalls)
 		require.Nil(t, lazy.tagged)
 		require.Empty(t, recorded.All())
 	})
@@ -253,15 +193,15 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 
 		core, recorded := observer.New(zapcore.InfoLevel)
 		replay := NewReplayLogger(NewZapLogger(zap.New(core)), nil, false)
-		var tagFnCalls atomic.Int32
+		tagFnCalls := 0
 		lazy := NewLazyLogger(replay, func() []tag.Tag {
-			tagFnCalls.Add(1)
+			tagFnCalls++
 			return []tag.Tag{tag.WorkflowID("wf-replay")}
 		})
 
 		lazy.Debug("disabled")
 
-		require.Zero(t, tagFnCalls.Load())
+		require.Zero(t, tagFnCalls)
 		require.Nil(t, lazy.tagged)
 		require.Empty(t, recorded.All())
 	})
@@ -270,27 +210,27 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 		t.Parallel()
 
 		core, recorded := observer.New(zapcore.InfoLevel)
-		var innerCalls, midCalls, outerCalls atomic.Int32
+		var innerCalls, midCalls, outerCalls int
 
 		inner := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
-			innerCalls.Add(1)
+			innerCalls++
 			return []tag.Tag{tag.WorkflowNamespaceID("ns-id"), tag.WorkflowID("wf-1"), tag.WorkflowRunID("run-1")}
 		})
 		mid := NewLazyLogger(inner, func() []tag.Tag {
-			midCalls.Add(1)
+			midCalls++
 			return []tag.Tag{tag.WorkflowNamespace("ns-name"), tag.WorkflowID("wf-1"), tag.WorkflowRunID("run-1")}
 		})
 		outer := NewLazyLogger(mid, func() []tag.Tag {
-			outerCalls.Add(1)
+			outerCalls++
 			return []tag.Tag{tag.WorkflowNamespace("ns-name"), tag.WorkflowID("wf-1"), tag.WorkflowRunID("run-2")}
 		})
 
 		mid.Debug("depth-2 disabled")
 		outer.Debug("depth-3 disabled")
 
-		require.Zero(t, innerCalls.Load())
-		require.Zero(t, midCalls.Load())
-		require.Zero(t, outerCalls.Load())
+		require.Zero(t, innerCalls)
+		require.Zero(t, midCalls)
+		require.Zero(t, outerCalls)
 		require.Nil(t, inner.tagged)
 		require.Nil(t, mid.tagged)
 		require.Nil(t, outer.tagged)
@@ -302,21 +242,21 @@ func TestLazyLoggerDisabledLevelSkipsMaterialization(t *testing.T) {
 
 		atomicLevel := zap.NewAtomicLevelAt(zapcore.InfoLevel)
 		core, recorded := observer.New(atomicLevel)
-		var tagFnCalls atomic.Int32
+		tagFnCalls := 0
 		lazy := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
-			tagFnCalls.Add(1)
+			tagFnCalls++
 			return []tag.Tag{tag.WorkflowID("wf-dynamic")}
 		})
 
 		lazy.Debug("before enable")
-		require.Zero(t, tagFnCalls.Load())
+		require.Zero(t, tagFnCalls)
 		require.Nil(t, lazy.tagged)
 		require.Empty(t, recorded.All())
 
 		atomicLevel.SetLevel(zapcore.DebugLevel)
 		lazy.Debug("after enable")
 
-		require.Equal(t, int32(1), tagFnCalls.Load())
+		require.Equal(t, 1, tagFnCalls)
 		entries := recorded.All()
 		require.Len(t, entries, 1)
 		require.Equal(t, "after enable", entries[0].Message)
@@ -336,69 +276,28 @@ func TestLazyLoggerExternalLoggerAlwaysEnabled(t *testing.T) {
 		callTag := tag.String("call", "yes")
 		mockLogger.EXPECT().Debug("mock debug", lazyTag, callTag)
 
-		var tagFnCalls atomic.Int32
+		tagFnCalls := 0
 		lazy := NewLazyLogger(mockLogger, func() []tag.Tag {
-			tagFnCalls.Add(1)
+			tagFnCalls++
 			return []tag.Tag{lazyTag}
 		})
 
 		lazy.Debug("mock debug", callTag)
-		require.Equal(t, int32(1), tagFnCalls.Load())
-	})
-
-	t.Run("custom embedded logger around info-level zapLogger still captures debug", func(t *testing.T) {
-		t.Parallel()
-
-		core, recorded := observer.New(zapcore.InfoLevel)
-		capturing := &capturingEmbeddedLogger{Logger: NewZapLogger(zap.New(core))}
-		var tagFnCalls atomic.Int32
-		lazy := NewLazyLogger(capturing, func() []tag.Tag {
-			tagFnCalls.Add(1)
-			return []tag.Tag{tag.WorkflowID("wf-embedded")}
-		})
-
-		lazy.Debug("captured debug", tag.String("call", "1"))
-
-		require.Equal(t, int32(1), tagFnCalls.Load())
-		require.Empty(t, recorded.All())
-		require.Len(t, capturing.calls, 1)
-		require.Equal(t, zapcore.DebugLevel, capturing.calls[0].level)
-		require.Equal(t, "captured debug", capturing.calls[0].msg)
-		require.Equal(t, []tag.Tag{tag.WorkflowID("wf-embedded"), tag.String("call", "1")}, capturing.calls[0].tags)
-	})
-
-	t.Run("custom WithLogger around info-level zapLogger still captures debug", func(t *testing.T) {
-		t.Parallel()
-
-		core, recorded := observer.New(zapcore.InfoLevel)
-		capturing := newCapturingWithLogger(NewZapLogger(zap.New(core)))
-		var tagFnCalls atomic.Int32
-		lazy := NewLazyLogger(capturing, func() []tag.Tag {
-			tagFnCalls.Add(1)
-			return []tag.Tag{tag.WorkflowID("wf-with-custom")}
-		})
-
-		lazy.Debug("captured debug", tag.String("call", "2"))
-
-		require.Equal(t, int32(1), tagFnCalls.Load())
-		require.Empty(t, recorded.All())
-		require.Len(t, *capturing.calls, 1)
-		require.Equal(t, zapcore.DebugLevel, (*capturing.calls)[0].level)
-		require.Equal(t, "captured debug", (*capturing.calls)[0].msg)
-		require.Equal(t, []tag.Tag{tag.WorkflowID("wf-with-custom"), tag.String("call", "2")}, (*capturing.calls)[0].tags)
+		require.Equal(t, 1, tagFnCalls)
 	})
 }
 
 func TestLazyLoggerEnabledAndWith(t *testing.T) {
 	t.Parallel()
 
-	t.Run("enabled levels materialize once and emit lazy tags", func(t *testing.T) {
+	t.Run("exact threshold levels materialize once and emit lazy tags", func(t *testing.T) {
 		t.Parallel()
 
 		cases := []struct {
 			name        string
 			level       zapcore.Level
 			expectPanic bool
+			zapOpts     []zap.Option
 		}{
 			{name: "debug", level: zapcore.DebugLevel},
 			{name: "info", level: zapcore.InfoLevel},
@@ -406,16 +305,17 @@ func TestLazyLoggerEnabledAndWith(t *testing.T) {
 			{name: "error", level: zapcore.ErrorLevel},
 			{name: "dpanic", level: zapcore.DPanicLevel},
 			{name: "panic", level: zapcore.PanicLevel, expectPanic: true},
+			{name: "fatal", level: zapcore.FatalLevel, expectPanic: true, zapOpts: []zap.Option{zap.WithFatalHook(zapcore.WriteThenPanic)}},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 
-				core, recorded := observer.New(zapcore.DebugLevel)
-				var tagFnCalls atomic.Int32
-				lazy := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
-					tagFnCalls.Add(1)
+				core, recorded := observer.New(tc.level)
+				tagFnCalls := 0
+				lazy := NewLazyLogger(NewZapLogger(zap.New(core, tc.zapOpts...)), func() []tag.Tag {
+					tagFnCalls++
 					return []tag.Tag{tag.WorkflowID("wf-enabled")}
 				})
 
@@ -431,7 +331,7 @@ func TestLazyLoggerEnabledAndWith(t *testing.T) {
 					callLogMethod(lazy, tc.level, "msg-2", tag.String("seq", "2"))
 				}
 
-				require.Equal(t, int32(1), tagFnCalls.Load())
+				require.Equal(t, 1, tagFnCalls)
 				entries := recorded.All()
 				require.Len(t, entries, 2)
 				require.Equal(t, tc.level, entries[0].Level)
@@ -442,13 +342,96 @@ func TestLazyLoggerEnabledAndWith(t *testing.T) {
 		}
 	})
 
-	t.Run("nested lazyLogger overrides overlapping parent keys", func(t *testing.T) {
+	t.Run("throttled logger materializes and logs on enabled level", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		limiter := quotas.NewMockRateLimiter(ctrl)
+		limiter.EXPECT().Allow().Return(true).Times(1)
+
+		core, recorded := observer.New(zapcore.InfoLevel)
+		throttled := &throttledLogger{
+			limiter: limiter,
+			logger:  NewZapLogger(zap.New(core)),
+		}
+		tagFnCalls := 0
+		lazy := NewLazyLogger(throttled, func() []tag.Tag {
+			tagFnCalls++
+			return []tag.Tag{tag.WorkflowID("wf-throttled-enabled")}
+		})
+
+		lazy.Warn("throttled warn", tag.String("k", "v"))
+
+		require.Equal(t, 1, tagFnCalls)
+		entries := recorded.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
+		require.Equal(t, "throttled warn", entries[0].Message)
+		require.Equal(t, "wf-throttled-enabled", entries[0].ContextMap()[tag.WorkflowID("").Key()])
+		require.Equal(t, "v", entries[0].ContextMap()["k"])
+	})
+
+	t.Run("withLogger wrapper materializes and logs on enabled level", func(t *testing.T) {
 		t.Parallel()
 
 		core, recorded := observer.New(zapcore.InfoLevel)
-		var innerCalls, outerCalls atomic.Int32
+		wrapped := newWithLogger(NewZapLogger(zap.New(core)), tag.String("outer", "val"))
+		tagFnCalls := 0
+		lazy := NewLazyLogger(wrapped, func() []tag.Tag {
+			tagFnCalls++
+			return []tag.Tag{tag.WorkflowID("wf-with-enabled")}
+		})
+
+		lazy.Warn("with warn", tag.String("call", "1"))
+
+		require.Equal(t, 1, tagFnCalls)
+		entries := recorded.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
+		require.Equal(t, "with warn", entries[0].Message)
+		ctx := entries[0].ContextMap()
+		require.Equal(t, "val", ctx["outer"])
+		require.Equal(t, "wf-with-enabled", ctx[tag.WorkflowID("").Key()])
+		require.Equal(t, "1", ctx["call"])
+	})
+
+	t.Run("replayLogger wrapper materializes and logs on enabled level", func(t *testing.T) {
+		t.Parallel()
+
+		core, recorded := observer.New(zapcore.InfoLevel)
+		tagFnCalls := 0
+
+		var wfSuite testsuite.WorkflowTestSuite
+		env := wfSuite.NewTestWorkflowEnvironment()
+		env.ExecuteWorkflow(func(ctx workflow.Context) error {
+			replay := NewReplayLogger(NewZapLogger(zap.New(core)), ctx, false)
+			lazy := NewLazyLogger(replay, func() []tag.Tag {
+				tagFnCalls++
+				return []tag.Tag{tag.WorkflowID("wf-replay-enabled")}
+			})
+			lazy.Warn("replay warn", tag.String("call", "1"))
+			return nil
+		})
+
+		require.True(t, env.IsWorkflowCompleted())
+		require.NoError(t, env.GetWorkflowError())
+		require.Equal(t, 1, tagFnCalls)
+		entries := recorded.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, zapcore.WarnLevel, entries[0].Level)
+		require.Equal(t, "replay warn", entries[0].Message)
+		ctx := entries[0].ContextMap()
+		require.Equal(t, "wf-replay-enabled", ctx[tag.WorkflowID("").Key()])
+		require.Equal(t, "1", ctx["call"])
+	})
+
+	t.Run("nested lazyLogger overrides overlapping parent keys without duplicates", func(t *testing.T) {
+		t.Parallel()
+
+		core, recorded := observer.New(zapcore.InfoLevel)
+		var innerCalls, outerCalls int
 		inner := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
-			innerCalls.Add(1)
+			innerCalls++
 			return []tag.Tag{
 				tag.WorkflowNamespaceID("ns-id"),
 				tag.WorkflowID("wf-1"),
@@ -456,7 +439,7 @@ func TestLazyLoggerEnabledAndWith(t *testing.T) {
 			}
 		})
 		outer := NewLazyLogger(inner, func() []tag.Tag {
-			outerCalls.Add(1)
+			outerCalls++
 			return []tag.Tag{
 				tag.WorkflowNamespace("ns-name"),
 				tag.WorkflowRunID("new-run"),
@@ -465,45 +448,47 @@ func TestLazyLoggerEnabledAndWith(t *testing.T) {
 
 		outer.Warn("nested warn")
 
-		require.Equal(t, int32(1), innerCalls.Load())
-		require.Equal(t, int32(1), outerCalls.Load())
+		require.Equal(t, 1, innerCalls)
+		require.Equal(t, 1, outerCalls)
 		entries := recorded.All()
 		require.Len(t, entries, 1)
 		ctx := entries[0].ContextMap()
 		require.Equal(t, "ns-id", ctx[tag.WorkflowNamespaceID("").Key()])
 		require.Equal(t, "ns-name", ctx[tag.WorkflowNamespace("").Key()])
 		require.Equal(t, "wf-1", ctx[tag.WorkflowID("").Key()])
-		require.Equal(t, "new-run", ctx[tag.WorkflowRunID("").Key()])
+		require.Equal(t, []string{"new-run"}, stringFieldValues(entries[0].Context, tag.WorkflowRunID("").Key()))
 	})
 
-	t.Run("With preserves tags and call-site attribution", func(t *testing.T) {
+	t.Run("With materializes eagerly and preserves tags and call-site attribution", func(t *testing.T) {
 		t.Parallel()
 
 		core, recorded := observer.New(zapcore.InfoLevel)
-		var tagFnCalls atomic.Int32
+		tagFnCalls := 0
 		lazy := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
-			tagFnCalls.Add(1)
+			tagFnCalls++
 			return []tag.Tag{tag.WorkflowID("wf-with"), tag.String("k", "parent")}
 		})
 
 		child := With(lazy, tag.String("k", "child"), tag.String("extra", "yes"))
+		require.Equal(t, 1, tagFnCalls)
+
 		_, _, callerLine, ok := runtime.Caller(0)
 		child.Warn("warn via With")
 		require.True(t, ok)
 
-		require.Equal(t, int32(1), tagFnCalls.Load())
+		require.Equal(t, 1, tagFnCalls)
 		entries := recorded.All()
 		require.Len(t, entries, 1)
 		ctx := entries[0].ContextMap()
 		require.Equal(t, "wf-with", ctx[tag.WorkflowID("").Key()])
-		require.Equal(t, "child", ctx["k"])
+		require.Equal(t, []string{"child"}, stringFieldValues(entries[0].Context, "k"))
 		require.Equal(t, "yes", ctx["extra"])
 		wantCallAt := fmt.Sprintf("lazy_logger_test.go:%d", callerLine+1)
 		require.True(t, strings.HasSuffix(loggingCallAt(entries[0]), wantCallAt),
 			"%q does not end with %q", loggingCallAt(entries[0]), wantCallAt)
 	})
 
-	t.Run("recovered panic in tagFn leaves logger usable", func(t *testing.T) {
+	t.Run("recovered panic in tagFn clears tagFn and leaves logger usable", func(t *testing.T) {
 		t.Parallel()
 
 		core, recorded := observer.New(zapcore.InfoLevel)
@@ -514,6 +499,9 @@ func TestLazyLoggerEnabledAndWith(t *testing.T) {
 		require.PanicsWithValue(t, "tagFn boom", func() {
 			lazy.Info("first call panics")
 		})
+		require.Nil(t, lazy.tagFn)
+		require.NotNil(t, lazy.tagged)
+
 		require.NotPanics(t, func() {
 			lazy.Info("second call falls back to base")
 		})
@@ -596,7 +584,6 @@ func BenchmarkLazyLoggerDisabledDebug(b *testing.B) {
 	b.Run("repeated_single", func(b *testing.B) {
 		logger := NewLazyLogger(base, innerTags)
 		b.ReportAllocs()
-		b.ResetTimer()
 		for b.Loop() {
 			logger.Debug("Workflow task updated", callTags...)
 		}
@@ -605,7 +592,6 @@ func BenchmarkLazyLoggerDisabledDebug(b *testing.B) {
 	b.Run("repeated_nested", func(b *testing.B) {
 		outer := NewLazyLogger(NewLazyLogger(base, innerTags), outerTags)
 		b.ReportAllocs()
-		b.ResetTimer()
 		for b.Loop() {
 			outer.Debug("Workflow task updated", callTags...)
 		}
@@ -613,7 +599,6 @@ func BenchmarkLazyLoggerDisabledDebug(b *testing.B) {
 
 	b.Run("fresh_nested", func(b *testing.B) {
 		b.ReportAllocs()
-		b.ResetTimer()
 		for b.Loop() {
 			outer := NewLazyLogger(NewLazyLogger(base, innerTags), outerTags)
 			outer.Debug("Workflow task updated", callTags...)

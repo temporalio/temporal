@@ -109,7 +109,8 @@ func (l *lazyLogger) With(tags ...tag.Tag) Logger {
 
 func (l *lazyLogger) tagLogger() {
 	l.tagged = l.base
-	tags := l.tagFn()
+	fn := l.tagFn
 	l.tagFn = nil
+	tags := fn()
 	l.tagged = With(l.base, tags...)
 }

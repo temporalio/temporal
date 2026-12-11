@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/quotas"
+	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -97,4 +98,68 @@ func TestSlogLevelMapping(t *testing.T) {
 			require.Equal(t, tc.name, got.Message)
 		})
 	}
+}
+
+func TestSlogEnabledWrappers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("noop logger disables all levels", func(t *testing.T) {
+		t.Parallel()
+
+		l := NewSlogLogger(NewNoopLogger())
+		for _, level := range []slog.Level{slog.LevelDebug, slog.LevelInfo, slog.LevelWarn, slog.LevelError} {
+			require.False(t, l.Enabled(t.Context(), level), "expected noop logger disabled at %v", level)
+		}
+	})
+
+	t.Run("lazy logger respects underlying level without materializing", func(t *testing.T) {
+		t.Parallel()
+
+		core, recorded := observer.New(zapcore.InfoLevel)
+		tagFnCalls := 0
+		lazy := NewLazyLogger(NewZapLogger(zap.New(core)), func() []tag.Tag {
+			tagFnCalls++
+			return []tag.Tag{tag.WorkflowID("wf-slog")}
+		})
+		l := NewSlogLogger(lazy)
+
+		require.False(t, l.Enabled(t.Context(), slog.LevelDebug))
+		require.True(t, l.Enabled(t.Context(), slog.LevelInfo))
+		child := l.With("a", "b").WithGroup("g")
+		require.False(t, child.Enabled(t.Context(), slog.LevelDebug))
+		require.True(t, child.Enabled(t.Context(), slog.LevelInfo))
+
+		l.Debug("disabled via slog")
+		require.Zero(t, tagFnCalls)
+		require.Nil(t, lazy.tagged)
+		require.Empty(t, recorded.All())
+
+		l.Info("enabled via slog", "k", "v")
+		require.Equal(t, 1, tagFnCalls)
+		entries := recorded.All()
+		require.Len(t, entries, 1)
+		require.Equal(t, "enabled via slog", entries[0].Message)
+		require.Equal(t, "wf-slog", entries[0].ContextMap()[tag.WorkflowID("").Key()])
+		require.Equal(t, "v", entries[0].ContextMap()["k"])
+	})
+
+	t.Run("replay logger respects underlying level", func(t *testing.T) {
+		t.Parallel()
+
+		core, _ := observer.New(zapcore.InfoLevel)
+		l := NewSlogLogger(NewReplayLogger(NewZapLogger(zap.New(core)), nil, false))
+
+		require.False(t, l.Enabled(t.Context(), slog.LevelDebug))
+		require.True(t, l.Enabled(t.Context(), slog.LevelInfo))
+	})
+
+	t.Run("external logger reports enabled", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		l := NewSlogLogger(NewMockLogger(ctrl))
+
+		require.True(t, l.Enabled(t.Context(), slog.LevelDebug))
+		require.True(t, l.Enabled(t.Context(), slog.LevelError))
+	})
 }
