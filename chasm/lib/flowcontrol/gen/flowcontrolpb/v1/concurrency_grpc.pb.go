@@ -47,7 +47,8 @@ type ConcurrencyServiceClient interface {
 	// Wait is a long-poll RPC that returns when at least one slot is free, or timeout.
 	Wait(ctx context.Context, in *ConcurrencyServiceWaitRequest, opts ...grpc.CallOption) (*ConcurrencyServiceWaitResponse, error)
 	// Describe returns the current state of one limiter. It's read-only, but it takes the same
-	// execution lock as Batch, so it's intended for admin/debugging use, not for hot paths.
+	// execution lock as Batch, so it's intended for admin/debugging use, not for hot paths. The
+	// admin API calls it with a background caller type, so history takes the lock at low priority.
 	Describe(ctx context.Context, in *ConcurrencyServiceDescribeRequest, opts ...grpc.CallOption) (*ConcurrencyServiceDescribeResponse, error)
 }
 
@@ -108,7 +109,8 @@ type ConcurrencyServiceServer interface {
 	// Wait is a long-poll RPC that returns when at least one slot is free, or timeout.
 	Wait(context.Context, *ConcurrencyServiceWaitRequest) (*ConcurrencyServiceWaitResponse, error)
 	// Describe returns the current state of one limiter. It's read-only, but it takes the same
-	// execution lock as Batch, so it's intended for admin/debugging use, not for hot paths.
+	// execution lock as Batch, so it's intended for admin/debugging use, not for hot paths. The
+	// admin API calls it with a background caller type, so history takes the lock at low priority.
 	Describe(context.Context, *ConcurrencyServiceDescribeRequest) (*ConcurrencyServiceDescribeResponse, error)
 	mustEmbedUnimplementedConcurrencyServiceServer()
 }
