@@ -35,16 +35,8 @@ func (c *checker) checkTestOnlyArgs(call *ast.CallExpr) {
 }
 
 func (c *checker) calledFunc(call *ast.CallExpr) *types.Func {
-	fun := ast.Unparen(call.Fun)
-	switch f := fun.(type) {
-	case *ast.IndexExpr:
-		fun = f.X
-	case *ast.IndexListExpr:
-		fun = f.X
-	default:
-	}
 	var obj types.Object
-	switch f := fun.(type) {
+	switch f := callTarget(call.Fun).(type) {
 	case *ast.Ident:
 		obj = c.pass.TypesInfo.Uses[f]
 	case *ast.SelectorExpr:
@@ -56,6 +48,17 @@ func (c *checker) calledFunc(call *ast.CallExpr) *types.Func {
 		return nil
 	}
 	return fn
+}
+
+func callTarget(expr ast.Expr) ast.Expr {
+	switch expr := ast.Unparen(expr).(type) {
+	case *ast.IndexExpr:
+		return callTarget(expr.X)
+	case *ast.IndexListExpr:
+		return callTarget(expr.X)
+	default:
+		return expr
+	}
 }
 
 // plain reports whether evaluating e does no work that the compiler could not remove: a constant,

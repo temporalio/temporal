@@ -11,6 +11,8 @@ import (
 var declarationFuncs = map[string]string{
 	"NewSwitch":   failpointPath,
 	"NewFaultKey": failpointPath,
+	"NewWrapper":  failpointPath,
+	"NewWrapper2": failpointPath,
 }
 
 func (c *checker) checkDeclaration(call *ast.CallExpr, file *ast.File) {
