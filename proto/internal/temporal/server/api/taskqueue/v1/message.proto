@@ -211,7 +211,6 @@ message ClientPartitionCounts {
   int32 backlog_cap = 4;
 }
 
-// LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
 // SlotOwner identifies the task that holds a concurrency limiter slot, so the slot can be traced
 // back to its holder and reconciled against the holder's state. Kept small: it is stored once
 // per slot in the limiter's state, which is rewritten on every change.
@@ -225,6 +224,7 @@ message SlotOwner {
   temporal.server.api.enums.v1.SlotOwnerKind kind = 4;
 }
 
+// LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
 message LimiterRef {
   // Type of limiter that owns the slot.
   temporal.server.api.enums.v1.LimiterType limiter_type = 1;
