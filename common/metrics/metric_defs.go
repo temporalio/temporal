@@ -615,6 +615,7 @@ const (
 	TaskTypeTimerActiveTaskDeleteHistoryEvent             = "TimerActiveTaskDeleteHistoryEvent"
 	TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout = "TimerActiveTaskSpeculativeWorkflowTaskTimeout"
 	TaskTypeTimerActiveTaskChasmPureTask                  = "TimerActiveTaskChasmPureTask"
+	TaskTypeTimerActiveTaskChasmMemoryTimer               = "TimerActiveTaskChasmMemoryTimer"
 	TaskTypeTimerActiveTaskTimeSkippingTimer              = "TimerActiveTaskTimeSkippingTimer"
 	TaskTypeTimerStandbyTaskActivityTimeout               = "TimerStandbyTaskActivityTimeout"
 	TaskTypeTimerStandbyTaskWorkflowTaskTimeout           = "TimerStandbyTaskWorkflowTaskTimeout"
@@ -669,13 +670,14 @@ const scheduleSDKNoneValue = "none"
 
 // Matching task dropped reason tag values
 const (
-	DroppedTaskReasonNotFound                = "not_found"
-	DroppedTaskReasonInternalError           = "internal_error"
-	DroppedTaskReasonDataLoss                = "data_loss"
-	DroppedTaskReasonExpiredRead             = "expired_read"
-	DroppedTaskReasonExpiredMemory           = "expired_memory"
-	DroppedTaskReasonStickyWorkerUnavailable = "sticky_worker_unavailable"
-	DroppedTaskReasonInvalid                 = "invalid"
+	DroppedTaskReasonNotFound                   = "not_found"
+	DroppedTaskReasonInternalError              = "internal_error"
+	DroppedTaskReasonDataLoss                   = "data_loss"
+	DroppedTaskReasonExpiredRead                = "expired_read"
+	DroppedTaskReasonExpiredMemory              = "expired_memory"
+	DroppedTaskReasonStickyWorkerUnavailable    = "sticky_worker_unavailable"
+	DroppedTaskReasonSessionWorkerQueueDraining = "session_worker_queue_draining"
+	DroppedTaskReasonInvalid                    = "invalid"
 )
 
 var (
@@ -808,6 +810,14 @@ var (
 	NexusRequestErrors = NewCounterDef(
 		"nexus_request_errors",
 		WithDescription("The number of Nexus requests that resulted in errors."),
+	)
+	FrontendPeerHealthCheckRound = NewCounterDef(
+		"frontend_peer_health_check_round",
+		WithDescription("The number of frontend peer health check rounds, tagged by outcome (pass, fail, unknown)."),
+	)
+	FrontendPeerHealthCheckProbe = NewCounterDef(
+		"frontend_peer_health_check_probe",
+		WithDescription("The number of frontend peer health probes, tagged by target_service and outcome (response, refused, timeout, network, unresolved, unknown)."),
 	)
 	NexusLatency = NewTimerDef(
 		"nexus_latency",
@@ -951,8 +961,12 @@ var (
 		WithDescription("The amount of time it took to successfully send a task to the DLQ. This only records the"+
 			" latency of the final attempt to send the task to the DLQ, not the cumulative latency of all attempts."),
 	)
-	TaskDiscarded                   = NewCounterDef("task_errors_discarded")
-	TaskSkipped                     = NewCounterDef("task_skipped")
+	TaskDiscarded                 = NewCounterDef("task_errors_discarded")
+	TaskSkipped                   = NewCounterDef("task_skipped")
+	TaskDiscardedByNamespaceState = NewCounterDef(
+		"task_discarded_namespace_state",
+		WithDescription("The number of history tasks acked without running because their namespace is soft-deleted or deleted."),
+	)
 	TaskVersionMisMatch             = NewCounterDef("task_errors_version_mismatch")
 	TasksDependencyTaskNotCompleted = NewCounterDef("task_dependency_task_not_completed")
 	TaskStandbyRetryCounter         = NewCounterDef("task_errors_standby_retry_counter")
@@ -1112,6 +1126,9 @@ var (
 	StartWorkflowRequestDeduped                   = NewCounterDef("start_workflow_request_deduped")
 	NexusWorkflowUseExisting                      = NewCounterDef("nexus_workflow_use_existing", WithDescription("Successful callback attachments to existing workflows involving Nexus serialization context, tagged by context match or missing context."))
 	NexusActivityUseExisting                      = NewCounterDef("nexus_activity_use_existing", WithDescription("Successful callback attachments to existing standalone activities involving Nexus serialization context, tagged by context match or missing context."))
+	NexusWorkflowStartWithContext                 = NewCounterDef("nexus_workflow_start_with_context", WithDescription("New workflows started with a Nexus serialization context."))
+	NexusActivityStartWithContext                 = NewCounterDef("nexus_activity_start_with_context", WithDescription("New standalone activities started with a Nexus serialization context."))
+	NexusWorkflowUpdateWithContext                = NewCounterDef("nexus_workflow_update_with_context", WithDescription("New workflow updates admitted with a Nexus serialization context."))
 	OrphanedChildWorkflowReplacement              = NewCounterDef("orphaned_child_workflow_replacement")
 	EmptyCompletionCommandsCounter                = NewCounterDef("empty_completion_commands")
 	MultipleCompletionCommandsCounter             = NewCounterDef("multiple_completion_commands")
@@ -1395,6 +1412,22 @@ var (
 		"workflow_heartbeat_notification_estimated_first_buffered_input",
 		WithDescription("The first buffered event to initiate a workflow-heartbeat notification."),
 	)
+	WorkflowHeartbeatNotificationResults = NewCounterDef(
+		"workflow_heartbeat_notification_results",
+		WithDescription("Results of workflow heartbeat notification attempts, including failures before dispatch, dispatch failures and timeouts, and worker responses."),
+	)
+	WorkflowHeartbeatNotificationDispatchLatency = NewTimerDef(
+		"workflow_heartbeat_notification_dispatch_latency",
+		WithDescription("Latency of the Matching dispatch call for a workflow heartbeat notification, including errors and timeouts."),
+	)
+	WorkflowHeartbeatNotificationDispatchInflight = NewCounterDef(
+		"workflow_heartbeat_notification_dispatch_inflight",
+		WithDescription("Starts and completions of Workflow Heartbeat Notification dispatch goroutines, distinguished by stage."),
+	)
+	WorkflowTaskHeartbeat = NewCounterDef(
+		"workflow_task_heartbeat",
+		WithDescription("Completed Workflow Task heartbeats, tagged by whether the worker reports a Workflow Heartbeat Notification trigger."),
+	)
 
 	// Matching
 	MatchingClientForwardedCounter            = NewCounterDef("forwarded")
@@ -1443,7 +1476,7 @@ var (
 	TaskQueueStoppedCounter                           = NewCounterDef("task_queue_stopped")
 	TasksAddedCounter                                 = NewCounterDef(
 		"tasks_added",
-		WithDescription("Number of tasks arriving at a physical task queue, broken down by add result, forwarding, and versioning behavior"),
+		WithDescription("Number of tasks added at their origin partition, broken down by add result, forwarding, and versioning behavior"),
 	)
 	TaskWriteThrottlePerTaskQueueCounter = NewCounterDef("task_write_throttle_count")
 	TaskWriteLatencyPerTaskQueue         = NewTimerDef("task_write_latency")
@@ -1648,6 +1681,20 @@ var (
 	DeleteExecutionsNotFoundCount = NewCounterDef(
 		"delete_executions_not_found",
 		WithDescription("The number of workflow executions that wasn't found by DeleteExecutions workflow"),
+	)
+
+	// Namespace restore metrics.
+	NamespaceRestoreRefreshFailureCount = NewCounterDef(
+		"namespace_restore_refresh_failure",
+		WithDescription("The number of failed attempts by a namespace restore job to refresh an execution, tagged by target cluster"),
+	)
+	NamespaceRestoreRefreshThrottledCount = NewCounterDef(
+		"namespace_restore_refresh_throttled",
+		WithDescription("The number of namespace restore refreshes history rejected because the namespace's task processing rate limit had no room, tagged by namespace"),
+	)
+	NamespaceRestoreSkippedCount = NewCounterDef(
+		"namespace_restore_skipped",
+		WithDescription("The number of executions a namespace restore job skipped on a cluster because retrying can't help, such as when their mutable state can't be read, tagged by target cluster"),
 	)
 
 	// Batcher metrics.
@@ -1865,6 +1912,10 @@ var (
 		"schedule_migration_failed",
 		WithDescription("The number of times a schedule migration fails"),
 	)
+	ScheduleMigrationDeferred = NewCounterDef(
+		"schedule_migration_deferred",
+		WithDescription("The number of times a schedule migration is deferred until a precondition (e.g. an in-progress backfill) clears"),
+	)
 	ScheduleOverlapSkipped = NewCounterDef(
 		"schedule_overlap_skipped",
 		WithDescription("The number of schedule actions skipped due to overlap policy"),
@@ -1902,6 +1953,20 @@ var (
 	SlowVersioningDataPropagationCounter              = NewCounterDef("slow_versioning_data_propagation")
 	WorkflowTargetVersionChangedCount                 = NewCounterDef("workflow_target_version_changed_count")
 
+	// Workflow sessions
+	WorkflowBoundToSessionWorkerCounter = NewCounterDef(
+		"workflow_bound_to_session_worker",
+		WithDescription("Binds of workflows to session workers, by the session admission mode of the worker: counted each time a single-session worker acquires a workflow or a multi-session worker binds an unbound one."),
+	)
+	WorkflowUnboundFromSessionWorkerCounter = NewCounterDef(
+		"workflow_unbound_from_session_worker",
+		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
+	)
+	SessionWorkerQueueDrainCounter = NewCounterDef(
+		"session_worker_queue_drain",
+		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early; the drain is best effort), or start_failed."),
+	)
+
 	// Continue-as-new
 	WorkflowContinueAsNewCount        = NewCounterDef("workflow_continue_as_new_count")
 	WorkflowSuggestContinueAsNewCount = NewCounterDef("workflow_suggest_continue_as_new_count")
@@ -1922,6 +1987,27 @@ var (
 	VerifyReplicationTaskFailed         = NewCounterDef("verify_replication_task_failed")
 	VerifyReplicationTasksLatency       = NewTimerDef("verify_replication_tasks_latency")
 	VerifyDescribeMutableStateLatency   = NewTimerDef("verify_describe_mutable_state_latency")
+
+	// Sharded force replication. The sharded ReplicateBatch activity runs
+	// many executions per invocation, so per-exec timing is the meaningful
+	// granularity — the batch-level *_tasks_latency timers above scale with
+	// BatchSize and aren't comparable across configurations.
+	GenerateReplicationTaskLatency = NewTimerDef("generate_replication_task_latency")
+	VerifyReplicationTaskLatency   = NewTimerDef("verify_replication_task_latency")
+	// VerifyReplicationTaskBusy counts verify attempts where the passive
+	// cluster returned RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW — the cache
+	// lock is held while history is being applied. A sign of progress that
+	// doesn't reset the per-shard no-progress timer.
+	VerifyReplicationTaskBusy = NewCounterDef("verify_replication_task_busy")
+	// VerifyReplicationTaskPending counts verify attempts where
+	// DescribeMutableState succeeded but the workflowVerifier saw the target
+	// lagging the source. A high pending vs. success ratio means verify is
+	// polling faster than apply can catch up.
+	VerifyReplicationTaskPending = NewCounterDef("verify_replication_task_pending")
+	// ReplicatedWorkflowCount accumulates verified-exec counts across each
+	// ReplicateBatch activity return. Emitted from the workflow so the
+	// counter is monotonic across activity retries.
+	ReplicatedWorkflowCount = NewCounterDef("replicated_workflow_count")
 
 	// Replication
 	NamespaceReplicationTaskAckLevelGauge = NewGaugeDef("namespace_replication_task_ack_level")

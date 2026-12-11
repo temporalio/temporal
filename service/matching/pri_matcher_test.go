@@ -2,6 +2,7 @@ package matching
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/suite"
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
 	"go.temporal.io/server/api/matchingservicemock/v1"
@@ -19,12 +21,16 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -32,6 +38,8 @@ type PriMatcherSuite struct {
 	suite.Suite
 	controller *gomock.Controller
 	logger     log.Logger
+	// metricsHandler is used by newTestMatcher. It acts as a no-op until a test starts a capture.
+	metricsHandler *metricstest.CaptureHandler
 }
 
 func TestPriMatcherSuite(t *testing.T) {
@@ -42,6 +50,7 @@ func TestPriMatcherSuite(t *testing.T) {
 func (s *PriMatcherSuite) SetupTest() {
 	s.controller = gomock.NewController(s.T())
 	s.logger = testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	s.metricsHandler = metricstest.NewCaptureHandler()
 }
 
 var testMatcherTaskQueue = tqid.UnsafeTaskQueueFamily("nsid", "tq").TaskQueue(enumspb.TASK_QUEUE_TYPE_WORKFLOW)
@@ -87,10 +96,12 @@ func (s *PriMatcherSuite) newTestMatcher(ctx context.Context, opts testMatcherOp
 		opts.client,
 		opts.validator,
 		s.logger,
-		metrics.NoopMetricsHandler,
+		s.metricsHandler,
 		rateLimitManager,
 		func() {}, // onRateLimited
 		func() {}, // markAlive
+		func() bool { return true },
+		func() error { return nil },
 	)
 }
 
@@ -309,7 +320,7 @@ func (s *PriMatcherSuite) TestChildOfferForwardsToParent() {
 				synctest.Wait() // let the task forwarder get in place
 
 				task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, nil, 0, nil)
-				outcome, err := tm.Offer(ctx, task)
+				outcome, _, err := tm.Offer(ctx, task)
 				require.NoError(t, err)
 				require.Equal(t, tc.wantOutcome, outcome)
 				require.NotNil(t, req)
@@ -399,7 +410,7 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			tm.Start()
 			defer tm.Stop()
 
-			outcome, err := tm.Offer(ctx, newSyncTask(nil))
+			outcome, _, err := tm.Offer(ctx, newSyncTask(nil))
 			require.NoError(t, err)
 			require.Equal(t, syncMatchNoPoller, outcome)
 		})
@@ -413,7 +424,7 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			tm.Start()
 			defer tm.Stop()
 
-			outcome, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_HISTORY)))
+			outcome, _, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_HISTORY)))
 			require.NoError(t, err)
 			require.Equal(t, syncMatchNoPoller, outcome)
 		})
@@ -432,7 +443,7 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			var outcome syncMatchOutcome
 			var offerErr error
 			go func() {
-				outcome, offerErr = tm.Offer(ctx, task)
+				outcome, _, offerErr = tm.Offer(ctx, task)
 				offerDone.Store(true)
 			}()
 			time.Sleep(time.Minute) //nolint:forbidigo // virtual time
@@ -468,11 +479,144 @@ func (s *PriMatcherSuite) TestRootOfferBlocksOnlyForForwardedBacklogTasks() {
 			_ = tm.AddTask(backlogTask)
 			synctest.Wait()
 
-			outcome, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_DB_BACKLOG)))
+			outcome, _, err := tm.Offer(ctx, newSyncTask(childForwardInfo(enumsspb.TASK_SOURCE_DB_BACKLOG)))
 			require.NoError(t, err)
 			require.Equal(t, syncMatchBacklogPresent, outcome)
 		})
 	})
+}
+
+func pollSuccessCounts(c *metricstest.Capture) (pollSuccess, pollSuccessSync int) {
+	snap := c.Snapshot()
+	return len(snap[metrics.PollSuccessPerTaskQueueCounter.Name()]),
+		len(snap[metrics.PollSuccessWithSyncPerTaskQueueCounter.Name()])
+}
+
+// TestPollSuccessRecordedOnSuccessfulDispatch checks that poll_success is recorded only when a
+// polled backlog task's dispatch succeeds, so a task that is dropped or retried leaves the backlog
+// once across poll_success and tasks_dropped.
+func (s *PriMatcherSuite) TestPollSuccessRecordedOnSuccessfulDispatch() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		tm := s.newTestMatcher(ctx, testMatcherOpts{})
+		tm.Start()
+		defer tm.Stop()
+		capture := s.metricsHandler.StartCapture()
+		defer s.metricsHandler.StopCapture(capture)
+
+		// The root validator may take the task and send it back for reprocessing; put it back so
+		// the poll still gets it.
+		done := make(chan taskResponse, 1)
+		var task *internalTask
+		task = newTestBacklogTask(0, func(_ *internalTask, res taskResponse) {
+			if errors.Is(res.err(), errReprocessTask) {
+				task.resetMatcherState()
+				_ = tm.AddTask(task)
+				return
+			}
+			done <- res
+		})
+		dispatch := func(finishErr error) {
+			task.resetMatcherState()
+			_ = tm.AddTask(task)
+			polled, err := tm.Poll(ctx, &pollMetadata{})
+			require.NoError(t, err)
+			polled.finish(finishErr)
+			<-done
+		}
+
+		for _, err := range []error{
+			dropReasonNotFound,                   // e.g. RecordTaskStarted: NotFound
+			dropReasonExpiredMemory,              // found expired after the poll
+			serviceerror.NewUnavailable("retry"), // transient start error
+		} {
+			dispatch(err)
+			n, _ := pollSuccessCounts(capture)
+			require.Zero(t, n, "poll_success recorded for unsuccessful dispatch: %v", err)
+		}
+
+		dispatch(nil)
+		n, nSync := pollSuccessCounts(capture)
+		require.Equal(t, 1, n)
+		require.Zero(t, nSync)
+	})
+}
+
+// TestOfferDispatchMetrics checks the metrics recorded for a task offered to a waiting poller:
+// poll_success_sync counts only tasks from history (not backlog tasks forwarded to the root), and a
+// task dropped at dispatch is recorded in tasks_dropped by Offer, since Offer still reports it as
+// matched so that it isn't spooled.
+func (s *PriMatcherSuite) TestOfferDispatchMetrics() {
+	for _, tc := range []struct {
+		name     string
+		source   enumsspb.TaskSource
+		drop     dropReason
+		wantSync int
+	}{
+		{"HistoryTask", enumsspb.TASK_SOURCE_HISTORY, dropReasonUnspecified, 1},
+		{"ForwardedBacklogTask", enumsspb.TASK_SOURCE_DB_BACKLOG, dropReasonUnspecified, 0},
+		{"DroppedHistoryTask", enumsspb.TASK_SOURCE_HISTORY, dropReasonNotFound, 0},
+		{"DroppedForwardedBacklogTask", enumsspb.TASK_SOURCE_DB_BACKLOG, dropReasonExpiredMemory, 0},
+	} {
+		s.Run(tc.name, func() {
+			synctest.Test(s.T(), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				tm := s.newTestMatcher(ctx, testMatcherOpts{})
+				tm.Start()
+				defer tm.Stop()
+				capture := s.metricsHandler.StartCapture()
+				defer s.metricsHandler.StopCapture(capture)
+
+				var polled *internalTask
+				var pollErr error
+				pollDone := make(chan struct{})
+				go func() {
+					polled, pollErr = tm.Poll(ctx, &pollMetadata{})
+					close(pollDone)
+				}()
+				synctest.Wait() // poller is waiting, so the offer matches immediately
+
+				forwardInfo := &taskqueuespb.TaskForwardInfo{
+					SourcePartition: testMatcherTaskQueue.NormalPartition(1).RpcName(),
+					TaskSource:      tc.source,
+				}
+				task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{CreateTime: timestamppb.Now()}, forwardInfo, 0, nil)
+				var outcome syncMatchOutcome
+				var offerErr error
+				offerDone := make(chan struct{})
+				go func() {
+					outcome, _, offerErr = tm.Offer(ctx, task)
+					close(offerDone)
+				}()
+				<-pollDone
+				require.NoError(t, pollErr)
+				n, _ := pollSuccessCounts(capture)
+				require.Zero(t, n, "poll_success recorded before the dispatch finished")
+
+				if tc.drop == dropReasonUnspecified {
+					polled.finish(nil)
+				} else {
+					polled.finish(tc.drop)
+				}
+				<-offerDone
+				require.NoError(t, offerErr)
+				require.Equal(t, syncMatchSuccess, outcome)
+				n, nSync := pollSuccessCounts(capture)
+				dropped := capture.Snapshot()[metrics.DroppedTasksCounter.Name()]
+				if tc.drop == dropReasonUnspecified {
+					require.Equal(t, 1, n)
+					require.Empty(t, dropped)
+				} else {
+					require.Zero(t, n)
+					require.Len(t, dropped, 1)
+					require.Equal(t, tc.drop.tag().Value, dropped[0].Tags["reason"])
+				}
+				require.Equal(t, tc.wantSync, nSync)
+			})
+		})
+	}
 }
 
 // TestRootOfferQueryNoRecentPoller checks that a query on the root partition fails fast with
@@ -781,6 +925,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 		tm := newPriTaskMatcher(
 			ctx, cfg, childPartition, fwdr, mockClient, mockValidator,
 			s.logger, metrics.NoopMetricsHandler, rateLimitManager, func() {}, func() {},
+			func() bool { return true }, func() error { return nil },
 		)
 		tm.Start()
 		defer tm.Stop()
@@ -791,7 +936,7 @@ func (s *PriMatcherSuite) TestValidatorRunsOnChildBehindForwardedHead() {
 			tm.data.lock.Lock()
 			defer tm.data.lock.Unlock()
 			return tm.data.pollers.Len() >= 2
-		}, time.Second, time.Millisecond)
+		}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 
 		done := make(chan taskResponse, 3)
 		for id := int64(1); id <= 3; id++ {
@@ -849,7 +994,8 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		manager := newRateLimitManager(&mockUserDataManager{}, cfg, enumspb.TASK_QUEUE_TYPE_WORKFLOW)
 		manager.Start()
 		tm := newPriTaskMatcher(ctx, cfg, child, fwdr, client, nil,
-			s.logger, metrics.NoopMetricsHandler, manager, func() {}, func() {})
+			s.logger, metrics.NoopMetricsHandler, manager, func() {}, func() {},
+			func() bool { return true }, func() error { return nil })
 		defer tm.Stop()
 		done := make(chan taskResponse, workers)
 		addTasks := func(firstID int64) {
@@ -888,4 +1034,536 @@ func (s *PriMatcherSuite) TestForwardTasksIndependentBackoff() {
 		}
 		synctest.Wait()
 	})
+}
+
+/*
+TestSingleSessionStickyPollSkipsPriorityForwarder checks an already-assigned sticky queue:
+1. Advertise backlog on a normal partition so a priority forwarder is waiting.
+2. Start a regular session poll and verify it waits locally without forwarding.
+3. Add a local sticky task and verify that poll receives it without a normal-queue RPC.
+*/
+func (s *PriMatcherSuite) TestSingleSessionStickyPollSkipsPriorityForwarder() {
+	synctest.Test(s.T(), func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+		var forwardCalls atomic.Int32
+		client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *matchingservice.PollWorkflowTaskQueueRequest, ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+				forwardCalls.Add(1)
+				return &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("unexpected-forwarded-task")}, nil
+			}).AnyTimes()
+		tm := s.newTestMatcher(ctx, testMatcherOpts{client: client})
+		tm.partition = testMatcherTaskQueue.StickyPartition("session")
+		tm.isExclusiveWorkerAssigned = func() bool { return true }
+		defer tm.Stop()
+		tm.UpdateRemotePriorityBacklogs(remotePriorityBacklogSet{
+			{partition: 2, priority: tm.config.DefaultPriorityKey}: {},
+		})
+		synctest.Wait()
+		tm.data.lock.Lock()
+		forwarders := tm.data.tasks.Len()
+		tm.data.lock.Unlock()
+		require.Equal(t, 1, forwarders, "the backlog advertisement must create a waiting forwarder")
+
+		metadata := &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+			Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"}},
+		}}
+		type result struct {
+			task *internalTask
+			err  error
+		}
+		completed := make(chan result, 1)
+		go func() {
+			task, err := tm.Poll(ctx, metadata)
+			completed <- result{task: task, err: err}
+		}()
+		synctest.Wait()
+		require.Zero(t, forwardCalls.Load(), "an assigned session must not poll the normal queue")
+		select {
+		case <-completed:
+			t.Fatal("the assigned poll must wait for a local task")
+		default:
+		}
+		tm.data.lock.Lock()
+		waiting := tm.data.pollers.Len()
+		tm.data.lock.Unlock()
+		require.Equal(t, 1, waiting)
+
+		local := s.newBacklogTask(1, make(chan taskResponse, 1))
+		require.NoError(t, tm.AddTask(local))
+		got := await.Rcv(t, completed)
+		require.NoError(t, got.err)
+		require.Same(t, local, got.task)
+		require.Zero(t, forwardCalls.Load())
+	})
+}
+
+/*
+TestSingleSessionNoWaitSkipsForwarder checks polls that must return immediately:
+1. Put a parent or sticky-backlog forwarder in the matcher.
+2. Issue a session poll with NoWait set.
+3. Verify it returns empty instead of starting asynchronous forwarding.
+*/
+func (s *PriMatcherSuite) TestSingleSessionNoWaitSkipsForwarder() {
+	for _, sticky := range []bool{false, true} {
+		name := "normal parent forwarding"
+		if sticky {
+			name = "sticky backlog forwarding"
+		}
+		s.Run(name, func() {
+			ctx := s.T().Context()
+			opts := testMatcherOpts{}
+			if !sticky {
+				opts.partition = testMatcherTaskQueue.NormalPartition(1)
+			}
+			tm := s.newTestMatcher(ctx, opts)
+			defer tm.Stop()
+			forwarder := parentPollForwarder
+			if sticky {
+				tm.partition = testMatcherTaskQueue.StickyPartition("session")
+				forwarder = priorityBacklogPollForwarder
+			}
+			tm.data.tasks.Add(newPollForwarderTask(1, forwarder))
+			task, err := tm.Poll(ctx, &pollMetadata{
+				sessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+					SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"},
+				}},
+				singleSessionAcquisitionInProgress: true,
+				conditions:                         &matchingservice.PollConditions{NoWait: true},
+			})
+			s.Require().ErrorIs(err, errNoTasks)
+			s.Require().Nil(task)
+		})
+	}
+}
+
+/*
+TestSingleSessionAcquisitionPoll checks the initial acquisition request:
+ 1. Forward an unassigned session's poll to the normal queue with its original metadata and deadline.
+ 2. Persist assignment only when the forwarded poll returns a workflow task.
+ 3. Verify success, empty response, NoWait, RPC failure, and assignment failure without mutating caller metadata. A failed
+    assignment write still returns the acquired task.
+*/
+func (s *PriMatcherSuite) TestSingleSessionAcquisitionPoll() {
+	for _, tc := range []struct {
+		name          string
+		empty         bool
+		noWait        bool
+		forwardErr    error
+		assignmentErr error
+	}{
+		{name: "workflow task"},
+		{name: "empty poll", empty: true},
+		{name: "no wait", noWait: true},
+		{name: "rpc failure", forwardErr: serviceerror.NewUnavailable("matching unavailable")},
+		{name: "assignment failed", assignmentErr: serviceerror.NewUnavailable("assignment failed")},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			tv := testvars.New(t)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			ctx = context.WithValue(ctx, identityKey, tv.WorkerIdentity())
+			ctx = context.WithValue(ctx, pollerIDKey, tv.Any().String())
+			client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+			tm := s.newTestMatcher(ctx, testMatcherOpts{client: client})
+			tm.partition = testMatcherTaskQueue.StickyPartition("session")
+			defer tm.Stop()
+			var assigned atomic.Bool
+			tm.isExclusiveWorkerAssigned = assigned.Load
+			assignmentCalls := 0
+			tm.assignExclusiveWorker = func() error {
+				assignmentCalls++
+				if tc.assignmentErr != nil {
+					return tc.assignmentErr
+				}
+				assigned.Store(true)
+				return nil
+			}
+			metadata := &pollMetadata{
+				sessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+					SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tm.partition.RpcName()},
+				}},
+				deploymentOptions:      tv.WorkerDeploymentOptions(true),
+				workerInstanceKey:      tv.WorkerInstanceKey(),
+				workerControlTaskQueue: tv.Any().String(),
+				conditions:             &matchingservice.PollConditions{NoWait: tc.noWait},
+			}
+			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			if tc.empty {
+				response.TaskToken = nil
+			}
+			client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(callCtx context.Context, request *matchingservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+					require.Empty(t, request.GetForwardedSource(), "normal read partition selection must remain enabled")
+					require.Equal(t, tm.partition.NamespaceId(), request.GetNamespaceId())
+					require.Equal(t, tm.partition.TaskQueue().Name(), request.GetPollRequest().GetTaskQueue().GetName())
+					require.Equal(t, enumspb.TASK_QUEUE_KIND_NORMAL, request.GetPollRequest().GetTaskQueue().GetKind())
+					require.Equal(t, tv.WorkerIdentity(), request.GetPollRequest().GetIdentity())
+					require.Equal(t, ctx.Value(pollerIDKey), request.GetPollerId())
+					protorequire.ProtoEqual(t, metadata.sessionOptions, request.GetPollRequest().GetSessionOptions())
+					protorequire.ProtoEqual(t, metadata.deploymentOptions, request.GetPollRequest().GetDeploymentOptions())
+					require.Equal(t, metadata.workerInstanceKey, request.GetPollRequest().GetWorkerInstanceKey())
+					require.Equal(t, metadata.workerControlTaskQueue, request.GetPollRequest().GetWorkerControlTaskQueue())
+					protorequire.ProtoEqual(t, metadata.conditions, request.GetConditions())
+					deadline, ok := callCtx.Deadline()
+					require.True(t, ok)
+					originalDeadline, _ := ctx.Deadline()
+					require.Equal(t, originalDeadline, deadline)
+					return response, tc.forwardErr
+				})
+			task, err := tm.Poll(ctx, metadata)
+			switch {
+			case tc.forwardErr != nil:
+				require.ErrorIs(t, err, tc.forwardErr)
+			case tc.empty:
+				require.ErrorIs(t, err, errNoTasks)
+			default:
+				// A failed assignment write still returns the task, which History already started for this worker.
+				require.NoError(t, err)
+				require.Same(t, response, task.pollWorkflowTaskQueueResponse())
+			}
+			if tc.empty || tc.forwardErr != nil {
+				require.Zero(t, assignmentCalls)
+			} else {
+				require.Equal(t, 1, assignmentCalls)
+			}
+			require.Equal(t, !tc.empty && tc.forwardErr == nil && tc.assignmentErr == nil, assigned.Load())
+			require.False(t, metadata.isSingleSessionAcquisitionInProgress(), "acquisition must not mutate caller metadata")
+			require.False(t, tm.singleSessionAcquisitionInProgress)
+		})
+	}
+}
+
+/*
+TestSingleSessionConcurrentAcquisition tests the special poll forwarding mechanism for exclusive workers:
+1. P1 forwards to the normal queue.
+2. P2 and P3 arrive and must wait.
+3. P1 receives a task and assignment succeeds.
+4. P2 and P3 become local sticky-queue pollers.
+5. The test adds two tasks locally and verifies those pollers receive them.
+
+The empty and timeout cases also check acquisition handoff:
+1. P1 ends without acquiring a workflow while P2 and P3 are waiting.
+2. Either P2 or P3 forwards next; the other continues waiting.
+3. The new acquisition succeeds and assigns the session.
+4. The remaining poller receives a task only from the local sticky queue.
+*/
+func (s *PriMatcherSuite) TestSingleSessionConcurrentAcquisition() {
+	for _, tc := range []struct {
+		name           string
+		persistBlocked bool
+		empty          bool
+		timeout        bool
+	}{
+		{name: "forwarding"},
+		{name: "persisting assignment", persistBlocked: true},
+		{name: "empty acquisition hands off", empty: true},
+		{name: "timed out acquisition hands off", timeout: true},
+	} {
+		s.Run(tc.name, func() {
+			synctest.Test(s.T(), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				firstCtx := ctx
+				if tc.timeout {
+					var cancelFirst context.CancelFunc
+					firstCtx, cancelFirst = context.WithTimeout(ctx, 10*time.Second)
+					defer cancelFirst()
+				}
+				client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+				tm := s.newTestMatcher(ctx, testMatcherOpts{client: client})
+				tm.partition = testMatcherTaskQueue.StickyPartition("session")
+				defer tm.Stop()
+				var assigned atomic.Bool
+				tm.isExclusiveWorkerAssigned = assigned.Load
+				metadata := &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+					Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+						SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: tm.partition.RpcName()},
+					},
+				}}
+				entered := make(chan struct{}, 1)
+				release := make(chan struct{})
+				block := func(callCtx context.Context) error {
+					entered <- struct{}{}
+					select {
+					case <-release:
+						return nil
+					case <-callCtx.Done():
+						return callCtx.Err()
+					}
+				}
+				response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+				sessionPoll := gomock.Cond(func(request *matchingservice.PollWorkflowTaskQueueRequest) bool {
+					return request.GetPollRequest().GetSessionOptions().GetSingleSession().GetStableIdentity() == tm.partition.RpcName()
+				})
+				firstForward := client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), sessionPoll).DoAndReturn(
+					func(callCtx context.Context, _ *matchingservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+						if !tc.persistBlocked {
+							if err := block(callCtx); err != nil {
+								return nil, err
+							}
+						}
+						if tc.empty {
+							return &matchingservice.PollWorkflowTaskQueueResponse{}, nil
+						}
+						return response, nil
+					})
+				retryEntered := make(chan struct{})
+				releaseRetry := make(chan struct{})
+				if tc.empty || tc.timeout {
+					client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), sessionPoll).After(firstForward).DoAndReturn(
+						func(callCtx context.Context, _ *matchingservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+							close(retryEntered)
+							select {
+							case <-releaseRetry:
+								return response, nil
+							case <-callCtx.Done():
+								return nil, callCtx.Err()
+							}
+						})
+				}
+				var assignmentCalls atomic.Int32
+				tm.assignExclusiveWorker = func() error {
+					if tc.persistBlocked {
+						if err := block(ctx); err != nil {
+							return err
+						}
+					}
+					assignmentCalls.Add(1)
+					assigned.Store(true)
+					return nil
+				}
+				type result struct {
+					task *internalTask
+					err  error
+				}
+				completed := make(chan result, 1)
+				go func() {
+					task, err := tm.Poll(firstCtx, metadata)
+					completed <- result{task: task, err: err}
+				}()
+				await.Rcv(t, entered)
+				competing := make(chan result, 2)
+				for range 2 {
+					go func() {
+						task, err := tm.Poll(ctx, metadata)
+						competing <- result{task: task, err: err}
+					}()
+				}
+				synctest.Wait()
+				select {
+				case <-competing:
+					t.Fatal("competing polls must wait for acquisition to finish")
+				default:
+				}
+				select {
+				case <-retryEntered:
+					t.Fatal("a waiting poll must not forward before the first acquisition finishes")
+				default:
+				}
+				task, err := tm.Poll(ctx, &pollMetadata{sessionOptions: metadata.sessionOptions, conditions: &matchingservice.PollConditions{NoWait: true}})
+				require.ErrorIs(t, err, errNoTasks)
+				require.Nil(t, task)
+				_, err = tm.Poll(ctx, &pollMetadata{conditions: &matchingservice.PollConditions{NoWait: true}})
+				require.ErrorIs(t, err, errNoTasks, "ordinary polls do not enter the acquisition guard")
+
+				other := s.newTestMatcher(ctx, testMatcherOpts{client: client})
+				other.partition = testMatcherTaskQueue.StickyPartition("other-session")
+				defer other.Stop()
+				other.isExclusiveWorkerAssigned = func() bool { return false }
+				other.assignExclusiveWorker = func() error { return nil }
+				client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).Return(response, nil)
+				task, err = other.Poll(ctx, &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+					Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+						SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: other.partition.RpcName()},
+					},
+				}})
+				require.NoError(t, err)
+				require.NotNil(t, task, "a different session acquires independently")
+
+				if !tc.timeout {
+					close(release)
+				}
+				first := await.Rcv(t, completed)
+				localPollers := 2
+				if tc.empty || tc.timeout {
+					if tc.timeout {
+						require.ErrorIs(t, first.err, context.DeadlineExceeded)
+					} else {
+						require.ErrorIs(t, first.err, errNoTasks)
+					}
+					require.Nil(t, first.task)
+					await.Rcv(t, retryEntered)
+					synctest.Wait()
+					require.False(t, assigned.Load())
+					require.Zero(t, assignmentCalls.Load(), "an unsuccessful acquisition must not assign the session")
+					require.NoError(t, ctx.Err(), "the first poll's deadline must not cancel waiting polls")
+					select {
+					case <-competing:
+						t.Fatal("waiting polls must not finish before the replacement acquisition succeeds")
+					default:
+					}
+					close(releaseRetry)
+					next := await.Rcv(t, competing)
+					require.NoError(t, next.err)
+					require.Same(t, response, next.task.pollWorkflowTaskQueueResponse())
+					localPollers = 1
+				} else {
+					require.NoError(t, first.err)
+					require.Same(t, response, first.task.pollWorkflowTaskQueueResponse())
+				}
+				require.True(t, assigned.Load())
+				require.Equal(t, int32(1), assignmentCalls.Load())
+				synctest.Wait()
+				tm.data.lock.Lock()
+				waiting := tm.data.pollers.Len()
+				tm.data.lock.Unlock()
+				require.Equal(t, localPollers, waiting, "assigned pollers wait on the local matcher")
+				for id := int64(1); id <= int64(localPollers); id++ {
+					local := s.newBacklogTask(id, make(chan taskResponse, 1))
+					require.NoError(t, tm.AddTask(local))
+					got := await.Rcv(t, competing)
+					require.NoError(t, got.err)
+					require.Same(t, local, got.task)
+				}
+			})
+		})
+	}
+}
+
+/*
+TestSingleSessionEmptyAcquisitionCanRetry checks sequential acquisition attempts:
+1. Return an empty response to the first forwarded poll and leave the session unassigned.
+2. Issue another poll and return a workflow task.
+3. Verify the second poll acquires and assigns the session.
+*/
+func (s *PriMatcherSuite) TestSingleSessionEmptyAcquisitionCanRetry() {
+	t := s.T()
+	ctx := t.Context()
+	client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+	tm := s.newTestMatcher(ctx, testMatcherOpts{client: client})
+	tm.partition = testMatcherTaskQueue.StickyPartition("session")
+	defer tm.Stop()
+	var assigned atomic.Bool
+	tm.isExclusiveWorkerAssigned = assigned.Load
+	tm.assignExclusiveWorker = func() error {
+		assigned.Store(true)
+		return nil
+	}
+	metadata := &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+		Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"}},
+	}}
+	response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+	gomock.InOrder(
+		client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).Return(&matchingservice.PollWorkflowTaskQueueResponse{}, nil),
+		client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).Return(response, nil),
+	)
+	task, err := tm.Poll(ctx, metadata)
+	require.ErrorIs(t, err, errNoTasks)
+	require.Nil(t, task)
+	require.False(t, assigned.Load())
+	task, err = tm.Poll(ctx, metadata)
+	require.NoError(t, err)
+	require.Same(t, response, task.pollWorkflowTaskQueueResponse())
+	require.True(t, assigned.Load())
+}
+
+/*
+TestSingleSessionWaitingPollContext checks a competing poll's lifetime:
+1. Keep the acquisition owner blocked and start a second poll waiting behind it.
+2. Cancel or expire the waiting poll and verify the owner is unaffected.
+3. Alternatively, complete assignment and verify local polling retains the waiting poll's original deadline.
+*/
+func (s *PriMatcherSuite) TestSingleSessionWaitingPollContext() {
+	for _, tc := range []struct {
+		name     string
+		cancel   bool
+		assigned bool
+	}{
+		{name: "cancelled while waiting", cancel: true},
+		{name: "deadline while waiting"},
+		{name: "deadline retained after assignment", assigned: true},
+	} {
+		s.Run(tc.name, func() {
+			synctest.Test(s.T(), func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				client := matchingservicemock.NewMockMatchingServiceClient(s.controller)
+				tm := s.newTestMatcher(ctx, testMatcherOpts{client: client})
+				tm.partition = testMatcherTaskQueue.StickyPartition("session")
+				defer tm.Stop()
+				var assigned atomic.Bool
+				tm.isExclusiveWorkerAssigned = assigned.Load
+				tm.assignExclusiveWorker = func() error {
+					assigned.Store(true)
+					return nil
+				}
+				metadata := &pollMetadata{sessionOptions: &sessionpb.WorkerSessionOptions{
+					Admission: &sessionpb.WorkerSessionOptions_SingleSession{SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: "session"}},
+				}}
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				client.EXPECT().PollWorkflowTaskQueue(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(callCtx context.Context, _ *matchingservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*matchingservice.PollWorkflowTaskQueueResponse, error) {
+						close(entered)
+						select {
+						case <-release:
+							return &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}, nil
+						case <-callCtx.Done():
+							return nil, callCtx.Err()
+						}
+					})
+				owner := make(chan error, 1)
+				go func() {
+					_, err := tm.Poll(ctx, metadata)
+					owner <- err
+				}()
+				await.Rcv(t, entered)
+				deadline := time.Now().Add(10 * time.Second)
+				waiterCtx, cancelWaiter := context.WithDeadline(ctx, deadline)
+				defer cancelWaiter()
+				waiter := make(chan error, 1)
+				go func() {
+					_, err := tm.Poll(waiterCtx, metadata)
+					waiter <- err
+				}()
+				synctest.Wait()
+				select {
+				case <-waiter:
+					t.Fatal("competing poll must wait for acquisition or its context")
+				default:
+				}
+				if tc.assigned {
+					timer := time.NewTimer(3 * time.Second)
+					defer timer.Stop()
+					await.Rcv(t, timer.C)
+					close(release)
+					require.NoError(t, await.Rcv(t, owner))
+					synctest.Wait()
+					tm.data.lock.Lock()
+					waiting := tm.data.pollers.Len()
+					tm.data.lock.Unlock()
+					require.Equal(t, 1, waiting)
+					require.ErrorIs(t, await.Rcv(t, waiter), errNoTasks)
+					require.Equal(t, deadline, time.Now(), "local polling must retain the original deadline")
+					require.ErrorIs(t, waiterCtx.Err(), context.DeadlineExceeded)
+					return
+				}
+				if tc.cancel {
+					cancelWaiter()
+				}
+				require.ErrorIs(t, await.Rcv(t, waiter), errNoTasks)
+				require.NoError(t, ctx.Err(), "a waiting poll must not cancel the acquisition owner")
+				select {
+				case <-owner:
+					t.Fatal("acquisition must remain pending when a waiting poll ends")
+				default:
+				}
+				close(release)
+				require.NoError(t, await.Rcv(t, owner))
+			})
+		})
+	}
 }
