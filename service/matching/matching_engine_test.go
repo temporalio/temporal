@@ -77,6 +77,7 @@ import (
 	"go.temporal.io/server/common/testing/protoassert"
 	"go.temporal.io/server/common/testing/protomock"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/common/tqid"
@@ -1538,7 +1539,7 @@ func (s *matchingEngineSuite) TestQueryWorkflowAssignedStickyWithoutPollers() {
 				pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
 				require.NoError(t, err)
 				queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
-				require.NoError(t, queue.AssignExclusiveWorker())
+				require.NoError(t, queue.AssignExclusiveWorker(tv.WorkflowID()))
 				if !tc.loaded {
 					s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)
 				}
@@ -5828,6 +5829,9 @@ func (m *testTaskManager) UpdateTaskQueue(
 
 	tlm.updateCount++
 
+	if m.fault("UpdateTaskQueue", "Internal") {
+		return nil, serviceerror.NewInternal("Fake Internal")
+	}
 	if tlm.rangeID != request.PrevRangeID {
 		return nil, &persistence.ConditionFailedError{
 			Msg: fmt.Sprintf("Failed to update task queue: name=%v, type=%v", tli.Name, tli.TaskType),
@@ -7916,7 +7920,7 @@ func (s *matchingEngineSuite) TestSingleSessionOfflineWorkflowAdmission() {
 				require.NoError(t, err)
 				if tc.assigned {
 					info = common.CloneProto(info)
-					info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+					info.ExclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{WorkflowId: tv.WorkflowID()}
 					info.ExpiryTime = nil
 					_, err = s.v1TaskManager.UpdateTaskQueue(ctx, &persistence.UpdateTaskQueueRequest{
 						RangeID: 2, PrevRangeID: 1, TaskQueueInfo: info,
@@ -8010,7 +8014,7 @@ func (s *matchingEngineSuite) TestDescribeStickyTaskQueueStats() {
 			require.False(t, syncMatch)
 			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
 			require.NoError(t, err)
-			require.NoError(t, pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).AssignExclusiveWorker())
+			require.NoError(t, pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl).AssignExclusiveWorker(tv.WorkflowID()))
 
 			resp, err := describe(ctx, tv, tv.StickyTaskQueue(), taskType)
 			require.NoError(t, err)
@@ -8080,22 +8084,30 @@ with the exclusive directive only to skip the bound-worker liveness check; their
 */
 func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 	addTask := func(ctx context.Context, tv *testvars.TestVars, taskType enumspb.TaskQueueType) error {
-		// The exclusive directive skips the bound-worker liveness check; it assigns nothing in persistence.
+		// The exclusive directive skips the bound-worker liveness check. A workflow task is added to the partition
+		// directly, since adding it through the engine would assign the queue to the workflow.
 		sessionDirective := &taskqueuespb.TaskSessionDirective{
 			IsExclusiveWorkerAssigned: true,
 		}
-		var err error
 		if taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
-			_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
-				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
-				ScheduledEventId: 7, SessionDirective: sessionDirective,
+			partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), taskType).StickyPartition(tv.StickyTaskQueue().GetName())
+			pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseTask)
+			if err != nil {
+				return err
+			}
+			_, _, err = pm.AddTask(ctx, addTaskParams{
+				taskInfo: &persistencespb.TaskInfo{
+					NamespaceId: tv.NamespaceID().String(), WorkflowId: tv.WorkflowID(), RunId: tv.RunID(),
+					ScheduledEventId: 7, CreateTime: timestamppb.Now(),
+				},
+				sessionDirective: sessionDirective,
 			})
-		} else {
-			_, _, err = s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
-				NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
-				ScheduledEventId: 7, SessionDirective: sessionDirective,
-			})
+			return err
 		}
+		_, _, err := s.matchingEngine.AddActivityTask(ctx, &matchingservice.AddActivityTaskRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+			ScheduledEventId: 7, SessionDirective: sessionDirective,
+		})
 		return err
 	}
 	stickyPartition := func(tv *testvars.TestVars, taskType enumspb.TaskQueueType) *taskqueuespb.TaskQueuePartition {
@@ -8248,7 +8260,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.NoError(t, err)
 			require.NoError(t, pm.WaitUntilInitialized(ctx))
 			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
-			require.NoError(t, queue.AssignExclusiveWorker())
+			require.NoError(t, queue.AssignExclusiveWorker(tv.WorkflowID()))
 			require.NoError(t, addTask(ctx, tv, taskType))
 			s.mockHistoryClient.EXPECT().UnbindSession(gomock.Any(), gomock.Any()).Times(0)
 
@@ -8322,7 +8334,7 @@ func (s *matchingEngineSuite) TestMultiSessionTaskAdmission() {
 				case "multi-session":
 					metadata.sessionOptions = multiSessionOptions()
 				case "exclusive":
-					require.NoError(t, queue.AssignExclusiveWorker())
+					require.NoError(t, queue.AssignExclusiveWorker(tv.WorkflowID()))
 					metadata.sessionOptions = &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
 						SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: partition.RpcName()},
 					}}
@@ -8388,6 +8400,85 @@ func (s *matchingEngineSuite) TestMultiSessionTaskAdmission() {
 	}
 }
 
+/*
+TestSingleSessionRefusesOtherWorkflow tests that a single-session worker assigned to workflow A is only handed A:
+ 1. Adding A's workflow task to S's unassigned queue assigns S to A.
+ 2. Adding a workflow task of B is refused with StickyWorkerUnavailable, so History unbinds B.
+ 3. S's poll is handed A's task.
+*/
+func (s *matchingEngineSuite) TestSingleSessionRefusesOtherWorkflow() {
+	t := s.T()
+	ctx := t.Context()
+	tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+	other := tv.WithWorkflowIDNumber(2)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+	pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+	require.NoError(t, err)
+	require.NoError(t, pm.WaitUntilInitialized(ctx))
+	exclusive := &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true}
+	addTask := func(execution *commonpb.WorkflowExecution) error {
+		_, _, err := s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+			NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: execution,
+			ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute), SessionDirective: exclusive,
+		})
+		return err
+	}
+
+	require.NoError(t, addTask(tv.WorkflowExecution()))
+	require.Equal(t, tv.WorkflowID(), pm.ExclusiveWorkerWorkflowID(), "A's task assigns S to A")
+	require.ErrorAs(t, addTask(other.WorkflowExecution()), new(*serviceerrors.StickyWorkerUnavailable))
+
+	var started []string
+	s.mockHistoryClient.EXPECT().RecordWorkflowTaskStarted(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *historyservice.RecordWorkflowTaskStartedRequest, _ ...grpc.CallOption) (*historyservice.RecordWorkflowTaskStartedResponse, error) {
+			started = append(started, request.GetWorkflowExecution().GetWorkflowId())
+			return &historyservice.RecordWorkflowTaskStartedResponse{
+				ScheduledEventId: 7, Attempt: 1, WorkflowExecutionTaskQueue: tv.TaskQueue(), History: &historypb.History{},
+			}, nil
+		})
+	response, err := s.matchingEngine.PollWorkflowTaskQueue(ctx, &matchingservice.PollWorkflowTaskQueueRequest{
+		NamespaceId: tv.NamespaceID().String(),
+		PollRequest: &workflowservice.PollWorkflowTaskQueueRequest{
+			TaskQueue: tv.StickyTaskQueue(), Identity: tv.WorkerIdentity(),
+			SessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+				SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: partition.RpcName()},
+			}},
+		},
+	}, metrics.NoopMetricsHandler)
+	require.NoError(t, err)
+	require.Equal(t, tv.WorkflowID(), response.GetWorkflowExecution().GetWorkflowId())
+	require.Equal(t, []string{tv.WorkflowID()}, started)
+}
+
+// TestSingleSessionAssignmentRaceRefused tests that a task whose assignment loses the race to another workflow is
+// refused with StickyWorkerUnavailable, so History unbinds it instead of retrying.
+func (s *matchingEngineSuite) TestSingleSessionAssignmentRaceRefused() {
+	t := s.T()
+	ctx := t.Context()
+	tv := testvars.New(t).WithNamespaceID(s.ns.ID())
+	other := tv.WithWorkflowIDNumber(2)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+	pm, _, err := s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, true, loadCauseUnspecified)
+	require.NoError(t, err)
+	require.NoError(t, pm.WaitUntilInitialized(ctx))
+	s.matchingEngine.testHooks = testhooks.NewTestHooks()
+	testhooks.Set(s.matchingEngine.testHooks, testhooks.MatchingSingleSessionAssignmentError, func(workflowID string) error {
+		if workflowID == tv.WorkflowID() {
+			// The worker acquires the other workflow after A's task found the queue unassigned.
+			return pm.AssignExclusiveWorker(other.WorkflowID())
+		}
+		return nil
+	}, s.ns.ID())
+
+	_, _, err = s.matchingEngine.AddWorkflowTask(ctx, &matchingservice.AddWorkflowTaskRequest{
+		NamespaceId: tv.NamespaceID().String(), TaskQueue: tv.StickyTaskQueue(), Execution: tv.WorkflowExecution(),
+		ScheduledEventId: 7, ScheduleToStartTimeout: durationpb.New(time.Minute),
+		SessionDirective: &taskqueuespb.TaskSessionDirective{IsExclusiveWorkerAssigned: true},
+	})
+	require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
+	require.Equal(t, other.WorkflowID(), pm.ExclusiveWorkerWorkflowID())
+}
+
 // TestSingleSessionWorkflowAdmissionUsesRequestContext verifies exclusive tasks load and spool without a redundant assignment read.
 // Persisted assignment alone cannot admit a task whose request omits the exclusive-session directive.
 func (s *matchingEngineSuite) TestSingleSessionWorkflowAdmissionUsesRequestContext() {
@@ -8410,7 +8501,7 @@ func (s *matchingEngineSuite) TestSingleSessionWorkflowAdmissionUsesRequestConte
 			require.NoError(t, err)
 			require.NoError(t, pm.WaitUntilInitialized(ctx))
 			queue := pm.(*taskQueuePartitionManagerImpl).defaultQueue().(*physicalTaskQueueManagerImpl)
-			require.NoError(t, queue.AssignExclusiveWorker())
+			require.NoError(t, queue.AssignExclusiveWorker(tv.WorkflowID()))
 			require.False(t, stickyWorkerAvailable(pm))
 			if !tc.loaded {
 				s.matchingEngine.unloadTaskQueuePartition(pm, unloadCauseUnspecified)

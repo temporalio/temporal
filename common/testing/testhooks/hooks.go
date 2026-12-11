@@ -44,6 +44,7 @@ var (
 	MatchingIgnoreRoutingConfigRevisionCheck    = testxhooks.NewKey[bool, namespace.ID]()
 	MatchingDeploymentRegisterErrorBackoff      = testxhooks.NewKey[time.Duration, namespace.ID]()
 	MatchingForwardTaskDelay                    = testxhooks.NewKey[time.Duration, namespace.ID]()
+	MatchingSingleSessionAssignmentError        = testxhooks.NewKey[func(workflowID string) error, namespace.ID]()
 	HistoryReplicationTaskInterceptor           = testxhooks.NewGlobalKey[func(*replicationspb.ReplicationTask, func() error) error]()
 	HistoryReplicationTaskConversionInterceptor = testxhooks.NewKey[func(historytasks.Task, func() (*replicationspb.ReplicationTask, error)) (*replicationspb.ReplicationTask, error), namespace.ID]()
 	HistoryReplicationDLQWriteInterceptor       = testxhooks.NewGlobalKey[func(*persistencespb.ReplicationTaskInfo, func() error) error]()

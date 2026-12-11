@@ -374,12 +374,14 @@ func (x *TaskQueueInfo) GetExclusiveWorkerAssignment() *ExclusiveWorkerAssignmen
 	return nil
 }
 
-// Presence records that an exclusive worker's sticky workflow queue has acquired a workflow.
-// Retained after workflow completion and worker replacement to prevent reuse.
-// Note: This message may grow in the recent future to include more information such as the workflowID
-// for added optimizations.
+// Written to a single-session worker's sticky queue when the worker acquires a workflow, or when a task is added for
+// the workflow History bound to the worker. It is never cleared, even after the workflow closes or the worker is
+// replaced, so the worker never acquires another workflow.
 type ExclusiveWorkerAssignment struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The workflow the single-session worker is assigned to. Written once and never changed: the worker is only handed
+	// workflow tasks of this workflow, and tasks of any other workflow added to its queue are refused.
+	WorkflowId    string `protobuf:"bytes,1,opt,name=workflow_id,json=workflowId,proto3" json:"workflow_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -412,6 +414,13 @@ func (x *ExclusiveWorkerAssignment) ProtoReflect() protoreflect.Message {
 // Deprecated: Use ExclusiveWorkerAssignment.ProtoReflect.Descriptor instead.
 func (*ExclusiveWorkerAssignment) Descriptor() ([]byte, []int) {
 	return file_temporal_server_api_persistence_v1_tasks_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ExclusiveWorkerAssignment) GetWorkflowId() string {
+	if x != nil {
+		return x.WorkflowId
+	}
+	return ""
 }
 
 type SubqueueInfo struct {
@@ -807,8 +816,10 @@ const file_temporal_server_api_persistence_v1_tasks_proto_rawDesc = "" +
 	"\x0fother_has_tasks\x18\n" +
 	" \x01(\bR\rotherHasTasks\x12k\n" +
 	"\x15partition_scale_state\x18\v \x01(\v27.temporal.server.api.persistence.v1.PartitionScaleStateR\x13partitionScaleState\x12}\n" +
-	"\x1bexclusive_worker_assignment\x18\f \x01(\v2=.temporal.server.api.persistence.v1.ExclusiveWorkerAssignmentR\x19exclusiveWorkerAssignment\"\x1b\n" +
-	"\x19ExclusiveWorkerAssignment\"\xc2\x03\n" +
+	"\x1bexclusive_worker_assignment\x18\f \x01(\v2=.temporal.server.api.persistence.v1.ExclusiveWorkerAssignmentR\x19exclusiveWorkerAssignment\"<\n" +
+	"\x19ExclusiveWorkerAssignment\x12\x1f\n" +
+	"\vworkflow_id\x18\x01 \x01(\tR\n" +
+	"workflowId\"\xc2\x03\n" +
 	"\fSubqueueInfo\x12A\n" +
 	"\x03key\x18\x01 \x01(\v2/.temporal.server.api.persistence.v1.SubqueueKeyR\x03key\x12\x1b\n" +
 	"\tack_level\x18\x02 \x01(\x03R\backLevel\x12Q\n" +

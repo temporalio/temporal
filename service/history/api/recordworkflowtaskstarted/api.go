@@ -230,7 +230,7 @@ func Invoke(
 				workerControlQueue = req.PollRequest.GetWorkerControlTaskQueue()
 			}
 			// The worker this workflow is bound to once this task starts, recorded on the started event. Mutable state
-			// is only updated further below, by BindExclusiveWorker and UpdateNonExclusiveWorkerBinding.
+			// is only updated further below, by BindExclusiveWorker and UpdateWorkerBinding.
 			var sessionInfo *sessionpb.SessionInfo
 			if workerQueue := taskqueue.SessionWorkerStickyQueue(req.PollRequest.GetSessionOptions(), req.PollRequest.GetWorkerInstanceKey()); workerQueue != "" {
 				sessionInfo = &sessionpb.SessionInfo{ExclusiveWorker: workerIsSingleSession != nil, WorkerQueue: workerQueue}
@@ -316,7 +316,7 @@ func Invoke(
 			// Runs after the deployment transition, which clears stickiness, so the session follows this worker.
 			var bindingUpdated bool
 			if workerIsSingleSession == nil {
-				bindingUpdated, err = mutableState.UpdateNonExclusiveWorkerBinding(
+				bindingUpdated, err = mutableState.UpdateWorkerBinding(
 					req.PollRequest.GetSessionOptions(),
 					req.PollRequest.GetWorkerInstanceKey(),
 				)

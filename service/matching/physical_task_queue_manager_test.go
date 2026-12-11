@@ -310,7 +310,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
 			defer cancel()
 			ctx = context.WithValue(ctx, identityKey, tv.WorkerIdentity())
 			ctx = context.WithValue(ctx, pollerIDKey, tv.Any().String())
-			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token")}
+			response := &matchingservice.PollWorkflowTaskQueueResponse{TaskToken: []byte("token"), WorkflowExecution: tv.WorkflowExecution()}
 			if tc.empty {
 				response.TaskToken = nil
 			}
@@ -334,7 +334,11 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestSingleSessionAcquisitionPoll() {
 			require.Equal(t, initialRangeID, queue.backlogMgr.getDB().RangeID())
 			require.Same(t, queue.partitionMgr, queue.partitionMgr.engine.partitions[partition.Key()], "assignment must not unload the partition")
 			require.NoError(t, queue.tqCtx.Err())
-			require.Equal(t, !tc.empty && tc.err == nil, queue.ExclusiveWorkerAssigned())
+			var assigned string
+			if !tc.empty && tc.err == nil {
+				assigned = tv.WorkflowID()
+			}
+			require.Equal(t, assigned, queue.ExclusiveWorkerWorkflowID())
 			clock.Advance(30 * time.Second)
 			require.False(t, idle, "the acquisition poll must refresh the sticky queue's idle timer")
 			clock.Advance(30 * time.Second)

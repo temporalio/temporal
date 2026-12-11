@@ -855,7 +855,24 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 				return "", false, err
 			}
 		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+			workflowID := addRequest.GetExecution().GetWorkflowId()
+			switch pm.ExclusiveWorkerWorkflowID() {
+			case workflowID:
+				// An exclusive binding's tasks wait for their worker, so it is never checked.
+			case "":
+				// History bound the workflow to this worker, but the worker's assignment was lost. Recording it here
+				// makes the worker poll this queue, so it is handed the workflow instead of acquiring another one.
+				if err := pm.AssignExclusiveWorker(workflowID); err != nil {
+					if _, ok := errors.AsType[*serviceerror.FailedPrecondition](err); ok {
+						// The worker acquired another workflow while this one was being assigned.
+						return "", false, serviceerrors.NewStickyWorkerUnavailable()
+					}
+					return "", false, err
+				}
+			default:
+				// The worker acquired another workflow, so it was never handed this one: History unbinds it.
+				return "", false, serviceerrors.NewStickyWorkerUnavailable()
+			}
 		}
 	}
 
@@ -1104,9 +1121,6 @@ pollLoop:
 			requestClone = common.CloneProto(request)
 			requestClone.WorkerVersionCapabilities.BuildId = ""
 		}
-		// TODO (Shivam): Consider the edge case in the case of exclusive workers where the call to recordWorkflowTaskStarted succeeded
-		// but the response never reached matching. You could have a world in where workflow execution A has a worker queue of S
-		// and so does workflow execution B.
 		resp, err := e.recordWorkflowTaskStarted(ctx, requestClone, task)
 		if err != nil {
 			switch err := err.(type) {
@@ -1479,6 +1493,9 @@ func (e *matchingEngineImpl) QueryWorkflow(
 			}
 		}
 	}
+	// TODO (Shivam): After a failover, a single-session sticky queue can be assigned to a workflow other than the one
+	// queried, since assignments are not replicated. Refuse such a query, here and when it is polled. Without failover it
+	// cannot happen: History only queries directly once the worker was handed the workflow.
 
 	taskID := uuid.NewString()
 	queryResultCh := make(chan *queryResult, 1)
@@ -1965,7 +1982,7 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 		if err := pm.WaitUntilInitialized(ctx); err != nil {
 			return nil, err
 		}
-		if !pm.ExclusiveWorkerAssigned() {
+		if pm.ExclusiveWorkerWorkflowID() == "" {
 			return nil, serviceerror.NewInvalidArgument("DescribeTaskQueue stats are only supported for the root partition or a sticky task queue assigned to a single-session worker")
 		}
 		partitionResp, err := pm.Describe(ctx, map[string]bool{"": true}, false, true, false, false, false)

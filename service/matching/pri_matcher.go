@@ -50,8 +50,8 @@ type priTaskMatcher struct {
 	metricsHandler            metrics.Handler // namespace metric scope
 	logger                    log.Logger
 	markAlive                 func() // function to mark the physical task queue alive
-	isExclusiveWorkerAssigned func() bool
-	assignExclusiveWorker     func() error
+	exclusiveWorkerWorkflowID func() string
+	assignExclusiveWorker     func(workflowID string) error
 
 	// Single Session Acquisition knobs
 	singleSessionAcquisitionMutex      sync.Mutex
@@ -115,8 +115,8 @@ func newPriTaskMatcher(
 	rateLimitManager *rateLimitManager,
 	onRateLimited func(),
 	markAlive func(),
-	isExclusiveWorkerAssigned func() bool,
-	assignExclusiveWorker func() error,
+	exclusiveWorkerWorkflowID func() string,
+	assignExclusiveWorker func(workflowID string) error,
 ) *priTaskMatcher {
 	tm := &priTaskMatcher{
 		config:                    config,
@@ -130,7 +130,7 @@ func newPriTaskMatcher(
 		validator:                 validator,
 		rateLimitManager:          rateLimitManager,
 		markAlive:                 markAlive,
-		isExclusiveWorkerAssigned: isExclusiveWorkerAssigned,
+		exclusiveWorkerWorkflowID: exclusiveWorkerWorkflowID,
 		assignExclusiveWorker:     assignExclusiveWorker,
 		priorityBacklogForwarders: goro.NewKeyedSet[remotePriorityBacklog](tqCtx),
 	}
@@ -690,13 +690,12 @@ func (tm *priTaskMatcher) pollForSingleSessionWorker(ctx context.Context, pollMe
 	if err != nil {
 		return nil, err
 	}
-	if err := tm.assignExclusiveWorker(); err != nil {
-		// The workflow is acquired, but persisting this queue's exclusive assignment failed. Returning the error would
-		// drop a task History already started for this worker, so the task is returned and the failure is logged:
-		// until the next metadata write succeeds, the assignment exists only in memory, and losing this partition
-		// before then would let the stable identity acquire a second workflow.
-		tm.logger.Warn("Failed to persist the exclusive worker assignment; it is held in memory until the next metadata write",
+	if err := tm.assignExclusiveWorker(task.workflowExecution().GetWorkflowId()); err != nil {
+		// The worker is only handed a workflow persisted as its assignment. History started this task, so it times out
+		// and its retry, added to this queue, assigns the worker to the workflow unless the worker acquired another.
+		tm.logger.Warn("Failed to persist the exclusive worker assignment; dropping the acquired workflow task",
 			tag.Error(err))
+		return nil, err
 	}
 	return task, nil
 }
@@ -712,7 +711,7 @@ func (tm *priTaskMatcher) beginSingleSessionAcquisition(ctx context.Context, noW
 	defer tm.singleSessionAcquisitionMutex.Unlock()
 
 	for {
-		if tm.isExclusiveWorkerAssigned() {
+		if tm.exclusiveWorkerWorkflowID() != "" {
 			// An exclusive worker has already acquired the workflow that is on this sticky task queue.
 			// No new acquisitions are allowed and this poller should only poll the sticky task queue.
 			return false, nil

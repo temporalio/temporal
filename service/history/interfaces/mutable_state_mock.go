@@ -1750,6 +1750,20 @@ func (mr *MockMutableStateMockRecorder) BindExclusiveWorker(stableIdentity any) 
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BindExclusiveWorker", reflect.TypeOf((*MockMutableState)(nil).BindExclusiveWorker), stableIdentity)
 }
 
+// CanClearExclusiveBinding mocks base method.
+func (m *MockMutableState) CanClearExclusiveBinding() bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "CanClearExclusiveBinding")
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// CanClearExclusiveBinding indicates an expected call of CanClearExclusiveBinding.
+func (mr *MockMutableStateMockRecorder) CanClearExclusiveBinding() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CanClearExclusiveBinding", reflect.TypeOf((*MockMutableState)(nil).CanClearExclusiveBinding))
+}
+
 // ChasmEnabled mocks base method.
 func (m *MockMutableState) ChasmEnabled() bool {
 	m.ctrl.T.Helper()
@@ -4040,21 +4054,6 @@ func (mr *MockMutableStateMockRecorder) UpdateLastRunningClock(arg0 any) *gomock
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLastRunningClock", reflect.TypeOf((*MockMutableState)(nil).UpdateLastRunningClock), arg0)
 }
 
-// UpdateNonExclusiveWorkerBinding mocks base method.
-func (m *MockMutableState) UpdateNonExclusiveWorkerBinding(options *session.WorkerSessionOptions, workerInstanceKey string) (bool, error) {
-	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "UpdateNonExclusiveWorkerBinding", options, workerInstanceKey)
-	ret0, _ := ret[0].(bool)
-	ret1, _ := ret[1].(error)
-	return ret0, ret1
-}
-
-// UpdateNonExclusiveWorkerBinding indicates an expected call of UpdateNonExclusiveWorkerBinding.
-func (mr *MockMutableStateMockRecorder) UpdateNonExclusiveWorkerBinding(options, workerInstanceKey any) *gomock.Call {
-	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateNonExclusiveWorkerBinding", reflect.TypeOf((*MockMutableState)(nil).UpdateNonExclusiveWorkerBinding), options, workerInstanceKey)
-}
-
 // UpdateResetRunID mocks base method.
 func (m *MockMutableState) UpdateResetRunID(runID string) {
 	m.ctrl.T.Helper()
@@ -4093,6 +4092,21 @@ func (m *MockMutableState) UpdateUserTimerTaskStatus(timerId string, status int6
 func (mr *MockMutableStateMockRecorder) UpdateUserTimerTaskStatus(timerId, status any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateUserTimerTaskStatus", reflect.TypeOf((*MockMutableState)(nil).UpdateUserTimerTaskStatus), timerId, status)
+}
+
+// UpdateWorkerBinding mocks base method.
+func (m *MockMutableState) UpdateWorkerBinding(options *session.WorkerSessionOptions, workerInstanceKey string) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateWorkerBinding", options, workerInstanceKey)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateWorkerBinding indicates an expected call of UpdateWorkerBinding.
+func (mr *MockMutableStateMockRecorder) UpdateWorkerBinding(options, workerInstanceKey any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateWorkerBinding", reflect.TypeOf((*MockMutableState)(nil).UpdateWorkerBinding), options, workerInstanceKey)
 }
 
 // UpdateWorkflowStateStatus mocks base method.

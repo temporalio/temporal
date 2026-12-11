@@ -831,12 +831,15 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 	for _, tc := range []struct {
 		name                             string
 		bound, multiSession, unavailable bool
+		// provisional schedules the workflow's first workflow task, so a single-session binding is not final yet.
+		provisional bool
 	}{
 		{name: "ordinary success"},
 		{name: "ordinary fallback", unavailable: true},
 		{name: "single session success", bound: true},
 		{name: "dead multi-session worker unbinds the workflow", multiSession: true, unavailable: true},
-		{name: "single session worker reported unavailable is retried, not redirected", bound: true, unavailable: true},
+		{name: "final single session binding reported unavailable is retried, not redirected", bound: true, unavailable: true},
+		{name: "provisional single session binding reported unavailable is unbound", bound: true, unavailable: true, provisional: true},
 	} {
 		s.Run(tc.name, func() {
 			execution := &commonpb.WorkflowExecution{
@@ -866,11 +869,13 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 			)
 			s.NoError(err)
 
-			wt := addWorkflowTaskScheduledEvent(mutableState)
-			event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
-			wt.StartedEventID = event.GetEventId()
-			event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
-			s.NotNil(event)
+			if !tc.provisional {
+				wt := addWorkflowTaskScheduledEvent(mutableState)
+				event := addWorkflowTaskStartedEvent(mutableState, wt.ScheduledEventID, taskQueueName, uuid.NewString())
+				wt.StartedEventID = event.GetEventId()
+				event = addWorkflowTaskCompletedEvent(&s.Suite, mutableState, wt.ScheduledEventID, wt.StartedEventID, "some random identity")
+				s.NotNil(event)
+			}
 			// set the sticky taskqueue attr
 			executionInfo := mutableState.GetExecutionInfo()
 			executionInfo.StickyTaskQueue = stickyTaskQueueName
@@ -884,7 +889,7 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 
 			// make another round of workflow task
 			taskID := s.mustGenerateTaskID()
-			wt = addWorkflowTaskScheduledEvent(mutableState)
+			wt := addWorkflowTaskScheduledEvent(mutableState)
 
 			transferTask := &tasks.WorkflowTask{
 				WorkflowKey: definition.NewWorkflowKey(
@@ -905,8 +910,9 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 			if tc.unavailable && !tc.multiSession && !tc.bound {
 				calls = 2
 			}
+			unbinds := tc.multiSession || (tc.bound && tc.unavailable && tc.provisional)
 			var mutation *persistence.WorkflowMutation
-			if tc.multiSession {
+			if unbinds {
 				// The task is not redirected: the workflow is unbound in place and its workflow task rescheduled.
 				s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
 					func(_ context.Context, request *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
@@ -936,12 +942,12 @@ func (s *transferQueueActiveTaskExecutorSuite) TestProcessWorkflowTask_Sticky_No
 				}).Times(calls)
 
 			resp := s.transferQueueActiveTaskExecutor.Execute(context.Background(), s.newTaskExecutable(transferTask))
-			if tc.bound && tc.unavailable {
-				s.ErrorAs(resp.ExecutionErr, new(*serviceerrors.StickyWorkerUnavailable))
+			if tc.bound && tc.unavailable && !tc.provisional {
+				s.ErrorAs(resp.ExecutionErr, new(*serviceerror.FailedPrecondition))
 				return
 			}
 			s.Require().NoError(resp.ExecutionErr)
-			if tc.multiSession {
+			if unbinds {
 				s.Require().NotNil(mutation)
 				s.Nil(mutation.ExecutionInfo.GetSessionState())
 				s.Empty(mutation.ExecutionInfo.GetStickyTaskQueue())
