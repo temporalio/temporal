@@ -3367,6 +3367,18 @@ Changing the implementation selected for a stream restarts that stream.`,
 A lane stream receiver advertises lane support to its sender only when this is true. It has no
 effect on legacy stream receivers. Changing it restarts lane stream receivers.`,
 	)
+	ReplicationLaneIsolation = NewGlobalTypedSettingWithConverter(
+		"history.ReplicationLaneIsolation",
+		convertReplicationLaneIsolationEntries,
+		([]ReplicationLaneIsolationEntry)(nil),
+		`ReplicationLaneIsolation lists the namespaces whose HIGH priority replication traffic lane
+stream senders move onto their own lanes, when the open-source lane policy is in use. Each entry
+has RemoteCluster, NamespaceID, and TasksPerSecond. TasksPerSecond is the lane's send rate limit
+on each source shard's stream, not a total for the namespace: a namespace whose traffic
+concentrates on one shard sends at most this rate there. Invalid entries, including entries with
+a value of the wrong type, withdraw isolation only for their RemoteCluster. Entries without
+RemoteCluster are ignored with a diagnostic.`,
+	)
 	ReplicationStreamReceiverMaxLanes = NewGlobalIntSetting(
 		"history.ReplicationStreamReceiverMaxLanes",
 		8,
