@@ -584,7 +584,10 @@ func TestHandlerDescribe(t *testing.T) {
 			{SlotId: "committed", Committed: true, Owner: owner},
 			{SlotId: "reserved", Expires: timestamppb.New(expires)},
 		},
-		Generation: ress[0].res.GetGeneration(), // same as the last Batch saw
+		Generation:     ress[0].res.GetGeneration(), // same as the last Batch saw
+		TotalSlots:     5,
+		CommittedSlots: 1,
+		ReservedSlots:  1,
 	}, res)
 
 	// an expired reservation is still listed until the next Batch, but doesn't use a slot
@@ -596,6 +599,8 @@ func TestHandlerDescribe(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.GetSlots(), 2)
 	require.Equal(t, int32(4), res.GetAvailableSlots())
+	require.Equal(t, int32(1), res.GetCommittedSlots())
+	require.Zero(t, res.GetReservedSlots())
 }
 
 func TestHandlerDescribeDoesNotModifyState(t *testing.T) {
