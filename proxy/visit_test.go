@@ -110,7 +110,7 @@ func (s *visitSuite) TestVisit_FailuresAfterOrdering() {
 }
 
 func (s *visitSuite) TestVisit_UnknownInternalTypeErrors() {
-	err := VisitPayloads(context.Background(), &persistencespb.ShardInfo{}, apiproxy.VisitPayloadsOptions{
+	err := VisitPayloads(context.Background(), &persistencespb.HistoryTreeInfo{}, apiproxy.VisitPayloadsOptions{
 		Visitor: func(_ *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 			return ps, nil
 		},
