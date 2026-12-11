@@ -4257,13 +4257,16 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager, sessionDirective *taskqueuespb.TaskSessionDirective) error {
 	switch {
 	case sessionDirective == nil:
+		// No session directive
 		if !stickyWorkerAvailable(pm) {
 			return serviceerrors.NewStickyWorkerUnavailable()
 		}
 		return nil
 	case sessionDirective.GetIsExclusiveWorkerAssigned():
+		// Exclusive workers
 		return nil
 	default:
+		// Multi-session workers
 		if stickyWorkerAvailable(pm) {
 			return nil
 		}
