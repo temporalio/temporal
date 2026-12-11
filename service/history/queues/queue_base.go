@@ -101,6 +101,9 @@ type (
 		MoveGroupTaskCountBase              dynamicconfig.IntPropertyFn
 		MoveGroupTaskCountMultiplier        dynamicconfig.FloatPropertyFn
 		ShrinkPredicateMaxPendingKeys       dynamicconfig.IntPropertyFn
+		RangeCompleteBatchSize              dynamicconfig.IntPropertyFn
+		RangeCompleteTimeout                dynamicconfig.DurationPropertyFn
+		RangeCompleteBelowPersistedState    dynamicconfig.BoolPropertyFn
 		CompactQueueState                   dynamicconfig.BoolPropertyFn
 	}
 )
@@ -207,6 +210,11 @@ func newQueueBase(
 		readerGroup.NewReader(readerID, slices...)
 
 		exclusiveDeletionHighWatermark = tasks.MinKey(exclusiveDeletionHighWatermark, scopes[0].Range.InclusiveMin)
+	}
+	if category.Type() == tasks.CategoryTypeScheduled && options.RangeCompleteBelowPersistedState() {
+		// When RangeCompleteBelowPersistedState is on, queue may contain leftover tasks from previous owner.
+		// Set the deletion watermark to the minimum key to delete all completed tasks.
+		exclusiveDeletionHighWatermark = tasks.MinimumKey
 	}
 
 	mitigator := newMitigator(readerGroup, monitor, logger, metricsHandler, options.MaxReaderCount, grouper)
@@ -397,7 +405,7 @@ func (p *queueBase) rangeCompleteTasks(
 		newExclusiveDeletionHighWatermark.TaskID = 0
 	}
 
-	ctx, cancel := newQueueIOContext()
+	ctx, cancel := newQueueIOContextWithTimeout(p.options.RangeCompleteTimeout() * debug.TimeoutMultiplier)
 	defer cancel()
 
 	if err := p.shard.GetExecutionManager().RangeCompleteHistoryTasks(ctx, &persistence.RangeCompleteHistoryTasksRequest{
@@ -405,6 +413,7 @@ func (p *queueBase) rangeCompleteTasks(
 		TaskCategory:        p.category,
 		InclusiveMinTaskKey: oldExclusiveDeletionHighWatermark,
 		ExclusiveMaxTaskKey: newExclusiveDeletionHighWatermark,
+		BatchSize:           p.options.RangeCompleteBatchSize(),
 	}); err != nil {
 		p.logger.Error("Error range completing queue task", tag.Error(err))
 		return err
@@ -479,7 +488,11 @@ func createCheckpointRetryPolicy() backoff.RetryPolicy {
 }
 
 func newQueueIOContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), queueIOTimeout)
+	return newQueueIOContextWithTimeout(queueIOTimeout)
+}
+
+func newQueueIOContextWithTimeout(timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	ctx = headers.SetCallerInfo(ctx, headers.SystemBackgroundHighCallerInfo)
 	return ctx, cancel
 }

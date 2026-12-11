@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/trace"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -82,7 +83,7 @@ func TestNamespaceMutationTransportRouting(t *testing.T) {
 				handler := newNamespaceHandler(logger, wideevents.NoopLogger(), metadata, nil, clusters,
 					nsreplication.NewReplicator(queue, logger, nil, dynamicconfig.GetBoolPropertyFn(false), "cell-a"),
 					archiver.NewArchivalMetadata(dc, "", false, "", false, &config.ArchivalNamespaceDefaults{}),
-					nil, clock.NewEventTimeSource(), cfg, client, nil, namespace.NewDefaultReplicationResolverFactory())
+					nil, nil, nil, clock.NewEventTimeSource(), cfg, client, nil, namespace.NewDefaultReplicationResolverFactory())
 				clusters.EXPECT().IsGlobalNamespaceEnabled().Return(true).AnyTimes()
 				clusters.EXPECT().IsMasterCluster().Return(true).AnyTimes()
 				clusters.EXPECT().GetCurrentClusterName().Return("cell-a").AnyTimes()
@@ -315,9 +316,9 @@ func namespaceReplicationEventDetails(t *testing.T, record otellog.Record) map[s
 	t.Helper()
 	require.Equal(t, wideevents.NamespaceLifecycleEventName, record.EventName())
 	attributes := make(map[string]string)
-	record.WalkAttributes(func(kv otellog.KeyValue) bool {
-		if kv.Value.Kind() == otellog.KindString {
-			attributes[kv.Key] = kv.Value.AsString()
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		if kv.Value.Type() == attribute.STRING {
+			attributes[string(kv.Key)] = kv.Value.AsString()
 		}
 		return true
 	})

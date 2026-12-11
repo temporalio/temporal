@@ -13,6 +13,7 @@ import (
 	"go.temporal.io/server/chasm/lib/activity"
 	chasmcallback "go.temporal.io/server/chasm/lib/callback"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
+	chasmworker "go.temporal.io/server/chasm/lib/worker"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/common/callbacks"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -35,6 +36,7 @@ const (
 	scheduleValidationOverlapPolicy      = "scheduler-overlap-policy"
 	scheduleValidationRemainingActions   = "scheduler-remaining-actions"
 	scheduleValidationTimestamp          = "scheduler-timestamp"
+	scheduleValidationExcludeCalendar    = "scheduler-exclude-calendar"
 )
 
 // Config represents configuration for frontend service
@@ -119,6 +121,8 @@ type Config struct {
 	NamespaceMinRetentionLocal              dynamicconfig.DurationPropertyFn
 	NamespaceMinRetentionGlobal             dynamicconfig.DurationPropertyFn
 
+	EnableElasticsearchNamespaceSearchAttributeAliases dynamicconfig.BoolPropertyFn
+
 	SearchAttributesNumberOfKeysLimit dynamicconfig.IntPropertyFnWithNamespaceFilter
 	SearchAttributesSizeOfValueLimit  dynamicconfig.IntPropertyFnWithNamespaceFilter
 	SearchAttributesTotalSizeLimit    dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -185,6 +189,8 @@ type Config struct {
 
 	// Enable schedule-related RPCs
 	EnableSchedules dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	// Strip the V1 ScheduleInfo memo key from V2 ListSchedules entries.
+	StripV2ScheduleInfoMemo dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	// Ceiling on the V1 scheduler workflow's recorded version.
 	SchedulerV1VersionCeiling dynamicconfig.IntPropertyFnWithNamespaceFilter
 	// Requested V1 scheduler workflow version.
@@ -216,8 +222,9 @@ type Config struct {
 	MaxConcurrentBatchOperation     dynamicconfig.IntPropertyFnWithNamespaceFilter
 	MaxExecutionCountBatchOperation dynamicconfig.IntPropertyFnWithNamespaceFilter
 	// Admin batch operations only run in the temporal-system namespace, so this limit is global.
-	MaxConcurrentAdminBatchOperation             dynamicconfig.IntPropertyFn
-	EnableBatchOperationsForStandaloneActivities dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	MaxConcurrentAdminBatchOperation                  dynamicconfig.IntPropertyFn
+	EnableBatchOperationsForStandaloneActivities      dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableBatchOperationsForStandaloneNexusOperations dynamicconfig.BoolPropertyFnWithNamespaceFilter
 
 	EnableUpdateWorkflowExecution                              dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	EnableUpdateWorkflowExecutionAsyncAccepted                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -259,16 +266,18 @@ type Config struct {
 	WorkflowRulesAPIsEnabled     dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	MaxWorkflowRulesPerNamespace dynamicconfig.IntPropertyFnWithNamespaceFilter
 
-	WorkerHeartbeatsEnabled                 dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	EnableCancelWorkerPollsOnShutdown       dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	EnableMatchingFanOutForPollCancellation dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	NumTaskQueueReadPartitions              dynamicconfig.IntPropertyFnWithTaskQueueFilter
-	WorkerCommandsEnabled                   dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	PollerAutoscalingAutoEnroll             dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	WorkflowPauseEnabled                    dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	StandaloneNexusOperationsEnabled        dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	EnableWorkflowTaskCompletionPagination  dynamicconfig.BoolPropertyFnWithNamespaceFilter
-	WorkflowTaskCompletionBufferSizeLimit   dynamicconfig.IntPropertyFnWithNamespaceFilter
+	EnableDurableWorkerHeartbeats                dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	WorkerHeartbeatsEnabled                      dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableCancelWorkerPollsOnShutdown            dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableMatchingFanOutForPollCancellation      dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	NumTaskQueueReadPartitions                   dynamicconfig.IntPropertyFnWithTaskQueueFilter
+	WorkerCommandsEnabled                        dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	PollerAutoscalingAutoEnroll                  dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	WorkflowPauseEnabled                         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	StandaloneNexusOperationsEnabled             dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	StandaloneNexusOperationEnabledCallbackKinds dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]callbacks.Kind]
+	EnableWorkflowTaskCompletionPagination       dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	WorkflowTaskCompletionBufferSizeLimit        dynamicconfig.IntPropertyFnWithNamespaceFilter
 
 	HTTPAllowedHosts   dynamicconfig.TypedPropertyFn[*regexp.Regexp]
 	AllowedExperiments dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
@@ -411,6 +420,7 @@ func NewConfig(
 		MaxFairnessWeightOverrideConfigLimit: dynamicconfig.MatchingMaxFairnessKeyWeightOverrides.Get(dc),
 
 		EnableSchedules:                      dynamicconfig.FrontendEnableSchedules.Get(dc),
+		StripV2ScheduleInfoMemo:              dynamicconfig.FrontendStripV2ScheduleInfoMemo.Get(dc),
 		SchedulerV1VersionCeiling:            dynamicconfig.SchedulerV1VersionCeiling.Get(dc),
 		SchedulerV1VersionOverride:           dynamicconfig.SchedulerV1VersionOverride.Get(dc),
 		EnableChasm:                          dynamicconfig.EnableChasm.Get(dc),
@@ -424,11 +434,12 @@ func NewConfig(
 		EnableDeployments:        dynamicconfig.EnableDeployments.Get(dc),
 		EnableDeploymentVersions: dynamicconfig.EnableDeploymentVersions.Get(dc),
 
-		EnableBatcher:                                dynamicconfig.FrontendEnableBatcher.Get(dc),
-		MaxConcurrentBatchOperation:                  dynamicconfig.FrontendMaxConcurrentBatchOperationPerNamespace.Get(dc),
-		MaxExecutionCountBatchOperation:              dynamicconfig.FrontendMaxExecutionCountBatchOperationPerNamespace.Get(dc),
-		MaxConcurrentAdminBatchOperation:             dynamicconfig.FrontendMaxConcurrentAdminBatchOperation.Get(dc),
-		EnableBatchOperationsForStandaloneActivities: dynamicconfig.FrontendEnableBatchOperationsForStandaloneActivities.Get(dc),
+		EnableBatcher:                                     dynamicconfig.FrontendEnableBatcher.Get(dc),
+		MaxConcurrentBatchOperation:                       dynamicconfig.FrontendMaxConcurrentBatchOperationPerNamespace.Get(dc),
+		MaxExecutionCountBatchOperation:                   dynamicconfig.FrontendMaxExecutionCountBatchOperationPerNamespace.Get(dc),
+		MaxConcurrentAdminBatchOperation:                  dynamicconfig.FrontendMaxConcurrentAdminBatchOperation.Get(dc),
+		EnableBatchOperationsForStandaloneActivities:      dynamicconfig.FrontendEnableBatchOperationsForStandaloneActivities.Get(dc),
+		EnableBatchOperationsForStandaloneNexusOperations: dynamicconfig.FrontendEnableBatchOperationsForStandaloneNexusOperations.Get(dc),
 
 		EnableUpdateWorkflowExecution:                              dynamicconfig.FrontendEnableUpdateWorkflowExecution.Get(dc),
 		EnableUpdateWorkflowExecutionAsyncAccepted:                 dynamicconfig.FrontendEnableUpdateWorkflowExecutionAsyncAccepted.Get(dc),
@@ -456,23 +467,25 @@ func NewConfig(
 
 		MaskInternalErrorDetails: dynamicconfig.FrontendMaskInternalErrorDetails.Get(dc),
 
-		HistoryHostErrorPercentage:              dynamicconfig.HistoryHostErrorPercentage.Get(dc),
-		LogAllReqErrors:                         dynamicconfig.LogAllReqErrors.Get(dc),
-		EnableEagerWorkflowStart:                dynamicconfig.EnableEagerWorkflowStart.Get(dc),
-		EnableSingleSessionWorkers:              dynamicconfig.EnableSingleSessionWorkers.Get(dc),
-		EnableMultiSessionWorkers:               dynamicconfig.EnableMultiSessionWorkers.Get(dc),
-		WorkflowRulesAPIsEnabled:                dynamicconfig.WorkflowRulesAPIsEnabled.Get(dc),
-		MaxWorkflowRulesPerNamespace:            dynamicconfig.MaxWorkflowRulesPerNamespace.Get(dc),
-		WorkerHeartbeatsEnabled:                 dynamicconfig.WorkerHeartbeatsEnabled.Get(dc),
-		EnableCancelWorkerPollsOnShutdown:       dynamicconfig.EnableCancelWorkerPollsOnShutdown.Get(dc),
-		EnableMatchingFanOutForPollCancellation: dynamicconfig.EnableMatchingFanOutForPollCancellation.Get(dc),
-		NumTaskQueueReadPartitions:              dynamicconfig.MatchingNumTaskqueueReadPartitions.Get(dc),
-		WorkerCommandsEnabled:                   dynamicconfig.WorkerCommandsEnabled.Get(dc),
-		PollerAutoscalingAutoEnroll:             dynamicconfig.PollerAutoscalingAutoEnroll.Get(dc),
-		WorkflowPauseEnabled:                    dynamicconfig.WorkflowPauseEnabled.Get(dc),
-		StandaloneNexusOperationsEnabled:        chasmnexus.Enabled.Get(dc),
-		EnableWorkflowTaskCompletionPagination:  dynamicconfig.EnableWorkflowTaskCompletionPagination.Get(dc),
-		WorkflowTaskCompletionBufferSizeLimit:   dynamicconfig.WorkflowTaskCompletionBufferSizeLimit.Get(dc),
+		HistoryHostErrorPercentage:                   dynamicconfig.HistoryHostErrorPercentage.Get(dc),
+		LogAllReqErrors:                              dynamicconfig.LogAllReqErrors.Get(dc),
+		EnableEagerWorkflowStart:                     dynamicconfig.EnableEagerWorkflowStart.Get(dc),
+		EnableSingleSessionWorkers:                   dynamicconfig.EnableSingleSessionWorkers.Get(dc),
+		EnableMultiSessionWorkers:                    dynamicconfig.EnableMultiSessionWorkers.Get(dc),
+		WorkflowRulesAPIsEnabled:                     dynamicconfig.WorkflowRulesAPIsEnabled.Get(dc),
+		MaxWorkflowRulesPerNamespace:                 dynamicconfig.MaxWorkflowRulesPerNamespace.Get(dc),
+		EnableDurableWorkerHeartbeats:                chasmworker.EnableDurableWorkerHeartbeats.Get(dc),
+		WorkerHeartbeatsEnabled:                      dynamicconfig.WorkerHeartbeatsEnabled.Get(dc),
+		EnableCancelWorkerPollsOnShutdown:            dynamicconfig.EnableCancelWorkerPollsOnShutdown.Get(dc),
+		EnableMatchingFanOutForPollCancellation:      dynamicconfig.EnableMatchingFanOutForPollCancellation.Get(dc),
+		NumTaskQueueReadPartitions:                   dynamicconfig.MatchingNumTaskqueueReadPartitions.Get(dc),
+		WorkerCommandsEnabled:                        dynamicconfig.WorkerCommandsEnabled.Get(dc),
+		PollerAutoscalingAutoEnroll:                  dynamicconfig.PollerAutoscalingAutoEnroll.Get(dc),
+		WorkflowPauseEnabled:                         dynamicconfig.WorkflowPauseEnabled.Get(dc),
+		StandaloneNexusOperationsEnabled:             chasmnexus.Enabled.Get(dc),
+		StandaloneNexusOperationEnabledCallbackKinds: chasmnexus.EnabledCallbackKinds.Get(dc),
+		EnableWorkflowTaskCompletionPagination:       dynamicconfig.EnableWorkflowTaskCompletionPagination.Get(dc),
+		WorkflowTaskCompletionBufferSizeLimit:        dynamicconfig.WorkflowTaskCompletionBufferSizeLimit.Get(dc),
 
 		HTTPAllowedHosts:   dynamicconfig.FrontendHTTPAllowedHosts.Get(dc),
 		AllowedExperiments: dynamicconfig.FrontendAllowedExperiments.Get(dc),
@@ -484,6 +497,8 @@ func NewConfig(
 		CHASMSchedulerTimeSkippingEnabled:  dynamicconfig.CHASMSchedulerTimeSkippingEnabled.Get(dc),
 		TimeSkippingMaxSkipPerSession:      dynamicconfig.TimeSkippingMaxSkipPerSession.Get(dc),
 		TimeSkippingMaxAccumulatedDuration: dynamicconfig.TimeSkippingMaxAccumulatedDuration.Get(dc),
+
+		EnableElasticsearchNamespaceSearchAttributeAliases: dynamicconfig.EnableElasticsearchNamespaceSearchAttributeAliases.Get(dc),
 	}
 }
 

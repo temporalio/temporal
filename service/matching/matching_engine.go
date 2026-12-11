@@ -291,6 +291,10 @@ var (
 
 	errNoTasks       = errors.New("no tasks")
 	errQueryNotFound = serviceerror.NewNotFound("query task not found, or already expired")
+	// errUserDataUpdateSuperseded is the result of a user data update that was not written because
+	// a later update for the same task queue was in the same batch. A retry is checked against the
+	// current user data version.
+	errUserDataUpdateSuperseded = serviceerror.NewUnavailable("task queue user data update was superseded by another update in the same batch, please try again")
 
 	pollerIDKey pollerIDCtxKey = "pollerID"
 	identityKey identityCtxKey = "identity"
@@ -385,7 +389,7 @@ func NewEngine(
 		partitionScalerFactory:    partitionScalerFactory,
 		fcReadiness:               fcReadiness,
 	}
-	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		e.applyUserDataUpdateBatch,
 		userDataBatcherOptions,
 		e.timeSource,
@@ -1597,13 +1601,7 @@ func (e *matchingEngineImpl) CancelOutstandingWorkerPolls(
 		return nil, err
 	}
 	if request.WorkerInstanceKey != "" {
-		// Mark the worker as shut down before the fan-out. Matching skips that fan-out
-		// when the root partition isn't loaded, and this host still needs to refuse
-		// late polls on their way. Shutdown state is local to each matching host.
-		// Without the fan-out, other hosts don't learn about the shutdown and still
-		// accept late polls on their partitions.
-		// This also runs before active poll cancellation. Poll registration uses the
-		// opposite order, so a concurrent poll can't miss both.
+		// Reject late polls on this host even if we cannot notify the other hosts.
 		e.shutdownWorkers.Put(request.WorkerInstanceKey, struct{}{})
 	}
 	if e.config.EnableMatchingFanOutForPollCancellation(ns.String()) {
@@ -1628,20 +1626,9 @@ func (e *matchingEngineImpl) cancelOutstandingWorkerPollsForAllPartitions(
 	request *matchingservice.CancelOutstandingWorkerPollsRequest,
 	rootPartition tqid.Partition,
 ) (*matchingservice.CancelOutstandingWorkerPollsResponse, error) {
-	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, false, loadCauseOtherWrite)
+	rootPM, _, err := e.getTaskQueuePartitionManager(ctx, rootPartition, true, loadCauseOtherWrite)
 	if err != nil {
 		return nil, err
-	}
-	if rootPM == nil {
-		// Root not loaded means no pending polls anywhere — child partitions loading
-		// triggers root to load via user data fetch chain.
-		e.logger.Debug("Skipping poll cancellation fan-out: root partition not loaded",
-			tag.WorkflowNamespaceID(request.GetNamespaceId()),
-			tag.TaskQueueName(rootPartition.TaskQueue().Name()),
-			tag.TaskQueueType(request.GetTaskQueueType()),
-			tag.NewStringTag("worker-instance-key", request.GetWorkerInstanceKey()),
-		)
-		return &matchingservice.CancelOutstandingWorkerPollsResponse{}, nil
 	}
 	// Ephemeral data carries the real read partition count once dynamic partitioning is active.
 	numPartitions := int(rootPM.GetUserDataManager().PartitionScale().GetRead())
@@ -3289,6 +3276,16 @@ type nexusResult struct {
 	internalError            error
 }
 
+func (e *matchingEngineImpl) minDispatchTaskTimeout(nsName string, request *matchingservice.DispatchNexusTaskRequest) time.Duration {
+	// All worker commands allow the shorter dispatch buffer. Currently only WHN uses a
+	// short dispatch deadline: it is entirely in memory and fire-and-forget. Activity
+	// cancellation is persisted in the History task queue and keeps its longer dispatch timeout.
+	if request.GetTaskQueue().GetKind() == enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS {
+		return e.config.LatencySensitiveMinDispatchTimeout(nsName)
+	}
+	return e.config.MinDispatchTaskTimeout(nsName)
+}
+
 func (e *matchingEngineImpl) DispatchNexusTask(ctx context.Context, request *matchingservice.DispatchNexusTaskRequest) (*matchingservice.DispatchNexusTaskResponse, error) {
 	partition, err := tqid.PartitionFromProto(request.GetTaskQueue(), request.GetNamespaceId(), enumspb.TASK_QUEUE_TYPE_NEXUS)
 	if err != nil {
@@ -3307,7 +3304,7 @@ func (e *matchingEngineImpl) DispatchNexusTask(ctx context.Context, request *mat
 		return nil, err
 	}
 	// Buffer the deadline so we can still respond with timeout if we hit the deadline while dispatching
-	ctx, cancel := contextutil.WithDeadlineBuffer(ctx, matching.DefaultTimeout, e.config.MinDispatchTaskTimeout(ns.Name().String()))
+	ctx, cancel := contextutil.WithDeadlineBuffer(ctx, matching.DefaultTimeout, e.minDispatchTaskTimeout(ns.Name().String(), request))
 	defer cancel()
 
 	// First allocate a result channel and register it so that when the task is completed locally (without forwarding) the
@@ -3598,10 +3595,12 @@ func (e *matchingEngineImpl) notifyNexusEndpointsOwnershipChange() {
 	e.nexusEndpointClient.notifyOwnershipChanged(isOwner)
 }
 
-func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, batch []*userDataUpdate) error {
+// applyUserDataUpdateBatch writes a batch of user data updates in one persistence request and
+// returns one result per item, in the same order as batch.
+func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceID namespace.ID, batch []*userDataUpdate) []error {
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	// TODO: should use namespace name here
-	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceId.String()))
+	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceID.String()))
 	defer cancel()
 
 	// convert to map
@@ -3610,16 +3609,30 @@ func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, 
 		updatesMap[update.taskQueue] = &update.update
 	}
 
+	// If the batch has several updates for one task queue, only the last one is in the map.
+	// The others are not written.
+	results := make([]error, len(batch))
+	for i, update := range batch {
+		if updatesMap[update.taskQueue] != &update.update {
+			results[i] = errUserDataUpdateSuperseded
+		}
+	}
+
 	err := e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
-		NamespaceID: namespaceId.String(),
+		NamespaceID: namespaceID.String(),
 		Updates:     updatesMap,
 	})
 	for _, update := range batch {
 		if update.replicationInfo != nil {
-			e.emitUserDataReplicationTargetWrite(namespaceId, update, updatesMap[update.taskQueue] == &update.update, err)
+			e.emitUserDataReplicationTargetWrite(namespaceID, update, updatesMap[update.taskQueue] == &update.update, err)
 		}
 	}
-	return err
+	for i := range results {
+		if results[i] == nil {
+			results[i] = err
+		}
+	}
+	return results
 }
 
 func (e *matchingEngineImpl) emitUserDataReplicationTargetWrite(

@@ -70,6 +70,16 @@ const (
 	BatchTypeUnpauseActivities = "unpause_activities"
 	// BatchTypeUpdateActivitiesOptions is batch type for updating the options of activities
 	BatchTypeUpdateActivitiesOptions = "update_activity_options"
+
+	// Nexus operation batch operation memo type strings. Each operation is
+	// suffixed with the execution type it targets (nexus operations).
+
+	// BatchTypeTerminateNexusOperations is batch type for terminating nexus operations
+	BatchTypeTerminateNexusOperations = "terminate_nexus_operations"
+	// BatchTypeCancelNexusOperations is batch type for canceling nexus operations
+	BatchTypeCancelNexusOperations = "cancel_nexus_operations"
+	// BatchTypeDeleteNexusOperations is batch type for deleting nexus operations
+	BatchTypeDeleteNexusOperations = "delete_nexus_operations"
 )
 
 var (
@@ -104,12 +114,12 @@ type (
 	task struct {
 		// the workflow execution to process
 		executionInfo *workflowpb.WorkflowExecutionInfo
-		// the activity target execution to process, set instead of
-		// executionInfo for activity batch operations (terminate/cancel/delete activities)
+		// the non-workflow target execution to process, set instead of
+		// executionInfo for batch operations that target them (e.g. terminate/cancel/delete activities)
 		targetExecution *commonpb.Execution
 		// the execution to process for an admin batch across all namespaces, set instead of executionInfo
 		crossNamespaceExecutionInfo *adminservice.VisibilityExecutionInfo
-		// the number of attempts to process the workflow execution
+		// the number of attempts to process the execution
 		attempts int
 		// reference to the page this task belongs to (for tracking page completion)
 		page *page
@@ -176,6 +186,23 @@ func attachBatchOperationStats(ctx workflow.Context, result HeartBeatDetails) er
 	return workflow.UpsertMemo(ctx, memo)
 }
 
+// TargetExecutionTypeForRequest returns the type of execution the request's
+// operation targets.
+func TargetExecutionTypeForRequest(request *workflowservice.StartBatchOperationRequest) enumspb.ExecutionType {
+	switch request.GetOperation().(type) {
+	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
+		return enumspb.EXECUTION_TYPE_ACTIVITY
+	case *workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
+		return enumspb.EXECUTION_TYPE_NEXUS_OPERATION
+	default:
+		return enumspb.EXECUTION_TYPE_WORKFLOW
+	}
+}
+
 // nolint:revive,cognitive-complexity
 func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) error {
 	numTargetSelectors := 0
@@ -210,16 +237,8 @@ func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) 
 		return serviceerror.NewInvalidArgument("visibility query, executions, and target executions are mutually exclusive")
 	}
 	if targetExecutions := params.GetTargetExecutions(); len(targetExecutions) > 0 {
-		// TerminateActivitiesOperation/DeleteActivitiesOperation/CancelActivitiesOperation
-		// target standalone activity executions; every other operation targets workflow
-		// executions. Reject target executions that do not match the operation.
-		expectedType := enumspb.EXECUTION_TYPE_WORKFLOW
-		switch params.GetOperation().(type) {
-		case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
-			*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
-			*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
-			expectedType = enumspb.EXECUTION_TYPE_ACTIVITY
-		}
+		// Reject target executions that do not match the operation.
+		expectedType := TargetExecutionTypeForRequest(params)
 		for i, execution := range targetExecutions {
 			if execution.GetType() != expectedType {
 				return serviceerror.NewInvalidArgumentf(
@@ -238,7 +257,10 @@ func ValidateBatchOperation(params *workflowservice.StartBatchOperationRequest) 
 	switch op := params.GetOperation().(type) {
 	case *workflowservice.StartBatchOperationRequest_TerminateActivitiesOperation,
 		*workflowservice.StartBatchOperationRequest_DeleteActivitiesOperation,
-		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation:
+		*workflowservice.StartBatchOperationRequest_CancelActivitiesOperation,
+		*workflowservice.StartBatchOperationRequest_TerminateNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_CancelNexusOperationsOperation,
+		*workflowservice.StartBatchOperationRequest_DeleteNexusOperationsOperation:
 		return nil
 	case *workflowservice.StartBatchOperationRequest_SignalOperation:
 		if op.SignalOperation.GetSignal() == "" {

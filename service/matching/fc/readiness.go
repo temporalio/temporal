@@ -2,13 +2,17 @@ package fc
 
 import (
 	"cmp"
+	"context"
 	"hash/maphash"
 	"reflect"
 	"slices"
 	"sync"
+	"time"
 
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
+	"go.temporal.io/server/common/goro"
 	"go.temporal.io/server/common/namespace"
 )
 
@@ -21,8 +25,8 @@ type (
 	Readiness struct {
 		timeSource               clock.TimeSource
 		concurrencyServiceClient fcpb.ConcurrencyServiceClient
-		seed                     maphash.Seed
 		config                   readinessConfig
+		createdAt                time.Time
 
 		// Readiness state sharding and locking:
 		//
@@ -35,6 +39,10 @@ type (
 		// relations can't cross namespaces, so this is safe. Each shard uses a mutex to
 		// synchronize access to its maps.
 		shards [readinessStateShards]readinessShard
+
+		seed maphash.Seed
+
+		cleanupHandle *goro.Handle
 	}
 
 	readinessShard struct {
@@ -44,21 +52,24 @@ type (
 		// localLimiterState.
 		lock sync.Mutex
 
-		localLimiters       map[string]*localLimiterState // key is nsID+key
-		concurrencyLimiters map[string]*concurrencyState  // key is nsID+key
+		// for LIMITER_TYPE_CONCURRENCY
+		concurrencyLimiters map[string]*concurrencyState // key is nsID+key
+		// for LIMITER_TYPE_LOCAL_RATE_LIMIT
+		localLimiters map[string]*localLimiterState // key is nsID+key
 
 		// forward map, sorted by <pri, pointer(cb)>
 		fwd map[limiterState][]fwdMapEntry
 		// reverse map, sorted by <pointer(limiter)>
 		rev map[ReadinessCallback][]revMapEntry
 
+		gcList  limiterGCList
+		created uint64
 		stopped bool
 
-		// syncScratch is reused by syncLimiter to avoid an allocation per call. It's only used
+		// syncScratch is reused by syncLimiterLocked to avoid an allocation per call. It's only used
 		// with lock held, and syncLocked must not hold on to it.
 		syncScratch readinessSyncUpdate
 
-		// TODO(fc): clean up caches of idle/stale state
 		// TODO(fc): gauges for size of cache
 		// TODO(fc): limit active waiters, add suspended state, etc.
 	}
@@ -71,13 +82,30 @@ type (
 		limiter limiterState
 		pri     wakePriority
 	}
+	limiterStateBase struct {
+		rs     *readinessShard
+		mapKey string
+		prev   *limiterStateBase
+		next   *limiterStateBase
+		pins   int32
+		// Namespace IDs are UUIDs; keep their boundary so RPCs can share the map key storage.
+		namespaceLen uint16
+		limiterType  uint16 // enumsspb.LimiterType
+	}
 
 	limiterState interface {
+		base() *limiterStateBase
+
 		// After any call to update(), Readiness will call syncLocked with a readinessSyncUpdate
 		// containing a list of waiters. syncLocked may call wake on the readinessSyncUpdate to
 		// wake some of the waiters, and then it should update any asynchronous resources based
 		// on the remaining waiters.
 		syncLocked(*readinessSyncUpdate)
+
+		// droppableLocked should return true if this limiter can be dropped without disruption
+		// or information loss. It will only be called on limiters that have no waiters and no
+		// pins.
+		droppableLocked(gcParameters) bool
 	}
 
 	readinessSyncUpdate struct {
@@ -105,15 +133,16 @@ func NewReadiness(
 ) *Readiness {
 	r := &Readiness{
 		timeSource:               timeSource,
-		concurrencyServiceClient: concurrencyServiceClient,
 		seed:                     maphash.MakeSeed(),
+		concurrencyServiceClient: concurrencyServiceClient,
 		config:                   config,
+		createdAt:                timeSource.Now(),
 	}
 	for i := range r.shards {
 		rs := &r.shards[i]
 		rs.r = r
-		rs.localLimiters = make(map[string]*localLimiterState)
 		rs.concurrencyLimiters = make(map[string]*concurrencyState)
+		rs.localLimiters = make(map[string]*localLimiterState)
 		rs.fwd = make(map[limiterState][]fwdMapEntry)
 		rs.rev = make(map[ReadinessCallback][]revMapEntry)
 	}
@@ -128,7 +157,15 @@ func (r *Readiness) getShard(nsID namespace.ID) *readinessShard {
 	return &r.shards[r.getShardIdx(nsID)]
 }
 
+func (r *Readiness) Start() {
+	r.cleanupHandle = goro.NewHandle(context.Background()).Go(r.cleanupLoop)
+}
+
 func (r *Readiness) Stop() {
+	if r.cleanupHandle != nil {
+		r.cleanupHandle.Cancel()
+		<-r.cleanupHandle.Done()
+	}
 	for i := range r.shards {
 		r.shards[i].stop()
 	}
@@ -142,14 +179,17 @@ func (rs *readinessShard) stop() {
 	clear(rs.fwd)
 	clear(rs.rev)
 	var rsu readinessSyncUpdate
-	for _, v := range rs.localLimiters {
-		v.syncLocked(&rsu)
-	}
-	clear(rs.localLimiters)
 	for _, v := range rs.concurrencyLimiters {
 		v.syncLocked(&rsu)
 	}
 	clear(rs.concurrencyLimiters)
+	for _, v := range rs.localLimiters {
+		v.syncLocked(&rsu)
+	}
+	clear(rs.localLimiters)
+	for rs.gcList.head != nil {
+		rs.gcList.remove(rs.gcList.head)
+	}
 }
 
 func (r *Readiness) CancelAllCallbacks(nsID namespace.ID, cb ReadinessCallback) {
@@ -192,6 +232,7 @@ func (rs *readinessShard) syncLimiterLocked(limiter limiterState, toNotify *defe
 		rs.removeEdgeLocked(limiter, fEnt.cb)
 		toNotify.add(fEnt.cb)
 	}
+	rs.updateGCListLocked(limiter)
 }
 
 func (rs *readinessShard) addEdgeLocked(limiter limiterState, cb ReadinessCallback, pri wakePriority) {
@@ -309,4 +350,68 @@ func revMapEntryCmp(a, b revMapEntry) int {
 		reflect.ValueOf(a.limiter).Pointer(),
 		reflect.ValueOf(b.limiter).Pointer(),
 	)
+}
+
+func (b *limiterStateBase) base() *limiterStateBase {
+	return b
+}
+
+func (rs *readinessShard) pinLocked(limiter limiterState) {
+	b := limiter.base()
+	if b.prev != nil || rs.gcList.head == b {
+		rs.gcList.remove(b)
+	}
+	b.pins++
+}
+
+func (rs *readinessShard) unpin(limiter limiterState) {
+	rs.lock.Lock()
+	defer rs.lock.Unlock()
+	limiter.base().pins--
+	rs.updateGCListLocked(limiter)
+}
+
+func (rs *readinessShard) updateGCListLocked(limiter limiterState) {
+	b := limiter.base()
+	listed := b.prev != nil || rs.gcList.head == b
+	eligible := !rs.stopped && b.pins == 0 && len(rs.fwd[limiter]) == 0
+	if eligible && !listed {
+		rs.gcList.pushBack(b)
+	} else if !eligible && listed {
+		rs.gcList.remove(b)
+	}
+}
+
+func (r *Readiness) elapsedSeconds(now time.Time) int32 {
+	return int32(now.Sub(r.createdAt) / time.Second)
+}
+
+func (b *limiterStateBase) namespaceID() namespace.ID {
+	return namespace.ID(b.mapKey[:b.namespaceLen])
+}
+
+func (b *limiterStateBase) limiterKey() string {
+	return b.mapKey[b.namespaceLen:]
+}
+
+func (b *limiterStateBase) limiterLocked() limiterState {
+	switch enumsspb.LimiterType(b.limiterType) {
+	case enumsspb.LIMITER_TYPE_CONCURRENCY:
+		return b.rs.concurrencyLimiters[b.mapKey]
+	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
+		return b.rs.localLimiters[b.mapKey]
+	default:
+		return nil
+	}
+}
+
+func (b *limiterStateBase) deleteLocked() {
+	switch enumsspb.LimiterType(b.limiterType) {
+	case enumsspb.LIMITER_TYPE_CONCURRENCY:
+		delete(b.rs.concurrencyLimiters, b.mapKey)
+	case enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT:
+		delete(b.rs.localLimiters, b.mapKey)
+	default:
+		// Unknown limiter types have no cache entry.
+	}
 }

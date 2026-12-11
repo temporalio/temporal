@@ -1720,12 +1720,14 @@ func (s *historyBuilderSuite) testAppendFlushFinishEventWithoutBufferSingleBatch
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        [][]*historypb.HistoryEvent{{event1, event2}},
-		DBClearBuffer:          false,
-		DBBufferBatch:          nil,
-		MemBufferBatch:         nil,
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: [][]*historypb.HistoryEvent{{event1, event2}},
+		DBClearBuffer:   false,
+		DBBufferBatch:   nil,
+		MemBufferBatch:  nil,
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -1801,11 +1803,13 @@ func (s *historyBuilderSuite) testAppendFlushFinishEventWithoutBufferMultiBatch(
 			{event21, event22},
 			{event31, event32},
 		},
-		DBClearBuffer:          false,
-		DBBufferBatch:          nil,
-		MemBufferBatch:         nil,
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBClearBuffer:  false,
+		DBBufferBatch:  nil,
+		MemBufferBatch: nil,
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -1833,12 +1837,14 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithoutDBBuf
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        nil,
-		DBClearBuffer:          false,
-		DBBufferBatch:          []*historypb.HistoryEvent{event1, event2},
-		MemBufferBatch:         []*historypb.HistoryEvent{event1, event2},
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: nil,
+		DBClearBuffer:   false,
+		DBBufferBatch:   []*historypb.HistoryEvent{event1, event2},
+		MemBufferBatch:  []*historypb.HistoryEvent{event1, event2},
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -1866,12 +1872,14 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithoutDBBuf
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        [][]*historypb.HistoryEvent{{event1, event2}},
-		DBClearBuffer:          false,
-		DBBufferBatch:          nil,
-		MemBufferBatch:         nil,
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: [][]*historypb.HistoryEvent{{event1, event2}},
+		DBClearBuffer:   false,
+		DBBufferBatch:   nil,
+		MemBufferBatch:  nil,
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -1897,12 +1905,14 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithoutBuffer_WithDBBuf
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        nil,
-		DBClearBuffer:          false,
-		DBBufferBatch:          nil,
-		MemBufferBatch:         []*historypb.HistoryEvent{event1, event2},
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: nil,
+		DBClearBuffer:   false,
+		DBBufferBatch:   nil,
+		MemBufferBatch:  []*historypb.HistoryEvent{event1, event2},
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -1928,12 +1938,14 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithoutBuffer_WithDBBuf
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        [][]*historypb.HistoryEvent{{event1, event2}},
-		DBClearBuffer:          true,
-		DBBufferBatch:          nil,
-		MemBufferBatch:         nil,
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: [][]*historypb.HistoryEvent{{event1, event2}},
+		DBClearBuffer:   true,
+		DBBufferBatch:   nil,
+		MemBufferBatch:  nil,
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -1966,12 +1978,14 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithDBBuffer
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        nil,
-		DBClearBuffer:          false,
-		DBBufferBatch:          []*historypb.HistoryEvent{event1, event2},
-		MemBufferBatch:         []*historypb.HistoryEvent{event0, event1, event2},
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: nil,
+		DBClearBuffer:   false,
+		DBBufferBatch:   []*historypb.HistoryEvent{event1, event2},
+		MemBufferBatch:  []*historypb.HistoryEvent{event0, event1, event2},
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -2004,12 +2018,14 @@ func (s *historyBuilderSuite) TestAppendFlushFinishEvent_WithBuffer_WithDBBuffer
 	s.assertEventIDTaskID(historyMutation)
 
 	s.Equal(&HistoryMutation{
-		DBEventsBatches:        [][]*historypb.HistoryEvent{{event0, event1, event2}},
-		DBClearBuffer:          true,
-		DBBufferBatch:          nil,
-		MemBufferBatch:         nil,
-		ScheduledIDToStartedID: make(map[int64]int64),
-		RequestIDToEventID:     make(map[string]int64),
+		DBEventsBatches: [][]*historypb.HistoryEvent{{event0, event1, event2}},
+		DBClearBuffer:   true,
+		DBBufferBatch:   nil,
+		MemBufferBatch:  nil,
+		BufferedEventIDs: BufferedEventIDs{
+			ScheduledIDToStartedID:   make(map[int64]int64),
+			LegacyRequestIDToEventID: make(map[string]int64),
+		},
 	}, historyMutation)
 }
 
@@ -2633,6 +2649,24 @@ func (s *historyBuilderSuite) TestAddWorkflowExecutionTimeSkippingTransitionedEv
 		s.True(attrs.DisabledAfterFastForward)
 		s.True(event.WorkerMayIgnore)
 	})
+
+	for _, tc := range []struct {
+		name        string
+		targetDelay time.Duration
+	}{
+		{name: "PastTargetIsClamped", targetDelay: -time.Second},
+		{name: "CurrentTargetIsPreserved"},
+	} {
+		s.Run(tc.name, func() {
+			event := s.historyBuilder.AddWorkflowExecutionTimeSkippingTransitionedEvent(s.now.Add(tc.targetDelay), true)
+
+			protorequire.ProtoEqual(s.T(), &historypb.WorkflowExecutionTimeSkippingTransitionedEventAttributes{
+				TargetTime:               timestamppb.New(s.now),
+				WallClockTime:            timestamppb.New(s.now),
+				DisabledAfterFastForward: true,
+			}, event.GetWorkflowExecutionTimeSkippingTransitionedEventAttributes())
+		})
+	}
 }
 
 func (s *historyBuilderSuite) payloadEncode(value any) (*commonpb.Payload, error) {
@@ -2667,7 +2701,7 @@ func (s *historyBuilderSuite) flush() *historypb.HistoryEvent {
 	historyMutation, err := s.historyBuilder.Finish(false)
 	s.NoError(err)
 	s.assertEventIDTaskID(historyMutation)
-	s.Equal(make(map[int64]int64), historyMutation.ScheduledIDToStartedID)
+	s.Equal(make(map[int64]int64), historyMutation.BufferedEventIDs.ScheduledIDToStartedID)
 
 	if !hasBufferEvents {
 		s.Equal(1, len(historyMutation.DBEventsBatches))
@@ -2823,7 +2857,7 @@ func (s *historyBuilderSuite) TestEventStore_FlushBufferRolloverProducesMultiple
 		b.memBufferBatch = append(b.memBufferBatch, makeBufferedEvent(500))
 	}
 
-	_, _ = b.FlushBufferToCurrentBatch()
+	b.FlushBufferToCurrentBatch()
 
 	s.Len(b.memEventsBatches, 2)
 	s.Len(b.memEventsBatches[0], 2)

@@ -12,7 +12,7 @@ var Module = fx.Options(
 	flowcontrol.MatchingModule,
 	fx.Provide(readinessProvider),
 	fx.Invoke(func(lc fx.Lifecycle, readiness *Readiness) {
-		lc.Append(fx.StopHook(readiness.Stop))
+		lc.Append(fx.StartStopHook(readiness.Start, readiness.Stop))
 	}),
 )
 

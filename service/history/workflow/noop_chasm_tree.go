@@ -26,6 +26,14 @@ func (*noopChasmTree) CloseTransactionIfClean(bool) (bool, error) {
 	return true, nil
 }
 
+func (*noopChasmTree) PrepareCloseTransaction(context.Context, bool) error {
+	return nil
+}
+
+func (*noopChasmTree) FinishCloseTransaction(context.Context, bool) (chasm.NodesMutation, error) {
+	return chasm.NodesMutation{}, nil
+}
+
 func (*noopChasmTree) Snapshot(*persistencespb.VersionedTransition) chasm.NodesSnapshot {
 	return chasm.NodesSnapshot{}
 }
@@ -51,6 +59,12 @@ func (*noopChasmTree) RefreshTasks() error {
 }
 
 func (*noopChasmTree) MarkTotalTimeSkippedUpdatedInPassive() {}
+
+func (*noopChasmTree) MarkNeedsTimeSkippingTaskRegenForWorkflows() {}
+
+func (*noopChasmTree) FindTimeSkippingTarget(chasm.Context) *chasm.TimeSkippingTransition {
+	return &chasm.TimeSkippingTransition{}
+}
 
 func (*noopChasmTree) IsStateDirty() bool {
 	return false
@@ -111,6 +125,14 @@ func (*noopChasmTree) ExecuteSideEffectDiscardTask(
 	validate func(chasm.NodeBackend, chasm.Context, chasm.Component) error,
 ) error {
 	return nil
+}
+
+func (*noopChasmTree) ScheduleMemoryWakeup() error {
+	return nil
+}
+
+func (*noopChasmTree) RunMemoryWakeup(context.Context, time.Time) (chasm.MemoryWakeupResult, error) {
+	return chasm.MemoryWakeupResult{}, nil
 }
 
 func (*noopChasmTree) ValidateSideEffectTask(
