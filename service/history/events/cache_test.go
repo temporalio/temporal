@@ -435,6 +435,70 @@ func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
 	}
 }
 
+func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	mockEM := persistence.NewMockExecutionManager(ctrl)
+	c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), 4*1024, time.Minute, false)
+
+	key := testEventKey(
+		namespace.ID("events-cache-oversized-replace-ns"),
+		"events-cache-oversized-replace-wf",
+		"events-cache-oversized-replace-run",
+		8,
+		shardUUID,
+	)
+	staleEvent := &historypb.HistoryEvent{
+		EventId:   8,
+		Version:   common.EmptyVersion,
+		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+				ActivityId:   "discarded-activity-D",
+				ActivityType: &commonpb.ActivityType{Name: "activity-D"},
+			},
+		},
+	}
+	replacementEvent := &historypb.HistoryEvent{
+		EventId:   8,
+		Version:   common.EmptyVersion,
+		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+				ActivityId:   "retried-activity-A",
+				ActivityType: &commonpb.ActivityType{Name: "activity-A"},
+				Input: &commonpb.Payloads{
+					Payloads: []*commonpb.Payload{
+						{
+							Metadata: map[string][]byte{"encoding": []byte("binary/plain")},
+							Data:     make([]byte, 8*1024),
+						},
+					},
+				},
+			},
+		},
+	}
+
+	c.PutEvent(key, staleEvent)
+	require.NotNil(t, c.Get(key))
+	require.Positive(t, c.Size())
+
+	// Oversized replacement must evict the stale entry rather than leaving it readable.
+	c.PutEvent(key, replacementEvent)
+	require.Nil(t, c.Get(key))
+	require.Zero(t, c.Size())
+
+	mockEM.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(
+		&persistence.ReadHistoryBranchResponse{
+			HistoryEvents: []*historypb.HistoryEvent{replacementEvent},
+		}, nil).Times(1)
+
+	got, err := c.GetEvent(t.Context(), 10, key, 1, []byte("branch-token"))
+	require.NoError(t, err)
+	require.Same(t, replacementEvent, got)
+}
+
 func makeJSONPayload(data string) *commonpb.Payload {
 	return &commonpb.Payload{
 		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
@@ -461,13 +525,15 @@ func TestEventsCacheHeapBound(t *testing.T) {
 	cases := []struct {
 		name           string
 		insertCount    int
+		minLiveEntries int
 		maxLiveEntries int
 		template       *historypb.HistoryEvent
 	}{
 		{
 			name:           "timer_started",
 			insertCount:    6000,
-			maxLiveEntries: 2500,
+			minLiveEntries: 900,
+			maxLiveEntries: 2000,
 			template: &historypb.HistoryEvent{
 				EventId:   5,
 				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
@@ -486,7 +552,8 @@ func TestEventsCacheHeapBound(t *testing.T) {
 		{
 			name:           "activity_scheduled_with_headers",
 			insertCount:    2000,
-			maxLiveEntries: 600,
+			minLiveEntries: 150,
+			maxLiveEntries: 400,
 			template: &historypb.HistoryEvent{
 				EventId:   10,
 				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
@@ -530,7 +597,8 @@ func TestEventsCacheHeapBound(t *testing.T) {
 		{
 			name:           "workflow_started_rich",
 			insertCount:    1200,
-			maxLiveEntries: 400,
+			minLiveEntries: 100,
+			maxLiveEntries: 300,
 			template: &historypb.HistoryEvent{
 				EventId:   1,
 				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
@@ -577,7 +645,8 @@ func TestEventsCacheHeapBound(t *testing.T) {
 		{
 			name:           "activity_scheduled_large_payload",
 			insertCount:    40,
-			maxLiveEntries: 20,
+			minLiveEntries: 12,
+			maxLiveEntries: 18,
 			template: &historypb.HistoryEvent{
 				EventId:   12,
 				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
@@ -620,7 +689,7 @@ func TestEventsCacheHeapBound(t *testing.T) {
 			c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), maxSize, time.Hour, false)
 			for i := range tc.insertCount {
 				key := EventKey{
-					NamespaceID: namespace.ID("00000000-0000-0000-0000-000000000001"),
+					NamespaceID: namespace.ID(fmt.Sprintf("00000000-0000-0000-0000-%012d", i)),
 					WorkflowID:  fmt.Sprintf("workflow-heap-bound-%06d", i),
 					RunID:       fmt.Sprintf("11111111-2222-3333-4444-%012d", i),
 					EventID:     int64(i + 1),
@@ -647,10 +716,10 @@ func TestEventsCacheHeapBound(t *testing.T) {
 
 			heapDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
 			require.LessOrEqual(t, cachedSize, maxSize)
-			require.LessOrEqual(t, liveEntries, tc.maxLiveEntries, "entry count should reflect real Go heap size")
-			require.LessOrEqual(t, heapDelta, int64(maxSize*2), "live HeapAlloc (%d B) exceeded 2x maxSize (%d B)", heapDelta, maxSize)
-			require.GreaterOrEqual(t, cachedSize, maxSize*3/4, "cache should remain well-utilized, not over-estimated")
-			require.Positive(t, liveEntries)
+			require.GreaterOrEqual(t, liveEntries, tc.minLiveEntries, "entry count too low: estimator is over-estimating")
+			require.LessOrEqual(t, liveEntries, tc.maxLiveEntries, "entry count too high: estimator is under-estimating")
+			require.GreaterOrEqual(t, heapDelta, int64(maxSize*6/10), "live HeapAlloc (%d B) below 0.6x maxSize (%d B): estimator is over-estimating", heapDelta, maxSize)
+			require.LessOrEqual(t, heapDelta, int64(maxSize*15/10), "live HeapAlloc (%d B) exceeded 1.5x maxSize (%d B): estimator is under-estimating", heapDelta, maxSize)
 		})
 	}
 }

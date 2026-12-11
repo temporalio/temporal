@@ -10,14 +10,15 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
+	protocolpb "go.temporal.io/api/protocol/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/server/common/namespace"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
-	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -27,13 +28,14 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 
 	t.Run("nil message and nil protoreflect", func(t *testing.T) {
 		t.Parallel()
-		require.Zero(t, estimateProtoHeap(nil, 0))
+		require.Zero(t, estimateProtoHeap(nil))
 		var nilEvent *historypb.HistoryEvent
-		require.Zero(t, estimateProtoHeap(nilEvent.ProtoReflect(), 0))
+		require.Zero(t, estimateProtoHeap(nilEvent.ProtoReflect()))
+		require.Equal(t, cacheEntryOverhead, estimateEventHeapSize(EventKey{}, nil))
 		var nilPayload *commonpb.Payload
 		require.Zero(t, estimatePayloadHeap(nilPayload))
 		var nilPayloads *commonpb.Payloads
-		require.Zero(t, estimatePayloadsHeap(nilPayloads))
+		require.Zero(t, estimateProtoHeap(nilPayloads.ProtoReflect()))
 	})
 
 	t.Run("nil elements in repeated messages", func(t *testing.T) {
@@ -57,14 +59,14 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 				},
 			},
 		}
-		sizeWithoutNil := estimateProtoHeap(evWithoutNil.ProtoReflect(), 0)
-		sizeWithNil := estimateProtoHeap(evWithNil.ProtoReflect(), 0)
+		sizeWithoutNil := estimateProtoHeap(evWithoutNil.ProtoReflect())
+		sizeWithNil := estimateProtoHeap(evWithNil.ProtoReflect())
 		// The extra nil element contributes one pointer slot in the slice, not a Link struct.
 		require.Equal(t, sizeWithoutNil+ptrSize, sizeWithNil)
 
 		psWithoutNil := &commonpb.Payloads{Payloads: []*commonpb.Payload{makeJSONPayload(`"ok"`)}}
 		psWithNil := &commonpb.Payloads{Payloads: []*commonpb.Payload{nil, makeJSONPayload(`"ok"`)}}
-		require.Equal(t, estimateProtoHeap(psWithoutNil.ProtoReflect(), 0)+ptrSize, estimateProtoHeap(psWithNil.ProtoReflect(), 0))
+		require.Equal(t, estimateProtoHeap(psWithoutNil.ProtoReflect())+ptrSize, estimateProtoHeap(psWithNil.ProtoReflect()))
 	})
 
 	t.Run("nil value in map of messages", func(t *testing.T) {
@@ -81,8 +83,8 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 				"ok":  makeJSONPayload(`"v"`),
 			},
 		}
-		szNil := estimateProtoHeap(hdrWithNil.ProtoReflect(), 0)
-		szPresent := estimateProtoHeap(hdrBothPresent.ProtoReflect(), 0)
+		szNil := estimateProtoHeap(hdrWithNil.ProtoReflect())
+		szPresent := estimateProtoHeap(hdrBothPresent.ProtoReflect())
 		require.Equal(t, szNil+int(unsafe.Sizeof(commonpb.Payload{})), szPresent)
 	})
 
@@ -94,7 +96,7 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 				ActivityTaskScheduledEventAttributes: nil,
 			},
 		}
-		require.Equal(t, estimateProtoHeap(emptyEv.ProtoReflect(), 0)+ptrSize, estimateProtoHeap(nilAttrEv.ProtoReflect(), 0))
+		require.Equal(t, estimateProtoHeap(emptyEv.ProtoReflect())+ptrSize, estimateProtoHeap(nilAttrEv.ProtoReflect()))
 	})
 
 	t.Run("empty containers", func(t *testing.T) {
@@ -108,7 +110,7 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 				},
 			},
 		}
-		require.Positive(t, estimateProtoHeap(ev.ProtoReflect(), 0))
+		require.Positive(t, estimateProtoHeap(ev.ProtoReflect()))
 		require.Equal(t, int(unsafe.Sizeof(commonpb.Payload{})), estimatePayloadHeap(&commonpb.Payload{
 			Metadata: map[string][]byte{},
 			Data:     []byte{},
@@ -236,16 +238,26 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Zero(t, oneofWrapperSize(fields.ByName("opt_bytes")))
 		require.Zero(t, oneofWrapperSize(fields.ByName("opt_msg")))
 
-		// Verify dynamicpb traversal exercises both real and synthetic oneofs cleanly.
-		// Note: protoreflect.ValueOfBytes clips cap to len, so r_bytes contributes len(b).
-		msg := dynamicpb.NewMessage(outerDesc)
-		msg.Set(fields.ByName("r_bytes"), protoreflect.ValueOfBytes([]byte("abcd")))
-		msg.Set(fields.ByName("opt_str"), protoreflect.ValueOfString("hello"))
-		msg.Set(fields.ByName("opt_int"), protoreflect.ValueOfInt64(42))
-		baseMsg := dynamicpb.NewMessage(outerDesc)
-		delta := estimateProtoHeap(msg, 0) - estimateProtoHeap(baseMsg, 0)
-		expectedDelta := sliceHeaderSize + len("abcd") + stringHeaderSize + len("hello") + ptrSize
-		require.Equal(t, expectedDelta, delta)
+		// Real generated Temporal API oneof wrapper structs match oneofWrapperSize.
+		timerEvFields := (&historypb.HistoryEvent{}).ProtoReflect().Descriptor().Fields()
+		require.Equal(t,
+			int(unsafe.Sizeof(historypb.HistoryEvent_TimerStartedEventAttributes{})),
+			oneofWrapperSize(timerEvFields.ByName("timer_started_event_attributes")),
+		)
+		pendingActFields := (&workflowpb.PendingActivityInfo{}).ProtoReflect().Descriptor().Fields()
+		require.Equal(t,
+			int(unsafe.Sizeof(workflowpb.PendingActivityInfo_LastIndependentlyAssignedBuildId{})),
+			oneofWrapperSize(pendingActFields.ByName("last_independently_assigned_build_id")),
+		)
+		protoMsgFields := (&protocolpb.Message{}).ProtoReflect().Descriptor().Fields()
+		require.Equal(t,
+			int(unsafe.Sizeof(protocolpb.Message_EventId{})),
+			oneofWrapperSize(protoMsgFields.ByName("event_id")),
+		)
+		verOverrideFields := (&workflowpb.VersioningOverride{}).ProtoReflect().Descriptor().Fields()
+		// bool wrapper struct has unsafe.Sizeof == 1, rounded up to Go's 8-byte minimum heap allocation.
+		require.Equal(t, 1, int(unsafe.Sizeof(workflowpb.VersioningOverride_AutoUpgrade{})))
+		require.Equal(t, ptrSize, oneofWrapperSize(verOverrideFields.ByName("auto_upgrade")))
 	})
 
 	t.Run("fieldElemSize for scalar, enum, string, bytes, message", func(t *testing.T) {
@@ -258,11 +270,50 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Equal(t, 4, fieldElemSize(protoreflect.Fixed32Kind))
 		require.Equal(t, 4, fieldElemSize(protoreflect.FloatKind))
 		require.Equal(t, 4, fieldElemSize(protoreflect.EnumKind))
+		require.Equal(t, 8, fieldElemSize(protoreflect.Int64Kind))
+		require.Equal(t, 8, fieldElemSize(protoreflect.Sint64Kind))
+		require.Equal(t, 8, fieldElemSize(protoreflect.Sfixed64Kind))
+		require.Equal(t, 8, fieldElemSize(protoreflect.Uint64Kind))
+		require.Equal(t, 8, fieldElemSize(protoreflect.Fixed64Kind))
+		require.Equal(t, 8, fieldElemSize(protoreflect.DoubleKind))
 		require.Equal(t, stringHeaderSize, fieldElemSize(protoreflect.StringKind))
 		require.Equal(t, sliceHeaderSize, fieldElemSize(protoreflect.BytesKind))
-		require.Equal(t, ptrSize, fieldElemSize(protoreflect.Int64Kind))
-		require.Equal(t, ptrSize, fieldElemSize(protoreflect.DoubleKind))
 		require.Equal(t, ptrSize, fieldElemSize(protoreflect.MessageKind))
+	})
+
+	t.Run("fast-path message field counts guard against schema drift", func(t *testing.T) {
+		t.Parallel()
+		require.Equal(t, 3, (&commonpb.Payload{}).ProtoReflect().Descriptor().Fields().Len())
+		require.Equal(t, 1, (&commonpb.Payloads{}).ProtoReflect().Descriptor().Fields().Len())
+		require.Equal(t, 2, (&timestamppb.Timestamp{}).ProtoReflect().Descriptor().Fields().Len())
+		require.Equal(t, 2, (&durationpb.Duration{}).ProtoReflect().Descriptor().Fields().Len())
+	})
+
+	t.Run("Payload.ExternalPayloads is accounted", func(t *testing.T) {
+		t.Parallel()
+		pEmpty := &commonpb.Payload{}
+		ep := &commonpb.Payload_ExternalPayloadDetails{
+			SizeBytes: 1024,
+		}
+		rawUnk := protowire.AppendTag(nil, 999, protowire.VarintType)
+		rawUnk = protowire.AppendVarint(rawUnk, 7)
+		unk := make([]byte, len(rawUnk), 512)
+		copy(unk, rawUnk)
+		epWithUnk := &commonpb.Payload_ExternalPayloadDetails{SizeBytes: 1024}
+		epWithUnk.ProtoReflect().SetUnknown(unk)
+
+		pOne := &commonpb.Payload{ExternalPayloads: []*commonpb.Payload_ExternalPayloadDetails{ep}}
+		pWithNil := &commonpb.Payload{ExternalPayloads: []*commonpb.Payload_ExternalPayloadDetails{nil, ep}}
+		extOvercap := make([]*commonpb.Payload_ExternalPayloadDetails, 1, 8)
+		extOvercap[0] = ep
+		pOvercap := &commonpb.Payload{ExternalPayloads: extOvercap}
+		pUnk := &commonpb.Payload{ExternalPayloads: []*commonpb.Payload_ExternalPayloadDetails{epWithUnk}}
+
+		expectedEpSize := int(unsafe.Sizeof(commonpb.Payload_ExternalPayloadDetails{}))
+		require.Equal(t, estimatePayloadHeap(pEmpty)+ptrSize+expectedEpSize, estimatePayloadHeap(pOne))
+		require.Equal(t, estimatePayloadHeap(pOne)+ptrSize, estimatePayloadHeap(pWithNil))
+		require.Equal(t, estimatePayloadHeap(pOne)+(8-1)*ptrSize, estimatePayloadHeap(pOvercap))
+		require.Equal(t, estimatePayloadHeap(pOne)+512, estimatePayloadHeap(pUnk))
 	})
 
 	t.Run("excess capacity on byte slices and Payloads slice", func(t *testing.T) {
@@ -278,7 +329,7 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		// Non-fast-path bytes field: protoreflect.ValueOfBytes clips cap to len, so len is counted.
 		blobSmall := &commonpb.DataBlob{Data: make([]byte, 4)}
 		blobLarge := &commonpb.DataBlob{Data: make([]byte, 4096)}
-		require.Equal(t, estimateProtoHeap(blobSmall.ProtoReflect(), 0)+(4096-4), estimateProtoHeap(blobLarge.ProtoReflect(), 0))
+		require.Equal(t, estimateProtoHeap(blobSmall.ProtoReflect())+(4096-4), estimateProtoHeap(blobLarge.ProtoReflect()))
 
 		// Payloads slice excess capacity.
 		psTight := &commonpb.Payloads{Payloads: make([]*commonpb.Payload, 1, 1)}
@@ -306,33 +357,23 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		tsBase := timestamppb.New(time.Unix(1700000000, 0))
 		tsUnk := timestamppb.New(time.Unix(1700000000, 0))
 		tsUnk.ProtoReflect().SetUnknown(unk)
-		require.Equal(t, estimateProtoHeap(tsBase.ProtoReflect(), 0)+2048, estimateProtoHeap(tsUnk.ProtoReflect(), 0))
+		require.Equal(t, estimateProtoHeap(tsBase.ProtoReflect())+2048, estimateProtoHeap(tsUnk.ProtoReflect()))
 
 		durBase := durationpb.New(time.Second)
 		durUnk := durationpb.New(time.Second)
 		durUnk.ProtoReflect().SetUnknown(unk)
-		require.Equal(t, estimateProtoHeap(durBase.ProtoReflect(), 0)+2048, estimateProtoHeap(durUnk.ProtoReflect(), 0))
+		require.Equal(t, estimateProtoHeap(durBase.ProtoReflect())+2048, estimateProtoHeap(durUnk.ProtoReflect()))
 
 		evBase := &historypb.HistoryEvent{EventId: 1}
 		evUnk := &historypb.HistoryEvent{EventId: 1}
 		evUnk.ProtoReflect().SetUnknown(unk)
-		require.Equal(t, estimateProtoHeap(evBase.ProtoReflect(), 0)+2048, estimateProtoHeap(evUnk.ProtoReflect(), 0))
+		require.Equal(t, estimateProtoHeap(evBase.ProtoReflect())+2048, estimateProtoHeap(evUnk.ProtoReflect()))
 	})
 
-	t.Run("cyclic and deeply nested Failure.Cause terminates cleanly", func(t *testing.T) {
+	t.Run("deeply nested Failure.Cause counts full chain including leaf", func(t *testing.T) {
 		t.Parallel()
-		cyclic := &failurepb.Failure{Message: "cycle"}
-		cyclic.Cause = cyclic
-		cyclicEv := &historypb.HistoryEvent{
-			Attributes: &historypb.HistoryEvent_ActivityTaskFailedEventAttributes{
-				ActivityTaskFailedEventAttributes: &historypb.ActivityTaskFailedEventAttributes{
-					Failure: cyclic,
-				},
-			},
-		}
-		require.Positive(t, estimateProtoHeap(cyclicEv.ProtoReflect(), 0))
-
-		buildChain := func(depth int) *failurepb.Failure {
+		leafMsg := string(make([]byte, 4096))
+		buildChain := func(depth int, tailMsg string) *failurepb.Failure {
 			root := &failurepb.Failure{Message: "root"}
 			cur := root
 			for range depth - 1 {
@@ -340,12 +381,14 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 				cur.Cause = next
 				cur = next
 			}
+			cur.Message = tailMsg
 			return root
 		}
-		sizeAtLimit := estimateProtoHeap(buildChain(maxProtoDepth).ProtoReflect(), 0)
-		sizePastLimit := estimateProtoHeap(buildChain(maxProtoDepth+36).ProtoReflect(), 0)
-		require.Positive(t, sizeAtLimit)
-		require.Equal(t, sizeAtLimit, sizePastLimit)
+		size64 := estimateProtoHeap(buildChain(64, "leaf").ProtoReflect())
+		size100Small := estimateProtoHeap(buildChain(100, "leaf").ProtoReflect())
+		size100Large := estimateProtoHeap(buildChain(100, leafMsg).ProtoReflect())
+		require.Greater(t, size100Small, size64)
+		require.Equal(t, size100Small+(len(leafMsg)-len("leaf")), size100Large)
 	})
 
 	t.Run("estimateMapSize boundary behavior", func(t *testing.T) {
@@ -354,13 +397,13 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Zero(t, estimateMapSize(-1, stringHeaderSize, ptrSize))
 
 		oneGroup := estimateMapSize(1, stringHeaderSize, ptrSize)
-		sevenEntries := estimateMapSize(7, stringHeaderSize, ptrSize)
 		eightEntries := estimateMapSize(8, stringHeaderSize, ptrSize)
-		require.Equal(t, oneGroup, sevenEntries)
-		require.Greater(t, eightEntries, sevenEntries)
+		nineEntries := estimateMapSize(9, stringHeaderSize, ptrSize)
+		require.Equal(t, oneGroup, eightEntries)
+		require.Greater(t, nineEntries, eightEntries)
 	})
 
-	t.Run("estimateEventHeapSize includes key overhead and strings", func(t *testing.T) {
+	t.Run("estimateEventHeapSize includes key overhead and unshared key strings", func(t *testing.T) {
 		t.Parallel()
 		shortKey := EventKey{
 			NamespaceID: namespace.ID("a"),
@@ -372,13 +415,18 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 			NamespaceID: namespace.ID("aaaaaaaaaa"),
 			WorkflowID:  "bbbbbbbbbb",
 			RunID:       "cccccccccc",
-			ShardUUID:   "dddddddddd",
+			ShardUUID:   "d",
 		}
+		longShardKey := shortKey
+		longShardKey.ShardUUID = "dddddddddddddddddddddddddddddddddddddddd"
+
 		ev := &historypb.HistoryEvent{EventId: 1}
 		shortSz := estimateEventHeapSize(shortKey, ev)
 		longSz := estimateEventHeapSize(longKey, ev)
-		require.Equal(t, shortSz+36, longSz)
-		require.GreaterOrEqual(t, shortSz, cacheEntryOverhead+4)
+		longShardSz := estimateEventHeapSize(longShardKey, ev)
+		require.Equal(t, shortSz+27, longSz)
+		require.Equal(t, shortSz, longShardSz)
+		require.GreaterOrEqual(t, shortSz, cacheEntryOverhead+3)
 	})
 }
 

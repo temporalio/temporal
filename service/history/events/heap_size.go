@@ -2,7 +2,6 @@ package events
 
 import (
 	"reflect"
-	"sync"
 	"unsafe"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -18,8 +17,9 @@ const (
 	sliceHeaderSize  = int(unsafe.Sizeof([]byte(nil)))
 
 	// Go 1.24+ SwissTable map layout on 64-bit: 48-byte map header plus
-	// power-of-two 8-slot groups (8-byte control word + 8*(key+val) slots),
-	// sized for a 7/8 max load factor.
+	// 8-slot groups (8-byte control word + 8*(key+val) slots). Small maps
+	// hold up to 8 entries in a single group; larger maps use power-of-two
+	// groups sized for a 7/8 max load factor.
 	mapHeaderSize    = 48
 	mapGroupCtrlSize = 8
 	mapGroupSlots    = 8
@@ -36,35 +36,26 @@ const (
 	payloadsStructSize  = int(unsafe.Sizeof(commonpb.Payloads{}))
 	timestampStructSize = int(unsafe.Sizeof(timestamppb.Timestamp{}))
 	durationStructSize  = int(unsafe.Sizeof(durationpb.Duration{}))
-
-	defaultMsgStructSize = 64
-	maxProtoDepth        = 64
 )
 
-// msgStructSizeCache caches reflect.Type.Size() per protoreflect.MessageDescriptor.
-var msgStructSizeCache sync.Map // protoreflect.MessageDescriptor -> int
-
 // estimateEventHeapSize estimates the Go heap bytes retained by caching (key, event):
-// the LRU entry/map/list overhead, key string backing bytes, and the reachable protobuf
-// object graph. proto.Size only counts wire bytes, which undercounts Go heap retention
-// by an order of magnitude for typical small/medium history events.
+// the LRU entry/map/list overhead, unshared key string backing bytes, and the reachable
+// protobuf object graph. ShardUUID is omitted because it references the shared shard
+// owner string rather than a per-entry heap allocation.
 func estimateEventHeapSize(key EventKey, event *historypb.HistoryEvent) int {
-	size := cacheEntryOverhead +
+	return cacheEntryOverhead +
 		len(key.NamespaceID) +
 		len(key.WorkflowID) +
 		len(key.RunID) +
-		len(key.ShardUUID)
-	if event != nil {
-		size += estimateProtoHeap(event.ProtoReflect(), 0)
-	}
-	return size
+		estimateProtoHeap(event.ProtoReflect())
 }
 
-func estimateProtoHeap(m protoreflect.Message, depth int) int {
-	if m == nil || !m.IsValid() || depth >= maxProtoDepth {
+func estimateProtoHeap(m protoreflect.Message) int {
+	if m == nil || !m.IsValid() {
 		return 0
 	}
-	switch v := m.Interface().(type) {
+	iface := m.Interface()
+	switch v := iface.(type) {
 	case *commonpb.Payload:
 		return estimatePayloadHeap(v)
 	case *commonpb.Payloads:
@@ -75,9 +66,9 @@ func estimateProtoHeap(m protoreflect.Message, depth int) int {
 		return durationStructSize + cap(m.GetUnknown())
 	}
 
-	size := msgStructSize(m) + cap(m.GetUnknown())
+	size := msgStructSize(iface) + cap(m.GetUnknown())
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
-		size += estimateProtoField(fd, v, depth)
+		size += estimateProtoField(fd, v)
 		return true
 	})
 	return size
@@ -87,38 +78,45 @@ func estimatePayloadHeap(p *commonpb.Payload) int {
 	if p == nil {
 		return 0
 	}
-	size := payloadStructSize + cap(p.Data) + cap(p.ProtoReflect().GetUnknown())
-	if n := len(p.Metadata); n > 0 {
+	size := payloadStructSize + cap(p.GetData()) + cap(p.ProtoReflect().GetUnknown())
+	metadata := p.GetMetadata()
+	if n := len(metadata); n > 0 {
 		size += estimateMapSize(n, stringHeaderSize, sliceHeaderSize)
-		for k, v := range p.Metadata {
+		for k, v := range metadata {
 			size += len(k) + cap(v)
+		}
+	}
+	if extPayloads := p.GetExternalPayloads(); cap(extPayloads) > 0 {
+		size += cap(extPayloads) * ptrSize
+		for _, ep := range extPayloads {
+			if ep != nil {
+				size += estimateProtoHeap(ep.ProtoReflect())
+			}
 		}
 	}
 	return size
 }
 
 func estimatePayloadsHeap(ps *commonpb.Payloads) int {
-	if ps == nil {
-		return 0
-	}
-	size := payloadsStructSize + cap(ps.Payloads)*ptrSize + cap(ps.ProtoReflect().GetUnknown())
-	for _, p := range ps.Payloads {
+	payloads := ps.GetPayloads()
+	size := payloadsStructSize + cap(payloads)*ptrSize + cap(ps.ProtoReflect().GetUnknown())
+	for _, p := range payloads {
 		size += estimatePayloadHeap(p)
 	}
 	return size
 }
 
-func estimateProtoField(fd protoreflect.FieldDescriptor, v protoreflect.Value, depth int) int {
+func estimateProtoField(fd protoreflect.FieldDescriptor, v protoreflect.Value) int {
 	if fd.IsList() {
-		return estimateProtoList(fd, v.List(), depth)
+		return estimateProtoList(fd, v.List())
 	}
 	if fd.IsMap() {
-		return estimateProtoMap(fd, v.Map(), depth)
+		return estimateProtoMap(fd, v.Map())
 	}
-	return oneofWrapperSize(fd) + estimateProtoValue(fd, v, depth)
+	return oneofWrapperSize(fd) + estimateProtoValue(fd, v)
 }
 
-func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List, depth int) int {
+func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List) int {
 	n := list.Len()
 	if n == 0 {
 		return 0
@@ -127,13 +125,13 @@ func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List, 
 	size := n * fieldElemSize(kind)
 	if valueHasHeapData(kind) {
 		for i := range n {
-			size += estimateProtoValue(fd, list.Get(i), depth)
+			size += estimateProtoValue(fd, list.Get(i))
 		}
 	}
 	return size
 }
 
-func estimateProtoMap(fd protoreflect.FieldDescriptor, mp protoreflect.Map, depth int) int {
+func estimateProtoMap(fd protoreflect.FieldDescriptor, mp protoreflect.Map) int {
 	n := mp.Len()
 	if n == 0 {
 		return 0
@@ -152,14 +150,14 @@ func estimateProtoMap(fd protoreflect.FieldDescriptor, mp protoreflect.Map, dept
 			size += len(mk.String())
 		}
 		if valHasHeap {
-			size += estimateProtoValue(valDesc, mv, depth)
+			size += estimateProtoValue(valDesc, mv)
 		}
 		return true
 	})
 	return size
 }
 
-func estimateProtoValue(fd protoreflect.FieldDescriptor, v protoreflect.Value, depth int) int {
+func estimateProtoValue(fd protoreflect.FieldDescriptor, v protoreflect.Value) int {
 	switch fd.Kind() {
 	case protoreflect.StringKind:
 		return len(v.String())
@@ -167,7 +165,7 @@ func estimateProtoValue(fd protoreflect.FieldDescriptor, v protoreflect.Value, d
 		// protoreflect.ValueOfBytes clips cap to len; Payload fast paths and GetUnknown use cap directly.
 		return len(v.Bytes())
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		return estimateProtoHeap(v.Message(), depth+1)
+		return estimateProtoHeap(v.Message())
 	default:
 		return 0
 	}
@@ -218,6 +216,9 @@ func fieldElemSize(kind protoreflect.Kind) int {
 		protoreflect.Uint32Kind, protoreflect.Fixed32Kind, protoreflect.FloatKind,
 		protoreflect.EnumKind:
 		return 4
+	case protoreflect.Int64Kind, protoreflect.Sint64Kind, protoreflect.Sfixed64Kind,
+		protoreflect.Uint64Kind, protoreflect.Fixed64Kind, protoreflect.DoubleKind:
+		return 8
 	case protoreflect.StringKind:
 		return stringHeaderSize
 	case protoreflect.BytesKind:
@@ -231,28 +232,23 @@ func estimateMapSize(n, keySize, valSize int) int {
 	if n <= 0 {
 		return 0
 	}
-	minGroups := (n-1)/7 + 1
 	groups := 1
-	for groups < minGroups {
-		groups <<= 1
+	if n > mapGroupSlots {
+		minGroups := (n-1)/7 + 1
+		for groups < minGroups {
+			groups <<= 1
+		}
 	}
 	return mapHeaderSize + groups*(mapGroupCtrlSize+mapGroupSlots*(keySize+valSize))
 }
 
-func msgStructSize(m protoreflect.Message) int {
-	desc := m.Descriptor()
-	if v, ok := msgStructSizeCache.Load(desc); ok {
-		if sz, ok := v.(int); ok {
-			return sz
-		}
+func msgStructSize(iface any) int {
+	t := reflect.TypeOf(iface)
+	if t == nil {
+		return 0
 	}
-	sz := defaultMsgStructSize
-	if t := reflect.TypeOf(m.Interface()); t != nil {
-		if t.Kind() == reflect.Pointer {
-			t = t.Elem()
-		}
-		sz = int(t.Size())
+	if t.Kind() == reflect.Pointer {
+		t = t.Elem()
 	}
-	msgStructSizeCache.Store(desc, sz)
-	return sz
+	return int(t.Size())
 }
