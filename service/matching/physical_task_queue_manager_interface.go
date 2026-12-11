@@ -21,7 +21,7 @@ type (
 		// StartScaleManager is called by a backlog manager of the root partition's default
 		// queue after it's loaded metadata: by the active one if there's no draining one,
 		// otherwise by the draining one (with fromDraining=true), which merges the scale state
-		// from the other table into the active one first.
+		// from its own table into the active one's scale state first.
 		StartScaleManager(scaleState *persistencespb.PartitionScaleState, fromDraining bool)
 		// UpdateScaleState is called from the scale manager to update the scale state in the db.
 		UpdateScaleState(*persistencespb.PartitionScaleState, bool) error
