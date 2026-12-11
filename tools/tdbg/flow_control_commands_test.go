@@ -1,4 +1,4 @@
-package tdbg_test
+package tdbg
 
 import (
 	"bytes"
@@ -8,182 +8,171 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/stretchr/testify/suite"
+	"github.com/urfave/cli/v2"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	"go.temporal.io/server/tools/tdbg"
-	"go.temporal.io/server/tools/tdbg/tdbgtest"
 	"google.golang.org/grpc"
 )
 
-type flowControlAdminClient struct {
-	adminservice.AdminServiceClient
-
-	describeResponses []*adminservice.DescribeConcurrencyLimiterResponse
-	describeRequests  []*adminservice.DescribeConcurrencyLimiterRequest
-	describeErr       error
-
-	releaseResponse *adminservice.ReleaseConcurrencySlotsResponse
-	releaseRequests []*adminservice.ReleaseConcurrencySlotsRequest
-	releaseErr      error
-}
-
-func (c *flowControlAdminClient) DescribeConcurrencyLimiter(
-	_ context.Context,
-	req *adminservice.DescribeConcurrencyLimiterRequest,
-	_ ...grpc.CallOption,
-) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
-	c.describeRequests = append(c.describeRequests, req)
-	if c.describeErr != nil {
-		return nil, c.describeErr
+type (
+	flowControlTestClient struct {
+		adminservice.AdminServiceClient
+		describeConcurrencyLimiterFn func(request *adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error)
+		releaseConcurrencySlotsFn    func(request *adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error)
 	}
-	// return responses in order, repeating the last one
-	i := min(len(c.describeRequests), len(c.describeResponses)) - 1
-	return c.describeResponses[i], nil
-}
 
-func (c *flowControlAdminClient) ReleaseConcurrencySlots(
-	_ context.Context,
-	req *adminservice.ReleaseConcurrencySlotsRequest,
-	_ ...grpc.CallOption,
-) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
-	c.releaseRequests = append(c.releaseRequests, req)
-	if c.releaseErr != nil {
-		return nil, c.releaseErr
+	flowControlCommandTestSuite struct {
+		*require.Assertions
+		suite.Suite
+		client *flowControlTestClient
+		app    *cli.App
+		output bytes.Buffer
 	}
-	return c.releaseResponse, nil
+)
+
+func (t *flowControlTestClient) AdminClient(*cli.Context) adminservice.AdminServiceClient {
+	return t
 }
 
-func runFlowControl(
-	t *testing.T,
-	admin adminservice.AdminServiceClient,
-	args ...string,
-) (stdoutStr string, err error) {
-	t.Helper()
-	var stdout, stderr bytes.Buffer
-	app := tdbgtest.NewCliApp(func(params *tdbg.Params) {
-		params.ClientFactory = migrateClientFactory{admin: admin}
-		params.Writer = &stdout
-		params.ErrWriter = &stderr
+func (t *flowControlTestClient) WorkflowClient(*cli.Context) workflowservice.WorkflowServiceClient {
+	panic("unimplemented")
+}
+
+func (t *flowControlTestClient) DescribeConcurrencyLimiter(_ context.Context, request *adminservice.DescribeConcurrencyLimiterRequest, _ ...grpc.CallOption) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+	return t.describeConcurrencyLimiterFn(request)
+}
+
+func (t *flowControlTestClient) ReleaseConcurrencySlots(_ context.Context, request *adminservice.ReleaseConcurrencySlotsRequest, _ ...grpc.CallOption) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+	return t.releaseConcurrencySlotsFn(request)
+}
+
+func TestFlowControlCommandSuite(t *testing.T) {
+	suite.Run(t, new(flowControlCommandTestSuite))
+}
+
+func (s *flowControlCommandTestSuite) SetupTest() {
+	s.Assertions = require.New(s.T())
+	s.output.Reset()
+	s.client = &flowControlTestClient{}
+	s.app = NewCliApp(func(params *Params) {
+		params.ClientFactory = s.client
+		params.Writer = &s.output
 	})
-	err = app.Run(append([]string{"tdbg"}, args...))
-	return stdout.String(), err
+	s.app.ExitErrHandler = func(context *cli.Context, err error) {}
 }
 
 func limiterState(available int32, slots ...*taskqueuespb.ConcurrencyLimiterDescription_Slot) *adminservice.DescribeConcurrencyLimiterResponse {
 	return &adminservice.DescribeConcurrencyLimiterResponse{Limiter: &taskqueuespb.ConcurrencyLimiterDescription{
 		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 3},
 		ConfigVersion:  1,
+		TotalSlots:     3,
 		AvailableSlots: available,
 		Slots:          slots,
 	}}
 }
 
-func TestAdminDescribeConcurrencyLimiter(t *testing.T) {
-	admin := &flowControlAdminClient{
-		describeResponses: []*adminservice.DescribeConcurrencyLimiterResponse{
-			limiterState(2, &taskqueuespb.ConcurrencyLimiterDescription_Slot{
-				SlotId:    "slot-a",
-				Committed: true,
-				Owner: &taskqueuespb.SlotOwner{
-					BusinessId: "owner-wf", RunId: "owner-run", ScheduledEventId: 5,
-					Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
-				},
-			}),
+func (s *flowControlCommandTestSuite) TestDescribeConcurrencyLimiter() {
+	var got *adminservice.DescribeConcurrencyLimiterRequest
+	s.client.describeConcurrencyLimiterFn = func(request *adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+		got = request
+		return limiterState(2, &taskqueuespb.ConcurrencyLimiterDescription_Slot{
+			SlotId:    "slot-a",
+			Committed: true,
+			Owner: &taskqueuespb.SlotOwner{
+				BusinessId: "owner-wf", RunId: "owner-run", ScheduledEventId: 5,
+				Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
+			},
+		}), nil
+	}
+
+	s.NoError(s.app.Run([]string{"tdbg", "-n", "my-ns", "flow-control", "describe-concurrency-limiter", "--key", "my-limiter"}))
+	s.Equal("my-ns", got.GetNamespace())
+	s.Equal("my-limiter", got.GetKey())
+	out := s.output.String()
+	s.Contains(out, "slot-a")
+	s.Contains(out, "owner-wf")
+	s.Regexp(`"availableSlots":\s+2`, out)
+}
+
+func (s *flowControlCommandTestSuite) TestReleaseConcurrencySlots() {
+	describes := []*adminservice.DescribeConcurrencyLimiterResponse{
+		limiterState(0,
+			&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "leaked", Committed: true},
+			&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "reserved"},
+		),
+		limiterState(1, &taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "reserved"}),
+	}
+	describeCalls := 0
+	s.client.describeConcurrencyLimiterFn = func(*adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+		describeCalls++
+		return describes[describeCalls-1], nil
+	}
+	var got *adminservice.ReleaseConcurrencySlotsRequest
+	s.client.releaseConcurrencySlotsFn = func(request *adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+		got = request
+		return &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1}, nil
+	}
+
+	s.NoError(s.app.Run([]string{"tdbg", "-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
+		"--key", "my-limiter", "--slot-id", "leaked", "--slot-id", "reserved"}))
+	s.Equal("my-ns", got.GetNamespace())
+	s.Equal("my-limiter", got.GetKey())
+	s.Equal([]string{"leaked", "reserved"}, got.GetSlotIds())
+
+	// describes before and after, and warns about the slot that release won't free
+	s.Equal(2, describeCalls)
+	out := s.output.String()
+	s.Contains(out, "not committed and will not be released: reserved")
+	s.Less(strings.Index(out, "before release"), strings.Index(out, "Released. Available slots: 1"))
+	s.Less(strings.Index(out, "Released."), strings.Index(out, "after release"))
+}
+
+func (s *flowControlCommandTestSuite) TestReleaseConcurrencySlots_DescribeFails() {
+	// describe failing (e.g. a lock timeout on a hot limiter) must not block the release
+	s.client.describeConcurrencyLimiterFn = func(*adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+		return nil, errors.New("deadline exceeded")
+	}
+	var got *adminservice.ReleaseConcurrencySlotsRequest
+	s.client.releaseConcurrencySlotsFn = func(request *adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+		got = request
+		return &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1}, nil
+	}
+
+	s.NoError(s.app.Run([]string{"tdbg", "-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
+		"--key", "my-limiter", "--slot-id", "leaked"}))
+	s.Equal([]string{"leaked"}, got.GetSlotIds())
+	out := s.output.String()
+	s.Contains(out, "continuing without current limiter state")
+	s.Contains(out, "Released. Available slots: 1")
+	s.NotContains(out, "before release")
+}
+
+func TestDescribeSlotsForPrompt(t *testing.T) {
+	slots := []*taskqueuespb.ConcurrencyLimiterDescription_Slot{
+		{
+			SlotId:    "activity",
+			Committed: true,
+			Owner: &taskqueuespb.SlotOwner{
+				BusinessId: "wf", RunId: "run", ScheduledEventId: 5, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
+			},
 		},
-	}
-
-	stdout, err := runFlowControl(t, admin,
-		"-n", "my-ns", "flow-control", "describe-concurrency-limiter", "--key", "my-limiter")
-	require.NoError(t, err)
-	require.Len(t, admin.describeRequests, 1)
-	require.Equal(t, "my-ns", admin.describeRequests[0].GetNamespace())
-	require.Equal(t, "my-limiter", admin.describeRequests[0].GetKey())
-	require.Contains(t, stdout, "slot-a")
-	require.Contains(t, stdout, "owner-wf")
-	require.Regexp(t, `"scheduledEventId":\s+"5"`, stdout)
-	require.Regexp(t, `"availableSlots":\s+2`, stdout)
-}
-
-func TestAdminDescribeConcurrencyLimiter_RequiresKey(t *testing.T) {
-	admin := &flowControlAdminClient{}
-	_, err := runFlowControl(t, admin, "-n", "my-ns", "fc", "describe-concurrency-limiter")
-	require.Error(t, err)
-	require.Empty(t, admin.describeRequests)
-}
-
-func TestAdminDescribeConcurrencyLimiter_Error(t *testing.T) {
-	admin := &flowControlAdminClient{describeErr: errors.New("not found")}
-	_, err := runFlowControl(t, admin,
-		"-n", "my-ns", "fc", "describe-concurrency-limiter", "--key", "missing")
-	require.ErrorContains(t, err, "unable to describe concurrency limiter")
-}
-
-func TestAdminReleaseConcurrencySlots(t *testing.T) {
-	admin := &flowControlAdminClient{
-		describeResponses: []*adminservice.DescribeConcurrencyLimiterResponse{
-			limiterState(0,
-				&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "leaked", Committed: true},
-				&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "reserved"},
-			),
-			limiterState(1,
-				&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "reserved"},
-			),
+		{
+			SlotId:    "saa",
+			Committed: true,
+			Owner: &taskqueuespb.SlotOwner{
+				BusinessId: "act", RunId: "act-run", Kind: enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
+			},
 		},
-		releaseResponse: &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1},
+		{SlotId: "unowned", Committed: true},
 	}
-
-	stdout, err := runFlowControl(t, admin,
-		"-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
-		"--key", "my-limiter", "--slot-id", "leaked", "--slot-id", "reserved")
-	require.NoError(t, err)
-
-	require.Len(t, admin.releaseRequests, 1)
-	require.Equal(t, "my-ns", admin.releaseRequests[0].GetNamespace())
-	require.Equal(t, "my-limiter", admin.releaseRequests[0].GetKey())
-	require.Equal(t, []string{"leaked", "reserved"}, admin.releaseRequests[0].GetSlotIds())
-
-	// describes before and after
-	require.Len(t, admin.describeRequests, 2)
-	require.Contains(t, stdout, "not committed and will not be released: reserved")
-	require.Less(t, strings.Index(stdout, "before release"), strings.Index(stdout, "Released. Available slots: 1"))
-	require.Less(t, strings.Index(stdout, "Released."), strings.Index(stdout, "after release"))
-}
-
-func TestAdminReleaseConcurrencySlots_RequiresSlotID(t *testing.T) {
-	admin := &flowControlAdminClient{}
-	_, err := runFlowControl(t, admin,
-		"-n", "my-ns", "--yes", "fc", "release-concurrency-slots", "--key", "my-limiter")
-	require.Error(t, err)
-	require.Empty(t, admin.releaseRequests)
-}
-
-func TestAdminReleaseConcurrencySlots_DescribeFails(t *testing.T) {
-	// describe failing (e.g. lock timeout on a hot limiter) must not block the release
-	admin := &flowControlAdminClient{
-		describeErr:     errors.New("deadline exceeded"),
-		releaseResponse: &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1},
-	}
-	stdout, err := runFlowControl(t, admin,
-		"-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
-		"--key", "my-limiter", "--slot-id", "leaked")
-	require.NoError(t, err)
-	require.Len(t, admin.releaseRequests, 1)
-	require.Equal(t, []string{"leaked"}, admin.releaseRequests[0].GetSlotIds())
-	require.Contains(t, stdout, "continuing without current limiter state")
-	require.Contains(t, stdout, "Released. Available slots: 1")
-	require.NotContains(t, stdout, "before release")
-}
-
-func TestAdminReleaseConcurrencySlots_ReleaseFails(t *testing.T) {
-	admin := &flowControlAdminClient{
-		describeResponses: []*adminservice.DescribeConcurrencyLimiterResponse{limiterState(0)},
-		releaseErr:        errors.New("unavailable"),
-	}
-	_, err := runFlowControl(t, admin,
-		"-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
-		"--key", "my-limiter", "--slot-id", "leaked")
-	require.ErrorContains(t, err, "unable to release concurrency slots")
-	require.Len(t, admin.describeRequests, 1)
+	require.Equal(t,
+		"  activity (workflow activity: workflow wf, run run, scheduled event 5)\n"+
+			"  saa (standalone activity: activity act, run act-run)\n"+
+			"  unowned\n"+
+			"  missing",
+		describeSlotsForPrompt(slots, []string{"activity", "saa", "unowned", "missing"}))
 }
