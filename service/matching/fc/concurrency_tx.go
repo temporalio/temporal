@@ -7,7 +7,6 @@ import (
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 )
 
 type concurrencyTx struct {
@@ -17,7 +16,7 @@ type concurrencyTx struct {
 	configUpdateVersion int64
 	pri                 wakePriority
 	checkSeq            int64
-	owner               *fcpb.SlotOwner // may be nil
+	task                fcTask // for SlotOwner, built only when we reserve
 }
 
 func newConcurrencyTx(
@@ -25,14 +24,14 @@ func newConcurrencyTx(
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 	pri wakePriority,
-	owner *fcpb.SlotOwner,
+	task fcTask,
 ) *concurrencyTx {
 	return &concurrencyTx{
 		cs:                  cs,
 		configUpdate:        configUpdate,
 		configUpdateVersion: configUpdateVersion,
 		pri:                 pri,
-		owner:               owner,
+		task:                task,
 	}
 }
 
@@ -57,7 +56,7 @@ func (ct *concurrencyTx) cancelCheck() {
 }
 
 func (ct *concurrencyTx) reserve(ctx context.Context) error {
-	return ct.cs.reserve(ctx, ct.getSlotID(), ct.owner, ct.configUpdate, ct.configUpdateVersion)
+	return ct.cs.reserve(ctx, ct.getSlotID(), ct.task.SlotOwner(), ct.configUpdate, ct.configUpdateVersion)
 }
 
 func (ct *concurrencyTx) commit(ctx context.Context) error {

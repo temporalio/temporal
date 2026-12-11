@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/chasmtest"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
@@ -681,19 +682,19 @@ func TestUpdateFnPreservesPerRequestResults(t *testing.T) {
 func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
 	now := time.Now().UTC()
 	c := newTestComponent(5)
-	ownerA := &fcpb.SlotOwner{WorkflowId: "wf-a", RunId: "run-a", ScheduledEventId: 1}
-	ownerB := &fcpb.SlotOwner{WorkflowId: "wf-b", RunId: "run-b", ScheduledEventId: 2}
-	ownerC := &fcpb.SlotOwner{WorkflowId: "wf-c", RunId: "run-c", ScheduledEventId: 3}
+	ownerA := &taskqueuespb.SlotOwner{BusinessId: "wf-a", RunId: "run-a", ScheduledEventId: 1}
+	ownerB := &taskqueuespb.SlotOwner{BusinessId: "wf-b", RunId: "run-b", ScheduledEventId: 2}
+	ownerC := &taskqueuespb.SlotOwner{BusinessId: "wf-c", RunId: "run-c", ScheduledEventId: 3}
 
 	_, err := testUpdateFn(c, newTestMutableContext(now), chasmReq{items: []batchReq{
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ReserveSlots:      []string{"a", "b"},
-			ReserveSlotOwners: []*fcpb.SlotOwner{ownerA, ownerB},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA, ownerB},
 		}},
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			// owners list shorter than slots: "d" gets no owner
 			ReserveSlots:      []string{"c", "d"},
-			ReserveSlotOwners: []*fcpb.SlotOwner{ownerC},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerC},
 		}},
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ReserveSlots: []string{"e"},
@@ -701,7 +702,7 @@ func TestUpdateFnRecordsReserveOwnersByIndex(t *testing.T) {
 	}})
 	require.NoError(t, err)
 
-	owners := map[string]*fcpb.SlotOwner{}
+	owners := map[string]*taskqueuespb.SlotOwner{}
 	for _, slot := range c.GetSlots() {
 		owners[slot.GetSlotId()] = slot.GetOwner()
 	}
@@ -718,7 +719,7 @@ func TestUpdateFnIgnoresEmptyOwnerPadding(t *testing.T) {
 	_, err := testUpdateFn(c, newTestMutableContext(time.Now().UTC()), chasmReq{items: []batchReq{
 		{req: &fcpb.ConcurrencyServiceBatchRequest{
 			ReserveSlots:      []string{"a"},
-			ReserveSlotOwners: []*fcpb.SlotOwner{{}},
+			ReserveSlotOwners: []*taskqueuespb.SlotOwner{{}},
 		}},
 	}})
 	require.NoError(t, err)

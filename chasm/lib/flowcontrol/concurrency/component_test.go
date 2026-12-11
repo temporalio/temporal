@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/testing/protorequire"
@@ -24,13 +25,13 @@ func TestReserveRecordsOwner(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
 	limiter := newTestComponent(2)
-	owner := &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5}
+	owner := &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 5}
 
 	require.True(t, limiter.reserve("slot-1", owner, now, defaultReserveTimeout))
 	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
 
 	// a repeated reserve doesn't overwrite the recorded owner
-	require.True(t, limiter.reserve("slot-1", &fcpb.SlotOwner{WorkflowId: "other"}, now, defaultReserveTimeout))
+	require.True(t, limiter.reserve("slot-1", &taskqueuespb.SlotOwner{BusinessId: "other"}, now, defaultReserveTimeout))
 	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
 
 	// commit keeps the owner
@@ -326,5 +327,3 @@ func TestPoll_ExpirationDoesNotBypassStagingWithStoredCapacity(t *testing.T) {
 	require.False(t, ready)
 	protorequire.ProtoEqual(t, before, limiter.ConcurrencyState)
 }
-
-

@@ -12,3 +12,16 @@ enum LimiterType {
   // per-fairness-key limiters.
   LIMITER_TYPE_LOCAL_RATE_LIMIT = 2;
 }
+
+// Kind of task that holds a concurrency limiter slot. Says where to look up the holder.
+enum SlotOwnerKind {
+  SLOT_OWNER_KIND_UNSPECIFIED = 0;
+  // Activity of a workflow: the workflow's ActivityInfo at scheduled_event_id.
+  SLOT_OWNER_KIND_WORKFLOW_ACTIVITY = 1;
+  // Standalone activity: the activity execution itself.
+  SLOT_OWNER_KIND_STANDALONE_ACTIVITY = 2;
+  // Nexus operation of a workflow. Not recorded yet.
+  SLOT_OWNER_KIND_NEXUS_OPERATION = 3;
+  // Workflow task. Not recorded yet.
+  SLOT_OWNER_KIND_WORKFLOW_TASK = 4;
+}

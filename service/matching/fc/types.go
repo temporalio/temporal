@@ -4,7 +4,7 @@ import (
 	"time"
 
 	enumsspb "go.temporal.io/server/api/enums/v1"
-	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 )
 
 // LimiterSource is used to recognize limiters from config sources so that they can be properly
@@ -41,7 +41,7 @@ type fcTask interface {
 	PriorityAndAge() (int32, time.Time) // TODO(fc): consider moving to ReadinessCallback
 	// SlotOwner identifies the task, to be recorded on concurrency slots it reserves so that
 	// a slot can be traced back to its holder. May return nil if not known.
-	SlotOwner() *fcpb.SlotOwner
+	SlotOwner() *taskqueuespb.SlotOwner
 }
 
 // ReadinessCallback is something we can notify when we think the readiness state of a limiter

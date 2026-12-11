@@ -63,7 +63,7 @@ func testOptimisticConcurrencyReserve(t *testing.T, allow bool) {
 	r := NewReadiness(clock.NewRealTimeSource(), client, NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(r.Stop)
 	task := newConcurrencyTestTask()
-	owner := &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5}
+	owner := &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 5}
 	task.owner = owner
 	tx := r.NewTx(testNsID, task, nil)
 	defer tx.Close()

@@ -12,7 +12,6 @@ import (
 	"go.temporal.io/server/api/matchingservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
-	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -296,14 +295,30 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 }
 
 // SlotOwner implements fc.fcTask interface.
-func (task *internalTask) SlotOwner() *fcpb.SlotOwner {
+// Concurrency limiters are only attached to activity tasks today, so a task with a persisted task
+// info is a workflow activity, or a standalone activity when it carries a CHASM component ref.
+// TODO(fc): take the kind from the task queue type once workflow or Nexus tasks get limiters.
+func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
 	if task.event == nil {
 		return nil
 	}
-	return &fcpb.SlotOwner{
-		WorkflowId:       task.event.Data.GetWorkflowId(),
-		RunId:            task.event.Data.GetRunId(),
-		ScheduledEventId: task.event.Data.GetScheduledEventId(),
+	data := task.event.Data
+	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
+		var ref persistencespb.ChasmComponentRef
+		if err := ref.Unmarshal(refBytes); err != nil {
+			return nil
+		}
+		return &taskqueuespb.SlotOwner{
+			BusinessId: ref.GetBusinessId(),
+			RunId:      ref.GetRunId(),
+			Kind:       enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
+		}
+	}
+	return &taskqueuespb.SlotOwner{
+		BusinessId:       data.GetWorkflowId(),
+		RunId:            data.GetRunId(),
+		ScheduledEventId: data.GetScheduledEventId(),
+		Kind:             enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
 	}
 }
 

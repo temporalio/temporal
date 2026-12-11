@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"go.temporal.io/api/serviceerror"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/contextutil"
@@ -110,7 +111,7 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		req.ReserveSlots = make([]string, 0, reserveCount)
 	}
 	if hasOwners {
-		req.ReserveSlotOwners = make([]*fcpb.SlotOwner, 0, reserveCount)
+		req.ReserveSlotOwners = make([]*taskqueuespb.SlotOwner, 0, reserveCount)
 	}
 	if cancelCount > 0 {
 		req.CancelReservationSlots = make([]string, 0, cancelCount)
@@ -131,16 +132,7 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		// just time out. Cancel/Release are still worth doing for canceled clients.
 		req.ReserveSlots = append(req.ReserveSlots, item.req.GetReserveSlots()...)
 		if hasOwners {
-			// Owners pair with reserve_slots by index, so pad items without owners with empty
-			// owners to keep the merged lists aligned. The server ignores empty owners.
-			owners := item.req.GetReserveSlotOwners()
-			for j := range item.req.GetReserveSlots() {
-				if j < len(owners) && owners[j] != nil {
-					req.ReserveSlotOwners = append(req.ReserveSlotOwners, owners[j])
-				} else {
-					req.ReserveSlotOwners = append(req.ReserveSlotOwners, &fcpb.SlotOwner{})
-				}
-			}
+			req.ReserveSlotOwners = appendReserveOwners(req.ReserveSlotOwners, item.req)
 		}
 		req.CancelReservationSlots = append(req.CancelReservationSlots, item.req.GetCancelReservationSlots()...)
 		req.CommitSlots = append(req.CommitSlots, item.req.GetCommitSlots()...)
@@ -180,6 +172,21 @@ func (c *BatchingClient) applyBatch(key clientBatchKey, items []clientBatchItem)
 		commitOff += commitLen
 	}
 	return results
+}
+
+// appendReserveOwners appends one owner per reserve slot in req. Owners pair with reserve_slots
+// by index, so slots without an owner get an empty one to keep merged lists aligned; the server
+// ignores empty owners.
+func appendReserveOwners(dst []*taskqueuespb.SlotOwner, req *fcpb.ConcurrencyServiceBatchRequest) []*taskqueuespb.SlotOwner {
+	owners := req.GetReserveSlotOwners()
+	for j := range req.GetReserveSlots() {
+		if j < len(owners) && owners[j] != nil {
+			dst = append(dst, owners[j])
+		} else {
+			dst = append(dst, &taskqueuespb.SlotOwner{})
+		}
+	}
+	return dst
 }
 
 func (c *BatchingClient) reportHint(namespaceID, key string, res *fcpb.ConcurrencyServiceBatchResponse) {
