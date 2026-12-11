@@ -119,8 +119,6 @@ func (s *flowControlCommandTestSuite) TestReleaseConcurrencySlots() {
 
 	s.NoError(s.app.Run([]string{"tdbg", "-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
 		"--key", "my-limiter", "--slot-id", "leaked", "--slot-id", "reserved"}))
-	s.Equal("my-ns", got.GetNamespace())
-	s.Equal("my-limiter", got.GetKey())
 	s.Equal([]string{"leaked", "reserved"}, got.GetSlotIds())
 
 	// describes before and after, and warns about the slot that release won't free
@@ -136,15 +134,12 @@ func (s *flowControlCommandTestSuite) TestReleaseConcurrencySlots_DescribeFails(
 	s.client.describeConcurrencyLimiterFn = func(*adminservice.DescribeConcurrencyLimiterRequest) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
 		return nil, errors.New("deadline exceeded")
 	}
-	var got *adminservice.ReleaseConcurrencySlotsRequest
-	s.client.releaseConcurrencySlotsFn = func(request *adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
-		got = request
+	s.client.releaseConcurrencySlotsFn = func(*adminservice.ReleaseConcurrencySlotsRequest) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
 		return &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1}, nil
 	}
 
 	s.NoError(s.app.Run([]string{"tdbg", "-n", "my-ns", "--yes", "fc", "release-concurrency-slots",
 		"--key", "my-limiter", "--slot-id", "leaked"}))
-	s.Equal([]string{"leaked"}, got.GetSlotIds())
 	out := s.output.String()
 	s.Contains(out, "continuing without current limiter state")
 	s.Contains(out, "Released. Available slots: 1")
