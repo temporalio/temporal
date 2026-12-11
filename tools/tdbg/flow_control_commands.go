@@ -18,10 +18,7 @@ func AdminDescribeConcurrencyLimiter(c *cli.Context, clientFactory ClientFactory
 	if err != nil {
 		return err
 	}
-	key, err := getRequiredOption(c, FlagLimiterKey)
-	if err != nil {
-		return err
-	}
+	key := c.String(FlagLimiterKey) // required flag
 
 	resp, err := describeConcurrencyLimiter(c, clientFactory, namespace, key)
 	if err != nil {
@@ -39,14 +36,8 @@ func AdminReleaseConcurrencySlots(c *cli.Context, clientFactory ClientFactory, p
 	if err != nil {
 		return err
 	}
-	key, err := getRequiredOption(c, FlagLimiterKey)
-	if err != nil {
-		return err
-	}
-	slotIDs := c.StringSlice(FlagSlotID)
-	if len(slotIDs) == 0 {
-		return fmt.Errorf("option %s is required", FlagSlotID)
-	}
+	key := c.String(FlagLimiterKey)      // required flag
+	slotIDs := c.StringSlice(FlagSlotID) // required flag
 
 	// Describe is informational here. It can fail on a hot limiter (it takes the lock at low
 	// priority), and that shouldn't block mitigating a leak, so warn and continue.
