@@ -4,6 +4,7 @@ package ndc
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"slices"
@@ -797,7 +798,9 @@ func (r *WorkflowStateReplicatorImpl) deleteDuplicateFirstSyncBranch(
 			NamespaceID: executionInfo.GetNamespaceId(),
 			WorkflowID:  executionInfo.GetWorkflowId(),
 			RunID:       executionState.GetRunId(),
-		}, "", wideevents.ReplOperationHistoryBranchCleanup, "Failed to delete history branch of duplicate first replication task; branch may be orphaned", err, nil)
+		}, "", wideevents.ReplOperationHistoryBranchCleanup, "Failed to delete history branch of duplicate first replication task; branch may be orphaned", err, map[string]any{
+			"branch_token": base64.StdEncoding.EncodeToString(branchToken),
+		})
 	}
 }
 

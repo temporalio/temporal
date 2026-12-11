@@ -2,6 +2,7 @@ package ndc
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2322,6 +2323,7 @@ func (s *workflowReplicatorSuite) TestHandleFirstReplicationTaskDuplicateDeletes
 			s.Require().NoError(json.Unmarshal([]byte(fields["details"].AsString()), &details))
 			s.Equal(wideevents.ReplOperationHistoryBranchCleanup, details["operation"])
 			s.Equal(tc.deleteErr.Error(), details["error"])
+			s.Equal(base64.StdEncoding.EncodeToString(appendedBranchToken), details["branch_token"])
 		})
 	}
 }
