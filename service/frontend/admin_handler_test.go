@@ -2099,19 +2099,20 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter_Validation() {
 func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
 	expires := timestamppb.New(time.Unix(1000, 0))
-	s.fakeConcurrencyClient.describeResp = &fcpb.ConcurrencyServiceDescribeResponse{
+	limiter := &flowcontrolspb.ConcurrencyLimiterDescription{
 		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10},
 		ConfigVersion:  3,
-		AvailableSlots: 8,
-		Slots: []*fcpb.ConcurrencyState_Slot{
-			{SlotId: "a", Committed: true, Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}}}},
-			{SlotId: "b", Expires: expires},
-		},
-		Generation:     5,
 		TotalSlots:     10,
 		CommittedSlots: 1,
 		ReservedSlots:  1,
+		AvailableSlots: 8,
+		Slots: []*flowcontrolspb.ConcurrencyLimiterDescription_Slot{
+			{SlotId: "a", Committed: true, Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}}}},
+			{SlotId: "b", ExpireTime: expires},
+		},
+		Generation: 5,
 	}
+	s.fakeConcurrencyClient.describeResp = &fcpb.ConcurrencyServiceDescribeResponse{Limiter: limiter}
 
 	resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), &adminservice.DescribeConcurrencyLimiterRequest{
 		Namespace: s.namespace.String(),
@@ -2123,19 +2124,7 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 		Key:         "limiter",
 	}, s.fakeConcurrencyClient.describeReq)
 	s.Equal(headers.CallerTypeBackgroundHigh, headers.GetCallerInfo(s.fakeConcurrencyClient.describeCtx).CallerType)
-	s.ProtoEqual(&adminservice.DescribeConcurrencyLimiterResponse{
-		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10},
-		ConfigVersion:  3,
-		AvailableSlots: 8,
-		Slots: []*adminservice.DescribeConcurrencyLimiterResponse_Slot{
-			{SlotId: "a", Committed: true, Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}}}},
-			{SlotId: "b", ExpireTime: expires},
-		},
-		Generation:     5,
-		TotalSlots:     10,
-		CommittedSlots: 1,
-		ReservedSlots:  1,
-	}, resp)
+	s.ProtoEqual(&adminservice.DescribeConcurrencyLimiterResponse{Limiter: limiter}, resp)
 }
 
 func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter_Error() {
