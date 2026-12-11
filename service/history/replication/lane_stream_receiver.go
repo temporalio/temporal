@@ -41,21 +41,22 @@ type laneStreamReceiver struct {
 	lanesEnabled bool
 	maxLanes     int
 	laneFeedback LaneFeedbackProvider
-	// memberLanes holds one tracker per replication lane, keyed by the lane ID in
+	// lanes holds the state of each replication lane, keyed by the lane ID in
 	// WorkflowReplicationMessages.lane_info and created lazily. Each lane is its own
 	// monotonic stream for the life of the stream connection. A retired lane is
 	// dropped once its pending work drains and an ack has reported its final
 	// watermark. Tasks are still scheduled at the message's priority.
-	memberLaneMu      sync.Mutex
-	memberLanes       map[string]*receiverLane
-	memberLanesClosed bool // set by Stop; late-created lanes are pre-cancelled
-	shutdownChan      channel.ShutdownOnce
-	logger            log.Logger
-	stream            Stream
-	taskConverter     ExecutableTaskConverter
-	receiverMode      ReceiverMode
-	flowController    ReceiverFlowController
-	recvSignalChan    chan struct{}
+	laneMu          sync.Mutex
+	lanes           map[string]*receiverLane
+	lanesClosed     bool // set by Stop; late-created lanes are pre-cancelled
+	shutdownChan    channel.ShutdownOnce
+	logger          log.Logger
+	throttledLogger log.Logger
+	stream          Stream
+	taskConverter   ExecutableTaskConverter
+	receiverMode    ReceiverMode
+	flowController  ReceiverFlowController
+	recvSignalChan  chan struct{}
 
 	slowSubmissionMu         sync.RWMutex
 	slowSubmissionTimestamps map[enumsspb.TaskPriority]time.Time
@@ -63,7 +64,13 @@ type laneStreamReceiver struct {
 
 // receiverLane is the lane stream receiver's state of one lane.
 type receiverLane struct {
-	memberLane
+	tracker ExecutableTaskTracker
+	// retiring is set by a batch that carries the lane's retirement marker, and cleared if
+	// the sender sends on the lane again before it is dropped.
+	retiring bool
+	// tracking counts the batches resolved to the lane whose TrackTasks call has not
+	// finished yet. The ack loop does not drop the lane while one is in flight.
+	tracking int
 	// batches counts the batches resolved to the lane. The ack loop compares it before and
 	// after reading the lane's watermark, so it never treats a lane as drained on a
 	// watermark that misses a batch.
@@ -88,13 +95,13 @@ func newLaneStreamReceiver(
 	serverShardKey ClusterShardKey,
 	laneFeedback LaneFeedbackProvider,
 ) *laneStreamReceiver {
-	logger := log.With(
-		processToolBox.Logger,
+	logTags := []tag.Tag{
 		tag.SourceCluster(processToolBox.ClusterMetadata.ClusterNameForFailoverVersion(true, int64(serverShardKey.ClusterID))),
 		tag.SourceShardID(serverShardKey.ShardID),
 		tag.ShardID(clientShardKey.ShardID), // client is the local cluster (target cluster, passive cluster)
 		tag.Operation("replication-stream-receiver"),
-	)
+	}
+	logger := log.With(processToolBox.Logger, logTags...)
 	highPriorityTaskTracker := NewExecutableTaskTracker(logger, processToolBox.MetricsHandler)
 	lowPriorityTaskTracker := NewExecutableTaskTracker(logger, processToolBox.MetricsHandler)
 	receiver := &laneStreamReceiver{
@@ -108,9 +115,10 @@ func newLaneStreamReceiver(
 		lanesEnabled:            processToolBox.Config.ReplicationStreamReceiverLanesEnabled(),
 		maxLanes:                processToolBox.Config.ReplicationStreamReceiverMaxLanes(),
 		laneFeedback:            laneFeedback,
-		memberLanes:             make(map[string]*receiverLane),
+		lanes:                   make(map[string]*receiverLane),
 		shutdownChan:            channel.NewShutdownOnce(),
 		logger:                  logger,
+		throttledLogger:         log.With(processToolBox.ThrottledLogger, logTags...),
 		stream: newStream(
 			processToolBox,
 			clientShardKey,
@@ -124,9 +132,9 @@ func newLaneStreamReceiver(
 	taskTrackerMap := make(map[enumsspb.TaskPriority]FlowControlSignalProvider)
 	taskTrackerMap[enumsspb.TASK_PRIORITY_HIGH] = func() *FlowControlSignal {
 		return &FlowControlSignal{
-			// Include the isolated per-namespace lane trackers: isolation splits the
-			// HIGH lane, so flow control protects against total HIGH backlog (default
-			// lane + member lanes).
+			// Include the replication lane trackers: lanes split the HIGH lane, so flow
+			// control protects against the total HIGH backlog (the default lane and
+			// every replication lane).
 			taskTrackingCount:  receiver.highFamilyTrackingCount(),
 			lastSlowSubmission: receiver.getLastSlowSubmissionTimestamp(enumsspb.TASK_PRIORITY_HIGH),
 		}
@@ -185,12 +193,12 @@ func (r *laneStreamReceiver) Stop() {
 	r.stream.Close()
 	r.highPriorityTaskTracker.Cancel()
 	r.lowPriorityTaskTracker.Cancel()
-	r.memberLaneMu.Lock()
-	r.memberLanesClosed = true
-	for _, lane := range r.memberLanes {
+	r.laneMu.Lock()
+	r.lanesClosed = true
+	for _, lane := range r.lanes {
 		lane.tracker.Cancel()
 	}
-	r.memberLaneMu.Unlock()
+	r.laneMu.Unlock()
 
 	r.logger.Info("StreamReceiver shutting down.")
 }
@@ -267,7 +275,7 @@ func (r *laneStreamReceiver) ackMessage(
 
 	var highPriorityWatermark, lowPriorityWatermark *replicationspb.ReplicationState
 	var laneStates map[string]*replicationspb.ReplicationState
-	var memberWms map[string]laneWatermark
+	var laneWms map[string]laneWatermark
 	inclusiveLowWaterMark := int64(-1)
 	var inclusiveLowWaterMarkTime time.Time
 
@@ -316,11 +324,11 @@ func (r *laneStreamReceiver) ackMessage(
 		// lane ID so the sender can track each lane's progress. A drained retired
 		// lane holds nothing in flight, so it stays out of the min, but its final
 		// watermark is still reported: a missing lane ID does not prove drainage.
-		memberWms = r.memberLaneWatermarks()
-		if len(memberWms) > 0 {
-			laneStates = make(map[string]*replicationspb.ReplicationState, len(memberWms))
+		laneWms = r.laneWatermarks()
+		if len(laneWms) > 0 {
+			laneStates = make(map[string]*replicationspb.ReplicationState, len(laneWms))
 		}
-		for laneID, wm := range memberWms {
+		for laneID, wm := range laneWms {
 			if !wm.drained && wm.Watermark < inclusiveLowWaterMark {
 				inclusiveLowWaterMark = wm.Watermark
 				inclusiveLowWaterMarkTime = wm.Timestamp
@@ -368,7 +376,7 @@ func (r *laneStreamReceiver) ackMessage(
 	if err != nil {
 		return 0, NewStreamError("stream_receiver failed to send", err)
 	}
-	r.dropDrainedLanes(memberWms)
+	r.dropDrainedLanes(laneWms)
 	metrics.ReplicationTasksRecvBacklog.With(r.MetricsHandler).Record(
 		int64(size),
 		metrics.FromClusterIDTag(r.serverShardKey.ClusterID),
@@ -533,24 +541,24 @@ func (r *laneStreamReceiver) getTaskTrackerForLane(priority enumsspb.TaskPriorit
 	if priority != enumsspb.TASK_PRIORITY_HIGH {
 		// Lanes split the HIGH lane only. Lane-tagged traffic at any other
 		// priority (including single-stack UNSPECIFIED, whose ack path would never
-		// fold a member lane) is a sender bug — fail the stream rather than
+		// fold a lane) is a sender bug — fail the stream rather than
 		// silently mis-acking.
 		return nil, serviceerror.NewInternalf("lane traffic must be HIGH priority, got %v", priority)
 	}
-	r.memberLaneMu.Lock()
-	defer r.memberLaneMu.Unlock()
-	lane, ok := r.memberLanes[laneID]
+	r.laneMu.Lock()
+	defer r.laneMu.Unlock()
+	lane, ok := r.lanes[laneID]
 	if !ok {
 		if open := r.openLaneCount(); open >= r.maxLanes {
 			return nil, serviceerror.NewInvalidArgumentf("sender opened a replication lane beyond max_lanes %d with %d lanes open", r.maxLanes, open)
 		}
-		lane = &receiverLane{memberLane: memberLane{tracker: NewExecutableTaskTracker(r.logger, r.MetricsHandler)}}
-		if r.memberLanesClosed {
+		lane = &receiverLane{tracker: NewExecutableTaskTracker(r.logger, r.MetricsHandler)}
+		if r.lanesClosed {
 			// Lost the race with Stop(): pre-cancel so tracked tasks are
 			// cancelled rather than executed after shutdown.
 			lane.tracker.Cancel()
 		}
-		r.memberLanes[laneID] = lane
+		r.lanes[laneID] = lane
 	}
 	if !retire && lane.retiring {
 		// Non-retire traffic on a retired lane means the sender reused the lane
@@ -566,10 +574,10 @@ func (r *laneStreamReceiver) getTaskTrackerForLane(priority enumsspb.TaskPriorit
 
 // openLaneCount returns how many lanes have not been retired. A retired lane still drains, but
 // no longer counts toward max_lanes: the sender sends its retirement marker before it opens
-// another lane. The caller holds memberLaneMu.
+// another lane. The caller holds laneMu.
 func (r *laneStreamReceiver) openLaneCount() int {
 	open := 0
-	for _, lane := range r.memberLanes {
+	for _, lane := range r.lanes {
 		if !lane.retiring {
 			open++
 		}
@@ -584,9 +592,9 @@ func (r *laneStreamReceiver) openLaneCount() int {
 // retired lane can never pin the overall ack minimum, a batch can never be orphaned
 // onto a deleted lane, and the sender can always confirm the retirement boundary.
 func (r *laneStreamReceiver) finishLaneBatch(laneID string, retire bool) {
-	r.memberLaneMu.Lock()
-	defer r.memberLaneMu.Unlock()
-	lane, ok := r.memberLanes[laneID]
+	r.laneMu.Lock()
+	defer r.laneMu.Unlock()
+	lane, ok := r.lanes[laneID]
 	if !ok {
 		return
 	}
@@ -596,42 +604,44 @@ func (r *laneStreamReceiver) finishLaneBatch(laneID string, retire bool) {
 	}
 }
 
+// highFamilyTrackingCount is the total tracked-task count across the default HIGH lane
+// and every replication lane (used for HIGH flow control: lanes split the HIGH lane).
 func (r *laneStreamReceiver) highFamilyTrackingCount() int {
 	count := r.highPriorityTaskTracker.Size()
-	r.memberLaneMu.Lock()
-	for _, lane := range r.memberLanes {
+	r.laneMu.Lock()
+	for _, lane := range r.lanes {
 		count += lane.tracker.Size()
 	}
-	r.memberLaneMu.Unlock()
+	r.laneMu.Unlock()
 	return count
 }
 
-// memberLaneWatermarks snapshots the low watermark of every lane that has received at
+// laneWatermarks snapshots the low watermark of every lane that has received at
 // least one batch, keyed by lane ID. Retired lanes that have drained are marked drained,
 // and dropDrainedLanes drops them once an ack has reported them.
-func (r *laneStreamReceiver) memberLaneWatermarks() map[string]laneWatermark {
-	r.memberLaneMu.Lock()
-	lanes := make(map[string]*receiverLane, len(r.memberLanes))
-	batches := make(map[string]uint64, len(r.memberLanes))
-	for laneID, lane := range r.memberLanes {
-		lanes[laneID] = lane
+func (r *laneStreamReceiver) laneWatermarks() map[string]laneWatermark {
+	r.laneMu.Lock()
+	snapshot := make(map[string]*receiverLane, len(r.lanes))
+	batches := make(map[string]uint64, len(r.lanes))
+	for laneID, lane := range r.lanes {
+		snapshot[laneID] = lane
 		batches[laneID] = lane.batches
 	}
-	r.memberLaneMu.Unlock()
+	r.laneMu.Unlock()
 
-	out := make(map[string]laneWatermark, len(lanes))
-	for laneID, lane := range lanes {
+	out := make(map[string]laneWatermark, len(snapshot))
+	for laneID, lane := range snapshot {
 		wm := lane.tracker.LowWatermark()
 
-		r.memberLaneMu.Lock()
-		if currentLane, ok := r.memberLanes[laneID]; ok && currentLane == lane && wm != nil {
+		r.laneMu.Lock()
+		if currentLane, ok := r.lanes[laneID]; ok && currentLane == lane && wm != nil {
 			// A lane has drained when it is retiring, has no pending tasks, and no batch
 			// was resolved to it since before its watermark was read, so the watermark
 			// covers the whole lane.
 			drained := lane.retiring && lane.tracking == 0 && lane.tracker.Size() == 0 && lane.batches == batches[laneID]
 			out[laneID] = laneWatermark{WatermarkInfo: *wm, drained: drained, lane: lane, batches: batches[laneID]}
 		}
-		r.memberLaneMu.Unlock()
+		r.laneMu.Unlock()
 	}
 	return out
 }
@@ -640,11 +650,11 @@ func (r *laneStreamReceiver) memberLaneWatermarks() map[string]laneWatermark {
 // A lane that received another batch since is kept: dropping it then would lose that batch's
 // watermark from the acks.
 func (r *laneStreamReceiver) dropDrainedLanes(wms map[string]laneWatermark) {
-	r.memberLaneMu.Lock()
-	defer r.memberLaneMu.Unlock()
+	r.laneMu.Lock()
+	defer r.laneMu.Unlock()
 	for laneID, wm := range wms {
-		if lane, ok := r.memberLanes[laneID]; ok && wm.drained && lane == wm.lane && lane.batches == wm.batches {
-			delete(r.memberLanes, laneID)
+		if lane, ok := r.lanes[laneID]; ok && wm.drained && lane == wm.lane && lane.batches == wm.batches {
+			delete(r.lanes, laneID)
 		}
 	}
 }
@@ -734,7 +744,7 @@ func (r *laneStreamReceiver) laneAckFields(receiverMode ReceiverMode) (version i
 			metrics.FromClusterIDTag(r.serverShardKey.ClusterID),
 			metrics.ToClusterIDTag(r.clientShardKey.ClusterID),
 		)
-		r.logger.Warn("Dropping replication lane feedback larger than the configured limit.", tag.NewInt("size", size), tag.NewInt("limit", maxBytes))
+		r.throttledLogger.Warn("Dropping replication lane feedback larger than the configured limit.", tag.NewInt("size", size), tag.NewInt("limit", maxBytes))
 		return version, maxLanes, nil
 	}
 	return version, maxLanes, feedback
