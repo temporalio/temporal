@@ -3439,7 +3439,8 @@ policy lists lanes in namespace ID order.`,
 at once on one stream. The receiver advertises it to its sender, which never opens more, and fails
 the stream if a sender does. A lane counts until the sender sends its retirement marker, so this
 default leaves room above the sender's default of 4 for a lane to be replaced while another
-retires. Changing it restarts lane stream receivers.`,
+retires. Zero or less accepts no lanes, even when ReplicationStreamReceiverLanesEnabled is true.
+Changing it restarts lane stream receivers.`,
 	)
 	ReplicationLaneMaxLag = NewGlobalDurationSetting(
 		"history.ReplicationLaneMaxLag",
