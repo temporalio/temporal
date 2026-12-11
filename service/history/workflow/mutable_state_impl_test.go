@@ -3921,7 +3921,8 @@ func (s *mutableStateSuite) TestAddContinueAsNewEvent_Default() {
 TestAddContinueAsNewEventInheritsSessionInfo tests the binding the next run of a workflow bound to a multi-session
 worker takes:
  1. Continue-as-new on the same task queue records the binding on the new run's started event and binds the new run.
- 2. A cron run starts unbound: nothing is recorded and the new run is not bound.
+ 2. A cron run, or a run that upgrades on continue-as-new, starts unbound: nothing is recorded and the new run is not
+    bound.
 */
 func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 	s.mockEventsCache.EXPECT().GetEvent(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&historypb.HistoryEvent{}, nil).AnyTimes()
@@ -3932,11 +3933,13 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 		}
 	}).AnyTimes()
 	for _, tc := range []struct {
-		name      string
-		initiator enumspb.ContinueAsNewInitiator
-		inherited *sessionpb.SessionInfo
+		name            string
+		initiator       enumspb.ContinueAsNewInitiator
+		initialBehavior enumspb.ContinueAsNewVersioningBehavior
+		inherited       *sessionpb.SessionInfo
 	}{
 		{name: "continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, inherited: &sessionpb.SessionInfo{WorkerQueue: "X"}},
+		{name: "upgrade on continue-as-new", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_WORKFLOW, initialBehavior: enumspb.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE},
 		{name: "cron", initiator: enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE},
 	} {
 		s.Run(tc.name, func() {
@@ -3952,8 +3955,9 @@ func (s *mutableStateSuite) TestAddContinueAsNewEventInheritsSessionInfo() {
 			newRunStartEvent = nil
 			_, newRun, err := ms.AddContinueAsNewEvent(context.Background(), completedEvent.GetEventId(), "",
 				&commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
-					WorkflowRunTimeout: ms.GetExecutionInfo().WorkflowRunTimeout,
-					Initiator:          tc.initiator,
+					WorkflowRunTimeout:        ms.GetExecutionInfo().WorkflowRunTimeout,
+					Initiator:                 tc.initiator,
+					InitialVersioningBehavior: tc.initialBehavior,
 				}, nil)
 			s.Require().NoError(err)
 

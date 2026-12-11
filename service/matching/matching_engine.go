@@ -881,6 +881,7 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 		VersionDirective: addRequest.VersionDirective,
 		Stamp:            addRequest.Stamp,
 		Priority:         addRequest.Priority,
+		SessionDirective: addRequest.GetSessionDirective(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
@@ -952,6 +953,7 @@ func (e *matchingEngineImpl) AddActivityTask(
 		Stamp:            addRequest.Stamp,
 		Priority:         addRequest.Priority,
 		ComponentRef:     addRequest.ComponentRef,
+		SessionDirective: addRequest.GetSessionDirective(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
