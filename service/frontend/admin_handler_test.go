@@ -3424,7 +3424,7 @@ func (s *adminHandlerSuite) TestDeleteWorkflowExecutionNamespaceResolution() {
 						req *historyservice.ForceDeleteWorkflowExecutionRequest,
 						_ ...grpc.CallOption,
 					) (*historyservice.ForceDeleteWorkflowExecutionResponse, error) {
-						s.Equal(tc.wantNamespaceID, req.GetNamespaceId())
+						s.Require().Equal(tc.wantNamespaceID, req.GetNamespaceId())
 						return &historyservice.ForceDeleteWorkflowExecutionResponse{
 							Response: &adminservice.DeleteWorkflowExecutionResponse{},
 						}, nil
@@ -3441,11 +3441,11 @@ func (s *adminHandlerSuite) TestDeleteWorkflowExecutionNamespaceResolution() {
 				var invalidArgument *serviceerror.InvalidArgument
 				s.Require().ErrorAs(err, &invalidArgument)
 				s.Require().ErrorContains(err, tc.wantErr)
-				s.Nil(resp)
+				s.Require().Nil(resp)
 				return
 			}
 			s.Require().NoError(err)
-			s.ProtoEqual(&adminservice.DeleteWorkflowExecutionResponse{}, resp)
+			protorequire.ProtoEqual(s.T(), &adminservice.DeleteWorkflowExecutionResponse{}, resp)
 		})
 	}
 }

@@ -9,6 +9,8 @@ import (
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/chasm"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/testvars"
 	"go.temporal.io/server/tests/testcore"
@@ -97,4 +99,61 @@ func (s *AdminForceDeleteSuite) TestForceDeleteByNamespaceID() {
 		SkipForceReload: true,
 	})
 	s.ErrorAs(err, new(*serviceerror.NotFound))
+}
+
+// TestForceDeleteByNamespaceIDAfterNamespaceRecordDeleted force-deletes a workflow whose namespace
+// record no longer exists, so its name cannot be resolved.
+func (s *AdminForceDeleteSuite) TestForceDeleteByNamespaceIDAfterNamespaceRecordDeleted() {
+	env := testcore.NewEnv(s.T())
+	tv := testvars.New(s.T())
+	ctx := s.Context()
+
+	startResp, err := env.FrontendClient().StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:    uuid.NewString(),
+		Namespace:    env.Namespace().String(),
+		WorkflowId:   tv.WorkflowID(),
+		WorkflowType: tv.WorkflowType(),
+		TaskQueue:    tv.TaskQueue(),
+	})
+	s.NoError(err)
+	execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: startResp.RunId}
+
+	cluster := env.GetTestCluster()
+	getWorkflowExecutionFromPersistence := func() error {
+		_, err := cluster.TestBase().ExecutionManager.GetWorkflowExecution(ctx, &persistence.GetWorkflowExecutionRequest{
+			ShardID: common.WorkflowIDToHistoryShard(
+				env.NamespaceID().String(),
+				execution.GetWorkflowId(),
+				env.GetTestClusterConfig().HistoryConfig.NumHistoryShards,
+			),
+			NamespaceID: env.NamespaceID().String(),
+			WorkflowID:  execution.GetWorkflowId(),
+			RunID:       execution.GetRunId(),
+			ArchetypeID: chasm.WorkflowArchetypeID,
+		})
+		return err
+	}
+
+	// Delete only the namespace record.
+	s.NoError(cluster.TestBase().MetadataManager.DeleteNamespace(
+		ctx, &persistence.DeleteNamespaceRequest{ID: env.NamespaceID().String()},
+	))
+	s.Await(func(s *AdminForceDeleteSuite) {
+		_, err := env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
+			Namespace: env.Namespace().String(),
+			Execution: execution,
+		})
+		s.ErrorAs(err, new(*serviceerror.NamespaceNotFound))
+	})
+	s.NoError(getWorkflowExecutionFromPersistence(), "workflow data should remain after the namespace record is deleted")
+
+	_, err = env.AdminClient().DeleteWorkflowExecution(ctx, &adminservice.DeleteWorkflowExecutionRequest{
+		NamespaceId: env.NamespaceID().String(),
+		Execution:   execution,
+		Archetype:   chasm.WorkflowArchetype,
+	})
+	s.NoError(err)
+
+	// The workflow data should be gone from persistence.
+	s.True(common.IsNotFoundError(getWorkflowExecutionFromPersistence()), "expected workflow to be deleted")
 }

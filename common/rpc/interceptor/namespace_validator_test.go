@@ -1319,8 +1319,8 @@ func (s *namespaceValidatorSuite) TestInterceptAdminDeleteWorkflowExecution() {
 					return nil, nil
 				},
 			)
-			s.Equal(tc.wantErr, err)
-			s.Equal(tc.wantErr == nil, handlerCalled)
+			s.Require().Equal(tc.wantErr, err)
+			s.Require().Equal(tc.wantErr == nil, handlerCalled)
 		})
 	}
 }
