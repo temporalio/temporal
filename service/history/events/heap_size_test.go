@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -224,19 +225,33 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		fd, err := protodesc.NewFile(fdp, nil)
 		require.NoError(t, err)
 		outerDesc := fd.Messages().ByName("Outer")
-		fields := outerDesc.Fields()
-
-		// Real oneof wrappers.
-		require.Equal(t, 8, oneofWrapperSize(fields.ByName("r_int")))
-		require.Equal(t, stringHeaderSize, oneofWrapperSize(fields.ByName("r_str")))
-		require.Equal(t, sliceHeaderSize, oneofWrapperSize(fields.ByName("r_bytes")))
-		require.Equal(t, ptrSize, oneofWrapperSize(fields.ByName("r_msg")))
-
-		// Proto3 optional synthetic oneofs.
-		require.Equal(t, 8, oneofWrapperSize(fields.ByName("opt_int")))
-		require.Equal(t, stringHeaderSize, oneofWrapperSize(fields.ByName("opt_str")))
-		require.Zero(t, oneofWrapperSize(fields.ByName("opt_bytes")))
-		require.Zero(t, oneofWrapperSize(fields.ByName("opt_msg")))
+		inner := dynamicpb.NewMessage(fd.Messages().ByName("Inner"))
+		innerSize := int(unsafe.Sizeof(*inner))
+		for _, tc := range []struct {
+			name         protoreflect.Name
+			value        protoreflect.Value
+			wrapperBytes int
+			valueBytes   int
+		}{
+			{"r_int", protoreflect.ValueOfInt64(0), 8, 0},
+			{"r_str", protoreflect.ValueOfString("abc"), stringHeaderSize, 3},
+			{"r_bytes", protoreflect.ValueOfBytes([]byte("abc")), sliceHeaderSize, 3},
+			{"r_msg", protoreflect.ValueOfMessage(inner), ptrSize, innerSize},
+			{"opt_int", protoreflect.ValueOfInt64(0), 8, 0},
+			{"opt_str", protoreflect.ValueOfString("abc"), stringHeaderSize, 3},
+			{"opt_bytes", protoreflect.ValueOfBytes([]byte("abc")), 0, 3},
+			{"opt_msg", protoreflect.ValueOfMessage(inner), 0, innerSize},
+		} {
+			t.Run(string(tc.name), func(t *testing.T) {
+				t.Parallel()
+				field := outerDesc.Fields().ByName(tc.name)
+				require.Equal(t, tc.wrapperBytes, oneofWrapperSize(field))
+				msg := dynamicpb.NewMessage(outerDesc)
+				before := estimateProtoHeap(msg)
+				msg.Set(field, tc.value)
+				require.Equal(t, tc.wrapperBytes+tc.valueBytes, estimateProtoHeap(msg)-before)
+			})
+		}
 
 		// Real generated Temporal API oneof wrapper structs match oneofWrapperSize.
 		timerEvFields := (&historypb.HistoryEvent{}).ProtoReflect().Descriptor().Fields()
@@ -333,7 +348,7 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Equal(t, estimateProtoHeap(blobSmall.ProtoReflect())+(4096-4), estimateProtoHeap(blobLarge.ProtoReflect()))
 
 		// Payloads slice excess capacity.
-		psTight := &commonpb.Payloads{Payloads: make([]*commonpb.Payload, 1, 1)}
+		psTight := &commonpb.Payloads{Payloads: make([]*commonpb.Payload, 1)}
 		psOvercap := &commonpb.Payloads{Payloads: make([]*commonpb.Payload, 1, 16)}
 		require.Equal(t, estimatePayloadsHeap(psTight)+(16-1)*ptrSize, estimatePayloadsHeap(psOvercap))
 	})
@@ -501,13 +516,17 @@ func BenchmarkEstimateEventHeapSize(b *testing.B) {
 		if err := proto.Unmarshal(raw, &ev); err != nil {
 			b.Fatal(err)
 		}
-		b.Run(tc.name, func(b *testing.B) {
+		b.Run(tc.name+"/wire", func(b *testing.B) {
 			b.ReportAllocs()
-			var sink int
 			for b.Loop() {
-				sink += estimateEventHeapSize(key, &ev)
+				_ = ev.Size()
 			}
-			_ = sink
+		})
+		b.Run(tc.name+"/heap", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				_ = estimateEventHeapSize(key, &ev)
+			}
 		})
 	}
 }

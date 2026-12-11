@@ -218,16 +218,16 @@ func (e *CacheImpl) getHistoryEventFromStore(
 	return nil, errEventNotFoundInBatch
 }
 
-func (e *CacheImpl) put(key EventKey, event *historypb.HistoryEvent) any {
+func (e *CacheImpl) put(key EventKey, event *historypb.HistoryEvent) {
 	if event == nil || e.maxSize <= 0 {
-		return nil
+		return
 	}
 	item := newHistoryEventCacheItem(key, event)
 	if item.size > e.maxSize {
 		e.Delete(key)
-		return nil
+		return
 	}
-	return e.Put(key, item)
+	e.Put(key, item)
 }
 
 var _ cache.SizeGetter = (*historyEventCacheItemImpl)(nil)

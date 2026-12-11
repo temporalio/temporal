@@ -377,17 +377,18 @@ func (s *eventsCacheSuite) TestEventsCachePointerSemanticsPreserved() {
 
 	// Command handlers put the event in cache first and then attach UserMetadata in place.
 	s.cache.PutEvent(key, event)
+	const summary = `"summary"`
 	event.UserMetadata = &sdkpb.UserMetadata{
 		Summary: &commonpb.Payload{
 			Metadata: map[string][]byte{"encoding": []byte("json/plain")},
-			Data:     []byte(`"summary"`),
+			Data:     []byte(summary),
 		},
 	}
 
 	actualEvent, err := s.cache.GetEvent(s.T().Context(), shardID, key, eventID, nil)
 	s.NoError(err)
 	s.Same(event, actualEvent)
-	s.Equal(event.UserMetadata, actualEvent.UserMetadata)
+	s.Equal([]byte(summary), actualEvent.GetUserMetadata().GetSummary().GetData())
 }
 
 func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
@@ -422,15 +423,11 @@ func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
 	})
 
 	for _, maxSize := range []int{0, -1} {
-		t.Run(fmt.Sprintf("maxSize=%d does not cache", maxSize), func(t *testing.T) {
+		t.Run(fmt.Sprintf("maxSize=%d skips the LRU", maxSize), func(t *testing.T) {
 			t.Parallel()
-			ctrl := gomock.NewController(t)
-			mockEM := persistence.NewMockExecutionManager(ctrl)
-			c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), maxSize, time.Minute, false)
-
-			c.PutEvent(key, event)
-			require.Nil(t, c.Get(key))
-			require.Zero(t, c.Size())
+			// Leave the LRU nil so even a Delete on an empty cache fails the test.
+			c := &CacheImpl{maxSize: maxSize, metricsHandler: metrics.NoopMetricsHandler}
+			require.NotPanics(t, func() { c.PutEvent(key, event) })
 		})
 	}
 }

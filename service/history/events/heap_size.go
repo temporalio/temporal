@@ -24,10 +24,8 @@ const (
 	mapGroupCtrlSize = 8
 	mapGroupSlots    = 8
 
-	// Non-key, non-item per-entry overhead in common/cache/lru.go
-	// (doubly-linked list.Element, entryImpl, interface header, and SwissTable
-	// map slot/metadata overhead; empirically measured at ~269 B/entry total
-	// including EventKey and historyEventCacheItemImpl on Go 1.27).
+	// This covers entryImpl, list.Element, and the amortized byKey map storage in common/cache/lru.go.
+	// Including EventKey and historyEventCacheItemImpl, we measured about 269 bytes per entry on Go 1.27.
 	lruFixedOverhead = 172
 
 	cacheEntryOverhead = int(unsafe.Sizeof(EventKey{})) + int(unsafe.Sizeof(historyEventCacheItemImpl{})) + lruFixedOverhead
@@ -120,11 +118,8 @@ func estimateProtoField(fd protoreflect.FieldDescriptor, v protoreflect.Value) i
 }
 
 func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List) int {
-	n := list.Len()
-	if n == 0 {
-		return 0
-	}
 	// protoreflect.List exposes Len only; fast paths (Payloads, ExternalPayloads) use cap directly.
+	n := list.Len()
 	kind := fd.Kind()
 	size := n * fieldElemSize(kind)
 	if valueHasHeapData(kind) {
@@ -136,16 +131,12 @@ func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List) 
 }
 
 func estimateProtoMap(fd protoreflect.FieldDescriptor, mp protoreflect.Map) int {
-	n := mp.Len()
-	if n == 0 {
-		return 0
-	}
 	keyDesc := fd.MapKey()
 	valDesc := fd.MapValue()
 	keyIsString := keyDesc.Kind() == protoreflect.StringKind
 	valHasHeap := valueHasHeapData(valDesc.Kind())
 
-	size := estimateMapSize(n, fieldElemSize(keyDesc.Kind()), fieldElemSize(valDesc.Kind()))
+	size := estimateMapSize(mp.Len(), fieldElemSize(keyDesc.Kind()), fieldElemSize(valDesc.Kind()))
 	if !keyIsString && !valHasHeap {
 		return size
 	}
