@@ -1074,15 +1074,24 @@ func NewCircuitBreakerExecutable(
 	}
 }
 
-// This is roughly the same implementation of the `gobreaker.CircuitBreaker.Execute` function,
-// but checks if the error is `DestinationDownError` to report success, and unwrap it.
 func (e *CircuitBreakerExecutable) Execute() error {
-	doneCb, err := e.cb.Allow()
+	_, err := ExecuteWithOutboundCircuitBreaker(e.cb, e.metricsHandler, e.Executable.Execute)
+	return err
+}
+
+// ExecuteWithOutboundCircuitBreaker reports destination failures and returns their underlying error.
+// rejected is true only when the breaker prevents the call.
+func ExecuteWithOutboundCircuitBreaker(
+	cb circuitbreaker.TwoStepCircuitBreaker,
+	metricsHandler metrics.Handler,
+	execute func() error,
+) (rejected bool, err error) {
+	doneCb, err := cb.Allow()
 	if err != nil {
-		metrics.CircuitBreakerExecutableBlocked.With(e.metricsHandler).Record(1)
+		metrics.CircuitBreakerExecutableBlocked.With(metricsHandler).Record(1)
 		// Return a resource exhausted error to ensure that this task is retried less aggressively
 		// and does not go to the DLQ.
-		return fmt.Errorf(
+		return true, fmt.Errorf(
 			"%w: %w",
 			&serviceerror.ResourceExhausted{
 				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CIRCUIT_BREAKER_OPEN,
@@ -1101,12 +1110,12 @@ func (e *CircuitBreakerExecutable) Execute() error {
 		}
 	}()
 
-	err = e.Executable.Execute()
+	err = execute()
 	var destinationDownErr *queueserrors.DestinationDownError
 	if errors.As(err, &destinationDownErr) {
 		err = destinationDownErr.Unwrap()
 	}
 
 	doneCb(destinationDownErr == nil)
-	return err
+	return false, err
 }

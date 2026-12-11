@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sony/gobreaker"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
@@ -36,9 +37,11 @@ import (
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/common/testing/testvars"
+	"go.temporal.io/server/service/history/circuitbreakerpool"
 	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/hsm"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	queueserrors "go.temporal.io/server/service/history/queues/errors"
 	"go.temporal.io/server/service/history/shard"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
@@ -69,7 +72,8 @@ type chasmEngineSuite struct {
 	config         *configs.Config
 	archetypeID    chasm.ArchetypeID
 
-	engine *ChasmEngine
+	engine             *ChasmEngine
+	circuitBreakerPool *circuitbreakerpool.OutboundQueueCircuitBreakerPool
 
 	timeSource *clock.EventTimeSource
 	// sentMemoryTimers records every CHASM memory timer sent to the shard.
@@ -124,6 +128,9 @@ func (s *chasmEngineSuite) SetupTest() {
 	s.mockClusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, tests.Version).Return(cluster.TestCurrentClusterName).AnyTimes()
 	s.mockNamespaceRegistry.EXPECT().GetNamespaceByID(s.namespaceEntry.ID()).Return(s.namespaceEntry, nil).AnyTimes()
 	s.mockNamespaceRegistry.EXPECT().GetNamespace(s.namespaceEntry.Name()).Return(s.namespaceEntry, nil).AnyTimes()
+
+	s.mockNamespaceRegistry.EXPECT().GetNamespaceName(s.namespaceEntry.ID()).Return(s.namespaceEntry.Name(), nil).AnyTimes()
+	s.circuitBreakerPool = circuitbreakerpool.OutboundQueueCircuitBreakerPoolProvider(s.mockNamespaceRegistry, s.config, s.mockShard.GetLogger())
 
 	reg := hsm.NewRegistry()
 	err := workflow.RegisterStateMachine(reg)
@@ -1993,10 +2000,9 @@ func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistOnTransiti
 
 func (s *chasmEngineSuite) TestUpdateComponent_Speculative_AutoPersistByWakeup() {
 	s.registerLibrary(&testChasmLibrary{speculativeOptions: testAutoPersist})
-	//nolint:revive // unchecked-type-assertion
 	executor := newTimerQueueActiveTaskExecutor(
 		s.mockShard, s.executionCache, nil, s.mockShard.GetLogger(), metrics.NoopMetricsHandler, s.config, nil, nil,
-	).(*timerQueueActiveTaskExecutor)
+	)
 	ref := s.loadRunningTestExecution(1)
 
 	for _, id := range []string{"a", "b"} {
@@ -2129,7 +2135,6 @@ func (s *chasmEngineSuite) addSideEffectTaskSpeculatively(ref chasm.ComponentRef
 }
 
 func (s *chasmEngineSuite) runSpeculativeWakeup(wakeup *tasks.ChasmMemoryTimerTask) {
-	//nolint:revive // unchecked-type-assertion
 	executor := newTimerQueueActiveTaskExecutor(
 		s.mockShard,
 		s.executionCache,
@@ -2139,8 +2144,11 @@ func (s *chasmEngineSuite) runSpeculativeWakeup(wakeup *tasks.ChasmMemoryTimerTa
 		s.config,
 		nil,
 		s.engine,
-	).(*timerQueueActiveTaskExecutor)
+	)
+	executor.circuitBreakerPool = s.circuitBreakerPool
+	runHandlers := captureChasmSideEffects(executor)
 	s.NoError(executor.executeChasmMemoryTimerTask(context.Background(), wakeup))
+	runHandlers()
 }
 
 func (s *chasmEngineSuite) TestSpeculativeUpdate_ArmsWakeupForOptedInComponent() {
@@ -2222,6 +2230,69 @@ func (s *chasmEngineSuite) TestSpeculativeUpdate_DestinationTaskGetsOutboundTime
 	}
 	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
 	s.Greater(remaining, taskTimeout)
+}
+
+func (s *chasmEngineSuite) TestSpeculativeOutboundSharesCircuitBreaker() {
+	s.enableSpeculativeTasks()
+	ref := s.loadRunningTestExecution(1)
+	taskID, ok := s.registry.TaskIDFor(&commonpb.Payload{})
+	s.Require().True(ok)
+	rt, ok := s.registry.TaskByID(taskID)
+	s.Require().True(ok)
+	breaker := s.circuitBreakerPool.Get(tasks.TaskGroupNamespaceIDAndDestination{
+		TaskGroup: rt.TaskGroup(), NamespaceID: ref.NamespaceID, Destination: "destination",
+	})
+	addTask := func() {
+		_, err := s.engine.UpdateComponent(context.Background(), ref,
+			func(ctx chasm.MutableContext, component chasm.Component) error {
+				ctx.AddTask(component, chasm.TaskAttributes{Destination: "destination"}, &commonpb.Payload{})
+				return nil
+			}, chasm.WithSpeculative())
+		s.Require().NoError(err)
+	}
+	var calls int
+	var handlerErr error
+	s.sideEffectTaskHandler.executeFn = func(context.Context, chasm.ComponentRef, *commonpb.Payload) error {
+		calls++
+		return queueserrors.NewDestinationDownError("unavailable", handlerErr)
+	}
+
+	// The handler recorded the failure itself. The breaker sees it and the task is complete.
+	addTask()
+	s.runSpeculativeWakeup(s.sentMemoryTimers[0])
+	s.Equal(uint32(1), breaker.Counts().TotalFailures)
+	s.Len(s.sentMemoryTimers, 1)
+
+	// An underlying handler error needs its one retry.
+	handlerErr = errors.New("failed to record the result")
+	addTask()
+	s.Require().Len(s.sentMemoryTimers, 2)
+	s.runSpeculativeWakeup(s.sentMemoryTimers[1])
+	s.Require().Len(s.sentMemoryTimers, 3)
+	s.Equal(2, calls)
+
+	// Other outbound traffic opens the same breaker before the last attempt runs.
+	for range 6 {
+		if breaker.State() == gobreaker.StateOpen {
+			break
+		}
+		done, err := breaker.Allow()
+		s.Require().NoError(err)
+		done(false)
+	}
+	s.Require().Equal(gobreaker.StateOpen, breaker.State())
+	// The shared policy jitters each delay between 80% and 100% of its nominal interval.
+	for rejection, nominalDelay := range []time.Duration{3 * time.Second, 4500 * time.Millisecond, 6750 * time.Millisecond} {
+		i := rejection + 2
+		wakeup := s.sentMemoryTimers[i]
+		s.timeSource.Update(wakeup.VisibilityTimestamp)
+		s.runSpeculativeWakeup(wakeup)
+		s.Require().Len(s.sentMemoryTimers, i+2)
+		delay := s.sentMemoryTimers[i+1].VisibilityTimestamp.Sub(wakeup.VisibilityTimestamp)
+		s.GreaterOrEqual(delay, nominalDelay*8/10)
+		s.LessOrEqual(delay, nominalDelay)
+		s.Equal(2, calls)
+	}
 }
 
 func (s *chasmEngineSuite) TestSpeculativeUpdate_NormalWriteThenStaleWakeup() {

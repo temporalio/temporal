@@ -144,6 +144,8 @@ func (*noopChasmTree) ExecuteSpeculativeSideEffectTask(
 	return nil
 }
 
+func (*noopChasmTree) DeferSpeculativeTask(chasm.SpeculativeTask, time.Time) bool { return false }
+
 func (*noopChasmTree) RequeueSpeculativeTask(chasm.SpeculativeTask, time.Time) bool {
 	return false
 }

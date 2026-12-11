@@ -189,6 +189,8 @@ type Config struct {
 
 	MemoryTimerProcessorSchedulerWorkerCount                    dynamicconfig.TypedSubscribable[int]
 	MemoryTimerProcessorChasmTimerSchedulerWorkerCount          dynamicconfig.TypedSubscribable[int]
+	MemoryTimerProcessorChasmSideEffectWorkerCount              dynamicconfig.IntPropertyFn
+	MemoryTimerProcessorChasmSideEffectBufferSize               dynamicconfig.IntPropertyFn
 	MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize dynamicconfig.IntPropertyFn
 
 	// TransferQueueProcessor settings
@@ -674,6 +676,8 @@ func NewConfig(
 
 		MemoryTimerProcessorSchedulerWorkerCount:                    dynamicconfig.MemoryTimerProcessorSchedulerWorkerCount.Subscribe(dc),
 		MemoryTimerProcessorChasmTimerSchedulerWorkerCount:          dynamicconfig.MemoryTimerProcessorChasmTimerSchedulerWorkerCount.Subscribe(dc),
+		MemoryTimerProcessorChasmSideEffectWorkerCount:              dynamicconfig.MemoryTimerProcessorChasmSideEffectWorkerCount.Get(dc),
+		MemoryTimerProcessorChasmSideEffectBufferSize:               dynamicconfig.MemoryTimerProcessorChasmSideEffectBufferSize.Get(dc),
 		MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize: dynamicconfig.MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize.Get(dc),
 
 		TransferTaskBatchSize:                               dynamicconfig.TransferTaskBatchSize.Get(dc),

@@ -2563,11 +2563,21 @@ Higher values allow limited parallelism per workflow. Values <= 0 are capped to 
 the in memory timer processor.`,
 	)
 
+	MemoryTimerProcessorChasmSideEffectWorkerCount = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmSideEffectWorkerCount",
+		16,
+		"Maximum concurrent speculative CHASM side-effect handlers per history host. The minimum is one.",
+	)
+	MemoryTimerProcessorChasmSideEffectBufferSize = NewGlobalIntSetting(
+		"history.memoryTimerProcessorChasmSideEffectBufferSize",
+		64,
+		"Maximum speculative CHASM side effects waiting for a handler per history host.",
+	)
 	MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize = NewGlobalIntSetting(
 		"history.memoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize",
 		10,
 		`MemoryTimerProcessorChasmSpeculativeSideEffectTaskBatchSize is the most side-effect tasks added by speculative
-CHASM transitions that one wake-up runs. Remaining due tasks run in the next wake-up.`,
+CHASM transitions that one wake-up can dispatch. Remaining due tasks stay pending.`,
 	)
 
 	TransferTaskBatchSize = NewGlobalIntSetting(

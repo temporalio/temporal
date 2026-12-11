@@ -176,6 +176,20 @@ func (mr *MockChasmTreeMockRecorder) ComponentByPath(arg0, arg1 any) *gomock.Cal
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ComponentByPath", reflect.TypeOf((*MockChasmTree)(nil).ComponentByPath), arg0, arg1)
 }
 
+// DeferSpeculativeTask mocks base method.
+func (m *MockChasmTree) DeferSpeculativeTask(task chasm.SpeculativeTask, at time.Time) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DeferSpeculativeTask", task, at)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// DeferSpeculativeTask indicates an expected call of DeferSpeculativeTask.
+func (mr *MockChasmTreeMockRecorder) DeferSpeculativeTask(task, at any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DeferSpeculativeTask", reflect.TypeOf((*MockChasmTree)(nil).DeferSpeculativeTask), task, at)
+}
+
 // EachPureTask mocks base method.
 func (m *MockChasmTree) EachPureTask(deadline time.Time, callback func(chasm.NodePureTask, chasm.TaskAttributes, any) (bool, error)) error {
 	m.ctrl.T.Helper()

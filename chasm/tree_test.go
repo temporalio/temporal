@@ -4645,6 +4645,14 @@ func (s *nodeSuite) TestApplySpeculativeTransition_RejectsUnregisteredTask() {
 	s.ErrorContains(internalErr, "task type for goType is not registered: *struct {}")
 }
 
+func (n *Node) takeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([]SpeculativeTask, error) {
+	due, err := n.dueSpeculativeTasks(now)
+	if err != nil {
+		return nil, err
+	}
+	return n.takeSpeculativeTasks(due, maxSideEffectTasks)
+}
+
 func (s *nodeSuite) TestTakeDueSpeculativeTasks_RemovesDueOnly() {
 	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
@@ -5295,6 +5303,41 @@ func (s *nodeSuite) TestRequeueSpeculativeTask_RetryOnceThenDrop() {
 	s.Empty(root.newTasks)
 }
 
+func (s *nodeSuite) TestDeferSpeculativeTask_PreservesHandlerAttempts() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC)
+	component, err := root.Component(NewMutableContext(context.Background(), root), ComponentRef{})
+	s.Require().NoError(err)
+	task := s.takeOneSpeculativeSideEffectTask(root, component, now)
+
+	take := func() SpeculativeTask {
+		due, err := root.takeDueSpeculativeTasks(now, 0)
+		s.Require().NoError(err)
+		s.Require().Len(due, 1)
+		return due[0]
+	}
+	deferAndTake := func(task SpeculativeTask) SpeculativeTask {
+		s.Require().True(root.DeferSpeculativeTask(task, now.Add(time.Second)))
+		due, err := root.takeDueSpeculativeTasks(now, 0)
+		s.Require().NoError(err)
+		s.Empty(due)
+		now = now.Add(time.Second)
+		return take()
+	}
+
+	task.BreakerRejections = 2
+	first := deferAndTake(task)
+	s.Equal(2, first.BreakerRejections)
+	s.Equal(0, first.attempt)
+	s.Require().True(root.RequeueSpeculativeTask(first, now))
+	last := deferAndTake(take())
+	s.Zero(last.BreakerRejections)
+	s.Equal(1, last.attempt)
+	s.False(root.RequeueSpeculativeTask(last, now))
+	s.Empty(root.newTasks)
+}
+
 func (s *nodeSuite) TestRequeueSpeculativeTask_ComponentGone() {
 	s.enableSpeculativeTasks()
 	root, _ := s.cleanTestComponentTree()
@@ -5326,7 +5369,7 @@ func (s *nodeSuite) TestRunMemoryWakeup_RunsPureReturnsSideEffect() {
 	mutableContext.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestPureTask{Data: []byte("pure")})
 	mutableContext.AddTask(component, TaskAttributes{}, &TestSideEffectTask{Data: []byte("side-effect")})
 	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
-		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(2)
 
 	// A scheduled pure task is validated when its transition is applied, before it runs, and after,
 	// to check it invalidated itself.
@@ -5358,6 +5401,40 @@ func (s *nodeSuite) TestRunMemoryWakeup_RunsPureReturnsSideEffect() {
 	result, err = root.RunMemoryWakeup(context.Background(), now, 0)
 	s.NoError(err)
 	s.Equal(MemoryWakeupResult{}, result)
+}
+
+func (s *nodeSuite) TestRunMemoryWakeup_PureTaskForcesDurableSideEffect() {
+	s.enableSpeculativeTasks()
+	root, _ := s.cleanTestComponentTree()
+	now := s.timeSource.Now()
+	ctx := s.T().Context()
+	mutableCtx := NewMutableContext(ctx, root)
+	component, err := root.Component(mutableCtx, ComponentRef{})
+	s.Require().NoError(err)
+	mutableCtx.AddTask(component, TaskAttributes{ScheduledTime: now}, &TestPureTask{})
+	mutableCtx.AddTask(component, TaskAttributes{Destination: "endpoint"}, &TestSideEffectTask{})
+	s.testLibrary.mockSideEffectTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).AnyTimes()
+	ran := false
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Validate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(Context, any, TaskInvocation, *TestPureTask) (bool, error) { return !ran, nil }).AnyTimes()
+	s.testLibrary.mockPureTaskHandler.EXPECT().
+		Execute(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(ctx MutableContext, c any, _ TaskAttributes, _ *TestPureTask) error {
+			ran = true
+			c.(*TestComponent).Complete(ctx)
+			return nil
+		})
+	s.Require().NoError(root.ApplySpeculativeTransition(ctx))
+	result, err := root.RunMemoryWakeup(ctx, now, 1)
+	s.Require().NoError(err)
+	s.True(result.Decision.PersistNow)
+	s.Empty(result.SideEffectTasks)
+	s.nodeBackend.TasksByCategory = nil
+	_, err = root.CloseTransaction(ctx, true)
+	s.Require().NoError(err)
+	s.Len(s.nodeBackend.TasksByCategory[tasks.CategoryOutbound], 1)
 }
 
 func (s *nodeSuite) TestRunMemoryWakeup_LimitsSideEffectTasks() {

@@ -222,7 +222,7 @@ type (
 	// MemoryWakeupResult is what [Node.RunMemoryWakeup] leaves for the caller to do.
 	MemoryWakeupResult struct {
 		Decision TransitionDecision
-		// SideEffectTasks run outside the execution lock.
+		// SideEffectTasks run outside the execution lock. When PersistNow is set, they stay in the tree for durable close.
 		SideEffectTasks []SpeculativeTask
 	}
 
@@ -236,20 +236,24 @@ type (
 		task       any
 		attributes TaskAttributes
 		// attempt counts in-memory runs of a speculative task that failed.
-		attempt int
+		attempt           int
+		breakerRejections int
 		// notBefore delays an in-memory retry of a speculative task.
 		notBefore time.Time
 	}
 
 	// SpeculativeTask is a task taken from memory to run outside a persisted transition.
 	SpeculativeTask struct {
-		node *Node
+		// BreakerRejections counts consecutive circuit breaker rejections for this task.
+		BreakerRejections int
+		node              *Node
 		// path and archetypeID are read under the execution lock; handlers run without it.
 		path        []string
 		archetypeID ArchetypeID
 		task        any
 		// retryPayload keeps the first attempt's input separate from the handler's copy.
 		retryPayload any
+		taskGroup    string
 		attributes   TaskAttributes
 		attempt      int
 		isPure       bool
@@ -2195,9 +2199,11 @@ func (n *Node) filterSpeculativeTasks(ctx Context, componentTasks []taskWithAttr
 	return kept, nil
 }
 
-// Destination returns the destination the task calls, or an empty string if it has none.
-func (t SpeculativeTask) Destination() string {
-	return t.attributes.Destination
+// OutboundKey identifies the task's outbound group, namespace, and destination.
+func (t SpeculativeTask) OutboundKey(namespaceID string) tasks.TaskGroupNamespaceIDAndDestination {
+	return tasks.TaskGroupNamespaceIDAndDestination{
+		TaskGroup: t.taskGroup, NamespaceID: namespaceID, Destination: t.attributes.Destination,
+	}
 }
 
 // resolveSpeculativeSingleton applies a valid singleton to the component's cached logical task list.
@@ -2269,22 +2275,12 @@ func (n *Node) SpeculativeTransitionFailoverVersion() (int64, bool) {
 	return n.speculativeTransitionFailoverVersion, n.speculativeTransitionPending
 }
 
-// takeDueSpeculativeTasks removes and returns the due tasks, oldest first, when the root component
-// is registered with [SpeculativeOptions.EnableTasks]. It takes at most maxSideEffectTasks
-// side-effect tasks, or all of them if maxSideEffectTasks is not positive; the rest stay pending.
-// Tasks of components no longer in the tree are dropped.
-func (n *Node) takeDueSpeculativeTasks(now time.Time, maxSideEffectTasks int) ([]SpeculativeTask, error) {
-	if len(n.newTasks) == 0 || !n.speculativeTasksEnabled() {
-		return nil, nil
-	}
-	if err := n.syncSubComponents(); err != nil {
-		return nil, err
-	}
-
+// takeSpeculativeTasks removes the selected tasks and prepares side effects for their workers.
+func (n *Node) takeSpeculativeTasks(candidates []dueSpeculativeTask, maxSideEffectTasks int) ([]SpeculativeTask, error) {
 	var due []SpeculativeTask
 	taken := make(map[any][]bool)
 	sideEffectTasks := 0
-	for _, c := range n.dueSpeculativeTasks(now) {
+	for _, c := range candidates {
 		if !c.task.isPure {
 			if maxSideEffectTasks > 0 && sideEffectTasks >= maxSideEffectTasks {
 				continue
@@ -2326,7 +2322,14 @@ type dueSpeculativeTask struct {
 
 // dueSpeculativeTasks returns the due tasks oldest first, without removing them. Tasks of components
 // no longer in the tree are dropped.
-func (n *Node) dueSpeculativeTasks(now time.Time) []dueSpeculativeTask {
+func (n *Node) dueSpeculativeTasks(now time.Time) ([]dueSpeculativeTask, error) {
+	if len(n.newTasks) == 0 || !n.speculativeTasksEnabled() {
+		return nil, nil
+	}
+	if err := n.syncSubComponents(); err != nil {
+		return nil, err
+	}
+
 	var due []dueSpeculativeTask
 	for component, componentTasks := range n.newTasks {
 		node, ok := n.findAttachedNode(component)
@@ -2345,13 +2348,15 @@ func (n *Node) dueSpeculativeTasks(now time.Time) []dueSpeculativeTask {
 				componentTaskIndex: i,
 				dueTime:            dueTime,
 				task: SpeculativeTask{
-					node:        node,
-					path:        node.path(),
-					archetypeID: n.ArchetypeID(),
-					task:        t.task,
-					attributes:  t.attributes,
-					attempt:     t.attempt,
-					isPure:      rt.isPureTask,
+					node:              node,
+					path:              node.path(),
+					archetypeID:       n.ArchetypeID(),
+					task:              t.task,
+					attributes:        t.attributes,
+					attempt:           t.attempt,
+					BreakerRejections: t.breakerRejections,
+					isPure:            rt.isPureTask,
+					taskGroup:         rt.TaskGroup(),
 				},
 			})
 		}
@@ -2359,11 +2364,11 @@ func (n *Node) dueSpeculativeTasks(now time.Time) []dueSpeculativeTask {
 	slices.SortStableFunc(due, func(a, b dueSpeculativeTask) int {
 		return a.dueTime.Compare(b.dueTime)
 	})
-	return due
+	return due, nil
 }
 
 // nextSpeculativeTaskTime returns the earliest scheduled time among the tasks that
-// takeDueSpeculativeTasks would take. An immediate task returns the zero time.
+// a memory wake-up would take. An immediate task returns the zero time.
 func (n *Node) nextSpeculativeTaskTime() (time.Time, bool) {
 	var next time.Time
 	found := false
@@ -2399,24 +2404,45 @@ func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffect
 		return MemoryWakeupResult{Decision: TransitionDecision{PersistNow: true}}, nil
 	}
 
-	due, err := n.takeDueSpeculativeTasks(now, maxSideEffectTasks)
+	due, err := n.dueSpeculativeTasks(now)
 	if err != nil {
 		return MemoryWakeupResult{}, err
 	}
-
 	var result MemoryWakeupResult
+	isPure := func(candidate dueSpeculativeTask) bool { return candidate.task.isPure }
+	if slices.ContainsFunc(due, isPure) {
+		pure := slices.DeleteFunc(due, func(candidate dueSpeculativeTask) bool { return !isPure(candidate) })
+		decision, err := n.runDueSpeculativePureTasks(ctx, pure)
+		if err != nil {
+			return MemoryWakeupResult{}, err
+		}
+		result.Decision = decision
+		if decision.PersistNow {
+			return result, nil
+		}
+		// Pure tasks may have removed components or replaced pending side effects.
+		due, err = n.dueSpeculativeTasks(now)
+		if err != nil {
+			return MemoryWakeupResult{}, err
+		}
+		due = slices.DeleteFunc(due, isPure)
+	}
+	result.SideEffectTasks, err = n.takeSpeculativeTasks(due, maxSideEffectTasks)
+	return result, err
+}
+
+func (n *Node) runDueSpeculativePureTasks(ctx context.Context, candidates []dueSpeculativeTask) (TransitionDecision, error) {
+	due, err := n.takeSpeculativeTasks(candidates, 0)
+	if err != nil {
+		return TransitionDecision{}, err
+	}
 	pureTasksRan := false
-	// takeDueSpeculativeTasks synced the tree; sync again only after a pure task runs.
 	needsSync := false
 	for _, task := range due {
-		if !task.isPure {
-			result.SideEffectTasks = append(result.SideEffectTasks, task)
-			continue
-		}
 		// An earlier pure task may have removed this task's component.
 		if needsSync {
 			if err := n.syncSubComponents(); err != nil {
-				return MemoryWakeupResult{}, err
+				return TransitionDecision{}, err
 			}
 		}
 		// Skip tasks whose component was removed or replaced.
@@ -2425,23 +2451,19 @@ func (n *Node) RunMemoryWakeup(ctx context.Context, now time.Time, maxSideEffect
 		}
 		executed, err := task.node.ExecutePureTask(ctx, task.attributes, task.task)
 		if err != nil {
-			return MemoryWakeupResult{}, err
+			return TransitionDecision{}, err
 		}
 		needsSync = executed
 		pureTasksRan = pureTasksRan || executed
 	}
 
-	if pureTasksRan {
-		if err := n.applySpeculativeTransition(); err != nil {
-			return MemoryWakeupResult{}, err
-		}
-		decision, err := n.SpeculativeTransitionDecision(ctx)
-		if err != nil {
-			return MemoryWakeupResult{}, err
-		}
-		result.Decision = decision
+	if !pureTasksRan {
+		return TransitionDecision{}, nil
 	}
-	return result, nil
+	if err := n.applySpeculativeTransition(); err != nil {
+		return TransitionDecision{}, err
+	}
+	return n.SpeculativeTransitionDecision(ctx)
 }
 
 // nextMemoryWakeupTime returns the earliest time of pending in-memory work.
@@ -2471,11 +2493,19 @@ func (n *Node) RequeueSpeculativeTask(task SpeculativeTask, at time.Time) bool {
 		// check if we want a metric here in the future
 		return false
 	}
+	task.task = task.retryPayload
+	task.BreakerRejections = 0
+	task.attempt++
+	return n.DeferSpeculativeTask(task, at)
+}
+
+// DeferSpeculativeTask restores a task that is waiting for a worker without counting an attempt.
+func (n *Node) DeferSpeculativeTask(task SpeculativeTask, at time.Time) bool {
 	if node, ok := n.findAttachedNode(task.node.value); !ok || node != task.node {
 		return false
 	}
 	// A newer singleton may have been staged or persisted while the handler was running.
-	if rt, ok := n.registry.taskFor(task.retryPayload); ok && rt.singletonMode != 0 {
+	if rt, ok := n.registry.taskFor(task.task); ok && rt.singletonMode != 0 {
 		persisted := task.node.serializedNode.GetMetadata().GetComponentAttributes().GetSideEffectTasks()
 		if singletonTaskIndex(persisted, rt) >= 0 || slices.ContainsFunc(n.newTasks[task.node.value], func(t taskWithAttributes) bool {
 			return reflect.TypeOf(t.task) == rt.goType
@@ -2484,10 +2514,11 @@ func (n *Node) RequeueSpeculativeTask(task SpeculativeTask, at time.Time) bool {
 		}
 	}
 	n.newTasks[task.node.value] = append(n.newTasks[task.node.value], taskWithAttributes{
-		task:       task.retryPayload,
-		attributes: task.attributes,
-		attempt:    task.attempt + 1,
-		notBefore:  at,
+		task:              task.task,
+		attributes:        task.attributes,
+		attempt:           task.attempt,
+		breakerRejections: task.BreakerRejections,
+		notBefore:         at,
 	})
 	return true
 }
