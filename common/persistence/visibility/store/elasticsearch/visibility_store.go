@@ -95,6 +95,9 @@ type (
 		PageSize      int
 		NextPageToken []byte
 	}
+
+	// VisibilityStoreOption sets an optional part of the store's configuration in NewVisibilityStore.
+	VisibilityStoreOption func(*VisibilityStore)
 )
 
 var _ store.VisibilityStore = (*VisibilityStore)(nil)
@@ -155,9 +158,9 @@ func NewVisibilityStore(
 	chasmRegistry *chasm.Registry,
 	disableOrderByClause dynamicconfig.BoolPropertyFnWithNamespaceFilter,
 	enableManualPagination dynamicconfig.BoolPropertyFnWithNamespaceFilter,
-	enableNamespaceFirstListSort dynamicconfig.BoolPropertyFn,
 	metricsHandler metrics.Handler,
 	logger log.Logger,
+	opts ...VisibilityStoreOption,
 ) (*VisibilityStore, error) {
 	esClient, err := client.NewClient(cfg, nil, logger)
 	if err != nil {
@@ -173,7 +176,7 @@ func NewVisibilityStore(
 		processor.Start()
 		processorAckTimeout = processorConfig.ESProcessorAckTimeout
 	}
-	return &VisibilityStore{
+	s := &VisibilityStore{
 		esClient:                       esClient,
 		index:                          cfg.GetVisibilityIndex(),
 		searchAttributesProvider:       searchAttributesProvider,
@@ -184,10 +187,22 @@ func NewVisibilityStore(
 		processorAckTimeout:            processorAckTimeout,
 		disableOrderByClause:           disableOrderByClause,
 		enableManualPagination:         enableManualPagination,
-		enableNamespaceFirstListSort:   enableNamespaceFirstListSort,
+		enableNamespaceFirstListSort:   dynamicconfig.GetBoolPropertyFn(false),
 		metricsHandler:                 metricsHandler.WithTags(metrics.OperationTag(metrics.ElasticsearchVisibility)),
 		logger:                         logger,
-	}, nil
+	}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s, nil
+}
+
+// WithNamespaceFirstListSort sets the switch for sorting List by NamespaceId first on an index sorted by NamespaceId
+// first. Without this option the store never does.
+func WithNamespaceFirstListSort(enabled dynamicconfig.BoolPropertyFn) VisibilityStoreOption {
+	return func(s *VisibilityStore) {
+		s.enableNamespaceFirstListSort = enabled
+	}
 }
 
 func (s *VisibilityStore) Close() {

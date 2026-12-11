@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/url"
 	"testing"
 
 	"github.com/olivere/elastic/v7"
@@ -11,9 +12,11 @@ import (
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence/visibility/manager"
 	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/client"
+	"go.temporal.io/server/common/persistence/visibility/store/elasticsearch/esconfig"
 	"go.uber.org/mock/gomock"
 )
 
@@ -156,6 +159,23 @@ func TestIsNamespaceFirstIndexSort(t *testing.T) {
 			require.Equal(t, tc.want, isNamespaceFirstIndexSort(tc.settings))
 		})
 	}
+}
+
+// TestNewVisibilityStoreNamespaceFirstListSortOption verifies that the namespace-first List sort is off unless
+// WithNamespaceFirstListSort turns it on.
+func TestNewVisibilityStoreNamespaceFirstListSortOption(t *testing.T) {
+	newStore := func(opts ...VisibilityStoreOption) *VisibilityStore {
+		cfg := &esconfig.Config{URL: url.URL{Scheme: "http", Host: "localhost:9200"}}
+		s, err := NewVisibilityStore(cfg, nil, nil, nil, nil, nil,
+			dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+			dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
+			metrics.NoopMetricsHandler, log.NewNoopLogger(), opts...)
+		require.NoError(t, err)
+		return s
+	}
+
+	require.False(t, newStore().enableNamespaceFirstListSort())
+	require.True(t, newStore(WithNamespaceFirstListSort(dynamicconfig.GetBoolPropertyFn(true))).enableNamespaceFirstListSort())
 }
 
 // namespaceFirstSettings returns the flat settings of an index created with the namespace-first sort.
