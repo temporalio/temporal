@@ -6284,7 +6284,7 @@ func TestCanonicalizeScheduleSpec_ExcludeCalendarValidation(t *testing.T) {
 				Interval:                  []*schedulepb.IntervalSpec{{Interval: durationpb.New(time.Hour)}},
 				ExcludeStructuredCalendar: []*schedulepb.StructuredCalendarSpec{tc.cal},
 			}}
-			err := newScheduleSpecHandler(nil).canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := newScheduleSpecHandler(nil).canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains == "" {
 				require.NoError(t, err)
 				return
@@ -6418,7 +6418,7 @@ func TestCanonicalizeScheduleSpec_IntervalDurationValidation(t *testing.T) {
 				},
 			}
 
-			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains == "" {
 				require.NoError(t, err)
 				return
@@ -6476,7 +6476,7 @@ func TestCanonicalizeScheduleSpec_DurationValidationKillSwitch(t *testing.T) {
 				},
 			}
 
-			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+			err := wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			if tc.errContains != "" {
 				var invalidArgument *serviceerror.InvalidArgument
 				require.ErrorAs(t, err, &invalidArgument)
@@ -6587,7 +6587,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 			assertOK: func(t *testing.T, schedule *schedulepb.Schedule) {
 				require.Equal(t, time.Unix(1, 0).UTC(), schedule.GetSpec().GetStartTime().AsTime())
@@ -6602,7 +6602,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				return &schedulepb.Schedule{State: &schedulepb.ScheduleState{RemainingActions: -1}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 		},
 		{
@@ -6629,7 +6629,7 @@ func TestScheduleValidationKillSwitches(t *testing.T) {
 				}}
 			},
 			validate: func(wh *WorkflowHandler, schedule *schedulepb.Schedule) error {
-				return wh.canonicalizeScheduleSpec(schedule, "test-namespace")
+				return wh.canonicalizeScheduleSpec(schedule, "test-namespace", "test-schedule")
 			},
 		},
 	}
