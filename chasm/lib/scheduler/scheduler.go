@@ -346,10 +346,20 @@ func CreateSchedulerFromMigration(
 	sched.Visibility = chasm.NewComponentField(ctx, visibility)
 
 	// Defer generation until SchedulerCallbacksTask resolves stale running-workflow
-	// state; if there are none, generate directly.
+	// state; if there are none, kick both components directly, as the callbacks
+	// task would.
+	//
+	// The Invoker must be kicked here, not just the Generator: V1 migrates after
+	// buffering an action that's due but before starting it, so that action
+	// arrives as a pending BufferedStart while V1's high water mark already
+	// covers it. The Generator then has nothing new to enqueue, so nothing would
+	// process the carried-over start until the next tick's action is enqueued
+	// alongside it -- starting it an interval late (SKIP / BUFFER_ONE) or
+	// replacing it outright (TERMINATE_OTHER / CANCEL_OTHER).
 	if slices.ContainsFunc(state.GetInvokerState().GetBufferedStarts(), needsCallback) {
 		ctx.AddTask(sched, chasm.TaskAttributes{}, &schedulerpb.SchedulerCallbacksTask{})
 	} else {
+		sched.Invoker.Get(ctx).addTasks(ctx)
 		sched.Generator.Get(ctx).Generate(ctx)
 	}
 
@@ -740,7 +750,7 @@ func (s *Scheduler) Describe(
 	schedule.Policies.CatchupWindow = durationpb.New(
 		catchupWindow(s, tweakablesFromContext(ctx)),
 	)
-	cleanSpec(schedule.Spec)
+	scheduler.CleanSpec(schedule.GetSpec())
 
 	generator := s.Generator.Get(ctx)
 	futureActionTimes := generator.GetFutureActionTimes()
@@ -775,35 +785,6 @@ func (s *Scheduler) Describe(
 			SearchAttributes: &commonpb.SearchAttributes{IndexedFields: visibility.CustomSearchAttributes(ctx)},
 		},
 	}, nil
-}
-
-// cleanSpec sets default values in ranges for the DescribeSchedule response.
-func cleanSpec(spec *schedulepb.ScheduleSpec) {
-	cleanRanges := func(ranges []*schedulepb.Range) {
-		for _, r := range ranges {
-			if r.End < r.Start {
-				r.End = r.Start
-			}
-			if r.Step == 0 {
-				r.Step = 1
-			}
-		}
-	}
-	cleanCal := func(structured *schedulepb.StructuredCalendarSpec) {
-		cleanRanges(structured.Second)
-		cleanRanges(structured.Minute)
-		cleanRanges(structured.Hour)
-		cleanRanges(structured.DayOfMonth)
-		cleanRanges(structured.Month)
-		cleanRanges(structured.Year)
-		cleanRanges(structured.DayOfWeek)
-	}
-	for _, structured := range spec.StructuredCalendar {
-		cleanCal(structured)
-	}
-	for _, structured := range spec.ExcludeStructuredCalendar {
-		cleanCal(structured)
-	}
 }
 
 // ListMatchingTimes returns the upcoming times that the schedule will trigger

@@ -57,6 +57,7 @@ type bufferedRow struct {
 
 func newReadBuffer(
 	capacityFn func() int,
+	serializer serialization.Serializer,
 	metricsHandler metrics.Handler,
 	logger log.Logger,
 ) *readBuffer {
@@ -64,7 +65,7 @@ func newReadBuffer(
 		capacityFn:     capacityFn,
 		metricsHandler: metricsHandler,
 		logger:         logger,
-		serializer:     serialization.NewSerializer(),
+		serializer:     serializer,
 	}
 }
 
