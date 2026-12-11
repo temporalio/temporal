@@ -23,3 +23,24 @@ func LimiterTypeFromString(s string) (LimiterType, error) {
 	}
 	return LimiterType(0), fmt.Errorf("%s is not a valid LimiterType", s)
 }
+
+var (
+	SlotOwnerKind_shorthandValue = map[string]int32{
+		"Unspecified":        0,
+		"WorkflowActivity":   1,
+		"StandaloneActivity": 2,
+		"NexusOperation":     3,
+		"WorkflowTask":       4,
+	}
+)
+
+// SlotOwnerKindFromString parses a SlotOwnerKind value from  either the protojson
+// canonical SCREAMING_CASE enum or the traditional temporal PascalCase enum to SlotOwnerKind
+func SlotOwnerKindFromString(s string) (SlotOwnerKind, error) {
+	if v, ok := SlotOwnerKind_value[s]; ok {
+		return SlotOwnerKind(v), nil
+	} else if v, ok := SlotOwnerKind_shorthandValue[s]; ok {
+		return SlotOwnerKind(v), nil
+	}
+	return SlotOwnerKind(0), fmt.Errorf("%s is not a valid SlotOwnerKind", s)
+}

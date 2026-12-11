@@ -8,6 +8,7 @@ import (
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
@@ -96,7 +97,7 @@ func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
 func (cs *concurrencyState) reserve(
 	ctx context.Context,
 	slotID string,
-	owner *fcpb.SlotOwner,
+	owner *taskqueuespb.SlotOwner,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 ) error {
@@ -109,7 +110,7 @@ func (cs *concurrencyState) reserve(
 		ConfigUpdateVersion: configUpdateVersion,
 	}
 	if owner != nil {
-		req.ReserveSlotOwners = []*fcpb.SlotOwner{owner}
+		req.ReserveSlotOwners = []*taskqueuespb.SlotOwner{owner}
 	}
 	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, req)
 	if err != nil {

@@ -212,6 +212,19 @@ message ClientPartitionCounts {
 }
 
 // LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
+// SlotOwner identifies the task that holds a concurrency limiter slot, so the slot can be traced
+// back to its holder and reconciled against the holder's state. Kept small: it is stored once
+// per slot in the limiter's state, which is rewritten on every change.
+message SlotOwner {
+  // Workflow ID, or the business ID of a standalone execution (e.g. the activity ID).
+  string business_id = 1;
+  string run_id = 2;
+  // Event ID of the holder within a workflow (the activity's scheduled event, for an activity).
+  // 0 when the execution itself holds the slot, as for a standalone activity.
+  int64 scheduled_event_id = 3;
+  temporal.server.api.enums.v1.SlotOwnerKind kind = 4;
+}
+
 message LimiterRef {
   // Type of limiter that owns the slot.
   temporal.server.api.enums.v1.LimiterType limiter_type = 1;
