@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 	"github.com/uber-go/tally/v4"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -35,6 +36,8 @@ import (
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/chasm"
+	chasmactivity "go.temporal.io/server/chasm/lib/activity"
+	chasmactivitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
@@ -10681,4 +10684,185 @@ func (s *mutableStateSuite) TestCurrentStorageUsage_Closed() {
 	// Accrual stops at close, so the current value is the stored one.
 	ts.Update(ts.Now().Add(time.Hour))
 	s.True(proto.Equal(stored, mutableState.CurrentStorageUsage()))
+}
+
+func (s *mutableStateSuite) TestWorkflowActivityHandoff() {
+	originalAssertions := s.Assertions
+	defer func() {
+		s.Assertions = originalAssertions
+	}()
+
+	// Automatic pause rules must use the CHASM activity's current attempt, not the parent's stored attempt.
+	s.Run("PauseRuleUsesCurrentAttempt", func() {
+		r := require.New(s.T())
+		s.Assertions = r
+
+		originalNamespace := s.mutableState.namespaceEntry
+		defer func() {
+			s.mutableState.namespaceEntry = originalNamespace
+		}()
+
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		ai := s.scheduleAndStartActivity("embedded")
+		s.mutableState.namespaceEntry = namespace.NewLocalNamespaceForTest(
+			&persistencespb.NamespaceInfo{
+				Id:   s.namespaceEntry.ID().String(),
+				Name: s.namespaceEntry.Name().String(),
+			},
+			&persistencespb.NamespaceConfig{WorkflowRules: map[string]*rulespb.WorkflowRule{
+				"attempt-limit": {Spec: &rulespb.WorkflowRuleSpec{
+					Id: "attempt-limit",
+					Trigger: &rulespb.WorkflowRuleSpec_ActivityStart{
+						ActivityStart: &rulespb.WorkflowRuleSpec_ActivityStartingTrigger{Predicate: "Attempts = 3"},
+					},
+					Actions: []*rulespb.WorkflowRuleAction{
+						{
+							Variant: &rulespb.WorkflowRuleAction_ActivityPause{
+								ActivityPause: &rulespb.WorkflowRuleAction_ActionActivityPause{},
+							},
+						},
+					},
+				}},
+			}}, cluster.TestCurrentClusterName,
+		)
+
+		// The stored failure belongs to the child, not the workflow's persisted index entry.
+		ai.RetryLastFailure = nil
+		attempt := chasm.WorkflowActivityAttempt{
+			Attempt:       3,
+			StartedTime:   ai.GetStartedTime(),
+			ScheduledTime: ai.GetScheduledTime(),
+			LastFailure:   &failurepb.Failure{Message: "external system overload"},
+		}
+
+		allowed, err := s.mutableState.PrepareWorkflowActivity(context.Background(), ai.ScheduledEventId, attempt)
+		r.NoError(err)
+		r.False(allowed)
+		r.True(ai.Paused)
+		r.Nil(ai.RetryLastFailure)
+	})
+
+	// CHASM-backed and ordinary activities share the workflow-wide limit on stored retry failures.
+	s.Run("SharedFailureBudget", func() {
+		r := require.New(s.T())
+		s.Assertions = r
+
+		originalLimit := s.mockConfig.MutableStateActivityFailureTotalSizeLimitError
+		defer func() {
+			s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = originalLimit
+		}()
+
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		retained := stackHeavyActivityFailure(1500)
+		s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 2 * retained.Size() }
+
+		ordinary := s.scheduleAndStartActivity("ordinary")
+		_, err := s.mutableState.RetryActivity(ordinary, retained)
+		r.NoError(err)
+
+		embedded := s.scheduleAndStartActivity("embedded")
+		stored, err := s.mutableState.RetainWorkflowActivityFailure(embedded.ScheduledEventId, nil, retained)
+		r.NoError(err)
+		r.Equal(retained.Size(), stored.Size())
+		r.Nil(embedded.RetryLastFailure, "the child owns the failure; the parent must not duplicate it")
+		r.Equal(2*retained.Size(), s.mutableState.activityFailureSize)
+
+		next := s.scheduleAndStartActivity("another-ordinary")
+		_, err = s.mutableState.RetryActivity(next, retained)
+		r.NoError(err)
+		r.LessOrEqual(next.RetryLastFailure.Size(), minRetainedActivityFailureSize)
+
+		replacement := stackHeavyActivityFailure(200)
+		updated, err := s.mutableState.RetainWorkflowActivityFailure(embedded.ScheduledEventId, stored, replacement)
+		r.NoError(err)
+		r.Equal(replacement.Size(), updated.Size())
+		r.Equal(
+			ordinary.RetryLastFailure.Size()+next.RetryLastFailure.Size()+updated.Size(),
+			s.mutableState.activityFailureSize,
+		)
+	})
+
+	// Reload must count failures stored in both parent activity records and CHASM children.
+	s.Run("FailureBudgetAfterReload", func() {
+		r := require.New(s.T())
+		s.Assertions = r
+
+		originalLimit := s.mockConfig.MutableStateActivityFailureTotalSizeLimitError
+		originalEnableChasm := s.mockConfig.EnableChasm
+		originalRegistry := s.mockShard.ChasmRegistry()
+		defer func() {
+			s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = originalLimit
+			s.mockConfig.EnableChasm = originalEnableChasm
+			s.mockShard.SetChasmRegistry(originalRegistry)
+		}()
+
+		s.mockEventsCache.EXPECT().PutEvent(gomock.Any(), gomock.Any()).AnyTimes()
+		retained := stackHeavyActivityFailure(1500)
+		s.mockConfig.MutableStateActivityFailureTotalSizeLimitError = func(string) int { return 2 * retained.Size() }
+
+		ordinary := s.scheduleAndStartActivity("ordinary")
+		_, err := s.mutableState.RetryActivity(ordinary, retained)
+		r.NoError(err)
+
+		chasmActivity := s.scheduleAndStartActivity("chasm")
+		stored, err := s.mutableState.RetainWorkflowActivityFailure(chasmActivity.ScheduledEventId, nil, retained)
+		r.NoError(err)
+		r.Nil(chasmActivity.RetryLastFailure)
+		expectedSize := ordinary.RetryLastFailure.Size() + stored.Size()
+		r.Equal(expectedSize, s.mutableState.activityFailureSize)
+
+		registry := chasm.NewRegistry(s.logger)
+		r.NoError(registry.Register(&chasm.CoreLibrary{}))
+		r.NoError(registry.Register(chasmworkflow.NewLibrary(chasmworkflow.NewRegistry())))
+		r.NoError(registry.Register(chasmactivity.NewNilLibrary()))
+		s.mockShard.SetChasmRegistry(registry)
+		s.mockConfig.EnableChasm = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+
+		tree := chasm.NewEmptyTree(
+			registry,
+			s.mutableState,
+			chasm.DefaultPathEncoder,
+			s.logger,
+			metrics.NoopMetricsHandler,
+		)
+		s.mutableState.chasmTree = tree
+		ctx := chasm.NewMutableContext(context.Background(), tree)
+		workflow := chasmworkflow.NewWorkflow(ctx, chasm.NewMSPointer(s.mutableState))
+		child := chasmactivity.NewEmbeddedActivity(
+			ctx,
+			chasmActivity.GetActivityType(),
+			chasmActivity.GetScheduledTime(),
+			&activitypb.ActivityOptions{HandoffOptions: &activitypb.HandoffOptions{}},
+		)
+		child.LastAttempt.Get(ctx).LastFailureDetails = &chasmactivitypb.ActivityAttemptState_LastFailureDetails{
+			Failure: stored,
+		}
+		workflow.Activities = chasm.Map[int64, *chasmactivity.Activity]{
+			chasmActivity.ScheduledEventId: chasm.NewComponentField(ctx, child),
+		}
+		r.NoError(tree.SetRootComponent(workflow))
+		_, err = tree.CloseTransaction(context.Background(), true)
+		r.NoError(err)
+
+		reloaded, err := NewMutableStateFromDB(
+			s.mockShard,
+			s.mockEventsCache,
+			s.logger,
+			s.namespaceEntry,
+			s.mutableState.CloneToProto(),
+			123,
+		)
+		r.NoError(err)
+		r.Equal(expectedSize, reloaded.activityFailureSize)
+
+		// Replacing the CHASM failure must enforce the combined limit after reload.
+		updated, err := reloaded.RetainWorkflowActivityFailure(
+			chasmActivity.ScheduledEventId,
+			stored,
+			stackHeavyActivityFailure(1800),
+		)
+		r.NoError(err)
+		r.LessOrEqual(updated.Size(), minRetainedActivityFailureSize)
+		r.Equal(ordinary.RetryLastFailure.Size()+updated.Size(), reloaded.activityFailureSize)
+	})
 }

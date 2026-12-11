@@ -302,12 +302,12 @@ func TestBuildActivityExecutionInfoHandoff(t *testing.T) {
 
 			a := &Activity{
 				ActivityState: &activitypb.ActivityState{
-					Status:             tc.status,
-					ResetShouldPause:   tc.keepPaused,
-					AwaitingCompletion: tc.awaiting,
-					HandoffTime:        handoffTime,
-					HandoffOptions:     tc.options,
-					ScheduleTime:       timestamppb.New(defaultTime),
+					Status:           tc.status,
+					ResetShouldPause: tc.keepPaused,
+					HandedOff:        tc.awaiting,
+					HandoffTime:      handoffTime,
+					HandoffOptions:   tc.options,
+					ScheduleTime:     timestamppb.New(defaultTime),
 				},
 				LastAttempt: chasm.NewDataField(ctx, attempt),
 				RequestData: chasm.NewDataField(ctx, &activitypb.ActivityRequestData{}),

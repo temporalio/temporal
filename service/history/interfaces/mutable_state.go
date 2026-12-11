@@ -383,6 +383,11 @@ type (
 		ChasmEnabled() bool
 		ChasmSignalBacklinksEnabled() bool
 		ChasmWorkflowComponent(ctx context.Context) (*chasmworkflow.Workflow, chasm.MutableContext, error)
+		// ChasmWorkflowForActivity returns the parent workflow component if CHASM manages the activity.
+		ChasmWorkflowForActivity(
+			ctx context.Context,
+			scheduledEventID int64,
+		) (*chasmworkflow.Workflow, chasm.MutableContext, error)
 		ChasmWorkflowComponentReadOnly(ctx context.Context) (*chasmworkflow.Workflow, chasm.Context, error)
 
 		// NextTransitionCount returns the next state transition count from the state transition history.

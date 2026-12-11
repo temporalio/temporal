@@ -14,11 +14,13 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	sdkpb "go.temporal.io/api/sdk/v1"
 	"go.temporal.io/api/serviceerror"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	tokenspb "go.temporal.io/server/api/token/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/headers"
@@ -258,6 +260,18 @@ type (
 		IsTimeSkippingFeatureEnabled(archetypeID ArchetypeID) bool
 		TimeSkippingMaxAccumulatedDuration() time.Duration
 		RecordTimeSkippingTransition(transition *TimeSkippingTransition)
+		PrepareWorkflowActivity(
+			ctx context.Context,
+			scheduledEventID int64,
+			attempt WorkflowActivityAttempt,
+		) (bool, error)
+		RecordWorkflowActivityEvent(ctx context.Context, event WorkflowActivityEvent) error
+		WorkflowActivityInfo(scheduledEventID int64) (WorkflowActivityTaskInfo, error)
+		RecordWorkflowActivityHandoff(ctx context.Context, token *tokenspb.Task) (metrics.Handler, bool, error)
+		RetainWorkflowActivityFailure(
+			scheduledEventID int64,
+			previous, failure *failurepb.Failure,
+		) (*failurepb.Failure, error)
 	}
 
 	// NodePathEncoder is an interface for encoding and decoding node paths.

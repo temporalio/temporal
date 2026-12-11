@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -906,6 +907,63 @@ func (s *commandAttrValidatorSuite) TestValidateActivityScheduleAttributes_Workf
 				s.NoError(err)
 				s.Equal(enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, fc)
 			}
+		})
+	}
+}
+
+func (s *commandAttrValidatorSuite) TestScheduleActivityHandoffOptions() {
+	for _, testCase := range []struct {
+		name          string
+		handoff       *activitypb.HandoffOptions
+		expectedError bool
+	}{
+		{
+			name: "phase-only timeouts",
+			handoff: &activitypb.HandoffOptions{
+				StartToHandoffTimeout: durationpb.New(time.Minute),
+				HandoffToCloseTimeout: durationpb.New(2 * time.Minute),
+			},
+		},
+		{
+			name:          "incomplete phase coverage",
+			handoff:       &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(time.Minute)},
+			expectedError: true,
+		},
+	} {
+		s.Run(testCase.name, func() {
+			t := s.T()
+			s.validator.config.WorkflowActivityHandoffEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+			ns := namespace.NewLocalNamespaceForTest(
+				&persistencespb.NamespaceInfo{Name: "namespace"},
+				nil,
+				cluster.TestCurrentClusterName,
+			)
+			s.mockNamespaceCache.EXPECT().GetNamespaceByID(s.testNamespaceID).Return(ns, nil)
+			attributes := &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityId:     "activity",
+				ActivityType:   &commonpb.ActivityType{Name: "activity"},
+				TaskQueue:      &taskqueuepb.TaskQueue{Name: "queue"},
+				HandoffOptions: testCase.handoff,
+			}
+
+			cause, err := s.validator.ValidateActivityScheduleAttributes(
+				s.testNamespaceID,
+				attributes,
+				durationpb.New(30*time.Second),
+				"workflow-queue",
+			)
+			if testCase.expectedError {
+				require.ErrorAs(t, err, new(*serviceerror.InvalidArgument))
+				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, cause)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_UNSPECIFIED, cause)
+			require.Zero(t, attributes.GetStartToCloseTimeout().AsDuration())
+			require.Equal(t, 30*time.Second, attributes.GetHandoffOptions().GetStartToHandoffTimeout().AsDuration())
+			require.Equal(t, 30*time.Second, attributes.GetHandoffOptions().GetHandoffToCloseTimeout().AsDuration())
+			require.NotNil(t, attributes.GetHandoffOptions().GetRetryPolicy())
 		})
 	}
 }

@@ -242,6 +242,20 @@ func (handler *WorkflowTaskCompletedHandler) Invoke(
 		}
 	}
 
+	// TODO(W4): Share versioning transitions with the CHASM workflow activity adapter.
+	//nolint:staticcheck // Legacy versioned workers also cannot start CHASM-backed workflow activities yet.
+	if (request.GetVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED || request.GetWorkerVersionStamp().GetUseVersioning()) && ms.ChasmEnabled() {
+		wf, _, err := ms.ChasmWorkflowComponentReadOnly(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		if wf.HasActivities() {
+			releaseLeaseWithError = false
+			return nil, serviceerror.NewFailedPrecondition("worker versioning is not supported while async handoff workflow activities are pending")
+		}
+	}
+
 	assignedBuildId := ms.GetAssignedBuildId()
 	wftCompletedBuildId := request.GetWorkerVersionStamp().GetBuildId()
 	if assignedBuildId != "" && !ms.IsStickyTaskQueueSet() {

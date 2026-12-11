@@ -12,6 +12,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
+	"go.temporal.io/server/service/history/workflow"
 )
 
 func Invoke(
@@ -59,6 +60,22 @@ func Invoke(
 					return nil, err0
 				}
 			}
+
+			wf, workflowContext, err := api.ChasmWorkflowForActivityByID(ctx, mutableState, token, scheduledEventID)
+			if err != nil {
+				return nil, err
+			}
+
+			if wf != nil {
+				response, err := wf.RecordActivityHeartbeatByID(workflowContext, scheduledEventID, token, req)
+				if err != nil {
+					return nil, err
+				}
+
+				cancelRequested, activityPaused, activityReset = response.GetCancelRequested(), response.GetActivityPaused(), response.GetActivityReset()
+				return &api.UpdateWorkflowAction{}, nil
+			}
+
 			ai, isRunning := mutableState.GetActivityInfo(scheduledEventID)
 
 			// First check to see if cache needs to be refreshed as we could potentially have stale workflow execution in
@@ -70,7 +87,7 @@ func Invoke(
 				return nil, consts.ErrStaleState
 			}
 
-			if !isRunning || api.IsActivityTaskNotFoundForToken(token, ai, nil) {
+			if !isRunning || workflow.IsActivityTaskNotFoundForToken(token, ai, nil) {
 				return nil, consts.ErrActivityTaskNotFound
 			}
 

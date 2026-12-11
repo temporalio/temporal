@@ -285,8 +285,9 @@ func (h *Handler) RecordActivityTaskHeartbeat(ctx context.Context, request *hist
 		return nil, h.convertError(err)
 	}
 
-	// Handle as standalone activity if token has component ref.
+	// Component-backed activities execute under the CHASM owner.
 	if componentRef := taskToken.GetComponentRef(); len(componentRef) > 0 {
+		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
 		response, _, err := chasm.UpdateComponent(
 			ctx,
 			componentRef,
@@ -326,8 +327,9 @@ func (h *Handler) RecordActivityTaskHeartbeat(ctx context.Context, request *hist
 
 // RecordActivityTaskStarted - Record Activity Task started.
 func (h *Handler) RecordActivityTaskStarted(ctx context.Context, request *historyservice.RecordActivityTaskStartedRequest) (*historyservice.RecordActivityTaskStartedResponse, error) {
-	// Handle as standalone activity if request has component ref.
+	// Component-backed activities execute under the CHASM owner.
 	if activityRefProto := request.GetComponentRef(); len(activityRefProto) > 0 {
+		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
 		response, _, err := chasm.UpdateComponent(
 			ctx,
 			activityRefProto,
@@ -337,6 +339,15 @@ func (h *Handler) RecordActivityTaskStarted(ctx context.Context, request *histor
 		if err != nil {
 			return nil, err
 		}
+
+		// A nil response means pickup was declined. Reject the Matching task here,
+		// after any automatic pause changes have committed.
+		if response == nil {
+			return nil, serviceerrors.NewObsoleteMatchingTask(
+				"activity task cannot start in the current workflow or activity state",
+			)
+		}
+
 		return response, nil
 	}
 
@@ -412,8 +423,9 @@ func (h *Handler) RespondActivityTaskCompleted(ctx context.Context, request *his
 		return nil, h.convertError(err)
 	}
 
-	// Handle standalone activity if component ref is present in the token.
+	// Component-backed activities execute under the CHASM owner.
 	if componentRef := taskToken.GetComponentRef(); len(componentRef) > 0 {
+		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
 		response, _, err := chasm.UpdateComponent(
 			ctx,
 			componentRef,
@@ -463,8 +475,9 @@ func (h *Handler) RespondActivityTaskFailed(ctx context.Context, request *histor
 		return nil, h.convertError(err)
 	}
 
-	// Handle standalone activity if component ref is present in the token.
+	// Component-backed activities execute under the CHASM owner.
 	if componentRef := taskToken.GetComponentRef(); len(componentRef) > 0 {
+		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
 		response, _, err := chasm.UpdateComponent(
 			ctx,
 			componentRef,
@@ -514,8 +527,9 @@ func (h *Handler) RespondActivityTaskCanceled(ctx context.Context, request *hist
 		return nil, h.convertError(err)
 	}
 
-	// Handle standalone activity if component ref is present in the token.
+	// Component-backed activities execute under the CHASM owner.
 	if componentRef := taskToken.GetComponentRef(); len(componentRef) > 0 {
+		ctx = chasm.NewContextWithOperationIntent(ctx, chasm.OperationIntentProgress)
 		response, _, err := chasm.UpdateComponent(
 			ctx,
 			componentRef,

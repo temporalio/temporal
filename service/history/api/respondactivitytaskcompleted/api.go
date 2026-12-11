@@ -48,6 +48,7 @@ func Invoke(
 	var fabricateStartedEvent bool
 	var hasTimeSkippingClockOffset bool
 	var versioningBehavior enumspb.VersioningBehavior
+	chasmActivity := false
 	err = api.GetAndUpdateWorkflowWithNew(
 		ctx,
 		token.Clock,
@@ -72,6 +73,21 @@ func Invoke(
 					return nil, err0
 				}
 			}
+
+			wf, workflowContext, err := api.ChasmWorkflowForActivityByID(ctx, mutableState, token, scheduledEventID)
+			if err != nil {
+				return nil, err
+			}
+
+			if wf != nil {
+				if err := wf.CompleteActivityByID(workflowContext, scheduledEventID, token, req); err != nil {
+					return nil, err
+				}
+
+				chasmActivity = true
+				return &api.UpdateWorkflowAction{}, nil
+			}
+
 			ai, isRunning := mutableState.GetActivityInfo(scheduledEventID)
 
 			// First check to see if cache needs to be refreshed as we could potentially have stale workflow execution in
@@ -83,7 +99,7 @@ func Invoke(
 				return nil, consts.ErrStaleState
 			}
 
-			if !isRunning || api.IsActivityTaskNotFoundForToken(token, ai, &isCompletedByID) {
+			if !isRunning || workflow.IsActivityTaskNotFoundForToken(token, ai, &isCompletedByID) {
 				return nil, consts.ErrActivityTaskNotFound
 			}
 
@@ -132,7 +148,7 @@ func Invoke(
 		workflowConsistencyChecker,
 	)
 
-	if err == nil {
+	if err == nil && !chasmActivity {
 		workflow.RecordActivityCompletionMetrics(
 			shard,
 			namespaceName,

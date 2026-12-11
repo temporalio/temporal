@@ -58,7 +58,7 @@ func Transition(cfg Config, s AbstractState, e Event) Outcome {
 	}
 
 	if !deliveryActive(*next) {
-		next.AwaitingCompletion = false
+		next.HandedOff = false
 	}
 
 	return outcome
@@ -109,7 +109,7 @@ func transition(cfg Config, s AbstractState, e Event) Outcome {
 		return backoffElapses(cfg, s, e)
 	case HandoffType:
 		if deliveryActive(s) {
-			s.AwaitingCompletion = true
+			s.HandedOff = true
 			return Outcome{Next: s}
 		}
 
@@ -130,7 +130,7 @@ func poll(cfg Config, s AbstractState, _ Event) Outcome {
 	}
 	n := s
 	n.Status = Started
-	n.AwaitingCompletion = false
+	n.HandedOff = false
 	n.HandoffStartToCloseStarted = cfg.HandoffOptions
 	return Outcome{Next: n}
 }
@@ -387,7 +387,7 @@ func startToCloseElapses(cfg Config, s AbstractState, e Event) Outcome {
 
 func heartbeatElapses(cfg Config, s AbstractState, e Event) Outcome {
 	hasHeartbeat := cfg.HasHeartbeat
-	if cfg.HandoffOptions && !s.AwaitingCompletion {
+	if cfg.HandoffOptions && !s.HandedOff {
 		hasHeartbeat = cfg.HasHandoffHeartbeat
 	}
 
@@ -401,7 +401,7 @@ func heartbeatElapses(cfg Config, s AbstractState, e Event) Outcome {
 func startToHandoffElapses(cfg Config, s AbstractState, e Event) Outcome {
 	canExpire := cfg.HandoffOptions &&
 		cfg.HasStartToHandoff &&
-		!s.AwaitingCompletion &&
+		!s.HandedOff &&
 		deliveryActive(s)
 
 	if !canExpire {
@@ -414,7 +414,7 @@ func startToHandoffElapses(cfg Config, s AbstractState, e Event) Outcome {
 func handoffToCloseElapses(cfg Config, s AbstractState, e Event) Outcome {
 	canExpire := cfg.HandoffOptions &&
 		cfg.HasHandoffToClose &&
-		s.AwaitingCompletion &&
+		s.HandedOff &&
 		deliveryActive(s)
 
 	if !canExpire {
@@ -494,7 +494,7 @@ func deliveryActive(s AbstractState) bool {
 }
 
 func handoffRetry(cfg Config, s AbstractState, startToCloseExpired bool) bool {
-	return cfg.HandoffOptions && !s.AwaitingCompletion && !startToCloseExpired
+	return cfg.HandoffOptions && !s.HandedOff && !startToCloseExpired
 }
 
 func advanceRetry(cfg Config, s AbstractState, startToCloseExpired bool) AbstractState {
@@ -511,7 +511,7 @@ func advanceRetry(cfg Config, s AbstractState, startToCloseExpired bool) Abstrac
 
 	n.Status = Scheduled
 	n.Dispatchability = BackoffPending
-	n.AwaitingCompletion = false
+	n.HandedOff = false
 	return n
 }
 

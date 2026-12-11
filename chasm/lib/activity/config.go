@@ -20,12 +20,6 @@ var (
 		`Enables standalone activity handoff reporting and handoff options.`,
 	)
 
-	WorkflowHandoffEnabled = dynamicconfig.NewNamespaceBoolSetting(
-		"activity.workflowAsyncHandoffEnabled",
-		false,
-		`Enables workflow activity handoff reporting and handoff options.`,
-	)
-
 	LongPollTimeout = dynamicconfig.NewNamespaceDurationSetting(
 		"activity.longPollTimeout",
 		common.DefaultLongPollTimeout,
@@ -94,7 +88,7 @@ type Config struct {
 	StandaloneHandoffEnabled                  dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	StartDelayEnabled                         dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	VisibilityMaxPageSize                     dynamicconfig.IntPropertyFnWithNamespaceFilter
-	WorkflowHandoffEnabled                    dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	WorkflowActivityHandoffEnabled            dynamicconfig.BoolPropertyFnWithNamespaceFilter
 }
 
 func ConfigProvider(dc *dynamicconfig.Collection) *Config {
@@ -119,6 +113,6 @@ func ConfigProvider(dc *dynamicconfig.Collection) *Config {
 		StandaloneHandoffEnabled:                  StandaloneHandoffEnabled.Get(dc),
 		StartDelayEnabled:                         StartDelayEnabled.Get(dc),
 		VisibilityMaxPageSize:                     dynamicconfig.FrontendVisibilityMaxPageSize.Get(dc),
-		WorkflowHandoffEnabled:                    WorkflowHandoffEnabled.Get(dc),
+		WorkflowActivityHandoffEnabled:            dynamicconfig.WorkflowActivityHandoffEnabled.Get(dc),
 	}
 }

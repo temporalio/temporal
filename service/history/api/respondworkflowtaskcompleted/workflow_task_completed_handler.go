@@ -532,13 +532,43 @@ func (handler *workflowTaskCompletedHandler) handleCommandScheduleActivity(
 	newVersioningUsed := handler.mutableState.GetExecutionInfo().GetAssignedBuildId() != ""
 	versioningUsed := oldVersioningUsed || newVersioningUsed
 
+	if attr.GetHandoffOptions() != nil {
+		if !handler.mutableState.ChasmEnabled() {
+			return nil, nil, handler.failWorkflowTask(
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+				serviceerror.NewInvalidArgument("workflow activity async handoff requires CHASM"),
+			)
+		}
+
+		if handler.mutableState.GetNamespaceEntry().IsGlobalNamespace() && !handler.mutableState.IsTransitionHistoryEnabled() {
+			return nil, nil, handler.failWorkflowTask(
+				enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+				serviceerror.NewInvalidArgument("workflow activity async handoff requires state-based replication"),
+			)
+		}
+	}
+
+	// TODO(W5): Integrate workflow time skipping with child retry liveness and phase timers.
+	timeSkipping := handler.mutableState.GetExecutionInfo().GetTimeSkippingInfo()
+	if attr.GetHandoffOptions() != nil && (timeSkipping.GetConfig().GetEnabled() || timeSkipping.GetAccumulatedSkippedDuration().AsDuration() != 0) {
+		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+			serviceerror.NewInvalidArgument("async handoff workflow activities do not support workflow time skipping"))
+	}
+
+	// TODO(W4): Support CHASM-backed workflow activities through the existing worker-versioning adapter.
+	if attr.GetHandoffOptions() != nil && (versioningUsed || handler.mutableState.GetEffectiveVersioningBehavior() != enumspb.VERSIONING_BEHAVIOR_UNSPECIFIED) {
+		return nil, nil, handler.failWorkflowTask(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+			serviceerror.NewInvalidArgument("async handoff options are not supported with workflow worker versioning"))
+	}
+
 	// Enable eager activity start if dynamic config enables it and either 1. workflow doesn't use versioning,
 	// or 2. workflow uses versioning and activity intends to use a compatible version (since a
 	// worker is obviously compatible with itself and we are okay dispatching an eager task knowing that there may be a
 	// newer "default" compatible version).
 	// Note that if `UseWorkflowBuildId` is false, it implies that the activity should run on the "default" version
 	// for the task queue.
-	eagerStartActivity := attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
+	// TODO: Support eager execution for CHASM-backed activities (WFA plan follow-on F1).
+	eagerStartActivity := attr.GetHandoffOptions() == nil && attr.RequestEagerExecution && handler.config.EnableActivityEagerExecution(namespaceName) &&
 		(!versioningUsed || attr.UseWorkflowBuildId)
 
 	// if the workflow is paused, we bypass activity task generation and also prevent eager activity execution.
@@ -788,7 +818,7 @@ func (handler *workflowTaskCompletedHandler) handlePostCommandEagerExecuteActivi
 }
 
 func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
-	_ context.Context,
+	ctx context.Context,
 	attr *commandpb.RequestCancelActivityTaskCommandAttributes,
 ) (*historypb.HistoryEvent, error) {
 	if err := handler.validateCommandAttr(
@@ -808,7 +838,33 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 	if err != nil {
 		return nil, handler.failWorkflowTaskOnInvalidArgument(enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_ACTIVITY_ATTRIBUTES, err)
 	}
+
 	if ai != nil {
+		wf, workflowContext, err := handler.mutableState.ChasmWorkflowForActivity(ctx, scheduledEventID)
+		if err != nil {
+			return nil, err
+		}
+
+		if wf != nil {
+			closed, err := wf.RequestCancelActivity(
+				workflowContext,
+				scheduledEventID,
+				&workflowservice.RequestCancelActivityExecutionRequest{
+					Namespace:  handler.mutableState.GetNamespaceEntry().Name().String(),
+					ActivityId: ai.ActivityId,
+					Identity:   handler.identity,
+				},
+			)
+			if err != nil {
+				return nil, err
+			}
+
+			if closed {
+				handler.activityNotStartedCancelled = true
+				return actCancelReqEvent, nil
+			}
+		}
+
 		// If ai is nil, the activity has already been canceled/completed/timedout. The cancel request
 		// will be recorded in the history, but no further action will be taken.
 		if ai.StartedEventId == common.EmptyEventID {
@@ -838,23 +894,11 @@ func (handler *workflowTaskCompletedHandler) handleCommandRequestCancelActivity(
 				)
 			} else {
 				// Activity has started and worker supports Nexus control tasks - collect for batched dispatch.
-				taskToken, err := handler.tokenSerializer.Serialize(tasktoken.NewActivityTaskToken(
-					handler.mutableState.GetNamespaceEntry().ID().String(),
-					handler.mutableState.GetWorkflowKey().WorkflowID,
-					handler.mutableState.GetWorkflowKey().RunID,
-					ai.ScheduledEventId,
-					ai.ActivityId,
-					ai.ActivityType.GetName(),
-					ai.Attempt,
-					ai.StartedClock,
-					ai.Version,
-					ai.StartVersion,
-					nil,
-					0,
-				))
+				taskToken, err := workflow.ActivityTaskToken(ctx, handler.mutableState, ai)
 				if err != nil {
 					return nil, err
 				}
+
 				if handler.pendingWorkerCommandsByControlQueue == nil {
 					handler.pendingWorkerCommandsByControlQueue = make(map[string][]*workerpb.WorkerCommand)
 				}

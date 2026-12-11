@@ -25,6 +25,7 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/service/history/consts"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -69,6 +70,9 @@ type ActivityStore interface {
 	// in the same transaction.
 	OnActivityStarted(chasm.MutableContext, *Activity, *historyservice.RecordActivityTaskStartedRequest) error
 
+	// OnActivityCancelRequested lets the owner notify an active worker task of cancellation.
+	OnActivityCancelRequested(chasm.MutableContext, *Activity)
+
 	// OnActivityClosed invokes the terminal mutation once and records any parent history in the same transaction.
 	// It runs before the transition assigns the terminal status.
 	OnActivityClosed(chasm.MutableContext, *Activity, CloseEvent, func(chasm.MutableContext) error) error
@@ -92,8 +96,7 @@ type CloseEvent struct {
 	ImmediateCancellation bool
 }
 
-// Activity component represents an activity execution persistence object and can be either standalone activity or one
-// embedded within a workflow.
+// Activity stores execution state for a standalone or CHASM-backed workflow activity.
 type Activity struct {
 	chasm.UnimplementedComponent
 
@@ -104,7 +107,9 @@ type Activity struct {
 	LastHeartbeat chasm.Field[*activitypb.ActivityHeartbeatState]
 	// Standalone only
 	RequestData chasm.Field[*activitypb.ActivityRequestData]
-	Outcome     chasm.Field[*activitypb.ActivityOutcome]
+	// ParentData stores workflow-specific activity data
+	ParentData chasm.Field[*anypb.Any]
+	Outcome    chasm.Field[*activitypb.ActivityOutcome]
 	// Pointer to an implementation of the "store". For a workflow activity this would be a parent
 	// pointer back to the workflow. For a standalone activity this is nil (Activity itself
 	// implements the ActivityStore interface).
@@ -112,7 +117,7 @@ type Activity struct {
 	Store chasm.ParentPtr[ActivityStore]
 
 	// Callbacks holds completion callbacks to be invoked when this standalone activity reaches a terminal state. Nil
-	// for workflow-embedded activities as the workflow handles its own callbacks.
+	// for workflow activities, whose workflow handles its own callbacks.
 	Callbacks chasm.Map[string, *callback.Callback]
 }
 
@@ -275,11 +280,30 @@ func NewStandaloneActivity(
 	return activity, nil
 }
 
+// NewEmbeddedActivity creates execution state owned by a parent workflow.
 func NewEmbeddedActivity(
 	ctx chasm.MutableContext,
-	state *activitypb.ActivityState,
-	parent ActivityStore,
-) {
+	activityType *commonpb.ActivityType,
+	scheduledTime *timestamppb.Timestamp,
+	options *apiactivitypb.ActivityOptions,
+) *Activity {
+	return &Activity{
+		ActivityState: &activitypb.ActivityState{
+			ActivityType:           activityType,
+			ScheduleTime:           scheduledTime,
+			TaskQueue:              options.GetTaskQueue(),
+			ScheduleToCloseTimeout: options.GetScheduleToCloseTimeout(),
+			ScheduleToStartTimeout: options.GetScheduleToStartTimeout(),
+			StartToCloseTimeout:    options.GetStartToCloseTimeout(),
+			HeartbeatTimeout:       options.GetHeartbeatTimeout(),
+			RetryPolicy:            options.GetRetryPolicy(),
+			HandoffOptions:         options.GetHandoffOptions(),
+			Priority:               options.GetPriority(),
+			OriginalOptions:        common.CloneProto(options),
+		},
+		LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{}),
+		Outcome:     chasm.NewDataField(ctx, &activitypb.ActivityOutcome{}),
+	}
 }
 
 // buildWorkerCommandTaskToken builds the serialized task token for a worker command.
@@ -343,7 +367,6 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	ctx chasm.Context,
 	namespace string,
 ) (*historyservice.RecordActivityTaskStartedResponse, error) {
-	key := ctx.ExecutionKey()
 	lastHeartbeat, _ := a.LastHeartbeat.TryGet(ctx)
 	attempt := a.LastAttempt.Get(ctx)
 	links := ctx.Links(a)
@@ -361,7 +384,6 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 		Attempt:                     attempt.GetCount(),
 		Priority:                    a.GetPriority(),
 		RetryPolicy:                 a.GetRetryPolicy(),
-		ActivityRunId:               key.RunID,
 		WorkflowNamespace:           namespace,
 		HeartbeatDetails:            lastHeartbeat.GetDetails(),
 		CurrentAttemptScheduledTime: scheduledTime,
@@ -388,19 +410,49 @@ func (a *Activity) GenerateRecordActivityTaskStartedResponse(
 	return response, nil
 }
 
-// OnActivityClosed applies the provided function to record activity completion.
-// For standalone activities, it also triggers any registered completion callbacks.
-func (a *Activity) OnActivityClosed(ctx chasm.MutableContext, _ *Activity, _ CloseEvent, applyFn func(ctx chasm.MutableContext) error) error {
+// OnActivityClosed applies the close mutation and schedules standalone completion callbacks.
+func (a *Activity) OnActivityClosed(
+	ctx chasm.MutableContext,
+	_ *Activity,
+	event CloseEvent,
+	applyFn func(chasm.MutableContext) error,
+) error {
 	if err := applyFn(ctx); err != nil {
 		return err
 	}
 
-	a.clearStartToCloseState(ctx)
+	if event.Type == enumspb.EVENT_TYPE_ACTIVITY_TASK_COMPLETED {
+		emitPayloadSizeMetric(
+			a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope),
+			a.ClosingOutcome(ctx).GetResult().Size(),
+		)
+	}
+
 	return callback.ScheduleCompletionCallbacks(ctx, a)
 }
 
 func (a *Activity) OnActivityStarted(chasm.MutableContext, *Activity, *historyservice.RecordActivityTaskStartedRequest) error {
 	return nil
+}
+
+func (a *Activity) OnActivityCancelRequested(ctx chasm.MutableContext, _ *Activity) {
+	config := activityContextFromChasm(ctx).config
+	if !config.EnableCancelActivityWorkerCommand(ctx.NamespaceEntry().Name().String()) {
+		return
+	}
+
+	controlQueue := a.LastAttempt.Get(ctx).GetWorkerControlTaskQueue()
+	if controlQueue == "" {
+		return
+	}
+
+	ctx.AddTask(
+		a,
+		chasm.TaskAttributes{Destination: controlQueue},
+		&activitypb.WorkerCommandDispatchTask{
+			Command: &activitypb.WorkerCommandDispatchTask_Cancel{},
+		},
+	)
 }
 
 func (a *Activity) PrepareAddActivityTaskRequest(chasm.Context, *Activity, *matchingservice.AddActivityTaskRequest) error {
@@ -409,10 +461,12 @@ func (a *Activity) PrepareAddActivityTaskRequest(chasm.Context, *Activity, *matc
 
 func (a *Activity) PopulateStartedResponse(ctx chasm.Context, _ *Activity, response *historyservice.RecordActivityTaskStartedResponse) error {
 	requestData := a.RequestData.Get(ctx)
+	key := ctx.ExecutionKey()
 	attributes := response.GetScheduledEvent().GetActivityTaskScheduledEventAttributes()
-	attributes.ActivityId = ctx.ExecutionKey().BusinessID
+	attributes.ActivityId = key.BusinessID
 	attributes.Input = requestData.GetInput()
 	attributes.Header = requestData.GetHeader()
+	response.ActivityRunId = key.RunID
 	response.NexusSerializationContext = requestData.GetPropagatedNexusSerializationContext()
 
 	return nil
@@ -430,7 +484,9 @@ func (a *Activity) effectiveUserMetadata(ctx chasm.Context) *sdkpb.UserMetadata 
 	if md := ctx.UserMetadata(a); md != nil {
 		return md
 	}
-	return a.RequestData.Get(ctx).GetUserMetadata() //nolint:staticcheck // deprecated, read-only fallback
+
+	requestData, _ := a.RequestData.TryGet(ctx)
+	return requestData.GetUserMetadata() //nolint:staticcheck // deprecated, read-only fallback
 }
 
 // attachLinks records the given links on the activity keyed by requestID. Duplicates
@@ -475,12 +531,10 @@ func (a *Activity) HandleCompleted(
 		return nil, err
 	}
 
-	baseHandler := a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
 	enrichedHandler := a.completionMetricsHandler(ctx, metrics.HistoryRespondActivityTaskCompletedScope)
 
 	if err := TransitionCompleted.Apply(a, ctx, completeEvent{
 		req:             event.Request,
-		baseHandler:     baseHandler,
 		enrichedHandler: enrichedHandler,
 	}); err != nil {
 		return nil, err
@@ -527,6 +581,9 @@ func (a *Activity) HandleFailed(
 		return &historyservice.RespondActivityTaskFailedResponse{}, nil
 	}
 
+	// TODO: Close standalone activities as TIMED_OUT with retry state TIMEOUT for reported
+	// schedule-to-start and schedule-to-close timeouts. Keep ActivityTaskFailed for workflow activities.
+	// https://github.com/temporalio/temporal/pull/11493
 	if err := TransitionFailed.Apply(a, ctx, failedEvent{
 		req:             event.Request,
 		retryState:      retryState,
@@ -620,23 +677,6 @@ func (a *Activity) getOrCreateLastHeartbeat(ctx chasm.MutableContext) *activityp
 	return heartbeat
 }
 
-// addWorkerCommandDispatchTask schedules a side-effect task to dispatch a worker command via the
-// worker control queue. No-op if the worker doesn't support worker commands (i.e., has no
-// control queue).
-func (a *Activity) addWorkerCommandDispatchTask(ctx chasm.MutableContext, task *activitypb.WorkerCommandDispatchTask) {
-	controlQueue := a.LastAttempt.Get(ctx).GetWorkerControlTaskQueue()
-	if controlQueue == "" {
-		return
-	}
-	ctx.AddTask(
-		a,
-		chasm.TaskAttributes{
-			Destination: controlQueue,
-		},
-		task,
-	)
-}
-
 // lastHeartbeatDetails returns the details recorded by the most recent heartbeat, or nil if
 // the activity never heartbeated.
 func (a *Activity) lastHeartbeatDetails(ctx chasm.Context) *commonpb.Payloads {
@@ -667,7 +707,7 @@ func (a *Activity) RecordHeartbeat(
 	heartbeatTimeout := a.GetHeartbeatTimeout().AsDuration()
 	if options := a.GetHandoffOptions(); options != nil {
 		heartbeatTimeout = activeHeartbeatTimeout(
-			a.GetAwaitingCompletion(), heartbeatTimeout, options.GetHeartbeatTimeout().AsDuration())
+			a.GetHandedOff(), heartbeatTimeout, options.GetHeartbeatTimeout().AsDuration())
 	}
 
 	if heartbeatTimeout > 0 {
@@ -773,11 +813,11 @@ func (a *Activity) HandleHandoff(
 	}
 
 	result := &HandoffResult{Response: &workflowservice.RespondActivityTaskHandoffResponse{}}
-	if a.GetAwaitingCompletion() {
+	if a.GetHandedOff() {
 		return result, nil
 	}
 
-	a.AwaitingCompletion = true
+	a.HandedOff = true
 	a.HandoffTime = timestamppb.New(ctx.Now(a))
 
 	if a.GetHandoffOptions() != nil {
@@ -795,7 +835,7 @@ func (a *Activity) HandleHandoff(
 }
 
 func (a *Activity) clearHandoffState() {
-	a.AwaitingCompletion = false
+	a.HandedOff = false
 	a.HandoffTime = nil
 }
 
@@ -819,3 +859,39 @@ func (a *Activity) CanDispatch(chasm.Context) bool { return true }
 func (a *Activity) PrepareStart(chasm.MutableContext, *Activity) (bool, error) { return true, nil }
 
 func (a *Activity) PrepareRetry(chasm.MutableContext, *Activity) error { return nil }
+
+// WorkflowActivityAttempt returns execution values for workflow history and pause rules.
+func (a *Activity) WorkflowActivityAttempt(ctx chasm.Context) chasm.WorkflowActivityAttempt {
+	attempt := a.LastAttempt.Get(ctx)
+	heartbeat, _ := a.LastHeartbeat.TryGet(ctx)
+	result := chasm.WorkflowActivityAttempt{
+		Attempt:          attempt.GetCount(),
+		RequestID:        attempt.GetStartRequestId(),
+		StartedTime:      attempt.GetStartedTime(),
+		TaskStartedTime:  attempt.GetStartedTime(),
+		ScheduledTime:    attempt.GetDispatchTime(),
+		CompleteTime:     attempt.GetCompleteTime(),
+		WorkerIdentity:   attempt.GetLastWorkerIdentity(),
+		LastFailure:      attempt.GetLastFailureDetails().GetFailure(),
+		HeartbeatTime:    heartbeat.GetRecordedTime(),
+		HeartbeatDetails: heartbeat.GetDetails(),
+	}
+
+	// Clear the returned start time when no task is active and no handoff retry is pending.
+	if !a.hasAttemptInProgress() && attempt.GetPendingRetryType() != activitypb.ACTIVITY_RETRY_TYPE_HANDOFF {
+		result.StartedTime = nil
+	}
+
+	return result
+}
+
+// RetainedRetryFailure returns the stored retry failure included in the workflow-wide size limit.
+func (a *Activity) RetainedRetryFailure(ctx chasm.Context) *failurepb.Failure {
+	return a.LastAttempt.Get(ctx).GetLastFailureDetails().GetFailure()
+}
+
+func (a *Activity) HasActiveTask() bool { return a.hasAttemptInProgress() }
+
+func (a *Activity) RestoreCancelRequested() {
+	a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_CANCEL_REQUESTED
+}

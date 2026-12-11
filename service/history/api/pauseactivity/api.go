@@ -71,15 +71,23 @@ func Invoke(
 				if !activityFound {
 					return nil, consts.ErrActivityNotFound
 				}
+
 				wasPaused := activityInfo.GetPaused()
 				err := workflow.PauseActivity(mutableState, activityId, pauseInfo)
 				if err != nil {
 					return nil, err
 				}
-				if !wasPaused {
+
+				wf, _, err := mutableState.ChasmWorkflowForActivity(ctx, activityInfo.GetScheduledEventId())
+				if err != nil {
+					return nil, err
+				}
+
+				if !wasPaused && wf == nil {
 					activityMetrics = append(activityMetrics, workflow.NewActivityMetricsInfo(mutableState, activityInfo))
 				}
 			}
+
 			return &api.UpdateWorkflowAction{
 				Noop:               false,
 				CreateWorkflowTask: false,
