@@ -21,7 +21,10 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/workflow"
 	"go.temporal.io/server/api/adminservice/v1"
+	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/rpc/grpcfaults"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/util"
@@ -706,6 +709,20 @@ func (s *ActivityApiRulesClientTestSuite) TestChasmWorkflowRulePauseCommitsBefor
 				})
 				require.NoError(t, err)
 			}
+			rejected := make(chan error, 1)
+			removeCallback := env.GetTestCluster().Host().GetGRPCFaultGenerator().RegisterResponseCallback(
+				grpcfaults.Scope{NamespaceID: env.NamespaceID()},
+				func(_ context.Context, _ string, req, _ any, err error) *grpcfaults.Outcome {
+					start, ok := req.(*historyservice.RecordActivityTaskStartedRequest)
+					if ok && start.GetWorkflowExecution().GetWorkflowId() == h.workflowID && len(start.GetComponentRef()) > 0 {
+						select {
+						case rejected <- err:
+						default:
+						}
+					}
+					return nil
+				})
+			defer removeCallback()
 			pollCtx, cancel := context.WithCancel(s.Context())
 			defer cancel()
 			result := make(chan *workflowservice.PollActivityTaskQueueResponse, 1)
@@ -720,7 +737,20 @@ func (s *ActivityApiRulesClientTestSuite) TestChasmWorkflowRulePauseCommitsBefor
 				require.True(t, info.GetPaused())
 				require.Equal(t, ruleID, info.GetPauseInfo().GetRule().GetRuleId())
 			}
-			await.Require(s.Context(), t, func(t *await.T) { checkPaused(t) }, 10*time.Second, 100*time.Millisecond)
+			if tc.handoffRetry {
+				// The rule may pause during retry preparation before Matching attempts pickup.
+				await.Require(s.Context(), t, func(t *await.T) { checkPaused(t) }, 10*time.Second, 100*time.Millisecond)
+			} else {
+				select {
+				case pickupErr := <-rejected:
+					var obsolete *serviceerrors.ObsoleteMatchingTask
+					require.ErrorAs(t, pickupErr, &obsolete, "rule-paused pickup must be rejected")
+					require.ErrorContains(t, pickupErr, "activity task cannot start in the current workflow or activity state")
+				case <-time.After(10 * time.Second):
+					t.Fatal("timed out waiting for the pickup rejection")
+				}
+				checkPaused(t)
+			}
 			_, err = env.AdminClient().DescribeMutableState(s.Context(), &adminservice.DescribeMutableStateRequest{
 				Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: h.workflowID, RunId: h.runID},
 			})

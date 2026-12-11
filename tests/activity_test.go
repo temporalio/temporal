@@ -51,6 +51,7 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
 type ActivityTestSuite struct {
@@ -1938,8 +1939,10 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 		bufferCompletion         bool
 		enableAfterWorkflowStart bool
 		persistedChasmRoot       bool
+		restorePriority          bool
 	}{
 		{name: "CompleteWithTaskToken"},
+		{name: "RestoredPriorityOnDispatch", restorePriority: true},
 		{name: "EnableAfterWorkflowStartWithoutChasmRoot", enableAfterWorkflowStart: true},
 		{
 			name:                     "EnableAfterWorkflowStartWithChasmRoot",
@@ -2093,6 +2096,33 @@ func (s *ActivityTestSuite) TestEmbeddedActivityHandoff() {
 					Result:    payloads.EncodeString("ordinary result"),
 				})
 				require.NoError(t, err)
+			}
+
+			if testCase.restorePriority {
+				updated, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+					Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: tv.ActivityID(),
+					ActivityOptions: &activitypb.ActivityOptions{Priority: &commonpb.Priority{PriorityKey: 2}, HandoffOptions: &activitypb.HandoffOptions{StartToHandoffTimeout: durationpb.New(30 * time.Second)}},
+					UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"priority", "handoff_options"}}, RequestId: "change-options-before-pickup",
+				})
+				require.NoError(t, err)
+				require.EqualValues(t, 2, updated.GetActivityOptions().GetPriority().GetPriorityKey())
+				require.Equal(t, 30*time.Second, updated.GetActivityOptions().GetHandoffOptions().GetStartToHandoffTimeout().AsDuration())
+				restored, err := client.UpdateActivityExecutionOptions(ctx, &workflowservice.UpdateActivityExecutionOptionsRequest{
+					Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: wf.runID, ActivityId: tv.ActivityID(),
+					RestoreOriginal: true, RequestId: "restore-options-before-pickup",
+				})
+				require.NoError(t, err)
+				protorequire.ProtoEqual(t, activityAttributes.GetPriority(), restored.GetActivityOptions().GetPriority())
+				protorequire.ProtoEqual(t, activityAttributes.GetHandoffOptions().GetStartToHandoffTimeout(), restored.GetActivityOptions().GetHandoffOptions().GetStartToHandoffTimeout())
+				protorequire.ProtoEqual(t, activityAttributes.GetHandoffOptions().GetHandoffToCloseTimeout(), restored.GetActivityOptions().GetHandoffOptions().GetHandoffToCloseTimeout())
+				description, err := client.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+					Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: wf.runID},
+				})
+				require.NoError(t, err)
+				require.Len(t, description.GetPendingActivities(), 1)
+				options := description.GetPendingActivities()[0].GetActivityOptions()
+				protorequire.ProtoEqual(t, restored.GetActivityOptions().GetPriority(), options.GetPriority())
+				protorequire.ProtoEqual(t, restored.GetActivityOptions().GetHandoffOptions(), options.GetHandoffOptions())
 			}
 
 			// Legacy and CHASM-backed activities must preserve the same task fields, including on retries.
