@@ -18,6 +18,7 @@ import (
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -95,6 +96,84 @@ func (s *NexusWorkflowTestSuite) newTestEnv(chasmEnabled bool, opts ...testcore.
 		testcore.WithDynamicConfig(chasmnexus.ChasmWorkflowOperationsRolloutPercent, rolloutPercent),
 		testcore.WithDynamicConfig(dynamicconfig.EnableCHASMSignalBacklinks, chasmEnabled),
 	)...)
+}
+
+func (s *NexusWorkflowTestSuite) TestWorkflowPauseDoesNotBlockUnrelatedNexus(chasmEnabled bool) {
+	if !chasmEnabled {
+		s.T().Skip("the embedded activity and Nexus operation must share the CHASM workflow")
+	}
+	t := s.T()
+	env := s.newTestEnv(true,
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowActivityHandoffEnabled, true),
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowPauseEnabled, true))
+	ctx := s.Context()
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	handler := nexustest.Handler{OnStartOperation: func(ctx context.Context, _, _ string, _ *nexus.LazyValue, _ nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+		started <- struct{}{}
+		select {
+		case <-release:
+			return &nexus.HandlerStartOperationResultSync[any]{Value: "done"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	endpoint := env.createRandomExternalNexusServer(ctx, t, handler)
+	tv, frontendClient := env.Tv(), env.FrontendClient()
+	startedWorkflow, err := frontendClient.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), WorkflowType: tv.WorkflowType(),
+		TaskQueue: tv.TaskQueue(), RequestId: tv.RequestID(),
+	})
+	require.NoError(t, err)
+	task, err := frontendClient.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(), TaskQueue: tv.TaskQueue(), Identity: "test",
+	})
+	require.NoError(t, err)
+	_, err = frontendClient.RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(), TaskToken: task.GetTaskToken(), Commands: []*commandpb.Command{
+			{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_ACTIVITY_TASK, Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+				ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+					ActivityId: "embedded", ActivityType: tv.ActivityType(), TaskQueue: tv.TaskQueue(),
+					StartToCloseTimeout: durationpb.New(time.Minute), HandoffOptions: &activitypb.HandoffOptions{},
+				}}},
+			{CommandType: enumspb.COMMAND_TYPE_SCHEDULE_NEXUS_OPERATION, Attributes: &commandpb.Command_ScheduleNexusOperationCommandAttributes{
+				ScheduleNexusOperationCommandAttributes: &commandpb.ScheduleNexusOperationCommandAttributes{
+					Endpoint: endpoint, Service: "service", Operation: "operation", Input: testcore.MustToPayload(t, "input"),
+				}}},
+		},
+	})
+	require.NoError(t, err)
+	select {
+	case <-started:
+	case <-time.After(15 * time.Second):
+		t.Fatal("Nexus operation was not started")
+	}
+	execution := &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: startedWorkflow.GetRunId()}
+	s.assertNexusOperationTree(ctx, env, execution, false)
+	description, err := frontendClient.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: execution,
+	})
+	require.NoError(t, err)
+	require.Len(t, description.GetPendingActivities(), 1)
+	require.NotNil(t, description.GetPendingActivities()[0].GetActivityOptions().GetHandoffOptions())
+	_, err = frontendClient.PauseWorkflowExecution(ctx, &workflowservice.PauseWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), WorkflowId: tv.WorkflowID(), RunId: startedWorkflow.GetRunId(), RequestId: "pause-with-nexus",
+	})
+	require.NoError(t, err)
+	releaseOnce.Do(func() { close(release) })
+	await.Require(ctx, t, func(t *await.T) {
+		history, err := frontendClient.GetWorkflowExecutionHistory(ctx, &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace: env.Namespace().String(), Execution: execution,
+		})
+		t.Require().NoError(err)
+		found := false
+		for _, event := range history.GetHistory().GetEvents() {
+			found = found || event.GetEventType() == enumspb.EVENT_TYPE_NEXUS_OPERATION_COMPLETED
+		}
+		t.Require().True(found, "Nexus completion must be recorded while the workflow remains paused")
+	}, 15*time.Second, 100*time.Millisecond)
 }
 
 func (s *NexusWorkflowTestSuite) TestNexusOperationCancelation(chasmEnabled bool) {

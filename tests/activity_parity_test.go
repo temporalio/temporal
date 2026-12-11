@@ -946,6 +946,11 @@ func (s *activityParityTestSuite) TestChasmActivityCompletionWhileWorkflowPaused
 	})
 	require.NoError(t, err)
 	require.NoError(t, a.rpc(t, model.Complete), "the active worker token must survive workflow pause")
+	description, err := client.DescribeWorkflowExecution(a.testContext(), &workflowservice.DescribeWorkflowExecutionRequest{
+		Namespace: env.Namespace().String(), Execution: &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID},
+	})
+	require.NoError(t, err)
+	require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_PAUSED, description.GetWorkflowExecutionInfo().GetStatus(), "activity completion must not unpause the workflow")
 	_, err = client.UnpauseWorkflowExecution(a.testContext(), &workflowservice.UnpauseWorkflowExecutionRequest{
 		Namespace: env.Namespace().String(), WorkflowId: a.workflowID, RunId: a.runID,
 		RequestId: "unpause-workflow", Identity: "test",
@@ -2104,7 +2109,9 @@ func (s *activityParityTestSuite) TestHandoff() {
 				s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 					t := s.T()
 					env := newActivityParityEnv(t)
-					check(t, newWFADriver(t, env, cfg).driveTrace(t, trace), testCase.completion, false)
+					a := newWFADriver(t, env, cfg).driveTrace(t, trace)
+					check(t, a, testCase.completion, false)
+					require.Nil(t, a.pendingActivityInfo(t), "completed workflow activity must not remain pending")
 				})
 
 				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
