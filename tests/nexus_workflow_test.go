@@ -744,6 +744,60 @@ func (s *NexusWorkflowTestSuite) describeChasmOperationAttributes(
 	return opNode.GetMetadata().GetComponentAttributes()
 }
 
+func (s *NexusWorkflowTestSuite) TestCHASMNexusRetryBackoffWithoutTimeSkipping(chasmEnabled bool) {
+	if !chasmEnabled {
+		s.T().Skip("requires CHASM Nexus operations")
+	}
+
+	const retryInterval = 2 * time.Second
+	env := s.newTestEnv(chasmEnabled,
+		testcore.WithDynamicConfig(dynamicconfig.WorkflowTimeSkippingEnabled, true),
+		testcore.WithDynamicConfig(chasmnexus.RetryPolicy, chasmnexus.RetryPolicyConfig{
+			InitialInterval: retryInterval,
+			MaxInterval:     retryInterval,
+		}),
+	)
+	ctx := s.Context()
+	taskQueue := testcore.RandomizeStr(s.T().Name())
+
+	var attempts atomic.Int32
+	firstFailure := make(chan time.Time, 1)
+	retryStarted := make(chan time.Time, 1)
+	endpoint := env.createRandomExternalNexusServer(ctx, s.T(), nexustest.Handler{
+		OnStartOperation: func(context.Context, string, string, *nexus.LazyValue, nexus.StartOperationOptions) (nexus.HandlerStartOperationResult[any], error) {
+			attempt := attempts.Add(1)
+			if attempt == 1 {
+				firstFailure <- time.Now()
+				return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeInternal, "intentional retryable error")
+			}
+			if attempt == 2 {
+				retryStarted <- time.Now()
+			}
+			return &nexus.HandlerStartOperationResultSync[any]{Value: "ok"}, nil
+		},
+	})
+	caller := func(ctx workflow.Context) error {
+		return workflow.NewNexusClient(endpoint, "service").
+			ExecuteOperation(ctx, "operation", "input", workflow.NexusOperationOptions{}).Get(ctx, nil)
+	}
+	w := worker.New(env.SdkClient(), taskQueue, worker.Options{})
+	w.RegisterWorkflow(caller)
+	s.NoError(w.Start())
+	defer w.Stop()
+
+	// The feature is available in the namespace, but this workflow does not opt in.
+	run, err := env.SdkClient().ExecuteWorkflow(ctx, client.StartWorkflowOptions{TaskQueue: taskQueue}, caller)
+	s.NoError(err)
+	s.NoError(run.Get(ctx, nil))
+	s.Equal(int32(2), attempts.Load())
+	// The retry policy can reduce the configured interval by up to 20% for jitter.
+	first := s.Rcv(firstFailure)
+	second := s.Rcv(retryStarted)
+	s.GreaterOrEqual(second.Sub(first), retryInterval*4/5-10*time.Millisecond)
+	history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: run.GetID(), RunId: run.GetRunID()})
+	s.RequireNoHistoryEvent(history, enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_TIME_SKIPPING_TRANSITIONED)
+}
+
 func (s *NexusWorkflowTestSuite) TestNexusOperationRetriesAfterHTTPFault(chasmEnabled bool) {
 	const retryInterval = 50 * time.Millisecond
 	env := s.newTestEnv(
@@ -3357,7 +3411,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithBufferedCancellation(chas
 			}
 		}
 		s.True(found)
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 	cancel := &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &commandpb.Command_RequestCancelNexusOperationCommandAttributes{RequestCancelNexusOperationCommandAttributes: &commandpb.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: id}}}
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: held.TaskToken, Identity: "test", Commands: []*commandpb.Command{schedule(time.Minute), cancel}})
 	s.NoError(err)
@@ -3422,7 +3476,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 	first := poll()
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: first.TaskToken, Identity: "test", Commands: []*commandpb.Command{schedule(4 * time.Second)}})
 	s.NoError(err)
-	cb := await.Rcv(s.T(), callbacks)
+	cb := s.Rcv(callbacks)
 	started := poll()
 	var id int64
 	for _, event := range started.History.Events {
@@ -3434,14 +3488,14 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 	cancel := &commandpb.Command{CommandType: enumspb.COMMAND_TYPE_REQUEST_CANCEL_NEXUS_OPERATION, Attributes: &commandpb.Command_RequestCancelNexusOperationCommandAttributes{RequestCancelNexusOperationCommandAttributes: &commandpb.RequestCancelNexusOperationCommandAttributes{ScheduledEventId: id}}}
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: started.TaskToken, Identity: "test", Commands: []*commandpb.Command{cancel}})
 	s.NoError(err)
-	s.Equal(http.StatusAccepted, await.Rcv(s.T(), responseHeld))
+	s.Equal(http.StatusAccepted, s.Rcv(responseHeld))
 	timedout := poll()
 	s.RequireHistoryEvent(timedout.History.Events, enumspb.EVENT_TYPE_NEXUS_OPERATION_TIMED_OUT)
 	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(ctx, &workflowservice.RespondWorkflowTaskCompletedRequest{TaskToken: timedout.TaskToken, Identity: "test", Commands: []*commandpb.Command{schedule(time.Minute)}})
 	s.NoError(err)
 	capture := env.StartNamespaceMetricCapture()
 	close(releaseCancel)
-	await.Rcv(s.T(), responseReleased)
+	s.Rcv(responseReleased)
 	s.Await(func(s *NexusWorkflowTestSuite) {
 		found := false
 		for _, recording := range capture.Metric(metrics.TaskSkipped.Name()) {
@@ -3450,7 +3504,7 @@ func (s *NexusWorkflowTestSuite) TestTimeoutCleanupWithLateCallbackAndCancellati
 			}
 		}
 		s.True(found, "the cancellation task must be discarded after its operation is deleted")
-	}, 10*time.Second, 100*time.Millisecond)
+	})
 	err = s.sendNexusCompletionRequest(ctx, cb.url, nexusrpc.CompleteOperationOptions{Result: testcore.MustToPayload(s.T(), "late"), Header: nexus.Header{commonnexus.CallbackTokenHeader: cb.token}})
 	var handlerErr *nexus.HandlerError
 	s.ErrorAs(err, &handlerErr)
@@ -3623,7 +3677,7 @@ func (s *NexusWorkflowTestSuite) TestResetRemovesRetainedTimedOutOperations(chas
 			}
 		}
 		s.Equal(3, count)
-	}, 15*time.Second, 100*time.Millisecond)
+	}, await.Timeout(15*time.Second))
 	desc, err := env.AdminClient().DescribeMutableState(ctx, &adminservice.DescribeMutableStateRequest{
 		Namespace: env.Namespace().String(), Execution: execution, Archetype: chasm.WorkflowArchetype,
 	})

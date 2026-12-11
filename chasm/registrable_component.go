@@ -25,7 +25,7 @@ type (
 		ephemeral        bool
 		singleCluster    bool
 		detached         bool
-		recordPrincipals bool
+		recordPrincipals func(*namespace.Namespace) bool
 		executionType    enumspb.ExecutionType // May be unset, defaulting to UNSPECIFIED.
 		retention        func(*namespace.Namespace) time.Duration
 
@@ -39,6 +39,10 @@ type (
 	// SpeculativeOptions configures how executions of an archetype handle [WithSpeculative]
 	// transitions.
 	SpeculativeOptions struct {
+		// EnableTasks runs scheduled pure tasks from memory while the execution stays cached.
+		// TODO: Support side-effect tasks.
+		EnableTasks bool
+
 		// AutoPersist persists a pending speculative transition after a while. It is read when a
 		// speculative transition starts a new unpersisted window.
 		AutoPersist AutoPersistOptions
@@ -102,9 +106,11 @@ func (rc *RegistrableComponent) IsDetached() bool {
 // creates an execution and of the caller that closes it. It only has an effect on a component
 // registered as the root of an execution. Archetypes opt in because the principals are stored
 // on every execution; workflows record principals on their history events instead.
-func WithRecordPrincipals() RegistrableComponentOption {
+func WithRecordPrincipals(
+	enabled func(*namespace.Namespace) bool,
+) RegistrableComponentOption {
 	return func(rc *RegistrableComponent) {
-		rc.recordPrincipals = true
+		rc.recordPrincipals = enabled
 	}
 }
 
@@ -313,6 +319,17 @@ func (rc *RegistrableComponent) hasBusinessIDAlias() bool {
 // GoType returns the reflect.Type of the component's Go struct.
 func (rc *RegistrableComponent) GoType() reflect.Type {
 	return rc.goType
+}
+
+// ID returns the component type ID. It is only meaningful once the component is registered to a library.
+func (rc *RegistrableComponent) ID() uint32 {
+	return rc.componentID
+}
+
+// FullyQualifiedName returns the fully qualified name of the component, which is a combination of
+// the library name and the component type.
+func (rc *RegistrableComponent) FullyQualifiedName() string {
+	return rc.fqType()
 }
 
 // fqType returns the fully qualified name of the component, which is a combination of

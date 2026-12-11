@@ -132,7 +132,7 @@ func TestTaskQueueUserDataReplicationWriteAfterCallerCancellation(t *testing.T) 
 		eventLogger: logger,
 		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
 	}
-	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		engine.applyUserDataUpdateBatch,
 		streambatcher.BatcherOptions{MaxItems: 1, MinDelay: time.Millisecond, MaxDelay: time.Millisecond, IdleTime: time.Millisecond},
 		clock.NewRealTimeSource(),
@@ -228,7 +228,12 @@ func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
 			return batchErr
 		})
 
-	require.ErrorIs(t, engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed}), batchErr)
+	results := engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed})
+	require.Len(t, results, 4)
+	require.ErrorIs(t, results[0], errUserDataUpdateSuperseded)
+	for _, err := range results[1:] {
+		require.ErrorIs(t, err, batchErr)
+	}
 	details := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
 	require.Equal(t, "overwritten_in_batch", details["outcome"])
 	require.Equal(t, "overwritten", details["call_id"])
@@ -799,7 +804,7 @@ func (s *matchingEngineSuite) testFailAddTaskWithHistoryError(
 		}
 		return false
 	}
-	await.RequireTrue(s.T(), pollerReady, 5*time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), pollerReady, awaitQuickly)
 
 	recordWorkflowTaskStartedResponse := &historyservice.RecordWorkflowTaskStartedResponse{
 		PreviousStartedEventId:     scheduledEventID,
@@ -1033,6 +1038,8 @@ func (s *matchingEngineSuite) TestPollActivityTaskQueues_DroppedTaskMetric() {
 			recordings := c.Snapshot()[metrics.DroppedTasksCounter.Name()]
 			s.Len(recordings, 1, "expected one tasks_dropped emission for %s", tc.name)
 			s.Equal(tc.wantReason, recordings[0].Tags["reason"])
+			// The task left the backlog once: as a drop, not also as a poll_success.
+			s.Empty(c.Snapshot()[metrics.PollSuccessPerTaskQueueCounter.Name()], "poll_success for dropped task (%s)", tc.name)
 		})
 	}
 }
@@ -1093,6 +1100,8 @@ func (s *matchingEngineSuite) TestPollWorkflowTaskQueues_DroppedTaskMetric() {
 			recordings := c.Snapshot()[metrics.DroppedTasksCounter.Name()]
 			s.Len(recordings, 1, "expected one tasks_dropped emission for %s", tc.name)
 			s.Equal(tc.wantReason, recordings[0].Tags["reason"])
+			// The task left the backlog once: as a drop, not also as a poll_success.
+			s.Empty(c.Snapshot()[metrics.PollSuccessPerTaskQueueCounter.Name()], "poll_success for dropped task (%s)", tc.name)
 		})
 	}
 }
@@ -1581,7 +1590,7 @@ func (s *matchingEngineSuite) TestQueryWorkflowAssignedStickyWithoutPollers() {
 				data.lock.Lock()
 				defer data.lock.Unlock()
 				require.Equal(t, 1, data.tasks.Len())
-			}, 5*time.Second, 10*time.Millisecond)
+			}, awaitQuickly)
 			require.False(t, queryResult.Ready())
 
 			pm, _, err = s.matchingEngine.getTaskQueuePartitionManager(ctx, partition, false, loadCauseUnspecified)
@@ -1645,7 +1654,7 @@ func (s *matchingEngineSuite) TestRespondQueryTaskCompleted_RejectsOtherNamespac
 		}, metrics.NoopMetricsHandler)
 		require.NoError(t, err)
 		require.NotNil(t, pollResp.GetQuery())
-	}, 5*time.Second, 10*time.Millisecond)
+	}, awaitQuickly)
 
 	queryToken, err := s.matchingEngine.tokenSerializer.DeserializeQueryTaskToken(pollResp.GetTaskToken())
 	s.NoError(err)
@@ -1709,7 +1718,7 @@ func (s *matchingEngineSuite) TestRespondNexusTask_RejectsOtherNamespace() {
 					}, metrics.NoopMetricsHandler)
 					require.NoError(t, err)
 					require.NotNil(t, pollResp.GetResponse())
-				}, 5*time.Second, 10*time.Millisecond)
+				}, awaitQuickly)
 
 				nexusToken, err := s.matchingEngine.tokenSerializer.DeserializeNexusTaskToken(pollResp.GetResponse().GetTaskToken())
 				s.NoError(err)
@@ -3427,13 +3436,13 @@ func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_FromNoth
 			},
 		})
 		require.NoError(t, err)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 
 	await.Require(ctx, s.T(), func(t *await.T) {
 		res, err := pollFuture.Get(t.Context())
 		require.NoError(t, err)
 		require.NotNil(t, res.UserData.Data.VersioningData)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_From2to3() {
@@ -3487,14 +3496,14 @@ func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_WakesUp_From2to3
 			},
 		})
 		require.NoError(t, err)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 
 	await.Require(ctx, s.T(), func(t *await.T) {
 		res, err := pollFuture.Get(t.Context())
 		require.NoError(t, err)
 		require.True(t, hlc.Greater(res.UserData.Data.Clock, userData.Data.Clock))
 		require.NotNil(t, res.UserData.Data.VersioningData)
-	}, 5*time.Second, 50*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(50*time.Millisecond))
 }
 
 func (s *matchingEngineSuite) TestGetTaskQueueUserData_LongPoll_Closes() {
@@ -3866,7 +3875,7 @@ func (s *matchingEngineSuite) TestUnloadDuringGradualMembershipChange() {
 	// one event for the start of the gradual change, which finds p2's switch time
 	gradual.Store(true)
 	e.membershipChangedCh <- nil
-	await.RequireTrue(s.T(), func() bool { return p1Lookups.Load() > 0 }, time.Second, 10*time.Millisecond)
+	await.RequireTrue(s.T(), func() bool { return p1Lookups.Load() > 0 }, await.Timeout(time.Second), await.PollFixed(10*time.Millisecond))
 
 	// p3 is loaded after that, so it's found by the load path
 	load(p3)
@@ -3874,9 +3883,9 @@ func (s *matchingEngineSuite) TestUnloadDuringGradualMembershipChange() {
 	s.Len(e.getTaskQueuePartitions(1000), 3, "nothing should be unloaded yet")
 	s.Zero(p3Lookups.Load())
 
-	await.RequireTruef(s.T(), func() bool {
+	await.RequireTrue(s.T(), func() bool {
 		return len(e.getTaskQueuePartitions(1000)) == 1
-	}, 5*time.Second, 10*time.Millisecond, "p2 and p3 should have been unloaded at their switch times")
+	}, await.Timeout(5*time.Second), await.PollFixed(10*time.Millisecond), await.Messagef("p2 and p3 should have been unloaded at their switch times"))
 
 	tqm, _, err := e.getTaskQueuePartitionManager(context.Background(), p1, false, loadCauseUnspecified)
 	s.NoError(err)
@@ -4285,7 +4294,7 @@ func (s *matchingEngineSuite) expectEmptyBacklog(ptq *PhysicalTaskQueueKey) {
 	pqMgr := s.getPhysicalTaskQueueManagerImplFromKey(ptq)
 	await.Require(context.Background(), s.T(), func(t *await.T) {
 		t.Require().Zero(totalApproximateBacklogCount(pqMgr.backlogMgr))
-	}, 5*time.Second, 10*time.Millisecond)
+	}, awaitQuickly)
 }
 
 func (s *matchingEngineSuite) addConsumeAllWorkflowTasksNonConcurrently(taskCount int) {
@@ -4529,11 +4538,13 @@ func (s *matchingEngineSuite) TestPollWorkflowTaskQueueWithRateLimiterError() {
 func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 	const ctxTimeout = 2 * time.Second
 	var defaultTimeoutBuffer = nexusoperations.MinDispatchTaskTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
+	var latencySensitiveTimeoutBuffer = dynamicconfig.MatchingLatencySensitiveMinDispatchTimeout.Get(dynamicconfig.NewNoopCollection())("my-nsid")
 
 	type testCase struct {
-		name      string
-		sleepTime time.Duration
-		assertion func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error)
+		name           string
+		sleepTime      time.Duration
+		workerCommands bool
+		assertion      func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error)
 	}
 
 	testCases := []testCase{
@@ -4561,6 +4572,24 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 				require.NotNil(t, response.GetResponse())
 			},
 		},
+		{
+			name:           "worker_commands_buffer_replaces_default",
+			sleepTime:      ctxTimeout - defaultTimeoutBuffer,
+			workerCommands: true,
+			assertion: func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error) {
+				require.NoError(t, err)
+				require.NotNil(t, response.GetResponse())
+			},
+		},
+		{
+			name:           "worker_commands_deadline_exceeded",
+			sleepTime:      ctxTimeout - latencySensitiveTimeoutBuffer,
+			workerCommands: true,
+			assertion: func(t *testing.T, response *matchingservice.DispatchNexusTaskResponse, err error) {
+				require.NoError(t, err)
+				require.NotNil(t, response.GetRequestTimeout())
+			},
+		},
 	}
 
 	testFn := func(t *testing.T, tc testCase) {
@@ -4576,6 +4605,9 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 						"request-timeout": "2s",
 					},
 				},
+			}
+			if tc.workerCommands {
+				nexusRequest.TaskQueue.Kind = enumspb.TASK_QUEUE_KIND_WORKER_COMMANDS
 			}
 
 			mockPartitionManager := NewMocktaskQueuePartitionManager(s.controller)
@@ -4602,7 +4634,8 @@ func (s *matchingEngineSuite) TestDispatchNexusTask_ValidateTimeoutBuffer() {
 				},
 			).Times(1)
 
-			partition := newRootPartition("my-nsid", "my-tq", enumspb.TASK_QUEUE_TYPE_NEXUS)
+			partition, err := tqid.PartitionFromProto(nexusRequest.GetTaskQueue(), "my-nsid", enumspb.TASK_QUEUE_TYPE_NEXUS)
+			require.NoError(t, err)
 			s.matchingEngine.partitions[partition.Key()] = mockPartitionManager
 			s.matchingEngine.nexusResults = collection.NewSyncMap[taskResultKey, chan *nexusResult]()
 
@@ -8388,7 +8421,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			require.ErrorAs(t, err, new(*serviceerrors.StickyWorkerUnavailable))
 
 			close(release)
-			await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, 10*time.Second, 50*time.Millisecond)
+			await.RequireTrue(t, func() bool { return loaded(ctx, tv, taskType) == nil }, await.PollFixed(50*time.Millisecond))
 			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
 			require.Len(t, recordings, 1, "a completed drain is counted once")
 			require.Equal(t, sessionWorkerQueueDrainCompleted, recordings[0].Tags["outcome"])
@@ -8404,7 +8437,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 			NamespaceId: tv.NamespaceID().String(), TaskQueuePartition: stickyPartition(tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY),
 		})
 		require.NoError(t, err)
-		await.RequireTrue(t, func() bool { return loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, 10*time.Second, 50*time.Millisecond)
+		await.RequireTrue(t, func() bool { return loaded(t.Context(), tv, enumspb.TASK_QUEUE_TYPE_ACTIVITY) == nil }, await.PollFixed(50*time.Millisecond))
 	})
 
 	for _, tc := range []struct {
@@ -8435,7 +8468,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 
 			await.RequireTrue(t, func() bool {
 				return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
-			}, 10*time.Second, 50*time.Millisecond)
+			}, await.PollFixed(50*time.Millisecond))
 			recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
 			require.Len(t, recordings, 1)
 			require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])
@@ -8471,7 +8504,7 @@ func (s *matchingEngineSuite) TestDrainSessionWorkerQueue() {
 
 		await.RequireTrue(t, func() bool {
 			return len(capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())) > 0
-		}, 10*time.Second, 50*time.Millisecond)
+		}, await.PollFixed(50*time.Millisecond))
 		recordings := capture.SnapshotMetric(metrics.SessionWorkerQueueDrainCounter.Name())
 		require.Len(t, recordings, 1)
 		require.Equal(t, sessionWorkerQueueDrainStopped, recordings[0].Tags["outcome"])

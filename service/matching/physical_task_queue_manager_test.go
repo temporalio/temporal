@@ -214,7 +214,7 @@ func TestReaderSignaling(t *testing.T) {
 	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
 		CreateTime: timestamp.TimePtr(time.Now().UTC()),
 	}, nil)
-	outcome, err := s.tqMgr.TrySyncMatch(context.TODO(), task)
+	outcome, _, err := s.tqMgr.TrySyncMatch(context.TODO(), task)
 	require.NoError(t, err)
 	require.Equal(t, syncMatchSuccess, outcome)
 	require.Len(t, readerNotifications, 0,
@@ -245,7 +245,7 @@ func runOneShotPoller(ctx context.Context, t testing.TB, tqm *physicalTaskQueueM
 		out <- task
 		return nil
 	})
-	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, time.Second, time.Millisecond)
+	await.RequireTrue(t, tqm.matcher.HasWaitingPoller, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 	return handle, out
 }
 
@@ -490,7 +490,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) TestTQMDoesNotDoFinalUpdateOnOwnersh
 	// capture the resulting write count as our baseline.
 	await.RequireTrue(s.T(), func() bool {
 		return s.tqMgr.getDrainBacklogMgr() == nil
-	}, 5*time.Second, 20*time.Millisecond)
+	}, await.Timeout(5*time.Second), await.PollFixed(20*time.Millisecond))
 	baseline := tm.getUpdateCount(s.physicalTaskQueueKey)
 
 	// simulate stolen lock
@@ -979,7 +979,7 @@ func (s *PhysicalTaskQueueManagerTestSuite) syncMatchOneTask(metadata *pollMetad
 		CreateTime: timestamppb.New(time.Now()),
 	}, forwardInfo, 0, nil)
 
-	outcome, err := s.tqMgr.TrySyncMatch(ctx, task)
+	outcome, _, err := s.tqMgr.TrySyncMatch(ctx, task)
 	s.Require().NoError(err)
 	s.Require().Equal(syncMatchSuccess, outcome)
 	s.Require().IsType(&internalTask{}, await.Rcv(s.T(), pollResult), "poller should have received the task")
