@@ -221,7 +221,7 @@ func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_TrackerPerLane() {
 }
 
 func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_RejectsNonHighPriority() {
-	// Isolation splits the HIGH lane only: lane-tagged traffic at LOW or
+	// Lanes split the HIGH lane only: lane-tagged traffic at LOW or
 	// single-stack UNSPECIFIED priority is a protocol violation, not a routing case.
 	_, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_LOW, "ns-a", false)
 	s.Error(err)
@@ -243,7 +243,7 @@ func (s *laneStreamReceiverSuite) TestLane_NonRetireTrafficRevivesRetiringLane()
 	markerTracker.TrackTasks(WatermarkInfo{Watermark: 200, Timestamp: time.Now()})
 	s.streamReceiver.finishLaneBatch("ns-a", true)
 
-	// The namespace is re-isolated before the lane drains: new traffic clears the
+	// The sender sends on the lane again before it drains: new traffic clears the
 	// stale retiring flag so a transient drain can't delete the active lane.
 	trackerAgain, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
 	s.NoError(err)
@@ -274,8 +274,8 @@ func (s *laneStreamReceiverSuite) TestLane_RetireBatchMidTrackSurvivesAckSnapsho
 
 func (s *laneStreamReceiverSuite) TestLane_RetireBatchOnRetiringLaneNotOrphaned() {
 	// A lane that already retired and drained can receive a second retire-tagged
-	// batch (e.g. a duplicate retirement marker after the namespace re-isolated and
-	// merged back before its lane was dropped). The ack loop must not delete the
+	// batch (e.g. a duplicate retirement marker, or one after the sender reused the
+	// lane and retired it again before it was dropped). The ack loop must not delete the
 	// lane between the batch's lane resolution and its TrackTasks call, or the
 	// batch would be tracked on an orphaned lane and never re-enter the ack fold.
 	tracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", true)
