@@ -4,13 +4,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"go.temporal.io/server/api/adminservice/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 )
 
 func TestDescribeSlotsForPrompt(t *testing.T) {
-	slots := []*adminservice.DescribeConcurrencyLimiterResponse_Slot{
+	slots := []*taskqueuespb.ConcurrencyLimiterDescription_Slot{
 		{
 			SlotId:    "activity",
 			Committed: true,

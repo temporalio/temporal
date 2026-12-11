@@ -71,19 +71,19 @@ func runFlowControl(
 	return stdout.String(), err
 }
 
-func limiterState(available int32, slots ...*adminservice.DescribeConcurrencyLimiterResponse_Slot) *adminservice.DescribeConcurrencyLimiterResponse {
-	return &adminservice.DescribeConcurrencyLimiterResponse{
+func limiterState(available int32, slots ...*taskqueuespb.ConcurrencyLimiterDescription_Slot) *adminservice.DescribeConcurrencyLimiterResponse {
+	return &adminservice.DescribeConcurrencyLimiterResponse{Limiter: &taskqueuespb.ConcurrencyLimiterDescription{
 		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 3},
 		ConfigVersion:  1,
 		AvailableSlots: available,
 		Slots:          slots,
-	}
+	}}
 }
 
 func TestAdminDescribeConcurrencyLimiter(t *testing.T) {
 	admin := &flowControlAdminClient{
 		describeResponses: []*adminservice.DescribeConcurrencyLimiterResponse{
-			limiterState(2, &adminservice.DescribeConcurrencyLimiterResponse_Slot{
+			limiterState(2, &taskqueuespb.ConcurrencyLimiterDescription_Slot{
 				SlotId:    "slot-a",
 				Committed: true,
 				Owner: &taskqueuespb.SlotOwner{
@@ -124,11 +124,11 @@ func TestAdminReleaseConcurrencySlots(t *testing.T) {
 	admin := &flowControlAdminClient{
 		describeResponses: []*adminservice.DescribeConcurrencyLimiterResponse{
 			limiterState(0,
-				&adminservice.DescribeConcurrencyLimiterResponse_Slot{SlotId: "leaked", Committed: true},
-				&adminservice.DescribeConcurrencyLimiterResponse_Slot{SlotId: "reserved"},
+				&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "leaked", Committed: true},
+				&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "reserved"},
 			),
 			limiterState(1,
-				&adminservice.DescribeConcurrencyLimiterResponse_Slot{SlotId: "reserved"},
+				&taskqueuespb.ConcurrencyLimiterDescription_Slot{SlotId: "reserved"},
 			),
 		},
 		releaseResponse: &adminservice.ReleaseConcurrencySlotsResponse{AvailableSlots: 1},

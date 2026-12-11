@@ -50,12 +50,12 @@ func AdminReleaseConcurrencySlots(c *cli.Context, clientFactory ClientFactory, p
 
 	// Describe is informational here. It can fail on a hot limiter (it takes the lock at low
 	// priority), and that shouldn't block mitigating a leak, so warn and continue.
-	var beforeSlots []*adminservice.DescribeConcurrencyLimiterResponse_Slot
+	var beforeSlots []*taskqueuespb.ConcurrencyLimiterDescription_Slot
 	before, err := describeConcurrencyLimiter(c, clientFactory, namespace, key)
 	if err != nil {
 		_, _ = fmt.Fprintf(c.App.Writer, "Warning: %v; continuing without current limiter state.\n", err)
 	} else {
-		beforeSlots = before.GetSlots()
+		beforeSlots = before.GetLimiter().GetSlots()
 		_, _ = fmt.Fprintln(c.App.Writer, "Limiter state before release:")
 		prettyPrintJSONObject(c, before)
 
@@ -63,7 +63,7 @@ func AdminReleaseConcurrencySlots(c *cli.Context, clientFactory ClientFactory, p
 		// surprised when available slots don't go up.
 		var notCommitted []string
 		for _, slotID := range slotIDs {
-			if !slices.ContainsFunc(beforeSlots, func(slot *adminservice.DescribeConcurrencyLimiterResponse_Slot) bool {
+			if !slices.ContainsFunc(beforeSlots, func(slot *taskqueuespb.ConcurrencyLimiterDescription_Slot) bool {
 				return slot.GetSlotId() == slotID && slot.GetCommitted()
 			}) {
 				notCommitted = append(notCommitted, slotID)
@@ -121,11 +121,11 @@ func describeConcurrencyLimiter(
 
 // describeSlotsForPrompt lists each requested slot with its owner, if known, so the operator can
 // confirm which tasks they're releasing slots from.
-func describeSlotsForPrompt(slots []*adminservice.DescribeConcurrencyLimiterResponse_Slot, slotIDs []string) string {
+func describeSlotsForPrompt(slots []*taskqueuespb.ConcurrencyLimiterDescription_Slot, slotIDs []string) string {
 	var b strings.Builder
 	for _, slotID := range slotIDs {
 		_, _ = fmt.Fprintf(&b, "  %s", slotID)
-		idx := slices.IndexFunc(slots, func(slot *adminservice.DescribeConcurrencyLimiterResponse_Slot) bool {
+		idx := slices.IndexFunc(slots, func(slot *taskqueuespb.ConcurrencyLimiterDescription_Slot) bool {
 			return slot.GetSlotId() == slotID
 		})
 		if idx >= 0 {
