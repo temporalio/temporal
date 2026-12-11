@@ -22,6 +22,7 @@ func newElasticsearchVisibilityStore(
 		params.ChasmRegistry,
 		managerConfig.DisableOrderByClause,
 		managerConfig.EnableManualPagination,
+		managerConfig.EnableNamespaceFirstListSort,
 		params.MetricsHandler,
 		params.Logger,
 	)

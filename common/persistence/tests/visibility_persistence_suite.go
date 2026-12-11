@@ -102,6 +102,7 @@ func (s *VisibilityPersistenceSuite) SetupSuite() {
 			SecondaryVisibilityWritingMode: dynamicconfig.GetStringPropertyFn(visibility.SecondaryVisibilityWritingModeOff),
 			DisableOrderByClause:           dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false),
 			EnableManualPagination:         dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true),
+			EnableNamespaceFirstListSort:   dynamicconfig.GetBoolPropertyFn(false),
 		},
 	)
 

@@ -59,6 +59,7 @@ type (
 		processorAckTimeout            dynamicconfig.DurationPropertyFn
 		disableOrderByClause           dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		enableManualPagination         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		enableNamespaceFirstListSort   dynamicconfig.BoolPropertyFn
 		metricsHandler                 metrics.Handler
 		logger                         log.Logger
 
@@ -154,6 +155,7 @@ func NewVisibilityStore(
 	chasmRegistry *chasm.Registry,
 	disableOrderByClause dynamicconfig.BoolPropertyFnWithNamespaceFilter,
 	enableManualPagination dynamicconfig.BoolPropertyFnWithNamespaceFilter,
+	enableNamespaceFirstListSort dynamicconfig.BoolPropertyFn,
 	metricsHandler metrics.Handler,
 	logger log.Logger,
 ) (*VisibilityStore, error) {
@@ -182,6 +184,7 @@ func NewVisibilityStore(
 		processorAckTimeout:            processorAckTimeout,
 		disableOrderByClause:           disableOrderByClause,
 		enableManualPagination:         enableManualPagination,
+		enableNamespaceFirstListSort:   enableNamespaceFirstListSort,
 		metricsHandler:                 metricsHandler.WithTags(metrics.OperationTag(metrics.ElasticsearchVisibility)),
 		logger:                         logger,
 	}, nil
@@ -710,17 +713,17 @@ func (s *VisibilityStore) buildSearchParametersInternal(
 	return searchParams, nil
 }
 
-// searchList runs a List search. On an index sorted by NamespaceId first, it searches with namespaceFirstSorter
-// instead of defaultSorter, and drops the NamespaceId sort value from each hit so page tokens keep the defaultSorter
-// format. A token from either sort then works with the other, which matters while a dual visibility setup reads one
-// store's tokens from the other.
+// searchList runs a List search. With VisibilityEnableNamespaceFirstListSort on and an index sorted by NamespaceId
+// first, it searches with namespaceFirstSorter instead of defaultSorter, and drops the NamespaceId sort value from each
+// hit so page tokens keep the defaultSorter format. A token from either sort then works with the other, which matters
+// while a dual visibility setup reads one store's tokens from the other.
 func (s *VisibilityStore) searchList(
 	ctx context.Context,
 	p *client.SearchParameters,
 	namespaceID namespace.ID,
 ) (*elastic.SearchResult, error) {
 	// A search across namespaces, such as an admin List without one, would come back in a different order.
-	if namespaceID == namespace.EmptyID || !isDefaultSorter(p.Sorter) {
+	if !s.enableNamespaceFirstListSort() || namespaceID == namespace.EmptyID || !isDefaultSorter(p.Sorter) {
 		return s.esClient.Search(ctx, p)
 	}
 	namespaceFirst, err := s.isNamespaceFirstIndex(ctx)

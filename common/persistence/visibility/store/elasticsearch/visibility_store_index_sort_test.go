@@ -22,10 +22,24 @@ const (
 	testHitStartTime int64 = 1547596872371000000
 )
 
+// TestListNamespaceFirstSortDisabled verifies that with VisibilityEnableNamespaceFirstListSort off, a List never reads
+// the index settings and searches with the default sort.
+func (s *ESVisibilitySuite) TestListNamespaceFirstSortDisabled() {
+	s.mockESClient.EXPECT().Search(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, p *client.SearchParameters) (*elastic.SearchResult, error) {
+			s.True(isDefaultSorter(p.Sorter))
+			return testSearchResult, nil
+		})
+
+	request := &manager.ListWorkflowExecutionsRequestV2{NamespaceID: testNamespaceID, Namespace: testNamespace, PageSize: 1}
+	_, err := s.visibilityStore.ListWorkflowExecutions(s.T().Context(), request)
+	s.NoError(err)
+}
+
 // TestListNamespaceFirstIndexSort verifies that a List on an index sorted by NamespaceId first sorts by NamespaceId
 // first, reads the index settings only once, and keeps page tokens in the two-value default format.
 func (s *ESVisibilitySuite) TestListNamespaceFirstIndexSort() {
-	s.visibilityStore.indexSortKnown.Store(false)
+	s.visibilityStore.enableNamespaceFirstListSort = dynamicconfig.GetBoolPropertyFn(true)
 	// search_after is only sent without manual pagination, which builds range clauses from the token instead
 	s.visibilityStore.enableManualPagination = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
 	s.mockESClient.EXPECT().GetIndexSettings(gomock.Any(), testIndex).Return(namespaceFirstSettings(testIndex), nil)
@@ -57,7 +71,7 @@ func (s *ESVisibilitySuite) TestListNamespaceFirstIndexSort() {
 // TestListUnsortedIndex verifies that a List on an index without a NamespaceId-first sort searches with the default
 // sort and keeps every sort value in its page token.
 func (s *ESVisibilitySuite) TestListUnsortedIndex() {
-	s.visibilityStore.indexSortKnown.Store(false)
+	s.visibilityStore.enableNamespaceFirstListSort = dynamicconfig.GetBoolPropertyFn(true)
 	s.mockESClient.EXPECT().GetIndexSettings(gomock.Any(), testIndex).
 		Return(map[string]map[string]any{testIndex: {"index.number_of_shards": "1"}}, nil)
 	s.mockESClient.EXPECT().Search(gomock.Any(), gomock.Any()).DoAndReturn(
@@ -77,7 +91,7 @@ func (s *ESVisibilitySuite) TestListUnsortedIndex() {
 // TestListIndexSortReadFails verifies that a List fails without searching while the index settings can't be read,
 // and that the next List reads them again.
 func (s *ESVisibilitySuite) TestListIndexSortReadFails() {
-	s.visibilityStore.indexSortKnown.Store(false)
+	s.visibilityStore.enableNamespaceFirstListSort = dynamicconfig.GetBoolPropertyFn(true)
 	gomock.InOrder(
 		s.mockESClient.EXPECT().GetIndexSettings(gomock.Any(), testIndex).Return(nil, errors.New("connection refused")),
 		s.mockESClient.EXPECT().GetIndexSettings(gomock.Any(), testIndex).Return(namespaceFirstSettings(testIndex), nil),
@@ -101,7 +115,9 @@ func (s *ESVisibilitySuite) TestListIndexSortReadFails() {
 // TestAdminListAllNamespacesKeepsDefaultSort verifies that an admin List across namespaces keeps the default sort on
 // a NamespaceId-first index, since sorting by namespace would reorder its results.
 func (s *ESVisibilitySuite) TestAdminListAllNamespacesKeepsDefaultSort() {
+	s.visibilityStore.enableNamespaceFirstListSort = dynamicconfig.GetBoolPropertyFn(true)
 	s.visibilityStore.namespaceFirstSort = true
+	s.visibilityStore.indexSortKnown.Store(true)
 	s.mockMetricsHandler.EXPECT().WithTags(metrics.NamespaceTag("")).Return(s.mockMetricsHandler).AnyTimes()
 	s.mockESClient.EXPECT().Search(gomock.Any(), gomock.Any()).DoAndReturn(
 		func(_ context.Context, p *client.SearchParameters) (*elastic.SearchResult, error) {
