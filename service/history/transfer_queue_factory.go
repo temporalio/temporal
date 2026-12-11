@@ -192,6 +192,7 @@ func (f *transferQueueFactory) CreateQueue(
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
 		f.Config.TaskDLQErrorPattern,
+		f.Config.TaskDLQErrorRules,
 		f.ThrottleState,
 	)
 	return queues.NewImmediateQueue(

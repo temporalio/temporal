@@ -10,6 +10,7 @@ import (
 	"math"
 	"regexp"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -167,6 +168,7 @@ type (
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
 		dlqErrorPattern            dynamicconfig.StringPropertyFn
+		dlqErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
 	}
 	ExecutableParams struct {
 		ThrottleState              *ThrottleState
@@ -175,6 +177,7 @@ type (
 		MaxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		DLQInternalErrors          dynamicconfig.BoolPropertyFn
 		DLQErrorPattern            dynamicconfig.StringPropertyFn
+		DLQErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
 	}
 	ExecutableOption func(*ExecutableParams)
 
@@ -233,6 +236,9 @@ func NewExecutable(
 		DLQErrorPattern: func() string {
 			return ""
 		},
+		DLQErrorRules: func() []dynamicconfig.TaskDLQErrorRule {
+			return nil
+		},
 	}
 	for _, opt := range opts {
 		opt(&params)
@@ -265,6 +271,7 @@ func NewExecutable(
 		maxUnexpectedErrorAttempts: params.MaxUnexpectedErrorAttempts,
 		dlqInternalErrors:          params.DLQInternalErrors,
 		dlqErrorPattern:            params.DLQErrorPattern,
+		dlqErrorRules:              params.DLQErrorRules,
 		alertableErrorCauseTag:     metrics.LastAttemptCauseTag("none"),
 	}
 	e.refreshMetricsHandlers(nil)
@@ -604,7 +611,7 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 		}
 	}()
 
-	if matchedErr := e.matchDLQErrorPattern(err); matchedErr != nil {
+	if matchedErr := e.matchDLQErrorRules(err); matchedErr != nil {
 		e.clearThrottle()
 		e.incAttempt()
 		return matchedErr
@@ -696,29 +703,74 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 	return err
 }
 
-func (e *executableImpl) matchDLQErrorPattern(err error) error {
-	if len(e.dlqErrorPattern()) <= 0 {
+func (e *executableImpl) matchDLQErrorRules(err error) error {
+	if !e.dlqEnabled() {
 		return nil
 	}
-	match, mErr := regexp.MatchString(e.dlqErrorPattern(), err.Error())
-	if mErr != nil {
-		e.logger.Error(fmt.Sprintf("Failed to match task processing error with %s", dynamicconfig.HistoryTaskDLQErrorPattern.Key()))
-		return nil
-	}
-	if !match {
+	matchedRule, ok := e.findMatchedDLQErrorRule(err.Error())
+	if !ok {
 		return nil
 	}
 
 	e.logger.Error(
-		fmt.Sprintf("Error matches with %s. Marking task as terminally failed, will send to DLQ",
-			dynamicconfig.HistoryTaskDLQErrorPattern.Key()),
+		"Error matches a DLQ error rule. Marking task as terminally failed, will send to DLQ",
 		append([]tag.Tag{
+			tag.String("dlq-error-rule", matchedRule),
 			tag.Error(err),
 			tag.ErrorType(err),
 		}, taskErrorLogTags(err)...)...)
 	e.terminalFailureCause = err
+	metrics.TaskDLQErrorRuleMatches.With(e.chasmMetricsHandler).Record(1)
 	metrics.TaskTerminalFailures.With(e.chasmMetricsHandler).Record(1)
 	return fmt.Errorf("%w: %v", ErrTerminalTaskFailure, err)
+}
+
+func (e *executableImpl) findMatchedDLQErrorRule(errMsg string) (string, bool) {
+	if pattern := e.dlqErrorPattern(); pattern != "" {
+		match, mErr := regexp.MatchString(pattern, errMsg)
+		if mErr != nil {
+			e.logger.Error(
+				fmt.Sprintf("Failed to match task processing error with %s", dynamicconfig.HistoryTaskDLQErrorPattern.Key()),
+				tag.String("pattern", pattern),
+				tag.Error(mErr),
+			)
+		} else if match {
+			return dynamicconfig.HistoryTaskDLQErrorPattern.Key().String(), true
+		}
+	}
+	rules := e.dlqErrorRules()
+	// One corrupt rule disables all rules, so a typo cannot DLQ more than intended.
+	if dynamicconfig.ValidateTaskDLQErrorRules(rules) != nil {
+		return "", false
+	}
+	for i, rule := range rules {
+		if rule.MatchesError(errMsg) && e.satisfiesDLQErrorRule(rule) {
+			return fmt.Sprintf("%s[%d]", dynamicconfig.HistoryTaskDLQErrorRules.Key(), i), true
+		}
+	}
+	return "", false
+}
+
+func (e *executableImpl) satisfiesDLQErrorRule(rule dynamicconfig.TaskDLQErrorRule) bool {
+	if !e.timeSource.Now().Before(rule.EndTime()) {
+		return false
+	}
+	if len(rule.TaskTypes) > 0 && !slices.Contains(rule.TaskTypes, e.GetType()) {
+		return false
+	}
+	if e.attempt.Load() < int64(rule.MinAttempts) {
+		return false
+	}
+	if rule.MinVisibilityDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < rule.MinVisibilityDelay {
+		return false
+	}
+	if len(rule.Namespaces) > 0 {
+		nsName, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(e.GetNamespaceID()))
+		if err != nil || !slices.Contains(rule.Namespaces, nsName.String()) {
+			return false
+		}
+	}
+	return true
 }
 
 func (e *executableImpl) IsRetryableError(err error) bool {
