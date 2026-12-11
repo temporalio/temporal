@@ -480,7 +480,9 @@ type ConcurrencyServiceDescribeRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Namespace that the limiter exists in.
 	NamespaceId string `protobuf:"bytes,1,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
-	// Key to identify the limiter within the namespace.
+	// Key of the limiter within the namespace; namespace + key identify one limiter. A
+	// whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+	// "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
 	Key           string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -536,12 +538,20 @@ type ConcurrencyServiceDescribeResponse struct {
 	Config        *v1.ConcurrencyLimit `protobuf:"bytes,1,opt,name=config,proto3" json:"config,omitempty"`
 	ConfigVersion int64                `protobuf:"varint,2,opt,name=config_version,json=configVersion,proto3" json:"config_version,omitempty"`
 	// Slots available as of the server's current time, i.e. not counting expired reservations.
+	// available_slots = max(0, total_slots - committed_slots - reserved_slots); it's 0 when a
+	// lowered limit leaves more slots in use than total_slots.
 	AvailableSlots int32 `protobuf:"varint,3,opt,name=available_slots,json=availableSlots,proto3" json:"available_slots,omitempty"`
 	// Slots reserved or committed, including reservations that have expired but have not yet
 	// been removed (they're removed lazily on the next Batch).
 	Slots []*ConcurrencyState_Slot `protobuf:"bytes,4,rep,name=slots,proto3" json:"slots,omitempty"`
 	// Generation of limiter state.
-	Generation    int64 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	Generation int64 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	// Total slots: the configured limit.
+	TotalSlots int32 `protobuf:"varint,6,opt,name=total_slots,json=totalSlots,proto3" json:"total_slots,omitempty"`
+	// Committed slots.
+	CommittedSlots int32 `protobuf:"varint,7,opt,name=committed_slots,json=committedSlots,proto3" json:"committed_slots,omitempty"`
+	// Reserved slots, not counting expired reservations.
+	ReservedSlots int32 `protobuf:"varint,8,opt,name=reserved_slots,json=reservedSlots,proto3" json:"reserved_slots,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -607,6 +617,27 @@ func (x *ConcurrencyServiceDescribeResponse) GetSlots() []*ConcurrencyState_Slot
 func (x *ConcurrencyServiceDescribeResponse) GetGeneration() int64 {
 	if x != nil {
 		return x.Generation
+	}
+	return 0
+}
+
+func (x *ConcurrencyServiceDescribeResponse) GetTotalSlots() int32 {
+	if x != nil {
+		return x.TotalSlots
+	}
+	return 0
+}
+
+func (x *ConcurrencyServiceDescribeResponse) GetCommittedSlots() int32 {
+	if x != nil {
+		return x.CommittedSlots
+	}
+	return 0
+}
+
+func (x *ConcurrencyServiceDescribeResponse) GetReservedSlots() int32 {
+	if x != nil {
+		return x.ReservedSlots
 	}
 	return 0
 }
@@ -741,7 +772,7 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"wakeTokens\"X\n" +
 	"!ConcurrencyServiceDescribeRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\"\xb6\x02\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\"\xa7\x03\n" +
 	"\"ConcurrencyServiceDescribeResponse\x12C\n" +
 	"\x06config\x18\x01 \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\x06config\x12%\n" +
 	"\x0econfig_version\x18\x02 \x01(\x03R\rconfigVersion\x12'\n" +
@@ -749,7 +780,11 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"\x05slots\x18\x04 \x03(\v2E.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.SlotR\x05slots\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x05 \x01(\x03R\n" +
-	"generation2\xce\x04\n" +
+	"generation\x12\x1f\n" +
+	"\vtotal_slots\x18\x06 \x01(\x05R\n" +
+	"totalSlots\x12'\n" +
+	"\x0fcommitted_slots\x18\a \x01(\x05R\x0ecommittedSlots\x12%\n" +
+	"\x0ereserved_slots\x18\b \x01(\x05R\rreservedSlots2\xce\x04\n" +
 	"\x12ConcurrencyService\x12\xb9\x01\n" +
 	"\x05Batch\x12N.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest\x1aO.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse\"\x0f\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\x05\x1a\x03key\x12\xb6\x01\n" +
 	"\x04Wait\x12M.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest\x1aN.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse\"\x0f\x8a\xb5\x18\x02\b\x02\xd2\xc3\x18\x05\x1a\x03key\x12\xc2\x01\n" +

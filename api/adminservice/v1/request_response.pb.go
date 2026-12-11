@@ -6068,7 +6068,9 @@ func (x *ForceUnloadTaskQueuePartitionResponse) GetWasLoaded() bool {
 type DescribeConcurrencyLimiterRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Namespace string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	// Key of the limiter within the namespace.
+	// Key of the limiter within the namespace; namespace + key identify one limiter. A
+	// whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+	// "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
 	Key           string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -6124,11 +6126,19 @@ type DescribeConcurrencyLimiterResponse struct {
 	Config        *v115.ConcurrencyLimit `protobuf:"bytes,1,opt,name=config,proto3" json:"config,omitempty"`
 	ConfigVersion int64                  `protobuf:"varint,2,opt,name=config_version,json=configVersion,proto3" json:"config_version,omitempty"`
 	// Slots available now, not counting expired reservations.
+	// available_slots = max(0, total_slots - committed_slots - reserved_slots); it's 0 when a
+	// lowered limit leaves more slots in use than total_slots.
 	AvailableSlots int32 `protobuf:"varint,3,opt,name=available_slots,json=availableSlots,proto3" json:"available_slots,omitempty"`
 	// Slots reserved or committed. May include expired reservations that haven't been removed yet.
 	Slots []*DescribeConcurrencyLimiterResponse_Slot `protobuf:"bytes,4,rep,name=slots,proto3" json:"slots,omitempty"`
 	// Generation of limiter state.
-	Generation    int64 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	Generation int64 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
+	// Total slots: the configured limit.
+	TotalSlots int32 `protobuf:"varint,6,opt,name=total_slots,json=totalSlots,proto3" json:"total_slots,omitempty"`
+	// Committed slots.
+	CommittedSlots int32 `protobuf:"varint,7,opt,name=committed_slots,json=committedSlots,proto3" json:"committed_slots,omitempty"`
+	// Reserved slots, not counting expired reservations.
+	ReservedSlots int32 `protobuf:"varint,8,opt,name=reserved_slots,json=reservedSlots,proto3" json:"reserved_slots,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6198,10 +6208,33 @@ func (x *DescribeConcurrencyLimiterResponse) GetGeneration() int64 {
 	return 0
 }
 
+func (x *DescribeConcurrencyLimiterResponse) GetTotalSlots() int32 {
+	if x != nil {
+		return x.TotalSlots
+	}
+	return 0
+}
+
+func (x *DescribeConcurrencyLimiterResponse) GetCommittedSlots() int32 {
+	if x != nil {
+		return x.CommittedSlots
+	}
+	return 0
+}
+
+func (x *DescribeConcurrencyLimiterResponse) GetReservedSlots() int32 {
+	if x != nil {
+		return x.ReservedSlots
+	}
+	return 0
+}
+
 type ReleaseConcurrencySlotsRequest struct {
 	state     protoimpl.MessageState `protogen:"open.v1"`
 	Namespace string                 `protobuf:"bytes,1,opt,name=namespace,proto3" json:"namespace,omitempty"`
-	// Key of the limiter within the namespace.
+	// Key of the limiter within the namespace; namespace + key identify one limiter. A
+	// whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+	// "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
 	Key string `protobuf:"bytes,2,opt,name=key,proto3" json:"key,omitempty"`
 	// Committed slots to release. Releasing a slot that isn't committed is a no-op.
 	SlotIds       []string `protobuf:"bytes,3,rep,name=slot_ids,json=slotIds,proto3" json:"slot_ids,omitempty"`
@@ -7889,7 +7922,7 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"was_loaded\x18\x01 \x01(\bR\twasLoaded\"S\n" +
 	"!DescribeConcurrencyLimiterRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\"\xfd\x03\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\"\xee\x04\n" +
 	"\"DescribeConcurrencyLimiterResponse\x12C\n" +
 	"\x06config\x18\x01 \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\x06config\x12%\n" +
 	"\x0econfig_version\x18\x02 \x01(\x03R\rconfigVersion\x12'\n" +
@@ -7897,7 +7930,11 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\x05slots\x18\x04 \x03(\v2L.temporal.server.api.adminservice.v1.DescribeConcurrencyLimiterResponse.SlotR\x05slots\x12\x1e\n" +
 	"\n" +
 	"generation\x18\x05 \x01(\x03R\n" +
-	"generation\x1a\xbd\x01\n" +
+	"generation\x12\x1f\n" +
+	"\vtotal_slots\x18\x06 \x01(\x05R\n" +
+	"totalSlots\x12'\n" +
+	"\x0fcommitted_slots\x18\a \x01(\x05R\x0ecommittedSlots\x12%\n" +
+	"\x0ereserved_slots\x18\b \x01(\x05R\rreservedSlots\x1a\xbd\x01\n" +
 	"\x04Slot\x12\x17\n" +
 	"\aslot_id\x18\x01 \x01(\tR\x06slotId\x12\x1c\n" +
 	"\tcommitted\x18\x02 \x01(\bR\tcommitted\x12;\n" +

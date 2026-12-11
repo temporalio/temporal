@@ -743,7 +743,9 @@ message ForceUnloadTaskQueuePartitionResponse {
 
 message DescribeConcurrencyLimiterRequest {
   string namespace = 1;
-  // Key of the limiter within the namespace.
+  // Key of the limiter within the namespace; namespace + key identify one limiter. A
+  // whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+  // "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
   string key = 2;
 }
 
@@ -752,11 +754,19 @@ message DescribeConcurrencyLimiterResponse {
   temporal.api.taskqueue.v1.ConcurrencyLimit config = 1;
   int64 config_version = 2;
   // Slots available now, not counting expired reservations.
+  // available_slots = max(0, total_slots - committed_slots - reserved_slots); it's 0 when a
+  // lowered limit leaves more slots in use than total_slots.
   int32 available_slots = 3;
   // Slots reserved or committed. May include expired reservations that haven't been removed yet.
   repeated Slot slots = 4;
   // Generation of limiter state.
   int64 generation = 5;
+  // Total slots: the configured limit.
+  int32 total_slots = 6;
+  // Committed slots.
+  int32 committed_slots = 7;
+  // Reserved slots, not counting expired reservations.
+  int32 reserved_slots = 8;
 
   message Slot {
     string slot_id = 1;
@@ -773,7 +783,9 @@ message DescribeConcurrencyLimiterResponse {
 
 message ReleaseConcurrencySlotsRequest {
   string namespace = 1;
-  // Key of the limiter within the namespace.
+  // Key of the limiter within the namespace; namespace + key identify one limiter. A
+  // whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+  // "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
   string key = 2;
   // Committed slots to release. Releasing a slot that isn't committed is a no-op.
   repeated string slot_ids = 3;
