@@ -40,11 +40,13 @@ type (
 		executionManager persistence.ExecutionManager
 		metricsHandler   metrics.Handler
 		logger           log.Logger
+		maxSize          int
 		disabled         bool
 	}
 
 	historyEventCacheItemImpl struct {
 		event *historypb.HistoryEvent
+		size  int
 	}
 )
 
@@ -91,6 +93,7 @@ func newEventsCache(
 		executionManager: executionManager,
 		metricsHandler:   taggedMetricHandler,
 		logger:           logger,
+		maxSize:          maxSize,
 		disabled:         disabled,
 	}
 }
@@ -216,19 +219,24 @@ func (e *CacheImpl) getHistoryEventFromStore(
 }
 
 func (e *CacheImpl) put(key EventKey, event *historypb.HistoryEvent) any {
-	return e.Put(key, newHistoryEventCacheItem(event))
+	if event == nil || e.maxSize <= 0 {
+		return nil
+	}
+	return e.Put(key, newHistoryEventCacheItem(key, event))
 }
 
 var _ cache.SizeGetter = (*historyEventCacheItemImpl)(nil)
 
 func newHistoryEventCacheItem(
+	key EventKey,
 	event *historypb.HistoryEvent,
 ) *historyEventCacheItemImpl {
 	return &historyEventCacheItemImpl{
 		event: event,
+		size:  estimateEventHeapSize(key, event),
 	}
 }
 
 func (h *historyEventCacheItemImpl) CacheSize() int {
-	return h.event.Size()
+	return h.size
 }
