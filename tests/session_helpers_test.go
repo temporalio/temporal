@@ -21,18 +21,18 @@ import (
 
 // versioningOverrideUpdates are the two ways UpdateWorkflowExecutionOptions can touch the versioning override of an
 // unversioned workflow bound to a session worker. Only setting an auto-upgrade override changes its effective
-// versioning behavior, so only that is rejected; removing the override it does not have changes nothing.
+// versioning behavior; removing the override it does not have changes nothing.
 func versioningOverrideUpdates() []struct {
-	name     string
-	override *workflowpb.VersioningOverride
-	rejected bool
+	name           string
+	override       *workflowpb.VersioningOverride
+	changesVersion bool
 } {
 	return []struct {
-		name     string
-		override *workflowpb.VersioningOverride
-		rejected bool
+		name           string
+		override       *workflowpb.VersioningOverride
+		changesVersion bool
 	}{
-		{name: "set", override: autoUpgradeOverride(), rejected: true},
+		{name: "set", override: autoUpgradeOverride(), changesVersion: true},
 		{name: "remove"},
 	}
 }
@@ -50,7 +50,7 @@ func updateVersioningOverride(t *testing.T, env *testcore.TestEnv, execution *co
 }
 
 // requireVersioningOverrideUpdate requires err to be the rejection of an override that would change the version of a
-// workflow bound to a session worker when rejected, or no error otherwise.
+// workflow bound to a single-session worker when rejected, or no error otherwise.
 func requireVersioningOverrideUpdate(t *testing.T, err error, rejected bool) {
 	if !rejected {
 		require.NoError(t, err)
@@ -58,7 +58,7 @@ func requireVersioningOverrideUpdate(t *testing.T, err error, rejected bool) {
 	}
 	var invalidArgument *serviceerror.InvalidArgument
 	require.ErrorAs(t, err, &invalidArgument)
-	require.ErrorContains(t, err, "would change the version of a workflow bound to a worker servicing sessions")
+	require.ErrorContains(t, err, "would change the version of a workflow bound to a single-session worker")
 }
 
 func resetStickyTaskQueue(t *testing.T, env *testcore.TestEnv, execution *commonpb.WorkflowExecution) error {

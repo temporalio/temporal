@@ -36,6 +36,7 @@ const (
 	scheduleValidationOverlapPolicy      = "scheduler-overlap-policy"
 	scheduleValidationRemainingActions   = "scheduler-remaining-actions"
 	scheduleValidationTimestamp          = "scheduler-timestamp"
+	scheduleValidationExcludeCalendar    = "scheduler-exclude-calendar"
 )
 
 // Config represents configuration for frontend service
@@ -188,6 +189,8 @@ type Config struct {
 
 	// Enable schedule-related RPCs
 	EnableSchedules dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	// Strip the V1 ScheduleInfo memo key from V2 ListSchedules entries.
+	StripV2ScheduleInfoMemo dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	// Ceiling on the V1 scheduler workflow's recorded version.
 	SchedulerV1VersionCeiling dynamicconfig.IntPropertyFnWithNamespaceFilter
 	// Requested V1 scheduler workflow version.
@@ -417,6 +420,7 @@ func NewConfig(
 		MaxFairnessWeightOverrideConfigLimit: dynamicconfig.MatchingMaxFairnessKeyWeightOverrides.Get(dc),
 
 		EnableSchedules:                      dynamicconfig.FrontendEnableSchedules.Get(dc),
+		StripV2ScheduleInfoMemo:              dynamicconfig.FrontendStripV2ScheduleInfoMemo.Get(dc),
 		SchedulerV1VersionCeiling:            dynamicconfig.SchedulerV1VersionCeiling.Get(dc),
 		SchedulerV1VersionOverride:           dynamicconfig.SchedulerV1VersionOverride.Get(dc),
 		EnableChasm:                          dynamicconfig.EnableChasm.Get(dc),

@@ -74,6 +74,7 @@ var testQueueOptions = Options{
 	ShrinkPredicateMaxPendingKeys:       dynamicconfig.GetIntPropertyFn(10),
 	RangeCompleteBatchSize:              dynamicconfig.GetIntPropertyFn(0),
 	RangeCompleteTimeout:                dynamicconfig.GetDurationPropertyFn(5 * time.Second),
+	RangeCompleteBelowPersistedState:    dynamicconfig.GetBoolPropertyFn(false),
 	CompactQueueState:                   dynamicconfig.GetBoolPropertyFn(false),
 }
 
@@ -477,6 +478,53 @@ func (s *queueBaseSuite) TestCheckPoint_NoPendingTasks() {
 	base.checkpoint()
 
 	s.True(exclusiveReaderHighWatermark.CompareTo(base.exclusiveDeletionHighWatermark) == 0)
+}
+
+func (s *queueBaseSuite) TestNewQueueBase_RangeCompleteBelowPersistedState() {
+	testCases := []struct {
+		name                 string
+		category             tasks.Category
+		enabled              bool
+		expectFromMinimumKey bool
+	}{
+		{name: "timer enabled", category: tasks.CategoryTimer, enabled: true, expectFromMinimumKey: true},
+		{name: "archival enabled", category: tasks.CategoryArchival, enabled: true, expectFromMinimumKey: true},
+		{name: "timer disabled", category: tasks.CategoryTimer, enabled: false, expectFromMinimumKey: false},
+		{name: "transfer enabled", category: tasks.CategoryTransfer, enabled: true, expectFromMinimumKey: false},
+	}
+
+	for _, tc := range testCases {
+		s.Run(tc.name, func() {
+			exclusiveReaderHighWatermark := NewRandomKey()
+			if tc.category.Type() == tasks.CategoryTypeImmediate {
+				exclusiveReaderHighWatermark = tasks.NewImmediateKey(exclusiveReaderHighWatermark.TaskID)
+			}
+			persistenceState := ToPersistenceQueueState(&queueState{
+				readerScopes:                 map[int64][]Scope{},
+				exclusiveReaderHighWatermark: exclusiveReaderHighWatermark,
+			}, false)
+			mockShard := shard.NewTestContext(
+				s.controller,
+				&persistencespb.ShardInfo{
+					ShardId: 0,
+					RangeId: 10,
+					QueueStates: map[int32]*persistencespb.QueueState{
+						int32(tc.category.ID()): persistenceState,
+					},
+				},
+				s.config,
+			)
+			s.options.RangeCompleteBelowPersistedState = dynamicconfig.GetBoolPropertyFn(tc.enabled)
+
+			base := s.newQueueBase(mockShard, tc.category, nil)
+
+			if tc.expectFromMinimumKey {
+				s.Equal(tasks.MinimumKey, base.exclusiveDeletionHighWatermark)
+			} else {
+				s.Equal(exclusiveReaderHighWatermark, base.exclusiveDeletionHighWatermark)
+			}
+		})
+	}
 }
 
 func (s *queueBaseSuite) TestNewQueueBase_RecordsPredicateResolutionLossOnRead() {
