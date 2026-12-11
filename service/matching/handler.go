@@ -25,7 +25,6 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/resource"
 	"go.temporal.io/server/common/searchattribute"
-	"go.temporal.io/server/common/taskqueue"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/service/matching/hooks"
@@ -363,8 +362,7 @@ func (h *Handler) DescribeTaskQueue(
 		return nil, err
 	}
 	if request.GetDescRequest().GetReportStats() {
-		count := h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId()))
-		taskqueue.SetLoadedSingleSessionQueues(resp.GetDescResponse(), count)
+		resp.DescResponse.LoadedSingleSessionQueues = h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId()))
 	}
 
 	// TODO: remove after 1.24.0-m3
@@ -390,7 +388,15 @@ func (h *Handler) DescribeVersionedTaskQueues(
 	request *matchingservice.DescribeVersionedTaskQueuesRequest,
 ) (_ *matchingservice.DescribeVersionedTaskQueuesResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
-	return h.engine.DescribeVersionedTaskQueues(ctx, request)
+	resp, err := h.engine.DescribeVersionedTaskQueues(ctx, request)
+	if err != nil || len(request.GetVersionTaskQueues()) == 0 {
+		return resp, err
+	}
+	// The engine may return cached queue stats. Attach the current estimate to a new response.
+	return &matchingservice.DescribeVersionedTaskQueuesResponse{
+		VersionTaskQueues:         resp.GetVersionTaskQueues(),
+		LoadedSingleSessionQueues: h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())),
+	}, nil
 }
 
 // DescribeTaskQueuePartition returns information about the target task queue partition.

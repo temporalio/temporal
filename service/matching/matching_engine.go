@@ -2187,20 +2187,6 @@ func (e *matchingEngineImpl) DescribeVersionedTaskQueues(
 	if len(request.GetVersionTaskQueues()) == 0 {
 		return &matchingservice.DescribeVersionedTaskQueuesResponse{}, nil
 	}
-	queues, err := e.describeVersionedTaskQueueStats(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-	return &matchingservice.DescribeVersionedTaskQueuesResponse{
-		VersionTaskQueues:         queues,
-		LoadedSingleSessionQueues: e.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())),
-	}, nil
-}
-
-func (e *matchingEngineImpl) describeVersionedTaskQueueStats(
-	ctx context.Context,
-	request *matchingservice.DescribeVersionedTaskQueuesRequest,
-) ([]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue, error) {
 	partition, err := tqid.PartitionFromProto(request.TaskQueue, request.GetNamespaceId(), request.TaskQueueType)
 	if err != nil {
 		return nil, err
@@ -2214,10 +2200,10 @@ func (e *matchingEngineImpl) describeVersionedTaskQueueStats(
 	cacheKey := fmt.Sprintf("dvtq:%s", worker_versioning.WorkerDeploymentVersionToStringV31(request.Version))
 	if cached := pm.GetCache(cacheKey); cached != nil {
 		//revive:disable-next-line:unchecked-type-assertion
-		return cached.([]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue), nil
+		return cached.(*matchingservice.DescribeVersionedTaskQueuesResponse), nil
 	}
 
-	queues := make([]*matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue, 0, len(request.VersionTaskQueues))
+	resp := &matchingservice.DescribeVersionedTaskQueuesResponse{}
 	for _, tq := range request.VersionTaskQueues {
 		tqResp, err := e.matchingRawClient.DescribeTaskQueue(ctx,
 			&matchingservice.DescribeTaskQueueRequest{
@@ -2235,7 +2221,7 @@ func (e *matchingEngineImpl) describeVersionedTaskQueueStats(
 		if err != nil {
 			return nil, err
 		}
-		queues = append(queues,
+		resp.VersionTaskQueues = append(resp.VersionTaskQueues,
 			&matchingservice.DescribeVersionedTaskQueuesResponse_VersionTaskQueue{
 				Name:               tq.Name,
 				Type:               tq.Type,
@@ -2244,8 +2230,8 @@ func (e *matchingEngineImpl) describeVersionedTaskQueueStats(
 			})
 	}
 
-	pm.PutCache(cacheKey, queues)
-	return queues, nil
+	pm.PutCache(cacheKey, resp)
+	return resp, nil
 }
 
 func (e *matchingEngineImpl) DescribeTaskQueuePartition(
@@ -3780,6 +3766,7 @@ func (e *matchingEngineImpl) pollTask(
 ) (*internalTask, bool, error) {
 	singleSessionPoll := partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY &&
 		pollMetadata.sessionOptions.GetSingleSession() != nil
+	// Check shutdown before partition admission so a late poll from a stopped worker instance cannot claim a slot.
 	if singleSessionPoll && pollMetadata.workerInstanceKey != "" && e.shutdownWorkers.Get(pollMetadata.workerInstanceKey) != nil {
 		return nil, false, errNoTasks
 	}

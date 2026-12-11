@@ -4197,12 +4197,11 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 
 	//nolint:staticcheck // SA1019: worker versioning v0.31
 	versionInfo.DeploymentVersion = worker_versioning.ExternalWorkerDeploymentVersionFromStringV31(versionInfo.Version)
-	response := &workflowservice.DescribeWorkerDeploymentVersionResponse{
+	return &workflowservice.DescribeWorkerDeploymentVersionResponse{
 		WorkerDeploymentVersionInfo: versionInfo,
 		VersionTaskQueues:           vtq,
-	}
-	taskqueue.SetLoadedSingleSessionQueues(response, loadedSingleSessionQueues)
-	return response, nil
+		LoadedSingleSessionQueues:   loadedSingleSessionQueues,
+	}, nil
 }
 
 func (wh *WorkflowHandler) SetWorkerDeploymentCurrentVersion(ctx context.Context, request *workflowservice.SetWorkerDeploymentCurrentVersionRequest) (_ *workflowservice.SetWorkerDeploymentCurrentVersionResponse, retError error) {

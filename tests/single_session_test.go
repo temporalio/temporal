@@ -31,8 +31,6 @@ import (
 	"go.temporal.io/server/common/testing/updateutils"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/tests/testcore"
-	"google.golang.org/protobuf/encoding/protowire"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -119,15 +117,12 @@ func (s *SingleSessionLimitSuite) TestCountDescribeTaskQueue() {
 	}
 	response, err := client.DescribeTaskQueue(ctx, request)
 	require.NoError(t, err)
-	count, present := loadedSingleSessionQueuesFromDescribe(t, response)
-	require.True(t, present)
-	require.EqualValues(t, 2, count)
+	require.EqualValues(t, 2, response.GetLoadedSingleSessionQueues())
 
 	request.ReportStats = false
 	response, err = client.DescribeTaskQueue(ctx, request)
 	require.NoError(t, err)
-	_, present = loadedSingleSessionQueuesFromDescribe(t, response)
-	require.False(t, present)
+	require.Zero(t, response.GetLoadedSingleSessionQueues())
 }
 
 func (s *SingleSessionLimitSuite) TestCountDescribeWorkerDeploymentVersion() {
@@ -164,15 +159,12 @@ func (s *SingleSessionLimitSuite) TestCountDescribeWorkerDeploymentVersion() {
 
 	response, err := client.DescribeWorkerDeploymentVersion(ctx, request)
 	require.NoError(t, err)
-	_, present := loadedSingleSessionQueuesFromDescribe(t, response)
-	require.False(t, present)
+	require.Zero(t, response.GetLoadedSingleSessionQueues())
 
 	request.ReportTaskQueueStats = true
 	response, err = client.DescribeWorkerDeploymentVersion(ctx, request)
 	require.NoError(t, err)
-	count, present := loadedSingleSessionQueuesFromDescribe(t, response)
-	require.True(t, present)
-	require.EqualValues(t, 1, count)
+	require.EqualValues(t, 1, response.GetLoadedSingleSessionQueues())
 }
 
 func singleSessionActivityPoll(env *testcore.TestEnv, stickyQueue *taskqueuepb.TaskQueue) *workflowservice.PollActivityTaskQueueRequest {
@@ -185,26 +177,6 @@ func singleSessionActivityPoll(env *testcore.TestEnv, stickyQueue *taskqueuepb.T
 			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: stickyQueue.GetName()},
 		}},
 	}
-}
-
-// Read field 10 from the wire so these tests also work with the pinned Go API bindings.
-func loadedSingleSessionQueuesFromDescribe(t *testing.T, response proto.Message) (int64, bool) {
-	t.Helper()
-	wire, err := proto.Marshal(response)
-	require.NoError(t, err)
-	for len(wire) != 0 {
-		number, kind, fieldLength := protowire.ConsumeField(wire)
-		require.Positive(t, fieldLength)
-		if number == 10 {
-			require.Equal(t, protowire.VarintType, kind)
-			_, _, tagLength := protowire.ConsumeTag(wire)
-			value, length := protowire.ConsumeVarint(wire[tagLength:fieldLength])
-			require.Positive(t, length)
-			return int64(value), true
-		}
-		wire = wire[fieldLength:]
-	}
-	return 0, false
 }
 
 /*
