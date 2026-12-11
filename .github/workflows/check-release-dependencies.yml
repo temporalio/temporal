@@ -13,8 +13,12 @@ jobs:
   check-dependencies:
     runs-on: ubuntu-latest
     steps:
+      # Two commits deep, so the merge commit's first parent (the base
+      # branch) is available to read the base go.mod from.
       - name: Checkout code
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 2
 
       - name: Setup Go
         uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
@@ -23,7 +27,15 @@ jobs:
           check-latest: true
           cache: true
 
+      # Lets checks that only matter when a pin changes skip pins the pull
+      # request leaves alone.
+      - name: Extract base go.mod
+        run: git show HEAD^1:go.mod > "$RUNNER_TEMP/base.go.mod"
+
       - name: Validate dependency versions for PR base branch
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: >-
           go run ./cmd/tools/check-dependencies
-          --base-branch "${{ github.event.pull_request.base.ref }}"
+          --base-branch "$BASE_REF"
+          --base-go-mod "$RUNNER_TEMP/base.go.mod"
