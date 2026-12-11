@@ -1676,6 +1676,55 @@ func (s *activityParityTestSuite) TestHandoff() {
 		}
 	})
 
+	s.Run("HeartbeatAndCancelByIDWithoutRunID", func(s *activityParityTestSuite) {
+		cfg := activityConfig{HandoffOptions: &activitypb.HandoffOptions{}}
+		trace := []model.Event{model.Poll, model.Handoff}
+
+		check := func(t *testing.T, env *testcore.TestEnv, a parityActivity) {
+			ctx := testcontext.For(t)
+			client := env.FrontendClient()
+			namespace := env.Namespace().String()
+			task := a.taskResponse()
+			workflowID := task.GetWorkflowExecution().GetWorkflowId()
+
+			_, err := client.RecordActivityTaskHeartbeatById(ctx, &workflowservice.RecordActivityTaskHeartbeatByIdRequest{
+				Namespace:  namespace,
+				WorkflowId: workflowID,
+				ActivityId: task.GetActivityId(),
+				Details:    activityRecordedHeartbeatDetails,
+			})
+			require.NoError(t, err)
+			require.Equal(t, activityMarshalPayloads(activityRecordedHeartbeatDetails), a.activityInfo(t).LastHeartbeatDetails)
+
+			a.driveEvent(t, model.RequestCancel)
+			_, err = client.RespondActivityTaskCanceledById(ctx, &workflowservice.RespondActivityTaskCanceledByIdRequest{
+				Namespace:  namespace,
+				WorkflowId: workflowID,
+				ActivityId: task.GetActivityId(),
+			})
+			require.NoError(t, err)
+			require.Equal(t, activityTerminalOutcome{status: enumspb.ACTIVITY_EXECUTION_STATUS_CANCELED}, a.terminalOutcome(t))
+
+			_, err = client.RecordActivityTaskHeartbeat(ctx, &workflowservice.RecordActivityTaskHeartbeatRequest{
+				Namespace: namespace,
+				TaskToken: task.GetTaskToken(),
+			})
+			require.ErrorAs(t, err, new(*serviceerror.NotFound), "cancellation must invalidate the worker token")
+		}
+
+		s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			check(t, env, newWFADriver(t, env, cfg).driveTrace(t, trace))
+		})
+
+		s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
+			t := s.T()
+			env := newActivityParityEnv(t)
+			check(t, env, newSAADriver(t, env, cfg).driveTrace(t, trace))
+		})
+	})
+
 	// All token-based activity RPCs must reject the previous task token even though the activity attempt is unchanged.
 	s.Run("RedispatchRejectsPreviousTaskToken", func(s *activityParityTestSuite) {
 		cfg := activityConfig{
