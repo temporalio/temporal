@@ -80,6 +80,11 @@ version = "1.7.7"
 backend = "go:github.com/rhysd/actionlint/cmd/actionlint"
 specifiers = ["1.7.7"]
 
+[[tools."go:github.com/temporalio/onelint"]]
+version = "0.30.0"
+backend = "go:github.com/temporalio/onelint"
+specifiers = ["0.30.0"]
+
 [[tools."go:go.temporal.io/sdk/contrib/tools/workflowcheck"]]
 version = "0.6.0"
 backend = "go:go.temporal.io/sdk/contrib/tools/workflowcheck"
