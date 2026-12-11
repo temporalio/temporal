@@ -331,9 +331,14 @@ func (h *Handler) Describe(ctx context.Context, req *fcpb.ConcurrencyServiceDesc
 			now := cctx.Now(c)
 			nowSec := now.Unix()
 			var committed, reserved int32
-			slots := make([]*fcpb.ConcurrencyState_Slot, len(c.GetSlots()))
+			slots := make([]*taskqueuespb.ConcurrencyLimiterDescription_Slot, len(c.GetSlots()))
 			for i, slot := range c.GetSlots() {
-				slots[i] = common.CloneProto(slot)
+				slots[i] = &taskqueuespb.ConcurrencyLimiterDescription_Slot{
+					SlotId:     slot.GetSlotId(),
+					Committed:  slot.GetCommitted(),
+					ExpireTime: common.CloneProto(slot.GetExpires()),
+					Owner:      common.CloneProto(slot.GetOwner()),
+				}
 				if slot.GetCommitted() {
 					committed++
 				} else if !expiredReservation(slot, nowSec) {
@@ -341,14 +346,16 @@ func (h *Handler) Describe(ctx context.Context, req *fcpb.ConcurrencyServiceDesc
 				}
 			}
 			return &fcpb.ConcurrencyServiceDescribeResponse{
-				Config:         common.CloneProto(c.GetConfig()),
-				ConfigVersion:  c.GetConfigVersion(),
-				AvailableSlots: c.effectiveAvailableSlots(now),
-				Slots:          slots,
-				Generation:     c.GetGeneration(),
-				TotalSlots:     c.GetConfig().GetConcurrentTasks(),
-				CommittedSlots: committed,
-				ReservedSlots:  reserved,
+				Limiter: &taskqueuespb.ConcurrencyLimiterDescription{
+					Config:         common.CloneProto(c.GetConfig()),
+					ConfigVersion:  c.GetConfigVersion(),
+					TotalSlots:     c.GetConfig().GetConcurrentTasks(),
+					CommittedSlots: committed,
+					ReservedSlots:  reserved,
+					AvailableSlots: c.effectiveAvailableSlots(now),
+					Slots:          slots,
+					Generation:     c.GetGeneration(),
+				},
 			}, nil
 		},
 		req,

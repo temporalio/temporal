@@ -1982,25 +1982,7 @@ func (adh *AdminHandler) DescribeConcurrencyLimiter(
 		return nil, err
 	}
 
-	slots := make([]*adminservice.DescribeConcurrencyLimiterResponse_Slot, len(resp.GetSlots()))
-	for i, slot := range resp.GetSlots() {
-		slots[i] = &adminservice.DescribeConcurrencyLimiterResponse_Slot{
-			SlotId:     slot.GetSlotId(),
-			Committed:  slot.GetCommitted(),
-			ExpireTime: slot.GetExpires(),
-			Owner:      slot.GetOwner(),
-		}
-	}
-	return &adminservice.DescribeConcurrencyLimiterResponse{
-		Config:         resp.GetConfig(),
-		ConfigVersion:  resp.GetConfigVersion(),
-		AvailableSlots: resp.GetAvailableSlots(),
-		Slots:          slots,
-		Generation:     resp.GetGeneration(),
-		TotalSlots:     resp.GetTotalSlots(),
-		CommittedSlots: resp.GetCommittedSlots(),
-		ReservedSlots:  resp.GetReservedSlots(),
-	}, nil
+	return &adminservice.DescribeConcurrencyLimiterResponse{Limiter: resp.GetLimiter()}, nil
 }
 
 // ReleaseConcurrencySlots force-releases committed slots of a flow control concurrency limiter.

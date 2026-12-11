@@ -576,19 +576,19 @@ func TestHandlerDescribe(t *testing.T) {
 		Key:         tc.key.key,
 	})
 	require.NoError(t, err)
-	protorequire.ProtoEqual(t, &fcpb.ConcurrencyServiceDescribeResponse{
+	protorequire.ProtoEqual(t, &taskqueuespb.ConcurrencyLimiterDescription{
 		Config:         &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 5},
 		ConfigVersion:  7,
-		AvailableSlots: 3,
-		Slots: []*fcpb.ConcurrencyState_Slot{
-			{SlotId: "committed", Committed: true, Owner: owner},
-			{SlotId: "reserved", Expires: timestamppb.New(expires)},
-		},
-		Generation:     ress[0].res.GetGeneration(), // same as the last Batch saw
 		TotalSlots:     5,
 		CommittedSlots: 1,
 		ReservedSlots:  1,
-	}, res)
+		AvailableSlots: 3,
+		Slots: []*taskqueuespb.ConcurrencyLimiterDescription_Slot{
+			{SlotId: "committed", Committed: true, Owner: owner},
+			{SlotId: "reserved", ExpireTime: timestamppb.New(expires)},
+		},
+		Generation: ress[0].res.GetGeneration(), // same as the last Batch saw
+	}, res.GetLimiter())
 
 	// an expired reservation is still listed until the next Batch, but doesn't use a slot
 	tc.timeSource.Update(tc.timeSource.Now().Add(defaultReserveTimeout + time.Second))
@@ -597,10 +597,10 @@ func TestHandlerDescribe(t *testing.T) {
 		Key:         tc.key.key,
 	})
 	require.NoError(t, err)
-	require.Len(t, res.GetSlots(), 2)
-	require.Equal(t, int32(4), res.GetAvailableSlots())
-	require.Equal(t, int32(1), res.GetCommittedSlots())
-	require.Zero(t, res.GetReservedSlots())
+	require.Len(t, res.GetLimiter().GetSlots(), 2)
+	require.Equal(t, int32(4), res.GetLimiter().GetAvailableSlots())
+	require.Equal(t, int32(1), res.GetLimiter().GetCommittedSlots())
+	require.Zero(t, res.GetLimiter().GetReservedSlots())
 }
 
 func TestHandlerDescribeDoesNotModifyState(t *testing.T) {
@@ -616,19 +616,19 @@ func TestHandlerDescribeDoesNotModifyState(t *testing.T) {
 		Key:         tc.key.key,
 	})
 	require.NoError(t, err)
-	require.Equal(t, generation, res.GetGeneration())
-	require.Equal(t, int32(1), res.GetAvailableSlots())
+	require.Equal(t, generation, res.GetLimiter().GetGeneration())
+	require.Equal(t, int32(1), res.GetLimiter().GetAvailableSlots())
 
 	// mutating the response must not affect stored state
-	res.Slots[0].SlotId = "changed"
-	res.Config.ConcurrentTasks = 100
+	res.GetLimiter().Slots[0].SlotId = "changed"
+	res.GetLimiter().Config.ConcurrentTasks = 100
 	res, err = tc.handler.Describe(tc.ctx, &fcpb.ConcurrencyServiceDescribeRequest{
 		NamespaceId: tc.key.namespaceID,
 		Key:         tc.key.key,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "slot", res.GetSlots()[0].GetSlotId())
-	require.Equal(t, int32(1), res.GetConfig().GetConcurrentTasks())
+	require.Equal(t, "slot", res.GetLimiter().GetSlots()[0].GetSlotId())
+	require.Equal(t, int32(1), res.GetLimiter().GetConfig().GetConcurrentTasks())
 }
 
 func TestHandlerDescribeMissingLimiter(t *testing.T) {
