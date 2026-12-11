@@ -1765,6 +1765,16 @@ these log lines can be noisy, we want to be able to turn on and sample selective
 		100,
 		`MatchingMaxVersionsInDeployment represents the maximum number of versions that can be registered in a single worker deployment`,
 	)
+	MatchingEnableTaskQueueConcurrencyLimits = NewNamespaceBoolSetting(
+		"matching.enableTaskQueueConcurrencyLimits",
+		false,
+		`Enables configuring and enforcing task queue concurrency limits in the namespace.`,
+	)
+	MatchingMaxTaskQueueConcurrencyLimit = NewNamespaceIntSetting(
+		"matching.maxTaskQueueConcurrencyLimit",
+		1000,
+		`Maximum task queue concurrency limit that can be set in the namespace. Existing limits are unaffected.`,
+	)
 	MatchingEnableTaskQueueUserDataRevisionMerge = NewNamespaceBoolSetting(
 		"matching.enableTaskQueueUserDataRevisionMerge",
 		true,

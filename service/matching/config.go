@@ -36,6 +36,9 @@ type (
 		EnableDeployments                    dynamicconfig.BoolPropertyFnWithNamespaceFilter // [cleanup-wv-pre-release]
 		EnableDeploymentVersions             dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		UseRevisionNumberForWorkerVersioning dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		EnableTaskQueueConcurrencyLimits     dynamicconfig.BoolPropertyFnWithNamespaceFilter
+		EnableTaskQueueConcurrencyLimitsSub  dynamicconfig.TypedSubscribableWithNamespaceFilter[bool]
+		MaxTaskQueueConcurrencyLimit         dynamicconfig.IntPropertyFnWithNamespaceFilter
 		EnableTaskQueueUserDataRevisionMerge dynamicconfig.BoolPropertyFnWithNamespaceFilter
 		TaskQueueUserDataReplicationEvents   dynamicconfig.BoolPropertyFn
 		MaxTaskQueuesInDeployment            dynamicconfig.IntPropertyFnWithNamespaceFilter
@@ -299,6 +302,9 @@ func NewConfig(
 		EnableDeploymentVersions:                 dynamicconfig.EnableDeploymentVersions.Get(dc),
 		UseRevisionNumberForWorkerVersioning:     dynamicconfig.UseRevisionNumberForWorkerVersioning.Get(dc),
 		EnableTaskQueueUserDataRevisionMerge:     dynamicconfig.MatchingEnableTaskQueueUserDataRevisionMerge.Get(dc),
+		EnableTaskQueueConcurrencyLimits:         dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Get(dc),
+		EnableTaskQueueConcurrencyLimitsSub:      dynamicconfig.MatchingEnableTaskQueueConcurrencyLimits.Subscribe(dc),
+		MaxTaskQueueConcurrencyLimit:             dynamicconfig.MatchingMaxTaskQueueConcurrencyLimit.Get(dc),
 		TaskQueueUserDataReplicationEvents:       dynamicconfig.TaskQueueUserDataReplicationEvents.Get(dc),
 		MaxTaskQueuesInDeployment:                dynamicconfig.MatchingMaxTaskQueuesInDeployment.Get(dc),
 		MaxVersionsInTaskQueue:                   dynamicconfig.MatchingMaxVersionsInTaskQueue.Get(dc),

@@ -4509,6 +4509,21 @@ func buildRateLimitConfig(update *workflowservice.UpdateTaskQueueConfigRequest_R
 	}
 }
 
+func buildConcurrencyLimitConfig(update *workflowservice.UpdateTaskQueueConfigRequest_ConcurrencyLimitUpdate, updateTime *timestamppb.Timestamp, updateIdentity string) *taskqueuepb.ConcurrencyLimitConfig {
+	var concurrencyLimit *taskqueuepb.ConcurrencyLimit
+	if limit := update.GetConcurrencyLimit(); limit != nil {
+		concurrencyLimit = &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: limit.GetConcurrentTasks()}
+	}
+	return &taskqueuepb.ConcurrencyLimitConfig{
+		ConcurrencyLimit: concurrencyLimit,
+		Metadata: &taskqueuepb.ConfigMetadata{
+			Reason:         update.GetReason(),
+			UpdateTime:     updateTime,
+			UpdateIdentity: updateIdentity,
+		},
+	}
+}
+
 func prepareTaskQueueUserData(
 	tqud *persistencespb.TaskQueueUserData,
 	taskQueueType enumspb.TaskQueueType,
@@ -4582,6 +4597,21 @@ func (e *matchingEngineImpl) UpdateTaskQueueConfig(
 		return nil, err
 	}
 	taskQueueType := request.UpdateTaskqueueConfig.GetTaskQueueType()
+	if limit := request.GetUpdateTaskqueueConfig().GetUpdateQueueConcurrencyLimit().GetConcurrencyLimit(); limit != nil {
+		if taskQueueType != enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits can only be set on activity task queues.")
+		}
+		ns, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(request.GetNamespaceId()))
+		if err != nil {
+			return nil, err
+		}
+		if !e.config.EnableTaskQueueConcurrencyLimits(ns.String()) {
+			return nil, serviceerror.NewInvalidArgument("Task queue concurrency limits are disabled for this namespace.")
+		}
+		if maxLimit := e.config.MaxTaskQueueConcurrencyLimit(ns.String()); limit.GetConcurrentTasks() < 0 || int(limit.GetConcurrentTasks()) > maxLimit {
+			return nil, serviceerror.NewInvalidArgumentf("Task queue concurrency limit must be between 0 and %d.", maxLimit)
+		}
+	}
 	// Get the partition manager for the root workflow partition of the task queue family.
 	// Configuration updates are applied here and eventually propagate,
 	// to all partitions and associated activity task queues of the same task queue family.
@@ -4626,6 +4656,11 @@ func (e *matchingEngineImpl) UpdateTaskQueueConfig(
 			// Fairness Queue Rate Limit
 			if fkrl := updateTaskQueueConfig.GetUpdateFairnessKeyRateLimitDefault(); fkrl != nil {
 				cfg.FairnessKeysRateLimitDefault = buildRateLimitConfig(fkrl, protoTs, updateIdentity)
+			}
+
+			// Queue Concurrency Limit
+			if qcl := updateTaskQueueConfig.GetUpdateQueueConcurrencyLimit(); qcl != nil {
+				cfg.QueueConcurrencyLimit = buildConcurrencyLimitConfig(qcl, protoTs, updateIdentity)
 			}
 
 			// Fairness Weight Overrides
