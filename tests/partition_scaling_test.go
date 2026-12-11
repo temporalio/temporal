@@ -229,6 +229,92 @@ func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromDC() {
 	s.Len(pollsByPartition, 6)
 }
 
+// TestPartitionScaling_Down_FromLegacy_Pinned checks a scaler target pinned to the legacy
+// dynamic config count: lowering the legacy count shrinks the target, and backlog on the higher
+// partitions drains before they stop being read.
+// Read and write counts are lowered together, which would strand tasks on the higher partitions
+// without the scaler gracefully draining them (test fails with scaler turned off).
+func (s *PartitionScalingSuite) TestPartitionScaling_Down_FromLegacy_Pinned() {
+	t := s.T()
+	// default dynamic config to 4, which is the legacy count the scaler follows.
+	// disable forwarding, so 2,3 can only drain by being polled directly. without forwarding, a
+	// poll on an empty partition waits out the long poll, so keep it short to not starve others.
+	env := testcore.NewEnv(t, append(scalerEnvOptions(4, scalerShrinkFast),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingTasks, 0),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingForwarderMaxOutstandingPolls, 0),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)...)
+
+	t.Log("pin scaler target to 1x legacy (4 partitions)")
+	env.OverrideDynamicConfig(dynamicconfig.MatchingPartitionScaler, dynamicconfig.SimplePartitionScalerSettings{
+		Enabled:                 true,
+		FixedAsMultipleOfLegacy: 1,
+	})
+
+	t.Log("start sending 10 tasks/s")
+	stopTasks := scalerBackgroundTasks(env, 10)
+	defer stopTasks()
+
+	t.Log("wait until partitions 0-3 have 5 tasks backlog")
+	s.AwaitTrue(scalerBacklogAtLeast(env, 5, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
+
+	t.Log("lower legacy read and write count to 2")
+	env.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueReadPartitions, 2)
+	env.OverrideDynamicConfig(dynamicconfig.MatchingNumTaskqueueWritePartitions, 2)
+
+	t.Log("wait until 2,3 see no new tasks over a 2s window")
+	s.Await(scalerBacklogUnchanged(env, 2*time.Second, 2, 3), await.Timeout(15*time.Second), await.PollFixed(time.Millisecond))
+
+	t.Log("check that 2,3 still have backlog to drain")
+	s.True(scalerBacklogAtLeast(env, 5, 2, 3)())
+
+	t.Log("stop sending tasks")
+	stopTasks()
+
+	t.Log("capture poll metrics")
+	capture := env.StartNamespaceMetricCapture()
+
+	t.Log("start background polls")
+	stopPolls := scalerBackgroundPolls(env, 3)
+	defer stopPolls()
+
+	t.Log("wait until all are drained")
+	s.AwaitTrue(scalerBacklogEmpty(env, 0, 1, 2, 3), await.Timeout(15*time.Second), await.PollBackoff(time.Second))
+
+	polls := scalerCountPolls(env.Tv(), capture)
+	t.Log("poll counts while draining", polls)
+	s.Len(polls, 4)
+
+	t.Log("resume sending tasks")
+	stopTasks = scalerBackgroundTasks(env, 10)
+	defer stopTasks()
+
+	// Poll metrics alone can't prove the read count dropped: idle polls on 2,3 never complete,
+	// so a window can show 0,1 only while 2,3 are still read. Check the root.
+	t.Log("wait until root reports 2 read and write partitions")
+	s.Await(func(s *PartitionScalingSuite) {
+		scale, err := scalerGetScaleInfo(env)
+		s.NoError(err)
+		t.Log("scale info", scale.GetRead(), scale.GetWrite())
+		s.Equal(int32(2), scale.GetRead())
+		s.Equal(int32(2), scale.GetWrite())
+	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
+
+	t.Log("wait until clients pick up the new count: polls should go to 0,1 only")
+	s.Await(func(s *PartitionScalingSuite) {
+		polls2 := scalerCountPolls(env.Tv(), capture)
+		diff := scalerSubtractPollCounts(polls2, polls)
+		polls = polls2
+		t.Log("polls(2)", diff)
+		s.Len(diff, 2)
+		s.Contains(diff, 0)
+		s.Contains(diff, 1)
+	}, await.Timeout(15*time.Second), await.PollBackoff(time.Second))
+
+	t.Log("check that 2,3 got no new tasks")
+	s.True(scalerBacklogEmpty(env, 2, 3)())
+}
+
 func (s *PartitionScalingSuite) TestPartitionScaling_Down_AndStopPolling() {
 	t := s.T()
 	// default dynamic config to 1 to ensure we turn on managed scaling immediately
@@ -480,6 +566,24 @@ func scalerGetBacklog(env *testcore.TestEnv, part int) (int, error) {
 		}
 	}
 	return count, nil
+}
+
+// Returns the scale info reported by the root partition.
+func scalerGetScaleInfo(env *testcore.TestEnv) (*taskqueuespb.PartitionScaleInfo, error) {
+	ctx := testcore.NewContext()
+	res, err := env.AdminClient().DescribeTaskQueuePartition(ctx, &adminservice.DescribeTaskQueuePartitionRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     env.Tv().TaskQueue().Name,
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_WORKFLOW,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_NormalPartitionId{NormalPartitionId: 0},
+		},
+		BuildIds: &taskqueuepb.TaskQueueVersionSelection{Unversioned: true},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.GetScaleInfo(), nil
 }
 
 func scalerBacklogAtLeast(env *testcore.TestEnv, target int, parts ...int) func() bool {
