@@ -438,9 +438,10 @@ func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
 func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
 	t.Parallel()
 
+	const maxSize = 4 * 1024
 	ctrl := gomock.NewController(t)
 	mockEM := persistence.NewMockExecutionManager(ctrl)
-	c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), 4*1024, time.Minute, false)
+	c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), maxSize, time.Minute, false)
 
 	key := testEventKey(
 		namespace.ID("events-cache-oversized-replace-ns"),
@@ -460,6 +461,10 @@ func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
 			},
 		},
 	}
+	payloads := make([]*commonpb.Payload, 20)
+	for i := range payloads {
+		payloads[i] = makeJSONPayload(`"x"`)
+	}
 	replacementEvent := &historypb.HistoryEvent{
 		EventId:   8,
 		Version:   common.EmptyVersion,
@@ -468,17 +473,14 @@ func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
 			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
 				ActivityId:   "retried-activity-A",
 				ActivityType: &commonpb.ActivityType{Name: "activity-A"},
-				Input: &commonpb.Payloads{
-					Payloads: []*commonpb.Payload{
-						{
-							Metadata: map[string][]byte{"encoding": []byte("binary/plain")},
-							Data:     make([]byte, 8*1024),
-						},
-					},
-				},
+				Input:        &commonpb.Payloads{Payloads: payloads},
 			},
 		},
 	}
+
+	// Verify the replacement fits by protobuf wire size but exceeds maxSize on the Go heap.
+	require.Less(t, replacementEvent.Size(), maxSize)
+	require.Greater(t, estimateEventHeapSize(key, replacementEvent), maxSize)
 
 	c.PutEvent(key, staleEvent)
 	require.NotNil(t, c.Get(key))
@@ -713,6 +715,7 @@ func TestEventsCacheHeapBound(t *testing.T) {
 			iter.Close()
 			cachedSize := c.Size()
 			runtime.KeepAlive(c)
+			runtime.KeepAlive(raw)
 
 			heapDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
 			require.LessOrEqual(t, cachedSize, maxSize)

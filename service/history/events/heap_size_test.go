@@ -227,13 +227,13 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		fields := outerDesc.Fields()
 
 		// Real oneof wrappers.
-		require.Equal(t, ptrSize, oneofWrapperSize(fields.ByName("r_int")))
+		require.Equal(t, 8, oneofWrapperSize(fields.ByName("r_int")))
 		require.Equal(t, stringHeaderSize, oneofWrapperSize(fields.ByName("r_str")))
 		require.Equal(t, sliceHeaderSize, oneofWrapperSize(fields.ByName("r_bytes")))
 		require.Equal(t, ptrSize, oneofWrapperSize(fields.ByName("r_msg")))
 
 		// Proto3 optional synthetic oneofs.
-		require.Equal(t, ptrSize, oneofWrapperSize(fields.ByName("opt_int")))
+		require.Equal(t, 8, oneofWrapperSize(fields.ByName("opt_int")))
 		require.Equal(t, stringHeaderSize, oneofWrapperSize(fields.ByName("opt_str")))
 		require.Zero(t, oneofWrapperSize(fields.ByName("opt_bytes")))
 		require.Zero(t, oneofWrapperSize(fields.ByName("opt_msg")))
@@ -255,9 +255,10 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 			oneofWrapperSize(protoMsgFields.ByName("event_id")),
 		)
 		verOverrideFields := (&workflowpb.VersioningOverride{}).ProtoReflect().Descriptor().Fields()
-		// bool wrapper struct has unsafe.Sizeof == 1, rounded up to Go's 8-byte minimum heap allocation.
-		require.Equal(t, 1, int(unsafe.Sizeof(workflowpb.VersioningOverride_AutoUpgrade{})))
-		require.Equal(t, ptrSize, oneofWrapperSize(verOverrideFields.ByName("auto_upgrade")))
+		require.Equal(t,
+			int(unsafe.Sizeof(workflowpb.VersioningOverride_AutoUpgrade{})),
+			oneofWrapperSize(verOverrideFields.ByName("auto_upgrade")),
+		)
 	})
 
 	t.Run("fieldElemSize for scalar, enum, string, bytes, message", func(t *testing.T) {

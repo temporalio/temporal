@@ -222,7 +222,12 @@ func (e *CacheImpl) put(key EventKey, event *historypb.HistoryEvent) any {
 	if event == nil || e.maxSize <= 0 {
 		return nil
 	}
-	return e.Put(key, newHistoryEventCacheItem(key, event))
+	item := newHistoryEventCacheItem(key, event)
+	if item.size > e.maxSize {
+		e.Delete(key)
+		return nil
+	}
+	return e.Put(key, item)
 }
 
 var _ cache.SizeGetter = (*historyEventCacheItemImpl)(nil)

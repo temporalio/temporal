@@ -536,61 +536,6 @@ func TestCache_ItemHasCacheSizeDefined_PutWithSameKey(t *testing.T) {
 	require.Equal(t, 7, cache.Size())
 }
 
-func TestCache_ItemHasCacheSizeDefined_PutOversizedDeletesExistingKey(t *testing.T) {
-	t.Parallel()
-
-	t.Run("active entry is evicted and returned", func(t *testing.T) {
-		t.Parallel()
-		var evicted []any
-		c := New(10, &Options{
-			OnEvict: func(v any) { evicted = append(evicted, v) },
-		})
-		key := uuid.New()
-		initial := &testEntryWithCacheSize{5}
-		c.Put(key, initial)
-		require.Equal(t, 5, c.Size())
-
-		prev := c.Put(key, &testEntryWithCacheSize{15})
-		require.Same(t, initial, prev)
-		require.Nil(t, c.Get(key))
-		require.Zero(t, c.Size())
-		require.Equal(t, []any{initial}, evicted)
-	})
-
-	t.Run("expired entry is evicted and returns nil", func(t *testing.T) {
-		t.Parallel()
-		ts := clock.NewEventTimeSource()
-		ts.Update(time.Now().UTC())
-		c := New(10, &Options{
-			TTL:        time.Minute,
-			TimeSource: ts,
-		})
-		key := uuid.New()
-		c.Put(key, &testEntryWithCacheSize{5})
-		require.Equal(t, 5, c.Size())
-
-		ts.Advance(2 * time.Minute)
-		prev := c.Put(key, &testEntryWithCacheSize{15})
-		require.Nil(t, prev)
-		require.Nil(t, c.Get(key))
-		require.Zero(t, c.Size())
-	})
-
-	t.Run("PutIfNotExist oversized does not delete existing entry", func(t *testing.T) {
-		t.Parallel()
-		c := New(10, nil)
-		key := uuid.New()
-		initial := &testEntryWithCacheSize{5}
-		c.Put(key, initial)
-
-		val, err := c.PutIfNotExist(key, &testEntryWithCacheSize{15})
-		require.ErrorIs(t, err, ErrCacheItemTooLarge)
-		require.Nil(t, val)
-		require.Same(t, initial, c.Get(key))
-		require.Equal(t, 5, c.Size())
-	})
-}
-
 func TestCache_ItemHasCacheSizeDefined_PutIfNotExistWithNewKeys(t *testing.T) {
 	t.Parallel()
 

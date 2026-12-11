@@ -39,9 +39,12 @@ const (
 )
 
 // estimateEventHeapSize estimates the Go heap bytes retained by caching (key, event):
-// the LRU entry/map/list overhead, unshared key string backing bytes, and the reachable
-// protobuf object graph. ShardUUID is omitted because it references the shared shard
-// owner string rather than a per-entry heap allocation.
+// the LRU entry/map/list overhead, key string backing bytes, and the reachable protobuf
+// object graph. NamespaceID, WorkflowID, and RunID are charged per entry to bound
+// worst-case distinct-workflow heap (conservatively over-counting multiple events from
+// the same run), while ShardUUID is omitted because it references the shared shard
+// owner string. Struct sizes and multi-group maps omit Go malloc size-class rounding
+// and map table/directory headers.
 func estimateEventHeapSize(key EventKey, event *historypb.HistoryEvent) int {
 	return cacheEntryOverhead +
 		len(key.NamespaceID) +
@@ -121,6 +124,7 @@ func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List) 
 	if n == 0 {
 		return 0
 	}
+	// protoreflect.List exposes Len only; fast paths (Payloads, ExternalPayloads) use cap directly.
 	kind := fd.Kind()
 	size := n * fieldElemSize(kind)
 	if valueHasHeapData(kind) {
@@ -187,25 +191,16 @@ func oneofWrapperSize(fd protoreflect.FieldDescriptor) int {
 	}
 	if oneof.IsSynthetic() {
 		// Proto3 optional fields: messages (*T) and bytes ([]byte) live inline in the struct;
-		// strings (*string) heap-allocate a string header; scalars (*T) heap-allocate >= ptrSize.
+		// strings (*string) and scalars (*T) heap-allocate a pointer target of fieldElemSize bytes.
 		switch fd.Kind() {
 		case protoreflect.MessageKind, protoreflect.GroupKind, protoreflect.BytesKind:
 			return 0
-		case protoreflect.StringKind:
-			return stringHeaderSize
 		default:
-			return ptrSize
+			return fieldElemSize(fd.Kind())
 		}
 	}
 	// Real protobuf oneof: protoc-gen-go boxes the variant in a single-field wrapper struct.
-	switch fd.Kind() {
-	case protoreflect.StringKind:
-		return stringHeaderSize
-	case protoreflect.BytesKind:
-		return sliceHeaderSize
-	default:
-		return ptrSize
-	}
+	return fieldElemSize(fd.Kind())
 }
 
 func fieldElemSize(kind protoreflect.Kind) int {

@@ -299,10 +299,7 @@ func (c *lru) putInternal(key any, value any, allowUpdate bool) (any, error) {
 	}
 	newEntrySize := getSize(value)
 	if newEntrySize > c.maxSize {
-		if !allowUpdate {
-			return nil, ErrCacheItemTooLarge
-		}
-		return c.deleteExistingOnOversizedPut(key), ErrCacheItemTooLarge
+		return nil, ErrCacheItemTooLarge
 	}
 
 	c.mut.Lock()
@@ -374,27 +371,6 @@ func (c *lru) putInternal(key any, value any, allowUpdate bool) (any, error) {
 	}
 
 	return nil, nil
-}
-
-func (c *lru) deleteExistingOnOversizedPut(key any) any {
-	c.mut.Lock()
-	defer c.mut.Unlock()
-
-	elt := c.byKey[key]
-	if elt == nil {
-		return nil
-	}
-	existingEntry, ok := elt.Value.(*entryImpl)
-	if !ok {
-		return nil
-	}
-	expired := c.isEntryExpired(existingEntry, c.timeSource.Now().UTC())
-	existingVal := existingEntry.value
-	c.deleteInternal(elt)
-	if expired {
-		return nil
-	}
-	return existingVal
 }
 
 func (c *lru) calculateNewCacheSize(newEntrySize int, existingEntrySize int) int {
