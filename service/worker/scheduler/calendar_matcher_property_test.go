@@ -229,11 +229,11 @@ func TestPropertyExcludeCalendarStringPassesIncludeValidation(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		cal := genCalendarSpec().Draw(t, "cal")
 		// Deprecated but still accepted from clients.
-		spec, err := canonicalizeSpec(&schedulepb.ScheduleSpec{ExcludeCalendar: []*schedulepb.CalendarSpec{cal}}) //nolint:staticcheck
+		spec, _, err := canonicalizeSpec(&schedulepb.ScheduleSpec{ExcludeCalendar: []*schedulepb.CalendarSpec{cal}}) //nolint:staticcheck
 		if err != nil {
 			return
 		}
-		require.NoError(t, validateStructuredCalendar(spec.ExcludeStructuredCalendar[0]), "parsed %v", spec.ExcludeStructuredCalendar[0])
+		require.NoError(t, ValidateStructuredCalendar(spec.ExcludeStructuredCalendar[0]), "parsed %v", spec.ExcludeStructuredCalendar[0])
 	})
 }
 
