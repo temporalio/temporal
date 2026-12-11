@@ -64,7 +64,7 @@ func Invoke(
 				if !activityFound {
 					return nil, consts.ErrActivityNotFound
 				}
-				err := workflow.ResetActivityWithMetadata(
+				err := workflow.ResetActivity(
 					ctx,
 					mutableState, activityId,
 					request.GetResetHeartbeat(), request.GetKeepPaused(), request.GetRestoreOriginalOptions(),

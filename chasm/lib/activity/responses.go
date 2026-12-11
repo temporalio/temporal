@@ -490,7 +490,6 @@ func (a *Activity) PendingActivityInfo(ctx chasm.Context, activityID string) *wo
 		NextAttemptScheduleTime: a.nextAttemptDispatchTime(ctx, attempt),
 		Paused:                  a.IsPaused(),
 		Priority:                a.GetPriority(),
-		LastDeploymentVersion:   attempt.GetLastDeploymentVersion(),
 		HandoffTime:             a.GetHandoffTime(),
 		HandedOff:               a.GetHandedOff(),
 		ActivityOptions:         a.updateActivityExecutionOptionsResponse().GetFrontendResponse().GetActivityOptions(),

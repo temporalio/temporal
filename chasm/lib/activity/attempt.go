@@ -369,6 +369,8 @@ func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
 	}
 	attempt := a.LastAttempt.Get(ctx)
 	attempt.Stamp++
+	// A scheduled handoff retry may still have an active Start-to-Close deadline.
+	// Keep that timer active when invalidating the dispatch.
 	if err := a.reissueRunningAttemptTimers(ctx, attempt); err != nil {
 		return err
 	}
@@ -387,7 +389,9 @@ func (a *Activity) InvalidateScheduledDispatch(ctx chasm.MutableContext) error {
 // ResumeScheduledDispatch recreates a dispatch that may have been discarded during parent pause.
 func (a *Activity) ResumeScheduledDispatch(ctx chasm.MutableContext) {
 	if TransitionStarted.Possible(a) {
-		a.reissueDispatchAndScheduleToStart(ctx, a.LastAttempt.Get(ctx))
+		// Invalidation already reissued the Schedule-to-Start timer with this stamp.
+		// Preserve the original dispatch time so a later pause retains its deadline.
+		a.reissueDispatch(ctx, a.LastAttempt.Get(ctx))
 	}
 }
 
@@ -418,6 +422,18 @@ func startDelayBucket(delay time.Duration) activitypb.StartDelayBucket {
 // a SCHEDULED activity. Retries retain their selected dispatch time, including after unpause.
 // First attempts dispatch now, lifted to honor any pending start_delay.
 func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) {
+	dispatchTime := a.reissueDispatch(ctx, attempt)
+	attempt.DispatchTime = timestamppb.New(dispatchTime)
+	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
+		ctx.AddTask(
+			a,
+			chasm.TaskAttributes{ScheduledTime: dispatchTime.Add(timeout)},
+			&activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()},
+		)
+	}
+}
+
+func (a *Activity) reissueDispatch(ctx chasm.MutableContext, attempt *activitypb.ActivityAttemptState) time.Time {
 	isRetry := attempt.GetCount() > 1 || a.pendingRetryType(attempt) != activitypb.ACTIVITY_RETRY_TYPE_UNSPECIFIED
 
 	var dispatchTime time.Time
@@ -428,19 +444,12 @@ func (a *Activity) reissueDispatchAndScheduleToStart(ctx chasm.MutableContext, a
 	} else {
 		dispatchTime = a.dispatchTimeRespectingStartDelay(ctx.Now(a))
 	}
-	attempt.DispatchTime = timestamppb.New(dispatchTime)
 	ctx.AddTask(
 		a,
 		chasm.TaskAttributes{ScheduledTime: dispatchTime},
 		a.newActivityDispatchTask(ctx),
 	)
-	if timeout := a.GetScheduleToStartTimeout().AsDuration(); timeout > 0 {
-		ctx.AddTask(
-			a,
-			chasm.TaskAttributes{ScheduledTime: dispatchTime.Add(timeout)},
-			&activitypb.ScheduleToStartTimeoutTask{Stamp: attempt.GetStamp()},
-		)
-	}
+	return dispatchTime
 }
 
 // reissueRunningAttemptTimers also reissues a carried start-to-close window during handoff backoff.

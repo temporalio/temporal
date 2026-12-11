@@ -23,6 +23,27 @@ import (
 	"go.uber.org/mock/gomock"
 )
 
+func TestAlreadyUnpausedChasmActivityIsNoOp(t *testing.T) {
+	t.Parallel()
+	controller := gomock.NewController(t)
+	mutableState := historyi.NewMockMutableState(controller)
+	info := &persistencespb.ActivityInfo{ScheduledEventId: 42, ActivityId: "activity"}
+	mutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+	mutableState.EXPECT().GetActivityByActivityID("activity").Return(info, true)
+	mutableState.EXPECT().ChasmWorkflowForActivity(gomock.Any(), int64(42)).Return(
+		&chasmworkflow.Workflow{}, &chasm.MockMutableContext{}, nil,
+	).AnyTimes()
+	response, activityMetrics, err := processUnpauseActivityRequest(nil, mutableState, &historyservice.UnpauseActivityRequest{
+		RequestId: "new-request",
+		FrontendRequest: &workflowservice.UnpauseActivityRequest{
+			Activity: &workflowservice.UnpauseActivityRequest_Id{Id: "activity"},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, response)
+	require.Empty(t, activityMetrics)
+}
+
 func TestChasmUnpauseUsesExistingWorkflowLease(t *testing.T) {
 	t.Parallel()
 	controller := gomock.NewController(t)

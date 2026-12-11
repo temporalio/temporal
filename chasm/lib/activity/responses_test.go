@@ -18,6 +18,18 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+func TestPendingWorkflowActivityDoesNotExposeDeploymentVersion(t *testing.T) {
+	t.Parallel()
+	ctx := &chasm.MockMutableContext{MockContext: chasm.MockContext{HandleNow: func(chasm.Component) time.Time { return time.Unix(0, 0) }}}
+	a := &Activity{
+		ActivityState: &activitypb.ActivityState{Status: activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED},
+		LastAttempt: chasm.NewDataField(ctx, &activitypb.ActivityAttemptState{
+			LastDeploymentVersion: &deploymentpb.WorkerDeploymentVersion{DeploymentName: "deployment", BuildId: "build"},
+		}),
+	}
+	require.Nil(t, a.PendingActivityInfo(ctx, "activity").GetLastDeploymentVersion())
+}
+
 func TestBuildActivityExecutionInfo_IncludeLastDeploymentVersion(t *testing.T) {
 	ctx := &chasm.MockMutableContext{
 		MockContext: chasm.MockContext{

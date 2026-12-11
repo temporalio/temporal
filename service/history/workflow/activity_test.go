@@ -383,7 +383,7 @@ func (s *activitySuite) TestResetPausedActivityAcceptance() {
 
 	prevStamp = ai.Stamp
 	err = ResetActivity(context.Background(), s.mutableState, ai.ActivityId,
-		false, true, false, 0)
+		false, true, false, 0, "", "")
 	s.Require().NoError(err)
 	s.Equal(int32(1), ai.Attempt, "ActivityInfo.Attempt is not reset")
 	s.Equal(prevStamp, ai.Stamp, "ActivityInfo.Stamp should not change")
@@ -420,7 +420,7 @@ func (s *activitySuite) TestResetAndUnPauseActivityAcceptance() {
 
 	prevStamp = ai.Stamp
 	err = ResetActivity(context.Background(), s.mutableState, ai.ActivityId,
-		false, false, false, 0)
+		false, false, false, 0, "", "")
 	s.Require().NoError(err)
 	s.Equal(int32(1), ai.Attempt, "ActivityInfo.Attempt is not reset")
 	s.NotEqual(prevStamp, ai.Stamp, "ActivityInfo.Stamp should change")
@@ -459,7 +459,7 @@ func (s *activitySuite) TestResetUnpausesRunningActivity() {
 		TimerTaskStatusCreatedHeartbeat
 
 	err = ResetActivity(context.Background(), s.mutableState, ai.ActivityId,
-		false, false, false, 0)
+		false, false, false, 0, "", "")
 	s.Require().NoError(err)
 	s.False(ai.Paused, "ActivityInfo.Paused should be cleared by reset")
 	s.Nil(ai.PauseInfo, "ActivityInfo.PauseInfo should be cleared by reset")
@@ -494,7 +494,7 @@ func (s *activitySuite) TestUnpauseActivityAcceptance() {
 		TimerTaskStatusCreatedHeartbeat
 	prevStamp := ai.Stamp
 
-	err = UnpauseActivity(s.mutableState, ai, false, false, 0)
+	err = UnpauseActivity(s.mutableState, ai, false, false, 0, "", "", "")
 	s.Require().NoError(err)
 	s.False(ai.Paused, "ActivityInfo.Paused should be cleared by unpause")
 	s.Nil(ai.PauseInfo, "ActivityInfo.PauseInfo should be cleared by unpause")
@@ -631,7 +631,7 @@ func (s *activitySuite) TestResetActivity_ScheduledEventLookupErrors() {
 
 			// resetOptions is what makes ResetActivity read the scheduled event.
 			err := ResetActivity(context.Background(), s.mockMutableState, ai.ActivityId,
-				false, false, true, 0)
+				false, false, true, 0, "", "")
 			s.Require().Error(err)
 			tc.assertErr(err)
 		})
