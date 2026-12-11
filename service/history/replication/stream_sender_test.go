@@ -26,6 +26,7 @@ import (
 	"go.temporal.io/server/common/collection"
 	"go.temporal.io/server/common/definition"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/locks"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
@@ -524,7 +525,7 @@ func (s *streamSenderSuite) TestSendCatchUp_SingleStack() {
 		return nil
 	})
 
-	taskID, err := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_UNSPECIFIED)
+	taskID, err := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_UNSPECIFIED)
 	s.NoError(err)
 	s.Equal(endExclusiveWatermark, taskID)
 }
@@ -581,8 +582,8 @@ func (s *streamSenderSuite) TestSendCatchUp_TieredStack_SingleReaderScope() {
 		return nil
 	}).Times(2)
 
-	highPriorityCatchupTaskID, highPriorityCatchupErr := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_HIGH)
-	lowPriorityCatchupTaskID, lowPriorityCatchupErr := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_LOW)
+	highPriorityCatchupTaskID, highPriorityCatchupErr := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH)
+	lowPriorityCatchupTaskID, lowPriorityCatchupErr := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_LOW)
 	s.NoError(highPriorityCatchupErr)
 	s.Equal(endExclusiveWatermark, highPriorityCatchupTaskID)
 	s.NoError(lowPriorityCatchupErr)
@@ -681,8 +682,8 @@ func (s *streamSenderSuite) TestSendCatchUp_TieredStack_TieredReaderScope() {
 		return nil
 	}).Times(2)
 
-	lowPriorityCatchupTaskID, lowPriorityCatchupErr := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_LOW)
-	highPriorityCatchupTaskID, highPriorityCatchupErr := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_HIGH)
+	lowPriorityCatchupTaskID, lowPriorityCatchupErr := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_LOW)
+	highPriorityCatchupTaskID, highPriorityCatchupErr := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH)
 	s.NoError(highPriorityCatchupErr)
 	s.Equal(endExclusiveWatermark, highPriorityCatchupTaskID)
 	s.NoError(lowPriorityCatchupErr)
@@ -707,7 +708,7 @@ func (s *streamSenderSuite) TestSendCatchUp_SingleStack_NoReaderState() {
 		return nil
 	})
 
-	taskID, err := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_UNSPECIFIED)
+	taskID, err := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_UNSPECIFIED)
 	s.NoError(err)
 	s.Equal(endExclusiveWatermark, taskID)
 }
@@ -731,10 +732,10 @@ func (s *streamSenderSuite) TestSendCatchUp_TieredStack_NoReaderState() {
 		return nil
 	}).Times(2)
 
-	taskID, err := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_HIGH)
+	taskID, err := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH)
 	s.NoError(err)
 	s.Equal(endExclusiveWatermark, taskID)
-	taskID, err = s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_LOW)
+	taskID, err = s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_LOW)
 	s.NoError(err)
 	s.Equal(endExclusiveWatermark, taskID)
 }
@@ -754,7 +755,7 @@ func (s *streamSenderSuite) TestSendCatchUp_SingleStack_NoQueueState() {
 		return nil
 	})
 
-	taskID, err := s.streamSender.sendCatchUp(enumsspb.TASK_PRIORITY_UNSPECIFIED)
+	taskID, err := s.streamSender.sendCatchUp(s.T().Context(), enumsspb.TASK_PRIORITY_UNSPECIFIED)
 	s.NoError(err)
 	s.Equal(endExclusiveWatermark, taskID)
 }
@@ -778,19 +779,26 @@ func (s *streamSenderSuite) TestSendLive() {
 			return []tasks.Task{}, nil, nil
 		},
 	)
+	laneContext := headers.SetCallerInfo(s.T().Context(), headers.SystemBackgroundLowCallerInfo)
 	gomock.InOrder(
 		s.historyEngine.EXPECT().GetReplicationTasksIter(
 			gomock.Any(),
 			string(s.clientShardKey.ClusterID),
 			watermark0,
 			watermark1,
-		).Return(iter, nil),
+		).DoAndReturn(func(ctx context.Context, _ string, _, _ int64) (collection.Iterator[tasks.Task], error) {
+			s.Same(laneContext, ctx)
+			return iter, nil
+		}),
 		s.historyEngine.EXPECT().GetReplicationTasksIter(
 			gomock.Any(),
 			string(s.clientShardKey.ClusterID),
 			watermark1,
 			watermark2,
-		).Return(iter, nil),
+		).DoAndReturn(func(ctx context.Context, _ string, _, _ int64) (collection.Iterator[tasks.Task], error) {
+			s.Same(laneContext, ctx)
+			return iter, nil
+		}),
 	)
 	gomock.InOrder(
 		s.server.EXPECT().Send(gomock.Any()).DoAndReturn(func(resp *historyservice.StreamWorkflowReplicationMessagesResponse) error {
@@ -810,6 +818,7 @@ func (s *streamSenderSuite) TestSendLive() {
 		s.streamSender.shutdownChan.Shutdown()
 	}()
 	err := s.streamSender.sendLive(
+		laneContext,
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		channel,
 		watermark0,
@@ -1025,6 +1034,7 @@ func (s *streamSenderSuite) TestSendTasks_GradualConnectSkipsConversionAndAdvanc
 	)
 
 	s.Require().NoError(s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1076,6 +1086,7 @@ func (s *streamSenderSuite) TestSendTasks_Noop() {
 	})
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1105,6 +1116,7 @@ func (s *streamSenderSuite) TestSendTasks_WithoutTasks() {
 	})
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1197,6 +1209,7 @@ func (s *streamSenderSuite) TestSendTasks_WithTasks() {
 	)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1275,6 +1288,7 @@ func (s *streamSenderSuite) TestSendTasks_TieredStack_HighPriority() {
 	)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_HIGH,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1370,6 +1384,7 @@ func (s *streamSenderSuite) TestSendTasks_TieredStack_LowPriority() {
 	)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_LOW,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1414,6 +1429,7 @@ func (s *streamSenderSuite) TestSendEventLoop_StreamSendError_ShouldReturnStream
 	})
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1530,6 +1546,7 @@ func (s *streamSenderSuite) TestSendTasks_EscalatesWorkflowLockPriorityAfterBusy
 			s.server.EXPECT().Send(gomock.Any()).Return(nil).Times(2)
 
 			err := s.streamSender.sendTasks(
+				s.T().Context(),
 				enumsspb.TASK_PRIORITY_UNSPECIFIED,
 				beginInclusiveWatermark,
 				endExclusiveWatermark,
@@ -1551,6 +1568,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_Enabled() {
 	}).Times(1)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1571,6 +1589,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_EmitsWideEvent() {
 	s.server.EXPECT().Send(gomock.Any()).Return(nil).Times(1)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		beginInclusiveWatermark+100,
@@ -1603,6 +1622,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_Disabled() {
 	beginInclusiveWatermark, endExclusiveWatermark := s.setupSingleFailingTask(&unbuildableTaskError{err: serviceerror.NewInternal("version histories does not contains given item")})
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1686,7 +1706,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_AfterRetryExhaustion() {
 			}
 			gomock.InOrder(calls...)
 
-			err := s.streamSender.sendTasks(enumsspb.TASK_PRIORITY_UNSPECIFIED, begin, end)
+			err := s.streamSender.sendTasks(s.T().Context(), enumsspb.TASK_PRIORITY_UNSPECIFIED, begin, end)
 			if tc.skip {
 				s.Require().NoError(err)
 			} else {
@@ -1705,6 +1725,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_NonRetryableNotSkipped()
 	beginInclusiveWatermark, endExclusiveWatermark := s.setupSingleFailingTask(&persistence.ShardOwnershipLostError{})
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1789,6 +1810,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_StreamKeepsFlowingPastSk
 	)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,
@@ -1843,6 +1865,7 @@ func (s *streamSenderSuite) TestSendTasks_SkipStuckTask_SendFailureNotSkipped() 
 	s.server.EXPECT().Send(gomock.Any()).Return(errors.New("send boom")).MinTimes(1)
 
 	err := s.streamSender.sendTasks(
+		s.T().Context(),
 		enumsspb.TASK_PRIORITY_UNSPECIFIED,
 		beginInclusiveWatermark,
 		endExclusiveWatermark,

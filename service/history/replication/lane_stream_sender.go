@@ -227,11 +227,13 @@ func (s *laneStreamSender) sendEventLoop(priority enumsspb.TaskPriority) (retErr
 	newTaskNotificationChan, subscriberID := s.historyEngine.SubscribeReplicationNotification(s.clientClusterName)
 	defer s.historyEngine.UnsubscribeReplicationNotification(subscriberID)
 
-	catchupEndExclusiveWatermark, err := s.sendCatchUp(priority)
+	ctx := headers.SetCallerInfo(s.server.Context(), getReplicaitonCallerInfo(priority))
+	catchupEndExclusiveWatermark, err := s.sendCatchUp(ctx, priority)
 	if err != nil {
 		return fmt.Errorf("streamSender unable to catch up replication tasks: %w", err)
 	}
 	err = s.sendLive(
+		ctx,
 		priority,
 		newTaskNotificationChan,
 		catchupEndExclusiveWatermark,
@@ -382,11 +384,12 @@ func (s *laneStreamSender) recvSyncReplicationState(
 	)
 }
 
-func (s *laneStreamSender) sendCatchUp(priority enumsspb.TaskPriority) (int64, error) {
+func (s *laneStreamSender) sendCatchUp(ctx context.Context, priority enumsspb.TaskPriority) (int64, error) {
 	catchupEndExclusiveWatermark := s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID
 
 	catchupBeginInclusiveWatermark := s.catchupBeginWatermark(priority, catchupEndExclusiveWatermark)
 	err := s.sendTasks(
+		ctx,
 		priority,
 		catchupBeginInclusiveWatermark,
 		catchupEndExclusiveWatermark,
@@ -431,6 +434,7 @@ func (s *laneStreamSender) getSendCatchupBeginInclusiveWatermark(readerState *pe
 }
 
 func (s *laneStreamSender) sendLive(
+	ctx context.Context,
 	priority enumsspb.TaskPriority,
 	newTaskNotificationChan <-chan struct{},
 	beginInclusiveWatermark int64,
@@ -440,6 +444,7 @@ func (s *laneStreamSender) sendLive(
 	sendTasks := func() error {
 		endExclusiveWatermark := s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID
 		err := s.sendTasks(
+			ctx,
 			priority,
 			beginInclusiveWatermark,
 			endExclusiveWatermark,
@@ -476,6 +481,7 @@ func (s *laneStreamSender) sendLive(
 
 //nolint:revive // cyclomatic complexity matches StreamSenderImpl.sendTasks, which this copies.
 func (s *laneStreamSender) sendTasks(
+	ctx context.Context,
 	priority enumsspb.TaskPriority,
 	beginInclusiveWatermark int64,
 	endExclusiveWatermark int64,
@@ -500,8 +506,6 @@ func (s *laneStreamSender) sendTasks(
 		})
 	}
 
-	callerInfo := getReplicaitonCallerInfo(priority)
-	ctx := headers.SetCallerInfo(s.server.Context(), callerInfo)
 	iter, err := s.historyEngine.GetReplicationTasksIter(
 		ctx,
 		string(s.clientShardKey.ClusterID),
