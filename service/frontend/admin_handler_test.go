@@ -107,7 +107,6 @@ type (
 		mockProducer               *persistence.MockNamespaceReplicationQueue
 		mockMatchingClient         *matchingservicemock.MockMatchingServiceClient
 		mockSaMapper               *searchattribute.MockMapper
-		fakeConcurrencyClient      *fakeConcurrencyClient
 
 		namespace      namespace.Name
 		namespaceID    namespace.ID
@@ -192,7 +191,6 @@ func (s *adminHandlerSuite) SetupTest() {
 		log.NewNoopLogger(),
 	)
 
-	s.fakeConcurrencyClient = &fakeConcurrencyClient{}
 	args := NewAdminHandlerArgs{
 		persistenceConfig,
 		cfg,
@@ -222,7 +220,7 @@ func (s *adminHandlerSuite) SetupTest() {
 		nsreplication.NewNoopDataMerger(),
 		nil, // repair policy
 		nil, // schedulerClient - not needed for most admin handler tests
-		s.fakeConcurrencyClient,
+		nil, // concurrencyClient - set by the tests that need it
 		nil, // metricsHandler
 		tasks.NewDefaultTaskCategoryRegistry(),
 		s.mockResource.GetMatchingClient(),
@@ -2092,7 +2090,6 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter_Validation() {
 			s.Nil(resp)
 		})
 	}
-	s.Nil(s.fakeConcurrencyClient.describeReq)
 }
 
 func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
@@ -2111,7 +2108,8 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 		},
 		Generation: 5,
 	}
-	s.fakeConcurrencyClient.describeResp = &fcpb.ConcurrencyServiceDescribeResponse{Limiter: limiter}
+	fake := &fakeConcurrencyClient{describeResp: &fcpb.ConcurrencyServiceDescribeResponse{Limiter: limiter}}
+	s.handler.concurrencyClient = fake
 
 	resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), &adminservice.DescribeConcurrencyLimiterRequest{
 		Namespace: s.namespace.String(),
@@ -2121,14 +2119,14 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 	s.ProtoEqual(&fcpb.ConcurrencyServiceDescribeRequest{
 		NamespaceId: s.namespaceID.String(),
 		Key:         "limiter",
-	}, s.fakeConcurrencyClient.describeReq)
-	s.Equal(headers.CallerTypeBackgroundHigh, headers.GetCallerInfo(s.fakeConcurrencyClient.describeCtx).CallerType)
+	}, fake.describeReq)
+	s.Equal(headers.CallerTypeBackgroundHigh, headers.GetCallerInfo(fake.describeCtx).CallerType)
 	s.ProtoEqual(&adminservice.DescribeConcurrencyLimiterResponse{Limiter: limiter}, resp)
 }
 
 func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter_Error() {
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
-	s.fakeConcurrencyClient.err = serviceerror.NewNotFound("not found")
+	s.handler.concurrencyClient = &fakeConcurrencyClient{err: serviceerror.NewNotFound("not found")}
 
 	resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), &adminservice.DescribeConcurrencyLimiterRequest{
 		Namespace: s.namespace.String(),
@@ -2155,15 +2153,15 @@ func (s *adminHandlerSuite) TestReleaseConcurrencySlots_Validation() {
 			s.Nil(resp)
 		})
 	}
-	s.Nil(s.fakeConcurrencyClient.batchReq)
 }
 
 func (s *adminHandlerSuite) TestReleaseConcurrencySlots() {
 	s.mockNamespaceCache.EXPECT().GetNamespaceID(s.namespace).Return(s.namespaceID, nil)
-	s.fakeConcurrencyClient.batchResp = &fcpb.ConcurrencyServiceBatchResponse{
+	fake := &fakeConcurrencyClient{batchResp: &fcpb.ConcurrencyServiceBatchResponse{
 		Generation:         5,
 		AvailableSlotsHint: 2,
-	}
+	}}
+	s.handler.concurrencyClient = fake
 
 	resp, err := s.handler.ReleaseConcurrencySlots(context.Background(), &adminservice.ReleaseConcurrencySlotsRequest{
 		Namespace: s.namespace.String(),
@@ -2176,7 +2174,7 @@ func (s *adminHandlerSuite) TestReleaseConcurrencySlots() {
 		NamespaceId:  s.namespaceID.String(),
 		Key:          "limiter",
 		ReleaseSlots: []string{"a", "b"},
-	}, s.fakeConcurrencyClient.batchReq)
+	}, fake.batchReq)
 	s.ProtoEqual(&adminservice.ReleaseConcurrencySlotsResponse{
 		Generation:     5,
 		AvailableSlots: 2,

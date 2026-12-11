@@ -2018,8 +2018,13 @@ func (adh *AdminHandler) ReleaseConcurrencySlots(
 
 	// This goes through the same batcher as production traffic and may be coalesced with it.
 	// On its own, a release-only batch fails with NotFound for a mistyped key rather than
-	// creating a limiter. Unlike Describe, it keeps the default (high) lock priority on purpose:
-	// it's an incident mitigation, and it frees capacity for production traffic.
+	// creating a limiter.
+	//
+	// Lock priority: unlike Describe, we don't lower it. tdbg tags its calls CallerTypeOperator,
+	// and history takes the lock at high priority for every caller type except background and
+	// preemptable ones. If history's batcher coalesces this release with other requests, the
+	// batch runs with the context of the request with the latest deadline, so it takes that
+	// request's priority. Either is fine: release is an incident mitigation that frees capacity.
 	resp, err := adh.concurrencyClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:  namespaceID.String(),
 		Key:          request.GetKey(),
