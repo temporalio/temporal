@@ -31,6 +31,7 @@ import (
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
+	"go.temporal.io/server/common/wideevents"
 )
 
 const (
@@ -73,6 +74,8 @@ type (
 		// 0 is unset.
 		KnownVersion int64
 		Source       string // informative source for logging
+
+		replicationObservation *userDataReplicationApplyObservation
 	}
 
 	// UserDataUpdateFunc accepts the current user data for a task queue and returns the updated user data, a boolean
@@ -461,6 +464,10 @@ func (m *userDataManagerImpl) refreshUserDataFromDB(ctx context.Context) error {
 // UpdateUserData updates user data for this task queue and replicates across clusters if necessary.
 // Extra care should be taken to avoid mutating the existing data in the update function.
 func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDataUpdateOptions, updateFn UserDataUpdateFunc) (int64, error) {
+	observation := options.replicationObservation
+	if observation != nil {
+		observation.stage = "initialization_wait"
+	}
 	if m.store == nil {
 		return 0, errUserDataNoMutateNonRoot
 	}
@@ -477,6 +484,9 @@ func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDa
 	}
 
 	// Only replicate if namespace is global and has at least 2 clusters registered.
+	if observation != nil {
+		observation.stage = "follow_up_namespace_lookup"
+	}
 	ns, err := m.namespaceRegistry.GetNamespaceByID(namespace.ID(m.partition.NamespaceId()))
 	if err != nil {
 		return 0, err
@@ -485,11 +495,17 @@ func (m *userDataManagerImpl) UpdateUserData(ctx context.Context, options UserDa
 		return newData.GetVersion(), nil
 	}
 
+	if observation != nil {
+		observation.stage = "follow_up_publication"
+	}
 	_, err = m.matchingClient.ReplicateTaskQueueUserData(ctx, &matchingservice.ReplicateTaskQueueUserDataRequest{
 		NamespaceId: m.partition.NamespaceId(),
 		TaskQueue:   m.partition.TaskQueue().Name(),
 		UserData:    newData.GetData(),
 	})
+	if observation != nil {
+		observation.details["follow_up_publication_status"] = wideevents.TaskQueueUserDataReplicationErrorCode(err).String()
+	}
 	if err != nil {
 		m.logger.Error("Failed to publish a replication task after updating task queue user data", tag.Error(err))
 		return 0, serviceerror.NewUnavailable("storing task queue user data succeeded but publishing to the namespace replication queue failed, please try again")
@@ -516,6 +532,10 @@ func (m *userDataManagerImpl) updateUserData(
 	m.lock.Lock()
 	defer m.lock.Unlock()
 
+	observation := options.replicationObservation
+	if observation != nil {
+		observation.stage = "cached_user_data"
+	}
 	userData, _, err := m.getUserDataLocked()
 	if err != nil {
 		return nil, false, err
@@ -523,6 +543,9 @@ func (m *userDataManagerImpl) updateUserData(
 
 	preUpdateData := userData.GetData()
 	preUpdateVersion := userData.GetVersion()
+	if observation != nil {
+		observation.details["cached_storage_version"] = preUpdateVersion
+	}
 	if preUpdateData == nil {
 		preUpdateData = &persistencespb.TaskQueueUserData{}
 	}
@@ -556,13 +579,29 @@ func (m *userDataManagerImpl) updateUserData(
 		}
 	}
 
-	_, err = m.matchingClient.UpdateTaskQueueUserData(ctx, &matchingservice.UpdateTaskQueueUserDataRequest{
+	request := &matchingservice.UpdateTaskQueueUserDataRequest{
 		NamespaceId:     m.partition.NamespaceId(),
 		TaskQueue:       m.partition.TaskQueue().Name(),
 		UserData:        &persistencespb.VersionedTaskQueueUserData{Version: preUpdateVersion, Data: updatedUserData},
 		BuildIdsAdded:   added,
 		BuildIdsRemoved: removed,
-	})
+	}
+	if observation != nil {
+		observation.stage = "owner_rpc"
+		request.ReplicationInfo = observation.info
+	}
+	_, err = m.matchingClient.UpdateTaskQueueUserData(ctx, request)
+	if observation != nil {
+		observation.details["owner_rpc_status"] = wideevents.TaskQueueUserDataReplicationErrorCode(err).String()
+		switch {
+		case err == nil:
+			observation.details["owner_rpc_outcome"] = "acknowledged"
+		case wideevents.TaskQueueUserDataReplicationOutcomeUnknown(err):
+			observation.details["owner_rpc_outcome"] = "unknown"
+		default:
+			observation.details["owner_rpc_outcome"] = "failed"
+		}
+	}
 	if err != nil {
 		m.logger.Error("failed to push new user data to owning matching node for namespace", tag.Error(err))
 		return nil, false, err

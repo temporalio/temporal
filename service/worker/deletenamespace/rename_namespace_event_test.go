@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	otellog "go.opentelemetry.io/otel/log"
 	"go.opentelemetry.io/otel/log/embedded"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -29,8 +30,8 @@ func (c *captureEventLogger) Enabled(context.Context, otellog.EnabledParameters)
 
 func attrString(rec otellog.Record, key string) string {
 	var out string
-	rec.WalkAttributes(func(kv otellog.KeyValue) bool {
-		if kv.Key == key {
+	rec.WalkAttributes(func(kv attribute.KeyValue) bool {
+		if string(kv.Key) == key {
 			out = kv.Value.AsString()
 		}
 		return true

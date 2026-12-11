@@ -52,15 +52,19 @@ type Updater struct {
 	// Variables referencing mutable state data.
 	// WARNING: any references to mutable state data *have to* be copied
 	// to avoid data races when used outside the workflow lease.
-	taskQueue                                     *taskqueuepb.TaskQueue
-	priority                                      *commonpb.Priority
-	normalTaskQueueName                           string
-	scheduledEventID                              int64
-	scheduleToStartTimeout                        time.Duration
-	workflowTaskStamp                             int32
-	bufferedForWorkflowHeartbeatNotification      bool
-	firstBufferedForWorkflowHeartbeatNotification bool
-	sessionState                                  *persistencespb.SessionState
+	taskQueue              *taskqueuepb.TaskQueue
+	priority               *commonpb.Priority
+	normalTaskQueueName    string
+	scheduledEventID       int64
+	scheduleToStartTimeout time.Duration
+	workflowTaskStamp      int32
+	sessionState           *persistencespb.SessionState
+
+	// workflow heartbeat notification
+	bufferedForWHN      bool
+	firstBufferedForWHN bool
+	whnSnapshot         *workflow.WorkflowHeartbeatNotification
+
 	// requestIDLink is the projected requestIDRef link for requests that have- or will have on acceptance-
 	// an event in history. It is set in ApplyRequest because deriving it needs MutableState, which
 	// OnSuccess doesn't have. See [Updater.responseLink] for details.
@@ -117,9 +121,9 @@ func (u *Updater) Invoke(
 	return u.OnSuccess(ctx)
 }
 
-func (u *Updater) handleWorkflowHeartbeatNotification(namespaceName string) {
+func (u *Updater) handleWorkflowHeartbeatNotification(ctx context.Context, namespaceName string) {
 
-	if !u.bufferedForWorkflowHeartbeatNotification {
+	if !u.bufferedForWHN {
 		return
 	}
 
@@ -131,10 +135,37 @@ func (u *Updater) handleWorkflowHeartbeatNotification(namespaceName string) {
 	)
 	metrics.WorkflowHeartbeatNotificationBufferedInput.With(handler).Record(1)
 
-	if u.firstBufferedForWorkflowHeartbeatNotification {
+	if u.firstBufferedForWHN {
 		metrics.WorkflowHeartbeatNotificationEstimatedFirstBufferedInput.With(handler).Record(1)
-		workflow.SendWorkflowHeartbeatNotification(u.shardCtx, namespaceName, u.wfKey.WorkflowID)
+		if u.whnSnapshot != nil {
+			workflow.SendWorkflowHeartbeatNotification(ctx, u.shardCtx, u.whnSnapshot)
+		}
 	}
+}
+
+func (u *Updater) prepareWorkflowHeartbeatNotification(ms historyi.MutableState) {
+	u.whnSnapshot = nil
+	if !u.firstBufferedForWHN {
+		return
+	}
+	namespaceEntry := ms.GetNamespaceEntry()
+	if namespaceEntry == nil {
+		return
+	}
+	namespaceName := namespaceEntry.Name().String()
+	if !workflow.IsWorkflowHeartbeatNotificationEnabled(u.shardCtx, namespaceName, u.wfKey.WorkflowID) {
+		return
+	}
+	notification, err := workflow.BuildWorkflowHeartbeatNotification(
+		ms, namespaceName, workflow.WorkflowHeartbeatNotificationUpdateAdmittedMetricTag, u.shardCtx.GetMetricsHandler())
+	if err != nil {
+		u.shardCtx.GetLogger().Warn("WHN: Unable to prepare workflow heartbeat notification", tag.Error(err))
+		return
+	}
+	if notification == nil {
+		return
+	}
+	u.whnSnapshot = notification
 }
 
 func (u *Updater) ApplyRequest(
@@ -146,10 +177,11 @@ func (u *Updater) ApplyRequest(
 	if err != nil {
 		return nil, err
 	}
+	u.prepareWorkflowHeartbeatNotification(ms)
 	u.nexusSerializationContext = common.CloneProto(u.upd.NexusSerializationContext())
 	// Capture the anticipated link for the response after the request has been applied.
 	// If the request itself fails/is rejected, OnSuccess will link to the workflow itself instead.
-	u.requestIDLink = u.captureRequestIDLink(ms)
+	u.requestIDLink = u.captureRequestIDLink(ctx, ms)
 	return action, nil
 }
 
@@ -218,9 +250,8 @@ func (u *Updater) applyRequest(
 		return nil, err
 	}
 	if startedWorkflowTask && !alreadyExisted {
-		u.bufferedForWorkflowHeartbeatNotification = true
-		// TODO(whn): Refine the mildly relaxed accuracy without scanning all buffered event types.
-		u.firstBufferedForWorkflowHeartbeatNotification = (ms.NumBufferedEvents() == 0 && !updateReg.HasOutgoingMessages(false))
+		u.bufferedForWHN = true
+		u.firstBufferedForWHN = !workflow.HasBufferedWorkflowHeartbeatNotificationInput(ms, nil) && !updateReg.HasOutgoingMessages(false)
 	}
 	if err = u.upd.Admit(updateRequest, workflow.WithEffects(effect.Immediate(ctx), ms)); err != nil {
 		return nil, err
@@ -299,17 +330,23 @@ func (u *Updater) applyRequest(
 //	    - No: is the Update already completed?
 //	        - Yes: return nil as a hint to OnSuccess to link to the accepted event.
 //	        - No: link to the projected event.
-func (u *Updater) captureRequestIDLink(ms historyi.MutableState) *commonpb.Link {
+func (u *Updater) captureRequestIDLink(ctx context.Context, ms historyi.MutableState) *commonpb.Link {
 	requestID, ok := u.requestIDWithCompletionCallbacks()
 	if !ok {
 		return nil
 	}
 
-	if link := u.existingRequestIDLink(ms, u.wfKey, requestID); link != nil {
+	updateID := u.req.GetRequest().GetRequest().GetMeta().GetUpdateId()
+	link, err := u.existingRequestIDLink(ctx, ms, u.wfKey, updateID, requestID)
+	if err != nil {
+		u.logRequestIDLinkLookupError(updateID, requestID, err)
+		return nil
+	}
+	if link != nil {
 		return link
 	}
 
-	updateInfo := ms.GetExecutionInfo().GetUpdateInfos()[u.req.GetRequest().GetRequest().GetMeta().GetUpdateId()]
+	updateInfo := ms.GetExecutionInfo().GetUpdateInfos()[updateID]
 	if updateInfo.GetCompletion() != nil {
 		// If the update is already completed, the request's callbacks are not
 		// recorded so the requestIDRef is not captured as it will not resolve.
@@ -325,15 +362,36 @@ func (u *Updater) requestIDWithCompletionCallbacks() (string, bool) {
 }
 
 func (u *Updater) existingRequestIDLink(
+	ctx context.Context,
 	ms historyi.MutableState,
 	wfKey definition.WorkflowKey,
+	updateID string,
 	requestID string,
-) *commonpb.Link {
-	requestIDInfo := ms.GetExecutionState().GetRequestIds()[requestID]
-	if requestIDInfo == nil {
-		return nil
+) (*commonpb.Link, error) {
+	eventReference, ok, err := workflow.ResolveCallbackAttachmentEventReference(
+		ctx,
+		ms,
+		updateID,
+		requestID,
+	)
+	if err != nil {
+		return nil, err
 	}
-	return u.requestIDEventLink(wfKey, requestID, requestIDInfo.GetEventType())
+	if !ok {
+		return nil, nil
+	}
+	// RequestIdRef is workflow-scoped. Reusing a request ID across Updates or event kinds
+	// is ambiguous because DescribeWorkflow exposes one entry per request ID.
+	return u.requestIDEventLink(wfKey, requestID, eventReference.EventType), nil
+}
+
+func (u *Updater) logRequestIDLinkLookupError(updateID string, requestID string, err error) {
+	u.shardCtx.GetLogger().Warn(
+		"unable to resolve update callback request ID link",
+		tag.NewStringTag("update-id", updateID),
+		tag.RequestID(requestID),
+		tag.Error(err),
+	)
 }
 
 func (u *Updater) requestIDEventLink(
@@ -456,12 +514,13 @@ func (u *Updater) OnSuccess(
 	}
 	namespaceName := ns.Name().String()
 
-	// WHN should be before the long polling
-	u.handleWorkflowHeartbeatNotification(namespaceName)
+	// WHN should be handled before the long polling
+	// todo@whn: send the waitingStage to the worker in WHN so that the worker can decide to reply earlier.
+	u.handleWorkflowHeartbeatNotification(ctx, namespaceName)
+
 	if u.newUpdateWithNexusContext {
 		metrics.NexusWorkflowUpdateWithContext.With(u.shardCtx.GetMetricsHandler()).Record(1, metrics.NamespaceTag(namespaceName))
 	}
-
 	serverTimeout := u.shardCtx.GetConfig().LongPollExpirationInterval(namespaceName)
 	waitStage := u.req.GetRequest().GetWaitPolicy().GetLifecycleStage()
 	// If the long-poll times out due to serverTimeout then return a non-error empty response.
@@ -581,6 +640,7 @@ func (u *Updater) CreateResponse(
 
 // CreateCompletedResponse creates a completed Update response linked to its callback attachment or acceptance event when available.
 func (u *Updater) CreateCompletedResponse(
+	ctx context.Context,
 	ms historyi.MutableState,
 	wfKey definition.WorkflowKey,
 	outcome *updatepb.Outcome,
@@ -589,7 +649,17 @@ func (u *Updater) CreateCompletedResponse(
 ) *historyservice.UpdateWorkflowExecutionResponse {
 	resp := u.CreateResponse(wfKey, outcome, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, nexusSerializationContext)
 	if requestID, ok := u.requestIDWithCompletionCallbacks(); ok {
-		if link := u.existingRequestIDLink(ms, wfKey, requestID); link != nil {
+		updateID := u.req.GetRequest().GetRequest().GetMeta().GetUpdateId()
+		link, err := u.existingRequestIDLink(
+			ctx,
+			ms,
+			wfKey,
+			updateID,
+			requestID,
+		)
+		if err != nil {
+			u.logRequestIDLinkLookupError(updateID, requestID, err)
+		} else if link != nil {
 			resp.Response.Link = link
 			return resp
 		}

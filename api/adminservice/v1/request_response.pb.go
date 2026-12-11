@@ -3926,6 +3926,7 @@ type DeleteWorkflowExecutionRequest struct {
 	Archetype string                 `protobuf:"bytes,3,opt,name=archetype,proto3" json:"archetype,omitempty"`
 	// (-- api-linter: core::0141::forbidden-types=disabled --)
 	ArchetypeId   uint32 `protobuf:"varint,4,opt,name=archetype_id,json=archetypeId,proto3" json:"archetype_id,omitempty"`
+	NamespaceId   string `protobuf:"bytes,5,opt,name=namespace_id,json=namespaceId,proto3" json:"namespace_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3986,6 +3987,13 @@ func (x *DeleteWorkflowExecutionRequest) GetArchetypeId() uint32 {
 		return x.ArchetypeId
 	}
 	return 0
+}
+
+func (x *DeleteWorkflowExecutionRequest) GetNamespaceId() string {
+	if x != nil {
+		return x.NamespaceId
+	}
+	return ""
 }
 
 type DeleteWorkflowExecutionResponse struct {
@@ -6205,6 +6213,15 @@ type StartAdminBatchOperationRequest struct {
 	Executions []*v1.WorkflowExecution `protobuf:"bytes,5,rep,name=executions,proto3" json:"executions,omitempty"`
 	// The identity of the worker/client.
 	Identity string `protobuf:"bytes,6,opt,name=identity,proto3" json:"identity,omitempty"`
+	// Apply the operation to executions matching `visibility_query` in all namespaces, including
+	// temporal-system, as one batch workflow. Requires `visibility_query`;
+	// `namespace` and `executions` must be empty.
+	// The query can only use system and predefined search attributes, not custom ones. Unlike a
+	// query in one namespace, it also matches executions with TemporalNamespaceDivision set, such as
+	// schedules and batch jobs; add `TemporalNamespaceDivision IS NULL` to skip them. That does not
+	// skip temporal-system workflows that leave it unset, such as scanners.
+	// Currently supported only for refresh_tasks_operation.
+	AllNamespaces bool `protobuf:"varint,7,opt,name=all_namespaces,json=allNamespaces,proto3" json:"all_namespaces,omitempty"`
 	// The admin batch operation to perform.
 	//
 	// Types that are valid to be assigned to Operation:
@@ -6288,6 +6305,13 @@ func (x *StartAdminBatchOperationRequest) GetIdentity() string {
 	return ""
 }
 
+func (x *StartAdminBatchOperationRequest) GetAllNamespaces() bool {
+	if x != nil {
+		return x.AllNamespaces
+	}
+	return false
+}
+
 func (x *StartAdminBatchOperationRequest) GetOperation() isStartAdminBatchOperationRequest_Operation {
 	if x != nil {
 		return x.Operation
@@ -6322,7 +6346,7 @@ type StartAdminBatchOperationRequest_RefreshTasksOperation struct {
 }
 
 type StartAdminBatchOperationRequest_DelegationOperation struct {
-	// Supported types are workflow and activity termination and deletion.
+	// Supported types are workflow, activity, and Nexus operation termination and deletion.
 	DelegationOperation v16.BatchOperationType `protobuf:"varint,11,opt,name=delegation_operation,json=delegationOperation,proto3,enum=temporal.api.enums.v1.BatchOperationType,oneof"`
 }
 
@@ -7399,12 +7423,13 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\bsubqueue\x18\b \x01(\x05R\bsubqueue\"\x90\x01\n" +
 	"\x19GetTaskQueueTasksResponse\x12K\n" +
 	"\x05tasks\x18\x01 \x03(\v25.temporal.server.api.persistence.v1.AllocatedTaskInfoR\x05tasks\x12&\n" +
-	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\"\xc8\x01\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\fR\rnextPageToken\"\xeb\x01\n" +
 	"\x1eDeleteWorkflowExecutionRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12G\n" +
 	"\texecution\x18\x02 \x01(\v2).temporal.api.common.v1.WorkflowExecutionR\texecution\x12\x1c\n" +
 	"\tarchetype\x18\x03 \x01(\tR\tarchetype\x12!\n" +
-	"\farchetype_id\x18\x04 \x01(\rR\varchetypeId\"=\n" +
+	"\farchetype_id\x18\x04 \x01(\rR\varchetypeId\x12!\n" +
+	"\fnamespace_id\x18\x05 \x01(\tR\vnamespaceId\"=\n" +
 	"\x1fDeleteWorkflowExecutionResponse\x12\x1a\n" +
 	"\bwarnings\x18\x01 \x03(\tR\bwarnings\"\xaa\x01\n" +
 	"(StreamWorkflowReplicationMessagesRequest\x12p\n" +
@@ -7557,7 +7582,7 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\fpartition_id\x18\x04 \x01(\x05R\vpartitionId\"\x90\x01\n" +
 	"\x1cGetTaskQueueUserDataResponse\x12V\n" +
 	"\tuser_data\x18\x01 \x01(\v29.temporal.server.api.persistence.v1.TaskQueueTypeUserDataR\buserData\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\x03R\aversion\"\xe8\x03\n" +
+	"\aversion\x18\x02 \x01(\x03R\aversion\"\x8f\x04\n" +
 	"\x1fStartAdminBatchOperationRequest\x12\x1c\n" +
 	"\tnamespace\x18\x01 \x01(\tR\tnamespace\x12)\n" +
 	"\x10visibility_query\x18\x02 \x01(\tR\x0fvisibilityQuery\x12\x15\n" +
@@ -7566,7 +7591,8 @@ const file_temporal_server_api_adminservice_v1_request_response_proto_rawDesc = 
 	"\n" +
 	"executions\x18\x05 \x03(\v2).temporal.api.common.v1.WorkflowExecutionR\n" +
 	"executions\x12\x1a\n" +
-	"\bidentity\x18\x06 \x01(\tR\bidentity\x12y\n" +
+	"\bidentity\x18\x06 \x01(\tR\bidentity\x12%\n" +
+	"\x0eall_namespaces\x18\a \x01(\bR\rallNamespaces\x12y\n" +
 	"\x17refresh_tasks_operation\x18\n" +
 	" \x01(\v2?.temporal.server.api.adminservice.v1.BatchOperationRefreshTasksH\x00R\x15refreshTasksOperation\x12^\n" +
 	"\x14delegation_operation\x18\v \x01(\x0e2).temporal.api.enums.v1.BatchOperationTypeH\x00R\x13delegationOperationB\v\n" +
