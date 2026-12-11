@@ -160,6 +160,11 @@ jobs:
       version: __latest_features_docker_image__
       version-is-repo-ref: false
       docker-image-artifact-name: temporal-server-docker
+      # features@main tests standalone activities, which are off by default before 1.32.
+      dynamic-config-values: |
+        activity.enableStandalone:
+          - value: true
+            constraints: {}
 
   feature-tests-status:
     name: Tests Status
