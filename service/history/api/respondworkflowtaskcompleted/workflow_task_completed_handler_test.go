@@ -1364,39 +1364,60 @@ func TestSingleSessionActivityRequiresSessionPlacement(t *testing.T) {
 	require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES, handler.workflowTaskFailedCause.failedCause)
 }
 
-// TestUpgradeOnContinueAsNewRejectedForSessionBinding tests that a workflow bound to a session worker cannot ask its
-// next run to upgrade to another version: sessions only support pinned workflows, so the workflow task fails with
-// BAD_CONTINUE_AS_NEW_ATTRIBUTES before the next run starts.
-func TestUpgradeOnContinueAsNewRejectedForSessionBinding(t *testing.T) {
+// TestUpgradeOnContinueAsNewWithSessionBinding tests that a workflow bound to a single-session worker cannot ask its
+// next run to upgrade to another version, while a workflow bound to a multi-session worker can: its binding is released
+// when the run closes.
+func TestUpgradeOnContinueAsNewWithSessionBinding(t *testing.T) {
 	t.Parallel()
-	for name, sessionState := range map[string]*persistencespb.SessionState{
-		"single-session": {ExclusiveWorker: true},
-		"multi-session":  {},
+	for name, exclusive := range map[string]bool{
+		"single-session rejected": true,
+		"multi-session allowed":   false,
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			ms := historyi.NewMockMutableState(ctrl)
 			ms.EXPECT().GetNamespaceEntry().Return(tests.LocalNamespaceEntry).AnyTimes()
 			ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
-				NamespaceId: tests.NamespaceID.String(), TaskQueue: "normal-queue", SessionState: sessionState,
-				StickyTaskQueue: "worker-queue",
+				NamespaceId: tests.NamespaceID.String(), TaskQueue: "normal-queue",
+				SessionState: &persistencespb.SessionState{ExclusiveWorker: exclusive}, StickyTaskQueue: "worker-queue",
 			}).AnyTimes()
-			ms.EXPECT().SessionWorkerQueue().Return("worker-queue").AnyTimes()
-			config := configs.NewConfig(dynamicconfig.NewNoopCollection(), 1)
-			handler := &workflowTaskCompletedHandler{
-				mutableState:                   ms,
-				attrValidator:                  api.NewCommandAttrValidator(namespace.NewMockRegistry(ctrl), config, nil),
-				searchAttributesMapperProvider: searchattribute.NewTestMapperProvider(nil),
-			}
-			event, err := handler.handleCommandContinueAsNewWorkflow(t.Context(), &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
+			ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{}).AnyTimes()
+			ms.EXPECT().HasExclusiveBinding().Return(exclusive).AnyTimes()
+			ms.EXPECT().GetAssignedBuildId().Return("").AnyTimes()
+			attr := &commandpb.ContinueAsNewWorkflowExecutionCommandAttributes{
 				WorkflowType:              &commonpb.WorkflowType{Name: "workflow"},
 				TaskQueue:                 &taskqueuepb.TaskQueue{Name: "normal-queue"},
 				InitialVersioningBehavior: enumspb.CONTINUE_AS_NEW_VERSIONING_BEHAVIOR_AUTO_UPGRADE,
-			})
+			}
+			continueAsNewEvent := &historypb.HistoryEvent{EventId: 42}
+			newMutableState := historyi.NewMockMutableState(ctrl)
+			if !exclusive {
+				ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
+				ms.EXPECT().HasParentExecution().Return(false)
+				ms.EXPECT().AddContinueAsNewEvent(gomock.Any(), int64(123), namespace.Name(""), attr, gomock.Any()).
+					Return(continueAsNewEvent, newMutableState, nil)
+			}
+			config := configs.NewConfig(dynamicconfig.NewNoopCollection(), 1)
+			handler := &workflowTaskCompletedHandler{
+				workflowTaskCompletedID:        123,
+				mutableState:                   ms,
+				attrValidator:                  api.NewCommandAttrValidator(namespace.NewMockRegistry(ctrl), config, nil),
+				searchAttributesMapperProvider: searchattribute.NewTestMapperProvider(nil),
+				sizeLimitChecker:               newWorkflowSizeChecker(workflowSizeLimits{}, ms, nil, metrics.NoopMetricsHandler, log.NewNoopLogger()),
+				metricsHandler:                 metrics.NoopMetricsHandler,
+			}
+			event, err := handler.handleCommandContinueAsNewWorkflow(t.Context(), attr)
 			require.NoError(t, err)
-			require.Nil(t, event)
-			require.True(t, handler.stopProcessing)
-			require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, handler.workflowTaskFailedCause.failedCause)
+			if exclusive {
+				require.Nil(t, event)
+				require.True(t, handler.stopProcessing)
+				require.Equal(t, enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES, handler.workflowTaskFailedCause.failedCause)
+				return
+			}
+			require.Same(t, continueAsNewEvent, event)
+			require.Same(t, newMutableState, handler.newMutableState)
+			require.False(t, handler.stopProcessing)
+			require.Nil(t, handler.workflowTaskFailedCause)
 		})
 	}
 }

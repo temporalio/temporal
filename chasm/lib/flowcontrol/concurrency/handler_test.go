@@ -245,6 +245,48 @@ func TestHandlerBatchCanceledLaterCaller(t *testing.T) {
 	})
 }
 
+func TestHandlerBatchCanceledFirstCaller(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newBatchTestHandler(t, 2)
+		type updateCall struct {
+			err      error
+			deadline time.Time
+		}
+		calls := make(chan updateCall, 1)
+		notFound := serviceerror.NewNotFound("limiter not found")
+		engine := chasm.NewMockEngine(gomock.NewController(t))
+		engine.EXPECT().UpdateComponent(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ chasm.ComponentRef, _ func(chasm.MutableContext, chasm.Component) error, _ ...chasm.TransitionOption) ([]byte, error) {
+				deadline, _ := ctx.Deadline()
+				calls <- updateCall{err: ctx.Err(), deadline: deadline}
+				return nil, notFound
+			},
+		)
+		engineCtx := chasm.NewEngineContext(t.Context(), engine)
+		req := &fcpb.ConcurrencyServiceBatchRequest{
+			NamespaceId: "namespace",
+			Key:         "limiter",
+			CommitSlots: []string{"slot"},
+		}
+
+		firstCtx, cancelFirst := context.WithTimeout(engineCtx, time.Minute)
+		defer cancelFirst()
+		first := callBatchAsync(firstCtx, h, req)
+		synctest.Wait() // The first request is waiting in the batch.
+		cancelFirst()
+		require.ErrorIs(t, await.Rcv(t, first).err, context.Canceled)
+		lateDeadline := time.Now().Add(time.Hour)
+		secondCtx, cancelSecond := context.WithDeadline(engineCtx, lateDeadline)
+		defer cancelSecond()
+		second := callBatchAsync(secondCtx, h, req)
+
+		// The batch runs with the latest deadline and is not canceled by the first caller.
+		require.Equal(t, updateCall{deadline: lateDeadline}, await.Rcv(t, calls))
+		require.ErrorIs(t, await.Rcv(t, second).err, notFound)
+	})
+}
+
 func TestHandlerWaiterEntries(t *testing.T) {
 	h := NewHandler(log.NewTestLogger(), dynamicconfig.NewNoopCollection())
 	key := batchKey{namespaceID: "namespace", key: "limiter"}
