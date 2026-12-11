@@ -63,7 +63,7 @@ func (s *laneStreamSenderSuite) TestRestoreFailureReplaysBeforeNewLaneHandoff() 
 		sent = append(sent, response.GetMessages().GetReplicationTasks()...)
 		return nil
 	}).Times(2)
-	s.NoError(s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_HIGH, 500, 1000))
+	s.NoError(s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 500, 1000))
 	s.Equal([]*replicationspb.ReplicationTask{replicated}, sent)
 	current, acquired := s.streamSender.laneRegistry.Acquire(lane.id)
 	s.True(acquired)
@@ -121,7 +121,7 @@ func (s *laneStreamSenderSuite) TestRestoredRetiringLaneSendsOnlyItsFinitePrefix
 		s.Equal(int64(200), response.GetMessages().GetExclusiveHighWatermark())
 		return nil
 	})
-	s.NoError(s.streamSender.sendLaneRange(current))
+	s.NoError(s.streamSender.sendLaneRange(s.T().Context(), current))
 	registry.Release(lane.id)
 	current, _ = registry.SnapshotByID(lane.id)
 	s.Equal(int64(200), current.cursor)
@@ -144,7 +144,7 @@ func (s *laneStreamSenderSuite) TestRestoredEmptyRetirementPrimesItsNewReceiverT
 		s.Equal(int64(200), response.GetMessages().GetExclusiveHighWatermark())
 		return nil
 	})
-	s.NoError(s.streamSender.sendLaneRange(current))
+	s.NoError(s.streamSender.sendLaneRange(s.T().Context(), current))
 	registry.Release(lane.id)
 	s.Empty(registry.ReadyRetirements())
 	registry.ObserveAcks(map[string]*replicationspb.ReplicationState{lane.id: {InclusiveLowWatermark: 200}})
@@ -363,18 +363,18 @@ func (s *laneStreamSenderSuite) TestRetirementSendsPrefixBeforeDefaultSuffix() {
 		return nil
 	}).AnyTimes()
 	// Other namespaces keep moving, but the unsent namespace tail stays on its lane.
-	s.NoError(s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_HIGH, 200, 300))
+	s.NoError(s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 200, 300))
 	s.Equal([]int64{260}, sent)
 	current, acquired := registry.Acquire(lane.id)
 	s.True(acquired)
 	s.shardContext.EXPECT().GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).Return(tasks.NewImmediateKey(300))
-	s.NoError(s.streamSender.sendLaneRange(current))
+	s.NoError(s.streamSender.sendLaneRange(s.T().Context(), current))
 	registry.Release(lane.id)
 	current, ok := registry.SnapshotByID(lane.id)
 	s.True(ok)
 	s.Equal(int64(300), current.scope.Range.ExclusiveMax.TaskID)
 	// No lane ACK has arrived, but its prefix has been sent before the new suffix.
-	s.NoError(s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_HIGH, 300, 400))
+	s.NoError(s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 300, 400))
 	s.Equal([]int64{260, 101, 250, 350}, sent)
 	s.Empty(registry.ReadyRetirements())
 }

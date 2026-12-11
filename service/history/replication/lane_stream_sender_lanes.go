@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
+	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
@@ -222,7 +223,7 @@ func (s *laneStreamSender) laneCatchupBeginWatermark(end int64) int64 {
 // sendLaneCatchUpPrime sends an empty HIGH batch so the receiver acks, and waits until
 // that first ack has been applied. The batch does not move the receiver's HIGH watermark
 // past any persisted lane's tasks.
-func (s *laneStreamSender) sendLaneCatchUpPrime(end int64) error {
+func (s *laneStreamSender) sendLaneCatchUpPrime(ctx context.Context, end int64) error {
 	prime := s.catchupBeginWatermark(enumsspb.TASK_PRIORITY_HIGH, end)
 	if readerState := s.persistedReaderState(); readerState != nil && len(readerState.GetScopes()) > laneReaderHighScopeIndex {
 		prime = min(prime, laneDefaultCursor(readerState))
@@ -230,7 +231,7 @@ func (s *laneStreamSender) sendLaneCatchUpPrime(end int64) error {
 	if s.hasPersistedLanes {
 		prime = min(prime, s.laneRecoveryFloor)
 	}
-	if err := s.sendTasks(enumsspb.TASK_PRIORITY_HIGH, prime, prime, nil); err != nil {
+	if err := s.sendTasks(ctx, enumsspb.TASK_PRIORITY_HIGH, prime, prime, nil); err != nil {
 		return err
 	}
 	select {
@@ -719,9 +720,9 @@ func (s *laneStreamSender) laneFailoverWatermark(attr *replicationspb.SyncReplic
 // sendDefaultTasks sends a default lane range. On the HIGH priority default lane of a
 // stream with lanes, it skips the tasks that lanes own, and waits while a lane handoff or
 // retirement is in progress.
-func (s *laneStreamSender) sendDefaultTasks(priority enumsspb.TaskPriority, begin, end int64) error {
+func (s *laneStreamSender) sendDefaultTasks(ctx context.Context, priority enumsspb.TaskPriority, begin, end int64) error {
 	if s.laneRegistry == nil || priority != enumsspb.TASK_PRIORITY_HIGH {
-		return s.sendTasks(priority, begin, end, nil)
+		return s.sendTasks(ctx, priority, begin, end, nil)
 	}
 	var laneOwner func(tasks.Task) string
 	for {
@@ -737,7 +738,7 @@ func (s *laneStreamSender) sendDefaultTasks(priority enumsspb.TaskPriority, begi
 			return nil
 		}
 	}
-	err := s.sendTasks(priority, begin, end, &laneSendTarget{laneOwner: laneOwner})
+	err := s.sendTasks(ctx, priority, begin, end, &laneSendTarget{laneOwner: laneOwner})
 	s.laneRegistry.ReleaseDefault(end, err == nil && !s.shutdownChan.IsShutdown())
 	return err
 }
@@ -808,12 +809,13 @@ func (s *laneStreamSender) laneSendLoop(laneID string) error {
 	defer s.historyEngine.UnsubscribeReplicationNotification(subscriberID)
 	syncStatusTimer := time.NewTimer(s.config.ReplicationStreamSendEmptyTaskDuration())
 	defer syncStatusTimer.Stop()
+	ctx := headers.SetCallerInfo(s.server.Context(), getReplicaitonCallerInfo(enumsspb.TASK_PRIORITY_HIGH))
 
 	for {
 		changed := s.laneRegistry.Changed()
 		lane, acquired := s.laneRegistry.Acquire(laneID)
 		if acquired {
-			err := s.sendLaneRange(lane)
+			err := s.sendLaneRange(ctx, lane)
 			s.laneRegistry.Release(laneID)
 			if err != nil {
 				return err
@@ -832,12 +834,12 @@ func (s *laneStreamSender) laneSendLoop(laneID string) error {
 	}
 }
 
-func (s *laneStreamSender) sendLaneRange(lane senderLaneSnapshot) error {
+func (s *laneStreamSender) sendLaneRange(ctx context.Context, lane senderLaneSnapshot) error {
 	end := min(s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID, lane.scope.Range.ExclusiveMax.TaskID)
 	if lane.cursor > end || (lane.cursor == end && lane.acked >= end) {
 		return nil
 	}
-	err := s.sendTasks(enumsspb.TASK_PRIORITY_HIGH, lane.cursor, end, &laneSendTarget{
+	err := s.sendTasks(ctx, enumsspb.TASK_PRIORITY_HIGH, lane.cursor, end, &laneSendTarget{
 		laneInfo: &replicationspb.ReplicationLaneInfo{LaneId: lane.id},
 		accept:   lane.scope.Contains,
 		rateLimit: func(ctx context.Context) error {

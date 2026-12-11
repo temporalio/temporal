@@ -121,7 +121,7 @@ func (s *laneStreamSenderSuite) TestSendTasks_LaneTarget() {
 	rateLimited := 0
 	laneScope := laneScope(namespaceLaneFilter("ns-a"), 100)
 
-	err := s.streamSender.sendTasks(enumsspb.TASK_PRIORITY_HIGH, 100, 200, &laneSendTarget{
+	err := s.streamSender.sendTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 100, 200, &laneSendTarget{
 		laneInfo: laneInfo,
 		accept:   laneScope.Contains,
 		rateLimit: func(context.Context) error {
@@ -385,7 +385,7 @@ func (s *laneStreamSenderSuite) TestSendDefaultTasks_SkipsLaneOwnedTasks() {
 		return nil
 	}).Times(2)
 
-	err = s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_HIGH, 100, 200)
+	err = s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_HIGH, 100, 200)
 	s.NoError(err)
 	s.Equal(int64(200), registry.DefaultReservedCursor())
 	// The skipped task counts toward the intake of the lane that owns it.
@@ -410,7 +410,7 @@ func (s *laneStreamSenderSuite) TestSendDefaultTasks_LowPriorityIgnoresLanes() {
 	s.senderFlowController.EXPECT().Wait(gomock.Any(), enumsspb.TASK_PRIORITY_LOW).Return(nil)
 	s.server.EXPECT().Send(gomock.Any()).Return(nil).Times(2)
 
-	s.NoError(s.streamSender.sendDefaultTasks(enumsspb.TASK_PRIORITY_LOW, 100, 200))
+	s.NoError(s.streamSender.sendDefaultTasks(s.T().Context(), enumsspb.TASK_PRIORITY_LOW, 100, 200))
 	// The LOW priority default lane does not reserve a HIGH priority default range.
 	s.Equal(int64(100), registry.DefaultReservedCursor())
 }

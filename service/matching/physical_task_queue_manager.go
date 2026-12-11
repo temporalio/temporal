@@ -636,13 +636,13 @@ func (c *physicalTaskQueueManagerImpl) GetInternalTaskQueueStatus() []*taskqueue
 	return status
 }
 
-func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, error) {
+func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, bool, error) {
 	if !task.isForwarded() {
 		// request sent by history service
 		c.liveness.markAlive()
 		c.incTaskTracker(c.tasksAdded, priorityKey(task.getPriority().GetPriorityKey()), 1)
 		if disable, _ := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingDisableSyncMatch, c.partitionMgr.ns.ID()); disable {
-			return syncMatchNoPoller, nil
+			return syncMatchNoPoller, false, nil
 		}
 	}
 
@@ -861,11 +861,10 @@ func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(
 		}
 		return true
 	}
-	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, onDone)
+	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
 }
 
-// unbindSession asks History to unbind the task's workflow from this queue's worker.
-func (c *physicalTaskQueueManagerImpl) unbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
 	defer cancel()
 	_, err := c.partitionMgr.engine.historyClient.UnbindSession(ctx, &historyservice.UnbindSessionRequest{

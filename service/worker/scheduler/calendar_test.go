@@ -28,7 +28,7 @@ func (s *calendarSuite) mustCompileCalendarSpec(cal *schedulepb.CalendarSpec, tz
 	scs, err := parseCalendarToStructured(cal)
 	s.NoError(err)
 	s.NotNil(scs)
-	s.NoError(validateStructuredCalendar(scs))
+	s.NoError(ValidateStructuredCalendar(scs))
 	cc := newCompiledCalendar(scs, tz)
 	return cc
 }
