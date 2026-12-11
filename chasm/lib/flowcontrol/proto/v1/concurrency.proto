@@ -175,7 +175,8 @@ service ConcurrencyService {
   }
 
   // Describe returns the current state of one limiter. It's read-only, but it takes the same
-  // execution lock as Batch, so it's intended for admin/debugging use, not for hot paths.
+  // execution lock as Batch, so it's intended for admin/debugging use, not for hot paths. The
+  // admin API calls it with a background caller type, so history takes the lock at low priority.
   rpc Describe(ConcurrencyServiceDescribeRequest) returns (ConcurrencyServiceDescribeResponse) {
     option (temporal.server.api.routing.v1.routing).business_id = "key";
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
