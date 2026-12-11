@@ -36,6 +36,7 @@ const (
 	scheduleValidationOverlapPolicy      = "scheduler-overlap-policy"
 	scheduleValidationRemainingActions   = "scheduler-remaining-actions"
 	scheduleValidationTimestamp          = "scheduler-timestamp"
+	scheduleValidationExcludeCalendar    = "scheduler-exclude-calendar"
 )
 
 // Config represents configuration for frontend service
