@@ -6578,12 +6578,12 @@ func (s *ScheduleSuite) TestJitteredWakeupSurvivesCompletion(chasmEnabled bool) 
 func (s *ScheduleSuite) TestUpdateDuringJitterDelayPreservesAction(chasmEnabled bool) {
 	for _, tc := range []struct {
 		name   string
-		mutate func(ctx context.Context, t *testing.T, env *testcore.TestEnv, sid string, sched *schedulepb.Schedule)
+		mutate func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, sched *schedulepb.Schedule)
 		runs   int32
 	}{
 		{
 			name: "Update",
-			mutate: func(ctx context.Context, t *testing.T, env *testcore.TestEnv, sid string, sched *schedulepb.Schedule) {
+			mutate: func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, sched *schedulepb.Schedule) {
 				_, err := env.FrontendClient().UpdateSchedule(ctx, &workflowservice.UpdateScheduleRequest{
 					Namespace:  env.Namespace().String(),
 					ScheduleId: sid,
@@ -6597,8 +6597,8 @@ func (s *ScheduleSuite) TestUpdateDuringJitterDelayPreservesAction(chasmEnabled 
 		},
 		{
 			name: "TriggerImmediately",
-			mutate: func(ctx context.Context, t *testing.T, env *testcore.TestEnv, sid string, _ *schedulepb.Schedule) {
-				patchSchedule(ctx, t, env, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
+			mutate: func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, _ *schedulepb.Schedule) {
+				env.patchSchedule(ctx, t, sid, triggerPatch(enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL))
 			},
 			runs: 2,
 		},
@@ -6612,17 +6612,17 @@ func (s *ScheduleSuite) TestUpdateDuringJitterDelayPreservesAction(chasmEnabled 
 func testUpdateDuringJitterDelay(
 	s *ScheduleSuite,
 	chasmEnabled bool,
-	mutate func(ctx context.Context, t *testing.T, env *testcore.TestEnv, sid string, sched *schedulepb.Schedule),
+	mutate func(ctx context.Context, t *testing.T, env *ScheduleTestEnv, sid string, sched *schedulepb.Schedule),
 	wantRuns int32,
 ) {
 	t := s.T()
 	env := newScheduleEnv(t, scheduleCommonOpts(t)...)
-	ctx := contextFactoryFor(chasmEnabled)(s.Context())
+	ctx := s.contextFactoryFor(chasmEnabled)(s.Context())
 	tv := testvars.New(t)
 	wid := tv.WorkflowID()
 	wt := tv.WorkflowType().Name
 	var runs atomic.Int32
-	registerCountingWorkflow(env, wt, &runs)
+	env.registerCountingWorkflow(wt, &runs)
 
 	nominal := time.Now().UTC().Truncate(time.Second).Add(8 * time.Second)
 	spec := &schedulepb.ScheduleSpec{
@@ -6654,23 +6654,23 @@ func testUpdateDuringJitterDelay(
 
 	sched := &schedulepb.Schedule{
 		Spec:     spec,
-		Action:   startWorkflowAction(env, wid, wt),
+		Action:   env.startWorkflowAction(wid, wt),
 		Policies: &schedulepb.SchedulePolicies{OverlapPolicy: enumspb.SCHEDULE_OVERLAP_POLICY_ALLOW_ALL},
 	}
-	createSchedule(ctx, t, env, sid, sched)
+	env.createSchedule(ctx, t, sid, sched)
 	describe := &workflowservice.DescribeScheduleRequest{Namespace: env.Namespace().String(), ScheduleId: sid}
 	await.Require(ctx, t, func(t *await.T) {
 		resp, err := env.FrontendClient().DescribeSchedule(t.Context(), describe)
 		require.NoError(t, err)
 		require.NotEmpty(t, resp.Info.FutureActionTimes)
 		require.Equal(t, pendingFire, resp.Info.FutureActionTimes[0].AsTime())
-	}, awaitTimeout, pollInterval)
+	}, await.Timeout(awaitTimeout))
 	if time.Now().After(nominal) {
 		t.Skip("schedule creation overran the nominal time; cannot place the update inside the jitter delay")
 	}
 
-	await.RequireTruef(t, func() bool { return time.Now().After(nominal.Add(time.Second)) },
-		awaitTimeout, pollInterval, "wait for the nominal time to pass")
+	await.RequireTrue(t, func() bool { return time.Now().After(nominal.Add(time.Second)) },
+		await.Timeout(awaitTimeout), await.Messagef("wait for the nominal time to pass"))
 	mutate(ctx, t, env, sid, sched)
 	if !time.Now().Before(pendingFire.Add(-2 * time.Second)) {
 		t.Skip("mutation overran the jitter delay; cannot place it before the pending fire")
@@ -6690,7 +6690,7 @@ func testUpdateDuringJitterDelay(
 		require.Equal(t, pendingFire, fired.ScheduleTime.AsTime())
 		require.EqualValues(t, wantRuns, resp.Info.ActionCount)
 		require.Equal(t, wantRuns, runs.Load())
-	}, time.Until(pendingFire)+awaitTimeout, pollInterval)
+	}, await.Timeout(time.Until(pendingFire)+awaitTimeout))
 }
 
 func (s *ScheduleSuite) TestTriggerImmediately(chasmEnabled bool) {
