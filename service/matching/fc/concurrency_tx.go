@@ -65,6 +65,7 @@ func (ct *concurrencyTx) cancelReserve(ctx context.Context) {
 }
 
 func (ct *concurrencyTx) close() {
+	ct.cs.unpin()
 }
 
 func (ct *concurrencyTx) ref() *taskqueuespb.LimiterRef {

@@ -353,6 +353,10 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 			Usage:   "Delete current workflow execution and the mutableState record",
 			Flags: []cli.Flag{
 				&cli.StringFlag{
+					Name:  FlagNamespaceID,
+					Usage: "Namespace ID. Use it to delete leftover data of a namespace that no longer exists",
+				},
+				&cli.StringFlag{
 					Name:    FlagWorkflowID,
 					Aliases: FlagWorkflowIDAlias,
 					Usage:   "Workflow ID",
