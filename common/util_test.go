@@ -415,6 +415,23 @@ func TestMultiOperationErrorRetries(t *testing.T) {
 		[]error{nil, serviceerror.NewUnavailable("err")})
 	require.True(t, IsServiceHandlerRetryableError(nilAndUnavailableOpErr))
 	require.True(t, IsServiceClientTransientError(nilAndUnavailableOpErr))
+
+	// System-scoped ResourceExhausted is retried by clients, but not by handlers.
+	systemREOpErr := serviceerror.NewMultiOperationExecution("err",
+		[]error{serviceerror.NewMultiOperationAborted("err"), &serviceerror.ResourceExhausted{
+			Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
+			Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM,
+		}})
+	require.False(t, IsServiceHandlerRetryableError(systemREOpErr))
+	require.True(t, IsServiceClientTransientError(systemREOpErr))
+
+	namespaceREOpErr := serviceerror.NewMultiOperationExecution("err",
+		[]error{serviceerror.NewMultiOperationAborted("err"), &serviceerror.ResourceExhausted{
+			Cause: enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,
+			Scope: enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		}})
+	require.False(t, IsServiceHandlerRetryableError(namespaceREOpErr))
+	require.False(t, IsServiceClientTransientError(namespaceREOpErr))
 }
 
 func TestDiscardUnknownProto(t *testing.T) {

@@ -346,10 +346,19 @@ func IsServiceClientTransientError(err error) bool {
 		return true
 	}
 
-	switch err.(type) {
+	switch err := err.(type) {
 	case *serviceerrors.ShardOwnershipLost,
 		*serviceerrors.StalePartitionCounts:
 		return true
+	case *serviceerror.MultiOperationExecution:
+		// IsServiceHandlerRetryableError above covers retryable handler errors inside a MultiOperation;
+		// system-scoped ResourceExhausted op errors are retryable by clients as well.
+		for _, opErr := range err.OperationErrors() {
+			if opErr != nil && isSystemResourceExhausted(opErr) {
+				return true
+			}
+		}
+	default:
 	}
 
 	return false

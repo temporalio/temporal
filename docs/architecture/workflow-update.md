@@ -312,7 +312,10 @@ start polling for the Update result using the `PollWorkflowExecutionUpdate` API.
 
 > #### NOTE
 > When the Registry is cleared, though, the behavior is slightly different: Instead of returning
-> an empty response, the server returns a retryable `Unavailable` error. This error *should* not
+> an empty response, the server returns a retryable `ResourceExhausted` error (cause `BUSY_WORKFLOW`,
+> scope `SYSTEM`, see `update.AbortedByServerErr`). The `SYSTEM` scope is what makes the history service
+> client in the frontend retry it (see `common.IsServiceClientTransientError`); the history service handler
+> retries it explicitly (see `api.IsRetryableError`). This error *should* not
 > reach the client, actually, as it is retried internally on the server. But if it does, the client 
 > should behave the same way as for the empty response with `ADMITTED` stage: 
 > retry the `UpdateWorkflowExecution` API call.
