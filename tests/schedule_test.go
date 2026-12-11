@@ -7327,8 +7327,8 @@ func (suite *ScheduleCHASMSuite) TestScheduleCountsVisibility() {
 // V1 (workflow) path. Each row plants the state earlier attempts left behind,
 // then retries. A sentinel at the phase-2 key must fail retryably, never report
 // "already exists" or success without a scheduler.
-func (s *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
-	t := s.T()
+func (suite *ScheduleCHASMSuite) TestCreateSchedule_CrossPathRetry() {
+	t := suite.T()
 	env := newScheduleEnv(t, testcore.WithDynamicConfig(dynamicconfig.EnableChasm, true))
 	nsName := env.Namespace().String()
 	nsID := env.NamespaceID().String()
