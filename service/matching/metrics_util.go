@@ -20,6 +20,7 @@ const (
 	// History moved the task's workflow off a draining worker queue, rescheduling its tasks on the normal queue, so this
 	// copy is obsolete.
 	dropReasonSessionWorkerQueueDraining
+	dropReasonFlowControlCommitFailed
 )
 
 // tag maps the drop reason to its tasks_dropped `reason` metric tag.
@@ -35,6 +36,10 @@ func (r dropReason) tag() metrics.Tag {
 		return metrics.ReasonTag(metrics.DroppedTaskReasonExpiredRead)
 	case dropReasonExpiredMemory:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonExpiredMemory)
+	case dropReasonInvalid:
+		return metrics.ReasonTag(metrics.DroppedTaskReasonInvalid)
+	case dropReasonFlowControlCommitFailed:
+		return metrics.ReasonTag(metrics.DroppedTaskReasonFlowControlCommitFailed)
 	case dropReasonStickyWorkerUnavailable:
 		return metrics.ReasonTag(metrics.DroppedTaskReasonStickyWorkerUnavailable)
 	case dropReasonSessionWorkerQueueDraining:

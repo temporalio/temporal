@@ -1271,6 +1271,25 @@ func (e *matchingEngineImpl) nonRetryableErrorsDropTask(task *internalTask, task
 	metrics.NonRetryableTasks.With(e.metricsHandler).Record(1, metrics.ServiceErrorTypeTag(err))
 }
 
+func (e *matchingEngineImpl) flowControlCommitFailed(task *internalTask, tqName string, tqType enumspb.TaskQueueType, err error) {
+	// TODO: these should use the logger and metrics handler from the tqpm that we polled
+	e.logger.Error("flow control commit failed",
+		tag.WorkflowNamespace(task.namespace.String()),
+		tag.WorkflowNamespaceID(task.event.Data.GetNamespaceId()),
+		tag.WorkflowID(task.event.Data.GetWorkflowId()),
+		tag.WorkflowRunID(task.event.Data.GetRunId()),
+		tag.TaskQueueName(tqName),
+		tag.TaskQueueType(tqType),
+		tag.TaskID(task.event.GetTaskId()),
+		tag.WorkflowScheduledEventID(task.event.Data.GetScheduledEventId()),
+		tag.Error(err))
+
+	metrics.FlowControlCommitFailed.With(e.metricsHandler).Record(1,
+		metrics.NamespaceTag(task.namespace.String()),
+		metrics.ServiceErrorTypeTag(err),
+	)
+}
+
 // PollActivityTaskQueue takes one task from the task manager, update workflow execution history, mark task as
 // completed and return it to user. If a task from task manager is already started, return an empty response, without
 // error. Timeouts handled by the timer queue.
@@ -1330,6 +1349,14 @@ pollLoop:
 			// tasks received from remote are already started. So, simply forward the response
 			return task.pollActivityTaskQueueResponse(), nil
 		}
+
+		// The task returned by pollTask is likely to be allowed by flow control.
+		// We need to run the flow control commit protocol.
+		if err = task.fcTx.Reserve(ctx); err != nil {
+			task.finish(err)
+			continue pollLoop
+		}
+
 		requestClone := request
 		if versionSetUsed {
 			// We remove build ID from workerVersionCapabilities so History can differentiate between
@@ -1338,8 +1365,10 @@ pollLoop:
 			requestClone = common.CloneProto(request)
 			requestClone.WorkerVersionCapabilities.BuildId = ""
 		}
-		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task)
+		resp, err := e.recordActivityTaskStarted(ctx, requestClone, task, task.fcTx.LimiterRefs())
 		if err != nil {
+			task.fcTx.Rollback(ctx)
+
 			switch err := err.(type) {
 			case *serviceerror.Internal:
 				e.nonRetryableErrorsDropTask(task, taskQueueName, err)
@@ -1431,6 +1460,15 @@ pollLoop:
 
 			continue pollLoop
 		}
+
+		if err = task.fcTx.Commit(ctx); err != nil {
+			// TODO(fc): consider fast recovery protocol
+			e.flowControlCommitFailed(task, taskQueueName, enumspb.TASK_QUEUE_TYPE_ACTIVITY, err)
+			// we must drop the task here!
+			task.finish(dropReasonFlowControlCommitFailed)
+			continue pollLoop
+		}
+
 		task.finish(nil)
 		e.emitTaskDispatchLatency(task, partition, req.GetNamespaceId(), request.Namespace, pollMetadata)
 		return e.createPollActivityTaskQueueResponse(task, resp, opMetrics), nil
@@ -4214,8 +4252,8 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 	ctx context.Context,
 	pollReq *workflowservice.PollActivityTaskQueueRequest,
 	task *internalTask,
+	limiters []*taskqueuespb.LimiterRef,
 ) (*historyservice.RecordActivityTaskStartedResponse, error) {
-
 	metrics.OperationCounter.With(e.metricsHandler).Record(
 		1,
 		metrics.OperationTag("RecordActivityTaskStarted"),
@@ -4251,6 +4289,7 @@ func (e *matchingEngineImpl) recordActivityTaskStarted(
 		VersionDirective:           task.event.Data.VersionDirective,
 		TaskDispatchRevisionNumber: task.taskDispatchRevisionNumber,
 		ComponentRef:               task.event.Data.GetComponentRef(),
+		Limiters:                   limiters,
 	}
 
 	return e.historyClient.RecordActivityTaskStarted(ctx, recordStartedRequest)
