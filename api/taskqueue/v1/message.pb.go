@@ -1109,7 +1109,6 @@ func (x *ClientPartitionCounts) GetBacklogCap() int32 {
 	return 0
 }
 
-// LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
 // SlotOwner identifies the task that holds a concurrency limiter slot, so the slot can be traced
 // back to its holder and reconciled against the holder's state. Kept small: it is stored once
 // per slot in the limiter's state, which is rewritten on every change.
@@ -1184,6 +1183,7 @@ func (x *SlotOwner) GetKind() v14.SlotOwnerKind {
 	return v14.SlotOwnerKind(0)
 }
 
+// LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
 type LimiterRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Type of limiter that owns the slot.
