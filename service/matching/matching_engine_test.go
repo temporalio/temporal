@@ -132,7 +132,7 @@ func TestTaskQueueUserDataReplicationWriteAfterCallerCancellation(t *testing.T) 
 		eventLogger: logger,
 		config:      &Config{TaskQueueUserDataReplicationEvents: dynamicconfig.GetBoolPropertyFn(true)},
 	}
-	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+	engine.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		engine.applyUserDataUpdateBatch,
 		streambatcher.BatcherOptions{MaxItems: 1, MinDelay: time.Millisecond, MaxDelay: time.Millisecond, IdleTime: time.Millisecond},
 		clock.NewRealTimeSource(),
@@ -228,7 +228,12 @@ func TestTaskQueueUserDataReplicationBatchEventAttribution(t *testing.T) {
 			return batchErr
 		})
 
-	require.ErrorIs(t, engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed}), batchErr)
+	results := engine.applyUserDataUpdateBatch("namespace-id", []*userDataUpdate{overwritten, conflicting, unknown, committed})
+	require.Len(t, results, 4)
+	require.ErrorIs(t, results[0], errUserDataUpdateSuperseded)
+	for _, err := range results[1:] {
+		require.ErrorIs(t, err, batchErr)
+	}
 	details := readUserDataReplicationEvent(t, logger, wideevents.TaskQueueUserDataTargetWrite)
 	require.Equal(t, "overwritten_in_batch", details["outcome"])
 	require.Equal(t, "overwritten", details["call_id"])
