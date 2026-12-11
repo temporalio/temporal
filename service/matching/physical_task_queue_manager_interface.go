@@ -18,9 +18,11 @@ type (
 		Start()
 		Stop(unloadCause)
 		WaitUntilInitialized(context.Context) error
-		// StartScaleManager is called by backlog manager after it's loaded metadata from the
-		// default queue. (New matcher only.)
-		StartScaleManager(*persistencespb.PartitionScaleState)
+		// StartScaleManager is called by a backlog manager of the root partition's default
+		// queue after it's loaded metadata: by the active one if there's no draining one,
+		// otherwise by the draining one (with fromDraining=true), which merges the scale state
+		// from its own table into the active one's scale state first.
+		StartScaleManager(scaleState *persistencespb.PartitionScaleState, fromDraining bool)
 		// UpdateScaleState is called from the scale manager to update the scale state in the db.
 		UpdateScaleState(*persistencespb.PartitionScaleState, bool) error
 		SetupDraining()
