@@ -79,8 +79,8 @@ func (s *laneStreamReceiverSuite) SetupTest() {
 		LowPriorityTaskScheduler:  s.taskScheduler,
 		MetricsHandler:            metrics.NoopMetricsHandler,
 		Logger:                    log.NewTestLogger(),
+		ThrottledLogger:           log.NewTestLogger(),
 		DLQWriter:                 NoopDLQWriter{},
-		NamespaceThrottler:        NoopNamespaceThrottler{},
 	}
 	processToolBox.Config.ReplicationStreamSyncStatusDuration = dynamicconfig.GetDurationPropertyFn(5 * time.Millisecond)
 	s.clusterMetadata.EXPECT().ClusterNameForFailoverVersion(true, gomock.Any()).Return("some-cluster-name").AnyTimes()
@@ -206,7 +206,7 @@ func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_UnsetRoutesByPriorit
 	s.Same(s.streamReceiver.lowPriorityTaskTracker, tracker)
 }
 
-func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_PerMemberLanes() {
+func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_TrackerPerLane() {
 	trackerA, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
 	s.NoError(err)
 	s.NotNil(trackerA)
@@ -227,10 +227,10 @@ func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_RejectsNonHighPriori
 	s.Error(err)
 	_, err = s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_UNSPECIFIED, "ns-a", false)
 	s.Error(err)
-	s.Empty(s.streamReceiver.memberLanes)
+	s.Empty(s.streamReceiver.lanes)
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_NonRetireTrafficRevivesRetiringLane() {
+func (s *laneStreamReceiverSuite) TestLane_NonRetireTrafficRevivesRetiringLane() {
 	tracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
 	s.NoError(err)
 	tracker.TrackTasks(WatermarkInfo{Watermark: 100, Timestamp: time.Now()})
@@ -248,31 +248,31 @@ func (s *laneStreamReceiverSuite) TestMemberLane_NonRetireTrafficRevivesRetiring
 	trackerAgain, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
 	s.NoError(err)
 	s.Same(tracker, trackerAgain)
-	wms := s.streamReceiver.memberLaneWatermarks()
+	wms := s.streamReceiver.laneWatermarks()
 	s.Equal(int64(200), wms["ns-a"].Watermark)
-	s.Contains(s.streamReceiver.memberLanes, "ns-a")
+	s.Contains(s.streamReceiver.lanes, "ns-a")
 	s.streamReceiver.finishLaneBatch("ns-a", false)
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_RetireBatchMidTrackSurvivesAckSnapshot() {
+func (s *laneStreamReceiverSuite) TestLane_RetireBatchMidTrackSurvivesAckSnapshot() {
 	// A lane whose retire batch has been resolved but not yet tracked must survive
 	// the ack loop's snapshot; once the (watermark-only) retire batch is tracked
 	// and finished, the drained lane is dropped after an ack reports it.
 	tracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", true)
 	s.NoError(err)
 
-	s.streamReceiver.dropDrainedLanes(s.streamReceiver.memberLaneWatermarks())
-	s.Contains(s.streamReceiver.memberLanes, "ns-a")
+	s.streamReceiver.dropDrainedLanes(s.streamReceiver.laneWatermarks())
+	s.Contains(s.streamReceiver.lanes, "ns-a")
 
 	tracker.TrackTasks(WatermarkInfo{Watermark: 50, Timestamp: time.Now()})
 	s.streamReceiver.finishLaneBatch("ns-a", true)
-	wms := s.streamReceiver.memberLaneWatermarks()
+	wms := s.streamReceiver.laneWatermarks()
 	s.True(wms["ns-a"].drained)
 	s.streamReceiver.dropDrainedLanes(wms)
-	s.NotContains(s.streamReceiver.memberLanes, "ns-a")
+	s.NotContains(s.streamReceiver.lanes, "ns-a")
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_RetireBatchOnRetiringLaneNotOrphaned() {
+func (s *laneStreamReceiverSuite) TestLane_RetireBatchOnRetiringLaneNotOrphaned() {
 	// A lane that already retired and drained can receive a second retire-tagged
 	// batch (e.g. a duplicate retirement marker after the namespace re-isolated and
 	// merged back before its lane was dropped). The ack loop must not delete the
@@ -289,27 +289,27 @@ func (s *laneStreamReceiverSuite) TestMemberLane_RetireBatchOnRetiringLaneNotOrp
 	s.Same(tracker, trackerAgain)
 
 	// ...and the concurrent ack snapshot must find it undeletable mid-track.
-	wms := s.streamReceiver.memberLaneWatermarks()
+	wms := s.streamReceiver.laneWatermarks()
 	s.False(wms["ns-a"].drained)
 	s.streamReceiver.dropDrainedLanes(wms)
-	s.Contains(s.streamReceiver.memberLanes, "ns-a")
+	s.Contains(s.streamReceiver.lanes, "ns-a")
 	s.Equal(int64(100), wms["ns-a"].Watermark)
 
 	// Once the batch is tracked and finished, the drained lane is reported with its
 	// final watermark and then dropped.
 	trackerAgain.TrackTasks(WatermarkInfo{Watermark: 200, Timestamp: time.Now()})
 	s.streamReceiver.finishLaneBatch("ns-a", true)
-	wms = s.streamReceiver.memberLaneWatermarks()
+	wms = s.streamReceiver.laneWatermarks()
 	s.True(wms["ns-a"].drained)
 	s.Equal(int64(200), wms["ns-a"].Watermark)
 	s.streamReceiver.dropDrainedLanes(wms)
-	s.NotContains(s.streamReceiver.memberLanes, "ns-a")
+	s.NotContains(s.streamReceiver.lanes, "ns-a")
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_CreatedAfterStopIsCancelled() {
-	s.streamReceiver.memberLaneMu.Lock()
-	s.streamReceiver.memberLanesClosed = true
-	s.streamReceiver.memberLaneMu.Unlock()
+func (s *laneStreamReceiverSuite) TestLane_CreatedAfterStopIsCancelled() {
+	s.streamReceiver.laneMu.Lock()
+	s.streamReceiver.lanesClosed = true
+	s.streamReceiver.laneMu.Unlock()
 
 	tracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-late", false)
 	s.NoError(err)
@@ -321,14 +321,14 @@ func (s *laneStreamReceiverSuite) TestMemberLane_CreatedAfterStopIsCancelled() {
 	tracker.TrackTasks(WatermarkInfo{Watermark: 2, Timestamp: time.Now()}, task)
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_RetiredLaneDroppedOnceDrained() {
+func (s *laneStreamReceiverSuite) TestLane_RetiredLaneDroppedOnceDrained() {
 	tracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
 	s.NoError(err)
 	tracker.TrackTasks(WatermarkInfo{Watermark: 100, Timestamp: time.Now()})
 	s.streamReceiver.finishLaneBatch("ns-a", false)
 
 	// Active lane reports its watermark.
-	wms := s.streamReceiver.memberLaneWatermarks()
+	wms := s.streamReceiver.laneWatermarks()
 	s.Equal(int64(100), wms["ns-a"].Watermark)
 
 	// A retire marker arrives and is tracked (watermark-only batch): retired and
@@ -339,11 +339,11 @@ func (s *laneStreamReceiverSuite) TestMemberLane_RetiredLaneDroppedOnceDrained()
 	s.Same(tracker, markerTracker)
 	markerTracker.TrackTasks(WatermarkInfo{Watermark: 200, Timestamp: time.Now()})
 	s.streamReceiver.finishLaneBatch("ns-a", true)
-	wms = s.streamReceiver.memberLaneWatermarks()
+	wms = s.streamReceiver.laneWatermarks()
 	s.True(wms["ns-a"].drained)
 	s.Equal(int64(200), wms["ns-a"].Watermark)
 	s.streamReceiver.dropDrainedLanes(wms)
-	s.NotContains(s.streamReceiver.memberLanes, "ns-a")
+	s.NotContains(s.streamReceiver.lanes, "ns-a")
 
 	// A later message would lazily create a fresh lane.
 	trackerNew, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
@@ -351,7 +351,7 @@ func (s *laneStreamReceiverSuite) TestMemberLane_RetiredLaneDroppedOnceDrained()
 	s.NotSame(tracker, trackerNew)
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_WatermarkDoesNotHoldLaneLock() {
+func (s *laneStreamReceiverSuite) TestLane_WatermarkDoesNotHoldLaneLock() {
 	tracker := NewMockExecutableTaskTracker(s.controller)
 	lowWatermarkStarted := make(chan struct{})
 	releaseLowWatermark := make(chan struct{})
@@ -367,20 +367,20 @@ func (s *laneStreamReceiverSuite) TestMemberLane_WatermarkDoesNotHoldLaneLock() 
 		<-releaseLowWatermark
 		return nil
 	})
-	s.streamReceiver.memberLanes["ns-a"] = &receiverLane{memberLane: memberLane{tracker: tracker}}
+	s.streamReceiver.lanes["ns-a"] = &receiverLane{tracker: tracker}
 
 	snapshotDone := make(chan struct{})
 	go func() {
-		s.streamReceiver.memberLaneWatermarks()
+		s.streamReceiver.laneWatermarks()
 		close(snapshotDone)
 	}()
 	<-lowWatermarkStarted
 
 	laneLockAcquired := make(chan struct{})
 	go func() {
-		s.streamReceiver.memberLaneMu.Lock()
+		s.streamReceiver.laneMu.Lock()
 		close(laneLockAcquired)
-		s.streamReceiver.memberLaneMu.Unlock()
+		s.streamReceiver.laneMu.Unlock()
 	}()
 	await.RequireTrue(s.T(), func() bool {
 		select {
@@ -395,7 +395,7 @@ func (s *laneStreamReceiverSuite) TestMemberLane_WatermarkDoesNotHoldLaneLock() 
 	<-snapshotDone
 }
 
-func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_FoldsMemberLaneWatermarkIntoAck() {
+func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_FoldsLaneWatermarkIntoAck() {
 	s.streamReceiver.receiverMode = ReceiverModeTieredStack
 	highWatermarkInfo := &WatermarkInfo{Watermark: 200, Timestamp: time.Unix(0, 2000)}
 	lowWatermarkInfo := &WatermarkInfo{Watermark: 300, Timestamp: time.Unix(0, 3000)}
@@ -432,12 +432,12 @@ func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_FoldsMemberLaneWate
 	}, state.LaneStates)
 }
 
-func (s *laneStreamReceiverSuite) TestMemberLane_BatchDuringWatermarkReadIsNotDrained() {
+func (s *laneStreamReceiverSuite) TestLane_BatchDuringWatermarkReadIsNotDrained() {
 	// A retire batch that lands after the ack loop reads a lane's watermark is not
 	// covered by that watermark, so the lane must not be reported as drained on it.
 	tracker := NewMockExecutableTaskTracker(s.controller)
-	lane := &receiverLane{memberLane: memberLane{tracker: tracker}}
-	s.streamReceiver.memberLanes["lane-a"] = lane
+	lane := &receiverLane{tracker: tracker}
+	s.streamReceiver.lanes["lane-a"] = lane
 	tracker.EXPECT().LowWatermark().DoAndReturn(func() *WatermarkInfo {
 		_, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "lane-a", true)
 		s.NoError(err)
@@ -446,10 +446,10 @@ func (s *laneStreamReceiverSuite) TestMemberLane_BatchDuringWatermarkReadIsNotDr
 	})
 	tracker.EXPECT().Size().Return(0).AnyTimes()
 
-	wms := s.streamReceiver.memberLaneWatermarks()
+	wms := s.streamReceiver.laneWatermarks()
 	s.False(wms["lane-a"].drained)
 	s.streamReceiver.dropDrainedLanes(wms)
-	s.Contains(s.streamReceiver.memberLanes, "lane-a")
+	s.Contains(s.streamReceiver.lanes, "lane-a")
 }
 
 func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_ReportsRetiredLaneUntilAcked() {
@@ -472,7 +472,7 @@ func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_ReportsRetiredLaneU
 	// An ack that fails to send keeps the lane.
 	_, err = s.streamReceiver.ackMessage(&failingSendStream{})
 	s.Error(err)
-	s.Contains(s.streamReceiver.memberLanes, "lane-a")
+	s.Contains(s.streamReceiver.lanes, "lane-a")
 
 	// The next ack reports the final watermark even though the default lanes are
 	// ahead of it. The drained lane does not hold back the overall watermark.
@@ -487,7 +487,7 @@ func (s *laneStreamReceiverSuite) TestAckMessage_TieredStack_ReportsRetiredLaneU
 			InclusiveLowWatermarkTime: timestamppb.New(finalWatermark.Timestamp),
 		},
 	}, state.LaneStates)
-	s.NotContains(s.streamReceiver.memberLanes, "lane-a")
+	s.NotContains(s.streamReceiver.lanes, "lane-a")
 
 	// Once reported, the lane is gone from later acks.
 	_, err = s.streamReceiver.ackMessage(s.stream)
@@ -574,6 +574,12 @@ func (s *laneStreamReceiverSuite) TestAckMessage_LanesEnabled_ReportsLaneLimitAn
 				feedback.EXPECT().Feedback(s.streamReceiver.clientShardKey.ShardID, maxBytes).Return(tc.feedback)
 			}
 			s.streamReceiver.laneFeedback = feedback
+			// The drop is logged through the throttled logger: an oversized payload repeats on every ack.
+			throttledLogger := log.NewMockLogger(gomock.NewController(t))
+			if tc.dropped {
+				throttledLogger.EXPECT().Warn("Dropping replication lane feedback larger than the configured limit.", gomock.Any())
+			}
+			s.streamReceiver.throttledLogger = throttledLogger
 			watermarkInfo := &WatermarkInfo{Watermark: 10, Timestamp: time.Unix(0, 1000)}
 			s.highPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
 			s.lowPriorityTaskTracker.EXPECT().LowWatermark().Return(watermarkInfo)
@@ -645,7 +651,7 @@ func (s *laneStreamReceiverSuite) TestGetTaskTrackerForLane_MaxLanes() {
 	s.NoError(err)
 }
 
-func (s *laneStreamReceiverSuite) TestHighFamilyTrackingCount_IncludesMemberLanes() {
+func (s *laneStreamReceiverSuite) TestHighFamilyTrackingCount_IncludesLanes() {
 	s.highPriorityTaskTracker.EXPECT().Size().Return(5)
 	laneTracker, err := s.streamReceiver.getTaskTrackerForLane(enumsspb.TASK_PRIORITY_HIGH, "ns-a", false)
 	s.NoError(err)
@@ -798,8 +804,8 @@ func (s *laneStreamReceiverSuite) TestProcessMessage_LaneBatchUsesLaneTracker() 
 	err := s.streamReceiver.processMessages(s.stream)
 	s.NoError(err)
 	s.Len(s.taskScheduler.tasks, 1)
-	s.Contains(s.streamReceiver.memberLanes, "lane-a")
-	s.Equal(1, s.streamReceiver.memberLanes["lane-a"].tracker.Size())
+	s.Contains(s.streamReceiver.lanes, "lane-a")
+	s.Equal(1, s.streamReceiver.lanes["lane-a"].tracker.Size())
 }
 
 func (s *laneStreamReceiverSuite) TestProcessMessage_RejectsUnsupportedLaneMetadata() {
@@ -845,7 +851,7 @@ func (s *laneStreamReceiverSuite) TestProcessMessage_RejectsUnsupportedLaneMetad
 		s.Run(tc.name, func() {
 			s.streamReceiver.lanesEnabled = tc.lanesEnabled
 			s.streamReceiver.receiverMode = ReceiverModeUnset
-			s.streamReceiver.memberLanes = make(map[string]*receiverLane)
+			s.streamReceiver.lanes = make(map[string]*receiverLane)
 			s.taskScheduler.tasks = nil
 			messages := &replicationspb.WorkflowReplicationMessages{
 				ReplicationTasks: []*replicationspb.ReplicationTask{{
@@ -872,7 +878,7 @@ func (s *laneStreamReceiverSuite) TestProcessMessage_RejectsUnsupportedLaneMetad
 			err := s.streamReceiver.processMessages(stream)
 			s.ErrorAs(err, new(*StreamError))
 			s.Empty(s.taskScheduler.tasks)
-			s.Empty(s.streamReceiver.memberLanes)
+			s.Empty(s.streamReceiver.lanes)
 		})
 	}
 }
