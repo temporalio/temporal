@@ -246,6 +246,10 @@ func (c *priBacklogManagerImpl) addSpooledTask(task *internalTask) error {
 	return c.pqMgr.AddSpooledTask(task)
 }
 
+func (c *priBacklogManagerImpl) unbindSession(task *persistencespb.AllocatedTaskInfo) error {
+	return c.pqMgr.UnbindSession(c.tqCtx, task)
+}
+
 func (c *priBacklogManagerImpl) BacklogCountHint() (total int64) {
 	c.subqueueLock.Lock()
 	defer c.subqueueLock.Unlock()
