@@ -71,6 +71,8 @@ var opaqueBytes = []protoreflect.FullName{
 	"temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.namespace_task_payload",
 	"temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.shadow_legacy_task_payload",
 	"temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutation.shadow_legacy_task_payload",
+	// State that a replication lane policy saves with its lane, in a format the policy owns.
+	"temporal.server.api.persistence.v1.QueueReaderLane.policy_state",
 }
 
 // Reasons shared by many ignoredBytes entries.
