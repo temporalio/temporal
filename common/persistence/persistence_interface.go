@@ -921,3 +921,118 @@ type (
 		NextPageToken []byte
 	}
 )
+
+func (r *InternalQueueMetadata) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalGetOrCreateShardRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalUpdateShardRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalCreateTaskQueueRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *InternalGetTaskQueueRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *InternalUpdateTaskQueueRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *InternalUpdateTaskQueueUserDataRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *InternalCreateTasksRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID}
+}
+
+func (r *InternalCreateWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NewWorkflowSnapshot.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *InternalUpdateWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.UpdateWorkflowMutation.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *InternalConflictResolveWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.ResetWorkflowSnapshot.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *InternalSetWorkflowExecutionRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.SetWorkflowSnapshot.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *InternalAddHistoryTasksRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.NamespaceID, ShardID: r.ShardID}
+}
+
+func (r *InternalAppendHistoryNodesRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalForkHistoryBranchRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalDeleteHistoryNodesRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalDeleteHistoryBranchRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalReadHistoryBranchRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalGetHistoryTreeContainingBranchRequest) RequestScope() RequestScope {
+	return RequestScope{ShardID: r.ShardID}
+}
+
+func (r *InternalCreateNamespaceRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.ID}
+}
+
+func (r *InternalUpdateNamespaceRequest) RequestScope() RequestScope {
+	return RequestScope{NamespaceID: r.Id}
+}
+
+// RequestScope takes the ID from the embedded update request. The explicit method handles a nil
+// update request, which would panic if the embedded method were used.
+func (r *InternalRenameNamespaceRequest) RequestScope() RequestScope {
+	if r.InternalUpdateNamespaceRequest == nil {
+		return RequestScope{}
+	}
+	return r.InternalUpdateNamespaceRequest.RequestScope()
+}
+
+func (r *InternalListNamespacesRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalListClusterMetadataRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalGetClusterMetadataRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalSaveClusterMetadataRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalDeleteClusterMetadataRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalCreateOrUpdateNexusEndpointRequest) RequestScope() RequestScope {
+	return RequestScope{}
+}
+
+func (r *InternalEnqueueMessageRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalReadMessagesRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalCreateQueueRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalRangeDeleteMessagesRequest) RequestScope() RequestScope { return RequestScope{} }
+
+func (r *InternalListQueuesRequest) RequestScope() RequestScope { return RequestScope{} }
