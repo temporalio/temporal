@@ -2103,7 +2103,7 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 		ConfigVersion:  3,
 		AvailableSlots: 8,
 		Slots: []*fcpb.ConcurrencyState_Slot{
-			{SlotId: "a", Committed: true, Owner: &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}},
+			{SlotId: "a", Committed: true, Owner: &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 9, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY}},
 			{SlotId: "b", Expires: expires},
 		},
 		Generation: 5,
@@ -2124,12 +2124,7 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 		ConfigVersion:  3,
 		AvailableSlots: 8,
 		Slots: []*adminservice.DescribeConcurrencyLimiterResponse_Slot{
-			{
-				SlotId:                "a",
-				Committed:             true,
-				OwnerExecution:        &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "run"},
-				OwnerScheduledEventId: 9,
-			},
+			{SlotId: "a", Committed: true, Owner: &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 9, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY}},
 			{SlotId: "b", ExpireTime: expires},
 		},
 		Generation: 5,

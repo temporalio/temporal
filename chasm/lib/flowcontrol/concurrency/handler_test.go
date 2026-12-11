@@ -555,11 +555,11 @@ func TestHandlerApplyBatchWithoutReserveRequiresExistingComponent(t *testing.T) 
 
 func TestHandlerDescribe(t *testing.T) {
 	tc := newTestHandlerContext(t)
-	owner := &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 5}
+	owner := &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 5}
 
 	ress := tc.apply(&fcpb.ConcurrencyServiceBatchRequest{
 		ReserveSlots:        []string{"committed", "reserved", "expiring"},
-		ReserveSlotOwners:   []*fcpb.SlotOwner{owner},
+		ReserveSlotOwners:   []*taskqueuespb.SlotOwner{owner},
 		ConfigUpdate:        &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 5},
 		ConfigUpdateVersion: 7,
 	})
