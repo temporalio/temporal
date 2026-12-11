@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
@@ -81,6 +82,10 @@ type (
 		readerRateLimiter              quotas.RequestRateLimiter
 		readerGroup                    *ReaderGroup
 		nextForceNewSliceTime          time.Time
+
+		// rangeCompleteBelowPersistedState is read once when the shard loads, so range completion keeps
+		// the same rule for the queue's lifetime.
+		rangeCompleteBelowPersistedState bool
 
 		checkpointRetrier backoff.Retrier
 		checkpointTimer   *time.Timer
@@ -211,7 +216,9 @@ func newQueueBase(
 
 		exclusiveDeletionHighWatermark = tasks.MinKey(exclusiveDeletionHighWatermark, scopes[0].Range.InclusiveMin)
 	}
-	if category.Type() == tasks.CategoryTypeScheduled && options.RangeCompleteBelowPersistedState() {
+	rangeCompleteBelowPersistedState := category.Type() == tasks.CategoryTypeScheduled &&
+		options.RangeCompleteBelowPersistedState()
+	if rangeCompleteBelowPersistedState {
 		// When RangeCompleteBelowPersistedState is on, queue may contain leftover tasks from previous owner.
 		// Set the deletion watermark to the minimum key to delete all completed tasks.
 		exclusiveDeletionHighWatermark = tasks.MinimumKey
@@ -239,8 +246,9 @@ func newQueueBase(
 		paginationFnProvider: paginationFnProvider,
 		executableFactory:    executableFactory,
 
-		lastRangeID:                    -1, // start from an invalid rangeID
-		exclusiveDeletionHighWatermark: exclusiveDeletionHighWatermark,
+		lastRangeID:                      -1, // start from an invalid rangeID
+		exclusiveDeletionHighWatermark:   exclusiveDeletionHighWatermark,
+		rangeCompleteBelowPersistedState: rangeCompleteBelowPersistedState,
 		nonReadableScope: NewScope(
 			NewRange(exclusiveReaderHighWatermark, tasks.MaximumKey),
 			predicates.Universal[tasks.Task](),
@@ -354,6 +362,15 @@ func (p *queueBase) checkpoint() {
 			newExclusiveDeletionHighWatermark = tasks.MinKey(newExclusiveDeletionHighWatermark, scopes[0].Range.InclusiveMin)
 		}
 	}
+
+	if p.rangeCompleteBelowPersistedState {
+		// A new shard owner never writes tasks below the queue state it loads, so deleting only below the
+		// persisted state keeps a previous owner from deleting tasks written after a takeover.
+		newExclusiveDeletionHighWatermark = tasks.MinKey(
+			newExclusiveDeletionHighWatermark,
+			p.persistedQueueStateMinKey(),
+		)
+	}
 	metrics.QueueReaderCountHistogram.With(p.metricsHandler).Record(int64(len(readerScopes)))
 	sliceCount := int64(p.monitor.GetTotalSliceCount())
 	categoryTag := metrics.TaskCategoryTag(p.category.Name())
@@ -385,6 +402,35 @@ func (p *queueBase) checkpoint() {
 
 	err := p.updateQueueState(tasksCompleted, readerScopes)
 	p.resetCheckpointTimer(err)
+}
+
+// persistedQueueStateMinKey returns the lowest key of the queue state known to be persisted in the store.
+// It returns tasks.MinimumKey when no queue state has been persisted.
+func (p *queueBase) persistedQueueStateMinKey() tasks.Key {
+	state, ok := p.shard.GetPersistedQueueState(p.category)
+	if !ok || state.GetExclusiveReaderHighWatermark() == nil {
+		return tasks.MinimumKey
+	}
+
+	minKey := FromPersistenceTaskKey(state.GetExclusiveReaderHighWatermark())
+	lowerTo := func(r *persistencespb.QueueSliceRange) {
+		if r.GetInclusiveMin() == nil {
+			minKey = tasks.MinimumKey
+			return
+		}
+		minKey = tasks.MinKey(minKey, FromPersistenceTaskKey(r.GetInclusiveMin()))
+	}
+	for _, readerState := range state.GetReaderStates() {
+		for _, scope := range readerState.GetScopes() {
+			lowerTo(scope.GetRange())
+		}
+		for _, group := range readerState.GetPredicateGroups() {
+			for _, r := range group.GetRanges() {
+				lowerTo(r)
+			}
+		}
+	}
+	return minKey
 }
 
 func (p *queueBase) updateShardRangeID() bool {

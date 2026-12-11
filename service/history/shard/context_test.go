@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,8 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/primitives/timestamp"
+	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/protorequire"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/service/history/tests"
@@ -1186,6 +1189,118 @@ func (s *contextSuite) TestUpdateShardInfo_OnlyPersistsAfterInterval_WhenTaskChe
 	err = s.mockShard.updateShardInfo(0, callback)
 	s.NoError(err)
 	s.Equal(3, timesCalled)
+}
+
+func (s *contextSuite) TestUpdateShardInfo_RecordsPersistedQueueState_OnSuccess() {
+	s.mockShard.state = contextStateAcquired
+	queueStateAt := func(t time.Time) *persistencespb.QueueState {
+		return &persistencespb.QueueState{
+			ExclusiveReaderHighWatermark: &persistencespb.TaskKey{FireTime: timestamppb.New(t)},
+			ReaderStates:                 map[int64]*persistencespb.QueueReaderState{},
+		}
+	}
+	now := time.Now().UTC()
+	s.timeSource.Update(now)
+
+	_, ok := s.mockShard.GetPersistedQueueState(tasks.CategoryTimer)
+	s.False(ok)
+
+	persistedState := queueStateAt(now)
+	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+	s.NoError(s.mockShard.SetQueueState(tasks.CategoryTimer, 0, persistedState))
+
+	state, ok := s.mockShard.GetPersistedQueueState(tasks.CategoryTimer)
+	s.True(ok)
+	protorequire.ProtoEqual(s.T(), persistedState, state)
+
+	s.timeSource.Update(now.Add(s.mockShard.config.ShardUpdateMinInterval()))
+	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).
+		Return(&persistence.ConditionFailedError{Msg: "not written"}).Times(1)
+	s.Error(s.mockShard.SetQueueState(tasks.CategoryTimer, 0, queueStateAt(now.Add(time.Minute))))
+
+	state, ok = s.mockShard.GetPersistedQueueState(tasks.CategoryTimer)
+	s.True(ok)
+	protorequire.ProtoEqual(s.T(), persistedState, state)
+}
+
+func (s *contextSuite) TestUpdateShardInfo_KeepsNewerPersistedQueueStateFromRangeRenewal() {
+	s.mockShard.state = contextStateAcquired
+	queueStateAt := func(t time.Time) *persistencespb.QueueState {
+		return &persistencespb.QueueState{
+			ExclusiveReaderHighWatermark: &persistencespb.TaskKey{FireTime: timestamppb.New(t)},
+			ReaderStates:                 map[int64]*persistencespb.QueueReaderState{},
+		}
+	}
+	now := time.Now().UTC()
+	olderState := queueStateAt(now)
+	newerState := queueStateAt(now.Add(time.Minute))
+
+	gomock.InOrder(
+		// While the update's copy is being written, the queue state moves on and the range is renewed,
+		// which writes the newer state.
+		s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *persistence.UpdateShardRequest) error {
+				s.mockShard.wLock()
+				defer s.mockShard.wUnlock()
+				s.mockShard.shardInfo.QueueStates[int32(tasks.CategoryTimer.ID())] = newerState
+				return s.mockShard.renewRangeLocked(false)
+			},
+		),
+		s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).Return(nil),
+	)
+	s.NoError(s.mockShard.SetQueueState(tasks.CategoryTimer, 0, olderState))
+
+	state, ok := s.mockShard.GetPersistedQueueState(tasks.CategoryTimer)
+	s.True(ok)
+	protorequire.ProtoEqual(s.T(), newerState, state)
+}
+
+func (s *contextSuite) TestUpdateShardInfo_WritesChangesMadeWhileWaiting() {
+	s.mockShard.state = contextStateAcquired
+	queueStateAt := func(t time.Time) *persistencespb.QueueState {
+		return &persistencespb.QueueState{
+			ExclusiveReaderHighWatermark: &persistencespb.TaskKey{FireTime: timestamppb.New(t)},
+			ReaderStates:                 map[int64]*persistencespb.QueueReaderState{},
+		}
+	}
+	now := time.Now().UTC()
+	olderState := queueStateAt(now)
+	newerState := queueStateAt(now.Add(time.Minute))
+	timerID := int32(tasks.CategoryTimer.ID())
+
+	// Hold ioSemaphore so the update below applies its state and then waits before writing.
+	s.NoError(s.mockShard.ioSemaphoreAcquire(context.Background()))
+	updateErr := make(chan error, 1)
+	go func() {
+		updateErr <- s.mockShard.SetQueueState(tasks.CategoryTimer, 0, olderState)
+	}()
+	await.RequireTrue(s.T(), func() bool {
+		s.mockShard.rLock()
+		defer s.mockShard.rUnlock()
+		return s.mockShard.shardInfo.QueueStates[timerID] == olderState
+	})
+
+	var written atomic.Pointer[persistencespb.QueueState]
+	s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ context.Context, request *persistence.UpdateShardRequest) error {
+			written.Store(request.ShardInfo.GetQueueStates()[timerID])
+			return nil
+		},
+	).AnyTimes()
+
+	// The queue state moves on while the update waits.
+	s.mockShard.wLock()
+	s.mockShard.shardInfo.QueueStates[timerID] = newerState
+	s.mockShard.wUnlock()
+
+	s.mockShard.ioSemaphoreRelease()
+	select {
+	case err := <-updateErr:
+		s.NoError(err)
+	case <-time.After(5 * time.Second):
+		s.FailNow("update did not return")
+	}
+	protorequire.ProtoEqual(s.T(), newerState, written.Load())
 }
 
 func (s *contextSuite) TestUpdateShardInfo_FailsUnlessShardAcquired() {

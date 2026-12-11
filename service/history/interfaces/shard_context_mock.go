@@ -614,6 +614,21 @@ func (mr *MockShardContextMockRecorder) GetPayloadSerializer() *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPayloadSerializer", reflect.TypeOf((*MockShardContext)(nil).GetPayloadSerializer))
 }
 
+// GetPersistedQueueState mocks base method.
+func (m *MockShardContext) GetPersistedQueueState(category tasks.Category) (*persistence.QueueState, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPersistedQueueState", category)
+	ret0, _ := ret[0].(*persistence.QueueState)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// GetPersistedQueueState indicates an expected call of GetPersistedQueueState.
+func (mr *MockShardContextMockRecorder) GetPersistedQueueState(category any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPersistedQueueState", reflect.TypeOf((*MockShardContext)(nil).GetPersistedQueueState), category)
+}
+
 // GetQueueExclusiveHighReadWatermark mocks base method.
 func (m *MockShardContext) GetQueueExclusiveHighReadWatermark(category tasks.Category) tasks.Key {
 	m.ctrl.T.Helper()
@@ -1529,6 +1544,21 @@ func (m *MockControllableContext) GetPayloadSerializer() serialization.Serialize
 func (mr *MockControllableContextMockRecorder) GetPayloadSerializer() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPayloadSerializer", reflect.TypeOf((*MockControllableContext)(nil).GetPayloadSerializer))
+}
+
+// GetPersistedQueueState mocks base method.
+func (m *MockControllableContext) GetPersistedQueueState(category tasks.Category) (*persistence.QueueState, bool) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetPersistedQueueState", category)
+	ret0, _ := ret[0].(*persistence.QueueState)
+	ret1, _ := ret[1].(bool)
+	return ret0, ret1
+}
+
+// GetPersistedQueueState indicates an expected call of GetPersistedQueueState.
+func (mr *MockControllableContextMockRecorder) GetPersistedQueueState(category any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetPersistedQueueState", reflect.TypeOf((*MockControllableContext)(nil).GetPersistedQueueState), category)
 }
 
 // GetPingChecks mocks base method.
