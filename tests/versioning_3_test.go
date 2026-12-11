@@ -6287,3 +6287,37 @@ func (s *Versioning3Suite) skipBeforeVersion(version workerdeployment.Deployment
 		s.T().Skipf("test supports workflow version %v and newer", version)
 	}
 }
+
+/*
+TestStickyAutoUpgradeWorkflowFollowsRollbackToUnversioned tests that an ordinary sticky auto-upgrade workflow moves to
+unversioned workers as soon as Current is rolled back to unversioned:
+ 1. A versioned worker on v1, the Current version, completes the first workflow task with a sticky queue whose
+    schedule-to-start timeout is a minute.
+ 2. Current is unset, and the worker stays alive on its sticky queue.
+ 3. The next workflow task reaches an unversioned worker on the normal queue well before the sticky timeout: Matching
+    refuses it on the sticky queue at once.
+*/
+func (s *Versioning3Suite) TestStickyAutoUpgradeWorkflowFollowsRollbackToUnversioned() {
+	env := s.setupEnv()
+	tv1 := env.Tv().WithBuildIDNumber(1)
+	env.setTaskQueueRouting(s, tv1, 1, tv1, nil)
+	env.startWorkflow(s, tv1, nil)
+	env.pollWftAndHandle(s, tv1, false, nil, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		response := env.respondEmptyWft(tv1, true, vbUnpinned)
+		response.StickyAttributes.ScheduleToStartTimeout = durationpb.New(time.Minute)
+		return response, nil
+	})
+	env.verifyWorkflowStickyQueue(s, tv1)
+
+	env.setTaskQueueRouting(s, tv1, 2, nil, nil, tv1)
+	env.warmUpSticky(s, tv1)
+	env.triggerNormalWFT(s, tv1, tv1.WorkflowExecution())
+	poller := taskpoller.New(s.T(), env.FrontendClient(), env.Namespace().String())
+	_, err := poller.PollWorkflowTask(&workflowservice.PollWorkflowTaskQueueRequest{
+		TaskQueue: tv1.TaskQueue(), DeploymentOptions: tv1.WorkerDeploymentOptions(false),
+	}).HandleTask(tv1, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return env.respondEmptyWft(tv1, false, vbUnspecified), nil
+	}, taskpoller.WithTimeout(20*time.Second))
+	s.NoError(err)
+	env.verifyWorkflowVersioning(s, tv1, vbUnspecified, nil, nil, nil)
+}
