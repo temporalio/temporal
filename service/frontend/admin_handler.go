@@ -1988,13 +1988,7 @@ func (adh *AdminHandler) DescribeConcurrencyLimiter(
 			SlotId:     slot.GetSlotId(),
 			Committed:  slot.GetCommitted(),
 			ExpireTime: slot.GetExpires(),
-		}
-		if owner := slot.GetOwner(); owner != nil {
-			slots[i].OwnerExecution = &commonpb.WorkflowExecution{
-				WorkflowId: owner.GetWorkflowId(),
-				RunId:      owner.GetRunId(),
-			}
-			slots[i].OwnerScheduledEventId = owner.GetScheduledEventId()
+			Owner:      slot.GetOwner(),
 		}
 	}
 	return &adminservice.DescribeConcurrencyLimiterResponse{

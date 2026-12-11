@@ -29,6 +29,7 @@ import (
 	"go.temporal.io/server/api/adminservicemock/v1"
 	commonspb "go.temporal.io/server/api/common/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
+	flowcontrolspb "go.temporal.io/server/api/flowcontrol/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/api/historyservicemock/v1"
 	"go.temporal.io/server/api/matchingservice/v1"
@@ -2103,7 +2104,7 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 		ConfigVersion:  3,
 		AvailableSlots: 8,
 		Slots: []*fcpb.ConcurrencyState_Slot{
-			{SlotId: "a", Committed: true, Owner: &fcpb.SlotOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}},
+			{SlotId: "a", Committed: true, Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}}}},
 			{SlotId: "b", Expires: expires},
 		},
 		Generation: 5,
@@ -2124,12 +2125,7 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 		ConfigVersion:  3,
 		AvailableSlots: 8,
 		Slots: []*adminservice.DescribeConcurrencyLimiterResponse_Slot{
-			{
-				SlotId:                "a",
-				Committed:             true,
-				OwnerExecution:        &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "run"},
-				OwnerScheduledEventId: 9,
-			},
+			{SlotId: "a", Committed: true, Owner: &flowcontrolspb.SlotOwner{Owner: &flowcontrolspb.SlotOwner_WorkflowEvent{WorkflowEvent: &flowcontrolspb.WorkflowEventOwner{WorkflowId: "wf", RunId: "run", ScheduledEventId: 9}}}},
 			{SlotId: "b", ExpireTime: expires},
 		},
 		Generation: 5,
