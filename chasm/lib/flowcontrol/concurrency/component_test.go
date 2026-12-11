@@ -30,8 +30,9 @@ func TestReserveRecordsOwner(t *testing.T) {
 	require.True(t, limiter.reserve("slot-1", owner, now, defaultReserveTimeout))
 	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
 
-	// a repeated reserve doesn't overwrite the recorded owner
-	require.True(t, limiter.reserve("slot-1", &taskqueuespb.SlotOwner{BusinessId: "other"}, now, defaultReserveTimeout))
+	// a retried Reserve (the client retries Batch on transient errors) keeps the slot and owner
+	require.True(t, limiter.reserve("slot-1", owner, now, defaultReserveTimeout))
+	require.Len(t, limiter.Slots, 1)
 	protorequire.ProtoEqual(t, owner, limiter.Slots[0].GetOwner())
 
 	// commit keeps the owner
