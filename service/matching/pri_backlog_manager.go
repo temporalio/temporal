@@ -232,6 +232,15 @@ func (c *priBacklogManagerImpl) SpoolTask(taskInfo *persistencespb.TaskInfo) err
 	return err
 }
 
+func (c *priBacklogManagerImpl) AssignExclusiveWorker(ctx context.Context) error {
+	if err := c.db.assignExclusiveWorker(); err != nil {
+		return err
+	}
+	err := c.taskWriter.persistExclusiveWorkerAssignment(ctx)
+	c.signalIfFatal(err)
+	return err
+}
+
 func (c *priBacklogManagerImpl) signalReaders(resp createTasksResponse) {
 	c.subqueueLock.Lock()
 	subqueues := slices.Clone(c.subqueues)

@@ -240,6 +240,15 @@ func (c *fairBacklogManagerImpl) SpoolTask(taskInfo *persistencespb.TaskInfo) er
 	return err
 }
 
+func (c *fairBacklogManagerImpl) AssignExclusiveWorker(ctx context.Context) error {
+	if err := c.db.assignExclusiveWorker(); err != nil {
+		return err
+	}
+	err := c.taskWriter.persistExclusiveWorkerAssignment(ctx)
+	c.signalIfFatal(err)
+	return err
+}
+
 func (c *fairBacklogManagerImpl) getAndPinAckLevels() ([]fairLevel, func(error)) {
 	c.subqueueLock.Lock()
 	subqueues := slices.Clone(c.subqueues)

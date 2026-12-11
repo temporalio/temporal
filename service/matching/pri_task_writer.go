@@ -37,6 +37,7 @@ type (
 		db                 *taskQueueDB
 		logger             log.Logger
 		appendCh           chan *writeTaskRequest
+		assignCh           chan chan<- error
 		taskIDBlock        taskIDBlock
 		currentTaskIDBlock taskIDBlock // copy of taskIDBlock for safe concurrent access via getCurrentTaskIDBlock()
 	}
@@ -59,6 +60,7 @@ func newPriTaskWriter(
 		db:          backlogMgr.db,
 		logger:      backlogMgr.logger,
 		appendCh:    make(chan *writeTaskRequest, backlogMgr.config.OutstandingTaskAppendsThreshold()),
+		assignCh:    make(chan chan<- error),
 		taskIDBlock: noTaskIDs,
 	}
 }
@@ -106,6 +108,46 @@ func (w *priTaskWriter) appendTask(
 			Message: "Too many outstanding appends to the task queue",
 		}
 	}
+}
+
+// persistExclusiveWorkerAssignment persists the in-memory exclusive worker assignment on the writer goroutine, which
+// owns the ID block that must move with the range. ctx bounds only the wait: once the writer has the request, the
+// assignment persists even if the caller gives up.
+func (w *priTaskWriter) persistExclusiveWorkerAssignment(ctx context.Context) error {
+	select {
+	case <-w.backlogMgr.tqCtx.Done():
+		return errShutdown
+	default:
+		// noop
+	}
+
+	ch := make(chan error, 1)
+	select {
+	case w.assignCh <- ch:
+	case <-w.backlogMgr.tqCtx.Done():
+		return errShutdown
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case err := <-ch:
+		return err
+	case <-w.backlogMgr.tqCtx.Done():
+		return errShutdown
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *priTaskWriter) writeExclusiveWorkerAssignment() error {
+	// Renewing the lease persists the in-memory assignment with the range bump.
+	state, err := w.renewLeaseWithRetry(persistenceOperationRetryPolicy, common.IsPersistenceTransientError)
+	if err != nil {
+		w.backlogMgr.signalIfFatal(err)
+		return err
+	}
+	w.taskIDBlock = rangeIDToTaskIDBlock(state.rangeID, w.config.RangeSize)
+	return nil
 }
 
 func (w *priTaskWriter) assignTaskIDs(reqs []*writeTaskRequest) error {
@@ -178,6 +220,9 @@ func (w *priTaskWriter) taskWriterLoop() {
 			for _, req := range reqs {
 				req.responseCh <- err
 			}
+
+		case responseCh := <-w.assignCh:
+			responseCh <- w.writeExclusiveWorkerAssignment()
 
 		case <-w.backlogMgr.tqCtx.Done():
 			return

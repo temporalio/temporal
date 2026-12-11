@@ -1061,5 +1061,5 @@ func (c *physicalTaskQueueManagerImpl) ExclusiveWorkerAssigned() bool {
 func (c *physicalTaskQueueManagerImpl) AssignExclusiveWorker() error {
 	ctx, cancel := context.WithTimeout(c.tqCtx, ioTimeout)
 	defer cancel()
-	return c.backlogMgr.getDB().assignExclusiveWorker(ctx)
+	return c.backlogMgr.AssignExclusiveWorker(ctx)
 }

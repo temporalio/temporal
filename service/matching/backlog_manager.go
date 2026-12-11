@@ -30,6 +30,9 @@ type (
 		Stop()
 		WaitUntilInitialized(context.Context) error
 		SpoolTask(taskInfo *persistencespb.TaskInfo) error
+		// AssignExclusiveWorker persists the queue's exclusive worker assignment and moves the queue to its next range.
+		// The assignment is held in memory first; ctx bounds only the wait for it to persist.
+		AssignExclusiveWorker(ctx context.Context) error
 		// BacklogCountHint returns the number of backlog tasks loaded in memory now.
 		// It's returned as a hint to the SDK to influence polling behavior (sticky vs normal).
 		BacklogCountHint() int64

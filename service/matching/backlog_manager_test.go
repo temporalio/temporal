@@ -172,6 +172,95 @@ func (s *BacklogManagerTestSuite) TestTaskWriterShutdown() {
 	s.Error(err)
 }
 
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_MovesToNextBlock() {
+	s.setupToCaptureTasks()
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+	db := s.blm.getDB()
+	rangeID := db.RangeID()
+
+	s.Require().NoError(s.blm.AssignExclusiveWorker(context.Background()))
+	s.Equal(rangeID+1, db.RangeID())
+	s.True(db.ExclusiveWorkerAssigned())
+
+	s.Require().NoError(s.blm.SpoolTask(&persistencespb.TaskInfo{CreateTime: timestamp.TimeNowPtrUtc()}))
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == 1 }, awaitQuickly)
+	s.Equal(rangeIDToTaskIDBlock(rangeID+1, db.config.RangeSize).start, s.capturedTasks()[0].event.TaskId)
+}
+
+// TestAssignExclusiveWorker_NextRenewalIsContiguous checks that after an assignment moved the writer to the next
+// block, using up that block renews the lease without errNonContiguousBlocks.
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_NextRenewalIsContiguous() {
+	const rangeSize = 2
+	s.blm.getDB().config.RangeSize = rangeSize
+	s.setupToCaptureTasks()
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+	db := s.blm.getDB()
+	rangeID := db.RangeID()
+
+	s.Require().NoError(s.blm.AssignExclusiveWorker(context.Background()))
+	for range rangeSize + 1 {
+		s.Require().NoError(s.blm.SpoolTask(&persistencespb.TaskInfo{CreateTime: timestamp.TimeNowPtrUtc()}))
+	}
+	s.Equal(rangeID+2, db.RangeID())
+
+	await.RequireTrue(s.T(), func() bool { return s.capturedTasksLen() == rangeSize+1 }, awaitQuickly)
+	var taskIDs []int64
+	for _, task := range s.capturedTasks() {
+		taskIDs = append(taskIDs, task.event.TaskId)
+	}
+	slices.Sort(taskIDs)
+	first := rangeIDToTaskIDBlock(rangeID+1, rangeSize).start
+	s.Equal([]int64{first, first + 1, first + 2}, taskIDs)
+}
+
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_RetriesTransientFailure() {
+	db := s.blm.getDB()
+	store := &failUpdateTaskQueueStore{TaskManager: s.taskMgr}
+	db.store = store
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+	rangeID := db.RangeID()
+	store.failures.Store(1)
+
+	s.Require().NoError(s.blm.AssignExclusiveWorker(context.Background()))
+	s.Equal(rangeID+1, db.RangeID())
+	persisted, err := s.taskMgr.GetTaskQueue(context.Background(), &persistence.GetTaskQueueRequest{
+		NamespaceID: db.queue.NamespaceId(), TaskQueue: db.queue.PersistenceName(), TaskType: db.queue.TaskType(),
+	})
+	s.Require().NoError(err)
+	s.Equal(rangeID+1, persisted.RangeID)
+	s.NotNil(persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
+}
+
+// TestAssignExclusiveWorker_HeldWhenCallerGivesUp checks that the assignment guards the queue in memory even when the
+// caller stops waiting before the writer persists it.
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_HeldWhenCallerGivesUp() {
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_ = s.blm.AssignExclusiveWorker(ctx)
+	s.True(s.blm.getDB().ExclusiveWorkerAssigned())
+}
+
+func (s *BacklogManagerTestSuite) TestAssignExclusiveWorker_Shutdown() {
+	s.blm.Start()
+	defer s.blm.Stop()
+	s.Require().NoError(s.blm.WaitUntilInitialized(context.Background()))
+
+	s.cancelCtx()
+	s.ptqMgr.EXPECT().UnloadFromPartitionManager(unloadCauseConflict).Times(1)
+
+	s.ErrorIs(s.blm.AssignExclusiveWorker(context.Background()), errShutdown)
+}
+
 func (s *BacklogManagerTestSuite) TestApproximateBacklogCount_IncrementedBySpoolTask() {
 	s.blm.Start()
 	defer s.blm.Stop()
@@ -1457,9 +1546,9 @@ func TestTaskQueueSingleSessionMetadata(t *testing.T) {
 }
 
 /*
-TestSingleSessionAssignmentPersists tests a durable assignment without a lease change:
+TestSingleSessionAssignmentPersists tests a durable assignment:
  1. Load an unassigned sticky workflow queue and persist its assignment.
- 2. Verify the assignment has no expiry and RangeID is unchanged. Repeating the assignment fails with Internal and
+ 2. Verify the assignment has no expiry and RangeID is bumped. Repeating the assignment fails with Internal and
     changes nothing.
  3. Reload the queue and verify its assignment is still present.
 */
@@ -1477,7 +1566,8 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	require.False(t, db.ExclusiveWorkerAssigned())
 	rangeID := db.RangeID()
 
-	err = db.assignExclusiveWorker(t.Context())
+	require.NoError(t, db.assignExclusiveWorker())
+	_, err = db.RenewLease(t.Context())
 	require.NoError(t, err)
 	persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
 		NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
@@ -1485,9 +1575,9 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment())
 	require.Nil(t, persisted.TaskQueueInfo.GetExpiryTime())
-	require.Equal(t, rangeID, persisted.RangeID, "assignment preserves the writer's allocated ID block")
+	require.Equal(t, rangeID+1, persisted.RangeID, "assignment bumps the range to fence a concurrent takeover")
 
-	err = db.assignExclusiveWorker(t.Context())
+	err = db.assignExclusiveWorker()
 	require.ErrorAs(t, err, new(*serviceerror.Internal))
 	require.True(t, db.ExclusiveWorkerAssigned())
 	require.Equal(t, persisted.RangeID, db.RangeID())
@@ -1497,4 +1587,70 @@ func TestSingleSessionAssignmentPersists(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, reloaded.ExclusiveWorkerAssigned())
 	require.NoError(t, reloaded.SyncState(t.Context()))
+}
+
+// failUpdateTaskQueueStore fails the next failures UpdateTaskQueue calls with Unavailable.
+type failUpdateTaskQueueStore struct {
+	persistence.TaskManager
+	failures atomic.Int32
+}
+
+func (s *failUpdateTaskQueueStore) UpdateTaskQueue(ctx context.Context, request *persistence.UpdateTaskQueueRequest) (*persistence.UpdateTaskQueueResponse, error) {
+	if s.failures.Add(-1) >= 0 {
+		return nil, serviceerror.NewUnavailable("injected failure")
+	}
+	return s.TaskManager.UpdateTaskQueue(ctx, request)
+}
+
+// getTaskQueueHookStore runs afterGet once, after the first GetTaskQueue returns and before the caller's next call.
+type getTaskQueueHookStore struct {
+	persistence.TaskManager
+	afterGet func()
+}
+
+func (s *getTaskQueueHookStore) GetTaskQueue(ctx context.Context, request *persistence.GetTaskQueueRequest) (*persistence.GetTaskQueueResponse, error) {
+	response, err := s.TaskManager.GetTaskQueue(ctx, request)
+	if hook := s.afterGet; hook != nil {
+		s.afterGet = nil
+		hook()
+	}
+	return response, err
+}
+
+/*
+TestSingleSessionAssignmentSurvivesTakeover tests that an assignment written during a partition takeover is not lost:
+ 1. Old owner A loads an unassigned sticky workflow queue.
+ 2. New owner B starts taking it over and reads the row, still unassigned.
+ 3. Before B writes its takeover, A persists the assignment, which bumps the range.
+ 4. B's takeover write is conditioned on the range it read, so it fails and the assignment survives.
+*/
+func TestSingleSessionAssignmentSurvivesTakeover(t *testing.T) {
+	t.Parallel()
+	tv := testvars.New(t)
+	logger := log.NewTestLogger()
+	store := newTestTaskManager(logger)
+	partition := newTestTaskQueue(tv.NamespaceID().String(), tv.TaskQueue().GetName(), enumspb.TASK_QUEUE_TYPE_WORKFLOW).StickyPartition(tv.StickyTaskQueue().GetName())
+	queue := UnversionedQueueKey(partition)
+	cfg := newTaskQueueConfig(partition.TaskQueue(), NewConfig(dynamicconfig.NewNoopCollection()), tv.NamespaceName())
+
+	oldOwner := newTaskQueueDB(cfg, store, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err := oldOwner.RenewLease(t.Context())
+	require.NoError(t, err)
+
+	var assignErr error
+	hooked := &getTaskQueueHookStore{TaskManager: store, afterGet: func() {
+		if assignErr = oldOwner.assignExclusiveWorker(); assignErr == nil {
+			_, assignErr = oldOwner.RenewLease(t.Context())
+		}
+	}}
+	newOwner := newTaskQueueDB(cfg, hooked, queue, logger, metrics.NoopMetricsHandler, false)
+	_, err = newOwner.RenewLease(t.Context())
+	require.NoError(t, assignErr, "the old owner's assignment write succeeds: it still holds the range")
+	require.ErrorAs(t, err, new(*persistence.ConditionFailedError), "the takeover was conditioned on the range before the assignment")
+
+	persisted, err := store.GetTaskQueue(t.Context(), &persistence.GetTaskQueueRequest{
+		NamespaceID: queue.NamespaceId(), TaskQueue: queue.PersistenceName(), TaskType: queue.TaskType(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, persisted.TaskQueueInfo.GetExclusiveWorkerAssignment(), "the takeover must not erase the assignment")
 }

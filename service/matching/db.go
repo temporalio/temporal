@@ -118,7 +118,9 @@ func (db *taskQueueDB) ExclusiveWorkerAssigned() bool {
 	return db.exclusiveWorkerAssignment != nil
 }
 
-func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context) error {
+// assignExclusiveWorker records the exclusive worker assignment in memory. The task writer then persists it by renewing
+// the lease: the range bump keeps a concurrent takeover, which writes conditioned on the range it read, from erasing it.
+func (db *taskQueueDB) assignExclusiveWorker() error {
 	db.Lock()
 	defer db.Unlock()
 	if db.exclusiveWorkerAssignment != nil {
@@ -129,10 +131,9 @@ func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context) error {
 	}
 	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
 	db.lastChange = time.Now()
-	// TODO (Shivam): Protect against a delayed scanner deleting this record using a pre-assignment
-	// snapshot with the same RangeID. Keep the range unchanged here so the writer retains its ID block.
-	// Not super urgent to fix since the probability of this happening is quite low.
-	return db.updateTaskQueueLocked(ctx, false)
+	// TODO (Shivam): If the writer never renews the lease (the caller gave up before handing it over, or the renewal
+	// failed), the next SyncState persists the assignment without a range bump, which a concurrent takeover can erase.
+	return nil
 }
 
 // RangeID returns the current persistence view of rangeID
