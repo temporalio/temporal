@@ -6,6 +6,7 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -87,6 +88,9 @@ type (
 		// After construction, limiters should only be accessed under matcherData lock.
 		limiters []fc.Limiter
 		fcTx     *fc.Tx
+		// queueType is the type of the task queue this task is dispatched from, set with the
+		// limiters. Used to say which kind of task holds a concurrency slot.
+		queueType enumspb.TaskQueueType
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult
@@ -297,10 +301,9 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 	return pri, createTime
 }
 
-// SlotOwner implements fc.fcTask interface.
-// Concurrency limiters are only attached to activity tasks today, so a task with a persisted task
-// info is a workflow activity, or a standalone activity when it carries a CHASM component ref.
-// TODO(fc): take the kind from the task queue type once workflow or Nexus tasks get limiters.
+// SlotOwner implements fc.fcTask interface. The kind is set only when it's known: a standalone
+// activity carries a CHASM component ref, and a workflow activity comes from an activity task
+// queue. Anything else is recorded with SLOT_OWNER_KIND_UNSPECIFIED and its IDs.
 func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
 	if task.event == nil {
 		return nil
@@ -317,11 +320,15 @@ func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
 			Kind:       enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
 		}
 	}
+	kind := enumsspb.SLOT_OWNER_KIND_UNSPECIFIED
+	if task.queueType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		kind = enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY
+	}
 	return &taskqueuespb.SlotOwner{
 		BusinessId:       data.GetWorkflowId(),
 		RunId:            data.GetRunId(),
 		ScheduledEventId: data.GetScheduledEventId(),
-		Kind:             enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
+		Kind:             kind,
 	}
 }
 
