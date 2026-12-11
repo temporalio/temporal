@@ -14,6 +14,7 @@ import (
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	workflowspb "go.temporal.io/server/api/workflow/v1"
 	"go.temporal.io/server/chasm"
+	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
 	chasmworkflow "go.temporal.io/server/chasm/lib/workflow"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common"
@@ -78,6 +79,7 @@ import (
 	"go.temporal.io/server/service/history/api/signalworkflow"
 	"go.temporal.io/server/service/history/api/startworkflow"
 	"go.temporal.io/server/service/history/api/terminateworkflow"
+	"go.temporal.io/server/service/history/api/unbindsession"
 	"go.temporal.io/server/service/history/api/unpauseactivity"
 	"go.temporal.io/server/service/history/api/unpauseworkflow"
 	"go.temporal.io/server/service/history/api/updateactivityoptions"
@@ -105,7 +107,9 @@ import (
 
 type (
 	engineOptions struct {
-		workflowResendScheduler workflowresend.Scheduler
+		workflowResendScheduler         workflowresend.Scheduler
+		destinationThrottled            chasmnexus.DestinationThrottledFn
+		replicationReadBufferSerializer serialization.Serializer
 	}
 
 	// EngineOption adds optional history engine dependencies without adding required parameters.
@@ -159,6 +163,7 @@ type (
 		replicationProgressCache   replication.ProgressCache
 		syncStateRetriever         replication.SyncStateRetriever
 		outboundQueueCBPool        *circuitbreakerpool.OutboundQueueCircuitBreakerPool
+		destinationThrottled       chasmnexus.DestinationThrottledFn
 		testHooks                  testhooks.TestHooks
 	}
 )
@@ -167,6 +172,22 @@ type (
 func WithWorkflowResendScheduler(scheduler workflowresend.Scheduler) EngineOption {
 	return func(options *engineOptions) {
 		options.workflowResendScheduler = scheduler
+	}
+}
+
+// WithDestinationThrottled reports caller RPS throttling in Describe responses.
+func WithDestinationThrottled(fn chasmnexus.DestinationThrottledFn) EngineOption {
+	return func(options *engineOptions) {
+		options.destinationThrottled = fn
+	}
+}
+
+// WithReplicationReadBufferSerializer sets the serializer the replication read buffer holds queue
+// rows with. It must round-trip every replication task type persistence returns. Defaults to the
+// engine serializer.
+func WithReplicationReadBufferSerializer(serializer serialization.Serializer) EngineOption {
+	return func(options *engineOptions) {
+		options.replicationReadBufferSerializer = serializer
 	}
 }
 
@@ -262,6 +283,7 @@ func NewEngineWithShardContext(
 		replicationProgressCache:   replicationProgressCache,
 		syncStateRetriever:         syncStateRetriever,
 		outboundQueueCBPool:        outboundQueueCBPool,
+		destinationThrottled:       engineOptions.destinationThrottled,
 		testHooks:                  testHooks,
 		chasmEngine:                chasmEngine,
 		versionCache:               versionCache,
@@ -278,6 +300,10 @@ func NewEngineWithShardContext(
 	historyEngImpl.eventsReapplier = ndc.NewEventsReapplier(shard.StateMachineRegistry(), shard.ChasmWorkflowRegistry(), shard.GetMetricsHandler(), logger)
 
 	if shard.GetClusterMetadata().IsGlobalNamespaceEnabled() {
+		readBufferSerializer := serializer
+		if engineOptions.replicationReadBufferSerializer != nil {
+			readBufferSerializer = engineOptions.replicationReadBufferSerializer
+		}
 		historyEngImpl.replicationAckMgr = replication.NewAckManager(
 			shard,
 			workflowCache,
@@ -285,6 +311,7 @@ func NewEngineWithShardContext(
 			replicationProgressCache,
 			executionManager,
 			syncStateRetriever,
+			readBufferSerializer,
 			logger,
 		)
 		historyEngImpl.nDCHistoryReplicator = ndc.NewHistoryReplicator(
@@ -453,6 +480,7 @@ func (e *historyEngineImpl) StartWorkflowExecution(
 		e.versionCache,
 		e.workerDeploymentClient.SignalVersionReactivation,
 		api.NewWorkflowLeaseAndContext,
+		/* allowDerivedRunID */ true,
 	)
 	if err != nil {
 		return nil, err
@@ -553,6 +581,13 @@ func (e *historyEngineImpl) ResetStickyTaskQueue(
 	return resetstickytaskqueue.Invoke(ctx, resetRequest, e.shardContext, e.workflowConsistencyChecker)
 }
 
+func (e *historyEngineImpl) UnbindSession(
+	ctx context.Context,
+	request *historyservice.UnbindSessionRequest,
+) (*historyservice.UnbindSessionResponse, error) {
+	return unbindsession.Invoke(ctx, request, e.shardContext, e.workflowConsistencyChecker)
+}
+
 // DescribeWorkflowExecution returns information about the specified workflow execution.
 func (e *historyEngineImpl) DescribeWorkflowExecution(
 	ctx context.Context,
@@ -565,6 +600,7 @@ func (e *historyEngineImpl) DescribeWorkflowExecution(
 		e.workflowConsistencyChecker,
 		e.persistenceVisibilityMgr,
 		e.outboundQueueCBPool,
+		e.destinationThrottled,
 	)
 }
 
@@ -937,7 +973,7 @@ func (e *historyEngineImpl) NotifyFastForwardUpdate(
 		// Always set by NewEngineWithShardContext; a nil here means a hand-built engine.
 		// Fast-forward notification is best-effort (waiters re-poll on timeout), so log and
 		// skip rather than panic.
-		e.logger.Warn("fastForwardNotifier is not configured; skipping fast-forward notification",
+		e.logger.Warn("fastForwardNotifier is not configured; skipping time skipping fast-forward notification",
 			tag.WorkflowNamespaceID(key.NamespaceID),
 			tag.WorkflowID(key.WorkflowID))
 		return

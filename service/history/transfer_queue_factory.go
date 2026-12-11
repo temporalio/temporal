@@ -1,6 +1,8 @@
 package history
 
 import (
+	"go.temporal.io/server/chasm/lib/flowcontrol/concurrency"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/client"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
@@ -27,17 +29,19 @@ type (
 
 		QueueFactoryBaseParams
 
-		ClientBean             client.Bean
-		SdkClientFactory       sdk.ClientFactory
-		HistoryRawClient       resource.HistoryRawClient
-		MatchingRawClient      resource.MatchingRawClient
-		VisibilityManager      manager.VisibilityManager
-		VersionMembershipCache worker_versioning.VersionMembershipAndReactivationStatusCache
+		ClientBean               client.Bean
+		SdkClientFactory         sdk.ClientFactory
+		HistoryRawClient         resource.HistoryRawClient
+		MatchingRawClient        resource.MatchingRawClient
+		ConcurrencyServiceClient fcpb.ConcurrencyServiceClient
+		VisibilityManager        manager.VisibilityManager
+		VersionMembershipCache   worker_versioning.VersionMembershipAndReactivationStatusCache
 	}
 
 	transferQueueFactory struct {
 		transferQueueFactoryParams
 		QueueFactoryBase
+		concurrencyBatchingClient fcpb.ConcurrencyServiceClient
 	}
 )
 
@@ -46,6 +50,12 @@ func NewTransferQueueFactory(
 ) QueueFactory {
 	return &transferQueueFactory{
 		transferQueueFactoryParams: params,
+		concurrencyBatchingClient: concurrency.NewBatchingClient(
+			params.ConcurrencyServiceClient,
+			params.Config.FlowControlClientBatcherOptions(),
+			params.TimeSource,
+			nil, // history only releases, it doesn't cache limiter state
+		),
 		QueueFactoryBase: QueueFactoryBase{
 			HostScheduler: queues.NewScheduler(
 				params.ClusterMetadata.GetCurrentClusterName(),
@@ -107,11 +117,19 @@ func (f *transferQueueFactory) CreateQueue(
 		metricsHandler,
 	)
 
+	shardScheduler = queues.NewNamespaceStateGateScheduler(
+		shardScheduler,
+		f.NamespaceRegistry,
+		queues.IsExemptFromNamespaceStateGate,
+		metricsHandler,
+	)
+
 	rescheduler := queues.NewRescheduler(
 		shardScheduler,
 		shardContext.GetTimeSource(),
 		logger,
 		metricsHandler,
+		f.ThrottleState,
 	)
 
 	activeExecutor := newTransferQueueActiveTaskExecutor(
@@ -123,6 +141,7 @@ func (f *transferQueueFactory) CreateQueue(
 		f.Config,
 		f.HistoryRawClient,
 		f.MatchingRawClient,
+		f.concurrencyBatchingClient,
 		f.VisibilityManager,
 		f.ChasmEngine,
 		f.VersionMembershipCache,
@@ -173,6 +192,7 @@ func (f *transferQueueFactory) CreateQueue(
 		f.Config.TaskDLQUnexpectedErrorAttempts,
 		f.Config.TaskDLQInternalErrors,
 		f.Config.TaskDLQErrorPattern,
+		f.ThrottleState,
 	)
 	return queues.NewImmediateQueue(
 		shardContext,
@@ -201,6 +221,10 @@ func (f *transferQueueFactory) CreateQueue(
 			MoveGroupTaskCountBase:              f.Config.QueueMoveGroupTaskCountBase,
 			MoveGroupTaskCountMultiplier:        f.Config.QueueMoveGroupTaskCountMultiplier,
 			ShrinkPredicateMaxPendingKeys:       f.Config.QueueShrinkPredicateMaxPendingKeys,
+			RangeCompleteBatchSize:              f.Config.QueueRangeCompleteBatchSize,
+			RangeCompleteTimeout:                f.Config.QueueRangeCompleteTimeout,
+			RangeCompleteBelowPersistedState:    f.Config.QueueRangeCompleteBelowPersistedState,
+			CompactQueueState:                   f.Config.EnableQueueStateCompaction,
 		},
 		f.HostReaderRateLimiter,
 		queues.GrouperNamespaceID{},

@@ -19,6 +19,10 @@ const (
  db_record_version = :db_record_version, next_event_id = :next_event_id, last_write_version = :last_write_version, data = :data, data_encoding = :data_encoding, state = :state, state_encoding = :state_encoding
  WHERE shard_id = :shard_id AND namespace_id = :namespace_id AND workflow_id = :workflow_id AND run_id = :run_id`
 
+	updateExecutionWithConditionQuery = updateExecutionQuery + `
+ AND ((CAST(:db_record_version AS BIGINT) != 0 AND db_record_version = CAST(:db_record_version AS BIGINT) - 1)
+      OR (CAST(:db_record_version AS BIGINT) = 0 AND next_event_id = :condition))`
+
 	getExecutionQuery = `SELECT ` + executionsColumns + ` FROM executions
  WHERE shard_id = $1 AND namespace_id = $2 AND workflow_id = $3 AND run_id = $4`
 
@@ -86,6 +90,11 @@ namespace_id = :namespace_id
 
 	deleteHistoryImmediateTaskQuery       = `DELETE FROM history_immediate_tasks WHERE shard_id = $1 AND category_id = $2 AND task_id = $3`
 	rangeDeleteHistoryImmediateTasksQuery = `DELETE FROM history_immediate_tasks WHERE shard_id = $1 AND category_id = $2 AND task_id >= $3 AND task_id < $4`
+	// In every *LimitQuery, ARRAY() runs the subquery once, so LIMIT bounds the delete. FOR UPDATE makes a
+	// concurrent deleter's rows get skipped rather than counted, so a short batch means the range is empty.
+	rangeDeleteHistoryImmediateTasksLimitQuery = `DELETE FROM history_immediate_tasks WHERE ctid = ANY(ARRAY(
+  SELECT ctid FROM history_immediate_tasks WHERE shard_id = $1 AND category_id = $2 AND task_id >= $3 AND task_id < $4
+  ORDER BY task_id LIMIT $5 FOR UPDATE))`
 
 	createHistoryScheduledTasksQuery = `INSERT INTO history_scheduled_tasks (shard_id, category_id, visibility_timestamp, task_id, data, data_encoding)
   VALUES (:shard_id, :category_id, :visibility_timestamp, :task_id, :data, :data_encoding)`
@@ -93,12 +102,16 @@ namespace_id = :namespace_id
 	getHistoryScheduledTasksQuery = `SELECT visibility_timestamp, task_id, data, data_encoding FROM history_scheduled_tasks 
   WHERE shard_id = $1 
   AND category_id = $2 
-  AND ((visibility_timestamp >= $3 AND task_id >= $4) OR visibility_timestamp > $5) 
-  AND visibility_timestamp < $6
-  ORDER BY visibility_timestamp,task_id LIMIT $7`
+  AND (visibility_timestamp, task_id) >= ($3, $4)
+  AND visibility_timestamp < $5
+  ORDER BY visibility_timestamp,task_id LIMIT $6`
 
 	deleteHistoryScheduledTaskQuery       = `DELETE FROM history_scheduled_tasks WHERE shard_id = $1 AND category_id = $2 AND visibility_timestamp = $3 AND task_id = $4`
 	rangeDeleteHistoryScheduledTasksQuery = `DELETE FROM history_scheduled_tasks WHERE shard_id = $1 AND category_id = $2 AND visibility_timestamp >= $3 AND visibility_timestamp < $4`
+
+	rangeDeleteHistoryScheduledTasksLimitQuery = `DELETE FROM history_scheduled_tasks WHERE ctid = ANY(ARRAY(
+  SELECT ctid FROM history_scheduled_tasks WHERE shard_id = $1 AND category_id = $2 AND visibility_timestamp >= $3 AND visibility_timestamp < $4
+  ORDER BY visibility_timestamp, task_id LIMIT $5 FOR UPDATE))`
 
 	createTransferTasksQuery = `INSERT INTO transfer_tasks(shard_id, task_id, data, data_encoding) 
  VALUES(:shard_id, :task_id, :data, :data_encoding)`
@@ -108,6 +121,10 @@ namespace_id = :namespace_id
 
 	deleteTransferTaskQuery      = `DELETE FROM transfer_tasks WHERE shard_id = $1 AND task_id = $2`
 	rangeDeleteTransferTaskQuery = `DELETE FROM transfer_tasks WHERE shard_id = $1 AND task_id >= $2 AND task_id < $3`
+
+	rangeDeleteTransferTaskLimitQuery = `DELETE FROM transfer_tasks WHERE ctid = ANY(ARRAY(
+  SELECT ctid FROM transfer_tasks WHERE shard_id = $1 AND task_id >= $2 AND task_id < $3
+  ORDER BY task_id LIMIT $4 FOR UPDATE))`
 
 	createTimerTasksQuery = `INSERT INTO timer_tasks (shard_id, visibility_timestamp, task_id, data, data_encoding)
   VALUES (:shard_id, :visibility_timestamp, :task_id, :data, :data_encoding)`
@@ -121,6 +138,10 @@ namespace_id = :namespace_id
 	deleteTimerTaskQuery      = `DELETE FROM timer_tasks WHERE shard_id = $1 AND visibility_timestamp = $2 AND task_id = $3`
 	rangeDeleteTimerTaskQuery = `DELETE FROM timer_tasks WHERE shard_id = $1 AND visibility_timestamp >= $2 AND visibility_timestamp < $3`
 
+	rangeDeleteTimerTaskLimitQuery = `DELETE FROM timer_tasks WHERE ctid = ANY(ARRAY(
+  SELECT ctid FROM timer_tasks WHERE shard_id = $1 AND visibility_timestamp >= $2 AND visibility_timestamp < $3
+  ORDER BY visibility_timestamp, task_id LIMIT $4 FOR UPDATE))`
+
 	createReplicationTasksQuery = `INSERT INTO replication_tasks (shard_id, task_id, data, data_encoding) 
   VALUES(:shard_id, :task_id, :data, :data_encoding)`
 
@@ -129,6 +150,10 @@ shard_id = $1 AND task_id >= $2 AND task_id < $3 ORDER BY task_id LIMIT $4`
 
 	deleteReplicationTaskQuery      = `DELETE FROM replication_tasks WHERE shard_id = $1 AND task_id = $2`
 	rangeDeleteReplicationTaskQuery = `DELETE FROM replication_tasks WHERE shard_id = $1 AND task_id >= $2 AND task_id < $3`
+
+	rangeDeleteReplicationTaskLimitQuery = `DELETE FROM replication_tasks WHERE ctid = ANY(ARRAY(
+  SELECT ctid FROM replication_tasks WHERE shard_id = $1 AND task_id >= $2 AND task_id < $3
+  ORDER BY task_id LIMIT $4 FOR UPDATE))`
 
 	getReplicationTasksDLQQuery = `SELECT task_id, data, data_encoding FROM replication_tasks_dlq WHERE 
 source_cluster_name = $1 AND
@@ -145,6 +170,10 @@ ORDER BY task_id LIMIT $5`
 
 	deleteVisibilityTaskQuery      = `DELETE FROM visibility_tasks WHERE shard_id = $1 AND task_id = $2`
 	rangeDeleteVisibilityTaskQuery = `DELETE FROM visibility_tasks WHERE shard_id = $1 AND task_id >= $2 AND task_id < $3`
+
+	rangeDeleteVisibilityTaskLimitQuery = `DELETE FROM visibility_tasks WHERE ctid = ANY(ARRAY(
+  SELECT ctid FROM visibility_tasks WHERE shard_id = $1 AND task_id >= $2 AND task_id < $3
+  ORDER BY task_id LIMIT $4 FOR UPDATE))`
 
 	bufferedEventsColumns     = `shard_id, namespace_id, workflow_id, run_id, data, data_encoding`
 	createBufferedEventsQuery = `INSERT INTO buffered_events(` + bufferedEventsColumns + `)
@@ -199,6 +228,17 @@ func (pdb *db) UpdateExecutions(
 	return pdb.NamedExecContext(ctx,
 		updateExecutionQuery,
 		row,
+	)
+}
+
+// UpdateExecutionsWithCondition conditionally updates a single row in executions table
+func (pdb *db) UpdateExecutionsWithCondition(
+	ctx context.Context,
+	update *sqlplugin.ExecutionsUpdate,
+) (sql.Result, error) {
+	return pdb.NamedExecContext(ctx,
+		updateExecutionWithConditionQuery,
+		update,
 	)
 }
 
@@ -498,6 +538,16 @@ func (pdb *db) RangeDeleteFromHistoryImmediateTasks(
 	ctx context.Context,
 	filter sqlplugin.HistoryImmediateTasksRangeFilter,
 ) (sql.Result, error) {
+	if filter.PageSize > 0 {
+		return pdb.ExecContext(ctx,
+			rangeDeleteHistoryImmediateTasksLimitQuery,
+			filter.ShardID,
+			filter.CategoryID,
+			filter.InclusiveMinTaskID,
+			filter.ExclusiveMaxTaskID,
+			filter.PageSize,
+		)
+	}
 	return pdb.ExecContext(ctx,
 		rangeDeleteHistoryImmediateTasksQuery,
 		filter.ShardID,
@@ -537,7 +587,6 @@ func (pdb *db) RangeSelectFromHistoryScheduledTasks(
 		filter.CategoryID,
 		filter.InclusiveMinVisibilityTimestamp,
 		filter.InclusiveMinTaskID,
-		filter.InclusiveMinVisibilityTimestamp,
 		filter.ExclusiveMaxVisibilityTimestamp,
 		filter.PageSize,
 	); err != nil {
@@ -571,6 +620,16 @@ func (pdb *db) RangeDeleteFromHistoryScheduledTasks(
 ) (sql.Result, error) {
 	filter.InclusiveMinVisibilityTimestamp = pdb.converter.ToPostgreSQLDateTime(filter.InclusiveMinVisibilityTimestamp)
 	filter.ExclusiveMaxVisibilityTimestamp = pdb.converter.ToPostgreSQLDateTime(filter.ExclusiveMaxVisibilityTimestamp)
+	if filter.PageSize > 0 {
+		return pdb.ExecContext(ctx,
+			rangeDeleteHistoryScheduledTasksLimitQuery,
+			filter.ShardID,
+			filter.CategoryID,
+			filter.InclusiveMinVisibilityTimestamp,
+			filter.ExclusiveMaxVisibilityTimestamp,
+			filter.PageSize,
+		)
+	}
 	return pdb.ExecContext(ctx,
 		rangeDeleteHistoryScheduledTasksQuery,
 		filter.ShardID,
@@ -628,6 +687,15 @@ func (pdb *db) RangeDeleteFromTransferTasks(
 	ctx context.Context,
 	filter sqlplugin.TransferTasksRangeFilter,
 ) (sql.Result, error) {
+	if filter.PageSize > 0 {
+		return pdb.ExecContext(ctx,
+			rangeDeleteTransferTaskLimitQuery,
+			filter.ShardID,
+			filter.InclusiveMinTaskID,
+			filter.ExclusiveMaxTaskID,
+			filter.PageSize,
+		)
+	}
 	return pdb.ExecContext(ctx,
 		rangeDeleteTransferTaskQuery,
 		filter.ShardID,
@@ -697,6 +765,15 @@ func (pdb *db) RangeDeleteFromTimerTasks(
 ) (sql.Result, error) {
 	filter.InclusiveMinVisibilityTimestamp = pdb.converter.ToPostgreSQLDateTime(filter.InclusiveMinVisibilityTimestamp)
 	filter.ExclusiveMaxVisibilityTimestamp = pdb.converter.ToPostgreSQLDateTime(filter.ExclusiveMaxVisibilityTimestamp)
+	if filter.PageSize > 0 {
+		return pdb.ExecContext(ctx,
+			rangeDeleteTimerTaskLimitQuery,
+			filter.ShardID,
+			filter.InclusiveMinVisibilityTimestamp,
+			filter.ExclusiveMaxVisibilityTimestamp,
+			filter.PageSize,
+		)
+	}
 	return pdb.ExecContext(ctx,
 		rangeDeleteTimerTaskQuery,
 		filter.ShardID,
@@ -800,6 +877,15 @@ func (pdb *db) RangeDeleteFromReplicationTasks(
 	ctx context.Context,
 	filter sqlplugin.ReplicationTasksRangeFilter,
 ) (sql.Result, error) {
+	if filter.PageSize > 0 {
+		return pdb.ExecContext(ctx,
+			rangeDeleteReplicationTaskLimitQuery,
+			filter.ShardID,
+			filter.InclusiveMinTaskID,
+			filter.ExclusiveMaxTaskID,
+			filter.PageSize,
+		)
+	}
 	return pdb.ExecContext(ctx,
 		rangeDeleteReplicationTaskQuery,
 		filter.ShardID,
@@ -913,6 +999,15 @@ func (pdb *db) RangeDeleteFromVisibilityTasks(
 	ctx context.Context,
 	filter sqlplugin.VisibilityTasksRangeFilter,
 ) (sql.Result, error) {
+	if filter.PageSize > 0 {
+		return pdb.ExecContext(ctx,
+			rangeDeleteVisibilityTaskLimitQuery,
+			filter.ShardID,
+			filter.InclusiveMinTaskID,
+			filter.ExclusiveMaxTaskID,
+			filter.PageSize,
+		)
+	}
 	return pdb.ExecContext(ctx,
 		rangeDeleteVisibilityTaskQuery,
 		filter.ShardID,

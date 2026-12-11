@@ -33,8 +33,11 @@ import (
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/primitives/timestamp"
 	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/server/service/worker/batcher"
 	"go.temporal.io/server/service/worker/dummy"
 	"go.temporal.io/server/service/worker/scheduler"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -383,9 +386,12 @@ func describeMutableState(c *cli.Context, clientFactory ClientFactory) (*adminse
 func AdminDeleteWorkflow(c *cli.Context, clientFactory ClientFactory, prompter *Prompter) error {
 	adminClient := clientFactory.AdminClient(c)
 
-	namespace, err := getRequiredOption(c, FlagNamespace)
-	if err != nil {
-		return err
+	namespaceID := c.String(FlagNamespaceID)
+	namespace := c.String(FlagNamespace)
+	// --namespace defaults to "default". With --namespace-id, send the name only if it was set explicitly,
+	// so that the default does not conflict with the ID.
+	if namespaceID != "" && !c.IsSet(FlagNamespace) {
+		namespace = ""
 	}
 	wid, err := getRequiredOption(c, FlagWorkflowID)
 	if err != nil {
@@ -393,14 +399,15 @@ func AdminDeleteWorkflow(c *cli.Context, clientFactory ClientFactory, prompter *
 	}
 	rid := c.String(FlagRunID)
 
-	msg := fmt.Sprintf("Namespace: %s WorkflowID: %s RunID: %s\nForce delete above workflow execution?", namespace, wid, rid)
+	msg := fmt.Sprintf("Namespace: %s NamespaceID: %s WorkflowID: %s RunID: %s\nForce delete above workflow execution?", namespace, namespaceID, wid, rid)
 	prompter.Prompt(msg)
 
 	ctx, cancel := newContext(c)
 	defer cancel()
 
 	resp, err := adminClient.DeleteWorkflowExecution(ctx, &adminservice.DeleteWorkflowExecutionRequest{
-		Namespace: namespace,
+		Namespace:   namespace,
+		NamespaceId: namespaceID,
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: wid,
 			RunId:      rid,
@@ -621,12 +628,12 @@ func AdminListGossipMembers(c *cli.Context, clientFactory ClientFactory) error {
 // AdminListClusterMembers outputs a list of cluster members
 func AdminListClusterMembers(c *cli.Context, clientFactory ClientFactory) error {
 	role, _ := StringToEnum(c.String(FlagClusterMembershipRole), enumsspb.ClusterMemberRole_value)
-	// TODO: refactor this: parseTime shouldn't be used for duration.
-	heartbeatFlag, err := parseTime(c.String(FlagFrom), time.Time{}, time.Now().UTC())
+	now := time.Now().UTC()
+	heartbeatSince, err := parseTime(c.String(FlagHeartbeatedWithin), now, now)
 	if err != nil {
 		return fmt.Errorf("unable to parse Heartbeat time: %s", err)
 	}
-	heartbeat := time.Duration(heartbeatFlag.UnixNano())
+	heartbeat := now.Sub(heartbeatSince)
 
 	adminClient := clientFactory.AdminClient(c)
 	ctx, cancel := newContext(c)
@@ -698,6 +705,16 @@ func AdminDescribeHistoryHost(c *cli.Context, clientFactory ClientFactory) error
 }
 
 func adminRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory, prompter *Prompter) error {
+	if c.Bool(FlagAllNamespaces) {
+		query := c.String(FlagVisibilityQuery)
+		if strings.TrimSpace(query) == "" {
+			return errors.New("--all-namespaces requires --query")
+		}
+		if err := batcher.ValidateAllNamespacesQuery(query); err != nil {
+			return fmt.Errorf("invalid --query for --all-namespaces: %w", err)
+		}
+		return AdminAllNamespacesBatchRefreshWorkflowTasks(c, clientFactory, prompter)
+	}
 	if c.IsSet(FlagVisibilityQuery) && c.IsSet(FlagWorkflowID) && c.IsSet(FlagRunID) {
 		return errors.New("setting parameter visibility query with workflow ID and run ID is not allowed")
 	}
@@ -768,13 +785,23 @@ func AdminBatchRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory,
 		return err
 	}
 
-	jobID := c.String(FlagJobID)
-	if jobID == "" {
-		jobID = fmt.Sprintf("batch-refresh-%d", time.Now().UnixNano())
+	jobID, err := refreshTasksJobID(c)
+	if err != nil {
+		return err
 	}
-
 	ctx, cancel := newContext(c)
 	defer cancel()
+
+	nsResp, err := workflowClient.DescribeNamespace(ctx, &workflowservice.DescribeNamespaceRequest{
+		Namespace: nsName,
+	})
+	if err != nil {
+		return fmt.Errorf("unable to describe namespace %q: %w", nsName, err)
+	}
+	clusterRole, err := clusterRoleForNamespace(ctx, adminClient, nsResp)
+	if err != nil {
+		return err
+	}
 
 	// Count workflows matching the query to confirm with user
 	countResp, err := workflowClient.CountWorkflowExecutions(ctx, &workflowservice.CountWorkflowExecutionsRequest{
@@ -785,11 +812,14 @@ func AdminBatchRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory,
 		return fmt.Errorf("unable to count workflow executions: %w", err)
 	}
 
-	msg := fmt.Sprintf("Will refresh tasks for %d execution(s) matching query %q in namespace %q. Continue Y/N?",
-		countResp.GetCount(), query, nsName)
+	msg := fmt.Sprintf("This cluster is %s for namespace %q. A batch workflow will be started in %q to refresh tasks for %d execution(s) matching query %q. Continue?",
+		clusterRole, nsName, primitives.SystemLocalNamespace, countResp.GetCount(), query)
 	prompter.Prompt(msg)
 
-	_, err = adminClient.StartAdminBatchOperation(ctx, &adminservice.StartAdminBatchOperationRequest{
+	// The confirmation can outlast ctx's deadline.
+	startCtx, startCancel := newContext(c)
+	defer startCancel()
+	resp, err := adminClient.StartAdminBatchOperation(startCtx, &adminservice.StartAdminBatchOperationRequest{
 		Namespace:       nsName,
 		VisibilityQuery: query,
 		JobId:           jobID,
@@ -804,8 +834,93 @@ func AdminBatchRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory,
 	}
 
 	// nolint:errcheck // assuming that write will succeed.
-	fmt.Fprintf(c.App.Writer, "Batch Refresh Workflow Tasks started successfully for Job ID: %s\n", jobID)
+	fmt.Fprintf(c.App.Writer, "Batch Refresh Workflow Tasks started successfully for Job ID: %s\n", resp.GetWorkflowId())
 	return nil
+}
+
+// AdminAllNamespacesBatchRefreshWorkflowTasks starts one batch job that refreshes workflow tasks for
+// the executions matching a query in all namespaces. It ignores --namespace, --workflow-id, and --run-id.
+func AdminAllNamespacesBatchRefreshWorkflowTasks(c *cli.Context, clientFactory ClientFactory, prompter *Prompter) error {
+	adminClient := clientFactory.AdminClient(c)
+
+	query, err := getRequiredOption(c, FlagVisibilityQuery)
+	if err != nil {
+		return err
+	}
+	reason, err := getRequiredOption(c, FlagReason)
+	if err != nil {
+		return err
+	}
+	jobID, err := refreshTasksJobID(c)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := newContext(c)
+	defer cancel()
+
+	// The batch lists executions with the Visibility Admin API, so count with it too.
+	countResp, err := adminClient.CountExecutions(ctx, &adminservice.CountExecutionsRequest{Query: query})
+	if err != nil {
+		return fmt.Errorf("unable to count executions: %w", err)
+	}
+
+	msg := fmt.Sprintf("A batch workflow will be started in %q to refresh tasks for %d execution(s) matching query %q in all namespaces, including %q.\n"+
+		"With --all-namespaces, --namespace, --workflow-id and --run-id are ignored.\n"+
+		"Reminder: use system or predefined search attributes to narrow the query down to only the necessary executions as much as possible.\n"+
+		"Continue?",
+		primitives.SystemLocalNamespace, countResp.GetCount(), query, primitives.SystemLocalNamespace)
+	prompter.Prompt(msg)
+
+	// The confirmation can outlast ctx's deadline.
+	startCtx, startCancel := newContext(c)
+	defer startCancel()
+	resp, err := adminClient.StartAdminBatchOperation(startCtx, &adminservice.StartAdminBatchOperationRequest{
+		VisibilityQuery: query,
+		JobId:           jobID,
+		Reason:          reason,
+		Identity:        getCurrentUserFromEnv(),
+		AllNamespaces:   true,
+		Operation: &adminservice.StartAdminBatchOperationRequest_RefreshTasksOperation{
+			RefreshTasksOperation: &adminservice.BatchOperationRefreshTasks{},
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("unable to start batch refresh workflow tasks: %w", err)
+	}
+
+	// nolint:errcheck // assuming that write will succeed.
+	fmt.Fprintf(c.App.Writer, "Batch Refresh Workflow Tasks started successfully for Job ID: %s\n", resp.GetWorkflowId())
+	return nil
+}
+
+func refreshTasksJobID(c *cli.Context) (string, error) {
+	jobID := c.String(FlagJobID)
+	if jobID == "" {
+		jobID = fmt.Sprintf("batch-refresh-%d", time.Now().UnixNano())
+	}
+	if strings.Contains(jobID, ":") {
+		return "", fmt.Errorf("job ID %q cannot contain ':'; use '-' or '_' instead", jobID)
+	}
+	return jobID, nil
+}
+
+// clusterRoleForNamespace reports whether the connected cluster is "active" or "passive" for the namespace.
+func clusterRoleForNamespace(
+	ctx context.Context,
+	adminClient adminservice.AdminServiceClient,
+	nsResp *workflowservice.DescribeNamespaceResponse,
+) (string, error) {
+	if !nsResp.GetIsGlobalNamespace() {
+		return "active", nil
+	}
+	clusterResp, err := adminClient.DescribeCluster(ctx, &adminservice.DescribeClusterRequest{})
+	if err != nil {
+		return "", fmt.Errorf("unable to describe cluster: %w", err)
+	}
+	if nsResp.GetReplicationConfig().GetActiveClusterName() != clusterResp.GetClusterName() {
+		return "passive", nil
+	}
+	return "active", nil
 }
 
 // AdminRebuildMutableState rebuild a workflow mutable state using persisted history events
@@ -1147,7 +1262,7 @@ func describeSchedulerChasmState(c *cli.Context, adminClient adminservice.AdminS
 		Execution: &commonpb.WorkflowExecution{WorkflowId: scheduleID},
 		Archetype: chasm.SchedulerArchetype,
 	})
-	if common.IsNotFoundError(err) {
+	if common.IsNotFoundError(err) || status.Code(err) == codes.NotFound {
 		return v2ScheduleStatus{}, nil
 	}
 	if err != nil {
@@ -1181,7 +1296,7 @@ func describeWorkflowTypeName(c *cli.Context, adminClient adminservice.AdminServ
 		Execution: &commonpb.WorkflowExecution{WorkflowId: workflowID},
 		Archetype: chasm.WorkflowArchetype,
 	})
-	if common.IsNotFoundError(err) {
+	if common.IsNotFoundError(err) || status.Code(err) == codes.NotFound {
 		return v1ScheduleStatus{}, nil
 	}
 	if err != nil {
