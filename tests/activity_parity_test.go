@@ -14,6 +14,7 @@ import (
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
+	historypb "go.temporal.io/api/history/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/temporal"
@@ -1578,10 +1579,11 @@ func (s *activityParityTestSuite) TestHandoff() {
 	// Start-to-close continues through handoff retry backoff and queue wait, and closes the activity if no activity retries remain.
 	s.Run("StartToCloseDuringRedispatch", func(s *activityParityTestSuite) {
 		for _, testCase := range []struct {
-			name          string
-			retryInterval time.Duration
-			maxAttempts   int32
-			trace         []model.Event
+			name                  string
+			retryInterval         time.Duration
+			maxAttempts           int32
+			expectTerminalTimeout bool
+			trace                 []model.Event
 		}{
 			{
 				name:          "backoff",
@@ -1596,10 +1598,11 @@ func (s *activityParityTestSuite) TestHandoff() {
 				trace:         []model.Event{model.Poll, model.FailRetryably, model.BackoffElapses, model.StartToCloseElapses},
 			},
 			{
-				name:          "backoff with activity retries exhausted",
-				retryInterval: time.Minute,
-				maxAttempts:   1,
-				trace:         []model.Event{model.Poll, model.FailRetryably, model.StartToCloseElapses},
+				name:                  "backoff with activity retries exhausted",
+				retryInterval:         time.Minute,
+				maxAttempts:           1,
+				expectTerminalTimeout: true,
+				trace:                 []model.Event{model.Poll, model.FailRetryably, model.StartToCloseElapses},
 			},
 		} {
 			s.Run(testCase.name, func(s *activityParityTestSuite) {
@@ -1613,7 +1616,7 @@ func (s *activityParityTestSuite) TestHandoff() {
 				}
 
 				check := func(t *testing.T, env *testcore.TestEnv, a parityActivity) {
-					if testCase.maxAttempts == 1 {
+					if testCase.expectTerminalTimeout {
 						require.Equal(t, activityTerminalOutcome{
 							status:     enumspb.ACTIVITY_EXECUTION_STATUS_TIMED_OUT,
 							retryState: enumspb.RETRY_STATE_MAXIMUM_ATTEMPTS_REACHED,
@@ -1647,7 +1650,21 @@ func (s *activityParityTestSuite) TestHandoff() {
 				s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 					t := s.T()
 					env := newActivityParityEnv(t)
-					check(t, env, newWFADriver(t, env, cfg).driveTrace(t, testCase.trace))
+					a := newWFADriver(t, env, cfg).driveTrace(t, testCase.trace)
+					check(t, env, a)
+					if testCase.expectTerminalTimeout {
+						timedOut := a.terminalEvent()
+						execution := &commonpb.WorkflowExecution{WorkflowId: a.workflowID, RunId: a.runID}
+						history := env.GetHistory(env.Namespace().String(), execution)
+						pickupIndex := slices.IndexFunc(history, func(event *historypb.HistoryEvent) bool {
+							return event.GetActivityTaskStartedEventAttributes().GetScheduledEventId() == a.scheduledEventID
+						})
+						require.NotEqual(t, -1, pickupIndex, "history must record the original activity pickup")
+						pickup := history[pickupIndex]
+						require.Less(t, pickup.GetEventId(), timedOut.GetEventId())
+						require.Equal(t, pickup.GetEventId(), timedOut.GetActivityTaskTimedOutEventAttributes().GetStartedEventId())
+						protorequire.ProtoEqual(t, a.taskResponse().GetStartedTime(), pickup.GetEventTime())
+					}
 				})
 
 				s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
@@ -1719,6 +1736,9 @@ func (s *activityParityTestSuite) TestHandoff() {
 			protorequire.ProtoEqual(t, first.GetCurrentAttemptScheduledTime(), next.GetCurrentAttemptScheduledTime())
 
 			assertStaleToken()
+			a.driveEvent(t, model.Heartbeat)
+			require.Equal(t, activityMarshalPayloads(activityRecordedHeartbeatDetails), a.activityInfo(t).LastHeartbeatDetails)
+
 			for _, event := range []model.Event{model.Handoff, model.Complete} {
 				a.driveEvent(t, event)
 			}
