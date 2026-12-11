@@ -166,7 +166,7 @@ func updateFn(c *Component, cctx chasm.MutableContext, creq chasmReq) ([]*fcpb.C
 		owners := it.req.GetReserveSlotOwners()
 		for j, slotID := range it.req.GetReserveSlots() {
 			var owner *taskqueuespb.SlotOwner
-			if j < len(owners) && proto.Size(owners[j]) > 0 {
+			if j < len(owners) && owners[j].GetKind() != enumsspb.SLOT_OWNER_KIND_UNSPECIFIED {
 				owner = owners[j] // empty owners are padding from client-side batching
 			}
 			success := c.reserve(slotID, owner, now, creq.reserveTimeout)
