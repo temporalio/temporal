@@ -750,35 +750,7 @@ message DescribeConcurrencyLimiterRequest {
 }
 
 message DescribeConcurrencyLimiterResponse {
-  // Configured limit (total slots) and its version.
-  temporal.api.taskqueue.v1.ConcurrencyLimit config = 1;
-  int64 config_version = 2;
-  // Slots available now, not counting expired reservations.
-  // available_slots = max(0, total_slots - committed_slots - reserved_slots); it's 0 when a
-  // lowered limit leaves more slots in use than total_slots.
-  int32 available_slots = 3;
-  // Slots reserved or committed. May include expired reservations that haven't been removed yet.
-  repeated Slot slots = 4;
-  // Generation of limiter state.
-  int64 generation = 5;
-  // Total slots: the configured limit.
-  int32 total_slots = 6;
-  // Committed slots.
-  int32 committed_slots = 7;
-  // Reserved slots, not counting expired reservations.
-  int32 reserved_slots = 8;
-
-  message Slot {
-    string slot_id = 1;
-    // Committed slots must be released; reserved slots expire on their own.
-    bool committed = 2;
-    // Expiry time for a reserved slot.
-    // (-- api-linter: core::0214::resource-expiry=disabled
-    //     aip.dev/not-precedent: Response field; there is no ttl input. --)
-    google.protobuf.Timestamp expire_time = 3;
-    // Task holding the slot, if known.
-    temporal.server.api.taskqueue.v1.SlotOwner owner = 4;
-  }
+  temporal.server.api.taskqueue.v1.ConcurrencyLimiterDescription limiter = 1;
 }
 
 message ReleaseConcurrencySlotsRequest {

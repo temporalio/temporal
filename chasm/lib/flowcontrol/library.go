@@ -34,7 +34,8 @@ func (l *library) Components() []*chasm.RegistrableComponent {
 	return []*chasm.RegistrableComponent{
 		chasm.NewRegistrableComponent[*concurrency.Component](
 			"concurrency_limiter",
-			// chasm.WithBusinessIDAlias("ConcurrencyLimiterId"), // TODO(fc): enable visibility?
+			// TODO(fc): enable visibility? This blocks the ability to list limiters.
+			// chasm.WithBusinessIDAlias("ConcurrencyLimiterId"),
 		),
 	}
 }

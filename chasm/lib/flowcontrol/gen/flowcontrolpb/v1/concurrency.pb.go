@@ -533,25 +533,8 @@ func (x *ConcurrencyServiceDescribeRequest) GetKey() string {
 }
 
 type ConcurrencyServiceDescribeResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Current limit and its version.
-	Config        *v1.ConcurrencyLimit `protobuf:"bytes,1,opt,name=config,proto3" json:"config,omitempty"`
-	ConfigVersion int64                `protobuf:"varint,2,opt,name=config_version,json=configVersion,proto3" json:"config_version,omitempty"`
-	// Slots available as of the server's current time, i.e. not counting expired reservations.
-	// available_slots = max(0, total_slots - committed_slots - reserved_slots); it's 0 when a
-	// lowered limit leaves more slots in use than total_slots.
-	AvailableSlots int32 `protobuf:"varint,3,opt,name=available_slots,json=availableSlots,proto3" json:"available_slots,omitempty"`
-	// Slots reserved or committed, including reservations that have expired but have not yet
-	// been removed (they're removed lazily on the next Batch).
-	Slots []*ConcurrencyState_Slot `protobuf:"bytes,4,rep,name=slots,proto3" json:"slots,omitempty"`
-	// Generation of limiter state.
-	Generation int64 `protobuf:"varint,5,opt,name=generation,proto3" json:"generation,omitempty"`
-	// Total slots: the configured limit.
-	TotalSlots int32 `protobuf:"varint,6,opt,name=total_slots,json=totalSlots,proto3" json:"total_slots,omitempty"`
-	// Committed slots.
-	CommittedSlots int32 `protobuf:"varint,7,opt,name=committed_slots,json=committedSlots,proto3" json:"committed_slots,omitempty"`
-	// Reserved slots, not counting expired reservations.
-	ReservedSlots int32 `protobuf:"varint,8,opt,name=reserved_slots,json=reservedSlots,proto3" json:"reserved_slots,omitempty"`
+	state         protoimpl.MessageState             `protogen:"open.v1"`
+	Limiter       *v11.ConcurrencyLimiterDescription `protobuf:"bytes,1,opt,name=limiter,proto3" json:"limiter,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -586,60 +569,11 @@ func (*ConcurrencyServiceDescribeResponse) Descriptor() ([]byte, []int) {
 	return file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawDescGZIP(), []int{6}
 }
 
-func (x *ConcurrencyServiceDescribeResponse) GetConfig() *v1.ConcurrencyLimit {
+func (x *ConcurrencyServiceDescribeResponse) GetLimiter() *v11.ConcurrencyLimiterDescription {
 	if x != nil {
-		return x.Config
+		return x.Limiter
 	}
 	return nil
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetConfigVersion() int64 {
-	if x != nil {
-		return x.ConfigVersion
-	}
-	return 0
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetAvailableSlots() int32 {
-	if x != nil {
-		return x.AvailableSlots
-	}
-	return 0
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetSlots() []*ConcurrencyState_Slot {
-	if x != nil {
-		return x.Slots
-	}
-	return nil
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetGeneration() int64 {
-	if x != nil {
-		return x.Generation
-	}
-	return 0
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetTotalSlots() int32 {
-	if x != nil {
-		return x.TotalSlots
-	}
-	return 0
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetCommittedSlots() int32 {
-	if x != nil {
-		return x.CommittedSlots
-	}
-	return 0
-}
-
-func (x *ConcurrencyServiceDescribeResponse) GetReservedSlots() int32 {
-	if x != nil {
-		return x.ReservedSlots
-	}
-	return 0
 }
 
 type ConcurrencyState_Slot struct {
@@ -772,19 +706,9 @@ const file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_rawD
 	"wakeTokens\"X\n" +
 	"!ConcurrencyServiceDescribeRequest\x12!\n" +
 	"\fnamespace_id\x18\x01 \x01(\tR\vnamespaceId\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\"\xa7\x03\n" +
-	"\"ConcurrencyServiceDescribeResponse\x12C\n" +
-	"\x06config\x18\x01 \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\x06config\x12%\n" +
-	"\x0econfig_version\x18\x02 \x01(\x03R\rconfigVersion\x12'\n" +
-	"\x0favailable_slots\x18\x03 \x01(\x05R\x0eavailableSlots\x12[\n" +
-	"\x05slots\x18\x04 \x03(\v2E.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.SlotR\x05slots\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x05 \x01(\x03R\n" +
-	"generation\x12\x1f\n" +
-	"\vtotal_slots\x18\x06 \x01(\x05R\n" +
-	"totalSlots\x12'\n" +
-	"\x0fcommitted_slots\x18\a \x01(\x05R\x0ecommittedSlots\x12%\n" +
-	"\x0ereserved_slots\x18\b \x01(\x05R\rreservedSlots2\xce\x04\n" +
+	"\x03key\x18\x02 \x01(\tR\x03key\"\x7f\n" +
+	"\"ConcurrencyServiceDescribeResponse\x12Y\n" +
+	"\alimiter\x18\x01 \x01(\v2?.temporal.server.api.taskqueue.v1.ConcurrencyLimiterDescriptionR\alimiter2\xce\x04\n" +
 	"\x12ConcurrencyService\x12\xb9\x01\n" +
 	"\x05Batch\x12N.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest\x1aO.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse\"\x0f\x8a\xb5\x18\x02\b\x01\xd2\xc3\x18\x05\x1a\x03key\x12\xb6\x01\n" +
 	"\x04Wait\x12M.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest\x1aN.temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse\"\x0f\x8a\xb5\x18\x02\b\x02\xd2\xc3\x18\x05\x1a\x03key\x12\xc2\x01\n" +
@@ -814,28 +738,28 @@ var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_goType
 	(*ConcurrencyState_Slot)(nil),              // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
 	(*v1.ConcurrencyLimit)(nil),                // 8: temporal.api.taskqueue.v1.ConcurrencyLimit
 	(*v11.SlotOwner)(nil),                      // 9: temporal.server.api.taskqueue.v1.SlotOwner
-	(*timestamppb.Timestamp)(nil),              // 10: google.protobuf.Timestamp
+	(*v11.ConcurrencyLimiterDescription)(nil),  // 10: temporal.server.api.taskqueue.v1.ConcurrencyLimiterDescription
+	(*timestamppb.Timestamp)(nil),              // 11: google.protobuf.Timestamp
 }
 var file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_depIdxs = []int32{
 	8,  // 0: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.config:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
 	7,  // 1: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.slots:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
 	8,  // 2: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest.config_update:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
 	9,  // 3: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest.reserve_slot_owners:type_name -> temporal.server.api.taskqueue.v1.SlotOwner
-	8,  // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeResponse.config:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
-	7,  // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeResponse.slots:type_name -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot
-	10, // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.expires:type_name -> google.protobuf.Timestamp
-	9,  // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.owner:type_name -> temporal.server.api.taskqueue.v1.SlotOwner
-	1,  // 8: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
-	3,  // 9: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
-	5,  // 10: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Describe:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeRequest
-	2,  // 11: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
-	4,  // 12: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
-	6,  // 13: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Describe:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeResponse
-	11, // [11:14] is the sub-list for method output_type
-	8,  // [8:11] is the sub-list for method input_type
-	8,  // [8:8] is the sub-list for extension type_name
-	8,  // [8:8] is the sub-list for extension extendee
-	0,  // [0:8] is the sub-list for field type_name
+	10, // 4: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeResponse.limiter:type_name -> temporal.server.api.taskqueue.v1.ConcurrencyLimiterDescription
+	11, // 5: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.expires:type_name -> google.protobuf.Timestamp
+	9,  // 6: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyState.Slot.owner:type_name -> temporal.server.api.taskqueue.v1.SlotOwner
+	1,  // 7: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchRequest
+	3,  // 8: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitRequest
+	5,  // 9: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Describe:input_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeRequest
+	2,  // 10: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Batch:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceBatchResponse
+	4,  // 11: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Wait:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceWaitResponse
+	6,  // 12: temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyService.Describe:output_type -> temporal.server.chasm.lib.flowcontrol.proto.v1.ConcurrencyServiceDescribeResponse
+	10, // [10:13] is the sub-list for method output_type
+	7,  // [7:10] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_chasm_lib_flowcontrol_proto_v1_concurrency_proto_init() }
