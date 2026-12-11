@@ -95,7 +95,8 @@ type (
 		initCtx            context.Context
 		initCancel         func()
 
-		cancelFairnessSub func()
+		cancelFairnessSub          func()
+		cancelConcurrencyLimitsSub func()
 
 		// rateLimitManager is used to manage the rate limit for task queues.
 		rateLimitManager *rateLimitManager
@@ -147,9 +148,13 @@ func newTaskQueuePartitionManager(
 	)
 	fcManager := newFCManager(
 		partition,
+		userDataManager,
 		rateLimitManager,
 		e.fcReadiness,
 	)
+	fcManager.concurrencyLimitsEnabled = func() bool {
+		return e.config.EnableTaskQueueConcurrencyLimits(ns.Name().String())
+	}
 
 	factories := e.taskHookFactories
 	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
@@ -277,6 +282,11 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 	pm.loadTime = time.Now()
 	pm.engine.updateTaskQueuePartitionGauge(pm.Namespace(), pm.partition, 1)
 	pm.rateLimitManager.Start()
+	if pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		_, pm.cancelConcurrencyLimitsSub = pm.engine.config.EnableTaskQueueConcurrencyLimitsSub(pm.ns.Name().String(), func(bool) {
+			pm.notifyQueuesOfConfigChange(physicalTaskQueueManager.RefreshLimiters)
+		})
+	}
 	pm.userDataManager.Start()
 	for _, hook := range pm.taskHooks {
 		hook.Start()
@@ -289,6 +299,9 @@ func (pm *taskQueuePartitionManagerImpl) Start() {
 // Stop does not unload the partition from matching engine. It is intended to be called by matching engine when
 // unloading the partition. For stopping and unloading a partition call unloadFromEngine instead.
 func (pm *taskQueuePartitionManagerImpl) Stop(unloadCause unloadCause) {
+	if pm.cancelConcurrencyLimitsSub != nil {
+		pm.cancelConcurrencyLimitsSub()
+	}
 	pm.initCancel()
 	queue, err := pm.defaultQueueFuture.Get(context.Background())
 	if err == nil {

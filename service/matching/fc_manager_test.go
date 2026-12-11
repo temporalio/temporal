@@ -7,6 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
@@ -38,7 +40,7 @@ func testPollForwarderBypassesFlowControl(t *testing.T, kind pollForwarderType) 
 
 	// Pause local dispatch.
 	rateLimit := &rateLimitManager{wholeQueueLimit: simplelimiter.MakeParams(0, 0)}
-	manager := newFCManager(taskQueue.RootPartition(), rateLimit, readiness)
+	manager := newFCManager(taskQueue.RootPartition(), &mockUserDataManager{}, rateLimit, readiness)
 	data := newMatcherData(cfg, log.NewNoopLogger(), ts, true, manager, func(syncMatchOutcome) {})
 	t.Cleanup(data.Stop)
 
@@ -130,7 +132,7 @@ func newGrantTestFCManager(t *testing.T, rateLimit *rateLimitManager, timeSource
 	partition := tqid.UnsafeTaskQueueFamily("test-namespace", "test-task-queue").TaskQueue(enumspb.TASK_QUEUE_TYPE_ACTIVITY).RootPartition()
 	readiness := fc.NewReadiness(timeSource, nil, fc.NewReadinessConfig(dynamicconfig.NewNoopCollection()))
 	t.Cleanup(readiness.Stop)
-	return newFCManager(partition, rateLimit, readiness)
+	return newFCManager(partition, &mockUserDataManager{}, rateLimit, readiness)
 }
 
 func TestEagerDispatchConsumesRateTokenForRegularDispatch(t *testing.T) {
@@ -190,4 +192,44 @@ func TestEagerDispatchConcurrentGrants(t *testing.T) {
 		total += <-results
 	}
 	require.Equal(t, int32(11), total)
+}
+
+func TestEagerDispatchBlocksConcurrencyLimitedQueues(t *testing.T) {
+	t.Parallel()
+
+	manager := newConcurrencyLimitedFCManager(t)
+	require.Zero(t, manager.grantEagerTokens(nil, 1))
+	manager.concurrencyLimitsEnabled = func() bool { return false }
+	require.Equal(t, int32(1), manager.grantEagerTokens(nil, 1), "blocked concurrency grants must not consume rate tokens")
+}
+
+func TestCHASMActivityBypassesQueueConcurrencyLimit(t *testing.T) {
+	t.Parallel()
+
+	manager := newConcurrencyLimitedFCManager(t)
+	task := newInternalTaskForSyncMatch(&persistencespb.TaskInfo{
+		ComponentRef: []byte("activity ref"),
+	}, nil, 0, nil)
+
+	limiters, err := manager.UpdateLimitersFromConfig(nil, task)
+	require.NoError(t, err)
+	require.Len(t, limiters, 1)
+	require.Equal(t, enumsspb.LIMITER_TYPE_LOCAL_RATE_LIMIT, limiters[0].Type)
+}
+
+func newConcurrencyLimitedFCManager(t *testing.T) *fcManager {
+	t.Helper()
+
+	manager := newGrantTestFCManager(t, &rateLimitManager{
+		wholeQueueLimit: simplelimiter.MakeParams(1, 0),
+	}, clock.NewEventTimeSource().Update(time.Now()))
+	manager.concurrencyLimitsEnabled = func() bool { return true }
+	manager.userDataManager = &mockUserDataManager{data: &persistencespb.VersionedTaskQueueUserData{Data: &persistencespb.TaskQueueUserData{
+		PerType: map[int32]*persistencespb.TaskQueueTypeUserData{
+			int32(enumspb.TASK_QUEUE_TYPE_ACTIVITY): {Config: &taskqueuepb.TaskQueueConfig{
+				QueueConcurrencyLimit: &taskqueuepb.ConcurrencyLimitConfig{ConcurrencyLimit: &taskqueuepb.ConcurrencyLimit{ConcurrentTasks: 10}},
+			}},
+		},
+	}}}
+	return manager
 }

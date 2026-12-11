@@ -100,12 +100,11 @@ type (
 		taskTrackerLock sync.Mutex
 		tasksAdded      map[priorityKey]*taskTracker
 		tasksDispatched map[priorityKey]*taskTracker
-		// tasksSyncMatched is kept out of GetStatsByPriority because TaskQueueStats is a public API
-		// proto and this rate is only used internally, for poller scaling decisions. Exposing it via
-		// DescribeTaskQueue would mean moving it there and adding a proto field.
+		// tasksSyncMatched tracks sync matches for internal poller scaling decisions.
 		tasksSyncMatched map[priorityKey]*taskTracker
-		// tasksRateLimited tracks rate-limit events in a sliding window for stats reporting.
-		tasksRateLimited *taskTracker
+		// These track flow control events in a sliding window for stats reporting.
+		tasksRateLimited        *taskTracker
+		tasksConcurrencyLimited *taskTracker
 	}
 )
 
@@ -163,6 +162,7 @@ func newPhysicalTaskQueueManager(
 		tasksDispatched:          make(map[priorityKey]*taskTracker),
 		tasksSyncMatched:         make(map[priorityKey]*taskTracker),
 		tasksRateLimited:         e.newTaskTracker(),
+		tasksConcurrencyLimited:  e.newTaskTracker(),
 		pollerScalingRateLimiter: quotas.NewDefaultOutgoingRateLimiter(pollerScalingRateLimitFn),
 		deploymentRegistrationCh: make(chan struct{}, 1),
 	}
@@ -532,8 +532,12 @@ func (c *physicalTaskQueueManagerImpl) MarkAlive() {
 // onBlocked records a rate-limit event.
 func (c *physicalTaskQueueManagerImpl) onBlocked(reason syncMatchOutcome) {
 	c.taskTrackerLock.Lock()
-	if reason == syncMatchRateLimited {
+	switch reason {
+	case syncMatchRateLimited:
 		c.tasksRateLimited.inc(1)
+	case syncMatchConcurrencyLimited:
+		c.tasksConcurrencyLimited.inc(1)
+	default:
 	}
 	c.taskTrackerLock.Unlock()
 }
@@ -645,10 +649,14 @@ func (c *physicalTaskQueueManagerImpl) GetStatsByPriority(includeRates bool) map
 			util.GetOrSetNew(stats, int32(pri)).TasksDispatchRate = tt.rate()
 		}
 		rateLimitingActive := c.tasksRateLimited.rate() > 0
+		concurrencyLimitingActive := c.tasksConcurrencyLimited.rate() > 0
 		c.taskTrackerLock.Unlock()
 
 		for _, s := range stats {
 			s.RateLimitingActive = rateLimitingActive
+			// TODO(fc): add back after this is in api:
+			// s.FlowControlActive = rateLimitingActive || concurrencyLimitingActive
+			_ = concurrencyLimitingActive
 		}
 	}
 
