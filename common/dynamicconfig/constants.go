@@ -3321,8 +3321,26 @@ the dlq (or will drop them if not enabled)`,
 	HistoryTaskDLQErrorPattern = NewGlobalStringSetting(
 		"history.TaskDLQErrorPattern",
 		"",
-		`HistoryTaskDLQErrorPattern specifies a regular expression. If a task processing error matches with this regex,
+		`Deprecated: use history.TaskDLQErrorRules instead; this key is still honored.
+HistoryTaskDLQErrorPattern specifies a regular expression. If a task processing error matches with this regex,
 that task will be sent to DLQ.`,
+	)
+	HistoryTaskDLQErrorRules = NewGlobalTypedSettingWithConverter(
+		"history.TaskDLQErrorRules",
+		ConvertTaskDLQErrorRules,
+		nil,
+		`HistoryTaskDLQErrorRules is a list of rules. A task whose processing error matches any rule is sent to DLQ.
+Fields of a rule (conditions are ANDed, unset conditions match any task):
+- ErrorPattern: required, Go regexp matched against the error message (unanchored).
+- Namespaces: namespace names.
+- TaskTypes: history task types, e.g. TASK_TYPE_TRANSFER_ACTIVITY_TASK.
+- MinAttempts: the failed attempt is at least this one. Attempts are counted in memory and restart
+  when the task is reloaded or its namespace fails over.
+- MinVisibilityDelay: time since the task's visibility timestamp is at least this long, e.g. "2h".
+- EndTimeUnixSeconds: required, Unix timestamp in seconds. The rule applies only before it.
+If any rule is corrupt (no ErrorPattern, invalid regexp, no EndTimeUnixSeconds, or a negative MinAttempts or
+MinVisibilityDelay), all rules are silently ignored.
+Has no effect unless history.TaskDLQEnabled is true.`,
 	)
 
 	MaxLocalParentWorkflowVerificationDuration = NewGlobalDurationSetting(

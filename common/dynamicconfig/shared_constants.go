@@ -1,9 +1,12 @@
 package dynamicconfig
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
 	"time"
 
+	enumsspb "go.temporal.io/server/api/enums/v1"
 	"go.temporal.io/server/common/primitives"
 )
 
@@ -371,4 +374,59 @@ var DefaultPeerHealthCheckSettings = PeerHealthCheckSettings{
 	SamplePercentage: 0.5,
 	FailureThreshold: 0.5,
 	MinFailedHosts:   2,
+}
+
+// TaskDLQErrorRule sends a history task to the DLQ when its processing error message matches
+// ErrorPattern and every condition that is set also holds. Unset conditions match any task.
+type TaskDLQErrorRule struct {
+	ErrorPattern string
+	Namespaces   []string
+	TaskTypes    []enumsspb.TaskType
+	// MinAttempts is compared with the in-memory attempt count, which restarts when the task is
+	// reloaded or its namespace fails over.
+	MinAttempts        int
+	MinVisibilityDelay time.Duration
+	// EndTimeUnixSeconds is a Unix timestamp in seconds. The rule applies only before it.
+	EndTimeUnixSeconds int64
+
+	errorRegexp *regexp.Regexp
+	compileErr  error
+}
+
+// Validate reports why the rule is corrupt. A rule that has already ended is not corrupt.
+func (r TaskDLQErrorRule) Validate() error {
+	if r.ErrorPattern == "" {
+		return errors.New("ErrorPattern is required")
+	}
+	if r.compileErr != nil {
+		return fmt.Errorf("invalid ErrorPattern: %w", r.compileErr)
+	}
+	if r.EndTimeUnixSeconds <= 0 {
+		return errors.New("EndTimeUnixSeconds is required")
+	}
+	if r.MinAttempts < 0 {
+		return errors.New("MinAttempts must not be negative")
+	}
+	if r.MinVisibilityDelay < 0 {
+		return errors.New("MinVisibilityDelay must not be negative")
+	}
+	return nil
+}
+
+// ValidateTaskDLQErrorRules reports the first corrupt rule. History ignores all rules when any is corrupt.
+func ValidateTaskDLQErrorRules(rules []TaskDLQErrorRule) error {
+	for i, rule := range rules {
+		if err := rule.Validate(); err != nil {
+			return fmt.Errorf("rule %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
+func (r TaskDLQErrorRule) EndTime() time.Time {
+	return time.Unix(r.EndTimeUnixSeconds, 0)
+}
+
+func (r TaskDLQErrorRule) MatchesError(errMsg string) bool {
+	return r.errorRegexp != nil && r.errorRegexp.MatchString(errMsg)
 }

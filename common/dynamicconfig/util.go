@@ -2,7 +2,11 @@ package dynamicconfig
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
 	"regexp"
+	"slices"
+	"strconv"
 	"time"
 
 	"github.com/mitchellh/mapstructure"
@@ -53,4 +57,50 @@ func ConvertSimplePartitionScalerSettings(in any) (SimplePartitionScalerSettings
 		}
 	}
 	return cfg, nil
+}
+
+// ConvertTaskDLQErrorRules fails only when the value cannot be decoded, including on an unknown
+// field, since a misspelled condition would otherwise be dropped and widen the rule. A decoded rule
+// that is corrupt is reported by ValidateTaskDLQErrorRules.
+func ConvertTaskDLQErrorRules(in any) ([]TaskDLQErrorRule, error) {
+	var rules []TaskDLQErrorRule
+	if typed, ok := in.([]TaskDLQErrorRule); ok {
+		rules = slices.Clone(typed)
+	} else {
+		dec, err := mapstructure.NewDecoder(&mapstructure.DecoderConfig{
+			Result:      &rules,
+			ErrorUnused: true,
+			DecodeHook:  mapstructure.ComposeDecodeHookFunc(mapstructureHookDLQRuleDuration, mapstructureHookProtoEnum),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := dec.Decode(in); err != nil {
+			return nil, err
+		}
+	}
+	for i := range rules {
+		rules[i].errorRegexp, rules[i].compileErr = regexp.Compile(rules[i].ErrorPattern)
+	}
+	return rules, nil
+}
+
+func mapstructureHookDLQRuleDuration(from, to reflect.Type, data any) (any, error) {
+	if to != durationType {
+		return data, nil
+	}
+
+	// Parse numeric seconds with overflow checking before converting to time.Duration.
+	var seconds string
+	switch value := data.(type) {
+	case float32:
+		seconds = strconv.FormatFloat(float64(value), 'f', -1, 32)
+	case float64:
+		seconds = strconv.FormatFloat(value, 'f', -1, 64)
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, uintptr:
+		seconds = fmt.Sprint(value)
+	default:
+		return mapstructureHookDuration(from, to, data)
+	}
+	return time.ParseDuration(seconds + "s")
 }

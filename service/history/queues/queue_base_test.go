@@ -1049,6 +1049,9 @@ func (s *queueBaseSuite) newQueueBase(
 		func() string {
 			return ""
 		},
+		func() []dynamicconfig.TaskDLQErrorRule {
+			return nil
+		},
 		nil,
 	)
 	return newQueueBase(
