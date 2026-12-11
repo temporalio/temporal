@@ -430,7 +430,7 @@ func (a *Activity) OnActivityClosed(
 			a.ClosingOutcome(ctx).GetResult().Size(),
 		)
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
-		// Workflow owners record this metric when writing the failure history event.
+		// Standalone activities record this metric here; workflow owners record it when writing the failure history event.
 		emitPayloadSizeMetric(
 			a.baseMetricsHandler(ctx, metrics.HistoryRespondActivityTaskFailedScope),
 			event.Failure.Size(),

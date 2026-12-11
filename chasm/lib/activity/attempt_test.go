@@ -461,6 +461,84 @@ func TestHandoffRetryPolicySelection(t *testing.T) {
 	}
 }
 
+func TestWorkflowResumeDoesNotDuplicateScheduleToStartTimer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		count          int32
+		dispatchOffset time.Duration
+		resumeOffset   time.Duration
+		startDelay     time.Duration
+	}{
+		{name: "first attempt", count: 1, resumeOffset: 3 * time.Second},
+		{name: "retry", count: 2, dispatchOffset: 20 * time.Second, resumeOffset: 3 * time.Second},
+		{name: "future start delay", count: 1, dispatchOffset: 20 * time.Second, resumeOffset: 3 * time.Second, startDelay: 20 * time.Second},
+		{name: "deadline passed while paused", count: 1, resumeOffset: 15 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			a, ctx := newHandoffRetryTestActivity(t)
+			now := defaultTime.Add(time.Second)
+			ctx.HandleNow = func(chasm.Component) time.Time { return now }
+			a.Status = activitypb.ACTIVITY_EXECUTION_STATUS_SCHEDULED
+			a.ScheduleTime = timestamppb.New(defaultTime)
+			a.FirstAttemptStartedTime = nil
+			a.ScheduleToStartTimeout = durationpb.New(10 * time.Second)
+			a.StartDelay = durationpb.New(tc.startDelay)
+			attempt := a.LastAttempt.Get(ctx)
+			*attempt = activitypb.ActivityAttemptState{Count: tc.count, Stamp: 7, DispatchTime: timestamppb.New(defaultTime.Add(tc.dispatchOffset)), HandoffState: &activitypb.ActivityAttemptState_HandoffState{Count: 1}}
+			ctx.Tasks = nil
+			require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+			var timer *activitypb.ScheduleToStartTimeoutTask
+			for _, task := range ctx.Tasks {
+				if timeout, ok := task.Payload.(*activitypb.ScheduleToStartTimeoutTask); ok {
+					require.Nil(t, timer)
+					timer = timeout
+					require.Equal(t, defaultTime.Add(tc.dispatchOffset+10*time.Second), task.Attributes.ScheduledTime)
+				}
+			}
+			require.NotNil(t, timer)
+			now = defaultTime.Add(tc.resumeOffset)
+			ctx.Tasks = nil
+			a.ResumeScheduledDispatch(ctx)
+			var dispatch *activitypb.ActivityDispatchTask
+			for _, task := range ctx.Tasks {
+				_, isTimer := task.Payload.(*activitypb.ScheduleToStartTimeoutTask)
+				require.False(t, isTimer, "resume must not create another Schedule-to-Start timer")
+				if dispatchTask, ok := task.Payload.(*activitypb.ActivityDispatchTask); ok {
+					require.Nil(t, dispatch)
+					dispatch = dispatchTask
+					wantDispatchTime := now
+					if tc.count > 1 || tc.startDelay > tc.resumeOffset {
+						wantDispatchTime = defaultTime.Add(tc.dispatchOffset)
+					}
+					require.Equal(t, wantDispatchTime, task.Attributes.ScheduledTime)
+				}
+			}
+			require.NotNil(t, dispatch)
+			require.Equal(t, timer.GetStamp(), dispatch.GetStamp())
+			valid, err := newScheduleToStartTimeoutTaskHandler().Validate(ctx, a, chasm.TaskInvocation{}, timer)
+			require.NoError(t, err)
+			require.True(t, valid, "the timer created during pause must remain valid")
+			if tc.resumeOffset < 10*time.Second {
+				now = now.Add(time.Second)
+				ctx.Tasks = nil
+				require.NoError(t, a.InvalidateScheduledDispatch(ctx))
+				var secondTimer *activitypb.ScheduleToStartTimeoutTask
+				for _, task := range ctx.Tasks {
+					if timeout, ok := task.Payload.(*activitypb.ScheduleToStartTimeoutTask); ok {
+						require.Nil(t, secondTimer)
+						secondTimer = timeout
+						require.Equal(t, defaultTime.Add(tc.dispatchOffset+10*time.Second), task.Attributes.ScheduledTime, "another pause must not extend the original deadline")
+					}
+				}
+				require.NotNil(t, secondTimer)
+				require.Greater(t, secondTimer.GetStamp(), timer.GetStamp())
+			}
+		})
+	}
+}
+
 func TestHandoffRetryEligibility(t *testing.T) {
 	t.Parallel()
 

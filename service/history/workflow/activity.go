@@ -115,15 +115,6 @@ func GetPendingActivityInfo(
 
 		if wf.HasActivity(ai.ScheduledEventId) {
 			info := wf.PendingActivityInfo(workflowContext, ai.ScheduledEventId, ai.ActivityId)
-			info.LastWorkerDeploymentVersion = ai.GetLastWorkerDeploymentVersion() //nolint:staticcheck // Preserve existing WFA Describe metadata.
-			info.LastDeploymentVersion = ai.GetLastDeploymentVersion()
-			if ai.GetUseWorkflowBuildIdInfo() != nil {
-				info.AssignedBuildId = &workflowpb.PendingActivityInfo_UseWorkflowBuildId{UseWorkflowBuildId: &emptypb.Empty{}} //nolint:staticcheck // Preserve existing WFA Describe metadata.
-			} else if ai.GetLastIndependentlyAssignedBuildId() != "" {
-				info.AssignedBuildId = &workflowpb.PendingActivityInfo_LastIndependentlyAssignedBuildId{
-					LastIndependentlyAssignedBuildId: ai.GetLastIndependentlyAssignedBuildId(), //nolint:staticcheck // Preserve existing WFA Describe metadata.
-				}
-			}
 			if info.GetPaused() && ai.GetPauseInfo() != nil {
 				info.PauseInfo = activityPauseInfo(mutableState, ai)
 			}
@@ -328,19 +319,6 @@ func PauseActivity(
 func ResetActivity(
 	ctx context.Context,
 	mutableState historyi.MutableState,
-	activityId string,
-	resetHeartbeats bool,
-	keepPaused bool,
-	resetOptions bool,
-	jitter time.Duration,
-) error {
-	return ResetActivityWithMetadata(ctx, mutableState, activityId, resetHeartbeats, keepPaused, resetOptions, jitter, "", "")
-}
-
-//revive:disable-next-line:cyclomatic,cognitive-complexity
-func ResetActivityWithMetadata(
-	ctx context.Context,
-	mutableState historyi.MutableState,
 	activityID string,
 	resetHeartbeats bool,
 	keepPaused bool,
@@ -357,12 +335,12 @@ func ResetActivityWithMetadata(
 		return consts.ErrActivityNotFound
 	}
 
-	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
+	chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(ctx, ai.GetScheduledEventId())
 	if err != nil {
 		return err
 	}
-	if wf != nil {
-		err := wf.ResetActivity(workflowContext, ai.GetScheduledEventId(), &workflowservice.ResetActivityExecutionRequest{
+	if chasmWorkflow != nil {
+		err := chasmWorkflow.ResetActivity(chasmContext, ai.GetScheduledEventId(), &workflowservice.ResetActivityExecutionRequest{
 			Namespace:              mutableState.GetNamespaceEntry().Name().String(),
 			ActivityId:             activityID,
 			Identity:               identity,
@@ -376,7 +354,7 @@ func ResetActivityWithMetadata(
 			return err
 		}
 		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-			info.Paused = wf.IsActivityPaused(workflowContext, ai.GetScheduledEventId())
+			info.Paused = chasmWorkflow.IsActivityPaused(chasmContext, ai.GetScheduledEventId())
 			if !info.GetPaused() {
 				info.PauseInfo = nil
 			}
@@ -494,27 +472,17 @@ func UnpauseActivity(
 	resetAttempts bool,
 	resetHeartbeat bool,
 	jitter time.Duration,
-) error {
-	return UnpauseActivityWithMetadata(mutableState, ai, resetAttempts, resetHeartbeat, jitter, "", "", "")
-}
-
-func UnpauseActivityWithMetadata(
-	mutableState historyi.MutableState,
-	ai *persistencespb.ActivityInfo,
-	resetAttempts bool,
-	resetHeartbeat bool,
-	jitter time.Duration,
 	identity, reason, requestID string,
 ) error {
-	wf, workflowContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
+	chasmWorkflow, chasmContext, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
 	if err != nil {
 		return err
 	}
-	if wf != nil {
+	if chasmWorkflow != nil {
 		if resetAttempts || resetHeartbeat {
 			return serviceerror.NewInvalidArgument("reset attempts and reset heartbeat are not supported when unpausing a CHASM activity")
 		}
-		err := wf.UnpauseActivity(workflowContext, ai.GetScheduledEventId(), &workflowservice.UnpauseActivityExecutionRequest{
+		err := chasmWorkflow.UnpauseActivity(chasmContext, ai.GetScheduledEventId(), &workflowservice.UnpauseActivityExecutionRequest{
 			Namespace:  mutableState.GetNamespaceEntry().Name().String(),
 			ActivityId: ai.GetActivityId(),
 			Identity:   identity,
@@ -526,7 +494,7 @@ func UnpauseActivityWithMetadata(
 			return err
 		}
 		return mutableState.UpdateActivity(ai.GetScheduledEventId(), func(info *persistencespb.ActivityInfo, _ historyi.MutableState) error {
-			info.Paused = wf.IsActivityPaused(workflowContext, ai.GetScheduledEventId())
+			info.Paused = chasmWorkflow.IsActivityPaused(chasmContext, ai.GetScheduledEventId())
 			if !info.GetPaused() {
 				info.PauseInfo = nil
 			}

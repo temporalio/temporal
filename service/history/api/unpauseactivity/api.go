@@ -109,16 +109,14 @@ func processUnpauseActivityRequest(
 			return nil, nil, consts.ErrActivityNotFound
 		}
 
+		if !ai.GetPaused() {
+			continue
+		}
 		wf, _, err := mutableState.ChasmWorkflowForActivity(context.Background(), ai.GetScheduledEventId())
 		if err != nil {
 			return nil, nil, err
 		}
-		if !ai.GetPaused() && (wf == nil || request.GetRequestId() == "") {
-			// do nothing
-			continue
-		}
-
-		err = workflow.UnpauseActivityWithMetadata(
+		err = workflow.UnpauseActivity(
 			mutableState, ai,
 			frontendRequest.GetResetAttempts(),
 			frontendRequest.GetResetHeartbeat(),
