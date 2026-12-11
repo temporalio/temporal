@@ -357,7 +357,11 @@ func (w *Workflow) RequestCancelActivity(
 	request *workflowservice.RequestCancelActivityExecutionRequest,
 ) (bool, error) {
 	child := w.Activities[scheduledEventID].Get(ctx)
-	_, err := child.RequestCancel(ctx, &chasmactivitypb.RequestCancelActivityExecutionRequest{FrontendRequest: request})
+	_, err := child.RequestCancelWithOwner(
+		ctx,
+		&chasmactivitypb.RequestCancelActivityExecutionRequest{FrontendRequest: request},
+		w,
+	)
 	if err != nil {
 		return false, err
 	}

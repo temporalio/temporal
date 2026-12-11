@@ -739,11 +739,19 @@ func (ms *MutableStateImpl) RecordWorkflowActivityEvent(_ context.Context, event
 			},
 		)
 	case enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED:
+		retryState := event.RetryState
+		timeoutType := event.Failure.GetTimeoutFailureInfo().GetTimeoutType()
+		// Legacy workflow history uses the Timeout retry state for these reported failures.
+		if retryState == enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE &&
+			(timeoutType == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_START || timeoutType == enumspb.TIMEOUT_TYPE_SCHEDULE_TO_CLOSE) {
+			retryState = enumspb.RETRY_STATE_TIMEOUT
+		}
+
 		_, err = ms.AddActivityTaskFailedEvent(
 			event.ScheduledEventID,
 			ai.StartedEventId,
 			event.Failure,
-			event.RetryState,
+			retryState,
 			event.Identity,
 			nil,
 		)

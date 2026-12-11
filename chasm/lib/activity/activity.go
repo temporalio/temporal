@@ -581,6 +581,9 @@ func (a *Activity) HandleFailed(
 		return &historyservice.RespondActivityTaskFailedResponse{}, nil
 	}
 
+	// TODO: Close standalone activities as TIMED_OUT with retry state TIMEOUT for reported
+	// schedule-to-start and schedule-to-close timeouts. Keep ActivityTaskFailed for workflow activities.
+	// https://github.com/temporalio/temporal/pull/11493
 	if err := TransitionFailed.Apply(a, ctx, failedEvent{
 		req:             event.Request,
 		retryState:      retryState,

@@ -312,8 +312,15 @@ func (s *activityParityTestSuite) TestSyntheticFailuresHaveRetryParity() {
 		})
 	}
 
-	// Both implementations close these failures without retrying. WFA surfaces them as timed out,
-	// while SAA surfaces worker-reported timeouts as failed, so terminal status itself is not parity.
+	// All implementations close these failures without retrying. Workflow activities preserve the
+	// reported timeout in an ActivityTaskFailed event with the Timeout retry state.
+	handoffConfig := cfg
+	handoffConfig.HandoffOptions = &activitypb.HandoffOptions{
+		RetryPolicy: &commonpb.RetryPolicy{
+			InitialInterval: durationpb.New(cfg.RetryInterval),
+			MaximumAttempts: cfg.MaxAttempts,
+		},
+	}
 	nonRetryableTimeouts := []struct {
 		name        string
 		failureType model.FailureType
@@ -323,10 +330,8 @@ func (s *activityParityTestSuite) TestSyntheticFailuresHaveRetryParity() {
 	}
 	for _, tc := range nonRetryableTimeouts {
 		s.Run(tc.name, func(s *activityParityTestSuite) {
-			trace := []model.Event{
-				model.Poll,
-				{Type: model.RespondFailedByIDType, Failure: &model.Failure{Type: tc.failureType}},
-			}
+			reportFailure := model.Event{Type: model.RespondFailedByIDType, Failure: &model.Failure{Type: tc.failureType}}
+			trace := []model.Event{model.Poll, reportFailure}
 			s.Run("WorkflowActivity", func(s *activityParityTestSuite) {
 				t := s.T()
 				require.Equal(t, activityTerminalOutcome{
@@ -334,8 +339,23 @@ func (s *activityParityTestSuite) TestSyntheticFailuresHaveRetryParity() {
 					retryState: enumspb.RETRY_STATE_TIMEOUT,
 				}, newWFADriver(t, env, cfg).driveTrace(t, trace).terminalOutcome(t))
 			})
+			s.Run("WorkflowActivityWithHandoff", func(s *activityParityTestSuite) {
+				// TODO: Share the workflow assertions once the Go SDK supports handoff options.
+				// Check the history event and failure payload for both configurations.
+				t := s.T()
+				a := newWFADriver(t, env, handoffConfig).driveTrace(t, trace)
+				require.NotNil(t, a.taskResponse().GetHandoffOptions())
+
+				event := a.terminalEvent()
+				require.Equal(t, enumspb.EVENT_TYPE_ACTIVITY_TASK_FAILED, event.GetEventType())
+				failed := event.GetActivityTaskFailedEventAttributes()
+				require.Equal(t, enumspb.RETRY_STATE_TIMEOUT, failed.GetRetryState())
+				protorequire.ProtoEqual(t, respondFailedFailure(reportFailure, 0), failed.GetFailure())
+			})
 			s.Run("StandaloneActivity", func(s *activityParityTestSuite) {
 				t := s.T()
+				// TODO: Expect TIMED_OUT with retry state TIMEOUT once the standalone timeout fix lands.
+				// https://github.com/temporalio/temporal/pull/11493
 				require.Equal(t, activityTerminalOutcome{
 					status:     enumspb.ACTIVITY_EXECUTION_STATUS_FAILED,
 					retryState: enumspb.RETRY_STATE_NON_RETRYABLE_FAILURE,
