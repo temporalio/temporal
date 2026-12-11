@@ -18,12 +18,10 @@ import (
 	schedule "go.temporal.io/server/api/schedule/v1"
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
-	flowcontrolpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
-	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
-	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 )
 
 // requestHints returns the namespace ID and archetype ID at the top level of an AdminService
@@ -32,8 +30,6 @@ import (
 // archetypeID is 0 for a request type without an archetype_id field.
 func requestHints(msg proto.Message) (namespaceID string, hasNamespace bool, archetypeID uint32) {
 	switch o := msg.(type) {
-	case *adminservice.CloseNamespaceRestoreRequest:
-		return o.GetNamespaceId(), true, 0
 	case *adminservice.DeleteWorkflowExecutionRequest:
 		return "", false, o.GetArchetypeId()
 	case *adminservice.DescribeMutableStateRequest:
@@ -60,6 +56,7 @@ func requestHints(msg proto.Message) (namespaceID string, hasNamespace bool, arc
 // internalTypes is the set of server-internal message types the generated walker knows how to
 // traverse.
 var internalTypes = map[reflect.Type]struct{}{
+	reflect.TypeFor[*emptypb.Empty]():                                                     {},
 	reflect.TypeFor[*adminservice.AddOrUpdateRemoteClusterRequest]():                      {},
 	reflect.TypeFor[*adminservice.AddOrUpdateRemoteClusterResponse]():                     {},
 	reflect.TypeFor[*adminservice.AddSearchAttributesRequest]():                           {},
@@ -67,19 +64,10 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.AddTasksRequest]():                                      {},
 	reflect.TypeFor[*adminservice.AddTasksRequest_Task]():                                 {},
 	reflect.TypeFor[*adminservice.AddTasksResponse]():                                     {},
-	reflect.TypeFor[*adminservice.ApplyNamespaceMutationRequest]():                        {},
-	reflect.TypeFor[*adminservice.ApplyNamespaceMutationResponse]():                       {},
-	reflect.TypeFor[*adminservice.ApplyRemoteClusterNamespaceRepairRequest]():             {},
-	reflect.TypeFor[*adminservice.ApplyRemoteClusterNamespaceRepairResponse]():            {},
 	reflect.TypeFor[*adminservice.CancelDLQJobRequest]():                                  {},
 	reflect.TypeFor[*adminservice.CancelDLQJobResponse]():                                 {},
-	reflect.TypeFor[*adminservice.CloseNamespaceRestoreRequest]():                         {},
-	reflect.TypeFor[*adminservice.CloseNamespaceRestoreResponse]():                        {},
 	reflect.TypeFor[*adminservice.CloseShardRequest]():                                    {},
 	reflect.TypeFor[*adminservice.CloseShardResponse]():                                   {},
-	reflect.TypeFor[*adminservice.CountExecutionsRequest]():                               {},
-	reflect.TypeFor[*adminservice.CountExecutionsResponse]():                              {},
-	reflect.TypeFor[*adminservice.CountExecutionsResponse_AggregationGroup]():             {},
 	reflect.TypeFor[*adminservice.DeepHealthCheckRequest]():                               {},
 	reflect.TypeFor[*adminservice.DeepHealthCheckResponse]():                              {},
 	reflect.TypeFor[*adminservice.DeleteWorkflowExecutionRequest]():                       {},
@@ -108,8 +96,6 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.GetNamespaceReplicationMessagesResponse]():              {},
 	reflect.TypeFor[*adminservice.GetNamespaceRequest]():                                  {},
 	reflect.TypeFor[*adminservice.GetNamespaceResponse]():                                 {},
-	reflect.TypeFor[*adminservice.GetRemoteClusterNamespaceRequest]():                     {},
-	reflect.TypeFor[*adminservice.GetRemoteClusterNamespaceResponse]():                    {},
 	reflect.TypeFor[*adminservice.GetReplicationMessagesRequest]():                        {},
 	reflect.TypeFor[*adminservice.GetReplicationMessagesResponse]():                       {},
 	reflect.TypeFor[*adminservice.GetSearchAttributesRequest]():                           {},
@@ -130,8 +116,6 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*adminservice.ListClusterMembersResponse]():                           {},
 	reflect.TypeFor[*adminservice.ListClustersRequest]():                                  {},
 	reflect.TypeFor[*adminservice.ListClustersResponse]():                                 {},
-	reflect.TypeFor[*adminservice.ListExecutionsRequest]():                                {},
-	reflect.TypeFor[*adminservice.ListExecutionsResponse]():                               {},
 	reflect.TypeFor[*adminservice.ListHistoryTasksRequest]():                              {},
 	reflect.TypeFor[*adminservice.ListHistoryTasksResponse]():                             {},
 	reflect.TypeFor[*adminservice.ListQueuesRequest]():                                    {},
@@ -233,20 +217,9 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*activitypb.ScheduleToCloseTimeoutTask]():                             {},
 	reflect.TypeFor[*activitypb.ScheduleToStartTimeoutTask]():                             {},
 	reflect.TypeFor[*activitypb.StartToCloseTimeoutTask]():                                {},
-	reflect.TypeFor[*activitypb.WorkerCommandDispatchTask]():                              {},
 	reflect.TypeFor[*callbackpb.BackoffTask]():                                            {},
-	reflect.TypeFor[*callbackpb.Callback]():                                               {},
-	reflect.TypeFor[*callbackpb.Callback_NexusHandler]():                                  {},
 	reflect.TypeFor[*callbackpb.CallbackState]():                                          {},
 	reflect.TypeFor[*callbackpb.InvocationTask]():                                         {},
-	reflect.TypeFor[*flowcontrolpb.ConcurrencyState]():                                    {},
-	reflect.TypeFor[*namespacereplicationpb.ApplyLocalTask]():                             {},
-	reflect.TypeFor[*namespacereplicationpb.ApplyPeerBackoffTask]():                       {},
-	reflect.TypeFor[*namespacereplicationpb.ApplyPeerTask]():                              {},
-	reflect.TypeFor[*namespacereplicationpb.LocalApplyStatus]():                           {},
-	reflect.TypeFor[*namespacereplicationpb.NamespaceMutation]():                          {},
-	reflect.TypeFor[*namespacereplicationpb.NamespaceMutationState]():                     {},
-	reflect.TypeFor[*namespacereplicationpb.PeerApplyStatus]():                            {},
 	reflect.TypeFor[*nexusoperationpb.CancellationBackoffTask]():                          {},
 	reflect.TypeFor[*nexusoperationpb.CancellationState]():                                {},
 	reflect.TypeFor[*nexusoperationpb.CancellationTask]():                                 {},
@@ -273,13 +246,10 @@ var internalTypes = map[reflect.Type]struct{}{
 	reflect.TypeFor[*schedulerpb.SchedulerIdleTask]():                                     {},
 	reflect.TypeFor[*schedulerpb.SchedulerMigrateToWorkflowTask]():                        {},
 	reflect.TypeFor[*schedulerpb.SchedulerState]():                                        {},
-	reflect.TypeFor[*workerpb.LeaseExpiryTask]():                                          {},
-	reflect.TypeFor[*workerpb.WorkerGroupState]():                                         {},
 	reflect.TypeFor[*workflowpb.IncomingSignalData]():                                     {},
 	reflect.TypeFor[*workflowpb.NexusCancellationParentData]():                            {},
 	reflect.TypeFor[*workflowpb.NexusOperationParentData]():                               {},
 	reflect.TypeFor[*workflowpb.UpdateState]():                                            {},
-	reflect.TypeFor[*workflowpb.WorkflowState]():                                          {},
 }
 
 // visit dispatches each of objs to the generated traversal for its type.
@@ -309,59 +279,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			}
 			if err := w.visitAddTasksTask(ctx, p, o); err != nil {
 				return err
-			}
-		case *adminservice.ApplyNamespaceMutationRequest:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if err := w.opaque(ctx, p.field("NamespaceTaskPayload", "temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.namespace_task_payload"), o.GetNamespaceTaskPayload()); err != nil {
-				return err
-			}
-			if err := w.opaque(ctx, p.field("ShadowLegacyTaskPayload", "temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.shadow_legacy_task_payload"), o.GetShadowLegacyTaskPayload()); err != nil {
-				return err
-			}
-		case *adminservice.ApplyRemoteClusterNamespaceRepairRequest:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetMutation(); v != nil {
-				if err := w.visit(ctx, p.field("Mutation", "temporal.server.api.adminservice.v1.ApplyRemoteClusterNamespaceRepairRequest.mutation"), v); err != nil {
-					return err
-				}
-			}
-		case *adminservice.CountExecutionsResponse:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			for i, v := range o.GetGroups() {
-				if err := w.visit(ctx, p.field("Groups", "temporal.server.api.adminservice.v1.CountExecutionsResponse.groups").index(i), v); err != nil {
-					return err
-				}
-			}
-		case *adminservice.CountExecutionsResponse_AggregationGroup:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			for i, v := range o.GetGroupValues() {
-				if err := w.visitPayloadInPlace(ctx, p.field("GroupValues", "temporal.server.api.adminservice.v1.CountExecutionsResponse.AggregationGroup.group_values").index(i), o, v); err != nil {
-					return err
-				}
 			}
 		case *adminservice.DescribeMutableStateResponse:
 			if o == nil {
@@ -510,28 +427,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				return err
 			}
 			if err := w.opaque(ctx, p.field("Token", "temporal.server.api.adminservice.v1.ImportWorkflowExecutionResponse.token"), o.GetToken()); err != nil {
-				return err
-			}
-		case *adminservice.ListExecutionsRequest:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token"), o.GetNextPageToken()); err != nil {
-				return err
-			}
-		case *adminservice.ListExecutionsResponse:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if err := w.opaque(ctx, p.field("NextPageToken", "temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token"), o.GetNextPageToken()); err != nil {
 				return err
 			}
 		case *adminservice.ReapplyEventsRequest:
@@ -971,9 +866,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				if err := w.visit(ctx, p.field("StateMachineTimers", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.state_machine_timers").index(i), v); err != nil {
 					return err
 				}
-			}
-			if err := w.opaque(ctx, p.field("PersistenceMetadata", "temporal.server.api.persistence.v1.WorkflowExecutionInfo.persistence_metadata"), o.GetPersistenceMetadata()); err != nil {
-				return err
 			}
 		case *persistence.WorkflowMutableState:
 			if o == nil {
@@ -1483,32 +1375,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 					return err
 				}
 			}
-		case *callbackpb.Callback:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetNexusHandler(); v != nil {
-				if err := w.visit(ctx, p.field("NexusHandler", "temporal.server.chasm.lib.callbacks.proto.v1.Callback.nexus_handler"), v); err != nil {
-					return err
-				}
-			}
-		case *callbackpb.Callback_NexusHandler:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetSourceContext(); v != nil {
-				if err := w.visitPayloadInPlace(ctx, p.field("SourceContext", "temporal.server.chasm.lib.callbacks.proto.v1.Callback.NexusHandler.source_context"), o, v); err != nil {
-					return err
-				}
-			}
 		case *callbackpb.CallbackState:
 			if o == nil {
 				continue
@@ -1517,78 +1383,8 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			if err != nil {
 				return err
 			}
-			if v := o.GetCallback(); v != nil {
-				if err := w.visit(ctx, p.field("Callback", "temporal.server.chasm.lib.callbacks.proto.v1.CallbackState.callback"), v); err != nil {
-					return err
-				}
-			}
 			if v := o.GetLastAttemptFailure(); v != nil {
 				if err := w.visitPublic(ctx, p.field("LastAttemptFailure", "temporal.server.chasm.lib.callbacks.proto.v1.CallbackState.last_attempt_failure"), v); err != nil {
-					return err
-				}
-			}
-		case *namespacereplicationpb.LocalApplyStatus:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("Failure", "temporal.server.chasm.lib.namespacereplication.proto.v1.LocalApplyStatus.failure"), v); err != nil {
-					return err
-				}
-			}
-			if v := o.GetLastFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.chasm.lib.namespacereplication.proto.v1.LocalApplyStatus.last_failure"), v); err != nil {
-					return err
-				}
-			}
-		case *namespacereplicationpb.NamespaceMutation:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if err := w.opaque(ctx, p.field("ShadowLegacyTaskPayload", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutation.shadow_legacy_task_payload"), o.GetShadowLegacyTaskPayload()); err != nil {
-				return err
-			}
-		case *namespacereplicationpb.NamespaceMutationState:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetMutation(); v != nil {
-				if err := w.visit(ctx, p.field("Mutation", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutationState.mutation"), v); err != nil {
-					return err
-				}
-			}
-			if v := o.GetLocalApply(); v != nil {
-				if err := w.visit(ctx, p.field("LocalApply", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutationState.local_apply"), v); err != nil {
-					return err
-				}
-			}
-			for k, v := range o.GetPeerApply() {
-				if err := w.visit(ctx, p.field("PeerApply", "temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutationState.peer_apply").key(k), v); err != nil {
-					return err
-				}
-			}
-		case *namespacereplicationpb.PeerApplyStatus:
-			if o == nil {
-				continue
-			}
-			ctx, err := w.enter(ctx, p, o)
-			if err != nil {
-				return err
-			}
-			if v := o.GetLastFailure(); v != nil {
-				if err := w.visitPublic(ctx, p.field("LastFailure", "temporal.server.chasm.lib.namespacereplication.proto.v1.PeerApplyStatus.last_failure"), v); err != nil {
 					return err
 				}
 			}
@@ -1736,20 +1532,16 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 				}
 			}
 		case
+			*emptypb.Empty,
 			*adminservice.AddOrUpdateRemoteClusterRequest,
 			*adminservice.AddOrUpdateRemoteClusterResponse,
 			*adminservice.AddSearchAttributesRequest,
 			*adminservice.AddSearchAttributesResponse,
 			*adminservice.AddTasksResponse,
-			*adminservice.ApplyNamespaceMutationResponse,
-			*adminservice.ApplyRemoteClusterNamespaceRepairResponse,
 			*adminservice.CancelDLQJobRequest,
 			*adminservice.CancelDLQJobResponse,
-			*adminservice.CloseNamespaceRestoreRequest,
-			*adminservice.CloseNamespaceRestoreResponse,
 			*adminservice.CloseShardRequest,
 			*adminservice.CloseShardResponse,
-			*adminservice.CountExecutionsRequest,
 			*adminservice.DeepHealthCheckRequest,
 			*adminservice.DeepHealthCheckResponse,
 			*adminservice.DeleteWorkflowExecutionRequest,
@@ -1773,8 +1565,6 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*adminservice.GetNamespaceReplicationMessagesRequest,
 			*adminservice.GetNamespaceRequest,
 			*adminservice.GetNamespaceResponse,
-			*adminservice.GetRemoteClusterNamespaceRequest,
-			*adminservice.GetRemoteClusterNamespaceResponse,
 			*adminservice.GetReplicationMessagesRequest,
 			*adminservice.GetSearchAttributesRequest,
 			*adminservice.GetShardRequest,
@@ -1830,13 +1620,8 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*activitypb.ScheduleToCloseTimeoutTask,
 			*activitypb.ScheduleToStartTimeoutTask,
 			*activitypb.StartToCloseTimeoutTask,
-			*activitypb.WorkerCommandDispatchTask,
 			*callbackpb.BackoffTask,
 			*callbackpb.InvocationTask,
-			*flowcontrolpb.ConcurrencyState,
-			*namespacereplicationpb.ApplyLocalTask,
-			*namespacereplicationpb.ApplyPeerBackoffTask,
-			*namespacereplicationpb.ApplyPeerTask,
 			*nexusoperationpb.CancellationBackoffTask,
 			*nexusoperationpb.CancellationTask,
 			*nexusoperationpb.InvocationBackoffTask,
@@ -1855,12 +1640,9 @@ func (w *walker) visit(ctx context.Context, p *path, objs ...any) error {
 			*schedulerpb.SchedulerCallbacksTask,
 			*schedulerpb.SchedulerIdleTask,
 			*schedulerpb.SchedulerMigrateToWorkflowTask,
-			*workerpb.LeaseExpiryTask,
-			*workerpb.WorkerGroupState,
 			*workflowpb.IncomingSignalData,
 			*workflowpb.NexusCancellationParentData,
-			*workflowpb.NexusOperationParentData,
-			*workflowpb.WorkflowState:
+			*workflowpb.NexusOperationParentData:
 			// Nothing to visit.
 		default:
 			return fmt.Errorf("proxy: no walker case for %T", obj)

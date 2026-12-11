@@ -17,20 +17,11 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
-	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
 )
-
-type interceptorSuite struct {
-	parallelsuite.Suite[*interceptorSuite]
-}
-
-func TestInterceptorSuite(t *testing.T) {
-	parallelsuite.Run(t, &interceptorSuite{})
-}
 
 // fakeAdminServer records what it receives and replies with canned responses.
 type fakeAdminServer struct {
@@ -133,7 +124,7 @@ func stripPayloads(prefix string) *apiproxy.VisitPayloadsOptions {
 	}
 }
 
-func (s *interceptorSuite) TestNewVisitorInterceptor_ValidatesOptions() {
+func TestNewVisitorInterceptor_ValidatesOptions(t *testing.T) {
 	invalid := &VisitOptions{Opaque: noopOpaque}
 	valid := &VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}
 
@@ -147,34 +138,34 @@ func (s *interceptorSuite) TestNewVisitorInterceptor_ValidatesOptions() {
 		{"invalid outbound", VisitorInterceptorOptions{Outbound: invalid, Inbound: valid}, true},
 		{"invalid inbound", VisitorInterceptorOptions{Outbound: valid, Inbound: invalid}, true},
 	} {
-		s.Run(tc.name, func(s *interceptorSuite) {
+		t.Run(tc.name, func(t *testing.T) {
 			unary, err := NewVisitorInterceptor(tc.opts)
 			if tc.wantErr {
-				s.ErrorContains(err, "Payloads or Failures")
-				s.Nil(unary)
+				require.ErrorContains(t, err, "Payloads or Failures")
+				require.Nil(t, unary)
 			} else {
-				s.NoError(err)
-				s.NotNil(unary)
+				require.NoError(t, err)
+				require.NotNil(t, unary)
 			}
 
 			stream, err := NewVisitorStreamInterceptor(tc.opts)
 			if tc.wantErr {
-				s.ErrorContains(err, "Payloads or Failures")
-				s.Nil(stream)
+				require.ErrorContains(t, err, "Payloads or Failures")
+				require.Nil(t, stream)
 			} else {
-				s.NoError(err)
-				s.NotNil(stream)
+				require.NoError(t, err)
+				require.NotNil(t, stream)
 			}
 		})
 	}
 }
 
 // The interceptor fails closed on a call that isn't AdminService, as the package doc says.
-func (s *interceptorSuite) TestVisitorInterceptor_HealthCheckFails() {
+func TestVisitorInterceptor_HealthCheckFails(t *testing.T) {
 	unary, err := NewVisitorInterceptor(VisitorInterceptorOptions{
 		Outbound: &VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	invoked := false
 	invoker := func(context.Context, string, any, any, *grpc.ClientConn, ...grpc.CallOption) error {
@@ -183,60 +174,60 @@ func (s *interceptorSuite) TestVisitorInterceptor_HealthCheckFails() {
 	}
 	err = unary(context.Background(), "/grpc.health.v1.Health/Check",
 		&healthpb.HealthCheckRequest{}, &healthpb.HealthCheckResponse{}, nil, invoker)
-	s.ErrorContains(err, "not an admin service or public API message")
-	s.False(invoked)
+	require.ErrorContains(t, err, "not an admin service or public API message")
+	require.False(t, invoked)
 }
 
 // TestVisitorInterceptor_UnaryRoundTrip sends payloads out through ImportWorkflowExecution and
 // reads them back through GetWorkflowExecutionRawHistoryV2, since the import response itself
 // holds no payloads.
-func (s *interceptorSuite) TestVisitorInterceptor_UnaryRoundTrip() {
+func TestVisitorInterceptor_UnaryRoundTrip(t *testing.T) {
 	unary, err := NewVisitorInterceptor(VisitorInterceptorOptions{
 		Outbound: &VisitOptions{Payloads: prefixPayloads("enc:"), Opaque: noopOpaque},
 		Inbound:  &VisitOptions{Payloads: stripPayloads("enc:"), Opaque: noopOpaque},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 	srv := &fakeAdminServer{}
-	client := dialFakeAdmin(s.T(), srv, unary, nil)
+	client := dialFakeAdmin(t, srv, unary, nil)
 	ctx := context.Background()
 
 	_, err = client.ImportWorkflowExecution(ctx, &adminservice.ImportWorkflowExecutionRequest{
-		HistoryBatches: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))},
+		HistoryBatches: []*commonpb.DataBlob{encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 	srv.mu.Lock()
 	imported := srv.imported
 	srv.mu.Unlock()
-	s.Len(imported, 1)
-	s.Equal("enc:in", inputOf(decodeEvents(s.T(), imported[0])[0]))
+	require.Len(t, imported, 1)
+	require.Equal(t, "enc:in", inputOf(decodeEvents(t, imported[0])[0]))
 
 	resp, err := client.GetWorkflowExecutionRawHistoryV2(ctx, &adminservice.GetWorkflowExecutionRawHistoryV2Request{})
-	s.NoError(err)
-	s.Len(resp.GetHistoryBatches(), 1)
-	s.Equal("in", inputOf(decodeEvents(s.T(), resp.GetHistoryBatches()[0])[0]))
+	require.NoError(t, err)
+	require.Len(t, resp.GetHistoryBatches(), 1)
+	require.Equal(t, "in", inputOf(decodeEvents(t, resp.GetHistoryBatches()[0])[0]))
 }
 
-func (s *interceptorSuite) TestVisitorInterceptor_ResponseGetsRequestArchetype() {
+func TestVisitorInterceptor_ResponseGetsRequestArchetype(t *testing.T) {
 	srv := &fakeAdminServer{
 		mutableState: &persistencespb.WorkflowMutableState{
 			ChasmNodes: map[string]*persistencespb.ChasmNode{
 				// A data node with no root node above it can only be typed by the archetype.
-				"RequestData": dataNode(s.T(), &activitypb.ActivityRequestData{Input: payloadsOf("in")}),
+				"RequestData": dataNode(t, &activitypb.ActivityRequestData{Input: payloadsOf("in")}),
 			},
 		},
 	}
 	var r recorder
 	inbound := r.options()
 	unary, err := NewVisitorInterceptor(VisitorInterceptorOptions{Inbound: &inbound})
-	s.NoError(err)
-	client := dialFakeAdmin(s.T(), srv, unary, nil)
+	require.NoError(t, err)
+	client := dialFakeAdmin(t, srv, unary, nil)
 
 	_, err = client.DescribeMutableState(context.Background(), &adminservice.DescribeMutableStateRequest{
 		ArchetypeId: activityArchetypeID,
 	})
-	s.NoError(err)
-	s.Equal([]string{"in"}, r.payloads)
-	s.Empty(r.opaque)
+	require.NoError(t, err)
+	require.Equal(t, []string{"in"}, r.payloads)
+	require.Empty(t, r.opaque)
 }
 
 // namespaceSeen is what a payload visitor read from NamespaceIDFromContext.
@@ -259,41 +250,41 @@ func recordNamespaces(seen *[]namespaceSeen) *VisitOptions {
 	}
 }
 
-func (s *interceptorSuite) TestVisitorInterceptor_RequestWithoutNamespaceSeedsNone() {
+func TestVisitorInterceptor_RequestWithoutNamespaceSeedsNone(t *testing.T) {
 	srv := &fakeAdminServer{
 		mutableState: &persistencespb.WorkflowMutableState{
 			ChasmNodes: map[string]*persistencespb.ChasmNode{
-				"RequestData": dataNode(s.T(), &activitypb.ActivityRequestData{Input: payloadsOf("in")}),
+				"RequestData": dataNode(t, &activitypb.ActivityRequestData{Input: payloadsOf("in")}),
 			},
 		},
 	}
 	var seen []namespaceSeen
 	unary, err := NewVisitorInterceptor(VisitorInterceptorOptions{Inbound: recordNamespaces(&seen)})
-	s.NoError(err)
-	client := dialFakeAdmin(s.T(), srv, unary, nil)
+	require.NoError(t, err)
+	client := dialFakeAdmin(t, srv, unary, nil)
 
 	// DescribeMutableStateRequest has an archetype_id but no namespace_id.
 	_, err = client.DescribeMutableState(context.Background(), &adminservice.DescribeMutableStateRequest{
 		ArchetypeId: activityArchetypeID,
 	})
-	s.NoError(err)
-	s.Equal([]namespaceSeen{{id: "", ok: false}}, seen)
+	require.NoError(t, err)
+	require.Equal(t, []namespaceSeen{{id: "", ok: false}}, seen)
 }
 
-func (s *interceptorSuite) TestVisitorInterceptor_RequestNamespaceSeedsResponse() {
+func TestVisitorInterceptor_RequestNamespaceSeedsResponse(t *testing.T) {
 	srv := &fakeAdminServer{
-		imported: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))},
+		imported: []*commonpb.DataBlob{encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))},
 	}
 	var seen []namespaceSeen
 	unary, err := NewVisitorInterceptor(VisitorInterceptorOptions{Inbound: recordNamespaces(&seen)})
-	s.NoError(err)
-	client := dialFakeAdmin(s.T(), srv, unary, nil)
+	require.NoError(t, err)
+	client := dialFakeAdmin(t, srv, unary, nil)
 
 	_, err = client.GetWorkflowExecutionRawHistoryV2(context.Background(), &adminservice.GetWorkflowExecutionRawHistoryV2Request{
 		NamespaceId: "ns-1",
 	})
-	s.NoError(err)
-	s.Equal([]namespaceSeen{{id: "ns-1", ok: true}}, seen)
+	require.NoError(t, err)
+	require.Equal(t, []namespaceSeen{{id: "ns-1", ok: true}}, seen)
 }
 
 // replicationMessages wraps tasks in a stream response.
@@ -305,14 +296,14 @@ func replicationMessages(tasks ...*replicationspb.ReplicationTask) *adminservice
 	}
 }
 
-func (s *interceptorSuite) TestVisitorStreamInterceptor_Replication() {
+func TestVisitorStreamInterceptor_Replication(t *testing.T) {
 	errOpaque := errors.New("opaque data")
 	srv := &fakeAdminServer{
 		streamed: []*adminservice.StreamWorkflowReplicationMessagesResponse{
 			replicationMessages(&replicationspb.ReplicationTask{
 				Attributes: &replicationspb.ReplicationTask_HistoryTaskAttributes{
 					HistoryTaskAttributes: &replicationspb.HistoryTaskAttributes{
-						Events: encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "enc:in")),
+						Events: encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "enc:in")),
 					},
 				},
 			}),
@@ -329,26 +320,26 @@ func (s *interceptorSuite) TestVisitorStreamInterceptor_Replication() {
 			Opaque:   func(context.Context, string, []byte) error { return errOpaque },
 		},
 	})
-	s.NoError(err)
-	client := dialFakeAdmin(s.T(), srv, nil, stream)
+	require.NoError(t, err)
+	client := dialFakeAdmin(t, srv, nil, stream)
 
-	ctx := s.Context()
-	replStream, err := client.StreamWorkflowReplicationMessages(ctx)
-	s.NoError(err)
-	s.NoError(replStream.Send(&adminservice.StreamWorkflowReplicationMessagesRequest{}))
+	ctx := t.Context()
+	s, err := client.StreamWorkflowReplicationMessages(ctx)
+	require.NoError(t, err)
+	require.NoError(t, s.Send(&adminservice.StreamWorkflowReplicationMessagesRequest{}))
 
-	first, err := replStream.Recv()
-	s.NoError(err)
+	first, err := s.Recv()
+	require.NoError(t, err)
 	tasks := first.GetMessages().GetReplicationTasks()
-	s.Len(tasks, 1)
-	events := decodeEvents(s.T(), tasks[0].GetHistoryTaskAttributes().GetEvents())
-	s.Equal("in", inputOf(events[0]))
+	require.Len(t, tasks, 1)
+	events := decodeEvents(t, tasks[0].GetHistoryTaskAttributes().GetEvents())
+	require.Equal(t, "in", inputOf(events[0]))
 
-	_, err = replStream.Recv()
-	s.ErrorIs(err, errOpaque)
+	_, err = s.Recv()
+	require.ErrorIs(t, err, errOpaque)
 }
 
-func (s *interceptorSuite) TestVisitorStreamInterceptor_VisitErrorCancelsStream() {
+func TestVisitorStreamInterceptor_VisitErrorCancelsStream(t *testing.T) {
 	errOpaque := errors.New("opaque data")
 	srv := &fakeAdminServer{
 		streamed: []*adminservice.StreamWorkflowReplicationMessagesResponse{
@@ -363,24 +354,24 @@ func (s *interceptorSuite) TestVisitorStreamInterceptor_VisitErrorCancelsStream(
 			Opaque:   func(context.Context, string, []byte) error { return errOpaque },
 		},
 	})
-	s.NoError(err)
-	client := dialFakeAdmin(s.T(), srv, nil, stream)
+	require.NoError(t, err)
+	client := dialFakeAdmin(t, srv, nil, stream)
 
 	// The caller's context stays live, so only the interceptor can end the stream.
-	ctx := s.Context()
-	replStream, err := client.StreamWorkflowReplicationMessages(ctx)
-	s.NoError(err)
+	ctx := t.Context()
+	s, err := client.StreamWorkflowReplicationMessages(ctx)
+	require.NoError(t, err)
 
-	_, err = replStream.Recv()
-	s.ErrorIs(err, errOpaque)
+	_, err = s.Recv()
+	require.ErrorIs(t, err, errOpaque)
 	select {
 	case <-srv.streamDone:
 	case <-time.After(5 * time.Second):
-		s.FailNow("server stream was not cancelled after the visit error")
+		require.FailNow(t, "server stream was not cancelled after the visit error")
 	}
 }
 
-func (s *interceptorSuite) TestVisit_NamespaceIDInContext() {
+func TestVisit_NamespaceIDInContext(t *testing.T) {
 	resp := &adminservice.GetReplicationMessagesResponse{
 		ShardMessages: map[int32]*replicationspb.ReplicationMessages{
 			1: {
@@ -397,7 +388,7 @@ func (s *interceptorSuite) TestVisit_NamespaceIDInContext() {
 						Attributes: &replicationspb.ReplicationTask_HistoryTaskAttributes{
 							HistoryTaskAttributes: &replicationspb.HistoryTaskAttributes{
 								NamespaceId: "ns-b",
-								Events:      encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "b")),
+								Events:      encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "b")),
 							},
 						},
 					},
@@ -410,13 +401,13 @@ func (s *interceptorSuite) TestVisit_NamespaceIDInContext() {
 	err := VisitPayloads(context.Background(), resp, apiproxy.VisitPayloadsOptions{
 		Visitor: func(vctx *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 			id, ok := NamespaceIDFromContext(vctx)
-			s.True(ok)
+			require.True(t, ok)
 			for _, p := range ps {
 				seen[string(p.GetData())] = id
 			}
 			return ps, nil
 		},
 	}, noopOpaque)
-	s.NoError(err)
-	s.Equal(map[string]string{"a": "ns-a", "b": "ns-b"}, seen)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"a": "ns-a", "b": "ns-b"}, seen)
 }

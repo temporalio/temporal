@@ -59,18 +59,6 @@ var opaqueBytes = []protoreflect.FullName{
 	// Serialized mutable state, handed back and forth between import calls.
 	"temporal.server.api.adminservice.v1.ImportWorkflowExecutionRequest.token",
 	"temporal.server.api.adminservice.v1.ImportWorkflowExecutionResponse.token",
-	// Visibility page tokens. The Elasticsearch store pages with the sort values of the last
-	// hit, and the query can ORDER BY a custom search attribute.
-	"temporal.server.api.adminservice.v1.ListExecutionsRequest.next_page_token",
-	"temporal.server.api.adminservice.v1.ListExecutionsResponse.next_page_token",
-	// Set by the persistence implementation, never read by the server, so its contents are
-	// unknown.
-	"temporal.server.api.persistence.v1.WorkflowExecutionInfo.persistence_metadata",
-	// Encoded NamespaceTaskAttributes, which hold namespace descriptions, owner emails and the
-	// namespace data map.
-	"temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.namespace_task_payload",
-	"temporal.server.api.adminservice.v1.ApplyNamespaceMutationRequest.shadow_legacy_task_payload",
-	"temporal.server.chasm.lib.namespacereplication.proto.v1.NamespaceMutation.shadow_legacy_task_payload",
 }
 
 // Reasons shared by many ignoredBytes entries.
@@ -122,7 +110,6 @@ var ignoredBytes = map[protoreflect.FullName]string{
 	"temporal.server.api.persistence.v1.ReplicationTaskInfo.new_run_branch_token":                  branchToken,
 	"temporal.server.api.persistence.v1.TimerTaskInfo.branch_token":                                branchToken,
 	"temporal.server.api.persistence.v1.TaskInfo.component_ref":                                    componentRef,
-	"temporal.server.chasm.lib.activity.proto.v1.ActivityAttemptState.component_ref":               componentRef,
 	"temporal.server.api.deployment.v1.CreateRequestIDQueryResponse.conflict_token":                deploymentConflictToken,
 	"temporal.server.api.deployment.v1.CreateWorkerDeploymentResponse.conflict_token":              deploymentConflictToken,
 	"temporal.server.api.deployment.v1.SetCurrentVersionArgs.conflict_token":                       deploymentConflictToken,
@@ -134,8 +121,6 @@ var ignoredBytes = map[protoreflect.FullName]string{
 	"temporal.server.api.deployment.v1.WorkerDeploymentLocalState.conflict_token":                  deploymentConflictToken,
 	"temporal.server.api.persistence.v1.Checksum.value": "4-byte CRC32 of the encoded mutable " +
 		"state (common/checksum/crc.go GenerateCRC32)",
-	"temporal.server.api.persistence.v1.QueueState.namespace_id_table": "16-byte namespace UUIDs " +
-		"(service/history/queues/convert.go namespaceIDTableBuilder)",
 	"temporal.server.api.taskqueue.v1.PartitionScaleInfo.backlog_counts": "per-partition backlog " +
 		"counts, one compact8 byte each (service/matching/scale_manager.go)",
 	"temporal.server.chasm.lib.workflow.proto.v1.NexusOperationParentData.scheduled_event_token": "serialized " +

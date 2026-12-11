@@ -7,13 +7,11 @@ import (
 	persistence "go.temporal.io/server/api/persistence/v1"
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	callbackpb "go.temporal.io/server/chasm/lib/callback/gen/callbackpb/v1"
-	flowcontrolpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
-	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	schedulerpb "go.temporal.io/server/chasm/lib/scheduler/gen/schedulerpb/v1"
-	workerpb "go.temporal.io/server/chasm/lib/worker/gen/workerpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
 	proto "google.golang.org/protobuf/proto"
+	emptypb "google.golang.org/protobuf/types/known/emptypb"
 )
 
 // chasmComponents maps each registered CHASM component ID to its schema.
@@ -22,7 +20,6 @@ var chasmComponents = map[uint32]*chasmComponent{
 		fqn:     "nexusoperation.operation",
 		newData: func() proto.Message { return &nexusoperationpb.OperationState{} },
 		fields: map[string]chasmField{
-			"Callbacks":    {kind: chasmFieldMapComponent, componentID: 4052090371},
 			"Cancellation": {kind: chasmFieldComponent, componentID: 4135035266},
 			"Outcome":      {kind: chasmFieldData, newData: func() proto.Message { return &nexusoperationpb.OperationOutcome{} }},
 			"RequestData":  {kind: chasmFieldData, newData: func() proto.Message { return &nexusoperationpb.OperationRequestData{} }},
@@ -62,16 +59,6 @@ var chasmComponents = map[uint32]*chasmComponent{
 			"EventLog": {kind: chasmFieldComponent, componentID: 3354203524},
 		},
 	},
-	1675796142: {
-		fqn:     "flowcontrol.concurrency_limiter",
-		newData: func() proto.Message { return &flowcontrolpb.ConcurrencyState{} },
-		fields:  map[string]chasmField{},
-	},
-	2396281733: {
-		fqn:     "worker.group",
-		newData: func() proto.Message { return &workerpb.WorkerGroupState{} },
-		fields:  map[string]chasmField{},
-	},
 	2628858954: {
 		fqn:     "scheduler.invoker",
 		newData: func() proto.Message { return &schedulerpb.InvokerState{} },
@@ -89,7 +76,7 @@ var chasmComponents = map[uint32]*chasmComponent{
 	},
 	2918170192: {
 		fqn:     "workflow.workflow",
-		newData: func() proto.Message { return &workflowpb.WorkflowState{} },
+		newData: func() proto.Message { return &emptypb.Empty{} },
 		fields: map[string]chasmField{
 			"Callbacks":       {kind: chasmFieldMapComponent, componentID: 4052090371},
 			"IncomingSignals": {kind: chasmFieldMapData, newData: func() proto.Message { return &workflowpb.IncomingSignalData{} }},
@@ -124,39 +111,26 @@ var chasmComponents = map[uint32]*chasmComponent{
 		newData: func() proto.Message { return &nexusoperationpb.CancellationState{} },
 		fields:  map[string]chasmField{},
 	},
-	4146738654: {
-		fqn:     "namespacereplication.namespacereplication",
-		newData: func() proto.Message { return &namespacereplicationpb.NamespaceMutationState{} },
-		fields: map[string]chasmField{
-			"Visibility": {kind: chasmFieldComponent, componentID: 2662156547},
-		},
-	},
 }
 
 // chasmTasks maps each registered CHASM task ID to a constructor for its task data. A nil
 // constructor means the task carries no data.
 var chasmTasks = map[uint32]func() proto.Message{
 	30791035:   func() proto.Message { return &nexusoperationpb.InvocationTask{} },
-	36049557:   func() proto.Message { return &namespacereplicationpb.ApplyPeerBackoffTask{} },
 	42818714:   func() proto.Message { return &activitypb.HeartbeatTimeoutTask{} },
 	521879099:  func() proto.Message { return &nexusoperationpb.StartToCloseTimeoutTask{} },
-	546477723:  func() proto.Message { return &namespacereplicationpb.ApplyPeerTask{} },
 	609420246:  func() proto.Message { return &activitypb.StartToCloseTimeoutTask{} },
 	1045589797: func() proto.Message { return &callbackpb.BackoffTask{} },
 	1117050829: func() proto.Message { return &schedulerpb.InvokerProcessBufferTask{} },
 	1417182614: func() proto.Message { return &schedulerpb.GeneratorTask{} },
 	1478948562: func() proto.Message { return &callbackpb.InvocationTask{} },
 	1536646607: func() proto.Message { return &schedulerpb.SchedulerMigrateToWorkflowTask{} },
-	1639792316: func() proto.Message { return &workerpb.LeaseExpiryTask{} },
 	1767777021: func() proto.Message { return &nexusoperationpb.ScheduleToStartTimeoutTask{} },
 	1797225624: func() proto.Message { return &activitypb.ScheduleToStartTimeoutTask{} },
-	1823922043: nil,
-	1927867764: func() proto.Message { return &namespacereplicationpb.ApplyLocalTask{} },
 	2144537953: func() proto.Message { return &nexusoperationpb.ScheduleToCloseTimeoutTask{} },
 	2302132467: func() proto.Message { return &schedulerpb.BackfillerTask{} },
 	2308708488: func() proto.Message { return &nexusoperationpb.CancellationBackoffTask{} },
 	2363775173: func() proto.Message { return &schedulerpb.SchedulerCallbacksTask{} },
-	2382424449: func() proto.Message { return &activitypb.WorkerCommandDispatchTask{} },
 	2448892034: func() proto.Message { return &activitypb.ScheduleToCloseTimeoutTask{} },
 	2628039524: func() proto.Message { return &activitypb.ActivityDispatchTask{} },
 	3057960134: func() proto.Message { return &schedulerpb.SchedulerIdleTask{} },

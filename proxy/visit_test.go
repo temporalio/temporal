@@ -18,32 +18,23 @@ import (
 	tokenspb "go.temporal.io/server/api/token/v1"
 	nexusoperationpb "go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	workflowpb "go.temporal.io/server/chasm/lib/workflow/gen/workflowpb/v1"
-	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
-type visitSuite struct {
-	parallelsuite.Suite[*visitSuite]
-}
-
-func TestVisitSuite(t *testing.T) {
-	parallelsuite.Run(t, &visitSuite{})
-}
-
-func (s *visitSuite) TestVisit_RequiresOpaque() {
+func TestVisit_RequiresOpaque(t *testing.T) {
 	err := Visit(context.Background(), nil, VisitOptions{})
-	s.ErrorContains(err, "Opaque")
+	require.ErrorContains(t, err, "Opaque")
 }
 
-func (s *visitSuite) TestVisit_RequiresPayloadsOrFailures() {
+func TestVisit_RequiresPayloadsOrFailures(t *testing.T) {
 	err := Visit(context.Background(), &historypb.HistoryEvent{}, VisitOptions{Opaque: noopOpaque})
-	s.ErrorContains(err, "Payloads or Failures")
+	require.ErrorContains(t, err, "Payloads or Failures")
 }
 
-func (s *visitSuite) TestVisit_PublicMessage() {
+func TestVisit_PublicMessage(t *testing.T) {
 	event := &historypb.HistoryEvent{
 		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
 			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
@@ -60,13 +51,13 @@ func (s *visitSuite) TestVisit_PublicMessage() {
 			return ps, nil
 		},
 	}, noopOpaque)
-	s.NoError(err)
+	require.NoError(t, err)
 
 	got := event.GetActivityTaskScheduledEventAttributes().GetInput().GetPayloads()[0].GetData()
-	s.Equal("xin", string(got))
+	require.Equal(t, "xin", string(got))
 }
 
-func (s *visitSuite) TestVisit_FailuresAfterOrdering() {
+func TestVisit_FailuresAfterOrdering(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		failuresAfter bool
@@ -75,7 +66,7 @@ func (s *visitSuite) TestVisit_FailuresAfterOrdering() {
 		{"default failures first", false, []string{"failure", "payload"}},
 		{"failures after", true, []string{"payload", "failure"}},
 	} {
-		s.Run(tc.name, func(s *visitSuite) {
+		t.Run(tc.name, func(t *testing.T) {
 			event := &historypb.HistoryEvent{
 				Attributes: &historypb.HistoryEvent_ActivityTaskFailedEventAttributes{
 					ActivityTaskFailedEventAttributes: &historypb.ActivityTaskFailedEventAttributes{
@@ -103,19 +94,19 @@ func (s *visitSuite) TestVisit_FailuresAfterOrdering() {
 				FailuresAfter: tc.failuresAfter,
 				Opaque:        noopOpaque,
 			})
-			s.NoError(err)
-			s.Equal(tc.want, calls)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, calls)
 		})
 	}
 }
 
-func (s *visitSuite) TestVisit_UnknownInternalTypeErrors() {
+func TestVisit_UnknownInternalTypeErrors(t *testing.T) {
 	err := VisitPayloads(context.Background(), &persistencespb.ShardInfo{}, apiproxy.VisitPayloadsOptions{
 		Visitor: func(_ *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 			return ps, nil
 		},
 	}, noopOpaque)
-	s.ErrorContains(err, "not an admin service")
+	require.ErrorContains(t, err, "not an admin service")
 }
 
 func failedEventAny(t *testing.T) *anypb.Any {
@@ -131,7 +122,7 @@ func failedEventAny(t *testing.T) *anypb.Any {
 	return a
 }
 
-func (s *visitSuite) TestVisitAny_PayloadHookOnlyStillVisitsFailures() {
+func TestVisitAny_PayloadHookOnlyStillVisitsFailures(t *testing.T) {
 	var hookCalls, failureCalls int
 	w := newWalker(VisitOptions{
 		Payloads: &apiproxy.VisitPayloadsOptions{
@@ -152,12 +143,12 @@ func (s *visitSuite) TestVisitAny_PayloadHookOnlyStillVisitsFailures() {
 		Opaque: noopOpaque,
 	})
 
-	s.NoError(w.visitAny(context.Background(), nil, failedEventAny(s.T())))
-	s.Equal(1, hookCalls)
-	s.Equal(1, failureCalls)
+	require.NoError(t, w.visitAny(context.Background(), nil, failedEventAny(t)))
+	require.Equal(t, 1, hookCalls)
+	require.Equal(t, 1, failureCalls)
 }
 
-func (s *visitSuite) TestVisitAny_BothHookedDoesNotTraverse() {
+func TestVisitAny_BothHookedDoesNotTraverse(t *testing.T) {
 	var payloadHook, failureHook, payloadVisits, failureVisits int
 	w := newWalker(VisitOptions{
 		Payloads: &apiproxy.VisitPayloadsOptions{
@@ -183,14 +174,14 @@ func (s *visitSuite) TestVisitAny_BothHookedDoesNotTraverse() {
 		Opaque: noopOpaque,
 	})
 
-	s.NoError(w.visitAny(context.Background(), nil, failedEventAny(s.T())))
-	s.Equal(1, payloadHook)
-	s.Equal(1, failureHook)
-	s.Zero(payloadVisits)
-	s.Zero(failureVisits)
+	require.NoError(t, w.visitAny(context.Background(), nil, failedEventAny(t)))
+	require.Equal(t, 1, payloadHook)
+	require.Equal(t, 1, failureHook)
+	require.Zero(t, payloadVisits)
+	require.Zero(t, failureVisits)
 }
 
-func (s *visitSuite) TestVisitAny_UnregisteredTypeIsOpaque() {
+func TestVisitAny_UnregisteredTypeIsOpaque(t *testing.T) {
 	var gotPath string
 	var gotData []byte
 	w := newWalker(VisitOptions{
@@ -207,45 +198,45 @@ func (s *visitSuite) TestVisitAny_UnregisteredTypeIsOpaque() {
 
 	a := &anypb.Any{TypeUrl: "type.googleapis.com/no.such.Type", Value: []byte("raw")}
 	var root *path
-	s.NoError(w.visitAny(context.Background(), root.field("Details", "details").index(1), a))
-	s.Equal("Details[1]", gotPath)
-	s.Equal("raw", string(gotData))
+	require.NoError(t, w.visitAny(context.Background(), root.field("Details", "details").index(1), a))
+	require.Equal(t, "Details[1]", gotPath)
+	require.Equal(t, "raw", string(gotData))
 }
 
 // api-go silently skips a message it doesn't know, so an Any holding a registered type the
 // walker has no case for must go to Opaque instead.
-func (s *visitSuite) TestVisitAny_RegisteredTypeWithoutCaseIsOpaque() {
+func TestVisitAny_RegisteredTypeWithoutCaseIsOpaque(t *testing.T) {
 	a, err := anypb.New(&tokenspb.HistoryContinuation{RunId: "run"})
-	s.NoError(err)
+	require.NoError(t, err)
 	op := &nexusoperationpb.OperationState{ParentData: a}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), op, r.options()))
-	s.Equal([]string{"ParentData"}, r.opaque)
+	require.NoError(t, Visit(context.Background(), op, r.options()))
+	require.Equal(t, []string{"ParentData"}, r.opaque)
 }
 
-func (s *visitSuite) TestVisitAny_NexusParentDataIsKnown() {
+func TestVisitAny_NexusParentDataIsKnown(t *testing.T) {
 	opData, err := anypb.New(&workflowpb.NexusOperationParentData{ScheduledEventId: 5})
-	s.NoError(err)
+	require.NoError(t, err)
 	cancelData, err := anypb.New(&workflowpb.NexusCancellationParentData{RequestedEventId: 6})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	var r recorder
-	s.NoError(Visit(context.Background(), &nexusoperationpb.OperationState{ParentData: opData}, r.options()))
-	s.NoError(Visit(context.Background(), &nexusoperationpb.CancellationState{ParentData: cancelData}, r.options()))
-	s.Empty(r.opaque)
+	require.NoError(t, Visit(context.Background(), &nexusoperationpb.OperationState{ParentData: opData}, r.options()))
+	require.NoError(t, Visit(context.Background(), &nexusoperationpb.CancellationState{ParentData: cancelData}, r.options()))
+	require.Empty(t, r.opaque)
 }
 
 func noopOpaque(context.Context, string, []byte) error { return nil }
 
-func (s *visitSuite) TestPath_String() {
+func TestPath_String(t *testing.T) {
 	var root *path
-	s.Equal("A[2]/B[7]", root.field("A", "a").index(2).field("B", "b").key(int64(7)).String())
+	require.Equal(t, "A[2]/B[7]", root.field("A", "a").index(2).field("B", "b").key(int64(7)).String())
 }
 
 // TestPath_HandWrittenFieldsExist checks the full names the hand-written walk puts on paths,
 // which fieldFullName builds without looking them up.
-func (s *visitSuite) TestPath_HandWrittenFieldsExist() {
+func TestPath_HandWrittenFieldsExist(t *testing.T) {
 	for _, name := range []protoreflect.FullName{
 		addTasksBlobField,
 		chasmNodeMetadataField,
@@ -257,14 +248,14 @@ func (s *visitSuite) TestPath_HandWrittenFieldsExist() {
 		chasmTaskInfoDataField,
 	} {
 		d, err := protoregistry.GlobalFiles.FindDescriptorByName(name)
-		s.NoError(err, name)
-		s.Implements((*protoreflect.FieldDescriptor)(nil), d, name)
+		require.NoError(t, err, name)
+		require.Implements(t, (*protoreflect.FieldDescriptor)(nil), d, name)
 	}
 }
 
-func (s *visitSuite) TestPathFromContext_NamesTheVisitedField() {
+func TestPathFromContext_NamesTheVisitedField(t *testing.T) {
 	events := func() *commonpb.DataBlob {
-		return encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))
+		return encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in"))
 	}
 	testCases := []struct {
 		name   string
@@ -301,45 +292,42 @@ func (s *visitSuite) TestPathFromContext_NamesTheVisitedField() {
 		},
 	}
 	for _, tc := range testCases {
-		s.Run(tc.name, func(s *visitSuite) {
+		t.Run(tc.name, func(t *testing.T) {
 			var paths []Path
 			opts := VisitOptions{
 				Payloads: &apiproxy.VisitPayloadsOptions{
 					Visitor: func(vctx *apiproxy.VisitPayloadsContext, ps []*commonpb.Payload) ([]*commonpb.Payload, error) {
 						p, ok := PathFromContext(vctx)
-						s.True(ok)
+						require.True(t, ok)
 						paths = append(paths, p)
 						return ps, nil
 					},
 				},
 				Opaque: noopOpaque,
 			}
-			s.NoError(Visit(context.Background(), tc.msg, opts))
-			s.Len(paths, 1)
-			s.Equal(tc.field, paths[0].FieldName())
+			require.NoError(t, Visit(context.Background(), tc.msg, opts))
+			require.Len(t, paths, 1)
+			require.Equal(t, tc.field, paths[0].FieldName())
 			key, ok := paths[0].Key()
-			s.Equal(tc.hasKey, ok)
-			s.Equal(tc.key, key)
+			require.Equal(t, tc.hasKey, ok)
+			require.Equal(t, tc.key, key)
 		})
 	}
 }
 
-func (s *visitSuite) TestVisit_MessageHookContextReachesPayloads() {
+func TestVisit_MessageHookContextReachesPayloads(t *testing.T) {
 	type trailKey struct{}
 	trail := func(ctx context.Context) []string {
-		entries, _ := ctx.Value(trailKey{}).([]string)
-		return entries
+		s, _ := ctx.Value(trailKey{}).([]string)
+		return s
 	}
 	// The hook appends each message it enters, with its path, to a trail on the context. A
-	// payload's visit context then shows which messages enclose it, outermost first. It is built
-	// per subtest so its assertion fails the subtest that ran it.
-	hook := func(s *visitSuite) MessageHookFunc {
-		return func(ctx context.Context, m proto.Message) (context.Context, error) {
-			p, ok := PathFromContext(ctx)
-			s.True(ok)
-			entry := string(m.ProtoReflect().Descriptor().Name()) + "@" + p.String()
-			return context.WithValue(ctx, trailKey{}, append(slices.Clone(trail(ctx)), entry)), nil
-		}
+	// payload's visit context then shows which messages enclose it, outermost first.
+	hook := func(ctx context.Context, m proto.Message) (context.Context, error) {
+		p, ok := PathFromContext(ctx)
+		require.True(t, ok)
+		entry := string(m.ProtoReflect().Descriptor().Name()) + "@" + p.String()
+		return context.WithValue(ctx, trailKey{}, append(slices.Clone(trail(ctx)), entry)), nil
 	}
 	testCases := []struct {
 		name string
@@ -358,13 +346,13 @@ func (s *visitSuite) TestVisit_MessageHookContextReachesPayloads() {
 		{
 			name: "event batch",
 			msg: &adminservice.ReapplyEventsRequest{
-				Events: encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in")),
+				Events: encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "in")),
 			},
 			want: []string{"ReapplyEventsRequest@", "History@Events"},
 		},
 	}
 	for _, tc := range testCases {
-		s.Run(tc.name, func(s *visitSuite) {
+		t.Run(tc.name, func(t *testing.T) {
 			var got [][]string
 			opts := VisitOptions{
 				Payloads: &apiproxy.VisitPayloadsOptions{
@@ -374,15 +362,15 @@ func (s *visitSuite) TestVisit_MessageHookContextReachesPayloads() {
 					},
 				},
 				Opaque:      noopOpaque,
-				MessageHook: hook(s),
+				MessageHook: hook,
 			}
-			s.NoError(Visit(context.Background(), tc.msg, opts))
-			s.Equal([][]string{tc.want}, got)
+			require.NoError(t, Visit(context.Background(), tc.msg, opts))
+			require.Equal(t, [][]string{tc.want}, got)
 		})
 	}
 }
 
-func (s *visitSuite) TestVisit_MessageHookFailures() {
+func TestVisit_MessageHookFailures(t *testing.T) {
 	hookErr := errors.New("hook failed")
 	testCases := []struct {
 		name    string
@@ -408,7 +396,7 @@ func (s *visitSuite) TestVisit_MessageHookFailures() {
 		},
 	}
 	for _, tc := range testCases {
-		s.Run(tc.name, func(s *visitSuite) {
+		t.Run(tc.name, func(t *testing.T) {
 			msg := &persistencespb.WorkflowMutableState{
 				ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
 					Memo: map[string]*commonpb.Payload{"owner": {Data: []byte("in")}},
@@ -425,13 +413,13 @@ func (s *visitSuite) TestVisit_MessageHookFailures() {
 				Opaque:      noopOpaque,
 				MessageHook: tc.hook,
 			}
-			s.EqualError(Visit(context.Background(), msg, opts), tc.wantErr)
-			s.False(visited, "the payload under a failed hook must not be visited")
+			require.EqualError(t, Visit(context.Background(), msg, opts), tc.wantErr)
+			require.False(t, visited, "the payload under a failed hook must not be visited")
 		})
 	}
 }
 
-func (s *visitSuite) TestCovers() {
+func TestCovers(t *testing.T) {
 	testCases := []struct {
 		name protoreflect.FullName
 		want bool
@@ -453,8 +441,8 @@ func (s *visitSuite) TestCovers() {
 		Opaque: noopOpaque,
 	}
 	for _, tc := range testCases {
-		s.Run(string(tc.name), func(s *visitSuite) {
-			s.Equal(tc.want, Covers(tc.name))
+		t.Run(string(tc.name), func(t *testing.T) {
+			require.Equal(t, tc.want, Covers(tc.name))
 
 			// Covers must agree with what Visit accepts.
 			mt, err := protoregistry.GlobalTypes.FindMessageByName(tc.name)
@@ -463,9 +451,9 @@ func (s *visitSuite) TestCovers() {
 			}
 			err = Visit(context.Background(), mt.New().Interface(), opts)
 			if tc.want {
-				s.NoError(err)
+				require.NoError(t, err)
 			} else {
-				s.Error(err)
+				require.Error(t, err)
 			}
 		})
 	}

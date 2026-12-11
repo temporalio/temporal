@@ -84,10 +84,6 @@ func (s *adminServiceProxyServer) GetNamespaceReplicationMessages(ctx context.Co
 	return s.client.GetNamespaceReplicationMessages(s.reqCtx(ctx), in0)
 }
 
-func (s *adminServiceProxyServer) ApplyNamespaceMutation(ctx context.Context, in0 *adminservice.ApplyNamespaceMutationRequest) (*adminservice.ApplyNamespaceMutationResponse, error) {
-	return s.client.ApplyNamespaceMutation(s.reqCtx(ctx), in0)
-}
-
 func (s *adminServiceProxyServer) GetDLQReplicationMessages(ctx context.Context, in0 *adminservice.GetDLQReplicationMessagesRequest) (*adminservice.GetDLQReplicationMessagesResponse, error) {
 	return s.client.GetDLQReplicationMessages(s.reqCtx(ctx), in0)
 }
@@ -164,14 +160,6 @@ func (s *adminServiceProxyServer) GetNamespace(ctx context.Context, in0 *adminse
 	return s.client.GetNamespace(s.reqCtx(ctx), in0)
 }
 
-func (s *adminServiceProxyServer) GetRemoteClusterNamespace(ctx context.Context, in0 *adminservice.GetRemoteClusterNamespaceRequest) (*adminservice.GetRemoteClusterNamespaceResponse, error) {
-	return s.client.GetRemoteClusterNamespace(s.reqCtx(ctx), in0)
-}
-
-func (s *adminServiceProxyServer) ApplyRemoteClusterNamespaceRepair(ctx context.Context, in0 *adminservice.ApplyRemoteClusterNamespaceRepairRequest) (*adminservice.ApplyRemoteClusterNamespaceRepairResponse, error) {
-	return s.client.ApplyRemoteClusterNamespaceRepair(s.reqCtx(ctx), in0)
-}
-
 func (s *adminServiceProxyServer) GetDLQTasks(ctx context.Context, in0 *adminservice.GetDLQTasksRequest) (*adminservice.GetDLQTasksResponse, error) {
 	return s.client.GetDLQTasks(s.reqCtx(ctx), in0)
 }
@@ -226,18 +214,6 @@ func (s *adminServiceProxyServer) GetTaskQueueUserData(ctx context.Context, in0 
 
 func (s *adminServiceProxyServer) MigrateSchedule(ctx context.Context, in0 *adminservice.MigrateScheduleRequest) (*adminservice.MigrateScheduleResponse, error) {
 	return s.client.MigrateSchedule(s.reqCtx(ctx), in0)
-}
-
-func (s *adminServiceProxyServer) ListExecutions(ctx context.Context, in0 *adminservice.ListExecutionsRequest) (*adminservice.ListExecutionsResponse, error) {
-	return s.client.ListExecutions(s.reqCtx(ctx), in0)
-}
-
-func (s *adminServiceProxyServer) CountExecutions(ctx context.Context, in0 *adminservice.CountExecutionsRequest) (*adminservice.CountExecutionsResponse, error) {
-	return s.client.CountExecutions(s.reqCtx(ctx), in0)
-}
-
-func (s *adminServiceProxyServer) CloseNamespaceRestore(ctx context.Context, in0 *adminservice.CloseNamespaceRestoreRequest) (*adminservice.CloseNamespaceRestoreResponse, error) {
-	return s.client.CloseNamespaceRestore(s.reqCtx(ctx), in0)
 }
 
 // StreamWorkflowReplicationMessages copies messages in both directions between the incoming stream and a stream to the

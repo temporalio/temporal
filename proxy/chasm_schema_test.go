@@ -10,16 +10,7 @@ import (
 	"go.temporal.io/server/chasm/lib/all"
 	"go.temporal.io/server/chasm/lib/nexusoperation/gen/nexusoperationpb/v1"
 	"go.temporal.io/server/common/log"
-	"go.temporal.io/testx/parallelsuite"
 )
-
-type chasmSchemaSuite struct {
-	parallelsuite.Suite[*chasmSchemaSuite]
-}
-
-func TestChasmSchemaSuite(t *testing.T) {
-	parallelsuite.Run(t, &chasmSchemaSuite{})
-}
 
 func newTestRegistry(t *testing.T) *chasm.Registry {
 	t.Helper()
@@ -28,70 +19,70 @@ func newTestRegistry(t *testing.T) *chasm.Registry {
 	return registry
 }
 
-func (s *chasmSchemaSuite) TestMatchesRegistry() {
-	registry := newTestRegistry(s.T())
+func TestChasmSchema_MatchesRegistry(t *testing.T) {
+	registry := newTestRegistry(t)
 
 	componentCount := 0
 	for id, rc := range registry.Components() {
 		componentCount++
 		got, ok := chasmComponents[id]
-		s.True(ok, "component %s (id %d) missing from chasmComponents; run go generate", rc.FullyQualifiedName(), id)
-		s.Equal(rc.FullyQualifiedName(), got.fqn)
+		require.True(t, ok, "component %s (id %d) missing from chasmComponents; run go generate", rc.FullyQualifiedName(), id)
+		require.Equal(t, rc.FullyQualifiedName(), got.fqn)
 
 		schema, err := chasm.ComponentSchemaOf(rc.GoType())
-		s.NoError(err)
-		s.Equal(schema.DataType, reflect.TypeOf(got.newData()), "data type of %s", got.fqn)
-		s.Len(got.fields, len(schema.Fields), "field count of %s", got.fqn)
+		require.NoError(t, err)
+		require.Equal(t, schema.DataType, reflect.TypeOf(got.newData()), "data type of %s", got.fqn)
+		require.Len(t, got.fields, len(schema.Fields), "field count of %s", got.fqn)
 
 		for _, want := range schema.Fields {
 			field, ok := got.fields[want.Name]
-			s.True(ok, "%s.%s missing", got.fqn, want.Name)
+			require.True(t, ok, "%s.%s missing", got.fqn, want.Name)
 			switch want.Kind {
 			case chasm.ComponentFieldData, chasm.ComponentFieldMapData:
 				wantKind := chasmFieldData
 				if want.Kind == chasm.ComponentFieldMapData {
 					wantKind = chasmFieldMapData
 				}
-				s.Equal(wantKind, field.kind, "%s.%s", got.fqn, want.Name)
-				s.Equal(want.ElemType, reflect.TypeOf(field.newData()), "%s.%s", got.fqn, want.Name)
-				s.Zero(field.componentID)
+				require.Equal(t, wantKind, field.kind, "%s.%s", got.fqn, want.Name)
+				require.Equal(t, want.ElemType, reflect.TypeOf(field.newData()), "%s.%s", got.fqn, want.Name)
+				require.Zero(t, field.componentID)
 			case chasm.ComponentFieldSubComponent, chasm.ComponentFieldMapSubComponent:
 				wantKind := chasmFieldComponent
 				if want.Kind == chasm.ComponentFieldMapSubComponent {
 					wantKind = chasmFieldMapComponent
 				}
-				s.Equal(wantKind, field.kind, "%s.%s", got.fqn, want.Name)
+				require.Equal(t, wantKind, field.kind, "%s.%s", got.fqn, want.Name)
 				wantID, ok := registry.ArchetypeIDOf(want.ElemType)
-				s.True(ok, "%s.%s: %s is not registered", got.fqn, want.Name, want.ElemType)
-				s.Equal(wantID, field.componentID, "%s.%s", got.fqn, want.Name)
-				s.Nil(field.newData)
+				require.True(t, ok, "%s.%s: %s is not registered", got.fqn, want.Name, want.ElemType)
+				require.Equal(t, wantID, field.componentID, "%s.%s", got.fqn, want.Name)
+				require.Nil(t, field.newData)
 			case chasm.ComponentFieldUntyped:
-				s.Equal(chasmFieldUntyped, field.kind, "%s.%s", got.fqn, want.Name)
+				require.Equal(t, chasmFieldUntyped, field.kind, "%s.%s", got.fqn, want.Name)
 			default:
-				s.Failf("unknown kind", "%s.%s: %d", got.fqn, want.Name, want.Kind)
+				require.Failf(t, "unknown kind", "%s.%s: %d", got.fqn, want.Name, want.Kind)
 			}
 		}
 	}
-	s.Len(chasmComponents, componentCount)
+	require.Len(t, chasmComponents, componentCount)
 
 	taskCount := 0
 	for id, rt := range registry.Tasks() {
 		taskCount++
 		newData, ok := chasmTasks[id]
-		s.True(ok, "task id %d missing from chasmTasks; run go generate", id)
+		require.True(t, ok, "task id %d missing from chasmTasks; run go generate", id)
 		wantType, hasData := rt.TaskDataType()
 		if !hasData {
-			s.Nil(newData, "task id %d", id)
+			require.Nil(t, newData, "task id %d", id)
 			continue
 		}
-		s.NotNil(newData, "task id %d", id)
-		s.Equal(wantType, reflect.TypeOf(newData()), "task id %d", id)
+		require.NotNil(t, newData, "task id %d", id)
+		require.Equal(t, wantType, reflect.TypeOf(newData()), "task id %d", id)
 	}
-	s.Len(chasmTasks, taskCount)
+	require.Len(t, chasmTasks, taskCount)
 }
 
-func (s *chasmSchemaSuite) TestRequestDataDiffersByArchetype() {
-	registry := newTestRegistry(s.T())
+func TestChasmSchema_RequestDataDiffersByArchetype(t *testing.T) {
+	registry := newTestRegistry(t)
 
 	requestDataType := func(componentName string) reflect.Type {
 		for id, rc := range registry.Components() {
@@ -99,10 +90,10 @@ func (s *chasmSchemaSuite) TestRequestDataDiffersByArchetype() {
 				return reflect.TypeOf(chasmComponents[id].fields["RequestData"].newData())
 			}
 		}
-		s.Failf("component not found", "%s", componentName)
+		require.Failf(t, "component not found", "%s", componentName)
 		return nil
 	}
 
-	s.Equal(reflect.TypeFor[*activitypb.ActivityRequestData](), requestDataType("activity.activity"))
-	s.Equal(reflect.TypeFor[*nexusoperationpb.OperationRequestData](), requestDataType("nexusoperation.operation"))
+	require.Equal(t, reflect.TypeFor[*activitypb.ActivityRequestData](), requestDataType("activity.activity"))
+	require.Equal(t, reflect.TypeFor[*nexusoperationpb.OperationRequestData](), requestDataType("nexusoperation.operation"))
 }

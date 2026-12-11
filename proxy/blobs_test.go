@@ -16,17 +16,8 @@ import (
 	activitypb "go.temporal.io/server/chasm/lib/activity/gen/activitypb/v1"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/service/history/tasks"
-	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/protobuf/proto"
 )
-
-type blobsSuite struct {
-	parallelsuite.Suite[*blobsSuite]
-}
-
-func TestBlobsSuite(t *testing.T) {
-	parallelsuite.Run(t, &blobsSuite{})
-}
 
 func prefixPayloads(prefix string) *apiproxy.VisitPayloadsOptions {
 	return &apiproxy.VisitPayloadsOptions{
@@ -68,54 +59,54 @@ func inputOf(e *historypb.HistoryEvent) string {
 	return string(e.GetActivityTaskScheduledEventAttributes().GetInput().GetPayloads()[0].GetData())
 }
 
-func (s *blobsSuite) TestEventBlobPayloads() {
+func TestVisit_EventBlobPayloads(t *testing.T) {
 	resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{
 		HistoryBatches: []*commonpb.DataBlob{
-			encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "a"), scheduledEvent(2, "b")),
-			encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(3, "c")),
+			encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "a"), scheduledEvent(2, "b")),
+			encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(3, "c")),
 		},
 	}
 
 	err := Visit(context.Background(), resp, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	var got []string
 	for _, blob := range resp.GetHistoryBatches() {
-		s.Equal(enumspb.ENCODING_TYPE_PROTO3, blob.GetEncodingType())
-		for _, e := range decodeEvents(s.T(), blob) {
+		require.Equal(t, enumspb.ENCODING_TYPE_PROTO3, blob.GetEncodingType())
+		for _, e := range decodeEvents(t, blob) {
 			got = append(got, inputOf(e))
 		}
 	}
-	s.Equal([]string{"xa", "xb", "xc"}, got)
+	require.Equal(t, []string{"xa", "xb", "xc"}, got)
 }
 
-func (s *blobsSuite) TestEventBlobKeepsJSONEncoding() {
+func TestVisit_EventBlobKeepsJSONEncoding(t *testing.T) {
 	resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{
-		HistoryBatches: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_JSON, scheduledEvent(1, "a"))},
+		HistoryBatches: []*commonpb.DataBlob{encodeEvents(t, enumspb.ENCODING_TYPE_JSON, scheduledEvent(1, "a"))},
 	}
 
 	err := Visit(context.Background(), resp, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	blob := resp.GetHistoryBatches()[0]
-	s.Equal(enumspb.ENCODING_TYPE_JSON, blob.GetEncodingType())
-	events := decodeEvents(s.T(), blob)
-	s.Len(events, 1)
-	s.Equal("xa", inputOf(events[0]))
+	require.Equal(t, enumspb.ENCODING_TYPE_JSON, blob.GetEncodingType())
+	events := decodeEvents(t, blob)
+	require.Len(t, events, 1)
+	require.Equal(t, "xa", inputOf(events[0]))
 }
 
-func (s *blobsSuite) TestEventBlobFallback() {
+func TestVisit_EventBlobFallback(t *testing.T) {
 	garbage := func() *commonpb.DataBlob {
 		return &commonpb.DataBlob{EncodingType: enumspb.ENCODING_TYPE_PROTO3, Data: []byte{0xff, 0xff, 0xff}}
 	}
 
-	s.Run("with fallback", func(s *blobsSuite) {
+	t.Run("with fallback", func(t *testing.T) {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{HistoryBatches: []*commonpb.DataBlob{garbage()}}
 		var decodeErr error
 		err := Visit(context.Background(), resp, VisitOptions{
 			Payloads: prefixPayloads("x"),
 			Opaque: func(context.Context, string, []byte) error {
-				s.FailNow("Opaque must not be called when the fallback decodes the blob")
+				t.Fatal("Opaque must not be called when the fallback decodes the blob")
 				return nil
 			},
 			EventBlobFallback: func(_ context.Context, _ *commonpb.DataBlob, err error) ([]*historypb.HistoryEvent, error) {
@@ -123,17 +114,17 @@ func (s *blobsSuite) TestEventBlobFallback() {
 				return []*historypb.HistoryEvent{scheduledEvent(1, "a")}, nil
 			},
 		})
-		s.NoError(err)
-		s.Error(decodeErr)
+		require.NoError(t, err)
+		require.Error(t, decodeErr)
 
 		blob := resp.GetHistoryBatches()[0]
-		s.Equal(enumspb.ENCODING_TYPE_PROTO3, blob.GetEncodingType())
-		events := decodeEvents(s.T(), blob)
-		s.Len(events, 1)
-		s.Equal("xa", inputOf(events[0]))
+		require.Equal(t, enumspb.ENCODING_TYPE_PROTO3, blob.GetEncodingType())
+		events := decodeEvents(t, blob)
+		require.Len(t, events, 1)
+		require.Equal(t, "xa", inputOf(events[0]))
 	})
 
-	s.Run("without fallback", func(s *blobsSuite) {
+	t.Run("without fallback", func(t *testing.T) {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{HistoryBatches: []*commonpb.DataBlob{garbage()}}
 		var gotPath string
 		var gotData []byte
@@ -144,14 +135,14 @@ func (s *blobsSuite) TestEventBlobFallback() {
 				return nil
 			},
 		})
-		s.NoError(err)
-		s.Equal("HistoryBatches[0]", gotPath)
-		s.Equal([]byte{0xff, 0xff, 0xff}, gotData)
-		s.Equal([]byte{0xff, 0xff, 0xff}, resp.GetHistoryBatches()[0].GetData())
+		require.NoError(t, err)
+		require.Equal(t, "HistoryBatches[0]", gotPath)
+		require.Equal(t, []byte{0xff, 0xff, 0xff}, gotData)
+		require.Equal(t, []byte{0xff, 0xff, 0xff}, resp.GetHistoryBatches()[0].GetData())
 	})
 
 	// Writing back an empty History would silently drop the original events.
-	s.Run("fallback returns nothing", func(s *blobsSuite) {
+	t.Run("fallback returns nothing", func(t *testing.T) {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{HistoryBatches: []*commonpb.DataBlob{garbage()}}
 		err := Visit(context.Background(), resp, VisitOptions{
 			Payloads: prefixPayloads("x"),
@@ -160,32 +151,29 @@ func (s *blobsSuite) TestEventBlobFallback() {
 				return nil, nil
 			},
 		})
-		s.ErrorContains(err, "returned no events")
-		s.Equal([]byte{0xff, 0xff, 0xff}, resp.GetHistoryBatches()[0].GetData())
+		require.ErrorContains(t, err, "returned no events")
+		require.Equal(t, []byte{0xff, 0xff, 0xff}, resp.GetHistoryBatches()[0].GetData())
 	})
 }
 
-func (s *blobsSuite) TestEmptyBlobs() {
-	// Built per subtest, so a failing Opaque call fails the subtest that made it.
-	opts := func(s *blobsSuite) VisitOptions {
-		return VisitOptions{
-			Payloads: prefixPayloads("x"),
-			Opaque: func(_ context.Context, p string, _ []byte) error {
-				s.Failf("Opaque must not be called", "got path %q", p)
-				return nil
-			},
-		}
+func TestVisit_EmptyBlobs(t *testing.T) {
+	opts := VisitOptions{
+		Payloads: prefixPayloads("x"),
+		Opaque: func(_ context.Context, p string, _ []byte) error {
+			t.Fatalf("Opaque must not be called, got path %q", p)
+			return nil
+		},
 	}
 
-	s.Run("event blobs", func(s *blobsSuite) {
+	t.Run("event blobs", func(t *testing.T) {
 		resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{
 			HistoryBatches: []*commonpb.DataBlob{nil, {EncodingType: enumspb.ENCODING_TYPE_PROTO3}},
 		}
-		s.NoError(Visit(context.Background(), resp, opts(s)))
-		s.Empty(resp.GetHistoryBatches()[1].GetData())
+		require.NoError(t, Visit(context.Background(), resp, opts))
+		require.Empty(t, resp.GetHistoryBatches()[1].GetData())
 	})
 
-	s.Run("task blobs", func(s *blobsSuite) {
+	t.Run("task blobs", func(t *testing.T) {
 		req := &adminservice.AddTasksRequest{
 			Tasks: []*adminservice.AddTasksRequest_Task{
 				{CategoryId: tasks.CategoryIDTimer},
@@ -193,11 +181,11 @@ func (s *blobsSuite) TestEmptyBlobs() {
 				{CategoryId: 999},
 			},
 		}
-		s.NoError(Visit(context.Background(), req, opts(s)))
+		require.NoError(t, Visit(context.Background(), req, opts))
 	})
 }
 
-func (s *blobsSuite) TestAddTasksTimerTaskWithChasmInfo() {
+func TestVisit_AddTasksTimerTaskWithChasmInfo(t *testing.T) {
 	info := &persistencespb.TimerTaskInfo{
 		NamespaceId: "ns",
 		WorkflowId:  "wf",
@@ -209,7 +197,7 @@ func (s *blobsSuite) TestAddTasksTimerTaskWithChasmInfo() {
 		},
 	}
 	blob, err := serialization.EncodeWithEncoding(info, enumspb.ENCODING_TYPE_PROTO3)
-	s.NoError(err)
+	require.NoError(t, err)
 	req := &adminservice.AddTasksRequest{
 		Tasks: []*adminservice.AddTasksRequest_Task{{CategoryId: tasks.CategoryIDTimer, Blob: blob}},
 	}
@@ -222,22 +210,22 @@ func (s *blobsSuite) TestAddTasksTimerTaskWithChasmInfo() {
 			return nil
 		},
 	})
-	s.NoError(err)
+	require.NoError(t, err)
 
 	// Type 1 is not a registered task type, so its data can't be decoded and is reported as
 	// opaque. No registered task type carries a payload; TestVisit_ChasmTaskInfoData covers
 	// decoding by type with one registered by the test.
-	s.Len(opaquePaths, 1)
-	s.True(strings.HasSuffix(opaquePaths[0], "ChasmTaskInfo/Data"), opaquePaths[0])
+	require.Len(t, opaquePaths, 1)
+	require.True(t, strings.HasSuffix(opaquePaths[0], "ChasmTaskInfo/Data"), opaquePaths[0])
 
 	got := &persistencespb.TimerTaskInfo{}
-	s.NoError(serialization.Decode(req.GetTasks()[0].GetBlob(), got))
-	s.True(proto.Equal(info, got), "got %v", got)
+	require.NoError(t, serialization.Decode(req.GetTasks()[0].GetBlob(), got))
+	require.True(t, proto.Equal(info, got), "got %v", got)
 }
 
-func (s *blobsSuite) TestChangedPayloadReencodes() {
+func TestVisit_ChangedPayloadReencodes(t *testing.T) {
 	resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{
-		HistoryBatches: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "a"))},
+		HistoryBatches: []*commonpb.DataBlob{encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, scheduledEvent(1, "a"))},
 	}
 
 	// The visitor changes the payload in place and hands back the same pointer, so only a
@@ -250,14 +238,14 @@ func (s *blobsSuite) TestChangedPayloadReencodes() {
 			return ps, nil
 		},
 	}
-	s.NoError(Visit(context.Background(), resp, VisitOptions{Payloads: inPlace, Opaque: noopOpaque}))
+	require.NoError(t, Visit(context.Background(), resp, VisitOptions{Payloads: inPlace, Opaque: noopOpaque}))
 
-	events := decodeEvents(s.T(), resp.GetHistoryBatches()[0])
-	s.Len(events, 1)
-	s.Equal("changed", inputOf(events[0]))
+	events := decodeEvents(t, resp.GetHistoryBatches()[0])
+	require.Len(t, events, 1)
+	require.Equal(t, "changed", inputOf(events[0]))
 }
 
-func (s *blobsSuite) TestConcurrentPayloadVisitorReencodes() {
+func TestVisit_ConcurrentPayloadVisitorReencodes(t *testing.T) {
 	var events []*historypb.HistoryEvent
 	var want []string
 	for i := range 16 {
@@ -266,46 +254,45 @@ func (s *blobsSuite) TestConcurrentPayloadVisitorReencodes() {
 		want = append(want, "x"+input)
 	}
 	resp := &adminservice.GetWorkflowExecutionRawHistoryV2Response{
-		HistoryBatches: []*commonpb.DataBlob{encodeEvents(s.T(), enumspb.ENCODING_TYPE_PROTO3, events...)},
+		HistoryBatches: []*commonpb.DataBlob{encodeEvents(t, enumspb.ENCODING_TYPE_PROTO3, events...)},
 	}
 
 	// api-go calls the visitor from several goroutines at once, so change tracking must be safe
 	// for concurrent use.
 	payloads := prefixPayloads("x")
 	payloads.ConcurrencyLimit = 4
-	s.NoError(Visit(context.Background(), resp, VisitOptions{Payloads: payloads, Opaque: noopOpaque}))
+	require.NoError(t, Visit(context.Background(), resp, VisitOptions{Payloads: payloads, Opaque: noopOpaque}))
 
 	var got []string
-	for _, e := range decodeEvents(s.T(), resp.GetHistoryBatches()[0]) {
+	for _, e := range decodeEvents(t, resp.GetHistoryBatches()[0]) {
 		got = append(got, inputOf(e))
 	}
-	s.Equal(want, got)
+	require.Equal(t, want, got)
 }
 
-// Sequential: registerPayloadTask changes chasmTasks, which every visit reads.
-func (s *blobsSuite) TestAddTasksNestedChasmChangeReencodesBoth(parallelsuite.Sequential) {
-	taskType := registerPayloadTask(s.T())
+func TestVisit_AddTasksNestedChasmChangeReencodesBoth(t *testing.T) {
+	taskType := registerPayloadTask(t)
 	info := &persistencespb.TimerTaskInfo{
 		TaskDetails: &persistencespb.TimerTaskInfo_ChasmTaskInfo{
 			ChasmTaskInfo: &persistencespb.ChasmTaskInfo{
 				TypeId: taskType,
-				Data:   encodeProto(s.T(), &activitypb.ActivityRequestData{Input: payloadsOf("task")}),
+				Data:   encodeProto(t, &activitypb.ActivityRequestData{Input: payloadsOf("task")}),
 			},
 		},
 	}
 	req := &adminservice.AddTasksRequest{
-		Tasks: []*adminservice.AddTasksRequest_Task{{CategoryId: tasks.CategoryIDTimer, Blob: encodeProto(s.T(), info)}},
+		Tasks: []*adminservice.AddTasksRequest_Task{{CategoryId: tasks.CategoryIDTimer, Blob: encodeProto(t, info)}},
 	}
 
-	s.NoError(Visit(context.Background(), req, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
+	require.NoError(t, Visit(context.Background(), req, VisitOptions{Payloads: prefixPayloads("x"), Opaque: noopOpaque}))
 
 	// The change is in the CHASM task data, a blob inside the task blob, so both are re-encoded.
-	outer := decodeProto(s.T(), req.GetTasks()[0].GetBlob(), &persistencespb.TimerTaskInfo{})
-	inner := decodeProto(s.T(), outer.GetChasmTaskInfo().GetData(), &activitypb.ActivityRequestData{})
-	s.Equal("xtask", string(inner.GetInput().GetPayloads()[0].GetData()))
+	outer := decodeProto(t, req.GetTasks()[0].GetBlob(), &persistencespb.TimerTaskInfo{})
+	inner := decodeProto(t, outer.GetChasmTaskInfo().GetData(), &activitypb.ActivityRequestData{})
+	require.Equal(t, "xtask", string(inner.GetInput().GetPayloads()[0].GetData()))
 }
 
-func (s *blobsSuite) TestAddTasksUnknownCategory() {
+func TestVisit_AddTasksUnknownCategory(t *testing.T) {
 	data := []byte("whatever")
 	req := &adminservice.AddTasksRequest{
 		Tasks: []*adminservice.AddTasksRequest_Task{
@@ -322,8 +309,8 @@ func (s *blobsSuite) TestAddTasksUnknownCategory() {
 			return nil
 		},
 	})
-	s.NoError(err)
-	s.Equal("Tasks[0]/Blob", gotPath)
-	s.Equal(data, gotData)
-	s.Equal(data, req.GetTasks()[0].GetBlob().GetData())
+	require.NoError(t, err)
+	require.Equal(t, "Tasks[0]/Blob", gotPath)
+	require.Equal(t, data, gotData)
+	require.Equal(t, data, req.GetTasks()[0].GetBlob().GetData())
 }

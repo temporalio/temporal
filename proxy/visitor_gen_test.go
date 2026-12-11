@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	commonpb "go.temporal.io/api/common/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	apiproxy "go.temporal.io/api/proxy"
@@ -11,17 +12,8 @@ import (
 	commonspb "go.temporal.io/server/api/common/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	replicationspb "go.temporal.io/server/api/replication/v1"
-	"go.temporal.io/testx/parallelsuite"
 	"google.golang.org/protobuf/proto"
 )
-
-type visitorGenSuite struct {
-	parallelsuite.Suite[*visitorGenSuite]
-}
-
-func TestVisitorGenSuite(t *testing.T) {
-	parallelsuite.Run(t, &visitorGenSuite{})
-}
 
 // recorder collects what a visit saw.
 type recorder struct {
@@ -53,7 +45,7 @@ func (r *recorder) options() VisitOptions {
 	}
 }
 
-func (s *visitorGenSuite) TestReplicationTaskSyncActivityPayloads() {
+func TestVisit_ReplicationTaskSyncActivityPayloads(t *testing.T) {
 	resp := &adminservice.GetReplicationMessagesResponse{
 		ShardMessages: map[int32]*replicationspb.ReplicationMessages{
 			3: {
@@ -70,12 +62,12 @@ func (s *visitorGenSuite) TestReplicationTaskSyncActivityPayloads() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
-	s.Equal([]string{"details"}, r.payloads)
-	s.Equal([]string{"last"}, r.failures)
+	require.NoError(t, Visit(context.Background(), resp, r.options()))
+	require.Equal(t, []string{"details"}, r.payloads)
+	require.Equal(t, []string{"last"}, r.failures)
 }
 
-func (s *visitorGenSuite) TestInt64KeyedMap() {
+func TestVisit_Int64KeyedMap(t *testing.T) {
 	resp := &adminservice.DescribeMutableStateResponse{
 		DatabaseMutableState: &persistencespb.WorkflowMutableState{
 			ActivityInfos: map[int64]*persistencespb.ActivityInfo{
@@ -85,11 +77,11 @@ func (s *visitorGenSuite) TestInt64KeyedMap() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
-	s.Equal([]string{"retry"}, r.failures)
+	require.NoError(t, Visit(context.Background(), resp, r.options()))
+	require.Equal(t, []string{"retry"}, r.failures)
 }
 
-func (s *visitorGenSuite) TestHistoryTaskBlobIsOpaque() {
+func TestVisit_HistoryTaskBlobIsOpaque(t *testing.T) {
 	resp := &adminservice.GetDLQTasksResponse{
 		DlqTasks: []*commonspb.HistoryDLQTask{
 			{Payload: &commonspb.HistoryTask{Blob: &commonpb.DataBlob{Data: []byte("task")}}},
@@ -98,12 +90,12 @@ func (s *visitorGenSuite) TestHistoryTaskBlobIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
+	require.NoError(t, Visit(context.Background(), resp, r.options()))
 	// Both tasks are reported, so the visit continued past the first opaque blob.
-	s.Equal([]string{"DlqTasks[0]/Payload/Blob", "DlqTasks[1]/Payload/Blob"}, r.opaque)
+	require.Equal(t, []string{"DlqTasks[0]/Payload/Blob", "DlqTasks[1]/Payload/Blob"}, r.opaque)
 }
 
-func (s *visitorGenSuite) TestHSMStateIsOpaque() {
+func TestVisit_HSMStateIsOpaque(t *testing.T) {
 	resp := &adminservice.DescribeMutableStateResponse{
 		DatabaseMutableState: &persistencespb.WorkflowMutableState{
 			ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
@@ -119,13 +111,13 @@ func (s *visitorGenSuite) TestHSMStateIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
-	s.Equal([]string{
+	require.NoError(t, Visit(context.Background(), resp, r.options()))
+	require.Equal(t, []string{
 		"DatabaseMutableState/ExecutionInfo/SubStateMachinesByType[callback]/MachinesById[cb1]/Data",
 	}, r.opaque)
 }
 
-func (s *visitorGenSuite) TestHSMMutationStateIsOpaque() {
+func TestVisit_HSMMutationStateIsOpaque(t *testing.T) {
 	attrs := &replicationspb.SyncWorkflowStateMutationAttributes{
 		StateMutation: &persistencespb.WorkflowMutableStateMutation{
 			UpdatedSubStateMachines: []*persistencespb.WorkflowMutableStateMutation_StateMachineNodeMutation{
@@ -135,11 +127,11 @@ func (s *visitorGenSuite) TestHSMMutationStateIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), attrs, r.options()))
-	s.Equal([]string{"StateMutation/UpdatedSubStateMachines[0]/Data"}, r.opaque)
+	require.NoError(t, Visit(context.Background(), attrs, r.options()))
+	require.Equal(t, []string{"StateMutation/UpdatedSubStateMachines[0]/Data"}, r.opaque)
 }
 
-func (s *visitorGenSuite) TestHSMTaskDataIsOpaque() {
+func TestVisit_HSMTaskDataIsOpaque(t *testing.T) {
 	resp := &adminservice.DescribeMutableStateResponse{
 		DatabaseMutableState: &persistencespb.WorkflowMutableState{
 			ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
@@ -151,22 +143,22 @@ func (s *visitorGenSuite) TestHSMTaskDataIsOpaque() {
 	}
 
 	var r recorder
-	s.NoError(Visit(context.Background(), resp, r.options()))
-	s.Equal([]string{
+	require.NoError(t, Visit(context.Background(), resp, r.options()))
+	require.Equal(t, []string{
 		"DatabaseMutableState/ExecutionInfo/StateMachineTimers[0]/Infos[0]/Data",
 	}, r.opaque)
 }
 
-func (s *visitorGenSuite) TestImportTokenIsOpaque() {
+func TestVisit_ImportTokenIsOpaque(t *testing.T) {
 	var r recorder
 	req := &adminservice.ImportWorkflowExecutionRequest{Token: []byte("state")}
-	s.NoError(Visit(context.Background(), req, r.options()))
+	require.NoError(t, Visit(context.Background(), req, r.options()))
 	resp := &adminservice.ImportWorkflowExecutionResponse{Token: []byte("state")}
-	s.NoError(Visit(context.Background(), resp, r.options()))
-	s.Equal([]string{"Token", "Token"}, r.opaque)
+	require.NoError(t, Visit(context.Background(), resp, r.options()))
+	require.Equal(t, []string{"Token", "Token"}, r.opaque)
 }
 
-func (s *visitorGenSuite) TestSkipSearchAttributesInternal() {
+func TestVisit_SkipSearchAttributesInternal(t *testing.T) {
 	info := &persistencespb.WorkflowExecutionInfo{
 		SearchAttributes: map[string]*commonpb.Payload{"CustomKeyword": {Data: []byte("sa")}},
 		Memo:             map[string]*commonpb.Payload{"note": {Data: []byte("memo")}},
@@ -175,11 +167,11 @@ func (s *visitorGenSuite) TestSkipSearchAttributesInternal() {
 	var r recorder
 	opts := r.options()
 	opts.Payloads.SkipSearchAttributes = true
-	s.NoError(Visit(context.Background(), info, opts))
-	s.Equal([]string{"memo"}, r.payloads)
+	require.NoError(t, Visit(context.Background(), info, opts))
+	require.Equal(t, []string{"memo"}, r.payloads)
 }
 
-func (s *visitorGenSuite) TestInternalPayloadParent() {
+func TestVisit_InternalPayloadParent(t *testing.T) {
 	info := &persistencespb.WorkflowExecutionInfo{
 		Memo: map[string]*commonpb.Payload{"note": {Data: []byte("memo")}},
 	}
@@ -194,32 +186,22 @@ func (s *visitorGenSuite) TestInternalPayloadParent() {
 		},
 		Opaque: func(context.Context, string, []byte) error { return nil },
 	}
-	s.NoError(Visit(context.Background(), info, opts))
-	s.Len(parents, 1)
-	s.Same(info, parents[0])
+	require.NoError(t, Visit(context.Background(), info, opts))
+	require.Len(t, parents, 1)
+	require.Same(t, info, parents[0])
 }
 
-func (s *visitorGenSuite) TestUntypedBytesAreOpaque() {
+func TestVisit_UntypedBytesAreOpaque(t *testing.T) {
 	var r recorder
 	msgs := []proto.Message{
 		&adminservice.ImportWorkflowExecutionRequest{Token: []byte("mutable state")},
 		&adminservice.ImportWorkflowExecutionResponse{Token: []byte("mutable state")},
-		&adminservice.ListExecutionsResponse{NextPageToken: []byte("sort values")},
-		&adminservice.ApplyNamespaceMutationRequest{
-			NamespaceTaskPayload:    []byte("namespace"),
-			ShadowLegacyTaskPayload: []byte("namespace"),
-		},
-		&persistencespb.WorkflowExecutionInfo{PersistenceMetadata: []byte("metadata")},
 	}
 	for _, m := range msgs {
-		s.NoError(Visit(context.Background(), m, r.options()))
+		require.NoError(t, Visit(context.Background(), m, r.options()))
 	}
-	s.Equal([]string{
+	require.Equal(t, []string{
 		"Token",
 		"Token",
-		"NextPageToken",
-		"NamespaceTaskPayload",
-		"ShadowLegacyTaskPayload",
-		"PersistenceMetadata",
 	}, r.opaque)
 }
