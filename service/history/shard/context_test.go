@@ -583,6 +583,43 @@ func (s *contextSuite) TestAcquireShardEventuallySucceeds() {
 	s.Equal(contextStateAcquired, s.mockShard.state)
 }
 
+func (s *contextSuite) TestAcquireShardReloadsWhenShardInfoChangedSinceLoad() {
+	s.mockShard.state = contextStateAcquiring
+	s.mockShard.acquireShardRetryPolicy = backoff.NewExponentialRetryPolicy(time.Nanosecond).
+		WithMaximumAttempts(5)
+	storedShardInfo := common.CloneProto(s.mockShard.shardInfo)
+	s.mockShard.shardInfo = nil
+	loadedShardInfo := &commonpb.DataBlob{Data: []byte("loaded")}
+	reloadedShardInfo := &commonpb.DataBlob{Data: []byte("reloaded")}
+
+	gomock.InOrder(
+		s.mockShardManager.EXPECT().GetOrCreateShard(gomock.Any(), gomock.Any()).Return(
+			&persistence.GetOrCreateShardResponse{ShardInfo: storedShardInfo, ShardInfoBlob: loadedShardInfo}, nil,
+		),
+		s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.UpdateShardRequest) error {
+				s.Equal(loadedShardInfo, request.PreviousShardInfo)
+				return &persistence.ConditionFailedError{Msg: "shard info changed"}
+			},
+		),
+		s.mockShardManager.EXPECT().GetOrCreateShard(gomock.Any(), gomock.Any()).Return(
+			&persistence.GetOrCreateShardResponse{ShardInfo: storedShardInfo, ShardInfoBlob: reloadedShardInfo}, nil,
+		),
+		s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, request *persistence.UpdateShardRequest) error {
+				s.Equal(reloadedShardInfo, request.PreviousShardInfo)
+				return nil
+			},
+		),
+	)
+	s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).MinTimes(1)
+
+	s.mockShard.acquireShard()
+
+	s.Equal(contextStateAcquired, s.mockShard.state)
+	s.Nil(s.mockShard.loadedShardInfo)
+}
+
 func (s *contextSuite) TestAcquireShardNoError() {
 	s.mockShard.state = contextStateAcquiring
 	s.mockShard.acquireShardRetryPolicy = backoff.NewExponentialRetryPolicy(time.Nanosecond).

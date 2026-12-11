@@ -63,7 +63,8 @@ func (m *shardManagerImpl) GetOrCreateShard(
 		return nil, err
 	}
 	return &GetOrCreateShardResponse{
-		ShardInfo: shardInfo,
+		ShardInfo:     shardInfo,
+		ShardInfoBlob: internalResp.ShardInfo,
 	}, nil
 }
 
@@ -79,11 +80,12 @@ func (m *shardManagerImpl) UpdateShard(
 		return err
 	}
 	internalRequest := &InternalUpdateShardRequest{
-		ShardID:         request.ShardInfo.GetShardId(),
-		RangeID:         request.ShardInfo.GetRangeId(),
-		Owner:           request.ShardInfo.GetOwner(),
-		ShardInfo:       shardInfoBlob,
-		PreviousRangeID: request.PreviousRangeID,
+		ShardID:           request.ShardInfo.GetShardId(),
+		RangeID:           request.ShardInfo.GetRangeId(),
+		Owner:             request.ShardInfo.GetOwner(),
+		ShardInfo:         shardInfoBlob,
+		PreviousRangeID:   request.PreviousRangeID,
+		PreviousShardInfo: request.PreviousShardInfo,
 	}
 	return m.shardStore.UpdateShard(ctx, internalRequest)
 }

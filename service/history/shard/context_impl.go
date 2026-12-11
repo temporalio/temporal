@@ -146,6 +146,11 @@ type (
 		// is what a new shard owner would load. It must not share maps with shardInfo, which is modified in place.
 		persistedQueueStates map[int32]*persistencespb.QueueState
 
+		// loadedShardInfo is the shard info blob read by loadShardMetadata. It's kept until the next range renewal
+		// succeeds, and that renewal writes only if the stored shard info is still this blob. This keeps a takeover
+		// from overwriting shard info that the previous owner wrote after it was loaded.
+		loadedShardInfo *commonpb.DataBlob
+
 		// shardInfoWriteMu serializes shard info writes in updateShardInfo. Each write copies shardInfo while
 		// holding it, so concurrent updates reach persistence in copy order and an older copy never overwrites a
 		// newer one. ioSemaphore alone serializes them only when ShardIOConcurrency is 1.
@@ -1329,8 +1334,9 @@ func (s *ContextImpl) renewRangeLocked(isStealing bool) error {
 
 	previousRangeID := s.getRangeIDLocked()
 	err := s.persistenceShardManager.UpdateShard(ctx, &persistence.UpdateShardRequest{
-		ShardInfo:       updatedShardInfo,
-		PreviousRangeID: previousRangeID,
+		ShardInfo:         updatedShardInfo,
+		PreviousRangeID:   previousRangeID,
+		PreviousShardInfo: s.loadedShardInfo,
 	})
 	if err != nil {
 		// Failure in updating shard to grab new RangeID
@@ -1349,6 +1355,9 @@ func (s *ContextImpl) renewRangeLocked(isStealing bool) error {
 		tag.PreviousShardRangeID(s.shardInfo.RangeId),
 	)
 	s.persistedQueueStates = updatedShardInfo.GetQueueStates()
+	// The stored shard info no longer matches the loaded blob. The stored range ID now fences out the
+	// previous owner's writes instead.
+	s.loadedShardInfo = nil
 
 	s.shardInfo = trimShardInfo(s.config, s.clusterMetadata.GetAllClusterInfo(), s.copyShardInfo(updatedShardInfo))
 	s.taskKeyManager.setRangeID(s.shardInfo.RangeId)
@@ -2059,15 +2068,16 @@ func (s *ContextImpl) notifyReplicationQueueProcessor(taskID int64) {
 }
 
 func (s *ContextImpl) loadShardMetadata(ownershipChanged *bool) error {
-	// Only have to do this once, we can just re-acquire the rangeid lock after that
+	// Once a range renewal succeeds after the load, re-acquiring only renews the range again.
+	// Until then, load again, because the stored shard info may have changed since the last load.
 	s.rLock()
-	if s.shardInfo != nil {
+	if s.shardInfo != nil && s.loadedShardInfo == nil {
 		s.rUnlock()
 		return nil
 	}
 	s.rUnlock()
 
-	// We don't have any shardInfo yet, load it (outside of context rwlock)
+	// Load shardInfo outside of context rwlock
 	ctx, cancel := s.newIOContext()
 	defer cancel()
 	resp, err := s.persistenceShardManager.GetOrCreateShard(ctx, &persistence.GetOrCreateShardRequest{
@@ -2078,7 +2088,7 @@ func (s *ContextImpl) loadShardMetadata(ownershipChanged *bool) error {
 		s.contextTaggedLogger.Error("Failed to load shard", tag.Error(err))
 		return err
 	}
-	*ownershipChanged = resp.ShardInfo.Owner != s.owner
+	*ownershipChanged = *ownershipChanged || resp.ShardInfo.Owner != s.owner
 	shardInfo := trimShardInfo(s.config, s.clusterMetadata.GetAllClusterInfo(), s.copyShardInfo(resp.ShardInfo))
 	shardInfo.Owner = s.owner
 
@@ -2125,6 +2135,7 @@ func (s *ContextImpl) loadShardMetadata(ownershipChanged *bool) error {
 	defer s.wUnlock()
 
 	s.shardInfo = shardInfo
+	s.loadedShardInfo = resp.ShardInfoBlob
 	s.persistedQueueStates = s.copyShardInfo(shardInfo).GetQueueStates()
 	s.remoteClusterInfos = remoteClusterInfos
 	s.taskKeyManager.setTaskMinScheduledTime(taskMinScheduledTime)
