@@ -47,13 +47,15 @@ func TestValidateWorkerSessionOptions(t *testing.T) {
 		{name: "stable identity is the normal queue", sticky: "normal", options: singleSession("normal"), instanceKey: "key", invalid: true},
 		{name: "single session without instance key", sticky: "S", options: singleSession("S"), invalid: true},
 		{name: "options without an admission mode", sticky: "queue", options: &sessionpb.WorkerSessionOptions{}, instanceKey: "key", invalid: true},
-		{name: "multi session on a versioned worker", options: multiSession, instanceKey: "key", versioned: true, invalid: true},
+		{name: "multi session on a versioned worker", options: multiSession, instanceKey: "key", versioned: true},
+		{name: "multi session on a versioned worker's sticky queue", sticky: "key", options: multiSession, instanceKey: "key", versioned: true},
 		{name: "single session on a versioned worker", sticky: "S", options: singleSession("S"), instanceKey: "key", versioned: true},
 		{name: "multi session on a build-ID versioned worker", options: multiSession, instanceKey: "key", buildIDs: true, invalid: true},
 		{name: "single session on a build-ID versioned worker", sticky: "S", options: singleSession("S"), instanceKey: "key", buildIDs: true, invalid: true},
 		{name: "single session on a deployment-series worker", sticky: "S", options: singleSession("S"), instanceKey: "key", series: true, invalid: true},
+		{name: "multi session on a deployment-series worker", options: multiSession, instanceKey: "key", series: true, invalid: true},
 		// Go SDK workers using Worker Deployment versioning also set the old use_versioning bit.
-		{name: "multi session on a Go SDK versioned worker", options: multiSession, instanceKey: "key", versioned: true, buildIDs: true, invalid: true},
+		{name: "multi session on a Go SDK versioned worker", options: multiSession, instanceKey: "key", versioned: true, buildIDs: true},
 		{name: "single session on a Go SDK versioned worker", sticky: "S", options: singleSession("S"), instanceKey: "key", versioned: true, buildIDs: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

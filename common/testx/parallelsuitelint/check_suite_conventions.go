@@ -91,7 +91,7 @@ func checkSuiteCall(pass *analysis.Pass, call *ast.CallExpr) {
 			break
 		}
 		switch fn.Name() {
-		case "Run", "RunSequential", "Await", "Awaitf":
+		case "Run", "RunSequential", "Await":
 			for _, arg := range call.Args {
 				if callback, ok := ast.Unparen(arg).(*ast.FuncLit); ok {
 					checkSuiteNames(pass, callback.Type.Params.List, "suite callback parameter must be named s")
@@ -161,25 +161,23 @@ type awaitReplacement struct {
 }
 
 var awaitReplacements = map[string]awaitReplacement{
-	"Require":      {"Await", 1},
-	"Requiref":     {"Awaitf", 1},
-	"RequireTrue":  {"AwaitTrue", 0},
-	"RequireTruef": {"AwaitTruef", 0},
-	"Rcv":          {"Rcv", 0},
-	"Snd":          {"Snd", 0},
-	"Join":         {"Join", 0},
+	"Require":     {"Await", 1},
+	"RequireTrue": {"AwaitTrue", 0},
+	"Rcv":         {"Rcv", 0},
+	"Snd":         {"Snd", 0},
+	"Join":        {"Join", 0},
 }
 
 // checkSuiteAwaitCall flags standalone await calls that already use the suite's scope.
 // The call must pass the suite's own test handle and, for the context forms, the suite's
 // own context from the same receiver.
 //
-//	await.Require(s.Context(), s.T(), f, d, i)    // reported: use suite Await
-//	await.RequireTrue(s.T(), f, d, i)             // reported: use suite AwaitTrue
+//	await.Require(s.Context(), s.T(), f, opts...) // reported: use suite Await
+//	await.RequireTrue(s.T(), f, opts...)          // reported: use suite AwaitTrue
 //	await.Rcv(s.T(), ch)                          // reported: use suite Rcv
 //
-//	await.Require(ctx, s.T(), f, d, i)            // not reported: a different context
-//	await.Require(s.Context(), other.T(), f, d, i) // not reported: another receiver
+//	await.Require(ctx, s.T(), f, opts...)            // not reported: a different context
+//	await.Require(s.Context(), other.T(), f, opts...) // not reported: another receiver
 func checkSuiteAwaitCall(pass *analysis.Pass, call *ast.CallExpr, fn *types.Func) {
 	name := fn.Name()
 	replacement, ok := awaitReplacements[name]
@@ -207,7 +205,7 @@ const awaitPath = "go.temporal.io/testx/await"
 //
 //	package myawait
 //	type T = await.T
-//	func RequireTrue(tb testing.TB, c func() bool, timeout, interval time.Duration) { … } // true
+//	func RequireTrue(tb testing.TB, c func() bool, opts ...await.Option) { … } // true
 //
 // Without the alias, or with another signature, the function is not an await function.
 func isAwaitFunction(fn *types.Func) bool {

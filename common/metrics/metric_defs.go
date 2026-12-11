@@ -1459,6 +1459,22 @@ var (
 		"workflow_heartbeat_notification_estimated_first_buffered_input",
 		WithDescription("The first buffered event to initiate a workflow-heartbeat notification."),
 	)
+	WorkflowHeartbeatNotificationResults = NewCounterDef(
+		"workflow_heartbeat_notification_results",
+		WithDescription("Results of workflow heartbeat notification attempts, including failures before dispatch, dispatch failures and timeouts, and worker responses."),
+	)
+	WorkflowHeartbeatNotificationDispatchLatency = NewTimerDef(
+		"workflow_heartbeat_notification_dispatch_latency",
+		WithDescription("Latency of the Matching dispatch call for a workflow heartbeat notification, including errors and timeouts."),
+	)
+	WorkflowHeartbeatNotificationDispatchInflight = NewCounterDef(
+		"workflow_heartbeat_notification_dispatch_inflight",
+		WithDescription("Starts and completions of Workflow Heartbeat Notification dispatch goroutines, distinguished by stage."),
+	)
+	WorkflowTaskHeartbeat = NewCounterDef(
+		"workflow_task_heartbeat",
+		WithDescription("Completed Workflow Task heartbeats, tagged by whether the worker reports a Workflow Heartbeat Notification trigger."),
+	)
 
 	// Matching
 	MatchingClientForwardedCounter            = NewCounterDef("forwarded")
@@ -1507,7 +1523,7 @@ var (
 	TaskQueueStoppedCounter                           = NewCounterDef("task_queue_stopped")
 	TasksAddedCounter                                 = NewCounterDef(
 		"tasks_added",
-		WithDescription("Number of tasks arriving at a physical task queue, broken down by add result, forwarding, and versioning behavior"),
+		WithDescription("Number of tasks added at their origin partition, broken down by add result, forwarding, and versioning behavior"),
 	)
 	TaskWriteThrottlePerTaskQueueCounter = NewCounterDef("task_write_throttle_count")
 	TaskWriteLatencyPerTaskQueue         = NewTimerDef("task_write_latency")
