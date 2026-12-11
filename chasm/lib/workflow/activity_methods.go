@@ -282,6 +282,8 @@ func (w *Workflow) OnActivityClosed(
 		attempt.StartedTime = attempt.TaskStartedTime
 	}
 
+	// Closing can overwrite the last failure. Pass the previous retry failure
+	// so DeleteActivity subtracts the same bytes we counted when it was saved.
 	attempt.LastFailure = priorFailure
 	outcome := child.ClosingOutcome(ctx)
 
