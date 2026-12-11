@@ -25,6 +25,7 @@ import (
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/testing/await"
+	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -786,57 +787,63 @@ func TestWorkflowSessionUpdateUnbindsFromDeadWorker(t *testing.T) {
 	}
 }
 
+// WorkflowSessionQuerySuite tests queries on workflows bound to a multi-session worker.
+type WorkflowSessionQuerySuite struct {
+	parallelsuite.Suite[*WorkflowSessionQuerySuite]
+}
+
+func TestWorkflowSessionQuerySuite(t *testing.T) {
+	parallelsuite.Run(t, &WorkflowSessionQuerySuite{})
+}
+
 /*
-TestWorkflowSessionQueryOnDeadWorker tests a query on an idle workflow whose multi-session worker is dead:
+TestQueryOnDeadWorker tests a query on an idle workflow whose multi-session worker is dead:
  1. Worker A binds the session and dies: it never polls its sticky queue and records no heartbeat.
  2. The query is sent to A's sticky queue; Matching reports A unavailable, so the query is answered from the normal queue.
  3. The query doesn't change the workflow: it stays bound to A until the drain or a task moves it.
 */
-func TestWorkflowSessionQueryOnDeadWorker(t *testing.T) {
-	t.Parallel()
-	e := newSessionMoveEnv(t, 10*time.Second)
+func (s *WorkflowSessionQuerySuite) TestQueryOnDeadWorker() {
+	e := newSessionMoveEnv(s.T(), 10*time.Second)
 	e.bindToAWith(time.Second)
 
 	results := e.queryInBackground()
 	e.answerLegacyQuery("B", e.tv.TaskQueue())
-	require.NoError(t, await.Rcv(t, results).err)
-	protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
+	s.NoError(s.Rcv(results).err)
+	s.ProtoEqual(&sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(s.T(), e.env, e.tv.WorkflowExecution()))
 }
 
 /*
-TestWorkflowSessionQueryOnClosedWorkflow tests a query on a workflow that closed on its multi-session worker:
+TestQueryOnClosedWorkflow tests a query on a workflow that closed on its multi-session worker:
  1. Worker A binds the session and completes the workflow, which releases the binding.
  2. The query is answered from the normal queue.
 */
-func TestWorkflowSessionQueryOnClosedWorkflow(t *testing.T) {
-	t.Parallel()
-	e := newSessionMoveEnv(t, 10*time.Second)
+func (s *WorkflowSessionQuerySuite) TestQueryOnClosedWorkflow() {
+	e := newSessionMoveEnv(s.T(), 10*time.Second)
 	e.bindToAWith(time.Second, &commandpb.Command{
 		CommandType: enumspb.COMMAND_TYPE_COMPLETE_WORKFLOW_EXECUTION,
 		Attributes:  &commandpb.Command_CompleteWorkflowExecutionCommandAttributes{CompleteWorkflowExecutionCommandAttributes: &commandpb.CompleteWorkflowExecutionCommandAttributes{}},
 	})
-	require.Nil(t, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
+	s.Nil(persistedBinding(s.T(), e.env, e.tv.WorkflowExecution()))
 
 	results := e.queryInBackground()
 	e.answerLegacyQuery("B", e.tv.TaskQueue())
-	require.NoError(t, await.Rcv(t, results).err)
+	s.NoError(s.Rcv(results).err)
 }
 
 /*
-TestWorkflowSessionQueryWaitsForLiveWorker tests a query on a workflow whose multi-session worker is alive but not
+TestQueryWaitsForLiveWorker tests a query on a workflow whose multi-session worker is alive but not
 polling, as when it is busy:
  1. Worker A binds the session, never polls its sticky queue, and records a heartbeat, so it is alive only through the
     worker heartbeat registry.
  2. A query waits on A's sticky queue until the caller's deadline, and the workflow stays bound to A.
  3. A later query is answered by A from its sticky queue.
 */
-func TestWorkflowSessionQueryWaitsForLiveWorker(t *testing.T) {
-	t.Parallel()
-	e := newSessionMoveEnv(t, 10*time.Second)
+func (s *WorkflowSessionQuerySuite) TestQueryWaitsForLiveWorker() {
+	e := newSessionMoveEnv(s.T(), 10*time.Second)
 	e.bindToAWith(time.Second)
 	e.recordHeartbeat("A")
 
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(s.Context(), 3*time.Second)
 	defer cancel()
 	_, err := e.env.FrontendClient().QueryWorkflow(ctx, &workflowservice.QueryWorkflowRequest{
 		Namespace: e.env.Namespace().String(), Execution: e.tv.WorkflowExecution(), Query: e.tv.Query(),
@@ -844,12 +851,12 @@ func TestWorkflowSessionQueryWaitsForLiveWorker(t *testing.T) {
 	// Matching uses the last second of the query's deadline to report that the queue had no recent poller, as for any
 	// query whose worker does not poll in time.
 	var failedPrecondition *serviceerror.FailedPrecondition
-	require.ErrorAs(t, err, &failedPrecondition)
-	protorequire.ProtoEqual(t, &sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(t, e.env, e.tv.WorkflowExecution()))
+	s.ErrorAs(err, &failedPrecondition)
+	s.ProtoEqual(&sessionpb.SessionInfo{WorkerQueue: e.instanceKey("A")}, persistedBinding(s.T(), e.env, e.tv.WorkflowExecution()))
 
 	results := e.queryInBackground()
 	e.answerLegacyQuery("A", e.stickyQueue("A"))
-	require.NoError(t, await.Rcv(t, results).err)
+	s.NoError(s.Rcv(results).err)
 }
 
 /*

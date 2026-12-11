@@ -413,6 +413,8 @@ func queryDirectlyThroughMatching(
 		if sessionBound && (!common.IsStickyWorkerUnavailable(err) || msResp.GetSessionState().GetExclusiveWorker()) {
 			return nil, err
 		}
+		// TODO (Shivam): unbind the workflow here, as resetstickytaskqueue does for a workflow without sessions, once a
+		// persisted write on the query path is acceptable.
 		if sessionBound {
 			metrics.SessionQueryFallbackCounter.With(metricsHandler).Record(1, metrics.NamespaceTag(nsEntry.Name().String()))
 		}

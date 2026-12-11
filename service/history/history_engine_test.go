@@ -800,15 +800,12 @@ func (s *engineSuite) TestSessionQuery() {
 						Query:     &querypb.WorkflowQuery{},
 					},
 				})
-				if fallsBack {
+				if fallsBack || tc.err == nil {
 					require.NoError(t, err)
 					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
-				} else if tc.err != nil {
+				} else {
 					require.ErrorIs(t, err, tc.err)
 					require.Nil(t, response)
-				} else {
-					require.NoError(t, err)
-					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
 				}
 			})
 		}
