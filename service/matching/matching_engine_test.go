@@ -8151,7 +8151,7 @@ func (s *matchingEngineSuite) TestStickyBacklogUnbindsWhenTargetVersionChanges()
 			setCurrent(tv.WithBuildIDNumber(2))
 			await.RequireTrue(t, func() bool {
 				return s.v1TaskManager.getTaskCount(queue.queue) == 0
-			}, 10*time.Second, 50*time.Millisecond)
+			}, await.PollFixed(50*time.Millisecond))
 			require.Equal(t, int32(len(tc.unbindErrs)), unbinds.Load())
 		})
 	}
