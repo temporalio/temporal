@@ -143,9 +143,18 @@ func TestPlanAPIRelease(t *testing.T) {
 			errContains: "base tag v1.9.8 does not exist",
 		},
 		{
-			name:        "target tag already taken",
+			// v1.2.4 was tagged on a commit that comes before this one, so it
+			// cannot have been released as v1.2.4.
+			name:        "target tag taken by a commit that does not contain it",
 			version:     pseudo("v1.2.4", repo.untaggedHash),
 			errContains: "tag v1.2.4 already exists",
+		},
+		{
+			// The pin predates v1.2.4, which already contains it: the commit
+			// is released, just not under its own tag.
+			name:        "target tag already contains the commit",
+			version:     pseudo("v1.2.4", repo.onBranchHash),
+			errContains: "already released as part of v1.2.4; pin go.temporal.io/api@v1.2.4 or later",
 		},
 		{
 			// A prerelease tag is a tag but not a release, so it neither

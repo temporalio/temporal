@@ -292,6 +292,23 @@ func releaseTagsAt(tags map[string]string, shortHash string) []string {
 	return found
 }
 
+// tagContains reports whether the commit tag points at, per tags, has rev in
+// its history. A pseudo-version's commit that an existing release contains can
+// never be released itself: the tag its pseudo-version names is taken, and any
+// later tag would claim to supersede a release it predates.
+func tagContains(ctx context.Context, mod moduleSpec, tags map[string]string, tag, rev string) (bool, error) {
+	tagSHA, ok := tags[tag]
+	if !ok {
+		return false, nil
+	}
+	// The tag can be on any branch, so fetch them all.
+	contains, err := isAncestor(ctx, mod.repoURL, "", rev, tagSHA)
+	if err != nil {
+		return false, fmt.Errorf("failed to check whether %s contains %s: %w", tag, rev, err)
+	}
+	return contains, nil
+}
+
 func releaseTagsForCommit(ctx context.Context, mod moduleSpec, shortHash string) ([]string, error) {
 	tags, err := remoteTags(ctx, mod)
 	if err != nil {
@@ -370,39 +387,49 @@ func findRequiredModuleVersion(modFile *modfile.File, modulePath string) (module
 
 // resolveModuleOriginForSpec reports whether shortHash is reachable from the
 // default branch of mod's repository.
+func resolveModuleOriginForSpec(ctx context.Context, mod moduleSpec, shortHash string) (bool, error) {
+	return isAncestor(ctx, mod.repoURL, mod.defaultBranch, shortHash, "refs/heads/"+mod.defaultBranch)
+}
+
+// isAncestor reports whether ancestor is reachable from (or equal to)
+// descendant in the repository at repoURL. Both may be any revision git
+// accepts, including abbreviated hashes.
 //
 // It runs two git commands:
 //
-//  1. git clone --bare --filter=blob:none --single-branch --branch <defaultBranch> <repoURL> <tmpDir>
+//  1. git clone --bare --filter=blob:none [--single-branch --branch <branch>] <repoURL> <tmpDir>
 //     --bare: clone without a working tree; only the git object store and refs
 //     are written to tmpDir.
 //     --filter=blob:none: partial clone — fetch commits and trees but skip file
 //     blobs entirely, since we only need commit graph reachability.
-//     --single-branch: fetch only the ref for --branch, not all remote branches.
-//     --branch <defaultBranch>: which branch to fetch.
+//     --single-branch --branch <branch>: fetch only that branch, when every
+//     commit of interest is on it. With branch empty, every branch and tag is
+//     fetched, so a commit anywhere in the repository can be found.
 //
-//  2. git -C <tmpDir> merge-base --is-ancestor <shortHash> refs/heads/<defaultBranch>
+//  2. git -C <tmpDir> merge-base --is-ancestor <ancestor> <descendant>
 //     -C <tmpDir>: run in the cloned bare repo.
 //     merge-base --is-ancestor: tests reachability rather than finding a common
-//     ancestor — exits 0 if <shortHash> is an ancestor of (or equal to) the
-//     branch tip, exits 1 if it is not.
-//     <shortHash>: the abbreviated commit hash extracted from the pseudo-version.
-//     refs/heads/<defaultBranch>: the branch tip to check ancestry against.
+//     ancestor — exits 0 if <ancestor> is an ancestor of (or equal to)
+//     <descendant>, exits 1 if it is not.
 //     Any other exit code indicates an error (e.g. the object does not exist).
-func resolveModuleOriginForSpec(ctx context.Context, mod moduleSpec, shortHash string) (bool, error) {
+func isAncestor(ctx context.Context, repoURL, branch, ancestor, descendant string) (bool, error) {
 	tmpRepo, err := os.MkdirTemp("", "check-dependencies-*")
 	if err != nil {
 		return false, fmt.Errorf("failed to create temp repo dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmpRepo) }()
 
-	cmd := exec.CommandContext(ctx, "git", "clone", "--bare", "--filter=blob:none", "--single-branch", "--branch", mod.defaultBranch, mod.repoURL, tmpRepo)
-	out, err := cmd.CombinedOutput()
+	cloneArgs := []string{"clone", "--bare", "--filter=blob:none"}
+	if branch != "" {
+		cloneArgs = append(cloneArgs, "--single-branch", "--branch", branch)
+	}
+	cloneArgs = append(cloneArgs, repoURL, tmpRepo)
+	out, err := exec.CommandContext(ctx, "git", cloneArgs...).CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("git clone failed: %w: %s", err, strings.TrimSpace(string(out)))
 	}
 
-	out, err = exec.CommandContext(ctx, "git", "-C", tmpRepo, "merge-base", "--is-ancestor", shortHash, "refs/heads/"+mod.defaultBranch).CombinedOutput()
+	out, err = exec.CommandContext(ctx, "git", "-C", tmpRepo, "merge-base", "--is-ancestor", ancestor, descendant).CombinedOutput()
 	if err == nil {
 		return true, nil
 	}

@@ -336,6 +336,41 @@ func TestReleaseTagsForCommit(t *testing.T) {
 	}
 }
 
+func TestTagContains(t *testing.T) {
+	repo := initLocalRepo(t, "master")
+	spec := moduleSpec{
+		modulePath:    "go.temporal.io/api",
+		repoURL:       repo.path,
+		defaultBranch: "master",
+	}
+	tags := map[string]string{
+		testAnnotatedTag: repo.annotatedTagHash,
+		// A tag off the default branch: its commit is reachable only through
+		// the side branch, so finding it needs more than a default-branch clone.
+		"v9.9.9": repo.offBranchHash,
+	}
+
+	tests := []struct {
+		name string
+		tag  string
+		rev  string
+		want bool
+	}{
+		{"earlier commit", testAnnotatedTag, repo.onBranchHash[:12], true},
+		{"the tagged commit itself", testAnnotatedTag, repo.annotatedTagHash[:12], true},
+		{"later commit", testAnnotatedTag, repo.untaggedHash[:12], false},
+		{"tag off the default branch", "v9.9.9", repo.untaggedHash[:12], true},
+		{"tag that does not exist", "v0.0.1", repo.onBranchHash[:12], false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tagContains(context.Background(), spec, tags, tc.tag, tc.rev)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
 func TestValidateCloudBranch(t *testing.T) {
 	const branch = "master"
 	repo := initLocalRepo(t, branch)
