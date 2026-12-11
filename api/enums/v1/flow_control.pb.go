@@ -85,6 +85,80 @@ func (LimiterType) EnumDescriptor() ([]byte, []int) {
 	return file_temporal_server_api_enums_v1_flow_control_proto_rawDescGZIP(), []int{0}
 }
 
+// Kind of task that holds a concurrency limiter slot. Says where to look up the holder.
+type SlotOwnerKind int32
+
+const (
+	SLOT_OWNER_KIND_UNSPECIFIED SlotOwnerKind = 0
+	// Activity of a workflow: the workflow's ActivityInfo at scheduled_event_id.
+	SLOT_OWNER_KIND_WORKFLOW_ACTIVITY SlotOwnerKind = 1
+	// Standalone activity: the activity execution itself.
+	SLOT_OWNER_KIND_STANDALONE_ACTIVITY SlotOwnerKind = 2
+	// Nexus operation of a workflow. Not recorded yet.
+	SLOT_OWNER_KIND_NEXUS_OPERATION SlotOwnerKind = 3
+	// Workflow task. Not recorded yet.
+	SLOT_OWNER_KIND_WORKFLOW_TASK SlotOwnerKind = 4
+)
+
+// Enum value maps for SlotOwnerKind.
+var (
+	SlotOwnerKind_name = map[int32]string{
+		0: "SLOT_OWNER_KIND_UNSPECIFIED",
+		1: "SLOT_OWNER_KIND_WORKFLOW_ACTIVITY",
+		2: "SLOT_OWNER_KIND_STANDALONE_ACTIVITY",
+		3: "SLOT_OWNER_KIND_NEXUS_OPERATION",
+		4: "SLOT_OWNER_KIND_WORKFLOW_TASK",
+	}
+	SlotOwnerKind_value = map[string]int32{
+		"SLOT_OWNER_KIND_UNSPECIFIED":         0,
+		"SLOT_OWNER_KIND_WORKFLOW_ACTIVITY":   1,
+		"SLOT_OWNER_KIND_STANDALONE_ACTIVITY": 2,
+		"SLOT_OWNER_KIND_NEXUS_OPERATION":     3,
+		"SLOT_OWNER_KIND_WORKFLOW_TASK":       4,
+	}
+)
+
+func (x SlotOwnerKind) Enum() *SlotOwnerKind {
+	p := new(SlotOwnerKind)
+	*p = x
+	return p
+}
+
+func (x SlotOwnerKind) String() string {
+	switch x {
+	case SLOT_OWNER_KIND_UNSPECIFIED:
+		return "Unspecified"
+	case SLOT_OWNER_KIND_WORKFLOW_ACTIVITY:
+		return "WorkflowActivity"
+	case SLOT_OWNER_KIND_STANDALONE_ACTIVITY:
+		return "StandaloneActivity"
+	case SLOT_OWNER_KIND_NEXUS_OPERATION:
+		return "NexusOperation"
+	case SLOT_OWNER_KIND_WORKFLOW_TASK:
+		return "WorkflowTask"
+	default:
+		return strconv.Itoa(int(x))
+	}
+
+}
+
+func (SlotOwnerKind) Descriptor() protoreflect.EnumDescriptor {
+	return file_temporal_server_api_enums_v1_flow_control_proto_enumTypes[1].Descriptor()
+}
+
+func (SlotOwnerKind) Type() protoreflect.EnumType {
+	return &file_temporal_server_api_enums_v1_flow_control_proto_enumTypes[1]
+}
+
+func (x SlotOwnerKind) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use SlotOwnerKind.Descriptor instead.
+func (SlotOwnerKind) EnumDescriptor() ([]byte, []int) {
+	return file_temporal_server_api_enums_v1_flow_control_proto_rawDescGZIP(), []int{1}
+}
+
 var File_temporal_server_api_enums_v1_flow_control_proto protoreflect.FileDescriptor
 
 const file_temporal_server_api_enums_v1_flow_control_proto_rawDesc = "" +
@@ -93,7 +167,13 @@ const file_temporal_server_api_enums_v1_flow_control_proto_rawDesc = "" +
 	"\vLimiterType\x12\x1c\n" +
 	"\x18LIMITER_TYPE_UNSPECIFIED\x10\x00\x12\x1c\n" +
 	"\x18LIMITER_TYPE_CONCURRENCY\x10\x01\x12!\n" +
-	"\x1dLIMITER_TYPE_LOCAL_RATE_LIMIT\x10\x02B*Z(go.temporal.io/server/api/enums/v1;enumsb\x06proto3"
+	"\x1dLIMITER_TYPE_LOCAL_RATE_LIMIT\x10\x02*\xc8\x01\n" +
+	"\rSlotOwnerKind\x12\x1f\n" +
+	"\x1bSLOT_OWNER_KIND_UNSPECIFIED\x10\x00\x12%\n" +
+	"!SLOT_OWNER_KIND_WORKFLOW_ACTIVITY\x10\x01\x12'\n" +
+	"#SLOT_OWNER_KIND_STANDALONE_ACTIVITY\x10\x02\x12#\n" +
+	"\x1fSLOT_OWNER_KIND_NEXUS_OPERATION\x10\x03\x12!\n" +
+	"\x1dSLOT_OWNER_KIND_WORKFLOW_TASK\x10\x04B*Z(go.temporal.io/server/api/enums/v1;enumsb\x06proto3"
 
 var (
 	file_temporal_server_api_enums_v1_flow_control_proto_rawDescOnce sync.Once
@@ -107,9 +187,10 @@ func file_temporal_server_api_enums_v1_flow_control_proto_rawDescGZIP() []byte {
 	return file_temporal_server_api_enums_v1_flow_control_proto_rawDescData
 }
 
-var file_temporal_server_api_enums_v1_flow_control_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_temporal_server_api_enums_v1_flow_control_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
 var file_temporal_server_api_enums_v1_flow_control_proto_goTypes = []any{
-	(LimiterType)(0), // 0: temporal.server.api.enums.v1.LimiterType
+	(LimiterType)(0),   // 0: temporal.server.api.enums.v1.LimiterType
+	(SlotOwnerKind)(0), // 1: temporal.server.api.enums.v1.SlotOwnerKind
 }
 var file_temporal_server_api_enums_v1_flow_control_proto_depIdxs = []int32{
 	0, // [0:0] is the sub-list for method output_type
@@ -129,7 +210,7 @@ func file_temporal_server_api_enums_v1_flow_control_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_enums_v1_flow_control_proto_rawDesc), len(file_temporal_server_api_enums_v1_flow_control_proto_rawDesc)),
-			NumEnums:      1,
+			NumEnums:      2,
 			NumMessages:   0,
 			NumExtensions: 0,
 			NumServices:   0,

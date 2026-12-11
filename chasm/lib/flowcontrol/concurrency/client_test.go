@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/streambatcher"
@@ -330,15 +331,15 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 		clock.NewRealTimeSource(),
 		nil,
 	)
-	ownerA := &fcpb.SlotOwner{WorkflowId: "wf-a"}
-	ownerC := &fcpb.SlotOwner{WorkflowId: "wf-c"}
+	ownerA := &taskqueuespb.SlotOwner{BusinessId: "wf-a"}
+	ownerC := &taskqueuespb.SlotOwner{BusinessId: "wf-c"}
 	results := client.applyBatch(clientBatchKey{namespaceID: "ns", key: "k"}, []clientBatchItem{
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*fcpb.SlotOwner{ownerA},
+			ReserveSlots: []string{"a"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerA},
 		}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{ReserveSlots: []string{"b"}}},
 		{ctx: t.Context(), req: &fcpb.ConcurrencyServiceBatchRequest{
-			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*fcpb.SlotOwner{ownerC},
+			ReserveSlots: []string{"c", "d"}, ReserveSlotOwners: []*taskqueuespb.SlotOwner{ownerC},
 		}},
 	})
 	for _, r := range results {
@@ -346,10 +347,10 @@ func TestBatchingClientKeepsReserveOwnersAligned(t *testing.T) {
 	}
 	require.Equal(t, []string{"a", "b", "c", "d"}, sent.GetReserveSlots())
 	require.Len(t, sent.GetReserveSlotOwners(), 4)
-	require.Equal(t, "wf-a", sent.GetReserveSlotOwners()[0].GetWorkflowId())
-	require.Empty(t, sent.GetReserveSlotOwners()[1].GetWorkflowId())
-	require.Equal(t, "wf-c", sent.GetReserveSlotOwners()[2].GetWorkflowId())
-	require.Empty(t, sent.GetReserveSlotOwners()[3].GetWorkflowId())
+	require.Equal(t, "wf-a", sent.GetReserveSlotOwners()[0].GetBusinessId())
+	require.Empty(t, sent.GetReserveSlotOwners()[1].GetBusinessId())
+	require.Equal(t, "wf-c", sent.GetReserveSlotOwners()[2].GetBusinessId())
+	require.Empty(t, sent.GetReserveSlotOwners()[3].GetBusinessId())
 }
 
 func TestBatchingClientOmitsOwnersWhenNoneSet(t *testing.T) {

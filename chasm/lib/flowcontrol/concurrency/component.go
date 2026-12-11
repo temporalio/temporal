@@ -5,6 +5,7 @@ import (
 	"time"
 
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/chasm"
 	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/common"
@@ -84,7 +85,7 @@ func (c *Component) updateConfig(config *taskqueuepb.ConcurrencyLimit, version i
 }
 
 // reserve reserves slotID, recording owner (which may be nil) if the slot is newly reserved.
-func (c *Component) reserve(slotID string, owner *fcpb.SlotOwner, now time.Time, timeout time.Duration) bool {
+func (c *Component) reserve(slotID string, owner *taskqueuespb.SlotOwner, now time.Time, timeout time.Duration) bool {
 	if c.find(slotID) >= 0 {
 		return true // already reserved or committed, accept
 	}

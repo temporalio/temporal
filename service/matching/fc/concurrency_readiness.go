@@ -107,7 +107,7 @@ func (cs *concurrencyState) cancelCheck(tokensSeq int64) {
 func (cs *concurrencyState) reserve(
 	ctx context.Context,
 	slotID string,
-	owner *fcpb.SlotOwner,
+	owner *taskqueuespb.SlotOwner,
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 ) error {
@@ -120,7 +120,7 @@ func (cs *concurrencyState) reserve(
 		ConfigUpdateVersion: configUpdateVersion,
 	}
 	if owner != nil {
-		req.ReserveSlotOwners = []*fcpb.SlotOwner{owner}
+		req.ReserveSlotOwners = []*taskqueuespb.SlotOwner{owner}
 	}
 	res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, req)
 	if err != nil {
