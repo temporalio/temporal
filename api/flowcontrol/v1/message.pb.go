@@ -11,9 +11,11 @@ import (
 	sync "sync"
 	unsafe "unsafe"
 
+	v11 "go.temporal.io/api/taskqueue/v1"
 	v1 "go.temporal.io/server/api/persistence/v1"
 	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
 	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
+	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 )
 
 const (
@@ -174,11 +176,196 @@ func (x *WorkflowEventOwner) GetScheduledEventId() int64 {
 	return 0
 }
 
+// ConcurrencyLimiterDescription is an admin/debugging view of one concurrency limiter, returned
+// by the limiter's Describe and by the admin API. It's separate from the persisted limiter state
+// so the two can change independently.
+type ConcurrencyLimiterDescription struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Configured limit and its version.
+	Config        *v11.ConcurrencyLimit `protobuf:"bytes,1,opt,name=config,proto3" json:"config,omitempty"`
+	ConfigVersion int64                 `protobuf:"varint,2,opt,name=config_version,json=configVersion,proto3" json:"config_version,omitempty"`
+	// Total slots: the configured limit.
+	TotalSlots int32 `protobuf:"varint,3,opt,name=total_slots,json=totalSlots,proto3" json:"total_slots,omitempty"`
+	// Committed slots.
+	CommittedSlots int32 `protobuf:"varint,4,opt,name=committed_slots,json=committedSlots,proto3" json:"committed_slots,omitempty"`
+	// Reserved slots, not counting expired reservations.
+	ReservedSlots int32 `protobuf:"varint,5,opt,name=reserved_slots,json=reservedSlots,proto3" json:"reserved_slots,omitempty"`
+	// Slots available now: max(0, total_slots - committed_slots - reserved_slots). It's 0 when a
+	// lowered limit leaves more slots in use than total_slots.
+	AvailableSlots int32 `protobuf:"varint,6,opt,name=available_slots,json=availableSlots,proto3" json:"available_slots,omitempty"`
+	// Slots reserved or committed, including reservations that have expired but have not yet
+	// been removed (they're removed lazily on the next change).
+	Slots []*ConcurrencyLimiterDescription_Slot `protobuf:"bytes,7,rep,name=slots,proto3" json:"slots,omitempty"`
+	// Generation of limiter state.
+	Generation    int64 `protobuf:"varint,8,opt,name=generation,proto3" json:"generation,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConcurrencyLimiterDescription) Reset() {
+	*x = ConcurrencyLimiterDescription{}
+	mi := &file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConcurrencyLimiterDescription) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConcurrencyLimiterDescription) ProtoMessage() {}
+
+func (x *ConcurrencyLimiterDescription) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConcurrencyLimiterDescription.ProtoReflect.Descriptor instead.
+func (*ConcurrencyLimiterDescription) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_flowcontrol_v1_message_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ConcurrencyLimiterDescription) GetConfig() *v11.ConcurrencyLimit {
+	if x != nil {
+		return x.Config
+	}
+	return nil
+}
+
+func (x *ConcurrencyLimiterDescription) GetConfigVersion() int64 {
+	if x != nil {
+		return x.ConfigVersion
+	}
+	return 0
+}
+
+func (x *ConcurrencyLimiterDescription) GetTotalSlots() int32 {
+	if x != nil {
+		return x.TotalSlots
+	}
+	return 0
+}
+
+func (x *ConcurrencyLimiterDescription) GetCommittedSlots() int32 {
+	if x != nil {
+		return x.CommittedSlots
+	}
+	return 0
+}
+
+func (x *ConcurrencyLimiterDescription) GetReservedSlots() int32 {
+	if x != nil {
+		return x.ReservedSlots
+	}
+	return 0
+}
+
+func (x *ConcurrencyLimiterDescription) GetAvailableSlots() int32 {
+	if x != nil {
+		return x.AvailableSlots
+	}
+	return 0
+}
+
+func (x *ConcurrencyLimiterDescription) GetSlots() []*ConcurrencyLimiterDescription_Slot {
+	if x != nil {
+		return x.Slots
+	}
+	return nil
+}
+
+func (x *ConcurrencyLimiterDescription) GetGeneration() int64 {
+	if x != nil {
+		return x.Generation
+	}
+	return 0
+}
+
+type ConcurrencyLimiterDescription_Slot struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	SlotId string                 `protobuf:"bytes,1,opt,name=slot_id,json=slotId,proto3" json:"slot_id,omitempty"`
+	// Committed slots must be released; reserved slots expire on their own.
+	Committed bool `protobuf:"varint,2,opt,name=committed,proto3" json:"committed,omitempty"`
+	// Expiry time for a reserved slot.
+	// (-- api-linter: core::0214::resource-expiry=disabled
+	//     aip.dev/not-precedent: Response field; there is no ttl input. --)
+	ExpireTime *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=expire_time,json=expireTime,proto3" json:"expire_time,omitempty"`
+	// Task holding the slot, if known.
+	Owner         *SlotOwner `protobuf:"bytes,4,opt,name=owner,proto3" json:"owner,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ConcurrencyLimiterDescription_Slot) Reset() {
+	*x = ConcurrencyLimiterDescription_Slot{}
+	mi := &file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConcurrencyLimiterDescription_Slot) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConcurrencyLimiterDescription_Slot) ProtoMessage() {}
+
+func (x *ConcurrencyLimiterDescription_Slot) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConcurrencyLimiterDescription_Slot.ProtoReflect.Descriptor instead.
+func (*ConcurrencyLimiterDescription_Slot) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_flowcontrol_v1_message_proto_rawDescGZIP(), []int{2, 0}
+}
+
+func (x *ConcurrencyLimiterDescription_Slot) GetSlotId() string {
+	if x != nil {
+		return x.SlotId
+	}
+	return ""
+}
+
+func (x *ConcurrencyLimiterDescription_Slot) GetCommitted() bool {
+	if x != nil {
+		return x.Committed
+	}
+	return false
+}
+
+func (x *ConcurrencyLimiterDescription_Slot) GetExpireTime() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ExpireTime
+	}
+	return nil
+}
+
+func (x *ConcurrencyLimiterDescription_Slot) GetOwner() *SlotOwner {
+	if x != nil {
+		return x.Owner
+	}
+	return nil
+}
+
 var File_temporal_server_api_flowcontrol_v1_message_proto protoreflect.FileDescriptor
 
 const file_temporal_server_api_flowcontrol_v1_message_proto_rawDesc = "" +
 	"\n" +
-	"0temporal/server/api/flowcontrol/v1/message.proto\x12\"temporal.server.api.flowcontrol.v1\x1a.temporal/server/api/persistence/v1/chasm.proto\"\xcc\x01\n" +
+	"0temporal/server/api/flowcontrol/v1/message.proto\x12\"temporal.server.api.flowcontrol.v1\x1a\x1fgoogle/protobuf/timestamp.proto\x1a'temporal/api/taskqueue/v1/message.proto\x1a.temporal/server/api/persistence/v1/chasm.proto\"\xcc\x01\n" +
 	"\tSlotOwner\x12_\n" +
 	"\x0eworkflow_event\x18\x01 \x01(\v26.temporal.server.api.flowcontrol.v1.WorkflowEventOwnerH\x00R\rworkflowEvent\x12U\n" +
 	"\tcomponent\x18\x02 \x01(\v25.temporal.server.api.persistence.v1.ChasmComponentRefH\x00R\tcomponentB\a\n" +
@@ -187,7 +374,25 @@ const file_temporal_server_api_flowcontrol_v1_message_proto_rawDesc = "" +
 	"\vworkflow_id\x18\x01 \x01(\tR\n" +
 	"workflowId\x12\x15\n" +
 	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12,\n" +
-	"\x12scheduled_event_id\x18\x03 \x01(\x03R\x10scheduledEventIdB6Z4go.temporal.io/server/api/flowcontrol/v1;flowcontrolb\x06proto3"
+	"\x12scheduled_event_id\x18\x03 \x01(\x03R\x10scheduledEventId\"\xe5\x04\n" +
+	"\x1dConcurrencyLimiterDescription\x12C\n" +
+	"\x06config\x18\x01 \x01(\v2+.temporal.api.taskqueue.v1.ConcurrencyLimitR\x06config\x12%\n" +
+	"\x0econfig_version\x18\x02 \x01(\x03R\rconfigVersion\x12\x1f\n" +
+	"\vtotal_slots\x18\x03 \x01(\x05R\n" +
+	"totalSlots\x12'\n" +
+	"\x0fcommitted_slots\x18\x04 \x01(\x05R\x0ecommittedSlots\x12%\n" +
+	"\x0ereserved_slots\x18\x05 \x01(\x05R\rreservedSlots\x12'\n" +
+	"\x0favailable_slots\x18\x06 \x01(\x05R\x0eavailableSlots\x12\\\n" +
+	"\x05slots\x18\a \x03(\v2F.temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.SlotR\x05slots\x12\x1e\n" +
+	"\n" +
+	"generation\x18\b \x01(\x03R\n" +
+	"generation\x1a\xbf\x01\n" +
+	"\x04Slot\x12\x17\n" +
+	"\aslot_id\x18\x01 \x01(\tR\x06slotId\x12\x1c\n" +
+	"\tcommitted\x18\x02 \x01(\bR\tcommitted\x12;\n" +
+	"\vexpire_time\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"expireTime\x12C\n" +
+	"\x05owner\x18\x04 \x01(\v2-.temporal.server.api.flowcontrol.v1.SlotOwnerR\x05ownerB6Z4go.temporal.io/server/api/flowcontrol/v1;flowcontrolb\x06proto3"
 
 var (
 	file_temporal_server_api_flowcontrol_v1_message_proto_rawDescOnce sync.Once
@@ -201,20 +406,28 @@ func file_temporal_server_api_flowcontrol_v1_message_proto_rawDescGZIP() []byte 
 	return file_temporal_server_api_flowcontrol_v1_message_proto_rawDescData
 }
 
-var file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_temporal_server_api_flowcontrol_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_temporal_server_api_flowcontrol_v1_message_proto_goTypes = []any{
-	(*SlotOwner)(nil),            // 0: temporal.server.api.flowcontrol.v1.SlotOwner
-	(*WorkflowEventOwner)(nil),   // 1: temporal.server.api.flowcontrol.v1.WorkflowEventOwner
-	(*v1.ChasmComponentRef)(nil), // 2: temporal.server.api.persistence.v1.ChasmComponentRef
+	(*SlotOwner)(nil),                          // 0: temporal.server.api.flowcontrol.v1.SlotOwner
+	(*WorkflowEventOwner)(nil),                 // 1: temporal.server.api.flowcontrol.v1.WorkflowEventOwner
+	(*ConcurrencyLimiterDescription)(nil),      // 2: temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription
+	(*ConcurrencyLimiterDescription_Slot)(nil), // 3: temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.Slot
+	(*v1.ChasmComponentRef)(nil),               // 4: temporal.server.api.persistence.v1.ChasmComponentRef
+	(*v11.ConcurrencyLimit)(nil),               // 5: temporal.api.taskqueue.v1.ConcurrencyLimit
+	(*timestamppb.Timestamp)(nil),              // 6: google.protobuf.Timestamp
 }
 var file_temporal_server_api_flowcontrol_v1_message_proto_depIdxs = []int32{
 	1, // 0: temporal.server.api.flowcontrol.v1.SlotOwner.workflow_event:type_name -> temporal.server.api.flowcontrol.v1.WorkflowEventOwner
-	2, // 1: temporal.server.api.flowcontrol.v1.SlotOwner.component:type_name -> temporal.server.api.persistence.v1.ChasmComponentRef
-	2, // [2:2] is the sub-list for method output_type
-	2, // [2:2] is the sub-list for method input_type
-	2, // [2:2] is the sub-list for extension type_name
-	2, // [2:2] is the sub-list for extension extendee
-	0, // [0:2] is the sub-list for field type_name
+	4, // 1: temporal.server.api.flowcontrol.v1.SlotOwner.component:type_name -> temporal.server.api.persistence.v1.ChasmComponentRef
+	5, // 2: temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.config:type_name -> temporal.api.taskqueue.v1.ConcurrencyLimit
+	3, // 3: temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.slots:type_name -> temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.Slot
+	6, // 4: temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.Slot.expire_time:type_name -> google.protobuf.Timestamp
+	0, // 5: temporal.server.api.flowcontrol.v1.ConcurrencyLimiterDescription.Slot.owner:type_name -> temporal.server.api.flowcontrol.v1.SlotOwner
+	6, // [6:6] is the sub-list for method output_type
+	6, // [6:6] is the sub-list for method input_type
+	6, // [6:6] is the sub-list for extension type_name
+	6, // [6:6] is the sub-list for extension extendee
+	0, // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_api_flowcontrol_v1_message_proto_init() }
@@ -232,7 +445,7 @@ func file_temporal_server_api_flowcontrol_v1_message_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_flowcontrol_v1_message_proto_rawDesc), len(file_temporal_server_api_flowcontrol_v1_message_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
