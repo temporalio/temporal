@@ -17,6 +17,28 @@ func TestRegistrySuite(t *testing.T) {
 	parallelsuite.Run(t, &registrySuite{})
 }
 
+func (s *registrySuite) TestConfiguredAfterCleanup() {
+	registry := failpoint.NewRegistry()
+	s.False(registry.Configured())
+	remove := registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
+	s.True(registry.Configured())
+	set := failpoint.RuleSet{Rules: []failpoint.Rule{{
+		Key: "test.switch", ActivationProbability: 1, FireProbability: 1, Faults: []failpoint.Fault{{}},
+	}}}
+	s.NoError(registry.SetRules(set))
+	remove()
+	s.True(registry.Configured())
+	s.True(registry.ClearRules(set))
+	s.False(registry.Configured())
+
+	s.NoError(registry.SetRules(set))
+	remove = registry.Set(failpoint.New(testSwitch), failpoint.AnyScope)
+	s.NoError(registry.SetRules(failpoint.RuleSet{}))
+	s.True(registry.Configured())
+	remove()
+	s.False(registry.Configured())
+}
+
 func (s *registrySuite) TestSetGetDelete() {
 	matcher := tenant.Matches("acme")
 	s.Run("sets, gets, replaces, and deletes registrations", func(s *registrySuite) {

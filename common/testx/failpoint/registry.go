@@ -232,3 +232,8 @@ func (r *Registry) fireRule(key registryKey, scope Scope) ruleResult {
 	}
 	return list.decide(key, scope)
 }
+
+// Configured reports whether the registry has any registrations or rules.
+func (r *Registry) Configured() bool {
+	return r.failpoints.Load() != nil || r.rules.Load() != nil
+}
