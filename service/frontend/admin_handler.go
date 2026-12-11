@@ -2033,7 +2033,8 @@ func (adh *AdminHandler) ReleaseConcurrencySlots(
 
 	// This goes through the same batcher as production traffic and may be coalesced with it.
 	// On its own, a release-only batch fails with NotFound for a mistyped key rather than
-	// creating a limiter.
+	// creating a limiter. Unlike Describe, it keeps the default (high) lock priority on purpose:
+	// it's an incident mitigation, and it frees capacity for production traffic.
 	resp, err := adh.concurrencyClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 		NamespaceId:  namespaceID.String(),
 		Key:          request.GetKey(),
