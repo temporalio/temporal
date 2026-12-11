@@ -2,6 +2,7 @@ package interceptor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -375,6 +376,22 @@ func (ni *NamespaceValidatorInterceptor) extractNamespaceFromRequest(req any) (*
 	case *adminservice.DescribeHistoryHostRequest:
 		// Special case for DescribeHistoryHost API which should run regardless of namespace state.
 		return nil, nil
+	case *adminservice.DeleteWorkflowExecutionRequest:
+		if !namespaceName.IsEmpty() {
+			return ni.namespaceRegistry.GetNamespace(namespaceName)
+		}
+		namespaceID := namespace.ID(request.GetNamespaceId())
+		if namespaceID.IsEmpty() {
+			return nil, errNamespaceNotSet
+		}
+		// Look up the namespace so that a request by ID goes through the same checks as one by name,
+		// including the handover check. A deleted namespace has no record to check, but its leftover
+		// data can still be deleted, so let the request through.
+		namespaceEntry, err := ni.namespaceRegistry.GetNamespaceByID(namespaceID)
+		if _, ok := errors.AsType[*serviceerror.NamespaceNotFound](err); ok {
+			return nil, nil
+		}
+		return namespaceEntry, err
 	case *adminservice.AddSearchAttributesRequest,
 		*adminservice.RemoveSearchAttributesRequest,
 		*adminservice.GetSearchAttributesRequest,

@@ -113,7 +113,6 @@ func (cs *concurrencyState) reserve(
 	if len(res.GetReserveSuccess()) != 1 {
 		return serviceerror.NewInternal("invalid concurrency batch response")
 	}
-	cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlotsHint(), notifyAsync)
 	if !res.ReserveSuccess[0] {
 		return serviceerrors.NewFlowControlBlocked()
 	}
@@ -132,7 +131,6 @@ func (cs *concurrencyState) commit(ctx context.Context, slotID string) error {
 	if len(res.GetCommitSuccess()) != 1 {
 		return serviceerror.NewInternal("invalid concurrency batch response")
 	}
-	cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlotsHint(), notifyAsync)
 	if !res.CommitSuccess[0] {
 		return errCommitFailure
 	}
@@ -148,16 +146,24 @@ func (cs *concurrencyState) cancelReserve(ctx context.Context, slotID string) {
 	go func() {
 		defer cs.unpin()
 		defer cancel()
-		// best-effort
-		res, err := cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
+		// best-effort, and the BatchingClient reports limiter state from the response
+		_, _ = cs.rs.r.concurrencyServiceClient.Batch(ctx, &fcpb.ConcurrencyServiceBatchRequest{
 			NamespaceId:            cs.namespaceID().String(),
 			Key:                    cs.limiterKey(),
 			CancelReservationSlots: []string{slotID},
 		})
-		if err == nil && res != nil {
-			cs.reportSlotsHint(res.GetGeneration(), res.GetAvailableSlotsHint(), notifyAsync)
-		}
 	}()
+}
+
+// reportConcurrencySlotsHint is the BatchingClient's HintHandler.
+func (r *Readiness) reportConcurrencySlotsHint(namespaceID, key string, gen int64, slots int32) {
+	rs := r.getShard(namespace.ID(namespaceID))
+	rs.lock.Lock()
+	cs := rs.concurrencyLimiters[namespaceID+key]
+	rs.lock.Unlock()
+	if cs != nil {
+		cs.reportSlotsHint(gen, slots, notifyAsync)
+	}
 }
 
 func (cs *concurrencyState) reportSlotsHint(gen int64, slots int32, mode notifyMode) {

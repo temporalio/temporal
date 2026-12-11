@@ -35,7 +35,7 @@ func requestHints(msg proto.Message) (namespaceID string, hasNamespace bool, arc
 	case *adminservice.CloseNamespaceRestoreRequest:
 		return o.GetNamespaceId(), true, 0
 	case *adminservice.DeleteWorkflowExecutionRequest:
-		return "", false, o.GetArchetypeId()
+		return o.GetNamespaceId(), true, o.GetArchetypeId()
 	case *adminservice.DescribeMutableStateRequest:
 		return "", false, o.GetArchetypeId()
 	case *adminservice.GenerateLastHistoryReplicationTasksRequest:

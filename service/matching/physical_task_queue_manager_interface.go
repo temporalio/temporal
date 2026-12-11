@@ -65,6 +65,8 @@ type (
 		// DrainSessionWorkerQueueAsync drains this dead multi-session worker's queue in the background; onDone reports
 		// whether it emptied.
 		DrainSessionWorkerQueueAsync(onDone func(drained bool))
+		// UnbindSession asks History to unbind the task's workflow from this queue's multi-session worker.
+		UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error
 		// ExclusiveWorkerAssigned reports whether this queue is assigned to a single-session worker.
 		ExclusiveWorkerAssigned() bool
 		QueueKey() *PhysicalTaskQueueKey

@@ -1307,7 +1307,7 @@ func TestSingleSessionRejectsVersioningOverride(t *testing.T) {
 			t.Parallel()
 			e := newSingleSessionEnv(t, 10*time.Second, nil)
 
-			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.rejected)
+			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.changesVersion)
 
 			e.signal()
 			e.requireNoWorkflowTaskOnNormalQueue()

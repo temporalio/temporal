@@ -3,6 +3,7 @@ package fc
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -44,24 +45,32 @@ func TestReadinessDynamicConfig(t *testing.T) {
 
 func TestCancellationTimeoutReleasesPin(t *testing.T) {
 	t.Parallel()
-	closed := make(chan error, 1)
-	client := &testClient{batch: func(ctx context.Context, _ *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-		<-ctx.Done()
-		closed <- ctx.Err()
-		return nil, ctx.Err()
-	}}
-	r, _ := newTestReadiness(t, client)
-	dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{
-		ReadinessCancelReservationTimeout.Key(): time.Millisecond,
-	}, log.NewNoopLogger())
-	r.config = NewReadinessConfig(dc)
-	lim := r.getConcurrencyLimiter(namespace.ID("ns"), "key")
-	lim.cancelReserve(context.Background(), "slot")
-	lim.unpin()
-	require.ErrorIs(t, <-closed, context.DeadlineExceeded)
-	await.RequireTrue(t, func() bool {
-		lim.rs.lock.Lock()
-		defer lim.rs.lock.Unlock()
-		return lim.pins == 0
+	synctest.Test(t, func(t *testing.T) {
+		closed := make(chan error, 1)
+		client := &testClient{batch: func(ctx context.Context, _ *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			<-ctx.Done()
+			closed <- ctx.Err()
+			return nil, ctx.Err()
+		}}
+		// Leave time for the batch to flush before the cancellation RPC's deadline.
+		dc := dynamicconfig.NewCollection(dynamicconfig.StaticClient{
+			ReadinessCancelReservationTimeout.Key(): time.Second,
+		}, log.NewNoopLogger())
+		cfg := NewReadinessConfig(dc)
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		defer r.Stop()
+		defer func() {
+			// Let the batcher exit before leaving the synctest bubble.
+			synctest.Wait()
+			await.Rcv(t, time.After(cfg.clientBatcherOptions().IdleTime))
+		}()
+
+		lim := r.getConcurrencyLimiter(namespace.ID("ns"), "key")
+		lim.cancelReserve(t.Context(), "slot")
+		lim.unpin()
+
+		require.ErrorIs(t, await.Rcv(t, closed), context.DeadlineExceeded)
+		synctest.Wait()
+		requirePins(t, lim, 0)
 	})
 }
