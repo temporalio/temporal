@@ -386,9 +386,12 @@ func describeMutableState(c *cli.Context, clientFactory ClientFactory) (*adminse
 func AdminDeleteWorkflow(c *cli.Context, clientFactory ClientFactory, prompter *Prompter) error {
 	adminClient := clientFactory.AdminClient(c)
 
-	namespace, err := getRequiredOption(c, FlagNamespace)
-	if err != nil {
-		return err
+	namespaceID := c.String(FlagNamespaceID)
+	namespace := c.String(FlagNamespace)
+	// --namespace defaults to "default". With --namespace-id, send the name only if it was set explicitly,
+	// so that the default does not conflict with the ID.
+	if namespaceID != "" && !c.IsSet(FlagNamespace) {
+		namespace = ""
 	}
 	wid, err := getRequiredOption(c, FlagWorkflowID)
 	if err != nil {
@@ -396,14 +399,15 @@ func AdminDeleteWorkflow(c *cli.Context, clientFactory ClientFactory, prompter *
 	}
 	rid := c.String(FlagRunID)
 
-	msg := fmt.Sprintf("Namespace: %s WorkflowID: %s RunID: %s\nForce delete above workflow execution?", namespace, wid, rid)
+	msg := fmt.Sprintf("Namespace: %s NamespaceID: %s WorkflowID: %s RunID: %s\nForce delete above workflow execution?", namespace, namespaceID, wid, rid)
 	prompter.Prompt(msg)
 
 	ctx, cancel := newContext(c)
 	defer cancel()
 
 	resp, err := adminClient.DeleteWorkflowExecution(ctx, &adminservice.DeleteWorkflowExecutionRequest{
-		Namespace: namespace,
+		Namespace:   namespace,
+		NamespaceId: namespaceID,
 		Execution: &commonpb.WorkflowExecution{
 			WorkflowId: wid,
 			RunId:      rid,

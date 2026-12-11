@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unsafe"
 
@@ -124,31 +125,41 @@ func TestCanceledWaitRetainsPinUntilExit(t *testing.T) {
 
 func TestCancelReservationOwnsPinAndDeadline(t *testing.T) {
 	t.Parallel()
-	started := make(chan struct{})
-	exit := make(chan struct{})
-	client := &testClient{batch: func(ctx context.Context, _ *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
-		_, hasDeadline := ctx.Deadline()
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan context.Context, 1)
+		exit, release := context.WithCancel(t.Context())
+		client := &testClient{batch: func(ctx context.Context, _ *fcpb.ConcurrencyServiceBatchRequest) (*fcpb.ConcurrencyServiceBatchResponse, error) {
+			started <- ctx
+			<-exit.Done()
+			return &fcpb.ConcurrencyServiceBatchResponse{}, nil
+		}}
+		cfg := NewReadinessConfig(dynamicconfig.NewNoopCollection())
+		r := NewReadiness(clock.NewRealTimeSource(), client, cfg)
+		defer r.Stop()
+		defer func() {
+			// Let the batcher exit before leaving the synctest bubble.
+			synctest.Wait()
+			await.Rcv(t, time.After(cfg.clientBatcherOptions().IdleTime))
+		}()
+		defer release()
+
+		lim := r.getConcurrencyLimiter(namespace.ID("ns"), "key")
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		lim.cancelReserve(ctx, "slot")
+		lim.unpin()
+
+		rpcCtx := await.Rcv(t, started)
+		_, hasDeadline := rpcCtx.Deadline()
 		require.True(t, hasDeadline)
-		require.NoError(t, ctx.Err())
-		close(started)
-		<-exit
-		return &fcpb.ConcurrencyServiceBatchResponse{}, nil
-	}}
-	r, _ := newTestReadiness(t, client)
-	lim := r.getConcurrencyLimiter(namespace.ID("ns"), "key")
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	lim.cancelReserve(ctx, "slot")
-	lim.unpin()
-	<-started
-	requirePins(t, lim, 1)
-	lim.rs.cleanup(1000, r.gcParameters())
-	require.Len(t, lim.rs.concurrencyLimiters, 1)
-	close(exit)
-	await.RequireTrue(t, func() bool {
-		lim.rs.lock.Lock()
-		defer lim.rs.lock.Unlock()
-		return lim.pins == 0
+		require.NoError(t, rpcCtx.Err())
+		requirePins(t, lim, 1)
+		lim.rs.cleanup(1000, r.gcParameters())
+		require.Len(t, lim.rs.concurrencyLimiters, 1)
+
+		release()
+		synctest.Wait()
+		requirePins(t, lim, 0)
 	})
 }
 
