@@ -3986,7 +3986,7 @@ func (wh *WorkflowHandler) CreateSchedule(
 	if err := wh.validateSchedulePatchTimestamps(request.InitialPatch, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -4807,7 +4807,7 @@ func (wh *WorkflowHandler) UpdateSchedule(
 	if err := wh.validateScheduleOverlapPolicies(request.Schedule, nil, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -7298,6 +7298,17 @@ func validateScheduleTimestamps(spec *schedulepb.ScheduleSpec) error {
 	return validateTimestamp(spec.GetEndTime(), "end time")
 }
 
+// Exclude calendars aren't range-checked by NewCompiledSpec, and compiling an
+// unbounded range is expensive (per-year allocation, unbounded loops, panics).
+func validateScheduleExcludeCalendars(spec *schedulepb.ScheduleSpec) error {
+	for i, cal := range spec.GetExcludeStructuredCalendar() {
+		if err := scheduler.ValidateStructuredCalendar(cal); err != nil {
+			return fmt.Errorf("exclude calendar %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 func validateTimestamp(value *timestamppb.Timestamp, field string) error {
 	if value != nil {
 		if err := value.CheckValid(); err != nil {
@@ -7395,7 +7406,7 @@ func (wh *WorkflowHandler) handleScheduleValidationError(err error, validation, 
 	return nil
 }
 
-func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string) error {
+func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string, scheduleID string) error {
 	if schedule.Spec == nil {
 		schedule.Spec = &schedulepb.ScheduleSpec{}
 	}
@@ -7420,9 +7431,23 @@ func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedul
 			return err
 		}
 	}
+	// Must run before NewCompiledSpec.
+	if err := validateScheduleExcludeCalendars(schedule.Spec); err != nil {
+		if err := wh.handleScheduleValidationError(err, scheduleValidationExcludeCalendar, namespaceName); err != nil {
+			return err
+		}
+	}
 	compiledSpec, err := wh.scheduleSpecBuilder.NewCompiledSpec(schedule.Spec)
 	if err != nil {
 		return serviceerror.NewInvalidArgumentf("Invalid schedule spec: %v", err)
+	}
+	if removed := compiledSpec.DuplicatesRemoved(); removed > 0 {
+		wh.throttledLogger.Warn(
+			"Removed duplicate schedule spec entries",
+			tag.WorkflowNamespace(namespaceName),
+			tag.ScheduleID(scheduleID),
+			tag.NewInt("removed-entries", removed),
+		)
 	}
 	// This mutates a part of the request message, but it's safe even in the presence of
 	// retries (reusing the same message) because canonicalization is idempotent.
