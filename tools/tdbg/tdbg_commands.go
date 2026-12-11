@@ -1093,7 +1093,7 @@ func newAdminFlowControlCommands(clientFactory ClientFactory, prompterFactory Pr
 			Flags: []cli.Flag{
 				&cli.StringFlag{
 					Name:     FlagLimiterKey,
-					Usage:    "Key of the limiter within the namespace, as listed in an activity's limiters (see tdbg workflow describe)",
+					Usage:    "Key of the limiter within the namespace, as listed in an activity's limiters (see tdbg workflow describe). A whole-task-queue limiter's key is wholequeue/<task queue>/<task type number>/0, e.g. wholequeue/my-tq/2/0 for an activity queue",
 					Required: true,
 				},
 			},
@@ -1107,7 +1107,7 @@ func newAdminFlowControlCommands(clientFactory ClientFactory, prompterFactory Pr
 			Flags: []cli.Flag{
 				&cli.StringFlag{
 					Name:     FlagLimiterKey,
-					Usage:    "Key of the limiter within the namespace, as listed in an activity's limiters (see tdbg workflow describe)",
+					Usage:    "Key of the limiter within the namespace, as listed in an activity's limiters (see tdbg workflow describe). A whole-task-queue limiter's key is wholequeue/<task queue>/<task type number>/0, e.g. wholequeue/my-tq/2/0 for an activity queue",
 					Required: true,
 				},
 				&cli.StringSliceFlag{
