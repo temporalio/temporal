@@ -39,8 +39,7 @@ message ConcurrencyState {
     // Expiry time for reserved slot.
     google.protobuf.Timestamp expires = 3;
     // Task holding this slot, if the caller provided one. Used to find the holder of a slot
-    // during debugging, and for reconciliation against the holder's state. Adds roughly
-    // len(business_id) + 50 bytes per slot to state that's rewritten on every Batch.
+    // during debugging, and for reconciliation against the holder's state.
     temporal.server.api.taskqueue.v1.SlotOwner owner = 4;
   }
 }
