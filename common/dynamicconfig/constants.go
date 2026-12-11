@@ -753,7 +753,7 @@ ScheduleInvariantsScannerParams comments for details.`,
 	FrontendDisabledScheduleValidations = NewNamespaceTypedSetting(
 		"frontend.disabledScheduleValidations",
 		[]string(nil),
-		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions.`,
+		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions, scheduler-exclude-calendar. Disabling scheduler-exclude-calendar re-exposes frontend compile of unbounded exclude ranges.`,
 	)
 	FrontendHTTPAllowedHosts = NewGlobalTypedSettingWithConverter(
 		"frontend.httpAllowedHosts",
@@ -1121,6 +1121,14 @@ of Timeout and if no activity is seen even after that the connection is closed.`
 		"frontend.enableSchedules",
 		true,
 		`FrontendEnableSchedules enables schedule-related RPCs in the frontend`,
+	)
+	FrontendStripV2ScheduleInfoMemo = NewNamespaceBoolSetting(
+		"frontend.stripV2ScheduleInfoMemo",
+		true,
+		`FrontendStripV2ScheduleInfoMemo removes the V1-internal ScheduleInfo memo key from V2 (CHASM) schedule
+entries in ListSchedules. V2 schedules migrated from V1 before the migration-side fix persisted that key in
+their user memo. Kill switch only: disabling it re-exposes the key for those schedules, but also stops hiding a
+user memo key literally named ScheduleInfo on V2 schedules from ListSchedules.`,
 	)
 	// [cleanup-wv-pre-release]
 	EnableDeployments = NewNamespaceBoolSetting(
@@ -2370,6 +2378,12 @@ cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 de
 		5*time.Second,
 		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
 A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
+	QueueRangeCompleteBelowPersistedState = NewGlobalBoolSetting(
+		"history.queueRangeCompleteBelowPersistedState",
+		false,
+		`Makes scheduled queues (timer and archival) delete completed tasks only below the queue state saved in the shard record,
+so a shard's previous owner cannot delete tasks written by its new owner. Work in progress.`,
 	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
@@ -3690,14 +3704,14 @@ e.g. "callback.invoke".`,
 
 	EnableCHASMSchedulerCreation = NewNamespaceBoolSetting(
 		"history.enableCHASMSchedulerCreation",
-		false,
+		true,
 		`EnableCHASMSchedulerCreation controls whether new schedules are created using the CHASM (V2) implementation
 instead of the existing (V1) implementation.`,
 	)
 
 	CHASMSchedulerCreationRolloutPercent = NewNamespaceIntSetting(
 		"history.chasmSchedulerCreationRolloutPercent",
-		0,
+		100,
 		`CHASMSchedulerCreationRolloutPercent is the per-namespace percentage of new schedules that will be
 created on the CHASM (V2) implementation. This setting is only consulted when EnableCHASMSchedulerCreation is true and
 is re-evaluated on every CreateSchedule RPC.`,

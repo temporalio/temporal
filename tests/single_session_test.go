@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	activitypb "go.temporal.io/api/activity/v1"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	deploymentpb "go.temporal.io/api/deployment/v1"
@@ -33,6 +34,7 @@ import (
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -1447,7 +1449,7 @@ func TestSingleSessionRejectsVersioningOverride(t *testing.T) {
 			t.Parallel()
 			e := newSingleSessionEnv(t, 10*time.Second, nil)
 
-			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.rejected)
+			requireVersioningOverrideUpdate(t, updateVersioningOverride(t, e.env, e.tv.WorkflowExecution(), tc.override), tc.changesVersion)
 
 			e.signal()
 			e.requireNoWorkflowTaskOnNormalQueue()
@@ -1639,4 +1641,81 @@ func TestSingleSessionVersionedWorkerBehaviors(t *testing.T) {
 			require.NoError(t, complete(enumspb.VERSIONING_BEHAVIOR_PINNED), "the retry is delivered on S and completes as pinned")
 		})
 	}
+}
+
+type SingleSessionSuite struct {
+	parallelsuite.Suite[*SingleSessionSuite]
+}
+
+func TestSingleSessionSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionSuite{})
+}
+
+/*
+TestActivityWithoutPlacement tests activities without workflow-session placement scheduled by a workflow
+bound to a single-session worker:
+ 1. Single-session worker S acquires the workflow, and a signal schedules the next workflow task on S.
+ 2. S schedules an activity on the workflow's task queue: the workflow task fails with BAD_SCHEDULE_ACTIVITY_ATTRIBUTES,
+    because S does not poll the normal queue.
+ 3. S, retrying the workflow task, schedules the activity on another task queue instead: a worker without sessions
+    polling that queue gets it.
+*/
+func (s *SingleSessionSuite) TestActivityWithoutPlacement() {
+	t := s.T()
+	e := newSingleSessionEnv(t, 10*time.Second, nil)
+	e.signal()
+
+	err := e.pollWorkflowTaskOnS(10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return cmdsResponse(scheduleActivityCmd(e.tv)), nil
+	})
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "require workflow-session placement")
+	requireWorkflowTaskFailedWith(t, e.env, e.tv.WorkflowExecution(), enumspb.WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_ACTIVITY_ATTRIBUTES)
+
+	otherQueue := e.tv.WithTaskQueueNumber(2)
+	s.NoError(e.pollWorkflowTaskOnS(10*time.Second, func(*workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
+		return cmdsResponse(scheduleActivityCmd(otherQueue)), nil
+	}))
+	_, err = e.poller.PollActivityTask(&workflowservice.PollActivityTaskQueueRequest{TaskQueue: otherQueue.TaskQueue()}).HandleTask(e.tv,
+		func(task *workflowservice.PollActivityTaskQueueResponse) (*workflowservice.RespondActivityTaskCompletedRequest, error) {
+			s.Equal(e.tv.ActivityID(), task.GetActivityId())
+			return &workflowservice.RespondActivityTaskCompletedRequest{}, nil
+		}, taskpoller.WithTimeout(10*time.Second))
+	s.NoError(err)
+}
+
+/*
+TestUpdateActivityOptionsKeepsSessionRules tests that updating a pending activity's task queue keeps the rules that
+apply when it is scheduled:
+ 1. Single-session worker S acquires the workflow, whose first workflow task schedules a session activity on the
+    workflow's task queue and a regular activity on another task queue.
+ 2. Moving the session activity to another task queue is rejected.
+ 3. Moving the regular activity onto the workflow's task queue is rejected.
+*/
+func (s *SingleSessionSuite) TestUpdateActivityOptionsKeepsSessionRules() {
+	var sessionActivity, regularActivity *testvars.TestVars
+	e := newSingleSessionEnv(s.T(), 10*time.Second, func(tv *testvars.TestVars) []*commandpb.Command {
+		sessionActivity, regularActivity = tv.WithActivityIDNumber(1), tv.WithActivityIDNumber(2).WithTaskQueueNumber(2)
+		session := scheduleActivityCmd(sessionActivity)
+		session.GetScheduleActivityTaskCommandAttributes().SessionOptions = &sessionpb.ActivitySessionOptions{
+			Placement: &sessionpb.ActivitySessionOptions_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
+		}
+		return []*commandpb.Command{session, scheduleActivityCmd(regularActivity)}
+	})
+	moveTo := func(activity *testvars.TestVars, taskQueue *taskqueuepb.TaskQueue) error {
+		_, err := e.env.FrontendClient().UpdateActivityExecutionOptions(s.Context(), &workflowservice.UpdateActivityExecutionOptionsRequest{
+			Namespace: e.env.Namespace().String(), WorkflowId: e.tv.WorkflowID(), ActivityId: activity.ActivityID(),
+			ActivityOptions: &activitypb.ActivityOptions{TaskQueue: taskQueue},
+			UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{"task_queue.name"}},
+		})
+		return err
+	}
+
+	err := moveTo(sessionActivity, regularActivity.TaskQueue())
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "must use the workflow task queue")
+
+	err = moveTo(regularActivity, e.tv.TaskQueue())
+	s.ErrorAs(err, new(*serviceerror.InvalidArgument))
+	s.ErrorContains(err, "require workflow-session placement")
 }

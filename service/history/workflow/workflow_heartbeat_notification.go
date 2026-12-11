@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -251,7 +252,12 @@ func SendWorkflowHeartbeatNotification(
 		var panicErr error
 		defer log.CapturePanic(logger, &panicErr)
 
-		handler := shardCtx.GetMetricsHandler().WithTags(
+		metricsHandler := shardCtx.GetMetricsHandler()
+		inflight := metrics.WorkflowHeartbeatNotificationDispatchInflight.With(metricsHandler)
+		inflight.Record(1, metrics.StringTag("stage", "start"))
+		defer inflight.Record(1, metrics.StringTag("stage", "complete"))
+
+		handler := metricsHandler.WithTags(
 			metrics.NamespaceTag(notification.namespaceName),
 			metrics.EventTypeTag(notification.triggerEventType),
 		)
@@ -352,13 +358,20 @@ func recordWorkflowHeartbeatNotificationResult(
 		return
 	}
 	outcome := whnResult.GetOutcome()
-	results.Record(1, metrics.StringTag("result", workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(outcome)]))
 	if outcome == workerpb.WorkflowHeartbeatNotificationResult_OUTCOME_TASK_TOKEN_MISMATCH {
+		currentTaskToken := whnResult.GetCurrentTaskToken()
+		if len(currentTaskToken) == 0 {
+			results.Record(1, metrics.StringTag("result", "outcome_mismatch_empty_token"))
+			return
+		}
+		results.Record(1, metrics.StringTag("result", "outcome_mismatch_different_token"))
 		logger.Info("WHN: Workflow heartbeat notification task token mismatch",
 			tag.NewStringTag("notification_task_token", base64.StdEncoding.EncodeToString(notification.taskToken)),
-			tag.NewStringTag("current_task_token", base64.StdEncoding.EncodeToString(whnResult.GetCurrentTaskToken())),
+			tag.NewStringTag("current_task_token", base64.StdEncoding.EncodeToString(currentTaskToken)),
 		)
+		return
 	}
+	results.Record(1, metrics.StringTag("result", strings.ToLower(workerpb.WorkflowHeartbeatNotificationResult_Outcome_name[int32(outcome)])))
 }
 
 // decodeWorkflowHeartbeatNotificationResult returns a nil result for an empty payload.

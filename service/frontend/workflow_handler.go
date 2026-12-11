@@ -3734,7 +3734,7 @@ func (wh *WorkflowHandler) createScheduleWorkflow(
 	// Phase 1: Write sentinel to CHASM key space to prevent a concurrent CHASM
 	// CreateSchedule from succeeding for the same schedule ID.
 	if wh.scheduleSentinelsEnabled(request.Namespace) {
-		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId); err != nil {
+		if err := wh.writeSchedulerCHASMSentinel(ctx, namespaceID.String(), namespaceName.String(), request.ScheduleId, request.RequestId); err != nil {
 			// Translate AlreadyExists (from CHASM handler) to
 			// WorkflowExecutionAlreadyStarted for SDK compatibility.
 			if alreadyExistsErr, ok := errors.AsType[*serviceerror.AlreadyExists](err); ok {
@@ -3900,12 +3900,13 @@ func (wh *WorkflowHandler) writeSchedulerWorkflowSentinel(
 // duration via the idle task mechanism.
 func (wh *WorkflowHandler) writeSchedulerCHASMSentinel(
 	ctx context.Context,
-	namespaceID, namespaceName, scheduleID string,
+	namespaceID, namespaceName, scheduleID, requestID string,
 ) error {
 	_, err := wh.schedulerClient.CreateSentinel(ctx, &schedulerpb.CreateSentinelRequest{
 		NamespaceId: namespaceID,
 		Namespace:   namespaceName,
 		ScheduleId:  scheduleID,
+		RequestId:   requestID,
 	})
 	return err
 }
@@ -3985,7 +3986,7 @@ func (wh *WorkflowHandler) CreateSchedule(
 	if err := wh.validateSchedulePatchTimestamps(request.InitialPatch, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -4807,7 +4808,7 @@ func (wh *WorkflowHandler) UpdateSchedule(
 	if err := wh.validateScheduleOverlapPolicies(request.Schedule, nil, namespaceName.String()); err != nil {
 		return nil, err
 	}
-	err := wh.canonicalizeScheduleSpec(request.Schedule, namespaceName.String())
+	err := wh.canonicalizeScheduleSpec(request.GetSchedule(), namespaceName.String(), request.GetScheduleId())
 	if err != nil {
 		return nil, err
 	}
@@ -5376,6 +5377,7 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 		return nil, err
 	}
 
+	stripV2ScheduleInfoMemo := wh.config.StripV2ScheduleInfoMemo(namespaceName.String())
 	schedules := make([]*schedulepb.ScheduleListEntry, len(resp.Executions))
 	for i, ex := range resp.Executions {
 		// Schedules returned may have either a Memo (V1) or a ChasmMemo (V2) containing
@@ -5389,6 +5391,10 @@ func (wh *WorkflowHandler) listSchedulesChasm(
 			wh.cleanScheduleMemo(customMemo)
 		} else {
 			scheduler.CleanSpec(listInfo.Spec) // done as part of decodeScheduleListInfo for V1
+			// V2 schedules migrated before #11880 persisted V1's ScheduleInfo key in their custom memo.
+			if stripV2ScheduleInfoMemo {
+				wh.cleanScheduleMemo(customMemo)
+			}
 		}
 
 		scheduleID := ex.BusinessID
@@ -7238,6 +7244,17 @@ func validateScheduleTimestamps(spec *schedulepb.ScheduleSpec) error {
 	return validateTimestamp(spec.GetEndTime(), "end time")
 }
 
+// Exclude calendars aren't range-checked by NewCompiledSpec, and compiling an
+// unbounded range is expensive (per-year allocation, unbounded loops, panics).
+func validateScheduleExcludeCalendars(spec *schedulepb.ScheduleSpec) error {
+	for i, cal := range spec.GetExcludeStructuredCalendar() {
+		if err := scheduler.ValidateStructuredCalendar(cal); err != nil {
+			return fmt.Errorf("exclude calendar %d: %w", i, err)
+		}
+	}
+	return nil
+}
+
 func validateTimestamp(value *timestamppb.Timestamp, field string) error {
 	if value != nil {
 		if err := value.CheckValid(); err != nil {
@@ -7335,7 +7352,7 @@ func (wh *WorkflowHandler) handleScheduleValidationError(err error, validation, 
 	return nil
 }
 
-func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string) error {
+func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedule, namespaceName string, scheduleID string) error {
 	if schedule.Spec == nil {
 		schedule.Spec = &schedulepb.ScheduleSpec{}
 	}
@@ -7360,9 +7377,23 @@ func (wh *WorkflowHandler) canonicalizeScheduleSpec(schedule *schedulepb.Schedul
 			return err
 		}
 	}
+	// Must run before NewCompiledSpec.
+	if err := validateScheduleExcludeCalendars(schedule.Spec); err != nil {
+		if err := wh.handleScheduleValidationError(err, scheduleValidationExcludeCalendar, namespaceName); err != nil {
+			return err
+		}
+	}
 	compiledSpec, err := wh.scheduleSpecBuilder.NewCompiledSpec(schedule.Spec)
 	if err != nil {
 		return serviceerror.NewInvalidArgumentf("Invalid schedule spec: %v", err)
+	}
+	if removed := compiledSpec.DuplicatesRemoved(); removed > 0 {
+		wh.throttledLogger.Warn(
+			"Removed duplicate schedule spec entries",
+			tag.WorkflowNamespace(namespaceName),
+			tag.ScheduleID(scheduleID),
+			tag.NewInt("removed-entries", removed),
+		)
 	}
 	// This mutates a part of the request message, but it's safe even in the presence of
 	// retries (reusing the same message) because canonicalization is idempotent.
@@ -8170,10 +8201,12 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		if !wh.config.EnableMultiSessionWorkers(namespaceName) {
 			return errMultiSessionWorkersDisabled
 		}
-		// Sent on both normal and sticky polls.
-		if deploymentOptions.GetWorkerVersioningMode() == enumspb.WORKER_VERSIONING_MODE_VERSIONED || versionCapabilities.GetUseVersioning() {
-			// TODO (Shivam): Bindings of multi-session workers do not follow versioning transitions yet (MTC-934).
-			return serviceerror.NewInvalidArgument("multi-session workers do not support worker versioning yet")
+		// Sent on both normal and sticky polls. Only Worker Deployment versioning is supported, as for single-session
+		// workers.
+		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
+			return serviceerror.NewInvalidArgument("multi-session workers do not support this worker versioning mode yet")
 		}
 	case *sessionpb.WorkerSessionOptions_SingleSession:
 		if !wh.config.EnableSingleSessionWorkers(namespaceName) {
@@ -8189,8 +8222,8 @@ func (wh *WorkflowHandler) validateWorkerSessionOptions(
 		// Only Worker Deployment versioning is supported. Go SDK workers using it also set the old use_versioning bit,
 		// so they are told apart by their versioning mode.
 		if _, deprecated := classifyDeprecatedWorkerVersioningPoll(versionCapabilities, deploymentOptions); deprecated {
-			// TODO (Shivam): Bindings of single-session workers do not follow build-ID or deployment-series versioning
-			// (MTC-934).
+			// TODO (Shivam): Remove this check once frontend.blockOldVersioningPollers defaults to true, which rejects
+			// these pollers for every worker.
 			return serviceerror.NewInvalidArgument("single-session workers do not support this worker versioning mode yet")
 		}
 	default:

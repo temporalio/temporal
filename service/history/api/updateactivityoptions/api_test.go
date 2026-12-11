@@ -39,6 +39,7 @@ import (
 	wcache "go.temporal.io/server/service/history/workflow/cache"
 	"go.uber.org/mock/gomock"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 )
 
@@ -172,6 +173,9 @@ func (s *activityOptionsSuite) SetupTest() {
 		WorkflowExecutionTimerTaskStatus: workflow.TimerTaskStatusCreated,
 	}
 	s.mockMutableState.EXPECT().GetExecutionInfo().Return(s.executionInfo).AnyTimes()
+	s.mockMutableState.EXPECT().HasExclusiveBinding().DoAndReturn(func() bool {
+		return s.executionInfo.GetSessionState().GetExclusiveWorker()
+	}).AnyTimes()
 	s.mockMutableState.EXPECT().GetCurrentVersion().Return(int64(1)).AnyTimes()
 
 	s.validator = api.NewCommandAttrValidator(
@@ -584,4 +588,83 @@ func (s *activityOptionsSuite) Test_updateActivityOptions_PerNSTQ_Allowed() {
 	resp, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, request.GetUpdateRequest(), request.GetNamespaceId())
 	s.NoError(err)
 	s.NotNil(resp)
+}
+
+// Test_updateActivityOptions_SessionRules verifies that an update keeps the rules that apply when an activity is
+// scheduled: a workflow-session activity stays on the workflow's task queue, and a regular activity of a workflow bound
+// to a single-session worker cannot be moved onto it. A regular activity already there, scheduled before the workflow
+// was bound, keeps its other options editable.
+func (s *activityOptionsSuite) Test_updateActivityOptions_SessionRules() {
+	moveTo := func(name string) *activitypb.ActivityOptions {
+		return &activitypb.ActivityOptions{TaskQueue: &taskqueuepb.TaskQueue{Name: name}}
+	}
+	timeoutOnly := &activitypb.ActivityOptions{StartToCloseTimeout: durationpb.New(2 * time.Second)}
+	for _, tc := range []struct {
+		name         string
+		session      bool
+		exclusive    bool
+		currentQueue string
+		update       *activitypb.ActivityOptions
+		path         string
+		wantError    string
+	}{
+		{
+			name: "session activity moved off the workflow queue", session: true, currentQueue: "workflow-queue",
+			update: moveTo("other-queue"), path: "task_queue.name", wantError: "must use the workflow task queue",
+		},
+		{
+			name: "session activity other options", session: true, currentQueue: "workflow-queue",
+			update: timeoutOnly, path: "start_to_close_timeout",
+		},
+		{
+			name: "single-session regular activity moved onto the workflow queue", exclusive: true, currentQueue: "other-queue",
+			update: moveTo("workflow-queue"), path: "task_queue.name", wantError: "require workflow-session placement",
+		},
+		{
+			name: "single-session regular activity moved to another queue", exclusive: true, currentQueue: "other-queue",
+			update: moveTo("another-queue"), path: "task_queue.name",
+		},
+		{
+			name: "single-session regular activity already on the workflow queue", exclusive: true, currentQueue: "workflow-queue",
+			update: timeoutOnly, path: "start_to_close_timeout",
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.executionInfo.TaskQueue = "workflow-queue"
+			s.executionInfo.SessionState = nil
+			if tc.exclusive {
+				s.executionInfo.SessionState = &persistencespb.SessionState{ExclusiveWorker: true}
+			}
+			activityInfo := &persistencespb.ActivityInfo{
+				ActivityId:          "activity_id",
+				ActivityType:        &commonpb.ActivityType{Name: "activity_type"},
+				TaskQueue:           tc.currentQueue,
+				StartToCloseTimeout: durationpb.New(time.Second),
+			}
+			if tc.session {
+				activityInfo.SessionState = &persistencespb.ActivitySessionState{
+					Placement: &persistencespb.ActivitySessionState_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
+				}
+			}
+			request := &workflowservice.UpdateActivityOptionsRequest{
+				Activity:        &workflowservice.UpdateActivityOptionsRequest_Id{Id: "activity_id"},
+				ActivityOptions: tc.update,
+				UpdateMask:      &fieldmaskpb.FieldMask{Paths: []string{tc.path}},
+			}
+
+			s.mockMutableState.EXPECT().IsWorkflowExecutionRunning().Return(true)
+			s.mockMutableState.EXPECT().GetActivityByActivityID("activity_id").Return(activityInfo, true)
+			if tc.wantError == "" {
+				s.mockMutableState.EXPECT().RegenerateActivityRetryTask(gomock.Any(), gomock.Any()).Return(nil)
+				s.mockMutableState.EXPECT().UpdateActivity(gomock.Any(), gomock.Any()).Return(nil)
+			}
+
+			_, _, err := processActivityOptionsRequest(s.validator, s.mockMutableState, request, "")
+			if tc.wantError != "" {
+				s.ErrorContains(err, tc.wantError)
+			} else {
+				s.NoError(err)
+			}
+		})
+	}
 }
