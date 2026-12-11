@@ -1997,6 +1997,9 @@ func (adh *AdminHandler) DescribeConcurrencyLimiter(
 		AvailableSlots: resp.GetAvailableSlots(),
 		Slots:          slots,
 		Generation:     resp.GetGeneration(),
+		TotalSlots:     resp.GetTotalSlots(),
+		CommittedSlots: resp.GetCommittedSlots(),
+		ReservedSlots:  resp.GetReservedSlots(),
 	}, nil
 }
 

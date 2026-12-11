@@ -2106,7 +2106,10 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 			{SlotId: "a", Committed: true, Owner: &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 9, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY}},
 			{SlotId: "b", Expires: expires},
 		},
-		Generation: 5,
+		Generation:     5,
+		TotalSlots:     10,
+		CommittedSlots: 1,
+		ReservedSlots:  1,
 	}
 
 	resp, err := s.handler.DescribeConcurrencyLimiter(context.Background(), &adminservice.DescribeConcurrencyLimiterRequest{
@@ -2127,7 +2130,10 @@ func (s *adminHandlerSuite) TestDescribeConcurrencyLimiter() {
 			{SlotId: "a", Committed: true, Owner: &taskqueuespb.SlotOwner{BusinessId: "wf", RunId: "run", ScheduledEventId: 9, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY}},
 			{SlotId: "b", ExpireTime: expires},
 		},
-		Generation: 5,
+		Generation:     5,
+		TotalSlots:     10,
+		CommittedSlots: 1,
+		ReservedSlots:  1,
 	}, resp)
 }
 

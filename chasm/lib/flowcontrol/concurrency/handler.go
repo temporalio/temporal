@@ -328,16 +328,27 @@ func (h *Handler) Describe(ctx context.Context, req *fcpb.ConcurrencyServiceDesc
 			BusinessID:  req.GetKey(),
 		}),
 		func(c *Component, cctx chasm.Context, _ *fcpb.ConcurrencyServiceDescribeRequest) (*fcpb.ConcurrencyServiceDescribeResponse, error) {
+			now := cctx.Now(c)
+			nowSec := now.Unix()
+			var committed, reserved int32
 			slots := make([]*fcpb.ConcurrencyState_Slot, len(c.GetSlots()))
 			for i, slot := range c.GetSlots() {
 				slots[i] = common.CloneProto(slot)
+				if slot.GetCommitted() {
+					committed++
+				} else if !expiredReservation(slot, nowSec) {
+					reserved++
+				}
 			}
 			return &fcpb.ConcurrencyServiceDescribeResponse{
 				Config:         common.CloneProto(c.GetConfig()),
 				ConfigVersion:  c.GetConfigVersion(),
-				AvailableSlots: c.effectiveAvailableSlots(cctx.Now(c)),
+				AvailableSlots: c.effectiveAvailableSlots(now),
 				Slots:          slots,
 				Generation:     c.GetGeneration(),
+				TotalSlots:     c.GetConfig().GetConcurrentTasks(),
+				CommittedSlots: committed,
+				ReservedSlots:  reserved,
 			}, nil
 		},
 		req,
