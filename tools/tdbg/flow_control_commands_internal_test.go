@@ -4,21 +4,33 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 )
 
 func TestDescribeSlotsForPrompt(t *testing.T) {
 	slots := []*adminservice.DescribeConcurrencyLimiterResponse_Slot{
 		{
-			SlotId:                "owned",
-			Committed:             true,
-			OwnerExecution:        &commonpb.WorkflowExecution{WorkflowId: "wf", RunId: "run"},
-			OwnerScheduledEventId: 5,
+			SlotId:    "activity",
+			Committed: true,
+			Owner: &taskqueuespb.SlotOwner{
+				BusinessId: "wf", RunId: "run", ScheduledEventId: 5, Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
+			},
+		},
+		{
+			SlotId:    "saa",
+			Committed: true,
+			Owner: &taskqueuespb.SlotOwner{
+				BusinessId: "act", RunId: "act-run", Kind: enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
+			},
 		},
 		{SlotId: "unowned", Committed: true},
 	}
 	require.Equal(t,
-		"  owned (workflow wf, run run, scheduled event 5)\n  unowned\n  missing",
-		describeSlotsForPrompt(slots, []string{"owned", "unowned", "missing"}))
+		"  activity (workflow activity: workflow wf, run run, scheduled event 5)\n"+
+			"  saa (standalone activity: activity act, run act-run)\n"+
+			"  unowned\n"+
+			"  missing",
+		describeSlotsForPrompt(slots, []string{"activity", "saa", "unowned", "missing"}))
 }

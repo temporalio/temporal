@@ -7,6 +7,8 @@ import (
 
 	"github.com/urfave/cli/v2"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 )
 
 // AdminDescribeConcurrencyLimiter displays the configured limit and current slots of a flow
@@ -127,12 +129,24 @@ func describeSlotsForPrompt(slots []*adminservice.DescribeConcurrencyLimiterResp
 			return slot.GetSlotId() == slotID
 		})
 		if idx >= 0 {
-			if owner := slots[idx].GetOwnerExecution(); owner != nil {
-				_, _ = fmt.Fprintf(&b, " (workflow %s, run %s, scheduled event %d)",
-					owner.GetWorkflowId(), owner.GetRunId(), slots[idx].GetOwnerScheduledEventId())
+			if owner := slots[idx].GetOwner(); owner != nil {
+				_, _ = fmt.Fprintf(&b, " (%s)", formatSlotOwner(owner))
 			}
 		}
 		b.WriteString("\n")
 	}
 	return strings.TrimSuffix(b.String(), "\n")
+}
+
+func formatSlotOwner(owner *taskqueuespb.SlotOwner) string {
+	switch owner.GetKind() {
+	case enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY:
+		return fmt.Sprintf("workflow activity: workflow %s, run %s, scheduled event %d",
+			owner.GetBusinessId(), owner.GetRunId(), owner.GetScheduledEventId())
+	case enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY:
+		return fmt.Sprintf("standalone activity: activity %s, run %s", owner.GetBusinessId(), owner.GetRunId())
+	default:
+		return fmt.Sprintf("%s: id %s, run %s, event %d",
+			owner.GetKind(), owner.GetBusinessId(), owner.GetRunId(), owner.GetScheduledEventId())
+	}
 }

@@ -8,9 +8,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	commonpb "go.temporal.io/api/common/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/api/adminservice/v1"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/tools/tdbg"
 	"go.temporal.io/server/tools/tdbg/tdbgtest"
 	"google.golang.org/grpc"
@@ -83,10 +84,12 @@ func TestAdminDescribeConcurrencyLimiter(t *testing.T) {
 	admin := &flowControlAdminClient{
 		describeResponses: []*adminservice.DescribeConcurrencyLimiterResponse{
 			limiterState(2, &adminservice.DescribeConcurrencyLimiterResponse_Slot{
-				SlotId:                "slot-a",
-				Committed:             true,
-				OwnerExecution:        &commonpb.WorkflowExecution{WorkflowId: "owner-wf", RunId: "owner-run"},
-				OwnerScheduledEventId: 5,
+				SlotId:    "slot-a",
+				Committed: true,
+				Owner: &taskqueuespb.SlotOwner{
+					BusinessId: "owner-wf", RunId: "owner-run", ScheduledEventId: 5,
+					Kind: enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY,
+				},
 			}),
 		},
 	}
@@ -99,7 +102,7 @@ func TestAdminDescribeConcurrencyLimiter(t *testing.T) {
 	require.Equal(t, "my-limiter", admin.describeRequests[0].GetKey())
 	require.Contains(t, stdout, "slot-a")
 	require.Contains(t, stdout, "owner-wf")
-	require.Regexp(t, `"ownerScheduledEventId":\s+"5"`, stdout)
+	require.Regexp(t, `"scheduledEventId":\s+"5"`, stdout)
 	require.Regexp(t, `"availableSlots":\s+2`, stdout)
 }
 
