@@ -165,7 +165,7 @@ func (s *laneStreamSenderSuite) TestInitLaneRegistryRestoresPersistedLanes() {
 		return nil
 	})
 	close(sender.initialLaneState)
-	s.NoError(sender.sendLaneCatchUpPrime(1000))
+	s.NoError(sender.sendLaneCatchUpPrime(s.T().Context(), 1000))
 }
 
 // TestRecvSyncReplicationState_IgnoresLaneFields checks that the legacy sender persists plain
