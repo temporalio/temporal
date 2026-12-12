@@ -208,6 +208,13 @@ func (u *Updater) applyRequest(
 		return nil, consts.ErrWorkflowCompleted
 	}
 
+	// A retry of a completed Update gets its recorded outcome. The admission checks below
+	// protect new Updates and must not hide a result that is already durable.
+	if upd := updateReg.Find(ctx, updateID); upd != nil && upd.IsCompleted() {
+		u.upd = upd
+		return &api.UpdateWorkflowAction{Noop: true}, nil
+	}
+
 	// We don't accept the request to update the workflow if the workflow is paused.
 	if ms.IsWorkflowExecutionStatusPaused() {
 		return nil, serviceerror.NewFailedPrecondition("Workflow is paused. Cannot update the workflow.")
@@ -238,7 +245,7 @@ func (u *Updater) applyRequest(
 		return nil, consts.ErrWorkflowClosing
 	}
 
-	if err := validateCallbacks(ctx, updateReg, ms, updateRequest); err != nil {
+	if err := validateCallbacks(updateReg, ms, updateRequest); err != nil {
 		return nil, err
 	}
 	startedWorkflowTask := ms.HasStartedWorkflowTask()
@@ -421,7 +428,6 @@ func (u *Updater) requestIDEventLink(
 // attached without further checks. Callbacks of other Updates still in flight are reserved
 // against the limits; see update.Registry.InFlightCallbacks.
 func validateCallbacks(
-	ctx context.Context,
 	updateReg update.Registry,
 	ms historyi.MutableState,
 	updateRequest *updatepb.Request,
@@ -431,12 +437,7 @@ func validateCallbacks(
 	}
 	updateID := updateRequest.GetMeta().GetUpdateId()
 
-	// A request for an Update that has already completed receives its outcome synchronously and
-	// attaches nothing, so it must get that outcome rather than a limit error.
-	if upd := updateReg.Find(ctx, updateID); upd != nil && upd.IsCompleted() {
-		return nil
-	}
-
+	// A completed Update never reaches this check: applyRequest returns its outcome first.
 	inFlight, err := updateReg.InFlightCallbacks()
 	if err != nil {
 		return err

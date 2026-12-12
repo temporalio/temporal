@@ -31,7 +31,9 @@ import (
 	"go.temporal.io/server/common/namespace"
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/testing/protomock"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/service/history/configs"
+	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 	"go.temporal.io/server/service/history/workflow"
 	"go.temporal.io/server/service/history/workflow/update"
@@ -227,6 +229,8 @@ func TestApplyRequest_RejectsUpdateOnPausedWorkflow(t *testing.T) {
 	ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("ns-id", "wf-id", "run-id"))
 	ms.EXPECT().IsWorkflowExecutionRunning().Return(true)
 	ms.EXPECT().IsWorkflowExecutionStatusPaused().Return(true)
+	// A new Update ID has no recorded outcome to return.
+	ms.EXPECT().GetCompletedUpdate(gomock.Any(), "test-update-id").Return(nil, serviceerror.NewNotFound("not found"))
 	// Required by update.NewRegistry
 	ms.EXPECT().GetCurrentVersion().Return(int64(1))
 	ms.EXPECT().VisitUpdates(gomock.Any())
@@ -558,6 +562,117 @@ func TestApplyRequest_SkipsCallbackValidationForCompletedUpdate(t *testing.T) {
 	require.NotNil(t, action)
 	require.True(t, action.Noop, "a completed Update has nothing to persist")
 	require.False(t, action.CreateWorkflowTask)
+}
+
+// TestApplyRequest_CompletedUpdateBypassesAdmissionGates covers a retry of an Update whose outcome is
+// already durable. The admission gates protect new Updates, so they must not hide a recorded result
+// from a caller that retries with the same Update ID.
+func TestApplyRequest_CompletedUpdateBypassesAdmissionGates(t *testing.T) {
+	t.Parallel()
+
+	const (
+		completedUpdateID = "completed-update-id"
+		newUpdateID       = "new-update-id"
+		acceptedEventID   = int64(5)
+	)
+	completedOutcome := &updatepb.Outcome{Value: &updatepb.Outcome_Success{Success: &commonpb.Payloads{}}}
+
+	type gate struct {
+		paused        bool
+		attempt       int32
+		closeAttempts bool
+	}
+	newMutableState := func(ctrl *gomock.Controller, g gate) *historyi.MockMutableState {
+		ms := historyi.NewMockMutableState(ctrl)
+		ms.EXPECT().GetWorkflowKey().Return(definition.NewWorkflowKey("ns-id", "wf-id", "run-id")).AnyTimes()
+		ms.EXPECT().IsWorkflowExecutionRunning().Return(true).AnyTimes()
+		ms.EXPECT().IsWorkflowExecutionStatusPaused().Return(g.paused).AnyTimes()
+		ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{WorkflowTaskAttempt: g.attempt}).AnyTimes()
+		ms.EXPECT().GetExecutionState().Return(&persistencespb.WorkflowExecutionState{}).AnyTimes()
+		ms.EXPECT().IsWorkflowCloseAttempted().Return(g.closeAttempts).AnyTimes()
+		ms.EXPECT().HasStartedWorkflowTask().Return(g.closeAttempts).AnyTimes()
+		ms.EXPECT().GetCompletedUpdate(gomock.Any(), completedUpdateID).
+			Return(&historypb.WorkflowExecutionUpdateCompletedEventAttributes{
+				Outcome:         completedOutcome,
+				AcceptedEventId: acceptedEventID,
+			}, nil).AnyTimes()
+		ms.EXPECT().GetCompletedUpdate(gomock.Any(), newUpdateID).
+			Return(nil, serviceerror.NewNotFound("update not found")).AnyTimes()
+		ms.EXPECT().GetUpdateNexusSerializationContext(gomock.Any()).Return(nil).AnyTimes()
+		// Required by update.NewRegistry
+		ms.EXPECT().GetCurrentVersion().Return(int64(1)).AnyTimes()
+		ms.EXPECT().VisitUpdates(gomock.Any()).AnyTimes()
+		return ms
+	}
+
+	// The gates log the rejection, so the shard context only needs a logger.
+	newShardContext := func(ctrl *gomock.Controller) *historyi.MockShardContext {
+		shardCtx := historyi.NewMockShardContext(ctrl)
+		shardCtx.EXPECT().GetLogger().Return(log.NewNoopLogger()).AnyTimes()
+		return shardCtx
+	}
+
+	testCases := []struct {
+		name   string
+		gate   gate
+		newErr func(t *testing.T, err error)
+	}{
+		{
+			name: "paused workflow",
+			gate: gate{paused: true},
+			newErr: func(t *testing.T, err error) {
+				var failedPrecondition *serviceerror.FailedPrecondition
+				require.ErrorAs(t, err, &failedPrecondition)
+				require.ErrorContains(t, err, "Workflow is paused")
+			},
+		},
+		{
+			name: "failing workflow task",
+			gate: gate{attempt: failUpdateWorkflowTaskAttemptCount},
+			newErr: func(t *testing.T, err error) {
+				var notReady *serviceerror.WorkflowNotReady
+				require.ErrorAs(t, err, &notReady)
+			},
+		},
+		{
+			name: "workflow closing",
+			gate: gate{closeAttempts: true},
+			newErr: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, consts.ErrWorkflowClosing)
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			t.Run("retry of completed Update returns its outcome", func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				ms := newMutableState(ctrl, tc.gate)
+				updater := &Updater{req: createUpdateRequest(completedUpdateID), shardCtx: newShardContext(ctrl)}
+
+				action, err := updater.ApplyRequest(context.Background(), update.NewRegistry(ms), ms)
+				require.NoError(t, err)
+				require.True(t, action.Noop, "a completed Update has nothing to persist")
+				require.False(t, action.CreateWorkflowTask)
+
+				status, err := updater.upd.WaitLifecycleStage(context.Background(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, 0)
+				require.NoError(t, err)
+				require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, status.Stage)
+				protorequire.ProtoEqual(t, completedOutcome, status.Outcome)
+			})
+
+			t.Run("new Update is still rejected", func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				ms := newMutableState(ctrl, tc.gate)
+				updater := &Updater{req: createUpdateRequest(newUpdateID), shardCtx: newShardContext(ctrl)}
+
+				action, err := updater.ApplyRequest(context.Background(), update.NewRegistry(ms), ms)
+				require.Nil(t, action)
+				tc.newErr(t, err)
+			})
+		})
+	}
 }
 
 // newRunningMutableStateForCallbacks returns a mock of a running workflow that passes every
