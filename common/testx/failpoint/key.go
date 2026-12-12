@@ -68,7 +68,7 @@ func (k Switch) Trip(registry *Registry, scope ...ScopeValue) bool {
 	}
 	key := k.registryKey()
 	ctx := context.Background()
-	if on, _, applies := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
+	if on, applies, _ := executeRegistered[bool](ctx, registry, key, nil, scope); applies {
 		return on
 	}
 	return registry.fireRule(ctx, key, scope).fired
@@ -112,7 +112,7 @@ func (k FaultKey) FailWith(ctx context.Context, registry *Registry, arg any, sco
 
 func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any, scope Scope) error {
 	key := k.registryKey()
-	if value, err, applies := executeRegistered[error](ctx, registry, key, arg, scope); applies {
+	if value, applies, err := executeRegistered[error](ctx, registry, key, arg, scope); applies {
 		if err != nil {
 			return err
 		}
@@ -132,16 +132,16 @@ func (k FaultKey) failWithScope(ctx context.Context, registry *Registry, arg any
 	return result.err
 }
 
-func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, error, bool) {
+func executeRegistered[T any](ctx context.Context, registry *Registry, key registryKey, arg any, scope Scope) (T, bool, error) {
 	for {
 		fp, ok := registry.lookup(key, scope).(*Failpoint[T])
 		if !ok {
 			var zero T
-			return zero, nil, false
+			return zero, false, nil
 		}
-		value, err, applies := fp.execute(ctx, &registry.observers, arg, scope)
+		value, applies, err := fp.execute(ctx, &registry.observers, arg, scope)
 		if applies {
-			return value, err, true
+			return value, true, err
 		}
 		// Another execution spent the action after lookup selected it.
 	}

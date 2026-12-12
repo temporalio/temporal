@@ -198,11 +198,11 @@ func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *ga
 
 // execute snapshots the configuration so callbacks, waits, and panics run without the failpoint lock.
 // A spent action tells the caller to look for another registration.
-func (f *Failpoint[T]) execute(ctx context.Context, observers *observerHub, arg any, scope Scope) (T, error, bool) {
+func (f *Failpoint[T]) execute(ctx context.Context, observers *observerHub, arg any, scope Scope) (T, bool, error) {
 	var zero T
 	config, waiter := f.begin(ctx, arg)
 	if config.action == ActionNone {
-		return zero, nil, !config.spent
+		return zero, !config.spent, nil
 	}
 	list := observers.snapshot()
 	event := Event{
@@ -215,24 +215,24 @@ func (f *Failpoint[T]) execute(ctx context.Context, observers *observerHub, arg 
 		defer func() { list.enqueue(ctx, event, scope, nil) }()
 		value := config.callback(ctx, arg)
 		event.Err, _ = any(value).(error) //nolint:revive // a value that is not an error records no error
-		return value, nil, true
+		return value, true, nil
 	}
 	event.Err, _ = any(config.value).(error) //nolint:revive // a value that is not an error records no error
 	list.enqueue(ctx, event, scope, nil)
 	switch config.action {
 	case ActionReturn:
-		return config.value, nil, true
+		return config.value, true, nil
 	case ActionBlock, ActionPause:
 		if waiter != nil {
-			return zero, config.gate.wait(waiter), true
+			return zero, true, config.gate.wait(waiter)
 		}
 		_, err := config.holdUntilReleased(ctx)
-		return zero, err, true
+		return zero, true, err
 	case ActionPanic:
 		//nolint:forbidigo // The failpoint is configured to inject this panic.
 		panic(config.panicValue)
 	default:
-		return zero, nil, true
+		return zero, true, nil
 	}
 }
 
