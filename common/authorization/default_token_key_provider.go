@@ -1,6 +1,7 @@
 package authorization
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/rsa"
 	"encoding/json"
@@ -21,23 +22,27 @@ import (
 	"go.temporal.io/server/common/log/tag"
 )
 
+// defaultKeyFetchTimeout is used when JWTKeyProvider.FetchTimeout is not set. It bounds each key
+// set request, covering the connection, any redirects and reading the response body, so an
+// endpoint that accepts the connection and never answers cannot block startup or a key refresh.
+const defaultKeyFetchTimeout = 30 * time.Second
+
 // Default token key provider
 type defaultTokenKeyProvider struct {
-	config   config.JWTKeyProvider
-	rsaKeys  map[string]*rsa.PublicKey
-	ecKeys   map[string]*ecdsa.PublicKey
-	keysLock sync.RWMutex
-	ticker   *time.Ticker
-	logger   log.Logger
-	stop     chan bool
+	config     config.JWTKeyProvider
+	rsaKeys    map[string]*rsa.PublicKey
+	ecKeys     map[string]*ecdsa.PublicKey
+	keysLock   sync.RWMutex
+	ticker     *time.Ticker
+	logger     log.Logger
+	stop       chan bool
+	httpClient *http.Client
+	// fetchContext is canceled by Close so that an in-flight key request does not delay shutdown.
+	fetchContext context.Context
+	cancelFetch  context.CancelFunc
 }
 
 var _ TokenKeyProvider = (*defaultTokenKeyProvider)(nil)
-
-// jwksHTTPClient bounds each JWKS fetch at 30s, covering the connection, any redirects and
-// reading the response body, so an unresponsive endpoint cannot block startup or a key refresh.
-// It is a var so tests can shorten the timeout.
-var jwksHTTPClient = &http.Client{Timeout: 30 * time.Second}
 
 func NewDefaultTokenKeyProvider(cfg *config.Authorization, logger log.Logger) *defaultTokenKeyProvider {
 	provider := defaultTokenKeyProvider{config: cfg.JWTKeyProvider, logger: logger}
@@ -48,6 +53,12 @@ func NewDefaultTokenKeyProvider(cfg *config.Authorization, logger log.Logger) *d
 func (a *defaultTokenKeyProvider) initialize() {
 	a.rsaKeys = make(map[string]*rsa.PublicKey)
 	a.ecKeys = make(map[string]*ecdsa.PublicKey)
+	fetchTimeout := a.config.FetchTimeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultKeyFetchTimeout
+	}
+	a.httpClient = &http.Client{Timeout: fetchTimeout}
+	a.fetchContext, a.cancelFetch = context.WithCancel(context.Background())
 	if a.config.HasSourceURIsConfigured() {
 		err := a.updateKeys()
 		if err != nil {
@@ -62,6 +73,10 @@ func (a *defaultTokenKeyProvider) initialize() {
 }
 
 func (a *defaultTokenKeyProvider) Close() {
+	// Cancel first: the refresh goroutine may be inside a key request and could not receive on stop.
+	if a.cancelFetch != nil {
+		a.cancelFetch()
+	}
 	// ticker and stop are only set when RefreshInterval > 0, so both may be nil here. Guard them
 	// as localStoreCertProvider.Close and localStoreTlsProvider.Close already do.
 	if a.ticker != nil {
@@ -190,9 +205,19 @@ func (a *defaultTokenKeyProvider) openURI(uri string) (io.ReadCloser, error) {
 		}
 		return os.Open(u.Path)
 	}
-	resp, err := jwksHTTPClient.Get(uri)
+	request, err := http.NewRequestWithContext(a.fetchContext, http.MethodGet, uri, nil)
 	if err != nil {
 		return nil, err
+	}
+	resp, err := a.httpClient.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	// Reject error responses: a gateway may answer 5xx with a JSON body that decodes into an empty
+	// key set, which would replace the working keys and make every token fail validation.
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("unexpected HTTP status %d from %s", resp.StatusCode, u.Host)
 	}
 	return resp.Body, nil
 }
