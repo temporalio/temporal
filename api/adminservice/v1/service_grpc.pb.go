@@ -67,6 +67,8 @@ const (
 	AdminService_GenerateLastHistoryReplicationTasks_FullMethodName = "/temporal.server.api.adminservice.v1.AdminService/GenerateLastHistoryReplicationTasks"
 	AdminService_DescribeTaskQueuePartition_FullMethodName          = "/temporal.server.api.adminservice.v1.AdminService/DescribeTaskQueuePartition"
 	AdminService_ForceUnloadTaskQueuePartition_FullMethodName       = "/temporal.server.api.adminservice.v1.AdminService/ForceUnloadTaskQueuePartition"
+	AdminService_DescribeConcurrencyLimiter_FullMethodName          = "/temporal.server.api.adminservice.v1.AdminService/DescribeConcurrencyLimiter"
+	AdminService_ReleaseConcurrencySlots_FullMethodName             = "/temporal.server.api.adminservice.v1.AdminService/ReleaseConcurrencySlots"
 	AdminService_GetTaskQueueUserData_FullMethodName                = "/temporal.server.api.adminservice.v1.AdminService/GetTaskQueueUserData"
 	AdminService_MigrateSchedule_FullMethodName                     = "/temporal.server.api.adminservice.v1.AdminService/MigrateSchedule"
 	AdminService_ListExecutions_FullMethodName                      = "/temporal.server.api.adminservice.v1.AdminService/ListExecutions"
@@ -181,6 +183,12 @@ type AdminServiceClient interface {
 	GenerateLastHistoryReplicationTasks(ctx context.Context, in *GenerateLastHistoryReplicationTasksRequest, opts ...grpc.CallOption) (*GenerateLastHistoryReplicationTasksResponse, error)
 	DescribeTaskQueuePartition(ctx context.Context, in *DescribeTaskQueuePartitionRequest, opts ...grpc.CallOption) (*DescribeTaskQueuePartitionResponse, error)
 	ForceUnloadTaskQueuePartition(ctx context.Context, in *ForceUnloadTaskQueuePartitionRequest, opts ...grpc.CallOption) (*ForceUnloadTaskQueuePartitionResponse, error)
+	// DescribeConcurrencyLimiter returns the configured limit and current slots of a flow control
+	// concurrency limiter.
+	DescribeConcurrencyLimiter(ctx context.Context, in *DescribeConcurrencyLimiterRequest, opts ...grpc.CallOption) (*DescribeConcurrencyLimiterResponse, error)
+	// ReleaseConcurrencySlots force-releases committed slots of a flow control concurrency limiter.
+	// Intended for incident mitigation when a slot is leaked, e.g. its release task was lost.
+	ReleaseConcurrencySlots(ctx context.Context, in *ReleaseConcurrencySlotsRequest, opts ...grpc.CallOption) (*ReleaseConcurrencySlotsResponse, error)
 	GetTaskQueueUserData(ctx context.Context, in *GetTaskQueueUserDataRequest, opts ...grpc.CallOption) (*GetTaskQueueUserDataResponse, error)
 	// MigrateSchedule migrates a schedule between V1 (workflow-backed) and V2 (CHASM-backed) implementations.
 	MigrateSchedule(ctx context.Context, in *MigrateScheduleRequest, opts ...grpc.CallOption) (*MigrateScheduleResponse, error)
@@ -646,6 +654,24 @@ func (c *adminServiceClient) ForceUnloadTaskQueuePartition(ctx context.Context, 
 	return out, nil
 }
 
+func (c *adminServiceClient) DescribeConcurrencyLimiter(ctx context.Context, in *DescribeConcurrencyLimiterRequest, opts ...grpc.CallOption) (*DescribeConcurrencyLimiterResponse, error) {
+	out := new(DescribeConcurrencyLimiterResponse)
+	err := c.cc.Invoke(ctx, AdminService_DescribeConcurrencyLimiter_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *adminServiceClient) ReleaseConcurrencySlots(ctx context.Context, in *ReleaseConcurrencySlotsRequest, opts ...grpc.CallOption) (*ReleaseConcurrencySlotsResponse, error) {
+	out := new(ReleaseConcurrencySlotsResponse)
+	err := c.cc.Invoke(ctx, AdminService_ReleaseConcurrencySlots_FullMethodName, in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *adminServiceClient) GetTaskQueueUserData(ctx context.Context, in *GetTaskQueueUserDataRequest, opts ...grpc.CallOption) (*GetTaskQueueUserDataResponse, error) {
 	out := new(GetTaskQueueUserDataResponse)
 	err := c.cc.Invoke(ctx, AdminService_GetTaskQueueUserData_FullMethodName, in, out, opts...)
@@ -798,6 +824,12 @@ type AdminServiceServer interface {
 	GenerateLastHistoryReplicationTasks(context.Context, *GenerateLastHistoryReplicationTasksRequest) (*GenerateLastHistoryReplicationTasksResponse, error)
 	DescribeTaskQueuePartition(context.Context, *DescribeTaskQueuePartitionRequest) (*DescribeTaskQueuePartitionResponse, error)
 	ForceUnloadTaskQueuePartition(context.Context, *ForceUnloadTaskQueuePartitionRequest) (*ForceUnloadTaskQueuePartitionResponse, error)
+	// DescribeConcurrencyLimiter returns the configured limit and current slots of a flow control
+	// concurrency limiter.
+	DescribeConcurrencyLimiter(context.Context, *DescribeConcurrencyLimiterRequest) (*DescribeConcurrencyLimiterResponse, error)
+	// ReleaseConcurrencySlots force-releases committed slots of a flow control concurrency limiter.
+	// Intended for incident mitigation when a slot is leaked, e.g. its release task was lost.
+	ReleaseConcurrencySlots(context.Context, *ReleaseConcurrencySlotsRequest) (*ReleaseConcurrencySlotsResponse, error)
 	GetTaskQueueUserData(context.Context, *GetTaskQueueUserDataRequest) (*GetTaskQueueUserDataResponse, error)
 	// MigrateSchedule migrates a schedule between V1 (workflow-backed) and V2 (CHASM-backed) implementations.
 	MigrateSchedule(context.Context, *MigrateScheduleRequest) (*MigrateScheduleResponse, error)
@@ -955,6 +987,12 @@ func (UnimplementedAdminServiceServer) DescribeTaskQueuePartition(context.Contex
 }
 func (UnimplementedAdminServiceServer) ForceUnloadTaskQueuePartition(context.Context, *ForceUnloadTaskQueuePartitionRequest) (*ForceUnloadTaskQueuePartitionResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ForceUnloadTaskQueuePartition not implemented")
+}
+func (UnimplementedAdminServiceServer) DescribeConcurrencyLimiter(context.Context, *DescribeConcurrencyLimiterRequest) (*DescribeConcurrencyLimiterResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method DescribeConcurrencyLimiter not implemented")
+}
+func (UnimplementedAdminServiceServer) ReleaseConcurrencySlots(context.Context, *ReleaseConcurrencySlotsRequest) (*ReleaseConcurrencySlotsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReleaseConcurrencySlots not implemented")
 }
 func (UnimplementedAdminServiceServer) GetTaskQueueUserData(context.Context, *GetTaskQueueUserDataRequest) (*GetTaskQueueUserDataResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetTaskQueueUserData not implemented")
@@ -1838,6 +1876,42 @@ func _AdminService_ForceUnloadTaskQueuePartition_Handler(srv interface{}, ctx co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AdminService_DescribeConcurrencyLimiter_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DescribeConcurrencyLimiterRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).DescribeConcurrencyLimiter(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_DescribeConcurrencyLimiter_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).DescribeConcurrencyLimiter(ctx, req.(*DescribeConcurrencyLimiterRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AdminService_ReleaseConcurrencySlots_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseConcurrencySlotsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AdminServiceServer).ReleaseConcurrencySlots(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AdminService_ReleaseConcurrencySlots_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AdminServiceServer).ReleaseConcurrencySlots(ctx, req.(*ReleaseConcurrencySlotsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _AdminService_GetTaskQueueUserData_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetTaskQueueUserDataRequest)
 	if err := dec(in); err != nil {
@@ -2118,6 +2192,14 @@ var AdminService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForceUnloadTaskQueuePartition",
 			Handler:    _AdminService_ForceUnloadTaskQueuePartition_Handler,
+		},
+		{
+			MethodName: "DescribeConcurrencyLimiter",
+			Handler:    _AdminService_DescribeConcurrencyLimiter_Handler,
+		},
+		{
+			MethodName: "ReleaseConcurrencySlots",
+			Handler:    _AdminService_ReleaseConcurrencySlots_Handler,
 		},
 		{
 			MethodName: "GetTaskQueueUserData",

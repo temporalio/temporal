@@ -742,6 +742,35 @@ message ForceUnloadTaskQueuePartitionResponse {
   bool was_loaded = 1;
 }
 
+message DescribeConcurrencyLimiterRequest {
+  string namespace = 1;
+  // Key of the limiter within the namespace; namespace + key identify one limiter. A
+  // whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+  // "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
+  string key = 2;
+}
+
+message DescribeConcurrencyLimiterResponse {
+  temporal.server.api.taskqueue.v1.ConcurrencyLimiterDescription limiter = 1;
+}
+
+message ReleaseConcurrencySlotsRequest {
+  string namespace = 1;
+  // Key of the limiter within the namespace; namespace + key identify one limiter. A
+  // whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+  // "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
+  string key = 2;
+  // Committed slots to release. Releasing a slot that isn't committed is a no-op.
+  repeated string slot_ids = 3;
+}
+
+message ReleaseConcurrencySlotsResponse {
+  // Generation of limiter state after the release.
+  int64 generation = 1;
+  // Slots available after the release.
+  int32 available_slots = 2;
+}
+
 message GetTaskQueueUserDataRequest {
   string namespace = 1;
   string task_queue = 2;

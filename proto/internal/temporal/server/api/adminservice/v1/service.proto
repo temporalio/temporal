@@ -252,6 +252,18 @@ service AdminService {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
   }
 
+  // DescribeConcurrencyLimiter returns the configured limit and current slots of a flow control
+  // concurrency limiter.
+  rpc DescribeConcurrencyLimiter(DescribeConcurrencyLimiterRequest) returns (DescribeConcurrencyLimiterResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
+  }
+
+  // ReleaseConcurrencySlots force-releases committed slots of a flow control concurrency limiter.
+  // Intended for incident mitigation when a slot is leaked, e.g. its release task was lost.
+  rpc ReleaseConcurrencySlots(ReleaseConcurrencySlotsRequest) returns (ReleaseConcurrencySlotsResponse) {
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
+  }
+
   rpc GetTaskQueueUserData(GetTaskQueueUserDataRequest) returns (GetTaskQueueUserDataResponse) {
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_SYSTEM;
   }

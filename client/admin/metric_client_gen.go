@@ -177,6 +177,20 @@ func (c *metricClient) DescribeCluster(
 	return c.client.DescribeCluster(ctx, request, opts...)
 }
 
+func (c *metricClient) DescribeConcurrencyLimiter(
+	ctx context.Context,
+	request *adminservice.DescribeConcurrencyLimiterRequest,
+	opts ...grpc.CallOption,
+) (_ *adminservice.DescribeConcurrencyLimiterResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "AdminClientDescribeConcurrencyLimiter")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.DescribeConcurrencyLimiter(ctx, request, opts...)
+}
+
 func (c *metricClient) DescribeDLQJob(
 	ctx context.Context,
 	request *adminservice.DescribeDLQJobRequest,
@@ -637,6 +651,20 @@ func (c *metricClient) RefreshWorkflowTasks(
 	}()
 
 	return c.client.RefreshWorkflowTasks(ctx, request, opts...)
+}
+
+func (c *metricClient) ReleaseConcurrencySlots(
+	ctx context.Context,
+	request *adminservice.ReleaseConcurrencySlotsRequest,
+	opts ...grpc.CallOption,
+) (_ *adminservice.ReleaseConcurrencySlotsResponse, retError error) {
+
+	metricsHandler, startTime := c.startMetricsRecording(ctx, "AdminClientReleaseConcurrencySlots")
+	defer func() {
+		c.finishMetricsRecording(metricsHandler, startTime, retError)
+	}()
+
+	return c.client.ReleaseConcurrencySlots(ctx, request, opts...)
 }
 
 func (c *metricClient) RemoveRemoteCluster(

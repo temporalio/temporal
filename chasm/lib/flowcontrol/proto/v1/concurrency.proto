@@ -127,6 +127,19 @@ message ConcurrencyServiceWaitResponse {
   int32 wake_tokens = 2;
 }
 
+message ConcurrencyServiceDescribeRequest {
+  // Namespace that the limiter exists in.
+  string namespace_id = 1;
+  // Key of the limiter within the namespace; namespace + key identify one limiter. A
+  // whole-task-queue limiter's key is "wholequeue/<task queue>/<task type number>/0", e.g.
+  // "wholequeue/my-tq/2/0" for an activity queue. Each activity's LimiterRef.key also has it.
+  string key = 2;
+}
+
+message ConcurrencyServiceDescribeResponse {
+  temporal.server.api.taskqueue.v1.ConcurrencyLimiterDescription limiter = 1;
+}
+
 service ConcurrencyService {
   // Batch applies a batch of operations to one limiter. A limiter lives within one
   // namespace and is identified by a key.
@@ -151,5 +164,13 @@ service ConcurrencyService {
   rpc Wait(ConcurrencyServiceWaitRequest) returns (ConcurrencyServiceWaitResponse) {
     option (temporal.server.api.routing.v1.routing).business_id = "key";
     option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_LONG_POLL;
+  }
+
+  // Describe returns the current state of one limiter. It's read-only, but it takes the same
+  // execution lock as Batch, so it's intended for admin/debugging use, not for hot paths. The
+  // admin API calls it with a background caller type, so history takes the lock at low priority.
+  rpc Describe(ConcurrencyServiceDescribeRequest) returns (ConcurrencyServiceDescribeResponse) {
+    option (temporal.server.api.routing.v1.routing).business_id = "key";
+    option (temporal.server.api.common.v1.api_category).category = API_CATEGORY_STANDARD;
   }
 }

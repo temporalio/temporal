@@ -129,6 +129,16 @@ func (c *clientImpl) DescribeCluster(
 	return c.client.DescribeCluster(ctx, request, opts...)
 }
 
+func (c *clientImpl) DescribeConcurrencyLimiter(
+	ctx context.Context,
+	request *adminservice.DescribeConcurrencyLimiterRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.DescribeConcurrencyLimiterResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.DescribeConcurrencyLimiter(ctx, request, opts...)
+}
+
 func (c *clientImpl) DescribeDLQJob(
 	ctx context.Context,
 	request *adminservice.DescribeDLQJobRequest,
@@ -457,6 +467,16 @@ func (c *clientImpl) RefreshWorkflowTasks(
 	ctx, cancel := c.createContext(ctx)
 	defer cancel()
 	return c.client.RefreshWorkflowTasks(ctx, request, opts...)
+}
+
+func (c *clientImpl) ReleaseConcurrencySlots(
+	ctx context.Context,
+	request *adminservice.ReleaseConcurrencySlotsRequest,
+	opts ...grpc.CallOption,
+) (*adminservice.ReleaseConcurrencySlotsResponse, error) {
+	ctx, cancel := c.createContext(ctx)
+	defer cancel()
+	return c.client.ReleaseConcurrencySlots(ctx, request, opts...)
 }
 
 func (c *clientImpl) RemoveRemoteCluster(
