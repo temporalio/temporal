@@ -820,6 +820,10 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	outcome syncMatchOutcome,
 	sessionDirective *taskqueuespb.TaskSessionDirective,
 ) {
+	if len(pm.taskHooks) == 0 {
+		return
+	}
+	loadedSingleSessionQueues := pm.engine.EstimateLoadedSingleSessionQueues(pm.Namespace().ID())
 	var singleSessionOptions hooks.SingleSessionOptions
 	if sessionDirective.GetIsExclusiveWorkerAssigned() {
 		// A single-session worker's sticky queue is named after its stable identity.
@@ -828,10 +832,11 @@ func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
 	for _, l := range pm.taskHooks {
 		hookOutcome := syncMatchOutcomeToHook(outcome)
 		l.ProcessTaskAdd(ctx, &hooks.TaskAddHookDetails{
-			DeploymentVersion:    worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
-			IsSyncMatch:          hookOutcome == hooks.SyncMatchOutcomeSuccess,
-			SyncMatchOutcome:     hookOutcome,
-			SingleSessionOptions: singleSessionOptions,
+			DeploymentVersion:         worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
+			IsSyncMatch:               hookOutcome == hooks.SyncMatchOutcomeSuccess,
+			SyncMatchOutcome:          hookOutcome,
+			SingleSessionOptions:      singleSessionOptions,
+			LoadedSingleSessionQueues: loadedSingleSessionQueues,
 		})
 	}
 }

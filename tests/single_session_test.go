@@ -39,6 +39,149 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+type SingleSessionLimitSuite struct {
+	parallelsuite.Suite[*SingleSessionLimitSuite]
+}
+
+func TestSingleSessionLimitSuite(t *testing.T) {
+	parallelsuite.Run(t, &SingleSessionLimitSuite{})
+}
+
+func (s *SingleSessionLimitSuite) TestPollLimit() {
+	t := s.T()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingMaxLoadedSingleSessionQueuesGlobal, 1),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	first := singleSessionActivityPoll(env, env.Tv().StickyTaskQueue())
+	secondQueue := env.Tv().StickyTaskQueue()
+	secondQueue.Name = env.Tv().Any().String()
+	second := singleSessionActivityPoll(env, secondQueue)
+
+	_, err := client.PollActivityTaskQueue(ctx, first)
+	require.NoError(t, err)
+	_, err = client.PollActivityTaskQueue(ctx, first)
+	require.NoError(t, err)
+
+	_, err = client.PollActivityTaskQueue(ctx, second)
+	var exhausted *serviceerror.ResourceExhausted
+	require.ErrorAs(t, err, &exhausted)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, exhausted.Cause)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE, exhausted.Scope)
+
+	_, err = client.PollWorkflowTaskQueue(ctx, &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace:         second.GetNamespace(),
+		TaskQueue:         second.GetTaskQueue(),
+		WorkerInstanceKey: second.GetWorkerInstanceKey(),
+		SessionOptions:    second.GetSessionOptions(),
+	})
+	require.ErrorAs(t, err, &exhausted)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_CAUSE_CONCURRENT_LIMIT, exhausted.Cause)
+	require.Equal(t, enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE, exhausted.Scope)
+
+	unloaded, err := env.GetTestCluster().MatchingClient().ForceUnloadTaskQueuePartition(ctx, &matchingservice.ForceUnloadTaskQueuePartitionRequest{
+		NamespaceId: env.NamespaceID().String(),
+		TaskQueuePartition: &taskqueuespb.TaskQueuePartition{
+			TaskQueue:     first.GetTaskQueue().GetNormalName(),
+			TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+			PartitionId:   &taskqueuespb.TaskQueuePartition_StickyName{StickyName: first.GetTaskQueue().GetName()},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, unloaded.GetWasLoaded())
+	_, err = client.PollActivityTaskQueue(ctx, second)
+	require.NoError(t, err)
+}
+
+func (s *SingleSessionLimitSuite) TestCountDescribeTaskQueue() {
+	t := s.T()
+	env := testcore.NewEnv(t,
+		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	stickyQueue := env.Tv().StickyTaskQueue()
+	_, err := client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env, stickyQueue))
+	require.NoError(t, err)
+	secondQueue := env.Tv().StickyTaskQueue()
+	secondQueue.Name = env.Tv().Any().String()
+	_, err = client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env, secondQueue))
+	require.NoError(t, err)
+
+	request := &workflowservice.DescribeTaskQueueRequest{
+		Namespace:     env.Namespace().String(),
+		TaskQueue:     env.Tv().WithTaskQueueNumber(2).TaskQueue(),
+		TaskQueueType: enumspb.TASK_QUEUE_TYPE_ACTIVITY,
+		ReportStats:   true,
+	}
+	response, err := client.DescribeTaskQueue(ctx, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, response.GetLoadedSingleSessionQueues())
+
+	request.ReportStats = false
+	response, err = client.DescribeTaskQueue(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, response.GetLoadedSingleSessionQueues())
+}
+
+func (s *SingleSessionLimitSuite) TestCountDescribeWorkerDeploymentVersion() {
+	t := s.T()
+	env := newVersioning3TestEnv(t,
+		testcore.WithWorkerService("register a worker deployment version"),
+		testcore.WithDynamicConfig(dynamicconfig.EnableSingleSessionWorkers, true),
+		testcore.WithDynamicConfig(dynamicconfig.MatchingLongPollExpirationInterval, time.Second),
+	)
+	ctx := s.Context()
+	client := env.FrontendClient()
+	tv := env.Tv()
+	_, err := client.PollActivityTaskQueue(ctx, singleSessionActivityPoll(env.TestEnv, tv.StickyTaskQueue()))
+	require.NoError(t, err)
+
+	versionTaskQueue := tv.WithTaskQueueNumber(2).TaskQueue()
+	_, err = client.PollActivityTaskQueue(ctx, &workflowservice.PollActivityTaskQueueRequest{
+		Namespace:         env.Namespace().String(),
+		Identity:          tv.WorkerIdentity(),
+		TaskQueue:         versionTaskQueue,
+		DeploymentOptions: tv.WorkerDeploymentOptions(true),
+	})
+	require.NoError(t, err)
+
+	request := &workflowservice.DescribeWorkerDeploymentVersionRequest{
+		Namespace:         env.Namespace().String(),
+		DeploymentVersion: tv.ExternalDeploymentVersion(),
+	}
+	await.Require(t.Context(), t, func(t *await.T) {
+		response, err := client.DescribeWorkerDeploymentVersion(t.Context(), request)
+		require.NoError(t, err)
+		require.NotNil(t, env.findVersionTaskQueue(response.GetVersionTaskQueues(), versionTaskQueue.GetName(), enumspb.TASK_QUEUE_TYPE_ACTIVITY))
+	}, await.PollFixed(20*time.Millisecond))
+
+	response, err := client.DescribeWorkerDeploymentVersion(ctx, request)
+	require.NoError(t, err)
+	require.Zero(t, response.GetLoadedSingleSessionQueues())
+
+	request.ReportTaskQueueStats = true
+	response, err = client.DescribeWorkerDeploymentVersion(ctx, request)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, response.GetLoadedSingleSessionQueues())
+}
+
+func singleSessionActivityPoll(env *testcore.TestEnv, stickyQueue *taskqueuepb.TaskQueue) *workflowservice.PollActivityTaskQueueRequest {
+	return &workflowservice.PollActivityTaskQueueRequest{
+		Namespace:         env.Namespace().String(),
+		TaskQueue:         stickyQueue,
+		WorkerInstanceKey: stickyQueue.GetName(),
+		Identity:          stickyQueue.GetName(),
+		SessionOptions: &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
+			SingleSession: &sessionpb.SingleSessionOptions{StableIdentity: stickyQueue.GetName()},
+		}},
+	}
+}
+
 /*
 TestSingleSessionAcquisitionAndReplacement tests admission, routing, and replacement:
 1. Start A on the normal queue and reject a session poll while the admission flag is disabled.
@@ -610,7 +753,7 @@ func (h *singleSessionTaskHook) ProcessTaskAdd(ctx context.Context, event *hooks
 	}
 }
 
-// TestSingleSessionTaskAddHooks verifies session context reaches task-add hooks.
+// TestSingleSessionTaskAddHooks verifies session context and loaded queue counts reach task-add hooks.
 // The first workflow task is unbound; acquiring it binds the workflow to sticky queue S. An opted-in activity,
 // a query sent while S has no poller, and the workflow task following the activity must then carry S in their hook callbacks.
 // The workflow is pinned to v1 while the queue's current version is v2, so every callback must report v1.
@@ -654,6 +797,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		WorkflowRunTimeout: durationpb.New(time.Minute), WorkflowTaskTimeout: durationpb.New(30 * time.Second),
 	})
 	require.NoError(t, err)
+	received := []singleSessionTaskHookEvent{await.Rcv(t, events)}
 
 	// Polling S forwards acquisition to the normal queue; accepting the first task establishes the binding to S.
 	session := &sessionpb.WorkerSessionOptions{Admission: &sessionpb.WorkerSessionOptions_SingleSession{
@@ -680,6 +824,8 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		}, nil
 	}, taskpoller.WithContext(t.Context()))
 	require.NoError(t, err)
+	// Capture the activity add before unloading the workflow partition that contributes to its count.
+	received = append(received, await.Rcv(t, events))
 
 	// Unloading S makes its worker look absent, so the query reaches the no-poller hook, which must carry S to wake it.
 	_, err = env.GetTestCluster().MatchingClient().ForceUnloadTaskQueuePartition(t.Context(), &matchingservice.ForceUnloadTaskQueuePartitionRequest{
@@ -698,15 +844,7 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		queryErr <- err
 	}()
 	// Poll S only after the query's hook fires; an earlier poller would suppress the no-poller hook.
-	// No workflow task is pending, so the first sticky workflow callback belongs to the query.
-	var received []singleSessionTaskHookEvent
-	for {
-		event := await.Rcv(t, events)
-		received = append(received, event)
-		if event.kind == enumspb.TASK_QUEUE_KIND_STICKY && event.taskType == enumspb.TASK_QUEUE_TYPE_WORKFLOW {
-			break
-		}
-	}
+	received = append(received, await.Rcv(t, events))
 	_, err = workflowPoller.HandleLegacyQuery(tv, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondQueryTaskCompletedRequest, error) {
 		return &workflowservice.RespondQueryTaskCompletedRequest{CompletedType: enumspb.QUERY_RESULT_TYPE_ANSWERED}, nil
 	}, taskpoller.WithContext(t.Context()))
@@ -733,14 +871,11 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 	}, taskpoller.WithContext(t.Context()))
 	require.NoError(t, err)
 
-	// Match the four callbacks (first WFT, activity, query, next WFT) as a multiset because independent partitions
-	// may deliver them in any order. Only the unbound first workflow task, on the normal queue, lacks S.
-	for len(received) < 4 {
-		received = append(received, await.Rcv(t, events))
-	}
+	received = append(received, await.Rcv(t, events))
 	type hookKey struct {
-		kind     enumspb.TaskQueueKind
-		taskType enumspb.TaskQueueType
+		kind                      enumspb.TaskQueueKind
+		taskType                  enumspb.TaskQueueType
+		loadedSingleSessionQueues int64
 	}
 	var keys []hookKey
 	for _, event := range received {
@@ -752,13 +887,17 @@ func TestSingleSessionTaskAddHooks(t *testing.T) {
 		protorequire.ProtoEqual(t, tv.ExternalDeploymentVersion(), event.details.DeploymentVersion)
 		require.Equal(t, hooks.SyncMatchOutcomeNotMatched, event.details.SyncMatchOutcome)
 		require.False(t, event.details.IsSyncMatch)
-		keys = append(keys, hookKey{kind: event.kind, taskType: event.taskType})
+		keys = append(keys, hookKey{
+			kind:                      event.kind,
+			taskType:                  event.taskType,
+			loadedSingleSessionQueues: event.details.LoadedSingleSessionQueues,
+		})
 	}
-	require.ElementsMatch(t, []hookKey{
+	require.Equal(t, []hookKey{
 		{kind: enumspb.TASK_QUEUE_KIND_NORMAL, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
-		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY},
+		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_ACTIVITY, loadedSingleSessionQueues: 1},
 		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
-		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW},
+		{kind: enumspb.TASK_QUEUE_KIND_STICKY, taskType: enumspb.TASK_QUEUE_TYPE_WORKFLOW, loadedSingleSessionQueues: 2},
 	}, keys)
 }
 

@@ -4191,7 +4191,7 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 		versionStr = worker_versioning.ExternalWorkerDeploymentVersionToStringV31(request.GetDeploymentVersion())
 	}
 
-	versionInfo, vtq, err := wh.workerDeploymentClient.DescribeVersion(ctx, namespaceEntry, versionStr, request.ReportTaskQueueStats)
+	versionInfo, vtq, loadedSingleSessionQueues, err := wh.workerDeploymentClient.DescribeVersion(ctx, namespaceEntry, versionStr, request.GetReportTaskQueueStats())
 	if err != nil {
 		return nil, err
 	}
@@ -4201,6 +4201,7 @@ func (wh *WorkflowHandler) DescribeWorkerDeploymentVersion(ctx context.Context, 
 	return &workflowservice.DescribeWorkerDeploymentVersionResponse{
 		WorkerDeploymentVersionInfo: versionInfo,
 		VersionTaskQueues:           vtq,
+		LoadedSingleSessionQueues:   loadedSingleSessionQueues,
 	}, nil
 }
 

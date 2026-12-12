@@ -364,6 +364,9 @@ func (h *Handler) DescribeTaskQueue(
 	if err != nil {
 		return nil, err
 	}
+	if request.GetDescRequest().GetReportStats() {
+		resp.DescResponse.LoadedSingleSessionQueues = h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId()))
+	}
 
 	// TODO: remove after 1.24.0-m3
 	if len(resp.DescResponse.Pollers) > 0 || resp.DescResponse.TaskQueueStatus != nil {
@@ -388,7 +391,15 @@ func (h *Handler) DescribeVersionedTaskQueues(
 	request *matchingservice.DescribeVersionedTaskQueuesRequest,
 ) (_ *matchingservice.DescribeVersionedTaskQueuesResponse, retError error) {
 	defer log.CapturePanic(h.logger, &retError)
-	return h.engine.DescribeVersionedTaskQueues(ctx, request)
+	resp, err := h.engine.DescribeVersionedTaskQueues(ctx, request)
+	if err != nil || len(request.GetVersionTaskQueues()) == 0 {
+		return resp, err
+	}
+	// The engine may return cached queue stats. Attach the current estimate to a new response.
+	return &matchingservice.DescribeVersionedTaskQueuesResponse{
+		VersionTaskQueues:         resp.GetVersionTaskQueues(),
+		LoadedSingleSessionQueues: h.engine.EstimateLoadedSingleSessionQueues(namespace.ID(request.GetNamespaceId())),
+	}, nil
 }
 
 // DescribeTaskQueuePartition returns information about the target task queue partition.
