@@ -6,6 +6,7 @@ import (
 
 const (
 	CallerTypeOperator       = "operator"
+	CallerTypeSystemCritical = "system_critical"
 	CallerTypeAPI            = "api"
 	CallerTypeBackgroundHigh = "background_high"
 	CallerTypeBackgroundLow  = "background_low"
@@ -17,6 +18,7 @@ const (
 var (
 	ValidCallerTypes = map[string]struct{}{
 		CallerTypeOperator:       {},
+		CallerTypeSystemCritical: {},
 		CallerTypeAPI:            {},
 		CallerTypeBackgroundHigh: {},
 		CallerTypeBackgroundLow:  {},
