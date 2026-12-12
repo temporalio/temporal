@@ -12804,3 +12804,75 @@ func TestLinkVariantTagValues(t *testing.T) {
 		require.Equal(t, string(field.Name()), linkVariant(&link))
 	}
 }
+
+func TestEventAttachmentsCountBufferedLinksOnce(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	link := &commonpb.Link{Variant: &commonpb.Link_Callback_{Callback: &commonpb.Link_Callback{}}}
+	taskIDs := func(n int) ([]int64, error) { return make([]int64, n), nil }
+	builder := historybuilder.New(clock.NewEventTimeSource(), taskIDs, 1, common.FirstEventID, []*historypb.HistoryEvent{
+		{EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, Links: []*commonpb.Link{link}},
+	}, handler, dynamicconfig.GetIntPropertyFn(0))
+
+	event := builder.AddHistoryEvent(enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED, func(event *historypb.HistoryEvent) {
+		event.Links = []*commonpb.Link{link, link, {}}
+	})
+	require.Equal(t, common.BufferedEventID, event.GetEventId())
+	mutation, err := builder.Finish(true)
+	require.NoError(t, err)
+	require.Len(t, mutation.DBEventsBatches, 1)
+	require.Len(t, mutation.DBEventsBatches[0], 2)
+	require.Empty(t, capture.Snapshot())
+	attachments := mutation.AttachmentEvents
+	require.Equal(t, []historybuilder.AttachmentEvent{{Event: event}}, attachments)
+	emitAttachmentMetrics(handler, metrics.NamespaceTag("test-namespace"), attachments)
+
+	snapshot := capture.Snapshot()
+	linkCounts := snapshot[metrics.HistoryEventLinksAttached.Name()]
+	require.Len(t, linkCounts, 2)
+	byVariant := make(map[string]any)
+	for _, recording := range linkCounts {
+		require.Equal(t, "EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED", recording.Tags["event_type"])
+		require.Equal(t, "test-namespace", recording.Tags["namespace"])
+		byVariant[recording.Tags["link_variant"]] = recording.Value
+	}
+	require.Equal(t, map[string]any{"callback": int64(2), "unknown": int64(1)}, byVariant)
+	linkHistogram := snapshot[metrics.HistoryEventLinksPerEvent.Name()]
+	require.Len(t, linkHistogram, 1)
+	require.Equal(t, int64(3), linkHistogram[0].Value)
+	require.Empty(t, snapshot[metrics.HistoryEventCompletionCallbacksAttached.Name()])
+}
+
+func TestEventAttachmentsCountAcceptedUpdateLinksAndCallbacks(t *testing.T) {
+	t.Parallel()
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	taskIDs := func(n int) ([]int64, error) { return make([]int64, n), nil }
+	builder := historybuilder.New(clock.NewEventTimeSource(), taskIDs, 1, common.FirstEventID, nil, handler, dynamicconfig.GetIntPropertyFn(0))
+	link := &commonpb.Link{Variant: &commonpb.Link_WorkflowEvent_{WorkflowEvent: &commonpb.Link_WorkflowEvent{}}}
+	event := builder.AddWorkflowExecutionUpdateAcceptedEvent("update", "message", 1, &updatepb.Request{
+		CompletionCallbacks: []*commonpb.Callback{
+			{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{}}, Links: []*commonpb.Link{link}},
+			{Variant: &commonpb.Callback_Nexus_{Nexus: &commonpb.Callback_Nexus{}}},
+		},
+	})
+	require.Len(t, event.GetLinks(), 1)
+	require.Empty(t, capture.Snapshot())
+	mutation, err := builder.Finish(false)
+	require.NoError(t, err)
+	emitAttachmentMetrics(handler, metrics.NamespaceTag("test-namespace"), mutation.AttachmentEvents)
+
+	snapshot := capture.Snapshot()
+	links := snapshot[metrics.HistoryEventLinksAttached.Name()]
+	require.Len(t, links, 1)
+	require.Equal(t, "workflow_event", links[0].Tags["link_variant"])
+	require.Equal(t, int64(1), links[0].Value)
+	callbackRecordings := snapshot[metrics.HistoryEventCompletionCallbacksAttached.Name()]
+	require.Len(t, callbackRecordings, 1)
+	require.Equal(t, int64(2), callbackRecordings[0].Value)
+	require.Equal(t, map[string]string{
+		"namespace":  "test-namespace",
+		"event_type": "EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED",
+	}, callbackRecordings[0].Tags)
+}

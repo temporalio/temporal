@@ -144,6 +144,15 @@ func completionCallbackCount(event *historypb.HistoryEvent) int {
 	switch event.GetEventType() {
 	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED:
 		return len(event.GetWorkflowExecutionStartedEventAttributes().GetCompletionCallbacks())
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED:
+		attrs := event.GetWorkflowExecutionOptionsUpdatedEventAttributes()
+		count := len(attrs.GetAttachedCompletionCallbacks())
+		for _, updateOptions := range attrs.GetWorkflowUpdateOptions() {
+			count += len(updateOptions.GetAttachedCompletionCallbacks())
+		}
+		return count
+	case enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED:
+		return len(event.GetWorkflowExecutionUpdateAcceptedEventAttributes().GetAcceptedRequest().GetCompletionCallbacks())
 	default:
 		return 0
 	}
@@ -168,6 +177,10 @@ func (b *EventStore) add(
 		event.EventId = b.AllocateEventID()
 		b.appendToLatestBatch(event)
 		batchID = b.memLatestBatch[0].EventId
+	}
+	// Workflow starts are tracked by AddWorkflowExecutionStartedEvent.
+	if event.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+		b.trackAttachmentEvent(event)
 	}
 	return event, batchID
 }

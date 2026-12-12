@@ -29,11 +29,13 @@ import (
 	"go.temporal.io/server/common/config"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
+	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/common/testing/testvars"
@@ -830,6 +832,91 @@ func (s *resetTest) run() {
 	// History events must be the same.
 	events = s.env.RequireHistory(s, s.tv.WorkflowExecution())
 	s.EqualHistoryEvents(expectedHistory, events)
+}
+
+func (s *ResetWorkflowTestSuite) TestResetCountsOnlyFreshSignalLinksAndSkipsBufferFlush() {
+	tv := testvars.New(s.T())
+	workflowID := tv.WorkflowID()
+	var rejectBufferedSignal atomic.Bool
+	env := testcore.NewEnv(s.T(),
+		testcore.WithDisableTestloggerFailure(),
+		testcore.InjectPersistenceFault(func(target config.FaultInjectionTarget) error {
+			mutation := target.Request.(*persistence.InternalUpdateWorkflowExecutionRequest).UpdateWorkflowMutation
+			if mutation.ExecutionInfo.GetWorkflowId() == workflowID &&
+				mutation.NewBufferedEvents != nil &&
+				rejectBufferedSignal.CompareAndSwap(true, false) {
+				return serviceerror.NewNotFound("injected buffered signal write failure")
+			}
+			return nil
+		}, testcore.WithStore(config.ExecutionStoreName), testcore.WithMethod("UpdateWorkflowExecution")),
+	)
+	capture := env.StartNamespaceMetricCapture()
+	runID := mustStartWorkflow(env, tv)
+	execution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: runID}
+	pollRequest := &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueue: tv.TaskQueue(),
+		Identity:  tv.WorkerIdentity(),
+	}
+	task, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), pollRequest)
+	s.NoError(err)
+
+	sendSignal := func(target *commonpb.WorkflowExecution, name string, link *commonpb.Link) error {
+		_, err := env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: target,
+			RequestId:         tv.Sub(name).RequestID(),
+			SignalName:        name,
+			Links:             []*commonpb.Link{link},
+		})
+		return err
+	}
+	originalLink := &commonpb.Link{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "original"}}}
+	s.NoError(sendSignal(execution, "original", originalLink))
+	s.Len(capture.Metric(metrics.HistoryEventLinksAttached.Name()), 1)
+
+	reset, err := env.FrontendClient().ResetWorkflowExecution(s.Context(), &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace:                 env.Namespace().String(),
+		WorkflowExecution:         execution,
+		WorkflowTaskFinishEventId: task.GetStartedEventId(),
+		Reason:                    "reapply the original signal",
+		RequestId:                 tv.Sub("reset").RequestID(),
+	})
+	s.NoError(err)
+	resetExecution := &commonpb.WorkflowExecution{WorkflowId: workflowID, RunId: reset.GetRunId()}
+	s.Len(capture.Metric(metrics.HistoryEventLinksAttached.Name()), 1)
+	s.Len(capture.Metric(metrics.HistoryEventLinksPerEvent.Name()), 1)
+
+	resetTask, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), pollRequest)
+	s.NoError(err)
+	s.Equal(resetExecution.GetRunId(), resetTask.GetWorkflowExecution().GetRunId())
+
+	freshLink := &commonpb.Link{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "fresh"}}}
+	rejectBufferedSignal.Store(true)
+	s.ErrorContains(sendSignal(resetExecution, "fresh", freshLink), "injected buffered signal write failure")
+	s.Len(capture.Metric(metrics.HistoryEventLinksAttached.Name()), 1)
+	s.Len(capture.Metric(metrics.HistoryEventLinksPerEvent.Name()), 1)
+
+	s.NoError(sendSignal(resetExecution, "fresh", freshLink))
+	s.Len(capture.Metric(metrics.HistoryEventLinksAttached.Name()), 2)
+	s.Len(capture.Metric(metrics.HistoryEventLinksPerEvent.Name()), 2)
+
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: resetTask.GetTaskToken(),
+		Identity:  tv.WorkerIdentity(),
+	})
+	s.NoError(err)
+
+	var recordedLinks []*commonpb.Link
+	for _, event := range env.RequireHistory(s, resetExecution) {
+		if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			recordedLinks = append(recordedLinks, event.GetLinks()...)
+		}
+	}
+	protorequire.ProtoSliceEqual(s.T(), []*commonpb.Link{originalLink, freshLink}, recordedLinks)
+	s.Len(capture.Metric(metrics.HistoryEventLinksAttached.Name()), 2)
+	s.Len(capture.Metric(metrics.HistoryEventLinksPerEvent.Name()), 2)
 }
 
 func (s *ResetWorkflowTestSuite) TestBufferedSignalIsReappliedOnReset() {
