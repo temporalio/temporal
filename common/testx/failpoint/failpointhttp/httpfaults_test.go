@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -92,7 +93,8 @@ func (s *wrapSuite) TestResponseFaultClosesBodyAndReplacesResult() {
 func (s *wrapSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult() {
 	original := &http.Response{StatusCode: http.StatusOK}
 	callErr := errors.New("call")
-	wrapped := failpointhttp.NewWrapper(failpoint.NewRegistry(), func(*http.Request) failpoint.Scope {
+	registry := failpoint.NewRegistry()
+	wrapped := failpointhttp.NewWrapper(registry, func(*http.Request) failpoint.Scope {
 		s.FailNow("scope computed for an unconfigured registry")
 		return nil
 	}).Wrap(func(*http.Request) (*http.Response, error) {
@@ -101,6 +103,9 @@ func (s *wrapSuite) TestUnconfiguredRegistrySkipsScopeAndPreservesResult() {
 	resp, err := wrapped(s.request())
 	s.Same(callErr, err)
 	s.Same(original, resp)
+	s.False(slices.ContainsFunc(registry.NeverExecuted(), func(key failpoint.KeyInfo) bool {
+		return key.Fault == failpointhttp.Call.Before() || key.Fault == failpointhttp.Call.After()
+	}))
 }
 
 func (s *wrapSuite) TestDeadlineInterruptsFault() {
