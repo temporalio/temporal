@@ -4,8 +4,10 @@ package failpointrules
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"slices"
 
 	"go.temporal.io/server/common/dynamicconfig"
@@ -15,6 +17,12 @@ import (
 	"go.temporal.io/testx/failpoint"
 	"go.uber.org/fx"
 )
+
+// EnvRules is the environment variable that supplies the rules, as JSON in the form of the dynamic
+// config setting, when the setting has no value. A test runner uses it to give a server process the
+// rules of one seed, such as a random subset of the failpoints, without a dynamic config file. The
+// setting wins over it.
+const EnvRules = "TEMPORAL_FAILPOINT_RULES"
 
 // Module applies dynamicconfig.TestingFailpointRules as rules on the process's failpoint
 // registry, if the startup switch enabled failpoints. Without them it installs nothing, subscribes
@@ -41,6 +49,8 @@ type applier struct {
 	client   dynamicconfig.Client
 	logger   log.Logger
 	watcher  *configWatcher
+	// envRules is the value of EnvRules, "" if unset.
+	envRules string
 
 	// The fields below are only used by applyValue, which the watcher serializes.
 
@@ -53,7 +63,7 @@ type applier struct {
 }
 
 func newApplier(registry *failpoint.Registry, client dynamicconfig.Client, logger log.Logger) *applier {
-	a := &applier{registry: registry, client: client, logger: logger}
+	a := &applier{registry: registry, client: client, logger: logger, envRules: os.Getenv(EnvRules)}
 	a.watcher = newConfigWatcher(client, dynamicconfig.TestingFailpointRules.Key(), a.applyValue, func(err error) {
 		logger.Error("Keeping the previous failpoint rules", tag.Error(invalidValueError(err)))
 	})
@@ -97,6 +107,11 @@ func (a *applier) stop(context.Context) error {
 }
 
 func (a *applier) applyValue(raw any) error {
+	if raw == nil && a.envRules != "" {
+		if err := json.Unmarshal([]byte(a.envRules), &raw); err != nil {
+			return fmt.Errorf("%s is not valid JSON: %w", EnvRules, err)
+		}
+	}
 	spec, err := failpoint.DecodeRules(raw)
 	if err != nil {
 		return err

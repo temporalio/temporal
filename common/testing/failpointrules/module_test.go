@@ -181,3 +181,23 @@ func (s *applierSuite) TestModuleWithoutRegistry() {
 	app.RequireStart()
 	app.RequireStop()
 }
+
+func (s *applierSuite) TestEnvRules() {
+	s.Run("the environment variable supplies the rules without a setting", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(nil)
+		a.envRules = `{"seed": 3, "rules": [{"key": "failpointrules.test", "activationProbability": 1, "fireProbability": 1}]}`
+		s.NoError(a.start(s.Context()))
+		s.True(testKey.Trip(registry))
+	})
+	s.Run("the setting wins over the environment variable", func(s *applierSuite) {
+		a, registry, _ := newTestApplier(rulesValue(3, testKey.Name(), 0))
+		a.envRules = `{"seed": 3, "rules": [{"key": "failpointrules.test", "activationProbability": 1, "fireProbability": 1}]}`
+		s.NoError(a.start(s.Context()))
+		s.False(testKey.Trip(registry))
+	})
+	s.Run("invalid JSON fails the start", func(s *applierSuite) {
+		a, _, _ := newTestApplier(nil)
+		a.envRules = `{`
+		s.ErrorContains(a.start(s.Context()), EnvRules)
+	})
+}
