@@ -1031,9 +1031,17 @@ pollLoop:
 			return nil, err
 		}
 		if task.isStarted() {
-			// tasks received from remote are already started. So, simply forward the response
-			// no need to emit task dispatch latency metric because the parent partition already did it.
-			return e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
+			// The remote partition already started the task and recorded dispatch latency.
+			response, err := e.convertPollWorkflowTaskQueueResponse(task.pollWorkflowTaskQueueResponse(), task.namespace)
+			// Use the backlog hint from the partition that received the poll.
+			// This is especially important for sticky polls with priority backlog
+			// forwarding. If a normal partition supplies the task, returning its
+			// hint can make the worker mistake normal backlog for sticky backlog
+			// and divert polls from the normal queue to an empty sticky queue.
+			if response != nil && task.backlogCountHint != nil {
+				response.BacklogCountHint = task.backlogCountHint()
+			}
+			return response, err
 		}
 
 		if task.isQuery() {
