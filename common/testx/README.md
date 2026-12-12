@@ -3,8 +3,8 @@
 Collection of general-purpose Go test helpers.
 
 - `await`: context-bounded polling assertions and channel operations.
-- `failpoint`: change the behavior of code under test at named points; see
-  [failpoint/README.md](failpoint/README.md).
+- `failpoint`: change the behavior of code under test at named points; see the
+  [package documentation](failpoint/doc.go).
 - `failpointlint`: requires package-level failpoint key declarations, registry nil guards, and
   plain arguments for test-only failpoints.
 - `freeport`: reserve available ports for tests.
