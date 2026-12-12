@@ -38,12 +38,11 @@ against either message.
 
 A rule is invalid if it contains an unknown field or an invalid field value, such as `MinAttempts: -1`.
 A rule is also invalid if it omits the required `ErrorPattern`. If any rule in `history.TaskDLQErrorRules` is invalid,
-History ignores the entire list, including the valid rules in it.
+History logs a warning and ignores the entire list, including the valid rules in it.
 
 Set `history.TaskDLQErrorRules` to `[]` to configure zero rules.
 
-History does not log rule validation errors after it successfully decodes the list. Before setting
-`history.TaskDLQErrorRules`, add a JSON case containing the complete proposed list under that key in
+Before setting `history.TaskDLQErrorRules`, add a JSON case containing the complete proposed list under that key in
 [`TestValidateTaskDLQErrorRules`](../../common/dynamicconfig/shared_constants_test.go). Run the following command to
 validate the entire list. If a rule has an expiry, confirm that its cutoff is still in the future before applying it.
 

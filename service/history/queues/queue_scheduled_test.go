@@ -14,7 +14,6 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/cluster"
-	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/persistence"
@@ -141,9 +140,7 @@ func (s *scheduledQueueSuite) SetupTest() {
 		func() bool {
 			return false
 		},
-		func() []dynamicconfig.TaskDLQErrorRule {
-			return nil
-		},
+		nil,
 		nil,
 	)
 	s.scheduledQueue = NewScheduledQueue(

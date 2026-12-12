@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"math"
 	"runtime/debug"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -166,7 +165,7 @@ type (
 		alertableErrorCauseTag     metrics.Tag
 		maxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		dlqInternalErrors          dynamicconfig.BoolPropertyFn
-		dlqErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
+		dlqErrorRuleMatcher        *DLQErrorRuleMatcher
 	}
 	ExecutableParams struct {
 		ThrottleState              *ThrottleState
@@ -174,7 +173,7 @@ type (
 		DLQWriter                  *DLQWriter
 		MaxUnexpectedErrorAttempts dynamicconfig.IntPropertyFn
 		DLQInternalErrors          dynamicconfig.BoolPropertyFn
-		DLQErrorRules              dynamicconfig.TypedPropertyFn[[]dynamicconfig.TaskDLQErrorRule]
+		DLQErrorRuleMatcher        *DLQErrorRuleMatcher
 	}
 	ExecutableOption func(*ExecutableParams)
 
@@ -230,9 +229,6 @@ func NewExecutable(
 		DLQInternalErrors: func() bool {
 			return false
 		},
-		DLQErrorRules: func() []dynamicconfig.TaskDLQErrorRule {
-			return nil
-		},
 	}
 	for _, opt := range opts {
 		opt(&params)
@@ -264,7 +260,7 @@ func NewExecutable(
 		dlqEnabled:                 params.DLQEnabled,
 		maxUnexpectedErrorAttempts: params.MaxUnexpectedErrorAttempts,
 		dlqInternalErrors:          params.DLQInternalErrors,
-		dlqErrorRules:              params.DLQErrorRules,
+		dlqErrorRuleMatcher:        params.DLQErrorRuleMatcher,
 		alertableErrorCauseTag:     metrics.LastAttemptCauseTag("none"),
 	}
 	e.refreshMetricsHandlers(nil)
@@ -697,7 +693,7 @@ func (e *executableImpl) HandleErr(err error) (retErr error) {
 }
 
 func (e *executableImpl) matchDLQErrorRules(err error) error {
-	matchedRule, ok := e.findMatchedDLQErrorRule(err.Error())
+	matchedRule, ok := e.dlqErrorRuleMatcher.findMatch(err.Error(), e.satisfiesDLQErrorRule)
 	if !ok {
 		return nil
 	}
@@ -714,36 +710,24 @@ func (e *executableImpl) matchDLQErrorRules(err error) error {
 	return fmt.Errorf("%w: %v", ErrTerminalTaskFailure, err)
 }
 
-func (e *executableImpl) findMatchedDLQErrorRule(errMsg string) (string, bool) {
-	rules := e.dlqErrorRules()
-	// One corrupt rule disables all rules, so a typo cannot DLQ more than intended.
-	if len(rules) == 0 || dynamicconfig.ValidateTaskDLQErrorRules(rules) != nil {
-		return "", false
+func (e *executableImpl) satisfiesDLQErrorRule(rule dlqErrorRule) bool {
+	if !rule.expiryTime.IsZero() && !e.timeSource.Now().Before(rule.expiryTime) {
+		return false
 	}
-	for i, rule := range rules {
-		if rule.MatchesError(errMsg) && e.satisfiesDLQErrorRule(rule) {
-			return fmt.Sprintf("%s[%d]", dynamicconfig.HistoryTaskDLQErrorRules.Key(), i), true
+	if len(rule.taskTypes) > 0 {
+		if _, ok := rule.taskTypes[e.GetType()]; !ok {
+			return false
 		}
 	}
-	return "", false
-}
-
-func (e *executableImpl) satisfiesDLQErrorRule(rule dynamicconfig.TaskDLQErrorRule) bool {
-	if !rule.ExpiryTime.IsZero() && !e.timeSource.Now().Before(rule.ExpiryTime) {
+	if e.attempt.Load() < rule.minAttempts {
 		return false
 	}
-	if len(rule.TaskTypes) > 0 && !slices.Contains(rule.TaskTypes, e.GetType()) {
+	if rule.minDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < rule.minDelay {
 		return false
 	}
-	if e.attempt.Load() < int64(rule.MinAttempts) {
-		return false
-	}
-	if rule.MinDelay > 0 && e.timeSource.Now().Sub(e.GetVisibilityTime()) < rule.MinDelay {
-		return false
-	}
-	if len(rule.Namespaces) > 0 {
+	if len(rule.namespaces) > 0 {
 		nsName, err := e.namespaceRegistry.GetNamespaceName(namespace.ID(e.GetNamespaceID()))
-		if err != nil || !slices.Contains(rule.Namespaces, nsName.String()) {
+		if _, ok := rule.namespaces[nsName]; err != nil || !ok {
 			return false
 		}
 	}
