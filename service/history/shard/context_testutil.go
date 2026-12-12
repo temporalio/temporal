@@ -283,3 +283,23 @@ func (s *ContextTest) SetFinalizerForTest(f *finalizer.Finalizer) {
 func (s *StubContext) GetEngine(_ context.Context) (historyi.Engine, error) {
 	return s.engine, nil
 }
+
+// SetAndTrackPendingTaskKeys sets task keys for the given task maps and tracks them in the
+// task key manager. This is useful for testing scenarios where tasks are being written but
+// not yet checkpointed. Returns a completion function that can be called to mark the tasks
+// as completed (and remove them from tracking).
+//
+// This method is intended for test use only.
+func (s *ContextTest) SetAndTrackPendingTaskKeys(
+	taskMaps ...map[tasks.Category][]tasks.Task,
+) (func(error), error) {
+	return s.taskKeyManager.setAndTrackTaskKeys(taskMaps...)
+}
+
+// GetQueueExclusiveHighReadWatermark returns the calculated exclusive reader high watermark
+// for the given task category. This is useful for testing watermark calculations.
+//
+// This method is intended for test use only.
+func (s *ContextTest) GetQueueExclusiveHighReadWatermark(category tasks.Category) tasks.Key {
+	return s.taskKeyManager.getExclusiveReaderHighWatermark(category)
+}
