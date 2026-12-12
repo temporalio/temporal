@@ -869,6 +869,200 @@ func TestClear(t *testing.T) {
 	require.Equal(t, 0, reg.Len(), "registry should be cleared")
 }
 
+// TestClearAfterFailedWrite covers a failed Workflow Task write. The workflow context clears the
+// registry first, then the handler cancels the effect buffer, which runs rollbacks in reverse order.
+// Callers waiting outside the workflow lock still hold the cleared Update, so its futures must be settled.
+func TestClearAfterFailedWrite(t *testing.T) {
+	t.Parallel()
+
+	type (
+		// pending stages the transitions that the failed write was going to persist.
+		pending func(t *testing.T, reg update.Registry, upd *update.Update, store mockEventStore)
+		// expect describes what callers holding the cleared Update observe.
+		expect int
+	)
+	const (
+		// expectRetryable: acceptance was never durable, so every waiter gets the retryable error.
+		expectRetryable expect = iota
+		// expectPublishedAcceptance: acceptance was durable before the failed write and stays visible.
+		expectPublishedAcceptance
+	)
+
+	acceptPending := func(t *testing.T, _ update.Registry, upd *update.Update, store mockEventStore) {
+		require.NoError(t, accept(t, store, upd))
+	}
+	acceptAndCompletePending := func(t *testing.T, _ update.Registry, upd *update.Update, store mockEventStore) {
+		require.NoError(t, accept(t, store, upd))
+		require.NoError(t, respondSuccess(t, store, upd))
+	}
+
+	// newSentUpdate returns an Update that was sent to the worker but has no durable events.
+	newSentUpdate := func(t *testing.T) (update.Registry, *update.Update) {
+		reg := update.NewRegistry(emptyUpdateStore)
+		upd, _, err := reg.FindOrCreate(t.Context(), testvars.New(t).UpdateID())
+		require.NoError(t, err)
+		mustAdmit(t, mockEventStore{Controller: effect.Immediate(t.Context())}, upd)
+		require.NotNil(t, send(t, upd, skipAlreadySent))
+		return reg, upd
+	}
+	// newAcceptedUpdate returns an Update whose acceptance is durable, as rebuilt from mutable state.
+	newAcceptedUpdate := func(t *testing.T) (update.Registry, *update.Update) {
+		updateID := testvars.New(t).UpdateID()
+		reg := update.NewRegistry(&mockUpdateStore{
+			VisitUpdatesFunc: func(visitor func(updID string, updInfo *persistencespb.UpdateInfo)) {
+				visitor(updateID, &persistencespb.UpdateInfo{
+					Value: &persistencespb.UpdateInfo_Acceptance{
+						Acceptance: &persistencespb.UpdateAcceptanceInfo{EventId: testAcceptedEventID},
+					},
+				})
+			},
+		})
+		upd := reg.Find(t.Context(), updateID)
+		require.NotNil(t, upd)
+		assertAccepted(t, upd)
+		return reg, upd
+	}
+
+	testCases := []struct {
+		name         string
+		newUpdate    func(t *testing.T) (update.Registry, *update.Update)
+		pending      pending
+		rollbackLast bool // false only for the control that rolls back before the registry is cleared
+		expect       expect
+	}{
+		{
+			name:      "accepted update provisionally aborted by workflow close",
+			newUpdate: newAcceptedUpdate,
+			pending: func(t *testing.T, reg update.Registry, _ *update.Update, store mockEventStore) {
+				reg.AbortAccepted(update.AbortReasonWorkflowCompleted, store)
+			},
+			rollbackLast: true,
+			expect:       expectPublishedAcceptance,
+		},
+		{
+			name:         "update accepted and completed by same task",
+			newUpdate:    newSentUpdate,
+			pending:      acceptAndCompletePending,
+			rollbackLast: true,
+			expect:       expectRetryable,
+		},
+		{
+			name:      "update rejected by task",
+			newUpdate: newSentUpdate,
+			pending: func(t *testing.T, _ update.Registry, upd *update.Update, store mockEventStore) {
+				require.NoError(t, reject(t, store, upd))
+			},
+			rollbackLast: true,
+			expect:       expectRetryable,
+		},
+		{
+			name:      "update accepted by task that also closes workflow",
+			newUpdate: newSentUpdate,
+			pending: func(t *testing.T, reg update.Registry, upd *update.Update, store mockEventStore) {
+				acceptPending(t, reg, upd, store)
+				reg.AbortAccepted(update.AbortReasonWorkflowCompleted, store)
+			},
+			rollbackLast: true,
+			expect:       expectRetryable,
+		},
+		{
+			name:         "control: rollback before clear",
+			newUpdate:    newSentUpdate,
+			pending:      acceptAndCompletePending,
+			rollbackLast: false,
+			expect:       expectRetryable,
+		},
+		{
+			name:         "control: clear during provisional acceptance",
+			newUpdate:    newSentUpdate,
+			pending:      acceptPending,
+			rollbackLast: true,
+			expect:       expectRetryable,
+		},
+		{
+			name:      "control: clear during completion after durable acceptance",
+			newUpdate: newAcceptedUpdate,
+			pending: func(t *testing.T, _ update.Registry, upd *update.Update, store mockEventStore) {
+				require.NoError(t, respondSuccess(t, store, upd))
+			},
+			rollbackLast: true,
+			expect:       expectPublishedAcceptance,
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			reg, upd := tc.newUpdate(t)
+			effects := &effect.Buffer{}
+			tc.pending(t, reg, upd, mockEventStore{Controller: effects})
+
+			// A failed write clears the workflow context, and with it the registry, before the
+			// handler cancels its effects.
+			if tc.rollbackLast {
+				reg.Clear()
+				effects.Cancel(t.Context())
+			} else {
+				effects.Cancel(t.Context())
+				reg.Clear()
+			}
+
+			// The caller still holds upd. Both futures must be settled, and a stale rollback
+			// must not move the cleared Update out of Aborted.
+			require.True(t, upd.AcceptedReady(), "accepted future must be settled")
+			require.True(t, upd.OutcomeReady(), "outcome future must be settled")
+			require.Equal(t, "Aborted", upd.State())
+
+			switch tc.expect {
+			case expectRetryable:
+				// Not a soft-timeout ADMITTED status, which would claim the Update is still in flight.
+				for _, stage := range []enumspb.UpdateWorkflowExecutionLifecycleStage{
+					enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED,
+					enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED,
+				} {
+					status, err := upd.WaitLifecycleStage(t.Context(), stage, immediateTimeout)
+					require.ErrorIs(t, err, update.AbortedByServerErr, "stage %v", stage)
+					require.Nil(t, status)
+				}
+			case expectPublishedAcceptance:
+				status, err := upd.WaitLifecycleStage(t.Context(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, immediateTimeout)
+				require.NoError(t, err)
+				require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, status.Stage)
+				require.Nil(t, status.Outcome)
+			default:
+				require.FailNowf(t, "unknown expectation", "%d", tc.expect)
+			}
+		})
+	}
+
+	t.Run("control: successful same-task acceptance and completion publishes outcome first", func(t *testing.T) {
+		t.Parallel()
+
+		_, upd := newSentUpdate(t)
+		effects := &effect.Buffer{}
+		acceptAndCompletePending(t, nil, upd, mockEventStore{Controller: effects})
+
+		// An acceptance-stage waiter that wakes up must already see the outcome,
+		// whether it blocks before Apply or arrives after it.
+		type waitResult struct {
+			status *update.Status
+			err    error
+		}
+		resultCh := make(chan waitResult, 1)
+		go func() {
+			status, err := upd.WaitLifecycleStage(t.Context(), enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_ACCEPTED, time.Minute)
+			resultCh <- waitResult{status: status, err: err}
+		}()
+		effects.Apply(t.Context())
+
+		result := <-resultCh
+		require.NoError(t, result.err)
+		require.Equal(t, enumspb.UPDATE_WORKFLOW_EXECUTION_LIFECYCLE_STAGE_COMPLETED, result.status.Stage)
+		require.EqualExportedValues(t, successOutcome, result.status.Outcome)
+		assertCompleted(t, upd, successOutcome)
+	})
+}
+
 func TestFailoverVersion(t *testing.T) {
 	t.Parallel()
 
