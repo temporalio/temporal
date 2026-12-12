@@ -2353,19 +2353,37 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	}
 
 	// TODO (Shivam): Add logic to handle the case of exclusive workers with AutoUpgrade workloads
-	var targetDeploymentQueue physicalTaskQueueManager
-	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
-		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-			if !deployment.Equal(targetDeployment) {
-				// Current deployment has changed, so the workflow should move to a normal queue to
-				// get redirected to the new deployment.
-				return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
-			}
-
+	if directive.GetAssignedBuildId() == "" && pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// A workflow only moves to a new version through a normal partition. Its next task then comes here, to the new
+		// worker's sticky partition, which copies its routing from a normal partition and may not have that change yet.
+		switch {
+		case deployment.Equal(targetDeployment):
+			// The task is on the target version.
+		case pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY && deployment != nil &&
+			!worker_versioning.HasDeploymentVersion(deploymentData, worker_versioning.DeploymentVersionFromDeployment(deployment)):
+			// TODO (Shivam): This activity's task queue is not part of the workflow's version. Decide whether it runs on the bound
+			// session worker (today) or on its task queue's own version, which needs Matching to tell History to send it to
+			// the normal queue instead of unbinding the workflow. Refusing it today would loop: the workflow unbinds, its
+			// worker binds it again and the activity is refused again.
+		case targetDeploymentVersion.GetDeploymentName() == worker_versioning.DeploymentVersionFromDeployment(deployment).GetDeploymentName() &&
+			targetDeploymentRevisionNumber < taskDirectiveRevisionNumber &&
+			pm.engine != nil && pm.engine.config.UseRevisionNumberForWorkerVersioning(pm.Namespace().Name().String()):
+			// This partition lags behind the task, which already follows a newer target, so the task stays on its version
+			// with its revision, as on a normal queue (chooseTargetQueueByFlag).
+			return dbq, dbq, userDataChanged, taskDirectiveRevisionNumber, worker_versioning.DeploymentVersionFromDeployment(deployment), nil
+		default:
+			// The target deployment has changed, including to unversioned, so the workflow should move to a normal queue
+			// to get redirected to it. Returning the sticky worker unavailable error since the partition is sticky.
+			return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
+		}
+		if targetDeployment != nil {
 			// TODO (shahab): we can verify the passed deployment matches the last poller's deployment
 			return dbq, dbq, userDataChanged, 0, targetDeploymentVersion, nil
 		}
+	}
 
+	var targetDeploymentQueue physicalTaskQueueManager
+	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
 		var err error
 		targetDeploymentQueue, taskDispatchRevisionNumber, err = pm.chooseTargetQueueByFlag(
 			ctx, deployment, targetDeployment, targetDeploymentRevisionNumber, taskDirectiveRevisionNumber,

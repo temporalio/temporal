@@ -311,7 +311,7 @@ func (tr *priTaskReader) addTaskToMatcher(task *internalTask) {
 		return
 	}
 
-	if dropReason := tr.addErrorBehavior(err); dropReason != dropReasonUnspecified {
+	if dropReason := tr.addErrorBehavior(task, err); dropReason != dropReasonUnspecified {
 		task.finish(dropReason)
 		return
 	}
@@ -325,7 +325,9 @@ func (tr *priTaskReader) addTaskToMatcher(task *internalTask) {
 
 // addErrorBehavior takes an error from addSpooledTask and returns either:
 // dropReasonUnspecified to retry the add (in a while), or another dropReason to drop the task.
-func (tr *priTaskReader) addErrorBehavior(err error) dropReason {
+// For a task of a workflow bound to a multi-session worker that the sticky queue refuses, it first asks History to
+// unbind the workflow.
+func (tr *priTaskReader) addErrorBehavior(task *internalTask, err error) dropReason {
 	// addSpooledTask can only fail due to:
 	// - the task queue is closed (errTaskQueueClosed or context.Canceled)
 	// - ValidateDeployment failed (InvalidArgument)
@@ -338,7 +340,30 @@ func (tr *priTaskReader) addErrorBehavior(err error) dropReason {
 		return dropReasonUnspecified // retry
 	}
 	if _, ok := errors.AsType[*serviceerrors.StickyWorkerUnavailable](err); ok {
-		return dropReasonStickyWorkerUnavailable // drop the task
+		sessionDirective := task.event.GetData().GetSessionDirective()
+		if sessionDirective == nil {
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		if sessionDirective.GetIsExclusiveWorkerAssigned() {
+			// A pinned single-session workflow's task is never refused, and auto-upgrade is not supported on single-session
+			// workers. An unversioned single-session workflow's task is refused once its task queue gets a Current version.
+			// TODO (Shivam): such a task is dropped, and the workflow waits until its run times out; handle exclusive
+			// bindings on versioned task queues (MTC-934).
+			tr.throttledLogger.Warn("dropping a spooled task of a workflow bound to a single-session worker that the sticky queue refused")
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		// The workflow's target version changed while this task waited on its previously bound multi-session worker's
+		// queue. Unbind the workflow before dropping the task, so History sends its tasks to the normal queue, where a
+		// worker on the target version binds it. A bound workflow's task has no schedule-to-start timeout, so a task
+		// dropped while the workflow stays bound is never scheduled again. The task is dropped once History has unbound
+		// the workflow, or will not unbind it here (a standby cluster); on any other error it is retried.
+		// TODO (Shivam): This calls History inline and holds up the tasks behind this one; move it off the reader.
+		unbindErr := tr.backlogMgr.unbindSession(task.event.AllocatedTaskInfo)
+		if unbindDropsTask(unbindErr) || unbindStopsDrain(unbindErr) {
+			return dropReasonStickyWorkerUnavailable // drop the task
+		}
+		tr.throttledLogger.Error("retryable error unbinding the workflow of a spooled session task", tag.Error(unbindErr))
+		return dropReasonUnspecified // retry
 	}
 	if _, ok := errors.AsType[*serviceerror.InvalidArgument](err); ok {
 		tr.throttledLogger.Error("nonretryable error processing spooled task", tag.Error(err))
@@ -371,7 +396,7 @@ func (tr *priTaskReader) retryAddAfterError(task *internalTask) {
 			if err == nil {
 				return nil
 			}
-			if dropReason := tr.addErrorBehavior(err); dropReason != dropReasonUnspecified {
+			if dropReason := tr.addErrorBehavior(task, err); dropReason != dropReasonUnspecified {
 				task.finish(dropReason)
 				return nil
 			}

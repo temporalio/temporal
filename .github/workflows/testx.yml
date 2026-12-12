@@ -26,13 +26,14 @@ jobs:
             go.sum
             common/testx/go.sum
             common/testx/parallelsuitelint/go.sum
+            common/testx/failpointlint/go.sum
 
       - name: Check, test, and lint testx modules
         shell: bash
         env:
           GOLANGCI_LINT_BASE_REV: ${{ github.event.pull_request.base.sha }}
         run: |
-          for module in common/testx common/testx/parallelsuitelint; do
+          for module in common/testx common/testx/parallelsuitelint common/testx/failpointlint; do
             echo "::group::$module"
             (
               cd "$module"

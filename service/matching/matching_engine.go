@@ -73,6 +73,7 @@ import (
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/matching/hooks"
 	"go.temporal.io/server/service/worker/workerdeployment"
+	"go.temporal.io/testx/failpoint"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -208,6 +209,7 @@ type (
 		partitionScalerFactory        PartitionScalerFactory
 		versionChecker                headers.VersionChecker
 		testHooks                     testhooks.TestHooks
+		failpointRegistry             *failpoint.Registry
 		// Partitions loaded during a gradual membership change, whose ownership may change
 		// without a membership changed event. watchMembership picks them up from here.
 		routeChecksLock   sync.Mutex
@@ -287,6 +289,10 @@ var (
 
 	errNoTasks       = errors.New("no tasks")
 	errQueryNotFound = serviceerror.NewNotFound("query task not found, or already expired")
+	// errUserDataUpdateSuperseded is the result of a user data update that was not written because
+	// a later update for the same task queue was in the same batch. A retry is checked against the
+	// current user data version.
+	errUserDataUpdateSuperseded = serviceerror.NewUnavailable("task queue user data update was superseded by another update in the same batch, please try again")
 
 	pollerIDKey pollerIDCtxKey = "pollerID"
 	identityKey identityCtxKey = "identity"
@@ -325,6 +331,7 @@ func NewEngine(
 	visibilityManager manager.VisibilityManager,
 	nexusEndpointManager persistence.NexusEndpointManager,
 	testHooks testhooks.TestHooks,
+	failpointRegistry *failpoint.Registry,
 	saProvider searchattribute.Provider,
 	saMapperProvider searchattribute.MapperProvider,
 	rateLimiter TaskDispatchRateLimiter,
@@ -369,6 +376,7 @@ func NewEngine(
 		config:                    config,
 		versionChecker:            headers.NewDefaultVersionChecker(),
 		testHooks:                 testHooks,
+		failpointRegistry:         failpointRegistry,
 		queryResults:              collection.NewSyncMap[taskResultKey, chan *queryResult](),
 		nexusResults:              collection.NewSyncMap[taskResultKey, chan *nexusResult](),
 		outstandingPollers:        collection.NewSyncMap[string, context.CancelFunc](),
@@ -379,7 +387,7 @@ func NewEngine(
 		taskHookFactories:         taskHookFactories,
 		partitionScalerFactory:    partitionScalerFactory,
 	}
-	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcher(
+	e.userDataUpdateBatcher = streambatcher.NewKeyedBatcherWithPerItemResults(
 		e.applyUserDataUpdateBatch,
 		userDataBatcherOptions,
 		e.timeSource,
@@ -836,7 +844,6 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 	// Session context permits loading a sticky partition even if there are no pollers, since session workflow tasks
 	// should be spooled to the backlog
 	sessionDirective := addRequest.GetSessionDirective()
-	exclusiveSession := sessionDirective.GetIsExclusiveWorkerAssigned()
 	// TODO (Shivam): for a multi-session task, load with create=false first, run checkBoundWorker, and load with
 	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
 	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseTask)
@@ -844,18 +851,8 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 		return "", false, err
 	}
 	if sticky {
-		switch {
-		case sessionDirective == nil:
-			// An ordinary sticky task: its worker is gone if it has not polled recently.
-			if !stickyWorkerAvailable(pm) {
-				return "", false, serviceerrors.NewStickyWorkerUnavailable()
-			}
-		case !exclusiveSession:
-			if err := e.checkBoundWorker(ctx, pm); err != nil {
-				return "", false, err
-			}
-		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return "", false, err
 		}
 	}
 
@@ -877,6 +874,7 @@ func (e *matchingEngineImpl) AddWorkflowTask(
 		VersionDirective: addRequest.VersionDirective,
 		Stamp:            addRequest.Stamp,
 		Priority:         addRequest.Priority,
+		SessionDirective: addRequest.GetSessionDirective(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
@@ -915,18 +913,8 @@ func (e *matchingEngineImpl) AddActivityTask(
 		return "", false, err
 	}
 	if sticky {
-		switch {
-		case sessionDirective == nil:
-			// An ordinary sticky task: its worker is gone if it has not polled recently.
-			if !stickyWorkerAvailable(pm) {
-				return "", false, serviceerrors.NewStickyWorkerUnavailable()
-			}
-		case !sessionDirective.GetIsExclusiveWorkerAssigned():
-			if err := e.checkBoundWorker(ctx, pm); err != nil {
-				return "", false, err
-			}
-		default:
-			// An exclusive binding's tasks wait for their worker, so it is never checked.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return "", false, err
 		}
 	}
 
@@ -948,6 +936,7 @@ func (e *matchingEngineImpl) AddActivityTask(
 		Stamp:            addRequest.Stamp,
 		Priority:         addRequest.Priority,
 		ComponentRef:     addRequest.ComponentRef,
+		SessionDirective: addRequest.GetSessionDirective(),
 	}
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
@@ -1469,22 +1458,18 @@ func (e *matchingEngineImpl) QueryWorkflow(
 		"QueryWorkflow called with unexpected partition kind") {
 		return nil, serviceerror.NewInternal("QueryWorkflow called with unexpected partition kind")
 	}
-	// Assigned sessions accept queries even without recent pollers.
-	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky, loadCauseQuery)
+	// A bound workflow's query waits for its live worker, so its sticky partition is loaded even if there are no pollers.
+	sessionDirective := queryRequest.GetSessionDirective()
+	// TODO (Shivam): for a multi-session query, load with create=false first, run checkBoundWorker, and load with
+	// create=true only if the worker is alive, so a dead worker's sticky queue is not created or loaded for nothing.
+	pm, _, err := e.getTaskQueuePartitionManager(ctx, partition, !sticky || sessionDirective != nil, loadCauseQuery)
 	if err != nil {
 		return nil, err
 	}
-	if sticky && !stickyWorkerAvailable(pm) {
-		// Only a workflow bound to a single-session worker waits for it; other sticky queries are reported unavailable.
-		// TODO (Shivam): A query on a workflow bound to a multi-session worker fails here instead of waiting for a live worker (MTC-919).
-		if !queryRequest.GetSessionDirective().GetIsExclusiveWorkerAssigned() {
-			return nil, serviceerrors.NewStickyWorkerUnavailable()
-		}
-		if pm == nil {
-			pm, _, err = e.getTaskQueuePartitionManager(ctx, partition, true, loadCauseQuery)
-			if err != nil {
-				return nil, err
-			}
+	if sticky {
+		// History answers a dead multi-session worker's query from the normal queue; a live one's query waits for it.
+		if err := e.checkBoundWorker(ctx, pm, sessionDirective); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1966,6 +1951,7 @@ func (e *matchingEngineImpl) DescribeTaskQueue(
 	if err != nil {
 		return nil, err
 	}
+	descrResp.DescResponse.FairnessEnabled = pm.GetConfig().EnableFairness
 
 	if req.ReportStats && partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
 		// Stats are only reported for those sticky queues that are assigned to a single-session worker. It has a single partition, this
@@ -3593,10 +3579,12 @@ func (e *matchingEngineImpl) notifyNexusEndpointsOwnershipChange() {
 	e.nexusEndpointClient.notifyOwnershipChanged(isOwner)
 }
 
-func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, batch []*userDataUpdate) error {
+// applyUserDataUpdateBatch writes a batch of user data updates in one persistence request and
+// returns one result per item, in the same order as batch.
+func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceID namespace.ID, batch []*userDataUpdate) []error {
 	ctx, cancel := context.WithTimeout(context.Background(), ioTimeout)
 	// TODO: should use namespace name here
-	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceId.String()))
+	ctx = headers.SetCallerInfo(ctx, headers.NewBackgroundHighCallerInfo(namespaceID.String()))
 	defer cancel()
 
 	// convert to map
@@ -3605,16 +3593,30 @@ func (e *matchingEngineImpl) applyUserDataUpdateBatch(namespaceId namespace.ID, 
 		updatesMap[update.taskQueue] = &update.update
 	}
 
+	// If the batch has several updates for one task queue, only the last one is in the map.
+	// The others are not written.
+	results := make([]error, len(batch))
+	for i, update := range batch {
+		if updatesMap[update.taskQueue] != &update.update {
+			results[i] = errUserDataUpdateSuperseded
+		}
+	}
+
 	err := e.taskManager.UpdateTaskQueueUserData(ctx, &persistence.UpdateTaskQueueUserDataRequest{
-		NamespaceID: namespaceId.String(),
+		NamespaceID: namespaceID.String(),
 		Updates:     updatesMap,
 	})
 	for _, update := range batch {
 		if update.replicationInfo != nil {
-			e.emitUserDataReplicationTargetWrite(namespaceId, update, updatesMap[update.taskQueue] == &update.update, err)
+			e.emitUserDataReplicationTargetWrite(namespaceID, update, updatesMap[update.taskQueue] == &update.update, err)
 		}
 	}
-	return err
+	for i := range results {
+		if results[i] == nil {
+			results[i] = err
+		}
+	}
+	return results
 }
 
 func (e *matchingEngineImpl) emitUserDataReplicationTargetWrite(
@@ -4291,21 +4293,37 @@ func stickyWorkerAvailable(pm taskQueuePartitionManager) bool {
 	return pm != nil && pm.HasPollerAfter("", time.Now().Add(-stickyPollerUnavailableWindow))
 }
 
-// checkBoundWorker returns StickyWorkerUnavailable when the multi-session worker that owns this sticky queue is dead,
-// so History unbinds the workflow. The worker counts as alive if it polled the queue recently, or if it still appears
-// in the worker heartbeat registry.
-func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager) error {
-	if stickyWorkerAvailable(pm) {
+// checkBoundWorker returns StickyWorkerUnavailable when the worker that owns this sticky queue is gone, so History
+// sends the task or query elsewhere:
+//   - no session directive: an ordinary sticky worker is gone if it has not polled the queue recently.
+//   - multi-session binding: the worker is alive if it polled the queue recently, or if it still appears in the worker
+//     heartbeat registry; otherwise History unbinds the workflow for a task, and answers a query from the normal queue.
+//   - exclusive binding: never checked; its tasks and queries wait for their worker.
+func (e *matchingEngineImpl) checkBoundWorker(ctx context.Context, pm taskQueuePartitionManager, sessionDirective *taskqueuespb.TaskSessionDirective) error {
+	switch {
+	case sessionDirective == nil:
+		// No session directive
+		if !stickyWorkerAvailable(pm) {
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
+		return nil
+	case sessionDirective.GetIsExclusiveWorkerAssigned():
+		// Exclusive workers
+		return nil
+	default:
+		// Multi-session workers
+		if stickyWorkerAvailable(pm) {
+			return nil
+		}
+		available, err := e.boundWorkerAvailable(ctx, pm)
+		if err != nil {
+			return err
+		}
+		if !available {
+			return serviceerrors.NewStickyWorkerUnavailable()
+		}
 		return nil
 	}
-	available, err := e.boundWorkerAvailable(ctx, pm)
-	if err != nil {
-		return err
-	}
-	if !available {
-		return serviceerrors.NewStickyWorkerUnavailable()
-	}
-	return nil
 }
 
 // boundWorkerAvailable reports whether the worker that owns this sticky queue is alive according to its heartbeats.
@@ -4320,7 +4338,8 @@ func (e *matchingEngineImpl) boundWorkerAvailable(ctx context.Context, pm taskQu
 	// A multi-session worker's sticky queue is named after its instance key.
 	workerInstanceKey := pm.Partition().RpcName()
 
-	// TODO (Shivam): Cache worker heartbeat lookups to reduce # of RPC trips
+	// TODO (Shivam): Cache worker heartbeat lookups to reduce # of RPC trips; every query on a workflow whose worker
+	// hasn't polled recently also makes one.
 	_, err := e.matchingRawClient.DescribeWorker(ctx, &matchingservice.DescribeWorkerRequest{
 		NamespaceId: pm.Namespace().ID().String(),
 		Request: &workflowservice.DescribeWorkerRequest{

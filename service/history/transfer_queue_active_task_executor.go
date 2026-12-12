@@ -117,16 +117,19 @@ func (t *transferQueueActiveTaskExecutor) Execute(
 	task := executable.GetTask()
 
 	// Tests use this hook to intercept tasks.
-	if hook, ok := testhooks.Get(
-		t.testHooks,
-		testhooks.HistoryTransferTaskInterceptor,
-		namespace.ID(task.GetNamespaceID()),
-	); ok {
-		var response queues.ExecuteResponse
-		hook(task, func() {
-			response = t.execute(ctx, executable, task)
-		})
-		return response
+	if testhooks.Enabled {
+		hook, ok := testhooks.Get(
+			t.testHooks,
+			testhooks.HistoryTransferTaskInterceptor,
+			namespace.ID(task.GetNamespaceID()),
+		)
+		if ok {
+			var response queues.ExecuteResponse
+			hook(task, func() {
+				response = t.execute(ctx, executable, task)
+			})
+			return response
+		}
 	}
 
 	return t.execute(ctx, executable, task)
@@ -357,6 +360,12 @@ func (t *transferQueueActiveTaskExecutor) processWorkflowTask(
 	if transferTask.Stamp != workflowTask.Stamp {
 		release(nil) // release(nil) so that the mutable state is not unloaded from cache
 		return consts.ErrStaleReference
+	}
+	if workflowTask.StartedEventID != common.EmptyEventID {
+		// A duplicate push, as when this task is retried after Matching took it. If Matching refused this push, a session
+		// workflow would be unbound while its worker runs the task and moved to another worker for no reason.
+		release(nil) // release(nil) so that the mutable state is not unloaded from cache
+		return nil
 	}
 	err = CheckTaskVersion(t.shardContext, t.logger, mutableState.GetNamespaceEntry(), workflowTask.Version, transferTask.Version, transferTask)
 	if err != nil {

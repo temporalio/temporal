@@ -1948,6 +1948,10 @@ var (
 		"workflow_unbound_from_session_worker",
 		WithDescription("Workflows released from a dead multi-session worker; their pending work waits for the next bind."),
 	)
+	SessionQueryFallbackCounter = NewCounterDef(
+		"session_query_fallback",
+		WithDescription("Queries on a workflow bound to a dead multi-session worker, answered from the normal task queue; the workflow stays bound until the drain or a task moves it."),
+	)
 	SessionWorkerQueueDrainCounter = NewCounterDef(
 		"session_worker_queue_drain",
 		WithDescription("Drains of a dead multi-session worker's sticky queue, by outcome: completed (emptied and unloaded), stopped (ended early; the drain is best effort), or start_failed."),

@@ -33,10 +33,13 @@ func (s *readinessSuite) newReadiness() *Readiness {
 }
 
 type testLimiter struct {
+	limiterStateBase
 	rs        *readinessShard
 	wakeCount int
 	onSync    func(*readinessSyncUpdate)
 }
+
+func (*testLimiter) droppableLocked(gcParameters) bool { return false }
 
 func (l *testLimiter) syncLocked(update *readinessSyncUpdate) {
 	if l.onSync != nil {
@@ -56,7 +59,7 @@ func (cb *testCallback) OnReady() {
 }
 
 func (s *readinessSuite) newLimiter(r *Readiness, ns namespace.ID) *testLimiter {
-	return &testLimiter{rs: r.getShard(ns)}
+	return &testLimiter{rs: r.getShard(ns), limiterStateBase: limiterStateBase{pins: 1}}
 }
 
 func (s *readinessSuite) newCallback(notifications chan<- string, name string) *testCallback {

@@ -37,6 +37,7 @@ func (llt *localLimiterTx) cancelReserve(context.Context) {
 }
 
 func (llt *localLimiterTx) close() {
+	llt.lls.unpin()
 }
 
 func (llt *localLimiterTx) ref() *taskqueuespb.LimiterRef {

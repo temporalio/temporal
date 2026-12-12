@@ -370,15 +370,15 @@ func (mr *MockphysicalTaskQueueManagerMockRecorder) Start() *gomock.Call {
 }
 
 // StartScaleManager mocks base method.
-func (m *MockphysicalTaskQueueManager) StartScaleManager(arg0 *persistence.PartitionScaleState) {
+func (m *MockphysicalTaskQueueManager) StartScaleManager(scaleState *persistence.PartitionScaleState, fromDraining bool) {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "StartScaleManager", arg0)
+	m.ctrl.Call(m, "StartScaleManager", scaleState, fromDraining)
 }
 
 // StartScaleManager indicates an expected call of StartScaleManager.
-func (mr *MockphysicalTaskQueueManagerMockRecorder) StartScaleManager(arg0 any) *gomock.Call {
+func (mr *MockphysicalTaskQueueManagerMockRecorder) StartScaleManager(scaleState, fromDraining any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).StartScaleManager), arg0)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "StartScaleManager", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).StartScaleManager), scaleState, fromDraining)
 }
 
 // Stop mocks base method.
@@ -407,6 +407,20 @@ func (m *MockphysicalTaskQueueManager) TrySyncMatch(ctx context.Context, task *i
 func (mr *MockphysicalTaskQueueManagerMockRecorder) TrySyncMatch(ctx, task any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "TrySyncMatch", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).TrySyncMatch), ctx, task)
+}
+
+// UnbindSession mocks base method.
+func (m *MockphysicalTaskQueueManager) UnbindSession(ctx context.Context, task *persistence.AllocatedTaskInfo) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UnbindSession", ctx, task)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// UnbindSession indicates an expected call of UnbindSession.
+func (mr *MockphysicalTaskQueueManagerMockRecorder) UnbindSession(ctx, task any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UnbindSession", reflect.TypeOf((*MockphysicalTaskQueueManager)(nil).UnbindSession), ctx, task)
 }
 
 // UnloadFromPartitionManager mocks base method.
