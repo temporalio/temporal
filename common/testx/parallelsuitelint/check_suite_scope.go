@@ -27,8 +27,8 @@ import (
 //		s.Equal(1, 1) // expected
 //	}, await.Timeout(time.Second), await.PollFixed(time.Millisecond))
 //
-// The fields are filled by a first pass over the package (aliases and writes) and
-// updated while walking each function body (reported and callbackParents).
+// The fields are filled by a first pass over the package (bindings and callbacks)
+// and updated while walking each function body (reported and callbackParents).
 type suiteScopeChecker struct {
 	pass            *analysis.Pass
 	aliases         map[types.Object]types.Object
@@ -37,6 +37,9 @@ type suiteScopeChecker struct {
 	reported        map[token.Pos]bool
 	callbackParents map[types.Object]string
 	goSuites        map[types.Object]bool
+	suiteCallbacks  map[*ast.FuncLit]string
+	suiteContexts   map[types.Object]bool
+	addressTaken    map[types.Object]bool
 }
 
 // alias counts a write to the variable on the left and, when the matching right side is
@@ -46,7 +49,7 @@ type suiteScopeChecker struct {
 //	var t = s   // the same, as a declaration
 //	s = other   // an extra write to s, so root stops trusting its aliases
 func (c *suiteScopeChecker) alias(lhs ast.Expr, rhs []ast.Expr, i int) {
-	id, ok := lhs.(*ast.Ident)
+	id, ok := ast.Unparen(lhs).(*ast.Ident)
 	if !ok {
 		return
 	}
@@ -58,9 +61,21 @@ func (c *suiteScopeChecker) alias(lhs ast.Expr, rhs []ast.Expr, i int) {
 	if source, ok := ast.Unparen(rhs[i]).(*ast.Ident); ok {
 		c.aliases[obj] = c.pass.TypesInfo.ObjectOf(source)
 	}
-	if handle := suiteAccessor(c.pass, rhs[i]); handle != nil && testHandles[handle.Sel.Name] {
-		if owner, ok := ast.Unparen(handle.X).(*ast.Ident); ok {
+	accessor := suiteAccessor(c.pass, rhs[i])
+	if accessor == nil {
+		return
+	}
+	if testHandles[accessor.Sel.Name] {
+		if owner, ok := ast.Unparen(accessor.X).(*ast.Ident); ok {
 			c.handleOwners[obj] = c.pass.TypesInfo.ObjectOf(owner)
+		}
+	}
+	if v, ok := c.pass.TypesInfo.Defs[id].(*types.Var); accessor.Sel.Name == "Context" && ok && v.Parent() != c.pass.Pkg.Scope() {
+		variableType, named := types.Unalias(v.Type()).(*types.Named)
+		contextType := c.pass.TypesInfo.TypeOf(rhs[i])
+		if named && isNamedType(contextType, "context", "Context") &&
+			types.Identical(variableType.Underlying(), contextType.Underlying()) {
+			c.suiteContexts[v] = true
 		}
 	}
 }
@@ -238,15 +253,6 @@ func (c *suiteScopeChecker) call(call *ast.CallExpr, state map[types.Object]bool
 	c.reportSealed(call, selection, state, obj)
 }
 
-func (c *suiteScopeChecker) reportWaitGroup(call *ast.CallExpr, method *types.Func, selection *types.Selection, state map[types.Object]bool, suite types.Object) {
-	if suite != nil && !state[suite] && !c.reported[call.Pos()] {
-		if replacement := c.waitGroupCall(call, method, selection, suite); replacement != "" {
-			c.reported[call.Pos()] = true
-			c.pass.Reportf(call.Pos(), "use suite Join instead of %s", replacement)
-		}
-	}
-}
-
 func (c *suiteScopeChecker) reportSealed(call *ast.CallExpr, selection *types.Selection, state map[types.Object]bool, obj types.Object) {
 	if !state[obj] {
 		return
@@ -260,41 +266,6 @@ func (c *suiteScopeChecker) reportSealed(call *ast.CallExpr, selection *types.Se
 			c.pass.Reportf(call.Pos(), "parallelsuite receiver is sealed by Run; use the child callback suite")
 		}
 	}
-}
-
-func (c *suiteScopeChecker) waitGroupCall(call *ast.CallExpr, method *types.Func, selection *types.Selection, suite types.Object) string {
-	switch method.Name() {
-	case "Wait":
-		if selection == nil || selection.Kind() != types.MethodVal || method.Pkg().Path() != "sync" {
-			return ""
-		}
-		receiver := types.Unalias(selection.Recv())
-		if ptr, ok := receiver.(*types.Pointer); ok {
-			receiver = ptr.Elem()
-		}
-		if !isNamedType(receiver, "sync", "WaitGroup") {
-			return ""
-		}
-	case "Join":
-		if len(call.Args) != 2 || c.writes[suite] != 0 || c.handleOwners[c.root(call.Args[0])] != suite ||
-			!isAwaitFunction(method) {
-			return ""
-		}
-	default:
-		return ""
-	}
-
-	scope := suite.Parent().Innermost(call.Pos())
-	if scope == nil {
-		return ""
-	}
-	if _, visible := scope.LookupParent(suite.Name(), call.Pos()); visible != suite {
-		return ""
-	}
-	if method.Name() == "Wait" {
-		return "sync.WaitGroup.Wait"
-	}
-	return "await.Join"
 }
 
 func suiteBinding(pass *analysis.Pass, fields *ast.FieldList) types.Object {
@@ -332,46 +303,10 @@ func (c *suiteScopeChecker) scopedCallbacks(call *ast.CallExpr, parent types.Obj
 	}
 }
 
-func (c *suiteScopeChecker) recordGoSuite(call *ast.CallExpr) {
-	if len(call.Args) != 1 {
-		return
-	}
-	sel := suiteAccessor(c.pass, call)
-	if sel == nil || sel.Sel.Name != "Go" {
-		return
-	}
-	if callback, ok := ast.Unparen(call.Args[0]).(*ast.FuncLit); ok {
-		for _, field := range callback.Type.Params.List {
-			for _, name := range field.Names {
-				c.goSuites[c.pass.TypesInfo.Defs[name]] = true
-			}
-		}
-	}
-}
-
-func (c *suiteScopeChecker) plainGoroutine(stmt *ast.GoStmt) {
-	fn, ok := ast.Unparen(stmt.Call.Fun).(*ast.FuncLit)
-	if !ok {
-		return
-	}
-	for node := range ast.Preorder(fn.Body) {
-		call, ok := node.(*ast.CallExpr)
-		if !ok || c.reported[call.Pos()] {
-			continue
-		}
-		sel, _ := selectedFunction(c.pass, call)
-		selection := c.pass.TypesInfo.Selections[sel]
-		if selection != nil && selection.Kind() == types.MethodVal && suiteMethod(selection) && !c.goSuites[c.root(sel.X)] {
-			c.reported[call.Pos()] = true
-			c.pass.Reportf(call.Pos(), "use s.Go instead of a plain goroutine: assertions are unsafe off the test goroutine")
-		}
-	}
-}
-
 // recordBindings records each variable's writes, aliases and whether it came from a
-// Go callback before any function body is analyzed. Increment statements add one
-// write, and range variables add two so that they never count as single-assignment
-// aliases.
+// Go callback before any function body is analyzed. It also records address-taking
+// for the context capture check. Increment statements add one write, and range
+// variables add two so that they never count as single-assignment aliases.
 //
 //	x := s       // one write: alias of s
 //	x = other    // second write: no longer an alias
@@ -387,15 +322,21 @@ func (c *suiteScopeChecker) recordBindings(n ast.Node) bool {
 			c.alias(lhs, n.Values, i)
 		}
 	case *ast.CallExpr:
-		c.recordGoSuite(n)
+		c.recordSuiteCallbacks(n)
 	case *ast.IncDecStmt:
 		if id, ok := n.X.(*ast.Ident); ok {
 			c.writes[c.pass.TypesInfo.ObjectOf(id)]++
 		}
 	case *ast.RangeStmt:
 		for _, expr := range []ast.Expr{n.Key, n.Value} {
-			if id, ok := expr.(*ast.Ident); ok {
+			if id, ok := ast.Unparen(expr).(*ast.Ident); ok {
 				c.writes[c.pass.TypesInfo.ObjectOf(id)] += 2
+			}
+		}
+	case *ast.UnaryExpr:
+		if n.Op == token.AND {
+			if id, ok := ast.Unparen(n.X).(*ast.Ident); ok {
+				c.addressTaken[c.pass.TypesInfo.ObjectOf(id)] = true
 			}
 		}
 	default:
@@ -405,6 +346,7 @@ func (c *suiteScopeChecker) recordBindings(n ast.Node) bool {
 
 // checkSuiteScope keeps suite API calls on the active subtest, await attempt or goroutine.
 // A parent may start further sibling subtests after Run.
+// Go callbacks use their own suite context so work stops when the test body returns.
 func checkSuiteScope(pass *analysis.Pass) {
 	c := &suiteScopeChecker{
 		pass:            pass,
@@ -414,6 +356,9 @@ func checkSuiteScope(pass *analysis.Pass) {
 		reported:        make(map[token.Pos]bool),
 		callbackParents: make(map[types.Object]string),
 		goSuites:        make(map[types.Object]bool),
+		suiteCallbacks:  make(map[*ast.FuncLit]string),
+		suiteContexts:   make(map[types.Object]bool),
+		addressTaken:    make(map[types.Object]bool),
 	}
 	for _, file := range pass.Files {
 		ast.Inspect(file, c.recordBindings)
@@ -430,10 +375,14 @@ func checkSuiteScope(pass *analysis.Pass) {
 		}
 	}
 	for _, file := range pass.Files {
-		for node := range ast.Preorder(file) {
-			if stmt, ok := node.(*ast.GoStmt); ok {
-				c.plainGoroutine(stmt)
+		ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
+			switch node := node.(type) {
+			case *ast.GoStmt:
+				c.plainGoroutine(node)
+			case *ast.Ident:
+				c.checkGoroutineContext(node, stack)
 			}
-		}
+			return true
+		})
 	}
 }
