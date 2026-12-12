@@ -7,3 +7,7 @@ func TestOrdinary(t *testing.T) { // want "use parallelsuite.Run for tests"
 	ch <- 1
 	<-ch
 }
+
+func helperInOrdinaryFile(s *channelSuite, ch <-chan int) int {
+	return <-ch
+}
