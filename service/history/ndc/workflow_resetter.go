@@ -259,10 +259,14 @@ func (r *workflowResetterImpl) ResetWorkflow(
 	defer func() { resetWorkflow.GetReleaseFn()(retError) }()
 
 	resetMS := resetWorkflow.GetMutableState()
-	if err := reapplyEventsFn(ctx, resetMS); err != nil {
+	err = resetMS.WithoutHistoryAttachmentEventTracking(func() error {
+		if err := reapplyEventsFn(ctx, resetMS); err != nil {
+			return err
+		}
+		_, err := r.reapplyEvents(ctx, resetMS, additionalReapplyEvents, nil)
 		return err
-	}
-	if _, err := r.reapplyEvents(ctx, resetMS, additionalReapplyEvents, nil); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 

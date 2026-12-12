@@ -113,7 +113,8 @@ func New(
 
 			maxEventBatchSizeInBytes: maxEventBatchSizeInBytes,
 
-			metricsHandler: metricsHandler,
+			metricsHandler:                 metricsHandler,
+			attachmentEventTrackingEnabled: true,
 		},
 		EventFactory: EventFactory{timeSource: timeSource, version: version},
 	}
