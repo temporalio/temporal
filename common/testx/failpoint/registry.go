@@ -1,6 +1,7 @@
 package failpoint
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"sync"
@@ -36,6 +37,7 @@ type Registry struct {
 
 	everConfigured atomic.Bool
 	executed       syncMap[registryKey, struct{}]
+	observers      observerHub
 }
 
 // NewRegistry creates a new failpoint registry for testing.
@@ -226,7 +228,7 @@ func (r *Registry) SetRules(set RuleSet) error {
 		r.replaceRules(nil)
 	case !prev.sameAs(set):
 		r.everConfigured.Store(true)
-		r.replaceRules(newRuleList(set, prev))
+		r.replaceRules(newRuleList(set, prev, r.observers.snapshot))
 	default:
 	}
 	return nil
@@ -258,13 +260,13 @@ func (r *Registry) replaceRules(next *ruleList) {
 }
 
 // fireRule returns the result of the first rule that matches the key and the scope.
-func (r *Registry) fireRule(key registryKey, scope Scope) ruleResult {
+func (r *Registry) fireRule(ctx context.Context, key registryKey, scope Scope) ruleResult {
 	list := r.rules.Load()
 	// A zero Switch has no name, which a pattern would otherwise match.
 	if list == nil || key.name == "" {
 		return ruleResult{}
 	}
-	return list.decide(key, scope)
+	return list.decide(ctx, key, scope)
 }
 
 // NeverExecuted returns declared keys that no call reached on this registry, sorted by name.
