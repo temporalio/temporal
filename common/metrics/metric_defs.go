@@ -12,6 +12,7 @@ const (
 	TaskPriorityTagName            = "task_priority"
 	QueueReaderIDTagName           = "queue_reader_id"
 	QueueActionTagName             = "queue_action"
+	FailpointActionTagName         = "failpoint_action"
 	QueueTypeTagName               = "queue_type"
 	visibilityPluginNameTagName    = "visibility_plugin_name"
 	visibilityIndexNameTagName     = "visibility_index_name"
@@ -687,6 +688,14 @@ var (
 	ServiceRequests = NewCounterDef(
 		"service_requests",
 		WithDescription("The number of RPC requests received by the service."),
+	)
+	FailpointFires = NewCounterDef(
+		"failpoint_fires",
+		WithDescription("The number of executions that a failpoint rule or a registered failpoint fired, by action."),
+	)
+	FailpointActivations = NewCounterDef(
+		"failpoint_activations",
+		WithDescription("The number of keys that a failpoint rule activated."),
 	)
 	ServicePendingRequests = NewGaugeDef("service_pending_requests")
 	ServiceFailures        = NewCounterDef(
