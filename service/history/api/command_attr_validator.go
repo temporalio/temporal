@@ -53,6 +53,11 @@ func NewCommandAttrValidator(
 	}
 }
 
+// ValidateActivityTaskQueue validates an updated workflow activity task queue.
+func (v *CommandAttrValidator) ValidateActivityTaskQueue(taskQueue *taskqueuepb.TaskQueue, workflowTaskQueue string) error {
+	return tqid.NormalizeAndValidateUserDefined(taskQueue, "", workflowTaskQueue, v.maxIDLengthLimit)
+}
+
 func (v *CommandAttrValidator) ValidateProtocolMessageAttributes(
 	namespaceID namespace.ID,
 	attributes *commandpb.ProtocolMessageCommandAttributes,
