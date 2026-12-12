@@ -4,6 +4,6 @@ package nurseryjoin
 
 import "testing"
 
-// Join waits for the goroutines that nursery started for tb, for at most ten seconds,
-// and reports the ones that did not finish. It does nothing when there are none.
+// Join stops the contexts of goroutines that nursery started for tb, then waits
+// for those goroutines for at most ten seconds and reports any still running.
 var Join = func(testing.TB) {}

@@ -108,6 +108,8 @@ func (s *futureGoSuite) TestSetGetReady_Parallel() {
 
 	startWG := &sync.WaitGroup{}
 	startWG.Add(numGets)
+	var readers sync.WaitGroup
+	readers.Add(numGets)
 
 	s.False(future.Ready())
 	s.Go(func(s *futureGoSuite) {
@@ -116,6 +118,7 @@ func (s *futureGoSuite) TestSetGetReady_Parallel() {
 	})
 	for range numGets {
 		s.Go(func(s *futureGoSuite) {
+			defer readers.Done()
 			s.Join(startWG)
 
 			value, err := future.Get(context.Background())
@@ -125,6 +128,7 @@ func (s *futureGoSuite) TestSetGetReady_Parallel() {
 		})
 		startWG.Done()
 	}
+	s.Join(&readers)
 }
 
 func (s *futureSuite) TestSetReadyGet_Sequential() {
@@ -144,6 +148,8 @@ func (s *futureGoSuite) TestSetReadyGet_Parallel() {
 
 	startWG := &sync.WaitGroup{}
 	startWG.Add(numGets)
+	var readers sync.WaitGroup
+	readers.Add(numGets)
 
 	s.False(future.Ready())
 	s.Go(func(s *futureGoSuite) {
@@ -152,6 +158,7 @@ func (s *futureGoSuite) TestSetReadyGet_Parallel() {
 	})
 	for range numGets {
 		s.Go(func(s *futureGoSuite) {
+			defer readers.Done()
 			s.Join(startWG)
 
 			for !future.Ready() {
@@ -164,6 +171,7 @@ func (s *futureGoSuite) TestSetReadyGet_Parallel() {
 		})
 		startWG.Done()
 	}
+	s.Join(&readers)
 }
 
 func (s *futureSuite) TestGetWhenContextCanceled() {
