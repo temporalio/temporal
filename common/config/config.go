@@ -313,6 +313,8 @@ type (
 		Targets FaultInjectionTargets `yaml:"targets"`
 
 		// Injector optionally injects faults using runtime code instead of static YAML config.
+		//
+		// Deprecated: Use a failpoint, see faultinjection.FailpointKey in common/persistence/faultinjection.
 		Injector FaultInjector `yaml:"-" json:"-"`
 	}
 
