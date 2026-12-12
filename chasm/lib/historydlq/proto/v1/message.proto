@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package temporal.server.chasm.lib.historydlq.proto.v1;
+
+import "temporal/server/api/common/v1/dlq.proto";
+
+option go_package = "go.temporal.io/server/chasm/lib/historydlq/gen/historydlqpb;historydlqpb";
+
+// SegmentState contains the identity and storage budget of one DLQ segment.
+message SegmentState {
+  // Queue whose entries are stored in this segment.
+  temporal.server.api.common.v1.HistoryDLQKey queue = 1;
+  // Conservative retained-byte budget, including metadata and framework reserves.
+  int64 retained_bytes = 2;
+  // Message ID assigned to the next entry.
+  int64 next_message_id = 3;
+}
