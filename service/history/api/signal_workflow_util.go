@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"slices"
 
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/rpc/interceptor"
+	"go.temporal.io/server/service/history/configs"
 	"go.temporal.io/server/service/history/consts"
 	historyi "go.temporal.io/server/service/history/interfaces"
 )
@@ -70,4 +72,60 @@ func ValidateSignal(
 	}
 
 	return nil
+}
+
+// ValidateSignalBufferPause returns consts.ErrSignalBufferPaused when the namespace pauses new signals for this
+// workflow. Callers run it after request ID deduplication. A duplicate of a delivered signal is then acknowledged
+// while signals are paused.
+func ValidateSignalBufferPause(
+	ctx context.Context,
+	shard historyi.ShardContext,
+	mutableState historyi.MutableState,
+	signalName string,
+) error {
+	namespaceEntry := mutableState.GetNamespaceEntry()
+	namespaceName := namespaceEntry.Name().String()
+	reason := signalBufferPauseReason(shard.GetConfig(), namespaceName, mutableState, signalName)
+	if reason == "" {
+		return nil
+	}
+
+	metricsHandler := interceptor.GetMetricsHandlerFromContext(ctx, shard.GetLogger())
+	metrics.SignalBufferPaused.With(metricsHandler).Record(1,
+		metrics.NamespaceTag(namespaceName),
+		metrics.ReasonTag(reason),
+	)
+	shard.GetThrottledLogger().Info("Signal paused because buffered events reached the configured limit",
+		tag.WorkflowNamespaceID(namespaceEntry.ID().String()),
+		tag.WorkflowID(mutableState.GetExecutionInfo().GetWorkflowId()),
+		tag.WorkflowRunID(mutableState.GetExecutionState().GetRunId()),
+		tag.Int("buffered-events", mutableState.NumBufferedEvents()),
+		tag.Int("buffered-bytes", mutableState.SizeInBytesOfBufferedEvents()),
+	)
+	return consts.ErrSignalBufferPaused
+}
+
+// signalBufferPauseReason returns the threshold that pauses a new signal, or "" when the signal is accepted.
+// Events are only buffered while a workflow task is started, so signals are not paused without one.
+func signalBufferPauseReason(
+	config *configs.Config,
+	namespaceName string,
+	mutableState historyi.MutableState,
+	signalName string,
+) metrics.ReasonString {
+	if !config.SignalBufferPauseEnabled(namespaceName) || !mutableState.HasStartedWorkflowTask() {
+		return ""
+	}
+	if slices.Contains(config.SignalBufferPauseExemptSignals(namespaceName), signalName) {
+		return ""
+	}
+	if maxEvents := config.SignalBufferPauseMaxEvents(namespaceName); maxEvents > 0 &&
+		mutableState.NumBufferedEvents() >= maxEvents {
+		return "max_events"
+	}
+	if maxBytes := config.SignalBufferPauseMaxBytes(namespaceName); maxBytes > 0 &&
+		mutableState.SizeInBytesOfBufferedEvents() >= maxBytes {
+		return "max_bytes"
+	}
+	return ""
 }

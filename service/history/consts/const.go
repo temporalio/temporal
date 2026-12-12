@@ -59,6 +59,14 @@ var (
 	ErrDeserializingToken = serviceerror.NewInvalidArgument("error deserializing task token")
 	// ErrSignalsLimitExceeded is the error indicating limit reached for maximum number of signal events
 	ErrSignalsLimitExceeded = serviceerror.NewInvalidArgument("exceeded workflow execution limit for signal events")
+	// ErrSignalBufferPaused is the error indicating a signal is rejected because the workflow's buffered events
+	// reached a signal buffer pause threshold. The signal is accepted on retry once the started workflow task
+	// completes. The cause is not BUSY_WORKFLOW, so task queues back off between retries.
+	ErrSignalBufferPaused = &serviceerror.ResourceExhausted{
+		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED,
+		Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
+		Message: "signal paused because the workflow's buffered events reached the configured limit, retry later",
+	}
 	// ErrWorkflowClosing is the error indicating requests to workflow can not be applied as workflow is closing
 	ErrWorkflowClosing = &serviceerror.ResourceExhausted{
 		Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_BUSY_WORKFLOW,

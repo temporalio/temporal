@@ -2962,6 +2962,33 @@ archivalQueueProcessor`,
 		`MaximumBufferedEventsSizeInBytes is the maximum permissible size of all buffered events for any given mutable
 state. The total size is determined by the sum of the size, in bytes, of each HistoryEvent proto.`,
 	)
+	SignalBufferPauseEnabled = NewNamespaceBoolSetting(
+		"history.signalBufferPauseEnabled",
+		false,
+		`SignalBufferPauseEnabled makes the history service temporarily reject new signals with a retryable
+ResourceExhausted error while a workflow task is started and the workflow's buffered events have reached
+SignalBufferPauseMaxEvents or SignalBufferPauseMaxBytes, so a slow worker can catch up before the hard
+MaximumBufferedEventsBatch / MaximumBufferedEventsSizeInBytes limits force-fail its workflow task.`,
+	)
+	SignalBufferPauseMaxEvents = NewNamespaceIntSetting(
+		"history.signalBufferPauseMaxEvents",
+		0,
+		`SignalBufferPauseMaxEvents is the number of buffered events at which new signals are paused when
+SignalBufferPauseEnabled is on. A value of 0 or less disables the count check.`,
+	)
+	SignalBufferPauseMaxBytes = NewNamespaceIntSetting(
+		"history.signalBufferPauseMaxBytes",
+		0,
+		`SignalBufferPauseMaxBytes is the total size of buffered events, measured like
+MaximumBufferedEventsSizeInBytes, at which new signals are paused when SignalBufferPauseEnabled is on.
+A value of 0 or less disables the size check.`,
+	)
+	SignalBufferPauseExemptSignals = NewNamespaceTypedSetting(
+		"history.signalBufferPauseExemptSignals",
+		[]string(nil),
+		`SignalBufferPauseExemptSignals is a list of signal names that are never paused by SignalBufferPauseEnabled.
+Names match exactly and are case-sensitive.`,
+	)
 	MaximumEventBatchSizeInBytes = NewGlobalIntSetting(
 		"history.maximumEventBatchSizeInBytes",
 		0,

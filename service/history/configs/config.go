@@ -240,6 +240,10 @@ type Config struct {
 	MaximumBufferedEventsBatch       dynamicconfig.IntPropertyFn
 	MaximumBufferedEventsSizeInBytes dynamicconfig.IntPropertyFn
 	MaximumSignalsPerExecution       dynamicconfig.IntPropertyFnWithNamespaceFilter
+	SignalBufferPauseEnabled         dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	SignalBufferPauseMaxEvents       dynamicconfig.IntPropertyFnWithNamespaceFilter
+	SignalBufferPauseMaxBytes        dynamicconfig.IntPropertyFnWithNamespaceFilter
+	SignalBufferPauseExemptSignals   dynamicconfig.TypedPropertyFnWithNamespaceFilter[[]string]
 	MaximumRequestIDsPerExecution    dynamicconfig.IntPropertyFnWithNamespaceFilter
 	RequestIDMaxAge                  dynamicconfig.DurationPropertyFnWithNamespaceFilter
 	EnableChasmRequestIDDataNode     dynamicconfig.BoolPropertyFnWithNamespaceFilter
@@ -757,6 +761,10 @@ func NewConfig(
 		MaximumBufferedEventsBatch:       dynamicconfig.MaximumBufferedEventsBatch.Get(dc),
 		MaximumBufferedEventsSizeInBytes: dynamicconfig.MaximumBufferedEventsSizeInBytes.Get(dc),
 		MaximumSignalsPerExecution:       dynamicconfig.MaximumSignalsPerExecution.Get(dc),
+		SignalBufferPauseEnabled:         dynamicconfig.SignalBufferPauseEnabled.Get(dc),
+		SignalBufferPauseMaxEvents:       dynamicconfig.SignalBufferPauseMaxEvents.Get(dc),
+		SignalBufferPauseMaxBytes:        dynamicconfig.SignalBufferPauseMaxBytes.Get(dc),
+		SignalBufferPauseExemptSignals:   dynamicconfig.SignalBufferPauseExemptSignals.Get(dc),
 		MaximumRequestIDsPerExecution:    dynamicconfig.MaximumRequestIDsPerExecution.Get(dc),
 		RequestIDMaxAge:                  dynamicconfig.RequestIDMaxAge.Get(dc),
 		EnableChasmRequestIDDataNode:     dynamicconfig.EnableChasmRequestIDDataNode.Get(dc),
