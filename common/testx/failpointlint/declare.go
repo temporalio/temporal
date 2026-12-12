@@ -33,7 +33,10 @@ func (c *checker) inPackageInitializer() bool {
 	}
 	// The stack starts with the file, var declaration, and value spec. The next node is
 	// either the declared type or an initializer expression.
-	spec := c.stack[2].(*ast.ValueSpec)
+	spec, ok := c.stack[2].(*ast.ValueSpec)
+	if !ok {
+		return false
+	}
 	return c.stack[3] != spec.Type && !slices.ContainsFunc(c.stack[3:], isFunc)
 }
 
