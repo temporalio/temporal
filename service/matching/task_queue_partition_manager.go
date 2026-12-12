@@ -1249,19 +1249,54 @@ func (pm *taskQueuePartitionManagerImpl) GetAllPollerInfo() []*taskqueuepb.Polle
 	if dbq != nil {
 		ret = dbq.GetAllPollerInfo()
 	}
+	hasDeploymentQueues := false
+	pm.versionedQueuesLock.RLock()
+	for version := range pm.versionedQueues {
+		if version.Deployment() != nil {
+			hasDeploymentQueues = true
+			break
+		}
+	}
+	pm.versionedQueuesLock.RUnlock()
+	var deploymentData *persistencespb.DeploymentData
+	var hasDeploymentData bool
+	if hasDeploymentQueues {
+		deploymentData, hasDeploymentData = pm.describeLivenessData()
+	}
 	pm.versionedQueuesLock.RLock()
 	defer pm.versionedQueuesLock.RUnlock()
-	for _, vq := range pm.versionedQueues {
+	for version, vq := range pm.versionedQueues {
 		info := vq.GetAllPollerInfo()
 		ret = append(ret, info...)
-
-		// We want DescribeTaskQueue to count for task queue liveness for all loaded versioned
-		// queues, and this is the most convenient place to mark liveness, since it's called by
-		// LegacyDescribeTaskQueue (and also getPhysicalQueuesForAdd, but that's versioning 1
-		// and will be removed soon).
-		vq.MarkAlive()
+		if pm.shouldMarkAliveForDescribe(version, deploymentData, hasDeploymentData) {
+			vq.MarkAlive()
+		}
 	}
 	return ret
+}
+
+func (pm *taskQueuePartitionManagerImpl) describeLivenessData() (*persistencespb.DeploymentData, bool) {
+	perTypeUserData, _, err := pm.getPerTypeUserData()
+	if err != nil {
+		return nil, false
+	}
+	return perTypeUserData.GetDeploymentData(), true
+}
+
+func (pm *taskQueuePartitionManagerImpl) shouldMarkAliveForDescribe(
+	version PhysicalTaskQueueVersion,
+	deploymentData *persistencespb.DeploymentData,
+	hasDeploymentData bool,
+) bool {
+	if version.Deployment() == nil || !hasDeploymentData {
+		return true
+	}
+	active, _ := worker_versioning.ShouldSkipReactivation(
+		deploymentData,
+		version.Deployment().GetSeriesName(),
+		version.Deployment().GetBuildId(),
+	)
+	return active
 }
 
 // RemovePoller eagerly removes a poller from history for graceful shutdown.
@@ -1366,10 +1401,10 @@ func (pm *taskQueuePartitionManagerImpl) Describe(
 // Describe returns information about physical queues for the requested versions, including
 // pollers, stats (with "versioning attribution", which means the default queue backlog is
 // proportionally attributed to the Current and Ramping versioned backlog counts based on
-// routing config), and internal status. When Describe is called by external clients, each
-// described queue is marked alive to reset its idle timeout and prevent it from being unloaded.
-// When we describe the task queue from inside the partition manager to expose periodic metrics,
-// we pass skipMarkAlive=true to suppress this side effect and avoid preventing idle queue unloading.
+// routing config), and internal status. When Describe is called by external clients, queues for
+// versions that do not need reactivation are marked alive to reset their idle timeout. When we
+// describe the task queue from inside the partition manager to expose periodic metrics, we pass
+// skipMarkAlive=true to suppress this side effect and allow idle queue unloading.
 //
 //nolint:revive // cognitive complexity 67 (> max enabled 25) but this is just a renaming of an existing function.
 func (pm *taskQueuePartitionManagerImpl) describe(
@@ -1427,6 +1462,12 @@ func (pm *taskQueuePartitionManagerImpl) describe(
 	}
 
 	pm.versionedQueuesLock.RUnlock()
+
+	var deploymentData *persistencespb.DeploymentData
+	var hasDeploymentData bool
+	if !skipMarkAlive {
+		deploymentData, hasDeploymentData = pm.describeLivenessData()
+	}
 
 	var unversionedStatsByPriority map[int32]*taskqueuepb.TaskQueueStats
 	var currentVersion *deploymentspb.WorkerDeploymentVersion
@@ -1564,9 +1605,7 @@ func (pm *taskQueuePartitionManagerImpl) describe(
 		}
 		versionsInfo[bid] = vInfo
 
-		if !skipMarkAlive {
-			// Skipped by periodic metrics emission to avoid resetting the idle timeout,
-			// which would prevent queues from ever being unloaded.
+		if !skipMarkAlive && pm.shouldMarkAliveForDescribe(v, deploymentData, hasDeploymentData) {
 			physicalQueue.MarkAlive()
 		}
 	}
