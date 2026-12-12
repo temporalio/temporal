@@ -192,6 +192,7 @@ func (c candidate) fire(ctx context.Context, list *ruleList, name string, scope 
 		action = ActionError
 	case fault.Delay != (Delay{}):
 		action = ActionDelay
+	default:
 	}
 	if fault.Delay != (Delay{}) {
 		result.delay = sampleDelay(fault.Delay, seed, c.key.nameMix, n)
