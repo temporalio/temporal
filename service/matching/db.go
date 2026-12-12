@@ -279,10 +279,11 @@ func (db *taskQueueDB) createTaskQueueLocked(ctx context.Context) error {
 	canMigrate := db.queue.Partition().SupportsFairness()
 	db.otherHasTasks = canMigrate || db.isDraining
 
-	if _, err := db.store.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{
+	_, err := db.store.CreateTaskQueue(ctx, &persistence.CreateTaskQueueRequest{
 		RangeID:       db.rangeID,
 		TaskQueueInfo: db.cachedQueueInfo(),
-	}); err != nil {
+	})
+	if err != nil {
 		db.rangeID = 0
 		return err
 	}
