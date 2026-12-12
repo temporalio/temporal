@@ -304,7 +304,14 @@ func addJitter(duration time.Duration, jitterPct float64) time.Duration {
 	// Multiply in float space and convert once at the end. Converting the (1 + jitter)
 	// factor to a time.Duration on its own truncates it to the integer 1 for any
 	// jitterPct < 1.0, which silently discards the jitter entirely.
-	return time.Duration(float64(duration) * (1 + jitterPct*rand.Float64()))
+	if jitterPct == 0 || duration <= 0 {
+		return duration
+	}
+	delay := float64(duration) * (1 + jitterPct*rand.Float64())
+	if delay >= float64(math.MaxInt64) {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(delay)
 }
 
 func getJitterRand() *rand.Rand {
