@@ -26,7 +26,7 @@ func (s *requireTrueSuite) TestMessagefOnTimeout() {
 	} {
 		s.Run(name, func(s *requireTrueSuite) {
 			s.Synctest(func(s *requireTrueSuite) {
-				tb := newRecordingTB()
+				tb := newRecordingTB(s.Context())
 				tb.run(func() {
 					await.RequireTrue(tb, func() bool {
 						return false
@@ -73,7 +73,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 	t.Run("reports timeout", func(t *testing.T) {
 		t.Parallel()
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			await.RequireTrue(tb, func() bool {
 				return false
@@ -96,7 +96,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 
-				tb := newRecordingTB()
+				tb := newRecordingTB(t.Context())
 				tb.run(func() {
 					await.RequireTrue(tb, func() bool {
 						tc.misuse(tb)
@@ -114,7 +114,7 @@ func TestRequireTrue_FailureScenarios(t *testing.T) {
 
 		conditionCalled := false
 
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() {
 			tb.Errorf("previous failure")
 			await.RequireTrue(tb, func() bool {
@@ -134,7 +134,7 @@ func TestRequireTrue_DeadlockDetected(t *testing.T) {
 
 	const awaitTimeout = 10 * time.Second
 
-	tb := newRecordingTB()
+	tb := newRecordingTB(t.Context())
 	start := time.Now()
 	tb.run(func() {
 		await.RequireTrue(tb, func() bool {

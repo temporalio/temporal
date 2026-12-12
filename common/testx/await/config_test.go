@@ -30,7 +30,7 @@ func pollGaps(t *testing.T, poll pollFunc) []time.Duration {
 			times = append(times, time.Now())
 			return len(times) == 5
 		}
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() { poll(t.Context(), tb, attempt) })
 		require.False(t, tb.Failed())
 		for i := 1; i < len(times); i++ {
@@ -162,7 +162,7 @@ func (s *timeoutSuite) giveUpAfter(opts ...await.Option) time.Duration {
 	var elapsed time.Duration
 	s.Synctest(func(s *timeoutSuite) {
 		start := time.Now()
-		tb := newRecordingTB()
+		tb := newRecordingTB(s.Context())
 		tb.run(func() { await.RequireTrue(tb, func() bool { return false }, opts...) })
 		s.True(tb.Failed())
 		s.Contains(tb.fatals(), "not satisfied after")
@@ -200,7 +200,7 @@ func TestConfig_TimeoutEnvVar(t *testing.T) { //nolint:parallelsuitelint // t.Se
 	t.Setenv("AWAIT_TIMEOUT", "3s")
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
-		tb := newRecordingTB()
+		tb := newRecordingTB(t.Context())
 		tb.run(func() { await.RequireTrue(tb, func() bool { return false }) })
 		require.True(t, tb.Failed())
 		require.Equal(t, 3*time.Second, time.Since(start), "AWAIT_TIMEOUT moves the default")
@@ -208,7 +208,7 @@ func TestConfig_TimeoutEnvVar(t *testing.T) { //nolint:parallelsuitelint // t.Se
 	t.Run("loses to Timeout", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			start := time.Now()
-			tb := newRecordingTB()
+			tb := newRecordingTB(t.Context())
 			tb.run(func() { await.RequireTrue(tb, func() bool { return false }, await.Timeout(7*time.Second)) })
 			require.True(t, tb.Failed())
 			require.Equal(t, 7*time.Second, time.Since(start))

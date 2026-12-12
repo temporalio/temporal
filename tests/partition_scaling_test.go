@@ -74,7 +74,7 @@ func (s *PartitionScalingSuite) TestUp() {
 	})
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until partitions 0,1 have 5 tasks backlog")
@@ -96,7 +96,7 @@ func (s *PartitionScalingSuite) TestUp() {
 	stopTasks()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
@@ -115,7 +115,7 @@ func (s *PartitionScalingSuite) TestDown() {
 	})
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-5 have 5 tasks backlog")
@@ -137,7 +137,7 @@ func (s *PartitionScalingSuite) TestDown() {
 	capture := env.StartNamespaceMetricCapture()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
@@ -161,7 +161,7 @@ func (s *PartitionScalingSuite) TestUp_FromDC() {
 	env := testcore.NewEnv(t, scalerEnvOptions(3, scalerShrinkFast)...)
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until partitions 0,1,2 have 5 tasks backlog")
@@ -180,7 +180,7 @@ func (s *PartitionScalingSuite) TestUp_FromDC() {
 	stopTasks()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
@@ -193,7 +193,7 @@ func (s *PartitionScalingSuite) TestDown_FromDC() {
 	env := testcore.NewEnv(t, scalerEnvOptions(6, scalerShrinkFast)...)
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-5 have 5 tasks backlog")
@@ -215,7 +215,7 @@ func (s *PartitionScalingSuite) TestDown_FromDC() {
 	capture := env.StartNamespaceMetricCapture()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
@@ -241,13 +241,13 @@ func (s *PartitionScalingSuite) TestDown_AndStopPolling() {
 	})
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	capture := env.StartNamespaceMetricCapture()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	var polls map[int]int
@@ -299,7 +299,7 @@ func (s *PartitionScalingSuite) TestBacklog() {
 	})
 
 	t.Log("start sending 10 tasks/s without polling to build a backlog")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until backlog-based scaling has opened all 4 partitions (each has backlog)")
@@ -309,7 +309,7 @@ func (s *PartitionScalingSuite) TestBacklog() {
 	stopTasks()
 
 	t.Log("start background polls to drain")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all partitions drain (backlog releases, scaler shrinks target)")
@@ -333,7 +333,7 @@ func (s *PartitionScalingSuite) TestDisable_ToFewerPartitions() {
 	})
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until partitions 0-3 have 5 tasks backlog")
@@ -354,7 +354,7 @@ func (s *PartitionScalingSuite) TestDisable_ToFewerPartitions() {
 	capture := env.StartNamespaceMetricCapture()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all are drained (1,2,3 by forwarding to 0)")
@@ -381,7 +381,7 @@ func (s *PartitionScalingSuite) TestDisable_ToMorePartitions() {
 	})
 
 	t.Log("start sending 10 tasks/s")
-	stopTasks := scalerBackgroundTasks(env, 10)
+	stopTasks := s.scalerBackgroundTasks(env, 10)
 	defer stopTasks()
 
 	t.Log("wait until partition 0 has 5 tasks backlog")
@@ -402,7 +402,7 @@ func (s *PartitionScalingSuite) TestDisable_ToMorePartitions() {
 	capture := env.StartNamespaceMetricCapture()
 
 	t.Log("start background polls")
-	stopPolls := scalerBackgroundPolls(env, 3)
+	stopPolls := s.scalerBackgroundPolls(env, 3)
 	defer stopPolls()
 
 	t.Log("wait until all are drained")
@@ -439,7 +439,7 @@ func (s *PartitionScalingSuite) TestFairnessSwitch() {
 		})
 
 		t.Log("start sending 10 tasks/s")
-		stopTasks := scalerBackgroundTasks(env, 10)
+		stopTasks := s.scalerBackgroundTasks(env, 10)
 		defer stopTasks()
 
 		allParts := make([]int, high)
@@ -487,7 +487,7 @@ func (s *PartitionScalingSuite) TestFairnessSwitch() {
 		s.Equal(int32(high), res.GetScaleInfo().GetRead())
 
 		t.Log("start background polls")
-		stopPolls := scalerBackgroundPolls(env, 3)
+		stopPolls := s.scalerBackgroundPolls(env, 3)
 		defer stopPolls()
 
 		t.Log("wait until all are drained")
@@ -507,8 +507,8 @@ func (s *PartitionScalingSuite) TestFairnessSwitch() {
 	scaleUpThenSwitch(8, false)
 }
 
-func scalerBackgroundTasks(env *testcore.TestEnv, rate float32) func() {
-	ctx, cancel := context.WithCancel(context.Background())
+func (s *PartitionScalingSuite) scalerBackgroundTasks(env *testcore.TestEnv, rate float32) func() {
+	ctx, cancel := context.WithCancel(s.Context())
 
 	go func() {
 		t := time.NewTicker(time.Duration(float32(time.Second) / rate))
@@ -532,8 +532,8 @@ func scalerBackgroundTasks(env *testcore.TestEnv, rate float32) func() {
 	return cancel
 }
 
-func scalerBackgroundPolls(env *testcore.TestEnv, workers int) func() {
-	ctx, cancel := context.WithCancel(context.Background())
+func (s *PartitionScalingSuite) scalerBackgroundPolls(env *testcore.TestEnv, workers int) func() {
+	ctx, cancel := context.WithCancel(s.Context())
 
 	tp, tv := env.TaskPoller(), env.Tv()
 	for range workers {

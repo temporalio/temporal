@@ -2377,7 +2377,7 @@ func (s *WorkerDeploymentSuite) TestConcurrentPollers_ManyTaskQueues_RapidRoutin
 
 	// For each version send pollers regularly until all TQs are registered from DescribeVersion POV
 	for i := range numVersions {
-		pollCtx, cancelPollers := context.WithTimeout(context.Background(), 5*time.Minute)
+		pollCtx, cancelPollers := context.WithTimeout(s.Context(), 5*time.Minute)
 
 		sendPollers := func() {
 			for j := range numTaskQueues {
