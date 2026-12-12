@@ -23,6 +23,7 @@ import (
 //
 // Select communications, comma-ok receives, and receives from Done methods or
 // time.Time channels can use the bare operators.
+// The same walk dispatches select statements to checkSuiteSelect.
 func checkSuiteChannels(pass *analysis.Pass) {
 	for _, file := range pass.Files {
 		if !suiteTestFile(pass, file) {
@@ -34,6 +35,10 @@ func checkSuiteChannels(pass *analysis.Pass) {
 			sourceFile: pass.Fset.File(file.FileStart),
 		}
 		ast.PreorderStack(file, nil, func(node ast.Node, stack []ast.Node) bool {
+			if selectStmt, ok := node.(*ast.SelectStmt); ok {
+				checkSuiteSelect(pass, file, selectStmt, stack)
+				return true
+			}
 			operation, ok := classifySuiteChannelOperation(pass, node)
 			if !ok || selectCommunication(node, stack) {
 				return true
@@ -159,8 +164,16 @@ func suiteTestFile(pass *analysis.Pass, file *ast.File) bool {
 
 func exemptReceive(pass *analysis.Pass, receive *ast.UnaryExpr) bool {
 	// The type checker records a tuple for a receive used in a comma-ok assignment.
+	_, commaOK := pass.TypesInfo.TypeOf(receive).(*types.Tuple)
+	return commaOK || receiveIsExit(pass, receive)
+}
+
+func receiveIsExit(pass *analysis.Pass, receive *ast.UnaryExpr) bool {
 	result := pass.TypesInfo.TypeOf(receive)
-	if _, commaOK := result.(*types.Tuple); commaOK || isNamedType(result, "time", "Time") {
+	if tuple, ok := result.(*types.Tuple); ok {
+		result = tuple.At(0).Type()
+	}
+	if isNamedType(result, "time", "Time") {
 		return true
 	}
 	if call, ok := ast.Unparen(receive.X).(*ast.CallExpr); ok {
@@ -176,14 +189,27 @@ func selectCommunication(operation ast.Node, stack []ast.Node) bool {
 	for _, s := range slices.Backward(stack) {
 		switch parent := s.(type) {
 		case *ast.ParenExpr, *ast.AssignStmt, *ast.ExprStmt:
-			operation = parent
 		case *ast.CommClause:
-			return parent.Comm == operation
+			return selectCaseOperation(parent.Comm) == operation
 		default:
 			return false
 		}
 	}
 	return false
+}
+
+// selectCaseOperation returns the send or receive performed by a select case.
+func selectCaseOperation(comm ast.Stmt) ast.Node {
+	switch comm := comm.(type) {
+	case *ast.SendStmt:
+		return comm
+	case *ast.ExprStmt:
+		return ast.Unparen(comm.X)
+	case *ast.AssignStmt:
+		return ast.Unparen(comm.Rhs[0])
+	default:
+		return nil
+	}
 }
 
 // suiteChannelScope walks outward across each function boundary to check ownership.

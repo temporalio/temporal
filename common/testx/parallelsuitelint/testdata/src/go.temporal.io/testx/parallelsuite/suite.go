@@ -32,6 +32,8 @@ func (*Suite[T]) Await(func(T), ...await.Option)         {}
 func (*Suite[T]) AwaitTrue(func() bool, ...await.Option) {}
 func (*Suite[T]) Rcv[V any](<-chan V) V                  { var zero V; return zero }
 func (*Suite[T]) Snd[V any](chan<- V, V)                 {}
+func (*Suite[T]) TryRcv[V any](<-chan V) (V, bool)       { var zero V; return zero, false }
+func (*Suite[T]) TrySnd[V any](chan<- V, V) bool         { return false }
 
 type Scope interface {
 	Context() context.Context

@@ -1,4 +1,4 @@
-// Package parallelsuitelint checks parallelsuite ownership, style, channel operations and test entrypoints.
+// Package parallelsuitelint checks parallelsuite ownership, style, channel operations, selects and test entrypoints.
 //
 // Each check lives in its own file and documents the offending and expected code.
 //
@@ -29,6 +29,10 @@
 //
 //	value := <-ch    // reported: use s.Rcv(ch)
 //	ch <- value      // reported: use s.Snd(ch, value)
+//
+// The select check (check_suite_selects.go) applies in the same scopes.
+// A nonempty select needs a default or a receive from a Done method or time.Time channel.
+// Use s.TrySnd or s.TryRcv for a single bare send or receive with an empty default and empty case body.
 //
 // The testdata/src directory holds one package per check; its // want comments
 // are the executable form of these examples.
