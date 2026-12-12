@@ -2,6 +2,7 @@ package searchattribute
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"math/rand"
 	"sync"
@@ -11,12 +12,14 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/backoff"
 	"go.temporal.io/server/common/clock"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/headers"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/log/tag"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/util"
 )
 
 const (
@@ -160,30 +163,61 @@ func (m *managerImpl) refreshCacheLocked(saCache cache, now time.Time) (cache, e
 	return saCache, nil
 }
 
-// SaveSearchAttributes saves search attributes to cluster metadata.
-// indexName can be an empty string when Elasticsearch is not configured.
-func (m *managerImpl) SaveSearchAttributes(
+// UpdateSearchAttributes applies the changes to the current cluster metadata for the index.
+// Additions preserve the types of attributes already registered.
+func (m *managerImpl) UpdateSearchAttributes(
 	ctx context.Context,
 	indexName string,
-	newCustomSearchAttributes map[string]enumspb.IndexedValueType,
+	additions map[string]enumspb.IndexedValueType,
+	removals map[string]struct{},
 ) error {
+	policy := backoff.NewExponentialRetryPolicy(5 * time.Millisecond).
+		WithMaximumInterval(100 * time.Millisecond).
+		WithMaximumAttempts(8)
+	return backoff.ThrottleRetryContext(ctx, func(ctx context.Context) error {
+		snapshot, err := m.clusterMetadataManager.GetCurrentClusterMetadata(ctx)
+		if err != nil {
+			return err
+		}
+		defer m.cache.Store(cache{})
 
-	clusterMetadataResponse, err := m.clusterMetadataManager.GetCurrentClusterMetadata(ctx)
-	if err != nil {
-		return err
-	}
+		metadata := snapshot.ClusterMetadata
+		indexAttributes := metadata.GetIndexSearchAttributes()[indexName]
+		current := indexAttributes.GetCustomSearchAttributes()
+		updated := util.CloneMapNonNil(current)
+		for name, attributeType := range additions {
+			if _, exists := updated[name]; !exists {
+				updated[name] = attributeType
+			}
+		}
+		for name := range removals {
+			delete(updated, name)
+		}
+		if maps.Equal(current, updated) {
+			return nil
+		}
 
-	clusterMetadata := clusterMetadataResponse.ClusterMetadata
-	if clusterMetadata.IndexSearchAttributes == nil {
-		clusterMetadata.IndexSearchAttributes = map[string]*persistencespb.IndexSearchAttributes{indexName: nil}
-	}
-	clusterMetadata.IndexSearchAttributes[indexName] = &persistencespb.IndexSearchAttributes{CustomSearchAttributes: newCustomSearchAttributes}
-	_, err = m.clusterMetadataManager.SaveClusterMetadata(ctx, &persistence.SaveClusterMetadataRequest{
-		ClusterMetadata: clusterMetadata,
-		Version:         clusterMetadataResponse.Version,
+		if metadata.GetIndexSearchAttributes() == nil {
+			metadata.IndexSearchAttributes = make(map[string]*persistencespb.IndexSearchAttributes)
+		}
+		if indexAttributes == nil {
+			indexAttributes = &persistencespb.IndexSearchAttributes{}
+			metadata.IndexSearchAttributes[indexName] = indexAttributes
+		}
+		indexAttributes.CustomSearchAttributes = updated
+		applied, err := m.clusterMetadataManager.SaveClusterMetadata(ctx, &persistence.SaveClusterMetadataRequest{
+			ClusterMetadata: metadata,
+			Version:         snapshot.Version,
+		})
+		if err != nil {
+			return err
+		}
+		if !applied {
+			return serviceerror.NewUnavailable("search attribute update was not applied")
+		}
+		return nil
+	}, policy, func(err error) bool {
+		_, conflict := errors.AsType[*persistence.ConditionFailedError](err)
+		return conflict
 	})
-	// Flush local cache, even if there was an error, which is most likely version mismatch (=stale cache).
-	m.cache.Store(cache{})
-
-	return err
 }

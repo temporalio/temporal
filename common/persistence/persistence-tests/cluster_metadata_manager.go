@@ -384,6 +384,14 @@ func (s *ClusterMetadataManagerSuite) TestInitImmutableMetadataReadWrite() {
 	})
 	s.NoError(err)
 	s.True(thirdResp)
+
+	staleApplied, err := s.ClusterMetadataManager.SaveClusterMetadata(s.ctx, &p.SaveClusterMetadataRequest{
+		ClusterMetadata: getResp.ClusterMetadata,
+		Version:         getResp.Version,
+	})
+	s.ErrorAs(err, new(*p.ConditionFailedError))
+	s.False(staleApplied)
+
 	getResp, err = s.ClusterMetadataManager.GetClusterMetadata(s.ctx, &p.GetClusterMetadataRequest{ClusterName: clusterNameToPersist})
 	s.NoError(err)
 	s.NotNil(getResp)

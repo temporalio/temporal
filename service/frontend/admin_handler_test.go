@@ -1064,7 +1064,7 @@ func (s *adminHandlerSuite) Test_AddOrUpdateRemoteCluster_GetClusterMetadata_Err
 	s.Error(err)
 }
 
-func (s *adminHandlerSuite) Test_AddOrUpdateRemoteCluster_SaveClusterMetadata_Error() {
+func (s *adminHandlerSuite) TestAddOrUpdateRemoteClusterMetadataConflict() {
 	var rpcAddress = uuid.NewString()
 	var frontendHTTPAddress = uuid.NewString()
 	var clusterName = uuid.NewString()
@@ -1101,11 +1101,11 @@ func (s *adminHandlerSuite) Test_AddOrUpdateRemoteCluster_SaveClusterMetadata_Er
 			IsGlobalNamespaceEnabled: true,
 		},
 		Version: 0,
-	}).Return(false, fmt.Errorf("test error"))
+	}).Return(false, &persistence.ConditionFailedError{Msg: "version conflict"})
 	_, err := s.handler.AddOrUpdateRemoteCluster(context.Background(), &adminservice.AddOrUpdateRemoteClusterRequest{
 		FrontendAddress: rpcAddress,
 	})
-	s.Error(err)
+	s.Equal(serviceerror.NewUnavailable("version conflict"), err)
 }
 
 func (s *adminHandlerSuite) Test_AddOrUpdateRemoteCluster_SaveClusterMetadata_NotApplied_Error() {

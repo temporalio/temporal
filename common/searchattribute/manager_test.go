@@ -245,7 +245,7 @@ func (s *searchAttributesManagerSuite) TestGetSearchAttributesCache_RefreshIfAbs
 	s.Len(searchAttributes.Custom(), 1)
 }
 
-func (s *searchAttributesManagerSuite) TestSaveSearchAttributes_UpdateIndex() {
+func (s *searchAttributesManagerSuite) TestUpdateSearchAttributesAddsToIndex() {
 	s.mockClusterMetadataManager.EXPECT().GetCurrentClusterMetadata(gomock.Any()).Return(&persistence.GetClusterMetadataResponse{
 		ClusterMetadata: &persistencespb.ClusterMetadata{
 			IndexSearchAttributes: map[string]*persistencespb.IndexSearchAttributes{
@@ -262,18 +262,20 @@ func (s *searchAttributesManagerSuite) TestSaveSearchAttributes_UpdateIndex() {
 			IndexSearchAttributes: map[string]*persistencespb.IndexSearchAttributes{
 				"index-name": {
 					CustomSearchAttributes: map[string]enumspb.IndexedValueType{
-						"OrderId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"OrderId":    enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+						"OrderIdOld": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
 					}}},
 		},
 		Version: 1,
-	}).Return(false, nil)
+	}).Return(true, nil)
 
-	err := s.manager.SaveSearchAttributes(context.Background(), "index-name", map[string]enumspb.IndexedValueType{
-		"OrderId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-	})
+	err := s.manager.UpdateSearchAttributes(context.Background(), "index-name", map[string]enumspb.IndexedValueType{
+		"OrderId":    enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+		"OrderIdOld": enumspb.INDEXED_VALUE_TYPE_INT,
+	}, nil)
 	s.NoError(err)
 }
-func (s *searchAttributesManagerSuite) TestSaveSearchAttributes_NewIndex() {
+func (s *searchAttributesManagerSuite) TestUpdateSearchAttributesCreatesIndex() {
 	s.mockClusterMetadataManager.EXPECT().GetCurrentClusterMetadata(gomock.Any()).Return(&persistence.GetClusterMetadataResponse{
 		ClusterMetadata: &persistencespb.ClusterMetadata{
 			IndexSearchAttributes: map[string]*persistencespb.IndexSearchAttributes{
@@ -298,15 +300,15 @@ func (s *searchAttributesManagerSuite) TestSaveSearchAttributes_NewIndex() {
 					}}},
 		},
 		Version: 1,
-	}).Return(false, nil)
+	}).Return(true, nil)
 
-	err := s.manager.SaveSearchAttributes(context.Background(), "index-name", map[string]enumspb.IndexedValueType{
+	err := s.manager.UpdateSearchAttributes(context.Background(), "index-name", map[string]enumspb.IndexedValueType{
 		"OrderId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-	})
+	}, nil)
 	s.NoError(err)
 }
 
-func (s *searchAttributesManagerSuite) TestSaveSearchAttributesCache_EmptyIndex() {
+func (s *searchAttributesManagerSuite) TestUpdateSearchAttributesEmptyIndexName() {
 	s.mockClusterMetadataManager.EXPECT().GetCurrentClusterMetadata(gomock.Any()).Return(&persistence.GetClusterMetadataResponse{
 		ClusterMetadata: &persistencespb.ClusterMetadata{
 			IndexSearchAttributes: map[string]*persistencespb.IndexSearchAttributes{
@@ -331,10 +333,57 @@ func (s *searchAttributesManagerSuite) TestSaveSearchAttributesCache_EmptyIndex(
 					}}},
 		},
 		Version: 1,
-	}).Return(false, nil)
+	}).Return(true, nil)
 
-	err := s.manager.SaveSearchAttributes(context.Background(), "", map[string]enumspb.IndexedValueType{
+	err := s.manager.UpdateSearchAttributes(context.Background(), "", map[string]enumspb.IndexedValueType{
 		"OrderId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
-	})
+	}, nil)
 	s.NoError(err)
+}
+
+func (s *searchAttributesManagerSuite) TestUpdateSearchAttributesRetriesRemovalOnVersionConflict() {
+	const keyword = enumspb.INDEXED_VALUE_TYPE_KEYWORD
+	metadata := func(address string, attributes map[string]enumspb.IndexedValueType) *persistencespb.ClusterMetadata {
+		return &persistencespb.ClusterMetadata{
+			ClusterAddress: address,
+			IndexSearchAttributes: map[string]*persistencespb.IndexSearchAttributes{
+				"index":       {CustomSearchAttributes: attributes},
+				"other-index": {CustomSearchAttributes: map[string]enumspb.IndexedValueType{"Other": keyword}},
+			},
+		}
+	}
+	mock := s.mockClusterMetadataManager.EXPECT()
+	gomock.InOrder(
+		mock.GetCurrentClusterMetadata(gomock.Any()).Return(&persistence.GetClusterMetadataResponse{
+			ClusterMetadata: metadata("old-address", map[string]enumspb.IndexedValueType{"Remove": keyword, "Existing": keyword}),
+			Version:         1,
+		}, nil),
+		mock.SaveClusterMetadata(gomock.Any(), &persistence.SaveClusterMetadataRequest{
+			ClusterMetadata: metadata("old-address", map[string]enumspb.IndexedValueType{"Existing": keyword}),
+			Version:         1,
+		}).Return(false, &persistence.ConditionFailedError{Msg: "version conflict"}),
+		mock.GetCurrentClusterMetadata(gomock.Any()).Return(&persistence.GetClusterMetadataResponse{
+			ClusterMetadata: metadata("new-address", map[string]enumspb.IndexedValueType{"Remove": keyword, "Existing": keyword, "Added": keyword}),
+			Version:         2,
+		}, nil),
+		mock.SaveClusterMetadata(gomock.Any(), &persistence.SaveClusterMetadataRequest{
+			ClusterMetadata: metadata("new-address", map[string]enumspb.IndexedValueType{"Existing": keyword, "Added": keyword}),
+			Version:         2,
+		}).Return(true, nil),
+	)
+
+	s.NoError(s.manager.UpdateSearchAttributes(s.T().Context(), "index", nil, map[string]struct{}{"Remove": {}}))
+}
+
+func (s *searchAttributesManagerSuite) TestUpdateSearchAttributesRejectsUnappliedWrite() {
+	s.mockClusterMetadataManager.EXPECT().GetCurrentClusterMetadata(gomock.Any()).Return(&persistence.GetClusterMetadataResponse{
+		ClusterMetadata: &persistencespb.ClusterMetadata{},
+		Version:         1,
+	}, nil)
+	s.mockClusterMetadataManager.EXPECT().SaveClusterMetadata(gomock.Any(), gomock.Any()).Return(false, nil)
+
+	err := s.manager.UpdateSearchAttributes(s.T().Context(), "index", map[string]enumspb.IndexedValueType{
+		"OrderId": enumspb.INDEXED_VALUE_TYPE_KEYWORD,
+	}, nil)
+	s.ErrorContains(err, "search attribute update was not applied")
 }
