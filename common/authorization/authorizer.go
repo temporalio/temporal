@@ -9,6 +9,7 @@ import (
 
 	commonpb "go.temporal.io/api/common/v1"
 	"go.temporal.io/server/common/config"
+	"go.temporal.io/server/common/log"
 )
 
 const (
@@ -61,15 +62,21 @@ type hasNamespace interface {
 	GetNamespace() string
 }
 
-func GetAuthorizerFromConfig(config *config.Authorization) (Authorizer, error) {
+func GetAuthorizerFromConfig(cfg *config.Authorization, logger log.Logger) (Authorizer, error) {
 
-	switch strings.ToLower(config.Authorizer) {
+	switch strings.ToLower(cfg.Authorizer) {
 	case "":
 		return NewNoopAuthorizer(), nil
 	case "default":
 		return NewDefaultAuthorizer(), nil
+	case "audit":
+		sink, err := newLoggerAuditSink(logger, cfg.AuditFormat)
+		if err != nil {
+			return nil, err
+		}
+		return NewAuditAuthorizer(NewDefaultAuthorizer(), sink), nil
 	}
-	return nil, fmt.Errorf("unknown authorizer: %s", config.Authorizer)
+	return nil, fmt.Errorf("unknown authorizer: %s", cfg.Authorizer)
 }
 
 func IsNoopAuthorizer(authorizer Authorizer) bool {
