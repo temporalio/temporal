@@ -44,9 +44,11 @@ const (
 
 type (
 	StreamSender interface {
+		Start()
 		IsValid() bool
 		Key() ClusterShardKeyPair
 		Stop()
+		Wait()
 	}
 	StreamSenderImpl struct {
 		server                  historyservice.HistoryService_StreamWorkflowReplicationMessagesServer
