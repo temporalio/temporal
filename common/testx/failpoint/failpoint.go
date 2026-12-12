@@ -142,10 +142,10 @@ func (f *Failpoint[T]) execute(ctx context.Context, observers *observerHub, arg 
 	if config.action == ActionCall {
 		defer func() { list.enqueue(ctx, event, scope, nil) }()
 		value := config.callback(ctx, arg)
-		event.Err, _ = any(value).(error)
+		event.Err, _ = any(value).(error) //nolint:revive // a value that is not an error records no error
 		return value, nil
 	}
-	event.Err, _ = any(config.value).(error)
+	event.Err, _ = any(config.value).(error) //nolint:revive // a value that is not an error records no error
 	list.enqueue(ctx, event, scope, nil)
 	switch config.action {
 	case ActionReturn:
