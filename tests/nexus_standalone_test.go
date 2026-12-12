@@ -490,16 +490,18 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 		}
 		describeResultCh := make(chan describeResult, 1)
 
-		go func() {
-			resp, err := env.FrontendClient().DescribeNexusOperationExecution(s.Context(), &workflowservice.DescribeNexusOperationExecutionRequest{
+		pollCtx, cancel := context.WithCancel(s.Context())
+		defer cancel()
+		s.Go(func(s *NexusStandaloneTestSuite) {
+			resp, err := env.FrontendClient().DescribeNexusOperationExecution(pollCtx, &workflowservice.DescribeNexusOperationExecutionRequest{
 				Namespace:      env.Namespace().String(),
 				OperationId:    "test-op",
 				RunId:          startResp.RunId,
 				IncludeOutcome: true,
 				LongPollToken:  firstResp.GetLongPollToken(),
 			})
-			describeResultCh <- describeResult{resp: resp, err: err}
-		}()
+			s.Snd(describeResultCh, describeResult{resp: resp, err: err})
+		})
 
 		// Wait 1s to ensure the poll is still active.
 		select {
@@ -511,15 +513,15 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 
 		// Terminate the operation.
 		terminateErrCh := make(chan error, 1)
-		go func() {
-			_, err := env.FrontendClient().TerminateNexusOperationExecution(s.Context(), &workflowservice.TerminateNexusOperationExecutionRequest{
+		s.Go(func(s *NexusStandaloneTestSuite) {
+			_, err := env.FrontendClient().TerminateNexusOperationExecution(pollCtx, &workflowservice.TerminateNexusOperationExecutionRequest{
 				Namespace:   env.Namespace().String(),
 				OperationId: "test-op",
 				RunId:       startResp.RunId,
 				Reason:      "test termination",
 			})
-			terminateErrCh <- err
-		}()
+			s.Snd(terminateErrCh, err)
+		})
 
 		s.NoError(s.Rcv(terminateErrCh))
 
@@ -640,8 +642,10 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 		s.NoError(err)
 
 		pollerErrCh := make(chan error, 1)
-		go func() {
-			task, err := env.FrontendClient().PollNexusTaskQueue(s.Context(), &workflowservice.PollNexusTaskQueueRequest{
+		pollCtx, cancel := context.WithCancel(s.Context())
+		defer cancel()
+		s.Go(func(s *NexusStandaloneTestSuite) {
+			task, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
 				Namespace: env.Namespace().String(),
 				Identity:  "test-worker",
 				TaskQueue: &taskqueuepb.TaskQueue{
@@ -650,7 +654,7 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 				},
 			})
 			if err != nil {
-				pollerErrCh <- err
+				s.Snd(pollerErrCh, err)
 				return
 			}
 			expectedLink := commonnexus.ConvertLinkNexusOperationToNexusLink(&commonpb.Link_NexusOperation{
@@ -660,19 +664,19 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 			})
 			startRequest := task.GetRequest().GetStartOperation()
 			if len(startRequest.GetLinks()) != 1 {
-				pollerErrCh <- fmt.Errorf("expected 1 link, got %d", len(startRequest.GetLinks()))
+				s.Snd(pollerErrCh, fmt.Errorf("expected 1 link, got %d", len(startRequest.GetLinks())))
 				return
 			}
 			if startRequest.GetLinks()[0].GetUrl() != expectedLink.URL.String() {
-				pollerErrCh <- fmt.Errorf("unexpected link url: got %q want %q", startRequest.GetLinks()[0].GetUrl(), expectedLink.URL.String())
+				s.Snd(pollerErrCh, fmt.Errorf("unexpected link url: got %q want %q", startRequest.GetLinks()[0].GetUrl(), expectedLink.URL.String()))
 				return
 			}
 			if startRequest.GetLinks()[0].GetType() != expectedLink.Type {
-				pollerErrCh <- fmt.Errorf("unexpected link type: got %q want %q", startRequest.GetLinks()[0].GetType(), expectedLink.Type)
+				s.Snd(pollerErrCh, fmt.Errorf("unexpected link type: got %q want %q", startRequest.GetLinks()[0].GetType(), expectedLink.Type))
 				return
 			}
 
-			_, err = env.FrontendClient().RespondNexusTaskCompleted(s.Context(), &workflowservice.RespondNexusTaskCompletedRequest{
+			_, err = env.FrontendClient().RespondNexusTaskCompleted(pollCtx, &workflowservice.RespondNexusTaskCompletedRequest{
 				Namespace: env.Namespace().String(),
 				Identity:  "test-worker",
 				TaskToken: task.GetTaskToken(),
@@ -691,8 +695,8 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 					},
 				},
 			})
-			pollerErrCh <- err
-		}()
+			s.Snd(pollerErrCh, err)
+		})
 
 		s.EventuallyWithT(func(t *assert.CollectT) {
 			descResp, err := env.FrontendClient().DescribeNexusOperationExecution(s.Context(), &workflowservice.DescribeNexusOperationExecutionRequest{
@@ -1008,8 +1012,10 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 				s.NoError(err)
 
 				pollerErrCh := make(chan error, 1)
-				go func() {
-					task, err := env.FrontendClient().PollNexusTaskQueue(s.Context(), &workflowservice.PollNexusTaskQueueRequest{
+				pollCtx, cancel := context.WithCancel(s.Context())
+				defer cancel()
+				s.Go(func(s *NexusStandaloneTestSuite) {
+					task, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
 						Namespace: env.Namespace().String(),
 						Identity:  "test-worker",
 						TaskQueue: &taskqueuepb.TaskQueue{
@@ -1018,11 +1024,11 @@ func (s *NexusStandaloneTestSuite) TestDescribeStandaloneNexusOperation() {
 						},
 					})
 					if err != nil {
-						pollerErrCh <- err
+						s.Snd(pollerErrCh, err)
 						return
 					}
-					pollerErrCh <- tc.respond(s.Context(), env, task)
-				}()
+					s.Snd(pollerErrCh, tc.respond(pollCtx, env, task))
+				})
 
 				s.EventuallyWithT(func(t *assert.CollectT) {
 					descResp, err := env.FrontendClient().DescribeNexusOperationExecution(s.Context(), &workflowservice.DescribeNexusOperationExecutionRequest{
@@ -2178,16 +2184,18 @@ func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationPoll() {
 		pollResultCh := make(chan pollResult, 1)
 		pollStartedCh := make(chan struct{}, 1)
 
-		go func() {
-			pollStartedCh <- struct{}{}
-			resp, err := env.FrontendClient().PollNexusOperationExecution(s.Context(), &workflowservice.PollNexusOperationExecutionRequest{
+		pollCtx, cancel := context.WithCancel(s.Context())
+		defer cancel()
+		s.Go(func(s *NexusStandaloneTestSuite) {
+			s.Snd(pollStartedCh, struct{}{})
+			resp, err := env.FrontendClient().PollNexusOperationExecution(pollCtx, &workflowservice.PollNexusOperationExecutionRequest{
 				Namespace:   env.Namespace().String(),
 				OperationId: "test-op",
 				RunId:       startResp.RunId,
 				WaitStage:   enumspb.NEXUS_OPERATION_WAIT_STAGE_STARTED,
 			})
-			pollResultCh <- pollResult{resp: resp, err: err}
-		}()
+			s.Snd(pollResultCh, pollResult{resp: resp, err: err})
+		})
 
 		s.Rcv(pollStartedCh)
 
@@ -2291,21 +2299,23 @@ func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationPoll() {
 				pollResultCh := make(chan pollResult, 1)
 				pollStartedCh := make(chan struct{}, 1)
 
-				go func() {
+				pollCtx, cancel := context.WithCancel(s.Context())
+				defer cancel()
+				s.Go(func(s *NexusStandaloneTestSuite) {
 					runID := ""
 					if tc.withRunID {
 						runID = startResp.RunId
 					}
 
-					pollStartedCh <- struct{}{}
-					resp, err := env.FrontendClient().PollNexusOperationExecution(s.Context(), &workflowservice.PollNexusOperationExecutionRequest{
+					s.Snd(pollStartedCh, struct{}{})
+					resp, err := env.FrontendClient().PollNexusOperationExecution(pollCtx, &workflowservice.PollNexusOperationExecutionRequest{
 						Namespace:   env.Namespace().String(),
 						OperationId: "test-op",
 						RunId:       runID,
 						WaitStage:   enumspb.NEXUS_OPERATION_WAIT_STAGE_CLOSED,
 					})
-					pollResultCh <- pollResult{resp: resp, err: err}
-				}()
+					s.Snd(pollResultCh, pollResult{resp: resp, err: err})
+				})
 
 				s.Rcv(pollStartedCh)
 
@@ -2319,15 +2329,15 @@ func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationPoll() {
 
 				// Terminate the operation.
 				terminateErrCh := make(chan error, 1)
-				go func() {
-					_, err := env.FrontendClient().TerminateNexusOperationExecution(s.Context(), &workflowservice.TerminateNexusOperationExecutionRequest{
+				s.Go(func(s *NexusStandaloneTestSuite) {
+					_, err := env.FrontendClient().TerminateNexusOperationExecution(pollCtx, &workflowservice.TerminateNexusOperationExecutionRequest{
 						Namespace:   env.Namespace().String(),
 						OperationId: "test-op",
 						RunId:       startResp.RunId,
 						Reason:      "test termination",
 					})
-					terminateErrCh <- err
-				}()
+					s.Snd(terminateErrCh, err)
+				})
 
 				s.NoError(s.Rcv(terminateErrCh))
 
@@ -2402,8 +2412,10 @@ func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationPoll() {
 		s.NoError(err)
 
 		pollerErrCh := make(chan error, 1)
-		go func() {
-			task, err := env.FrontendClient().PollNexusTaskQueue(s.Context(), &workflowservice.PollNexusTaskQueueRequest{
+		pollCtx, cancel := context.WithCancel(s.Context())
+		defer cancel()
+		s.Go(func(s *NexusStandaloneTestSuite) {
+			task, err := env.FrontendClient().PollNexusTaskQueue(pollCtx, &workflowservice.PollNexusTaskQueueRequest{
 				Namespace: env.Namespace().String(),
 				Identity:  "test-worker",
 				TaskQueue: &taskqueuepb.TaskQueue{
@@ -2412,10 +2424,10 @@ func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationPoll() {
 				},
 			})
 			if err != nil {
-				pollerErrCh <- err
+				s.Snd(pollerErrCh, err)
 				return
 			}
-			_, err = env.FrontendClient().RespondNexusTaskFailed(s.Context(), &workflowservice.RespondNexusTaskFailedRequest{
+			_, err = env.FrontendClient().RespondNexusTaskFailed(pollCtx, &workflowservice.RespondNexusTaskFailedRequest{
 				Namespace: env.Namespace().String(),
 				Identity:  "test-worker",
 				TaskToken: task.GetTaskToken(),
@@ -2426,8 +2438,8 @@ func (s *NexusStandaloneTestSuite) TestStandaloneNexusOperationPoll() {
 					},
 				},
 			})
-			pollerErrCh <- err
-		}()
+			s.Snd(pollerErrCh, err)
+		})
 
 		s.EventuallyWithT(func(t *assert.CollectT) {
 			pollResp, err := env.FrontendClient().PollNexusOperationExecution(s.Context(), &workflowservice.PollNexusOperationExecutionRequest{

@@ -4733,26 +4733,28 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 		activityPollDone := make(chan struct{})
 		var describeResp *workflowservice.DescribeActivityExecutionResponse
 		var describeErr error
+		pollCtx, cancelPoll := context.WithCancel(s.Context())
+		defer cancelPoll()
 
-		go func() {
+		s.Go(func(s *standaloneActivityTestSuite) {
 			defer close(activityPollDone)
 			// Second poll uses token and therefore waits for a state transition
-			describeResp, describeErr = env.FrontendClient().DescribeActivityExecution(s.Context(), &workflowservice.DescribeActivityExecutionRequest{
+			describeResp, describeErr = env.FrontendClient().DescribeActivityExecution(pollCtx, &workflowservice.DescribeActivityExecutionRequest{
 				Namespace:     env.Namespace().String(),
 				ActivityId:    activityID,
 				RunId:         startResp.RunId,
 				IncludeInput:  true,
 				LongPollToken: firstDescribeResp.LongPollToken,
 			})
-		}()
+		})
 
 		// TODO(dan): race here: subscription might not be established yet
 
 		// Worker picks up activity task, triggering transition (via RecordActivityTaskStarted)
-		go func() {
-			_, err := env.pollActivityTaskQueue(metadata.NewOutgoingContext(s.Context(), metadata.MD{}), taskQueue.Name)
-			taskQueuePollErr <- err
-		}()
+		s.Go(func(s *standaloneActivityTestSuite) {
+			_, err := env.pollActivityTaskQueue(metadata.NewOutgoingContext(pollCtx, metadata.MD{}), taskQueue.Name)
+			s.Snd(taskQueuePollErr, err)
+		})
 
 		select {
 		case <-activityPollDone:
@@ -4796,7 +4798,7 @@ func (s *standaloneActivityTestSuite) TestDescribeActivityExecution() {
 			t.Fatal("DescribeActivityExecution timed out")
 		}
 
-		err = <-taskQueuePollErr
+		err = s.Rcv(taskQueuePollErr)
 		require.NoError(t, err)
 	})
 

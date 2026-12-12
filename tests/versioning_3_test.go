@@ -4580,7 +4580,7 @@ func (s *Versioning3Suite) TestVersionedQueueUnload() {
 
 	// Ensure the default queue is loaded by sending long polls for user data for 10 seconds
 	keepAliveDone := make(chan struct{})
-	go func() {
+	s.Go(func(s *Versioning3Suite) {
 		defer close(keepAliveDone)
 		ticker := time.NewTicker(1 * time.Second)
 		defer ticker.Stop()
@@ -4603,7 +4603,7 @@ func (s *Versioning3Suite) TestVersionedQueueUnload() {
 				return
 			}
 		}
-	}()
+	})
 
 	// Wait for 10 seconds
 	s.Rcv(keepAliveDone)
