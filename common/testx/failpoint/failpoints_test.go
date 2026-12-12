@@ -63,20 +63,20 @@ func (s *failpointSuite) TestTrip() {
 		},
 		{
 			name:       "matching dimension",
-			registered: []failpoint.Matcher{tenant.Matches("t1")},
-			scope:      failpoint.Scope{tenant.Is("t1")},
+			registered: []failpoint.Matcher{tenant.Matches("acme")},
+			scope:      failpoint.Scope{tenant.Is("acme")},
 			want:       true,
 		},
 		{
 			name:       "any scope applies to a scope that nothing matches",
-			registered: []failpoint.Matcher{failpoint.AnyScope, tenant.Matches("t1")},
-			scope:      failpoint.Scope{tenant.Is("t2")},
+			registered: []failpoint.Matcher{failpoint.AnyScope, tenant.Matches("acme")},
+			scope:      failpoint.Scope{tenant.Is("globex")},
 			want:       true,
 		},
 		{
 			name:       "the value of the dimension differs",
-			registered: []failpoint.Matcher{tenant.Matches("t1")},
-			scope:      failpoint.Scope{tenant.Is("t2")},
+			registered: []failpoint.Matcher{tenant.Matches("acme")},
+			scope:      failpoint.Scope{tenant.Is("globex")},
 		},
 		{
 			name:       "another dimension with the same value",
@@ -85,12 +85,12 @@ func (s *failpointSuite) TestTrip() {
 		},
 		{
 			name:       "a call without scope does not see scoped failpoints",
-			registered: []failpoint.Matcher{tenant.Matches("t1")},
+			registered: []failpoint.Matcher{tenant.Matches("acme")},
 		},
 		{
 			name:       "the matcher matches one of several pairs",
 			registered: []failpoint.Matcher{region.Matches("eu")},
-			scope:      failpoint.Scope{tenant.Is("t1"), region.Is("eu")},
+			scope:      failpoint.Scope{tenant.Is("acme"), region.Is("eu")},
 			want:       true,
 		},
 	} {
@@ -110,10 +110,10 @@ func (s *failpointSuite) TestTrip() {
 		anyScope := failpoint.New(testSwitch)
 		anyScope.On()
 		registry.Set(anyScope, failpoint.AnyScope)
-		registry.Set(failpoint.New(testSwitch), tenant.Matches("t1"))
+		registry.Set(failpoint.New(testSwitch), tenant.Matches("acme"))
 
-		s.False(testSwitch.Trip(registry, tenant.Is("t1")))
-		s.True(testSwitch.Trip(registry, tenant.Is("t2")))
+		s.False(testSwitch.Trip(registry, tenant.Is("acme")))
+		s.True(testSwitch.Trip(registry, tenant.Is("globex")))
 	})
 
 	s.Run("ignores the failpoints of other keys", func(s *failpointSuite) {
@@ -141,7 +141,7 @@ func (s *failpointSuite) TestRecordMisses() {
 		if record {
 			fp.RecordMisses()
 		}
-		registry.Set(fp, tenant.Matches("t1"))
+		registry.Set(fp, tenant.Matches("acme"))
 		return registry, fp
 	}
 	missed := func(fp *failpoint.SwitchFailpoint) []string {
@@ -151,25 +151,25 @@ func (s *failpointSuite) TestRecordMisses() {
 
 	s.Run("remembers the scopes that no registration applies to, once each, in order", func(s *failpointSuite) {
 		registry, fp := registerFor(true)
-		for _, id := range []string{"t2", "t3", "t2"} {
+		for _, id := range []string{"globex", "initech", "globex"} {
 			s.False(testSwitch.Trip(registry, tenant.Is(id)))
 		}
 		s.False(testSwitch.Trip(registry))
 		scopes, truncated := fp.MissedScopes()
-		s.Equal([]string{"tenant=t2", "tenant=t3", "no scope"}, scopes)
+		s.Equal([]string{"tenant=globex", "tenant=initech", "no scope"}, scopes)
 		s.False(truncated)
 	})
 
 	s.Run("an execution that a registration applies to is not a miss", func(s *failpointSuite) {
 		registry, fp := registerFor(true)
-		s.True(testSwitch.Trip(registry, tenant.Is("t1")))
+		s.True(testSwitch.Trip(registry, tenant.Is("acme")))
 		s.Empty(missed(fp))
 	})
 
 	s.Run("a registration without a matcher applies to every scope", func(s *failpointSuite) {
 		registry, fp := registerFor(true)
 		registry.Set(failpoint.New(testSwitch).On(), failpoint.AnyScope)
-		s.True(testSwitch.Trip(registry, tenant.Is("t2")))
+		s.True(testSwitch.Trip(registry, tenant.Is("globex")))
 		s.Empty(missed(fp))
 	})
 
@@ -197,7 +197,7 @@ func (s *failpointSuite) TestRecordMisses() {
 
 	s.Run("records nothing unless asked", func(s *failpointSuite) {
 		registry, fp := registerFor(false)
-		s.False(testSwitch.Trip(registry, tenant.Is("t2")))
+		s.False(testSwitch.Trip(registry, tenant.Is("globex")))
 		s.Empty(missed(fp))
 	})
 }
@@ -221,7 +221,7 @@ func TestTripWithoutMatchDoesNotAllocate(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			allocs := testing.AllocsPerRun(100, func() {
-				_ = testSwitch.Trip(tc.registry, tenant.Is("t1"), region.Is("eu"))
+				_ = testSwitch.Trip(tc.registry, tenant.Is("acme"), region.Is("eu"))
 			})
 			require.Zero(t, allocs)
 		})

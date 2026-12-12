@@ -64,17 +64,17 @@ A call without a scope only sees failpoints without a matcher.
 
 A failpoint for one scope takes priority over the general one, even if it is off, so an off failpoint
 leaves a tenant out of one that applies to everyone. With a general failpoint that is on, and one for
-`t1` that is off:
+`acme` that is off:
 
 ```go
 failpointtest.Inject(t, registry, SkipCache).On()
-failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("t1")))
+failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("acme")))
 ```
 
 | Call | Failpoint that applies | `Trip` returns |
 | --- | --- | --- |
-| `SkipCache.Trip(registry, Tenant.Is("t1"))` | the one for `t1` | false |
-| `SkipCache.Trip(registry, Tenant.Is("t2"))` | the general one | true |
+| `SkipCache.Trip(registry, Tenant.Is("acme"))` | the one for `acme` | false |
+| `SkipCache.Trip(registry, Tenant.Is("globex"))` | the general one | true |
 | `SkipCache.Trip(registry)` | the general one | true |
 
 ## Trip it in a test
@@ -83,9 +83,9 @@ failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches
 registry := failpoint.NewRegistry()
 svc := NewService(registry)
 
-fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("t1"))).On()
+fp := failpointtest.Inject(t, registry, SkipCache, failpointtest.Scoped(Tenant.Matches("acme"))).On()
 
-// svc.Load now takes the uncached path for tenant t1.
+// svc.Load now takes the uncached path for tenant acme.
 ```
 
 `failpointtest.Inject` removes the failpoint when the test ends, and fails the test if the failpoint
