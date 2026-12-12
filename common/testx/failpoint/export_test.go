@@ -11,5 +11,5 @@ func (f *SwitchFailpoint) IsOn() bool {
 
 // UndeclaredSwitch returns a key that no NewSwitch declared, for tests of the failpoint mechanics.
 func UndeclaredSwitch(name string) Switch {
-	return Switch{name: name}
+	return Switch{keyBase{name: name}}
 }

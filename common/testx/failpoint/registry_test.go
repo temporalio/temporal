@@ -1,6 +1,7 @@
 package failpoint_test
 
 import (
+	"errors"
 	"sync"
 	"testing"
 
@@ -124,6 +125,27 @@ func (s *registrySuite) TestLookupSpecificity() {
 			s.Equal(tc.wantFires, fires)
 		})
 	}
+}
+
+// A switch and a fault key can have the same name. Each one only sees its own registration.
+func (s *registrySuite) TestSwitchAndFaultWithSameName() {
+	registry := failpoint.NewRegistry()
+	// A switch with the same name as the fault key, turned on.
+	switchKey := failpoint.UndeclaredSwitch(testFault.Name())
+	switchFP := failpoint.New(switchKey).On()
+	// The fault key is set to return an error.
+	faultFP := failpoint.New(testFault)
+	faultErr := errors.New("fault error")
+	faultFP.Return(faultErr)
+	registry.Set(switchFP, failpoint.AnyScope)
+	registry.Set(faultFP, failpoint.AnyScope)
+
+	// Each key finds its own failpoint.
+	s.Same(switchFP, registry.Get(switchKey, failpoint.AnyScope))
+	s.Same(faultFP, registry.Get(testFault, failpoint.AnyScope))
+	// Trip uses the switch. Fail uses the fault key.
+	s.True(switchKey.Trip(registry))
+	s.ErrorIs(testFault.Fail(s.Context(), registry), faultErr)
 }
 
 func (s *registrySuite) TestSetRejectsNilAndEmptyKey() {

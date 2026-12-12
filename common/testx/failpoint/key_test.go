@@ -15,24 +15,43 @@ func TestKeySuite(t *testing.T) {
 	parallelsuite.Run(t, &keySuite{})
 }
 
-func (s *keySuite) TestKey() {
-	s.Equal("test.switch", testSwitch.Name())
-	s.Equal("test.switch", testSwitch.String())
-	s.Equal("test key", testSwitch.Description())
-	s.Empty(failpoint.UndeclaredSwitch("test.undeclared").Description())
+func (s *keySuite) TestSwitch() {
+	s.Run("accessors", func(s *keySuite) {
+		s.Equal([3]string{"test.switch", "test.switch", "test key"},
+			[3]string{testSwitch.Name(), testSwitch.String(), testSwitch.Description()})
+		s.Empty(failpoint.UndeclaredSwitch("test.undeclared").Description())
+	})
+	for _, tc := range []struct {
+		name, key, description string
+	}{
+		{name: "duplicate name", key: "test.switch", description: "test key"},
+		{name: "empty name", description: "test key"},
+		{name: "wildcard in the name", key: "test.*", description: "test key"},
+		{name: "empty description", key: "test.undescribed"},
+	} {
+		s.Run(tc.name+" panics", func(s *keySuite) {
+			s.Panics(func() { failpoint.NewSwitch(tc.key, tc.description) })
+		})
+	}
 }
 
-func (s *keySuite) TestNewSwitchPanics() {
-	s.Run("duplicate name", func(s *keySuite) {
-		s.Panics(func() { failpoint.NewSwitch("test.switch", "test key") })
+func (s *keySuite) TestFaultKey() {
+	s.Run("accessors", func(s *keySuite) {
+		s.Equal([3]string{"test.fault", "test.fault", "test fault key"},
+			[3]string{testFault.Name(), testFault.String(), testFault.Description()})
+		s.Empty(failpoint.FaultKey{}.Description())
 	})
-	s.Run("empty name", func(s *keySuite) {
-		s.Panics(func() { failpoint.NewSwitch("", "test key") })
-	})
-	s.Run("wildcard in the name", func(s *keySuite) {
-		s.Panics(func() { failpoint.NewSwitch("test.*", "test key") })
-	})
-	s.Run("empty description", func(s *keySuite) {
-		s.Panics(func() { failpoint.NewSwitch("test.undescribed", "") })
-	})
+	for _, tc := range []struct {
+		name, key, description string
+	}{
+		{name: "duplicate switch name", key: "test.switch", description: "test key"},
+		{name: "duplicate fault name", key: "test.fault", description: "test key"},
+		{name: "empty name", description: "test key"},
+		{name: "wildcard in the name", key: "test.*", description: "test key"},
+		{name: "empty description", key: "test.undescribed.fault"},
+	} {
+		s.Run(tc.name+" panics", func(s *keySuite) {
+			s.Panics(func() { failpoint.NewFaultKey(tc.key, tc.description) })
+		})
+	}
 }
