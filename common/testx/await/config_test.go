@@ -93,13 +93,6 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 				want: gaps(100, 200, 400, 800),
 			},
 			{name: "RequireTrue", poll: requireTrue(), want: gaps(100, 200, 400, 800)},
-			{
-				name: "zero interval in a formatted variant",
-				poll: func(_ context.Context, tb *recordingTB, attempt func() bool) {
-					await.RequireTruef(tb, attempt, time.Hour, 0, "waiting")
-				},
-				want: gaps(100, 200, 400, 800),
-			},
 		})
 	})
 
@@ -125,13 +118,6 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 				name: "the last option wins",
 				poll: requireTrue(await.PollBackoff(time.Second), nil, await.PollFixed(40*time.Millisecond)),
 				want: gaps(40, 40, 40, 40),
-			},
-			{
-				name: "a positional interval is fixed",
-				poll: func(_ context.Context, tb *recordingTB, attempt func() bool) {
-					await.RequireTruef(tb, attempt, time.Hour, 500*time.Millisecond, "waiting")
-				},
-				want: gaps(500, 500, 500, 500),
 			},
 		})
 	})
@@ -159,11 +145,6 @@ func TestConfig_PollInterval(t *testing.T) { //nolint:parallelsuitelint // t.Set
 		})
 		t.Run("non-positive PollFixed", func(t *testing.T) {
 			require.PanicsWithValue(t, "await: non-positive fixed poll interval 0s", func() { await.PollFixed(0) })
-		})
-		t.Run("negative formatted variant", func(t *testing.T) {
-			require.PanicsWithValue(t, "await: negative poll interval -1ms", func() {
-				await.RequireTruef(newRecordingTB(), func() bool { return true }, time.Second, -time.Millisecond, "waiting")
-			})
 		})
 	})
 }

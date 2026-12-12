@@ -3309,7 +3309,7 @@ func (s *AdvancedVisibilitySuite) updateMaxResultWindow(env *testcore.TestEnv) {
 	s.NoError(err)
 	s.True(acknowledged)
 
-	s.Awaitf(
+	s.Await(
 		func(s *AdvancedVisibilitySuite) {
 			settings, err := esClient.IndexGetSettings(s.Context(), esConfig.GetVisibilityIndex())
 			s.NoError(err)
@@ -3319,10 +3319,10 @@ func (s *AdvancedVisibilitySuite) updateMaxResultWindow(env *testcore.TestEnv) {
 			s.True(ok)
 			s.Equal(strconv.Itoa(testcore.DefaultPageSize), maxResultWindow)
 		},
-		testcore.WaitForESToSettle,
-		esPollInterval,
-		"ES max result window size hasn't reach target size within %v",
-		testcore.WaitForESToSettle,
+		testcore.AwaitESToSettle,
+		await.PollFixed(esPollInterval),
+		await.Messagef("ES max result window size hasn't reach target size within %v",
+			testcore.WaitForESToSettle),
 	)
 }
 

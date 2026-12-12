@@ -488,6 +488,12 @@ func (db *taskQueueDB) SetOtherHasTasks(ctx context.Context, value bool) error {
 	return db.updateTaskQueueLocked(ctx, false)
 }
 
+func (db *taskQueueDB) getScaleState() *persistencespb.PartitionScaleState {
+	db.Lock()
+	defer db.Unlock()
+	return db.scaleState
+}
+
 // UpdateScaleState sets the partition scale state (in memory). If syncToDB is true, it also tries to persist it to the DB.
 // If syncToDB is false, ctx is not used.
 func (db *taskQueueDB) UpdateScaleState(ctx context.Context, scaleState *persistencespb.PartitionScaleState, syncToDB bool) error {
