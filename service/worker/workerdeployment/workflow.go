@@ -142,7 +142,7 @@ func shouldUseVersionDemotionSignal(
 	return enabled, nil
 }
 
-func (d *WorkflowRunner) listenToSignals(ctx workflow.Context) {
+func (d *WorkflowRunner) registerSignalHandlers(ctx workflow.Context) {
 	forceCANSignalChannel := workflow.GetSignalChannel(ctx, ForceCANSignalName)
 	syncVersionSummaryChannel := workflow.GetSignalChannel(ctx, SyncVersionSummarySignal)
 	propagationCompleteChannel := workflow.GetSignalChannel(ctx, PropagationCompleteSignal)
@@ -176,11 +176,6 @@ func (d *WorkflowRunner) listenToSignals(ctx workflow.Context) {
 		d.handlePropagationComplete(completion)
 		d.setStateChanged()
 	})
-
-	// Keep waiting for signals, when it's time to CaN the main goroutine will exit.
-	for {
-		d.signalHandler.signalSelector.Select(ctx)
-	}
 }
 
 // syncVersionSummary ensures the version summary in the deployment workflow stays consistent
@@ -432,35 +427,20 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 		return err
 	}
 
-	// Listen to signals in a different goroutine to make business logic clearer
-	workflow.Go(ctx, d.listenToSignals)
-
-	// Wait until we can continue as new or are cancelled. The workflow will continue-as-new iff
-	// there are no pending updates/signals and the state has changed.
-	err = workflow.Await(ctx, func() bool {
-		canContinue := d.deleteDeployment || // deployment is deleted -> it's ok to drop all signals and updates.
-			// There is no pending signal or update, but the state is dirty or forceCaN is requested:
-			(!d.signalHandler.signalSelector.HasPending() && d.signalHandler.processingSignals == 0 && workflow.AllHandlersFinished(ctx) &&
-				(d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested()))
-
-		// TODO(carlydf): remove verbose logging
-		if canContinue {
-			d.logger.Info("Workflow can continue as new",
-				"workflow_id", workflow.GetInfo(ctx).WorkflowExecution.ID,
-				"run_id", workflow.GetInfo(ctx).WorkflowExecution.RunID,
-				"delete_deployment", d.deleteDeployment,
-				"has_pending_signals", d.signalHandler.signalSelector.HasPending(),
-				"processing_signals", d.signalHandler.processingSignals,
-				"all_handlers_finished", workflow.AllHandlersFinished(ctx),
-				"force_can", d.forceCAN,
-				"state_changed", d.stateChanged,
-				"routing_config", d.State.GetRoutingConfig())
-		}
-		return canContinue
-	})
-	if err != nil {
+	if err := d.waitForSignalsAndUpdates(ctx); err != nil {
 		return err
 	}
+
+	d.logger.Info("Workflow can continue as new",
+		"workflow_id", workflow.GetInfo(ctx).WorkflowExecution.ID,
+		"run_id", workflow.GetInfo(ctx).WorkflowExecution.RunID,
+		"delete_deployment", d.deleteDeployment,
+		"has_pending_signals", d.signalHandler.signalSelector.HasPending(),
+		"processing_signals", d.signalHandler.processingSignals,
+		"all_handlers_finished", workflow.AllHandlersFinished(ctx),
+		"force_can", d.forceCAN,
+		"state_changed", d.stateChanged,
+		"routing_config", d.State.GetRoutingConfig())
 
 	if d.deleteDeployment {
 		return nil
@@ -490,6 +470,41 @@ func (d *WorkflowRunner) run(ctx workflow.Context) error {
 		d.State = d.overrideState
 	}
 	return workflow.NewContinueAsNewError(ctx, WorkerDeploymentWorkflowType, d.WorkerDeploymentWorkflowArgs)
+}
+
+func (d *WorkflowRunner) waitForSignalsAndUpdates(ctx workflow.Context) error {
+	selector := d.signalHandler.signalSelector
+	inlineSignals := workflow.GetVersion(ctx, "deployment-inline-signals", workflow.DefaultVersion, 0) != workflow.DefaultVersion
+	if inlineSignals {
+		d.registerSignalHandlers(ctx)
+	} else {
+		// Preserve signal scheduling for histories recorded before the change.
+		workflow.Go(ctx, func(ctx workflow.Context) {
+			d.registerSignalHandlers(ctx)
+			for {
+				selector.Select(ctx)
+			}
+		})
+	}
+
+	for {
+		err := workflow.Await(ctx, func() bool {
+			if d.deleteDeployment {
+				return true
+			}
+			if selector.HasPending() {
+				return inlineSignals
+			}
+			return d.signalHandler.processingSignals == 0 && workflow.AllHandlersFinished(ctx) &&
+				(d.forceCAN || d.stateChanged || workflow.GetInfo(ctx).GetContinueAsNewSuggested())
+		})
+		if err != nil || d.deleteDeployment || !inlineSignals || !selector.HasPending() {
+			return err
+		}
+		// A blocked Select in another coroutine can reserve a signal before its handler runs.
+		// Handle it here so its state changes precede the Continue-As-New snapshot.
+		selector.Select(ctx)
+	}
 }
 
 func (d *WorkflowRunner) preUpdateChecks(ctx workflow.Context) error {
