@@ -21,8 +21,14 @@ func getCommands(
 	taskCategoryRegistry tasks.TaskCategoryRegistry,
 	prompterFactory PrompterFactory,
 	taskBlobEncoder TaskBlobEncoder,
+	namespaceReplicationOptions namespaceReplicationOptions,
 ) []*cli.Command {
 	return []*cli.Command{
+		{
+			Name:        "namespace",
+			Usage:       "Run admin operations on namespaces",
+			Subcommands: newNamespaceReplicationCommands(clientFactory, namespaceReplicationOptions, prompterFactory),
+		},
 		{
 			Name:        "execution",
 			Aliases:     []string{"e", "w", "workflow"},
@@ -273,7 +279,11 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 				},
 				&cli.StringFlag{
 					Name:  FlagVisibilityQuery,
-					Usage: "Visibility query to select workflows",
+					Usage: "Visibility query to select workflows. With --all-namespaces, the query cannot filter on custom search attributes; only system and predefined search attributes are supported. Set an accurate query (e.g. WorkflowType, TaskQueue, StartTime) so only the necessary executions are selected",
+				},
+				&cli.BoolFlag{
+					Name:  FlagAllNamespaces,
+					Usage: "Select executions in all namespaces, including temporal-system; requires --query. --namespace, TEMPORAL_CLI_NAMESPACE, --workflow-id and --run-id are ignored",
 				},
 				&cli.StringFlag{
 					Name:  FlagReason,
@@ -342,6 +352,10 @@ func newAdminExecutionCommands(clientFactory ClientFactory, prompterFactory Prom
 			Aliases: []string{"del"},
 			Usage:   "Delete current workflow execution and the mutableState record",
 			Flags: []cli.Flag{
+				&cli.StringFlag{
+					Name:  FlagNamespaceID,
+					Usage: "Namespace ID. Use it to delete leftover data of a namespace that no longer exists",
+				},
 				&cli.StringFlag{
 					Name:    FlagWorkflowID,
 					Aliases: FlagWorkflowIDAlias,

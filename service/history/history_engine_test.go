@@ -19,9 +19,11 @@ import (
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	protocolpb "go.temporal.io/api/protocol/v1"
 	querypb "go.temporal.io/api/query/v1"
 	"go.temporal.io/api/serviceerror"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/adminservice/v1"
 	clockspb "go.temporal.io/server/api/clock/v1"
@@ -58,8 +60,10 @@ import (
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/searchattribute"
 	"go.temporal.io/server/common/searchattribute/sadefs"
+	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/tasktoken"
 	"go.temporal.io/server/common/testing/protorequire"
+	"go.temporal.io/server/common/testing/protoutils"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/api"
 	"go.temporal.io/server/service/history/api/getworkflowexecutionrawhistoryv2"
@@ -269,33 +273,51 @@ func (s *engineSuite) TearDownTest() {
 }
 
 func (s *engineSuite) TestGetMutableStateSync() {
-	ctx := context.Background()
+	for _, exclusiveWorker := range []bool{false, true} {
+		name := "ordinary"
+		if exclusiveWorker {
+			name = "exclusive worker"
+		}
+		s.Run(name, func() {
+			ctx := s.T().Context()
+			execution := commonpb.WorkflowExecution{
+				WorkflowId: s.T().Name(),
+				RunId:      tests.RunID,
+			}
+			taskqueue := "testTaskQueue"
+			identity := "testIdentity"
 
-	execution := commonpb.WorkflowExecution{
-		WorkflowId: "test-get-workflow-execution-event-id",
-		RunId:      tests.RunID,
+			ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
+				execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
+			wt := addWorkflowTaskScheduledEvent(ms)
+			addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
+			var expectedSessionState *persistencespb.SessionState
+			if exclusiveWorker {
+				expectedSessionState = &persistencespb.SessionState{ExclusiveWorker: true}
+				s.Require().NoError(ms.BindExclusiveWorker("S"))
+			}
+			wfMs := workflow.TestCloneToProto(ctx, ms)
+			gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil)
+
+			request := &historyservice.GetMutableStateRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				Execution:   &execution,
+			}
+			response, err := s.historyEngine.GetMutableState(ctx, request)
+			s.Require().NoError(err)
+			s.Equal(int64(4), response.GetNextEventId())
+			s.Equal(tests.RunID, response.GetFirstExecutionRunId())
+			protorequire.ProtoEqual(s.T(), expectedSessionState, response.GetSessionState())
+			if exclusiveWorker {
+				response.GetSessionState().ExclusiveWorker = false
+				response, err = s.historyEngine.GetMutableState(ctx, request)
+				s.Require().NoError(err)
+				protorequire.ProtoEqual(s.T(), expectedSessionState, response.GetSessionState())
+			}
+		})
 	}
-	taskqueue := "testTaskQueue"
-	identity := "testIdentity"
-
-	ms := workflow.TestLocalMutableState(s.historyEngine.shardContext, s.eventsCache, tests.LocalNamespaceEntry,
-		execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
-	addWorkflowExecutionStartedEvent(ms, &execution, "wType", taskqueue, payloads.EncodeString("input"), 100*time.Second, 50*time.Second, 200*time.Second, identity)
-	wt := addWorkflowTaskScheduledEvent(ms)
-	addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, taskqueue, identity)
-	wfMs := workflow.TestCloneToProto(context.Background(), ms)
-	gweResponse := &persistence.GetWorkflowExecutionResponse{State: wfMs}
-	// right now the next event ID is 4
-	s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(gweResponse, nil)
-
-	// test get the next event ID instantly
-	response, err := s.historyEngine.GetMutableState(ctx, &historyservice.GetMutableStateRequest{
-		NamespaceId: tests.NamespaceID.String(),
-		Execution:   &execution,
-	})
-	s.Nil(err)
-	s.Equal(int64(4), response.GetNextEventId())
-	s.Equal(tests.RunID, response.GetFirstExecutionRunId())
 }
 
 func (s *engineSuite) TestGetMutableState_IntestRunID() {
@@ -708,6 +730,86 @@ func (s *engineSuite) TestQueryWorkflow_DirectlyThroughMatching() {
 	contextTaskQueue, ok := contextutil.ContextMetadataGet(ctx, contextutil.MetadataKeyWorkflowTaskQueue)
 	s.True(ok, "context task queue must be set")
 	s.Equal(taskqueue, contextTaskQueue)
+}
+
+/*
+TestSessionQuery tests queries for a workflow bound to worker S, exclusively or not:
+1. Load the persisted workflow binding and issue a query with a caller deadline.
+2. Send exactly one query to sticky queue S while preserving that deadline.
+3. Return the result or Matching error without changing the workflow. Only when a multi-session S is dead is the query
+retried on the normal queue, still without unbinding the workflow.
+*/
+func (s *engineSuite) TestSessionQuery() {
+	s.historyEngine.matchingClient = s.mockMatchingClient
+	s.historyEngine.rawMatchingClient = s.mockMatchingClient
+	for _, exclusive := range []bool{true, false} {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{name: "success"},
+			{name: "worker unavailable", err: &serviceerrors.StickyWorkerUnavailable{}},
+			{name: "deadline", err: context.DeadlineExceeded},
+			{name: "cancelled", err: context.Canceled},
+			{name: "internal", err: serviceerror.NewInternal("failure")},
+		} {
+			s.Run(fmt.Sprintf("exclusive=%t/%s", exclusive, tc.name), func() {
+				t := s.T()
+				execution := &commonpb.WorkflowExecution{WorkflowId: t.Name(), RunId: tests.RunID}
+				ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache, tests.LocalNamespaceEntry,
+					execution.GetWorkflowId(), execution.GetRunId(), log.NewTestLogger())
+				addWorkflowExecutionStartedEvent(ms, execution, "wType", "foo", payloads.EncodeString("input"),
+					100*time.Second, 50*time.Second, 200*time.Second, "worker")
+				wt := addWorkflowTaskScheduledEvent(ms)
+				started := addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "foo", "worker")
+				addWorkflowTaskCompletedEvent(&s.Suite, ms, wt.ScheduledEventID, started.GetEventId(), "worker")
+				s.Require().NoError(ms.SetStickyTaskQueue("S", nil))
+				ms.GetExecutionInfo().SessionState = &persistencespb.SessionState{ExclusiveWorker: exclusive}
+				// The workflow is never updated: a failed query does not unbind it, even when it falls back to the normal queue.
+				fallsBack := !exclusive && common.IsStickyWorkerUnavailable(tc.err)
+				s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Any()).Return(
+					&persistence.GetWorkflowExecutionResponse{State: workflow.TestCloneToProto(t.Context(), ms)}, nil)
+
+				ctx, cancel := context.WithTimeout(contextutil.WithMetadataContext(t.Context()), time.Minute)
+				defer cancel()
+				expectedResult := payloads.EncodeBytes([]byte{1, 2, 3})
+				s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(callCtx context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+						require.NoError(t, callCtx.Err())
+						require.Equal(t, "S", req.GetTaskQueue().GetName())
+						require.Equal(t, enumspb.TASK_QUEUE_KIND_STICKY, req.GetTaskQueue().GetKind())
+						deadline, ok := callCtx.Deadline()
+						require.True(t, ok)
+						callerDeadline, _ := ctx.Deadline()
+						require.Equal(t, callerDeadline, deadline)
+						return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, tc.err
+					}).Times(1)
+				if fallsBack {
+					s.mockMatchingClient.EXPECT().QueryWorkflow(gomock.Any(), gomock.Any()).DoAndReturn(
+						func(_ context.Context, req *matchingservice.QueryWorkflowRequest, _ ...grpc.CallOption) (*matchingservice.QueryWorkflowResponse, error) {
+							require.Equal(t, "foo", req.GetTaskQueue().GetName())
+							require.Equal(t, enumspb.TASK_QUEUE_KIND_NORMAL, req.GetTaskQueue().GetKind())
+							require.Nil(t, req.GetSessionDirective())
+							return &matchingservice.QueryWorkflowResponse{QueryResult: expectedResult}, nil
+						}).Times(1)
+				}
+				response, err := s.historyEngine.QueryWorkflow(ctx, &historyservice.QueryWorkflowRequest{
+					NamespaceId: tests.NamespaceID.String(),
+					Request: &workflowservice.QueryWorkflowRequest{
+						Execution: execution,
+						Query:     &querypb.WorkflowQuery{},
+					},
+				})
+				if fallsBack || tc.err == nil {
+					require.NoError(t, err)
+					protorequire.ProtoEqual(t, expectedResult, response.GetResponse().GetQueryResult())
+				} else {
+					require.ErrorIs(t, err, tc.err)
+					require.Nil(t, response)
+				}
+			})
+		}
+	}
 }
 
 func (s *engineSuite) TestQueryWorkflow_WorkflowTaskDispatch_Timeout() {
@@ -2256,6 +2358,109 @@ func (s *engineSuite) TestRespondWorkflowTaskCompleted_WorkflowTaskHeartbeatTime
 		},
 	})
 	s.Error(err, "workflow task heartbeat timeout")
+}
+
+func (s *engineSuite) TestRespondWorkflowTaskCompleted_WorkflowTaskHeartbeatTimeoutCheck() {
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		nilInfo  bool
+		skipped  time.Duration
+		elapsed  time.Duration
+		noForce  bool
+		commands []*commandpb.Command
+		messages []*protocolpb.Message
+		wantErr  string
+	}{
+		{name: "NilInfoWithinLimit", nilInfo: true, elapsed: time.Minute},
+		{name: "NilInfoExpired", nilInfo: true, elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "NoOffsetWithinLimit", elapsed: time.Minute},
+		{name: "NoOffsetExpired", elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "TimeSkippingEnabledWithinLimit", enabled: true, skipped: 24 * time.Hour, elapsed: time.Minute},
+		{name: "TimeSkippingEnabledExpired", enabled: true, skipped: 24 * time.Hour, elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "RetainedOffsetWithinLimit", skipped: 24 * time.Hour, elapsed: time.Minute},
+		{name: "RetainedOffsetExpired", skipped: 24 * time.Hour, elapsed: time.Hour, wantErr: "workflow task heartbeat timeout"},
+		{name: "ExpiredWithoutForceCreateNewWorkflowTask", elapsed: time.Hour, noForce: true},
+		{
+			name:    "ExpiredWithCommands",
+			elapsed: time.Hour,
+			commands: []*commandpb.Command{{
+				CommandType: enumspb.COMMAND_TYPE_RECORD_MARKER,
+				Attributes: &commandpb.Command_RecordMarkerCommandAttributes{
+					RecordMarkerCommandAttributes: &commandpb.RecordMarkerCommandAttributes{MarkerName: "marker"},
+				},
+			}},
+		},
+		{
+			name:    "ExpiredWithMessages",
+			elapsed: time.Hour,
+			messages: []*protocolpb.Message{{
+				Id:                 "message",
+				ProtocolInstanceId: "unknown-update",
+				Body:               protoutils.MarshalAny(s.T(), &updatepb.Acceptance{}),
+			}},
+			wantErr: "wasn't found on the server",
+		},
+	} {
+		s.Run(tc.name, func() {
+			t := s.T()
+			we := commonpb.WorkflowExecution{WorkflowId: tc.name, RunId: tests.RunID}
+			ms := workflow.TestLocalMutableState(s.mockShard, s.eventsCache,
+				tests.LocalNamespaceEntry, we.WorkflowId, we.RunId, log.NewTestLogger())
+			addWorkflowExecutionStartedEvent(ms, &we, "workflowType", "taskQueue", nil,
+				100*time.Second, 50*time.Second, 200*time.Second, "worker")
+			wt := addWorkflowTaskScheduledEvent(ms)
+			addWorkflowTaskStartedEvent(ms, wt.ScheduledEventID, "taskQueue", "worker")
+			state := workflow.TestCloneToProto(t.Context(), ms)
+			// The offset remains part of the execution clock after time skipping is disabled.
+			state.ExecutionInfo.TimeSkippingInfo = &persistencespb.TimeSkippingInfo{
+				Config:                     &commonpb.TimeSkippingConfig{Enabled: tc.enabled},
+				AccumulatedSkippedDuration: durationpb.New(tc.skipped),
+			}
+			if tc.nilInfo {
+				state.ExecutionInfo.TimeSkippingInfo = nil
+			}
+			originalScheduledTime := timestamppb.New(
+				s.mockShard.GetTimeSource().Now().Add(tc.skipped).Add(-tc.elapsed))
+			state.ExecutionInfo.WorkflowTaskOriginalScheduledTime = originalScheduledTime
+			s.mockExecutionMgr.EXPECT().GetWorkflowExecution(gomock.Any(), gomock.Cond(
+				func(req *persistence.GetWorkflowExecutionRequest) bool { return req.WorkflowID == tc.name },
+			)).Return(&persistence.GetWorkflowExecutionResponse{State: state}, nil).AnyTimes()
+			var persisted *persistencespb.WorkflowExecutionInfo
+			s.mockExecutionMgr.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Cond(
+				func(req *persistence.UpdateWorkflowExecutionRequest) bool {
+					return req.UpdateWorkflowMutation.ExecutionInfo.WorkflowId == tc.name
+				},
+			)).DoAndReturn(
+				func(_ context.Context, req *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+					persisted = req.UpdateWorkflowMutation.ExecutionInfo
+					return tests.UpdateWorkflowExecutionResponse, nil
+				}).AnyTimes()
+
+			token, err := (&tokenspb.Task{
+				NamespaceId: tests.NamespaceID.String(), WorkflowId: we.WorkflowId, RunId: we.RunId,
+				ScheduledEventId: wt.ScheduledEventID, Attempt: 1,
+			}).Marshal()
+			require.NoError(t, err)
+			_, err = s.historyEngine.RespondWorkflowTaskCompleted(t.Context(), &historyservice.RespondWorkflowTaskCompletedRequest{
+				NamespaceId: tests.NamespaceID.String(),
+				CompleteRequest: &workflowservice.RespondWorkflowTaskCompletedRequest{
+					TaskToken: token, Identity: "worker", ForceCreateNewWorkflowTask: !tc.noForce,
+					Commands: tc.commands, Messages: tc.messages,
+				},
+			})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tc.noForce || len(tc.commands) > 0 || len(tc.messages) > 0 {
+				return
+			}
+			require.Greater(t, persisted.WorkflowTaskScheduledEventId, wt.ScheduledEventID)
+			protorequire.ProtoEqual(t, originalScheduledTime, persisted.WorkflowTaskOriginalScheduledTime)
+		})
+	}
 }
 
 func (s *engineSuite) TestRespondWorkflowTaskCompleted_WorkflowTaskHeartbeatNotTimeout() {
@@ -6785,6 +6990,8 @@ func addWorkflowTaskStartedEventWithRequestID(ms historyi.MutableState, schedule
 		false,
 		nil,
 		0,
+		"",
+		nil,
 	)
 
 	return event

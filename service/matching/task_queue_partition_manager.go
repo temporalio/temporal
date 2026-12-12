@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -39,6 +40,7 @@ import (
 	serviceerrors "go.temporal.io/server/common/serviceerror"
 	"go.temporal.io/server/common/softassert"
 	"go.temporal.io/server/common/taskqueue"
+	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/common/tqid"
 	"go.temporal.io/server/common/util"
 	"go.temporal.io/server/common/worker_versioning"
@@ -75,11 +77,13 @@ type (
 		// used for non-sticky versioned queues (one for each version)
 		versionedQueues     map[PhysicalTaskQueueVersion]physicalTaskQueueManager
 		versionedQueuesLock sync.RWMutex // locks mutation of versionedQueues
-		userDataManager     userDataManager
-		logger              log.Logger
-		throttledLogger     log.ThrottledLogger
-		matchingClient      matchingservice.MatchingServiceClient
-		metricsHandler      metrics.Handler // namespace/taskqueue tagged metric scope
+		// sessionWorkerQueueDraining is true while this sticky queue of a dead multi-session worker is being drained.
+		sessionWorkerQueueDraining atomic.Bool
+		userDataManager            userDataManager
+		logger                     log.Logger
+		throttledLogger            log.ThrottledLogger
+		matchingClient             matchingservice.MatchingServiceClient
+		metricsHandler             metrics.Handler // namespace/taskqueue tagged metric scope
 		// TODO(stephanos): move cache out of partition manager
 		cache cache.Cache // non-nil for root-partition
 
@@ -105,10 +109,16 @@ type (
 )
 
 func (pm *taskQueuePartitionManagerImpl) PutCache(key any, value any) {
+	if pm.cache == nil {
+		return
+	}
 	pm.cache.Put(key, value)
 }
 
 func (pm *taskQueuePartitionManagerImpl) GetCache(key any) any {
+	if pm.cache == nil {
+		return nil
+	}
 	return pm.cache.Get(key)
 }
 
@@ -133,8 +143,12 @@ func newTaskQueuePartitionManager(
 		tqConfig,
 		partition.TaskQueue().TaskType())
 
+	factories := e.taskHookFactories
+	if factory, ok := testhooks.Get(e.testHooks, testhooks.MatchingTaskHookFactory, ns.ID()); ok {
+		factories = append(slices.Clone(factories), factory)
+	}
 	var taskHooks []hooks.TaskHook
-	for _, hookFactory := range e.taskHookFactories {
+	for _, hookFactory := range factories {
 		taskHook := hookFactory.Create(&hooks.TaskHookFactoryCreateDetails{
 			Namespace: ns,
 			Partition: partition,
@@ -445,6 +459,13 @@ func (pm *taskQueuePartitionManagerImpl) AddTask(
 	if err := pm.checkPartitionCounts(ctx, true); err != nil {
 		return "", false, err
 	}
+	// TODO (Shivam): an add that passed this check just before a drain started can commit after the drain found the
+	// backlog empty and unloaded the partition, leaving the task on a queue nobody loads. Re-checking the flag after the
+	// spool closes it.
+	if pm.sessionWorkerQueueDraining.Load() {
+		// The queue's worker is dead: History sends the task to the normal queue instead.
+		return "", false, serviceerrors.NewStickyWorkerUnavailable()
+	}
 	if params.forwardInfo == nil {
 		pm.signalPartitionScaler(ctx)
 	}
@@ -458,6 +479,8 @@ reredirectTask:
 	if err != nil {
 		return "", false, err
 	}
+
+	hookVersion := taskHookVersion(syncMatchQueue, directive, params.sessionDirective)
 
 	syncMatchTask := newInternalTaskForSyncMatch(params.taskInfo, params.forwardInfo, taskDispatchRevisionNumber, targetVersion)
 	pm.config.setDefaultPriority(syncMatchTask)
@@ -494,26 +517,21 @@ reredirectTask:
 	}
 
 	behavior := directive.GetBehavior()
-	forwarded := params.forwardInfo != nil
 
 	var outcome syncMatchOutcome
+	var forwardedForSyncMatch bool
 	if isActive {
-		outcome, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
+		outcome, forwardedForSyncMatch, err = syncMatchQueue.TrySyncMatch(ctx, syncMatchTask)
 		syncMatched = outcome == syncMatchSuccess
 		if syncMatched && !pm.shouldBacklogSyncMatchTaskOnError(err) {
-			// Only fire hooks for non-forwarded tasks. Forwarded tasks already had hooks fired
-			// on the child partition that originally received the task.
-			if !forwarded {
-				// We should not use targetVersion because targetVersion is always routing-config-deriven.
+			// Only fire hooks and record the add for non-forwarded tasks. Forwarded tasks already
+			// had both done on the child partition that originally received the task.
+			if params.forwardInfo == nil {
+				// Note: We should not use targetVersion because targetVersion is always routing-config-deriven.
 				// For pinned workflows, targetVersion is not necessarily the same as the pinned version.
-				pm.processTaskAddHooks(ctx, syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS(), outcome)
+				pm.processTaskAddHooks(ctx, hookVersion, outcome, params.sessionDirective)
+				syncMatchQueue.RecordTaskAdd(metrics.TaskAddResultSyncMatch, forwardedForSyncMatch, behavior)
 			}
-
-			syncMatchResult := metrics.TaskAddResultSyncMatch
-			if err != nil {
-				syncMatchResult = taskAddErrResult(err)
-			}
-			syncMatchQueue.RecordTaskAdd(syncMatchResult, forwarded, behavior)
 
 			// Build ID is not returned for sync match. The returned build ID is used by History to update
 			// mutable state (and visibility) when the first workflow task is spooled.
@@ -529,8 +547,8 @@ reredirectTask:
 	}
 
 	if spoolQueue == nil {
-		// This means the task is being forwarded. Child partition will persist the task when sync match fails.
-		syncMatchQueue.RecordTaskAdd(metrics.TaskAddResultSyncMatchUnavail, forwarded, behavior)
+		// This means the task is being forwarded. Child partition will persist the task and
+		// record the add when sync match fails.
 		return "", false, errRemoteSyncMatchFailed
 	}
 
@@ -542,16 +560,14 @@ reredirectTask:
 
 	err = spoolQueue.SpoolTask(params.taskInfo)
 	if err == nil {
-		spoolQueue.RecordTaskAdd(metrics.TaskAddResultBacklog, forwarded, behavior)
 		// We should not use targetVersion because targetVersion is always routing-config-deriven.
 		// For pinned workflows, targetVersion is not necessarily the same as the pinned version.
 		// Also, note that we use syncMatchQueue's version, and not spoolQueue's version. This is
 		// because for unpinned tasks spoolQueue is always the default (unversioned) queue.
 		// Unpinned tasks are written to the default queue for late binding, in case target version
 		// changes by the time they can be dispatched.
-		pm.processTaskAddHooks(ctx, syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS(), outcome)
-	} else {
-		spoolQueue.RecordTaskAdd(taskAddErrResult(err), forwarded, behavior)
+		pm.processTaskAddHooks(ctx, hookVersion, outcome, params.sessionDirective)
+		spoolQueue.RecordTaskAdd(metrics.TaskAddResultBacklog, forwardedForSyncMatch, behavior)
 	}
 
 	return assignedBuildId, false, err
@@ -783,22 +799,41 @@ func syncMatchOutcomeToHook(outcome syncMatchOutcome) hooks.SyncMatchOutcome {
 	}
 }
 
-func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(ctx context.Context, targetVersion *deploymentspb.WorkerDeploymentVersion, outcome syncMatchOutcome) {
+// taskHookVersion returns the deployment version reported to task hooks. For single-session tasks, we use the version listed on the
+// task's directive. This is because session based tasks land on sticky task queue partitions which do not have versioned queues (TODO Shivam: change this in the future)
+// Single sessions right now are not compatible with AutoUpgradable versioning workflows: the directive carries the
+// version at dispatch time, while a waking worker should upgrade to the Current version (tracked from PR #12840 review).
+func taskHookVersion(
+	syncMatchQueue physicalTaskQueueManager,
+	directive *taskqueuespb.TaskVersionDirective,
+	sessionDirective *taskqueuespb.TaskSessionDirective,
+) *deploymentspb.WorkerDeploymentVersion {
+	if sessionDirective.GetIsExclusiveWorkerAssigned() {
+		return worker_versioning.DeploymentVersionFromDeployment(worker_versioning.DirectiveDeployment(directive))
+	}
+	return syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
+}
+
+func (pm *taskQueuePartitionManagerImpl) processTaskAddHooks(
+	ctx context.Context,
+	targetVersion *deploymentspb.WorkerDeploymentVersion,
+	outcome syncMatchOutcome,
+	sessionDirective *taskqueuespb.TaskSessionDirective,
+) {
+	var singleSessionOptions hooks.SingleSessionOptions
+	if sessionDirective.GetIsExclusiveWorkerAssigned() {
+		// A single-session worker's sticky queue is named after its stable identity.
+		singleSessionOptions.WorkerStableIdentity = pm.Partition().RpcName()
+	}
 	for _, l := range pm.taskHooks {
 		hookOutcome := syncMatchOutcomeToHook(outcome)
 		l.ProcessTaskAdd(ctx, &hooks.TaskAddHookDetails{
-			DeploymentVersion: worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
-			IsSyncMatch:       hookOutcome == hooks.SyncMatchOutcomeSuccess,
-			SyncMatchOutcome:  hookOutcome,
+			DeploymentVersion:    worker_versioning.ExternalWorkerDeploymentVersionFromVersion(targetVersion),
+			IsSyncMatch:          hookOutcome == hooks.SyncMatchOutcomeSuccess,
+			SyncMatchOutcome:     hookOutcome,
+			SingleSessionOptions: singleSessionOptions,
 		})
 	}
-}
-
-func taskAddErrResult(err error) string {
-	if _, ok := errors.AsType[*serviceerror.ResourceExhausted](err); ok {
-		return metrics.TaskAddResultThrottled
-	}
-	return metrics.TaskAddResultFailure
 }
 
 func (pm *taskQueuePartitionManagerImpl) shouldBacklogSyncMatchTaskOnError(err error) bool {
@@ -1077,14 +1112,14 @@ reredirectTask:
 	if err != nil {
 		return nil, err
 	}
+	hookVersion := taskHookVersion(syncMatchQueue, request.VersionDirective, request.GetSessionDirective())
 
 	// Fire the task hook so WCI can scale up before we block waiting for a poller.
 	// Only fire for non-forwarded queries: forwarded queries already had the hook fired
 	// on the originating partition.
 	if request.ForwardInfo == nil &&
 		!syncMatchQueue.HasPollerAfter(time.Now().Add(-pm.config.WorkerControllerNoPollerHookWindow())) {
-		queueVersion := syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
-		pm.processTaskAddHooks(ctx, queueVersion, syncMatchNoPoller)
+		pm.processTaskAddHooks(ctx, hookVersion, syncMatchNoPoller, request.GetSessionDirective())
 		firedNoPollerHook = true
 	}
 
@@ -1106,8 +1141,7 @@ reredirectTask:
 	// fired a no-poller hook for this query — the two signals are contradictory for
 	// the same task dispatch.
 	if err == nil && res == nil && request.ForwardInfo == nil && !firedNoPollerHook {
-		queueVersion := syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
-		pm.processTaskAddHooks(ctx, queueVersion, syncMatchSuccess)
+		pm.processTaskAddHooks(ctx, hookVersion, syncMatchSuccess, request.GetSessionDirective())
 	}
 	return res, err
 }
@@ -1172,7 +1206,7 @@ reredirectTask:
 	if request.ForwardInfo == nil &&
 		!syncMatchQueue.HasPollerAfter(time.Now().Add(-pm.config.WorkerControllerNoPollerHookWindow())) {
 		queueVersion := syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
-		pm.processTaskAddHooks(ctx, queueVersion, syncMatchNoPoller)
+		pm.processTaskAddHooks(ctx, queueVersion, syncMatchNoPoller, nil)
 		firedNoPollerHook = true
 	}
 
@@ -1195,7 +1229,7 @@ reredirectTask:
 	// the same task dispatch.
 	if err == nil && res == nil && request.ForwardInfo == nil && !firedNoPollerHook {
 		queueVersion := syncMatchQueue.QueueKey().Version().WorkerDeploymentVersionS()
-		pm.processTaskAddHooks(ctx, queueVersion, syncMatchSuccess)
+		pm.processTaskAddHooks(ctx, queueVersion, syncMatchSuccess, nil)
 	}
 	return res, err
 }
@@ -1755,9 +1789,10 @@ func (pm *taskQueuePartitionManagerImpl) ephemeralDataChanged(data *taskqueuespb
 	if pm.partition.Kind() != enumspb.TASK_QUEUE_KIND_STICKY {
 		return
 	}
-	dbq, err := pm.defaultQueueFuture.GetIfReady()
+	// Wait so initial backlog notifications are not lost during queue initialization.
+	dbq, err := pm.defaultQueueFuture.Get(context.Background())
 	if err != nil {
-		return // not initialized yet
+		return // initialization failed
 	}
 
 	// transpose map to more useful form
@@ -1793,6 +1828,7 @@ func (pm *taskQueuePartitionManagerImpl) ephemeralDataChanged(data *taskqueuespb
 	pm.versionedQueuesLock.RLock()
 	defer pm.versionedQueuesLock.RUnlock()
 
+	// TODO (Shivam): seems to be a gap for sticky queues that are using the stable identity over here!
 	for key, pqm := range pm.versionedQueues {
 		update(key, pqm)
 	}
@@ -2041,6 +2077,37 @@ func (pm *taskQueuePartitionManagerImpl) unloadPhysicalQueue(unloadedDbq physica
 	unloadedDbq.ReprocessRedirectedTasksAfterStop()
 }
 
+// StartSessionWorkerQueueDrain drains this dead multi-session worker's queue unless a drain is running. The partition
+// unloads once drained, and takes tasks again if the drain stops early.
+func (pm *taskQueuePartitionManagerImpl) StartSessionWorkerQueueDrain() {
+	if pm.ExclusiveWorkerAssigned() {
+		// A queue assigned to a single-session worker is never drained: it is named after the worker's stable identity,
+		// and its tasks wait for a worker with that identity to poll it again.
+		return
+	}
+	dbq := pm.defaultQueue()
+	if dbq == nil {
+		return
+	}
+	if !pm.sessionWorkerQueueDraining.CompareAndSwap(false, true) {
+		return
+	}
+	dbq.DrainSessionWorkerQueueAsync(func(drained bool) {
+		if drained {
+			recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainCompleted)
+			pm.unloadFromEngine(unloadCauseSessionWorkerQueueDrained)
+			return
+		}
+		recordSessionWorkerQueueDrain(pm.engine.metricsHandler, pm.ns.Name().String(), sessionWorkerQueueDrainStopped)
+		pm.sessionWorkerQueueDraining.Store(false)
+	})
+}
+
+func (pm *taskQueuePartitionManagerImpl) ExclusiveWorkerAssigned() bool {
+	dbq := pm.defaultQueue()
+	return dbq != nil && dbq.ExclusiveWorkerAssigned()
+}
+
 func (pm *taskQueuePartitionManagerImpl) unloadFromEngine(unloadCause unloadCause) {
 	pm.engine.unloadTaskQueuePartition(pm, unloadCause)
 }
@@ -2236,6 +2303,12 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	if wfBehavior == enumspb.VERSIONING_BEHAVIOR_PINNED {
 		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
 			// TODO (shahab): we can verify the passed deployment matches the last poller's deployment
+			// TODO (Shivam): we need to add the aforementioned deployment validation logic here since right now,
+			// we do not do versioning checks if a worker is using a single session option with a stable identity.
+			// What this means is that if another worker polls with the same stable identity but a different deployment
+			// version, then matching shall not respect versioning directives.
+			// For WFT's, this is fine since history invalidates such a match in RecordWorkflowTaskStarted. However,
+			// for activities, this is not the case and the task shall be dispatched thinking as an independent activity.
 			return dbq, dbq, userDataChanged, targetDeploymentRevisionNumber, targetDeploymentVersion, nil
 		}
 
@@ -2279,19 +2352,38 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 		}
 	}
 
-	var targetDeploymentQueue physicalTaskQueueManager
-	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
-		if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
-			if !deployment.Equal(targetDeployment) {
-				// Current deployment has changed, so the workflow should move to a normal queue to
-				// get redirected to the new deployment.
-				return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
-			}
-
+	// TODO (Shivam): Add logic to handle the case of exclusive workers with AutoUpgrade workloads
+	if directive.GetAssignedBuildId() == "" && pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// A workflow only moves to a new version through a normal partition. Its next task then comes here, to the new
+		// worker's sticky partition, which copies its routing from a normal partition and may not have that change yet.
+		switch {
+		case deployment.Equal(targetDeployment):
+			// The task is on the target version.
+		case pm.partition.TaskType() == enumspb.TASK_QUEUE_TYPE_ACTIVITY && deployment != nil &&
+			!worker_versioning.HasDeploymentVersion(deploymentData, worker_versioning.DeploymentVersionFromDeployment(deployment)):
+			// TODO (Shivam): This activity's task queue is not part of the workflow's version. Decide whether it runs on the bound
+			// session worker (today) or on its task queue's own version, which needs Matching to tell History to send it to
+			// the normal queue instead of unbinding the workflow. Refusing it today would loop: the workflow unbinds, its
+			// worker binds it again and the activity is refused again.
+		case targetDeploymentVersion.GetDeploymentName() == worker_versioning.DeploymentVersionFromDeployment(deployment).GetDeploymentName() &&
+			targetDeploymentRevisionNumber < taskDirectiveRevisionNumber &&
+			pm.engine != nil && pm.engine.config.UseRevisionNumberForWorkerVersioning(pm.Namespace().Name().String()):
+			// This partition lags behind the task, which already follows a newer target, so the task stays on its version
+			// with its revision, as on a normal queue (chooseTargetQueueByFlag).
+			return dbq, dbq, userDataChanged, taskDirectiveRevisionNumber, worker_versioning.DeploymentVersionFromDeployment(deployment), nil
+		default:
+			// The target deployment has changed, including to unversioned, so the workflow should move to a normal queue
+			// to get redirected to it. Returning the sticky worker unavailable error since the partition is sticky.
+			return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
+		}
+		if targetDeployment != nil {
 			// TODO (shahab): we can verify the passed deployment matches the last poller's deployment
 			return dbq, dbq, userDataChanged, 0, targetDeploymentVersion, nil
 		}
+	}
 
+	var targetDeploymentQueue physicalTaskQueueManager
+	if directive.GetAssignedBuildId() == "" && targetDeployment != nil {
 		var err error
 		targetDeploymentQueue, taskDispatchRevisionNumber, err = pm.chooseTargetQueueByFlag(
 			ctx, deployment, targetDeployment, targetDeploymentRevisionNumber, taskDirectiveRevisionNumber,
@@ -2373,6 +2465,18 @@ func (pm *taskQueuePartitionManagerImpl) getPhysicalQueuesForAdd(
 	redirectBuildId = FindRedirectBuildId(buildId, data.GetRedirectRules())
 
 	if pm.partition.Kind() == enumspb.TASK_QUEUE_KIND_STICKY {
+		// Only session tasks reach a sticky queue before a build ID is assigned: session activities, and workflow tasks
+		// of a bound workflow that has not completed one yet, such as the first task after a reset.
+		// TODO (Shivam): Replace this inferred session check with the task's session directive once spooled tasks
+		// carry it.
+		if directive.GetUseAssignmentRules() != nil {
+			if buildId == "" && versionSet == "" && redirectBuildId == "" {
+				return dbq, dbq, userDataChanged, 0, targetDeploymentVersion, nil
+			}
+			// The assignment rules picked a build ID or version set, which only the normal queue applies: send the task there.
+			return nil, nil, nil, 0, nil, serviceerrors.NewStickyWorkerUnavailable()
+		}
+
 		// We may kick off this worker if there's a new default build ID in the version set.
 		// unknownBuild flag is ignored because we don't have any special logic for it anymore. unknown build can
 		// happen in two scenarios:

@@ -13,6 +13,7 @@ import (
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	taskqueuespb "go.temporal.io/server/api/taskqueue/v1"
 	"go.temporal.io/server/common/namespace"
+	"go.temporal.io/server/service/matching/fc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -79,6 +80,9 @@ type (
 		// max(taskDirectiveRevisionNumber, routingConfigRevisionNumber) for the task.
 		taskDispatchRevisionNumber    int64
 		targetWorkerDeploymentVersion *deploymentspb.WorkerDeploymentVersion
+		// pollSuccessMatcher is the matcher that handed this task to a poller. finish has it
+		// record poll_success if the dispatch succeeded.
+		pollSuccessMatcher *priTaskMatcher
 
 		// The following fields are for use by priMatcher/matcherData:
 		waitableMatchResult
@@ -91,6 +95,7 @@ type (
 		// in between priority levels.
 		effectivePriority priorityKey
 		pollForwarderType pollForwarderType
+		limiters          []fc.Limiter
 	}
 
 	// taskResponse is used to report the result of either a match with a local poller,
@@ -277,6 +282,23 @@ func (task *internalTask) workflowExecution() *commonpb.WorkflowExecution {
 	return &commonpb.WorkflowExecution{}
 }
 
+// Limiters implements fc.fcTask interface.
+func (task *internalTask) Limiters() []fc.Limiter {
+	return task.limiters
+}
+
+// PriorityAndAge implements fc.fcTask interface.
+func (task *internalTask) PriorityAndAge() (int32, time.Time) {
+	pri := int32(task.effectivePriority / effectivePriorityFactor)
+	createTime := task.getCreateTime().AsTime()
+	return pri, createTime
+}
+
+func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {
+	task.limiters, err = manager.UpdateLimitersFromConfig(task.limiters, task)
+	return
+}
+
 // pollWorkflowTaskQueueResponse returns the poll response for a workflow task that is
 // already marked as started. This method should only be called when isStarted() is true
 func (task *internalTask) pollWorkflowTaskQueueResponse() *matchingservice.PollWorkflowTaskQueueResponse {
@@ -356,7 +378,15 @@ func (task *internalTask) setEvicted() {
 // A non-nil error will generally cause a backlog task to be kept and attempted to match again,
 // but if the task should be dropped instead, pass a dropReason as err. The reason will be
 // recorded in metrics.
+//
+// A successful dispatch (nil err) records poll_success, so each task leaves the backlog exactly
+// once across poll_success and tasks_dropped.
 func (task *internalTask) finish(err error) {
+	pollSuccessMatcher := task.pollSuccessMatcher
+	task.pollSuccessMatcher = nil // clear so it's only used once; a re-dispatch sets it again
+	if pollSuccessMatcher != nil && err == nil {
+		pollSuccessMatcher.recordPollSuccess(task)
+	}
 	if dr, ok := err.(dropReason); ok {
 		task.finishInternal(taskResponse{dropReason: dr}, true)
 	} else {

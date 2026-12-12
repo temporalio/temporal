@@ -180,15 +180,9 @@ func (s *StreamSenderImpl) Key() ClusterShardKeyPair {
 }
 
 func (s *StreamSenderImpl) recvEventLoop() (retErr error) {
-	var panicErr error
-	defer func() {
-		if panicErr != nil {
-			retErr = panicErr
-			metrics.ReplicationStreamPanic.With(s.metrics).Record(1)
-		}
-	}()
-
-	defer log.CapturePanic(s.logger, &panicErr)
+	defer log.CapturePanicWithHook(s.logger, &retErr, func(error) {
+		metrics.ReplicationStreamPanic.With(s.metrics).Record(1)
+	})
 
 	for !s.shutdownChan.IsShutdown() {
 		if s.isTieredStackEnabled != s.config.EnableReplicationTaskTieredProcessing() {
@@ -227,24 +221,20 @@ func (s *StreamSenderImpl) recvEventLoop() (retErr error) {
 }
 
 func (s *StreamSenderImpl) sendEventLoop(priority enumsspb.TaskPriority) (retErr error) {
-	var panicErr error
-	defer func() {
-		if panicErr != nil {
-			retErr = panicErr
-			metrics.ReplicationStreamPanic.With(s.metrics).Record(1)
-		}
-	}()
-
-	defer log.CapturePanic(s.logger, &panicErr)
+	defer log.CapturePanicWithHook(s.logger, &retErr, func(error) {
+		metrics.ReplicationStreamPanic.With(s.metrics).Record(1)
+	})
 
 	newTaskNotificationChan, subscriberID := s.historyEngine.SubscribeReplicationNotification(s.clientClusterName)
 	defer s.historyEngine.UnsubscribeReplicationNotification(subscriberID)
 
-	catchupEndExclusiveWatermark, err := s.sendCatchUp(priority)
+	ctx := headers.SetCallerInfo(s.server.Context(), getReplicaitonCallerInfo(priority))
+	catchupEndExclusiveWatermark, err := s.sendCatchUp(ctx, priority)
 	if err != nil {
 		return fmt.Errorf("streamSender unable to catch up replication tasks: %w", err)
 	}
 	if err = s.sendLive(
+		ctx,
 		priority,
 		newTaskNotificationChan,
 		catchupEndExclusiveWatermark,
@@ -392,11 +382,12 @@ func (s *StreamSenderImpl) recvSyncReplicationState(
 	)
 }
 
-func (s *StreamSenderImpl) sendCatchUp(priority enumsspb.TaskPriority) (int64, error) {
+func (s *StreamSenderImpl) sendCatchUp(ctx context.Context, priority enumsspb.TaskPriority) (int64, error) {
 	catchupEndExclusiveWatermark := s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID
 
 	catchupBeginInclusiveWatermark := s.catchupBeginWatermark(priority, catchupEndExclusiveWatermark)
 	if err := s.sendTasks(
+		ctx,
 		priority,
 		catchupBeginInclusiveWatermark,
 		catchupEndExclusiveWatermark,
@@ -453,6 +444,7 @@ func newReaderGroupIfEnabled(
 }
 
 func (s *StreamSenderImpl) sendLive(
+	ctx context.Context,
 	priority enumsspb.TaskPriority,
 	newTaskNotificationChan <-chan struct{},
 	beginInclusiveWatermark int64,
@@ -462,6 +454,7 @@ func (s *StreamSenderImpl) sendLive(
 	sendTasks := func() error {
 		endExclusiveWatermark := s.shardContext.GetQueueExclusiveHighReadWatermark(tasks.CategoryReplication).TaskID
 		if err := s.sendTasks(
+			ctx,
 			priority,
 			beginInclusiveWatermark,
 			endExclusiveWatermark,
@@ -496,6 +489,7 @@ func (s *StreamSenderImpl) sendLive(
 }
 
 func (s *StreamSenderImpl) sendTasks(
+	ctx context.Context,
 	priority enumsspb.TaskPriority,
 	beginInclusiveWatermark int64,
 	endExclusiveWatermark int64,
@@ -520,8 +514,6 @@ func (s *StreamSenderImpl) sendTasks(
 		})
 	}
 
-	callerInfo := getReplicaitonCallerInfo(priority)
-	ctx := headers.SetCallerInfo(s.server.Context(), callerInfo)
 	iter, err := s.historyEngine.GetReplicationTasksIter(
 		ctx,
 		string(s.clientShardKey.ClusterID),

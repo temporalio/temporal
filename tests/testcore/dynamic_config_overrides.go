@@ -30,7 +30,9 @@ var (
 		// Make sure we don't hit the rate limiter in tests.
 		dynamicconfig.FrontendNamespaceReplicationInducingAPIsRPS.Key(): 1000,
 		// Test reactivation cache for all versioning tests.
-		dynamicconfig.EnableVersionReactivationSignals.Key():                    true,
+		dynamicconfig.EnableVersionReactivationSignals.Key(): true,
+		// Check that every CHASM update judged clean would be safe to skip.
+		dynamicconfig.VerifyCHASMSkipCleanUpdates.Key():                         true,
 		dynamicconfig.DeleteNamespaceDeleteActivityRPS.Key():                    1000000,
 		dynamicconfig.FrontendMaxNamespaceVisibilityRPSPerInstance.Key():        50,
 		dynamicconfig.FrontendMaxNamespaceVisibilityBurstRatioPerInstance.Key(): 1,
@@ -80,11 +82,10 @@ var (
 		dynamicconfig.RefreshNexusEndpointsMinWait.Key():                    1 * time.Millisecond,
 		nexusoperations.RecordCancelRequestCompletionEvents.Key():           true,
 
-		// CHASM scheduler rollout percents default to 0 in production; in tests we
-		// dial them to 100 so existing tests that only flip the binary enable flag
-		// continue to route every schedule through CHASM. Tests that want to
-		// exercise the percent gate can override per-test.
-		dynamicconfig.CHASMSchedulerCreationRolloutPercent.Key():  100,
+		// The CHASM scheduler migration rollout percent defaults to 0 in production;
+		// in tests we dial it to 100 so tests that only flip the binary enable flag
+		// migrate every schedule. Tests that want to exercise the percent gate can
+		// override per-test.
 		dynamicconfig.CHASMSchedulerMigrationRolloutPercent.Key(): 100,
 	}
 )

@@ -23,6 +23,7 @@ import (
 	nexuspb "go.temporal.io/api/nexus/v1"
 	rulespb "go.temporal.io/api/rules/v1"
 	"go.temporal.io/api/serviceerror"
+	sessionpb "go.temporal.io/api/session/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	updatepb "go.temporal.io/api/update/v1"
 	workerpb "go.temporal.io/api/worker/v1"
@@ -77,6 +78,7 @@ import (
 	"go.temporal.io/server/service/history/workflow/update"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -139,6 +141,7 @@ type (
 		updateActivityInfos            map[int64]*persistencespb.ActivityInfo // Modified activities from last update.
 		deleteActivityInfos            map[int64]struct{}                     // Deleted activities from last update.
 		syncActivityTasks              map[int64]struct{}                     // Activity to be sync to remote
+		releaseLimiterRefs             []*taskqueuespb.LimiterRef
 
 		pendingTimerInfoIDs     map[string]*persistencespb.TimerInfo // User Timer ID -> Timer Info.
 		pendingTimerEventIDToID map[int64]string                     // User Timer Start Event ID -> User Timer ID.
@@ -174,8 +177,13 @@ type (
 		// Buffered events are added to this value when calling GetApproximatePersistedSize.
 		approximateSize int
 		// Running total of RetryLastFailure.Size() over pendingActivityInfoIDs.
-		activityFailureSize int
-		chasmNodeSizes      map[string]int // chasm node path -> key + node size in bytes
+		activityFailureSize   int
+		chasmNodeSizes        map[string]int // chasm node path -> key + node size in bytes
+		sizeAtLastTransaction int64
+		// Kept in memory, not derived from LastUpdateTime: on a passive cluster syncExecutionInfo overwrites
+		// LastUpdateTime with the source cluster's value, and LastUpdateTime includes skipped time, which a
+		// fast-forward can change within a transaction.
+		lastTransactionTime time.Time
 		// Total number of tomestones tracked in mutable state
 		totalTombstones int
 		// Buffer events from DB
@@ -230,6 +238,16 @@ type (
 		// timeSkippingInfoUpdated is used to track if executionInfo.TimeSkippingInfo is updated.
 		timeSkippingInfoUpdated bool
 
+		// verifyCleanTransaction is set when CloseTransactionIfClean judged the transaction clean in verify mode. The
+		// transaction is then closed as usual, and closing it reports a failed assertion if it persists anything that
+		// skipping it would have dropped. Verify mode is temporary, for the rollout of the skip; see
+		// dynamicconfig.VerifyCHASMSkipCleanUpdates.
+		verifyCleanTransaction bool
+		// cleanTransactionBaseline holds copies of the execution info and state from the start of the transaction, in
+		// verify mode for non-workflow executions. Closing a transaction judged clean compares them with the final
+		// state, which catches changes that set no dirty flag.
+		cleanTransactionBaseline *cleanTransactionBaseline
+
 		// in memory fields to track potential reapply events that needs to be reapplied during workflow update
 		// should only be used in the state based replication as state based replication does not have
 		// event inside history builder. This is only for x-run reapply (from zombie wf to current wf)
@@ -243,6 +261,9 @@ type (
 		BestEffortDeleteTasks map[tasks.Category][]tasks.Key
 
 		speculativeWorkflowTaskTimeoutTask *tasks.WorkflowTaskTimeoutTask
+
+		// chasmMemoryTimers are the scheduled in-memory CHASM timers, latest fire time first.
+		chasmMemoryTimers []chasmMemoryTimer
 
 		// In-memory storage for workflow task timeout tasks. These are set when timeout tasks are
 		// generated and used to delete them when the workflow task completes. Not persisted to storage.
@@ -605,6 +626,12 @@ func NewMutableStateFromDB(
 	if mutableState.executionInfo.GetTimeSkippingInfo() != nil {
 		mutableState.wrapTimeSourceWithTimeSkipping()
 	}
+
+	// The persisted LastUpdateTime was written by this cluster's last closeTransaction, so it is a local baseline.
+	mutableState.sizeAtLastTransaction = int64(mutableState.GetApproximatePersistedSize())
+	if lastUpdateTime := mutableState.executionInfo.GetLastUpdateTime(); lastUpdateTime != nil {
+		mutableState.lastTransactionTime = mutableState.withoutSkippedDuration(lastUpdateTime.AsTime())
+	}
 	return mutableState, nil
 }
 
@@ -630,6 +657,9 @@ func NewSanitizedMutableState(
 	}
 
 	mutableState.currentVersion = lastWriteVersion
+	// LastUpdateTime came from the source cluster's clock. Start storage usage accounting on this
+	// cluster from the next transaction instead.
+	mutableState.lastTransactionTime = time.Time{}
 	return mutableState, nil
 }
 
@@ -725,15 +755,22 @@ func (ms *MutableStateImpl) chasmCallbacksEnabled() bool {
 	return ms.shard.GetConfig().EnableCHASMCallbacks(ms.GetNamespaceEntry().Name().String())
 }
 
+// StoresUpdateCallbacksInChasm reports whether new Workflow Update callbacks are stored in CHASM for
+// this mutable state's namespace.
+func (ms *MutableStateImpl) StoresUpdateCallbacksInChasm() bool {
+	return ms.chasmCallbacksEnabled() &&
+		ms.config.EnableWorkflowUpdateCallbacks(ms.GetNamespaceEntry().Name().String())
+}
+
 // attachesCallbacksToChasm reports whether the completion callbacks for updateID, or the
 // workflow's own when updateID is empty, are attached to the CHASM tree. Update callbacks that
 // are not attached to CHASM are dropped. Attaching and ValidateCallbackAddition both route on
 // this, so that validation covers exactly the callbacks that get attached.
 func (ms *MutableStateImpl) attachesCallbacksToChasm(updateID string) bool {
-	if !ms.chasmCallbacksEnabled() {
-		return false
+	if updateID != "" {
+		return ms.StoresUpdateCallbacksInChasm()
 	}
-	return updateID == "" || ms.config.EnableWorkflowUpdateCallbacks(ms.GetNamespaceEntry().Name().String())
+	return ms.chasmCallbacksEnabled()
 }
 
 // ChasmSignalBacklinksEnabled returns true if CHASM-based signal requestID backlink tracking is enabled.
@@ -752,13 +789,9 @@ func (ms *MutableStateImpl) chasmWorkflowRootOnStartEnabled() bool {
 // This method is for write operations. Callers can type assert to *chasmworkflow.Workflow if needed.
 func (ms *MutableStateImpl) ChasmWorkflowComponent(ctx context.Context) (*chasmworkflow.Workflow, chasm.MutableContext, error) {
 	chasmCtx := chasm.NewMutableContext(ctx, ms.chasmTree.(*chasm.Node))
-	rootComponent, err := ms.chasmTree.ComponentByPath(chasmCtx, nil)
+	wf, err := ms.chasmWorkflowRoot(chasmCtx)
 	if err != nil {
 		return nil, nil, err
-	}
-	wf, ok := rootComponent.(*chasmworkflow.Workflow)
-	if !ok {
-		return nil, nil, serviceerror.NewInternalf("expected workflow component, but got %T", rootComponent)
 	}
 	return wf, chasmCtx, nil
 }
@@ -768,15 +801,23 @@ func (ms *MutableStateImpl) ChasmWorkflowComponent(ctx context.Context) (*chasmw
 // This method is for read-only operations.
 func (ms *MutableStateImpl) ChasmWorkflowComponentReadOnly(ctx context.Context) (*chasmworkflow.Workflow, chasm.Context, error) {
 	chasmCtx := chasm.NewContext(ctx, ms.chasmTree.(*chasm.Node))
-	rootComponent, err := ms.chasmTree.ComponentByPath(chasmCtx, nil)
+	wf, err := ms.chasmWorkflowRoot(chasmCtx)
 	if err != nil {
 		return nil, nil, err
 	}
+	return wf, chasmCtx, nil
+}
+
+func (ms *MutableStateImpl) chasmWorkflowRoot(ctx chasm.Context) (*chasmworkflow.Workflow, error) {
+	rootComponent, err := ms.chasmTree.ComponentByPath(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
 	wf, ok := rootComponent.(*chasmworkflow.Workflow)
 	if !ok {
-		return nil, nil, serviceerror.NewInternalf("expected workflow component, but got %T", rootComponent)
+		return nil, serviceerror.NewInternalf("expected workflow component, but got %T", rootComponent)
 	}
-	return wf, chasmCtx, nil
+	return wf, nil
 }
 
 func (ms *MutableStateImpl) EndpointRegistry() chasm.EndpointRegistry {
@@ -827,12 +868,20 @@ func (ms *MutableStateImpl) GetNexusUpdateCompletion(
 		WorkflowId: ms.executionInfo.WorkflowId,
 		RunId:      ms.executionState.RunId,
 	}
-	requestIDInfo, exists := ms.executionState.RequestIds[requestID]
-	if exists {
+	eventReference, exists, linkErr := ResolveCallbackAttachmentEventReference(ctx, ms, updateID, requestID)
+	if linkErr != nil {
+		// Backlink lookup is best effort. Deliver the known outcome with a workflow-level link.
+		ms.logger.Warn(
+			"unable to resolve update callback request ID link",
+			tag.NewStringTag("update-id", updateID),
+			tag.RequestID(requestID),
+			tag.Error(linkErr),
+		)
+	} else if exists {
 		link.Reference = &commonpb.Link_WorkflowEvent_RequestIdRef{
 			RequestIdRef: &commonpb.Link_WorkflowEvent_RequestIdReference{
 				RequestId: requestID,
-				EventType: requestIDInfo.GetEventType(),
+				EventType: eventReference.EventType,
 			},
 		}
 	}
@@ -1178,7 +1227,9 @@ func (ms *MutableStateImpl) FlushBufferedEvents() {
 	if ms.HasStartedWorkflowTask() {
 		return
 	}
-	ms.updatePendingEventIDs(ms.hBuilder.FlushBufferToCurrentBatch())
+	if err := ms.updatePendingEventIDs(ms.hBuilder.FlushBufferToCurrentBatch()); err != nil {
+		softassert.Fail(ms.logger, "failed to update pending event IDs", tag.Error(err))
+	}
 }
 
 func (ms *MutableStateImpl) UpdateCurrentVersion(
@@ -1482,18 +1533,197 @@ func (ms *MutableStateImpl) CurrentTaskQueue() *taskqueuepb.TaskQueue {
 	}
 }
 
-func (ms *MutableStateImpl) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) {
-	ms.executionInfo.StickyTaskQueue = name
-	ms.executionInfo.StickyScheduleToStartTimeout = scheduleToStartTimeout
+// BindExclusiveWorker binds the workflow to a single-session worker, whose sticky queue is its stable identity.
+func (ms *MutableStateImpl) BindExclusiveWorker(stableIdentity string) error {
+	if !ms.HasExclusiveBinding() {
+		ms.recordSessionBound(true)
+	}
+	return ms.setStickyTaskQueueAndBinding(stableIdentity, nil, &persistencespb.SessionState{ExclusiveWorker: true})
 }
 
-func (ms *MutableStateImpl) ClearStickyTaskQueue() {
-	ms.executionInfo.StickyTaskQueue = ""
-	ms.executionInfo.StickyScheduleToStartTimeout = nil
+// recordSessionBound counts a bind of the workflow to a session worker.
+func (ms *MutableStateImpl) recordSessionBound(exclusive bool) {
+	metrics.WorkflowBoundToSessionWorkerCounter.With(ms.metricsHandler).Record(1,
+		metrics.NamespaceTag(ms.namespaceEntry.Name().String()),
+		metrics.SessionAdmissionModeTag(exclusive),
+	)
+}
+
+// recordSessionUnbound counts a release of the workflow from a dead multi-session worker.
+func (ms *MutableStateImpl) recordSessionUnbound() {
+	metrics.WorkflowUnboundFromSessionWorkerCounter.With(ms.metricsHandler).Record(1,
+		metrics.NamespaceTag(ms.namespaceEntry.Name().String()),
+	)
+}
+
+// setStickyTaskQueueAndBinding is the only writer of the sticky queue and the session binding. For a workflow bound
+// to a worker servicing sessions, the sticky queue is that worker's queue and there is no sticky timeout. session is
+// the binding to write; nil means not bound. An exclusive binding is never replaced or cleared: rewriting it unchanged
+// is a no-op, and anything else is an error.
+func (ms *MutableStateImpl) setStickyTaskQueueAndBinding(name string, timeout *durationpb.Duration, session *persistencespb.SessionState) error {
+	if ms.HasExclusiveBinding() {
+		if session.GetExclusiveWorker() && name == ms.executionInfo.GetStickyTaskQueue() {
+			// no-op
+			return nil
+		}
+		softassert.Fail(ms.logger, "single-session binding should not be replaced or cleared",
+			tag.WorkflowNamespaceID(ms.executionInfo.GetNamespaceId()),
+			tag.WorkflowID(ms.executionInfo.GetWorkflowId()),
+			tag.WorkflowRunID(ms.executionState.GetRunId()),
+		)
+		return serviceerror.NewInternal("single-session binding cannot be replaced or cleared")
+	}
+	// A bound workflow's tasks wait for their worker instead of falling back to the normal queue, so it has no sticky
+	// timeout.
+	if session != nil {
+		timeout = nil
+	}
+	ms.executionInfo.SessionState = session
+	ms.executionInfo.StickyTaskQueue = name
+	ms.executionInfo.StickyScheduleToStartTimeout = timeout
+	return nil
+}
+
+// HasExclusiveBinding reports whether the workflow is bound to a single-session worker.
+func (ms *MutableStateImpl) HasExclusiveBinding() bool {
+	return ms.executionInfo.GetSessionState().GetExclusiveWorker()
+}
+
+// SessionInfo returns the workflow's binding in the shape recorded on history events, or nil when it is not bound to a
+// worker.
+func (ms *MutableStateImpl) SessionInfo() *sessionpb.SessionInfo {
+	if ms.executionInfo.GetSessionState() == nil {
+		return nil
+	}
+	return &sessionpb.SessionInfo{
+		ExclusiveWorker: ms.HasExclusiveBinding(),
+		WorkerQueue:     ms.executionInfo.GetStickyTaskQueue(),
+	}
+}
+
+// ApplySessionInfo sets the workflow's binding from a replayed history event: a workflow task started event, or the
+// started event of a run that inherited the binding. A non-exclusive binding follows the event; an exclusive binding is
+// never replaced.
+func (ms *MutableStateImpl) ApplySessionInfo(info *sessionpb.SessionInfo) error {
+	if info.GetWorkerQueue() == "" {
+		// The task was started by a worker without sessions, which unbinds a non-exclusive binding.
+		if ms.executionInfo.GetSessionState() != nil {
+			return ms.setStickyTaskQueueAndBinding("", nil, nil)
+		}
+		return nil
+	}
+	return ms.setStickyTaskQueueAndBinding(info.GetWorkerQueue(), nil, &persistencespb.SessionState{ExclusiveWorker: info.GetExclusiveWorker()})
+}
+
+// SetStickyTaskQueue sets the sticky queue a worker asked for, keeping the workflow's binding. A workflow bound to a
+// multi-session worker keeps its bound worker's queue: if Matching wrongly took the bound worker for dead while it ran
+// this task, another worker may have taken the binding meanwhile; the late completion must not move it back.
+func (ms *MutableStateImpl) SetStickyTaskQueue(name string, scheduleToStartTimeout *durationpb.Duration) error {
+	session := ms.executionInfo.GetSessionState()
+	if session != nil && !session.GetExclusiveWorker() && name != ms.executionInfo.StickyTaskQueue {
+		return nil
+	}
+	return ms.setStickyTaskQueueAndBinding(name, scheduleToStartTimeout, session)
+}
+
+// ClearStickyTaskQueue clears the workflow's sticky queue for reason and reports whether it did. reason decides whether
+// a binding to a multi-session worker is released; a binding to a single-session worker is never cleared.
+func (ms *MutableStateImpl) ClearStickyTaskQueue(reason historyi.StickyClearReason) bool {
+	if ms.HasExclusiveBinding() {
+		return false
+	}
+	if ms.SessionWorkerQueue() != "" {
+		switch reason {
+		case historyi.StickyClearForWorkflowTaskFailure, historyi.StickyClearForCacheDisabled, historyi.StickyClearForStateRebuild:
+			return false // a binding to a multi-session worker is kept
+		default:
+			// a binding to a multi-session worker is released: StickyClearForBoundWorkerLost, StickyClearForVersioning,
+			// StickyClearForWorkflowClose. StickyClearForStartedOffStickyQueue and StickyClearForResetStickyTaskQueue
+			// never arrive with a binding: their callers reject a bound workflow first.
+		}
+	}
+	wasSticky := ms.IsStickyTaskQueueSet()
+	if err := ms.setStickyTaskQueueAndBinding("", nil, nil); err != nil {
+		return false
+	}
+	return wasSticky
 }
 
 func (ms *MutableStateImpl) IsStickyTaskQueueSet() bool {
 	return ms.executionInfo.StickyTaskQueue != ""
+}
+
+// HasPendingSessionActivities reports whether any pending activity follows the workflow's session.
+func (ms *MutableStateImpl) HasPendingSessionActivities() bool {
+	for _, ai := range ms.GetPendingActivityInfos() {
+		if ai.GetSessionState().GetWorkflowSession() != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// SessionWorkerQueue returns the sticky queue of the worker the workflow is bound to, or "" if it is not bound.
+func (ms *MutableStateImpl) SessionWorkerQueue() string {
+	if ms.executionInfo.GetSessionState() == nil {
+		return ""
+	}
+	return ms.executionInfo.GetStickyTaskQueue()
+}
+
+// UpdateNonExclusiveWorkerBinding makes the workflow follow the worker that services it: a multi-session worker
+// starting one of its tasks becomes its bound worker, and a worker that can't service sessions unbinds it (nil options:
+// such a worker started a task, or the bound worker was reported dead). The outcomes are:
+//   - non-session: no binding before or after, nothing to do;
+//   - no change: the bound worker started the task from its own sticky queue;
+//   - unbind: a worker that can't service sessions took over, or the bound worker was reported dead;
+//   - bind: a multi-session worker starts a task of an unbound workflow.
+//
+// It returns whether the binding changed. On unbind or bind it also reschedules the pending workflow task and session
+// activities.
+func (ms *MutableStateImpl) UpdateNonExclusiveWorkerBinding(
+	options *sessionpb.WorkerSessionOptions,
+	workerInstanceKey string,
+) (bool, error) {
+	if options.GetSingleSession() != nil || ms.HasExclusiveBinding() {
+		// Exclusive bindings are made by BindExclusiveWorker, and the caller only caller is not supposed to call this for single-session workers.
+		softassert.Fail(ms.logger, "UpdateNonExclusiveWorkerBinding called for a single-session worker or binding",
+			tag.WorkflowNamespaceID(ms.executionInfo.GetNamespaceId()),
+			tag.WorkflowID(ms.executionInfo.GetWorkflowId()),
+			tag.WorkflowRunID(ms.executionState.GetRunId()),
+		)
+		return false, serviceerror.NewInternal("UpdateNonExclusiveWorkerBinding called for a single-session worker or binding")
+	}
+	var newWorkerStickyQueue string
+	if options.GetMultiSession() == nil {
+		newWorkerStickyQueue = "" // a worker that can't service sessions: unbind
+	} else {
+		newWorkerStickyQueue = workerInstanceKey // a multi-session worker's sticky queue is named after its instance key
+	}
+	switch {
+	case newWorkerStickyQueue == "" && ms.SessionWorkerQueue() == "":
+		// Non-session: a worker that can't service sessions, and no binding to drop.
+		return false, nil
+	case newWorkerStickyQueue == ms.SessionWorkerQueue():
+		// No change: the bound worker started the task from its own sticky queue.
+		return false, nil
+	case newWorkerStickyQueue == "":
+		// Unbind: a worker that can't service sessions took over, or the bound worker was reported dead.
+		ms.recordSessionUnbound()
+		ms.ClearStickyTaskQueue(historyi.StickyClearForBoundWorkerLost)
+	default:
+		// Bind: a multi-session worker starts a task of an unbound workflow.
+		ms.recordSessionBound(false)
+		if err := ms.setStickyTaskQueueAndBinding(newWorkerStickyQueue, nil, &persistencespb.SessionState{}); err != nil {
+			return false, err
+		}
+	}
+	// A workflow task start leaves nothing to reschedule here: its own task is already started. An activity start
+	// must not leave a copy of the pending workflow task on the previous worker, where it could move the session back.
+	if err := ms.reschedulePendingWorkflowTask(); err != nil {
+		return false, err
+	}
+	return true, ms.reschedulePendingActivities(activityRescheduleForSessionMove, 0)
 }
 
 // TaskQueueScheduleToStartTimeout returns TaskQueue struct and corresponding StartToClose timeout.
@@ -1501,13 +1731,24 @@ func (ms *MutableStateImpl) IsStickyTaskQueueSet() bool {
 // in mutable state and provided name.
 // ScheduleToStartTimeout is set based on queue kind and workflow task type.
 func (ms *MutableStateImpl) TaskQueueScheduleToStartTimeout(tqName string) (*taskqueuepb.TaskQueue, *durationpb.Duration) {
+	// If the workflow is bound to an exclusive worker, then the schedule to start timeout is
+	// the WorkflowRunTimeout. This is because unlike regular sticky tasks, exclusive worker tasks do not fall back
+	// on the normal task queue.
+	if ms.HasExclusiveBinding() {
+		return ms.CurrentTaskQueue(), ms.executionInfo.WorkflowRunTimeout
+	}
 	isStickyTq := ms.executionInfo.StickyTaskQueue == tqName
 	if isStickyTq {
+		stickyTimeout := ms.executionInfo.StickyScheduleToStartTimeout
+		// A bound workflow's task waits for its worker or the queue's drain, so it has no schedule-to-start timeout.
+		if ms.SessionWorkerQueue() != "" {
+			stickyTimeout = ms.executionInfo.WorkflowRunTimeout
+		}
 		return &taskqueuepb.TaskQueue{
 			Name:       ms.executionInfo.StickyTaskQueue,
 			Kind:       enumspb.TASK_QUEUE_KIND_STICKY,
 			NormalName: ms.executionInfo.TaskQueue,
-		}, ms.executionInfo.StickyScheduleToStartTimeout
+		}, stickyTimeout
 	}
 
 	// If tqName is normal task queue name.
@@ -1566,29 +1807,15 @@ func (ms *MutableStateImpl) VisitUpdates(visitor func(updID string, updInfo *per
 	}
 }
 
-func (ms *MutableStateImpl) GetUpdateOutcome(
+func (ms *MutableStateImpl) GetCompletedUpdate(
 	ctx context.Context,
 	updateID string,
-) (*updatepb.Outcome, error) {
+) (*historypb.WorkflowExecutionUpdateCompletedEventAttributes, error) {
 	event, err := ms.getUpdateOutcomeEvent(ctx, updateID)
 	if err != nil {
 		return nil, err
 	}
-	return event.GetWorkflowExecutionUpdateCompletedEventAttributes().GetOutcome(), nil
-}
-
-func (ms *MutableStateImpl) GetUpdateAcceptedEventID(
-	ctx context.Context,
-	updateID string,
-) (int64, error) {
-	if acceptance := ms.executionInfo.GetUpdateInfos()[updateID].GetAcceptance(); acceptance != nil {
-		return acceptance.GetEventId(), nil
-	}
-	event, err := ms.getUpdateOutcomeEvent(ctx, updateID)
-	if err != nil {
-		return 0, err
-	}
-	return event.GetWorkflowExecutionUpdateCompletedEventAttributes().GetAcceptedEventId(), nil
+	return event.GetWorkflowExecutionUpdateCompletedEventAttributes(), nil
 }
 
 func (ms *MutableStateImpl) GetUpdateNexusSerializationContext(
@@ -2224,6 +2451,7 @@ func (ms *MutableStateImpl) DeleteActivity(
 	scheduledEventID int64,
 ) error {
 	if activityInfo, ok := ms.pendingActivityInfoIDs[scheduledEventID]; ok {
+		ms.trackRemovedLimiterRefs(activityInfo.Limiters, nil)
 		delete(ms.pendingActivityInfoIDs, scheduledEventID)
 		delete(ms.pendingActivityTimerHeartbeats, scheduledEventID)
 		ms.approximateSize -= activityInfo.Size() + int64SizeBytes
@@ -2475,6 +2703,10 @@ func (ms *MutableStateImpl) HasAnyBufferedEvent(filter historybuilder.BufferedEv
 	return ms.hBuilder.HasAnyBufferedEvent(filter)
 }
 
+func (ms *MutableStateImpl) NumBufferedEvents() int {
+	return ms.hBuilder.NumBufferedEvents()
+}
+
 // GetLastFirstEventIDTxnID returns last first event ID and corresponding transaction ID
 // first event ID is the ID of a batch of events in a single history events record
 func (ms *MutableStateImpl) GetLastFirstEventIDTxnID() (int64, int64) {
@@ -2594,15 +2826,19 @@ func (ms *MutableStateImpl) AttachRequestID(
 	eventType enumspb.EventType,
 	eventID int64,
 ) {
+	ms.attachRequestID(requestID, &persistencespb.RequestIDInfo{
+		EventType: eventType,
+		EventId:   eventID,
+	})
+}
+
+func (ms *MutableStateImpl) attachRequestID(requestID string, info *persistencespb.RequestIDInfo) {
 	ms.approximateSize -= ms.executionState.Size()
 	if ms.executionState.RequestIds == nil {
 		ms.executionState.RequestIds = make(map[string]*persistencespb.RequestIDInfo, 1)
 	}
-	ms.executionState.RequestIds[requestID] = &persistencespb.RequestIDInfo{
-		EventType: eventType,
-		EventId:   eventID,
-	}
-	if eventType == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
+	ms.executionState.RequestIds[requestID] = info
+	if info.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED {
 		ms.executionState.CreateRequestId = requestID
 	}
 	ms.approximateSize += ms.executionState.Size()
@@ -2933,6 +3169,17 @@ func (ms *MutableStateImpl) addWorkflowExecutionStartedEventForContinueAsNew(
 		}
 	}
 
+	var inheritedSessionInfo *sessionpb.SessionInfo
+	// The new run keeps the binding only if it stays on the same task queue: the bound worker polls this task queue,
+	// not the one the new run moved to. A cron run starts unbound, and so does a run that upgrades on continue-as-new,
+	// so that a worker on the version it upgrades to starts and binds it.
+	// TODO (Shivam): MTC-1154: A run that upgrades on continue-as-new while the target version is still the bound worker's version
+	// (e.g. it sets the upgrade option on every continue-as-new) loses its binding for nothing, and its session may move
+	// to another worker. Drop the binding only when the target version differs, using History's routing info cache.
+	if taskQueue == previousExecutionInfo.GetTaskQueue() && command.GetInitiator() != enumspb.CONTINUE_AS_NEW_INITIATOR_CRON_SCHEDULE &&
+		!nonEmptyContinueAsNewInitialBehavior {
+		inheritedSessionInfo = previousExecutionState.SessionInfo()
+	}
 	req := &historyservice.StartWorkflowExecutionRequest{
 		NamespaceId:            ms.namespaceEntry.ID().String(),
 		StartRequest:           createRequest,
@@ -2949,6 +3196,7 @@ func (ms *MutableStateImpl) addWorkflowExecutionStartedEventForContinueAsNew(
 		VersioningOverride:           pinnedOverride,
 		DeclinedTargetVersionUpgrade: declinedTargetVersionUpgrade,
 		TimeSkippingStatePropagation: stateProp,
+		InheritedSessionInfo:         inheritedSessionInfo,
 	}
 	if command.GetInitiator() == enumspb.CONTINUE_AS_NEW_INITIATOR_RETRY {
 		req.Attempt = previousExecutionState.GetExecutionInfo().Attempt + 1
@@ -3343,6 +3591,13 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionStartedEvent(
 		ms.executionInfo.VersioningInfo.ContinueAsNewInitialVersioningBehavior = event.GetInheritedAutoUpgradeInfo().GetContinueAsNewInitialVersioningBehavior()
 	}
 
+	// A new run that inherits the binding (continue-as-new or retry) stays on the previous run's worker.
+	if inheritedSessionInfo := event.GetInheritedSessionInfo(); inheritedSessionInfo != nil {
+		if err := ms.ApplySessionInfo(inheritedSessionInfo); err != nil {
+			return err
+		}
+	}
+
 	if inheritedBuildId := event.InheritedBuildId; inheritedBuildId != "" {
 		ms.executionInfo.InheritedBuildId = inheritedBuildId
 		if err := ms.UpdateBuildIdAssignment(inheritedBuildId); err != nil {
@@ -3522,18 +3777,43 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUnpausedEvent(event *historypb
 	return ms.updatePauseInfoSearchAttribute()
 }
 
-func (ms *MutableStateImpl) addUpdateCallbacks(
+// applyUpdateRequestIDAndCallbacks applies the request ID and completion callbacks carried by an
+// Update event. It mirrors CHASM attachment references into legacy mutable state when enabled.
+func (ms *MutableStateImpl) applyUpdateRequestIDAndCallbacks(
 	event *historypb.HistoryEvent,
 	updateID string,
 	requestID string,
 	updateCallbacks []*commonpb.Callback,
 ) error {
-	if len(updateCallbacks) == 0 {
+	if len(updateCallbacks) == 0 || !ms.attachesCallbacksToChasm(updateID) {
+		if requestID != "" {
+			ms.AttachRequestID(requestID, event.GetEventType(), event.GetEventId())
+		}
 		return nil
 	}
-	if ms.attachesCallbacksToChasm(updateID) {
-		return ms.addUpdateCallbacksChasm(event, updateID, requestID, updateCallbacks)
+
+	reference, err := ms.addUpdateCallbacksChasm(event, updateID, requestID, updateCallbacks)
+	if err != nil {
+		return err
 	}
+	if requestID == "" || reference == nil {
+		return nil
+	}
+	mirroringEnabledForNamespace := ms.config.EnableUpdateCallbackRequestIDMirroring(ms.GetNamespaceEntry().Name().String())
+	if !mirroringEnabledForNamespace {
+		return nil
+	}
+
+	if info := ms.executionState.GetRequestIds()[requestID]; info != nil && info.GetAttachTime() == nil {
+		return nil
+	}
+	info := &persistencespb.RequestIDInfo{EventType: reference.EventType, EventId: reference.EventID}
+	if reference.EventID == common.BufferedEventID {
+		if index, found := ms.hBuilder.BufferedEventIndex(event); found {
+			info.BufferedEventPosition = index + 1
+		}
+	}
+	ms.attachRequestID(requestID, info)
 	return nil
 }
 
@@ -3542,13 +3822,32 @@ func (ms *MutableStateImpl) addUpdateCallbacksChasm(
 	updateID string,
 	requestID string,
 	updateCallbacks []*commonpb.Callback,
-) error {
+) (*chasmworkflow.CallbackAttachmentEventReference, error) {
 	wf, ctx, err := ms.ChasmWorkflowComponent(context.Background())
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	return wf.AddUpdateCompletionCallbacks(ctx, event.EventTime, updateID, requestID, updateCallbacks)
+	err = wf.AddUpdateCompletionCallbacks(
+		ctx,
+		event.EventTime,
+		chasmworkflow.UpdateCallbackAttachmentRequest{
+			EventReference: &chasmworkflow.CallbackAttachmentEventReference{
+				EventType: event.EventType,
+				EventID:   event.EventId,
+			},
+			UpdateID:  updateID,
+			RequestID: requestID,
+			Callbacks: updateCallbacks,
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	reference, ok := wf.CallbackAttachmentEventReference(ctx, updateID, requestID)
+	if !ok {
+		return nil, nil
+	}
+	return &reference, nil
 }
 
 func (ms *MutableStateImpl) addCompletionCallbacks(
@@ -3751,12 +4050,14 @@ func (ms *MutableStateImpl) AddWorkflowTaskStartedEvent(
 	skipVersioningCheck bool,
 	targetDeploymentVersion *deploymentpb.WorkerDeploymentVersion,
 	targetRevisionNumber int64,
+	workerControlQueue string,
+	sessionInfo *sessionpb.SessionInfo,
 ) (*historypb.HistoryEvent, *historyi.WorkflowTaskInfo, error) {
 	opTag := tag.WorkflowActionWorkflowTaskStarted
 	if err := ms.checkMutability(opTag); err != nil {
 		return nil, nil, err
 	}
-	return ms.workflowTaskManager.AddWorkflowTaskStartedEvent(scheduledEventID, requestID, taskQueue, identity, versioningStamp, redirectInfo, skipVersioningCheck, updateReg, targetDeploymentVersion, targetRevisionNumber)
+	return ms.workflowTaskManager.AddWorkflowTaskStartedEvent(scheduledEventID, requestID, taskQueue, identity, versioningStamp, redirectInfo, skipVersioningCheck, updateReg, targetDeploymentVersion, targetRevisionNumber, workerControlQueue, sessionInfo)
 }
 
 func (ms *MutableStateImpl) ApplyWorkflowTaskStartedEvent(
@@ -3949,7 +4250,7 @@ func (ms *MutableStateImpl) UpdateBuildIdAssignment(buildId string) error {
 	}
 	ms.executionInfo.AssignedBuildId = buildId
 	// because build ID is changed, we clear sticky queue so to make sure the next wf task does not go to old version.
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForVersioning)
 	limit := ms.config.SearchAttributesSizeOfValueLimit(ms.namespaceEntry.Name().String())
 	return ms.updateBuildIdsAndDeploymentSearchAttributes(&commonpb.WorkerVersionStamp{UseVersioning: true, BuildId: buildId}, nil, limit)
 }
@@ -4466,6 +4767,11 @@ func (ms *MutableStateImpl) ApplyActivityTaskScheduledEvent(
 		ActivityType:            attributes.GetActivityType(),
 		Priority:                attributes.Priority,
 	}
+	if attributes.GetSessionOptions().GetWorkflowSession() != nil {
+		ai.SessionState = &persistencespb.ActivitySessionState{
+			Placement: &persistencespb.ActivitySessionState_WorkflowSession{WorkflowSession: &emptypb.Empty{}},
+		}
+	}
 
 	if attributes.UseWorkflowBuildId {
 		if ms.GetAssignedBuildId() != "" {
@@ -4720,7 +5026,6 @@ func (ms *MutableStateImpl) AddActivityTaskCompletedEvent(
 	if err := ms.ApplyActivityTaskCompletedEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -4770,7 +5075,6 @@ func (ms *MutableStateImpl) AddActivityTaskFailedEvent(
 	if err := ms.ApplyActivityTaskFailedEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -4822,7 +5126,6 @@ func (ms *MutableStateImpl) AddActivityTaskTimedOutEvent(
 	if err := ms.ApplyActivityTaskTimedOutEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -5034,7 +5337,6 @@ func (ms *MutableStateImpl) AddActivityTaskCanceledEvent(
 	if err := ms.ApplyActivityTaskCanceledEvent(event); err != nil {
 		return nil, err
 	}
-
 	return event, nil
 }
 
@@ -5085,7 +5387,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionCompletedEvent(
 	ms.executionInfo.CompletionEventBatchId = batchID // Used when completion event needs to be loaded from database
 	ms.executionInfo.NewExecutionRunId = event.GetWorkflowExecutionCompletedEventAttributes().GetNewExecutionRunId()
 	ms.executionInfo.CloseTime = event.GetEventTime()
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowClose)
 	ms.writeEventToCache(event)
 	return ms.processCloseCallbacks()
 }
@@ -5129,7 +5431,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionFailedEvent(
 	ms.executionInfo.CompletionEventBatchId = batchID // Used when completion event needs to be loaded from database
 	ms.executionInfo.NewExecutionRunId = event.GetWorkflowExecutionFailedEventAttributes().GetNewExecutionRunId()
 	ms.executionInfo.CloseTime = event.GetEventTime()
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowClose)
 	ms.writeEventToCache(event)
 
 	attrs := event.GetWorkflowExecutionFailedEventAttributes()
@@ -5178,7 +5480,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionTimedoutEvent(
 	ms.executionInfo.CompletionEventBatchId = batchID // Used when completion event needs to be loaded from database
 	ms.executionInfo.NewExecutionRunId = event.GetWorkflowExecutionTimedOutEventAttributes().GetNewExecutionRunId()
 	ms.executionInfo.CloseTime = event.GetEventTime()
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowClose)
 	ms.writeEventToCache(event)
 
 	attrs := event.GetWorkflowExecutionTimedOutEventAttributes()
@@ -5263,7 +5565,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionCanceledEvent(
 	ms.executionInfo.CompletionEventBatchId = batchID // Used when completion event needs to be loaded from database
 	ms.executionInfo.NewExecutionRunId = ""
 	ms.executionInfo.CloseTime = event.GetEventTime()
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowClose)
 	ms.writeEventToCache(event)
 	return ms.processCloseCallbacks()
 }
@@ -5856,10 +6158,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUpdateAdmittedEvent(event *his
 	// may have a nil AcceptedRequest (because the UpdateAdmitted event already
 	// contains the request), causing callbacks to be lost at acceptance time.
 	requestID := attrs.GetRequest().GetRequestId()
-	if requestID != "" {
-		ms.AttachRequestID(requestID, event.EventType, event.EventId)
-	}
-	return ms.addUpdateCallbacks(
+	return ms.applyUpdateRequestIDAndCallbacks(
 		event,
 		updateID,
 		requestID,
@@ -5939,15 +6238,13 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionUpdateAcceptedEvent(
 	// exist from the admitted event.
 	if attrs.GetAcceptedRequest() != nil {
 		requestID := attrs.GetAcceptedRequest().GetRequestId()
-		if requestID != "" {
-			ms.AttachRequestID(requestID, event.EventType, event.EventId)
-		}
-		if err := ms.addUpdateCallbacks(
+		err := ms.applyUpdateRequestIDAndCallbacks(
 			event,
 			updateID,
 			requestID,
 			attrs.GetAcceptedRequest().GetCompletionCallbacks(),
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
 	}
@@ -6138,15 +6435,13 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionOptionsUpdatedEvent(event *his
 	for _, updateOptions := range attributes.GetWorkflowUpdateOptions() {
 		updateID := updateOptions.GetUpdateId()
 		requestID := updateOptions.GetAttachedRequestId()
-		if requestID != "" {
-			ms.AttachRequestID(requestID, event.EventType, event.EventId)
-		}
-		if err := ms.addUpdateCallbacks(
+		err := ms.applyUpdateRequestIDAndCallbacks(
 			event,
 			updateID,
 			requestID,
 			updateOptions.GetAttachedCompletionCallbacks(),
-		); err != nil {
+		)
+		if err != nil {
 			return err
 		}
 		// If the update is already completed, fire the callbacks immediately.
@@ -6300,7 +6595,7 @@ func (ms *MutableStateImpl) updateVersioningOverride(
 		//
 		// We choose to let any started WFT that is running on the old deployment finish running, instead of forcing it to fail.
 		requestReschedulePendingWorkflowTask = true
-		ms.ClearStickyTaskQueue()
+		ms.ClearStickyTaskQueue(historyi.StickyClearForVersioning)
 
 		// For v3 versioned workflows (ms.GetEffectiveVersioningBehavior() != UNSPECIFIED), this will update the reachability
 		// search attribute based on the execution_info.deployment and/or override deployment if one exists.
@@ -6311,7 +6606,7 @@ func (ms *MutableStateImpl) updateVersioningOverride(
 		}
 	}
 
-	return requestReschedulePendingWorkflowTask, ms.reschedulePendingActivities(0)
+	return requestReschedulePendingWorkflowTask, ms.reschedulePendingActivities(activityRescheduleForDeploymentTransition, 0)
 }
 
 func (ms *MutableStateImpl) ApplyWorkflowExecutionTerminatedEvent(
@@ -6327,7 +6622,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionTerminatedEvent(
 	ms.executionInfo.CompletionEventBatchId = batchID // Used when completion event needs to be loaded from database
 	ms.executionInfo.NewExecutionRunId = ""
 	ms.executionInfo.CloseTime = event.GetEventTime()
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowClose)
 	ms.writeEventToCache(event)
 
 	return ms.processCloseCallbacks()
@@ -6567,7 +6862,7 @@ func (ms *MutableStateImpl) ApplyWorkflowExecutionContinuedAsNewEvent(
 	ms.executionInfo.CompletionEventBatchId = batchID // Used when completion event needs to be loaded from database
 	ms.executionInfo.NewExecutionRunId = continueAsNewEvent.GetWorkflowExecutionContinuedAsNewEventAttributes().GetNewExecutionRunId()
 	ms.executionInfo.CloseTime = continueAsNewEvent.GetEventTime()
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForWorkflowClose)
 	ms.writeEventToCache(continueAsNewEvent)
 	// Workflow-level callbacks are inherited by the new run, but update callbacks
 	// must fire now because the update was aborted on the old run.
@@ -7024,7 +7319,7 @@ func (ms *MutableStateImpl) RetryActivity(
 
 	// check workflow rules
 	if !ai.Paused {
-		ActivityMatchWorkflowRules(ms, ms.timeSource, ms.logger, ai)
+		ActivityMatchWorkflowRules(ms, ms.shard.GetTimeSource(), ms.logger, ai)
 	}
 
 	// if activity is paused
@@ -7043,7 +7338,6 @@ func (ms *MutableStateImpl) RetryActivity(
 		}); err != nil {
 			return enumspb.RETRY_STATE_INTERNAL_SERVER_ERROR, err
 		}
-
 		// TODO: uncomment once RETRY_STATE_PAUSED is supported
 		// return enumspb.RETRY_STATE_PAUSED, nil
 		return enumspb.RETRY_STATE_IN_PROGRESS, nil
@@ -7149,6 +7443,7 @@ func (ms *MutableStateImpl) UpdateActivity(scheduledEventId int64, updater histo
 	}
 
 	prevPause := ai.Paused
+	previousLimiters := ai.Limiters
 	var originalSize int
 	if prev, ok := ms.pendingActivityInfoIDs[ai.ScheduledEventId]; ok {
 		originalSize = prev.Size()
@@ -7158,6 +7453,7 @@ func (ms *MutableStateImpl) UpdateActivity(scheduledEventId int64, updater histo
 	if err := updater(ai, ms); err != nil {
 		return err
 	}
+	ms.trackRemovedLimiterRefs(previousLimiters, ai.Limiters)
 
 	if prevPause != ai.Paused {
 		err := ms.updatePauseInfoSearchAttribute()
@@ -7550,7 +7846,7 @@ func (ms *MutableStateImpl) AddTasks(
 		// vs. real distinction. The CategoryTypeScheduled drop-check above runs first so it
 		// compares virtual-vs-virtual (now is also virtual).
 		if category.Type() == tasks.CategoryTypeScheduled {
-			task.SetVisibilityTime(ms.ToRealTimeWithCurrentOffset(task.GetVisibilityTime()))
+			task.SetVisibilityTime(ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(task.GetVisibilityTime()))
 		}
 
 		if chasmPureTask, ok := task.(*tasks.ChasmTaskPure); ok {
@@ -7576,10 +7872,18 @@ func (ms *MutableStateImpl) PopTasks() map[tasks.Category][]tasks.Task {
 	return insertTasks
 }
 
-func (ms *MutableStateImpl) DeleteCHASMPureTasks(maxScheduledTime time.Time) {
-	for lastTaskIdx, task := range slices.Backward(ms.chasmPureTasks) {
+// DeletePhysicalCHASMPureTasks records cached physical CHASM pure tasks strictly before
+// maxLogicalScheduledTime for best-effort deletion. The threshold uses logical time and is
+// converted to the physical time used by the History task queue before comparing task timestamps.
+// The delete-all sentinel, tasks.MaximumKey.FireTime, is not converted.
+func (ms *MutableStateImpl) DeletePhysicalCHASMPureTasks(maxLogicalScheduledTime time.Time) {
+	maxPhysicalScheduledTime := maxLogicalScheduledTime
+	if !maxLogicalScheduledTime.Equal(tasks.MaximumKey.FireTime) {
+		maxPhysicalScheduledTime = ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(maxLogicalScheduledTime)
+	}
 
-		if !task.GetVisibilityTime().Before(maxScheduledTime) {
+	for lastTaskIdx, task := range slices.Backward(ms.chasmPureTasks) {
+		if !task.GetVisibilityTime().Before(maxPhysicalScheduledTime) {
 			ms.chasmPureTasks = ms.chasmPureTasks[:lastTaskIdx+1]
 			return
 		}
@@ -7590,8 +7894,7 @@ func (ms *MutableStateImpl) DeleteCHASMPureTasks(maxScheduledTime time.Time) {
 		)
 	}
 
-	// If we reach here, all tasks have visibility time before maxScheduledTime
-	// and need to be deleted.
+	// All cached tasks have visibility times before maxPhysicalScheduledTime and are marked for deletion.
 	ms.chasmPureTasks = ms.chasmPureTasks[:0]
 }
 
@@ -7619,9 +7922,77 @@ func (ms *MutableStateImpl) SetSpeculativeWorkflowTaskTimeoutTask(
 	// workflowTask.ScheduledTime / StartedTime, which come from the time-skipping wrapper).
 	// The in-memory scheduled queue dispatches against real wall-clock, so convert here —
 	// same boundary contract as AddTasks for persisted scheduled tasks.
-	task.SetVisibilityTime(ms.ToRealTimeWithCurrentOffset(task.GetVisibilityTime()))
+	task.SetVisibilityTime(ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(task.GetVisibilityTime()))
 	ms.speculativeWorkflowTaskTimeoutTask = task
 	return ms.shard.AddSpeculativeWorkflowTaskTimeoutTask(task)
+}
+
+// chasmMemoryTimerGracePeriod is how long past its fire time a scheduled CHASM memory timer is still
+// expected to run. Older ones may have been lost, so they no longer block scheduling.
+const chasmMemoryTimerGracePeriod = time.Second
+
+type chasmMemoryTimer struct {
+	fireTime time.Time // In the execution's logical time.
+	task     *tasks.ChasmMemoryTimerTask
+}
+
+// ScheduleChasmMemoryTimer implements chasm.NodeBackend. A fire time in the past fires now.
+func (ms *MutableStateImpl) ScheduleChasmMemoryTimer(fireTime time.Time) error {
+	now := ms.Now()
+	if fireTime.Before(now) {
+		fireTime = now
+	}
+
+	// Timers are latest first, so lost ones are at the end. A lost timer is only forgotten; it may
+	// still be running.
+	lostBefore := now.Add(-chasmMemoryTimerGracePeriod)
+	for last := len(ms.chasmMemoryTimers) - 1; last >= 0 && ms.chasmMemoryTimers[last].fireTime.Before(lostBefore); last-- {
+		ms.chasmMemoryTimers = ms.chasmMemoryTimers[:last]
+	}
+	if last := len(ms.chasmMemoryTimers) - 1; last >= 0 && !fireTime.Before(ms.chasmMemoryTimers[last].fireTime) {
+		return nil
+	}
+
+	taskID, err := ms.shard.GenerateTaskID()
+	if err != nil {
+		return err
+	}
+	task := &tasks.ChasmMemoryTimerTask{
+		WorkflowKey: ms.GetWorkflowKey(),
+		// fireTime is in the execution's logical time; the in-memory queue runs on wall-clock.
+		VisibilityTimestamp: ms.ToPhysicalTimeWithCurrentTimeSkippingOffset(fireTime),
+		TaskID:              taskID,
+		ArchetypeID:         ms.ChasmTree().ArchetypeID(),
+	}
+	if err := ms.shard.AddChasmMemoryTimer(task); err != nil {
+		return err
+	}
+	ms.chasmMemoryTimers = append(ms.chasmMemoryTimers, chasmMemoryTimer{fireTime: fireTime, task: task})
+	return nil
+}
+
+// CancelChasmMemoryTimers implements chasm.NodeBackend.
+func (ms *MutableStateImpl) CancelChasmMemoryTimers() {
+	for _, timer := range ms.chasmMemoryTimers {
+		timer.task.Cancel()
+	}
+	ms.chasmMemoryTimers = nil
+}
+
+// RemoveDueChasmMemoryTimers forgets the fired timer and cancels the other scheduled timers due by now,
+// since the run that follows handles everything due.
+func (ms *MutableStateImpl) RemoveDueChasmMemoryTimers(fired *tasks.ChasmMemoryTimerTask) {
+	now := ms.Now()
+	ms.chasmMemoryTimers = slices.DeleteFunc(ms.chasmMemoryTimers, func(timer chasmMemoryTimer) bool {
+		if timer.task == fired {
+			return true
+		}
+		if timer.fireTime.After(now) {
+			return false
+		}
+		timer.task.Cancel()
+		return true
+	})
 }
 
 func (ms *MutableStateImpl) CheckSpeculativeWorkflowTaskTimeoutTask(
@@ -7681,15 +8052,40 @@ func (ms *MutableStateImpl) UpdateWorkflowStateStatus(
 // However, certain in-memory changes (e.g. speculative workflow task) won't be cleared before releasing
 // the lock and have to be excluded from the check.
 func (ms *MutableStateImpl) IsDirty() bool {
+	if ms.isNonChasmDirty() {
+		return true
+	}
+	if !ms.chasmTree.IsDirty() {
+		return false
+	}
+	_, speculative := ms.chasmTree.SpeculativeTransitionFailoverVersion()
+	return !speculative
+}
+
+func (ms *MutableStateImpl) isNonChasmDirty() bool {
 	return ms.hBuilder.IsDirty() ||
 		len(ms.InsertTasks) > 0 ||
-		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty()) ||
-		ms.chasmTree.IsDirty()
+		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty())
+}
+
+// ValidateChasmSpeculativeTransition returns an error if the current transaction changed state outside the
+// CHASM tree. Only CHASM tree changes can stay in memory.
+func (ms *MutableStateImpl) ValidateChasmSpeculativeTransition() error {
+	if ms.isNonChasmDirty() {
+		// This line means there is a Dev error.
+		return serviceerror.NewInternal("speculative CHASM transition changed state outside the CHASM tree")
+	}
+	return nil
 }
 
 // isStateDirty is used upon closing transaction to determine if application data has been updated, and
 // mutable state should move to a new versioned transition.
 func (ms *MutableStateImpl) isStateDirty() bool {
+	return ms.isNonChasmStateDirty() || ms.chasmTree.IsStateDirty()
+}
+
+// isNonChasmStateDirty is isStateDirty excluding the CHASM tree.
+func (ms *MutableStateImpl) isNonChasmStateDirty() bool {
 	// TODO: we need to track more workflow state changes
 	// e.g. changes to executionInfo.CancelRequested
 	// They are mostly covered by history builder check today.
@@ -7711,7 +8107,6 @@ func (ms *MutableStateImpl) isStateDirty() bool {
 		ms.executionStateUpdated ||
 		ms.workflowTaskUpdated ||
 		(ms.stateMachineNode != nil && ms.stateMachineNode.Dirty()) ||
-		ms.chasmTree.IsStateDirty() ||
 		ms.isResetStateUpdated ||
 		ms.timeSkippingInfoUpdated
 }
@@ -7750,7 +8145,81 @@ func (ms *MutableStateImpl) StartTransaction(
 		return false, err
 	}
 
+	ms.captureCleanTransactionBaseline(namespaceEntry)
 	return flushBeforeReady, nil
+}
+
+// captureCleanTransactionBaseline copies the execution info and state at the start of a transaction, in verify mode
+// for non-workflow executions.
+func (ms *MutableStateImpl) captureCleanTransactionBaseline(namespaceEntry *namespace.Namespace) {
+	ms.cleanTransactionBaseline = nil
+	if ms.config.VerifyCHASMSkipCleanUpdates == nil ||
+		!ms.config.VerifyCHASMSkipCleanUpdates(namespaceEntry.Name().String()) ||
+		ms.IsWorkflow() {
+		return
+	}
+	ms.cleanTransactionBaseline = &cleanTransactionBaseline{
+		executionInfo:  common.CloneProto(ms.executionInfo),
+		executionState: common.CloneProto(ms.executionState),
+	}
+}
+
+// cleanTransactionBaseline is the execution info and state at the start of a transaction, see
+// MutableStateImpl.cleanTransactionBaseline.
+type cleanTransactionBaseline struct {
+	executionInfo  *persistencespb.WorkflowExecutionInfo
+	executionState *persistencespb.WorkflowExecutionState
+}
+
+func (ms *MutableStateImpl) CloseTransactionIfClean(verifyOnly bool) (bool, error) {
+	if ms.IsWorkflow() || len(ms.InsertTasks) > 0 || ms.isNonChasmStateDirty() {
+		return false, nil
+	}
+	if verifyOnly && ms.cleanTransactionBaseline == nil {
+		// Verify mode was turned on during the transaction, so there is nothing to compare with. Persist as usual.
+		return false, nil
+	}
+	clean, err := ms.chasmTree.CloseTransactionIfClean(verifyOnly)
+	if err != nil || !clean {
+		return false, err
+	}
+	if verifyOnly {
+		ms.verifyCleanTransaction = true
+		return false, nil
+	}
+	return true, nil
+}
+
+// cleanTransactionViolations lists what closing a transaction that CloseTransactionIfClean judged clean changed so
+// far. Skipping the transaction would have dropped all of it, so the list must be empty.
+func (ms *MutableStateImpl) cleanTransactionViolations(chasmNodesMutation chasm.NodesMutation) []string {
+	var violations []string
+	if len(chasmNodesMutation.UpdatedNodes) != 0 {
+		violations = append(violations, "updated CHASM nodes")
+	}
+	if len(chasmNodesMutation.DeletedNodes) != 0 {
+		violations = append(violations, "deleted CHASM nodes")
+	}
+	for _, categoryTasks := range ms.InsertTasks {
+		if len(categoryTasks) != 0 {
+			violations = append(violations, "tasks")
+			break
+		}
+	}
+	if ms.isNonChasmStateDirty() {
+		violations = append(violations, "state outside the CHASM tree")
+	}
+	// Comparing the protos rather than trusting dirty flags also catches changes that set none, such as turning a run
+	// into a zombie. Nothing in them is bumped for the new transition yet, so any difference would be dropped.
+	if baseline := ms.cleanTransactionBaseline; baseline != nil {
+		if !proto.Equal(baseline.executionInfo, ms.executionInfo) {
+			violations = append(violations, "execution info")
+		}
+		if !proto.Equal(baseline.executionState, ms.executionState) {
+			violations = append(violations, "execution state")
+		}
+	}
+	return violations
 }
 
 func (ms *MutableStateImpl) CloseTransactionAsMutation(
@@ -7940,6 +8409,18 @@ func (ms *MutableStateImpl) closeTransaction(
 		return closeTransactionResult{}, err
 	}
 
+	if err := ms.closeTransactionMarkChasmWorkflowDirtyOnClose(ctx, transactionPolicy); err != nil {
+		return closeTransactionResult{}, err
+	}
+	// Materialize CHASM logical tasks before selecting the workflow's skip target.
+	// Preparation may execute immediate pure tasks that add workflow history events.
+	if err := ms.chasmTree.PrepareCloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive); err != nil {
+		return closeTransactionResult{}, err
+	}
+	// Keep changes between PrepareCloseTransaction and FinishCloseTransaction focused on closing the CHASM transaction.
+	// Workflow time skipping can advance ctx.Now() between these phases. CHASM workflow components should avoid
+	// calling ctx.Now() during transaction closing.
+
 	// Save if the state is dirty before closeTransactionPrepareEvents since it flushes the buffer
 	// events, and therefore change the dirty state.
 	isStateDirty := ms.isStateDirty()
@@ -7963,13 +8444,8 @@ func (ms *MutableStateImpl) closeTransaction(
 		ms.closeTransactionStampPrincipal(ctx, workflowEventsSeq, bufferEvents)
 	}
 
-	if err := ms.closeTransactionInvalidateChasmTasksOnClose(ctx, transactionPolicy); err != nil {
-		return closeTransactionResult{}, err
-	}
-
-	// CloseTransaction() on chasmTree may update execution state & status,
-	// so must be called before closeTransactionUpdateTransitionHistory().
-	chasmNodesMutation, err := ms.chasmTree.CloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive)
+	// Finish CHASM tasks before updating transition history and building the mutation.
+	chasmNodesMutation, err := ms.chasmTree.FinishCloseTransaction(ctx, transactionPolicy == historyi.TransactionPolicyActive)
 	if err != nil {
 		return closeTransactionResult{}, err
 	}
@@ -7986,6 +8462,13 @@ func (ms *MutableStateImpl) closeTransaction(
 	// Enforce the CHASM request-ID limit before the executionState blob is captured into the
 	// mutation/snapshot below. Gating (active + attached-this-transaction) lives in the helper.
 	ms.closeTransactionSweepChasmRequestIDs(transactionPolicy)
+
+	if ms.verifyCleanTransaction {
+		if violations := ms.cleanTransactionViolations(chasmNodesMutation); len(violations) != 0 {
+			softassert.Fail(ms.logger, "CHASM transaction judged clean has changes to persist",
+				tag.String("changes", strings.Join(violations, ", ")))
+		}
+	}
 
 	if isStateDirty {
 		if err := ms.closeTransactionUpdateTransitionHistory(
@@ -8015,8 +8498,11 @@ func (ms *MutableStateImpl) closeTransaction(
 		return closeTransactionResult{}, err
 	}
 
+	now := ms.Now()
+	ms.closeTransactionAccrueStorageUsage(ms.withoutSkippedDuration(now))
+
 	ms.executionInfo.StateTransitionCount += 1
-	ms.executionInfo.LastUpdateTime = timestamppb.New(ms.timeSource.Now())
+	ms.executionInfo.LastUpdateTime = timestamppb.New(now)
 
 	// We generate checksum here based on the assumption that the returned
 	// snapshot object is considered immutable. As of this writing, the only
@@ -8038,6 +8524,54 @@ func (ms *MutableStateImpl) closeTransaction(
 		checksum:           checksum,
 		chasmNodesMutation: chasmNodesMutation,
 	}, nil
+}
+
+func (ms *MutableStateImpl) closeTransactionAccrueStorageUsage(
+	now time.Time,
+) {
+	var delta storageUsageDelta
+	// stateInDB is updated in cleanupTransaction, so here it is still the state at the start of this interval.
+	if ms.stateInDB != enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED {
+		delta = computeStorageUsageDelta(
+			ms.sizeAtLastTransaction,
+			ms.executionInfo.GetExecutionStats().GetHistorySize(),
+			ms.lastTransactionTime,
+			now,
+		)
+	}
+	if !delta.isZero() {
+		SetStorageUsage(ms.executionInfo, addStorageUsage(ms.executionInfo.GetExecutionStats().GetStorageUsage(), delta))
+	}
+	ms.sizeAtLastTransaction = int64(ms.GetApproximatePersistedSize())
+	ms.lastTransactionTime = now
+}
+
+// CurrentStorageUsage returns this cluster's storage usage as of now (wall clock): the stored counters plus the
+// interval held since this cluster's last closed transaction, which is not accrued yet. A closed
+// execution, or one with no local baseline yet, returns the stored counters. It does not modify the
+// mutable state.
+func (ms *MutableStateImpl) CurrentStorageUsage() *persistencespb.StorageUsage {
+	usage := common.CloneProto(ms.executionInfo.GetExecutionStats().GetStorageUsage())
+	if ms.stateInDB == enumsspb.WORKFLOW_EXECUTION_STATE_COMPLETED {
+		return usage
+	}
+	delta := computeStorageUsageDelta(
+		ms.sizeAtLastTransaction,
+		ms.executionInfo.GetExecutionStats().GetHistorySize(),
+		ms.lastTransactionTime,
+		ms.withoutSkippedDuration(ms.timeSource.Now()),
+	)
+	if delta.isZero() {
+		return usage
+	}
+	return addStorageUsage(usage, delta)
+}
+
+// withoutSkippedDuration converts a reading of ms.timeSource back to wall-clock time. With time
+// skipping, ms.timeSource adds the execution's skipped duration, and skipped time is not storage
+// usage.
+func (ms *MutableStateImpl) withoutSkippedDuration(t time.Time) time.Time {
+	return t.Add(-ms.accumulatedSkippedDuration())
 }
 
 func (ms *MutableStateImpl) closeTransactionHandleWorkflowTask(
@@ -8458,6 +8992,8 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 	clearBufferEvents bool,
 	regenerateTimerTasksForTimeSkipping bool,
 ) error {
+	ms.closeTransactionGenerateReleaseLimiterTask(transactionPolicy)
+
 	if err := ms.closeTransactionHandleWorkflowResetTask(
 		transactionPolicy,
 	); err != nil {
@@ -8491,7 +9027,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 	return ms.closeTransactionPrepareReplicationTasks(transactionPolicy, eventBatches, clearBufferEvents)
 }
 
-// closeTransactionInvalidateChasmTasksOnClose marks the CHASM tree dirty when the workflow closes in the
+// closeTransactionMarkChasmWorkflowDirtyOnClose marks the CHASM tree dirty when the workflow closes in the
 // current transaction, so that chasmTree.CloseTransaction() revalidates tasks of non-detached sub-components
 // (e.g. Nexus operations) and removes invalid tasks from persisted component metadata so they aren't regenerated
 // on task refresh or replication. This aligns workflows with other archetypes, whose root lifecycle change dirties
@@ -8509,7 +9045,7 @@ func (ms *MutableStateImpl) closeTransactionPrepareTasks(
 //   - Disabled: every dirty node is written, including the unchanged root. To avoid that write when there is
 //     nothing to revalidate, the tree is only marked dirty when there are Nexus operations, the only
 //     sub-components today whose tasks depend on the workflow being open.
-func (ms *MutableStateImpl) closeTransactionInvalidateChasmTasksOnClose(
+func (ms *MutableStateImpl) closeTransactionMarkChasmWorkflowDirtyOnClose(
 	ctx context.Context,
 	transactionPolicy historyi.TransactionPolicy,
 ) error {
@@ -8684,6 +9220,7 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.updateActivityInfos = make(map[int64]*persistencespb.ActivityInfo)
 	ms.deleteActivityInfos = make(map[int64]struct{})
 	ms.syncActivityTasks = make(map[int64]struct{})
+	ms.releaseLimiterRefs = nil
 
 	ms.updateTimerInfos = make(map[string]*persistencespb.TimerInfo)
 	ms.deleteTimerInfos = make(map[string]struct{})
@@ -8706,6 +9243,8 @@ func (ms *MutableStateImpl) cleanupTransaction() error {
 	ms.chasmRequestIDsAdded = false
 	ms.isResetStateUpdated = false
 	ms.timeSkippingInfoUpdated = false
+	ms.verifyCleanTransaction = false
+	ms.cleanTransactionBaseline = nil
 	ms.updateInfoUpdated = make(map[string]struct{})
 	ms.timerInfosUserDataUpdated = make(map[string]struct{})
 	ms.activityInfosUserDataUpdated = make(map[int64]struct{})
@@ -8761,7 +9300,10 @@ func (ms *MutableStateImpl) closeTransactionPrepareEvents(
 	newBufferBatch := historyMutation.DBBufferBatch
 	clearBuffer := historyMutation.DBClearBuffer
 	newEventsBatches := historyMutation.DBEventsBatches
-	ms.updatePendingEventIDs(historyMutation.ScheduledIDToStartedID, historyMutation.RequestIDToEventID)
+	err = ms.updatePendingEventIDs(historyMutation.BufferedEventIDs)
+	if err != nil {
+		return nil, nil, nil, false, err
+	}
 
 	workflowEventsSeq := make([]*persistence.WorkflowEvents, len(newEventsBatches))
 	historyNodeTxnIDs, err := ms.shard.GenerateTaskIDs(len(newEventsBatches))
@@ -8908,11 +9450,8 @@ func (ms *MutableStateImpl) dirtyHSMToReplicationTask(
 	}
 }
 
-func (ms *MutableStateImpl) updatePendingEventIDs(
-	scheduledIDToStartedID map[int64]int64,
-	requestIDToEventID map[string]int64,
-) error {
-	for scheduledEventID, startedEventID := range scheduledIDToStartedID {
+func (ms *MutableStateImpl) updatePendingEventIDs(ids historybuilder.BufferedEventIDs) error {
+	for scheduledEventID, startedEventID := range ids.ScheduledIDToStartedID {
 		if activityInfo, ok := ms.GetActivityInfo(scheduledEventID); ok {
 			activityInfo.StartedEventId = startedEventID
 			ms.updateActivityInfos[activityInfo.ScheduledEventId] = activityInfo
@@ -8925,28 +9464,61 @@ func (ms *MutableStateImpl) updatePendingEventIDs(
 			continue
 		}
 	}
-	if len(requestIDToEventID) > 0 {
-		var wf *chasmworkflow.Workflow
-		var chasmCtx chasm.MutableContext
-		var err error
-		if ms.ChasmSignalBacklinksEnabled() {
-			wf, chasmCtx, err = ms.ChasmWorkflowComponent(context.Background())
-			if err != nil {
+	// Flush and transaction close can both process these mappings. Once a reference is durable,
+	// subsequent calls leave it alone.
+	for requestID, eventID := range ids.LegacyRequestIDToEventID {
+		info := ms.executionState.GetRequestIds()[requestID]
+		if info.GetEventId() == common.BufferedEventID && info.GetBufferedEventPosition() == 0 {
+			info.EventId = eventID
+		}
+	}
+	for key, eventID := range ids.CallbackMirrorEventIDs {
+		info := ms.executionState.GetRequestIds()[key.RequestID]
+		if info.GetEventId() == common.BufferedEventID &&
+			info.GetBufferedEventPosition() == key.BufferedEventIndex+1 && info.GetEventType() == key.EventType {
+			info.EventId = eventID
+			info.BufferedEventPosition = 0
+		}
+	}
+	if len(ids.LegacyRequestIDToEventID) > 0 && ms.ChasmSignalBacklinksEnabled() {
+		wf, chasmCtx, err := ms.ChasmWorkflowComponent(context.Background())
+		if err != nil {
+			return err
+		}
+		for requestID, eventID := range ids.LegacyRequestIDToEventID {
+			if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
 				return err
 			}
 		}
+	}
+	if len(ids.UpdateCallbackEventIDs) == 0 || !ms.ChasmEnabled() {
+		return nil
+	}
+	return ms.finalizeBufferedUpdateCallbackReferences(ids.UpdateCallbackEventIDs)
+}
 
-		for requestID, eventID := range requestIDToEventID {
-			if requestIDInfo, ok := ms.executionState.RequestIds[requestID]; ok {
-				requestIDInfo.EventId = eventID
-			}
-			if wf != nil {
-				// UpdateIncomingSignalEvent is a no-op for non-signal request IDs as they won't exist in the map.
-				if err := wf.UpdateIncomingSignalEvent(chasmCtx, requestID, eventID); err != nil {
-					return err
-				}
-			}
-		}
+func (ms *MutableStateImpl) finalizeBufferedUpdateCallbackReferences(eventIDs map[historybuilder.UpdateCallbackRequestKey]int64) error {
+	tree, ok := ms.chasmTree.(*chasm.Node)
+	if !ok {
+		return serviceerror.NewInternalf("expected CHASM node, but got %T", ms.chasmTree)
+	}
+
+	// Resolve the root read-only so only Updates whose event IDs change are marked dirty.
+	ctx := context.Background()
+	wf, err := ms.chasmWorkflowRoot(chasm.NewContext(ctx, tree))
+	if common.IsNotFoundError(err) {
+		// An event can carry callbacks even if attachment was disabled when it was applied.
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	chasmCtx := chasm.NewMutableContext(ctx, tree)
+	for key, eventID := range eventIDs {
+		wf.SetCallbackAttachmentEventReferenceEventID(chasmCtx, key.UpdateID, key.RequestID, chasmworkflow.CallbackAttachmentEventReference{
+			EventType: key.EventType,
+			EventID:   eventID,
+		})
 	}
 	return nil
 }
@@ -9784,6 +10356,8 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			AttemptsSinceLastSuccess: incoming.WorkflowTaskAttemptsSinceLastSuccess,
 			Stamp:                    incoming.WorkflowTaskStamp,
 			StartedTime:              incoming.WorkflowTaskStartedTime.AsTime(),
+			StartedClock:             incoming.WorkflowTaskStartedClock,
+			WorkerControlQueue:       incoming.WorkflowTaskWorkerControlQueue,
 			ScheduledTime:            incoming.WorkflowTaskScheduledTime.AsTime(),
 
 			OriginalScheduledTime: incoming.WorkflowTaskOriginalScheduledTime.AsTime(),
@@ -9822,6 +10396,8 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 			&info.WorkflowTaskTimeout,
 			&info.WorkflowTaskAttempt,
 			&info.WorkflowTaskStartedTime,
+			&info.WorkflowTaskStartedClock,
+			&info.WorkflowTaskWorkerControlQueue,
 			&info.WorkflowTaskScheduledTime,
 			&info.WorkflowTaskOriginalScheduledTime,
 			&info.WorkflowTaskType,
@@ -9857,7 +10433,7 @@ func (ms *MutableStateImpl) syncExecutionInfo(current *persistencespb.WorkflowEx
 		ms.wrapTimeSourceWithTimeSkipping()
 	}
 
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForStateRebuild)
 
 	return nil
 }
@@ -10093,7 +10669,7 @@ func (ms *MutableStateImpl) StartDeploymentTransition(deployment *deploymentpb.D
 	// Because deployment has changed we:
 	// - clear sticky queue to make sure the next WFT does not go to the old deployment
 	// - reschedule the pending WFT so the old one is invalided
-	ms.ClearStickyTaskQueue()
+	ms.ClearStickyTaskQueue(historyi.StickyClearForVersioning)
 
 	err := ms.reschedulePendingWorkflowTask()
 	if err != nil {
@@ -10143,31 +10719,72 @@ func (ms *MutableStateImpl) GetShouldUseRampingVersion() bool {
 	return hasNoCompletedWorkflowTask && hasInitialBehaviorUseRampingVersion
 }
 
+// activityRescheduleReason selects which pending activities reschedulePendingActivities reissues, and how.
+type activityRescheduleReason int
+
+const (
+	// activityRescheduleForDeploymentTransition reissues every activity that is not started.
+	activityRescheduleForDeploymentTransition activityRescheduleReason = iota
+	// activityRescheduleForSessionMove reissues only ready workflow-session activities, so they follow the session
+	// location. Their schedule time and timers are unchanged.
+	activityRescheduleForSessionMove
+)
+
 // reschedulePendingActivities reschedules all the activities that are not started, so they are
 // scheduled against the right queue in matching.
-func (ms *MutableStateImpl) reschedulePendingActivities(wftScheduleToClose time.Duration) error {
+func (ms *MutableStateImpl) reschedulePendingActivities(reason activityRescheduleReason, wftScheduleToClose time.Duration) error {
+	if reason == activityRescheduleForSessionMove && ms.IsWorkflowExecutionStatusPaused() {
+		// Unpausing the workflow execution shall resume and dispatch the activities (session or not) to the right location
+		return nil
+	}
 	for _, ai := range ms.GetPendingActivityInfos() {
 		if ai.StartedEventId != common.EmptyEventID {
 			// TODO: skip task generation also when activity is in backoff period
 			// activity already started
 			continue
 		}
+		// A session move reissues only ready workflow-session activities.
+		// Skipped activities are dispatched later to the worker the workflow is bound to at that time:
+		//   - not a workflow-session activity: routed by its own task queue, and not dealt with here
+		//   - paused: unpause dispatches it to the new current location.
+		//   - in retry backoff: its retry timer dispatches it to the new current location. Only retries back off; a first
+		//     attempt with a future ScheduledTime (shifted by a deployment transition) is ready and is reissued.
+		//
+		// TODO (Shivam): Stale session activity copies left on the previous sticky queue are never
+		// collected when the activity has no schedule-to-start timeout, since the task queue scavenger
+		// only deletes expired tasks. Bound their expiry in Matching or scavenge abandoned session queues.
+		if reason == activityRescheduleForSessionMove &&
+			(ai.GetSessionState().GetWorkflowSession() == nil || ai.GetPaused() ||
+				(ai.GetAttempt() > 1 && ai.GetScheduledTime().AsTime().After(ms.Now()))) {
+			continue
+		}
 
 		// need to update stamp so the passive side regenerate the task
 		err := ms.UpdateActivity(ai.ScheduledEventId, func(info *persistencespb.ActivityInfo, state historyi.MutableState) error {
 			info.Stamp++
-			// Updating scheduled time because we don't want the time spent on the transition wft to
-			// be considered in the schedule-to-start latency calculation.
-			// This is specifically needed for the cases that the activity is blocked not because of a
-			// backlog but because of an ongoing transition. See ActivityStartDuringTransition error usage.
+			switch reason {
+			case activityRescheduleForDeploymentTransition:
+				// Updating scheduled time because we don't want the time spent on the transition wft to
+				// be considered in the schedule-to-start latency calculation.
+				// This is specifically needed for the cases that the activity is blocked not because of a
+				// backlog but because of an ongoing transition. See ActivityStartDuringTransition error usage.
 
-			info.ScheduledTime = timestamppb.New(info.ScheduledTime.AsTime().Add(wftScheduleToClose))
-			// This ensures the schedule to start timer task is regenerate so we don't miss the timout.
-			info.TimerTaskStatus &^= TimerTaskStatusCreatedScheduleToStart
+				info.ScheduledTime = timestamppb.New(info.ScheduledTime.AsTime().Add(wftScheduleToClose))
+				// This ensures the schedule to start timer task is regenerate so we don't miss the timout.
+				info.TimerTaskStatus &^= TimerTaskStatusCreatedScheduleToStart
+			case activityRescheduleForSessionMove:
+				// The new stamp makes the copy queued at the previously bound worker obsolete.
+			default:
+				return serviceerror.NewInternalf("unknown activity reschedule reason: %v", reason)
+			}
 			return nil
 		})
 		if err != nil {
 			return err
+		}
+		if reason == activityRescheduleForSessionMove && WaitsForSessionBinding(ms, ai) {
+			// Unbound: the new stamp only invalidates the queued copies; the next binding reissues the activity.
+			continue
 		}
 		// we only need to resend the activities to matching, no need to update timer tasks.
 		err = ms.taskGenerator.GenerateActivityTasks(ai.ScheduledEventId)
@@ -10301,9 +10918,10 @@ func logError(
 	logger.Error(msg, tags...)
 }
 
-func (ms *MutableStateImpl) ToRealTimeWithCurrentOffset(virtualTime time.Time) time.Time {
-	if virtualTime.IsZero() {
-		return virtualTime
-	}
-	return virtualTime.Add(-ms.accumulatedSkippedDuration())
+func (ms *MutableStateImpl) ToPhysicalTimeWithCurrentTimeSkippingOffset(logicalTime time.Time) time.Time {
+	return NewTimeSkippingInfoUtil(ms.GetExecutionInfo().GetTimeSkippingInfo()).ToPhysicalTimeWithCurrentTimeSkippingOffset(logicalTime)
+}
+
+func (ms *MutableStateImpl) ToLogicalTimeWithCurrentTimeSkippingOffset(physicalTime time.Time) time.Time {
+	return NewTimeSkippingInfoUtil(ms.GetExecutionInfo().GetTimeSkippingInfo()).ToLogicalTimeWithCurrentTimeSkippingOffset(physicalTime)
 }

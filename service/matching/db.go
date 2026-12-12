@@ -45,10 +45,11 @@ type (
 
 		// mutable
 		sync.Mutex
-		rangeID       int64
-		subqueues     []*dbSubqueue
-		otherHasTasks bool
-		scaleState    *persistencespb.PartitionScaleState
+		rangeID                   int64
+		subqueues                 []*dbSubqueue
+		otherHasTasks             bool
+		scaleState                *persistencespb.PartitionScaleState
+		exclusiveWorkerAssignment *persistencespb.ExclusiveWorkerAssignment
 
 		// used to avoid unnecessary metadata writes:
 		lastChange time.Time // updated when metadata is changed in memory
@@ -109,6 +110,29 @@ func newTaskQueueDB(
 		logger:         logger,
 		metricsHandler: metricsHandler,
 	}
+}
+
+func (db *taskQueueDB) ExclusiveWorkerAssigned() bool {
+	db.Lock()
+	defer db.Unlock()
+	return db.exclusiveWorkerAssignment != nil
+}
+
+func (db *taskQueueDB) assignExclusiveWorker(ctx context.Context) error {
+	db.Lock()
+	defer db.Unlock()
+	if db.exclusiveWorkerAssignment != nil {
+		// Unexpected: an acquisition only starts on an unassigned queue. This should only happen when a previous
+		// single-session acquisition did not reach persistence and a new acquisition followed it.
+		softassert.Fail(db.logger, "exclusive worker assignment requested for an already assigned task queue")
+		return serviceerror.NewInternal("task queue is already assigned to an exclusive worker: a previous single-session acquisition may not have been persisted")
+	}
+	db.exclusiveWorkerAssignment = &persistencespb.ExclusiveWorkerAssignment{}
+	db.lastChange = time.Now()
+	// TODO (Shivam): Protect against a delayed scanner deleting this record using a pre-assignment
+	// snapshot with the same RangeID. Keep the range unchanged here so the writer retains its ID block.
+	// Not super urgent to fix since the probability of this happening is quite low.
+	return db.updateTaskQueueLocked(ctx, false)
 }
 
 // RangeID returns the current persistence view of rangeID
@@ -192,6 +216,7 @@ func (db *taskQueueDB) takeOverTaskQueueLocked(
 			response.TaskQueueInfo.ApproximateBacklogCount,
 		)
 		db.scaleState = response.TaskQueueInfo.PartitionScaleState
+		db.exclusiveWorkerAssignment = response.TaskQueueInfo.GetExclusiveWorkerAssignment()
 		err := db.updateTaskQueueLocked(ctx, true)
 		if err != nil {
 			db.rangeID = 0
@@ -461,6 +486,12 @@ func (db *taskQueueDB) SetOtherHasTasks(ctx context.Context, value bool) error {
 	db.otherHasTasks = value
 	db.lastChange = time.Now()
 	return db.updateTaskQueueLocked(ctx, false)
+}
+
+func (db *taskQueueDB) getScaleState() *persistencespb.PartitionScaleState {
+	db.Lock()
+	defer db.Unlock()
+	return db.scaleState
 }
 
 // UpdateScaleState sets the partition scale state (in memory). If syncToDB is true, it also tries to persist it to the DB.
@@ -804,19 +835,26 @@ func (db *taskQueueDB) cachedQueueInfo() *persistencespb.TaskQueueInfo {
 	for i := range db.subqueues {
 		infos[i] = &db.subqueues[i].SubqueueInfo
 	}
-	return &persistencespb.TaskQueueInfo{
-		NamespaceId:             db.queue.NamespaceId(),
-		Name:                    db.queue.PersistenceName(),
-		TaskType:                db.queue.TaskType(),
-		Kind:                    db.queue.Partition().Kind(),
-		AckLevel:                db.subqueues[subqueueZero].AckLevel, // backwards compatibility
-		ExpiryTime:              db.expiryTime(),
-		LastUpdateTime:          timestamp.TimeNowPtrUtc(),
-		ApproximateBacklogCount: db.subqueues[subqueueZero].ApproximateBacklogCount, // backwards compatibility
-		Subqueues:               infos,
-		OtherHasTasks:           db.otherHasTasks,
-		PartitionScaleState:     db.scaleState,
+	info := &persistencespb.TaskQueueInfo{
+		NamespaceId:               db.queue.NamespaceId(),
+		Name:                      db.queue.PersistenceName(),
+		TaskType:                  db.queue.TaskType(),
+		Kind:                      db.queue.Partition().Kind(),
+		AckLevel:                  db.subqueues[subqueueZero].AckLevel, // backwards compatibility
+		LastUpdateTime:            timestamp.TimeNowPtrUtc(),
+		ApproximateBacklogCount:   db.subqueues[subqueueZero].ApproximateBacklogCount, // backwards compatibility
+		Subqueues:                 infos,
+		OtherHasTasks:             db.otherHasTasks,
+		PartitionScaleState:       db.scaleState,
+		ExclusiveWorkerAssignment: db.exclusiveWorkerAssignment,
 	}
+	// Retain metadata for assigned exclusive workers so queue reloads cannot allow
+	// the same destination to acquire another workflow, even after its workflow completes.
+	// TODO (Shivam) -- more thinking and discussion required on the scavenging of this task queue metadata.
+	if info.GetExclusiveWorkerAssignment() == nil {
+		info.ExpiryTime = db.expiryTime()
+	}
+	return info
 }
 
 // emitPhysicalBacklogGaugesLocked emits backlog gauges tagged by priority key, along with
