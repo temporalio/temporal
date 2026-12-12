@@ -404,7 +404,7 @@ func TestCallerRPSLimitWireRoundTrip(t *testing.T) {
 			if tc.fullFailure {
 				header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 			}
-			_, err = client.StartOperation(t.Context(), "operation", "input", nexus.StartOperationOptions{Header: header})
+			_, err = client.StartOperation(t.Context(), "operation", "input", nexus.StartOperationOptions{Header: header}, nil)
 			require.Equal(t, &serviceerror.ResourceExhausted{
 				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_CALLER_RPS_LIMIT,
 				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE,
