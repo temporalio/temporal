@@ -620,7 +620,7 @@ func (s *goSuite) TestCapturedOuterContextCanCauseJoinTimeout() {
 		_, file, line, _ := runtime.Caller(0)
 		s.Go(func(*goSuite) {
 			select {
-			case <-outer.Done():
+			case <-outer.Done(): //nolint:parallelsuitelint // The test captures the outer context on purpose to show the join timeout.
 			case <-release:
 			}
 		})
