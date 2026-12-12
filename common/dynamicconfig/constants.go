@@ -2380,6 +2380,12 @@ A longer timeout can delay new task pickup and shard unload while a large range 
 		`Makes scheduled queues (timer and archival) delete completed tasks only below the queue state saved in the shard record,
 so a shard's previous owner cannot delete tasks written by its new owner. Work in progress.`,
 	)
+	ShardAcquireConditionOnShardInfo = NewGlobalBoolSetting(
+		"history.shardAcquireConditionOnShardInfo",
+		false,
+		`Makes a new shard owner first range ID renewal apply only if the shard info is unchanged since the owner loaded it.
+Otherwise the owner reloads the shard info and retries, so it does not overwrite shard info written by the previous owner.`,
+	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
 		false,
