@@ -117,6 +117,7 @@ type (
 		EnableHistoryTaskRecorder bool
 		EnableReplicationRecorder bool
 		AdditionalServerOptions   []temporal.ServerOption
+		Failpoints                []func(*failpoint.Registry)
 	}
 )
 
@@ -138,6 +139,9 @@ func newTemporal(t *testing.T, params *temporalParams) *temporalImpl {
 		hostsByProtocolByService:  params.HostsByProtocolByService,
 		workerConfig:              params.WorkerConfig,
 		replicationStreamRecorder: NewReplicationStreamRecorder(),
+	}
+	for _, register := range params.Failpoints {
+		register(impl.failpointRegistry)
 	}
 	impl.grpcFaultGenerator = grpcfaultstest.NewCallbackGenerator(impl.testHooks)
 	impl.httpFaultGenerator = httpfaultstest.NewCallbackGenerator(impl.testHooks)
@@ -448,6 +452,7 @@ func copyPersistenceConfig(cfg config.Persistence) config.Persistence {
 		if newDataStore.FaultInjection == nil {
 			newDataStore.FaultInjection = &config.FaultInjection{}
 		}
+		//nolint:staticcheck // Preserve support for legacy runtime injection.
 		newDataStore.FaultInjection.Injector = dataStore.FaultInjection.Injector
 		newCfg.DataStores[name] = newDataStore
 	}
