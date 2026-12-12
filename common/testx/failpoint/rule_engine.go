@@ -3,7 +3,6 @@ package failpoint
 import (
 	"context"
 	"slices"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -14,17 +13,15 @@ type ruleList struct {
 	rules []*ruleState
 	// handlers returns the handlers that are current when an event is sent, so handlers added after the
 	// rules were applied still receive it.
-	handlers func() *observerList
+	handlers func() *handlerList
 	// byKey caches the matching rules per key. It is unbounded: key names come from code, never
 	// from request data such as an HTTP path.
 	byKey syncMap[registryKey, []candidate]
-	// missMu ensures activations are queued before any execution can use the candidates.
-	missMu sync.Mutex
 }
 
 // newRuleList returns the list of set. A rule that equals one of prev keeps its state, unless the
 // seed changed, since the state holds draws of the seed.
-func newRuleList(set RuleSet, prev *ruleList, handlers func() *observerList) *ruleList {
+func newRuleList(set RuleSet, prev *ruleList, handlers func() *handlerList) *ruleList {
 	next := &ruleList{seed: set.Seed, rules: make([]*ruleState, len(set.Rules)), handlers: handlers}
 	for i, rule := range set.Rules {
 		if kept := prev.find(set.Seed, rule); kept != nil {
@@ -56,7 +53,7 @@ func (l *ruleList) find(seed uint64, rule Rule) *ruleState {
 func (l *ruleList) decide(ctx context.Context, key registryKey, scope Scope) ruleResult {
 	for _, c := range l.candidates(ctx, key) {
 		if c.rule.matchesScope(scope) {
-			return c.fire(ctx, l, key.name, scope)
+			return c.fire(ctx, l, key.name)
 		}
 	}
 	return ruleResult{}
@@ -73,11 +70,6 @@ func (l *ruleList) candidates(ctx context.Context, key registryKey) []candidate 
 	if declared && info.kind != key.kind {
 		return nil
 	}
-	l.missMu.Lock()
-	defer l.missMu.Unlock()
-	if cs, ok := l.byKey.load(key); ok {
-		return cs
-	}
 	var cs []candidate
 	for _, rule := range l.rules {
 		if !rule.matchesKey(key, declared && info.exactOnly) {
@@ -85,11 +77,11 @@ func (l *ruleList) candidates(ctx context.Context, key registryKey) []candidate 
 		}
 		st, created := rule.keyState(l.seed, key.name)
 		if created {
-			l.handlers().enqueue(ctx, Event{Kind: EventActivation, Name: key.name, Active: st.activated}, nil, &rule.rule)
+			l.handlers().sendActivation(ctx, Activation{Name: key.name, Pattern: string(rule.rule.Key), Active: st.activated})
 		}
 		cs = append(cs, candidate{rule: rule, key: st})
 	}
-	l.byKey.loadOrStore(key, cs)
+	cs, _ = l.byKey.loadOrStore(key, cs)
 	return cs
 }
 
@@ -172,7 +164,7 @@ type ruleResult struct {
 	released chan struct{}
 }
 
-func (c candidate) fire(ctx context.Context, list *ruleList, name string, scope Scope) ruleResult {
+func (c candidate) fire(ctx context.Context, list *ruleList, name string) ruleResult {
 	seed := list.seed
 	if !c.key.activated {
 		return ruleResult{}
@@ -186,26 +178,21 @@ func (c candidate) fire(ctx context.Context, list *ruleList, name string, scope 
 		fault = c.rule.faultFor(draw(seed^faultPickSalt, c.key.nameMix, n))
 	}
 	result := ruleResult{fired: true, err: pickError(fault.Errors, seed, c.key.nameMix, n)}
-	action := ActionOn
-	switch {
-	case result.err != nil:
-		action = ActionError
-	case fault.Delay != (Delay{}):
-		action = ActionDelay
-	default:
-	}
+	// A rule fire is a return of true or of an error, or a pause for a delay.
+	action := ActionReturn
 	if fault.Delay != (Delay{}) {
+		action = ActionPause
 		result.delay = sampleDelay(fault.Delay, seed, c.key.nameMix, n)
 		result.released = c.rule.released
 	}
-	list.handlers().enqueue(ctx, Event{
-		Kind:      EventFire,
+	list.handlers().sendFire(ctx, Fire{
 		Name:      name,
+		Pattern:   string(c.rule.rule.Key),
 		Execution: n,
 		Action:    action,
 		Err:       result.err,
 		Delay:     result.delay,
-	}, scope, &c.rule.rule)
+	})
 	return result
 }
 
