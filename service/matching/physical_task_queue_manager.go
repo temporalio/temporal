@@ -682,7 +682,7 @@ func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *i
 
 		// If failpoint is enabled, the task is persisted and dispatched from the backlog, as if no poller was waiting.
 		if registry := c.partitionMgr.engine.failpointRegistry; registry != nil &&
-			SkipSyncMatch.Trip(registry, failpointscope.NamespaceScope(c.partitionMgr.ns.ID())...) {
+			SkipSyncMatch.Trip(registry, failpoint.Scope{failpointscope.NamespaceID.Is(c.partitionMgr.ns.ID())}...) {
 			return syncMatchNoPoller, false, nil
 		}
 	}
