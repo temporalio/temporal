@@ -14,11 +14,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/omes/devserver"
+	batchpb "go.temporal.io/api/batch/v1"
+	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
+	taskqueuepb "go.temporal.io/api/taskqueue/v1"
+	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/common/headers"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/proto"
 )
 
 func testDuration() time.Duration {
@@ -155,6 +162,9 @@ func TestMixedBrain(t *testing.T) {
 		for _, s := range scenarios {
 			registerNamespace(st, conn, s.namespace)
 		}
+		for _, d := range batchDirections {
+			registerNamespace(st, conn, d.namespace)
+		}
 	})
 	if t.Failed() {
 		return
@@ -184,6 +194,22 @@ func TestMixedBrain(t *testing.T) {
 
 	t.Run("form cluster", func(st *testing.T) {
 		waitForClusterFormation(st, conn, 90*time.Second, currentSrv.Ports(), releaseSrv.Ports())
+	})
+	if t.Failed() {
+		return
+	}
+
+	t.Run("batch operations across versions", func(st *testing.T) {
+		frontends := map[string]string{
+			"current": currentSrv.FrontendHostPort(),
+			"release": releaseSrv.FrontendHostPort(),
+		}
+		for _, d := range batchDirections {
+			st.Run(d.namespace, func(sst *testing.T) {
+				sst.Parallel()
+				verifyBatchAcrossVersions(sst, d, frontends[d.starter], frontends[d.describer])
+			})
+		}
 	})
 	if t.Failed() {
 		return
@@ -285,5 +311,117 @@ func runOmes(t *testing.T, binary, serverAddr, logPath string, duration time.Dur
 		}
 		require.NoError(t, err, "Omes scenario failed, check %s", logPath)
 		return
+	}
+}
+
+// batchDirection names which server version starts a batch operation and which
+// one describes it. Each direction gets its own namespace, since the default
+// limit is one open batch operation per namespace.
+type batchDirection struct {
+	namespace string
+	starter   string
+	describer string
+}
+
+var batchDirections = []batchDirection{
+	{namespace: "batch-release-to-current", starter: "release", describer: "current"},
+	{namespace: "batch-current-to-release", starter: "current", describer: "release"},
+}
+
+// verifyBatchAcrossVersions starts a terminate batch operation with an explicit
+// execution list through one server's frontend and describes it through the
+// other's. Older servers keep that list in the batch workflow's memo; newer
+// servers keep only a count there and read the list from the workflow input.
+// Either way, the batch must run to completion on whichever server's batch
+// worker picks it up, and every target must be terminated.
+func verifyBatchAcrossVersions(t *testing.T, d batchDirection, starterAddr, describerAddr string) {
+	t.Helper()
+	ctx := t.Context()
+
+	dial := func(addr string) workflowservice.WorkflowServiceClient {
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return workflowservice.NewWorkflowServiceClient(conn)
+	}
+	starter := dial(starterAddr)
+	describer := dial(describerAddr)
+
+	// Targets are real open workflows with no worker, so terminating them succeeds.
+	const targetCount = 5
+	targets := make([]*commonpb.Execution, 0, targetCount)
+	for i := range targetCount {
+		workflowID := fmt.Sprintf("%s-target-%d", d.namespace, i)
+		resp, err := starter.StartWorkflowExecution(ctx, &workflowservice.StartWorkflowExecutionRequest{
+			Namespace:    d.namespace,
+			WorkflowId:   workflowID,
+			WorkflowType: &commonpb.WorkflowType{Name: "mixed-brain-batch-target"},
+			TaskQueue:    &taskqueuepb.TaskQueue{Name: "mixed-brain-batch-target"},
+			RequestId:    workflowID,
+		})
+		require.NoError(t, err)
+		targets = append(targets, &commonpb.Execution{
+			Type:       enumspb.EXECUTION_TYPE_WORKFLOW,
+			BusinessId: workflowID,
+			RunId:      resp.GetRunId(),
+		})
+	}
+
+	jobID := d.namespace + "-job"
+	_, err := starter.StartBatchOperation(ctx, &workflowservice.StartBatchOperationRequest{
+		Namespace: d.namespace,
+		JobId:     jobID,
+		Reason:    "mixed brain",
+		Operation: &workflowservice.StartBatchOperationRequest_TerminationOperation{
+			TerminationOperation: &batchpb.BatchOperationTermination{Identity: "mixed-brain"},
+		},
+		TargetExecutions: targets,
+	})
+	require.NoError(t, err, "start batch on %s server", d.starter)
+
+	var desc *workflowservice.DescribeBatchOperationResponse
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var err error
+		desc, err = describer.DescribeBatchOperation(ctx, &workflowservice.DescribeBatchOperationRequest{
+			Namespace: d.namespace,
+			JobId:     jobID,
+		})
+		require.NoError(c, err)
+		require.Equal(c, enumspb.BATCH_OPERATION_STATE_COMPLETED, desc.GetState())
+	}, 2*time.Minute, time.Second, "batch started on %s server did not complete as seen by %s server", d.starter, d.describer)
+
+	require.Equal(t, enumspb.BATCH_OPERATION_TYPE_TERMINATE_WORKFLOW, desc.GetOperationType())
+	require.EqualValues(t, targetCount, desc.GetCompleteOperationCount())
+	require.Zero(t, desc.GetFailureOperationCount())
+
+	// A newer server reads the list from either place, so it must return all of
+	// it. An older server only knows the memo copy, which a newer starter no
+	// longer writes: an empty list is the known rollout gap, but a partial or
+	// different list is a bug.
+	gotExecutions := desc.GetExecutions()
+	switch {
+	case d.describer == "current":
+		requireExecutionsEqual(t, targets, gotExecutions)
+	case len(gotExecutions) == 0:
+		t.Logf("%s server returned no executions for a batch started on %s server (known rollout gap)", d.describer, d.starter)
+	default:
+		requireExecutionsEqual(t, targets, gotExecutions)
+	}
+
+	for _, target := range targets {
+		resp, err := describer.DescribeWorkflowExecution(ctx, &workflowservice.DescribeWorkflowExecutionRequest{
+			Namespace: d.namespace,
+			Execution: &commonpb.WorkflowExecution{WorkflowId: target.GetBusinessId(), RunId: target.GetRunId()},
+		})
+		require.NoError(t, err)
+		require.Equal(t, enumspb.WORKFLOW_EXECUTION_STATUS_TERMINATED, resp.GetWorkflowExecutionInfo().GetStatus())
+	}
+}
+
+func requireExecutionsEqual(t *testing.T, want, got []*commonpb.Execution) {
+	t.Helper()
+	require.Len(t, got, len(want))
+	for i := range want {
+		require.True(t, proto.Equal(want[i], got[i]), "execution %d: want %v, got %v", i, want[i], got[i])
 	}
 }
