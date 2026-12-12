@@ -30,6 +30,7 @@ import (
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/primitives"
 	"go.temporal.io/server/common/quotas"
+	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/sdk"
 	"go.temporal.io/server/common/worker_versioning"
 )
@@ -517,9 +518,13 @@ func (a *activities) BatchActivityWithProtobuf(ctx context.Context, batchParams 
 	rateLimiter := quotas.RequestRateLimiter(a.AdminBatcherRateLimiter)
 
 	if isAdminRequest(batchParams) {
+		adminReq := batchParams.GetAdminRequest()
 		ctx = headers.SetCallerType(ctx, headers.CallerTypePreemptable)
 		visibilityQuery = a.adjustQueryAdminBatchType(batchParams)
-		executions = batchParams.GetAdminRequest().GetExecutions()
+		executions = adminReq.GetExecutions()
+		if visibilityQuery != "" && adminReq.GetRefreshTasksOperation() != nil && !adminReq.GetAllNamespaces() {
+			ctx = interceptor.WithLocalVisibility(ctx)
+		}
 	} else {
 		visibilityQuery = a.adjustQueryBatchTypeEnum(batchParams.Request.VisibilityQuery, batchParams.BatchType)
 		//nolint:staticcheck // SA1019: Executions is deprecated but still needed for backward compatibility
