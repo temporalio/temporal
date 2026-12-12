@@ -3858,6 +3858,20 @@ func (mr *MockMutableStateMockRecorder) ShouldResetActivityTimerTaskMask(current
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ShouldResetActivityTimerTaskMask", reflect.TypeOf((*MockMutableState)(nil).ShouldResetActivityTimerTaskMask), current, incoming)
 }
 
+// SizeInBytesOfBufferedEvents mocks base method.
+func (m *MockMutableState) SizeInBytesOfBufferedEvents() int {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SizeInBytesOfBufferedEvents")
+	ret0, _ := ret[0].(int)
+	return ret0
+}
+
+// SizeInBytesOfBufferedEvents indicates an expected call of SizeInBytesOfBufferedEvents.
+func (mr *MockMutableStateMockRecorder) SizeInBytesOfBufferedEvents() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SizeInBytesOfBufferedEvents", reflect.TypeOf((*MockMutableState)(nil).SizeInBytesOfBufferedEvents))
+}
+
 // StartDeploymentTransition mocks base method.
 func (m *MockMutableState) StartDeploymentTransition(arg0 *deployment.Deployment, revisionNumber int64) error {
 	m.ctrl.T.Helper()

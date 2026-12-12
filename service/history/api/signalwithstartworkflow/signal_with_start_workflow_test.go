@@ -20,6 +20,7 @@ import (
 	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/persistence"
+	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/testing/fakedata"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/server/service/history/api"
@@ -162,6 +163,126 @@ func (s *signalWithStartWorkflowSuite) TestSignalWorkflow_Dedup() {
 			"link-count":   1,
 		},
 	})
+}
+
+func (s *signalWithStartWorkflowSuite) TestSignalWorkflow_BufferPaused() {
+	s.pauseSignalsAtBufferedEvents(2)
+	released := 0
+	currentWorkflowLease := api.NewWorkflowLease(
+		s.currentContext,
+		func(error) { released++ },
+		s.currentMutableState,
+	)
+	request := s.randomRequest()
+
+	s.currentMutableState.EXPECT().IsWorkflowCloseAttempted().Return(false)
+	s.currentMutableState.EXPECT().IsSignalRequested(request.GetRequestId()).Return(false)
+	s.currentMutableState.EXPECT().HasStartedWorkflowTask().Return(true)
+	s.currentMutableState.EXPECT().NumBufferedEvents().Return(2).AnyTimes()
+	s.currentMutableState.EXPECT().SizeInBytesOfBufferedEvents().Return(0).AnyTimes()
+
+	capture := s.metricsHandler.StartCapture()
+	defer s.metricsHandler.StopCapture(capture)
+
+	// The signal is not recorded: the mock has no expectation for AddSignalRequested or for adding the event.
+	err := signalWorkflow(
+		interceptor.AddTelemetryContext(context.Background(), s.metricsHandler),
+		s.shardContext,
+		currentWorkflowLease,
+		request,
+	)
+	s.Require().ErrorIs(err, consts.ErrSignalBufferPaused)
+	s.Equal(1, released)
+	s.Equal([]*metricstest.CapturedRecording{{
+		Value: int64(1),
+		Tags: map[string]string{
+			"namespace": tests.GlobalNamespaceEntry.Name().String(),
+			"reason":    "max_events",
+		},
+	}}, capture.SnapshotMetric(metrics.SignalBufferPaused.Name()))
+}
+
+func (s *signalWithStartWorkflowSuite) TestSignalWorkflow_BufferPaused_DuplicateRequestID() {
+	s.pauseSignalsAtBufferedEvents(2)
+	released := 0
+	currentWorkflowLease := api.NewWorkflowLease(
+		s.currentContext,
+		func(error) { released++ },
+		s.currentMutableState,
+	)
+	request := s.randomRequest()
+	request.Links = nil
+
+	s.currentMutableState.EXPECT().IsWorkflowCloseAttempted().Return(false)
+	s.currentMutableState.EXPECT().IsSignalRequested(request.GetRequestId()).Return(true)
+
+	capture := s.metricsHandler.StartCapture()
+	defer s.metricsHandler.StopCapture(capture)
+
+	err := signalWorkflow(
+		interceptor.AddTelemetryContext(context.Background(), s.metricsHandler),
+		s.shardContext,
+		currentWorkflowLease,
+		request,
+	)
+	s.Require().NoError(err)
+	s.Zero(released)
+	s.Empty(capture.SnapshotMetric(metrics.SignalBufferPaused.Name()))
+}
+
+func (s *signalWithStartWorkflowSuite) TestSignalWorkflow_BufferPaused_SignalLimitFirst() {
+	s.pauseSignalsAtBufferedEvents(2)
+	s.config.MaximumSignalsPerExecution = dynamicconfig.GetIntPropertyFnFilteredByNamespace(3)
+	s.currentExecutionInfo.SignalCount = 3
+	released := 0
+	currentWorkflowLease := api.NewWorkflowLease(
+		s.currentContext,
+		func(error) { released++ },
+		s.currentMutableState,
+	)
+
+	capture := s.metricsHandler.StartCapture()
+	defer s.metricsHandler.StopCapture(capture)
+
+	err := signalWorkflow(
+		interceptor.AddTelemetryContext(context.Background(), s.metricsHandler),
+		s.shardContext,
+		currentWorkflowLease,
+		s.randomRequest(),
+	)
+	s.Require().ErrorIs(err, consts.ErrSignalsLimitExceeded)
+	s.Equal(1, released)
+	s.Empty(capture.SnapshotMetric(metrics.SignalBufferPaused.Name()))
+}
+
+func (s *signalWithStartWorkflowSuite) TestSignalWorkflow_BufferPaused_ExemptSignal() {
+	s.pauseSignalsAtBufferedEvents(2)
+	ctx := context.Background()
+	currentWorkflowLease := api.NewWorkflowLease(
+		s.currentContext,
+		wcache.NoopReleaseFn,
+		s.currentMutableState,
+	)
+	request := s.randomRequest()
+	s.config.SignalBufferPauseExemptSignals = dynamicconfig.GetTypedPropertyFnFilteredByNamespace([]string{request.GetSignalName()})
+
+	s.expectSignalWorkflowEvent(request)
+	s.currentMutableState.EXPECT().HasStartedWorkflowTask().Return(true)
+	s.currentMutableState.EXPECT().HasPendingWorkflowTask().Return(true)
+	s.currentContext.EXPECT().UpdateWorkflowExecutionAsActive(ctx, s.shardContext).Return(nil)
+
+	err := signalWorkflow(
+		ctx,
+		s.shardContext,
+		currentWorkflowLease,
+		request,
+	)
+	s.Require().NoError(err)
+}
+
+func (s *signalWithStartWorkflowSuite) pauseSignalsAtBufferedEvents(maxEvents int) {
+	s.config.SignalBufferPauseEnabled = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(true)
+	s.config.SignalBufferPauseMaxEvents = dynamicconfig.GetIntPropertyFnFilteredByNamespace(maxEvents)
 }
 
 func (s *signalWithStartWorkflowSuite) TestSignalWorkflow_NewWorkflowTask() {

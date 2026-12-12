@@ -2707,6 +2707,10 @@ func (ms *MutableStateImpl) NumBufferedEvents() int {
 	return ms.hBuilder.NumBufferedEvents()
 }
 
+func (ms *MutableStateImpl) SizeInBytesOfBufferedEvents() int {
+	return ms.hBuilder.SizeInBytesOfBufferedEvents()
+}
+
 // GetLastFirstEventIDTxnID returns last first event ID and corresponding transaction ID
 // first event ID is the ID of a batch of events in a single history events record
 func (ms *MutableStateImpl) GetLastFirstEventIDTxnID() (int64, int64) {

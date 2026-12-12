@@ -3,12 +3,14 @@ package tests
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
@@ -20,9 +22,11 @@ import (
 	"go.temporal.io/server/common/convert"
 	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/log/tag"
+	"go.temporal.io/server/common/metrics"
 	"go.temporal.io/server/common/payload"
 	"go.temporal.io/server/common/payloads"
 	"go.temporal.io/server/common/rpc"
+	"go.temporal.io/server/common/testing/await"
 	"go.temporal.io/server/common/testing/parallelsuite"
 	"go.temporal.io/server/common/testing/taskpoller"
 	"go.temporal.io/server/service/history/consts"
@@ -1892,4 +1896,214 @@ func (s *SignalWorkflowTestSuite) TestSignalWithStartWorkflow_StartDelay(opts []
 	})
 	s.NoError(descErr)
 	s.Equal(enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, descResp.WorkflowExecutionInfo.Status)
+}
+
+func (s *SignalWorkflowTestSuite) TestSignalWorkflow_BufferPause(opts []testcore.TestOption) {
+	env := testcore.NewEnv(s.T(), opts...)
+	env.OverrideDynamicConfig(dynamicconfig.SignalBufferPauseEnabled, true)
+	env.OverrideDynamicConfig(dynamicconfig.SignalBufferPauseMaxEvents, 2)
+	env.OverrideDynamicConfig(dynamicconfig.SignalBufferPauseExemptSignals, []string{"exempt-signal"})
+	capture := env.StartNamespaceMetricCapture()
+
+	id := "functional-signal-buffer-pause-test"
+	taskQueue := &taskqueuepb.TaskQueue{Name: "functional-signal-buffer-pause-test-taskqueue", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	runID, taskToken := s.startWorkflowWithStartedTask(env, id, taskQueue)
+
+	signal := func(signalName string, requestID string) error {
+		_, err := env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+			Namespace:         env.Namespace().String(),
+			WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: id},
+			SignalName:        signalName,
+			Input:             payloads.EncodeString(requestID),
+			RequestId:         requestID,
+		})
+		return err
+	}
+	signalWithStart := func(signalName string, requestID string) error {
+		_, err := env.FrontendClient().SignalWithStartWorkflowExecution(s.Context(), &workflowservice.SignalWithStartWorkflowExecutionRequest{
+			RequestId:          requestID,
+			Namespace:          env.Namespace().String(),
+			WorkflowId:         id,
+			WorkflowType:       &commonpb.WorkflowType{Name: "functional-signal-buffer-pause-test-type"},
+			TaskQueue:          taskQueue,
+			WorkflowRunTimeout: durationpb.New(100 * time.Second),
+			SignalName:         signalName,
+			SignalInput:        payloads.EncodeString(requestID),
+		})
+		return err
+	}
+
+	// Signals are buffered behind the started workflow task until the threshold is reached.
+	s.NoError(signal("signal", "request-1"))
+	s.NoError(signalWithStart("signal", "request-2"))
+
+	// New signals are rejected on both paths. A retry is rejected again and nothing is recorded.
+	s.requireSignalBufferPaused(signal("signal", "request-3"))
+	s.requireSignalBufferPaused(signal("signal", "request-3"))
+	s.requireSignalBufferPaused(signalWithStart("signal", "request-4"))
+
+	// Duplicates of delivered signals are acknowledged, and exempt signals are delivered.
+	s.NoError(signal("signal", "request-1"))
+	s.NoError(signalWithStart("signal", "request-2"))
+	s.NoError(signal("exempt-signal", "request-5"))
+	s.NoError(signalWithStart("exempt-signal", "request-6"))
+
+	recordings := capture.Metric(metrics.SignalBufferPaused.Name())
+	s.Len(recordings, 3)
+	for _, recording := range recordings {
+		s.Equal(int64(1), recording.Value)
+		s.Equal("max_events", recording.Tags["reason"])
+	}
+
+	// Completing the workflow task flushes the buffer, and the rejected signal is delivered once.
+	_, err := env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: taskToken,
+	})
+	s.NoError(err)
+	s.NoError(signal("signal", "request-3"))
+	s.NoError(signal("signal", "request-3"))
+
+	s.Equal(
+		[]string{"request-1", "request-2", "request-5", "request-6", "request-3"},
+		s.signalInputs(env, &commonpb.WorkflowExecution{WorkflowId: id, RunId: runID}),
+	)
+	s.Len(capture.Metric(metrics.SignalBufferPaused.Name()), 3)
+}
+
+func (s *SignalWorkflowTestSuite) TestSignalExternalWorkflowCommand_BufferPause(opts []testcore.TestOption) {
+	env := testcore.NewEnv(s.T(), opts...)
+	env.OverrideDynamicConfig(dynamicconfig.SignalBufferPauseEnabled, true)
+	env.OverrideDynamicConfig(dynamicconfig.SignalBufferPauseMaxEvents, 1)
+	capture := env.StartNamespaceMetricCapture()
+
+	targetID := "functional-signal-buffer-pause-target-test"
+	targetTaskQueue := &taskqueuepb.TaskQueue{Name: "functional-signal-buffer-pause-target-test-taskqueue", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	targetRunID, targetTaskToken := s.startWorkflowWithStartedTask(env, targetID, targetTaskQueue)
+	_, err := env.FrontendClient().SignalWorkflowExecution(s.Context(), &workflowservice.SignalWorkflowExecutionRequest{
+		Namespace:         env.Namespace().String(),
+		WorkflowExecution: &commonpb.WorkflowExecution{WorkflowId: targetID},
+		SignalName:        "signal",
+		Input:             payloads.EncodeString("buffered"),
+	})
+	s.NoError(err)
+
+	senderID := "functional-signal-buffer-pause-sender-test"
+	senderTaskQueue := &taskqueuepb.TaskQueue{Name: "functional-signal-buffer-pause-sender-test-taskqueue", Kind: enumspb.TASK_QUEUE_KIND_NORMAL}
+	senderRunID, senderTaskToken := s.startWorkflowWithStartedTask(env, senderID, senderTaskQueue)
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: senderTaskToken,
+		Commands: []*commandpb.Command{{
+			CommandType: enumspb.COMMAND_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION,
+			Attributes: &commandpb.Command_SignalExternalWorkflowExecutionCommandAttributes{SignalExternalWorkflowExecutionCommandAttributes: &commandpb.SignalExternalWorkflowExecutionCommandAttributes{
+				Namespace:  env.Namespace().String(),
+				Execution:  &commonpb.WorkflowExecution{WorkflowId: targetID},
+				SignalName: "signal",
+				Input:      payloads.EncodeString("from-sender"),
+			}},
+		}},
+	})
+	s.NoError(err)
+
+	senderEventCount := func(eventType enumspb.EventType) int {
+		count := 0
+		for _, event := range s.workflowHistory(env, &commonpb.WorkflowExecution{WorkflowId: senderID, RunId: senderRunID}) {
+			if event.GetEventType() == eventType {
+				count++
+			}
+		}
+		return count
+	}
+
+	// The transfer task is rejected while the target is paused. The sender does not record a failure.
+	await.Require(s.Context(), s.T(), func(t *await.T) {
+		require.NotEmpty(t, capture.Metric(metrics.SignalBufferPaused.Name()))
+	}, await.Timeout(30*time.Second))
+	s.Zero(senderEventCount(enumspb.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED))
+
+	// The signal is delivered once the target's workflow task completes.
+	_, err = env.FrontendClient().RespondWorkflowTaskCompleted(s.Context(), &workflowservice.RespondWorkflowTaskCompletedRequest{
+		Namespace: env.Namespace().String(),
+		TaskToken: targetTaskToken,
+	})
+	s.NoError(err)
+	await.Require(s.Context(), s.T(), func(t *await.T) {
+		require.Equal(t, 1, senderEventCount(enumspb.EVENT_TYPE_EXTERNAL_WORKFLOW_EXECUTION_SIGNALED))
+	}, await.Timeout(90*time.Second))
+	s.Zero(senderEventCount(enumspb.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_FAILED))
+	s.Equal(
+		[]string{"buffered", "from-sender"},
+		s.signalInputs(env, &commonpb.WorkflowExecution{WorkflowId: targetID, RunId: targetRunID}),
+	)
+}
+
+// startWorkflowWithStartedTask starts a workflow and polls its first workflow task without completing it.
+// New events for the workflow are buffered until the returned task token is completed.
+func (s *SignalWorkflowTestSuite) startWorkflowWithStartedTask(
+	env *testcore.TestEnv,
+	workflowID string,
+	taskQueue *taskqueuepb.TaskQueue,
+) (runID string, taskToken []byte) {
+	startResp, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+		RequestId:           uuid.NewString(),
+		Namespace:           env.Namespace().String(),
+		WorkflowId:          workflowID,
+		WorkflowType:        &commonpb.WorkflowType{Name: "functional-signal-buffer-pause-test-type"},
+		TaskQueue:           taskQueue,
+		WorkflowRunTimeout:  durationpb.New(100 * time.Second),
+		WorkflowTaskTimeout: durationpb.New(100 * time.Second),
+	})
+	s.NoError(err)
+
+	pollResp, err := env.FrontendClient().PollWorkflowTaskQueue(s.Context(), &workflowservice.PollWorkflowTaskQueueRequest{
+		Namespace: env.Namespace().String(),
+		TaskQueue: taskQueue,
+	})
+	s.NoError(err)
+	s.NotEmpty(pollResp.GetTaskToken())
+	return startResp.GetRunId(), pollResp.GetTaskToken()
+}
+
+func (s *SignalWorkflowTestSuite) requireSignalBufferPaused(err error) {
+	s.T().Helper()
+	resourceExhaustedErr, ok := errors.AsType[*serviceerror.ResourceExhausted](err)
+	s.True(ok, "expected ResourceExhausted, got %v", err)
+	s.Equal(enumspb.RESOURCE_EXHAUSTED_CAUSE_UNSPECIFIED, resourceExhaustedErr.Cause)
+	s.Equal(enumspb.RESOURCE_EXHAUSTED_SCOPE_NAMESPACE, resourceExhaustedErr.Scope)
+}
+
+func (s *SignalWorkflowTestSuite) workflowHistory(
+	env *testcore.TestEnv,
+	execution *commonpb.WorkflowExecution,
+) []*historypb.HistoryEvent {
+	var events []*historypb.HistoryEvent
+	var nextPageToken []byte
+	for {
+		resp, err := env.FrontendClient().GetWorkflowExecutionHistory(s.Context(), &workflowservice.GetWorkflowExecutionHistoryRequest{
+			Namespace:     env.Namespace().String(),
+			Execution:     execution,
+			NextPageToken: nextPageToken,
+		})
+		s.NoError(err)
+		events = append(events, resp.GetHistory().GetEvents()...)
+		nextPageToken = resp.GetNextPageToken()
+		if len(nextPageToken) == 0 {
+			return events
+		}
+	}
+}
+
+// signalInputs returns the string input of each signal in the workflow's history, in history order.
+func (s *SignalWorkflowTestSuite) signalInputs(env *testcore.TestEnv, execution *commonpb.WorkflowExecution) []string {
+	var inputs []string
+	for _, event := range s.workflowHistory(env, execution) {
+		if event.GetEventType() != enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED {
+			continue
+		}
+		var input string
+		s.NoError(payloads.Decode(event.GetWorkflowExecutionSignaledEventAttributes().GetInput(), &input))
+		inputs = append(inputs, input)
+	}
+	return inputs
 }
