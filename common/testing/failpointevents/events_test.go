@@ -1,0 +1,119 @@
+package failpointevents
+
+import (
+	"errors"
+	"slices"
+	"testing"
+	"time"
+
+	"go.temporal.io/server/common/log"
+	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/testing/testlogger"
+	"go.temporal.io/testx/failpoint"
+	"go.temporal.io/testx/parallelsuite"
+	"go.uber.org/fx"
+	"go.uber.org/fx/fxtest"
+)
+
+type eventsSuite struct {
+	parallelsuite.Suite[*eventsSuite]
+}
+
+func TestEventsSuite(t *testing.T) {
+	parallelsuite.Run(t, &eventsSuite{})
+}
+
+var (
+	testFault    = failpoint.NewFaultKey("failpointevents.fault", "A fault key of the tests of failpointevents.")
+	testDelayKey = failpoint.NewFaultKey("failpointevents.delay", "A fault key of the tests of failpointevents.")
+	errTest      = errors.New("failpointevents: test error")
+)
+
+func (s *eventsSuite) TestLogEvents() {
+	s.Synctest(func(s *eventsSuite) {
+		logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+		logs := logger.StartCapture()
+		ctx := s.Context()
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testFault)
+		fp.Return(errTest)
+		registry.Set(fp, failpoint.AnyScope)
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   "failpointevents.delay",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults: []failpoint.Fault{{
+					Delay: failpoint.Delay{Min: time.Second, Max: time.Second},
+				}},
+			}},
+		}))
+		defer registry.OnEvent(logEvents(logger))()
+
+		s.ErrorIs(testFault.Fail(ctx, registry), errTest)
+		s.NoError(testDelayKey.Fail(ctx, registry))
+
+		logs.RequireContains(s.T(), testlogger.CapturedLogPattern{
+			Level:   testlogger.Info,
+			Message: "Failpoint fired",
+			Tags: map[string]any{
+				"failpoint-key":       "failpointevents.fault",
+				"failpoint-action":    "Return",
+				"failpoint-error":     "failpointevents: test error",
+				"failpoint-execution": 0,
+				"failpoint-rule":      "",
+			},
+		})
+		logs.RequireContains(s.T(), testlogger.CapturedLogPattern{
+			Level:   testlogger.Info,
+			Message: "Failpoint rule activation",
+			Tags: map[string]any{
+				"failpoint-key":  "failpointevents.delay",
+				"failpoint-rule": "failpointevents.delay",
+				"active":         true,
+			},
+		})
+		logs.RequireContains(s.T(), testlogger.CapturedLogPattern{
+			Level:   testlogger.Info,
+			Message: "Failpoint fired",
+			Tags: map[string]any{
+				"failpoint-key":       "failpointevents.delay",
+				"failpoint-action":    "Pause",
+				"failpoint-delay":     time.Second,
+				"failpoint-execution": 1,
+				"failpoint-rule":      "failpointevents.delay",
+			},
+		})
+	})
+}
+
+func (s *eventsSuite) TestModule() {
+	logger := testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError)
+	logs := logger.StartCapture()
+	registry := failpoint.NewRegistry()
+	fp := failpoint.New(testFault)
+	fp.Return(errTest)
+	registry.Set(fp, failpoint.AnyScope)
+	fires := func() int {
+		return len(slices.DeleteFunc(logs.Snapshot(), func(l testlogger.CapturedLog) bool { return l.Message != "Failpoint fired" }))
+	}
+
+	// The fire during the construction of the graph is observed.
+	app := fxtest.New(s.T(),
+		fx.Supply(registry),
+		fx.Provide(
+			func() log.Logger { return logger },
+			func() metrics.Handler { return metrics.NoopMetricsHandler },
+		),
+		Module,
+		fx.Invoke(func(r *failpoint.Registry) {
+			s.ErrorIs(testFault.Fail(s.Context(), r), errTest)
+		}),
+	)
+	s.Equal(1, fires())
+
+	// Stopping the app stops the observer.
+	app.RequireStart().RequireStop()
+	s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
+	s.Equal(1, fires())
+}
