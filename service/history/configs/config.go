@@ -368,6 +368,16 @@ type Config struct {
 	EnableReplicationTaskBatching                       dynamicconfig.BoolPropertyFn
 	EnableReplicationTaskTieredProcessing               dynamicconfig.BoolPropertyFn
 	EnableReplicationReaderGroup                        dynamicconfig.BoolPropertyFn
+	ReplicationLaneStreamSelection                      dynamicconfig.TypedPropertyFn[dynamicconfig.ReplicationLaneStreamSelectionSettings]
+	ReplicationStreamReceiverLanesEnabled               dynamicconfig.BoolPropertyFn
+	ReplicationStreamSenderLanesEnabled                 dynamicconfig.BoolPropertyFn
+	ReplicationStreamSenderMaxLanes                     dynamicconfig.IntPropertyFn
+	ReplicationLaneMaxLag                               dynamicconfig.DurationPropertyFn
+	ReplicationStreamReceiverMaxLanes                   dynamicconfig.IntPropertyFn
+	ReplicationReceiverLaneMaxOutstandingTaskCount      dynamicconfig.IntPropertyFn
+	ReplicationReceiverMaxTotalOutstandingTaskCount     dynamicconfig.IntPropertyFn
+	ReplicationStreamReceiverLaneFeedbackMaxBytes       dynamicconfig.IntPropertyFn
+	ReplicationLaneDrainTasksPerSecond                  dynamicconfig.FloatPropertyFn
 	ReplicationStreamReadBufferSize                     dynamicconfig.IntPropertyFn
 	ReplicationStreamSenderHighPriorityQPS              dynamicconfig.IntPropertyFn
 	ReplicationStreamSenderLowPriorityQPS               dynamicconfig.IntPropertyFn
@@ -733,6 +743,16 @@ func NewConfig(
 		EnableReplicationTaskBatching:                       dynamicconfig.EnableReplicationTaskBatching.Get(dc),
 		EnableReplicationTaskTieredProcessing:               dynamicconfig.EnableReplicationTaskTieredProcessing.Get(dc),
 		EnableReplicationReaderGroup:                        dynamicconfig.EnableReplicationReaderGroup.Get(dc),
+		ReplicationLaneStreamSelection:                      dynamicconfig.ReplicationLaneStreamSelection.Get(dc),
+		ReplicationStreamReceiverLanesEnabled:               dynamicconfig.ReplicationStreamReceiverLanesEnabled.Get(dc),
+		ReplicationStreamSenderLanesEnabled:                 dynamicconfig.ReplicationStreamSenderLanesEnabled.Get(dc),
+		ReplicationStreamSenderMaxLanes:                     dynamicconfig.ReplicationStreamSenderMaxLanes.Get(dc),
+		ReplicationLaneMaxLag:                               dynamicconfig.ReplicationLaneMaxLag.Get(dc),
+		ReplicationStreamReceiverMaxLanes:                   dynamicconfig.ReplicationStreamReceiverMaxLanes.Get(dc),
+		ReplicationReceiverLaneMaxOutstandingTaskCount:      dynamicconfig.ReplicationReceiverLaneMaxOutstandingTaskCount.Get(dc),
+		ReplicationReceiverMaxTotalOutstandingTaskCount:     dynamicconfig.ReplicationReceiverMaxTotalOutstandingTaskCount.Get(dc),
+		ReplicationStreamReceiverLaneFeedbackMaxBytes:       dynamicconfig.ReplicationStreamReceiverLaneFeedbackMaxBytes.Get(dc),
+		ReplicationLaneDrainTasksPerSecond:                  dynamicconfig.ReplicationLaneDrainTasksPerSecond.Get(dc),
 		ReplicationStreamReadBufferSize:                     dynamicconfig.ReplicationStreamReadBufferSize.Get(dc),
 		ReplicationStreamSenderHighPriorityQPS:              dynamicconfig.ReplicationStreamSenderHighPriorityQPS.Get(dc),
 		ReplicationStreamSenderLowPriorityQPS:               dynamicconfig.ReplicationStreamSenderLowPriorityQPS.Get(dc),
