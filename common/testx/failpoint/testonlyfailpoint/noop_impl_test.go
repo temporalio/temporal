@@ -28,6 +28,6 @@ func TestHookDisabled(t *testing.T) {
 	require.Panics(t, func() { hook.Apply(NewTestHooks(), GlobalScope) })
 }
 
-func TestEnabled(t *testing.T) {
+func TestEnabled(t *testing.T) { //nolint:parallelsuitelint // Enabled is a package variable that no other test changes
 	require.False(t, Enabled)
 }

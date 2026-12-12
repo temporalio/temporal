@@ -58,7 +58,7 @@ func ErrorName(err error) string {
 	return ""
 }
 
-func lookupError(name string) (error, error) {
+func lookupError(name string) (declared, lookupErr error) {
 	errorsMu.Lock()
 	defer errorsMu.Unlock()
 	if err, ok := declaredErrors[name]; ok {

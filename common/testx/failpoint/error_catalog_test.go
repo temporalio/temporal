@@ -20,13 +20,13 @@ func TestCatalogSuite(t *testing.T) {
 // The declaration is at package level, as production code does it. A declaration inside a test
 // would panic as a duplicate when the test runs twice.
 var (
-	catalogError       = errors.New("declared")
-	errCatalogDeclared = failpoint.DeclareError("errcatalog.declared", catalogError)
+	errCatalog         = errors.New("declared")
+	errCatalogDeclared = failpoint.DeclareError("errcatalog.declared", errCatalog)
 )
 
 func (s *catalogSuite) TestDeclareError() {
 	s.Run("returns the error that it declared", func(s *catalogSuite) {
-		s.Same(catalogError, errCatalogDeclared)
+		s.Same(errCatalog, errCatalogDeclared)
 	})
 	for _, tc := range []struct {
 		name  string
@@ -77,7 +77,7 @@ func (s *catalogSuite) TestDeclareError() {
 	} {
 		s.Run(tc.name+" panics", func(s *catalogSuite) {
 			s.PanicsWithValue(tc.want, func() {
-				failpoint.DeclareError(tc.given, tc.err) //nolint:failpointlint // The invalid declaration must run inside the panic assertion.
+				_ = failpoint.DeclareError(tc.given, tc.err) //nolint:failpointlint // The invalid declaration must run inside the panic assertion.
 			})
 		})
 	}
