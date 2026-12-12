@@ -147,6 +147,7 @@ func NewTestLibrary(
 			Config:         config,
 			HistoryClient:  historyClient,
 			FrontendClient: frontendClient,
+			MetricsHandler: metricsHandler,
 		}),
 		scheduler.NewGeneratorTaskHandler(scheduler.GeneratorTaskHandlerOptions{
 			Config:         config,
