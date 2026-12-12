@@ -849,6 +849,7 @@ var (
 	CacheFailures                                = NewCounterDef("cache_errors")
 	CacheLatency                                 = NewTimerDef("cache_latency")
 	CacheMissCounter                             = NewCounterDef("cache_miss")
+	CacheOversizedEntryRejections                = NewCounterDef("cache_oversized_entry_rejections")
 	CacheSize                                    = NewGaugeDef("cache_size")
 	CacheUsage                                   = NewGaugeDef("cache_usage")
 	CachePinnedUsage                             = NewGaugeDef("cache_pinned_usage")

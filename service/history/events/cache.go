@@ -224,6 +224,7 @@ func (e *CacheImpl) put(key EventKey, event *historypb.HistoryEvent) {
 	}
 	item := newHistoryEventCacheItem(key, event)
 	if item.size > e.maxSize {
+		metrics.CacheOversizedEntryRejections.With(e.metricsHandler).Record(1)
 		e.Delete(key)
 		return
 	}

@@ -16,16 +16,16 @@ const (
 	stringHeaderSize = int(unsafe.Sizeof(""))
 	sliceHeaderSize  = int(unsafe.Sizeof([]byte(nil)))
 
-	// Go 1.24+ SwissTable map layout on 64-bit: 48-byte map header plus
-	// 8-slot groups (8-byte control word + 8*(key+val) slots). Small maps
-	// hold up to 8 entries in a single group; larger maps use power-of-two
-	// groups sized for a 7/8 max load factor.
+	// On 64-bit Go 1.27, maps have a 48-byte header and 8-slot groups with an 8-byte control word.
+	// A single group holds up to 8 entries. For larger maps we assume a 7/8 load limit
+	// and round the total group count up to a power of two. Go grows individual tables,
+	// so the estimate can be high or low.
 	mapHeaderSize    = 48
 	mapGroupCtrlSize = 8
 	mapGroupSlots    = 8
 
-	// This covers entryImpl, list.Element, and the amortized byKey map storage in common/cache/lru.go.
-	// Including EventKey and historyEventCacheItemImpl, we measured about 269 bytes per entry on Go 1.27.
+	// On 64-bit Go 1.27, the LRU allocates 80 bytes for entryImpl and 48 for list.Element.
+	// We allow about 44 bytes per entry for the byKey index.
 	lruFixedOverhead = 172
 
 	cacheEntryOverhead = int(unsafe.Sizeof(EventKey{})) + int(unsafe.Sizeof(historyEventCacheItemImpl{})) + lruFixedOverhead
@@ -36,13 +36,11 @@ const (
 	durationStructSize  = int(unsafe.Sizeof(durationpb.Duration{}))
 )
 
-// estimateEventHeapSize estimates the Go heap bytes retained by caching (key, event):
-// the LRU entry/map/list overhead, key string backing bytes, and the reachable protobuf
-// object graph. NamespaceID, WorkflowID, and RunID are charged per entry to bound
-// worst-case distinct-workflow heap (conservatively over-counting multiple events from
-// the same run), while ShardUUID is omitted because it references the shared shard
-// owner string. Struct sizes and multi-group maps omit Go malloc size-class rounding
-// and map table/directory headers.
+// estimateEventHeapSize estimates the heap bytes a cache entry retains at insertion.
+// It counts namespace, workflow, and run ID bytes per entry, even when shared.
+// Entries from the same shard context share the ShardUUID string. Only its header counts.
+// Protobuf structs and map groups use unrounded sizes. The estimate omits map table
+// and directory overhead.
 func estimateEventHeapSize(key EventKey, event *historypb.HistoryEvent) int {
 	return cacheEntryOverhead +
 		len(key.NamespaceID) +
@@ -67,7 +65,7 @@ func estimateProtoHeap(m protoreflect.Message) int {
 		return durationStructSize + cap(m.GetUnknown())
 	}
 
-	size := msgStructSize(iface) + cap(m.GetUnknown())
+	size := int(reflect.TypeOf(iface).Elem().Size()) + cap(m.GetUnknown())
 	m.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		size += estimateProtoField(fd, v)
 		return true
@@ -87,12 +85,11 @@ func estimatePayloadHeap(p *commonpb.Payload) int {
 			size += len(k) + cap(v)
 		}
 	}
-	if extPayloads := p.GetExternalPayloads(); cap(extPayloads) > 0 {
-		size += cap(extPayloads) * ptrSize
-		for _, ep := range extPayloads {
-			if ep != nil {
-				size += estimateProtoHeap(ep.ProtoReflect())
-			}
+	extPayloads := p.GetExternalPayloads()
+	size += cap(extPayloads) * ptrSize
+	for _, ep := range extPayloads {
+		if ep != nil {
+			size += estimateProtoHeap(ep.ProtoReflect())
 		}
 	}
 	return size
@@ -114,7 +111,7 @@ func estimateProtoField(fd protoreflect.FieldDescriptor, v protoreflect.Value) i
 	if fd.IsMap() {
 		return estimateProtoMap(fd, v.Map())
 	}
-	return oneofWrapperSize(fd) + estimateProtoValue(fd, v)
+	return oneofWrapperSize(fd) + estimateProtoValue(fd.Kind(), v)
 }
 
 func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List) int {
@@ -124,36 +121,24 @@ func estimateProtoList(fd protoreflect.FieldDescriptor, list protoreflect.List) 
 	size := n * fieldElemSize(kind)
 	if valueHasHeapData(kind) {
 		for i := range n {
-			size += estimateProtoValue(fd, list.Get(i))
+			size += estimateProtoValue(kind, list.Get(i))
 		}
 	}
 	return size
 }
 
 func estimateProtoMap(fd protoreflect.FieldDescriptor, mp protoreflect.Map) int {
-	keyDesc := fd.MapKey()
-	valDesc := fd.MapValue()
-	keyIsString := keyDesc.Kind() == protoreflect.StringKind
-	valHasHeap := valueHasHeapData(valDesc.Kind())
-
-	size := estimateMapSize(mp.Len(), fieldElemSize(keyDesc.Kind()), fieldElemSize(valDesc.Kind()))
-	if !keyIsString && !valHasHeap {
-		return size
-	}
-	mp.Range(func(mk protoreflect.MapKey, mv protoreflect.Value) bool {
-		if keyIsString {
-			size += len(mk.String())
-		}
-		if valHasHeap {
-			size += estimateProtoValue(valDesc, mv)
-		}
+	keyKind, valueKind := fd.MapKey().Kind(), fd.MapValue().Kind()
+	size := estimateMapSize(mp.Len(), fieldElemSize(keyKind), fieldElemSize(valueKind))
+	mp.Range(func(k protoreflect.MapKey, v protoreflect.Value) bool {
+		size += estimateProtoValue(keyKind, k.Value()) + estimateProtoValue(valueKind, v)
 		return true
 	})
 	return size
 }
 
-func estimateProtoValue(fd protoreflect.FieldDescriptor, v protoreflect.Value) int {
-	switch fd.Kind() {
+func estimateProtoValue(kind protoreflect.Kind, v protoreflect.Value) int {
+	switch kind {
 	case protoreflect.StringKind:
 		return len(v.String())
 	case protoreflect.BytesKind:
@@ -180,17 +165,11 @@ func oneofWrapperSize(fd protoreflect.FieldDescriptor) int {
 	if oneof == nil {
 		return 0
 	}
-	if oneof.IsSynthetic() {
-		// Proto3 optional fields: messages (*T) and bytes ([]byte) live inline in the struct;
-		// strings (*string) and scalars (*T) heap-allocate a pointer target of fieldElemSize bytes.
-		switch fd.Kind() {
-		case protoreflect.MessageKind, protoreflect.GroupKind, protoreflect.BytesKind:
-			return 0
-		default:
-			return fieldElemSize(fd.Kind())
-		}
+	// Optional message pointers and byte slice headers already live in the parent struct.
+	if oneof.IsSynthetic() && (fd.Message() != nil || fd.Kind() == protoreflect.BytesKind) {
+		return 0
 	}
-	// Real protobuf oneof: protoc-gen-go boxes the variant in a single-field wrapper struct.
+	// A real oneof has a single-field wrapper. Other optional fields point to a separate value.
 	return fieldElemSize(fd.Kind())
 }
 
@@ -226,15 +205,4 @@ func estimateMapSize(n, keySize, valSize int) int {
 		}
 	}
 	return mapHeaderSize + groups*(mapGroupCtrlSize+mapGroupSlots*(keySize+valSize))
-}
-
-func msgStructSize(iface any) int {
-	t := reflect.TypeOf(iface)
-	if t == nil {
-		return 0
-	}
-	if t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	return int(t.Size())
 }

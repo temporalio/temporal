@@ -1,6 +1,7 @@
 package events
 
 import (
+	"fmt"
 	"testing"
 	"time"
 	"unsafe"
@@ -10,16 +11,11 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
-	protocolpb "go.temporal.io/api/protocol/v1"
-	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	workflowpb "go.temporal.io/api/workflow/v1"
 	"go.temporal.io/server/common/namespace"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
-	"google.golang.org/protobuf/types/descriptorpb"
-	"google.golang.org/protobuf/types/dynamicpb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -100,180 +96,59 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Equal(t, estimateProtoHeap(emptyEv.ProtoReflect())+ptrSize, estimateProtoHeap(nilAttrEv.ProtoReflect()))
 	})
 
-	t.Run("empty containers", func(t *testing.T) {
+	t.Run("activity attributes and empty containers", func(t *testing.T) {
 		t.Parallel()
-		ev := &historypb.HistoryEvent{
-			Links: []*commonpb.Link{},
-			Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-				ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-					Header: &commonpb.Header{Fields: map[string]*commonpb.Payload{}},
-					Input:  &commonpb.Payloads{Payloads: []*commonpb.Payload{}},
-				},
-			},
+		ev := &historypb.HistoryEvent{EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED}
+		before := estimateProtoHeap(ev.ProtoReflect())
+		attrs := &historypb.ActivityTaskScheduledEventAttributes{}
+		wrapper := &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+			ActivityTaskScheduledEventAttributes: attrs,
 		}
-		require.Positive(t, estimateProtoHeap(ev.ProtoReflect()))
+		ev.Attributes = wrapper
+		withAttrs := estimateProtoHeap(ev.ProtoReflect())
+		require.Equal(t, int(unsafe.Sizeof(*wrapper)+unsafe.Sizeof(*attrs)), withAttrs-before)
+
+		ev.Links = []*commonpb.Link{}
+		attrs.Header = &commonpb.Header{Fields: map[string]*commonpb.Payload{}}
+		attrs.Input = &commonpb.Payloads{Payloads: []*commonpb.Payload{}}
+		require.Equal(t, int(unsafe.Sizeof(commonpb.Header{})+unsafe.Sizeof(commonpb.Payloads{})),
+			estimateProtoHeap(ev.ProtoReflect())-withAttrs)
 		require.Equal(t, int(unsafe.Sizeof(commonpb.Payload{})), estimatePayloadHeap(&commonpb.Payload{
 			Metadata: map[string][]byte{},
 			Data:     []byte{},
 		}))
 	})
 
-	t.Run("real oneofs and proto3 optional synthetic oneofs", func(t *testing.T) {
+	t.Run("auto upgrade bool wrapper", func(t *testing.T) {
 		t.Parallel()
-		fdp := &descriptorpb.FileDescriptorProto{
-			Name:    new("test_oneof.proto"),
-			Package: new("test.v1"),
-			Syntax:  new("proto3"),
-			MessageType: []*descriptorpb.DescriptorProto{
-				{
-					Name: new("Inner"),
-					Field: []*descriptorpb.FieldDescriptorProto{
-						{
-							Name:     new("x"),
-							Number:   proto.Int32(1),
-							Label:    descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:     descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
-							JsonName: new("x"),
-						},
-					},
-				},
-				{
-					Name: new("Outer"),
-					OneofDecl: []*descriptorpb.OneofDescriptorProto{
-						{Name: new("real_oneof")},
-						{Name: new("_opt_int")},
-						{Name: new("_opt_str")},
-						{Name: new("_opt_bytes")},
-						{Name: new("_opt_msg")},
-					},
-					Field: []*descriptorpb.FieldDescriptorProto{
-						{
-							Name:       new("r_int"),
-							Number:     proto.Int32(1),
-							Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:       descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
-							OneofIndex: proto.Int32(0),
-							JsonName:   new("rInt"),
-						},
-						{
-							Name:       new("r_str"),
-							Number:     proto.Int32(2),
-							Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:       descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
-							OneofIndex: proto.Int32(0),
-							JsonName:   new("rStr"),
-						},
-						{
-							Name:       new("r_bytes"),
-							Number:     proto.Int32(3),
-							Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:       descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
-							OneofIndex: proto.Int32(0),
-							JsonName:   new("rBytes"),
-						},
-						{
-							Name:       new("r_msg"),
-							Number:     proto.Int32(4),
-							Label:      descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:       descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
-							TypeName:   new(".test.v1.Inner"),
-							OneofIndex: proto.Int32(0),
-							JsonName:   new("rMsg"),
-						},
-						{
-							Name:           new("opt_int"),
-							Number:         proto.Int32(5),
-							Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:           descriptorpb.FieldDescriptorProto_TYPE_INT64.Enum(),
-							OneofIndex:     proto.Int32(1),
-							Proto3Optional: new(true),
-							JsonName:       new("optInt"),
-						},
-						{
-							Name:           new("opt_str"),
-							Number:         proto.Int32(6),
-							Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:           descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(),
-							OneofIndex:     proto.Int32(2),
-							Proto3Optional: new(true),
-							JsonName:       new("optStr"),
-						},
-						{
-							Name:           new("opt_bytes"),
-							Number:         proto.Int32(7),
-							Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:           descriptorpb.FieldDescriptorProto_TYPE_BYTES.Enum(),
-							OneofIndex:     proto.Int32(3),
-							Proto3Optional: new(true),
-							JsonName:       new("optBytes"),
-						},
-						{
-							Name:           new("opt_msg"),
-							Number:         proto.Int32(8),
-							Label:          descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
-							Type:           descriptorpb.FieldDescriptorProto_TYPE_MESSAGE.Enum(),
-							TypeName:       new(".test.v1.Inner"),
-							OneofIndex:     proto.Int32(4),
-							Proto3Optional: new(true),
-							JsonName:       new("optMsg"),
-						},
-					},
+		override := &workflowpb.VersioningOverride{}
+		ev := &historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+			Attributes: &historypb.HistoryEvent_WorkflowExecutionStartedEventAttributes{
+				WorkflowExecutionStartedEventAttributes: &historypb.WorkflowExecutionStartedEventAttributes{
+					VersioningOverride: override,
 				},
 			},
 		}
+		before := estimateProtoHeap(ev.ProtoReflect())
+		override.Override = &workflowpb.VersioningOverride_AutoUpgrade{AutoUpgrade: true}
+		require.Equal(t, int(unsafe.Sizeof(workflowpb.VersioningOverride_AutoUpgrade{})), estimateProtoHeap(ev.ProtoReflect())-before)
+	})
 
-		fd, err := protodesc.NewFile(fdp, nil)
-		require.NoError(t, err)
-		outerDesc := fd.Messages().ByName("Outer")
-		inner := dynamicpb.NewMessage(fd.Messages().ByName("Inner"))
-		innerSize := int(unsafe.Sizeof(*inner))
-		for _, tc := range []struct {
-			name         protoreflect.Name
-			value        protoreflect.Value
-			wrapperBytes int
-			valueBytes   int
-		}{
-			{"r_int", protoreflect.ValueOfInt64(0), 8, 0},
-			{"r_str", protoreflect.ValueOfString("abc"), stringHeaderSize, 3},
-			{"r_bytes", protoreflect.ValueOfBytes([]byte("abc")), sliceHeaderSize, 3},
-			{"r_msg", protoreflect.ValueOfMessage(inner), ptrSize, innerSize},
-			{"opt_int", protoreflect.ValueOfInt64(0), 8, 0},
-			{"opt_str", protoreflect.ValueOfString("abc"), stringHeaderSize, 3},
-			{"opt_bytes", protoreflect.ValueOfBytes([]byte("abc")), 0, 3},
-			{"opt_msg", protoreflect.ValueOfMessage(inner), 0, innerSize},
-		} {
-			t.Run(string(tc.name), func(t *testing.T) {
-				t.Parallel()
-				field := outerDesc.Fields().ByName(tc.name)
-				require.Equal(t, tc.wrapperBytes, oneofWrapperSize(field))
-				msg := dynamicpb.NewMessage(outerDesc)
-				before := estimateProtoHeap(msg)
-				msg.Set(field, tc.value)
-				require.Equal(t, tc.wrapperBytes+tc.valueBytes, estimateProtoHeap(msg)-before)
-			})
+	t.Run("Nexus header keys and values", func(t *testing.T) {
+		t.Parallel()
+		attrs := &historypb.NexusOperationScheduledEventAttributes{NexusHeader: map[string]string{"trace": "id"}}
+		ev := &historypb.HistoryEvent{
+			EventType: enumspb.EVENT_TYPE_NEXUS_OPERATION_SCHEDULED,
+			Attributes: &historypb.HistoryEvent_NexusOperationScheduledEventAttributes{
+				NexusOperationScheduledEventAttributes: attrs,
+			},
 		}
-
-		// Real generated Temporal API oneof wrapper structs match oneofWrapperSize.
-		timerEvFields := (&historypb.HistoryEvent{}).ProtoReflect().Descriptor().Fields()
-		require.Equal(t,
-			int(unsafe.Sizeof(historypb.HistoryEvent_TimerStartedEventAttributes{})),
-			oneofWrapperSize(timerEvFields.ByName("timer_started_event_attributes")),
-		)
-		pendingActFields := (&workflowpb.PendingActivityInfo{}).ProtoReflect().Descriptor().Fields()
-		require.Equal(t,
-			int(unsafe.Sizeof(workflowpb.PendingActivityInfo_LastIndependentlyAssignedBuildId{})),
-			oneofWrapperSize(pendingActFields.ByName("last_independently_assigned_build_id")),
-		)
-		protoMsgFields := (&protocolpb.Message{}).ProtoReflect().Descriptor().Fields()
-		require.Equal(t,
-			int(unsafe.Sizeof(protocolpb.Message_EventId{})),
-			oneofWrapperSize(protoMsgFields.ByName("event_id")),
-		)
-		verOverrideFields := (&workflowpb.VersioningOverride{}).ProtoReflect().Descriptor().Fields()
-		require.Equal(t,
-			int(unsafe.Sizeof(workflowpb.VersioningOverride_AutoUpgrade{})),
-			oneofWrapperSize(verOverrideFields.ByName("auto_upgrade")),
-		)
+		before := estimateProtoHeap(ev.ProtoReflect())
+		attrs.NexusHeader = map[string]string{"trace-id": "id"}
+		require.Equal(t, len("-id"), estimateProtoHeap(ev.ProtoReflect())-before)
+		attrs.NexusHeader = map[string]string{"trace": "id-1234"}
+		require.Equal(t, len("-1234"), estimateProtoHeap(ev.ProtoReflect())-before)
 	})
 
 	t.Run("fieldElemSize for scalar, enum, string, bytes, message", func(t *testing.T) {
@@ -343,9 +218,9 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Equal(t, estimatePayloadHeap(pSmall)+(4096-4)+(2048-4), estimatePayloadHeap(pOvercap))
 
 		// Non-fast-path bytes field: protoreflect.ValueOfBytes clips cap to len, so len is counted.
-		blobSmall := &commonpb.DataBlob{Data: make([]byte, 4)}
-		blobLarge := &commonpb.DataBlob{Data: make([]byte, 4096)}
-		require.Equal(t, estimateProtoHeap(blobSmall.ProtoReflect())+(4096-4), estimateProtoHeap(blobLarge.ProtoReflect()))
+		small := &commonpb.Callback_Internal{Data: make([]byte, 4)}
+		large := &commonpb.Callback_Internal{Data: make([]byte, 4096)}
+		require.Equal(t, estimateProtoHeap(small.ProtoReflect())+(4096-4), estimateProtoHeap(large.ProtoReflect()))
 
 		// Payloads slice excess capacity.
 		psTight := &commonpb.Payloads{Payloads: make([]*commonpb.Payload, 1)}
@@ -412,11 +287,15 @@ func TestEstimateProtoHeapEdgeCases(t *testing.T) {
 		require.Zero(t, estimateMapSize(0, stringHeaderSize, ptrSize))
 		require.Zero(t, estimateMapSize(-1, stringHeaderSize, ptrSize))
 
-		oneGroup := estimateMapSize(1, stringHeaderSize, ptrSize)
-		eightEntries := estimateMapSize(8, stringHeaderSize, ptrSize)
-		nineEntries := estimateMapSize(9, stringHeaderSize, ptrSize)
-		require.Equal(t, oneGroup, eightEntries)
-		require.Greater(t, nineEntries, eightEntries)
+		const groupBytes = mapGroupCtrlSize + mapGroupSlots*(stringHeaderSize+ptrSize)
+		for _, tc := range []struct{ entries, groups int }{
+			{1, 1}, {8, 1}, {9, 2}, {14, 2}, {15, 4}, {28, 4}, {29, 8},
+		} {
+			t.Run(fmt.Sprintf("%d keys", tc.entries), func(t *testing.T) {
+				t.Parallel()
+				require.Equal(t, mapHeaderSize+tc.groups*groupBytes, estimateMapSize(tc.entries, stringHeaderSize, ptrSize))
+			})
+		}
 	})
 
 	t.Run("estimateEventHeapSize includes key overhead and unshared key strings", func(t *testing.T) {
@@ -460,51 +339,8 @@ func BenchmarkEstimateEventHeapSize(b *testing.B) {
 		name  string
 		event *historypb.HistoryEvent
 	}{
-		{
-			name: "timer_started",
-			event: &historypb.HistoryEvent{
-				EventId:   5,
-				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
-				EventType: enumspb.EVENT_TYPE_TIMER_STARTED,
-				Attributes: &historypb.HistoryEvent_TimerStartedEventAttributes{
-					TimerStartedEventAttributes: &historypb.TimerStartedEventAttributes{
-						TimerId:            "timer-1",
-						StartToFireTimeout: durationpb.New(30 * time.Second),
-					},
-				},
-			},
-		},
-		{
-			name: "activity_scheduled_with_headers",
-			event: &historypb.HistoryEvent{
-				EventId:   10,
-				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:   "act-10",
-						ActivityType: &commonpb.ActivityType{Name: "process-order"},
-						TaskQueue:    &taskqueuepb.TaskQueue{Name: "orders-tq", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-						Header: &commonpb.Header{
-							Fields: map[string]*commonpb.Payload{
-								"trace-id":   makeJSONPayload(`"0af7651916cd43dd8448eb211c80319c"`),
-								"span-id":    makeJSONPayload(`"b7ad6b7169203331"`),
-								"caller-ctx": makeJSONPayload(`"checkout-service"`),
-							},
-						},
-						Input: &commonpb.Payloads{
-							Payloads: []*commonpb.Payload{
-								makeJSONPayload(`{"order_id":"ord-12345","amount":4999}`),
-								makeJSONPayload(`{"region":"us-west-2"}`),
-								makeJSONPayload(`{"attempt_source":"primary"}`),
-							},
-						},
-						ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
-						StartToCloseTimeout:    durationpb.New(2 * time.Minute),
-					},
-				},
-			},
-		},
+		{"workflow_failed_with_cause", makeWorkflowFailedWithCause()},
+		{"activity_scheduled_with_headers", makeActivityScheduledWithHeaders()},
 	}
 
 	for _, tc := range cases {

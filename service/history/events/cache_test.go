@@ -12,12 +12,13 @@ import (
 	"github.com/stretchr/testify/suite"
 	commonpb "go.temporal.io/api/common/v1"
 	enumspb "go.temporal.io/api/enums/v1"
+	failurepb "go.temporal.io/api/failure/v1"
 	historypb "go.temporal.io/api/history/v1"
-	sdkpb "go.temporal.io/api/sdk/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/persistence"
 	"go.uber.org/mock/gomock"
@@ -111,7 +112,7 @@ func (s *eventsCacheSuite) TestEventsCacheHitSuccess() {
 		testEventKey(namespaceID, workflowID, runID, eventID, shardUUID),
 		eventID, nil)
 	s.NoError(err)
-	s.Equal(event, actualEvent)
+	s.Same(event, actualEvent)
 }
 
 func (s *eventsCacheSuite) TestEventsCacheMissMultiEventsBatchV2Success() {
@@ -356,41 +357,6 @@ func (s *eventsCacheSuite) TestEventsCacheNotSharedAcrossShardUUIDs() {
 	s.Equal(persistedEvent, actualEvent)
 }
 
-func (s *eventsCacheSuite) TestEventsCachePointerSemanticsPreserved() {
-	namespaceID := namespace.ID("events-cache-pointer-semantics-namespace")
-	workflowID := "events-cache-pointer-semantics-workflow-id"
-	runID := "events-cache-pointer-semantics-run-id"
-	eventID := int64(7)
-	shardID := int32(10)
-	key := testEventKey(namespaceID, workflowID, runID, eventID, shardUUID)
-
-	event := &historypb.HistoryEvent{
-		EventId:   eventID,
-		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-				ActivityId:   "act-1",
-				ActivityType: &commonpb.ActivityType{Name: "my-activity"},
-			},
-		},
-	}
-
-	// Command handlers put the event in cache first and then attach UserMetadata in place.
-	s.cache.PutEvent(key, event)
-	const summary = `"summary"`
-	event.UserMetadata = &sdkpb.UserMetadata{
-		Summary: &commonpb.Payload{
-			Metadata: map[string][]byte{"encoding": []byte("json/plain")},
-			Data:     []byte(summary),
-		},
-	}
-
-	actualEvent, err := s.cache.GetEvent(s.T().Context(), shardID, key, eventID, nil)
-	s.NoError(err)
-	s.Same(event, actualEvent)
-	s.Equal([]byte(summary), actualEvent.GetUserMetadata().GetSummary().GetData())
-}
-
 func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
 	t.Parallel()
 
@@ -413,9 +379,7 @@ func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
 
 	t.Run("nil event is not cached", func(t *testing.T) {
 		t.Parallel()
-		ctrl := gomock.NewController(t)
-		mockEM := persistence.NewMockExecutionManager(ctrl)
-		c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), 64*1024, time.Minute, false)
+		c := newEventsCache(nil, metrics.NoopMetricsHandler, log.NewNoopLogger(), 64*1024, time.Minute, false)
 
 		c.PutEvent(key, nil)
 		require.Nil(t, c.Get(key))
@@ -435,11 +399,6 @@ func TestEventsCacheNilAndZeroMaxSize(t *testing.T) {
 func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
 	t.Parallel()
 
-	const maxSize = 4 * 1024
-	ctrl := gomock.NewController(t)
-	mockEM := persistence.NewMockExecutionManager(ctrl)
-	c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), maxSize, time.Minute, false)
-
 	key := testEventKey(
 		namespace.ID("events-cache-oversized-replace-ns"),
 		"events-cache-oversized-replace-wf",
@@ -458,10 +417,6 @@ func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
 			},
 		},
 	}
-	payloads := make([]*commonpb.Payload, 20)
-	for i := range payloads {
-		payloads[i] = makeJSONPayload(`"x"`)
-	}
 	replacementEvent := &historypb.HistoryEvent{
 		EventId:   8,
 		Version:   common.EmptyVersion,
@@ -470,38 +425,120 @@ func TestEventsCacheOversizedReplacementEvictsStaleEntry(t *testing.T) {
 			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
 				ActivityId:   "retried-activity-A",
 				ActivityType: &commonpb.ActivityType{Name: "activity-A"},
-				Input:        &commonpb.Payloads{Payloads: payloads},
+				Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{
+					makeJSONPayload(`"x"`), makeJSONPayload(`"y"`), makeJSONPayload(`"z"`),
+				}},
 			},
 		},
 	}
 
-	// Verify the replacement fits by protobuf wire size but exceeds maxSize on the Go heap.
+	maxSize := estimateEventHeapSize(key, staleEvent)
 	require.Less(t, replacementEvent.Size(), maxSize)
 	require.Greater(t, estimateEventHeapSize(key, replacementEvent), maxSize)
 
+	mockEM := persistence.NewMockExecutionManager(gomock.NewController(t))
+	handler := metricstest.NewCaptureHandler()
+	capture := handler.StartCapture()
+	defer handler.StopCapture(capture)
+	metric := metrics.CacheOversizedEntryRejections.Name()
+	rejection := &metricstest.CapturedRecording{
+		Value: int64(1),
+		Tags:  map[string]string{metrics.CacheTypeTagName: metrics.EventsCacheTypeTagValue},
+	}
+	c := newEventsCache(mockEM, handler, log.NewTestLogger(), maxSize, time.Minute, false)
 	c.PutEvent(key, staleEvent)
 	require.NotNil(t, c.Get(key))
-	require.Positive(t, c.Size())
+	require.Equal(t, maxSize, c.Size())
+	require.Empty(t, capture.SnapshotMetric(metric))
 
 	// Oversized replacement must evict the stale entry rather than leaving it readable.
 	c.PutEvent(key, replacementEvent)
 	require.Nil(t, c.Get(key))
 	require.Zero(t, c.Size())
+	require.Equal(t, []*metricstest.CapturedRecording{rejection}, capture.SnapshotMetric(metric))
 
-	mockEM.EXPECT().ReadHistoryBranch(gomock.Any(), gomock.Any()).Return(
-		&persistence.ReadHistoryBranchResponse{
-			HistoryEvents: []*historypb.HistoryEvent{replacementEvent},
-		}, nil).Times(1)
+	branchToken := []byte("branch-token")
+	mockEM.EXPECT().ReadHistoryBranch(gomock.Any(), &persistence.ReadHistoryBranchRequest{
+		BranchToken: branchToken,
+		MinEventID:  key.EventID,
+		MaxEventID:  key.EventID + 1,
+		PageSize:    1,
+		ShardID:     10,
+	}).Return(&persistence.ReadHistoryBranchResponse{HistoryEvents: []*historypb.HistoryEvent{replacementEvent}}, nil)
 
-	got, err := c.GetEvent(t.Context(), 10, key, 1, []byte("branch-token"))
+	got, err := c.GetEvent(t.Context(), 10, key, key.EventID, branchToken)
 	require.NoError(t, err)
 	require.Same(t, replacementEvent, got)
+	require.Nil(t, c.Get(key))
+	require.Equal(t, []*metricstest.CapturedRecording{rejection, rejection}, capture.SnapshotMetric(metric))
 }
 
 func makeJSONPayload(data string) *commonpb.Payload {
 	return &commonpb.Payload{
 		Metadata: map[string][]byte{"encoding": []byte("json/plain")},
 		Data:     []byte(data),
+	}
+}
+
+func makeWorkflowFailedWithCause() *historypb.HistoryEvent {
+	return &historypb.HistoryEvent{
+		EventId:   10,
+		EventTime: timestamppb.New(time.Unix(1700000000, 0)),
+		EventType: enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_FAILED,
+		Version:   1,
+		TaskId:    1001,
+		Attributes: &historypb.HistoryEvent_WorkflowExecutionFailedEventAttributes{
+			WorkflowExecutionFailedEventAttributes: &historypb.WorkflowExecutionFailedEventAttributes{
+				Failure: &failurepb.Failure{
+					Message: "write",
+					Cause:   &failurepb.Failure{Message: "EOF"},
+				},
+				RetryState:                   enumspb.RETRY_STATE_RETRY_POLICY_NOT_SET,
+				WorkflowTaskCompletedEventId: 9,
+			},
+		},
+	}
+}
+
+func makeActivityScheduledWithHeaders() *historypb.HistoryEvent {
+	return &historypb.HistoryEvent{
+		EventId:   10,
+		EventTime: timestamppb.New(time.Unix(1700000000, 0)),
+		EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
+		Version:   1,
+		TaskId:    2002,
+		Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
+			ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
+				ActivityId:   "act-10",
+				ActivityType: &commonpb.ActivityType{Name: "process-order"},
+				TaskQueue:    &taskqueuepb.TaskQueue{Name: "orders-tq", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
+				Header: &commonpb.Header{
+					Fields: map[string]*commonpb.Payload{
+						"trace-id":   makeJSONPayload(`"0af7651916cd43dd8448eb211c80319c"`),
+						"span-id":    makeJSONPayload(`"b7ad6b7169203331"`),
+						"caller-ctx": makeJSONPayload(`"checkout-service"`),
+					},
+				},
+				Input: &commonpb.Payloads{
+					Payloads: []*commonpb.Payload{
+						makeJSONPayload(`{"order_id":"ord-12345","amount":4999}`),
+						makeJSONPayload(`{"region":"us-west-2"}`),
+						makeJSONPayload(`{"attempt_source":"primary"}`),
+					},
+				},
+				ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
+				ScheduleToStartTimeout: durationpb.New(time.Minute),
+				StartToCloseTimeout:    durationpb.New(2 * time.Minute),
+				HeartbeatTimeout:       durationpb.New(30 * time.Second),
+				RetryPolicy: &commonpb.RetryPolicy{
+					InitialInterval:    durationpb.New(time.Second),
+					BackoffCoefficient: 2.0,
+					MaximumInterval:    durationpb.New(time.Minute),
+					MaximumAttempts:    5,
+				},
+				WorkflowTaskCompletedEventId: 9,
+			},
+		},
 	}
 }
 
@@ -529,69 +566,18 @@ func TestEventsCacheHeapBound(t *testing.T) {
 		template       *historypb.HistoryEvent
 	}{
 		{
-			name:           "timer_started",
+			name:           "workflow_failed_with_cause",
 			insertCount:    6000,
 			minLiveEntries: 900,
 			maxLiveEntries: 2000,
-			template: &historypb.HistoryEvent{
-				EventId:   5,
-				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
-				EventType: enumspb.EVENT_TYPE_TIMER_STARTED,
-				Version:   1,
-				TaskId:    1001,
-				Attributes: &historypb.HistoryEvent_TimerStartedEventAttributes{
-					TimerStartedEventAttributes: &historypb.TimerStartedEventAttributes{
-						TimerId:                      "timer-0001",
-						StartToFireTimeout:           durationpb.New(30 * time.Second),
-						WorkflowTaskCompletedEventId: 4,
-					},
-				},
-			},
+			template:       makeWorkflowFailedWithCause(),
 		},
 		{
 			name:           "activity_scheduled_with_headers",
 			insertCount:    2000,
 			minLiveEntries: 150,
 			maxLiveEntries: 400,
-			template: &historypb.HistoryEvent{
-				EventId:   10,
-				EventTime: timestamppb.New(time.Unix(1700000000, 0)),
-				EventType: enumspb.EVENT_TYPE_ACTIVITY_TASK_SCHEDULED,
-				Version:   1,
-				TaskId:    2002,
-				Attributes: &historypb.HistoryEvent_ActivityTaskScheduledEventAttributes{
-					ActivityTaskScheduledEventAttributes: &historypb.ActivityTaskScheduledEventAttributes{
-						ActivityId:   "act-10",
-						ActivityType: &commonpb.ActivityType{Name: "process-order"},
-						TaskQueue:    &taskqueuepb.TaskQueue{Name: "orders-tq", Kind: enumspb.TASK_QUEUE_KIND_NORMAL},
-						Header: &commonpb.Header{
-							Fields: map[string]*commonpb.Payload{
-								"trace-id":   makeJSONPayload(`"0af7651916cd43dd8448eb211c80319c"`),
-								"span-id":    makeJSONPayload(`"b7ad6b7169203331"`),
-								"caller-ctx": makeJSONPayload(`"checkout-service"`),
-							},
-						},
-						Input: &commonpb.Payloads{
-							Payloads: []*commonpb.Payload{
-								makeJSONPayload(`{"order_id":"ord-12345","amount":4999}`),
-								makeJSONPayload(`{"region":"us-west-2"}`),
-								makeJSONPayload(`{"attempt_source":"primary"}`),
-							},
-						},
-						ScheduleToCloseTimeout: durationpb.New(5 * time.Minute),
-						ScheduleToStartTimeout: durationpb.New(time.Minute),
-						StartToCloseTimeout:    durationpb.New(2 * time.Minute),
-						HeartbeatTimeout:       durationpb.New(30 * time.Second),
-						RetryPolicy: &commonpb.RetryPolicy{
-							InitialInterval:    durationpb.New(time.Second),
-							BackoffCoefficient: 2.0,
-							MaximumInterval:    durationpb.New(time.Minute),
-							MaximumAttempts:    5,
-						},
-						WorkflowTaskCompletedEventId: 9,
-					},
-				},
-			},
+			template:       makeActivityScheduledWithHeaders(),
 		},
 		{
 			name:           "workflow_started_rich",
@@ -677,25 +663,23 @@ func TestEventsCacheHeapBound(t *testing.T) {
 			raw, err := proto.Marshal(tc.template)
 			require.NoError(t, err)
 
-			ctrl := gomock.NewController(t)
-			mockEM := persistence.NewMockExecutionManager(ctrl)
-
 			runtime.GC()
 			runtime.GC()
 			var before runtime.MemStats
 			runtime.ReadMemStats(&before)
 
-			c := newEventsCache(mockEM, metrics.NoopMetricsHandler, log.NewTestLogger(), maxSize, time.Hour, false)
+			c := newEventsCache(nil, metrics.NoopMetricsHandler, log.NewNoopLogger(), maxSize, time.Hour, false)
 			for i := range tc.insertCount {
+				event := unmarshalEventCopy(t, raw)
 				key := EventKey{
 					NamespaceID: namespace.ID(fmt.Sprintf("00000000-0000-0000-0000-%012d", i)),
 					WorkflowID:  fmt.Sprintf("workflow-heap-bound-%06d", i),
 					RunID:       fmt.Sprintf("11111111-2222-3333-4444-%012d", i),
-					EventID:     int64(i + 1),
-					Version:     1,
+					EventID:     event.GetEventId(),
+					Version:     event.GetVersion(),
 					ShardUUID:   "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
 				}
-				c.PutEvent(key, unmarshalEventCopy(t, raw))
+				c.PutEvent(key, event)
 			}
 
 			runtime.GC()
