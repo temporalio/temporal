@@ -198,42 +198,58 @@ func (f *Failpoint[T]) begin(ctx context.Context, arg any) (actionConfig[T], *ga
 
 // execute snapshots the configuration so callbacks, waits, and panics run without the failpoint lock.
 // A spent action tells the caller to look for another registration.
-func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any, scope Scope) (T, error, bool) {
-	var zero T
+func (f *Failpoint[T]) execute(ctx context.Context, handlers *eventHandlers, arg any, scope Scope) (value T, applies bool, err error) {
 	config, waiter := f.begin(ctx, arg)
 	if config.action == ActionNone {
-		return zero, nil, !config.spent
+		return value, !config.spent, nil
 	}
+	applies = true
+
 	list := handlers.snapshot()
-	event := Fire{
+	fire := Fire{
 		Decision: Decision{Name: f.key.name},
 		Action:   config.action,
 		Delay:    max(config.duration, 0),
 	}
+	report := func() { list.sendFire(ctx, fire, scope, nil) }
+
 	if config.action == ActionCall {
-		defer func() { list.sendFire(ctx, event, scope, nil) }()
-		value := config.callback(ctx, arg)
-		event.Err, _ = any(value).(error) //nolint:revive // a value that is not an error records no error
-		return value, nil, true
+		// Report after the callback, which gives the error, and also if it panics.
+		defer report()
+		value = config.callback(ctx, arg)
+		fire.Err = errorOf(value)
+		return value, applies, nil
 	}
-	event.Err, _ = any(config.value).(error) //nolint:revive // a value that is not an error records no error
-	list.sendFire(ctx, event, scope, nil)
+	// Report before a hold, so that a handler sees the fire while the execution waits.
+	fire.Err = errorOf(config.value)
+	report()
 
 	switch config.action {
 	case ActionReturn:
-		return config.value, nil, true
+		return config.value, applies, nil
 	case ActionBlock, ActionPause:
-		if waiter != nil {
-			return zero, config.gate.wait(waiter), true
-		}
-		_, err := config.holdUntilReleased(ctx)
-		return zero, err, true
+		return value, applies, config.hold(ctx, waiter)
 	case ActionPanic:
 		//nolint:forbidigo // The failpoint is configured to inject this panic.
 		panic(config.panicValue)
 	default:
-		return zero, nil, true
+		return value, applies, nil
 	}
+}
+
+// errorOf returns v as an error, or nil if it is not one.
+func errorOf(v any) error {
+	err, _ := v.(error) //nolint:revive // a value that is not an error records no error
+	return err
+}
+
+// hold is what an execution does while a block, a gate or a pause holds it.
+func (c actionConfig[T]) hold(ctx context.Context, waiter *gateWaiter) error {
+	if waiter != nil {
+		return c.gate.wait(waiter)
+	}
+	_, err := c.holdUntilReleased(ctx)
+	return err
 }
 
 // TotalFires returns how often the failpoint fired in its lifetime.

@@ -155,8 +155,7 @@ func (s *failpointSuite) TestWhen() {
 		s.Run(tc.name, func(s *failpointSuite) {
 			registry, fp := registryWithFailpoint(testFault)
 			var events []failpoint.Event
-			stop := registry.Observe(func(event failpoint.Event) { events = append(events, event) })
-			defer func() { s.NoError(stop(s.Context())) }()
+			defer registry.OnEvent(func(_ context.Context, event failpoint.Event) { events = append(events, event) })()
 			tc.configure(fp, failpoint.When(func(n int) bool { return n == 42 }), failpoint.Once)
 
 			ctx := s.Context()
@@ -168,7 +167,6 @@ func (s *failpointSuite) TestWhen() {
 			s.NoError(testFault.FailWith(ctx, registry, 42))
 			s.EqualValues(1, fp.TotalFires())
 
-			s.NoError(stop(ctx))
 			s.Equal([]failpoint.Event{
 				failpoint.Fire{
 					Decision: failpoint.Decision{Name: testFault.Name()},
