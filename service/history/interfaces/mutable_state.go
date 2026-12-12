@@ -65,9 +65,8 @@ const (
 	// reschedules the pending work.
 	StickyClearForBoundWorkerLost
 	// StickyClearForVersioning means the workflow moves to another deployment version or build ID; the bound worker may
-	// be on the old one, so the binding is released.
-	// TODO (Shivam): Multi-session workers do not support worker versioning yet; revisit how a versioning change
-	// releases and reschedules a multi-session binding in public preview (MTC-934).
+	// be on the old one, so the binding is released. A worker on the new version binds the workflow when it starts its
+	// next workflow task.
 	StickyClearForVersioning
 	// StickyClearForResetStickyTaskQueue means the ResetStickyTaskQueue API was called. The API refuses a workflow bound
 	// to a session worker, so this clear only touches ordinary stickiness.
@@ -439,6 +438,7 @@ type (
 		IsWorkflow() bool
 		ChasmTree() ChasmTree
 		ChasmEnabled() bool
+		StoresUpdateCallbacksInChasm() bool
 		ChasmSignalBacklinksEnabled() bool
 		ChasmWorkflowComponent(ctx context.Context) (*chasmworkflow.Workflow, chasm.MutableContext, error)
 		ChasmWorkflowComponentReadOnly(ctx context.Context) (*chasmworkflow.Workflow, chasm.Context, error)
