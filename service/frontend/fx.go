@@ -11,6 +11,7 @@ import (
 	"go.temporal.io/server/chasm"
 	"go.temporal.io/server/chasm/lib/activity"
 	chasmcallback "go.temporal.io/server/chasm/lib/callback"
+	fcpb "go.temporal.io/server/chasm/lib/flowcontrol/gen/flowcontrolpb/v1"
 	"go.temporal.io/server/chasm/lib/namespacereplication"
 	namespacereplicationpb "go.temporal.io/server/chasm/lib/namespacereplication/gen/namespacereplicationpb/v1"
 	chasmnexus "go.temporal.io/server/chasm/lib/nexusoperation"
@@ -165,6 +166,7 @@ var Module = fx.Options(
 	fx.Provide(NexusEndpointClientProvider),
 	fx.Invoke(ServiceLifetimeHooks),
 	fx.Provide(schedulerpb.NewSchedulerServiceLayeredClient),
+	fx.Provide(fcpb.NewConcurrencyServiceLayeredClient),
 	fx.Provide(namespacereplicationpb.NewNamespaceReplicationServiceLayeredClient),
 	chasmnexus.FrontendModule,
 	chasmscheduler.Module,
@@ -893,6 +895,7 @@ func AdminHandlerProvider(
 	namespaceDataMerger nsreplication.NamespaceDataMerger,
 	repairPolicy nsreplication.RepairPolicy,
 	schedulerClient schedulerpb.SchedulerServiceClient,
+	concurrencyClient fcpb.ConcurrencyServiceClient,
 	metricsHandler metrics.Handler,
 	namespaceDLQHandler nsreplication.DLQMessageHandler,
 	namespaceMutationExecutor nsreplication.MutationTaskExecutor,
@@ -928,6 +931,7 @@ func AdminHandlerProvider(
 		namespaceDataMerger,
 		repairPolicy,
 		schedulerClient,
+		concurrencyClient,
 		metricsHandler,
 		taskCategoryRegistry,
 		matchingClient,
