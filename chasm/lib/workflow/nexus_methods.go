@@ -261,6 +261,7 @@ func (w *Workflow) NexusOperationInvocationData(
 		Input:      attrs.GetInput(),
 		Header:     attrs.GetNexusHeader(),
 		NexusLinks: []nexus.Link{nexusLink},
+		Principal:  event.GetPrincipal(),
 	}, nil
 }
 

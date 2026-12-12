@@ -1217,6 +1217,7 @@ used when the first cache layer has a miss. Requires server restart for change t
 			"temporal-nexus-failure-support",
 			"temporal-internal-nexus-cloud-caller-namespace-id",
 			"temporal-internal-nexus-cloud-caller-type",
+			"temporal-internal-nexus-cloud-caller-principal",
 		}),
 		`Nexus request headers to be removed before being sent to a user handler. Wildcards (*) are expanded to
 allow any substring. By default headers that are meant for internal use are disallowed. Concrete type should be list of

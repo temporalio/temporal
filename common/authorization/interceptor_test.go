@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"testing"
@@ -119,6 +120,67 @@ func (s *authorizerInterceptorSuite) TestIsAuthorizedWithNamespace() {
 	res, err := s.interceptor.Intercept(ctx, startWorkflowExecutionRequest, startWorkflowExecutionInfo, s.handler)
 	s.True(res.(bool))
 	s.NoError(err)
+}
+
+func (s *authorizerInterceptorSuite) TestPublicAuthorizerErrors() {
+	notFound := serviceerror.NewNotFound("endpoint not found")
+	publicNotFound := NewPublicAuthorizerError(notFound)
+	unavailable := serviceerror.NewUnavailable("registry unavailable")
+	for _, tc := range []struct {
+		name          string
+		method        string
+		request       any
+		authErr       error
+		expectedErr   error
+		expectedCount string
+	}{
+		{
+			name:          "standalone nexus preserves public error",
+			method:        workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName,
+			request:       &workflowservice.StartNexusOperationExecutionRequest{Namespace: testNamespace, Endpoint: "endpoint"},
+			authErr:       publicNotFound,
+			expectedErr:   notFound,
+			expectedCount: metrics.ServiceErrUnauthorizedCounter.Name(),
+		},
+		{
+			name:          "workflow task masks unmarked not found",
+			method:        workflowservice.WorkflowService_RespondWorkflowTaskCompleted_FullMethodName,
+			request:       &workflowservice.RespondWorkflowTaskCompletedRequest{Namespace: testNamespace},
+			authErr:       notFound,
+			expectedErr:   errUnauthorized,
+			expectedCount: metrics.ServiceErrAuthorizeFailedCounter.Name(),
+		},
+		{
+			// An unmarked Unavailable follows the standard authorization error masking policy.
+			name:          "standalone nexus masks unmarked unavailable",
+			method:        workflowservice.WorkflowService_StartNexusOperationExecution_FullMethodName,
+			request:       &workflowservice.StartNexusOperationExecutionRequest{Namespace: testNamespace, Endpoint: "endpoint"},
+			authErr:       unavailable,
+			expectedErr:   errUnauthorized,
+			expectedCount: metrics.ServiceErrAuthorizeFailedCounter.Name(),
+		},
+		{
+			name:          "unrelated RPC preserves public error without surrounding context",
+			method:        startWorkflowExecutionInfo.FullMethod,
+			request:       startWorkflowExecutionRequest,
+			authErr:       fmt.Errorf("internal context: %w", publicNotFound),
+			expectedErr:   notFound,
+			expectedCount: metrics.ServiceErrUnauthorizedCounter.Name(),
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.mockAuthorizer.EXPECT().Authorize(ctx, nil, &CallTarget{
+				Namespace: testNamespace,
+				APIName:   tc.method,
+				Request:   tc.request,
+			}).Return(Result{Decision: DecisionDeny}, tc.authErr)
+			s.mockMetricsHandler.EXPECT().Counter(tc.expectedCount).Return(metrics.NoopCounterMetricFunc)
+
+			resp, err := s.interceptor.Intercept(ctx, tc.request, &grpc.UnaryServerInfo{FullMethod: tc.method}, s.handler)
+			s.Require().Nil(resp)
+			s.Require().Same(tc.expectedErr, err)
+		})
+	}
 }
 
 func TestNexusResponseRequiresRequestedNamespaceAuthorization(t *testing.T) {
@@ -585,7 +647,7 @@ func (s *authorizerInterceptorSuite) TestMultipleCommands_AuthDeduplication() {
 }
 
 func (s *authorizerInterceptorSuite) TestPrincipalHeader_Enabled() {
-	principal := &commonpb.Principal{Type: "user", Name: "alice"}
+	principal := &commonpb.Principal{Type: "user", Name: "alice", AuthContext: []byte("alice-id")}
 	s.mockAuthorizer.EXPECT().Authorize(gomock.Any(), nil, describeNamespaceTarget).
 		Return(Result{Decision: DecisionAllow, Principal: principal}, nil)
 
@@ -643,6 +705,7 @@ func (s *authorizerInterceptorSuite) TestPrincipalHeader_SpoofedHeadersStripped(
 	inCtx := metadata.NewIncomingContext(ctx, metadata.Pairs(
 		headers.PrincipalTypeHeaderName, "spoofed-type",
 		headers.PrincipalNameHeaderName, "spoofed-name",
+		headers.PrincipalAuthContextHeaderName, "spoofed-id",
 	))
 	var gotPrincipal *commonpb.Principal
 	handler := func(ctx context.Context, req any) (any, error) {

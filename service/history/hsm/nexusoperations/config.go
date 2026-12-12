@@ -97,6 +97,7 @@ var DisallowedOperationHeaders = dynamicconfig.NewGlobalTypedSettingWithConverte
 		headers.CallOriginHeaderName,
 		headers.PrincipalTypeHeaderName,
 		headers.PrincipalNameHeaderName,
+		headers.PrincipalAuthContextHeaderName,
 	},
 	`Case insensitive list of disallowed header keys for Nexus Operations.
 ScheduleNexusOperation commands with a "nexus_header" field that contains any of these disallowed keys will be
@@ -168,6 +169,7 @@ type Config struct {
 	PayloadSizeLimit                     dynamicconfig.IntPropertyFnWithNamespaceFilter
 	CallbackURLTemplate                  dynamicconfig.StringPropertyFn
 	UseNewFailureWireFormat              dynamicconfig.BoolPropertyFnWithNamespaceFilter
+	EnableNexusEndpointNameFallback      dynamicconfig.BoolPropertyFnWithNamespaceFilter
 	RecordCancelRequestCompletionEvents  dynamicconfig.BoolPropertyFn
 	MetricTagConfig                      dynamicconfig.TypedPropertyFn[chasmnexus.NexusMetricTagConfig]
 	RetryPolicy                          func() backoff.RetryPolicy
@@ -191,6 +193,7 @@ func ConfigProvider(dc *dynamicconfig.Collection, cfg *config.Persistence) *Conf
 		PayloadSizeLimit:                    dynamicconfig.BlobSizeLimitError.Get(dc),
 		CallbackURLTemplate:                 CallbackURLTemplate.Get(dc),
 		UseNewFailureWireFormat:             chasmnexus.UseNewFailureWireFormat.Get(dc),
+		EnableNexusEndpointNameFallback:     chasmnexus.EnableNexusEndpointNameFallback.Get(dc),
 		RecordCancelRequestCompletionEvents: RecordCancelRequestCompletionEvents.Get(dc),
 		MetricTagConfig:                     MetricTagConfiguration.Get(dc),
 		RetryPolicy: func() backoff.RetryPolicy {

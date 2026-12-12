@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -158,7 +159,7 @@ func (a *Interceptor) Intercept(
 
 	// Always strip inbound principal headers to prevent external callers from
 	// spoofing principal identity, regardless of whether the authorizer is enabled.
-	ctx = headers.StripPrincipal(ctx)
+	ctx = headers.StripIncomingPrincipal(ctx)
 
 	if a.authorizer != nil {
 		var namespace string
@@ -221,7 +222,7 @@ func (a *Interceptor) InterceptStream(
 
 		// Always strip inbound principal headers to prevent external callers from
 		// spoofing principal identity, regardless of whether the authorizer is enabled.
-		ctx = headers.StripPrincipal(ctx)
+		ctx = headers.StripIncomingPrincipal(ctx)
 
 		if a.authorizer != nil {
 			// Namespace is not available in the stream handshake (no initial request body).
@@ -326,6 +327,11 @@ func (a *Interceptor) Authorize(ctx context.Context, claims *Claims, ct *CallTar
 	result, err := a.authorizer.Authorize(ctx, claims, ct)
 	metrics.ServiceAuthorizationLatency.With(mh).Record(time.Since(startTime))
 	if err != nil {
+		if publicErr, ok := errors.AsType[*publicAuthorizerError](err); ok {
+			// A public error is the authorizer's decision, not an error in authorizing.
+			metrics.ServiceErrUnauthorizedCounter.With(mh).Record(1)
+			return nil, publicErr.Unwrap()
+		}
 		metrics.ServiceErrAuthorizeFailedCounter.With(mh).Record(1)
 		a.logger.Error("Authorization error", append(
 			logtags.NexusStage(ct.Request, ct.APIName),

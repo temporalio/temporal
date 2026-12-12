@@ -78,7 +78,8 @@ func (h *operationInvocationTaskHandler) Execute(
 		return serviceerror.NewNotFoundf("failed to get namespace by ID: %v", err)
 	}
 
-	args, err := chasm.ReadComponent(ctx, opRef, (*Operation).loadStartArgs, nil)
+	propagateStandalonePrincipal := h.config.EnablePrincipalPropagation(ns.Name().String())
+	args, err := chasm.ReadComponent(ctx, opRef, (*Operation).loadStartArgs, propagateStandalonePrincipal)
 	if err != nil {
 		return err
 	}
@@ -143,7 +144,8 @@ func (h *operationInvocationTaskHandler) Execute(
 		header.Set(nexusrpc.HeaderTemporalNexusFailureSupport, "true")
 	}
 
-	callCtx, cancel := h.setupCallContext(ctx, ns, remainingOpTimeout)
+	invocationCtx := commonnexus.ContextWithSchedulerPrincipal(ctx, args.endpointName, args.principal)
+	callCtx, cancel := h.setupCallContext(invocationCtx, ns, remainingOpTimeout)
 	defer cancel()
 
 	options := nexus.StartOperationOptions{
@@ -244,7 +246,7 @@ func (h *operationInvocationTaskHandler) resolveEndpoint(
 	if args.endpointID == "" {
 		return nil, nexus.NewHandlerErrorf(nexus.HandlerErrorTypeNotFound, "endpoint not registered")
 	}
-	return lookupEndpoint(ctx, h.endpointRegistry, ns.ID(), args.endpointID, args.endpointName)
+	return h.lookupEndpoint(ctx, ns, args.endpointID, args.endpointName)
 }
 
 func (h *operationInvocationTaskHandler) validateStartResult(
