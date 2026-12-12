@@ -1,0 +1,90 @@
+package suitechannels
+
+import (
+	"context"
+	"time"
+)
+
+type numbers chan int
+
+func (s *channelSuite) TestBlocking() {
+	ch := make(numbers, 1)
+	s.Rcv(ch)                    // want "use s.Rcv.*instead of a bare channel receive"
+	n := 1 + s.Rcv((ch))         // want "use s.Rcv.*instead of a bare channel receive"
+	s.Snd((ch), (n /* x */ + 1)) // want "use s.Snd.*instead of a bare channel send"
+	s.Go(func(s *channelSuite) {
+		s.Rcv(ch) // want "use s.Rcv.*instead of a bare channel receive"
+	})
+	s.Run("child", func(s *channelSuite) {
+		func() {
+			s.Rcv(ch) // want "use s.Rcv.*instead of a bare channel receive"
+		}()
+	})
+}
+
+func receiveWithoutSuite(ch <-chan int) int {
+	return <-ch // want "use s.Rcv.*instead of a bare channel receive"
+}
+
+func sendFromHelper(s *channelSuite, ch chan<- int) {
+	s.Snd(ch, 1) // want "use s.Snd.*instead of a bare channel send"
+}
+
+const delay = time.Second
+
+func sendComputedValue(s *channelSuite, ch chan<- int) {
+	s.Snd(ch, func() int { return int(delay / time.Second) }()) // want "use s.Snd.*instead of a bare channel send"
+	delay := "local"
+	_ = delay
+}
+
+func receiveFromConstraint[C ~chan int](s *channelSuite, ch C) int {
+	return s.Rcv(ch) // want "use s.Rcv.*instead of a bare channel receive"
+}
+
+func (s *customSuite) receive(ch <-chan int) int {
+	return <-ch // want "use s.Rcv.*instead of a bare channel receive"
+}
+
+func plainGoroutine(s *channelSuite, ch chan int) {
+	go (func(s *channelSuite) {
+		<-ch    // want "use s.Rcv.*instead of a bare channel receive"
+		ch <- 1 // want "use s.Snd.*instead of a bare channel send"
+	})(s)
+	go func(int) {}(s.Rcv(ch)) // want "use s.Rcv.*instead of a bare channel receive"
+}
+
+func shadowedBinding(s *channelSuite, ch <-chan int) {
+	{
+		s := 0
+		_ = s
+		<-ch // want "use s.Rcv.*instead of a bare channel receive"
+	}
+}
+
+func exemptOperations(ctx context.Context, ch chan int, ticks chan time.Time) {
+	<-(ctx.Done())
+	<-time.After(time.Second)
+	<-ticks
+	n, ok := (<-ch)
+	n, ok = <-ch
+	_, _ = n, ok
+	select {
+	case <-ch:
+		<-ch    // want "use s.Rcv.*instead of a bare channel receive"
+		ch <- 1 // want "use s.Snd.*instead of a bare channel send"
+	case _, ok = <-ch:
+	case ch <- 1:
+	}
+	for range ch {
+	}
+	close(ch)
+	_, _ = len(ch), cap(ch)
+}
+
+func nestedSelectSend(ch chan int, values <-chan int) {
+	select {
+	case ch <- <-values: // want "use s.Rcv.*instead of a bare channel receive"
+	default:
+	}
+}
