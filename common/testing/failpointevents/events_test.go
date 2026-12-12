@@ -8,6 +8,7 @@ import (
 
 	"go.temporal.io/server/common/log"
 	"go.temporal.io/server/common/metrics"
+	"go.temporal.io/server/common/metrics/metricstest"
 	"go.temporal.io/server/common/testing/testlogger"
 	"go.temporal.io/testx/failpoint"
 	"go.temporal.io/testx/parallelsuite"
@@ -84,6 +85,43 @@ func (s *eventsSuite) TestLogEvents() {
 				"failpoint-rule":      "failpointevents.delay",
 			},
 		})
+	})
+}
+
+func (s *eventsSuite) TestMetricEvents() {
+	s.Synctest(func(s *eventsSuite) {
+		handler := metricstest.NewCaptureHandler()
+		capture := handler.StartCapture()
+		registry := failpoint.NewRegistry()
+		fp := failpoint.New(testFault)
+		fp.Return(errTest)
+		registry.Set(fp, failpoint.AnyScope)
+		s.NoError(registry.SetRules(failpoint.RuleSet{
+			Rules: []failpoint.Rule{{
+				Key:                   "failpointevents.delay",
+				ActivationProbability: 1,
+				FireProbability:       1,
+				Faults:                []failpoint.Fault{{Delay: failpoint.Delay{Min: time.Second, Max: time.Second}}},
+			}},
+		}))
+		stop := ObserveEvents(registry, testlogger.NewTestLogger(s.T(), testlogger.FailOnAnyUnexpectedError), handler)
+
+		s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
+		s.NoError(testDelayKey.Fail(s.Context(), registry))
+
+		snapshot := capture.Snapshot()
+		fires := snapshot[metrics.FailpointFires.Name()]
+		s.Len(fires, 2)
+		s.Equal(map[string]string{"failpoint_action": "Return"}, fires[0].Tags)
+		s.Equal(map[string]string{"failpoint_action": "Pause"}, fires[1].Tags)
+		activations := snapshot[metrics.FailpointActivations.Name()]
+		s.Len(activations, 1)
+		s.Equal(map[string]string{}, activations[0].Tags)
+
+		// A stopped observer counts nothing.
+		stop()
+		s.ErrorIs(testFault.Fail(s.Context(), registry), errTest)
+		s.Len(capture.Snapshot()[metrics.FailpointFires.Name()], 2)
 	})
 }
 
