@@ -143,7 +143,7 @@ func testScaleManagerSteadyArrivalRate(t *testing.T, maxRate float32) {
 		tqid.MustNormalPartitionFromRpcName("tq", "ns-id", enumspb.TASK_QUEUE_TYPE_WORKFLOW),
 		logger, metrics.NoopMetricsHandler, userData, nil, scaler, ts,
 		dynamicconfig.GetTypedPropertyFn(settings), dynamicconfig.GetIntPropertyFn(1),
-		dynamicconfig.GetBoolPropertyFn(false),
+		dynamicconfig.GetIntPropertyFn(1), dynamicconfig.GetBoolPropertyFn(false),
 	)
 	// Drive the worker's wakeup branch synchronously so fake-clock advances cannot
 	// race with scaler calls or persistence. No background worker is started.
@@ -227,12 +227,24 @@ func (s *ScaleManagerSuite) TearDownTest() {
 // startManager builds and starts the scaleManager. Call this after configuring
 // EXPECTs and tweaking s.settings. Pass initial=nil to start with no prior state.
 func (s *ScaleManagerSuite) startManager(writePartitions int, initial *persistencespb.PartitionScaleState) {
-	s.startManagerWithLogger(testlogger.NewTestLogger(s.T(), testlogger.FailOnExpectedErrorOnly), writePartitions, initial)
+	s.startManagerWithPartitions(writePartitions, writePartitions, initial)
+}
+
+func (s *ScaleManagerSuite) startManagerWithPartitions(
+	writePartitions, readPartitions int,
+	initial *persistencespb.PartitionScaleState,
+) {
+	s.startManagerWithLogger(
+		testlogger.NewTestLogger(s.T(), testlogger.FailOnExpectedErrorOnly),
+		writePartitions,
+		readPartitions,
+		initial,
+	)
 }
 
 func (s *ScaleManagerSuite) startManagerWithLogger(
 	logger log.Logger,
-	writePartitions int,
+	writePartitions, readPartitions int,
 	initial *persistencespb.PartitionScaleState,
 ) {
 	if tl, ok := logger.(*testlogger.TestLogger); ok {
@@ -249,6 +261,7 @@ func (s *ScaleManagerSuite) startManagerWithLogger(
 		s.timeSource,
 		dynamicconfig.GetTypedPropertyFn(s.settings),
 		dynamicconfig.GetIntPropertyFn(writePartitions),
+		dynamicconfig.GetIntPropertyFn(readPartitions),
 		func() bool { return s.metricsHandler != metrics.NoopMetricsHandler },
 	)
 	s.sm.Start(initial, s.scaleDB)
@@ -450,6 +463,40 @@ func (s *ScaleManagerSuite) TestPeriodicTimerCallsScaler() {
 
 	in := waitRecv(s, inputs, "scaler never called")
 	s.Zero(in.NumTasks)
+}
+
+func (s *ScaleManagerSuite) TestEnableDuringPartitionDecreaseDeferred() {
+	s.scaler.EXPECT().OnTasks(gomock.Any()).
+		Return(PartitionScalerDecision{NewTarget: 1}).AnyTimes()
+	dbWrites := make(chan *persistencespb.PartitionScaleState, 1)
+	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).
+		Do(func(state *persistencespb.PartitionScaleState, _ bool) {
+			dbWrites <- common.CloneProto(state)
+		}).Return(nil).AnyTimes()
+	scaleInfos := make(chan *taskqueuespb.PartitionScaleInfo, 4)
+	s.userData.EXPECT().SetPartitionScale(gomock.Any()).
+		Do(func(info *taskqueuespb.PartitionScaleInfo) { scaleInfos <- info }).AnyTimes()
+
+	s.startManagerWithPartitions(2, 4, nil)
+	s.sm.callScaler()
+	s.Zero(s.sm.scaleState.GetTarget())
+	s.Empty(s.sm.scaleState.GetBacklogState())
+	s.Empty(dbWrites)
+	s.Empty(scaleInfos)
+
+	s.sm.getReadPartitions = dynamicconfig.GetIntPropertyFn(2)
+	s.timeSource.Advance(time.Second)
+	s.sm.callScaler()
+	s.Require().Len(dbWrites, 1)
+	s.Require().Len(scaleInfos, 1)
+	info := <-scaleInfos
+	s.Equal(int32(2), info.Read)
+	s.Equal(int32(1), info.Write)
+	s.Equal(int32(2), bitSet(s.sm.scaleState.BacklogState).len())
+	s.True(bitSet(s.sm.scaleState.BacklogState).get(0))
+	s.True(bitSet(s.sm.scaleState.BacklogState).get(1))
+	s.False(bitSet(s.sm.scaleState.BacklogState).get(2))
+	s.False(bitSet(s.sm.scaleState.BacklogState).get(3))
 }
 
 // TestDecisionPersistsAndUpdatesEphemeralData verifies the full happy path.
@@ -793,7 +840,7 @@ func (s *ScaleManagerSuite) TestShadowModeDoesNotLogNoChange() {
 		Do(func(in PartitionScalerInput) { inputs <- in }).
 		Return(PartitionScalerDecision{NoChange: true})
 
-	s.startManagerWithLogger(logger, 4, nil)
+	s.startManagerWithLogger(logger, 4, 4, nil)
 
 	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "shadow scaler call missing")
@@ -823,7 +870,7 @@ func (s *ScaleManagerSuite) TestShadowLoggingCadence() {
 			Return(PartitionScalerDecision{NewTarget: 3}),
 	)
 
-	s.startManagerWithLogger(logger, 4, nil)
+	s.startManagerWithLogger(logger, 4, 4, nil)
 
 	s.sm.AddedTasks(4)
 	waitRecv(s, inputs, "first shadow call missing")
@@ -861,7 +908,7 @@ func (s *ScaleManagerSuite) TestShadowModeDoesNotLogDisabledScaler() {
 	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	s.userData.EXPECT().SetPartitionScale(gomock.Any()).Times(2)
 
-	s.startManagerWithLogger(logger, 4, &persistencespb.PartitionScaleState{Target: 2})
+	s.startManagerWithLogger(logger, 4, 4, &persistencespb.PartitionScaleState{Target: 2})
 	s.sm.AddedTasks(2)
 	waitRecv(s, inputs, "shadow scaler call missing")
 	assertNoNewLogs(s, s.newTarget, 30*time.Millisecond, "disabled scaler should not log")
@@ -973,7 +1020,7 @@ func (s *ScaleManagerSuite) TestShadowModeLogsOscillationFromBaseline() {
 	s.scaleDB.EXPECT().UpdateScaleState(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 	s.userData.EXPECT().SetPartitionScale(gomock.Any()).Times(2)
 
-	s.startManagerWithLogger(logger, 4, &persistencespb.PartitionScaleState{Target: 2})
+	s.startManagerWithLogger(logger, 4, 4, &persistencespb.PartitionScaleState{Target: 2})
 
 	s.sm.AddedTasks(2)
 	waitRecv(s, inputs, "first shadow call missing")
