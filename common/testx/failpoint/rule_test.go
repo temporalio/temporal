@@ -1431,7 +1431,7 @@ func (s *rulesSuite) TestConcurrentExecutions() {
 			registry.Set(failpoint.New(failpoint.UndeclaredSwitch("conc.other")), failpoint.AnyScope)
 		}
 	})
-	s.WaitGroup(&wg)
+	s.Join(&wg)
 	s.NoError(<-setErr)
 	s.EqualValues(want, fired.Load())
 }
