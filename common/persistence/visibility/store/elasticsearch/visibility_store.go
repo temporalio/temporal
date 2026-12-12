@@ -1414,9 +1414,10 @@ func buildPaginationQuery(
 				if value == nil {
 					bq.Filter(elastic.NewExistsQuery(field.name))
 				} else if field.desc {
-					bq.Filter(elastic.NewRangeQuery(field.name).Lt(value))
+					// rangeQuery, not elastic.RangeQuery: olivere writes from/to, which Elasticsearch 9 rejects.
+					bq.Filter(&rangeQuery{field: field.name, upper: &rangeQueryBound{value: value}})
 				} else {
-					bq.Filter(elastic.NewRangeQuery(field.name).Gt(value))
+					bq.Filter(&rangeQuery{field: field.name, lower: &rangeQueryBound{value: value}})
 				}
 			} else {
 				if value == nil {

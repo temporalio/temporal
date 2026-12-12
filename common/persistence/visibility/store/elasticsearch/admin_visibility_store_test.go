@@ -133,16 +133,20 @@ func (s *ESVisibilitySuite) TestListExecutions_OrQueryPagination() {
 					Filter(orQuery).
 					Should(
 						elastic.NewBoolQuery().Filter(
-							elastic.NewRangeQuery(sadefs.CloseTime).
-								Lt(closeTime.Format(paginationDatetimeFormat)),
+							&rangeQuery{
+								field: sadefs.CloseTime,
+								upper: &rangeQueryBound{value: closeTime.Format(paginationDatetimeFormat)},
+							},
 						),
 						elastic.NewBoolQuery().Filter(
 							elastic.NewTermQuery(
 								sadefs.CloseTime,
 								closeTime.Format(paginationDatetimeFormat),
 							),
-							elastic.NewRangeQuery(sadefs.StartTime).
-								Lt(startTime.Format(paginationDatetimeFormat)),
+							&rangeQuery{
+								field: sadefs.StartTime,
+								upper: &rangeQueryBound{value: startTime.Format(paginationDatetimeFormat)},
+							},
 						),
 					),
 				p.Query,
