@@ -1,8 +1,6 @@
 package grpcfaults
 
 import (
-	"go.temporal.io/api/workflowservice/v1"
-	"go.temporal.io/server/api/adminservice/v1"
 	"go.temporal.io/server/common/namespace"
 	"go.temporal.io/server/common/rpc/interceptor"
 	"go.temporal.io/server/common/testing/failpointscope"
@@ -36,12 +34,9 @@ func StreamServerInterceptor(
 func requestScope(resolveNamespaceID func(namespace.Name) namespace.ID) func(string, any) failpoint.Scope {
 	return func(method string, req any) failpoint.Scope {
 		var id namespace.ID
-		switch request := req.(type) {
-		case *workflowservice.DescribeNamespaceRequest:
-			id = namespace.ID(request.GetId())
-		case *adminservice.GetNamespaceRequest:
-			id = namespace.ID(request.GetId())
-		case interceptor.NamespaceIDGetter:
+		// TODO: requests that carry the namespace ID in another field, such as DescribeNamespaceRequest
+		// and adminservice.GetNamespaceRequest, have no namespace in their scope.
+		if request, ok := req.(interceptor.NamespaceIDGetter); ok {
 			id = namespace.ID(request.GetNamespaceId())
 		}
 		if id == "" && resolveNamespaceID != nil {

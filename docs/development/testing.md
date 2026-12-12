@@ -218,16 +218,16 @@ env.InjectFailpoint(grpcfaults.Call.Before(), failpointtest.Scoped(
 )).Return(serviceerror.NewNotFound("injected fault"))
 ```
 
-`grpcfaults.Call.Before()` selects `grpc.before`. An error skips the unary handler.
-`grpcfaults.Call.After()` selects `grpc.after`. An error replaces the handler's result and can
+`grpcfaults.Call.Before()` selects `grpc.unary.before`. An error skips the unary handler.
+`grpcfaults.Call.After()` selects `grpc.unary.after`. An error replaces the handler's result and can
 model a lost response. A `CallWith` callback returns an error and takes `context.Context` and
 the request before the call, or `grpcfaults.Result` after it. Use `any` for the request argument
 when a failpoint can match several request types. These keys apply to unary RPCs.
 
 #### HTTP fault injection
 
-Callback delivery and Nexus operation clients support `httpfaults.Call.Before()` (`http.before`)
-and `httpfaults.Call.After()` (`http.after`). A `CallWith` callback takes `context.Context` and
+Callback delivery and Nexus operation clients support `httpfaults.Call.Before()` (`http.call.before`)
+and `httpfaults.Call.After()` (`http.call.after`). A `CallWith` callback takes `context.Context` and
 `*http.Request` before the call, or `httpfaults.Result` after it. Both callbacks return an error
 to inject a transport failure. Returning `nil` lets the request proceed or preserves the result
 of the call. Both result types expose `Request`, `Response`, and `Err`. An HTTP after callback
