@@ -6,6 +6,7 @@ import (
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
+	enumspb "go.temporal.io/api/enums/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	deploymentspb "go.temporal.io/server/api/deployment/v1"
 	enumsspb "go.temporal.io/server/api/enums/v1"
@@ -96,6 +97,9 @@ type (
 		effectivePriority priorityKey
 		pollForwarderType pollForwarderType
 		limiters          []fc.Limiter
+		// queueType is the type of the task queue this task is dispatched from, set with the
+		// limiters. Used to say which kind of task holds a concurrency slot.
+		queueType enumspb.TaskQueueType
 	}
 
 	// taskResponse is used to report the result of either a match with a local poller,
@@ -292,6 +296,37 @@ func (task *internalTask) PriorityAndAge() (int32, time.Time) {
 	pri := int32(task.effectivePriority / effectivePriorityFactor)
 	createTime := task.getCreateTime().AsTime()
 	return pri, createTime
+}
+
+// SlotOwner implements fc.fcTask interface. The kind is set only when it's known: a standalone
+// activity carries a CHASM component ref, and a workflow activity comes from an activity task
+// queue. Anything else is recorded with SLOT_OWNER_KIND_UNSPECIFIED and its IDs.
+func (task *internalTask) SlotOwner() *taskqueuespb.SlotOwner {
+	if task.event == nil {
+		return nil
+	}
+	data := task.event.Data
+	if refBytes := data.GetComponentRef(); len(refBytes) > 0 {
+		var ref persistencespb.ChasmComponentRef
+		if err := ref.Unmarshal(refBytes); err != nil {
+			return nil
+		}
+		return &taskqueuespb.SlotOwner{
+			BusinessId: ref.GetBusinessId(),
+			RunId:      ref.GetRunId(),
+			Kind:       enumsspb.SLOT_OWNER_KIND_STANDALONE_ACTIVITY,
+		}
+	}
+	kind := enumsspb.SLOT_OWNER_KIND_UNSPECIFIED
+	if task.queueType == enumspb.TASK_QUEUE_TYPE_ACTIVITY {
+		kind = enumsspb.SLOT_OWNER_KIND_WORKFLOW_ACTIVITY
+	}
+	return &taskqueuespb.SlotOwner{
+		BusinessId:       data.GetWorkflowId(),
+		RunId:            data.GetRunId(),
+		ScheduledEventId: data.GetScheduledEventId(),
+		Kind:             kind,
+	}
 }
 
 func (task *internalTask) updateLimitersFromConfig(manager *fcManager) (err error) {

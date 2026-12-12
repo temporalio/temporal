@@ -1109,6 +1109,80 @@ func (x *ClientPartitionCounts) GetBacklogCap() int32 {
 	return 0
 }
 
+// SlotOwner identifies the task that holds a concurrency limiter slot, so the slot can be traced
+// back to its holder and reconciled against the holder's state. Kept small: it is stored once
+// per slot in the limiter's state, which is rewritten on every change.
+type SlotOwner struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Workflow ID, or the business ID of a standalone execution (e.g. the activity ID).
+	BusinessId string `protobuf:"bytes,1,opt,name=business_id,json=businessId,proto3" json:"business_id,omitempty"`
+	RunId      string `protobuf:"bytes,2,opt,name=run_id,json=runId,proto3" json:"run_id,omitempty"`
+	// Event ID of the holder within a workflow (the activity's scheduled event, for an activity).
+	// 0 when the execution itself holds the slot, as for a standalone activity.
+	ScheduledEventId int64             `protobuf:"varint,3,opt,name=scheduled_event_id,json=scheduledEventId,proto3" json:"scheduled_event_id,omitempty"`
+	Kind             v14.SlotOwnerKind `protobuf:"varint,4,opt,name=kind,proto3,enum=temporal.server.api.enums.v1.SlotOwnerKind" json:"kind,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *SlotOwner) Reset() {
+	*x = SlotOwner{}
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SlotOwner) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SlotOwner) ProtoMessage() {}
+
+func (x *SlotOwner) ProtoReflect() protoreflect.Message {
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SlotOwner.ProtoReflect.Descriptor instead.
+func (*SlotOwner) Descriptor() ([]byte, []int) {
+	return file_temporal_server_api_taskqueue_v1_message_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *SlotOwner) GetBusinessId() string {
+	if x != nil {
+		return x.BusinessId
+	}
+	return ""
+}
+
+func (x *SlotOwner) GetRunId() string {
+	if x != nil {
+		return x.RunId
+	}
+	return ""
+}
+
+func (x *SlotOwner) GetScheduledEventId() int64 {
+	if x != nil {
+		return x.ScheduledEventId
+	}
+	return 0
+}
+
+func (x *SlotOwner) GetKind() v14.SlotOwnerKind {
+	if x != nil {
+		return x.Kind
+	}
+	return v14.SlotOwnerKind(0)
+}
+
 // LimiterRef is a reference to a flow control limiter. Limiters have namespace scope.
 type LimiterRef struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -1124,7 +1198,7 @@ type LimiterRef struct {
 
 func (x *LimiterRef) Reset() {
 	*x = LimiterRef{}
-	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[14]
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1136,7 +1210,7 @@ func (x *LimiterRef) String() string {
 func (*LimiterRef) ProtoMessage() {}
 
 func (x *LimiterRef) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[14]
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1149,7 +1223,7 @@ func (x *LimiterRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LimiterRef.ProtoReflect.Descriptor instead.
 func (*LimiterRef) Descriptor() ([]byte, []int) {
-	return file_temporal_server_api_taskqueue_v1_message_proto_rawDescGZIP(), []int{14}
+	return file_temporal_server_api_taskqueue_v1_message_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *LimiterRef) GetLimiterType() v14.LimiterType {
@@ -1187,7 +1261,7 @@ type EphemeralData_ByVersion struct {
 
 func (x *EphemeralData_ByVersion) Reset() {
 	*x = EphemeralData_ByVersion{}
-	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[16]
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1273,7 @@ func (x *EphemeralData_ByVersion) String() string {
 func (*EphemeralData_ByVersion) ProtoMessage() {}
 
 func (x *EphemeralData_ByVersion) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[16]
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1239,7 +1313,7 @@ type EphemeralData_ByPartition struct {
 
 func (x *EphemeralData_ByPartition) Reset() {
 	*x = EphemeralData_ByPartition{}
-	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[17]
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1251,7 +1325,7 @@ func (x *EphemeralData_ByPartition) String() string {
 func (*EphemeralData_ByPartition) ProtoMessage() {}
 
 func (x *EphemeralData_ByPartition) ProtoReflect() protoreflect.Message {
-	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[17]
+	mi := &file_temporal_server_api_taskqueue_v1_message_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1375,7 +1449,13 @@ const file_temporal_server_api_taskqueue_v1_message_proto_rawDesc = "" +
 	"\x05write\x18\x02 \x01(\x05R\x05write\x12#\n" +
 	"\rbacklog_count\x18\x03 \x01(\fR\fbacklogCount\x12\x1f\n" +
 	"\vbacklog_cap\x18\x04 \x01(\x05R\n" +
-	"backlogCap\"\x85\x01\n" +
+	"backlogCap\"\xb2\x01\n" +
+	"\tSlotOwner\x12\x1f\n" +
+	"\vbusiness_id\x18\x01 \x01(\tR\n" +
+	"businessId\x12\x15\n" +
+	"\x06run_id\x18\x02 \x01(\tR\x05runId\x12,\n" +
+	"\x12scheduled_event_id\x18\x03 \x01(\x03R\x10scheduledEventId\x12?\n" +
+	"\x04kind\x18\x04 \x01(\x0e2+.temporal.server.api.enums.v1.SlotOwnerKindR\x04kind\"\x85\x01\n" +
 	"\n" +
 	"LimiterRef\x12L\n" +
 	"\flimiter_type\x18\x01 \x01(\x0e2).temporal.server.api.enums.v1.LimiterTypeR\vlimiterType\x12\x10\n" +
@@ -1394,7 +1474,7 @@ func file_temporal_server_api_taskqueue_v1_message_proto_rawDescGZIP() []byte {
 	return file_temporal_server_api_taskqueue_v1_message_proto_rawDescData
 }
 
-var file_temporal_server_api_taskqueue_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_temporal_server_api_taskqueue_v1_message_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_temporal_server_api_taskqueue_v1_message_proto_goTypes = []any{
 	(*TaskSessionDirective)(nil),         // 0: temporal.server.api.taskqueue.v1.TaskSessionDirective
 	(*TaskVersionDirective)(nil),         // 1: temporal.server.api.taskqueue.v1.TaskVersionDirective
@@ -1410,53 +1490,56 @@ var file_temporal_server_api_taskqueue_v1_message_proto_goTypes = []any{
 	(*VersionedEphemeralData)(nil),       // 11: temporal.server.api.taskqueue.v1.VersionedEphemeralData
 	(*PartitionScaleInfo)(nil),           // 12: temporal.server.api.taskqueue.v1.PartitionScaleInfo
 	(*ClientPartitionCounts)(nil),        // 13: temporal.server.api.taskqueue.v1.ClientPartitionCounts
-	(*LimiterRef)(nil),                   // 14: temporal.server.api.taskqueue.v1.LimiterRef
-	nil,                                  // 15: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKeyEntry
-	(*EphemeralData_ByVersion)(nil),      // 16: temporal.server.api.taskqueue.v1.EphemeralData.ByVersion
-	(*EphemeralData_ByPartition)(nil),    // 17: temporal.server.api.taskqueue.v1.EphemeralData.ByPartition
-	(*emptypb.Empty)(nil),                // 18: google.protobuf.Empty
-	(v1.VersioningBehavior)(0),           // 19: temporal.api.enums.v1.VersioningBehavior
-	(*v11.Deployment)(nil),               // 20: temporal.api.deployment.v1.Deployment
-	(*v12.WorkerDeploymentVersion)(nil),  // 21: temporal.server.api.deployment.v1.WorkerDeploymentVersion
-	(*v13.TaskIdBlock)(nil),              // 22: temporal.api.taskqueue.v1.TaskIdBlock
-	(*v13.PollerInfo)(nil),               // 23: temporal.api.taskqueue.v1.PollerInfo
-	(*v13.TaskQueueStats)(nil),           // 24: temporal.api.taskqueue.v1.TaskQueueStats
-	(v1.TaskQueueType)(0),                // 25: temporal.api.enums.v1.TaskQueueType
-	(v14.TaskSource)(0),                  // 26: temporal.server.api.enums.v1.TaskSource
-	(*timestamppb.Timestamp)(nil),        // 27: google.protobuf.Timestamp
-	(v14.LimiterType)(0),                 // 28: temporal.server.api.enums.v1.LimiterType
+	(*SlotOwner)(nil),                    // 14: temporal.server.api.taskqueue.v1.SlotOwner
+	(*LimiterRef)(nil),                   // 15: temporal.server.api.taskqueue.v1.LimiterRef
+	nil,                                  // 16: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKeyEntry
+	(*EphemeralData_ByVersion)(nil),      // 17: temporal.server.api.taskqueue.v1.EphemeralData.ByVersion
+	(*EphemeralData_ByPartition)(nil),    // 18: temporal.server.api.taskqueue.v1.EphemeralData.ByPartition
+	(*emptypb.Empty)(nil),                // 19: google.protobuf.Empty
+	(v1.VersioningBehavior)(0),           // 20: temporal.api.enums.v1.VersioningBehavior
+	(*v11.Deployment)(nil),               // 21: temporal.api.deployment.v1.Deployment
+	(*v12.WorkerDeploymentVersion)(nil),  // 22: temporal.server.api.deployment.v1.WorkerDeploymentVersion
+	(*v13.TaskIdBlock)(nil),              // 23: temporal.api.taskqueue.v1.TaskIdBlock
+	(*v13.PollerInfo)(nil),               // 24: temporal.api.taskqueue.v1.PollerInfo
+	(*v13.TaskQueueStats)(nil),           // 25: temporal.api.taskqueue.v1.TaskQueueStats
+	(v1.TaskQueueType)(0),                // 26: temporal.api.enums.v1.TaskQueueType
+	(v14.TaskSource)(0),                  // 27: temporal.server.api.enums.v1.TaskSource
+	(*timestamppb.Timestamp)(nil),        // 28: google.protobuf.Timestamp
+	(v14.SlotOwnerKind)(0),               // 29: temporal.server.api.enums.v1.SlotOwnerKind
+	(v14.LimiterType)(0),                 // 30: temporal.server.api.enums.v1.LimiterType
 }
 var file_temporal_server_api_taskqueue_v1_message_proto_depIdxs = []int32{
-	18, // 0: temporal.server.api.taskqueue.v1.TaskVersionDirective.use_assignment_rules:type_name -> google.protobuf.Empty
-	19, // 1: temporal.server.api.taskqueue.v1.TaskVersionDirective.behavior:type_name -> temporal.api.enums.v1.VersioningBehavior
-	20, // 2: temporal.server.api.taskqueue.v1.TaskVersionDirective.deployment:type_name -> temporal.api.deployment.v1.Deployment
-	21, // 3: temporal.server.api.taskqueue.v1.TaskVersionDirective.deployment_version:type_name -> temporal.server.api.deployment.v1.WorkerDeploymentVersion
+	19, // 0: temporal.server.api.taskqueue.v1.TaskVersionDirective.use_assignment_rules:type_name -> google.protobuf.Empty
+	20, // 1: temporal.server.api.taskqueue.v1.TaskVersionDirective.behavior:type_name -> temporal.api.enums.v1.VersioningBehavior
+	21, // 2: temporal.server.api.taskqueue.v1.TaskVersionDirective.deployment:type_name -> temporal.api.deployment.v1.Deployment
+	22, // 3: temporal.server.api.taskqueue.v1.TaskVersionDirective.deployment_version:type_name -> temporal.server.api.deployment.v1.WorkerDeploymentVersion
 	2,  // 4: temporal.server.api.taskqueue.v1.InternalTaskQueueStatus.fair_read_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
 	2,  // 5: temporal.server.api.taskqueue.v1.InternalTaskQueueStatus.fair_ack_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
-	22, // 6: temporal.server.api.taskqueue.v1.InternalTaskQueueStatus.task_id_block:type_name -> temporal.api.taskqueue.v1.TaskIdBlock
+	23, // 6: temporal.server.api.taskqueue.v1.InternalTaskQueueStatus.task_id_block:type_name -> temporal.api.taskqueue.v1.TaskIdBlock
 	2,  // 7: temporal.server.api.taskqueue.v1.InternalTaskQueueStatus.fair_max_read_level:type_name -> temporal.server.api.taskqueue.v1.FairLevel
 	5,  // 8: temporal.server.api.taskqueue.v1.TaskQueueVersionInfoInternal.physical_task_queue_info:type_name -> temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo
-	23, // 9: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.pollers:type_name -> temporal.api.taskqueue.v1.PollerInfo
+	24, // 9: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.pollers:type_name -> temporal.api.taskqueue.v1.PollerInfo
 	3,  // 10: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.internal_task_queue_status:type_name -> temporal.server.api.taskqueue.v1.InternalTaskQueueStatus
-	24, // 11: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.task_queue_stats:type_name -> temporal.api.taskqueue.v1.TaskQueueStats
-	15, // 12: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.task_queue_stats_by_priority_key:type_name -> temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKeyEntry
-	25, // 13: temporal.server.api.taskqueue.v1.TaskQueuePartition.task_queue_type:type_name -> temporal.api.enums.v1.TaskQueueType
+	25, // 11: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.task_queue_stats:type_name -> temporal.api.taskqueue.v1.TaskQueueStats
+	16, // 12: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.task_queue_stats_by_priority_key:type_name -> temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKeyEntry
+	26, // 13: temporal.server.api.taskqueue.v1.TaskQueuePartition.task_queue_type:type_name -> temporal.api.enums.v1.TaskQueueType
 	7,  // 14: temporal.server.api.taskqueue.v1.TaskQueuePartition.worker_commands:type_name -> temporal.server.api.taskqueue.v1.WorkerCommandsPartitionId
-	26, // 15: temporal.server.api.taskqueue.v1.TaskForwardInfo.task_source:type_name -> temporal.server.api.enums.v1.TaskSource
-	27, // 16: temporal.server.api.taskqueue.v1.TaskForwardInfo.create_time:type_name -> google.protobuf.Timestamp
+	27, // 15: temporal.server.api.taskqueue.v1.TaskForwardInfo.task_source:type_name -> temporal.server.api.enums.v1.TaskSource
+	28, // 16: temporal.server.api.taskqueue.v1.TaskForwardInfo.create_time:type_name -> google.protobuf.Timestamp
 	8,  // 17: temporal.server.api.taskqueue.v1.TaskForwardInfo.redirect_info:type_name -> temporal.server.api.taskqueue.v1.BuildIdRedirectInfo
-	17, // 18: temporal.server.api.taskqueue.v1.EphemeralData.partition:type_name -> temporal.server.api.taskqueue.v1.EphemeralData.ByPartition
+	18, // 18: temporal.server.api.taskqueue.v1.EphemeralData.partition:type_name -> temporal.server.api.taskqueue.v1.EphemeralData.ByPartition
 	12, // 19: temporal.server.api.taskqueue.v1.EphemeralData.scale:type_name -> temporal.server.api.taskqueue.v1.PartitionScaleInfo
 	10, // 20: temporal.server.api.taskqueue.v1.VersionedEphemeralData.data:type_name -> temporal.server.api.taskqueue.v1.EphemeralData
-	28, // 21: temporal.server.api.taskqueue.v1.LimiterRef.limiter_type:type_name -> temporal.server.api.enums.v1.LimiterType
-	24, // 22: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKeyEntry.value:type_name -> temporal.api.taskqueue.v1.TaskQueueStats
-	21, // 23: temporal.server.api.taskqueue.v1.EphemeralData.ByVersion.version:type_name -> temporal.server.api.deployment.v1.WorkerDeploymentVersion
-	16, // 24: temporal.server.api.taskqueue.v1.EphemeralData.ByPartition.version:type_name -> temporal.server.api.taskqueue.v1.EphemeralData.ByVersion
-	25, // [25:25] is the sub-list for method output_type
-	25, // [25:25] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	29, // 21: temporal.server.api.taskqueue.v1.SlotOwner.kind:type_name -> temporal.server.api.enums.v1.SlotOwnerKind
+	30, // 22: temporal.server.api.taskqueue.v1.LimiterRef.limiter_type:type_name -> temporal.server.api.enums.v1.LimiterType
+	25, // 23: temporal.server.api.taskqueue.v1.PhysicalTaskQueueInfo.TaskQueueStatsByPriorityKeyEntry.value:type_name -> temporal.api.taskqueue.v1.TaskQueueStats
+	22, // 24: temporal.server.api.taskqueue.v1.EphemeralData.ByVersion.version:type_name -> temporal.server.api.deployment.v1.WorkerDeploymentVersion
+	17, // 25: temporal.server.api.taskqueue.v1.EphemeralData.ByPartition.version:type_name -> temporal.server.api.taskqueue.v1.EphemeralData.ByVersion
+	26, // [26:26] is the sub-list for method output_type
+	26, // [26:26] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_temporal_server_api_taskqueue_v1_message_proto_init() }
@@ -1479,7 +1562,7 @@ func file_temporal_server_api_taskqueue_v1_message_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_temporal_server_api_taskqueue_v1_message_proto_rawDesc), len(file_temporal_server_api_taskqueue_v1_message_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   18,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

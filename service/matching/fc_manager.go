@@ -76,6 +76,7 @@ func (m *fcManager) UpdateLimitersFromConfig(limiters []fc.Limiter, task *intern
 	if task.isPollForwarder() {
 		return nil, nil
 	}
+	task.queueType = m.partition.TaskType()
 	// TODO(fc): decide which limiters should apply to query and nexus tasks. Currently they get
 	// the same ones as workflow/activity tasks, but their dispatch paths only do Check, not
 	// Reserve/Commit/release (see TODO(fc) in matchingEngineImpl).

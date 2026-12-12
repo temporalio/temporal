@@ -16,6 +16,7 @@ type concurrencyTx struct {
 	configUpdateVersion int64
 	pri                 wakePriority
 	checkSeq            int64
+	task                fcTask // for SlotOwner, built only when we reserve
 }
 
 func newConcurrencyTx(
@@ -23,12 +24,14 @@ func newConcurrencyTx(
 	configUpdate *taskqueuepb.ConcurrencyLimit,
 	configUpdateVersion int64,
 	pri wakePriority,
+	task fcTask,
 ) *concurrencyTx {
 	return &concurrencyTx{
 		cs:                  cs,
 		configUpdate:        configUpdate,
 		configUpdateVersion: configUpdateVersion,
 		pri:                 pri,
+		task:                task,
 	}
 }
 
@@ -53,7 +56,7 @@ func (ct *concurrencyTx) cancelCheck() {
 }
 
 func (ct *concurrencyTx) reserve(ctx context.Context) error {
-	return ct.cs.reserve(ctx, ct.getSlotID(), ct.configUpdate, ct.configUpdateVersion)
+	return ct.cs.reserve(ctx, ct.getSlotID(), ct.task.SlotOwner(), ct.configUpdate, ct.configUpdateVersion)
 }
 
 func (ct *concurrencyTx) commit(ctx context.Context) error {
