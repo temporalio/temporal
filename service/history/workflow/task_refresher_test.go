@@ -1152,20 +1152,15 @@ func (s *taskRefresherSuite) TestRefreshChildWorkflowTasks() {
 }
 
 func (s *taskRefresherSuite) TestRefreshRequestCancelExternalTasks() {
-	branchToken := []byte("branchToken")
 	mutableStateRecord := &persistencespb.WorkflowMutableState{
 		ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
 			NamespaceId: tests.NamespaceID.String(),
 			WorkflowId:  tests.WorkflowID,
 			VersionHistories: &historyspb.VersionHistories{
-				Histories: []*historyspb.VersionHistory{
-					{
-						BranchToken: branchToken,
-						Items: []*historyspb.VersionHistoryItem{
-							{EventId: 10, Version: common.EmptyVersion},
-						},
-					},
-				},
+				Histories: []*historyspb.VersionHistory{{
+					BranchToken: []byte("branchToken"),
+					Items:       []*historyspb.VersionHistoryItem{{EventId: 10, Version: tests.Version}},
+				}},
 			},
 		},
 		ExecutionState: &persistencespb.WorkflowExecutionState{
@@ -1178,19 +1173,19 @@ func (s *taskRefresherSuite) TestRefreshRequestCancelExternalTasks() {
 			5: {
 				InitiatedEventBatchId: 4,
 				InitiatedEventId:      5,
-				CancelRequestId:       uuid.NewString(),
+				Version:               tests.Version,
 				LastUpdateVersionedTransition: &persistencespb.VersionedTransition{
 					TransitionCount:          3,
-					NamespaceFailoverVersion: common.EmptyVersion,
+					NamespaceFailoverVersion: tests.Version,
 				},
 			},
 			6: {
-				InitiatedEventBatchId: 4,
+				InitiatedEventBatchId: 6,
 				InitiatedEventId:      6,
-				CancelRequestId:       uuid.NewString(),
+				Version:               tests.Version,
 				LastUpdateVersionedTransition: &persistencespb.VersionedTransition{
 					TransitionCount:          5,
-					NamespaceFailoverVersion: common.EmptyVersion,
+					NamespaceFailoverVersion: tests.Version,
 				},
 			},
 		},
@@ -1199,60 +1194,34 @@ func (s *taskRefresherSuite) TestRefreshRequestCancelExternalTasks() {
 		s.mockShard,
 		s.mockShard.GetEventsCache(),
 		log.NewTestLogger(),
-		tests.LocalNamespaceEntry,
+		tests.GlobalNamespaceEntry,
 		mutableStateRecord,
 		10,
 	)
 	s.NoError(err)
 
-	// only the second request cancel external will refresh tasks
-	initEvent := &historypb.HistoryEvent{
-		EventId:   6,
-		Version:   common.EmptyVersion,
-		EventType: enumspb.EVENT_TYPE_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
-		Attributes: &historypb.HistoryEvent_RequestCancelExternalWorkflowExecutionInitiatedEventAttributes{
-			RequestCancelExternalWorkflowExecutionInitiatedEventAttributes: &historypb.RequestCancelExternalWorkflowExecutionInitiatedEventAttributes{},
-		},
-	}
-	s.mockShard.MockEventsCache.EXPECT().GetEvent(
-		gomock.Any(),
-		s.mockShard.GetShardID(),
-		events.EventKey{
-			NamespaceID: tests.NamespaceID,
-			WorkflowID:  tests.WorkflowID,
-			RunID:       tests.RunID,
-			EventID:     int64(6),
-			Version:     common.EmptyVersion,
-			ShardUUID:   s.mockShard.GetOwner(),
-		},
-		int64(4),
-		branchToken,
-	).Return(initEvent, nil).Times(1)
-
-	s.mockTaskGenerator.EXPECT().GenerateRequestCancelExternalTasks(initEvent).Return(nil).Times(1)
-
-	err = s.taskRefresher.refreshTasksForRequestCancelExternalWorkflow(context.Background(), mutableState, s.mockTaskGenerator, &persistencespb.VersionedTransition{
+	err = s.taskRefresher.refreshTasksForRequestCancelExternalWorkflow(mutableState, mutableState.taskGenerator, &persistencespb.VersionedTransition{
 		TransitionCount:          4,
-		NamespaceFailoverVersion: common.EmptyVersion,
+		NamespaceFailoverVersion: tests.Version,
 	})
 	s.NoError(err)
+	s.Equal([]tasks.Task{&tasks.CancelExecutionTask{
+		WorkflowKey:      tests.WorkflowKey,
+		InitiatedEventID: 6,
+		Version:          tests.Version,
+	}}, mutableState.PopTasks()[tasks.CategoryTransfer])
 }
 
 func (s *taskRefresherSuite) TestRefreshSignalExternalTasks() {
-	branchToken := []byte("branchToken")
 	mutableStateRecord := &persistencespb.WorkflowMutableState{
 		ExecutionInfo: &persistencespb.WorkflowExecutionInfo{
 			NamespaceId: tests.NamespaceID.String(),
 			WorkflowId:  tests.WorkflowID,
 			VersionHistories: &historyspb.VersionHistories{
-				Histories: []*historyspb.VersionHistory{
-					{
-						BranchToken: branchToken,
-						Items: []*historyspb.VersionHistoryItem{
-							{EventId: 10, Version: common.EmptyVersion},
-						},
-					},
-				},
+				Histories: []*historyspb.VersionHistory{{
+					BranchToken: []byte("branchToken"),
+					Items:       []*historyspb.VersionHistoryItem{{EventId: 10, Version: tests.Version}},
+				}},
 			},
 		},
 		ExecutionState: &persistencespb.WorkflowExecutionState{
@@ -1265,19 +1234,19 @@ func (s *taskRefresherSuite) TestRefreshSignalExternalTasks() {
 			5: {
 				InitiatedEventBatchId: 4,
 				InitiatedEventId:      5,
-				RequestId:             uuid.NewString(),
+				Version:               tests.Version,
 				LastUpdateVersionedTransition: &persistencespb.VersionedTransition{
 					TransitionCount:          3,
-					NamespaceFailoverVersion: common.EmptyVersion,
+					NamespaceFailoverVersion: tests.Version,
 				},
 			},
 			6: {
-				InitiatedEventBatchId: 4,
+				InitiatedEventBatchId: 6,
 				InitiatedEventId:      6,
-				RequestId:             uuid.NewString(),
+				Version:               tests.Version,
 				LastUpdateVersionedTransition: &persistencespb.VersionedTransition{
 					TransitionCount:          5,
-					NamespaceFailoverVersion: common.EmptyVersion,
+					NamespaceFailoverVersion: tests.Version,
 				},
 			},
 		},
@@ -1286,43 +1255,22 @@ func (s *taskRefresherSuite) TestRefreshSignalExternalTasks() {
 		s.mockShard,
 		s.mockShard.GetEventsCache(),
 		log.NewTestLogger(),
-		tests.LocalNamespaceEntry,
+		tests.GlobalNamespaceEntry,
 		mutableStateRecord,
 		10,
 	)
 	s.NoError(err)
 
-	// only the second signal external will refresh tasks
-	initEvent := &historypb.HistoryEvent{
-		EventId:   6,
-		Version:   common.EmptyVersion,
-		EventType: enumspb.EVENT_TYPE_SIGNAL_EXTERNAL_WORKFLOW_EXECUTION_INITIATED,
-		Attributes: &historypb.HistoryEvent_SignalExternalWorkflowExecutionInitiatedEventAttributes{
-			SignalExternalWorkflowExecutionInitiatedEventAttributes: &historypb.SignalExternalWorkflowExecutionInitiatedEventAttributes{},
-		},
-	}
-	s.mockShard.MockEventsCache.EXPECT().GetEvent(
-		gomock.Any(),
-		s.mockShard.GetShardID(),
-		events.EventKey{
-			NamespaceID: tests.NamespaceID,
-			WorkflowID:  tests.WorkflowID,
-			RunID:       tests.RunID,
-			EventID:     int64(6),
-			Version:     common.EmptyVersion,
-			ShardUUID:   s.mockShard.GetOwner(),
-		},
-		int64(4),
-		branchToken,
-	).Return(initEvent, nil).Times(1)
-
-	s.mockTaskGenerator.EXPECT().GenerateSignalExternalTasks(initEvent).Return(nil).Times(1)
-
-	err = s.taskRefresher.refreshTasksForSignalExternalWorkflow(context.Background(), mutableState, s.mockTaskGenerator, &persistencespb.VersionedTransition{
+	err = s.taskRefresher.refreshTasksForSignalExternalWorkflow(mutableState, mutableState.taskGenerator, &persistencespb.VersionedTransition{
 		TransitionCount:          4,
-		NamespaceFailoverVersion: common.EmptyVersion,
+		NamespaceFailoverVersion: tests.Version,
 	})
 	s.NoError(err)
+	s.Equal([]tasks.Task{&tasks.SignalExecutionTask{
+		WorkflowKey:      tests.WorkflowKey,
+		InitiatedEventID: 6,
+		Version:          tests.Version,
+	}}, mutableState.PopTasks()[tasks.CategoryTransfer])
 }
 
 func (s *taskRefresherSuite) TestRefreshWorkflowSearchAttributesTasks() {

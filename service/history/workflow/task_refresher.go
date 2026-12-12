@@ -173,7 +173,6 @@ func (r *TaskRefresherImpl) PartialRefresh(
 	}
 
 	if err := r.refreshTasksForRequestCancelExternalWorkflow(
-		ctx,
 		mutableState,
 		taskGenerator,
 		minVersionedTransition,
@@ -182,7 +181,6 @@ func (r *TaskRefresherImpl) PartialRefresh(
 	}
 
 	if err := r.refreshTasksForSignalExternalWorkflow(
-		ctx,
 		mutableState,
 		taskGenerator,
 		minVersionedTransition,
@@ -538,7 +536,6 @@ func (r *TaskRefresherImpl) refreshTasksForChildWorkflow(
 }
 
 func (r *TaskRefresherImpl) refreshTasksForRequestCancelExternalWorkflow(
-	ctx context.Context,
 	mutableState historyi.MutableState,
 	taskGenerator TaskGenerator,
 	minVersionedTransition *persistencespb.VersionedTransition,
@@ -562,14 +559,7 @@ func (r *TaskRefresherImpl) refreshTasksForRequestCancelExternalWorkflow(
 			continue
 		}
 
-		initiateEvent, err := mutableState.GetRequesteCancelExternalInitiatedEvent(ctx, requestCancelInfo.GetInitiatedEventId())
-		if err != nil {
-			return err
-		}
-
-		if err := taskGenerator.GenerateRequestCancelExternalTasks(
-			initiateEvent,
-		); err != nil {
+		if err := taskGenerator.GenerateRequestCancelExternalTasks(requestCancelInfo.GetInitiatedEventId()); err != nil {
 			return err
 		}
 	}
@@ -578,7 +568,6 @@ func (r *TaskRefresherImpl) refreshTasksForRequestCancelExternalWorkflow(
 }
 
 func (r *TaskRefresherImpl) refreshTasksForSignalExternalWorkflow(
-	ctx context.Context,
 	mutableState historyi.MutableState,
 	taskGenerator TaskGenerator,
 	minVersionedTransition *persistencespb.VersionedTransition,
@@ -602,14 +591,7 @@ func (r *TaskRefresherImpl) refreshTasksForSignalExternalWorkflow(
 			continue
 		}
 
-		initiateEvent, err := mutableState.GetSignalExternalInitiatedEvent(ctx, signalInfo.GetInitiatedEventId())
-		if err != nil {
-			return err
-		}
-
-		if err := taskGenerator.GenerateSignalExternalTasks(
-			initiateEvent,
-		); err != nil {
+		if err := taskGenerator.GenerateSignalExternalTasks(signalInfo.GetInitiatedEventId()); err != nil {
 			return err
 		}
 	}

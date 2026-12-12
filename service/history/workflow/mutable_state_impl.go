@@ -5587,9 +5587,7 @@ func (ms *MutableStateImpl) AddRequestCancelExternalWorkflowExecutionInitiatedEv
 		return nil, nil, err
 	}
 	// TODO merge active & passive task generation
-	if err := ms.taskGenerator.GenerateRequestCancelExternalTasks(
-		event,
-	); err != nil {
+	if err := ms.taskGenerator.GenerateRequestCancelExternalTasks(event.GetEventId()); err != nil {
 		return nil, nil, err
 	}
 	return event, rci, nil
@@ -5722,9 +5720,7 @@ func (ms *MutableStateImpl) AddSignalExternalWorkflowExecutionInitiatedEvent(
 		return nil, nil, err
 	}
 	// TODO merge active & passive task generation
-	if err := ms.taskGenerator.GenerateSignalExternalTasks(
-		event,
-	); err != nil {
+	if err := ms.taskGenerator.GenerateSignalExternalTasks(event.GetEventId()); err != nil {
 		return nil, nil, err
 	}
 	return event, si, nil

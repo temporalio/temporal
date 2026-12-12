@@ -1866,9 +1866,7 @@ func (s *stateBuilderSuite) TestApplyEvents_EventTypeRequestCancelExternalWorkfl
 		event.GetEventId(), protomock.Eq(event), gomock.Any(),
 	).Return(rci, nil)
 	s.mockUpdateVersion(event)
-	s.mockTaskGenerator.EXPECT().GenerateRequestCancelExternalTasks(
-		protomock.Eq(event),
-	).Return(nil)
+	s.mockTaskGenerator.EXPECT().GenerateRequestCancelExternalTasks(event.GetEventId()).Return(nil)
 	s.mockMutableState.EXPECT().ClearStickyTaskQueue(historyi.StickyClearForStateRebuild)
 
 	_, err := s.stateRebuilder.ApplyEvents(context.Background(), tests.NamespaceID, requestID, execution, s.toHistory(event), nil, "")
@@ -2013,9 +2011,7 @@ func (s *stateBuilderSuite) TestApplyEvents_EventTypeSignalExternalWorkflowExecu
 		event.GetEventId(), protomock.Eq(event), gomock.Any(),
 	).Return(si, nil)
 	s.mockUpdateVersion(event)
-	s.mockTaskGenerator.EXPECT().GenerateSignalExternalTasks(
-		protomock.Eq(event),
-	).Return(nil)
+	s.mockTaskGenerator.EXPECT().GenerateSignalExternalTasks(event.GetEventId()).Return(nil)
 	s.mockMutableState.EXPECT().ClearStickyTaskQueue(historyi.StickyClearForStateRebuild)
 
 	_, err := s.stateRebuilder.ApplyEvents(context.Background(), tests.NamespaceID, requestID, execution, s.toHistory(event), nil, "")

@@ -491,9 +491,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 				return nil, err
 			}
 
-			if err := taskGenerator.GenerateRequestCancelExternalTasks(
-				event,
-			); err != nil {
+			if err := taskGenerator.GenerateRequestCancelExternalTasks(event.GetEventId()); err != nil {
 				return nil, err
 			}
 
@@ -522,9 +520,7 @@ func (b *MutableStateRebuilderImpl) applyEvents(
 				return nil, err
 			}
 
-			if err := taskGenerator.GenerateSignalExternalTasks(
-				event,
-			); err != nil {
+			if err := taskGenerator.GenerateSignalExternalTasks(event.GetEventId()); err != nil {
 				return nil, err
 			}
 

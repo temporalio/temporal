@@ -205,17 +205,17 @@ func (mr *MockTaskGeneratorMockRecorder) GenerateRecordWorkflowStartedTasks(star
 }
 
 // GenerateRequestCancelExternalTasks mocks base method.
-func (m *MockTaskGenerator) GenerateRequestCancelExternalTasks(event *history.HistoryEvent) error {
+func (m *MockTaskGenerator) GenerateRequestCancelExternalTasks(initiatedEventID int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GenerateRequestCancelExternalTasks", event)
+	ret := m.ctrl.Call(m, "GenerateRequestCancelExternalTasks", initiatedEventID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // GenerateRequestCancelExternalTasks indicates an expected call of GenerateRequestCancelExternalTasks.
-func (mr *MockTaskGeneratorMockRecorder) GenerateRequestCancelExternalTasks(event any) *gomock.Call {
+func (mr *MockTaskGeneratorMockRecorder) GenerateRequestCancelExternalTasks(initiatedEventID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateRequestCancelExternalTasks", reflect.TypeOf((*MockTaskGenerator)(nil).GenerateRequestCancelExternalTasks), event)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateRequestCancelExternalTasks", reflect.TypeOf((*MockTaskGenerator)(nil).GenerateRequestCancelExternalTasks), initiatedEventID)
 }
 
 // GenerateScheduleSpeculativeWorkflowTaskTasks mocks base method.
@@ -247,17 +247,17 @@ func (mr *MockTaskGeneratorMockRecorder) GenerateScheduleWorkflowTaskTasks(workf
 }
 
 // GenerateSignalExternalTasks mocks base method.
-func (m *MockTaskGenerator) GenerateSignalExternalTasks(event *history.HistoryEvent) error {
+func (m *MockTaskGenerator) GenerateSignalExternalTasks(initiatedEventID int64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "GenerateSignalExternalTasks", event)
+	ret := m.ctrl.Call(m, "GenerateSignalExternalTasks", initiatedEventID)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // GenerateSignalExternalTasks indicates an expected call of GenerateSignalExternalTasks.
-func (mr *MockTaskGeneratorMockRecorder) GenerateSignalExternalTasks(event any) *gomock.Call {
+func (mr *MockTaskGeneratorMockRecorder) GenerateSignalExternalTasks(initiatedEventID any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateSignalExternalTasks", reflect.TypeOf((*MockTaskGenerator)(nil).GenerateSignalExternalTasks), event)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GenerateSignalExternalTasks", reflect.TypeOf((*MockTaskGenerator)(nil).GenerateSignalExternalTasks), initiatedEventID)
 }
 
 // GenerateStartWorkflowTaskTasks mocks base method.

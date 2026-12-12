@@ -68,10 +68,10 @@ type (
 			childInitiatedEventId int64,
 		) error
 		GenerateRequestCancelExternalTasks(
-			event *historypb.HistoryEvent,
+			initiatedEventID int64,
 		) error
 		GenerateSignalExternalTasks(
-			event *historypb.HistoryEvent,
+			initiatedEventID int64,
 		) error
 		GenerateUpsertVisibilityTask() error
 		GenerateWorkflowResetTasks() error
@@ -659,77 +659,35 @@ func (r *TaskGeneratorImpl) GenerateChildWorkflowTasks(
 	return nil
 }
 
-// TODO: Take in scheduledEventID instead of event once
-// TargetNamespaceID, TargetWorkflowID, TargetRunID & TargetChildWorkflowOnly
-// are removed from CancelExecutionTask.
 func (r *TaskGeneratorImpl) GenerateRequestCancelExternalTasks(
-	event *historypb.HistoryEvent,
+	initiatedEventID int64,
 ) error {
-
-	attr := event.GetRequestCancelExternalWorkflowExecutionInitiatedEventAttributes()
-	scheduledEventID := event.GetEventId()
-	version := event.GetVersion()
-	targetWorkflowID := attr.GetWorkflowExecution().GetWorkflowId()
-	targetRunID := attr.GetWorkflowExecution().GetRunId()
-	targetChildOnly := attr.GetChildWorkflowOnly()
-
-	_, ok := r.mutableState.GetRequestCancelInfo(scheduledEventID)
+	requestCancelInfo, ok := r.mutableState.GetRequestCancelInfo(initiatedEventID)
 	if !ok {
-		return serviceerror.NewInternalf("it could be a bug, cannot get pending request cancel external workflow: %v", scheduledEventID)
-	}
-
-	targetNamespaceID, err := r.getTargetNamespaceID(namespace.Name(attr.GetNamespace()), namespace.ID(attr.GetNamespaceId()))
-	if err != nil {
-		return err
+		return serviceerror.NewInternalf("it could be a bug, cannot get pending request cancel external workflow: %v", initiatedEventID)
 	}
 
 	r.mutableState.AddTasks(&tasks.CancelExecutionTask{
-		// TaskID, VisibilityTimestamp is set by shard
-		WorkflowKey:             r.mutableState.GetWorkflowKey(),
-		TargetNamespaceID:       targetNamespaceID.String(),
-		TargetWorkflowID:        targetWorkflowID,
-		TargetRunID:             targetRunID,
-		TargetChildWorkflowOnly: targetChildOnly,
-		InitiatedEventID:        scheduledEventID,
-		Version:                 version,
+		WorkflowKey:      r.mutableState.GetWorkflowKey(),
+		InitiatedEventID: initiatedEventID,
+		Version:          requestCancelInfo.GetVersion(),
 	})
 
 	return nil
 }
 
-// TODO: Take in scheduledEventID instead of event once
-// TargetNamespaceID, TargetWorkflowID, TargetRunID & TargetChildWorkflowOnly
-// are removed from SignalExecutionTask.
 func (r *TaskGeneratorImpl) GenerateSignalExternalTasks(
-	event *historypb.HistoryEvent,
+	initiatedEventID int64,
 ) error {
-
-	attr := event.GetSignalExternalWorkflowExecutionInitiatedEventAttributes()
-	scheduledEventID := event.GetEventId()
-	version := event.GetVersion()
-	targetWorkflowID := attr.GetWorkflowExecution().GetWorkflowId()
-	targetRunID := attr.GetWorkflowExecution().GetRunId()
-	targetChildOnly := attr.GetChildWorkflowOnly()
-
-	_, ok := r.mutableState.GetSignalInfo(scheduledEventID)
+	signalInfo, ok := r.mutableState.GetSignalInfo(initiatedEventID)
 	if !ok {
-		return serviceerror.NewInternalf("it could be a bug, cannot get pending signal external workflow: %v", scheduledEventID)
-	}
-
-	targetNamespaceID, err := r.getTargetNamespaceID(namespace.Name(attr.GetNamespace()), namespace.ID(attr.GetNamespaceId()))
-	if err != nil {
-		return err
+		return serviceerror.NewInternalf("it could be a bug, cannot get pending signal external workflow: %v", initiatedEventID)
 	}
 
 	r.mutableState.AddTasks(&tasks.SignalExecutionTask{
-		// TaskID, VisibilityTimestamp is set by shard
-		WorkflowKey:             r.mutableState.GetWorkflowKey(),
-		TargetNamespaceID:       targetNamespaceID.String(),
-		TargetWorkflowID:        targetWorkflowID,
-		TargetRunID:             targetRunID,
-		TargetChildWorkflowOnly: targetChildOnly,
-		InitiatedEventID:        scheduledEventID,
-		Version:                 version,
+		WorkflowKey:      r.mutableState.GetWorkflowKey(),
+		InitiatedEventID: initiatedEventID,
+		Version:          signalInfo.GetVersion(),
 	})
 
 	return nil
