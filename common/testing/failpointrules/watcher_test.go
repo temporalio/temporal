@@ -174,18 +174,18 @@ func (s *watcherSuite) TestApplies() {
 			s.Equal("a", s.Rcv(applied))
 
 			c.update("b", true)
-			time.Sleep(10 * time.Second)
+			time.Sleep(10 * time.Second) //nolint:forbidigo // advances the fake clock of synctest
 			synctest.Wait()
 			s.Equal("b", s.Rcv(applied))
 
 			c.update(nil, false)
-			time.Sleep(10 * time.Second)
+			time.Sleep(10 * time.Second) //nolint:forbidigo // advances the fake clock of synctest
 			synctest.Wait()
 			s.Nil(s.Rcv(applied))
 
 			w.Stop()
 			c.update("c", true)
-			time.Sleep(time.Minute)
+			time.Sleep(time.Minute) //nolint:forbidigo // advances the fake clock of synctest
 			synctest.Wait()
 			s.Empty(applied, "nothing applies after Stop")
 		})
