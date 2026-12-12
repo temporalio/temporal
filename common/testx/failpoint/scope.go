@@ -41,8 +41,16 @@ func (d Dimension) Matches[V ~string](value V) Matcher {
 
 // ScopeValue is a value of one dimension.
 type ScopeValue struct {
-	dimension Dimension
-	value     string
+	dimension            Dimension
+	value                string
+	onlyCountWhenMatched bool
+}
+
+// OnlyCountWhenMatched makes this value select a sampling counter only for rules that name its
+// dimension. It remains available for scope matching.
+func (v ScopeValue) OnlyCountWhenMatched() ScopeValue {
+	v.onlyCountWhenMatched = true
+	return v
 }
 
 // String returns the dimension and the value as name=value.
@@ -183,7 +191,9 @@ func (m Matcher) specificity() int {
 
 func (m Matcher) matches(scope Scope) bool {
 	for _, condition := range m.conditions {
-		if !slices.Contains(scope, condition) {
+		if !slices.ContainsFunc(scope, func(v ScopeValue) bool {
+			return v.dimension == condition.dimension && v.value == condition.value
+		}) {
 			return false
 		}
 	}
