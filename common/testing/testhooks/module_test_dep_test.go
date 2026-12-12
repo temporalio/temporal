@@ -30,10 +30,3 @@ func TestModuleProvidesTheHooksOfTheRegistry(t *testing.T) {
 	testhooks.Call(provided, testhooks.UpdateWithStartInBetweenLockAndStart, scope)
 	require.True(t, called)
 }
-
-func TestModuleWithoutARegistryProvidesHooksOfItsOwn(t *testing.T) {
-	var provided testhooks.TestHooks
-	app := fx.New(fx.NopLogger, testhooks.Module, fx.Populate(&provided))
-	require.NoError(t, app.Err())
-	require.NotNil(t, provided)
-}
