@@ -234,12 +234,15 @@ in the consistent hash ring used by ringpop. Changing it may cause service disru
 	WorkflowHeartbeatNotificationRolloutPercent = NewNamespaceIntSetting(
 		"history.workflowHeartbeatNotificationRolloutPercent",
 		0,
-		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.`,
+		`WorkflowHeartbeatNotificationRolloutPercent selects a stable percentage of workflows per namespace for heartbeat notifications. Zero selects none; 100 selects all.
+Keep at zero until all Matching hosts support matching.latencySensitiveMinDispatchTimeout. Disable before rolling Matching back to a version without that support.`,
 	)
 	WorkflowHeartbeatNotificationDispatchTimeout = NewNamespaceDurationSetting(
 		"history.workflowHeartbeatNotificationDispatchTimeout",
-		1500*time.Millisecond,
-		`WorkflowHeartbeatNotificationDispatchTimeout limits how long History waits for Matching to dispatch a Workflow Task heartbeat notification and receive a worker response.`,
+		600*time.Millisecond,
+		`WorkflowHeartbeatNotificationDispatchTimeout limits how long History waits for Matching to dispatch a Workflow Task heartbeat notification and receive a worker response.
+If any Matching host still uses component.nexusoperations.limit.dispatch.task.timeout.min for worker commands,
+this timeout must exceed that buffer by enough time for dispatch and response delivery.`,
 	)
 	WorkerCommandsDispatchTimeout = NewGlobalDurationSetting(
 		"system.workerCommandsDispatchTimeout",
@@ -750,7 +753,7 @@ ScheduleInvariantsScannerParams comments for details.`,
 	FrontendDisabledScheduleValidations = NewNamespaceTypedSetting(
 		"frontend.disabledScheduleValidations",
 		[]string(nil),
-		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions.`,
+		`FrontendDisabledScheduleValidations is a list of schedule validation names that should log and continue instead of rejecting the request for a specific namespace. Valid values: versioning-override, scheduler-duration, scheduler-overlap-policy, scheduler-timestamp, scheduler-remaining-actions, scheduler-exclude-calendar. Disabling scheduler-exclude-calendar re-exposes frontend compile of unbounded exclude ranges.`,
 	)
 	FrontendHTTPAllowedHosts = NewGlobalTypedSettingWithConverter(
 		"frontend.httpAllowedHosts",
@@ -1118,6 +1121,14 @@ of Timeout and if no activity is seen even after that the connection is closed.`
 		"frontend.enableSchedules",
 		true,
 		`FrontendEnableSchedules enables schedule-related RPCs in the frontend`,
+	)
+	FrontendStripV2ScheduleInfoMemo = NewNamespaceBoolSetting(
+		"frontend.stripV2ScheduleInfoMemo",
+		true,
+		`FrontendStripV2ScheduleInfoMemo removes the V1-internal ScheduleInfo memo key from V2 (CHASM) schedule
+entries in ListSchedules. V2 schedules migrated from V1 before the migration-side fix persisted that key in
+their user memo. Kill switch only: disabling it re-exposes the key for those schedules, but also stops hiding a
+user memo key literally named ScheduleInfo on V2 schedules from ListSchedules.`,
 	)
 	// [cleanup-wv-pre-release]
 	EnableDeployments = NewNamespaceBoolSetting(
@@ -1682,6 +1693,12 @@ duration since last poll exceeds this threshold.`,
 		true,
 		`When enabled, TaskDispatchLatencyPerTaskQueue is emitted when responding to poll requests (with extra tags
 like partition and worker-version) instead of being emitted at the matcher level.`,
+	)
+	MatchingLatencySensitiveMinDispatchTimeout = NewNamespaceDurationSetting(
+		"matching.latencySensitiveMinDispatchTimeout",
+		100*time.Millisecond,
+		`MatchingLatencySensitiveMinDispatchTimeout is the time Matching reserves before the request deadline to return a timeout.
+For worker commands, including Workflow Task heartbeat notifications, it replaces component.nexusoperations.limit.dispatch.task.timeout.min.`,
 	)
 	MatchingListNexusEndpointsLongPollTimeout = NewGlobalDurationSetting(
 		"matching.listNexusEndpointsLongPollTimeout",
@@ -2354,6 +2371,12 @@ cleanup doesn't finish within history.queueRangeCompleteTimeout. A value <= 0 de
 		5*time.Second,
 		`Timeout for one cleanup of a history queue's completed task range, covering all of its delete batches.
 A longer timeout can delay new task pickup and shard unload while a large range is cleaned up.`,
+	)
+	QueueRangeCompleteBelowPersistedState = NewGlobalBoolSetting(
+		"history.queueRangeCompleteBelowPersistedState",
+		false,
+		`Makes scheduled queues (timer and archival) delete completed tasks only below the queue state saved in the shard record,
+so a shard's previous owner cannot delete tasks written by its new owner. Work in progress.`,
 	)
 	EnableQueueStateCompaction = NewGlobalBoolSetting(
 		"history.enableQueueStateCompaction",
@@ -3674,14 +3697,14 @@ e.g. "callback.invoke".`,
 
 	EnableCHASMSchedulerCreation = NewNamespaceBoolSetting(
 		"history.enableCHASMSchedulerCreation",
-		false,
+		true,
 		`EnableCHASMSchedulerCreation controls whether new schedules are created using the CHASM (V2) implementation
 instead of the existing (V1) implementation.`,
 	)
 
 	CHASMSchedulerCreationRolloutPercent = NewNamespaceIntSetting(
 		"history.chasmSchedulerCreationRolloutPercent",
-		0,
+		100,
 		`CHASMSchedulerCreationRolloutPercent is the per-namespace percentage of new schedules that will be
 created on the CHASM (V2) implementation. This setting is only consulted when EnableCHASMSchedulerCreation is true and
 is re-evaluated on every CreateSchedule RPC.`,

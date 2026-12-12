@@ -305,8 +305,41 @@ func (c *physicalTaskQueueManagerImpl) WaitUntilInitialized(ctx context.Context)
 	return err
 }
 
-// StartScaleManager is called by backlog manager after it's loaded metadata from the default queue. (New matcher only.)
-func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState) {
+// StartScaleManager is called by a backlog manager of the root partition's default queue after
+// it's loaded metadata. If there's no draining backlog manager, the active one calls this with
+// its scale state. Otherwise, the draining one calls this with fromDraining=true and the scale
+// state from the other table.
+//
+// Scale state is stored in task queue metadata, and the fairness and non-fairness tables have
+// separate metadata, so when we switch, the active one may have missing or stale scale state.
+// The active backlog manager defers starting the scale manager when it has a draining backlog
+// manager, so we can merge in the other table's scale state here first.
+//
+// This is sufficient to never lose track of partitions with backlog, without having to read
+// both metadata records on every load:
+//   - The draining backlog manager always writes OtherHasTasks=true to its own (the other)
+//     record. So the first time the root loads after a switch, the active record will have
+//     OtherHasTasks=true, and we'll get here.
+//   - The scale manager doesn't start, so scale state in the active record doesn't change,
+//     until after the draining backlog manager has taken ownership of the other record.
+//   - The merged state is in the active db in memory before the drain can finish, so the
+//     write that sets OtherHasTasks=false on the active record also persists the merged state.
+//
+// So whenever the active record has OtherHasTasks=false, its scale state supersedes the other.
+func (c *physicalTaskQueueManagerImpl) StartScaleManager(scaleState *persistencespb.PartitionScaleState, fromDraining bool) {
+	if fromDraining {
+		db := c.backlogMgr.getDB()
+		merged, changed := mergeScaleStates(db.getScaleState(), scaleState, time.Now())
+		if changed {
+			c.logger.Info("merged partition scale state from draining queue",
+				tag.Int32("read", scaleStateToReadCount(merged)),
+				tag.Int32("target", merged.GetTarget()))
+			// Update in memory only (ctx is unused). This will be persisted on the next metadata
+			// write, which will be no later than the write that clears OtherHasTasks.
+			_ = db.UpdateScaleState(c.tqCtx, merged, false)
+		}
+		scaleState = merged
+	}
 	c.partitionMgr.StartScaleManager(scaleState)
 }
 
@@ -636,13 +669,13 @@ func (c *physicalTaskQueueManagerImpl) GetInternalTaskQueueStatus() []*taskqueue
 	return status
 }
 
-func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, error) {
+func (c *physicalTaskQueueManagerImpl) TrySyncMatch(ctx context.Context, task *internalTask) (syncMatchOutcome, bool, error) {
 	if !task.isForwarded() {
 		// request sent by history service
 		c.liveness.markAlive()
 		c.incTaskTracker(c.tasksAdded, priorityKey(task.getPriority().GetPriorityKey()), 1)
 		if disable, _ := testhooks.Get(c.partitionMgr.engine.testHooks, testhooks.MatchingDisableSyncMatch, c.partitionMgr.ns.ID()); disable {
-			return syncMatchNoPoller, nil
+			return syncMatchNoPoller, false, nil
 		}
 	}
 
@@ -861,11 +894,10 @@ func (c *physicalTaskQueueManagerImpl) DrainSessionWorkerQueueAsync(onDone func(
 		}
 		return true
 	}
-	go c.matcher.drainSessionWorkerQueue(c.unbindSession, backlogDrained, onDone)
+	go c.matcher.drainSessionWorkerQueue(c.UnbindSession, backlogDrained, onDone)
 }
 
-// unbindSession asks History to unbind the task's workflow from this queue's worker.
-func (c *physicalTaskQueueManagerImpl) unbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
+func (c *physicalTaskQueueManagerImpl) UnbindSession(ctx context.Context, task *persistencespb.AllocatedTaskInfo) error {
 	ctx, cancel := context.WithTimeout(ctx, ioTimeout)
 	defer cancel()
 	_, err := c.partitionMgr.engine.historyClient.UnbindSession(ctx, &historyservice.UnbindSessionRequest{

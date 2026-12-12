@@ -452,6 +452,9 @@ message RequestIDInfo {
   // Set only for request IDs attached by the CHASM framework for UpdateComponent idempotency.
   // Used as an ordering key for lazy eviction when set.
   google.protobuf.Timestamp attach_time = 3;
+  // The one-based buffered event position for a CHASM callback reference mirrored here.
+  // Zero means the entry uses legacy event ID repair.
+  int32 buffered_event_position = 4;
 }
 
 // transfer column
