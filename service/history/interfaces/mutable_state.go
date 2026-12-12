@@ -274,6 +274,7 @@ type (
 		IsNonCurrentWorkflowGuaranteed() (bool, error)
 		IsSignalRequested(requestID string) bool
 		GetApproximatePersistedSize() int
+		GetApproximateInMemorySize() int
 
 		CurrentTaskQueue() *taskqueuepb.TaskQueue
 		BindExclusiveWorker(stableIdentity string) error
