@@ -74,7 +74,7 @@ func checkSuiteNames(pass *analysis.Pass, fields []*ast.Field, message string) {
 //	s.T().Run("child", f)   // reported: use suite Run or RunSequential
 //	s.T().Parallel()        // reported: the suite runner controls parallelism
 //	s.T().Fatalf("boom")    // reported: use suite assertion methods directly
-//	s.T().Context()        // reported: use s.Context()
+//	s.T().Context()         // reported: use s.Context()
 func checkSuiteCall(pass *analysis.Pass, call *ast.CallExpr) {
 	fn := calledFunction(pass, call.Fun)
 	if fn == nil || fn.Pkg() == nil {

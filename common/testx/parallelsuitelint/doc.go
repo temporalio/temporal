@@ -17,7 +17,7 @@
 //
 //	require.Equal(s.T(), 1, 1)        // reported: use s.Equal
 //	await.RequireTrue(s.T(), f, d, i) // reported: use s.AwaitTrue
-//	s.T().Context()                  // reported: use s.Context()
+//	s.T().Context()                   // reported: use s.Context()
 //
 // Suite contexts (check_suite_contexts.go): use the suite's context in test files
 // that declare a suite type or method, or call a suite runner. Pass that context
