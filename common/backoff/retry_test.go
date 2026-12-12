@@ -297,3 +297,51 @@ func TestExponentialBackoffOverflow(t *testing.T) {
 		require.Equal(t, 100*time.Second, interval)
 	})
 }
+
+func (s *RetrySuite) TestPerOperationThrottlePolicy() {
+	resourceErr := &serviceerror.ResourceExhausted{}
+	normal := NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2)
+	attempts := 0
+	err := ThrottleRetryContextWithPolicy(context.Background(), func(context.Context) error {
+		attempts++
+		return resourceErr
+	}, normal, DisabledRetryPolicy, nil)
+	s.Equal(resourceErr, err)
+	s.Equal(1, attempts)
+
+	attempts = 0
+	result, err := ThrottleRetryContextWithReturnAndPolicy(context.Background(), func(context.Context) (string, error) {
+		attempts++
+		if attempts == 1 {
+			return "", resourceErr
+		}
+		return "ok", nil
+	}, normal, NewConstantDelayRetryPolicy(0), nil)
+	s.NoError(err)
+	s.Equal("ok", result)
+	s.Equal(2, attempts)
+
+	attempts = 0
+	err = ThrottleRetryContextWithPolicy(context.Background(), func(context.Context) error {
+		attempts++
+		if attempts == 1 {
+			return &someError{}
+		}
+		return nil
+	}, normal, DisabledRetryPolicy, nil)
+	s.NoError(err)
+	s.Equal(2, attempts)
+}
+
+func (s *RetrySuite) TestPerOperationThrottlePolicyRespectsDeadline() {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	resourceErr := &serviceerror.ResourceExhausted{}
+	attempts := 0
+	err := ThrottleRetryContextWithPolicy(ctx, func(context.Context) error {
+		attempts++
+		return resourceErr
+	}, NewConstantDelayRetryPolicy(time.Millisecond), NewConstantDelayRetryPolicy(time.Hour), nil)
+	s.Equal(resourceErr, err)
+	s.Equal(1, attempts)
+}
