@@ -245,6 +245,79 @@ func (s *adminHandlerSuite) TearDownTest() {
 	s.handler.Stop()
 }
 
+func TestGetNamespaceReplicationMessagesResume(t *testing.T) {
+	t.Parallel()
+
+	const target = "target"
+	for _, tc := range []struct {
+		name         string
+		requestedID  int64
+		ackLevels    map[string]int64
+		ackLevelsErr error
+		readAfterID  int64
+	}{
+		{
+			name:        "persisted checkpoint",
+			requestedID: persistence.EmptyQueueMessageID,
+			ackLevels:   map[string]int64{target: 100},
+			readAfterID: 100,
+		},
+		{
+			name:        "new peer",
+			requestedID: persistence.EmptyQueueMessageID,
+			ackLevels:   map[string]int64{"other-peer": 100},
+			readAfterID: persistence.EmptyQueueMessageID,
+		},
+		{
+			name:        "checkpoint lookup fails",
+			requestedID: persistence.EmptyQueueMessageID,
+			ackLevelsErr: &serviceerror.ResourceExhausted{
+				Cause:   enumspb.RESOURCE_EXHAUSTED_CAUSE_SYSTEM_OVERLOADED,
+				Scope:   enumspb.RESOURCE_EXHAUSTED_SCOPE_SYSTEM,
+				Message: "queue metadata unavailable",
+			},
+		},
+		{
+			name:        "steady state uses request cursor",
+			requestedID: 150,
+			readAfterID: 150,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			queue := persistence.NewMockNamespaceReplicationQueue(gomock.NewController(t))
+			handler := &AdminHandler{namespaceReplicationQueue: queue, logger: log.NewNoopLogger()}
+			ctx := t.Context()
+			if tc.requestedID == persistence.EmptyQueueMessageID {
+				queue.EXPECT().GetAckLevels(ctx).Return(tc.ackLevels, tc.ackLevelsErr)
+			}
+			if tc.ackLevelsErr == nil {
+				queue.EXPECT().GetReplicationMessages(ctx, tc.readAfterID, getNamespaceReplicationMessageBatchSize).
+					Return(nil, tc.readAfterID, nil)
+				if tc.requestedID != persistence.EmptyQueueMessageID {
+					queue.EXPECT().UpdateAckLevel(ctx, tc.requestedID, target).Return(nil)
+				}
+			}
+
+			response, err := handler.GetNamespaceReplicationMessages(ctx, &adminservice.GetNamespaceReplicationMessagesRequest{
+				ClusterName:            target,
+				LastRetrievedMessageId: tc.requestedID,
+				LastProcessedMessageId: tc.requestedID,
+			})
+			if tc.ackLevelsErr != nil {
+				require.ErrorIs(t, err, tc.ackLevelsErr)
+				require.Nil(t, response)
+				return
+			}
+			require.NoError(t, err)
+			protorequire.ProtoEqual(t, &adminservice.GetNamespaceReplicationMessagesResponse{
+				Messages: &replicationspb.ReplicationMessages{LastRetrievedMessageId: tc.readAfterID},
+			}, response)
+		})
+	}
+}
+
 func (s *adminHandlerSuite) TestApplyNamespaceMutation_ShadowCompareOnly() {
 	namespaceTask := &replicationspb.NamespaceTaskAttributes{Id: "namespace-id"}
 	namespaceTaskPayload, err := nsreplication.MarshalNamespaceTask(namespaceTask)
