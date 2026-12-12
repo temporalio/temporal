@@ -11,10 +11,12 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
 	nexuspb "go.temporal.io/api/nexus/v1"
+	"go.temporal.io/api/serviceerror"
 	updatepb "go.temporal.io/api/update/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/server/api/historyservice/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/testing/protorequire"
 	"go.temporal.io/server/common/testing/testcontext"
 	"go.temporal.io/server/service/history/api"
@@ -64,6 +66,54 @@ func (s *updateWithStartSuite) SetupTest() {
 
 func (s *updateWithStartSuite) TearDownTest() {
 	s.controller.Finish()
+}
+
+func TestUpdateWithStartCompletedUpdateReadFailure(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"throttled history read", persistence.ErrPersistenceSystemLimitExceeded},
+		{"missing history", serviceerror.NewNotFound("workflow execution history not found")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			ms := historyi.NewMockMutableState(ctrl)
+			ms.EXPECT().GetCompletedUpdate(gomock.Any(), testUpdateID).Return(nil, tc.err)
+			ms.EXPECT().GetExecutionInfo().Return(&persistencespb.WorkflowExecutionInfo{
+				UpdateInfos: map[string]*persistencespb.UpdateInfo{
+					testUpdateID: {Value: &persistencespb.UpdateInfo_Completion{
+						Completion: &persistencespb.UpdateCompletionInfo{EventId: 8, EventBatchId: 7},
+					}},
+				},
+			})
+			var releases []error
+			lease := api.NewWorkflowLease(historyi.NewMockWorkflowContext(ctrl), func(err error) {
+				releases = append(releases, err)
+			}, ms)
+			checker := api.NewMockWorkflowConsistencyChecker(ctrl)
+			checker.EXPECT().GetWorkflowLease(gomock.Any(), nil, gomock.Any(), gomock.Any()).Return(lease, nil)
+			uws := &updateWithStart{
+				namespaceId:        tests.NamespaceID,
+				consistencyChecker: checker,
+				updateReq:          createUpdateRequest(testUpdateID),
+				startReq: &historyservice.StartWorkflowExecutionRequest{
+					StartRequest: &workflowservice.StartWorkflowExecutionRequest{WorkflowId: tests.WorkflowID},
+				},
+			}
+
+			resp, err := uws.Invoke(t.Context())
+			require.Nil(t, resp)
+			var multiErr *serviceerror.MultiOperationExecution
+			require.ErrorAs(t, err, &multiErr)
+			require.Equal(t, []error{multiOpAbortedErr, tc.err}, multiErr.OperationErrors())
+			require.Equal(t, []error{nil}, releases)
+		})
+	}
 }
 
 // TestInvoke_CompletedUpdate_StatusCapturedBeforeRelease verifies that when

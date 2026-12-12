@@ -192,14 +192,15 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 
 	// Workflow already exists.
 	if workflowLease != nil {
+		ms := workflowLease.GetMutableState()
 		updateID := uws.updateReq.Request.Request.Meta.GetUpdateId()
 
 		// If Update is complete, return it.
-		if completedUpdate, err := workflowLease.GetMutableState().GetCompletedUpdate(ctx, updateID); err == nil {
+		completedUpdate, err := ms.GetCompletedUpdate(ctx, updateID)
+		if err == nil {
 			workflowKey := workflowLease.GetContext().GetWorkflowKey()
 			// Capture status before releasing the lock to avoid a data race with concurrent goroutines that may
 			// modify ExecutionState after acquiring the lock.
-			ms := workflowLease.GetMutableState()
 			status := ms.GetExecutionState().Status
 			updateNexusCtx := ms.GetUpdateNexusSerializationContext(updateID)
 			nexusSerializationContext := common.CloneProto(updateNexusCtx)
@@ -222,8 +223,14 @@ func (uws *updateWithStart) Invoke(ctx context.Context) (*historyservice.Execute
 			), nil
 		}
 
+		// A failed read of a recorded completion must not let the same Update start another run.
+		if ms.GetExecutionInfo().GetUpdateInfos()[updateID].GetCompletion() != nil {
+			workflowLease.GetReleaseFn()(nil)
+			return nil, newMultiOpError(multiOpAbortedErr, err)
+		}
+
 		// If Workflow is running ...
-		if workflowLease.GetMutableState().IsWorkflowExecutionRunning() {
+		if ms.IsWorkflowExecutionRunning() {
 			// If Start is deduped, apply new/attach to update.
 			if canDedup(uws.startReq, workflowLease) {
 				return uws.updateWorkflow(ctx, workflowLease) // lease released inside
