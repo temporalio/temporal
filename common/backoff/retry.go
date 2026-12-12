@@ -3,7 +3,7 @@ package backoff
 import (
 	"context"
 	"math"
-	"slices"
+	"reflect"
 	"time"
 
 	commonpb "go.temporal.io/api/common/v1"
@@ -165,7 +165,20 @@ func ThrottleRetryContextWithReturn[T any](
 // IgnoreErrors can be used as IsRetryable handler for Retry function to exclude certain errors from the retry list
 func IgnoreErrors(errorsToExclude []error) func(error) bool {
 	return func(err error) bool {
-		return !slices.Contains(errorsToExclude, err)
+		// Preserve exact equality semantics for comparable errors. An error
+		// with a non-comparable value cannot be matched by interface equality.
+		for _, excluded := range errorsToExclude {
+			if err == nil || excluded == nil {
+				if err == nil && excluded == nil {
+					return false
+				}
+				continue
+			}
+			if reflect.ValueOf(err).Comparable() && reflect.ValueOf(excluded).Comparable() && err == excluded {
+				return false
+			}
+		}
+		return true
 	}
 }
 
