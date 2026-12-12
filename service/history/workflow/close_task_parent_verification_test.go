@@ -10,6 +10,7 @@ import (
 	historyspb "go.temporal.io/server/api/history/v1"
 	persistencespb "go.temporal.io/server/api/persistence/v1"
 	"go.temporal.io/server/common/archiver"
+	"go.temporal.io/server/common/dynamicconfig"
 	"go.temporal.io/server/common/persistence/versionhistory"
 	"go.temporal.io/server/common/predicates"
 	"go.temporal.io/server/service/history/hsm"
@@ -64,7 +65,9 @@ func TestRefreshCloseTaskParentVerification(t *testing.T) {
 				}
 				queueStates[int32(tasks.CategoryTransfer.ID())] = queueState
 			}
-			testShard := shard.NewTestContext(ctrl, &persistencespb.ShardInfo{ShardId: 1, QueueStates: queueStates}, tests.NewDynamicConfig())
+			config := tests.NewDynamicConfig()
+			config.EnableCancelActivityWorkerCommand = dynamicconfig.GetBoolPropertyFnFilteredByNamespace(false)
+			testShard := shard.NewTestContext(ctrl, &persistencespb.ShardInfo{ShardId: 1, QueueStates: queueStates}, config)
 			t.Cleanup(testShard.StopForTest)
 			testShard.Resource.ClusterMetadata.EXPECT().GetClusterID().Return(int64(1)).AnyTimes()
 			testShard.Resource.NamespaceCache.EXPECT().GetNamespaceByID(tests.LocalNamespaceEntry.ID()).Return(tests.LocalNamespaceEntry, nil).AnyTimes()

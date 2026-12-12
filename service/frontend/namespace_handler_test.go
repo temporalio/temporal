@@ -728,7 +728,7 @@ func (s *namespaceHandlerCommonSuite) TestCapabilitiesAndLimits() {
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationBatchOperations)
 	s.False(resp.NamespaceInfo.Capabilities.StandaloneNexusOperationNexusHandlerCallbacks)
 	s.True(resp.NamespaceInfo.Capabilities.WorkerPollCompleteOnShutdown)
-	s.False(resp.NamespaceInfo.Capabilities.WorkerCommands)
+	s.True(resp.NamespaceInfo.Capabilities.WorkerCommands)
 	s.False(resp.NamespaceInfo.Capabilities.PollerAutoscalingAutoEnroll)
 	s.True(resp.NamespaceInfo.Capabilities.PollerAutoscaling)
 	s.False(resp.NamespaceInfo.Capabilities.WorkflowTaskCompletionPagination)
