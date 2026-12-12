@@ -222,6 +222,9 @@ func (r *BranchMgrImpl) createNewBranch(
 	if branchChanged {
 		return 0, serviceerror.NewInvalidArgument("BranchMgr encountered branch change during conflict resolution")
 	}
+	if forkItem, err := versionhistory.GetLastVersionHistoryItem(newVersionHistory); err == nil {
+		addBranchCreatedEvent(ctx, r.shard, r.mutableState, baseBranchToken, forkItem, newIndex)
+	}
 
 	return newIndex, nil
 }
