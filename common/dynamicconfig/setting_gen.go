@@ -22,6 +22,45 @@ const (
 	PrecedenceChasmTaskType
 )
 
+var constraintCombinations = [...][]constraintFields{
+	PrecedenceGlobal: {
+		0,
+	},
+	PrecedenceNamespace: {
+		fieldNamespace,
+		0,
+	},
+	PrecedenceNamespaceID: {
+		fieldNamespaceID,
+		0,
+	},
+	PrecedenceTaskQueue: {
+		fieldNamespace | fieldTaskQueueName | fieldTaskQueueType,
+		fieldNamespace | fieldTaskQueueName,
+		fieldTaskQueueName,
+		fieldNamespace,
+		0,
+	},
+	PrecedenceShardID: {
+		fieldShardID,
+		0,
+	},
+	PrecedenceTaskType: {
+		fieldTaskType,
+		0,
+	},
+	PrecedenceDestination: {
+		fieldNamespace | fieldDestination,
+		fieldDestination,
+		fieldNamespace,
+		0,
+	},
+	PrecedenceChasmTaskType: {
+		fieldChasmTaskType,
+		0,
+	},
+}
+
 type GlobalBoolSetting = GlobalTypedSetting[bool]
 type GlobalBoolConstrainedDefaultSetting = GlobalTypedConstrainedDefaultSetting[bool]
 
