@@ -32,6 +32,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/metrics"
 )
 
 // Usage describes the caller-attached links already on an execution. ValidateAdditions uses it to
@@ -103,25 +104,29 @@ func (vc *ValidatorConfig) Validate() error {
 }
 
 type validator struct {
-	config ValidatorConfig
+	metricsHandler metrics.Handler
+	config         ValidatorConfig
 }
 
 // NewValidator returns a new Validator.
-func NewValidator(config ValidatorConfig) (Validator, error) {
+func NewValidator(config ValidatorConfig, metricsHandler metrics.Handler) (Validator, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
-	return &validator{config: config}, nil
+	if metricsHandler == nil {
+		return nil, errors.New("missing metrics handler")
+	}
+	return &validator{config: config, metricsHandler: metricsHandler}, nil
 }
 
 // ValidatorProvider creates a link Validator using the production dynamic config keys.
-func ValidatorProvider(dc *dynamicconfig.Collection) (Validator, error) {
+func ValidatorProvider(dc *dynamicconfig.Collection, metricsHandler metrics.Handler) (Validator, error) {
 	return NewValidator(ValidatorConfig{
 		MaxLinksPerRequest:   dynamicconfig.FrontendMaxLinksPerRequest.Get(dc),
 		LinkMaxSize:          dynamicconfig.FrontendLinkMaxSize.Get(dc),
 		MaxLinksPerExecution: dynamicconfig.MaxLinksPerComponent.Get(dc),
 		TotalLinksMaxSize:    dynamicconfig.TotalLinksMaxSizePerComponent.Get(dc),
-	})
+	}, metricsHandler)
 }
 
 // Validate checks the count of links on the request (including those embedded in cbs), and the size
@@ -133,15 +138,17 @@ func (v *validator) Validate(namespaceName string, links []*commonpb.Link, cbs [
 	}
 	maxLinks := v.config.MaxLinksPerRequest(namespaceName)
 	if count > maxLinks {
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
+			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitMaxLinksPerRequest))
 		return serviceerror.NewInvalidArgumentf("cannot attach more than %d links per request, got %d", maxLinks, count)
 	}
 
 	maxSize := v.config.LinkMaxSize(namespaceName)
-	if err := validateEach(links, maxSize); err != nil {
+	if err := v.validateEach(namespaceName, links, maxSize); err != nil {
 		return err
 	}
 	for _, cb := range cbs {
-		if err := validateEach(cb.GetLinks(), maxSize); err != nil {
+		if err := v.validateEach(namespaceName, cb.GetLinks(), maxSize); err != nil {
 			return err
 		}
 	}
@@ -161,6 +168,8 @@ func (v *validator) ValidateAdditions(
 	}
 	maxCount := v.config.MaxLinksPerExecution(namespaceName)
 	if existing.Count+len(newLinks) > maxCount {
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
+			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitMaxLinksPerComponent))
 		return serviceerror.NewFailedPreconditionf(
 			"cannot attach more than %d links to an execution (%d links already attached)",
 			maxCount,
@@ -171,6 +180,8 @@ func (v *validator) ValidateAdditions(
 	addedBytes := totalSize(newLinks)
 	maxSize := v.config.TotalLinksMaxSize(namespaceName)
 	if existing.TotalSize+addedBytes > maxSize {
+		metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
+			metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitTotalLinksMaxSize))
 		return serviceerror.NewFailedPreconditionf(
 			"cannot attach more than %d bytes of links to an execution "+
 				"(%d bytes already attached, %d more requested)",
@@ -205,7 +216,7 @@ func (v *validator) Sanitize(namespaceName string, links []*commonpb.Link) ([]*c
 			errs = append(errs, fmt.Errorf("dropped %d links beyond the limit of %d", len(links)-i, maxCount))
 			break
 		}
-		if err := validateLink(l, maxSize); err != nil {
+		if _, err := validateLink(l, maxSize); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -215,9 +226,13 @@ func (v *validator) Sanitize(namespaceName string, links []*commonpb.Link) ([]*c
 }
 
 // validateEach checks the size and required fields of each link.
-func validateEach(links []*commonpb.Link, maxSize int) error {
+func (v *validator) validateEach(namespaceName string, links []*commonpb.Link, maxSize int) error {
 	for _, l := range links {
-		if err := validateLink(l, maxSize); err != nil {
+		if oversized, err := validateLink(l, maxSize); err != nil {
+			if oversized {
+				metrics.AttachLimitExceeded.With(v.metricsHandler).Record(1,
+					metrics.NamespaceTag(namespaceName), metrics.AttachLimitTag(metrics.AttachLimitLinkMaxSize))
+			}
 			return err
 		}
 	}
@@ -225,11 +240,11 @@ func validateEach(links []*commonpb.Link, maxSize int) error {
 }
 
 // validateLink checks the size and required fields of a single link.
-func validateLink(l *commonpb.Link, maxSize int) error {
-	if l.Size() > maxSize {
-		return serviceerror.NewInvalidArgumentf("link exceeds allowed size of %d, got %d", maxSize, l.Size())
+func validateLink(l *commonpb.Link, maxSize int) (oversized bool, err error) {
+	if size := l.Size(); size > maxSize {
+		return true, serviceerror.NewInvalidArgumentf("link exceeds allowed size of %d, got %d", maxSize, size)
 	}
-	return validateFields(l)
+	return false, validateFields(l)
 }
 
 // validateFields confirms that Link has all the required fields.

@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/server/common/callbacks"
+	"go.temporal.io/server/common/metrics"
 )
 
 // NewCallbacksValidatorConfig returns a valid callbacks.ValidatorConfig that can be
@@ -35,7 +36,7 @@ func NewCallbacksValidatorConfig() callbacks.ValidatorConfig {
 func NewCallbacksValidator(t *testing.T, cfg callbacks.ValidatorConfig) callbacks.Validator {
 	t.Helper()
 
-	v, err := callbacks.NewValidator(cfg, nil)
+	v, err := callbacks.NewValidator(cfg, nil, metrics.NoopMetricsHandler)
 	require.NoError(t, err)
 	return v
 }

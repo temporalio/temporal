@@ -192,7 +192,11 @@ func NexusOperationDestinationThrottledProvider(
 
 // CallbackValidatorProvider creates a callback Validator using the production dynamic config keys
 // so that existing operator configurations (callback.allowedAddresses) are honored.
-func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry namespace.Registry) (commoncallbacks.Validator, error) {
+func CallbackValidatorProvider(
+	dc *dynamicconfig.Collection,
+	namespaceRegistry namespace.Registry,
+	metricsHandler metrics.Handler,
+) (commoncallbacks.Validator, error) {
 	cfg := commoncallbacks.ValidatorConfig{
 		MaxCallbacksPerExecution:         callback.MaxPerExecution.Get(dc),
 		TotalCallbacksMaxSize:            callback.TotalMaxSizePerExecution.Get(dc),
@@ -204,7 +208,7 @@ func CallbackValidatorProvider(dc *dynamicconfig.Collection, namespaceRegistry n
 		MaxOperationNameLength:           chasmnexus.MaxOperationNameLength.Get(dc),
 		NexusHandlerSourceContextMaxSize: callback.NexusHandlerSourceContextMaxSize.Get(dc),
 	}
-	return commoncallbacks.NewValidator(cfg, namespaceRegistry)
+	return commoncallbacks.NewValidator(cfg, namespaceRegistry, metricsHandler)
 }
 
 func ServerProvider(grpcServerOptions []grpc.ServerOption) *grpc.Server {
