@@ -90,14 +90,19 @@ func NewWorkflowWithSignal(
 		if signalWithStartRequest.GetRequestId() != "" {
 			newMutableState.AddSignalRequested(signalWithStartRequest.GetRequestId())
 		}
-		if _, err := newMutableState.AddWorkflowExecutionSignaled(
-			signalWithStartRequest.GetSignalName(),
-			signalWithStartRequest.GetSignalInput(),
-			signalWithStartRequest.GetIdentity(),
-			signalWithStartRequest.GetHeader(),
-			signalWithStartRequest.GetRequestId(),
-			signalWithStartRequest.GetLinks(),
-		); err != nil {
+		// Signal-With-Start already tracks these request links on the start event.
+		err = newMutableState.WithoutHistoryAttachmentEventTracking(func() error {
+			_, err := newMutableState.AddWorkflowExecutionSignaled(
+				signalWithStartRequest.GetSignalName(),
+				signalWithStartRequest.GetSignalInput(),
+				signalWithStartRequest.GetIdentity(),
+				signalWithStartRequest.GetHeader(),
+				signalWithStartRequest.GetRequestId(),
+				signalWithStartRequest.GetLinks(),
+			)
+			return err
+		})
+		if err != nil {
 			return nil, err
 		}
 	}

@@ -131,6 +131,8 @@ func (r *workflowResetterImpl) ResetWorkflow(
 	postResetOperations []*workflowpb.PostResetOperation,
 ) (retError error) {
 
+	ctx = workflow.WithAttachmentMetrics(ctx)
+
 	namespaceEntry, err := r.namespaceRegistry.GetNamespaceByID(namespaceID)
 	if err != nil {
 		return err

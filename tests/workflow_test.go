@@ -1169,9 +1169,14 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_Terminate() {
 			request.RequestId = uuid.NewString()
 			request.WorkflowIdReusePolicy = tc.WorkflowIdReusePolicy
 			request.WorkflowIdConflictPolicy = tc.WorkflowIdConflictPolicy
+			request.Links = []*commonpb.Link{{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "origin"}}}}
+			capture := env.StartNamespaceMetricCapture()
 			we1, err1 := env.FrontendClient().StartWorkflowExecution(s.Context(), request)
 			s.NoError(err1)
 			s.NotEqual(we0.RunId, we1.RunId)
+			recordings := capture.Metric(metrics.HistoryEventLinksAttached.Name())
+			s.Len(recordings, 1)
+			s.Equal(int64(1), recordings[0].Value)
 			s.ProtoEqual(
 				&commonpb.Link_WorkflowEvent{
 					Namespace:  env.Namespace().String(),
@@ -2577,6 +2582,86 @@ func (s *WorkflowTestSuite) TestStartWorkflowExecution_FirstExecutionRunId_After
 // TestSignalWithStartWorkflowExecution_FirstExecutionRunId verifies that the
 // SignalWithStartWorkflowExecution response and (under FAIL conflict policy) error both carry
 // FirstExecutionRunId of the head-of-chain run, matching the contract from StartWorkflowExecution.
+func (s *WorkflowTestSuite) TestSignalWithStartAttachmentMetrics() {
+	for _, tc := range []struct {
+		name          string
+		startExisting bool
+		policy        enumspb.WorkflowIdConflictPolicy
+		linkedEvents  []enumspb.EventType
+	}{
+		{
+			name: "create",
+			linkedEvents: []enumspb.EventType{
+				enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+				enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+			},
+		},
+		{
+			name:          "replace",
+			startExisting: true,
+			policy:        enumspb.WORKFLOW_ID_CONFLICT_POLICY_TERMINATE_EXISTING,
+			linkedEvents: []enumspb.EventType{
+				enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+				enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+			},
+		},
+		{
+			name:          "signal existing",
+			startExisting: true,
+			policy:        enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING,
+			linkedEvents:  []enumspb.EventType{enumspb.EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED},
+		},
+	} {
+		s.Run(tc.name, func(s *WorkflowTestSuite) {
+			env := testcore.NewEnv(s.T(), testcore.WithDynamicConfig(dynamicconfig.WorkflowIdReuseMinimalInterval, 0))
+			tv := env.Tv()
+			if tc.startExisting {
+				_, err := env.FrontendClient().StartWorkflowExecution(s.Context(), &workflowservice.StartWorkflowExecutionRequest{
+					Namespace:    env.Namespace().String(),
+					WorkflowId:   tv.WorkflowID(),
+					WorkflowType: tv.WorkflowType(),
+					TaskQueue:    tv.TaskQueue(),
+					RequestId:    uuid.NewString(),
+				})
+				s.NoError(err)
+			}
+
+			link := &commonpb.Link{Variant: &commonpb.Link_BatchJob_{BatchJob: &commonpb.Link_BatchJob{JobId: "origin"}}}
+			capture := env.StartNamespaceMetricCapture()
+			resp, err := env.FrontendClient().SignalWithStartWorkflowExecution(s.Context(), &workflowservice.SignalWithStartWorkflowExecutionRequest{
+				Namespace:                env.Namespace().String(),
+				WorkflowId:               tv.WorkflowID(),
+				WorkflowType:             tv.WorkflowType(),
+				TaskQueue:                tv.TaskQueue(),
+				RequestId:                uuid.NewString(),
+				SignalName:               "signal",
+				WorkflowIdConflictPolicy: tc.policy,
+				Links:                    []*commonpb.Link{link},
+			})
+			s.NoError(err)
+			s.Equal(tc.policy != enumspb.WORKFLOW_ID_CONFLICT_POLICY_USE_EXISTING, resp.GetStarted())
+
+			history := env.RequireHistory(s, &commonpb.WorkflowExecution{WorkflowId: tv.WorkflowID(), RunId: resp.GetRunId()})
+			var linkedEvents []enumspb.EventType
+			for _, event := range history {
+				if len(event.GetLinks()) > 0 {
+					linkedEvents = append(linkedEvents, event.GetEventType())
+					s.Len(event.GetLinks(), 1)
+					s.ProtoEqual(link, event.GetLinks()[0])
+				}
+			}
+			s.Equal(tc.linkedEvents, linkedEvents)
+
+			for _, name := range []string{metrics.HistoryEventLinksAttached.Name(), metrics.HistoryEventLinksPerEvent.Name()} {
+				recordings := capture.Metric(name)
+				s.Len(recordings, 1, name)
+				s.Equal(int64(1), recordings[0].Value, name)
+				s.Equal(enumspb.EventType_name[int32(tc.linkedEvents[0])], recordings[0].Tags["event_type"], name)
+			}
+		})
+	}
+}
+
 func (s *WorkflowTestSuite) TestSignalWithStartWorkflowExecution_FirstExecutionRunId() {
 	s.Run("brand new start via SignalWithStart", func(s *WorkflowTestSuite) {
 		env := testcore.NewEnv(s.T())
