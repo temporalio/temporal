@@ -297,7 +297,7 @@ func (s *observerSuite) TestConcurrentExecutions() {
 			}
 		})
 	}
-	s.WaitGroup(&wg)
+	s.Join(&wg)
 	events := stop()
 
 	s.Len(events, goroutines*each+1)
