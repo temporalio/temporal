@@ -46,6 +46,14 @@ func (r NexusOperationRoutingKeyExecution) ShardID(numShards int32) int32 {
 	return common.WorkflowIDToHistoryShard(r.NamespaceID, r.BusinessID, numShards)
 }
 
+// NexusOperationBusinessID returns the business ID that key routes by, or "" if key does not route by execution.
+func NexusOperationBusinessID(key NexusOperationRoutingKey) string {
+	if execution, ok := key.(NexusOperationRoutingKeyExecution); ok {
+		return execution.BusinessID
+	}
+	return ""
+}
+
 // NexusOperationRoutingKeyRandom routes operations to a random shard.
 // The ShardID method returns a randomly selected valid shard ID.
 type NexusOperationRoutingKeyRandom struct {

@@ -236,6 +236,7 @@ func (i *invocationSystem) Start(
 	resp, err := i.historyClient.StartNexusOperation(ctx, &historyservice.StartNexusOperationRequest{
 		NamespaceId: i.ns.ID().String(),
 		ShardId:     res.RoutingKey.ShardID(i.config.NumHistoryShards),
+		BusinessId:  chasm.NexusOperationBusinessID(res.RoutingKey),
 		Request: &nexuspb.StartOperationRequest{
 			Service:        args.service,
 			Operation:      args.operation,
@@ -305,6 +306,7 @@ func (i *invocationSystem) Cancel(
 	_, err = i.historyClient.CancelNexusOperation(ctx, &historyservice.CancelNexusOperationRequest{
 		NamespaceId: i.ns.ID().String(),
 		ShardId:     res.RoutingKey.ShardID(i.config.NumHistoryShards),
+		BusinessId:  chasm.NexusOperationBusinessID(res.RoutingKey),
 		Request: &nexuspb.CancelOperationRequest{
 			Service:        args.service,
 			Operation:      args.operation,
