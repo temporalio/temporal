@@ -99,7 +99,7 @@ func (s *failpointSuite) TestOnceConcurrent() {
 		})
 	}
 	close(start)
-	s.WaitGroup(&wg)
+	s.Join(&wg)
 	close(results)
 
 	var trips int
