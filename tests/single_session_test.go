@@ -1490,7 +1490,7 @@ func (s *SingleSessionLostAssignmentSuite) TestRetryAssignmentWinsOverAcquisitio
 		require.NoError(t, err)
 	}, await.PollFixed(100*time.Millisecond))
 	close(release)
-	require.Error(t, <-acquiringB, "S's assignment to B fails, since A's retry assigned S to A")
+	require.Error(t, s.Rcv(acquiringB), "S's assignment to B fails, since A's retry assigned S to A")
 
 	err = e.pollWorkflowTaskOnS(10*time.Second, func(task *workflowservice.PollWorkflowTaskQueueResponse) (*workflowservice.RespondWorkflowTaskCompletedRequest, error) {
 		require.Equal(t, e.tv.WorkflowID(), task.GetWorkflowExecution().GetWorkflowId())

@@ -410,7 +410,7 @@ func (s *Versioning3Suite) TestSearchByUsedVersion() {
 
 	env.waitForDeploymentDataPropagation(s, tv, versionStatusInactive, false, tqTypeWf)
 	env.startWorkflow(s, tv, tv.VersioningOverridePinned())
-	<-wftCompleted
+	s.Rcv(wftCompleted)
 
 	env.verifyVersioningSAs(s, tv, vbPinned, enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED, tv)
 
@@ -1716,7 +1716,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectInherit(crossTq boo
 			Status: enumspb.WORKER_DEPLOYMENT_VERSION_STATUS_CURRENT,
 		}}, []string{}, tqTypeWf)
 	}
-	currentChanged <- struct{}{}
+	s.Snd(currentChanged, struct{}{})
 
 	var out string
 	s.NoError(run.Get(s.Context(), &out))
@@ -2249,7 +2249,7 @@ func (s *Versioning3Suite) testChildWorkflowInheritanceExpectNoInherit(crossTq b
 	// make v2 current for both parent and child and unblock the wf to start the child
 	env.setCurrentDeployment(s, tv2)
 
-	currentChanged <- struct{}{}
+	s.Snd(currentChanged, struct{}{})
 
 	var out string
 	s.NoError(run.Get(s.Context(), &out))
@@ -3202,7 +3202,7 @@ func (s *Versioning3Suite) testCan(crossTq bool, behavior enumspb.VersioningBeha
 
 	// make v2 current
 	env.setCurrentDeployment(s, tv2)
-	currentChanged <- struct{}{}
+	s.Snd(currentChanged, struct{}{})
 
 	var out string
 	s.NoError(run.Get(s.Context(), &out))
@@ -3616,8 +3616,8 @@ func (s *Versioning3Suite) TestWorkflowTQLags_DependentActivityStartsTransition(
 			return env.respondEmptyWft(tv1, false, vbUnpinned), nil
 		})
 
-	<-workflowTaskCh
-	<-activityTaskCh
+	s.Rcv(workflowTaskCh)
+	s.Rcv(activityTaskCh)
 
 	// Verify that the workflow is running on v1.
 	s.Await(func(s *Versioning3Suite) {
@@ -6266,7 +6266,7 @@ func (s *Versioning3Suite) TestVersioning3_NoWorkerVersionOnStartedEvents() {
 			}, nil
 		})
 
-	<-updateResultCh2
+	s.Rcv(updateResultCh2)
 
 	// Verify: no WorkflowTaskStarted event should have WorkerVersion set.
 	events := env.RequireHistory(s, execution)
